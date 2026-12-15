@@ -4,6 +4,7 @@ use crate::{
 };
 use bun_ast::Loader;
 use bun_bundler::options::DEFAULT_LOADERS;
+use bun_collections::MapEntry;
 use bun_core::{String as BunString, strings};
 use bun_options_types::LoaderExt as _;
 use bun_options_types::schema::api;
@@ -114,58 +115,44 @@ pub enum CustomLoader {
     Custom(Strong),
 }
 
-impl Default for CustomLoader {
-    /// Placeholder for `StringArrayHashMap::get_or_put` — overwritten
-    /// immediately when `!found_existing`.
-    fn default() -> Self {
-        CustomLoader::Loader(Loader::default())
-    }
-}
-
 fn on_require_extension_modify(
     global: &JSGlobalObject,
     str: &[u8],
     loader: ApiLoader,
     value: JSValue,
-) -> Result<(), bun_alloc::AllocError> {
+) {
     let vm = global.bun_vm();
     let is_built_in = DEFAULT_LOADERS.get(str).is_some();
 
-    vm.commonjs_custom_extensions.with_mut(|extensions| {
-        let gop = extensions.get_or_put(str)?;
-        if !gop.found_existing {
-            // The map boxed the key on insert.
-            if is_built_in {
-                vm.has_mutated_built_in_extensions.update(|n| n + 1);
-            }
+    vm.commonjs_custom_extensions
+        .with_mut(|extensions| match extensions.entry_ref(str) {
+            MapEntry::Vacant(entry) => {
+                if is_built_in {
+                    vm.has_mutated_built_in_extensions.update(|n| n + 1);
+                }
 
-            *gop.value_ptr = if loader != ApiLoader::NONE {
-                CustomLoader::Loader(Loader::from_api(loader.to_schema()))
-            } else {
-                CustomLoader::Custom(Strong::create(value, global))
-            };
-        } else if loader != ApiLoader::NONE {
-            // Replacing with a built-in loader: drop any held Strong via assignment.
-            *gop.value_ptr = CustomLoader::Loader(Loader::from_api(loader.to_schema()));
-        } else {
-            match gop.value_ptr {
+                entry.insert(if loader != ApiLoader::NONE {
+                    CustomLoader::Loader(Loader::from_api(loader.to_schema()))
+                } else {
+                    CustomLoader::Custom(Strong::create(value, global))
+                });
+            }
+            MapEntry::Occupied(mut entry) if loader != ApiLoader::NONE => {
+                // Replacing with a built-in loader: drop any held Strong via assignment.
+                *entry.get_mut() = CustomLoader::Loader(Loader::from_api(loader.to_schema()));
+            }
+            MapEntry::Occupied(mut entry) => match entry.get_mut() {
                 CustomLoader::Loader(_) => {
-                    *gop.value_ptr = CustomLoader::Custom(Strong::create(value, global));
+                    *entry.get_mut() = CustomLoader::Custom(Strong::create(value, global));
                 }
                 CustomLoader::Custom(strong) => strong.set(global, value),
-            }
-        }
-        Ok::<_, bun_alloc::AllocError>(())
-    })?;
+            },
+        });
 
     tell_resolver_the_extensions(vm);
-    Ok(())
 }
 
-fn on_require_extension_modify_non_function(
-    global: &JSGlobalObject,
-    str: &[u8],
-) -> Result<(), bun_alloc::AllocError> {
+fn on_require_extension_modify_non_function(global: &JSGlobalObject, str: &[u8]) {
     let vm = global.bun_vm();
     let is_built_in = DEFAULT_LOADERS.get(str).is_some();
 
@@ -179,7 +166,6 @@ fn on_require_extension_modify_non_function(
     }
 
     tell_resolver_the_extensions(vm);
-    Ok(())
 }
 
 pub(crate) fn replace_extensions<'a>(
@@ -190,7 +176,7 @@ pub(crate) fn replace_extensions<'a>(
     let mut built_in = 0;
     for (name, loader) in loaders {
         built_in += u32::from(DEFAULT_LOADERS.get(name).is_some());
-        bun_core::handle_oom(extensions.put(name, loader));
+        extensions.put(name, loader);
     }
     vm.commonjs_custom_extensions.set(extensions);
     vm.has_mutated_built_in_extensions.set(built_in);
@@ -238,9 +224,7 @@ extern "C" fn NodeModuleModule__onRequireExtensionModify(
 ) {
     let str_slice = str.to_utf8();
     let change = || on_require_extension_modify(global, str_slice.slice(), loader, value);
-    if global.bun_vm().change_require_extensions(change).is_err() {
-        bun_core::out_of_memory();
-    }
+    global.bun_vm().change_require_extensions(change);
 }
 
 #[unsafe(no_mangle)]
@@ -250,7 +234,5 @@ extern "C" fn NodeModuleModule__onRequireExtensionModifyNonFunction(
 ) {
     let str_slice = str.to_utf8();
     let change = || on_require_extension_modify_non_function(global, str_slice.slice());
-    if global.bun_vm().change_require_extensions(change).is_err() {
-        bun_core::out_of_memory();
-    }
+    global.bun_vm().change_require_extensions(change);
 }

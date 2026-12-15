@@ -12,6 +12,15 @@ const makers: Record<string, (i: number) => unknown> = {
 };
 const kinds = Object.keys(makers);
 
+// The classes of each pair have cells of the same size.
+const makersOfClasses: typeof makers = {
+  SHA256: () => new Bun.SHA256(),
+  SHA512: () => new Bun.SHA512(),
+  Int8Array: () => new Int8Array(1),
+  Uint8Array: () => new Uint8Array(1),
+};
+Object.assign(makers, makersOfClasses);
+
 /** Makes and frees cells of that kind. Returns the stretches of 16 KB in which they began. */
 function placesOf(kind: string) {
   const isLarge = kind.startsWith("large");
@@ -48,6 +57,28 @@ function kindsThatMix() {
   return [...mixed];
 }
 
+function classesThatMix() {
+  const classAt = new Map<number, string>();
+  const mixed = new Set<string>();
+  for (const name of Object.keys(makersOfClasses)) {
+    for (const place of new Thread(placesOf, name).join().union(placesOf(name))) {
+      const first = classAt.getOrInsert(place, name);
+      if (first !== name) mixed.add(`${name} where ${first} were`);
+    }
+  }
+  if (Math.abs(placesOf("SHA256").size - placesOf("SHA512").size) > 8) throw new Error("The hashers differ in size");
+  return [...mixed];
+}
+
+// Both are Threads, since the cells of Bun's classes are smaller on the main thread. The first is alive, so the second has another heap.
+function classesThatAreNotReused() {
+  const isNotReused = (name: string) => {
+    const first = placesOf(name);
+    return first.intersection(new Thread(placesOf, name).join()).size <= first.size / 2;
+  };
+  return Object.keys(makersOfClasses).filter(name => new Thread(isNotReused, name).join());
+}
+
 function countTablesOfStripedMap() {
   new Thread(() => {}).join();
   const map = new Map<unknown, number>([[-1n, 0]]);
@@ -68,6 +99,13 @@ async function reuseInWorkers() {
   return results;
 }
 
-const cases = { kindsThatAreNotReused, kindsThatMix, countTablesOfStripedMap, reuseInWorkers };
+const cases = {
+  kindsThatAreNotReused,
+  kindsThatMix,
+  classesThatMix,
+  classesThatAreNotReused,
+  countTablesOfStripedMap,
+  reuseInWorkers,
+};
 if (isMainThread) console.log(JSON.stringify(await cases[process.argv[2] as keyof typeof cases]()));
 else parentPort!.postMessage(kindsThatAreNotReused());

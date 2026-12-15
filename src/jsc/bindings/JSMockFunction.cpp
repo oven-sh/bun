@@ -655,8 +655,11 @@ public:
         auto scope = DECLARE_THROW_SCOPE(vm());
         MarkedArgumentBuffer values;
         JSArray* source = recorded.instances ? nullptr : recorded.contexts.get();
-        for (unsigned i = 0; source && i < source->length(); ++i)
-            values.append(source->canGetIndexQuickly(i) ? source->getIndexQuickly(i) : jsUndefined());
+        if (source) {
+            JSC::CellLocker locker { source };
+            for (unsigned i = 0; i < source->length(); ++i)
+                values.append(source->canGetIndexQuickly(i) ? source->getIndexQuickly(i) : jsUndefined());
+        }
         if (values.hasOverflowed()) [[unlikely]] {
             throwOutOfMemoryError(globalObject(), scope);
             return;
@@ -1594,6 +1597,8 @@ static ALWAYS_INLINE void recordInvocation(Zig::GlobalObject* globalObject, JSMo
 
     // Only an unmodified contiguous array with spare capacity can take an element with no chance of running script.
     JSC::StructureID plainArray = globalObject->originalArrayStructureForIndexingType(JSC::ArrayWithContiguous)->id();
+    // Once the array is unlocked, another thread can change its length.
+    unsigned lastIndex = 0;
     auto append = [&](JSC::WriteBarrier<JSC::JSArray>& state, JSC::JSValue value) ALWAYS_INLINE_LAMBDA -> JSC::JSArray* {
         JSC::JSArray* array = state.get();
         JSC::CellLocker locker { array };
@@ -1605,13 +1610,16 @@ static ALWAYS_INLINE void recordInvocation(Zig::GlobalObject* globalObject, JSMo
                 butterfly->contiguous().at(array, length).setWithoutWriteBarrier(value);
                 butterfly->setPublicLength(length + 1);
                 vm.writeBarrier(array, value);
+                lastIndex = length;
                 return array;
             }
         }
         array = appendToMockStateSlow(globalObject, fn, state, value);
         // Script may have run and cleared the mock, so register it again.
         fn->willRecord();
-        return scope.exception() ? nullptr : array;
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        lastIndex = std::max(array->length(), 1u) - 1;
+        return array;
     };
 
     if (invocationOfNew) {
@@ -1625,7 +1633,7 @@ static ALWAYS_INLINE void recordInvocation(Zig::GlobalObject* globalObject, JSMo
         return;
     if (invocationOfNew) {
         invocationOfNew->contexts = contexts;
-        invocationOfNew->contextIndex = contexts->length() - 1;
+        invocationOfNew->contextIndex = lastIndex;
     }
     if (invocationOfNew || recorded.instances) {
         JSC::JSArray* instances = append(recorded.instances, thisValue);
@@ -1633,7 +1641,7 @@ static ALWAYS_INLINE void recordInvocation(Zig::GlobalObject* globalObject, JSMo
             return;
         if (invocationOfNew) {
             invocationOfNew->instances = instances;
-            invocationOfNew->instanceIndex = instances->length() - 1;
+            invocationOfNew->instanceIndex = lastIndex;
         }
     }
     if (!append(recorded.invocationCallOrder, jsNumber(invocationId)))

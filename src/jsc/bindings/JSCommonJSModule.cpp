@@ -106,16 +106,25 @@ void noteOriginalUnderPreloadMock(GlobalObject*, const WTF::String& originalKey)
 namespace Bun {
 using namespace JSC;
 
-// With threads, the entry of a require map is added, evaluated and, if that fails, removed under a claim on its key.
-static void claimPath(JSGlobalObject* globalObject, ModuleClaim& claim, JSValue path)
+static Identifier pathToClaim(JSGlobalObject* globalObject, JSModuleGraph* graph, const Identifier& key)
 {
-    if (!threadsEnabled()) [[likely]]
-        return;
+    return ModuleClaim::pathIn(globalObject->vm(), graph ? graph->loader()->moduleScope() : globalObject->globalScope(), key);
+}
+
+static NEVER_INLINE void claimPathWithThreads(JSGlobalObject* globalObject, JSModuleGraph* graph, ModuleClaim& claim, JSValue path)
+{
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     Identifier key = path.toPropertyKey(globalObject);
     RETURN_IF_EXCEPTION(scope, );
-    RELEASE_AND_RETURN(scope, claim.acquire(vm, key));
+    RELEASE_AND_RETURN(scope, claim.acquire(vm, pathToClaim(globalObject, graph, key)));
+}
+
+// With threads, the entry of a require map is added, evaluated and, if that fails, removed under a claim on its key.
+static ALWAYS_INLINE void claimPath(JSGlobalObject* globalObject, JSModuleGraph* graph, ModuleClaim& claim, JSValue path)
+{
+    if (threadsEnabled()) [[unlikely]]
+        claimPathWithThreads(globalObject, graph, claim, path);
 }
 
 static bool canPerformFastEnumeration(Structure* s)
@@ -1744,7 +1753,7 @@ static JSValue waitForRequireMapEntry(Zig::GlobalObject* globalObject, JSValue i
 
     Identifier key = id.toPropertyKey(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    ModuleClaim::waitFor(vm, key.impl());
+    ModuleClaim::waitFor(vm, pathToClaim(globalObject, module->moduleGraph(), key).impl());
     RETURN_IF_EXCEPTION(scope, {});
     JSValue entryNow = requireMapOf(globalObject, module->moduleGraph())->get(globalObject, id);
     RETURN_IF_EXCEPTION(scope, {});
@@ -1764,7 +1773,7 @@ static NEVER_INLINE EncodedJSValue requireCommonJSWithThreads(Zig::GlobalObject*
     JSMap* requireMap = requireMapOf(globalObject, child->moduleGraph());
 
     ModuleClaim claim;
-    claimPath(globalObject, claim, specifierValue);
+    claimPath(globalObject, child->moduleGraph(), claim, specifierValue);
     RETURN_IF_EXCEPTION(throwScope, {});
     JSValue result = requireMap->get(globalObject, specifierValue);
     RETURN_IF_EXCEPTION(throwScope, {});
@@ -1931,7 +1940,73 @@ void JSCommonJSModule::evaluateWithPotentiallyOverriddenCompile(
     this->evaluate(globalObject, key, source, false);
 }
 
-static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph*, JSCommonJSModule* fetched);
+static void applyOverriddenModuleWrapper(Zig::GlobalObject* globalObject, ResolvedSource& source)
+{
+    auto concat = makeString(
+        globalObject->m_moduleWrapperStart,
+        source.source_code.transferToWTFString(),
+        globalObject->m_moduleWrapperEnd);
+    source.source_code = Bun::toStringRef(concat);
+    // The wrapper is a JavaScript value.
+    source.is_static = false;
+}
+
+// Only with threads. Between the fetch of an imported file and the making of its record, another thread may delete its module
+// from the require map, or run it, which removes one that throws.
+struct KeptCommonJSText {
+    WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(KeptCommonJSText);
+
+    // A module that has begun to run has no text, so then this takes what the fetch did not use. Null if there is none.
+    static NEVER_INLINE std::unique_ptr<KeptCommonJSText> create(JSCommonJSModule* fetched, JSC::SourceProvider* unusedProvider, ResolvedSource* unusedSource)
+    {
+        auto kept = makeUnique<KeptCommonJSText>();
+        kept->ignoreESModuleAnnotation = fetched->ignoreESModuleAnnotation;
+        {
+            SharedCellLocker threadLocker { fetched };
+            kept->provider = unusedProvider ? unusedProvider : fetched->sourceCode.provider();
+        }
+        if (kept->provider)
+            return kept;
+        if (!unusedSource)
+            return nullptr;
+        kept->source.source_code = Bun::toStringRef(unusedSource->source_code.transferToWTFString());
+        kept->source.source_url = Bun::toStringRef(unusedSource->source_url.transferToWTFString());
+        kept->source.origin_path = Bun::toStringRef(unusedSource->origin_path.transferToWTFString());
+        kept->source.isCommonJSModule = unusedSource->isCommonJSModule;
+        kept->source.tag = unusedSource->tag;
+        kept->source.already_bundled = unusedSource->already_bundled;
+        kept->source.depends_on_more_than_source = unusedSource->depends_on_more_than_source;
+        kept->source.is_static = unusedSource->is_static;
+        return kept;
+    }
+
+    NEVER_INLINE ~KeptCommonJSText() {}
+
+    NEVER_INLINE void addModuleAgain(Zig::GlobalObject* globalObject, JSModuleGraph* graph, JSString* key)
+    {
+        auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+        if (thrown && (!thrown.isCell() || thrownCell)) {
+            scope.throwException(globalObject, thrown);
+            return;
+        }
+        if (!provider) {
+            if (globalObject->hasOverriddenModuleWrapper)
+                applyOverriddenModuleWrapper(globalObject, source);
+            provider = Zig::SourceProvider::create(globalObject, source, JSC::SourceProviderSourceType::Program, false);
+        }
+        scope.release();
+        createCommonJSModule(globalObject, graph, key, *provider, ignoreESModuleAnnotation);
+    }
+
+    RefPtr<JSC::SourceProvider> provider;
+    // Not a provider yet, because making one replaces the coverage data and the source map of the module that has run.
+    ResolvedSource source {};
+    JSValue thrown;
+    JSC::Weak<JSCell> thrownCell;
+    bool ignoreESModuleAnnotation { false };
+};
+
+static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph*, std::unique_ptr<KeptCommonJSText>&&);
 
 std::optional<JSC::SourceCode> createCommonJSModule(
     Zig::GlobalObject* globalObject,
@@ -1947,7 +2022,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
 
     ModuleLocker moduleLocker;
     ModuleClaim claim;
-    claimPath(globalObject, claim, requireMapKey);
+    claimPath(globalObject, graph, claim, requireMapKey);
     RETURN_IF_EXCEPTION(scope, {});
     JSMap* requireMap = requireMapOf(globalObject, graph);
     JSValue entry = requireMap->get(globalObject, requireMapKey);
@@ -1974,15 +2049,8 @@ std::optional<JSC::SourceCode> createCommonJSModule(
             requireMapKey = JSC::jsString(vm, WTF::String("."_s));
         }
 
-        if (globalObject->hasOverriddenModuleWrapper) [[unlikely]] {
-            auto concat = makeString(
-                globalObject->m_moduleWrapperStart,
-                source.source_code.transferToWTFString(),
-                globalObject->m_moduleWrapperEnd);
-            source.source_code = Bun::toStringRef(concat);
-            // The wrapper is a JavaScript value.
-            source.is_static = false;
-        }
+        if (globalObject->hasOverriddenModuleWrapper) [[unlikely]]
+            applyOverriddenModuleWrapper(globalObject, source);
 
         auto sourceProvider = Zig::SourceProvider::create(globalObject, source, JSC::SourceProviderSourceType::Program, isBuiltIn);
         if (!isBuiltIn && !globalObject->hasOverriddenModuleWrapper && Bun::IsolatedModuleCache::canUse(vm, globalObject->bunVM())) {
@@ -2006,21 +2074,19 @@ std::optional<JSC::SourceCode> createCommonJSModule(
 
     moduleObject->ignoreESModuleAnnotation = ignoreESModuleAnnotation;
 
-    return commonJSModuleSyntheticSourceCode(sourceOrigin, sourceURL, graph, moduleObject);
+    std::unique_ptr<KeptCommonJSText> text;
+    if (threadsEnabled()) [[unlikely]]
+        text = KeptCommonJSText::create(moduleObject, nullptr, entry == moduleObject && !claim.isCyclic() && !isBuiltIn ? &source : nullptr);
+    return commonJSModuleSyntheticSourceCode(sourceOrigin, sourceURL, graph, WTF::move(text));
 }
 
 // The module is the entry for the record's key in the require cache of the loader that fetched
 // it: `graph`'s, or the global object's.
-static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph* graph, JSCommonJSModule* fetched)
+static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph* graph, std::unique_ptr<KeptCommonJSText>&& text)
 {
-    RefPtr<JSC::SourceProvider> text;
-    if (threadsEnabled()) [[unlikely]] {
-        SharedCellLocker threadLocker { fetched };
-        text = fetched->sourceCode.provider();
-    }
-    return JSC::SourceCode(
+    JSC::SourceCode code(
         JSC::SyntheticSourceProvider::createWithLazyExports(
-            [graph = JSC::Weak<JSModuleGraph>(graph), text = WTF::move(text), thrown = JSValue(), thrownCell = JSC::Weak<JSCell>(), ignoreESModuleAnnotation = fetched->ignoreESModuleAnnotation](JSC::JSGlobalObject* lexicalGlobalObject,
+            [graph = JSC::Weak<JSModuleGraph>(graph), text = WTF::move(text)](JSC::JSGlobalObject* lexicalGlobalObject,
                 const JSC::Identifier& moduleKey,
                 Vector<JSC::Identifier, 4>& exportNames,
                 JSC::MarkedArgumentBuffer& exportValues) mutable -> JSObject* {
@@ -2036,18 +2102,16 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                 // The loader reaches this from its pipeline, which carries no async context:
                 // the module's code runs in its graph's (what it opens is the graph's).
                 ModuleGraphContextScope graphContext(globalObject, graph.get());
-                ModuleClaim claim { vm, moduleKey };
-                RETURN_IF_EXCEPTION(scope, nullptr);
+                ModuleClaim claim;
+                if (threadsEnabled()) [[unlikely]] {
+                    claimPathWithThreads(globalObject, graph.get(), claim, keyValue);
+                    RETURN_IF_EXCEPTION(scope, nullptr);
+                }
                 JSMap* requireMap = requireMapOf(globalObject, graph.get());
                 JSValue entry = requireMap->get(globalObject, keyValue);
                 RETURN_IF_EXCEPTION(scope, nullptr);
-                // Since the fetch another thread may have run the module, which leaves the require map if it throws or deletes itself.
                 if (text && entry.isUndefined() && !claim.isCyclic() && vm.group()->hasThreads()) [[unlikely]] {
-                    if (thrown && (!thrown.isCell() || thrownCell)) {
-                        scope.throwException(globalObject, thrown);
-                        return nullptr;
-                    }
-                    createCommonJSModule(globalObject, graph.get(), asString(keyValue), *text, ignoreESModuleAnnotation);
+                    text->addModuleAgain(globalObject, graph.get(), asString(keyValue));
                     RETURN_IF_EXCEPTION(scope, nullptr);
                     entry = requireMap->get(globalObject, keyValue);
                     RETURN_IF_EXCEPTION(scope, nullptr);
@@ -2074,8 +2138,8 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                                     return nullptr;
                                 (void)scope.tryClearException();
                                 if (text) {
-                                    thrown = exception->value();
-                                    thrownCell = JSC::Weak<JSCell>(thrown.isCell() ? thrown.asCell() : nullptr);
+                                    text->thrown = exception->value();
+                                    text->thrownCell = JSC::Weak<JSCell>(text->thrown.isCell() ? text->thrown.asCell() : nullptr);
                                 }
 
                                 // On error, remove the module from the require map
@@ -2088,8 +2152,8 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                             }
                         }
 
-                        // The loader can ask for the record twice.
-                        if (!claim.isCyclic())
+                        // The registry entry keeps this function alive, and the loader can ask for the record twice.
+                        if (text && !claim.isCyclic()) [[unlikely]]
                             text = nullptr;
                         claim.finish(vm);
                         RETURN_IF_EXCEPTION(scope, nullptr);
@@ -2109,6 +2173,9 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
             },
             sourceOrigin,
             sourceURL));
+    if (threadsEnabled()) [[unlikely]]
+        static_cast<JSC::SyntheticSourceProvider*>(code.provider())->setServesOneEntry();
+    return code;
 }
 
 std::optional<JSC::SourceCode> createCommonJSModule(
@@ -2126,7 +2193,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
 
     ModuleLocker moduleLocker;
     ModuleClaim claim;
-    claimPath(globalObject, claim, requireMapKey);
+    claimPath(globalObject, graph, claim, requireMapKey);
     RETURN_IF_EXCEPTION(scope, {});
     JSMap* requireMap = requireMapOf(globalObject, graph);
     JSValue entry = requireMap->get(globalObject, requireMapKey);
@@ -2166,7 +2233,10 @@ std::optional<JSC::SourceCode> createCommonJSModule(
 
     moduleObject->ignoreESModuleAnnotation = ignoreESModuleAnnotation;
 
-    return commonJSModuleSyntheticSourceCode(sourceOrigin, sourceURL, graph, moduleObject);
+    std::unique_ptr<KeptCommonJSText> text;
+    if (threadsEnabled()) [[unlikely]]
+        text = KeptCommonJSText::create(moduleObject, entry == moduleObject && !claim.isCyclic() ? sourceProvider.ptr() : nullptr, nullptr);
+    return commonJSModuleSyntheticSourceCode(sourceOrigin, sourceURL, graph, WTF::move(text));
 }
 
 JSObject* JSCommonJSModule::createBoundRequireFunction(VM& vm, JSGlobalObject* lexicalGlobalObject, const WTF::String& pathString, JSModuleGraph* graph, JSCommonJSModule* requestingModule)

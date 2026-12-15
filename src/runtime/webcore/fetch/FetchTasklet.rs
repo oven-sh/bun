@@ -21,7 +21,7 @@ use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
     self as jsc, GlobalRef, JSGlobalObject, JSValue, JsCell, JsPtr, JsResult, StrongOptional,
 };
-use bun_ptr::{AliasableBox, RefPtr, Unique, UniqueMut};
+use bun_ptr::{AliasableBox, CellExt as _, RefPtr, Unique, UniqueMut};
 use bun_threading::guarded::GuardedLock;
 use bun_threading::{Guarded, Mutex};
 use bun_url::URL as ZigURL;
@@ -224,7 +224,7 @@ pub struct FetchTasklet {
     request_body_len_written: Cell<u64>,
     /// The count missed and `WriteMessageType::LengthMismatch` was sent.
     request_body_mismatched: Cell<bool>,
-    promise: RefCell<jsc::JSPromiseStrong>,
+    promise: Cell<jsc::JSPromiseStrong>,
     concurrent_task: UnsafeCell<ConcurrentTask>,
     pub poll_ref: KeepAlive,
 
@@ -242,7 +242,7 @@ pub struct FetchTasklet {
     deferred_failure: Cell<Option<http::Error>>,
 
     // must be stored because AbortSignal stores reason weakly
-    abort_reason: RefCell<StrongOptional>,
+    abort_reason: StrongOptional,
 
     // custom checkServerIdentity
     pub(crate) check_server_identity: StrongOptional,
@@ -444,14 +444,8 @@ impl FetchTasklet {
         }
     }
 
-    fn has_abort_reason(&self) -> bool {
-        self.abort_reason.borrow().has()
-    }
-
     fn set_abort_reason(&self, reason: JSValue) {
-        self.abort_reason
-            .borrow_mut()
-            .set(&self.global_this, reason);
+        self.abort_reason.set(&self.global_this, reason);
     }
 
     fn start_request_stream(self: &RefPtr<Self>) -> JsResult<()> {
@@ -739,7 +733,7 @@ impl FetchTasklet {
             return None;
         }
         // An abort ends the body right away.
-        if self.has_abort_reason()
+        if self.abort_reason.has()
             || progress.result.abort_reason().is_some()
             || self.signal_store.aborted.load(Ordering::Relaxed)
         {
@@ -927,7 +921,7 @@ impl FetchTasklet {
         let mut unread_bytes = 0;
         let has_response = self.waiting.get() == Some(Waiting::Body);
         let result = self.deliver_progress(progress, vm, &mut unread_bytes);
-        if !is_done && self.realm.get().is_none() && !self.promise.borrow().has_value() {
+        if !is_done && self.realm.get().is_none() && !self.promise.read(|it| it.has_value()) {
             let global = self.global_this;
             (self.realm).get_or_init(|| jsc::Weak::create_passive(global.to_js_value(), &global));
         }
@@ -1081,7 +1075,7 @@ impl FetchTasklet {
         // via writeEndRequest while the HTTP result is still a success — server HEADERS
         // raced ahead of the scheduled shutdown. Reject with that reason instead of
         // resolving a 200 Response. Makes wpt-h2 number-chunk test deterministic.
-        if success && self.has_abort_reason() {
+        if success && self.abort_reason.has() {
             let promise = promise_value.as_any_promise().unwrap();
             let tracker = self.tracker;
             // get_abort_error consumes abort_reason and clears the signal handler.
@@ -1235,7 +1229,7 @@ impl FetchTasklet {
     }
 
     fn get_abort_error(&self, progress: &Progress) -> Option<BodyValueError> {
-        if self.has_abort_reason() {
+        if self.abort_reason.has() {
             let out = self.abort_reason.take();
             self.clear_abort_signal();
             return Some(self.traced(progress, BodyValueError::JSValue(out)));
@@ -2258,7 +2252,7 @@ impl FetchTasklet {
                 let written = 18 - cursor.len();
                 &formated_size_buffer[..written]
             };
-            let _ = stream_buffer.ensure_unused_capacity(formated_size.len() + utf8_len + 2); // OOM/capacity: fire-and-forget
+            stream_buffer.ensure_unused_capacity(formated_size.len() + utf8_len + 2);
             stream_buffer.write_assume_capacity(formated_size);
             data.append_utf8_into(&mut stream_buffer.list);
             stream_buffer.write_assume_capacity(b"\r\n");
@@ -2310,7 +2304,7 @@ impl FetchTasklet {
             return;
         }
         if let Some(js_error) = err {
-            if self.signal_store.aborted.load(Ordering::Relaxed) || self.has_abort_reason() {
+            if self.signal_store.aborted.load(Ordering::Relaxed) || self.abort_reason.has() {
                 return;
             }
             if !js_error.is_undefined_or_null() {
@@ -2334,8 +2328,7 @@ impl FetchTasklet {
                 let Some(buffer) = &*self.request_body_streaming_buffer.borrow() else {
                     return;
                 };
-                // OOM/capacity: fire-and-forget
-                let _ = buffer
+                buffer
                     .lock()
                     .write(http::END_OF_CHUNKED_HTTP1_1_ENCODING_RESPONSE_BODY);
             }
@@ -2372,7 +2365,7 @@ impl FetchTasklet {
         if self.sink.get().is_none_or(|sink| sink.ended.get()) {
             return;
         }
-        if !reason.is_empty_or_undefined_or_null() && !self.has_abort_reason() {
+        if !reason.is_empty_or_undefined_or_null() && !self.abort_reason.has() {
             self.set_abort_reason(reason);
         }
         self.abort_task();
@@ -2441,7 +2434,7 @@ impl FetchTasklet {
         if traced.is_err() {
             tasklet.abort_task();
             // The caller does not get it.
-            let promise = tasklet.promise.borrow().value_or_empty();
+            let promise = tasklet.promise.read(|it| it.value_or_empty());
             if let Some(promise) = promise.as_any_promise() {
                 promise.set_handled(cx.global().vm());
             }

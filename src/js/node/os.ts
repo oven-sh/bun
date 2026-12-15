@@ -43,6 +43,7 @@ interface Binding {
 }
 
 var tmpdir = function (): string {
+  if (USES_THREADS && tmpdir !== firstTmpdir) return tmpdir();
   var env: Record<string, string | undefined> = Bun.env;
 
   tmpdir = function () {
@@ -66,6 +67,8 @@ var tmpdir = function (): string {
 
   return tmpdir();
 };
+// Its first call stores another `tmpdir`, which a thread could read before it has its Symbol.toPrimitive.
+const firstTmpdir = tmpdir;
 
 // os.cpus() is super expensive
 // Specifically: getting the CPU speed on Linux is very expensive
@@ -133,13 +136,17 @@ function eagerCpus({ cpus, hostCpuCount }: Binding) {
   return (): CpuInfo[] => {
     try {
       return cpus();
-    } catch {
-      // As with the lazy list, the length is there even where the details cannot be read.
-      return Array.from({ length: hostCpuCount }, () => ({
-        model: "unknown",
-        speed: 0,
-        times: { user: 0, nice: 0, sys: 0, idle: 0, irq: 0 },
-      }));
+    } catch (error) {
+      // As with the lazy list, the length is there, and the error goes to whoever uses the details.
+      const { message, code, errno } = error as NodeJS.ErrnoException;
+      // A new error each time: the compiler does not know that threads could share one through the list.
+      const fail = () => {
+        throw Object.assign(new Error(message), { code, errno });
+      };
+      const detail = { get: fail, set: fail, enumerable: true, configurable: true };
+      return Array.from({ length: hostCpuCount }, () =>
+        Object.defineProperties({} as CpuInfo, { model: detail, speed: detail, times: detail }),
+      );
     }
   };
 }
@@ -185,7 +192,7 @@ function bound(binding: Binding) {
       return binding.setPriority(pid, priority!);
     },
     get tmpdir() {
-      return tmpdir;
+      return USES_THREADS ? firstTmpdir : tmpdir;
     },
     totalmem: binding.totalmem,
     type: function () {

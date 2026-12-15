@@ -168,7 +168,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// `new WeakMap` / `new WeakSet`
     fn new_global_expr(&mut self, name: &'static [u8], l: bun_ast::Loc) -> Expr {
-        let ref_ = self.find_symbol(l, name).expect("unreachable").r#ref;
+        let ref_ = self.find_symbol(l, name).r#ref;
         let target = self.new_expr(E::Identifier::init(ref_), l);
         self.new_expr(
             E::New {
@@ -783,7 +783,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Expr {
         let lowered = self.lower_class_body(class, expr.loc, name_from_context);
         let has_own_stmt_list = !self.is_param_default_or_field_initializer();
-        if let Some(stmt_list) = self.nearest_stmt_list_mut() {
+        if let Some(stmt_list) = &mut self.nearest_stmt_list {
             stmt_list.extend(lowered.temps);
             if has_own_stmt_list {
                 stmt_list.extend(lowered.inner_binding);

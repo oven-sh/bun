@@ -20,6 +20,7 @@ const cases = [
   "the listener of a Thread that has ended can call its WebAssembly",
   "Threads instantiate WebAssembly asynchronously",
   "a body is read while later Threads serve or compute",
+  "SQLite tells each thread its own changes and rowid",
   "a transaction goes on on its own Thread",
   "the listeners of a Thread's signal run where they were added",
   "the listeners of Threads that have ended can use their objects",
@@ -28,7 +29,10 @@ const cases = [
   "a body that a Thread has claimed is not read behind its back",
   "each Thread samples the delay of its own event loop",
   "the Date header advances while the Thread of another server is blocked",
+  "an HTTP server refuses connections that it could not time out",
+  "an HTTP server takes the connections of any thread while it does not listen",
   "a read of a body whose owner joins the reader is rejected",
+  "a rewrite goes on as its Thread after that has ended",
   "a download is aborted when its Thread ends",
   "the listener of a Thread that has ended waits for a stack",
   "Threads that have used a signal leave nothing behind",
@@ -36,6 +40,7 @@ const cases = [
 ];
 
 const envOfCase: Record<string, object> = {
+  "SQLite tells each thread its own changes and rowid": { BUN_JSC_jsThreadsPreemptAtPolls: "37" },
   "the listener of a Thread that has ended waits for a stack": { BUN_JSC_jsThreadStacksBeforeFailure: "4" },
   "VMs are destroyed while their Threads have timers": { BUN_DESTRUCT_VM_ON_EXIT: "1" },
 };

@@ -51,10 +51,10 @@ impl Ebusy {
     fn admit(&mut self, mut task: Box<ShellCpTask>) -> Option<Box<ShellCpTask>> {
         let Some(err) = &task.err else {
             if let Some(tgt) = task.tgt_absolute.take() {
-                bun_core::handle_oom(self.absolute_targets.insert(&tgt));
+                self.absolute_targets.insert(&tgt);
             }
             if let Some(src) = task.src_absolute.take() {
-                bun_core::handle_oom(self.absolute_srcs.insert(&src));
+                self.absolute_srcs.insert(&src);
             }
             return Some(task);
         };

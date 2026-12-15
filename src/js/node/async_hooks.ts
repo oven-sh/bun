@@ -111,7 +111,7 @@ let hasResourceConstructorMoreToDo = true;
 
 function constructorRunsForFirstTime() {
   hasConstructorRun = true;
-  hasResourceConstructorMoreToDo = hasEnabledCreateHook;
+  if (!USES_THREADS) hasResourceConstructorMoreToDo = hasEnabledCreateHook;
   if (!isTrackingEnabled) setAsyncHooksEnabled(false);
 }
 

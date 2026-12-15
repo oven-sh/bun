@@ -7,7 +7,10 @@ use super::program_reach::{
     find_left_out_code_seeding_last, find_root_folders_spelled,
 };
 use super::summary::{collect_names_followed, collect_program_file_paths, encode_forms};
-use super::thread_use::{ThreadUse, kept_code_can_observe_threads};
+use super::thread_use::{
+    ThreadUse, kept_code_can_observe_threads, warn_if_class_needs_threads,
+    warn_if_dependency_turns_threads_off,
+};
 use super::{BoundBuild, BoundProject, Build, LoadedBuild};
 use crate::builtins::{BuiltinValuePaths, RuntimeModule, builtin_type_paths, table};
 use crate::diagnostic_codes::Code;
@@ -218,7 +221,7 @@ fn hands_module_cache_to_code_out_of_sight(
     })
 }
 
-fn lies_in_left_out_code(files: &Files<'_>, left_out: &LeftOutCode, span: Span) -> bool {
+pub(super) fn lies_in_left_out_code(files: &Files<'_>, left_out: &LeftOutCode, span: Span) -> bool {
     let (file, hir) = (span.file, files.hir(span.file));
     let is_left_out = |function| left_out.functions.contains(&FunctionRef { file, function });
     let holds = |node| {
@@ -1037,7 +1040,7 @@ fn collect_paths_created(files: &Files<'_>) -> Vec<Vec<u8>> {
 
 fn is_at_or_below(descendant: &[u8], ancestor: &[u8]) -> bool {
     (descendant.strip_prefix(ancestor))
-        .is_some_and(|below| below.is_empty() || below[0] == b'/' || ancestor.ends_with(b"/"))
+        .is_some_and(|below| matches!(below.first(), None | Some(b'/')) || ancestor.ends_with(b"/"))
 }
 
 /// The folders of the installed packages that list a folder whose path is not known: `fs.readdirSync(folder)`.
@@ -1442,10 +1445,7 @@ impl Build<'_> {
         self.options.load.runs_tests()
     }
 
-    pub(crate) fn bind_modules(
-        &mut self,
-        loaded: &LoadedBuild<'_, '_>,
-    ) -> Result<BoundBuild, Stage> {
+    pub(crate) fn bind_modules(&mut self, loaded: &LoadedBuild<'_, '_>) -> BoundBuild {
         self.clock.start(Stage::BindModules);
         let platform = self.platform;
         let mut steps = StepClock::new(Stage::BindModules);
@@ -1485,7 +1485,7 @@ impl Build<'_> {
             self.diagnostics.add_load_messages(loaded.messages);
         }
         steps.end("pages, embedded files");
-        Ok(BoundBuild {
+        BoundBuild {
             projects: PerProject {
                 application: BoundProject {
                     page_manifests,
@@ -1493,7 +1493,7 @@ impl Build<'_> {
                 },
                 runtime: runtime.with_builtin_types(builtin_types.runtime),
             },
-        })
+        }
     }
 
     fn say_why_forms_under_written_types_are_refused(
@@ -1949,6 +1949,10 @@ impl Build<'_> {
                     );
                 }
                 steps.end_with(|| format!("{project_name}: root folders that paths spell"));
+                if self.thread_use == ThreadUse::None {
+                    warn_if_dependency_turns_threads_off(&mut self.diagnostics, view, &left_out);
+                    warn_if_class_needs_threads(&mut self.diagnostics, view, &left_out);
+                }
                 warn_where_modules_are_reset(&mut self.diagnostics, view, &left_out);
                 let without_file = std::mem::take(&mut self.missing_node_workers);
                 let resolves = std::mem::take(&mut self.resolves_that_miss);

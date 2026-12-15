@@ -104,7 +104,7 @@ describe.concurrent("setTimeout", () => {
         return list;
       }).join();
       const { length } = list;
-      for (let i = 0; i < 4; i++) new Thread(() => Bun.sleep(3)).join();
+      for (let i = 0; i < 4; i++) new Thread(() => Bun.sleep(3)).join(); // shared
       console.log(list.push(0) === length + 1);`;
     expect(await analyze(program)).toEqual(isExact);
   });

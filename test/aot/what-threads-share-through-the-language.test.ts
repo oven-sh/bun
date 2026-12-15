@@ -451,6 +451,34 @@ inBothModes("it is found to be shared", flags => {
       const first = generator.next(); // shared
       new Thread(() => resolve(true)).join();
       console.log((await first).value);`,
+    "a step of an untracked async generator before the first thread": `
+      const { promise, resolve } = Promise.withResolvers();
+      async function* later() { yield await promise; }
+      const generator = ${unknown("later()")};
+      const first = generator.next(); // shared
+      new Thread(() => resolve(true)).join();
+      console.log((await first).value);`,
+    "what a getter of `then` hands over during asyncJoin()": `
+      let current, handed;
+      const result = { get then() { handed = current; } };
+      const finished = new Thread(() => result);
+      finished.join();
+      const thread = new Thread(() => { while (!handed); handed.push(1); });
+      const list = [];
+      current = list;
+      finished.asyncJoin();
+      list.push(2); // shared
+      thread.join();
+      console.log(list.length === 2);`,
+    "what an untracked bound function hands to the Symbol.hasInstance of its target": `
+      let found;
+      class Target { static [Symbol.hasInstance](value) { found = value; } }
+      const list = [];
+      Function.prototype[Symbol.hasInstance].call(${unknown("Target.bind()")}, list);
+      const thread = new Thread(() => void found.push(1));
+      list.push(2); // shared
+      thread.join();
+      console.log(list.length === 2);`,
     "what a thread throws while it has jobs left": `
       process.on("uncaughtException", list => list.push(1));
       new Thread(() => {
@@ -582,7 +610,9 @@ inBothModes("it is found to be shared", flags => {
     ),
   };
   test.each(Object.keys(programs))("%s", async name => {
-    expect(await analyze(programs[name], ...flags)).toMatchObject({ missed: [], run: passed });
+    const hidesThread = ["a thread that evaluated text starts", "a thread that is started under a computed name"];
+    const asksForThreads = hidesThread.includes(name) ? ["--compile-exec-argv=--useJSThreads"] : [];
+    expect(await analyze(programs[name], ...flags, ...asksForThreads)).toMatchObject({ missed: [], run: passed });
   });
 });
 

@@ -58,7 +58,7 @@ export const Request = b.class({
     method: fixed,
     mode: fixed,
     redirect: fixed,
-    referrer: getter,
+    referrer: { ...getter, passThis: true, threads: "any" },
     referrerPolicy: fixed,
     signal: { getter: b.any.returning("AbortSignal"), capability: "js", cache: true, threads: "any" },
     text: body.text,

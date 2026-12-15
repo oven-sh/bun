@@ -257,7 +257,6 @@ pub(crate) struct WalkTask {
     err: Option<WalkTaskErr>,
 }
 
-#[derive(bun_jsc::JsAffine)]
 pub(crate) struct WalkJs {
     promise: JSPromiseStrong,
 }
@@ -336,10 +335,7 @@ impl Glob {
                 }
                 None => walk::GlobWalker::<A, false>::init(pattern, opts.walk, None),
             };
-            result
-                .map_err(|err| ScanError::Runtime(err.into()))?
-                .map(Box::new)
-                .map_err(ScanError::Sys)
+            result.map(Box::new).map_err(ScanError::Sys)
         }
 
         // Match the walker's root choice (`Iterator::init`): an absolute

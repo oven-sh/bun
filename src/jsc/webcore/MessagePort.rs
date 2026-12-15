@@ -19,11 +19,9 @@ use crate::bindgen::{IntoError as _, JsHeap, JsLocal, JsScope, JsWrapper, Result
 use crate::event_loop::EventLoopKeepAlive;
 use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::message_port::js_MessagePort as js;
-use crate::js_ref::JsCellRefExt as _;
 use crate::virtual_machine::VirtualMachine;
 use crate::{
-    JSArrayBuffer, JSGlobalObject, JSValue, JsCell, JsRef, JsResult, MarkedList, Stopped,
-    WeakDomContext,
+    JSArrayBuffer, JSGlobalObject, JSValue, JsRef, JsResult, MarkedList, Stopped, WeakDomContext,
 };
 
 bitflags::bitflags! {
@@ -48,7 +46,7 @@ pub struct MessagePort {
     this: Weak<MessagePort>,
     context: OwnerContext,
     /// Strong while [`must_keep_object`](Self::must_keep_object).
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     pub(super) end: End,
     /// What has left the pipe and has not been dispatched.
     taken: RefCell<Queue>,
@@ -124,7 +122,7 @@ impl MessagePort {
         let port = context.create_active_object(|this, context| Self {
             this,
             context,
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             end,
             taken: RefCell::default(),
             flags: Cell::new(Flags::empty()),
@@ -191,7 +189,7 @@ impl MessagePort {
     /// The collector can be sweeping.
     pub(super) fn release_object_unless_needed(&self) {
         if !self.must_keep_object() {
-            self.this_value.release_object();
+            self.this_value.downgrade();
         }
     }
 

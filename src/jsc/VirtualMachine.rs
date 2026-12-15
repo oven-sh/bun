@@ -394,6 +394,8 @@ pub struct VirtualMachine {
     pub(crate) is_idle_js_thread: core::sync::atomic::AtomicBool,
     pub(crate) inbox: Cell<Option<&'static crate::js_threads::seats::Inbox>>,
     pub(crate) owners: crate::js_threads::owners::Owners,
+    pub(crate) abort_backlogs: crate::webcore::AbortBacklogs,
+    pub(crate) followed_signals: crate::webcore::FollowedSignals,
     pub(crate) js_thread_group: OnceCell<std::sync::Arc<crate::js_threads::Group>>,
     pub(crate) realm_settings_version: Cell<u32>,
     pub(crate) loader_settings_version: Cell<u32>,
@@ -1312,10 +1314,8 @@ impl VirtualMachine {
         let owned =
             bun_ptr::AliasableBox::new(crate::ScriptExecutionContext::for_graph(id, dom_context));
         let context = owned.as_non_null();
-        bun_core::handle_oom(
-            self.graph_contexts
-                .with_mut(|contexts| contexts.put(id, owned)),
-        );
+        self.graph_contexts
+            .with_mut(|contexts| contexts.put(id, owned));
         GraphContext(context)
     }
 
@@ -1834,16 +1834,15 @@ impl VirtualMachine {
     /// The body lives in `bun_runtime` (it constructs `bun.api.Debugger`), so
     /// dispatch through [`RuntimeHooks::ensure_debugger`] like
     /// [`reload_entry_point`] does.
-    pub fn ensure_debugger(&self, block_until_connected: bool) -> crate::CrateResult<()> {
+    pub fn ensure_debugger(&self, block_until_connected: bool) {
         (runtime_hooks().ensure_debugger)(self, block_until_connected);
-        Ok(())
     }
 
     /// Whether this VM should be destroyed after it exits, even if it is the
     /// main thread's VM. Worker VMs are always destroyed on exit, regardless
     /// of this setting. Setting this to true may expose bugs that would
     /// otherwise only occur using Workers.
-    pub(crate) fn should_destruct_main_thread_on_exit(&self) -> bool {
+    pub fn should_destruct_main_thread_on_exit(&self) -> bool {
         bun_core::env_var::feature_flag::BUN_DESTRUCT_VM_ON_EXIT::get().unwrap_or(false)
             && !bun_removable_features::is_removed(bun_removable_features::Feature::Worker)
     }
@@ -1859,7 +1858,7 @@ impl VirtualMachine {
         if self.is_shutting_down() || !self.script_allowed() || err.is_termination_exception() {
             return true;
         }
-        if self.is_js_thread_being_ended() {
+        if self.is_js_thread_being_ended() || self.excuses_error(err) {
             return true;
         }
 
@@ -1952,12 +1951,13 @@ impl VirtualMachine {
     }
 
     /// The key in [`Self::hot_map`] of a server. A Thread reloads only its own.
-    pub fn hot_map_key<'a>(&self, id: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    pub fn hot_map_key(&self, id: &[u8]) -> crate::rare_data::HotKey {
+        use crate::rare_data::HotKey;
         if !self.is_js_thread {
-            return id.into();
+            return HotKey::Server(id.into());
         }
         let thread = crate::js_threads::runner::current_id(self);
-        [&thread.to_ne_bytes(), id].concat().into()
+        HotKey::Server([&thread.to_ne_bytes(), id].concat().into())
     }
 
     pub fn on_before_exit(&self) {
@@ -3060,6 +3060,8 @@ impl VirtualMachine {
             is_idle_js_thread: Default::default(),
             inbox: Cell::new(None),
             owners: Default::default(),
+            abort_backlogs: Default::default(),
+            followed_signals: Default::default(),
             js_thread_group: group.clone().map_or_else(OnceCell::new, OnceCell::from),
             realm_settings_version: Cell::new(0),
             loader_settings_version: Cell::new(0),
@@ -3233,7 +3235,7 @@ impl VirtualMachine {
         self.main_resolved_path.set(bun_core::String::EMPTY);
         self.override_main(None);
 
-        let _ = self.ensure_debugger(true);
+        self.ensure_debugger(true);
 
         // Node.js `--trace-*` and `--stack-trace-limit` flags need
         // `internal/process/pre_execution` to run before any user code.
@@ -3475,23 +3477,19 @@ pub fn process_fetch_log(
 ) -> JSValue {
     use crate::{BuildMessage, ResolveMessage};
 
-    // Helper: on error, swap in the pending exception value.
-    let take =
-        |r: JsResult<JSValue>| -> JSValue { r.unwrap_or_else(|e| global_this.take_exception(e)) };
-
     // `ResolveMessage::create` takes raw `&[u8]` and stores them verbatim, so
     // we must convert to UTF-8 here.
     let referrer_utf8 = referrer.to_utf8();
 
     let msg_to_js = |msg: bun_ast::Msg| -> JSValue {
-        take(match msg.metadata {
+        match msg.metadata {
             bun_ast::Metadata::Build | bun_ast::Metadata::TypeScript { .. } => {
                 BuildMessage::create(global_this, msg)
             }
             bun_ast::Metadata::Resolve(_) => {
                 ResolveMessage::create(global_this, &msg, referrer_utf8.slice())
             }
-        })
+        }
     };
 
     let msgs = log.msgs.get_mut();
@@ -3505,7 +3503,7 @@ pub fn process_fetch_log(
                 ),
                 ..Default::default()
             };
-            take(BuildMessage::create(global_this, msg))
+            BuildMessage::create(global_this, msg)
         }
 
         1 => {
@@ -3528,10 +3526,12 @@ pub fn process_fetch_log(
                 errors_stack[i] = msg_to_js(msg);
             }
 
-            take(global_this.create_aggregate_error(
-                &errors_stack[..len],
-                format_args!("{len} errors building \"{specifier}\""),
-            ))
+            global_this
+                .create_aggregate_error(
+                    &errors_stack[..len],
+                    format_args!("{len} errors building \"{specifier}\""),
+                )
+                .unwrap_or_else(|e| global_this.take_exception(e))
         }
     }
 }
@@ -3567,7 +3567,8 @@ impl bun_js_printer::OnSourceMapChunk for RuntimeSourceMapHandler<'_> {
             Some(d) if d.mode != crate::debugger::Mode::Connect
         );
         if !wants_inline_source_map {
-            return self.source_mappings.put_mappings(source, chunk.buffer);
+            self.source_mappings.put_mappings(source, chunk.buffer);
+            return Ok(());
         }
         self.append_inline_source_map(chunk, source, output)
     }
@@ -3596,9 +3597,7 @@ impl RuntimeSourceMapHandler<'_> {
         let prefix_len =
             SOURCE_MAP_URL_PREFIX_START.len() + SOURCE_MAPPING_URL.len() + source_url_len;
 
-        self.source_mappings
-            .put_mappings(source, chunk.buffer)
-            .map_err(|_| bun_js_printer::Error::WriteFailed)?;
+        self.source_mappings.put_mappings(source, chunk.buffer);
 
         let encode_len = bun_base64::encode_len(temp_json_buffer.list.as_slice());
         output.grow_if_needed(encode_len + prefix_len + 2)?;
@@ -3608,7 +3607,7 @@ impl RuntimeSourceMapHandler<'_> {
         output.append_assume_capacity(SOURCE_MAPPING_URL);
         // TODO: do we need to %-encode the path?
         output.append_assume_capacity(source.path.text);
-        output.append(b"\n")?;
+        output.append(b"\n");
         Ok(())
     }
 }
@@ -4965,7 +4964,7 @@ impl VirtualMachine {
                 global,
                 &msg,
                 source_utf8.slice(),
-            )?));
+            )));
         }
 
         let mut result = ResolveFunctionResult::default();
@@ -5102,7 +5101,7 @@ impl VirtualMachine {
                 global,
                 &msg,
                 source_utf8.slice(),
-            )?));
+            )));
         }
 
         if let Some(query) = query_string {
@@ -5191,7 +5190,7 @@ impl VirtualMachine {
             Bun__Process__resetArgv(self.global());
         }
 
-        let _ = self.ensure_debugger(true);
+        self.ensure_debugger(true);
 
         if !self.transpiler.get().options.disable_transpilation {
             return (runtime_hooks().load_preloads)(self, AfterPreloads::TestFile);
@@ -5501,20 +5500,10 @@ impl VirtualMachine {
 
         crate::node_module_module::forget_require_extensions(self);
 
-        let old_global = self.global.get();
         let new_global = JSGlobalObject::create_for_test_isolation(self.global());
         self.global.0.set(new_global);
         VMHolder::set_cached_global_object(Some(new_global));
         self.event_loop.copy_global_from(self);
-        if let Some(rare) = self.rare_data.get() {
-            rare.cleanup_hooks.with_mut(|hooks| {
-                for hook in hooks {
-                    if hook.global_this == old_global {
-                        hook.global_this = new_global;
-                    }
-                }
-            });
-        }
 
         self.undo_process_env_side_effects();
         self.undo_synthetic_allocation_limit();
@@ -5705,9 +5694,9 @@ impl VirtualMachine {
         if was_internal {
             if let Some(exception_) = exception {
                 let mut holder = crate::zig_exception::Holder::init();
-                let zig_exception: &mut ZigException<'_> = holder.zig_exception();
+                let mut zig_exception = holder.zig_exception();
                 exception_.get_stack_trace(global_ref, &mut zig_exception.stack);
-                if zig_exception.stack.frames_len > 0 {
+                if !zig_exception.stack.frames().is_empty() {
                     let _ = Self::print_stack_trace(writer, &zig_exception.stack, allow_ansi_color);
                 }
                 if let Some(list) = exception_list {
@@ -5940,10 +5929,7 @@ impl VirtualMachine {
 
         #[cfg(debug_assertions)]
         {
-            // SAFETY: `source_lines_numbers[0]` is always valid —
-            // `Holder` backs it with a `[i32; SOURCE_LINES_COUNT]`.
-            if !enable_source_code_preview && unsafe { *exception.stack.source_lines_numbers } != -1
-            {
+            if !enable_source_code_preview && exception.stack.source_lines_numbers[0] != -1 {
                 bun_core::Output::panic(format_args!(
                     "Do not collect source code when we don't need to"
                 ));
@@ -5979,13 +5965,8 @@ impl VirtualMachine {
             url.is_empty() || url.eq_ascii(b"[unknown]") || url.starts_with_ascii(b"[source:")
         }
 
-        let mut frames_len = exception.stack.frames_len as usize;
-        // SAFETY: `frames_ptr[..frames_len]` is the caller-owned `Holder`
-        // backing buffer (ZigStackTrace contract).
-        let frames_buf =
-            unsafe { bun_core::ffi::slice_mut(exception.stack.frames_ptr, frames_len) };
-
         if self.hide_bun_stackframes.get() {
+            let frames_buf = exception.stack.frames_mut();
             let mut start_index: Option<usize> = None;
             for (i, frame) in frames_buf.iter().enumerate() {
                 if is_hidden_frame(frame) {
@@ -6001,7 +5982,7 @@ impl VirtualMachine {
             }
             if let Some(k) = start_index {
                 let mut j = k;
-                for i in k..frames_len {
+                for i in k..frames_buf.len() {
                     let frame = &frames_buf[i];
                     if is_hidden_frame(frame) {
                         continue;
@@ -6016,12 +5997,11 @@ impl VirtualMachine {
                     frames_buf.swap(j, i);
                     j += 1;
                 }
-                exception.stack.frames_len = j as u8;
-                frames_len = j;
+                exception.stack.truncate_frames(j as u8);
             }
         }
 
-        let frames = &mut frames_buf[..frames_len];
+        let frames = exception.stack.frames_mut();
         if frames.is_empty() {
             return None;
         }
@@ -6165,55 +6145,37 @@ impl VirtualMachine {
                 exception.collect_source_lines(error_instance, global);
             }
 
+            let top_frame = &mut exception.stack.frames_mut()[top];
             // Direct copy; both sides are `bun_core::Ordinal`.
-            frames[top].position.line = mapping.original.lines;
-            frames[top].position.column = mapping.original.columns;
+            top_frame.position.line = mapping.original.lines;
+            top_frame.position.column = mapping.original.columns;
             exception.remapped = true;
-            frames[top].remapped = true;
+            top_frame.remapped = true;
 
-            let last_line = frames[top].position.line.zero_based().max(0);
+            let last_line = top_frame.position.line.zero_based().max(0);
             if let Some(lines_buf) = bun_core::strings::get_lines_in_text::<
-                { crate::zig_exception::SOURCE_LINES_COUNT },
+                { crate::zig_stack_trace::SOURCE_LINES_COUNT },
             >(code, last_line as u32)
             {
-                let lines = lines_buf.as_slice();
-                const N: usize = crate::zig_exception::SOURCE_LINES_COUNT;
-                // SAFETY: `Holder` backs both arrays with `[_; SOURCE_LINES_COUNT]`.
-                let source_lines =
-                    unsafe { bun_core::ffi::slice_mut(exception.stack.source_lines_ptr, N) };
-                // SAFETY: `Holder` backs `source_lines_numbers` with `[i32; SOURCE_LINES_COUNT]`.
-                let source_line_numbers =
-                    unsafe { bun_core::ffi::slice_mut(exception.stack.source_lines_numbers, N) };
-                for s in source_lines.iter_mut() {
-                    *s = bun_core::StringOrView::EMPTY;
-                }
-                source_line_numbers.fill(0);
-
-                let take = lines.len().min(N);
-                let mut current_line_number = last_line;
-                for (i, line) in lines[..take].iter().enumerate() {
-                    source_lines[i] = bun_core::StringOrView::from_bytes(line);
-                    source_line_numbers[i] = current_line_number;
-                    current_line_number -= 1;
-                }
-                exception.stack.source_lines_len = take as u8;
+                exception.stack.set_source_lines(&lines_buf, last_line);
             }
         } else if shows_first_frame {
             exception.collect_source_lines(error_instance, global);
         }
 
+        let frames = exception.stack.frames_mut();
         if frames.len() > 1 {
-            for i in 0..frames.len() {
+            for (i, frame) in frames.iter_mut().enumerate() {
                 // `remapped`: frames parsed back out of a formatted `error.stack`.
-                if i == top || frames[i].remapped || frames[i].position.is_invalid() {
+                if i == top || frame.remapped || frame.position.is_invalid() {
                     continue;
                 }
                 let resolved = {
-                    let source_url = frames[i].source_url.to_utf8();
+                    let source_url = frame.source_url.to_utf8();
                     self.resolve_source_mapping(
                         source_url.slice(),
-                        frames[i].position.line,
-                        frames[i].position.column,
+                        frame.position.line,
+                        frame.position.column,
                         bun_sourcemap::SourceContentHandling::NoSourceContents,
                     )
                     .map(|lookup| {
@@ -6225,13 +6187,13 @@ impl VirtualMachine {
                 };
                 if let Some((display_url, lookup)) = resolved {
                     if let Some(src) = display_url {
-                        frames[i].source_url = src.into();
+                        frame.source_url = src.into();
                     }
                     let mapping = lookup.mapping;
-                    frames[i].remapped = true;
+                    frame.remapped = true;
                     // Direct copy.
-                    frames[i].position.line = mapping.original.lines;
-                    frames[i].position.column = mapping.original.columns;
+                    frame.position.line = mapping.original.lines;
+                    frame.position.column = mapping.original.columns;
                 }
             }
         }
@@ -6320,12 +6282,11 @@ impl VirtualMachine {
 
         // Declared before the holder, whose source lines borrow it.
         let mut source_code = bun_core::Utf8Bytes::EMPTY;
-        // Note: `Holder` is ~4 KB (32 ZigStackFrames + 6 source lines +
-        // ZigException). It sits next to the large runtime-dispatched body, so
+        // Note: `Holder` is ~2.5 KB. It sits next to the large runtime-dispatched body, so
         // box it to keep the per-level recursion frame small enough for the
         // 16K-deep `bun-inspect.test.ts` Error chain on Windows debug.
         let mut exception_holder = Box::new(crate::zig_exception::Holder::init());
-        let exception = exception_holder.zig_exception();
+        let exception = &mut exception_holder.zig_exception();
 
         let _arena_reset = self.remap_zig_exception(
             exception,
@@ -6426,10 +6387,8 @@ impl VirtualMachine {
         const MAX_LINE_LENGTH_WITH_DIVOT: usize = 512;
         const MAX_LINE_LENGTH: usize = 1024;
 
-        // SAFETY: `source_lines_numbers[..source_lines_len]` is the
-        // caller-owned buffer (see ZigStackTrace contract).
         let line_numbers = exception.stack.source_line_numbers();
-        let max_line: i32 = line_numbers.iter().copied().fold(-1, i32::max);
+        let max_line: i32 = line_numbers.copied().fold(-1, i32::max);
         let max_line_number_pad = count_digits(max_line + 1);
 
         let mut source_lines = exception.stack.source_line_iterator();
@@ -6953,7 +6912,7 @@ impl VirtualMachine {
             if !frame.position.is_invalid() {
                 let source_url = frame.source_url.to_utf8();
                 let file = crate::ZigStackFrame::relative_source_url(dir, source_url.slice());
-                let _ = write!(
+                write!(
                     writer,
                     "\n::error file={},line={},col={},title=",
                     bun_core::fmt::github_action_property(&file),
@@ -6964,14 +6923,14 @@ impl VirtualMachine {
             }
         }
         if !has_location {
-            let _ = writer.write_all(b"\n::error title=");
+            writer.write_all(b"\n::error title=");
         }
 
         if name.is_empty() || name.eq_ascii(b"Error") {
-            let _ = writer.write_all(b"error");
+            writer.write_all(b"error");
         } else {
             let name_utf8 = name.to_utf8();
-            let _ = write!(
+            write!(
                 writer,
                 "{}",
                 bun_core::fmt::github_action_property(name_utf8.slice())
@@ -6984,27 +6943,27 @@ impl VirtualMachine {
             let mut cursor: u32 = 0;
             if let Some(i) = bun_core::strings::index_of_char(msg, b'\n') {
                 cursor = i + 1;
-                let _ = write!(
+                write!(
                     writer,
                     ": {}::",
                     bun_core::fmt::github_action_property(&msg[..i as usize])
                 );
             } else {
-                let _ = write!(writer, ": {}::", bun_core::fmt::github_action_property(msg));
+                write!(writer, ": {}::", bun_core::fmt::github_action_property(msg));
             }
             // Skip past the next newline.
             if let Some(i) = bun_core::strings::index_of_char(&msg[cursor as usize..], b'\n') {
                 cursor += i + 1;
             }
             if cursor > 0 {
-                let _ = write!(
+                write!(
                     writer,
                     "{}",
                     bun_core::fmt::github_action(&msg[cursor as usize..])
                 );
             }
         } else {
-            let _ = writer.write_all(b"::");
+            writer.write_all(b"::");
         }
 
         if top_frame.is_some() {
@@ -7029,14 +6988,14 @@ impl VirtualMachine {
                     (name_str, loc_str)
                 };
                 if !name_str.is_empty() {
-                    let _ = write!(
+                    write!(
                         writer,
                         "%0A      at {} ({})",
                         bun_core::fmt::github_action(name_str.as_bytes()),
                         bun_core::fmt::github_action(loc_str.as_bytes()),
                     );
                 } else {
-                    let _ = write!(
+                    write!(
                         writer,
                         "%0A      at {}",
                         bun_core::fmt::github_action(loc_str.as_bytes()),
@@ -7045,8 +7004,8 @@ impl VirtualMachine {
             }
         }
 
-        let _ = writer.write_all(b"\n");
-        let _ = writer.flush();
+        writer.write_all(b"\n");
+        writer.flush();
     }
 
     /// Looks up the source-map mapping for `path` at `line:column`.

@@ -538,6 +538,8 @@ export function createConsoleConstructor(console: Console) {
           hasCalledWrite = true;
           stream.write(string, errorHandler);
         } catch (e) {
+          if (USES_THREADS && (e as Partial<Error> | undefined)?.name === "ConcurrentAccessError")
+            require("internal/process/shared_stdio").warnOfDroppedMessage();
           if (e != null && typeof e === "object" && (e as Partial<Error>).name === "RangeError") {
             const message = (e as Partial<Error>).message;
             // Console is a debugging utility, so it swallowing errors is not
@@ -871,7 +873,8 @@ export function createConsoleConstructor(console: Console) {
   const indexKey = "(index)";
   const iterKey = "(iteration index)";
 
-  const isArray = (v: unknown) => $isJSArray(v) || $isTypedArrayView(v);
+  const isArray = (v: unknown) =>
+    $isJSArray(v) || $isTypedArrayView(v) || (USES_THREADS && !$isProxyObject(v) && $isArray(v));
 
   function noop() {}
 

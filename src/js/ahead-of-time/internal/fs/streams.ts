@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c18a1f757ec34cf602b5e91e4ba8bd35da8d0eb4523f26164d49a09883b163a8.
+// Written against that file with the SHA-256 b6605bf4aa50d57a67111d1fb224669118e492b325139330b59cc224525b5255.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -157,7 +157,11 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
           pos: number | undefined,
           cb: (error: Error | null, bytesRead?: number, buffer?: Buffer) => void,
         ) {
-          return fh.read(buf, offset, length, pos).then(
+          return (
+            USES_THREADS
+              ? require("internal/threads").here(fh.read(buf, offset, length, pos))
+              : fh.read(buf, offset, length, pos)
+          ).then(
             ({ bytesRead, buffer }) => cb(null, bytesRead, buffer),
             err => cb(err, 0, buf),
           );
@@ -173,7 +177,11 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
           position: number | undefined,
           cb: (error: Error | null, bytesWritten?: number, buffer?: Buffer) => void,
         ) {
-          return fh.write(buffer, offset, length, position).then(
+          return (
+            USES_THREADS
+              ? require("internal/threads").here(fh.write(buffer, offset, length, position))
+              : fh.write(buffer, offset, length, position)
+          ).then(
             ({ bytesWritten, buffer }) => cb(null, bytesWritten, buffer),
             err => cb(err, 0, buffer),
           );
@@ -183,7 +191,7 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
     fh.sync === fileHandlePrototypeFsync
       ? fsync
       : function (fd: number, cb: ErrorCallback) {
-          return fh.sync().then(() => cb(), cb);
+          return (USES_THREADS ? require("internal/threads").here(fh.sync()) : fh.sync()).then(() => cb(), cb);
         },
   close: streamFileHandleClose.bind(fh),
 });
@@ -191,6 +199,7 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
 function streamFileHandleClose(this: FileHandle, fd: FD, cb: ErrorCallback) {
   $assert(this[kFd] == fd, "fd mismatch");
   this[kUnref]();
+  if (USES_THREADS) cb = require("internal/threads").onThisThread(cb);
   this.close().then(() => cb(), cb);
 }
 
@@ -319,7 +328,10 @@ function ReadStream(
     this[kFs] = fileHandleStreamFs(fd);
     this.fd = fd[kFd];
     fd[kRef]();
-    fd.on("close", this.close.bind(this));
+    fd.on(
+      "close",
+      USES_THREADS ? require("internal/threads").onThisThread(this.close.bind(this)) : this.close.bind(this),
+    );
   } else {
     throw $ERR_INVALID_ARG_TYPE("options.fd", "number or FileHandle", fd);
   }
@@ -584,7 +596,10 @@ function WriteStream(
     }
     this[kFs] = customFs = fileHandleStreamFs(fd);
     fd[kRef]();
-    fd.on("close", this.close.bind(this));
+    fd.on(
+      "close",
+      USES_THREADS ? require("internal/threads").onThisThread(this.close.bind(this)) : this.close.bind(this),
+    );
     this.fd = fd = fd[kFd];
   } else {
     throw $ERR_INVALID_ARG_TYPE("options.fd", "number or FileHandle", fd);
@@ -933,6 +948,7 @@ function writeFast(
     return result;
   }
 }
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(writeFast);
 
 writeStreamPrototype._writev = function (this: $Node.WriteStream, data: $Node.ChunkToWrite[], cb: ErrorCallback) {
   const len = data.length;

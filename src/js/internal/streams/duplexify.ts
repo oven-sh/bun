@@ -90,7 +90,7 @@ function duplexify(body, name?: string): $Node.Duplex {
     if (typeof then === "function") {
       let d: Duplexify;
 
-      const promise = then.$call(
+      const promise = (USES_THREADS ? require("internal/threads").thenHere(then) : then).$call(
         value,
         val => {
           if (val != null) {
@@ -160,7 +160,7 @@ function duplexify(body, name?: string): $Node.Duplex {
   if (typeof then === "function") {
     let d: Duplexify;
 
-    then.$call(
+    (USES_THREADS ? require("internal/threads").withHandlersOnThisThread(then) : then).$call(
       body,
       val => {
         if (val != null) {
@@ -216,12 +216,15 @@ function fromAsyncGen(
   } = PromiseWithResolvers<AsyncGenWrite>();
   const ac = new AbortController();
   const signal = ac.signal;
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(ac);
   const value = fn(
     (async function* () {
       while (true) {
         const _promise = promise;
         promise = null;
         const { chunk, done, cb } = await _promise;
+        if (USES_THREADS && require("internal/threads").isOfAnotherThread(ac) && !(done && signal.aborted))
+          await require("internal/threads").returnToThreadOf(ac);
         process.nextTick(cb);
         if (done) return;
         if (signal.aborted) throw $makeAbortError(undefined, { cause: signal.reason });

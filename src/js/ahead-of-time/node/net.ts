@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 0515ed075b15ef3c120e79e85705b615e7dec0895495016ad41a4b3dcf10f3b7.
+// Written against that file with the SHA-256 133079fd188b0613c2ca5d89aec0fb02ea24145ec6dff949fc24eb92a2abc340.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -319,6 +319,7 @@ declare global {
       [kended]: boolean;
       [ksocket]: Socket | undefined;
       [kUserUnrefed]?: boolean;
+      [kAdoptedFd]?: boolean;
       [kPausedUnref]?: boolean;
       [kOnreadTail]?: Uint8Array;
       [kOnreadDraining]?: boolean;
@@ -722,6 +723,8 @@ const kUserUnrefed = Symbol("kUserUnrefed");
 // only restore a hold they actually removed - re-refing a handle that never
 // held the loop (a wrapped duplex with no fd) would pin the process.
 const kPausedUnref = Symbol("kPausedUnref");
+// Only with threads.
+const kAdoptedFd = Symbol("kAdoptedFd");
 const kOnreadDeliver = Symbol("kOnreadDeliver");
 function noop() {}
 function onUpgradeAttachedWrite(
@@ -765,6 +768,7 @@ function onWriteComplete(self: $Node.Socket, handle: SocketHandle, status) {
     // https://github.com/nodejs/node/blob/v26.5.0/src/crypto/crypto_tls.cc#L1318
     const reason = self.encrypted && status === uv().UV_ECANCELED ? "Canceled because of SSL destruction" : undefined;
     err = new ErrnoException(status, "write", reason);
+    if (USES_THREADS && self[kUserUnrefed]) require("internal/threads").excuseIfThreadIsEnding(err);
   } else if (!self.destroyed) {
     self._unrefTimer();
     self[kLastBytesSent] = 0;
@@ -1267,6 +1271,43 @@ function deferEndForOnreadTail(self: $Node.Socket) {
 
 // EOF, or the read error the handle closed with: https://github.com/nodejs/node/blob/v26.5.0/lib/internal/stream_base_commons.js#L207-L234
 function onReadEnd(self: $Node.Socket, err?: NativeSocketError) {
+  if (USES_THREADS) {
+    if (require("internal/threads").isThreadEnding() && !self[kended] && !self[kOnreadPendingEnd]) {
+      const isIdle = self.readableLength === 0 && !self[kPausedUnref];
+      let isUnrefed = self[kUserUnrefed];
+      let transport: any = self;
+      while (transport[kupgraded]) {
+        transport = transport[kupgraded];
+        if (isIdle) isUnrefed ??= transport[kUserUnrefed];
+      }
+      // A client must not be able to end the process. `new TLSSocket()` swallows errors. A Duplex has no unref().
+      const onlyWarns =
+        self.isServer ||
+        transport.isServer ||
+        transport[kAdoptedFd] ||
+        (self as any)._controlReleased === false ||
+        (isIdle && !(transport instanceof Socket));
+      // The program can call unref() of the handle. That of TLS over a stream never holds the loop.
+      if (isIdle && !onlyWarns && (transport === self || transport._handle?.[kAdoptedTLSRaw] === self))
+        isUnrefed ||= $bindgen("socket_body.bind.ts", "wasUnrefed")(self._handle);
+      require("internal/threads").cutOff(self, !!isUnrefed, !!onlyWarns);
+      if (self.destroyed) return;
+      // read() fails once it has handed out what has arrived.
+      const hadBytes = self.readableLength !== 0;
+      if (hadBytes) {
+        self.emit("readable");
+        // node:http is about to destroy an upgraded socket that is not being read.
+        const keepsBytes = self[kHandleClosed] === undefined || self.readableFlowing;
+        if (self.destroyed || (self.readableLength !== 0 && keepsBytes)) return;
+      } else if (self[kPausedUnref] && self[kOnreadBuffer] !== undefined) return void self.read();
+      require("internal/threads").failCutOff(
+        self,
+        new ConnResetException("The thread of this socket has ended"),
+        hadBytes,
+      );
+      return;
+    }
+  }
   if (self.destroyed || (err && endsWithoutError(self))) return;
   // A reset after both directions finished. Node stops reading at EOF, so it never sees one.
   const teardownNoise = self[kended] && self.writableFinished;
@@ -1349,6 +1390,7 @@ function onSNIResolution(state: SNIState, err: unknown, context?: unknown) {
   state.settled = true;
   consumeSNIResult(state, err, context);
   if (!state.suspended) return; // synchronous resolution - serverName's return carries it
+  if (USES_THREADS) state.failed ??= require("internal/threads").refusalOfSecureContext(state.selected);
   if (state.failed !== undefined) {
     stashSNIError(state);
     state.socketHandle?.resumeSNI(undefined, true);
@@ -1499,6 +1541,7 @@ const SocketHandlers = {
       state.suspended = true;
       return true;
     }
+    if (USES_THREADS) state.failed ??= require("internal/threads").refusalOfSecureContext(state.selected);
     const failed = state.failed;
     if (failed !== undefined) {
       // Stash the error so the handshake-failure handler emits
@@ -2266,6 +2309,7 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
     this[khandlers] = OnreadHandlers;
   }
   if (signal) {
+    if (USES_THREADS) require("internal/threads").followSignal(signal);
     if (signal.aborted) {
       process.nextTick(destroyNT, this, $makeAbortError(undefined, { cause: signal.reason }));
     } else {
@@ -2426,6 +2470,7 @@ Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
       connection = socket;
     }
     if (fd != null) {
+      if (USES_THREADS) this[kAdoptedFd] = true;
       // createConnection({ fd }) gets here after the constructor already adopted the fd.
       if (this._handle?.fd !== fd) {
         this._handle ??= newDetachedSocket(false);
@@ -2536,6 +2581,8 @@ Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
     this._handle = newDetachedSocket(isTLS);
     initSocketHandle(this);
   }
+
+  if (USES_THREADS && tls && require("internal/threads").failsForSecureContext(this, tls.secureContext)) return this;
 
   if (!pipe) {
     lookupAndConnect(this, options);
@@ -2773,6 +2820,7 @@ Socket.prototype[
     isNamedPipeSocket(socket) ||
     hasUnflushedWrites(connection)
   ) {
+    if (USES_THREADS && require("internal/threads").failsForSecureContext(this, tls.secureContext)) return;
     // No adoptable fd (generic Duplex, named pipe, never dialed, closed under a half-open socket), TLS over TLS (the fd belongs to the
     // outer SSL layer), or pending plain writes that must flush first.
     attachTLSEngine(this, connection, options);
@@ -2802,6 +2850,14 @@ Socket.prototype[kUpgradeClientTLS] = function (
 Socket.prototype.read = function read(this: $Node.Socket, size?: number) {
   if (this[kOnreadBuffer] !== undefined && !this.connecting && !drainOnreadTail(this, true))
     readStart(this, this._handle);
+  if (USES_THREADS) {
+    if (this[kclosed] && !this[kended] && size !== 0 && require("internal/threads").wasCutOff(this)) {
+      const chunk = Duplex.prototype.read.$call(this, size);
+      if (chunk !== null || this.destroyed) return chunk;
+      require("internal/threads").failCutOff(this, new ConnResetException("The thread of this socket has ended"), true);
+      return null;
+    }
+  }
   return Duplex.prototype.read.$call(this, size);
 };
 
@@ -4178,6 +4234,7 @@ Server.prototype[kRealListen] = function (
   contexts: Map<string, $Node.SecureContext> | null,
   fd: number | undefined,
 ) {
+  if (USES_THREADS) require("internal/threads").checkContextsOfServerNames(contexts);
   // NOTE: accepted sockets are always allowHalfOpen:true at the native layer
   // (hardcoded below); the stream layer implements allowHalfOpen=false
   // semantics itself, so the server option is consumed in JS only.
@@ -4642,6 +4699,7 @@ function toNumber(x: unknown) {
 let warnSimultaneousAccepts = true;
 function _setSimultaneousAccepts() {
   if (warnSimultaneousAccepts) {
+    if (USES_THREADS && require("internal/threads").hasWarned("DEP0121")) return;
     process.emitWarning(
       "net._setSimultaneousAccepts() is deprecated and will be removed.",
       "DeprecationWarning",

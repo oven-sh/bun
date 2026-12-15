@@ -118,7 +118,11 @@ static String applyTextPatch(StringView base, std::span<const uint8_t> patch)
     StringBuilder text;
     for (const uint8_t* cursor = patch.data(); cursor < patch.data() + patch.size();) {
         uint32_t offset = readVarint(cursor);
-        text.append(base.substring(offset, readVarint(cursor)));
+        uint32_t length = readVarint(cursor);
+        if (offset < base.length())
+            text.append(base.substring(offset, length));
+        else // A copy, because append() can move the characters.
+            text.append(StringView { text }.substring(offset - base.length(), length).toString());
         uint32_t insertedLength = readVarint(cursor);
         text.append(byteCast<Latin1Character>(std::span { cursor, insertedLength }));
         cursor += insertedLength;

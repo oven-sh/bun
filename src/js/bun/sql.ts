@@ -551,6 +551,12 @@ async function run(scope: Scope, callback: TransactionCallback) {
     result = await callback(makeHandle(scope));
     // A result is an array too, and Promise.all would copy it without its count, command and columns.
     if ($isArray(result) && !SQLResultArray.isResult(result)) {
+      if (
+        USES_THREADS &&
+        require("internal/threads").isOfAnotherThread(scope) &&
+        result.some(query => query instanceof Query && require("internal/threads").refusesThisThread(query))
+      )
+        await require("internal/threads").returnToThreadOf(scope);
       result = await Promise.all(result);
     }
   } catch (error) {

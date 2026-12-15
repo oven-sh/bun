@@ -34,6 +34,8 @@ struct ThreadState {
     JSC::JSCell* ownerOfRejectedPromises { nullptr };
     // For Bindgen::takeOwnership() of the cells of this heap, by any thread.
     std::atomic<JSC::JSWeakMap*> ownersOfCells { nullptr };
+    // Only its VM adds to it.
+    std::atomic<JSC::JSWeakMap*> excusedErrors { nullptr };
     unsigned numberOfEventLoops { 0 };
     // Pointers, so that a program without these modules links none of their code.
     void (*setRunsOfNodeVMAside)(const ScopedLambda<void()>&) { nullptr };
@@ -50,6 +52,12 @@ ALWAYS_INLINE ThreadState* threadState(JSC::VM& vm)
     if (JSC::threadsEnabled()) [[unlikely]]
         return WebCore::clientData(vm)->threadState;
     return nullptr;
+}
+
+// Outside compiled programs, Thread.restrict() gives an array DerivedArrayType.
+ALWAYS_INLINE bool isJSArrayEvenIfRestricted(JSC::JSValue value)
+{
+    return JSC::isJSArray(value) || (value.isCell() && value.asCell()->type() == JSC::DerivedArrayType && JSC::isRestrictedToThread(value.asCell()));
 }
 
 // Waits while another thread of the realm is exiting, which ends with this one's termination: check for an exception.

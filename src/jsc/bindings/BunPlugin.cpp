@@ -11,6 +11,7 @@
 #include "NodeAsyncHooks.h"
 
 #include <JavaScriptCore/ErrorInstance.h>
+#include <JavaScriptCore/ModuleThreads.h>
 #include <JavaScriptCore/FrameTracers.h>
 #include <JavaScriptCore/FunctionCodeBlock.h>
 #include <JavaScriptCore/InternalFieldTuple.h>
@@ -5063,7 +5064,8 @@ static JSC::JSPromise* patchWhenFactorySettles(Zig::GlobalObject* globalObject, 
     if (vm.hasCompiledCode())
         mock->momentOfPendingPatch = JSC::AOT::momentOfLoads(globalObject);
 #endif
-    return patched;
+    // This also wakes the test runner, which waits for the patch.
+    return JSC::threadsEnabled() ? JSC::settleOnCurrentThread(globalObject, patched) : patched;
 }
 
 #if ENABLE(AOT)

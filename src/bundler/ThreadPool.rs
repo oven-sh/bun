@@ -64,11 +64,6 @@ enum WorkerPool {
     Lent(BackRef<ThreadPoolLib::ThreadPool>),
 }
 
-// SAFETY: `ThreadPool` is shared across worker threads; the only mutated
-// field (`workers_assignments`) is guarded by its `bun_threading::Guarded`, and
-// the pointer fields are set during init, before the pool is shared with
-// worker threads, and only read thereafter.
-unsafe impl Send for ThreadPool {}
 // SAFETY: `&ThreadPool` is read concurrently from worker-pool threads via
 // `get_worker(&self)`; the only field mutated under `&self` is
 // `workers_assignments` (through its `bun_threading::Guarded` lock), and the
@@ -81,9 +76,9 @@ impl ThreadPool {
     /// resolve without a separate module path.
     pub type Worker = Worker;
 
-    pub(crate) fn init(worker_pool: Option<NonNull<ThreadPoolLib::ThreadPool>>) -> ThreadPool {
+    pub(crate) fn init(worker_pool: Option<&ThreadPoolLib::ThreadPool>) -> ThreadPool {
         let worker_pool = match worker_pool {
-            Some(lent) => WorkerPool::Lent(BackRef::from(lent)),
+            Some(lent) => WorkerPool::Lent(BackRef::new(lent)),
             None => {
                 let cpu_count = bun_core::get_thread_count();
                 bun_core::scoped_log!(ThreadPool, "{} workers", cpu_count);
@@ -214,7 +209,7 @@ impl ThreadPool {
         let worker = assigned.unwrap_or_else(|| {
             let worker = Worker::new(ctx);
             let ptr = worker.as_non_null();
-            bun_core::handle_oom(self.workers_assignments.lock().put(id, worker));
+            self.workers_assignments.lock().put(id, worker);
             ptr
         });
         TLS_WORKER.set((self.generation, worker));

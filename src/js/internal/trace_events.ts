@@ -66,8 +66,26 @@ function enableCategories(categories: string[]) {
   enableCategoriesImpl(categories);
 }
 
+function changeRefsAtomically(category: string, change: 1 | -1) {
+  require("internal/threads").exclusively(() => {
+    const refs = (categoryRefs.$get(category) ?? 0) + change;
+    if (refs > 0) {
+      categoryRefs.$set(category, refs);
+      everEnabled.$add(category);
+    } else {
+      categoryRefs.$delete(category);
+    }
+    const buffer = categoryBuffers.$get(category);
+    if (buffer) buffer[0] = refs > 0 ? 1 : 0;
+  });
+}
+
 function enableCategoriesImpl(categories: string[]) {
   for (const category of categories) {
+    if (USES_THREADS) {
+      changeRefsAtomically(category, 1);
+      continue;
+    }
     const refs = categoryRefs.$get(category);
     if (refs === undefined) {
       categoryRefs.$set(category, 1);
@@ -89,6 +107,10 @@ function enableCategoriesImpl(categories: string[]) {
 
 function disableCategories(categories: string[]) {
   for (const category of categories) {
+    if (USES_THREADS) {
+      changeRefsAtomically(category, -1);
+      continue;
+    }
     const refs = categoryRefs.$get(category);
     if (refs === undefined) continue;
     if (refs <= 1) {

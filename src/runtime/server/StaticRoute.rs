@@ -149,6 +149,25 @@ impl StaticRoute {
         size_of::<StaticRoute>() + self.blob.memory_cost() + self.headers.memory_cost()
     }
 
+    fn record_text_type(global_this: &JSGlobalObject, response: &Response) -> JsResult<()> {
+        let text_mime = bun_http_types::MimeType::TEXT;
+        response.get_or_create_headers(global_this)?.put_default(
+            HTTPHeaderName::ContentType,
+            &bun_core::StringView::ascii(text_mime.value.as_ref()),
+            global_this,
+        )
+    }
+
+    /// Leaves a string body as `from_js` would, so that the copies share its bytes.
+    pub(crate) fn prepare_to_copy(global: &JSGlobalObject, response: &Response) -> JsResult<()> {
+        let body = response.get_body_value();
+        if !body.facts().contains(BodyFacts::STRING) {
+            return Ok(());
+        }
+        *body = BodyValue::Blob(body.use_());
+        Self::record_text_type(global, response)
+    }
+
     pub(crate) fn from_js(
         global_this: &JSGlobalObject,
         argument: JSValue,
@@ -208,12 +227,7 @@ impl StaticRoute {
             // the `text/plain` a string body carried. Record it on the response's own
             // headers so re-registering the same `Response` serves the same type.
             if was_string {
-                let text_mime = bun_http_types::MimeType::TEXT;
-                response.get_or_create_headers(global_this)?.put_default(
-                    HTTPHeaderName::ContentType,
-                    &bun_core::StringView::ascii(text_mime.value.as_ref()),
-                    global_this,
-                )?;
+                Self::record_text_type(global_this, &response)?;
             }
 
             return Ok(Some(Self::init_from_any_blob_with_headers(

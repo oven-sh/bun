@@ -30,6 +30,11 @@ EXPORT int call_back(const char *text, int times, int (*callback)(const char *))
   return sum;
 }
 
+EXPORT int call_back_from_large_frame(int (*callback)(const char *)) {
+  char frame[32 * 1024] = "";
+  return callback(frame) + frame[0];
+}
+
 EXPORT int use_stack(int kilobytes) {
   volatile char frame[1024];
   for (int i = 0; i < 1024; i++)

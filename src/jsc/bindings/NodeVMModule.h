@@ -59,8 +59,9 @@ public:
 
     // For top-level-await modules JSC finishes evaluation asynchronously
     // (record status EvaluatingAsync -> Evaluated); pull the final state into
-    // m_status/m_evaluationException once the record has settled.
-    void reconcileEvaluationState(JSC::VM& vm);
+    // m_status/m_evaluationException once the record has settled. Another
+    // thread only gets that state returned, and stores nothing.
+    Status reconcileEvaluationState(JSC::VM& vm);
 
     bool hasAsyncGraph() const;
     void propagateLinked();

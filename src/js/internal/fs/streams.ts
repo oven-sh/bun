@@ -63,7 +63,11 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
     fh.read === fileHandlePrototypeRead
       ? read
       : function (fd, buf, offset, length, pos, cb) {
-          return fh.read(buf, offset, length, pos).then(
+          return (
+            USES_THREADS
+              ? require("internal/threads").here(fh.read(buf, offset, length, pos))
+              : fh.read(buf, offset, length, pos)
+          ).then(
             ({ bytesRead, buffer }) => cb(null, bytesRead, buffer),
             err => cb(err, 0, buf),
           );
@@ -72,7 +76,11 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
     fh.write === fileHandlePrototypeWrite
       ? write
       : function (fd, buffer, offset, length, position, cb) {
-          return fh.write(buffer, offset, length, position).then(
+          return (
+            USES_THREADS
+              ? require("internal/threads").here(fh.write(buffer, offset, length, position))
+              : fh.write(buffer, offset, length, position)
+          ).then(
             ({ bytesWritten, buffer }) => cb(null, bytesWritten, buffer),
             err => cb(err, 0, buffer),
           );
@@ -82,7 +90,7 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
     fh.sync === fileHandlePrototypeFsync
       ? fsync
       : function (fd, cb) {
-          return fh.sync().then(() => cb(), cb);
+          return (USES_THREADS ? require("internal/threads").here(fh.sync()) : fh.sync()).then(() => cb(), cb);
         },
   close: streamFileHandleClose.bind(fh),
 });
@@ -90,6 +98,7 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
 function streamFileHandleClose(this: FileHandle, fd: FD, cb: (err?: any) => void) {
   $assert(this[kFd] == fd, "fd mismatch");
   this[kUnref]();
+  if (USES_THREADS) cb = require("internal/threads").onThisThread(cb);
   this.close().then(() => cb(), cb);
 }
 
@@ -198,7 +207,10 @@ function ReadStream(this: FSStream, path, options): void {
     this[kFs] = fileHandleStreamFs(fd);
     this.fd = fd[kFd];
     fd[kRef]();
-    fd.on("close", this.close.bind(this));
+    fd.on(
+      "close",
+      USES_THREADS ? require("internal/threads").onThisThread(this.close.bind(this)) : this.close.bind(this),
+    );
   } else {
     throw $ERR_INVALID_ARG_TYPE("options.fd", "number or FileHandle", fd);
   }
@@ -454,7 +466,10 @@ function WriteStream(this: FSStream, path: string | null | undefined, options?: 
     }
     this[kFs] = customFs = fileHandleStreamFs(fd);
     fd[kRef]();
-    fd.on("close", this.close.bind(this));
+    fd.on(
+      "close",
+      USES_THREADS ? require("internal/threads").onThisThread(this.close.bind(this)) : this.close.bind(this),
+    );
     this.fd = fd = fd[kFd];
   } else {
     throw $ERR_INVALID_ARG_TYPE("options.fd", "number or FileHandle", fd);
@@ -761,6 +776,7 @@ function writeFast(this: FSStream, data: any, encoding: any, cb: any) {
     return result;
   }
 }
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(writeFast);
 
 writeStreamPrototype._writev = function (data, cb) {
   const len = data.length;

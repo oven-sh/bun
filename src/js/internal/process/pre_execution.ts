@@ -108,9 +108,19 @@ function v8Column(kind: EnvOpKind, file: string, line: number, key: string | nul
   return -1;
 }
 
+function newEnvTrace() {
+  return { isPrinting: false };
+}
+
 function printEnvTrace(kind: EnvOpKind, key: string | null): void {
-  if (inEnvTrace) return;
-  inEnvTrace = true;
+  if (USES_THREADS) {
+    const trace = require("internal/threads").ofThread(newEnvTrace);
+    if (trace.isPrinting) return;
+    trace.isPrinting = true;
+  } else {
+    if (inEnvTrace) return;
+    inEnvTrace = true;
+  }
   try {
     let out = "";
     if (envTracePrintMessage) {
@@ -146,7 +156,8 @@ function printEnvTrace(kind: EnvOpKind, key: string | null): void {
     }
     if (out !== "") writeStderr(out);
   } finally {
-    inEnvTrace = false;
+    if (USES_THREADS) require("internal/threads").ofThread(newEnvTrace).isPrinting = false;
+    else inEnvTrace = false;
   }
 }
 

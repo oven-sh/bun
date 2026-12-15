@@ -1778,24 +1778,12 @@ impl<'a, T> JsLocal<'a, T> {
 /// A [`JsWrapper`] that outlives its call, as a GC root. The accessors panic once the VM is closed: the rest of its teardown destroys rooted cells too.
 pub struct StrongWrapper<T>(Strong, PhantomData<*const T>);
 
-// SAFETY: a `Strong`.
-unsafe impl<T> crate::job::JsAffine for StrongWrapper<T> {}
-
 fn rooted_value(root: &Strong) -> JSValue {
     assert!(VirtualMachine::get_or_null().is_some_and(|vm| !vm.closed()));
     root.get()
 }
 
 impl<T: JsPayload> StrongWrapper<T> {
-    pub fn in_heap<'a>(wrapper: JsWrapper<'a, T>, heap: &JsHeap<'a>) -> Self {
-        Self::new(wrapper, heap.global_object())
-    }
-
-    pub fn get<'a>(&self, _: &JsHeap<'a>) -> JsWrapper<'a, T> {
-        let cell = NonNull::new(self.to_js().encoded() as *mut c_void).expect("it is a wrapper");
-        JsWrapper(cell, PhantomData, PhantomData)
-    }
-
     pub fn new(wrapper: JsWrapper<'_, T>, global: &JSGlobalObject) -> Self {
         const { assert!(T::SHARED_THIS) };
         Self(Strong::create(wrapper.to_js(), global), PhantomData)

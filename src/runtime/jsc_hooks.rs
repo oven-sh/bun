@@ -280,6 +280,10 @@ pub(crate) fn release_empty_pools(vm: &VirtualMachine) {
         release_pages_if_empty(&vm.transpiler_store.store);
         release_pages_if_empty(&runtime_state().body_value_pool);
     }
+    drop(vm.text_format_arena.take());
+    crate::node::node_zlib_binding::SpareCodecMemory::free();
+    #[cfg(not(windows))]
+    seats::close_idle_loops(vm);
 }
 
 /// Timer state + body hive-allocator + debugger configuration — everything
@@ -965,9 +969,9 @@ fn print_exception(
     }
 
     if !collected.is_empty() {
-        let _ = stderr.write_all(&collected);
+        stderr.write_all(&collected);
     }
-    let _ = stderr.flush();
+    stderr.flush();
 }
 
 /// `vm.timer.insert(timer)` — the heap lives in
@@ -1096,13 +1100,13 @@ mod without_on_load_plugins {
 
         let host = jsc_vm.origin.host;
         let opath = jsc_vm.origin.path;
-        if slice.starts_with(host) {
-            slice = &slice[host.len()..];
+        if let Some(rest) = slice.strip_prefix(host) {
+            slice = rest;
         }
 
         if opath.len() > 1 {
-            if slice.starts_with(opath) {
-                slice = &slice[opath.len()..];
+            if let Some(rest) = slice.strip_prefix(opath) {
+                slice = rest;
             }
         }
 
@@ -1599,7 +1603,7 @@ fn console_print_runtime_object_inner<const C: bool>(
     }
     let global = formatter.global_this;
 
-    let value = crate::webcore::body::for_printing(global, value);
+    let value = crate::webcore::body::copy_if_shared(global, value);
     if let Some(response) = value.as_class_ref::<Response>() {
         let mut w = AsFmt::new(writer_);
         let result = response.write_format::<_, _, C>(formatter, &mut w);
@@ -2112,7 +2116,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     remove_cjs_module_wrapper: is_main
                         && jsc_vm.module_loader.eval_source.get().is_some(),
                     macro_last_argument: None,
-                    replace_exports: Default::default(),
+                    replace_exports: None,
                 };
                 let own = jsc_vm.log.redirect_to(args.log, || {
                     (jsc_vm.transpiler).with_mut(|t| t.find_aot_package_config(path.text, loader))
@@ -2230,16 +2234,15 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 }
 
                 // disable_transpiling: return raw source.
-                if disable_transpilying {
-                    let source_code = match args.flags {
-                        FetchFlags::PrintSource => bun_core::String::clone_utf8(&source.contents),
-                        FetchFlags::Transpile => unreachable!(),
-                    };
-                    return Ok(ResolvedSource {
-                        source_code,
-                        source_url: input_specifier.create_if_different(path.text),
-                        ..Default::default()
-                    });
+                match args.flags {
+                    FetchFlags::PrintSource => {
+                        return Ok(ResolvedSource {
+                            source_code: bun_core::String::clone_utf8(&source.contents),
+                            source_url: input_specifier.create_if_different(path.text),
+                            ..Default::default()
+                        });
+                    }
+                    FetchFlags::Transpile => {}
                 }
 
                 if matches!(loader, L::Text)
@@ -2349,7 +2352,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     use bun_jsc::runtime_transpiler_cache::ModuleType as CacheModuleType;
                     // Register the cached sourcemap so error
                     // stacks remap to original positions even on a cache hit.
-                    let _ = jsc_vm.source_mappings.put_mappings(
+                    jsc_vm.source_mappings.put_mappings(
                         source,
                         bun_core::MutableString {
                             list: core::mem::take(&mut entry.sourcemap).into_vec(),
@@ -3245,8 +3248,8 @@ fn normalize_specifier_for_loader<'a>(
     }
     let host = origin.host;
     let opath = origin.path;
-    if slice.starts_with(host) {
-        slice = &slice[host.len()..];
+    if let Some(rest) = slice.strip_prefix(host) {
+        slice = rest;
     }
     if opath.len() > 1 && slice.starts_with(opath) {
         slice = &slice[opath.len()..];
@@ -4093,7 +4096,6 @@ pub(crate) extern "C" fn Bun__compiledProgramErrorOfRefusedData(
         ..Default::default()
     };
     bun_jsc::BuildMessage::create(global, message)
-        .unwrap_or_else(|error| global.take_exception(error))
 }
 
 /// BunCompiledModules.cpp. The executable of a compiled program holds the file as it is, so the loader of its kind can read it.

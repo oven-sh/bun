@@ -8,6 +8,7 @@ import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import http2 from "node:http2";
+import https from "node:https";
 import net from "node:net";
 import { devNull } from "node:os";
 import { monitorEventLoopDelay } from "node:perf_hooks";
@@ -86,6 +87,19 @@ async function exchange() {
   quiet(net.connect(server.address().port, "127.0.0.1")).write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
   const [request, response] = await once(server, "request");
   return { request, response };
+}
+
+const createImpatientServer = () =>
+  http.createServer({ headersTimeout: 1, connectionsCheckingInterval: 1 }, (request, response) => response.end());
+
+async function statusOf(server, request) {
+  const { promise, resolve, reject } = Promise.withResolvers();
+  const socket = new Duplex({ read: ignore, write: (chunk, encoding, done) => (resolve(String(chunk)), done()) });
+  server.emit("connection", socket.on("close", reject));
+  socket.push(request);
+  const response = await promise;
+  socket.destroy();
+  return response.split(" ")[1];
 }
 
 // (func (export "answer") (result i32) i32.const 42)
@@ -262,6 +276,35 @@ const cases = {
     }
   },
 
+  async "SQLite tells each thread its own changes and rowid"() {
+    const meet = barrier(3);
+    // Each write of a thread changes `count` rows, and the last of them has that id.
+    async function write(count) {
+      const create = "create table t (id integer primary key)";
+      const text = last => `replace into t values ${["(1),", "(2),"].slice(0, count - 1).join("")} (${last})`;
+      using db = new Database(":memory:", { safeIntegers: count === 3 });
+      await using sql = new SQL("sqlite://:memory:");
+      db.run(create);
+      await sql.unsafe(create);
+      const [bound, plain] = [db.prepare(text("?")), db.prepare(text(count))];
+      const rowid = count === 3 ? 3n : count;
+      const isWrong = result => result.changes !== count || result.lastInsertRowid !== rowid;
+      const wrong = { bound: 0, plain: 0, database: 0, sql: 0 };
+      meet();
+      for (let i = 0; i < 2000; i++) {
+        wrong.bound += isWrong(bound.run(count));
+        wrong.plain += isWrong(plain.run());
+        wrong.database += isWrong(db.run(text(count)));
+        if (i % 4) continue;
+        const result = await sql.unsafe(text(count));
+        wrong.sql += result.count !== count || result.lastInsertRowid !== count;
+      }
+      return wrong;
+    }
+    const results = await Promise.all([onThread(() => write(1)), onThread(() => write(2)), write(3)]);
+    assert.deepStrictEqual(results, Array(3).fill({ bound: 0, plain: 0, database: 0, sql: 0 }));
+  },
+
   "a transaction goes on on its own Thread": () =>
     besideAnyThreads(() =>
       withPromisesOfMainThread(async (later, expectOwner) => {
@@ -402,6 +445,67 @@ const cases = {
     await blocked;
   },
 
+  async "an HTTP server refuses connections that it could not time out"() {
+    const warnings = [];
+    process.removeAllListeners("warning").on("warning", ({ name }) => warnings.push(name));
+    const refuses =
+      (server, event = "connection") =>
+      () => {
+        const connect = () => Object.assign(new PassThrough(), { alpnProtocol: "http/1.1" });
+        const [heard, unheard, errors] = [connect(), connect(), []];
+        server.once("clientError", ({ name, message }, socket) =>
+          errors.push(name, message, socket.end("400") === heard),
+        );
+        for (const socket of [heard, unheard]) server.emit(event, socket);
+        const message = "An HTTP server can only be given connections by the thread that it listens on";
+        assert.deepStrictEqual(errors, ["ConcurrentAccessError", message, true]);
+        assert.deepStrictEqual([heard.destroyed, unheard.destroyed], [true, true]);
+      };
+    await besideAnyThreads(() =>
+      onThread(async () => {
+        const server = createImpatientServer();
+        for (let round = 0; round < 2; round++) {
+          await using _ = server.listen(0, "127.0.0.1");
+          new Thread(refuses(server)).join();
+          await once(server, "listening");
+          assert.strictEqual(await statusOf(server, "GET / HT"), "408");
+          await onThread(refuses(server));
+          await onThread(() => (server.emit("listening"), refuses(server)()));
+          assert.strictEqual(await statusOf(server, "GET / HT"), "408");
+        }
+      }),
+    );
+    const withoutSocket = http.createServer();
+    withoutSocket.emit("listening");
+    await onThread(refuses(withoutSocket));
+    await onThread(() => (withoutSocket.emit("listening"), refuses(withoutSocket)()));
+    await onThread(refuses(await listening(https.createServer())));
+    for (const server of [https.createServer(), http2.createSecureServer({ allowHTTP1: true })]) {
+      const listened = listening(server);
+      new Thread(refuses(server, "secureConnection")).join();
+      await onThread(refuses(await listened, "secureConnection"));
+    }
+    assert.deepStrictEqual(warnings, ["ConcurrentAccessError"]);
+  },
+
+  async "an HTTP server takes the connections of any thread while it does not listen"() {
+    const server = createImpatientServer();
+    const serve = async () => assert.strictEqual(await statusOf(server, "GET / HTTP/1.0\r\n\r\n"), "200");
+    const listen = async () => {
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      assert.strictEqual(await statusOf(server, "GET / HT"), "408");
+      await once(server.close(), "close");
+    };
+    await Promise.all([onThread(serve), onThread(serve)]);
+    await listen();
+    await onThread(serve);
+    await onThread(listen);
+    await serve();
+    // It is unref'd, so it closes with its thread.
+    await onThread(() => listening(server));
+    await serve();
+  },
+
   async "a read of a body whose owner joins the reader is rejected"() {
     const deadlock = name =>
       `Deadlock: the thread that has this ${name} is waiting for this thread to end. Use asyncJoin() instead of join()`;
@@ -449,6 +553,21 @@ const cases = {
       assert.strictEqual(await text, "a");
     };
     for (isRequest of [false, true]) (await own(), await onThread(own));
+  },
+
+  async "a rewrite goes on as its Thread after that has ended"() {
+    for (const beside of [run => run(), besideBusyThreads, besideBlockedThread]) {
+      const ready = Promise.withResolvers();
+      const { text } = await onThread(() => {
+        const target = new EventTarget();
+        const element = it => (target.dispatchEvent(new Event("a")), it.setInnerContent("b"), ready.promise);
+        return { text: new HTMLRewriter().on("a", { element }).transform(new Response("<a></a><a></a>")).text() };
+      });
+      await beside(async () => {
+        ready.resolve();
+        assert.strictEqual(await text, "<a>b</a><a>b</a>");
+      });
+    }
   },
 
   async "a download is aborted when its Thread ends"() {

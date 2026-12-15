@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 1478113db04d3e91c81d9e58a6696b9352c00fa246f09c9629587d241bba2fb8.
+// Written against that file with the SHA-256 52df30bd54413b7c546c997629d39f8752fe76a09e9df68f6e61992c34e8a97c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -1038,6 +1038,10 @@ class Worker extends EventEmitter {
     this.#worker.addEventListener("messageerror", this.#onMessageError.bind(this));
 
     if (this.#urlToRevoke) {
+      if (USES_THREADS && !urlRevokeRegistry) {
+        const made = new FinalizationRegistry<string>(url => URL.revokeObjectURL(url));
+        require("internal/threads").exclusively(() => (urlRevokeRegistry ??= made));
+      }
       if (!urlRevokeRegistry) {
         urlRevokeRegistry = new FinalizationRegistry<string>(url => {
           URL.revokeObjectURL(url);

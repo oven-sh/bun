@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ac7509d04cf5f69a34fb9cd7097dd203d2322097b7748edefe5a384ddc799a10.
+// Written against that file with the SHA-256 9ee6636e03bcde52f2bc8e937526fd7cd501a34a335030523ac8b207050f0b66.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -642,9 +642,11 @@ export function windowsEnv(
   function writeEnvVar(p: string, k: string, value: unknown) {
     // Node's EnvSetter semantics (DEP0104 + ToString) and the TZ side effect;
     // name-matching TZ here survives a prior `delete process.env.TZ`.
-    const coerced = coerceForWrite(k, value);
+    const coerced = coerceForWrite(USES_THREADS ? "" : k, value);
     if (USES_THREADS) require("internal/threads").lock(envMapList);
     try {
+      // The side effect belongs under the lock, and toString() does not.
+      if (USES_THREADS) coerceForWrite(k, coerced);
       // Track the key for enumeration if it isn't already there. Don't gate on
       // `k in internalEnv`: the TZ and NODE_TLS_REJECT_UNAUTHORIZED accessors
       // always exist as DontEnum CustomAccessors even when the variable was never set.
@@ -932,6 +934,8 @@ export function createProcessFinalization(process: NodeJS.Process) {
   type FinalizationEvent = "exit" | "beforeExit";
   type FinalizationCallback = (obj: object, event: FinalizationEvent) => void;
   let entries: Array<{ ref: WeakRef<object>; fn: FinalizationCallback; evt: FinalizationEvent }> = [];
+  // In place of `entries`, since each change to a Map is atomic.
+  const sharedEntries = USES_THREADS ? new $Map<(typeof entries)[number], true>() : undefined!;
   let installed = false;
 
   // Node uses validateObject(obj, "obj", kValidateObjectAllowFunction): the
@@ -948,11 +952,17 @@ export function createProcessFinalization(process: NodeJS.Process) {
     // at most once even if beforeExit runs again. Splitting first also lets
     // a callback re-register for a later event without re-firing now.
     const toRun: typeof entries = [];
-    entries = entries.filter(e => {
-      if (e.evt !== event) return true;
-      toRun.push(e);
-      return false;
-    });
+    if (USES_THREADS) {
+      sharedEntries.$forEach((_, e) => {
+        if (e.evt === event && sharedEntries.$delete(e)) toRun.push(e);
+      });
+    } else {
+      entries = entries.filter(e => {
+        if (e.evt !== event) return true;
+        toRun.push(e);
+        return false;
+      });
+    }
     for (const entry of toRun) {
       const obj = entry.ref.deref();
       if (obj !== undefined) entry.fn(obj, event);
@@ -961,6 +971,7 @@ export function createProcessFinalization(process: NodeJS.Process) {
 
   function ensureInstalled() {
     if (installed) return;
+    if (USES_THREADS && !require("internal/threads").exclusively(() => !installed && (installed = true))) return;
     installed = true;
     // process.on (append), not prependListener: Node's install() uses
     // process.on so a user exit listener added before the first
@@ -974,7 +985,8 @@ export function createProcessFinalization(process: NodeJS.Process) {
     // Node does not validate `fn` here; a non-callable fn only throws at
     // exit/beforeExit time when it's invoked.
     ensureInstalled();
-    entries.push({ ref: new WeakRef(ref), fn, evt });
+    if (USES_THREADS) sharedEntries.$set({ ref: new WeakRef(ref), fn, evt }, true);
+    else entries.push({ ref: new WeakRef(ref), fn, evt });
   }
 
   return {
@@ -988,6 +1000,12 @@ export function createProcessFinalization(process: NodeJS.Process) {
       validateRef(ref);
       // Node also drops entries whose target was already collected, so a dead
       // registration stops pinning its callback.
+      if (USES_THREADS) {
+        return sharedEntries.$forEach((_, entry) => {
+          const target = entry.ref.deref();
+          if (target === undefined || target === ref) sharedEntries.$delete(entry);
+        });
+      }
       entries = entries.filter(entry => {
         const target = entry.ref.deref();
         return target !== undefined && target !== ref;

@@ -135,6 +135,67 @@ describe.concurrent("Thread", () => {
     ).toEqual(prints("RangeError: Thread could not be started / started"));
   });
 
+  // A program cannot see that a native thread failed to start until it lets the Thread fail too. So these compute for a while.
+  function runWithShortage(rest: string) {
+    const source = `
+      const { openSync, closeSync, readFileSync } = require("node:fs");
+      const compute = time => { for (const end = performance.now() + time; performance.now() < end;); };
+      const start = () => new Thread(() => "started").asyncJoin().catch(error => error.name);
+      function useUpDescriptors() {
+        const fds = [];
+        try {
+          for (;;) fds.push(openSync("/dev/null"));
+        } catch (error) {
+          if (error.code !== "EMFILE") throw error;
+        }
+        return () => fds.forEach(fd => closeSync(fd));
+      }
+      ${rest}
+    `;
+    const limited = ["sh", "-c", 'ulimit -n 256 && exec "$@"', "sh"];
+    return spawnWith({ BUN_JSC_jsThreadCarriers: "8" }, ...limited, bunExe(), "--useJSThreads", "-e", source);
+  }
+
+  test.skipIf(isWindows)("starts if the file descriptors were freed before it was made", async () => {
+    const source = `const free = useUpDescriptors(); start(); compute(50); free(); console.log(await start());`;
+    expect(await runWithShortage(source)).toEqual(prints("started"));
+  });
+
+  test.skipIf(isWindows)("starts if a thread that serves has freed the file descriptors and made it", async () => {
+    const source = `
+      const state = { isMade: false };
+      const parent = new Thread(async () => {
+        using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+        await new Promise(setImmediate);
+        const free = useUpDescriptors();
+        start();
+        await Bun.sleep(20);
+        free();
+        const outcome = start();
+        Atomics.store(state, "isMade", true);
+        return await outcome;
+      });
+      for (const end = performance.now() + 20_000; !Atomics.load(state, "isMade") && performance.now() < end;);
+      console.log(await parent.asyncJoin());
+    `;
+    expect(await runWithShortage(source)).toEqual(prints("started"));
+  });
+
+  test.skipIf(!isLinux)("leaves nothing behind for each try to start without file descriptors", async () => {
+    const source = `
+      const mappings = () => readFileSync("/proc/self/maps", "latin1").split("\\n").length;
+      const before = mappings();
+      const free = useUpDescriptors();
+      const outcomes = Array.from({ length: 16 }, start);
+      compute(250);
+      for (let i = 0; i < 300; i++) outcomes.push(await start());
+      console.log(...new Set(await Promise.all(outcomes)));
+      free();
+      console.log(Math.max(mappings() - before, 400), await start());
+    `;
+    expect(await runWithShortage(source)).toEqual(prints("RangeError\n400 started"));
+  });
+
   // LD_PRELOAD cannot intercept the calls in a static executable, nor in one that has ASAN's interceptors.
   test.skipIf(!isLinux || isMusl || isASAN || !cc)(
     "starts when there is no memory for the attributes of its native thread",
@@ -188,6 +249,47 @@ describe.concurrent("Thread", () => {
   );
 });
 
+test.concurrent.skipIf(!isLinux || !cc)("os.cpus() reports a read error as it does without threads", async () => {
+  using dir = tempDir("thread-cpus", {
+    "fail.c": /* c */ `
+      #include <errno.h>
+      #include <linux/filter.h>
+      #include <linux/seccomp.h>
+      #include <stddef.h>
+      #include <sys/prctl.h>
+      #include <sys/syscall.h>
+
+      int failReads(int fd) {
+        struct sock_filter filter[] = {
+          BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+          BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_read, 1, 0),
+          BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_pread64, 0, 3),
+          BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
+          BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, fd, 0, 1),
+          BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EIO),
+          BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        struct sock_fprog program = { sizeof(filter) / sizeof(*filter), filter };
+        return prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program);
+      }
+    `,
+  });
+  const source = `
+    const [fs, os] = [require("node:fs"), require("node:os")];
+    const library = ${JSON.stringify(compileFixture(join(String(dir), "fail.c")))};
+    const { failReads } = require("bun:ffi").dlopen(library, { failReads: { args: ["int"], returns: "int" } }).symbols;
+    const nextDescriptor = fs.openSync("/dev/null");
+    fs.closeSync(nextDescriptor);
+    const status = failReads(nextDescriptor);
+    const cpus = os.cpus();
+    const details = ["model", "speed", "times"].map(key => { try { return cpus[0][key]; } catch (error) { return error.code; } });
+    fs.openSync("/dev/null");
+    console.log(status, ...details, typeof os.cpus()[0].times.idle);
+  `;
+  const expected = prints("0 ERR_SYSTEM_ERROR ERR_SYSTEM_ERROR ERR_SYSTEM_ERROR number");
+  expect(await Promise.all([spawn(bunExe(), "-e", source), run(source)])).toEqual([expected, expected]);
+});
+
 describe.concurrent("Thread.restrict", () => {
   const prelude = `
     const util = require("node:util");
@@ -215,6 +317,54 @@ describe.concurrent("Thread.restrict", () => {
         console.log(require("node:child_process").execFileSync(process.execPath, Thread.restrict(["-p", "1 + 1"])).toString());
       `),
     ).toEqual(prints("done\n2"));
+  });
+
+  test("leaves an array an array for the owner", async () => {
+    using dir = tempDir("thread-restricted-array", { "found.js": "", "one.c": "int one(void) { return 1; }" });
+    const source = (wrap: string) => `
+      const util = require("node:util");
+      const fs = require("node:fs");
+      const dir = ${JSON.stringify(String(dir))};
+      const list = (...values) => ${wrap}(values);
+      using server = Bun.serve({ port: 0, fetch: request => new Response(request.headers.get("x-list")) });
+      let edit;
+      require("node:diagnostics_channel").subscribe("undici:request:create", ({ request }) => edit(request));
+      const send = async callback => ((edit = callback), (await fetch(server.url)).text());
+      const uses = [
+        () => util.styleText(list("red"), "x", { validateStream: false }),
+        () => util.diff(list("a"), list("b")),
+        () => util.inspect(Object.assign(new AggregateError([]), { stack: "", errors: list(1) })),
+        () => new console.Console(process.stdout).table([{ a: list(1, 2, 3) }]),
+        () => console.table([{ a: 1, b: 2 }], list("a")),
+        () => import.meta.resolve("./found.js", { paths: list(dir + "/from.js") }),
+        () => import.meta.resolveSync("./found.js", { paths: list(dir + "/from.js") }),
+        () => require("node:assert").throws(() => process.emitWarning("x", list()), { code: "ERR_INVALID_ARG_TYPE" }),
+        async () => [...(await new Bun.Archive({ a: "", b: "" }).files(list("a"))).keys()],
+        () => {
+          const { expect } = require("bun:test");
+          expect({ a: list(1, 2) }).toMatchObject({ a: [expect.any(Number), 3] });
+        },
+        () => send(request => request.addHeader("x-list", list("a", "b"))),
+        () => send(request => (request.headers = list("x-list", "c"))),
+        () => fs.writevSync(fs.openSync(dir + "/written", "a"), list(Buffer.alloc(3))),
+        // TinyCC's use of setjmp conflicts with ASAN.
+        () => ${!isASAN} && require("bun:ffi").cc({ source: list(Bun.pathToFileURL(dir + "/one.c")), symbols: { one: { returns: "int" } } }).symbols.one(),
+      ];
+      for (const use of uses) await Promise.try(use).then(console.log, error => console.log("threw", error.message));
+    `;
+    const [plain, restricted] = await Promise.all([run(source("")), run(source("Thread.restrict"))]);
+    expect(restricted).toEqual(prints(plain.stdout));
+    expect(plain.stdout.match(/^threw .*/gm)).toEqual(["threw expect(received).toMatchObject(expected)"]);
+  });
+
+  test("keeps other threads from inspecting the errors of an AggregateError", async () => {
+    expect(
+      await run(`
+        const error = new AggregateError([1]);
+        Thread.restrict(error.errors);
+        await new Thread(require("node:util").inspect, error).asyncJoin().catch(error => console.log(error.name));
+      `),
+    ).toEqual(prints("ConcurrentAccessError"));
   });
 
   test("keeps other threads out", async () => {

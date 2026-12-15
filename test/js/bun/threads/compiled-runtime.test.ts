@@ -19,6 +19,7 @@ const cases = Object.entries({
   "tail calls of values stop for other threads": 4950,
   "Math.random": true,
   "interpreted code calls compiled code": "0,RangeError 1,RangeError 4,RangeError 9,RangeError",
+  "threads share an array iterator of a context": 200000,
   "a thread starts threads": "0,1 1,4",
   "a Worker and its threads have their own variables": [4000, 4000, 0],
   "exit while threads run": true,

@@ -177,6 +177,10 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
             vm.on_exit();
             vm.global_exit();
         }
+        Ok(()) if vm.should_destruct_main_thread_on_exit() => {
+            vm.on_exit();
+            vm.global_exit();
+        }
         result => result,
     }
 }
@@ -195,7 +199,7 @@ fn write_sourcemap_to_disk(
     file: &OutputFile,
     bundled_outputs: &[OutputFile],
     source_maps: &mut StringArrayHashMap<OutputFileIndex>,
-) -> crate::Result<()> {
+) {
     // don't call this if the file does not have sourcemaps!
     debug_assert!(file.source_map_index != u32::MAX);
 
@@ -207,8 +211,7 @@ fn write_sourcemap_to_disk(
 
     let mut key = Vec::with_capacity(6 + without_prefix.len());
     key.push_fmt(format_args!("bake:/{}", BStr::new(without_prefix)));
-    source_maps.put(&key, OutputFileIndex::init(source_map_index))?;
-    Ok(())
+    source_maps.put(&key, OutputFileIndex::init(source_map_index));
 }
 
 fn build_with_vm(
@@ -222,11 +225,12 @@ fn build_with_vm(
 
     bun_core::pretty_errorln!("Loading configuration");
     Output::flush();
-    let mut unresolved_config_entry_point: Vec<u8> = if !ctx.args.entry_points.is_empty() {
-        ctx.args.entry_points[0].as_ref().to_vec()
-    } else {
-        b"./bun.app".to_vec()
-    };
+    let mut unresolved_config_entry_point: Vec<u8> =
+        if let Some(first) = ctx.args.entry_points.first() {
+            first.as_ref().to_vec()
+        } else {
+            b"./bun.app".to_vec()
+        };
     if resolver::is_package_path(&unresolved_config_entry_point) {
         let mut prefixed = Vec::with_capacity(2 + unresolved_config_entry_point.len());
         prefixed.extend_from_slice(b"./");
@@ -347,7 +351,7 @@ fn build_with_vm(
 
     // this is probably wrong
     let mut loader = Box::new(dotenv::Loader::init());
-    loader.map.put(b"NODE_ENV", b"production")?;
+    loader.map.put(b"NODE_ENV", b"production");
     dotenv::set_instance(bun_core::heap::into_raw(loader));
 
     let unresolved_view = framework.as_bundler_view();
@@ -440,7 +444,6 @@ fn build_with_vm(
     let mut entry_points = EntryPointMap {
         root: Box::from(cwd),
         files: EntryPointHashMap::default(),
-        owned_paths: Vec::new(),
     };
 
     for fsr in &framework.file_system_router_types {
@@ -452,12 +455,11 @@ fn build_with_vm(
             continue;
         };
         let server_file =
-            entry_points.get_or_put_entry_point(&fsr.entry_server, bake::Side::Server)?;
-        let client_file = if let Some(client) = &fsr.entry_client {
-            Some(entry_points.get_or_put_entry_point(client, bake::Side::Client)?)
-        } else {
-            None
-        };
+            entry_points.get_or_put_entry_point(&fsr.entry_server, bake::Side::Server);
+        let client_file = fsr
+            .entry_client
+            .as_ref()
+            .map(|client| entry_points.get_or_put_entry_point(client, bake::Side::Client));
         router_types.push(router::Type {
             abs_root: Box::from(bun_paths::without_trailing_sep(entry.abs_path)),
             ignore_underscores: fsr.ignore_underscores,
@@ -480,7 +482,7 @@ fn build_with_vm(
         });
     }
 
-    let mut router = FrameworkRouter::init_empty(cwd, router_types.into_boxed_slice())?;
+    let mut router = FrameworkRouter::init_empty(cwd, router_types.into_boxed_slice());
     let mut route_scan = entry_points::RouteScan {
         entry_points: &mut entry_points,
         invalid_routes: 0,
@@ -501,9 +503,6 @@ fn build_with_vm(
     let bundler_framework = framework.as_bundler_view();
 
     let bundled_outputs_list: Vec<OutputFile> = {
-        // Construct the `AnyEventLoop` enum
-        // value (NOT a pointer-cast: the bundler matches on its discriminant).
-        // Lives in this block's stack frame, outliving the bundle call.
         let any_loop = bun_event_loop::AnyEventLoop::js(vm.event_loop_ptr());
 
         // Propagate via `?`. Do NOT
@@ -521,7 +520,7 @@ fn build_with_vm(
                     .map(|plugin| plugin.as_non_null()),
             },
             &options.arena,
-            Some(NonNull::from(&any_loop)),
+            &any_loop,
         )?
     };
     if bundled_outputs_list.is_empty() {
@@ -616,7 +615,7 @@ fn build_with_vm(
                     // `PerThread` so we can provide sourcemapped stacktraces for
                     // server components.
                     if file.source_map_index != u32::MAX {
-                        write_sourcemap_to_disk(file, &bundled_outputs_list, &mut source_maps)?;
+                        write_sourcemap_to_disk(file, &bundled_outputs_list, &mut source_maps);
                     }
 
                     match file.output_kind {
@@ -646,7 +645,7 @@ fn build_with_vm(
                             output_module_map.put(
                                 &key,
                                 OutputFileIndex::init(u32::try_from(i).expect("int cast")),
-                            )?;
+                            );
                         }
                         OutputKind::Asset | OutputKind::Declaration | OutputKind::AotSource => {}
                         OutputKind::Bytecode => {}
@@ -664,7 +663,7 @@ fn build_with_vm(
 
             // TODO: should we just write the sourcemaps to disk?
             if file.source_map_index != u32::MAX {
-                write_sourcemap_to_disk(file, &bundled_outputs_list, &mut source_maps)?;
+                write_sourcemap_to_disk(file, &bundled_outputs_list, &mut source_maps);
             }
         }
     }
@@ -734,7 +733,7 @@ fn build_with_vm(
             bun_core::err_generic!("Framework does not support static site generation");
             bun_core::note!(
                 "The file {} is missing the \"prerender\" export, which defines how to generate static files.",
-                bun_core::fmt::quote(&Path::relative(cwd, pt.input_file(server_file).abs_path()))
+                bun_core::fmt::quote(&Path::relative(cwd, &pt.input_file(server_file).abs_path))
             );
             Global::crash();
         }
@@ -748,7 +747,7 @@ fn build_with_vm(
                     "The file {} is missing the \"getParams\" export, which defines how to generate static files.",
                     bun_core::fmt::quote(&Path::relative(
                         cwd,
-                        pt.input_file(server_file).abs_path()
+                        &pt.input_file(server_file).abs_path
                     ))
                 );
                 Global::crash();
@@ -950,7 +949,7 @@ fn build_with_vm(
 
         let src_path = BunString::clone_utf8(&Path::relative(
             cwd,
-            pt.input_file(main_file_route_index).abs_path(),
+            &pt.input_file(main_file_route_index).abs_path,
         ));
         route_source_files
             .put_index(global, nav_index, src_path.into_js(global).map_err(js_err)?)

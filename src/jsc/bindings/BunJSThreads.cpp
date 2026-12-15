@@ -4,11 +4,14 @@
 #include "Bindgen/OwningThread.h"
 #include "BindingsOfThread.h"
 #include "EventLoopTask.h"
+#include "InternalThreads.h"
 #include "FormatStackTraceForJS.h"
 #include "GeneratedDomContext.h"
+#include "ModuleGraph.h"
 #include "headers-handwritten.h"
 #include <JavaScriptCore/ErrorInstanceInlines.h>
 #include <JavaScriptCore/JSNativeStdFunction.h>
+#include <JavaScriptCore/JSThread.h>
 #include <JavaScriptCore/ModuleThreads.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/SimpleMarkingConstraint.h>
@@ -113,6 +116,7 @@ extern "C" void Bun__JSThreads__setThreadAside(const ScopedLambda<void()>*);
 extern "C" WTF::StackBounds* Bun__StackCheck__bounds();
 extern "C" void Bun__JSThreads__didRequestTermination(void* bunVM);
 extern "C" void Bun__JSThreads__willDestroyVM(void* bunVM);
+extern "C" void Bun__JSThreads__reportUnjoined(JSC::JSGlobalObject*, JSC::EncodedJSValue exception);
 extern "C" void Bun__VmHandle__postTask(const BunVmHandleRef*, WebCore::EventLoopTask*);
 extern "C" void Bun__JSThreads__releaseEmptyPools(void* bunVM);
 extern "C" void Bun__JSThreads__swapStateOfThread();
@@ -330,7 +334,7 @@ class ThreadHost final : public ThreadScheduler::Client {
     {
         return JSNativeStdFunction::create(vm, realmToResumeIn(vm), 0, emptyString(), [](JSGlobalObject* realm, CallFrame*) {
             Bun__JSThreads__becomeHeir();
-            Bindgen::becomeOwner(realm->vm());
+            Bindgen::becomeOwnerThatTakesTasks(realm->vm());
             return encodedJSUndefined();
         });
     }
@@ -338,6 +342,16 @@ class ThreadHost final : public ThreadScheduler::Client {
     uint64_t inheritedOwner(VM&) final
     {
         return Bun__JSThreads__ownerOfSeat();
+    }
+
+    void didJoinRejectedPromise(VM&, JSPromise* promise) final
+    {
+        Bindgen::takeOverRejection(promise);
+    }
+
+    bool dropsWorkOf(JSGlobalObject* realm, JSValue asyncContext) final
+    {
+        return !realm->vm().isThreadVM() && shouldDropCallbackOfStoppedModuleGraph(defaultGlobalObject(realm), asyncContext);
     }
 
     void postTask(VM& vm, void (*function)(VM&)) final
@@ -349,7 +363,9 @@ class ThreadHost final : public ThreadScheduler::Client {
 
     void reportUncaughtException(JSGlobalObject* realm, JSC::Exception* exception) final
     {
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(defaultGlobalObject(realm->vm()), exception);
+        if (Bun__JSThreads__isExcusedError(JSValue::encode(exception), realm->vm().group()->scheduler().reportedThread()->id()))
+            return;
+        Bun__JSThreads__reportUnjoined(defaultGlobalObject(realm->vm()), JSValue::encode(exception));
     }
 
     void willDestroyVM(VM& vm) final
@@ -500,6 +516,11 @@ extern "C" void Bun__JSThreads__wakeWhenSettled(JSGlobalObject* globalObject, En
         return encodedJSUndefined();
     });
     uncheckedDowncast<JSPromise>(JSValue::decode(promise))->performPromiseThenWithContext(vm, globalObject, wake, wake, jsUndefined(), jsNull());
+}
+
+extern "C" EncodedJSValue Bun__JSThreads__stayFor(JSGlobalObject* globalObject, EncodedJSValue promise)
+{
+    return JSValue::encode(settleOnCurrentThread(globalObject, uncheckedDowncast<JSPromise>(JSValue::decode(promise))));
 }
 
 extern "C" void Bun__JSThreads__abandonLocks()

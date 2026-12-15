@@ -1,7 +1,11 @@
-import { heapStats, profile } from "bun:jsc";
+import { generateHeapSnapshotForDebugging, heapStats, profile } from "bun:jsc";
 import assert from "node:assert";
 import { Session } from "node:inspector/promises";
 import { isMainThread, parentPort, Worker } from "node:worker_threads";
+
+declare module "bun:jsc" {
+  function generateHeapSnapshotForDebugging(): unknown;
+}
 
 const MB = 1024 * 1024;
 
@@ -27,6 +31,33 @@ function whileOthersAllocate<T>(fn: () => T): T {
   }
 }
 
+// If `fn` and Bun.gc() wait for each other, each round takes three seconds.
+async function whileAnotherCollects(rounds: number, fn: () => unknown) {
+  async function time() {
+    const start = performance.now();
+    await fn();
+    return performance.now() - start;
+  }
+  const limit = (await time()) + 2500;
+  const state = { stop: false, collections: 0 };
+  const thread = new Thread(() => {
+    while (!Atomics.load(state, "stop")) {
+      Atomics.add(state, "collections", 1);
+      Bun.gc(true);
+    }
+  });
+  try {
+    for (let i = 0, slow = 0; i < rounds; i++) {
+      for (const seen = Atomics.load(state, "collections"); Atomics.load(state, "collections") === seen;);
+      const elapsed = await time();
+      if (elapsed > limit) assert(++slow < 3, `Stalled for ${elapsed} ms`);
+    }
+  } finally {
+    Atomics.store(state, "stop", true);
+    thread.join();
+  }
+}
+
 class Kept {}
 
 const cases: Record<string, () => unknown> = {
@@ -47,6 +78,23 @@ const cases: Record<string, () => unknown> = {
     }
   },
 
+  async "statistics count the protected objects of every thread"() {
+    const before = heapStats().protectedObjectCount;
+    const state = { step: "new" };
+    const thread = new Thread(() => {
+      const timers = Array.from({ length: 500 }, () => setTimeout(() => {}, 1e6));
+      Atomics.store(state, "step", "armed");
+      while (Atomics.load(state, "step") !== "counted");
+      for (const timer of timers) clearTimeout(timer);
+    });
+    while (Atomics.load(state, "step") !== "armed");
+    const { protectedObjectCount, protectedObjectTypeCounts } = heapStats();
+    Atomics.store(state, "step", "counted");
+    await thread.asyncJoin();
+    assert.equal(protectedObjectTypeCounts.Timeout, 500);
+    assert(protectedObjectCount >= before + 500);
+  },
+
   "heap snapshots have the objects of every thread"() {
     const kept = inParallel(3, () => Array.from({ length: 100 }, () => new Kept())).flat();
     const count = () => {
@@ -61,6 +109,17 @@ const cases: Record<string, () => unknown> = {
       assert(new Thread(count).join() >= kept.length);
       assert(count() >= kept.length);
       assert(new Thread(() => Bun.generateHeapSnapshot()).join().nodeClassNames.includes("Kept"));
+    });
+  },
+
+  "threads take heap snapshots for debugging at once"() {
+    const barrier = { arrived: 0 };
+    inParallel(3, () => {
+      for (let round = 1; round <= 3; round++) {
+        Atomics.add(barrier, "arrived", 1);
+        while (Atomics.load(barrier, "arrived") < 3 * round);
+        assert.equal((generateHeapSnapshotForDebugging() as any).type, "GCDebugging");
+      }
     });
   },
 
@@ -146,6 +205,26 @@ const cases: Record<string, () => unknown> = {
     whileOthersAllocate(() => {
       sample();
       new Thread(sample).join();
+    });
+  },
+
+  async "a heap snapshot for debugging does not wait for another thread's Bun.gc() to give up"() {
+    await whileAnotherCollects(10, () => assert.equal((generateHeapSnapshotForDebugging() as any).type, "GCDebugging"));
+  },
+
+  async "profilers do not wait for another thread's Bun.gc() to give up"() {
+    function spin() {
+      for (const end = performance.now() + 5; performance.now() < end;);
+    }
+    await whileAnotherCollects(20, () => profile(spin, 100));
+    const session = new Session();
+    session.connect();
+    await session.post("Profiler.enable");
+    await session.post("Profiler.setSamplingInterval", { interval: 100 });
+    await whileAnotherCollects(20, async () => {
+      await session.post("Profiler.start");
+      spin();
+      assert((await session.post("Profiler.stop")).profile.nodes.length);
     });
   },
 

@@ -1455,6 +1455,7 @@ static napi_status createExternalString(napi_env env, Char* str, size_t length, 
     NAPI_RETURN_EARLY_IF_FALSE(env, length == NAPI_AUTO_LENGTH || length <= INT_MAX, napi_invalid_arg);
 
     length = length == NAPI_AUTO_LENGTH ? std::char_traits<Char>::length(str) : length;
+    NAPI_RETURN_EARLY_IF_FALSE(env, WTF::StringImpl::isValidLength<ExternalChar>(length), napi_generic_failure);
     Zig::GlobalObject* globalObject = toJS(env);
 
     if (copied) {

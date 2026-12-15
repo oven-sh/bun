@@ -4,7 +4,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { bunExe, tempDir } from "harness";
 import { join } from "node:path";
 import { builtinTableOf } from "../../../aot/harness/builtin-table";
-import { compiled, run } from "./schedules";
+import { badSchedules, compiled, run } from "./schedules";
 
 /** `look` has compiled code test `object` before a call that would not. `calls` go by the paths of the table of built-ins. */
 type Operand = { make: string; look: string; calls: Record<string, string[]> };
@@ -164,6 +164,61 @@ describe("another thread adds a name to an operand of", () => {
     "%s",
     async path => {
       expect(await run([...command(), path])).toEqual({ stdout: "raced\n", stderr: "", exitCode: 0 });
+    },
+    120_000,
+  );
+});
+
+describe("another thread takes the prototype from an instance of a subclass of Array during", () => {
+  const sums = {
+    "destructuring": "const [a, b] = list; return a + b;",
+    "a spread": "const copy = [...list]; return copy[0] + copy[1];",
+    "a call with a spread": "return Math.max(...list) + 1;",
+    "for-of": "let sum = 0; for (const x of list) sum += x; return sum;",
+    "forEach()": "let sum = 0; list.forEach(x => { sum += x; }); return sum;",
+  };
+  const dir = tempDir("threads-compiled-pristine", {
+    "main.ts": `
+      class List extends Array<number> {}
+      function make() { const list = new List(); list.push(1, 2); return list; }
+      let current = make(), isOver = false;
+
+      function race(sumOf: (list: List) => number) {
+        const thread = new Thread(() => {
+          const nap = new Int32Array(new SharedArrayBuffer(4));
+          for (let round = 0, end = Date.now() + 2000; round < 5000 && Date.now() < end; round++) {
+            // On one core, waking up interrupts the reader between any two instructions.
+            Atomics.wait(nap, 0, 0, 0.03);
+            const list = current;
+            current = make();
+            Object.setPrototypeOf(list, null);
+          }
+          isOver = true;
+        });
+        let wrong = 0;
+        while (!isOver) {
+          const list = current;
+          try {
+            if (sumOf(list) !== 3) wrong++;
+          } catch (error) {
+            if (!(error instanceof TypeError) || Object.getPrototypeOf(list)) throw error;
+          }
+        }
+        thread.join();
+        console.log("wrong:", wrong);
+      }
+      ${Object.entries(sums)
+        .map(([name, body]) => `if (process.argv[2] === "${name}") race((list: List) => { ${body} });`)
+        .join("\n")}`,
+  });
+  afterAll(() => dir[Symbol.dispose]());
+  const command = compiled(join(String(dir), "main.ts"));
+
+  test.concurrent.each(Object.keys(sums))(
+    "%s",
+    async name => {
+      const result = await run([...command(), name], badSchedules["on one core"]);
+      expect(result).toEqual({ stdout: "wrong: 0\n", stderr: "", exitCode: 0 });
     },
     120_000,
   );

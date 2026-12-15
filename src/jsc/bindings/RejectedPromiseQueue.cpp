@@ -39,6 +39,9 @@ bool RejectedPromiseQueue::markReported(JSC::JSGlobalObject* owner, JSC::JSPromi
     JSC::SharedCellLocker promiseLocker { promise };
     if (promise->isHandled())
         return false;
+    // It can be in the queues of a joiner and of the thread that rejected it.
+    if (JSC::threadsEnabled() && reported->has(promise)) [[unlikely]]
+        return false;
     reported->add(vm, promise);
     return true;
 }

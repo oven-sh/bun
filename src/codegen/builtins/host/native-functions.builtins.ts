@@ -384,6 +384,12 @@ export default b.declarations(
     uses: { value: b.inspected, owningThread: b.inspected },
     reads: externalState,
   }),
+  b.static(cpp("InternalThreads.cpp", "jsIsOfEndedThread"), {
+    ...testsKindOfCell,
+    args: { value: b.any.optional },
+    uses: { value: b.inspected },
+    reads: externalState,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsBecomeOwner"), {
     returns: b.f64,
     capability: "heap",
@@ -406,6 +412,22 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
+  b.static(cpp("InternalThreads.cpp", "jsFollowSignal"), {
+    args: { signal: b.any },
+    returns: b.undefined,
+    capability: "heap",
+    uses: { signal: b.retainedByNativeCode },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("InternalThreads.cpp", "jsExcuseError"), {
+    args: { error: b.any },
+    returns: b.undefined,
+    capability: "heap",
+    uses: { error: b.retainedByNativeCode },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsCallOnThreadOf"), {
     args: { object: b.any, callback: b.any },
     returns: b.undefined,
@@ -424,6 +446,12 @@ export default b.declarations(
       ],
     },
     writes: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("InternalThreads.cpp", "jsIsThreadEnding"), {
+    returns: b.bool,
+    capability: "none",
+    reads: externalState,
     implementation: b.hostCall,
   }),
   b.static(cpp("InternalThreads.cpp", "jsIsAnyThreadExiting"), {

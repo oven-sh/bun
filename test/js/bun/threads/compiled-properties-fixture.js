@@ -76,6 +76,14 @@ const fill = (object, keys) => (keys.forEach(key => put(object, key, String(key)
 const parsed = () => JSON.parse('{"x":"x","y":"y"}');
 const literal = () => hide({ x: "x", y: "y" });
 
+// An ArrayStorage this long is shifted by moving its start, with the named properties in front of it.
+function lengthen(array) {
+  array.length = 2 ** 30;
+  array.length = 0;
+  for (let i = 0; i < 1100; i++) array.push(i);
+  return array;
+}
+
 function Point(hasY) {
   this.x = "x";
   if (hasY) this.y = "y";
@@ -642,6 +650,147 @@ const cases = {
       check(isInstance(staying, own[i & 1]), true);
     }
     writer.join();
+  },
+
+  arrayWithPrivateFieldsIsShifted() {
+    class Queue extends Array {
+      #a = "a";
+      #b = names;
+      #c = 3;
+      isWhole() {
+        return this.#a === "a" && this.#b === names && this.#c === 3;
+      }
+    }
+    meet(
+      () => lengthen(new Queue()),
+      queue => check(queue.isWhole(), true),
+      queue => queue.shift(),
+    );
+  },
+
+  privateFieldsAreMatchedOnThreads() {
+    class Box {
+      #value;
+      constructor(value) {
+        this.#value = value;
+      }
+      value() {
+        return this.#value;
+      }
+    }
+    class Table extends Map {
+      #value;
+      constructor(value) {
+        super();
+        this.#value = value;
+      }
+      value() {
+        return this.#value;
+      }
+    }
+    const match = () => [Box, Table].map(It => [1, 2].map(value => Bun.deepMatch(new It(1), new It(value)))).join();
+    check(match(), "true,false,true,false");
+    check(new Thread(match).join(), "true,false,true,false");
+  },
+
+  privateFieldsAreMatchedWhilePropertiesAreAdded() {
+    class Table extends Map {
+      #value = 1;
+      change() {
+        this.#value = 2;
+        return this;
+      }
+      value() {
+        return this.#value;
+      }
+    }
+    const box = { table: new Table(), isDone: false };
+    const writer = new Thread(() => {
+      for (let n = 0; !box.isDone; box.table = new Table())
+        for (let i = 0; i < 5000; i++) Object.defineProperty(box.table, "k" + n++, { value: i });
+    });
+    const read = () => {
+      for (const end = performance.now() + 1000; performance.now() < end;) {
+        check(Bun.deepMatch(box.table, new Table()), true);
+        check(Bun.deepMatch(new Table(), box.table), true);
+        check(Bun.deepMatch(box.table, new Table().change()), false);
+      }
+    };
+    try {
+      const readers = [0, 1, 2].map(() => new Thread(read));
+      read();
+      for (const reader of readers) reader.join();
+    } finally {
+      box.isDone = true;
+    }
+    writer.join();
+  },
+
+  objectIsInspectedWhilePropertiesAreAdded() {
+    // From here on any object is searched for private fields.
+    class Failure extends Error {
+      #code = 1;
+      get code() {
+        return this.#code;
+      }
+    }
+    Bun.inspect(new Failure());
+    const keys = Array.from({ length: 5000 }, (_, i) => "k" + i);
+    const box = { object: JSON.parse("{}"), isDone: false };
+    const writer = new Thread(() => {
+      while (!box.isDone) {
+        const object = (box.object = JSON.parse("{}"));
+        for (const key of keys) Object.defineProperty(object, key, { value: 1 });
+      }
+    });
+    for (const end = performance.now() + 1500; performance.now() < end;) Bun.inspect(box.object);
+    box.isDone = true;
+    writer.join();
+  },
+
+  arrayThatIsPrototypeIsShifted() {
+    const array = lengthen(fill([], ["x", "y", "z"]));
+    array.shift();
+    const heir = hide(Object.create(array));
+    race(
+      () => check(heir.y, "y"),
+      () => array.unshift(array.shift()),
+    );
+  },
+
+  hasInstanceGivesItsPlaceAway() {
+    const [says, other] = [() => false, () => true];
+    meet(
+      () => hide(Object.defineProperty(function () {}, Symbol.hasInstance, { value: says, configurable: true })),
+      constructor => check(isInstance(names, constructor), false),
+      constructor => (remove(constructor, Symbol.hasInstance), put(constructor, "other", other)),
+    );
+  },
+
+  prototypePropertyGivesItsPlaceAway() {
+    const above = Object.setPrototypeOf({ prototype: Map.prototype }, Function.prototype);
+    const arrow = round => hide(() => round);
+    meet(
+      round => Object.assign(Object.setPrototypeOf(arrow(round), above), { prototype: Set.prototype }),
+      constructor => check(isInstance(names, constructor), false),
+      constructor => (remove(constructor, "prototype"), put(constructor, "other", Array.prototype)),
+    );
+  },
+
+  superReadsGettersOfView() {
+    const view = hide(new Uint8Array(new ArrayBuffer(16), 1, 3));
+    const receiver = hide(new Uint8Array(new ArrayBuffer(16), 2, 7));
+    const home = {
+      __proto__: view,
+      read() {
+        return [super.length, super.byteLength, super.byteOffset].join();
+      },
+    };
+    new Thread(() => put(view, "x", 1)).join();
+    for (let i = 0; i < 100; i++) {
+      check(["length", "byteLength", "byteOffset"].map(key => get(view, key)).join(), "3,3,1");
+      check(home.read.call(receiver), "7,7,2");
+    }
   },
 };
 

@@ -223,6 +223,15 @@ impl EventTarget {
         js::set_first_kept(this, heap, original.as_value().as_value());
     }
 
+    /// The target of another thread that this one stands in for.
+    pub(super) fn original_of<'a>(this: Target<'a>, heap: &JsHeap<'a>) -> Option<JSValue> {
+        let target = this.payload_guard();
+        let is_stand_in = target.listeners.get()?.is_stand_in.get();
+        js::first_kept(this, heap)
+            .filter(|_| is_stand_in)
+            .map(JsLocal::to_js)
+    }
+
     fn listeners(&self) -> &Listeners {
         self.listeners.get_or_init(Box::default)
     }
@@ -337,10 +346,10 @@ impl EventTarget {
         flags: Flags,
         signal: Option<JsWrapper<'a, AbortSignalRef>>,
     ) -> Result<'a, ()> {
-        let signal = signal.map(JsWrapper::payload_guard);
-        if signal.as_ref().is_some_and(|it| it.aborted()) {
+        if signal.is_some_and(|it| it.payload_guard().is_aborted_for_consumer(it, heap)) {
             return Ok(());
         }
+        let signal = signal.map(JsWrapper::payload_guard);
         let listeners = self.listeners();
         let identity = flags & (Flags::CAPTURE | Flags::ATTRIBUTE);
         let group = listeners.position(kind.atom());
@@ -639,7 +648,7 @@ impl EventTarget {
         }
         state.set_untrusted();
         Self::dispatch(this, cx, event)?;
-        Ok(state.get_return_value())
+        Ok(!state.get_default_prevented())
     }
 
     pub(crate) fn has_listeners_for<'a>(

@@ -383,9 +383,10 @@ impl WebWorker {
         // every slice copied is backed by a ref the snapshot holds.
         let mut proxy_env_slots = jsc::rare_data::ProxyEnvSlots::default();
         let mut env_loader = {
+            let parent_env = parent.latest_env_loader();
             let parent_slots = parent.proxy_env_storage.lock();
             proxy_env_slots.clone_from(&parent_slots);
-            match parent.env_loader().clone_for_worker() {
+            match parent_env.clone_for_worker() {
                 Ok(loader) => loader,
                 Err(_) => return Err(StartError::Other(BunString::static_("Out of memory"))),
             }
@@ -968,10 +969,18 @@ impl WebWorker {
             }
         );
 
+        // The last callback can have joined a Thread that has failed.
+        let report_rejections = || {
+            if vm.js_thread_group().is_some() && vm.script_allowed() {
+                let _ = vm.global().handle_rejected_promises();
+            }
+        };
+        report_rejections();
         if !self.has_requested_terminate() && !stopped_by_entry {
             // Only emit 'beforeExit' on a natural drain, not on terminate().
             // TODO: is this able to allow the event loop to continue?
             vm.on_before_exit();
+            report_rejections();
             // Drained with the entry still pending: an unsettled top-level await,
             // Node's exit 13 (unless the user chose a nonzero exit code).
             if promise.status() == jsc::js_promise::Status::Pending

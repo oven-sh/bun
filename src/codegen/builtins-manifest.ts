@@ -265,8 +265,7 @@ async function makeArchive(): Promise<Buffer> {
     const first = locateFirstText(file);
     if (first !== undefined) files.push([firstTexts + file, fs.readFileSync(first)]);
   }
-  const moduleOf = (name: string) =>
-    sourceFiles.indexOf(name.startsWith(firstTexts) ? name.slice(firstTexts.length) : name);
+  const moduleOf = (name: string) => sourceFiles.indexOf(name);
   for (const helper of helperModules)
     files.push([helper.path, fs.readFileSync(helper.source ?? options.bundledHelpers)]);
   files.push(["private.d.ts", Buffer.from(listOfModules.rest)]);
@@ -285,7 +284,11 @@ async function makeArchive(): Promise<Buffer> {
     };
     return promisify<Buffer, ZstdOptions, Buffer>(zstdCompress)(text, how);
   };
-  const frames = await Promise.all(files.map(([name, text]) => compress(text, evaluated[moduleOf(name)])));
+  const texts = new Map(files);
+  // A first text follows on the second text, which also has its comments and its types.
+  const prefixOf = (name: string) =>
+    name.startsWith(firstTexts) ? texts.get(name.slice(firstTexts.length)) : evaluated[moduleOf(name)];
+  const frames = await Promise.all(files.map(([name, text]) => compress(text, prefixOf(name))));
   // The list of the files, compressed, stands behind its length. Its offsets count from where it ends.
   const records = Buffer.alloc(files.length * recordLength);
   let offset = 0;

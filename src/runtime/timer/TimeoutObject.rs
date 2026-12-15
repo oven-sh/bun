@@ -389,20 +389,20 @@ impl TimeoutObject {
     }
 
     pub(crate) fn to_primitive(&self, this_value: JsWrapper<'_, Self>) -> JsResult<u64> {
-        self.read_id(this_value.to_js())
+        Ok(self.read_id(this_value.to_js()))
     }
 
-    pub(super) fn read_id(&self, this: JSValue) -> JsResult<u64> {
+    pub(super) fn read_id(&self, this: JSValue) -> u64 {
         if self.id_was_read.load(Ordering::Acquire) {
-            return Ok(self.id);
+            return self.id;
         }
         let mut timers = TimerIds::of(VirtualMachine::get()).timers.lock();
         if !self.id_was_read.load(Ordering::Relaxed) {
             let owner = js_threads::enabled().then(|| js_threads::Owner::of(this));
-            timers.put_no_clobber(self.id, NamedTimer { timer: self, owner })?;
+            timers.put_no_clobber(self.id, NamedTimer { timer: self, owner });
             self.id_was_read.store(true, Ordering::Release);
         }
-        Ok(self.id)
+        self.id
     }
 
     pub(crate) fn dispose(&self, this_value: JsWrapper<'_, Self>, _cx: &mut JsScope<'_>) {

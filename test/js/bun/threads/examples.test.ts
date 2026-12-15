@@ -53,3 +53,29 @@ describe("bun compile", () => {
     expect(await run(executable, name)).toEqual({ stdout: JSON.stringify(expected), stderr: "", exitCode: 0 });
   });
 });
+
+test("the thread pool of the documentation", async () => {
+  const docs = await Bun.file(join(import.meta.dir, "../../../../docs/runtime/threads.mdx")).text();
+  using dir = tempDir("threads-examples", {
+    "pool.ts": `${/```ts pool\.ts .*([^]*?)```/.exec(docs)![1]}
+      const shared = new Pool(2);
+      async function sum() {
+        const { id } = Thread.current;
+        let total = 0;
+        for (let i = 0; i < 100; i++) total += await shared.run(() => i);
+        return Thread.current.id === id && total;
+      }
+      console.log(await Promise.all([sum(), new Thread(sum).asyncJoin()]));
+      const queued = shared.run(() => { throw new RangeError("of a job"); }).catch(String);
+      shared.close();
+      console.log(await queued);
+      console.log(await shared.run(() => 1).catch(String));
+      export {};`,
+  });
+  const source = join(String(dir), "pool.ts");
+  const executable = join(String(dir), isWindows ? "pool.exe" : "pool");
+  const stdout = "[ 1, 4, 9 ]\n[ 4950, 4950 ]\nRangeError: of a job\nError: The pool is closed";
+  expect(await run(bunExe(), "--useJSThreads", source)).toEqual({ stdout, stderr: "", exitCode: 0 });
+  expect(await run(bunExe(), "compile", source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  expect(await run(executable)).toEqual({ stdout, stderr: "", exitCode: 0 });
+}, 120_000);

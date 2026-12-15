@@ -1,11 +1,23 @@
 //! A program whose files use threads has none if all of that lies in code that the executable leaves out.
 
-use super::program_reach::LeftOutCode;
-use crate::load::sources::parsed_source;
-use bun_sema::bind::{FnOwner, MemberOwner, Parent};
+use super::bind_stage::lies_in_left_out_code;
+use super::program_reach::{LeftOutCode, package_of};
+use crate::builtins::table::{self, BuiltinFlags, BuiltinId};
+use crate::diagnostic_codes::Code;
+use crate::diagnostics::{Diagnostic, Diagnostics, ProgramView, Span};
+use crate::load::sources::{ParsedSource, parsed_source};
+use bun_sema::bind::{Binding, CommonJsVariable, FnOwner, MemberOwner, Parent, PatParent};
 use bun_sema::check::aot::FunctionRef;
-use bun_sema::hir::ExprId;
-use bun_sema::program::{FileId, Files};
+use bun_sema::hir::{ExprId, ExprKind, MemberKey, PropKey};
+use bun_sema::node::NodeData;
+use bun_sema::program::{CodeView, FileId, Files};
+
+const CLASSES: [BuiltinId; 4] = [
+    BuiltinId::Thread,
+    BuiltinId::Lock,
+    BuiltinId::Condition,
+    BuiltinId::ThreadLocal,
+];
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) enum ThreadUse {
@@ -13,6 +25,161 @@ pub(super) enum ThreadUse {
     /// By some file. Once the modules are bound: by code that is kept.
     Found,
     AskedFor,
+}
+
+pub(super) fn warn_if_dependency_turns_threads_off(
+    diagnostics: &mut Diagnostics,
+    view: ProgramView<'_, '_>,
+    left_out: &LeftOutCode,
+) {
+    let files = view.files();
+    let package = |file| package_of(files.file_name(file));
+    let resolved = || {
+        let compiled = files.compiled_files().iter();
+        compiled.filter_map(|&file| Some((file, &parsed_source(files, file)?.builtins)))
+    };
+    let storing: Vec<FileId> = resolved()
+        .filter_map(|(file, it)| it.thread_globals().is_stored().then_some(file))
+        .collect();
+    if storing.is_empty() || storing.iter().any(|&file| package(file).is_empty()) {
+        return;
+    }
+    let counts = |file| storing.iter().all(|&it| package(it) != package(file));
+    let span = find_first_kept_use(files, left_out, BuiltinId::Thread, &counts);
+    if span.is_none() {
+        return;
+    }
+    for &file in &storing {
+        let path = view.sources.module_paths(file).display_path;
+        let warning = Diagnostic::new(Code::DependencyTurnsThreadsOff, span, &[path]);
+        diagnostics.add(Some(view), warning);
+    }
+}
+
+#[inline(never)]
+#[optimize(size)]
+pub(super) fn warn_if_class_needs_threads(
+    diagnostics: &mut Diagnostics,
+    view: ProgramView<'_, '_>,
+    left_out: &LeftOutCode,
+) {
+    let files = view.files();
+    let compiled = files.compiled_files();
+    for &class in &CLASSES[1..] {
+        let span = find_first_kept_use(files, left_out, class, &|it| {
+            !may_test_for_threads(files, it)
+        });
+        let name = name_of(class);
+        if span.is_some() && !compiled.iter().any(|&it| may_define_class(files, it, name)) {
+            let warning = Diagnostic::new(Code::ClassNeedsThreads, span, &[name]);
+            diagnostics.add(Some(view), warning);
+        }
+    }
+}
+
+fn name_of(class: BuiltinId) -> &'static [u8] {
+    table::text_of_name(table::entry(class).name)
+}
+
+/// The file spells one of the classes in a string, or does anything with one but create or extend it.
+#[optimize(size)]
+fn may_test_for_threads(files: &Files<'_>, file: FileId) -> bool {
+    let Some(ParsedSource { builtins, .. }) = parsed_source(files, file) else {
+        return false;
+    };
+    let hir = files.hir(file);
+    let spells_class = |expr: ExprId| match (hir[expr].kind, hir.member_key(expr)) {
+        (ExprKind::Ident(name) | ExprKind::String(name), _)
+        | (_, Some((_, MemberKey::Name(name)))) => CLASSES
+            .iter()
+            .any(|&it| name_of(it) == files.atoms.bytes(name)),
+        _ => false,
+    };
+    let mentions = builtins.mentions_that_observe_threads().iter();
+    let uses = builtins.uses_of_thread_classes().iter();
+    mentions.filter(|it| it.is_none_or(spells_class)).count()
+        > uses.filter(|it| CLASSES[1..].contains(&it.1)).count()
+        || (0..hir.exprs.len() as u32)
+            .map(ExprId)
+            .any(|it| matches!(hir[it].kind, ExprKind::String(_)) && spells_class(it))
+}
+
+/// A guess that errs towards yes, since that only costs a warning.
+#[optimize(size)]
+fn may_define_class(files: &Files<'_>, file: FileId, class: &[u8]) -> bool {
+    let Some(ParsedSource { builtins, .. }) = parsed_source(files, file) else {
+        return false;
+    };
+    let (hir, bound) = (files.hir(file), files.bound(file));
+    let name = files.atoms.intern(class);
+    let has_global_object = (builtins.mentioned().iter())
+        .any(|&it| table::has_flag(it, BuiltinFlags::IS_GLOBAL_OBJECT) || table::stubs_global(it));
+    let is_exports = |object: ExprId| {
+        matches!(hir[object].kind, ExprKind::Ident(_))
+            && bound.binding(object) == Binding::CommonJs(CommonJsVariable::Exports)
+    };
+    let may_define = |expr| match hir.member_key(expr) {
+        Some((object, key)) => {
+            key == MemberKey::Name(name)
+                && (has_global_object || !is_exports(object))
+                && bound.get_assignment_target(hir, expr).is_some()
+        }
+        None => has_global_object && matches!(hir[expr].kind, ExprKind::String(it) if it == name),
+    };
+    builtins.thread_globals().stored_names().contains(&class)
+        || (has_global_object && hir.props.iter().any(|it| it.key == PropKey::Name(name)))
+        || (0..hir.exprs.len() as u32).map(ExprId).any(may_define)
+}
+
+/// The program's own files come first, since a comment there can silence a warning.
+#[optimize(size)]
+fn find_first_kept_use(
+    files: &Files<'_>,
+    left_out: &LeftOutCode,
+    class: BuiltinId,
+    counts: &dyn Fn(FileId) -> bool,
+) -> Option<Span> {
+    let mut in_package = None;
+    for &file in files.compiled_files() {
+        let source = parsed_source(files, file);
+        for &(node, used) in source.map_or_default(|it| it.builtins.uses_of_thread_classes()) {
+            let hir = files.hir(file);
+            let span = Span::of_node(hir, file, node);
+            if used != class
+                || expression_of_use(files, file, node)
+                    .is_some_and(|it| is_left_out(files, left_out, file, it))
+                || hir.is_in_known_evaluation(span.start)
+                || hir.is_in_copied_factory(span.start)
+            {
+                continue;
+            }
+            if !counts(file) {
+                break;
+            }
+            if lies_in_left_out_code(files, left_out, span) {
+                continue;
+            }
+            if package_of(files.file_name(file)).is_empty() {
+                return Some(span);
+            }
+            in_package = in_package.or(Some(span));
+            break;
+        }
+    }
+    in_package
+}
+
+fn expression_of_use(files: &Files<'_>, file: FileId, mut node: NodeData) -> Option<ExprId> {
+    loop {
+        node = match node {
+            NodeData::Expr(expression) => return expression.some(),
+            NodeData::Pat(pattern) => match files.bound(file).pat_parent[pattern.idx()] {
+                PatParent::Prop(outer, _) | PatParent::Elem(outer, _) => NodeData::Pat(outer),
+                declaration => NodeData::Expr(declaration.initializer(files.hir(file))),
+            },
+            _ => return None,
+        };
+    }
 }
 
 pub(super) fn kept_code_can_observe_threads(files: &Files<'_>, left_out: &LeftOutCode) -> bool {

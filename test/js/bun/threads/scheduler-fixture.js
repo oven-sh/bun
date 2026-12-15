@@ -636,6 +636,119 @@ const cases = {
     assert.ok(state.failed > 0 && state.failed < 300);
   },
 
+  async "Threads that have ended give their descriptors back"() {
+    const children = [];
+    const job = {
+      async "a closed socket"(allAreOpen) {
+        const socket = await Bun.udpSocket({});
+        allAreOpen();
+        await Bun.sleep(1);
+        socket.close();
+      },
+      "an unref'd listener"(allAreOpen) {
+        Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } }).unref();
+        allAreOpen();
+      },
+      async "a child that has exited"(allAreOpen) {
+        await Bun.spawn(["true"], { stdout: "ignore" }).exited;
+        allAreOpen();
+      },
+      "a child that outlives its Thread"() {
+        const child = Bun.spawn(["sleep", "100"], { stdout: "ignore" });
+        child.unref();
+        children.push(child.pid);
+      },
+    }[process.argv[3]];
+    const count = () => fs.readdirSync("/dev/fd").length;
+    async function fallsTo(limit, step) {
+      for (const deadline = Date.now() + 4000; count() > limit && Date.now() < deadline;) await step();
+      assert.ok(count() <= limit, `${count()} are open, which is more than ${limit}`);
+    }
+    const allocate = () => together(() => void Array.from({ length: 10_000 }, () => ({})));
+
+    await together(async () => {
+      (await Bun.udpSocket({})).close();
+      await Bun.spawn(["true"], { stdout: "ignore" }).exited;
+    });
+    // One more watches the event loops.
+    const atStart = count() + 1;
+    for (let round = 0; round < 2; round++) {
+      const allAreOpen = barrier(30);
+      await together(...Array(30).fill(() => job(allAreOpen)));
+      for (const pid of children.splice(0)) process.kill(pid);
+      // A VM that is busy keeps a sixteenth of the limit.
+      await fallsTo(atStart + 256 / 16, () => allocate().then(() => Bun.sleep(1)));
+    }
+    await together(() => void Bun.spawnSync(["true"]));
+    // A VM tidies up half a second after it has last allocated.
+    await allocate();
+    await fallsTo(atStart, () => Bun.sleep(10));
+  },
+
+  async "a paused read goes on when its Thread has ended and later Threads are blocked"() {
+    const [size, count] = [4_000_000, 8];
+    // Only on Windows does a file belong to an event loop. The child exits at once, and leaves nothing but the pipe.
+    const open = () =>
+      isWindows
+        ? Bun.file(process.execPath).slice(0, size).stream()
+        : Bun.spawn(["sh", "-c", `head -c ${size} /dev/zero &`]).stdout;
+    const respond = async () => {
+      const reader = open().getReader();
+      let next = await reader.read();
+      const pull = async controller => {
+        const { done, value } = next ?? (await reader.read());
+        next = null;
+        done ? controller.close() : controller.enqueue(value);
+      };
+      return new Response(new ReadableStream({ pull }));
+    };
+    const responses = await together(...Array(count).fill(respond));
+
+    const [haveStarted, isDone] = [barrier(count + 1), latch()];
+    const threads = many(count, async () => (await Bun.sleep(1), haveStarted(), isDone.wait()));
+    haveStarted();
+    const stalled = Promise.withResolvers();
+    const timer = setTimeout(stalled.resolve, 30_000, "stalled");
+    const sizes = responses.map(response => Promise.race([response.bytes().then(it => it.length), stalled.promise]));
+    assert.deepStrictEqual(await Promise.all(sizes), Array(count).fill(size));
+    clearTimeout(timer);
+    isDone.open();
+    joinAll(threads);
+  },
+
+  async "a paused pipe does not start one heir after another"() {
+    const leavePaused = async () => {
+      const child = Bun.spawn(["sh", "-c", "head -c 4000000 /dev/zero 2>/dev/null &"], { stderr: "ignore" });
+      await Promise.all([child.stdout.getReader().read(), child.exited]);
+      // The pipe fills up, and then a wakeup comes while the event loop is not polled. No result depends on that.
+      await Bun.sleep(20);
+      await Promise.all([fs.promises.stat("."), Bun.sleepSync(5)]);
+    };
+    await together(leavePaused);
+    await Bun.sleep(100);
+    // Each heir takes an ID.
+    const { id } = new Thread(() => {});
+    assert.ok(id < 100, `${id} Threads have started`);
+  },
+
+  async "a rewrite goes on when its Thread has ended and later Threads are blocked"() {
+    const { promise, resolve } = Promise.withResolvers();
+    const { text } = new Thread(() => {
+      const own = new EventTarget();
+      const rewriter = new HTMLRewriter()
+        .on("a", { element: () => promise })
+        .on("b", { element: () => void own.dispatchEvent(new Event("x")) });
+      return { text: rewriter.transform(new Response("<a></a><b></b>")).text() };
+    }).join();
+    const [haveStarted, isDone] = [barrier(13), barrier(13)];
+    const threads = many(12, () => (haveStarted(), isDone()));
+    haveStarted();
+    resolve();
+    assert.strictEqual(await text, "<a></a><b></b>");
+    isDone();
+    joinAll(threads);
+  },
+
   async "a Thread has the rest of its turn to handle what another has rejected"() {
     const handleLate = count => async () => {
       await Bun.sleep(1);
@@ -662,6 +775,41 @@ const cases = {
       Promise.reject(Thread.current);
     };
     await together(reject, ...Array(12).fill(block));
+  },
+
+  async "a rejection is reported when its maker has ended and later Threads are blocked"() {
+    for (const count of [1, 12]) {
+      const { reject } = new Thread(() => Promise.withResolvers()).join();
+      const [haveStarted, isReported] = [barrier(count + 1), barrier(count + 1)];
+      process.once("unhandledRejection", isReported);
+      const threads = many(count, () => (haveStarted(), isReported()));
+      haveStarted();
+      reject();
+      await Promise.all(threads.map(thread => thread.asyncJoin()));
+    }
+  },
+
+  async "a blocked Thread has the rest of its turn to handle what the main thread has rejected"() {
+    const inChild = block => new Thread(async () => block(await 0)).join();
+    for (const [endTurn, call] of [
+      [() => Bun.sleep(1), block => block()],
+      [() => new Lock().asyncHold(() => {}), inChild],
+      [null, block => block()],
+    ]) {
+      const [isMade, isRejected, state] = [barrier(2), barrier(2), { reject: null }];
+      const thread = new Thread(async () => {
+        const promise = new Promise((_, reject) => (state.reject = reject));
+        if (endTurn) await endTurn();
+        call(() => (isMade(), isRejected()));
+        return promise.catch(reason => reason);
+      });
+      isMade();
+      state.reject("handled");
+      // Time for a report that must not come.
+      await Bun.sleep(20);
+      isRejected();
+      assert.strictEqual(await thread.asyncJoin(), "handled");
+    }
   },
 
   "a Thread does not end before what it has started"() {

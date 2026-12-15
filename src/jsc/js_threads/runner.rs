@@ -19,7 +19,7 @@ use bun_threading::Guarded;
 use super::loader::SharedLoaderSettings;
 use super::seats;
 use super::settings::SharedSettings;
-use super::{Blocking, Owner};
+use super::{Blocking, Owner, SharedCell};
 use crate::cpp_task::CppTask;
 use crate::virtual_machine::{
     ErrorOrigin, ExceptionList, ExitHandler, InitOptions, UnhandledRejectionScope, VirtualMachine,
@@ -38,6 +38,10 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__resume(vm: &VM);
     safe fn Bun__JSThreads__willUseEventLoop();
     safe fn Bun__JSThreads__hasRejectedPromises() -> bool;
+    safe fn Bun__JSThreads__excuseError(global: &JSGlobalObject, error: JSValue);
+    safe fn Bun__JSThreads__isExcusedError(error: JSValue, failed_thread_id: u64) -> bool;
+    safe fn Bun__JSThreads__hasTakenOverRejection(promise: JSValue) -> bool;
+    safe fn Bun__JSThreads__isRejectedForThread(promise: JSValue) -> bool;
     safe fn Bun__JSThreads__currentID(vm: &VM) -> u64;
     safe fn Bun__JSThreads__sleep(vm: &VM, milliseconds: f64);
     safe fn Bun__JSThreads__waitWithLocksSetAside(vm: &VM, wait: extern "C" fn());
@@ -45,6 +49,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__findDeadlockOfImports(vm: &VM, count: u32) -> bool;
     safe fn Bun__JSThreads__giveUpLatestImport(vm: &VM);
     fn Bun__JSThreads__releasePages(start: *mut c_void, length: usize);
+    safe fn Bun__JSThreads__stayFor(global: &JSGlobalObject, promise: JSValue) -> JSValue;
     safe fn Bun__JSThreads__wakeWhenSettled(global: &JSGlobalObject, promise: JSValue);
     safe fn Bun__JSThreads__createTask(
         global: &JSGlobalObject,
@@ -75,6 +80,12 @@ pub struct Group {
     failed_threads: Guarded<Option<Vec<u64>>>,
     is_exit_requested: AtomicBool,
     is_root_exiting: AtomicBool,
+    errors_for_test_runner: Guarded<Vec<SharedError>>,
+}
+
+struct SharedError {
+    encoded: usize,
+    _protected: Option<SharedCell>,
 }
 
 // The threads get it through C++, where nothing would check this.
@@ -93,16 +104,24 @@ unsafe impl Send for Root {}
 // SAFETY: as above.
 unsafe impl Sync for Root {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Development,
+    Production,
+}
+
 struct Seed {
     transform_options: TransformOptions,
     cli_args: Arc<TransformOptions>,
     env_loader: bun_dotenv::Loader,
+    /// `Bun.serve()` reads it. The other options of the root can wait for `take_loader_settings`.
+    mode: Mode,
 }
 
 impl Group {
     fn new(root: &VirtualMachine) -> Self {
         let options = &root.transpiler.get().options;
-        let mut env_loader = bun_core::handle_oom(root.env_loader().clone_for_worker());
+        let mut env_loader = bun_core::handle_oom(root.env_loader().clone_loaded());
         env_loader.map.map.share();
         Self {
             root: Root(NonNull::from(root)),
@@ -114,6 +133,11 @@ impl Group {
                 transform_options: (*options.transform_options).clone(),
                 cli_args: Arc::clone(options.cli_args()),
                 env_loader,
+                mode: if options.production {
+                    Mode::Production
+                } else {
+                    Mode::Development
+                },
             }),
             settings: SharedSettings::of(root),
             loader: SharedLoaderSettings::of(root),
@@ -123,6 +147,7 @@ impl Group {
             failed_threads: Guarded::new(Some(Vec::new())),
             is_exit_requested: AtomicBool::new(false),
             is_root_exiting: AtomicBool::new(false),
+            errors_for_test_runner: Guarded::default(),
         }
     }
 
@@ -180,6 +205,11 @@ impl VirtualMachine {
     /// Threads are terminated one after the other, and the later ones can fail over what the earlier ones left.
     pub(crate) fn is_js_thread_being_ended(&self) -> bool {
         self.is_js_thread() && Bun__JSThreads__areTerminating(self.jsc_vm())
+    }
+
+    /// See `InternalThreads.h`.
+    pub(crate) fn excuses_error(&self, error: JSValue) -> bool {
+        self.is_js_thread() && Bun__JSThreads__isExcusedError(error, 0)
     }
 
     /// Threads share the exit code.
@@ -283,7 +313,10 @@ impl VirtualMachine {
     /// `bun test --isolate` is done with the realm.
     pub(crate) fn end_js_threads_of_realm(&self) {
         if self.js_thread_group().is_some() {
+            super::alarms::cancel_all(self);
             Bun__JSThreads__terminateAndWait(self.jsc_vm());
+            // A Thread can have ended by itself meanwhile.
+            super::alarms::cancel_all(self);
             self.send_last_messages_of_threads();
             self.take_realm_settings();
         }
@@ -295,6 +328,15 @@ impl VirtualMachine {
         if super::enabled() && promise.status() == crate::js_promise::Status::Pending {
             Bun__JSThreads__wakeWhenSettled(self.global(), promise.to_js());
         }
+    }
+
+    /// On a Thread, a promise that follows `promise` and keeps the Thread alive, as an `import()` does.
+    pub fn keep_js_thread_for(&self, promise: JSValue) -> JsResult<JSValue> {
+        if !self.is_js_thread() || promise.as_promise().is_none() {
+            return Ok(promise);
+        }
+        let global = self.global();
+        crate::call_check_slow(global, || Bun__JSThreads__stayFor(global, promise))
     }
 
     /// 0 if it has anything else to wait for. Otherwise it must not sleep in the poll, which may be for good.
@@ -436,9 +478,15 @@ fn exit_if_requested(vm: &VirtualMachine) {
     }
 }
 
+/// False if what other threads have posted has to wait.
 #[cold]
-pub(crate) fn will_run_tasks(vm: &VirtualMachine) {
+pub(crate) fn will_run_tasks(vm: &VirtualMachine) -> bool {
     if vm.is_js_thread() && !vm.is_shutting_down() {
+        // `close_what_is_left` would close what such a task starts, so it returns for one. It cannot while a listener waits.
+        if is_ending(vm) && !vm.jsc_vm().is_entered() {
+            vm.event_loop().apply_concurrent_ref_delta();
+            return false;
+        }
         vm.is_idle_js_thread.store(true, Ordering::SeqCst);
         seats::take_news(vm);
     }
@@ -446,6 +494,7 @@ pub(crate) fn will_run_tasks(vm: &VirtualMachine) {
     if !vm.jsc_vm().is_entered() {
         vm.take_realm_settings();
     }
+    true
 }
 
 /// Returns the group, which lives as long as the root.
@@ -487,7 +536,7 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
     }
 
     let seed = group.seed.lock();
-    let mut env_loader = bun_core::handle_oom(seed.env_loader.clone_for_worker());
+    let mut env_loader = bun_core::handle_oom(seed.env_loader.clone_loaded());
     let options = InitOptions {
         transform_options: seed.transform_options.clone(),
         cli_args: Some(Arc::clone(&seed.cli_args)),
@@ -499,6 +548,7 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
         },
         ..Default::default()
     };
+    let mode = seed.mode;
     drop(seed);
 
     let log = bun_ast::Log::default();
@@ -508,7 +558,7 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
         // SAFETY: nothing is on the loop.
         return unsafe { bun_uws::free_thread_loop() };
     };
-    configure(vm);
+    configure(vm, mode);
     seats::create(vm);
 
     // SAFETY: fn contract. `body` has been through `will_destroy_vm` when it returns.
@@ -528,7 +578,7 @@ impl Group {
     }
 }
 
-fn configure(vm: &VirtualMachine) {
+fn configure(vm: &VirtualMachine, mode: Mode) {
     // SAFETY: these are set before the root runs JavaScript.
     let root = unsafe { vm.root_vm() };
     if let Some(worker) = root.worker.get() {
@@ -549,6 +599,7 @@ fn configure(vm: &VirtualMachine) {
 
     vm.transpiler.with_mut(|transpiler| {
         transpiler.resolver.env_loader = NonNull::new(transpiler.env);
+        transpiler.options.production = mode == Mode::Production;
         transpiler.options.env.behavior = DotEnvBehavior::LoadAllWithoutInlining;
         if let Some(graph) = vm.standalone_module_graph {
             transpiler.resolver.standalone_module_graph = Some(graph);
@@ -632,6 +683,12 @@ pub fn state_of_event_loop(vm: &VirtualMachine) -> u64 {
         ^ ((owners as u64) << 36)
         ^ (u64::from(timers) << 44)
         ^ vm.root_context.address_of_newest_handle() as u64
+}
+
+/// Its microtasks have run.
+// HOST_EXPORT(Bun__JSThreads__didEndJob, c)
+pub fn did_end_job() {
+    super::job::did_end();
 }
 
 // HOST_EXPORT(Bun__JSThreads__performCheckpoint, c)
@@ -741,7 +798,11 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
         }
         close_what_is_left(vm);
         if vm.script_allowed() && seats::may_have_file_polls() {
+            // A loop without polls skips its tick, and a wakeup that is left in it would start one heir after another.
+            let loop_ = vm.uws_loop();
+            loop_.inc();
             vm.auto_tick_active();
+            loop_.dec();
             run_event_loop(vm);
             close_what_is_left(vm);
         }
@@ -755,6 +816,8 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
         }
         let owner = seats::owner();
         if try_become_idle(vm) && seats::try_release(false) {
+            #[cfg(not(windows))]
+            seats::release_poller_if_empty(vm);
             seats::leave_file_polls_to_heir(vm, owner);
             break;
         }
@@ -772,19 +835,34 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
 /// listeners start, which is often a timer to connect again.
 fn close_what_is_left(vm: &VirtualMachine) {
     let _ending = vm.is_ending_js_thread.raise_for_scope();
-    for step in [VirtualMachine::tick, VirtualMachine::auto_tick_active]
-        .iter()
-        .cycle()
-    {
+    let steps: [fn(&VirtualMachine); 3] = [
+        VirtualMachine::tick,
+        // node:net emits `close` from one. The next step would wait for the timer of a listener.
+        |vm| vm.event_loop().tick_immediate_tasks(),
+        VirtualMachine::auto_tick_active,
+    ];
+    for step in steps.iter().cycle() {
         vm.close_what_js_thread_left_open();
         if !vm.script_allowed()
-            || !vm.is_event_loop_alive_despite_errors()
+            || !(vm.is_event_loop_alive_despite_errors() || Bun__JSThreads__hasRejectedPromises())
             || vm.event_loop().has_concurrent_tasks()
             || seats::has_news()
         {
             return;
         }
         step(vm);
+    }
+}
+
+// HOST_EXPORT(Bun__JSThreads__isEnding, c)
+pub fn is_ending(vm: &VirtualMachine) -> bool {
+    vm.is_ending_js_thread.get()
+}
+
+pub(crate) fn excuse_error_if_ending(error: JSValue) {
+    let vm = VirtualMachine::get();
+    if is_ending(vm) {
+        Bun__JSThreads__excuseError(vm.global(), error);
     }
 }
 
@@ -830,7 +908,7 @@ fn run_event_loop(vm: &VirtualMachine) {
 fn wait_for_imports(vm: &VirtualMachine, count: u32) {
     let find_deadlock = || Bun__JSThreads__findDeadlockOfImports(vm.jsc_vm(), count);
     match crate::call_check_slow(vm.global(), find_deadlock) {
-        Ok(true) if !vm.has_work_left_besides(count) => {
+        Ok(true) if !seats::has_news() && !vm.has_work_left_besides(count) => {
             Bun__JSThreads__giveUpLatestImport(vm.jsc_vm());
         }
         Ok(_) => {}
@@ -884,11 +962,13 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
         return worker.exit();
     }
     if isBunTest.load(Ordering::Relaxed) {
-        return post_to_root(global, error, |global, error| {
-            let _ =
-                global
-                    .bun_vm()
-                    .uncaught_exception(global, error, ErrorOrigin::UncaughtException);
+        let error = SharedError {
+            encoded: error.encoded(),
+            _protected: error.is_cell().then(|| SharedCell::new(vm, error)),
+        };
+        group.errors_for_test_runner.lock().push(error);
+        return post_to_root(global, JSValue::UNDEFINED, |global, _| {
+            report_errors_to_test_runner(global);
             Ok(())
         });
     }
@@ -899,7 +979,74 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
     take_turn_to_exit(vm);
     if vm.script_allowed() {
         vm.exit_handler.exit_code.set(1);
-        vm.exit_from_js_thread();
+        (runtime_hooks().process_exit)(vm.global(), 1);
+    }
+}
+
+/// On the root. As on a Thread, an error that no listener takes meanwhile is fatal at once, or only printed under a watcher.
+fn report_as_thread(vm: &VirtualMachine, report: &dyn Fn()) {
+    if vm.worker_ref().is_none() && isBunTest.load(Ordering::Relaxed) {
+        return report();
+    }
+    let own_errors = vm.unhandled_error_counter.get();
+    let handler = vm.on_unhandled_rejection.replace(on_unhandled_error);
+    report();
+    if vm.script_allowed() {
+        vm.on_unhandled_rejection.set(handler);
+        vm.unhandled_error_counter.set(own_errors);
+    }
+}
+
+/// For its own errors, until the end of a top-level `await`. That can be waiting for the Thread that has failed.
+fn puts_off_exit(vm: &VirtualMachine) -> bool {
+    !vm.is_watcher_enabled()
+        && (vm.pending_internal_promise())
+            .is_some_and(|it| it.status() == crate::js_promise::Status::Pending)
+}
+
+// HOST_EXPORT(Bun__JSThreads__reportUnjoined, c)
+pub fn report_unjoined(global: &JSGlobalObject, exception: JSValue) {
+    let vm = global.bun_vm();
+    let report = || {
+        let _ = vm.uncaught_exception(global, exception, ErrorOrigin::UncaughtException);
+    };
+    if puts_off_exit(vm) {
+        return report_as_thread(vm, &report);
+    }
+    report();
+}
+
+#[inline(never)]
+pub(crate) fn report_rejection(
+    global: &JSGlobalObject,
+    reason: JSValue,
+    promise: JSValue,
+    owner: JSValue,
+) {
+    let vm = global.bun_vm();
+    let report = || vm.unhandled_rejection_owned(global, reason, promise, owner);
+    if !vm.is_js_thread()
+        && vm.js_thread_group().is_some()
+        && (Bun__JSThreads__hasTakenOverRejection(promise)
+            || ((vm.worker_ref().is_some() || puts_off_exit(vm))
+                && Bun__JSThreads__isRejectedForThread(promise)))
+    {
+        return report_as_thread(vm, &report);
+    }
+    report();
+}
+
+/// Also before a test or a hook ends: it can have joined the Thread with no turn of the event loop.
+#[inline(never)]
+pub fn report_errors_to_test_runner(global: &JSGlobalObject) {
+    let vm = global.bun_vm();
+    let Some(errors) = vm.js_thread_group().map(|it| &it.errors_for_test_runner) else {
+        return;
+    };
+    let errors = core::mem::take(&mut *errors.lock());
+    for error in errors {
+        let value = JSValue::from_encoded(error.encoded);
+        let _ = vm.uncaught_exception(global, value, ErrorOrigin::UncaughtException);
     }
 }
 

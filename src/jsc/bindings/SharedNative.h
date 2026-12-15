@@ -103,6 +103,8 @@ bool throwIfSpawnedThreadSlow(JSC::JSGlobalObject*, ASCIILiteral what);
 // Bindgen::takeOwnership(), of a cell that postToThreadOf() may be given.
 void markAsOfThisThread(JSC::JSGlobalObject*, JSC::JSCell*);
 void postToThreadOf(JSC::JSCell*, WTF::Function<void()>&&);
+// Also from a native thread that has no VM.
+void postToOwner(Bindgen::Owner, WTF::Function<void()>&&);
 
 // Makes the same call again, from a task of the thread that made the cell. Gives a promise for the result.
 JSC::EncodedJSValue repeatCallOnThreadOf(JSC::JSCell*, JSC::JSGlobalObject*, JSC::CallFrame*);

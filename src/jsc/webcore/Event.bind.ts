@@ -31,6 +31,15 @@ const construct = (options: ReturnType<typeof init>, expected?: string | string[
   fresh: true,
 });
 const readAnywhere = { pure: true, threads: "any" } as const;
+/** The setter refuses other threads itself. */
+const settableFlag = {
+  getter: b.bool.loose,
+  setter: true,
+  capability: "heap",
+  throws: true,
+  passThis: true,
+  threads: "any",
+} as const;
 const initArguments = { type: b.string.atom, bubbles: flag, cancelable: flag };
 const phases = {
   NONE: { constant: 0 },
@@ -55,14 +64,14 @@ export const Event = b.class({
     target: { internalField: "target", ifEmpty: null },
     currentTarget: { internalField: "currentTarget", ifEmpty: null },
     eventPhase: { getter: b.u16, ...readAnywhere },
-    cancelBubble: { getter: b.bool.loose, setter: true },
+    cancelBubble: settableFlag,
     bubbles: { getter: b.bool, ...readAnywhere },
     cancelable: { getter: b.bool, ...readAnywhere },
     defaultPrevented: { getter: b.bool, ...readAnywhere },
     composed: { getter: b.bool, ...readAnywhere },
     timeStamp: { getter: b.f64, ...readAnywhere },
     srcElement: { internalField: "target", ifEmpty: null },
-    returnValue: { getter: b.bool.loose, setter: true },
+    returnValue: settableFlag,
     composedPath: { returns: b.jsArray, capability: "heap", throws: true, passThis: true },
     stopPropagation: {},
     stopImmediatePropagation: {},

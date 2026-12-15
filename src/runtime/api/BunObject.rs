@@ -185,7 +185,7 @@ pub(crate) fn shell_escape<'a>(
     }
 
     let mut outbuf: Vec<u8> = Vec::new();
-    if !bun_shell_parser::escape_bun_str::<true>(input, &mut outbuf)? {
+    if !bun_shell_parser::escape_bun_str::<true>(input, &mut outbuf) {
         return Err(heap.error(format_args!(
             "String has invalid utf-16: {}",
             bstr::BStr::new(input.byte_slice()),
@@ -1015,7 +1015,6 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
     // (= the runtime-side discriminant) so a HotMap entry produced by `serve`
     // is round-trippable through `serve` again on hot-reload.
     use crate::server::{AnyServer, AnyServerTag};
-    use bun_jsc::JsCellRefExt as _;
     use bun_jsc::rare_data::HotMapEntry;
 
     if config.allow_hot {
@@ -1036,7 +1035,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
                         server.context.set(context.id());
                         // SAFETY: heap-allocated; leaves its context in `stop_listening` / `drop`.
                         unsafe { bun_jsc::AbortHandle::arm_owner(entry.ptr.cast::<$T>(), context) };
-                        return Ok(server.js_value.try_get().unwrap_or(JSValue::UNDEFINED));
+                        return Ok(server.js_value.get_or_undefined());
                     }};
                 }
                 match entry.tag {
@@ -1119,7 +1118,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
             if server_ref.config.get().allow_hot {
                 if let Some(hot) = vm.hot_map() {
                     hot.insert_raw(
-                        &vm.hot_map_key(&server_ref.config.get().id),
+                        vm.hot_map_key(&server_ref.config.get().id),
                         HotMapEntry {
                             tag: $tag as u8,
                             ptr: server.as_ptr().cast::<()>(),
@@ -1425,37 +1424,16 @@ fn get_embedded_files(global_this: &JSGlobalObject, _: &JSObject) -> JsResult<JS
 // This is aliased to Bun.env
 pub(crate) mod environment_variables {
     use super::*;
+    use bun_core::ffi::FfiSlice;
 
     #[unsafe(no_mangle)]
-    extern "C" fn Bun__getEnvCount(
-        global_object: &JSGlobalObject,
-        ptr: &mut core::mem::MaybeUninit<*const Box<[u8]>>,
-    ) -> usize {
-        let bun_vm = global_object.bun_vm();
-        let env = bun_vm.env_loader();
-        let keys: &[Box<[u8]>] = env.map.map.keys();
-        // C++ declares this out-param as `void**` and only ever round-trips it
-        // back into `Bun__getEnvKey` below; the element layout is opaque to it.
-        // The backing Vec lives for the VM lifetime and is not reallocated
-        // between this call and `Bun__getEnvKey`.
-        ptr.write(keys.as_ptr());
-        keys.len()
+    extern "C" fn Bun__getEnvCount(global_object: &JSGlobalObject) -> usize {
+        global_object.bun_vm().latest_env_loader().map.map.count()
     }
 
-    /// # Safety
-    /// `ptr` must be the value written by `Bun__getEnvCount` and `i` must be
-    /// less than the count it returned; the backing storage must not have been
-    /// reallocated in between.
     #[unsafe(no_mangle)]
-    unsafe extern "C" fn Bun__getEnvKey(
-        ptr: *const Box<[u8]>,
-        i: usize,
-        data_ptr: &mut core::mem::MaybeUninit<*const u8>,
-    ) -> usize {
-        // SAFETY: ptr was returned from Bun__getEnvCount; i < count.
-        let item: &[u8] = unsafe { &**ptr.add(i) };
-        data_ptr.write(item.as_ptr());
-        item.len()
+    extern "C" fn Bun__getEnvKeyAt(global_object: &JSGlobalObject, i: usize) -> FfiSlice<'_> {
+        FfiSlice::new(&global_object.bun_vm().env_loader().map.map.keys()[i])
     }
 
     #[unsafe(no_mangle)]
@@ -1533,7 +1511,7 @@ pub(crate) mod environment_variables {
             // process.env.X reads back as "" (Node.js semantics) instead
             // of undefined. isNoProxy treats empty strings the same as
             // absent — no bypass.
-            bun_core::handle_oom(env_map.put(slot.key, b""));
+            env_map.put(slot.key, b"");
             return;
         }
 
@@ -1544,7 +1522,7 @@ pub(crate) mod environment_variables {
         // NOTE: `Map::put` boxes its own copy — the Arc wrapper now
         // only backs `proxy_env_storage` for worker `cloneFrom`; ordering is
         // kept for spec parity.
-        bun_core::handle_oom(env_map.put(slot.key, &stored.bytes));
+        env_map.put(slot.key, &stored.bytes);
     }
 
     fn get_env_value<'a>(

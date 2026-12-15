@@ -6,37 +6,40 @@
 //! C++ calls this via `jsc.host_fn.wrap3` — i.e. plain C ABI with the three
 //! original arguments, returning a possibly-empty `JSValue` (empty == thrown).
 
-use core::ffi::c_void;
-
+use bun_core::ffi::FfiSlice;
 use bun_core::strings;
 use bun_jsc::{ErrorCode, JSGlobalObject, JSValue, JsError, JsResult};
 
+use crate::generated_bindgen::response::js_Response;
 use crate::webcore::blob::{self, Any as AnyBlob, BlobExt};
 use crate::webcore::body::{BodyMixin as _, Unusable, Value as BodyValue};
 use crate::webcore::{ReadableStream, Response};
 
+bun_opaque::opaque_handle! {
+    /// `JSC::Wasm::StreamingCompiler`.
+    struct StreamingCompiler;
+}
+
 unsafe extern "C" {
-    // `streaming_compiler` is the opaque C++ `StreamingCompiler*` handed in by
-    // the host; `bytes_ptr`/`bytes_len` are the ptr/len of a Rust `&[u8]`.
-    // Module-private with one call site below — no caller-side precondition
-    // remains.
     safe fn JSC__Wasm__StreamingCompiler__addBytes(
-        streaming_compiler: *mut c_void,
-        bytes_ptr: *const u8,
-        bytes_len: usize,
+        compiler: &StreamingCompiler,
+        bytes: FfiSlice<'_>,
     );
 }
 
 fn get_body_stream_or_bytes_for_wasm_streaming(
     this: &JSGlobalObject,
     response_value: JSValue,
-    streaming_compiler: *mut c_void,
+    streaming_compiler: &StreamingCompiler,
 ) -> JsResult<JSValue> {
     // `WebAssembly.compileStreaming` / `instantiateStreaming`, C++ host functions, call this.
     let context = this.bun_vm().context_of_caller();
     let response = match response_value.as_class_ref::<Response>() {
         Some(r) => r,
         None => {
+            if js_Response::is_instance(response_value) {
+                crate::webcore::body::refuse_if_of_another_thread(this, response_value)?;
+            }
             return Err(this.throw_invalid_argument_type_value2(
                 b"source",
                 // "an Promise" is byte-for-byte what Node's ERR_INVALID_ARG_TYPE
@@ -134,24 +137,19 @@ fn get_body_stream_or_bytes_for_wasm_streaming(
         return ReadableStream::from_blob_copy_ref(&this.js_thread(context), blob, size);
     }
 
-    // Push the blob contents into the streaming compiler by passing a pointer and
-    // length, and return null to signify this has been done.
-    let slice = any_blob.slice();
-    JSC__Wasm__StreamingCompiler__addBytes(streaming_compiler, slice.as_ptr(), slice.len());
+    // Push the blob contents into the streaming compiler; null signifies this has been done.
+    JSC__Wasm__StreamingCompiler__addBytes(streaming_compiler, any_blob.slice().into());
 
     Ok(JSValue::NULL)
 }
 
 /// Plain C ABI
 /// shim: returns `.zero` on thrown exception.
-///
-/// # Safety
-/// `streaming_compiler` must be a live `JSC::Wasm::StreamingCompiler`.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Zig__GlobalObject__getBodyStreamOrBytesForWasmStreaming(
+extern "C" fn Zig__GlobalObject__getBodyStreamOrBytesForWasmStreaming(
     this: &JSGlobalObject,
     response_value: JSValue,
-    streaming_compiler: *mut c_void,
+    streaming_compiler: &StreamingCompiler,
 ) -> JSValue {
     match get_body_stream_or_bytes_for_wasm_streaming(this, response_value, streaming_compiler) {
         Ok(v) => v,

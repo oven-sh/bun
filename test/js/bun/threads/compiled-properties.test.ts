@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const fixture = join(import.meta.dir, "compiled-properties-fixture.js");
@@ -24,6 +25,19 @@ describe.each([
   }, 120_000);
 
   afterAll(() => dir[Symbol.dispose]());
+
+  // The reader has to lose its core in the middle of a property table.
+  test.each(["privateFieldsAreMatchedWhilePropertiesAreAdded", "objectIsInspectedWhilePropertiesAreAdded"])(
+    "%s",
+    async name => {
+      const core =
+        isLinux &&
+        Bun.which("taskset") &&
+        readFileSync("/proc/self/status", "utf8").match(/Cpus_allowed_list:\s*(\d+)/)?.[1];
+      const prefix = core ? ["taskset", "-c", core] : [];
+      expect(await run(...prefix, executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
+    },
+  );
 
   test.each(["readsUnderKeys", "storesUnderKeys", "accessesByName"])("%s as in the interpreter", async name => {
     const [compiled, interpreted] = await Promise.all([
@@ -56,6 +70,12 @@ describe.each([
     "elementsOfLiteralGrow",
     "elementsAreOverwrittenWhileJoined",
     "sparseElementsAreRehashed",
+    "arrayWithPrivateFieldsIsShifted",
+    "arrayThatIsPrototypeIsShifted",
+    "privateFieldsAreMatchedOnThreads",
+    "hasInstanceGivesItsPlaceAway",
+    "prototypePropertyGivesItsPlaceAway",
+    "superReadsGettersOfView",
   ])("%s", async name => {
     expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
   });

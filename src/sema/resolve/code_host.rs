@@ -10,13 +10,21 @@ use crate::hir::{CallId, ExprId, File};
 use crate::hir_from_data::HostValue;
 use crate::json::Json;
 use crate::module_format::{DeclaredModuleType, ModuleFormat};
-use crate::program::{HostLoader, HostModuleId};
+use crate::program::{FileId, Files, HostLoader, HostModuleId};
 use crate::resolve::{JsDocComments, join_unrooted, normalize_slashes, parent_directory};
 use crate::session::Arena;
 use std::any::Any;
 use std::borrow::Cow;
 
 pub type HostPayload = Box<dyn Any + Send + Sync>;
+
+pub struct ThreadFacts {
+    /// Which of `Thread` and the classes that go with it the program may replace with its own.
+    pub stored_names: Vec<&'static [u8]>,
+    /// The files with a pattern such as `const { Thread } = globalThis`.
+    pub files_with_pattern: Vec<FileId>,
+    pub has_flag: bool,
+}
 
 pub trait CodeHost: Host {
     fn parse_runtime_package_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
@@ -146,6 +154,11 @@ pub trait CodeHost: Host {
 
     fn declarations_beside_bun_types(&self, _are_installed: bool) -> Vec<Vec<u8>> {
         Vec::new()
+    }
+
+    /// `None` if the program has no threads.
+    fn thread_facts(&self, _files: &Files<'_>) -> Option<ThreadFacts> {
+        None
     }
 
     fn declarations_in_place_of_bun_types(&self) -> Option<Vec<u8>> {

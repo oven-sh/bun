@@ -41,6 +41,8 @@ pub(crate) struct FileSink {
     pub(crate) done: Cell<bool>,
     /// From a write that is pending, or a native source that is piped in, until the writer closes.
     keep_alive_ref: Cell<Option<RefPtr<FileSink>>>,
+    /// `keep_alive_ref` is only held for what is buffered.
+    is_kept_until_flushed: Cell<bool>,
     /// `to_result` returned `Backpressure` to a ByteStream; drain callbacks resume it.
     pub(crate) source_pending_pull: Cell<bool>,
 
@@ -53,12 +55,12 @@ pub(crate) struct FileSink {
     run_pending_armed: Cell<bool>,
 
     /// While `assign_to_stream` (spawn stdin) or `pipe_stream` (`Bun.write`) pipes a stream in: the controller cell that holds the stream, `pipe_stream`'s done-promise and a JS failure value.
-    pipe: JsCell<streams::PipeCell>,
+    pipe: streams::PipeCell,
     /// A write or source failure that is not a JS value; a JS one lives on `pipe` and sets `stream_js_error`.
     stream_error: JsCell<Option<streams::StreamError>>,
     stream_js_error: Cell<bool>,
     /// `Bun.write` only: why a `flush()` lost its bytes. The source got it too, so an error of its own goes first.
-    flush_error: JsCell<Option<streams::StreamError>>,
+    flush_error: Cell<Option<streams::StreamError>>,
     /// Bytes accepted since `pipe_stream` (`written` counts buffered bytes again when flushed).
     pub(crate) stream_bytes: Cell<Option<u64>>,
     /// For the pump promise's reactions, which take it.
@@ -182,7 +184,7 @@ impl FileSink {
     pub(crate) fn on_attached_process_exit(&self, status: &SpawnStatus) {
         bun_core::scoped_log!(FileSink, "onAttachedProcessExit()");
         self.done.set(true);
-        if let Some(stream) = self.pipe.get().take_stream() {
+        if let Some(stream) = self.pipe.take_stream() {
             if let Some(global) = self.js_global() {
                 if !status.is_ok() {
                     let _entered = global.bun_vm().enter_event_loop_scope();
@@ -244,8 +246,14 @@ impl WriteHandler for FileSink {
             if let Some(vm) = self.js_vm() {
                 if !vm.is_inside_deferred_task_queue.get() {
                     AutoFlusher::register_deferred_microtask_with_type::<Self>(self, vm);
+                    // On Windows `inflight_write_ref` keeps the sink alive.
+                    if cfg!(not(windows)) && bun_jsc::js_threads::enabled() {
+                        self.keep_alive_until_flushed();
+                    }
                 }
             }
+        } else {
+            self.did_drain();
         }
 
         // if we are not done yet and has pending data we just wait so we do not runPending twice
@@ -315,7 +323,7 @@ impl WriteHandler for FileSink {
 
         self.abort_handle.leave();
         if self.js_global().is_some() {
-            if let Some(stream) = self.pipe.get().stream() {
+            if let Some(stream) = self.pipe.stream() {
                 stream.done();
             }
         }
@@ -355,7 +363,7 @@ impl FileSink {
 
     /// Microtask checkpoint owed for the JS a writer callback enters while a stream is piped in.
     fn completion_scope(&self) -> Option<bun_jsc::event_loop_handle::EnteredEventLoop> {
-        self.pipe.get().cell()?;
+        self.pipe.cell()?;
         Some(self.event_loop().entered())
     }
 
@@ -426,7 +434,7 @@ impl FileSink {
     }
 
     fn settle_stream_done(&self) {
-        let promise = self.pipe.get().take_done();
+        let promise = self.pipe.take_done();
         let Some(promise) = promise.as_promise() else {
             return;
         };
@@ -436,8 +444,7 @@ impl FileSink {
         };
         let error = match self.stream_error.replace(None) {
             Some(err) => Some(err.to_js(global)),
-            None => (self.pipe.get().error())
-                .or_else(|| Some(self.flush_error.replace(None)?.to_js(global))),
+            None => (self.pipe.error()).or_else(|| Some(self.flush_error.take()?.to_js(global))),
         };
         self.stream_js_error.set(false);
         let result = match error {
@@ -456,7 +463,7 @@ impl FileSink {
     }
 
     fn release_pipe_with(&self, detach: fn(JSValue, &JSGlobalObject) -> JsResult<()>) {
-        let pipe = self.pipe.replace(streams::PipeCell::default());
+        let pipe = self.pipe.take();
         pipe.clear_slots();
         let (Some(cell), Some(global)) = (pipe.cell(), self.js_global()) else {
             return;
@@ -473,7 +480,7 @@ impl FileSink {
         if self.has_stream_error() {
             return;
         }
-        self.pipe.get().set_error(error);
+        self.pipe.set_error(error);
         self.stream_js_error.set(true);
     }
 
@@ -482,7 +489,34 @@ impl FileSink {
         unsafe { RefPtr::init_ref(self.writer.owner().ptr().cast()) }
     }
 
+    /// Another thread's collection can take the wrapper between a write and the end of its turn.
+    #[inline(never)]
+    fn keep_alive_until_flushed(&self) {
+        if self.keep_alive_ref.is_none() {
+            self.keep_alive_until_eof();
+            self.is_kept_until_flushed.set(true);
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn on_auto_flush_with_threads(self: RefPtr<Self>) -> bool {
+        let is_registered = !self.end_unneeded_auto_flush() && self.on_auto_flush();
+        if !self.writer.has_pending_data() {
+            self.did_drain();
+        }
+        is_registered
+    }
+
+    /// Not left to the auto-flush, which never runs on a thread that only blocks.
+    fn did_drain(&self) {
+        if self.is_kept_until_flushed.get() {
+            self.is_kept_until_flushed.set(false);
+            self.keep_alive_ref.set(None);
+        }
+    }
+
     fn keep_alive_until_eof(&self) {
+        self.is_kept_until_flushed.set(false);
         if self.keep_alive_ref.is_none() {
             self.keep_alive_ref.set(Some(self.ref_guard()));
         }
@@ -529,7 +563,7 @@ impl FileSink {
         options: &Options,
         context: &bun_jsc::ScriptExecutionContext,
     ) -> sys::Result<()> {
-        if self.pipe.get().has_stream() {
+        if self.pipe.has_stream() {
             // Already started.
             return sys::Result::Ok(());
         }
@@ -777,6 +811,7 @@ impl FileSink {
         // 'beforeExit' listener then re-emits 'beforeExit').
         if had_buffered_data && !self.writer.has_pending_data() {
             self.update_ref(false);
+            self.did_drain();
         }
         let flushed = match rc {
             WriteResult::Done(written)
@@ -786,7 +821,7 @@ impl FileSink {
                 written as u64 // @truncate
             }
             WriteResult::Err(err) => {
-                if self.counting_stream_bytes() && self.flush_error.get().is_none() {
+                if self.counting_stream_bytes() && self.flush_error.is_none() {
                     self.flush_error
                         .set(Some(streams::StreamError::Error(err.clone())));
                 }
@@ -809,7 +844,7 @@ impl FileSink {
     /// `release_pipe` detaches it, so it only dies attached in the heap's last sweep.
     pub(crate) fn controller_finalize(self: RefPtr<Self>) {
         // The root is on the cell being destroyed: dropped here, `Drop` finds no cell to detach.
-        drop(self.pipe.replace(streams::PipeCell::default()));
+        drop(self.pipe.take());
         self.release_ref_stranded_by_shutdown();
         if self.js_vm().is_some_and(|vm| vm.is_shutting_down()) {
             // The pump promise's reactions never run.
@@ -946,7 +981,7 @@ impl FileSink {
         self.done.set(true);
         // The source stopped because a write failed (it cleared its sink first): nothing reads
         // the rest, so cancel it. A source that failed on its own is already done.
-        let stream = self.pipe.get().take_stream();
+        let stream = self.pipe.take_stream();
         if write_failed {
             if let (Some(stream), Some(global)) = (stream, self.js_global()) {
                 crate::dispatch::fold(stream.cancel(global));
@@ -1251,15 +1286,16 @@ impl FileSink {
             source: Cell::default(),
             done: Cell::new(false),
             keep_alive_ref: Cell::new(None),
+            is_kept_until_flushed: Cell::new(false),
             source_pending_pull: Cell::new(false),
             force_sync: Cell::new(false),
             fd: Cell::new(fd),
             auto_flusher: AutoFlusher::default(),
             run_pending_armed: Cell::new(false),
-            pipe: JsCell::new(streams::PipeCell::default()),
+            pipe: streams::PipeCell::default(),
             stream_error: JsCell::new(None),
             stream_js_error: Cell::new(false),
-            flush_error: JsCell::new(None),
+            flush_error: Cell::new(None),
             stream_bytes: Cell::new(None),
             pump_promise_ref: Cell::new(None),
             js_sink_ref: bun_jsc::strong::Optional::empty(),
@@ -1312,7 +1348,7 @@ impl FileSink {
 impl FileSink {
     /// The JS pump finished: flush what it wrote and end. Does not ref or unref.
     fn handle_resolve_stream(&self, global_this: &JSGlobalObject) {
-        if let Some(stream) = self.pipe.get().stream() {
+        if let Some(stream) = self.pipe.stream() {
             stream.done();
         }
 
@@ -1326,7 +1362,7 @@ impl FileSink {
     /// Does not ref or unref.
     fn handle_reject_stream(&self, global_this: &JSGlobalObject, err: JSValue) -> JsResult<()> {
         self.record_js_stream_error(err);
-        let aborted = match self.pipe.get().take_stream() {
+        let aborted = match self.pipe.take_stream() {
             Some(stream) => stream.abort(global_this),
             None => Ok(()),
         };
@@ -1374,12 +1410,11 @@ impl FileSink {
         done: JSValue,
         global_this: &JSGlobalObject,
     ) -> JSValue {
-        debug_assert!(self.pipe.get().cell().is_none());
+        debug_assert!(self.pipe.cell().is_none());
         // SAFETY: `FileSink::drop` detaches the controller stored in `pipe`.
         // The controller takes a ref for each call that runs script.
         let controller = unsafe { ReadableSinkController::create(global_this, self.as_non_null()) };
-        let pipe = streams::PipeCell::create(controller, stream.value(), done, global_this);
-        self.pipe.set(pipe);
+        self.pipe.set(controller, stream.value(), done, global_this);
         controller
     }
 
@@ -1403,7 +1438,7 @@ impl FileSink {
             readable_stream::NativeWireResult::Wired => {
                 // A synchronous source (FileReader over a regular file) may have run to the
                 // end inside `wire_native_sink`; the promise is settled then.
-                if self.pipe.get().has_done() && !self.done.get() {
+                if self.pipe.has_done() && !self.done.get() {
                     self.update_ref(true);
                     self.keep_alive_until_eof();
                 }

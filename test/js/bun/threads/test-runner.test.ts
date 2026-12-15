@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
 import { endOfCompiledTestRun } from "./compiled-test-run";
@@ -11,9 +11,36 @@ test.concurrent("the test runner waits for promises that other threads settle", 
     stderr: "pipe",
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-  expect(stderr).toContain(" 16 pass\n 0 fail\n");
+  expect(stderr).toContain(" 19 pass\n 0 fail\n");
   expect(exitCode).toBe(0);
 });
+
+async function expectOnlyItsTestToFail(callback: string) {
+  using dir = tempDir("threads-test-runner", {
+    "one.test.js": `
+      import { expect, test } from "bun:test";
+      const fail = () => expect(1).toBe(2), turn = () => new Promise(setImmediate);
+      test("first", ${callback});
+      test("innocent", turn);
+      test("last", ${callback});`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--useJSThreads"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect({ failures: stderr.match(/^\(fail\) \w+|Unhandled error/gm), exitCode }).toEqual({
+    failures: ["(fail) first", "(fail) last"],
+    exitCode: 1,
+  });
+}
+
+test.concurrent("a test fails if it drops the rejected promise that join() returns", () =>
+  expectOnlyItsTestToFail(`() => void new Thread(async () => fail(await turn())).join()`),
+);
 
 // Not concurrent: beside the compilations below, its eight busy threads take seconds to start.
 test("the coverage report is made while threads call functions for the first time", async () => {
@@ -187,6 +214,44 @@ const meet = `
   };
 `;
 
+describe("a thread that uses node:test is in the file that the main thread is in", () => {
+  const testFile = `
+    import { deepStrictEqual } from "node:assert";
+    import { assert, beforeEach, mock, test } from "node:test";
+    const api = (globalThis.api ??= { ofThread: () => "real", ofMain: () => "real" });
+    // The first use in a file drops the mocks of the one before.
+    new Thread(() => void mock.method(api, "ofThread", () => "mocked")).join();
+    const atStart = api.ofMain();
+    let hooks = 0;
+    beforeEach(() => void hooks++);
+    assert.register("custom", () => "registered");
+    mock.method(api, "ofMain", () => "mocked");
+    new Thread(() => void mock.fn()).join();
+    test("state", t => {
+      deepStrictEqual(
+        [atStart, api.ofThread(), api.ofMain(), hooks, t.assert.custom?.()],
+        ["real", "mocked", "mocked", 1, "registered"],
+      );
+    });`;
+  const files = { "a.test.js": testFile, "b.test.js": testFile };
+
+  test.concurrent("from source", async () => {
+    using dir = tempDir("threads-test-runner", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--useJSThreads"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(" 2 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test("in a compiled run", () => expectCompiledRunToPass(files), 120_000);
+});
+
 async function expectCompiledRunToPass(files: Record<string, string>, env = {}) {
   using dir = tempDir("threads-test-runner", files);
   await using proc = Bun.spawn({
@@ -317,4 +382,30 @@ test.concurrent(
     return expectCompiledRunToPass(files, { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" });
   },
   120_000,
+);
+
+test.concurrent.each(
+  Object.entries({
+    "an exception": `() => void new Thread(() => setImmediate(fail)).join()`,
+    "a rejection": `() => new Thread(() => void Promise.resolve().then(fail)).join()`,
+    "a number": `() => void new Thread(() => setImmediate(() => { throw 1; })).join()`,
+    "before a collection": `() => { new Thread(() => void setImmediate(fail)).join(); Bun.gc(true); }`,
+    "after an await": `async () => { await turn(); new Thread(() => setImmediate(fail)).join(); }`,
+    "before done()": `done => void setImmediate(() => { new Thread(() => setImmediate(fail)).join(); done(); })`,
+    "with asyncJoin()": `() => { const thread = new Thread(() => setImmediate(fail)); thread.join(); return thread.asyncJoin(); }`,
+  }),
+)("an uncaught error of a thread fails the test that has joined it: %s", (_, callback) =>
+  expectOnlyItsTestToFail(callback),
+);
+
+test.concurrent.each([
+  `fetch: fail`,
+  `fetch: fail, development: true`,
+  `routes: { "/": () => turn().then(fail) }`,
+  `fetch: fail, error: fail`,
+])("an error of a thread's server fails the test: %s", options =>
+  expectOnlyItsTestToFail(`() => new Thread(async () => {
+    using server = Bun.serve({ port: 0, development: false, ${options} });
+    await (await fetch(server.url)).text();
+  }).join()`),
 );

@@ -195,6 +195,15 @@ function applyHandlers(handlers, emitter, args) {
 }
 
 function addCatch(emitter, promise, type, args) {
+  if (USES_THREADS && require("internal/threads").isEventOfOwnStream(emitter, args[0])) {
+    promise.then(
+      undefined,
+      require("internal/threads").onThisThread(err =>
+        process.nextTick(emitUnhandledRejectionOrErr, emitter, err, type, args),
+      ),
+    );
+    return;
+  }
   promise.then(undefined, function (err) {
     // The callback is called with nextTick to avoid a follow-up rejection from this promise.
     process.nextTick(emitUnhandledRejectionOrErr, emitter, err, type, args);
@@ -646,18 +655,21 @@ async function once(emitter, type, options = kEmptyObject) {
     throw $makeAbortError(undefined, { cause: signal?.reason });
   }
   const promise = $newPromise();
+  const wait = USES_THREADS ? new (require("internal/shared_events").Wait)() : undefined!;
   const errorListener = err => {
+    if (USES_THREADS) wait.end();
     emitter.removeListener(type, resolver);
-    if (signal != null) {
+    if (!USES_THREADS && signal != null) {
       eventTargetAgnosticRemoveListener(signal, "abort", abortListener);
     }
     $rejectPromiseWithFirstResolvingFunctionCallCheck(promise, err);
   };
   const resolver = (...args) => {
+    if (USES_THREADS) wait.end();
     if (typeof emitter.removeListener === "function") {
       emitter.removeListener("error", errorListener);
     }
-    if (signal != null) {
+    if (!USES_THREADS && signal != null) {
       eventTargetAgnosticRemoveListener(signal, "abort", abortListener);
     }
     $resolvePromiseWithFirstResolvingFunctionCallCheck(promise, args);
@@ -668,6 +680,10 @@ async function once(emitter, type, options = kEmptyObject) {
     // EventTarget does not have `error` event semantics like Node
     // EventEmitters, we listen to `error` events only on EventEmitters.
     emitter.once("error", errorListener);
+    // Another thread can have emitted the event before that.
+    if (USES_THREADS && wait.isOver && typeof emitter.removeListener === "function") {
+      emitter.removeListener("error", errorListener);
+    }
   }
   function abortListener() {
     eventTargetAgnosticRemoveListener(emitter, type, resolver);
@@ -676,6 +692,9 @@ async function once(emitter, type, options = kEmptyObject) {
   }
   if (signal != null) {
     eventTargetAgnosticAddListener(signal, "abort", abortListener, opts);
+    if (USES_THREADS) {
+      wait.didListenToSignal(() => eventTargetAgnosticRemoveListener(signal, "abort", abortListener));
+    }
   }
 
   return promise;
@@ -796,7 +815,15 @@ function on(emitter, event, options = kEmptyObject) {
     }
   }
 
-  const abortListenerDisposable = signal ? addAbortListener(signal, abortListener) : null;
+  const abortListenerDisposable = !USES_THREADS && signal ? addAbortListener(signal, abortListener) : null;
+  if (USES_THREADS) {
+    if (signal) {
+      const disposable = addAbortListener(signal, abortListener);
+      sharedQueue.didListenToSignal(() => disposable[Symbol.dispose]());
+    }
+    // Another thread can have closed it before all of these were there.
+    if (sharedQueue.hasEnded()) removeAll();
+  }
 
   return iterator;
 
@@ -825,12 +852,18 @@ function on(emitter, event, options = kEmptyObject) {
   }
 
   function closeHandler() {
+    if (USES_THREADS) {
+      const doneResult = createIterResult(undefined, true);
+      sharedQueue.end();
+      removeAll();
+      sharedQueue.close(doneResult);
+      return Promise.$resolve(doneResult);
+    }
     abortListenerDisposable?.[Symbol.dispose]();
     removeAll();
     finished = true;
     paused = false;
     const doneResult = createIterResult(undefined, true);
-    if (USES_THREADS) sharedQueue.close(doneResult);
     while (!unconsumedPromises.isEmpty()) {
       unconsumedPromises.shift().resolve(doneResult);
     }
@@ -850,7 +883,10 @@ function listenersController() {
     },
     removeAll() {
       while (listeners.length > 0) {
-        const [emitter, event, handler, flags] = listeners.pop()!;
+        const last = listeners.pop()!;
+        // Two threads can do this at the same time.
+        if (USES_THREADS && last === undefined) return;
+        const [emitter, event, handler, flags] = last;
         eventTargetAgnosticRemoveListener(emitter, event, handler, flags);
       }
     },

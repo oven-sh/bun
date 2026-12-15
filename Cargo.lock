@@ -720,7 +720,6 @@ name = "bun_glob"
 version = "0.0.0"
 dependencies = [
  "bstr",
- "bun_alloc",
  "bun_collections",
  "bun_core",
  "bun_paths",
@@ -1029,7 +1028,6 @@ dependencies = [
  "bun_highway",
  "bun_options_types",
  "bun_paths",
- "bun_ptr",
  "bun_react_compiler",
  "bun_sort",
  "bun_sys",
@@ -1620,7 +1618,6 @@ dependencies = [
  "bun_threading",
  "bun_url",
  "bun_watcher",
- "bun_wyhash",
  "bun_zstd",
  "const_format",
  "enumset",
@@ -1956,7 +1953,6 @@ dependencies = [
  "bun_opaque",
  "bun_parsers",
  "bun_paths",
- "bun_ptr",
  "bun_semver",
  "bun_sort",
  "bun_sys",

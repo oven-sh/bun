@@ -319,6 +319,9 @@ class Module {
     let { identifier } = options;
     if (identifier !== undefined) {
       validateString(identifier, "options.identifier");
+    } else if (USES_THREADS && context === undefined) {
+      const id = require("internal/threads").exclusively(() => globalModuleId++);
+      identifier = `${defaultModuleName}(${id})`;
     } else if (context === undefined) {
       identifier = `${defaultModuleName}(${globalModuleId++})`;
     } else if (context[kPerContextModuleId] !== undefined) {
@@ -562,24 +565,29 @@ class SourceTextModule extends Module {
         assert: attributes,
       });
 
-      const modulePromise = PromisePrototypeThen.$call(PromiseResolve(linkerResult), async (mod: unknown) => {
-        if (!isModule(mod)) {
-          throw $ERR_VM_MODULE_NOT_MODULE();
-        }
-        if (mod.context !== this.context) {
-          throw $ERR_VM_MODULE_DIFFERENT_CONTEXT();
-        }
-        if (mod.status === "errored") {
-          throw $ERR_VM_MODULE_LINK_FAILURE(
-            `request for '${specifier}' resolved to an errored mod`,
-            mod.error as Error,
-          );
-        }
-        if (mod.status === "unlinked") {
-          await mod[kLink](linker);
-        }
-        return mod[kNative];
-      });
+      const modulePromise = PromisePrototypeThen.$call(
+        PromiseResolve(
+          USES_THREADS ? require("internal/threads").here(linkerResult, (_, isFulfilled) => isFulfilled) : linkerResult,
+        ),
+        async (mod: unknown) => {
+          if (!isModule(mod)) {
+            throw $ERR_VM_MODULE_NOT_MODULE();
+          }
+          if (mod.context !== this.context) {
+            throw $ERR_VM_MODULE_DIFFERENT_CONTEXT();
+          }
+          if (mod.status === "errored") {
+            throw $ERR_VM_MODULE_LINK_FAILURE(
+              `request for '${specifier}' resolved to an errored mod`,
+              mod.error as Error,
+            );
+          }
+          if (mod.status === "unlinked") {
+            await mod[kLink](linker);
+          }
+          return mod[kNative];
+        },
+      );
       modulePromises[idx] = modulePromise;
       specifiers[idx] = specifier;
     }
@@ -757,13 +765,24 @@ function importModuleDynamicallyWrap(this: unknown, importModuleDynamically: Imp
   ) => {
     // JSC has no source-phase imports, so every dynamic import is an
     // evaluation-phase request (Node passes the phase name as 4th argument).
-    const m: unknown = await importModuleDynamically.$call(
-      this,
-      specifier,
-      referrer,
-      attributes,
-      phase ?? "evaluation",
-    );
+    const m: unknown = await (USES_THREADS
+      ? require("internal/threads").here(
+          importModuleDynamically.$call(this, specifier, referrer, attributes, phase ?? "evaluation"),
+          (m, isFulfilled) => {
+            try {
+              return (
+                isFulfilled &&
+                !isModuleNamespaceObject(m) &&
+                isModule(m) &&
+                require("internal/threads").isOfAnotherThread(m[kNative])
+              );
+            } catch {
+              // The same test throws below.
+              return false;
+            }
+          },
+        )
+      : importModuleDynamically.$call(this, specifier, referrer, attributes, phase ?? "evaluation"));
     if (isModuleNamespaceObject(m)) {
       return m;
     }

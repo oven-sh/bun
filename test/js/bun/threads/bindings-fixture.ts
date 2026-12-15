@@ -4,6 +4,7 @@ import { Database } from "bun:sqlite";
 import { mock, vi } from "bun:test";
 import assert from "node:assert/strict";
 import { createCipheriv, createHash, createHmac } from "node:crypto";
+import { subscribe } from "node:diagnostics_channel";
 import { openSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
@@ -343,6 +344,19 @@ const cases: Record<string, () => unknown> = {
     );
   },
 
+  "a mock is constructed while its records are emptied"() {
+    const Class: any = mock(class {} as any);
+    const { contexts, instances } = Class.mock;
+    const state = { isDone: false };
+    race(thread => {
+      if (thread) while (!state.isDone) contexts.length = instances.length = 0;
+      else for (let step = 0; step < 100 * STEPS; step++) new Class();
+      state.isDone = true;
+    });
+    contexts.length = instances.length = 0;
+    assert.deepEqual([Object.keys(contexts), Object.keys(instances)], [[], []]);
+  },
+
   "the prototype of a mock is made once"() {
     const mocks = Array.from({ length: 3 * STEPS }, () => mock(function () {}));
     agreeOnFirstReads(mocks, it => Object.getOwnPropertyDescriptors(it).prototype.value);
@@ -478,6 +492,18 @@ const cases: Record<string, () => unknown> = {
     }
   },
 
+  "restricted objects are not read as options elsewhere"() {
+    const literal = { type: "a/b", fatal: true };
+    for (const options of [JSON.parse(JSON.stringify(literal)), Object.assign(Object.create(null), literal), literal]) {
+      const reads = [() => Bun.file("a", options).type, () => new TextDecoder("utf-8", options).fatal];
+      const readAll = () => reads.map(read => read());
+      assert.deepEqual(new Thread(readAll).join(), ["a/b", true]);
+      Thread.restrict(options);
+      refusedElsewhere(...reads);
+      assert.deepEqual(readAll(), ["a/b", true]);
+    }
+  },
+
   async "streams belong to their thread"() {
     let controller!: ReadableStreamDefaultController;
     const readable = new ReadableStream({ start: it => void (controller = it) });
@@ -598,9 +624,50 @@ const cases: Record<string, () => unknown> = {
     assert.equal(settings(), before);
   },
 
+  async "the status of a vm.Module is read on another thread"() {
+    async function linked(source: string) {
+      const module = new vm.SourceTextModule(source);
+      await module.link(() => module);
+      return module;
+    }
+    for (const [source, status] of Object.entries({ "await 0": "evaluated", "await 0; throw 7": "errored" })) {
+      const module = await linked(source);
+      await module.evaluate().catch(() => {});
+      assert.deepEqual([new Thread(() => module.status).join(), module.status], [status, status]);
+    }
+
+    const watched: { module?: vm.Module } = { module: await linked("") };
+    const reader = new Thread(() => {
+      for (let module; (module = Atomics.load(watched, "module"));) assert.notEqual(module.status, "evaluated");
+    });
+    try {
+      for (let step = 0; step < 5 * STEPS; step++) {
+        const module = await linked("await 0; throw 7");
+        Atomics.store(watched, "module", module);
+        module.evaluate().catch(() => {});
+        while (module.status === "evaluating") await 0;
+        assert.equal(module.error, 7);
+      }
+    } finally {
+      Atomics.store(watched, "module", undefined);
+      reader.join();
+    }
+  },
+
   "the console of a node:vm context"() {
     const context = vm.createContext({});
     race(() => vm.runInContext("console.log(1), console.count()", context));
+  },
+
+  async "threads run a vm.Script that imports with the default loader"() {
+    const importModuleDynamically = vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER;
+    const script = new vm.Script(`import("node:path")`, { filename: resolve("script.js"), importModuleDynamically });
+    const run = async () => (await script.runInNewContext()).resolve;
+    const imports = race(run);
+    // From source, this is called inside of the main thread's import().
+    subscribe("tracing:module.import:start", () => void (Thread.current.id || imports.push(...race(run))));
+    assert.equal(await run(), resolve);
+    assert.deepEqual([...new Set(await Promise.all(imports))], [resolve]);
   },
 
   "node:vm"() {

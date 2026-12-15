@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { locksEnvironment } from "../../../aot/hardened";
 import { withoutCoreDump } from "../../../aot/harness/without-core-dump";
 import { generateRaces, kindNames } from "./race-generator.mjs";
+import { expectCompiledRaceToPrint } from "./schedules";
 
 const run = (...cmd: string[]) => runWith({}, ...cmd);
 
@@ -47,6 +48,81 @@ test("random operations race", async () => {
   expect(lastRound).toMatch(/^seed 24,.*(\n {4}.*)+\n$/);
   expect(exitCode).toBe(0);
 }, 120_000);
+
+// A program of its own for each: any other promise that threads share would make all the stubs for promises lock.
+test.concurrent.each([
+  ["then()", `promise.then(() => void ran++)`],
+  ["await", `(async () => { await promise; ran++; })()`],
+])(
+  "%s races with a thread that returns the promise",
+  async (_, react) => {
+    const result = await compileAndRun(`
+      const started = new Int32Array(1), deadline = performance.now() + 1000;
+      let added = 0, ran = 0;
+      for (let round = 1; round <= 20000 && performance.now() < deadline; round++) {
+        const { promise, resolve } = Promise.withResolvers();
+        const thread = new Thread(() => { Atomics.store(started, 0, round); return promise; });
+        while (Atomics.load(started, 0) !== round);
+        for (let i = round % 300; i--; ) Atomics.load(started, 0);
+        for (let i = 0; i < 20; i++, added++) ${react};
+        resolve();
+        await thread.join();
+      }
+      console.log(added - ran, "lost");`);
+    expect(result).toEqual({ stdout: "0 lost\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test("the main thread races with the report of a rejection, if a joined thread made the promise", async () => {
+  const result = await compileAndRun(`
+    const { reject } = new Thread(() => Promise.withResolvers()).join();
+    const arrived = new Int32Array(1), count = 100000;
+    function main() {
+      const list = [];
+      const meet = total => { Atomics.add(arrived, 0, 1); while (Atomics.load(arrived, 0) < total); };
+      const fill = () => { meet(2); for (let i = 0; i < count; i++) list.push(i); meet(4); };
+      reject({ get message() { if (!Atomics.load(arrived, 0)) fill(); return 2 * count - list.length + " lost"; } });
+      const poll = () => (Atomics.load(arrived, 0) ? fill() : setImmediate(poll));
+      poll();
+    }
+    main();`);
+  expect(result).toMatchObject({ stderr: expect.stringContaining("error: 0 lost"), exitCode: 1 });
+}, 120_000);
+
+test.each([
+  ["the main thread", "join()"],
+  ["another thread", "handOver(join)"],
+])(
+  "a late handler changes the reason of a joined promise while %s reports it",
+  async (_, promise) => {
+    const { stderr, exitCode } = await compileAndRun(`
+    const isPrinting = new Int32Array(1);
+    function handOver(make) {
+      const box = { made: null };
+      new Thread(() => void Atomics.store(box, "made", make()));
+      while (!Atomics.load(box, "made"));
+      return box.made;
+    }
+    const join = () => new Thread(() => {
+      const queue = [], rows = {};
+      for (let i = 0; i < 40; i++) queue.push("s");
+      for (let i = 0; i < 2000; i++) rows[i] = queue;
+      return Promise.reject({ get message() { Atomics.store(isPrinting, 0, 1); return "late"; }, queue, rows });
+    }).join();
+    const promise = ${promise};
+    function churn({ queue }) {
+      for (const end = performance.now() + 500; performance.now() < end; ) {
+        for (let i = 0; i < 38; i++) queue.shift();
+        for (let i = 0; i < 38; i++) queue.push("s");
+      }
+    }
+    const poll = () => (Atomics.load(isPrinting, 0) ? promise.catch(churn) : setImmediate(poll));
+    poll();`);
+    expect({ isReported: stderr.includes("error: late"), exitCode }).toEqual({ isReported: true, exitCode: 1 });
+  },
+  120_000,
+);
 
 describe("rare paths of owners and bursts", () => {
   const printing = (line: string) => ({ stdout: line + "\n", stderr: "", exitCode: 0, signalCode: null });
@@ -487,6 +563,71 @@ test.concurrent.each(["Map", "Set"])(
   },
   120_000,
 );
+
+test("evaluated text looks for a private name while another thread adds properties", async () => {
+  const text = `
+    const hide = new WeakRef([value => value]).deref()[process.argv.length ? 0 : "x"];
+    const make = hide(() => class { #x = 1; static evaluate(text) { return eval(text); } x() { return this.#x; } });
+    const A = make(), B = make(), has = A.evaluate(hide("object => #x in object"));
+    // Only then can a private name lie among the other properties.
+    globalThis.kept = new (class extends Map { #y = 1; y() { return this.#y; } })();
+    const box = { object: new B() }, end = Date.now() + 1000;
+    const readers = [0, 1, 2].map(() => new Thread(() => {
+      while (Date.now() < end) if (has(box.object)) return true;
+      return false;
+    }));
+    for (let n = 0; Date.now() < end; box.object = new B())
+      for (let i = 0; i < 3000; i++) Object.defineProperty(box.object, "k" + n++, { value: i });
+    console.log(has(new A()), readers.some(reader => reader.join()));
+  `;
+  expect(await compileAndRun(text, [], [])).toEqual({ stdout: "true false\n", stderr: "", exitCode: 0 });
+}, 120_000);
+
+test("a var in the compiled text of an eval keeps what another thread assigns", async () => {
+  const text = `
+    const arrivals = new Int32Array(new SharedArrayBuffer(4)), rounds = 500;
+    function meet(place) {
+      Atomics.add(arrivals, 0, 1);
+      Atomics.notify(arrivals, 0);
+      for (let seen; (seen = Atomics.load(arrivals, 0)) < 2 * place; ) Atomics.wait(arrivals, 0, seen);
+    }
+    const thread = new Thread(() => {
+      for (let round = 0; round < rounds; round++) {
+        meet(2 * round + 1);
+        (0, eval)("var declared");
+        meet(2 * round + 2);
+      }
+    });
+    let lost = 0;
+    for (let round = 0; round < rounds; round++) {
+      meet(2 * round + 1);
+      globalThis.declared = round;
+      meet(2 * round + 2);
+      if (globalThis.declared !== round) lost++;
+      delete globalThis.declared;
+    }
+    thread.join();
+    console.log(lost);
+    module.exports = {}; // In an ES module the text is interpreted.
+  `;
+  const env = { BUN_JSC_sleepAroundThreadLocks: "16" };
+  expect(await compileAndRun(text, [], [], env)).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+}, 120_000);
+
+test("a thread applies a function to a view whose shape has transitions of another thread", async () => {
+  const text = `
+    function make(key) {
+      const view = new Int32Array(2);
+      view.toString = 1;
+      if (key) view[key] = 1;
+      return view;
+    }
+    globalThis.kept = [make("x"), make("y")];
+    const lengths = () => [make(), [1], { length: 0 }].map(list => Array.of.apply(Array, list).length);
+    console.log(new Thread(lengths).join().join());
+  `;
+  expect(await compileAndRun(text)).toEqual({ stdout: "2,1,0\n", stderr: "", exitCode: 0 });
+}, 120_000);
 
 // A class is made once, and a thread that comes early waits for it. So the others aim at the end, going by how long the class before took.
 test("a built-in that another thread is making refuses changes", async () => {
@@ -1434,6 +1575,66 @@ test("a row that is only read becomes a prototype while a loop caches its places
     console.log(reader.join(), heir.p);
   `;
   expect(await compileAndRun(text)).toEqual({ stdout: "0 2\n", stderr: "", exitCode: 0 });
+}, 120_000);
+
+// With a store under a name out of a table, such a key is looked for in Object.prototype, which only a context can change.
+test("a function is used as a key while another thread changes Object.prototype", async () => {
+  const text = `
+    import { runInNewContext } from "node:vm";
+    const names = { a: "x", b: "y" };
+    class Point { x = 0; y = 0; set(key, value) { this[names[key]] = value; } }
+    new Point().set(process.argv[9] ?? "a", 1);
+    const [read, change] = runInNewContext(\`
+      const key = Object.assign(() => {}, { toString: () => "key" }), holder = { key: 1 };
+      [() => holder[key], round => {
+        for (let i = 0; i < 300; i++) Object.prototype["p" + round + i] = i;
+        for (let i = 0; i < 300; i++) delete Object.prototype["p" + round + i];
+      }]\`);
+    const end = Date.now() + 500;
+    const readers = [1, 2, 3].map(() => new Thread(() => {
+      let wrong = 0;
+      do wrong += read() !== 1; while (Date.now() < end);
+      return wrong;
+    }));
+    for (let round = 0; Date.now() < end; round++) change(round);
+    console.log(readers.map(reader => reader.join()).join());
+  `;
+  await expectCompiledRaceToPrint({ "main.mjs": text }, "0,0,0\n");
+}, 120_000);
+
+test("no next() is lost beside a step of an untracked async generator from before the first thread", async () => {
+  const text = `
+    const count = ${isDebug || isASAN ? 500 : 10_000};
+    const arrived = new Int32Array(count), answers = new Int32Array(2), gates = [], generators = [];
+    async function* later(gate) { await gate; yield 1; yield 2; }
+    /** @param {AsyncGenerator<number>} generator */
+    async function consume(generator) {
+      const { value } = await generator.next();
+      Atomics.add(answers, 0, +(value === 1));
+    }
+    for (let i = 0; i < count; i++) {
+      generators.push(later(new Promise(resolve => void gates.push(resolve))));
+      consume(new CustomEvent("", { detail: generators[i] }).detail);
+    }
+    async function inStep(act) {
+      for (let i = 0; i < count; i++) {
+        Atomics.add(arrived, i, 1);
+        for (let spins = 0; spins < 20000 && Atomics.load(arrived, i) < 2; spins++);
+        act(i);
+        for (let jobs = 0; jobs < 4; jobs++) await null;
+      }
+    }
+    const threads = [
+      new Thread(inStep, i => gates[i]()),
+      new Thread(inStep, i => {
+        for (let delay = (i * 7) & 4095; delay--; ) Atomics.load(arrived, i);
+        generators[i].next().then(({ value }) => Atomics.add(answers, 1, +(value === 2)));
+      }),
+    ];
+    for (const thread of threads) thread.join();
+    console.log(count - answers[0], count - answers[1]);
+  `;
+  expect(await compileAndRun(text)).toEqual({ stdout: "0 0\n", stderr: "", exitCode: 0 });
 }, 120_000);
 
 test("Threads of a node:vm context that share a VM each have their own RegExp.$1", async () => {

@@ -1,5 +1,6 @@
 // Run with --useJSThreads, or compiled: `natives-fixture.js <name of a case>`.
 import assert from "node:assert";
+import { EventEmitter, addAbortListener, once } from "node:events";
 import { SourceMap } from "node:module";
 import { BlockList, SocketAddress } from "node:net";
 import { createHistogram } from "node:perf_hooks";
@@ -20,7 +21,7 @@ function together(fn) {
       onThread(() => {
         Atomics.add(gate, "arrived", 1);
         Atomics.notify(gate, "arrived");
-        for (let seen; (seen = Atomics.load(gate, "arrived")) < THREADS; ) Atomics.wait(gate, "arrived", seen);
+        for (let seen; (seen = Atomics.load(gate, "arrived")) < THREADS;) Atomics.wait(gate, "arrived", seen);
         return fn(thread);
       }),
     ),
@@ -31,6 +32,12 @@ const repeatedly = fn =>
   together(async thread => {
     for (let step = 0; step < STEPS; step++) await fn(thread, step);
   });
+
+function countSignals() {
+  // The first collection lets go of what a dead signal has kept.
+  for (let i = 0; i < 3; i++) Bun.gc(true);
+  return require("bun:jsc").heapStats().objectTypeCounts.AbortSignal ?? 0;
+}
 
 /** `await latch.opened()` goes on on the thread that has called it. */
 function latch() {
@@ -86,6 +93,81 @@ const cases = {
       assert.throws(() => new Response(image), refusal("Image"));
       await assert.rejects(async () => fetch(server.url, { session }), refusal("FetchSession"));
     });
+  },
+
+  async "a Request or Response of another thread does not pass for something else"() {
+    const request = new Request("http://a/", { method: "POST", body: streamOf("a") });
+    const response = new Response("denied", { status: 403 });
+    assert(response.body);
+    const shared = new Request("http://a/");
+    await onThread(async () => {
+      const options = { port: 0, fetch: () => new Response() };
+      using server = Bun.serve(options);
+      for (const route of [{ GET: response, POST: options.fetch }, response]) {
+        assert.throws(() => Bun.serve({ ...options, routes: { "/": route } }).stop(), refusal("Response"));
+        assert.throws(() => server.reload({ ...options, routes: { "/": route } }), refusal("Response"));
+      }
+      assert.throws(() => Bun.spawn([process.execPath], { stdin: request }), refusal("Request"));
+      assert.throws(() => Bun.spawn([process.execPath], { stdin: response }), refusal("Response"));
+      assert.throws(() => new HTMLRewriter().transform(response), refusal("Response"));
+      assert.throws(() => new HTMLRewriter().transform(shared), { message: "Expected Response or Body" });
+    });
+    same(shared.bodyUsed, false);
+  },
+
+  async "a server and WebAssembly say that a Request or Response is of another thread"() {
+    const request = new Request("http://a/", { method: "POST", body: streamOf("a") });
+    const response = new Response(streamOf("a"));
+    await onThread(async () => {
+      using server = Bun.serve({ port: 0, fetch: () => new Response(), websocket: { message() {} } });
+      assert.throws(() => server.upgrade(request), refusal("Request"));
+      assert.throws(() => server.timeout(request, 1), refusal("Request"));
+      await assert.rejects(server.fetch(request), refusal("Request"));
+      await assert.rejects(WebAssembly.compileStreaming(response), refusal("Response"));
+      assert.throws(() => server.upgrade(response), { message: "upgrade requires a Request object" });
+      await assert.rejects(WebAssembly.compileStreaming(request), { code: "ERR_INVALID_ARG_TYPE" });
+    });
+  },
+
+  async "threads serve one table of routes"() {
+    await Bun.write("denied.html", "file");
+    const denied = body => new Response(body, { status: 403, headers: { a: "b" } });
+    const routes = {
+      "/text": { GET: denied("tëxt"), POST: () => new Response() },
+      "/bytes": { GET: denied(Buffer.from("bytes")) },
+      "/file": { GET: denied(Bun.file("denied.html")) },
+      "/empty": { GET: denied(null) },
+      "/json": { GET: Response.json(1, { status: 403 }) },
+    };
+    const plain = Object.fromEntries(Object.entries(routes).map(([path, { GET }]) => [path, GET]));
+    async function serve(routes) {
+      using server = Bun.serve({ port: 0, routes, fetch: () => new Response("fallback") });
+      const ask = async path => {
+        const it = await fetch(new URL(path, server.url));
+        return [it.status, it.headers.get("a"), it.headers.get("content-type"), await it.text()];
+      };
+      same(await Promise.all(Object.keys(routes).map(ask)), [
+        [403, "b", "text/plain;charset=utf-8", "tëxt"],
+        [403, "b", null, "bytes"],
+        [403, "b", "text/html;charset=utf-8", "file"],
+        [403, "b", null, ""],
+        [403, null, "application/json;charset=utf-8", "1"],
+      ]);
+    }
+    for (const table of [routes, plain]) {
+      await together(() => serve(table));
+      await serve(table);
+    }
+    same(await onThread(() => plain["/text"].text()), "tëxt");
+    await assert.rejects(serve(plain), { message: "Response body has already been used" });
+
+    // A copy of the text for each route would be 400 MB.
+    const large = new Response(Buffer.alloc(2 << 20, "a").toString());
+    const many = Object.fromEntries(Array.from({ length: 200 }, (_, id) => ["/" + id, large]));
+    const before = process.memoryUsage.rss();
+    using _ = Bun.serve({ port: 0, routes: many });
+    assert(process.memoryUsage.rss() - before < Number(process.env.MAX_GROWTH_MB ?? 100) << 20);
+    same(large.headers.get("content-type"), "text/plain;charset=utf-8");
   },
 
   async "any thread can print any instance"() {
@@ -313,6 +395,56 @@ const cases = {
     same(await read(await onThread(() => fetch(url))), [200, "OK", url, "b", [1]]);
   },
 
+  async "any thread can read an Event"() {
+    const event = new MessageEvent("a", { cancelable: true });
+    const read = () => [event.cancelBubble, event.returnValue, event.ports, Object.isFrozen(event.ports)];
+    const lists = await together(() => {
+      assert.throws(() => (event.cancelBubble = true), refusal("MessageEvent"));
+      assert.throws(() => (event.returnValue = false), refusal("MessageEvent"));
+      same(read(), [false, true, [], true]);
+      return event.ports;
+    });
+    same(new Set([...lists, event.ports]).size, 1);
+    event.cancelBubble = true;
+    event.returnValue = false;
+    same(await onThread(read), [true, false, [], true]);
+
+    const { port1 } = new MessageChannel();
+    using _ = { [Symbol.dispose]: () => port1.close() };
+    const init = ports => event.initMessageEvent("a", false, false, null, "", "", null, ports);
+    for (const other of [[port1], []]) {
+      init([port1]);
+      const state = { readers: THREADS };
+      const readers = together(() => {
+        try {
+          for (let step = 0; step < STEPS * 100; step++) assert(event.ports.length >= other.length);
+        } finally {
+          Atomics.sub(state, "readers", 1);
+        }
+      });
+      while (Atomics.load(state, "readers") > 0) {
+        init(other);
+        init([port1]);
+        assert.strictEqual(event.ports[0], port1);
+      }
+      await readers;
+    }
+  },
+
+  async "any thread can read the referrer of a Request"() {
+    const headers = { referrer: "http://b/" };
+    for (const join of ["join", "asyncJoin"]) {
+      using server = Bun.serve({ port: 0, fetch: it => new Thread(() => new Response(it.referrer))[join]() });
+      same(await (await fetch(server.url, { headers })).text(), "http://b/");
+    }
+
+    const requests = Array.from({ length: STEPS }, () => new Request("http://a/", { headers }));
+    await repeatedly((thread, step) => {
+      if (step % THREADS === thread) same(requests[step].body, null);
+      same(requests[step].referrer, "http://b/");
+    });
+  },
+
   async "a signal is aborted once, for all threads"() {
     const controllers = Array.from({ length: STEPS }, () => new AbortController());
     const heard = Promise.all(controllers.map(it => new Promise(resolve => (it.signal.onabort = resolve))));
@@ -329,6 +461,252 @@ const cases = {
     );
     const expected = (await heard).map(event => event.target.reason);
     for (const ofThread of reasons) same(ofThread, expected);
+  },
+
+  async "what is given a signal that another thread has aborted does not begin"() {
+    using server = Bun.serve({ port: 0, fetch: () => new Response("response") });
+    const copy = signal => {
+      const stream = new ReadableStream({ pull: controller => (controller.enqueue("chunk"), controller.close()) });
+      return stream.pipeTo(new WritableStream(), { signal });
+    };
+    const follow = async controller => {
+      const { signal } = controller;
+      // This thread follows the signal from here on.
+      await copy(signal);
+      const request = new Request(server.url, { signal });
+      new Thread(() => controller.abort("reason")).join();
+      // No task has run here since.
+      const target = new EventTarget();
+      target.addEventListener("event", assert.fail, { signal });
+      target.dispatchEvent(new Event("event"));
+      const through = new Response("text").body.pipeThrough(new TransformStream(), { signal });
+      assert.strictEqual(AbortSignal.any([signal]).aborted, true);
+      const results = await Promise.allSettled([copy(signal), through.getReader().read(), fetch(request)]);
+      assert.deepStrictEqual(results, Array(3).fill({ status: "rejected", reason: "reason" }));
+    };
+    await follow(new AbortController());
+    await onThread(() => follow(new AbortController()));
+    const ofMainThread = new AbortController();
+    await onThread(() => follow(ofMainThread));
+    await follow(await onThread(() => new AbortController()));
+  },
+
+  async "a thread hears of an abort that came between its check and its first listener"() {
+    const { get } = Object.getOwnPropertyDescriptor(AbortSignal.prototype, "aborted");
+    const listen = signal => new Promise(resolve => signal.addEventListener("abort", resolve));
+    const waits = {
+      addEventListener: signal => signal.aborted || listen(signal),
+      onabort: signal => signal.aborted || new Promise(resolve => (signal.onabort = resolve)),
+      once: signal => once(new EventEmitter(), "never", { signal }).catch(() => {}),
+      sleep: signal => sleep(1e9, null, { signal }).catch(() => {}),
+      addAbortListener: signal => new Promise(resolve => addAbortListener(signal, resolve)),
+      "a microtask in between": async signal => signal.aborted || (await null, listen(signal)),
+    };
+    const isLost = Symbol();
+    const unlessLost = promise => Promise.race([promise, sleep(2000, isLost, { ref: false })]);
+    const check = async create => {
+      for (const [name, wait] of Object.entries(waits)) {
+        const controller = create();
+        Object.defineProperty(controller.signal, "aborted", {
+          get() {
+            const aborted = get.call(this);
+            if (!aborted) new Thread(() => controller.abort()).join();
+            return aborted;
+          },
+        });
+        same([name, (await unlessLost(wait(controller.signal))) === isLost], [name, false]);
+      }
+      for (const ask of [signal => signal.reason, signal => signal.throwIfAborted()]) {
+        const controller = create();
+        same(ask(controller.signal), undefined);
+        new Thread(() => controller.abort()).join();
+        same([String(ask), (await unlessLost(listen(controller.signal))) === isLost], [String(ask), false]);
+      }
+    };
+    const createElsewhere = () => new Thread(() => new AbortController()).join();
+    const ofMainThread = Array.from({ length: Object.keys(waits).length + 2 }, () => new AbortController());
+    await onThread(() => check(() => ofMainThread.pop()));
+    await check(createElsewhere);
+    await check(() => new AbortController());
+
+    // An event of `control` comes after one of `signal` would.
+    const isHeard = async (signal, control = new AbortController()) => {
+      let heard = false;
+      signal.addEventListener("abort", () => (heard = true));
+      const last = listen(control.signal);
+      new Thread(() => control.abort()).join();
+      await last;
+      return heard;
+    };
+
+    // A signal that is made after the abort is aborted from the start, with the reason of the first.
+    for (const controller of [new AbortController(), createElsewhere()]) {
+      new Thread(() => controller.abort("first")).join();
+      const any = AbortSignal.any([controller.signal, AbortSignal.abort("second")]);
+      same([any.aborted, any.reason, await isHeard(AbortSignal.any([controller.signal]))], [true, "first", false]);
+    }
+
+    const told = createElsewhere();
+    same(told.signal.aborted, false);
+    new Thread(() => told.abort("reason")).join();
+    const ofAny = AbortSignal.any([AbortSignal.any([told.signal])]);
+    same([ofAny.aborted, ofAny.reason, await isHeard(ofAny)], [true, "reason", false]);
+
+    // Microtasks that run in the middle of a task do not end it.
+    const asked = createElsewhere();
+    same(asked.signal.aborted, false);
+    require("bun:jsc").drainMicrotasks();
+    new Thread(() => asked.abort()).join();
+    assert.notStrictEqual(await unlessLost(listen(asked.signal)), isLost);
+
+    // It remembers many at once.
+    const many = Array.from({ length: 500 }, createElsewhere);
+    same(
+      many.some(controller => controller.signal.aborted),
+      false,
+    );
+    new Thread(() => many.forEach(controller => controller.abort())).join();
+    assert.notStrictEqual(await unlessLost(Promise.all(many.map(controller => listen(controller.signal)))), isLost);
+
+    // One that could know of the abort gets no event, as without threads.
+    const unheard = {
+      "never asked": ({ abort }) => abort(),
+      "was told true": ({ signal, abort }) => (same(signal.aborted, false), abort(), same(signal.aborted, true)),
+      "has read the reason": ({ signal, abort }) => (
+        same(signal.aborted, false),
+        abort(),
+        same(signal.reason, "reason")
+      ),
+      "was told false in an earlier task": async ({ signal, abort }) => {
+        signal.throwIfAborted();
+        abort();
+        await new Promise(resolve => setTimeout(resolve));
+      },
+      "has it from a WeakRef, and another thread was told false": ({ signal, abort }) => {
+        new Thread(() => same(signal.aborted, false)).join();
+        abort();
+        same(new WeakRef(signal).deref(), signal);
+      },
+    };
+    const checkUnheard = async create => {
+      for (const [name, use] of Object.entries(unheard)) {
+        const controller = create();
+        const { signal } = controller;
+        await use({ signal, abort: () => new Thread(() => controller.abort("reason")).join() });
+        same([name, await isHeard(signal)], [name, false]);
+      }
+    };
+    ofMainThread.push(...Array.from({ length: Object.keys(unheard).length }, () => new AbortController()));
+    await onThread(() => checkUnheard(() => ofMainThread.pop()));
+
+    // A wait in between does not end the task, whatever other Threads do meanwhile, and neither do other signals.
+    const controller = new AbortController();
+    const outcome = await onThread(async () => {
+      same(controller.signal.aborted, false);
+      const others = Array.from({ length: 100 }, () => new Thread(() => new AbortController()).join());
+      same(
+        others.some(other => other.signal.aborted),
+        false,
+      );
+      const state = { isDone: 0 };
+      new Thread(async () => {
+        for (let i = 0; i < 20; i++) await null;
+        same(Array.from({ length: 2000 }, () => controller.signal.aborted).includes(true), false);
+        controller.abort();
+        Atomics.store(state, "isDone", 1);
+        Atomics.notify(state, "isDone");
+      });
+      while (!Atomics.load(state, "isDone")) Atomics.wait(state, "isDone", 0);
+      return unlessLost(listen(controller.signal));
+    });
+    assert.notStrictEqual(outcome, isLost);
+  },
+
+  async "a thread that stays away from its event loop only keeps the aborted signals that it follows"() {
+    const ignore = () => {};
+    const heard = [];
+    const theirs = Array.from({ length: 302 }, () => new AbortController());
+    const count = await onThread(() => {
+      const abortElsewhere = controllers =>
+        new Thread(() => {
+          while (controllers.length) controllers.shift().abort();
+        }).join();
+      for (const [name, create] of Object.entries({ own: () => new AbortController(), theirs: () => theirs.pop() })) {
+        const [early, late] = [create(), create()];
+        early.signal.addEventListener("abort", () => heard.push(name + " early"));
+        late.signal.onabort = null;
+        const others = Array.from({ length: 300 }, create);
+        for (const { signal } of others) {
+          signal.addEventListener("abort", ignore);
+          signal.removeEventListener("abort", ignore);
+        }
+        others.push(early, late);
+        abortElsewhere(others);
+        AbortSignal.abort().onabort = null;
+        late.signal.addEventListener("abort", () => heard.push(name + " late"));
+      }
+      return countSignals();
+    });
+    same(heard, ["own early", "own late", "theirs early", "theirs late"]);
+    assert(count < 100, String(count));
+  },
+
+  async "a signal of any() is kept for as long as another thread follows it"() {
+    const shutdown = new AbortController();
+    const ignore = () => {};
+    const withSignal = (job, signal = AbortSignal.any([shutdown.signal])) => new Thread(job, signal).asyncJoin();
+    const listenBriefly = signal => {
+      signal.addEventListener("abort", ignore);
+      signal.removeEventListener("abort", ignore);
+    };
+    const runJobs = async () => {
+      for (let i = 0; i < 150; i++) await withSignal(listenBriefly);
+    };
+    const heard = new Set();
+    const listen = (signal, name) => signal.addEventListener("abort", () => heard.add(name));
+    await withSignal(signal => listen(signal, "listener"));
+    await withSignal(signal => listen(AbortSignal.any([signal]), "any"));
+    await withSignal(signal => {
+      new ReadableStream().pipeTo(new WritableStream(), { signal }).catch(() => heard.add("pipeTo"));
+    });
+    await withSignal(signal =>
+      withSignal(inner => listen(inner, "request"), new Request("http://localhost/", { signal }).signal),
+    );
+    const again = [AbortSignal.any([shutdown.signal])];
+    await withSignal(listenBriefly, again[0]);
+    await runJobs();
+    await withSignal(signal => listen(signal, "again"), again.pop());
+    await runJobs();
+    const count = countSignals();
+    assert(count < 100, String(count));
+    shutdown.abort();
+    for (const end = Date.now() + 20_000; heard.size < 5 && Date.now() < end;) await sleep(1);
+    same([...heard].sort(), ["again", "any", "listener", "pipeTo", "request"]);
+  },
+
+  async "a timeout fires after its thread has ended, which does not wait for it"() {
+    const state = { heard: 0 };
+    const hear = () => (Atomics.add(state, "heard", 1), Atomics.notify(state, "heard"));
+    const shutdown = new AbortController();
+    const [late, polled, followed] = new Thread(() => {
+      const own = Thread.restrict({ hear });
+      const late = AbortSignal.timeout(1e9);
+      late.onabort = hear;
+      once(new EventEmitter(), "never", { signal: AbortSignal.timeout(100) }).catch(hear);
+      AbortSignal.any([shutdown.signal, AbortSignal.timeout(100)]).onabort = () => own.hear();
+      const signals = [late, AbortSignal.timeout(100), AbortSignal.timeout(100)];
+      AbortSignal.timeout(110).onabort = () => (AbortSignal.timeout(10).onabort = hear);
+      for (let i = 0; i < 300; i++) AbortSignal.timeout(1e9).onabort = null;
+      return signals;
+    }).join();
+    const heardHere = followed.aborted || once(followed, "abort");
+    const count = countSignals();
+    // This event loop has no part in it.
+    for (let heard; (heard = Atomics.load(state, "heard")) < 3;)
+      assert.notStrictEqual(Atomics.wait(state, "heard", heard, 20_000), "timed-out");
+    await heardHere;
+    same([late.aborted, polled.reason.name, state.heard, shutdown.signal.aborted], [false, "TimeoutError", 3, false]);
+    assert(count < 100, String(count));
   },
 
   async "a signal stops what another thread does"() {

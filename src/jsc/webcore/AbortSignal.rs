@@ -15,14 +15,12 @@ use crate::abort_signal_timeout::ArmedTimeout;
 use crate::bindgen::{Error, JsHeap, JsLocal, JsScope, JsWrapper, Result, WeakValue, WeakWrapper};
 use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::event_target::js_AbortSignal as js;
-use crate::js_ref::JsCellRefExt as _;
 use crate::script_execution_context::AbortFollowers;
 use crate::strong::StrongCell;
 use crate::virtual_machine::VirtualMachine;
 use crate::{
-    CommonAbortReason, DOMExceptionCode, ErrorCode, JSGlobalObject, JSObject, JSValue, JsCell,
-    JsError, JsRef, JsResult, MarkedList, Stopped, Strong, WeakDomContext, WrapperGuard,
-    js_threads,
+    CommonAbortReason, DOMExceptionCode, ErrorCode, JSGlobalObject, JSObject, JSValue, JsError,
+    JsRef, JsResult, MarkedList, Stopped, Strong, WeakDomContext, WrapperGuard, js_threads,
 };
 
 #[path = "abort_across_threads.rs"]
@@ -33,7 +31,7 @@ pub struct AbortSignal {
     this: Weak<AbortSignal>,
     context: WeakDomContext,
     /// Never strong.
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     /// The JS object, while [`must_keep_object`](Self::must_keep_object).
     kept_object: StrongCell,
     /// The thread pool reads it.
@@ -60,6 +58,9 @@ struct Links {
     listeners_to_remove: RefCell<Ordered<ListenerToRemove, 1>>,
     algorithms: RefCell<Ordered<Algorithm, 0>>,
     is_dependent: Cell<bool>,
+    /// Another thread has aborted it, and a task is to do so here.
+    is_in_backlog: Cell<bool>,
+    follower: OnceCell<Box<across_threads::Follower>>,
     /// Each with the id of this signal among its `dependents`.
     sources: RefCell<Vec<(Weak<AbortSignal>, u64)>>,
     live_sources: Cell<usize>,
@@ -184,8 +185,13 @@ pub(crate) fn create_common_reason<'a>(
         }
     };
     let message = heap.create_latin1_string(message.as_bytes());
-    let reason = DOMException::create_with_code(heap, code as u8, message);
-    reason.as_value().as_value()
+    let error = DOMException::create_with_code(heap, code as u8, message);
+    let error = error.as_value().as_value();
+    // A Thread only ends with a request in flight if the server is unref'd.
+    if crate::js_threads::enabled() && matches!(reason, CommonAbortReason::ConnectionClosed) {
+        crate::js_threads::runner::excuse_error_if_ending(error.to_js());
+    }
+    error
 }
 
 impl AbortSignal {
@@ -197,7 +203,7 @@ impl AbortSignal {
         AbortSignalRef(Rc::new_cyclic(|this| Self {
             this: Weak::clone(this),
             context,
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             kept_object: StrongCell::default(),
             is_aborted: AtomicBool::new(false),
             has_js_listener: Cell::new(false),
@@ -263,8 +269,8 @@ impl AbortSignal {
         if let Some(reason) = reason {
             js::set_reason(object, heap, reason);
         }
-        if js_threads::enabled() && self.aborted() {
-            across_threads::publish(heap, object, self.reason(heap));
+        if js_threads::enabled() {
+            across_threads::did_create_object(heap, self, object);
         }
         self.did_gain_observer();
         object
@@ -273,7 +279,7 @@ impl AbortSignal {
     fn has_listener(&self) -> bool {
         self.has_js_listener.get()
             || !self.followers.is_empty()
-            || self.across_threads.has_stand_ins()
+            || self.across_threads.is_followed_elsewhere()
     }
 
     /// Something that script cannot reach from it can abort it, and that would be noticed.
@@ -288,7 +294,7 @@ impl AbortSignal {
         if self.has_listener() && (is_pending || links.live_sources.get() > 0) {
             return true;
         }
-        links.timeout.borrow().is_some()
+        (links.timeout.borrow().is_some() || links.is_in_backlog.get())
             && (is_pending
                 || self.has_listener()
                 || !links.listeners_to_remove.borrow().is_empty()
@@ -297,6 +303,9 @@ impl AbortSignal {
     }
 
     pub(crate) fn did_gain_observer(&self) {
+        if js_threads::enabled() {
+            across_threads::did_gain_observer(self);
+        }
         if !self.must_keep_object() || self.kept_object.is_some() {
             return;
         }
@@ -310,6 +319,9 @@ impl AbortSignal {
 
     /// The sweeper calls this, too.
     pub(crate) fn did_lose_observer(&self) {
+        if js_threads::enabled() {
+            across_threads::did_lose_observer(self);
+        }
         if self.kept_object.is_some() && !self.must_keep_object() {
             self.kept_object.clear();
         }
@@ -353,6 +365,18 @@ impl AbortSignal {
             Some(common) => AbortReason::Common(common),
             None => AbortReason::Js(self.js_reason(global)),
         })
+    }
+
+    /// `signal.reason` if it is aborted, also by another thread just now.
+    pub fn js_reason_if_aborted(&self, global: &JSGlobalObject) -> Option<JSValue> {
+        if self.aborted() {
+            return Some(self.js_reason(global));
+        }
+        if !js_threads::enabled() {
+            return None;
+        }
+        let heap = JsHeap::from_global(global);
+        across_threads::reason_for_consumer(heap, self.object(heap)?).map(JsLocal::to_js)
     }
 
     /// The `AbortError` of Node.js, whose `cause` is `signal.reason`.
@@ -715,14 +739,35 @@ impl AbortSignalRef {
 
     pub(crate) fn get_aborted(&self) -> bool {
         if js_threads::enabled() {
-            return self.across_threads.is_published();
+            return self.aborted_for_this_thread();
         }
         self.aborted()
     }
 
+    /// Before something is attached that the signal is to end.
+    pub(crate) fn is_aborted_for_consumer<'a>(&self, this: Object<'a>, heap: &JsHeap<'a>) -> bool {
+        self.aborted()
+            || (js_threads::enabled() && across_threads::reason_for_consumer(heap, this).is_some())
+    }
+
+    pub(crate) fn reason_for_consumer<'a>(
+        &self,
+        this: Object<'a>,
+        heap: &JsHeap<'a>,
+    ) -> JsLocal<'a> {
+        if js_threads::enabled()
+            && let Some(reason) = across_threads::reason_for_consumer(heap, this)
+        {
+            return reason;
+        }
+        self.reason(heap)
+    }
+
     pub(crate) fn get_reason<'a>(&self, this: Object<'a>, heap: &JsHeap<'a>) -> JsLocal<'a> {
         if js_threads::enabled() {
-            return across_threads::published_reason(heap, this).unwrap_or(JsLocal::UNDEFINED);
+            let reason = across_threads::published_reason(heap, this);
+            (self.across_threads).did_answer(this.to_js(), reason.is_some());
+            return reason.unwrap_or(JsLocal::UNDEFINED);
         }
         self.reason(heap)
     }

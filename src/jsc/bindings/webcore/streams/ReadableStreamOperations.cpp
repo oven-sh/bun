@@ -471,7 +471,12 @@ JSPromise* readableStreamCancel(JSGlobalObject* globalObject, JSReadableStream* 
     readableStreamClearSourceBarriers(stream);
 
     auto* result = JSPromise::create(vm, globalObject->promiseStructure());
-    sourceCancelPromise->performPromiseThenWithContext(vm, globalObject, runtime->onReturnUndefined(), jsUndefined(), result, jsUndefined());
+    if (threadsEnabled()) [[unlikely]] {
+        // The handlers settle it. A derived promise could be settled by the thread that has sent them here.
+        auto* context = InternalFieldTuple::create(vm, globalObject->internalFieldTupleStructure(), result, stream);
+        sourceCancelPromise->performPromiseThenWithContext(vm, globalObject, runtime->onSourceCancelFulfilled(), runtime->onSourceCancelRejected(), jsUndefined(), context);
+    } else
+        sourceCancelPromise->performPromiseThenWithContext(vm, globalObject, runtime->onReturnUndefined(), jsUndefined(), result, jsUndefined());
     RETURN_IF_EXCEPTION(scope, nullptr);
     return result;
 }
@@ -1597,6 +1602,20 @@ namespace WebCore {
 
 using namespace JSC;
 namespace Streams = Bun::WebStreams;
+
+JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onSourceCancelFulfilled, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto* context = uncheckedDowncast<InternalFieldTuple>(callFrame->argument(1));
+    uncheckedDowncast<JSPromise>(context->getInternalField(0))->fulfill(getVM(globalObject), jsUndefined());
+    return JSValue::encode(jsUndefined());
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onSourceCancelRejected, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    auto* context = uncheckedDowncast<InternalFieldTuple>(callFrame->argument(1));
+    uncheckedDowncast<JSPromise>(context->getInternalField(0))->reject(getVM(globalObject), callFrame->argument(0));
+    return JSValue::encode(jsUndefined());
+}
 
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onFromIterablePullFulfilled, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {

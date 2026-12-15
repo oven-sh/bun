@@ -35,8 +35,8 @@
 
 using namespace JSC;
 
-extern "C" size_t Bun__getEnvCount(JSGlobalObject* globalObject, void** list_ptr);
-extern "C" size_t Bun__getEnvKey(void* list, size_t index, unsigned char** out);
+extern "C" size_t Bun__getEnvCount(JSGlobalObject* globalObject);
+extern "C" FfiSlice<uint8_t> Bun__getEnvKeyAt(JSGlobalObject* globalObject, size_t index);
 extern "C" void Bun__getEnvValueAt(JSGlobalObject* globalObject, size_t index, EncodedSlice* value);
 
 extern "C" bool Bun__getEnvValue(JSGlobalObject* globalObject, const EncodedSlice* name, EncodedSlice* value);
@@ -169,6 +169,25 @@ static void applyTLSRejectEnvValue(JSGlobalObject* globalObject, JSC::JSString* 
     applyTLSRejectFromString(globalObject, view->toString());
 }
 
+// Makes one step of a variable's new value and its native effect. No JavaScript may run inside.
+class EnvWriteLocker {
+public:
+    EnvWriteLocker(VM& vm, JSCell* env, PropertyName name)
+        : m_locker(env)
+    {
+        // Applying a time zone stops the other threads, which lets go of the lock unless they are stopped already.
+        if (JSC::threadsEnabled() && name.publicName() && SharedEnvStore::normalizeKey(String(name.publicName())) == "TZ"_s) [[unlikely]] {
+            m_stopOtherThreads.emplace(vm);
+            m_deferGC.emplace(vm);
+        }
+    }
+
+private:
+    JSC::CellLocker m_locker;
+    std::optional<JSC::StopOtherThreadsScope> m_stopOtherThreads;
+    std::optional<JSC::DeferGCForAWhile> m_deferGC;
+};
+
 bool JSEnvironmentVariableMap::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, JSValue value, PutPropertySlot& slot)
 {
     VM& vm = globalObject->vm();
@@ -214,6 +233,7 @@ bool JSEnvironmentVariableMap::put(JSCell* cell, JSGlobalObject* globalObject, P
     // Node's RealEnvStore::Set name-matches TZ on every write, so delete-then-set still
     // updates Date caches. putDirect bypasses the accessor so the side effect fires once.
     if (uid && WTF::equal(uid, "TZ"_s)) [[unlikely]] {
+        EnvWriteLocker writeLocker { vm, cell, propertyName };
         applyTimeZoneEnvValue(globalObject, string);
         RETURN_IF_EXCEPTION(scope, false);
         thisObject->putDirect(vm, propertyName, string, 0, ownSlot);
@@ -383,8 +403,8 @@ JSC_DEFINE_CUSTOM_SETTER(jsTimeZoneEnvironmentVariableSetter, (JSGlobalObject * 
 
 bool JSEnvironmentVariableMap::deleteProperty(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, DeletePropertySlot& slot)
 {
-    JSC::CellLocker locker { cell };
     VM& vm = globalObject->vm();
+    EnvWriteLocker locker { vm, cell, propertyName };
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     // Node's RealEnvStore::Delete resets Date caches for TZ; without this, delete drops
@@ -711,6 +731,8 @@ bool JSSharedEnvMap::getOwnPropertySlot(JSObject* object, JSGlobalObject* global
         return Base::getOwnPropertySlot(object, globalObject, propertyName, slot);
     }
 
+    // defineOwnProperty() can move the variable from the store to the object.
+    JSC::SharedCellLocker locker { object };
     auto* store = sharedEnvStoreFor(object);
     String value = store ? store->get(String(uid)) : String();
     if (value.isNull()) {
@@ -743,13 +765,13 @@ static void applyTZFromString(JSGlobalObject* globalObject, const String& value)
 }
 extern "C" void Bun__VM__restoreTestTimeZone(void* bunVM);
 
-// `bun test` goes back to the zone it started with: $TZ, or UTC if that isn't set.
+// `bun test` goes back to the zone it started with: $TZ, or UTC if that isn't set. The VM of a Thread does not know it.
 static void applyTZDeleted(JSGlobalObject* globalObject)
 {
     if (!isBunTest)
         applyTZFromString(globalObject, String());
     else if (shouldApplyTZSideEffect(globalObject))
-        Bun__VM__restoreTestTimeZone(bunVM(globalObject));
+        Bun__VM__restoreTestTimeZone(WebCore::clientData(globalObject->vm().rootVM())->bunVM);
 }
 static void applyTLSRejectFromString(JSGlobalObject*, const String& value)
 {
@@ -826,6 +848,7 @@ bool JSSharedEnvMap::put(JSCell* cell, JSGlobalObject* globalObject, PropertyNam
     String stringValue = value.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, false);
 
+    EnvWriteLocker locker { vm, cell, propertyName };
     String keyStr = String(uid);
     applySharedEnvSideEffects(globalObject, keyStr, stringValue);
     syncWindowsEnv(store, keyStr, &stringValue);
@@ -845,6 +868,8 @@ bool JSSharedEnvMap::deleteProperty(JSCell* cell, JSGlobalObject* globalObject, 
         ASSERT_NOT_REACHED();
         return Base::deleteProperty(cell, globalObject, propertyName, slot);
     }
+
+    EnvWriteLocker locker { JSC::getVM(globalObject), cell, propertyName };
 
     // Mirror JSEnvironmentVariableMap::deleteProperty: put() applies the TZ
     // side effect via applySharedEnvSideEffects, so delete has to undo it or
@@ -868,6 +893,7 @@ bool JSSharedEnvMap::deleteProperty(JSCell* cell, JSGlobalObject* globalObject, 
 void JSSharedEnvMap::getOwnPropertyNames(JSObject* object, JSGlobalObject* globalObject, PropertyNameArrayBuilder& propertyNames, DontEnumPropertiesMode mode)
 {
     VM& vm = JSC::getVM(globalObject);
+    JSC::SharedCellLocker locker { object };
     if (auto* store = sharedEnvStoreFor(object)) {
         for (const auto& key : store->keys())
             propertyNames.add(JSC::Identifier::fromString(vm, key));
@@ -890,6 +916,7 @@ bool JSSharedEnvMap::defineOwnProperty(JSObject* object, JSGlobalObject* globalO
     }
 
     if (propertyName.isSymbol() || !uid || !descriptor.isDataDescriptor() || !descriptor.value()) {
+        JSC::CellLocker locker { object };
         // getOwnPropertySlot reads the store first; move the entry onto Base so a partial
         // descriptor keeps enumerability. Node's EnvDefiner also rejects partials (the regular
         // map does); tightening SHARE_ENV is a separate behavior change with its own tests.
@@ -919,6 +946,7 @@ bool JSSharedEnvMap::defineOwnProperty(JSObject* object, JSGlobalObject* globalO
         RELEASE_AND_RETURN(scope, Base::defineOwnProperty(object, globalObject, propertyName, descriptor, shouldThrow));
     }
 
+    EnvWriteLocker locker { vm, object, propertyName };
     String keyStr = String(uid);
     applySharedEnvSideEffects(globalObject, keyStr, stringValue);
     syncWindowsEnv(store, keyStr, &stringValue);
@@ -949,6 +977,7 @@ bool JSSharedEnvMap::deletePropertyByIndex(JSCell* cell, JSGlobalObject* globalO
         return Base::deletePropertyByIndex(cell, globalObject, index);
     }
 
+    JSC::CellLocker locker { cell };
     String keyStr = String::number(index);
     syncWindowsEnv(store, keyStr, nullptr);
     store->remove(keyStr);
@@ -1094,8 +1123,7 @@ JSObject* createEnvironmentVariablesMap(Zig::GlobalObject* globalObject)
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    void* list;
-    size_t count = Bun__getEnvCount(globalObject, &list);
+    size_t count = Bun__getEnvCount(globalObject);
 #if OS(WINDOWS)
     // On Windows the windowsEnv Proxy intercepts every operation before the exotic
     // method table, and its internal setup (Bun.inspect.custom symbol, toJSON) would hit
@@ -1141,12 +1169,10 @@ JSObject* createEnvironmentVariablesMap(Zig::GlobalObject* globalObject)
     };
 
     for (size_t i = 0; i < count; i++) {
-        unsigned char* chars;
-        size_t len = Bun__getEnvKey(list, i, &chars);
         // We can't really trust that the OS gives us valid UTF-8
-        auto name = String::fromUTF8ReplacingInvalidSequences(std::span { chars, len });
+        auto name = String::fromUTF8ReplacingInvalidSequences(Bun__getEnvKeyAt(globalObject, i).span());
 #if OS(WINDOWS)
-        // Avoid [[Set]], which can run an indexed setter on Object.prototype while `list` points into the env table.
+        // Avoid [[Set]], which can run an indexed setter on Object.prototype that changes the env table.
         keyArray->putDirectIndex(globalObject, (unsigned)i, jsString(vm, name));
         RETURN_IF_EXCEPTION(scope, nullptr);
 #endif
@@ -1162,7 +1188,7 @@ JSObject* createEnvironmentVariablesMap(Zig::GlobalObject* globalObject)
             hasBunConfigVerboseFetch = true;
             continue;
         }
-        ASSERT(len > 0);
+        ASSERT(!name.isEmpty());
 #if OS(WINDOWS)
         String idName = name.convertToASCIIUppercase();
 #else

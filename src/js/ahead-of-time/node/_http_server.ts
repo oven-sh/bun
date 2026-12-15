@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 f1e829e9b26850bca9b09221e83a91c07f5d747918e84e7bb629aa57c9c0ea58.
+// Written against that file with the SHA-256 cea4bae421d485a3925c10d60d50710f78c04d01a6cffa40adea9f4197b102ae.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -554,6 +554,7 @@ function connectionListener(this: $Node.HttpServer, socket: $Node.HttpServerSock
   // A socket that 'connect' or 'upgrade' got is a connection like any other when it's emitted again.
   if (staysWithNativeParser(socket)) return;
   const tlsServer = this[tlsSymbol];
+  if (USES_THREADS && tlsServer && refusesConnection(this, socket)) return;
   // Its 'connection' listener wraps the socket in a TLSSocket, which comes back as 'secureConnection'.
   if (tlsServer) tlsServer.emit("connection", socket);
   else connectionListenerInternal(this, socket);
@@ -561,6 +562,50 @@ function connectionListener(this: $Node.HttpServer, socket: $Node.HttpServerSock
 
 function secureConnectionListener(this: $Node.HttpServer, socket: $Node.HttpServerSocket) {
   if (!staysWithNativeParser(socket)) connectionListenerInternal(this, socket);
+}
+
+// A timer of checkConnections() that is destroyed without this has ended with its thread.
+const kWasCleared = Symbol("kWasCleared");
+
+function clearCheckingInterval(timer: any) {
+  if (USES_THREADS && timer) timer[kWasCleared] = true;
+  clearInterval(timer);
+}
+
+function listensOnThisThread(server: $Node.HttpServer) {
+  const listener = server[serverSymbol] ?? server._handle;
+  return !!listener && !require("internal/threads").isOfAnotherThread(listener);
+}
+
+// checkConnections() cannot time out a connection of another thread. A program can start it with emit("listening") alone.
+function refusesConnection(server: $Node.HttpServer, socket: $Node.Duplex) {
+  const threads = require("internal/threads");
+  const timer = server[kConnectionsCheckingInterval];
+  const isStopped = timer?._destroyed;
+  if (isStopped && !(timer as any)[kWasCleared]) return false;
+  const listener = server[serverSymbol] ?? server._handle;
+  if (!threads.isOfAnotherThread(listener) && (isStopped || !threads.isOfAnotherThread(timer))) return false;
+  try {
+    threads.throwConcurrentAccessError("An HTTP server can only be given connections by the thread that it listens on");
+  } catch (error) {
+    // The caller is a listener that runs when a client chooses.
+    socket.on("error", noopOnError);
+    socket.destroy();
+    // The usual listener ignores a socket that is not writable.
+    if (!threads.hasWarned("refusal")) process.emitWarning(error as Error);
+    server.emit("clientError", error, socket);
+  }
+  return true;
+}
+
+// As in Node, which has no list before 'listening', the thread that listens ignores the earlier connections of another.
+function connectionsOf(server: $Node.HttpServer) {
+  const threads = require("internal/threads");
+  const connections = server[kConnections];
+  if (!threads.isOfAnotherThread(connections)) return connections;
+  const timer = server[kConnectionsCheckingInterval];
+  const checksHere = timer && !timer._destroyed && !threads.isOfAnotherThread(timer);
+  return checksHere || listensOnThisThread(server) ? (server[kConnections] = undefined) : connections;
 }
 
 // A socket whose reads the program took is handed over here, like one that 'upgrade' got.
@@ -1044,7 +1089,16 @@ function rethrowUncaught(err: unknown) {
 // timeout machinery) and destroys the previous one.
 function setupConnectionsTracking(this: $Node.HttpServer) {
   if (this[kConnectionsCheckingInterval]) {
-    clearInterval(this[kConnectionsCheckingInterval]);
+    const timer = this[kConnectionsCheckingInterval];
+    // The timer must stay on the thread of the connections.
+    if (
+      USES_THREADS &&
+      !timer._destroyed &&
+      require("internal/threads").isOfAnotherThread(timer) &&
+      !listensOnThisThread(this)
+    )
+      return;
+    clearCheckingInterval(timer);
   }
   const delay = this.connectionsCheckingInterval ?? 30_000;
   this[kConnectionsCheckingInterval] = setInterval(checkConnections.bind(this), delay);
@@ -1063,7 +1117,7 @@ function checkConnections(this: $Node.HttpServer) {
   const sweep = headersTimeout !== 0 || requestTimeout !== 0;
 
   // llhttp keeps the times of the connections it parses, uWS those of its own.
-  const parsed = this[kConnections];
+  const parsed = USES_THREADS ? connectionsOf(this) : this[kConnections];
   if (sweep && parsed !== undefined) {
     const expired = parsed.expired(headersTimeout, requestTimeout);
     for (let i = 0; i < expired.length; i++) {
@@ -1115,7 +1169,7 @@ Server.prototype.unref = function (this: $Node.HttpServer) {
 };
 
 Server.prototype.closeAllConnections = function (this: $Node.HttpServer) {
-  const parsed = this[kConnections];
+  const parsed = USES_THREADS ? connectionsOf(this) : this[kConnections];
   if (parsed !== undefined) {
     const connections = parsed.all();
     for (let i = 0, l = connections.length; i < l; i++) {
@@ -1173,7 +1227,7 @@ function lastRequestWaits(socket: $Node.HttpServerSocket) {
 }
 
 function closeIdleParsedConnections(server: $Node.HttpServer) {
-  const parsed = server[kConnections];
+  const parsed = USES_THREADS ? connectionsOf(server) : server[kConnections];
   if (parsed === undefined) return;
   const connections = parsed.idle();
   for (let i = 0, l = connections.length; i < l; i++) {
@@ -1186,7 +1240,7 @@ function closeIdleParsedConnections(server: $Node.HttpServer) {
 
 function httpServerPreClose(server: $Node.HttpServer) {
   server.closeIdleConnections();
-  clearInterval(server[kConnectionsCheckingInterval]);
+  clearCheckingInterval(server[kConnectionsCheckingInterval]);
 }
 
 Server.prototype.closeIdleConnections = function (this: $Node.HttpServer) {
@@ -1210,7 +1264,7 @@ Server.prototype.close = function (this: $Node.HttpServer, optionalCallback?: (e
   if (USES_THREADS) checkOwner(server, "A listening socket");
   // Node.js's httpServerPreClose clears the connections-checking interval
   // even when the server was never listening.
-  clearInterval(this[kConnectionsCheckingInterval]);
+  clearCheckingInterval(this[kConnectionsCheckingInterval]);
   closeIdleParsedConnections(this);
   if (!isPrimary) {
     this[kClusterListeningId]++;
@@ -1583,6 +1637,7 @@ Server.prototype[kRealListen] = function (
   fd?: number,
   wildcard?: string,
 ) {
+  if (USES_THREADS && tls) require("internal/threads").checkContextsOfServerNames(this[tlsSymbol]?.[kSNIContexts]);
   {
     // What the first connection and the first request need, so that neither waits for it.
     loadNet(tls);
@@ -1978,6 +2033,10 @@ Server.prototype[kRealListen] = function (
     applyServerCustomOptions(this);
     // Only `bun --hot` sets an id. The next listen() on this address reuses this native server.
     if (handle.id !== "") {
+      if (USES_THREADS) {
+        const made: typeof nativeServerOwners = new (require("internal/primordials").SafeWeakMap)();
+        require("internal/threads").exclusively(() => (nativeServerOwners ??= made));
+      }
       const owners = (nativeServerOwners ??= new (require("internal/primordials").SafeWeakMap)());
       const previous = owners.get(handle);
       owners.set(handle, this);
@@ -2607,6 +2666,7 @@ if (IS_COMPILED_AHEAD_OF_TIME) {
 
 // From here to onSocketResume(), Node's connection listener over any Duplex: https://github.com/nodejs/node/blob/v26.5.0/lib/_http_server.js#L763-L1413
 function connectionListenerInternal(server: $Node.HttpServer, socket: $Node.HttpSocket) {
+  if (USES_THREADS && refusesConnection(server, socket)) return;
   socket.server = server;
 
   const { timeout } = server;
@@ -2618,7 +2678,9 @@ function connectionListenerInternal(server: $Node.HttpServer, socket: $Node.Http
   const lenientFlags = calculateLenientFlags(server.httpValidation, server.insecureHTTPParser);
 
   // Node makes the list at 'listening'. A server that never listens tracks its connections too.
-  const connections = (server[kConnections] ??= new ConnectionsList());
+  const connections = USES_THREADS
+    ? (connectionsOf(server) ?? (server[kConnections] = new ConnectionsList()))
+    : (server[kConnections] ??= new ConnectionsList());
   parser.initialize(HTTPParser.REQUEST, {}, server.maxHeaderSize || 0, lenientFlags, connections);
   parser.socket = socket;
   socket.parser = parser;
@@ -6005,6 +6067,7 @@ ServerResponse.prototype.write = function (
   const buffered = this[kBytesBuffered];
   return !buffered || buffered < writableHighWaterMarkOf(this);
 };
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(ServerResponse.prototype.write);
 
 // `res.writableHighWaterMark` asks an accessor of the response, which asks one of the socket.
 function writableHighWaterMarkOf(res: $Node.ServerResponse): number {

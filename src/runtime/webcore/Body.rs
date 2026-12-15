@@ -385,7 +385,7 @@ pub(crate) extern "C" fn Body__finishBlobOfStream(
 /// JS-side properties, plus the weak `JsRef` back-pointer. Both `Request` and
 /// `Response` forward these 1:1 to `js_Request` / `js_Response`.
 pub(crate) trait BodyOwnerJs {
-    /// `self.js_ref.get().try_get()` — the live JS wrapper, if any.
+    /// `self.js_ref.try_get()` — the live JS wrapper, if any.
     fn js_ref(&self) -> Option<JSValue>;
 
     fn body_get_cached(this: JSValue) -> Option<JSValue>;
@@ -1628,7 +1628,7 @@ pub(crate) fn refuse_if_of_another_thread(global: &JSGlobalObject, value: JSValu
 }
 
 /// `value`, or a copy if it is a `Request` or `Response` that to cast would claim.
-pub(crate) fn for_printing(global: &JSGlobalObject, value: JSValue) -> JSValue {
+pub(crate) fn copy_if_shared(global: &JSGlobalObject, value: JSValue) -> JSValue {
     use bun_removable_features::call_removable;
     use jsc::bindgen::threads::if_shared;
     if_shared(value, |it| {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -682,6 +682,43 @@ prints(
   [20001],
 );
 
+for (const [where, load] of Object.entries({
+  "the main thread": `storage.run(true, load)`,
+  "a thread": `new Thread(() => storage.run(true, load)).asyncJoin()`,
+  "a thread that has inherited it": `storage.run(true, () => new Thread(load).asyncJoin())`,
+}))
+  prints(
+    `the modules of an import() do not see the AsyncLocalStorage store of ${where}`,
+    {
+      "main.mjs": `
+        import { AsyncLocalStorage } from "node:async_hooks";
+        const storage = new AsyncLocalStorage(), withStore = [];
+        globalThis.look = name => void (storage.getStore() && withStore.push(name));
+        Bun.plugin({ name: "plugin", setup(build) {
+          for (const name of ["root", "inner"])
+            build.onLoad({ filter: new RegExp(name + ".mjs$") }, async ({ path }) => {
+              look("onLoad of " + name);
+              return { contents: await Bun.file(path).text(), loader: "js" };
+            });
+        } });
+        async function load() {
+          await import("./imported.cjs");
+          await import("./root.mjs");
+          require("./required.mjs");
+          look("importer");
+        }
+        await ${load};
+        print(withStore);`,
+      "imported.cjs": `look("imported");`,
+      "root.mjs": `import "./inner.mjs"; import "./below-root.cjs"; look("root");`,
+      "inner.mjs": `look("inner");`,
+      "below-root.cjs": `look("below root");`,
+      "required.mjs": `import "./below-required.cjs";`,
+      "below-required.cjs": `look("below required");`,
+    },
+    ["onLoad of root", "below required", "importer"],
+  );
+
 prints(
   "Bun.ModuleGraph",
   {
@@ -694,6 +731,128 @@ prints(
     "lib.cjs": `ran("lib"); module.exports = id;`,
   },
   [[1, 2, 1, 2], { app: 2, lib: 2 }, ["ConcurrentAccessError", "ConcurrentAccessError"]],
+);
+
+test("an imported CommonJS file keeps no more of its text than without threads", async () => {
+  const megabytes = 32;
+  using dir = tempDir("threads-modules-text", {
+    "main.cjs": `
+      const rss = () => (Bun.gc(true), process.memoryUsage.rss() / 2 ** 20);
+      for (let i = 0; i < ${megabytes}; i++) require("./lib.cjs?" + i);
+      const before = rss();
+      for (let i = 0; i < ${megabytes}; i++) require("./imports" + i + ".mjs");
+      console.log(rss() - before);`,
+    "lib.cjs": `exports.text = () => "${Buffer.alloc(2 ** 20, "x")}";`,
+    ...Object.fromEntries(Array.from({ length: megabytes }, (_, i) => [`imports${i}.mjs`, `import "./lib.cjs?${i}";`])),
+  });
+  // What the allocator holds back, as ASAN does, is in both.
+  const [withThreads, without] = await Promise.all(
+    ["1", "0"].map(async BUN_JSC_useJSThreads => {
+      const env = { ...bunEnv, BUN_JSC_useJSThreads };
+      await using proc = Bun.spawn({ cmd: [bunExe(), "main.cjs"], cwd: String(dir), env, stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      return parseFloat(stdout);
+    }),
+  );
+  expect(withThreads - without).toBeLessThan(megabytes / 2);
+});
+
+describe("the same file in another graph or realm is another module", () => {
+  for (const [kind, requireThere] of Object.entries({
+    "Bun.ModuleGraph": `(await new Bun.ModuleGraph().import("./other.mjs")).load`,
+    "ShadowRealm": `await new ShadowRealm().importValue(require.resolve("./other.mjs"), "load")`,
+  }))
+    prints(
+      `so it makes no cycle with that of a ${kind}`,
+      {
+        "main.mjs": `
+          globalThis.requireThere = ${requireThere};
+          const threads = [new Thread(() => require("./a.cjs").sawAll), new Thread(() => require("./b.cjs").isDone)];
+          print(await Promise.all(threads.map(thread => thread.asyncJoin())));`,
+        "other.mjs": `export const load = () => void require("./a.cjs");`,
+        "a.cjs": `
+          if (globalThis.runs && !runs.a) {
+            ran("a");
+            signal("a");
+            until("b");
+            // Nothing would show that the other thread waits. The result does not depend on whether it has got that far.
+            Bun.sleepSync(50);
+            exports.sawAll = require("./b.cjs").isDone;
+          }`,
+        "b.cjs": `until("a"); signal("b"); requireThere(); exports.isDone = true;`,
+      },
+      [true, true],
+    );
+
+  prints(
+    "so a thread that the file has started gets one namespace there",
+    {
+      "main.cjs": `
+        if (typeof isInGraph === "undefined") {
+          const graph = new Bun.ModuleGraph({ globals: { isInGraph: true } });
+          onThread(async () => print((await graph.import(__filename)) === (await graph.import(__filename))));
+        }`,
+    },
+    true,
+  );
+});
+
+prints(
+  "a disposed Bun.ModuleGraph gives up its places in the queue of a Lock",
+  {
+    "main.mjs": `
+      const lock = new Lock(), graph = new Bun.ModuleGraph();
+      const ask = () => void [lock.asyncHold(() => ran("graph")), lock.asyncHold().then(() => ran("graph"))];
+      const holds = [1, 2].map(() => (graph.run(ask), lock.asyncHold(() => ran("host"))));
+      graph.dispose();
+      await Promise.all(holds);
+      print(onThread(() => lock.hold(() => runs)));`,
+  },
+  { host: 2 },
+);
+
+prints(
+  "a disposed Bun.ModuleGraph passes on the notification of a Condition",
+  {
+    "main.mjs": `
+      const lock = new Lock(), condition = new Condition(), graph = new Bun.ModuleGraph();
+      const wait = who => lock.hold(() => condition.asyncWait(lock)).then(release => (ran(who), release()));
+      graph.run(() => void [wait("graph"), wait("graph")]);
+      const host = wait("host");
+      // The first one waits for the lock by the time that it is disposed.
+      await lock.asyncHold(async () => {
+        condition.notify();
+        await new Promise(setImmediate);
+        graph.dispose();
+      });
+      Bun.gc(true);
+      onThread(() => condition.notify());
+      await host;
+      print(runs);`,
+  },
+  { host: 1 },
+);
+
+prints(
+  "a Bun.ModuleGraph that is disposed between the notification and the lock passes it on",
+  {
+    "main.mjs": `
+      const lock = new Lock(), condition = new Condition(), graph = new Bun.ModuleGraph();
+      const wait = who => lock.hold(() => condition.asyncWait(lock)).then(release => (ran(who), release()));
+      graph.run(() => void wait("graph"));
+      const host = wait("host");
+      await lock.asyncHold(async () => {
+        condition.notify();
+        await new Promise(setImmediate);
+        graph.dispose();
+      });
+      await lock.asyncHold(() => {});
+      const stillWaiting = condition.notifyAll();
+      await host;
+      print({ ...runs, stillWaiting });`,
+  },
+  { host: 1, stillWaiting: 0 },
 );
 
 test.concurrent.each([[[]], [["--isolate"]]])("module mocks in bun test %j", async flags => {
@@ -971,6 +1130,71 @@ describe("the main thread after the first Thread", () => {
   );
 
   prints(
+    "runs a file again that was in the cache when it was fetched and has been deleted since",
+    {
+      "main.mjs": `require("./lib.cjs"); print([require("./both.mjs").value, runs]);`,
+      "both.mjs": `import "./deletes.cjs"; export { value } from "./lib.cjs";`,
+      "deletes.cjs": `onThread(() => delete require.cache[require.resolve("./lib.cjs")]);`,
+      "lib.cjs": `ran("lib"); exports.value = 1;`,
+    },
+    [1, { lib: 2 }],
+  );
+
+  prints(
+    "gets the exports of a file that a thread keeps reloading",
+    {
+      "main.mjs": `
+        const path = require.resolve("./lib.cjs"), state = { isDone: false }, values = new Set();
+        const thread = new Thread(() => {
+          for (; !Atomics.load(state, "isDone"); signal("reloaded")) delete require.cache[path], require(path);
+        });
+        for (let round = 0; round < 40; round++) {
+          until("reloaded", (runs.lib ?? 0) + 2);
+          values.add((await import(path)).value);
+        }
+        Atomics.store(state, "isDone", true);
+        thread.join();
+        print([...values]);`,
+      "lib.cjs": `ran("lib"); exports.value = 1;`,
+    },
+    [1],
+  );
+
+  for (const [file, end] of [
+    ["a file", ""],
+    ["a file that deletes itself", "delete require.cache[__filename];"],
+  ])
+    prints(
+      `gets the exports of ${file} if a thread deletes it while it is imported again`,
+      {
+        "main.mjs": `
+          const path = require.resolve("./lib.cjs");
+          await import(path);
+          const again = import(path);
+          onThread(() => delete require.cache[path]);
+          print([(await again).value, (await import(path)).value, runs]);`,
+        "lib.cjs": `ran("lib"); exports.value = 1; ${end}`,
+      },
+      [1, 1, { lib: 2 }],
+    );
+
+  prints(
+    "does not bring back the old text of a file that a thread replaces while it is imported again",
+    {
+      "main.mjs": `
+        import { writeFileSync } from "node:fs";
+        const path = require.resolve("./lib.cjs");
+        await import(path);
+        const again = import(path);
+        onThread(() => (writeFileSync(path, "exports.value = 2;"), delete require.cache[path]));
+        await again;
+        print([require(path).value, (await import(path)).value]);`,
+      "lib.cjs": `exports.value = 1;`,
+    },
+    [2, 2],
+  );
+
+  prints(
     "asks an asynchronous plugin once for a module that it cannot require",
     {
       "main.mjs": /* js */ `
@@ -1014,4 +1238,81 @@ prints(
     "b.cjs": `if (Thread.current !== first) ran("b"); signal("b"); until("all", 4); Bun.sleepSync(20); require("./a.cjs"); throw 1;`,
   },
   { b: 1 },
+);
+
+prints(
+  "a thread waits for a module that has imported its starter only since",
+  {
+    "main.mjs": `
+      globalThis.importParent = resume => {
+        new Thread(() => (until("sibling"), resume()));
+        import("./parent.mjs");
+      };
+      import("./starter.mjs");`,
+    "starter.mjs": `
+      await 0;
+      new Thread(async () => (until("parent"), print((await import("./parent.mjs")).value)));
+      await new Promise(resolve => setImmediate(importParent, resolve));
+      new Thread(() => {});
+      signal("started");
+      until("parent waits");
+      require("./other.cjs");
+      new Thread(() => {});`,
+    "parent.mjs": `
+      import "./starter.mjs";
+      import "./sibling.mjs";
+      signal("parent");
+      for (let turns = 0; turns < 100; turns++) await Bun.sleep(1);
+      export const value = "done";`,
+    "sibling.mjs": `signal("sibling"); until("started"); setImmediate(signal, "parent waits");`,
+    "other.cjs": `exports.a = Math.random();`,
+  },
+  "done",
+);
+
+// With a claim for each turn, the end of the Worker would overflow its stack.
+test("two modules keep resuming each other on new threads", async () => {
+  const loop = `for (let i = 0; i < ${isASAN || isDebug ? 2000 : 200_000}; i++) { start(); await pass(); }`;
+  using dir = tempDir("threads-modules", {
+    "main.mjs": `new Worker("./worker.mjs").addEventListener("close", event => console.log(event.code));`,
+    "worker.mjs": `await Promise.all([import("./a.mjs"), import("./b.mjs")]);`,
+    "a.mjs": `import { end, pass, start } from "./turns.mjs"; await 0; ${loop} end();`,
+    "b.mjs": `import { other, pass, start } from "./turns.mjs"; do await Bun.sleep(1); while (!other); ${loop}`,
+    "turns.mjs": `
+      export let other, box;
+      export function start() {
+        const own = (box = { resume: null });
+        if (other) new Thread(() => (Atomics.wait(own, "resume", null), own.resume()));
+      }
+      export const pass = () => ({
+        then(resume) {
+          const [earlier, own] = [other, box];
+          other = resume;
+          if (earlier) Atomics.store(own, "resume", earlier), Atomics.notify(own, "resume");
+        },
+      });
+      export const end = () => other();`,
+  });
+  expect(await spawn(String(dir), bunExe(), "main.mjs")).toEqual({ stdout: "0", stderr: "", exitCode: 0 });
+}, 120_000);
+
+prints(
+  "starting a thread after a top-level await takes no longer for every earlier load",
+  {
+    "main.mjs": `
+      const path = require.resolve("./starts.cjs");
+      const fastest = [Infinity, Infinity];
+      for (const phase of [0, 1]) {
+        for (let i = 0; i < 200; i++) {
+          await 0;
+          const start = Bun.nanoseconds(), thread = new Thread(() => {});
+          fastest[phase] = Math.min(fastest[phase], Bun.nanoseconds() - start);
+          thread.join();
+        }
+        for (let i = 0; !phase && i < ${isASAN || isDebug ? 100 : 10_000}; i++) require(path), delete require.cache[path];
+      }
+      print(fastest[1] < fastest[0] * 5 + 2000 || fastest);`,
+    "starts.cjs": `new Thread(() => {}).join();`,
+  },
+  true,
 );

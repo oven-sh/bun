@@ -41,7 +41,7 @@ fn with_bound_run<R>(
     let project = project_of_run(files, listed);
     run_build(&project, BUNDLED_LIBS, &WithoutServices, |build| {
         build.with_loaded_projects(|build, loaded| {
-            let bound = build.bind_modules(&loaded)?;
+            let bound = build.bind_modules(&loaded);
             let files = loaded.project(ProjectId::Application).loaded.files();
             let graph = &bound.projects.get(ProjectId::Application).graph;
             Ok(then(files, graph))
@@ -1580,7 +1580,7 @@ fn statements_check_for_earlier_replacements() {
         project.aot.runs_in_several_realms = runs_in_several_realms;
         run_build(&project, BUNDLED_LIBS, &WithoutServices, |build| {
             build.with_loaded_projects(|build, loaded| {
-                let bound = build.bind_modules(&loaded)?;
+                let bound = build.bind_modules(&loaded);
                 let files = loaded.project(ProjectId::Application).loaded.files();
                 let graph = &bound.projects.get(ProjectId::Application).graph;
                 let imported = ModuleRef::File(file_at(files, "x.ts"));

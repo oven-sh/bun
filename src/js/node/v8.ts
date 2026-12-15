@@ -174,6 +174,7 @@ class GCProfiler {
 let versionTagFlags = "";
 let versionTag: number | undefined;
 function cachedDataVersionTag() {
+  if (USES_THREADS) return Bun.hash.crc32(`bun ${Bun.version}-${Bun.revision}${versionTagFlags}`);
   versionTag ??= Bun.hash.crc32(`bun ${Bun.version}-${Bun.revision}${versionTagFlags}`);
   return versionTag;
 }
@@ -285,7 +286,8 @@ function setFlagsFromString(flags) {
   validateString(flags, "flags");
   // V8 flags have no JSC equivalent; record them so cachedDataVersionTag
   // changes like node's does, and otherwise ignore them.
-  versionTagFlags += ` ${flags}`;
+  if (USES_THREADS) require("internal/threads").exclusively(() => (versionTagFlags += ` ${flags}`));
+  else versionTagFlags += ` ${flags}`;
   versionTag = undefined;
 
   // Except this one: `vm.runInNewContext("gc")` right after it is how a program gets gc() without a command-line flag.

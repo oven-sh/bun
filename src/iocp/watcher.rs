@@ -87,6 +87,10 @@ impl Watcher {
         }
     }
 
+    pub(crate) fn set_notify(&self, notify: Notify) {
+        self.state.lock().notify = Some(notify);
+    }
+
     pub(crate) fn notify(&self) {
         let mut state = self.state.lock();
         if let Some(notify) = state.notify.take() {

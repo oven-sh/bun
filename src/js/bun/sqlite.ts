@@ -45,6 +45,15 @@ function createChangesObject(): Changes {
   };
 }
 
+// Another thread could fill `internalFieldTuple` between a run and the reads, so with threads each run has a tuple of its own.
+const createChangesTuple: () => $Node.SQLChangesTuple = USES_THREADS
+  ? $newCppFunction("JSSQLStatement.cpp", "jsCreateSQLChangesTuple", 0)
+  : (undefined as never);
+
+function changesIn(tuple: $Node.SQLChangesTuple): Changes {
+  return { changes: $getInternalField(tuple, 0), lastInsertRowid: $getInternalField(tuple, 1) };
+}
+
 const constants = {
   SQLITE_OPEN_READONLY: 0x00000001 /* Ok for sqlite3_open_v2() */,
   SQLITE_OPEN_READWRITE: 0x00000002 /* Ok for sqlite3_open_v2() */,
@@ -250,6 +259,11 @@ class Statement<ReturnType = unknown, ParamsType extends SQLQueryBindings[] = an
   }
 
   #runNoArgs() {
+    if (USES_THREADS) {
+      const tuple = createChangesTuple();
+      this.#raw.run(tuple);
+      return changesIn(tuple);
+    }
     this.#raw.run(internalFieldTuple);
 
     return createChangesObject();
@@ -302,6 +316,11 @@ class Statement<ReturnType = unknown, ParamsType extends SQLQueryBindings[] = an
   }
 
   #run(...args: ParamsType) {
+    if (USES_THREADS) {
+      const tuple = createChangesTuple();
+      this.#raw.run(tuple, args);
+      return changesIn(tuple);
+    }
     this.#raw.run(internalFieldTuple, args);
     return createChangesObject();
   }
@@ -511,6 +530,11 @@ class Database implements SqliteTypes.Database {
   }
 
   run(query, ...params) {
+    if (USES_THREADS) {
+      const tuple = createChangesTuple();
+      SQL.run(this.#handle, this.#internalFlags, tuple, query, params);
+      return changesIn(tuple);
+    }
     SQL.run(this.#handle, this.#internalFlags, internalFieldTuple, query, params);
     return createChangesObject();
   }

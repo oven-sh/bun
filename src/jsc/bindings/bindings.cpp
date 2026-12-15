@@ -2586,7 +2586,7 @@ bool Bun__deepMatch(
 
     PropertyNameArrayBuilder subsetProps(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Include);
 #if ENABLE(AOT)
-    bool mayHavePrivateFieldsOfCompiledClasses = vm.aotState().someClassHasPrivateNames;
+    bool mayHavePrivateFieldsOfCompiledClasses = vm.rootVM().aotState().someClassHasPrivateNames;
     JSC::AOT::PropertyWalk::ObjectsOnChain chainOfSubset;
     if (mayHavePrivateFieldsOfCompiledClasses) [[unlikely]]
         JSC::AOT::PropertyWalk::getPropertyNames(globalObject, subsetObj, subsetProps, DontEnumPropertiesMode::Exclude, chainOfSubset);
@@ -3267,7 +3267,7 @@ static JSObject* shallowCopyForDeepMatch(JSGlobalObject* globalObject, ThrowScop
 {
     auto& vm = JSC::getVM(globalObject);
     JSObject* copy = nullptr;
-    if (isJSArray(object)) {
+    if (Bun::isJSArrayEvenIfRestricted(object)) {
         copy = constructEmptyArray(globalObject, nullptr, 0);
         RETURN_IF_EXCEPTION(scope, nullptr);
     } else if (object->type() == FinalObjectType || JSC::AOT::PropertyWalk::isCompiledObject(object)) {
@@ -3833,7 +3833,7 @@ CPP_DECL bool JSC__JSValue__canBeFreedWhilePinned(JSC::EncodedJSValue v)
 
 // Returns the WebAssembly.Memory that `v` is a view of and sets `out_offset` to where `v` starts in it.
 // Returns empty if `v` isn't a view of a non-shared memory or that memory was collected.
-// A fixed-length buffer doesn't point to its memory, so this checks every live one.
+// Without threads a fixed-length buffer doesn't point to its memory, so this checks every live one.
 CPP_DECL JSC::EncodedJSValue JSC__JSValue__findWasmMemory(JSC::EncodedJSValue v, size_t* out_offset)
 {
 #if ENABLE(WEBASSEMBLY)
@@ -3843,6 +3843,17 @@ CPP_DECL JSC::EncodedJSValue JSC__JSValue__findWasmMemory(JSC::EncodedJSValue v,
         return {};
     auto* view = dynamicDowncast<JSC::JSArrayBufferView>(value);
     *out_offset = view ? view->byteOffset() : 0;
+
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        JSC::SharedStateReadLocker locker { buf->threadLock() };
+        auto* wrapper = buf->m_wrapper.get();
+        auto* memory = wrapper ? wrapper->associatedWasmMemoryWrapper() : nullptr;
+        if (!memory || buf->isDetached())
+            return {};
+        if (&memory->owningVM() != &memory->vm())
+            memory->memory().willBeUsedByAnotherThread();
+        return JSC::JSValue::encode(memory);
+    }
 
     auto* space = value.asCell()->vm().heap.webAssemblyMemorySpace<JSC::SubspaceAccess::OnMainThread>();
     JSC::JSWebAssemblyMemory* found = nullptr;
@@ -6965,7 +6976,7 @@ extern "C" int32_t Bun__JSArray__collectBufferSpans(
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSC::JSValue value = JSC::JSValue::decode(encodedValue);
-    if (!value.isCell() || !JSC::isJSArray(value.asCell()))
+    if (!Bun::isJSArrayEvenIfRestricted(value))
         return 1;
     JSC::JSArray* array = uncheckedDowncast<JSC::JSArray>(value.asCell());
 

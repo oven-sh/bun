@@ -1178,8 +1178,8 @@ pub struct Files<'s> {
     disputed_synthetic_defaults: &'s [Sym],
     /// The files that import those modules, sorted.
     files_disputing_synthetic_defaults: &'s [FileId],
-    /// Hash of those modules and of what each import says of them, in program order. 0 if nothing is disputed.
-    pub hash_of_disputed_synthetic_defaults: u64,
+    /// The `uses_of_synthetic_defaults` of those modules.
+    uses_of_disputed_synthetic_defaults: &'s [(Sym, FileId, SyntheticDefaultUse)],
     /// Some module has `ModuleSymbolLinks::asks_for_types`.
     resolves_exports_by_types: AtomicBool,
     /// The global `Array` or `ReadonlyArray` declares a member whose name begins with a digit. Only
@@ -7742,6 +7742,8 @@ impl<'s> Files<'s> {
                     }
                 }
                 if !added.is_empty() {
+                    // `imports` is in another order in every run, and `Resolution::links` hashes this list.
+                    added.shared_sort_by_key(|it| (atoms.bytes(it.0), it.1 as u8));
                     let mut redirected = module.redirected_imports.to_vec();
                     redirected.append(&mut added);
                     module.redirected_imports = few_in(redirected, own);
@@ -8217,7 +8219,7 @@ impl<'s> Files<'s> {
             may_import_namespace_of_export_equals: AtomicBool::new(false),
             disputed_synthetic_defaults: &[],
             files_disputing_synthetic_defaults: &[],
-            hash_of_disputed_synthetic_defaults: 0,
+            uses_of_disputed_synthetic_defaults: &[],
             resolves_exports_by_types: AtomicBool::new(false),
             memo,
             order: &[],
@@ -8318,7 +8320,7 @@ impl<'s> Files<'s> {
                 true => None,
                 false => files.by_path.get(&options.declarations_of_last_resort[..]),
             };
-            files.merge(host, &declaring, last_resort);
+            files.merge(host, compile.map(|it| it.host), &declaring, last_resort);
         });
         steps.end("merge beside components and tables of packages");
         files.components = components.lock().take().unwrap_or(Components::EMPTY);
@@ -9566,6 +9568,15 @@ impl<'s> Files<'s> {
         self.ranks
     }
 
+    /// True for a module that exports nothing and declares nothing global. False while the file has no symbols.
+    pub(crate) fn exposes_nothing(&self, file: FileId) -> bool {
+        let module = self.module(file);
+        module.adds_no_globals
+            && !module.facts.has_export_stars
+            && self.bound(file).symbols.len() != 0
+            && self.each_export(self.file_symbol(file)).len() == 0
+    }
+
     /// `Module::is_closed`
     #[cfg(any(test, feature = "test_support"))]
     pub fn is_closed(&self, file: FileId) -> bool {
@@ -9685,7 +9696,13 @@ impl<'s> Files<'s> {
     /// `declaring` is `order` minus the modules without a global augmentation, an `export as namespace` or a
     /// `declare module`.
     /// `last_resort`: `Options::declarations_of_last_resort`.
-    fn merge(&mut self, host: &dyn Host, declaring: &[FileId], last_resort: Option<FileId>) {
+    fn merge(
+        &mut self,
+        host: &dyn Host,
+        code_host: Option<&dyn crate::resolve::CodeHost>,
+        declaring: &[FileId],
+        last_resort: Option<FileId>,
+    ) {
         self.records_module_links = true;
         self.make_global_this_symbol();
         // `initializeChecker`: file by file, the declarations of scripts and the names under which
@@ -9774,7 +9791,7 @@ impl<'s> Files<'s> {
             }
         }
         if let Some(id) = of_threads {
-            self.merge_thread_declarations(id);
+            self.merge_thread_declarations(id, code_host);
         }
         if let Some(id) = last_resort {
             let bound = self.bound(id);
@@ -10129,7 +10146,7 @@ impl<'s> Files<'s> {
     }
 
     /// `getMergedSymbol`
-    fn get_merged_symbol(&self, sym: Sym) -> Sym {
+    pub(crate) fn get_merged_symbol(&self, sym: Sym) -> Sym {
         self.merged_symbols.get(&sym).copied().unwrap_or(sym)
     }
 
@@ -12227,6 +12244,21 @@ impl<'s> Files<'s> {
         self.files_disputing_synthetic_defaults
     }
 
+    /// Hash of the disputed modules and of what each import says of them, in program order. 0 if nothing is disputed.
+    /// `other_path` replaces a file's path.
+    pub fn hash_of_disputed_synthetic_defaults(
+        &self,
+        other_path: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+    ) -> u64 {
+        let path = |file: FileId| {
+            let path = self.module(file).file_name();
+            surface::hash_of_bytes(other_path(path).as_deref().unwrap_or(path))
+        };
+        (self.uses_of_disputed_synthetic_defaults.iter()).fold(0, |hash, &(value, file, answer)| {
+            surface::hash_of(&(hash, path(value.file), path(file), answer))
+        })
+    }
+
     fn find_disputed_synthetic_defaults(&mut self) {
         let mut uses = self.uses_of_synthetic_defaults();
         let mut answers: FxHashMap<Sym, SyntheticDefaultUse> = FxHashMap::default();
@@ -12240,12 +12272,7 @@ impl<'s> Files<'s> {
         disputed.shared_sort_unstable();
         disputed.dedup();
         uses.retain(|it| disputed.binary_search(&it.0).is_ok());
-        let path = |file: FileId| self.module(file).file_name();
-        let described: Vec<_> = uses
-            .iter()
-            .map(|&(value, file, answer)| (path(value.file), path(file), answer))
-            .collect();
-        self.hash_of_disputed_synthetic_defaults = surface::hash_of(&described);
+        self.uses_of_disputed_synthetic_defaults = slice_in(&uses, self.arena);
         let mut files: Vec<FileId> = uses.iter().map(|it| it.1).collect();
         files.shared_sort_unstable();
         files.dedup();

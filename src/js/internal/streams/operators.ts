@@ -47,6 +47,8 @@ function map(this: $Node.Readable, fn: Operator, options?: Options) {
     const stream = this;
     const queue: (Promise<any> | typeof kEof)[] = [];
     const signalOpt = { signal };
+    // Only the pump returns to this thread. Whoever begins to wait looks again, and a stale `next` or `resume` does nothing.
+    if (USES_THREADS) require("internal/threads").markAsOfThisThread(signalOpt);
 
     let next: ((value?: unknown) => void) | null | undefined;
     let resume: ((value?: unknown) => void) | null | undefined;
@@ -59,14 +61,16 @@ function map(this: $Node.Readable, fn: Operator, options?: Options) {
     }
 
     function afterItemProcessed() {
+      if (USES_THREADS) require("internal/threads").lock(queue);
       cnt -= 1;
+      if (USES_THREADS) require("internal/threads").unlock(queue);
       maybeResume();
     }
 
     function maybeResume() {
       if (resume && !done && cnt < concurrency && queue.length < highWaterMark) {
         resume();
-        resume = null;
+        if (!USES_THREADS) resume = null;
       }
     }
 
@@ -93,17 +97,36 @@ function map(this: $Node.Readable, fn: Operator, options?: Options) {
             val = PromiseReject(err);
           }
 
+          if (USES_THREADS) require("internal/threads").lock(queue);
           cnt += 1;
+          if (USES_THREADS) require("internal/threads").unlock(queue);
 
           PromisePrototypeThen.$call(val, afterItemProcessed, onCatch);
 
           queue.push(val as Promise<unknown>);
+          if (USES_THREADS) require("internal/threads").synchronize(queue);
           if (next) {
             next();
-            next = null;
+            if (!USES_THREADS) next = null;
           }
 
-          if (!done && (queue.length >= highWaterMark || cnt >= concurrency)) {
+          if (USES_THREADS) {
+            const isFull = () => !done && (queue.length >= highWaterMark || cnt >= concurrency);
+            while (isFull()) {
+              await new Promise(resolve => {
+                resume = resolve;
+                require("internal/threads").synchronize(queue);
+                if (!isFull()) resume();
+              });
+            }
+            if (
+              require("internal/threads").cannotIterate(stream) &&
+              require("internal/threads").isOfAnotherThread(signalOpt)
+            )
+              await require("internal/threads").returnToThreadOf(signalOpt);
+            else if (require("internal/threads").refusesThisThread(stream) && stream.readableEnded && !stream.errored)
+              break;
+          } else if (!done && (queue.length >= highWaterMark || cnt >= concurrency)) {
             await new Promise(resolve => {
               resume = resolve;
             });
@@ -116,9 +139,10 @@ function map(this: $Node.Readable, fn: Operator, options?: Options) {
         queue.push(val);
       } finally {
         done = true;
+        if (USES_THREADS) require("internal/threads").synchronize(queue);
         if (next) {
           next();
-          next = null;
+          if (!USES_THREADS) next = null;
         }
       }
     }
@@ -143,18 +167,24 @@ function map(this: $Node.Readable, fn: Operator, options?: Options) {
           }
 
           queue.shift();
+          if (USES_THREADS) require("internal/threads").synchronize(queue);
           maybeResume();
         }
 
         await new Promise(resolve => {
           next = resolve;
+          if (USES_THREADS) {
+            require("internal/threads").synchronize(queue);
+            if (queue.length > 0) next();
+          }
         });
       }
     } finally {
       done = true;
+      if (USES_THREADS) require("internal/threads").synchronize(queue);
       if (resume) {
         resume();
-        resume = null;
+        if (!USES_THREADS) resume = null;
       }
     }
   }.$call(this);
@@ -255,7 +285,11 @@ async function reduce(
         initialValue = value;
         hasInitialValue = true;
       } else {
-        initialValue = await reducer(initialValue, value, { signal });
+        initialValue = await (USES_THREADS
+          ? require("internal/threads").here(reducer(initialValue, value, { signal }), () =>
+              require("internal/threads").cannotIterate(this),
+            )
+          : reducer(initialValue, value, { signal }));
       }
     }
     if (!gotAnyItemFromStream && !hasInitialValue) {
@@ -288,7 +322,10 @@ async function toArray(this: $Node.Readable, options?: Options) {
 function flatMap(this: $Node.Readable, fn: Operator, options?: Options) {
   const values = map.$call(this, fn, options);
   async function* flatMapInner() {
+    if (USES_THREADS) require("internal/threads").markAsOfThisThread(values);
     for await (const val of values) {
+      if (USES_THREADS && require("internal/threads").isOfAnotherThread(values))
+        await require("internal/threads").returnToThreadOf(values);
       yield* val;
     }
   }

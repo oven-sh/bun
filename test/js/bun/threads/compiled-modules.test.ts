@@ -3,6 +3,7 @@ import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { isHardened } from "../../../aot/hardened";
 import { endOfCompiledTestRun } from "./compiled-test-run";
+import { expectCompiledRaceToPrint } from "./schedules";
 
 const helpers = /* js */ `
   const runs = (exports.runs = {});
@@ -794,6 +795,101 @@ test.concurrent.each([
   });
   expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["true\n", "", 0]);
 });
+
+test.concurrent(
+  "threads require the same files at once in a program that reads module.children",
+  () => {
+    const users = [0, 1, 2, 3].map(index => `user${index}.cjs`);
+    const libraries = many.slice(0, 16);
+    const sum = libraries.map(name => `require("./${name}").value`).join(" + ");
+    return expectCompiledRaceToPrint(
+      {
+        "main.cjs": `
+          const users = [${users.map(name => `require("./${name}")`)}];
+          const threads = users.map(() => new Thread(() => {
+            let sum = 0;
+            for (let i = 0; i < ${cycle}; i++) sum += users[i & 3].use();
+            return sum / ${cycle};
+          }));
+          console.log(threads.map(thread => thread.join()).join(), module.children.map(user => user.children.length).join());`,
+        ...Object.fromEntries(users.map(name => [name, `exports.use = () => ${sum};`])),
+        ...Object.fromEntries(libraries.map(name => [name, `exports.value = 1;`])),
+      },
+      `${four(16)} ${four(16)}\n`,
+    );
+  },
+  120_000,
+);
+
+test.concurrent(
+  "a file that throws is no child of one that has waited for it",
+  () => {
+    const user = `exports.load = () => require("./lib.cjs");`;
+    return expectCompiledRaceToPrint(
+      {
+        "main.cjs": `
+          const first = require("./first.cjs"), second = require("./second.cjs");
+          const { until, outcome } = require("./helpers.cjs");
+          const thread = new Thread(() => (until("lib"), outcome(second.load)));
+          console.log(outcome(first.load), thread.join(), module.children.map(child => child.children.length).join());`,
+        "helpers.cjs": helpers,
+        "first.cjs": user,
+        "second.cjs": user,
+        "lib.cjs": `
+          const { signal, letOthersBlock } = require("./helpers.cjs");
+          signal("lib");
+          letOthersBlock();
+          throw new RangeError();`,
+      },
+      "RangeError RangeError 0,0,0\n",
+    );
+  },
+  120_000,
+);
+
+const throwsBehindTemplates = `
+  const tag = strings => strings;
+  function inLoop(turns) { let last; for (let i = 0; i < turns; i++) last = tag\`b\`; return last; }
+  class Holder { strings = tag\`c\`; }
+  globalThis.sites.push(() => tag\`a\`, inLoop, () => new Holder().strings);
+  throw new RangeError();`;
+
+test.concurrent(
+  "each run of a CommonJS file has template objects of its own",
+  () =>
+    expectCompiledRaceToPrint(
+      {
+        "main.cjs": `
+          const sites = (globalThis.sites = []);
+          for (let i = 0; i < 2; i++) try { require("./lib.cjs"); } catch {}
+          const first = new Thread(() => sites.map(site => site(2))).join();
+          console.log(new Set(first).size, sites.every((site, i) => site(2) === first[i]));`,
+        "lib.cjs": throwsBehindTemplates,
+      },
+      "6 true\n",
+    ),
+  120_000,
+);
+
+test.concurrent(
+  "threads that are the first to use a template of a file that runs again get one object",
+  () =>
+    expectCompiledRaceToPrint(
+      {
+        "main.cjs": `
+          const { inParallel, until } = require("./helpers.cjs");
+          const sites = (globalThis.sites = []);
+          for (let i = 0; i < ${cycle}; i++) try { require("./lib.cjs"); } catch {}
+          // A thread that is behind makes nothing, so it catches up.
+          const seen = inParallel(() => (until("all", 4), sites.map(site => site(2))));
+          console.log(sites.filter((site, i) => seen.some(own => own[i] !== site(2))).length);`,
+        "helpers.cjs": helpers,
+        "lib.cjs": throwsBehindTemplates,
+      },
+      "0\n",
+    ),
+  120_000,
+);
 
 // `bun test --aot` gives its tests five seconds, so these do not share the processors with other compilations.
 test.serial(

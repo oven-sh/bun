@@ -187,12 +187,6 @@ impl<T: core::fmt::Debug> core::fmt::Debug for RawSlice<T> {
         self.slice().fmt(f)
     }
 }
-// SAFETY: `RawSlice<T>` only ever vends `&[T]` (never `&mut [T]` / owned `T`),
-// so its auto-trait bounds follow `&[T]` exactly: `&[T]: Send ⇔ T: Sync` and
-// `&[T]: Sync ⇔ T: Sync`. The wrapped raw pointer carries no ownership.
-unsafe impl<T: Sync> Send for RawSlice<T> {}
-// SAFETY: same reasoning as the `Send` impl above — `&[T]: Sync ⇔ T: Sync`.
-unsafe impl<T: Sync> Sync for RawSlice<T> {}
 
 /// The WTF-8 envp that `bun_sys::windows::env::convert_env_to_wtf8` sets at startup.
 #[cfg(windows)]
@@ -762,9 +756,7 @@ macro_rules! enum_unwrap {
     };
 }
 
-/// Unwrap a `Result`, calling `outOfMemory()` on **any** `Err`. The
-/// `AllocError`-only version lives in `bun_crash_handler::handle_oom` (that
-/// crate sits *above* `bun_core` in the dep graph).
+/// Unwrap a `Result`, calling `outOfMemory()` on **any** `Err`.
 #[inline]
 #[track_caller]
 pub fn handle_oom<T, E>(r: core::result::Result<T, E>) -> T {
@@ -775,8 +767,7 @@ pub fn handle_oom<T, E>(r: core::result::Result<T, E>) -> T {
 }
 
 /// Extension-method form of [`handle_oom`]: `.unwrap_or_oom()` on any
-/// `Result<T, E>`, treating **any** `Err` as OOM. For the `AllocError`-only
-/// version see `bun_crash_handler::handle_oom`.
+/// `Result<T, E>`, treating **any** `Err` as OOM.
 pub trait UnwrapOrOom {
     type Output;
     fn unwrap_or_oom(self) -> Self::Output;
@@ -881,7 +872,7 @@ pub use fmt::{
 // ──────────────────────────────────────────────────────────────────────────
 pub use crate::string::immutable::{
     CodePoint, DecodeHexError, LineRange, QuoteEscapeFormatFlags, SplitIterator,
-    StringOrTinyString, UNICODE_REPLACEMENT, WHITESPACE_CHARS, append, cat, concat_with_length,
+    StringOrTinyString, UNICODE_REPLACEMENT, WHITESPACE_CHARS, append, concat_with_length,
     contains_char, copy, count_char, decode_hex_to_bytes, decode_hex_to_bytes_truncate,
     encode_bytes_to_hex, ends_with_any, ends_with_char, eql_any_comptime, eql_comptime,
     eql_comptime_utf16, format_escapes, has_prefix, has_prefix_case_insensitive,

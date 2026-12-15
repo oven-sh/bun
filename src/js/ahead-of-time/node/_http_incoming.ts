@@ -30,6 +30,7 @@ const {
   ticksAreUnseen,
 } = require("internal/process/next_tick_queue");
 const becomeOwner = USES_THREADS ? require("internal/threads").becomeOwner : (undefined as never);
+const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
 const currentThread = USES_THREADS ? require("internal/threads").currentThread : (undefined as never);
 const noTickWaits = USES_THREADS ? require("internal/threads").noTickWaits : (undefined as never);
 
@@ -635,6 +636,7 @@ const incomingMessageRead = function _read(this: $Node.IncomingMessage, _n: numb
   }
 
   // Native server path.
+  if (USES_THREADS) checkOwner(this, "A stream");
   resumeConnection(this);
 
   if (this[eofInProgress]) {
@@ -1059,6 +1061,7 @@ const dump = function _dump(this: $Node.IncomingMessage) {
     // If there is buffered data, it may trigger 'data' events.
     // Remove 'data' event listeners explicitly.
     this.removeAllListeners("data");
+    if (USES_THREADS) checkOwner(this, "A stream");
     if (endsUnwatched(this)) return;
     // ondata stays armed: it drops the chunks and still delivers the last one, which completes the request.
     if (this._readableState.ended && !this.destroyed && this.readableLength === 0) this.read(0);

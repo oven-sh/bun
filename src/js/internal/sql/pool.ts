@@ -427,7 +427,7 @@ async function createPooledConnectionHandle<ConnectionHandle extends NativeConne
   }
 
   if (password && $isPromise(password)) {
-    password = await password;
+    password = await (USES_THREADS ? require("internal/threads").here(password) : password);
   }
 
   // the pool was torn down while the password was made

@@ -16,6 +16,7 @@
 #include <JavaScriptCore/CachedTypes.h>
 #include <JavaScriptCore/PrelinkedModuleGraph.h>
 #include <wtf/MainThread.h>
+#include <wtf/StringPrintStream.h>
 
 #include "JSDOMConstructorBase.h"
 
@@ -213,7 +214,13 @@ JSC::GCClient::IsoSubspace* subspaceForImplSlow(JSC::VM& vm, const SubspaceForIn
             break;
         }
         // What `ISO_SUBSPACE_INIT(heap, ..., T)` stringified to inside the old template: the token `T`.
-        space = serverSlot = makeUnique<JSC::IsoSubspace>("T"_s, heap, *cellType, init.cellSize + (vm.isThreadVM() ? JSC::IsoSubspace::roomForStamp : 0), init.numberOfLowerTierPreciseCells).release();
+        ASCIICString name = "T"_s;
+#if BUSE(HARDENED_MALLOC)
+        // Threads share empty blocks between subspaces of one name (JSC::RetiredMemoryOfGroup).
+        if (JSC::threadsEnabled())
+            name = toASCIICString("T"_s, slots.serverOffset);
+#endif
+        space = serverSlot = makeUnique<JSC::IsoSubspace>(WTF::move(name), heap, *cellType, init.cellSize + (vm.isThreadVM() ? JSC::IsoSubspace::roomForStamp : 0), init.numberOfLowerTierPreciseCells).release();
 
         if (init.hasOutputConstraints)
             heapData.outputConstraintSpaces().append(space);

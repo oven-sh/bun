@@ -94,8 +94,10 @@ function readArchive(file: string) {
     const offset = records.readUInt32LE(record + 64);
     const frame = files.subarray(offset, offset + records.readUInt32LE(record + 68));
     const module = records.readUInt32LE(record + 72) - 1;
-    const dictionary = sourceFiles[module] === "node/os.ts" ? Buffer.from(evaluatedText, "latin1") : undefined;
-    frames.set(name, { frame, module, text: () => zstdDecompressSync(frame, { dictionary }) });
+    const evaluated = sourceFiles[module] === "node/os.ts" ? Buffer.from(evaluatedText, "latin1") : undefined;
+    const prefix = () =>
+      name.startsWith("first-texts/") ? frames.get(name.slice("first-texts/".length))!.text() : evaluated;
+    frames.set(name, { frame, module, text: () => zstdDecompressSync(frame, { dictionary: prefix() }) });
   }
   return { names: [...frames.keys()], read: (name: string) => frames.get(name)!.text().toString(), frames };
 }
@@ -220,6 +222,16 @@ describe("builtins-manifest.ts", () => {
     const tsconfig = JSON.parse(read("tsconfig.json"));
     expect(Object.keys(tsconfig)).toEqual(["compilerOptions"]);
     expect(tsconfig.compilerOptions).toMatchObject({ experimentalDecorators: true, baseUrl: ".", composite: false });
+  });
+
+  test("a first text follows on the second text", () => {
+    const { read, frames } = readArchive(fixture.archive);
+    for (const name of textsForTheCompiler) {
+      const first = join(root, "src", "js", name);
+      if (existsSync(first)) expect(read("first-texts/" + name)).toBe(readFileSync(first, "utf8"));
+    }
+    const sizeOf = (name: string) => frames.get(name)!.frame.length;
+    expect(sizeOf("first-texts/node/net.ts")).toBeLessThan(sizeOf("node/net.ts") / 2);
   });
 
   test(

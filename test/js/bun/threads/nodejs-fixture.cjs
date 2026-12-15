@@ -13,12 +13,59 @@ function race(fn) {
   return Promise.all([run(0), ...threads.map(thread => thread.asyncJoin())]);
 }
 
+async function pollUntil(isTrue) {
+  for (const deadline = Date.now() + 20_000; !isTrue(); await Bun.sleep(1))
+    assert(Date.now() < deadline, String(isTrue));
+}
+
+function collectWarnings() {
+  const codes = [];
+  process.removeAllListeners("warning").on("warning", ({ code }) => codes.push(code));
+  return codes;
+}
+
+async function uncaughtErrorOf(start) {
+  const errors = [];
+  const names = ["uncaughtException", "unhandledRejection"];
+  for (const name of names) process.on(name, error => errors.push(error));
+  start();
+  await pollUntil(() => errors.length > 0).finally(() => names.forEach(name => process.removeAllListeners(name)));
+  assert.strictEqual(errors.length, 1);
+  return errors[0];
+}
+
+// The thread has ended with the pipe stalled. `drain()` lets it go on.
+function leaveBehindSlowSink(open) {
+  const later = new AbortController();
+  const { signal } = later;
+  const write = (_, __, done) => (signal.aborted ? done() : signal.addEventListener("abort", () => done()));
+  return new Thread(async () => {
+    const source = await open();
+    const sink = source.pipe(new (require("node:stream").Writable)({ write }));
+    const socket = source.socket ?? source;
+    await pollUntil(() => sink.writableNeedDrain && socket.readableLength >= socket.readableHighWaterMark);
+    return { source, sink, drain: () => later.abort() };
+  }).asyncJoin();
+}
+
 function refusesOtherThreads(...calls) {
   new Thread(() => {
     for (const call of calls) assert.throws(call, ConcurrentAccessError);
   }).join();
 }
 
+// Settles once the caller is back in its event loop, and so has awaited it.
+const fromThread = (value, how = "resolve") => {
+  const settlers = Promise.withResolvers();
+  setImmediate(() => new Thread(() => settlers[how](value)));
+  return settlers.promise;
+};
+async function* yieldOnThreads(error) {
+  for (const value of "abc") yield await fromThread(value);
+  await fromThread(error, error ? "reject" : "resolve");
+}
+
+const refusedContext = { name: "ConcurrentAccessError", message: "This SecureContext belongs to another thread" };
 const text = stream => require("node:stream/consumers").text(stream);
 const listen = server => new Promise(resolve => server.listen(0, "127.0.0.1", () => resolve(server.address().port)));
 
@@ -421,6 +468,27 @@ const cases = {
     }
   },
 
+  async "stdin.forEach() returns to the thread that reads"() {
+    const seen = [];
+    await process.stdin.forEach(chunk => {
+      seen.push([String(chunk), Thread.current.id]);
+      if (seen.length === 1) process.stdin.unshift("!");
+      return fromThread();
+    });
+    assert.deepStrictEqual(seen, [
+      ["input", 0],
+      ["!", 0],
+    ]);
+  },
+
+  async "stdin.reduce() returns to the thread that reads"() {
+    const all = await process.stdin.reduce((all, chunk) => {
+      if (!all) process.stdin.unshift("!");
+      return fromThread(all + chunk);
+    }, "");
+    assert.strictEqual(all, "input!");
+  },
+
   async "a thread that only looks at stdin does not take it"() {
     new Thread(() => process.stdin.isTTY).join();
     assert.strictEqual(await text(process.stdin), "input");
@@ -599,6 +667,69 @@ const cases = {
     assert.strictEqual(emitter.listenerCount("kept"), 400);
   },
 
+  async "events.once() and on() leave no listener if another thread emits before they return"() {
+    const events = require("node:events");
+    const { signal } = new AbortController();
+    // Emits on another thread as soon as there is a listener for `type`.
+    class Impatient extends events {
+      constructor(type, ...args) {
+        super();
+        const emitOnce = () => {
+          if (this.listenerCount(type) === 0 || this.hasEmitted) return this;
+          this.hasEmitted = true;
+          new Thread(() => this.emit(type, ...args)).join();
+          return this;
+        };
+        this.once = (...args) => (super.once(...args), emitOnce());
+        this.on = (...args) => (super.on(...args), emitOnce());
+      }
+    }
+    for (const options of [undefined, { signal }]) {
+      const emitter = new Impatient("event", 1);
+      assert.deepStrictEqual(await events.once(emitter, "event", options), [1]);
+      assert.deepStrictEqual(emitter.eventNames(), []);
+
+      const bare = { on: assert.fail, once: (type, listener) => void (type === "event" && listener(1)) };
+      assert.deepStrictEqual(await events.once(bare, "event", options), [1]);
+
+      const closed = new Impatient("close");
+      const iterator = events.on(closed, "event", { close: ["close", "end"], ...options });
+      assert.strictEqual((await iterator.next()).done, true);
+      assert.deepStrictEqual(closed.eventNames(), []);
+
+      const failed = new Impatient("error", new Error("failed"));
+      await assert.rejects(events.on(failed, "event", { close: ["end"], ...options }).next(), /failed/);
+      assert.deepStrictEqual(failed.eventNames(), []);
+    }
+  },
+
+  async "events.once() and on() leave no listener of a signal if another thread emits"() {
+    const events = require("node:events");
+    const { signal } = new AbortController();
+    const countListeners = () => events.getEventListeners(signal, "abort").length;
+    const wait = async () => {
+      const emitter = new events();
+      const emit = (...args) => new Thread(() => void emitter.emit(...args)).join();
+      const leaves = async count => {
+        for (let i = 0; i < 1000 && countListeners() !== count; i++) await new Promise(setImmediate);
+        assert.strictEqual(countListeners(), count);
+      };
+      const first = events.once(emitter, "event", { signal });
+      const second = events.once(emitter, "event", { signal });
+      const iterator = events.on(emitter, "event", { close: ["close"], signal });
+      assert.strictEqual(countListeners(), 3);
+      emit("event", 1);
+      assert.deepStrictEqual(await Promise.all([first, second]), [[1], [1]]);
+      await leaves(1);
+      emit("close");
+      assert.deepStrictEqual((await iterator.next()).value, [1]);
+      assert.strictEqual((await iterator.next()).done, true);
+      await leaves(0);
+    };
+    await wait();
+    await new Thread(wait).asyncJoin();
+  },
+
   async "a once() listener is called once"() {
     const EventEmitter = require("node:events");
     const count = { calls: 0 };
@@ -670,6 +801,403 @@ const cases = {
     const [response] = await require("node:events").once(request.end("body"), "response");
     assert.strictEqual(await text(response), "BODY");
     server.close();
+  },
+
+  async "what a thread has left of a connection does not end as if it were whole"() {
+    const net = require("node:net");
+    const tls = require("node:tls");
+    const http2 = require("node:http2");
+    const { once } = require("node:events");
+    const { Readable } = require("node:stream");
+    const send = stream => stream.on("error", () => {}).write(Buffer.alloc(4e6, "HTTP/1.1 200 OK\r\n\r\n"));
+    const servers = [
+      net.createServer(socket => send(socket.resume())),
+      tls.createServer(JSON.parse(process.env.TLS_OPTIONS), send),
+      http2.createServer((_, response) => send(response)),
+    ];
+    const ports = await Promise.all(servers.map(listen));
+    for (const server of servers) server.unref();
+    const [plain, secure] = ports.map(port => ({ port, host: "127.0.0.1", rejectUnauthorized: false }));
+    async function requestOfUnrefedSession() {
+      const session = http2.connect("http://127.0.0.1:" + ports[2]);
+      const request = session.request();
+      await once(request, "response");
+      session.unref();
+      return request;
+    }
+    for (const [open, code] of [
+      [() => net.connect(plain), "ECONNRESET"],
+      [() => tls.connect(secure), "ECONNRESET"],
+      [() => tls.connect({ ...secure, socket: net.connect(secure) }), "ECONNRESET"],
+      [() => new Promise(resolve => require("node:http").get(plain, resolve)), "ECONNRESET"],
+      [requestOfUnrefedSession, "ERR_HTTP2_STREAM_ERROR"],
+    ]) {
+      const ready = Promise.withResolvers();
+      const { outcome } = await new Thread(async () => {
+        const piped = Readable.toWeb(await open()).pipeTo(new WritableStream({ write: () => ready.promise }));
+        return { outcome: piped.catch(error => error.code) };
+      }).asyncJoin();
+      ready.resolve();
+      assert.strictEqual(await outcome, code, String(open));
+
+      // Nobody reads this one, or listens to its errors.
+      await new Thread(async () => void (await open()).on("end", assert.fail)).asyncJoin();
+    }
+  },
+
+  async "a socket whose thread has ended hands out what has arrived, and then fails"() {
+    const net = require("node:net");
+    const server = net.createServer(socket => socket.on("error", () => {}).write("a"));
+    const port = await listen(server);
+    server.unref();
+    const [events, later, closed] = [[], new AbortController(), Promise.withResolvers()];
+    await new Thread(() => {
+      const socket = net.connect(port, "127.0.0.1").setEncoding("utf8");
+      socket.once("readable", () => socket.unref()).on("close", closed.resolve);
+      socket.on("end", () => events.push("end")).on("error", error => events.push(error.code));
+      later.signal.addEventListener("abort", () => socket.on("data", chunk => events.push(chunk)));
+    }).asyncJoin();
+    assert.deepStrictEqual(events, []);
+    later.abort();
+    await closed.promise;
+    assert.deepStrictEqual(events, ["a", "ECONNRESET"]);
+  },
+
+  async "an idle unref'd socket emits an error at the end of its thread if that is listened for"() {
+    const net = require("node:net");
+    const server = net.createServer(socket => socket.resume().on("error", () => {}));
+    const port = await listen(server.unref());
+    const connect = () => net.connect(port, "127.0.0.1").resume().unref();
+    for (const names of [["close"], ["error", "close"]]) {
+      const events = [];
+      await new Thread(() => {
+        const socket = connect();
+        for (const name of ["end", ...names]) socket.on(name, arg => events.push(arg ? name : "clean " + name));
+      }).asyncJoin();
+      assert.deepStrictEqual(events, names);
+    }
+    for (const wait of [
+      () => require("node:events").once(connect(), "end"),
+      () =>
+        require("node:events").once(require("node:http2").connect("http://a", { createConnection: connect }), "ping"),
+      () => Array.fromAsync(require("node:readline").createInterface({ input: connect() })),
+    ]) {
+      await new Thread(() => void wait()).asyncJoin();
+      await assert.rejects(new Thread(wait).asyncJoin(), { code: "ECONNRESET" });
+    }
+  },
+
+  async "the error of an unref'd socket is uncaught on any thread but its own"() {
+    const net = require("node:net");
+    const server = net.createServer(socket => socket.resume().on("error", () => {}));
+    const port = await listen(server.unref());
+    const read = () => text(net.connect(port, "127.0.0.1").unref());
+    const error = await new Thread(read).asyncJoin().catch(error => error);
+    const rethrow = () => assert.fail(error);
+    for (const fn of [
+      () => new Thread(read).asyncJoin(),
+      () => new Thread(read).join(),
+      () => void new Thread(read).asyncJoin(),
+      () => void Promise.reject(error),
+      () => void setImmediate(rethrow),
+      rethrow,
+    ]) {
+      assert.strictEqual((await uncaughtErrorOf(() => new Thread(fn))).code, "ECONNRESET", String(fn));
+    }
+  },
+
+  async "a paused socket that nothing reads closes with its thread and warns"() {
+    const net = require("node:net");
+    const server = net.createServer(socket => socket.resume().on("error", () => {}));
+    const port = await listen(server.unref());
+    const warnings = collectWarnings();
+    const closed = resolve => net.connect(port, "127.0.0.1").pause().on("close", resolve);
+    const hadError = await new Thread(() => new Promise(closed)).asyncJoin();
+    assert.deepStrictEqual([hadError, warnings], [true, ["ECONNRESET"]]);
+  },
+
+  async "what an idle pipe has written arrives after its thread has ended"() {
+    const net = require("node:net");
+    const { once } = require("node:events");
+    const { PassThrough } = require("node:stream");
+    const server = net.createServer({ allowHalfOpen: true, pauseOnConnect: true });
+    const port = await listen(server);
+    const thread = new Thread(() => {
+      const source = new PassThrough();
+      source.pipe(net.connect(port, "127.0.0.1"));
+      source.write("answer");
+    });
+    const [peer] = await once(server, "connection");
+    const seen = [];
+    peer.on("error", error => seen.push(error.code)).end("request");
+    const closed = new Promise(resolve => peer.on("close", resolve));
+    await thread.asyncJoin();
+    // A reset would come in one of these turns, and drop what has not been read.
+    for (let turn = 0; turn < 3; turn++) await new Promise(setImmediate);
+    peer.on("data", chunk => seen.push(String(chunk))).resume();
+    await closed;
+    assert.deepStrictEqual(seen, ["answer"]);
+    server.close();
+  },
+
+  async "a pipe into a socket is cut short with its thread, unless that is kept alive"() {
+    const net = require("node:net");
+    const { once } = require("node:events");
+    const { Readable } = require("node:stream");
+    const received = {};
+    for (const keptBy of ["nothing", "timer", "waitAsync"]) {
+      const server = net.createServer({ allowHalfOpen: true }, peer => peer.end());
+      const port = await listen(server);
+      const more = Promise.withResolvers();
+      const state = { hasEnd: false, hasMore: false };
+      async function* source() {
+        yield "a";
+        await (keptBy === "waitAsync" ? Atomics.waitAsync(state, "hasMore", false).value : more.promise);
+        yield "b";
+      }
+      const thread = new Thread(() => {
+        const timer = keptBy === "timer" ? setInterval(() => {}, 1000) : undefined;
+        const socket = net.connect({ port, host: "127.0.0.1", allowHalfOpen: true }).resume();
+        socket.on("close", () => clearInterval(timer));
+        socket.on("end", () => (Atomics.store(state, "hasEnd", true), Atomics.notify(state, "hasEnd")));
+        Readable.from(source()).pipe(socket);
+      });
+      const [peer] = await once(server, "connection");
+      const chunks = peer.toArray();
+      if (keptBy !== "nothing") {
+        await Atomics.waitAsync(state, "hasEnd", false).value;
+        // Time for the thread to end, which it must not.
+        await Promise.race([thread.asyncJoin(), Bun.sleep(50)]);
+        Atomics.store(state, "hasMore", true);
+        Atomics.notify(state, "hasMore");
+        more.resolve();
+      }
+      received[keptBy] = (await chunks).join("");
+      await thread.asyncJoin();
+      server.close();
+    }
+    assert.deepStrictEqual(received, { nothing: "a", timer: "ab", waitAsync: "ab" });
+  },
+
+  async "a socket whose handle is unref'd closes quietly with its thread"() {
+    const net = require("node:net");
+    const tls = require("node:tls");
+    const greet = socket => socket.on("error", () => {}).write("a");
+    const plain = await listen(net.createServer(greet).unref());
+    const secure = await listen(tls.createServer(JSON.parse(process.env.TLS_OPTIONS), greet).unref());
+    let closed = 0;
+    for (const connect of [
+      () => net.connect(plain, "127.0.0.1"),
+      () => tls.connect(secure, "127.0.0.1", { rejectUnauthorized: false }),
+      () => tls.connect({ socket: net.connect(secure, "127.0.0.1"), rejectUnauthorized: false }),
+    ]) {
+      await new Thread(() => {
+        const socket = connect();
+        socket.on("data", () => socket._handle.unref()).on("close", () => closed++);
+      }).asyncJoin();
+    }
+    assert.strictEqual(closed, 3);
+  },
+
+  async "a socket whose last bytes are read as its thread ends still fails"() {
+    const net = require("node:net");
+    const port = await listen(net.createServer(socket => socket.on("error", () => {}).write("a")).unref());
+    const events = [];
+    await new Thread(() => {
+      const socket = net.connect(port, "127.0.0.1").setEncoding("utf8");
+      socket.on("error", ({ code }) => events.push(code)).on("close", () => events.push("close"));
+      let calls = 0;
+      socket.on("readable", () => (calls++ === 0 ? socket.unref() : events.push(socket.read())));
+    }).asyncJoin();
+    assert.deepStrictEqual(events, ["a", "ECONNRESET", "close"]);
+  },
+
+  async "an upgraded socket that its thread cuts off emits an error"() {
+    const codes = collectWarnings();
+    await leaveBehindSlowSink(async () => {
+      const server = require("node:http").createServer();
+      const port = await listen(server);
+      new Thread(() => {
+        const client = require("node:net")
+          .connect(port, "127.0.0.1")
+          .on("error", () => {});
+        client.write("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: a\r\n\r\n");
+        client.write(Buffer.alloc(4e6));
+      });
+      const [, socket] = await require("node:events").once(server, "upgrade");
+      server.close();
+      return socket.on("error", ({ code }) => codes.push("error " + code));
+    });
+    assert.deepStrictEqual(codes, ["ECONNRESET", "error ECONNRESET"]);
+  },
+
+  async "an HTTP/2 session that is destroyed for the end of its thread does not end its streams"() {
+    const http2 = require("node:http2");
+    const port = await listen(http2.createServer((_, response) => response.write("a")).unref());
+    const events = [];
+    await new Thread(() => {
+      const session = http2.connect("http://127.0.0.1:" + port);
+      session.on("error", ({ code }) => (events.push(code), session.destroy()));
+      const request = session.request().on("data", () => session.unref());
+      for (const name of ["end", "error"]) request.on(name, () => events.push(name));
+    }).asyncJoin();
+    assert.deepStrictEqual(events, ["ECONNRESET", "error"]);
+  },
+
+  async "a pipe that its thread cuts off is an uncaught error"() {
+    const net = require("node:net");
+    const tls = require("node:tls");
+    const send = socket => socket.on("error", () => {}).write(Buffer.alloc(4e6, "HTTP/1.1 200 OK\r\n\r\n"));
+    const servers = [
+      net.createServer(it => send(it.resume())),
+      tls.createServer(JSON.parse(process.env.TLS_OPTIONS), send),
+    ];
+    const ports = await Promise.all(servers.map(server => listen(server.unref())));
+    const [plain, secure] = ports.map(port => ({ port, host: "127.0.0.1", rejectUnauthorized: false }));
+    for (const open of [
+      () => net.connect(plain),
+      () => new (require("node:stream").PassThrough)().pipe(net.connect(plain)),
+      () => tls.connect(secure),
+      () => tls.connect({ ...secure, socket: net.connect(secure).unref() }),
+      () => tls.connect({ ...secure, socket: net.connect(secure).unref() }).ref(),
+      () => new Promise(resolve => require("node:http").get(plain, resolve)),
+      () => new Promise(resolve => require("node:https").get(secure, resolve)),
+    ]) {
+      const { source, sink, drain } = await leaveBehindSlowSink(open);
+      const { code } = await uncaughtErrorOf(drain);
+      assert.deepStrictEqual([code, sink.writableEnded, !!source.complete], ["ECONNRESET", false, false], String(open));
+    }
+
+    const warnings = collectWarnings();
+    async function accept({ createServer, connect }, event) {
+      const server = createServer(JSON.parse(process.env.TLS_OPTIONS));
+      const port = await listen(server);
+      new Thread(() => void send(connect({ ...plain, port }).resume()));
+      const [socket] = await require("node:events").once(server, event);
+      server.close();
+      return socket;
+    }
+    const get = (resolve, reject) => require("node:http").get(plain, resolve).on("error", reject);
+    for (const [open, expected] of [
+      [() => net.connect(plain).unref(), []],
+      [() => accept(net, "connection"), ["ECONNRESET"]],
+      [() => accept(tls, "secureConnection"), ["ECONNRESET"]],
+      [() => new Promise(get), ["ECONNRESET"]],
+    ]) {
+      const { source, sink, drain } = await leaveBehindSlowSink(open);
+      drain();
+      await pollUntil(() => source.closed && warnings.length >= expected.length);
+      assert.deepStrictEqual([warnings.splice(0), sink.writableEnded], [expected, false], String(open));
+    }
+  },
+
+  async "a callback that comes while its thread is ending can start a timer"() {
+    const net = require("node:net");
+    const port = await listen(net.createServer(socket => socket.resume().on("error", () => {})).unref());
+    const controller = new AbortController();
+    const events = [];
+    await new Thread(() => {
+      controller.signal.addEventListener("abort", () => {
+        events.push("abort");
+        setTimeout(() => events.push("timer"), 1);
+      });
+      const socket = net.connect(port, "127.0.0.1", () => socket.unref());
+      socket.on("error", () => {
+        // The event comes from a task, after which the event loop looks for more.
+        const { port1 } = new MessageChannel();
+        port1.addEventListener("close", () => new Thread(() => controller.abort()).join());
+        port1.close();
+      });
+    }).asyncJoin();
+    assert.deepStrictEqual(events, ["abort", "timer"]);
+  },
+
+  async "a timer to connect again does not keep the thread of an unref'd socket alive"() {
+    const net = require("node:net");
+    const server = net.createServer(socket => socket.resume().on("error", () => {}));
+    const port = await listen(server);
+    let attempts = 0;
+    await new Thread(function connect() {
+      if (++attempts > 1) return;
+      const socket = net.connect(port, "127.0.0.1", () => socket.resume().unref());
+      socket.on("close", () => setTimeout(connect, 1));
+    }).asyncJoin();
+    assert.strictEqual(attempts, 1);
+    server.close();
+  },
+
+  async "an ending thread reports the unhandled rejection of a close listener"() {
+    const net = require("node:net");
+    const server = net.createServer(socket => socket.resume().on("error", () => {}));
+    const port = await listen(server);
+    const reports = [];
+    process.on("unhandledRejection", error => reports.push([error.message, Thread.current.id]));
+    const thread = new Thread(() => {
+      const socket = net.connect(port, "127.0.0.1", () => socket.resume().unref());
+      socket.on("close", () => Promise.reject(Object.assign(new Error("own"), { code: "ECONNRESET" })));
+    });
+    await thread.asyncJoin();
+    process.removeAllListeners("unhandledRejection");
+    server.close();
+    assert.deepStrictEqual(reports, [["own", thread.id]]);
+  },
+
+  async "the closing of an unref'd socket is heard, and is not an uncaught error"() {
+    const net = require("node:net");
+    const http = require("node:http");
+    const http2 = require("node:http2");
+    const { once } = require("node:events");
+    const { Readable, finished } = require("node:stream");
+    const stall = (request, response) => request.url === "/never" || response.write("a");
+    const servers = [http.createServer(stall), http2.createServer(stall)];
+    const [port, portOfHttp2] = await Promise.all(servers.map(listen));
+    const connect = () => net.connect(port, "127.0.0.1").resume().unref();
+    const get = path => http.get({ port, host: "127.0.0.1", path });
+    const unanswered = () => get("/never").on("socket", socket => socket.unref());
+    async function httpBody() {
+      const [response] = await once(get("/"), "response");
+      response.socket.unref();
+      await text(response);
+    }
+    async function http2Body() {
+      const request = http2.connect("http://127.0.0.1:" + portOfHttp2).request();
+      await once(request, "response");
+      request.session.unref();
+      await text(request);
+    }
+    function servedRequest() {
+      const { promise, resolve } = Promise.withResolvers();
+      const fetch = request => (server.unref(), resolve(request), new Promise(() => {}));
+      const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch });
+      const client = net.connect(server.port, "127.0.0.1").resume().unref();
+      client.write("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n");
+      return promise;
+    }
+    const abortOf = ({ signal }) => once(signal, "abort").then(() => signal.throwIfAborted());
+    for (const [wait, code] of [
+      [() => text(connect()), "ECONNRESET"],
+      [() => Readable.toWeb(connect()).pipeTo(new WritableStream()), "ECONNRESET"],
+      [() => text(connect()).finally(() => require("node:fs").promises.stat(".")), "ECONNRESET"],
+      [() => once(unanswered(), "response"), "ECONNRESET"],
+      [httpBody, "ECONNRESET"],
+      [http2Body, "ERR_HTTP2_STREAM_ERROR"],
+      [() => servedRequest().then(request => request.text()), DOMException.ABORT_ERR],
+      [() => servedRequest().then(abortOf), DOMException.ABORT_ERR],
+    ]) {
+      await new Thread(() => void wait()).asyncJoin();
+      new Thread(wait);
+      await assert.rejects(new Thread(wait).asyncJoin(), { code }, String(wait));
+    }
+    const events = [];
+    await new Thread(() => {
+      unanswered().on("close", () => events.push("close"));
+      finished(connect(), error => {
+        events.push(error.code);
+        throw error;
+      });
+    }).asyncJoin();
+    assert.deepStrictEqual(events.sort(), ["ECONNRESET", "close"]);
+    for (const server of servers) server.unref();
   },
 
   async "node:http servers and the global agent"() {
@@ -753,6 +1281,86 @@ const cases = {
     assert.strictEqual(new Set(names.flat()).size, 2000);
   },
 
+  async "a connection emits an error for the SecureContext of another thread"() {
+    const [tls, https, http2] = [require("node:tls"), require("node:https"), require("node:http2")];
+    const { once } = require("node:events");
+    const options = JSON.parse(process.env.TLS_OPTIONS);
+    const secureContext = tls.createSecureContext({ ca: options.cert });
+    const agent = new https.Agent({ secureContext });
+    const agentWithOptions = new https.Agent({ ca: options.cert });
+    await using server = https.createServer(options, (_, res) => res.end("ok"));
+    const port = await listen(server);
+    const get = async agent => text((await once(https.get({ host: "127.0.0.1", port, agent }), "response"))[0]);
+    await new Thread(async () => {
+      for (const host of ["127.0.0.1", "localhost"]) {
+        await assert.rejects(once(https.get({ host, port, agent }), "response"), refusedContext);
+        await assert.rejects(once(tls.connect({ host, port, secureContext }), "connect"), refusedContext);
+        const session = http2.connect(`https://${host}:${port}`, { secureContext });
+        await assert.rejects(once(session, "connect"), refusedContext);
+      }
+      await assert.rejects(once(tls.connect({ path: "socket", secureContext }), "connect"), refusedContext);
+      const wrapped = new tls.TLSSocket(new (require("node:stream").PassThrough)(), { isServer: true, secureContext });
+      await assert.rejects(once(wrapped, "secure"), refusedContext);
+      assert.strictEqual(await get(agentWithOptions), "ok");
+    }).asyncJoin();
+    assert.deepStrictEqual([await get(agent), await get(agentWithOptions)], ["ok", "ok"]);
+  },
+
+  async "an SNICallback cannot select the SecureContext of another thread"() {
+    const tls = require("node:tls");
+    const { once } = require("node:events");
+    const options = JSON.parse(process.env.TLS_OPTIONS);
+    const context = tls.createSecureContext(options);
+    await new Thread(async () => {
+      for (const { createServer } of [tls, require("node:https")]) {
+        for (const SNICallback of [(_, done) => done(null, context), (_, done) => setImmediate(done, null, context)]) {
+          await using server = createServer({ ...options, SNICallback });
+          const port = await listen(server);
+          const client = tls.connect({ host: "127.0.0.1", port, servername: "a", rejectUnauthorized: false });
+          const [[{ name, message }]] = await Promise.all([
+            once(server, "tlsClientError"),
+            assert.rejects(once(client, "secureConnect"), { code: "ECONNRESET" }),
+          ]);
+          assert.deepStrictEqual({ name, message }, refusedContext);
+        }
+      }
+    }).asyncJoin();
+
+    // It is the thread of the server that counts.
+    await using server = tls.createServer({ SNICallback: (_, done) => new Thread(done, null, context).join() });
+    const port = await listen(server);
+    const client = tls.connect({ host: "127.0.0.1", port, servername: "a", rejectUnauthorized: false });
+    await once(client, "secureConnect").finally(() => client.end());
+  },
+
+  async "a server does not listen without a SecureContext that was added to it"() {
+    const tls = require("node:tls");
+    const { once } = require("node:events");
+    const options = JSON.parse(process.env.TLS_OPTIONS);
+    const context = tls.createSecureContext(options);
+    await new Thread(async () => {
+      for (const { createServer } of [tls, require("node:https")]) {
+        for (const host of ["127.0.0.1", "localhost"]) {
+          const server = createServer(options);
+          server.addContext("a", context);
+          try {
+            await assert.rejects(once(server.listen(0, host), "listening"), refusedContext);
+            assert.deepStrictEqual([server.listening, server.address()], [false, null]);
+            server.addContext("a", options);
+            await once(server.listen(0, host), "listening");
+            assert.throws(() => server.addContext("a", context), refusedContext);
+            refusesOtherThreads(() => server.addContext("a", options));
+            server.addContext("b", { ...options, context: options });
+            await once(server.close(), "close");
+            await once(server.listen(0, host), "listening");
+          } finally {
+            server.close();
+          }
+        }
+      }
+    }).asyncJoin();
+  },
+
   async "node:https servers and the global agent"() {
     await serveAndAskFromEveryThread(require("node:https"), JSON.parse(process.env.TLS_OPTIONS));
   },
@@ -828,6 +1436,172 @@ const cases = {
     });
   },
 
+  async "Readable.from() of events that another thread emits"() {
+    const { EventEmitter, on, once } = require("node:events");
+    const emitter = new EventEmitter();
+    const seen = [];
+    const readable = require("node:stream").Readable.from(on(emitter, "x", { close: ["end"] }));
+    readable.on("data", ([value]) => seen.push([value, Thread.current.id]));
+    await new Promise(setImmediate);
+    new Thread(() => (emitter.emit("x", 1), emitter.emit("x", 2), emitter.emit("end")));
+    await once(readable, "close");
+    assert.strictEqual(seen.join(" "), "1,0 2,0");
+  },
+
+  async "Readable.from() of what other threads settle"() {
+    const { Readable } = require("node:stream");
+    const error = new Error("rejected");
+    function* promises(count, error) {
+      for (let i = 0; i < count; i++) yield fromThread("abc"[i]);
+      if (error) yield fromThread(error, "reject");
+    }
+    await race(async () => {
+      for (const source of [yieldOnThreads(), promises(3)])
+        assert.strictEqual(await text(Readable.from(source)), "abc");
+      for (const source of [yieldOnThreads(error), promises(0, error), promises(2, error)])
+        await assert.rejects(text(Readable.from(source)), error);
+      const closesElsewhere = { [Symbol.asyncIterator]: () => ({ return: () => fromThread({}) }) };
+      await new Promise(resolve => Readable.from(closesElsewhere).on("close", resolve).destroy());
+    });
+  },
+
+  async "pipeline() of what other threads settle"() {
+    const { Writable, promises } = require("node:stream");
+    const error = new Error("rejected");
+    await race(async () => {
+      let seen = "";
+      const node = () => new Writable({ write: (chunk, _, done) => ((seen += chunk), done()) });
+      const web = () => new WritableStream({ write: chunk => void (seen += chunk) });
+      for (const create of [node, web]) {
+        await promises.pipeline(yieldOnThreads(), create());
+        await assert.rejects(promises.pipeline(yieldOnThreads(error), create()), error);
+      }
+      assert.strictEqual(seen, "abcabcabcabc");
+      assert.strictEqual(await promises.pipeline(fromThread("promise"), text), "promise");
+      assert.strictEqual(await promises.pipeline([], () => fromThread("result")), "result");
+      await assert.rejects(
+        promises.pipeline([], () => fromThread(error, "reject")),
+        error,
+      );
+    });
+    const http2 = require("node:http2");
+    const server = http2.createServer((_, response) => promises.pipeline(yieldOnThreads(), response));
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const client = http2.connect("http://127.0.0.1:" + server.address().port);
+    assert.strictEqual(await text(client.request()), "abc");
+    client.close();
+    server.close();
+  },
+
+  async "a thread hears of an abort that a module has seen since the thread's own check"() {
+    const { EventEmitter, once } = require("node:events");
+    const fs = require("node:fs");
+    const { PassThrough } = require("node:stream");
+    const { aborted, promisify } = require("node:util");
+    const ignore = () => {};
+    const uses = {
+      setTimeout: signal => require("node:timers/promises").setTimeout(1e9, null, { signal }).catch(ignore),
+      once: signal => once(new EventEmitter(), "never", { signal }).catch(ignore),
+      stream: signal => new PassThrough({ signal }).on("error", ignore),
+      socket: signal => new (require("node:net").Socket)({ signal }).on("error", ignore),
+      aborted: signal => aborted(signal, uses),
+      stat: signal => fs.stat("missing", { signal }, ignore),
+      writeFile: signal => fs.promises.writeFile("unwritten", ["a"], { signal }).catch(ignore),
+      question(signal) {
+        const lines = require("node:readline").createInterface({ input: new PassThrough() });
+        promisify(lines.question).call(lines, "", { signal }).catch(ignore);
+      },
+    };
+    const heard = [];
+    for (const [name, use] of Object.entries(uses)) {
+      const controller = new AbortController();
+      await new Thread(signal => {
+        signal.throwIfAborted();
+        new Thread(() => controller.abort()).join();
+        use(signal);
+        signal.addEventListener("abort", () => heard.push(name));
+      }, controller.signal).asyncJoin();
+      // One that has not been told otherwise gets no event.
+      await new Thread(signal => {
+        use(signal);
+        signal.addEventListener("abort", () => heard.push("late " + name));
+      }, controller.signal).asyncJoin();
+    }
+    assert.deepStrictEqual(heard, Object.keys(uses));
+  },
+
+  async "readable.map() to what other threads settle"() {
+    const { Readable } = require("node:stream");
+    const error = new Error("rejected");
+    const letters = () => Readable.from([..."abcdefgh"]);
+    await race(async () => {
+      for (const concurrency of [1, 3])
+        assert.strictEqual(await text(letters().map(value => fromThread(value), { concurrency })), "abcdefgh");
+      assert.strictEqual(await text(letters().filter(value => fromThread(value < "c"))), "ab");
+      assert.strictEqual(
+        await text(
+          letters()
+            .take(2)
+            .flatMap(() => yieldOnThreads()),
+        ),
+        "abcabc",
+      );
+      assert.strictEqual(
+        await text(
+          letters()
+            .take(1)
+            .flatMap(() => fromThread(letters())),
+        ),
+        "abcdefgh",
+      );
+      await assert.rejects(text(letters().map(() => fromThread(error, "reject"))), error);
+      assert.strictEqual(await letters().find(value => fromThread(value > "c")), "d");
+    });
+    for (let round = 0; round < 100; round++) {
+      const results = [0, 1, 2, 3].map(() => Promise.withResolvers());
+      const source = new Readable({ objectMode: true });
+      for (const value of [0, 1, 2, 3, null]) source.push(value);
+      const mapped = source.map(id => results[id].promise, { concurrency: 4 }).toArray();
+      await new Promise(setImmediate);
+      await race(id => results[id].resolve(id));
+      assert.deepStrictEqual(await mapped, [0, 1, 2, 3]);
+    }
+    // With nothing more to read, the stream's thread may be blocked.
+    for (const consume of [
+      fn => letters().some(fn),
+      fn => letters().some(async value => (await fn()) && value === "b", { concurrency: 2 }),
+      fn => Readable.from([0]).forEach(fn, { concurrency: 2 }),
+    ]) {
+      const { promise, resolve } = Promise.withResolvers();
+      let isDone = false;
+      consume(() => promise).then(() => (isDone = true));
+      await new Promise(setImmediate);
+      new Thread(resolve, true).join();
+      assert.strictEqual(isDone, true);
+    }
+  },
+
+  async "threads that read process.umask() leave it as it is"() {
+    const fs = require("node:fs");
+    function modeOfNewFile() {
+      fs.writeFileSync("file", "");
+      const { mode } = fs.statSync("file");
+      fs.unlinkSync("file");
+      return mode;
+    }
+    const inherited = process.umask();
+    assert.strictEqual(process.umask(0o027), inherited);
+    const [mask, mode, state] = [process.umask(), modeOfNewFile(), { isDone: false }];
+    await race(id => {
+      try {
+        if (id === 0) for (let i = 0; i < 200; i++) assert.strictEqual(modeOfNewFile(), mode);
+        else for (let i = 0; i < 5000 || !state.isDone; i++) assert.strictEqual(process.umask(), mask);
+      } finally {
+        state.isDone = true;
+      }
+    });
+  },
+
   async "threads share a FileHandle"() {
     const handle = await require("node:fs/promises").open("shared.txt", "w+");
     let closes = 0;
@@ -837,6 +1611,49 @@ const cases = {
     assert.strictEqual(require("node:fs").readFileSync("shared.txt", "utf8"), Buffer.alloc(2000, "0123").toString());
     await race(() => handle.close());
     assert.deepStrictEqual([handle.fd, closes], [-1, 1]);
+  },
+
+  async "a FileHandle closes the streams of other threads"() {
+    const fs = require("node:fs");
+    fs.writeFileSync("lines.txt", "a\nb\n");
+    for (const use of [
+      handle => text(handle.createReadStream({ autoClose: false })),
+      handle => Array.fromAsync(handle.readLines({ autoClose: false })),
+      handle => new Promise(resolve => handle.createWriteStream({ autoClose: false }).write("c", resolve)),
+    ]) {
+      for (const closesOnMain of [true, false]) {
+        const handle = await fs.promises.open("lines.txt", "r+");
+        await (closesOnMain ? new Thread(use, handle).asyncJoin() : use(handle));
+        const closing = closesOnMain && handle.close();
+        await new Thread(() => closing || handle.close()).asyncJoin();
+        assert.strictEqual(handle.fd, -1);
+        await handle.close();
+      }
+    }
+    const handle = await fs.promises.open("lines.txt");
+    const reader = handle.readableWebStream().getReader();
+    new Thread(() => handle.close()).join();
+    assert.strictEqual(handle.fd, -1);
+    await reader.closed;
+  },
+
+  async "close() of a FileHandle settles while its caller is blocked"() {
+    const handle = await require("node:fs/promises").open("pending.txt", "w+");
+    const state = { step: 0 };
+    const reader = new Thread(() => {
+      const read = handle.read(Buffer.alloc(1), 0, 1, 0);
+      Atomics.store(state, "step", 1);
+      Atomics.notify(state, "step");
+      Atomics.wait(state, "step", 1);
+      return read;
+    });
+    Atomics.wait(state, "step", 0);
+    handle.close().then(() => (state.step = 3));
+    await new Promise(setImmediate);
+    Atomics.store(state, "step", 2);
+    Atomics.notify(state, "step");
+    reader.join();
+    assert.deepStrictEqual([state.step, handle.fd], [3, -1]);
   },
 
   async "node:diagnostics_channel"() {
@@ -865,6 +1682,308 @@ const cases = {
     assert.deepStrictEqual(heard, [1, 2]);
   },
 
+  async "process.finalization keeps what each thread registers and drops what it unregisters"() {
+    const all = await race(id => {
+      const own = { kept: [], ran: [] };
+      const register = id % 2 ? process.finalization.register : process.finalization.registerBeforeExit;
+      for (let i = 0; i < 100; i++) {
+        const stays = {},
+          goes = {};
+        own.kept.push(stays, goes);
+        register(stays, () => own.ran.push(i));
+        register(goes, () => own.ran.push("unregistered"));
+        process.finalization.unregister(goes);
+      }
+      return own;
+    });
+    process.on("exit", () => {
+      for (const { ran } of all) assert.deepStrictEqual(ran, [...Array(100).keys()]);
+    });
+  },
+
+  async "a destroyed ZIP archive closes its sources while another thread makes entries"() {
+    process.removeAllListeners("warning");
+    const { ZipEntry, createZipArchive } = require("node:zlib");
+    const { Readable } = require("node:stream");
+    const make = () => ZipEntry.createSymlink("link", "target");
+    const destroy = entries => new Promise(resolve => createZipArchive(entries()).on("close", resolve).destroy());
+
+    const sources = Array.from({ length: 24 }, () => new Readable({ read() {} }));
+    await destroy(function* () {
+      for (const entry of sources.map((source, i) => ZipEntry.createStream("file" + i, source))) {
+        new Thread(make).join();
+        yield entry;
+      }
+    });
+    assert.strictEqual(sources.filter(source => !source.destroyed).length, 0);
+
+    // It gives up on an iterator without an end, whichever thread makes the entries.
+    for (const next of [make, () => new Thread(make).join()]) {
+      let taken = 0;
+      await destroy(function* () {
+        while (taken++ < 100) yield next();
+      });
+      assert.strictEqual(taken, 16);
+    }
+
+    let left = 24;
+    await destroy(function* () {
+      for (const entry of new Thread(() => Array.from({ length: 24 }, make)).join()) {
+        left--;
+        yield entry;
+      }
+    });
+    assert.strictEqual(left, 0);
+  },
+
+  async "a trace category is enabled for as long as any thread has enabled it"() {
+    const { createTracing, getEnabledCategories } = require("node:trace_events");
+    const toggle = times => {
+      const tracing = createTracing({ categories: Array(20).fill("app") });
+      for (let i = 0; i < times; i++) {
+        tracing.enable();
+        assert.strictEqual(getEnabledCategories(), "app");
+        tracing.disable();
+      }
+    };
+    toggle(1);
+    await race(() => toggle(200));
+    assert.strictEqual(getEnabledCategories(), undefined);
+  },
+
+  async "vm modules get distinct default identifiers"() {
+    const { SyntheticModule } = require("node:vm");
+    const all = await race(() => Array.from({ length: 1500 }, () => new SyntheticModule([], () => {}).identifier));
+    assert.strictEqual(new Set(all.flat()).size, 6000);
+  },
+
+  async "url.parse() warns once"() {
+    const { parse } = require("node:url");
+    const counts = { DEP0169: 0, ready: 0 };
+    process.emitWarning = (_, __, code) => Atomics.add(counts, code, 1);
+    await race(() => {
+      Atomics.add(counts, "ready", 1);
+      while (Atomics.load(counts, "ready") < 4);
+      parse("http://a/");
+    });
+    assert.strictEqual(counts.DEP0169, 1);
+  },
+
+  async "a warning is not repeated while another thread emits it"() {
+    const url = require("node:url");
+    const response = require("node:http2").Http2ServerResponse.prototype;
+    process.emitWarning = () => {};
+    url.parse("http://a/");
+    for (const warn of [
+      () => url.parse("http://a:b/"),
+      () => response.statusMessage,
+      () => require("node:net")._setSimultaneousAccepts(),
+      () => require("node:tty").WriteStream.prototype.getColorDepth({ FORCE_COLOR: "1", NO_COLOR: "1" }),
+    ]) {
+      let count = 0;
+      process.emitWarning = () => ++count === 1 && new Thread(warn).join();
+      warn();
+      assert.strictEqual(count, 1, String(warn));
+    }
+  },
+
+  async "a deprecation code warns once"() {
+    const { deprecate } = require("node:util");
+    const warnings = [];
+    process.emitWarning = message => {
+      if (warnings.push(message) > 1) return;
+      new Thread(() => {
+        deprecate(() => {}, "same code", "A")();
+        deprecate(() => {}, "other code", "B")();
+        deprecate(() => {}, "no code")();
+      }).join();
+    };
+    deprecate(() => {}, "first", "A")();
+    assert.deepStrictEqual(warnings, ["first", "other code", "no code"]);
+  },
+
+  async "os.tmpdir converts to the path while other threads call it"() {
+    const os = require("node:os");
+    const { tmpdir } = os;
+    await race(() => {
+      for (let i = 0; i < 1000; i++) assert.strictEqual(`${os.tmpdir}`, tmpdir());
+    });
+  },
+
+  async "v8.cachedDataVersionTag() covers the flags that every thread has set"() {
+    const v8 = require("node:v8");
+    await race(() => {
+      for (let i = 0; i < 300; i++) {
+        const before = v8.cachedDataVersionTag();
+        v8.setFlagsFromString("--x");
+        assert.notStrictEqual(v8.cachedDataVersionTag(), before);
+      }
+    });
+  },
+
+  async "the first undici.getGlobalDispatcher() does not undo what another thread sets"() {
+    const { Dispatcher, getGlobalDispatcher, setGlobalDispatcher } = require("undici");
+    const own = new Dispatcher();
+    let setter;
+    const setOnce = () => void (setter ??= new Thread(setGlobalDispatcher, own)).join();
+    // The constructor assigns this, in case the call makes a default one.
+    Object.defineProperty(Dispatcher.prototype, "_maxListeners", { set: setOnce });
+    getGlobalDispatcher();
+    setOnce();
+    assert(getGlobalDispatcher() === own);
+  },
+
+  async "the first fs.glob() of a thread does not disturb one that is under way"() {
+    const fs = require("node:fs");
+    fs.mkdirSync("a/b", { recursive: true });
+    fs.writeFileSync("a/b/c.txt", "");
+    const state = { step: 0 };
+    const advance = () => (Atomics.add(state, "step", 1), Atomics.notify(state, "step"));
+    process.env = {
+      ...process.env,
+      // minimatch reads it while it is evaluated.
+      get __MINIMATCH_TESTING_PLATFORM__() {
+        if (Thread.current.id !== 0) (advance(), Atomics.wait(state, "step", 1));
+        return undefined;
+      },
+    };
+    const slow = new Thread(() => fs.globSync("**/*.txt"));
+    await pollUntil(() => Atomics.load(state, "step") === 1);
+    const found = fs.globSync("**/*.txt", { exclude: () => (advance(), slow.join(), false) });
+    assert.deepStrictEqual([found, slow.join()], Array(2).fill([require("node:path").normalize("a/b/c.txt")]));
+  },
+
+  async "a Console whose stream refuses a thread warns on stderr"() {
+    const fs = require("node:fs");
+    const output = fs.createWriteStream("log");
+    const log = new (require("node:console").Console)(output);
+    process.on("warning", warning => output.write(warning.message));
+    if (process.argv[3] === "exit") {
+      process.on("exit", () => log.log("refused"));
+      await new Thread(() => process.exit(0)).asyncJoin();
+    } else if (process.argv[3] === "uncaughtException") {
+      process.on("uncaughtException", error => log.error(error));
+      await new Thread(() => void setTimeout(assert.fail)).asyncJoin();
+    } else {
+      await race(id => id !== 0 && (log.log("refused"), log.error("refused")));
+    }
+    log.log("own");
+    await require("node:events").once(output.end(), "close");
+    assert.strictEqual(fs.readFileSync("log", "utf8"), "own\n");
+  },
+
+  async "a Console does not warn of other errors, or when warnings are off"() {
+    const { Console } = require("node:console");
+    const { PassThrough, Writable } = require("node:stream");
+    for (const ignored of [new Error(), null]) {
+      const write = () => {
+        throw ignored;
+      };
+      new Thread(() => new Console(new Writable({ write })).log("")).join();
+    }
+    const stdout = new PassThrough();
+    refusesOtherThreads(() => new Console({ stdout, ignoreErrors: false }).log(""));
+    process.removeAllListeners("warning");
+    new Thread(() => new Console(stdout).log("")).join();
+    assert.deepStrictEqual([stdout.read(), stdout.listenerCount("error")], [null, 0]);
+  },
+
+  async "util.aborted() removes the listener of an ended thread once its resource is collected"() {
+    const { aborted } = require("node:util");
+    const controller = new AbortController();
+    let collected = 0;
+    const registry = new FinalizationRegistry(() => collected++);
+    for (let i = 0; i < 40; i++) new Thread(() => registry.register(aborted(controller.signal, {}), i)).join();
+    const kept = new Thread(() => aborted(controller.signal, controller));
+    kept.join();
+    await pollUntil(() => (Bun.gc(true), collected === 40));
+    registry.unregister(controller);
+    controller.abort();
+    await kept.asyncJoin();
+  },
+
+  async "pipe() and pipeline() refuse the stream of another thread before they connect anything"() {
+    const { PassThrough, Readable, Stream, compose, pipeline, promises } = require("node:stream");
+    const [ofMain, webSink, webTransform] = [new PassThrough(), new WritableStream(), new TransformStream()];
+    const listenedTo = ofMain.eventNames();
+    const written = [];
+    const legacy = Object.assign(new Stream(), { writable: true, write: chunk => written.push(chunk) });
+    async function* copy(chunks) {
+      yield* chunks;
+    }
+    await new Thread(async () => {
+      const [source, sink] = [Readable.from(["a"]), new PassThrough()];
+      assert.throws(() => source.pipe(ofMain), ConcurrentAccessError);
+      assert.throws(() => compose(source, ofMain), ConcurrentAccessError);
+      for (const streams of [
+        [source, ofMain],
+        [source, copy, ofMain],
+        [source, ofMain, sink],
+        [ofMain, copy, sink],
+        [source, webSink],
+        [source, webTransform, sink],
+      ]) {
+        assert.throws(() => pipeline(...streams, assert.fail), ConcurrentAccessError);
+        for (const end of [true, false])
+          await assert.rejects(promises.pipeline(streams, { end }), ConcurrentAccessError);
+      }
+      await promises.pipeline(source, new TransformStream(), legacy, { end: false });
+    }).asyncJoin();
+    assert.deepStrictEqual([written, ofMain.eventNames()], [["a"], listenedTo]);
+    assert.strictEqual(await text(ofMain.end("b")), "b");
+  },
+
+  async "pipes to stdout through streams of the main thread"() {
+    const { PassThrough, Readable, Writable, promises } = require("node:stream");
+    class Log extends Writable {
+      write(chunk) {
+        require("node:fs").writeSync(1, chunk);
+        return true;
+      }
+    }
+    const log = new Log();
+    const withOwnEnd = Object.assign(new Log({ autoDestroy: false }), { end: () => withOwnEnd.emit("finish") });
+    const withOwnIterator = Object.assign(new Readable(), {
+      [Symbol.asyncIterator]: () => Readable.from(["f"]).iterator(),
+      destroy() {},
+    });
+    const terminal = new (require("node:tty").WriteStream)(1);
+    for (const use of [
+      () => void Readable.from(["a", "b"]).pipe(log, { end: false }),
+      () => promises.pipeline(Readable.from(["c"]), log, { end: false }),
+      () => promises.pipeline(Readable.from(["d"]), withOwnEnd),
+      () => {
+        const endless = new PassThrough();
+        promises.pipeline(endless, log);
+        endless.write("e");
+      },
+      () => promises.pipeline(withOwnIterator, async chunks => log.write(await text(chunks))),
+      () => void Readable.from(["g"]).pipe(terminal, { end: false }),
+    ])
+      await new Thread(use).asyncJoin();
+  },
+
+  async "pipe() refuses each built-in write() of another thread"() {
+    const { once } = require("node:events");
+    const { Readable } = require("node:stream");
+    const [http, http2] = [require("node:http"), require("node:http2")];
+    const [server, server2] = [http.createServer(), http2.createServer()];
+    const request = http.get({ host: "127.0.0.1", port: await listen(server), agent: false });
+    const [, response] = await once(server, "request");
+    const session = http2.connect("http://127.0.0.1:" + (await listen(server2)));
+    const stream = session.request().resume();
+    const [, response2] = await once(server2, "request");
+    const child = require("node:child_process").spawn(process.execPath, ["--version"], {
+      env: { ...process.env, BUN_BE_BUN: "1" },
+    });
+    const destinations = [request, request.socket, response, stream, response2, child.stdin];
+    refusesOtherThreads(...destinations.map(destination => () => Readable.from(["a"]).pipe(destination)));
+    response.end();
+    response2.end();
+    await Promise.all([request, stream, child].map(emitter => once(emitter, "close")));
+    for (const open of [session, server, server2]) open.close();
+  },
+
   async "node:domain"() {
     await race(() => {
       const domain = require("node:domain");
@@ -885,6 +2004,27 @@ const cases = {
     });
     assert.notStrictEqual(id, 0);
     assert.deepStrictEqual([...(await sql`SELECT one FROM made`)], [{ one: 1 }]);
+  },
+
+  async "a Thread returns a shell command that has not started"() {
+    const fs = require("node:fs");
+    await race(async id => {
+      let command;
+      const thread = new Thread(() => (command = Bun.$`echo once >> ${"out" + id}`));
+      const [first, second] = await Promise.all([thread.asyncJoin(), thread.asyncJoin()]);
+      assert.deepStrictEqual([first.exitCode, second === first, thread.join() === command], [0, true, true]);
+      assert.strictEqual(fs.readFileSync("out" + id, "utf8"), "once\n");
+      await assert.rejects(new Thread(() => Bun.$`exit 3`).asyncJoin(), { exitCode: 3 });
+    });
+    // `then()` reads this before it adds its handlers.
+    const failing = new Thread(() => Bun.$`exit 3`).join();
+    Object.defineProperty(failing, "constructor", { get: () => (Bun.sleepSync(100), Promise) });
+    const handled = failing.catch(error => error.exitCode);
+    assert.strictEqual(await new Thread(() => handled).asyncJoin(), 3);
+    const ofMain = Bun.$`exit 0`;
+    await assert.rejects(new Thread(async () => ofMain).join(), /ParsedShellScript/);
+    // A query is not sent to its thread, which has closed its connections.
+    assert.deepStrictEqual([...(await new Thread(async () => Bun.sql`SELECT 1 AS one`).asyncJoin())], [{ one: 1 }]);
   },
 
   async "an SQL client refuses other threads, and each has its own Bun.sql"() {

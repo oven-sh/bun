@@ -1,6 +1,5 @@
 use core::fmt;
 
-use bun_alloc::AllocError;
 use bun_collections::IntegerBitSet;
 use bun_core::strings;
 
@@ -630,13 +629,13 @@ impl Range {
     }
 }
 
-pub fn parse(input: &[u8], sliced: SlicedString) -> Result<Group, AllocError> {
+pub fn parse(input: &[u8], sliced: SlicedString) -> Group {
     parse_with(input, sliced, Tag::default())
 }
 
 /// Like `parse`, but with node-semver's `includePrerelease`, for `satisfies_including_prerelease`.
 /// `1.x` starts at `1.0.0-0`, and `>1` at `2.0.0-0`.
-pub fn parse_including_prerelease(input: &[u8], sliced: SlicedString) -> Result<Group, AllocError> {
+pub fn parse_including_prerelease(input: &[u8], sliced: SlicedString) -> Group {
     parse_with(input, sliced, Tag::ZERO_PRE)
 }
 
@@ -647,7 +646,7 @@ enum Connective {
     Or,
 }
 
-fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, AllocError> {
+fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Group {
     let mut i: usize = 0;
     let mut list = Group::default();
     let mut tail = &mut list.head;
@@ -762,7 +761,7 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
             let parse_result = Version::parse(sliced.sub(&input[i..]));
             // node-semver rejects the whole range for a number it cannot hold.
             if parse_result.validity == version::Validity::Overflow {
-                return Ok(Group::null_set());
+                return Group::null_set();
             }
             if !parse_result.is_valid() {
                 list.flags.set(Flags::SKIPPED);
@@ -826,7 +825,7 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
             let range: Range = if hyphenate {
                 let second_parsed = Version::parse(sliced.sub(&input[i..]));
                 if second_parsed.validity == version::Validity::Overflow {
-                    return Ok(Group::null_set());
+                    return Group::null_set();
                 }
                 if !second_parsed.is_valid() {
                     list.flags.set(Flags::SKIPPED);
@@ -904,7 +903,7 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
         }
     }
 
-    Ok(list)
+    list
 }
 
 #[cfg(test)]
@@ -946,7 +945,7 @@ mod tests {
         ];
         for (text, expected) in cases {
             let bytes = text.as_bytes();
-            let group = parse(bytes, SlicedString::init(bytes, bytes)).unwrap();
+            let group = parse(bytes, SlicedString::init(bytes, bytes));
             assert_eq!(group.has_skipped(), expected, "{text:?}");
         }
     }

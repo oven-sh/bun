@@ -44,6 +44,76 @@ const scenarios: Record<string, () => unknown> = {
     });
   },
 
+  async "dropped writers"() {
+    function write(prefix: string) {
+      const names = range(20).map(i => prefix + i);
+      for (const name of names) Bun.file(name).writer().write(name);
+      new Thread(() => Bun.gc(true)).join();
+      // These need the cells of the others, which finalizes them.
+      for (const i of range(100)) Bun.file("other").writer().end();
+      return names;
+    }
+    const names = [...write("main"), ...(await onThread(() => write("thread")))];
+    const lost = () => names.filter(name => fs.readFileSync(name, "utf8") !== name);
+
+    const inodes = names.map(name => fs.statSync(name).ino);
+    function isOpen(fd: number) {
+      try {
+        return inodes.includes(fs.fstatSync(fd).ino);
+      } catch {
+        return false;
+      }
+    }
+    for (const end = performance.now() + 20_000; performance.now() < end;) {
+      await Bun.sleep(1);
+      Bun.gc(true);
+      if (!lost().length && !range(256).some(isOpen)) break;
+    }
+    return { lost: lost(), open: range(256).filter(isOpen) };
+  },
+
+  "dropped writers of a thread that never yields"() {
+    const large = Buffer.alloc(100_000, "y").toString();
+    const endings: Record<string, (writer: Bun.FileSink) => string> = {
+      flushed: writer => (writer.flush(), "x"),
+      overflowed: writer => (writer.write(large), "x" + large),
+    };
+    function job(name: string) {
+      const writer = Bun.file(name).writer();
+      writer.write("x");
+      return endings[name.split(".")[0]](writer);
+    }
+    function inodeOf(fd: number) {
+      try {
+        return fs.fstatSync(fd).ino;
+      } catch {}
+    }
+    return onThread(() => {
+      const names = Object.keys(endings).flatMap(ending => range(10).map(i => `${ending}.${i}`));
+      const contents = names.map(job);
+      Bun.gc(true);
+      // A finalizer leaves close() to the thread pool.
+      let open = names;
+      for (const end = performance.now() + 3000; open.length && performance.now() < end;) {
+        const inodes = range(256).map(inodeOf);
+        open = open.filter(name => inodes.includes(fs.statSync(name).ino));
+      }
+      return { lost: names.filter((name, i) => fs.readFileSync(name, "utf8") !== contents[i]), open };
+    });
+  },
+
+  async "dropped writers of a pipe"() {
+    Bun.spawnSync(["mkfifo", "pipe"]);
+    const fd = fs.openSync("pipe", fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    await onThread(() => {
+      range(10).forEach(i => Bun.file("pipe").writer().write(String(i)));
+      Bun.gc(true);
+      return new Promise(setImmediate);
+    });
+    const buffer = Buffer.alloc(64);
+    return buffer.toString("latin1", 0, fs.readSync(fd, buffer));
+  },
+
   async "console state"() {
     console.count("c");
     console.time("t");
@@ -370,6 +440,40 @@ const scenarios: Record<string, () => unknown> = {
     return results;
   },
 
+  async "Bun.Transpiler after the proxy variables have changed"() {
+    using origin = serve(() => new Response("direct"));
+    using proxy = serve(() => new Response("proxied"));
+    const url = origin.url.href;
+    process.env.http_proxy = proxy.url.href;
+    delete process.env.no_proxy;
+    const ofThread = await onThread(() => {
+      new Bun.Transpiler();
+      // This hands the thread's copy of all of them to the others.
+      process.env.https_proxy = "";
+      return get(url);
+    });
+    return [ofThread, await get(url)];
+  },
+
+  "spawn while the environment changes"() {
+    const junk = Buffer.alloc(Buffer.byteLength(process.env.PATH!), "x");
+    const blobs: Blob[] = [];
+    const spawnDuring = (change: () => unknown) =>
+      Bun.spawnSync([process.env.TEST_COMMAND!, "--version"], {
+        get cwd() {
+          change();
+          for (let i = 0; i < 500; i++) blobs.push(new Blob([junk]));
+          return undefined;
+        },
+      }).exitCode;
+    return onThread(() => [
+      // This gives the thread its own copy of the environment.
+      spawnDuring(() => (process.env.no_proxy = "a")),
+      spawnDuring(() => new Bun.Transpiler()),
+      spawnDuring(() => delete process.env.no_proxy),
+    ]);
+  },
+
   async "proxy variables"() {
     using origin = serve(() => new Response("direct"));
     using proxy = serve(() => new Response("proxied"));
@@ -383,12 +487,39 @@ const scenarios: Record<string, () => unknown> = {
     return results;
   },
 
+  async "children get the proxy variables that another thread has changed"() {
+    const cmd = [process.env.TEST_BUN!, "-e", "console.write(process.env.https_proxy ?? 'none')"];
+    new Thread(() => (process.env.https_proxy = "a")).join();
+    const first = Bun.spawnSync(cmd).stdout.toString();
+    new Thread(() => delete process.env.https_proxy).join();
+    await using second = Bun.spawn(cmd);
+    const state = { step: 0 };
+    const advance = () => (Atomics.add(state, "step", 1), Atomics.notify(state, "step"));
+    const third = new Thread(() => {
+      advance();
+      Atomics.wait(state, "step", 1);
+      return Bun.spawnSync(cmd).stdout.toString();
+    });
+    Atomics.wait(state, "step", 0);
+    process.env.https_proxy = "b";
+    advance();
+    return [first, await second.stdout.text(), third.join()];
+  },
+
   async "settings that a joined thread has changed"() {
     using proxy = serve(() => new Response("proxied"));
     using origin = serve(() => new Response("direct"));
     const url = proxy.url.href;
     new Thread(() => (process.env.http_proxy = url)).join();
     return await get(origin.url.href);
+  },
+
+  "development mode"() {
+    const isInDevelopment = () => {
+      using server = serve(() => new Response());
+      return server.development;
+    };
+    return [isInDevelopment(), new Thread(isInDevelopment).join()];
   },
 
   "error in the handler of a thread's server": () =>

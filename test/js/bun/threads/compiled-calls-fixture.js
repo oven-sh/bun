@@ -1071,6 +1071,95 @@ const cases = {
       },
     );
   },
+
+  // On ARM64 the calls of these two cases have frames and exits of their own, for load fences. They cannot show that a fence is missing.
+  builtinsAreTailCalledByValue() {
+    const item = hidden({ x: 1 });
+    const isItem = value => check(value === item, value);
+    const list = length => opaque(Array.from({ length }, () => item));
+    const call0 = hidden((object, key) => object[key]());
+    const call1 = hidden((object, key, a) => object[key](a));
+    const call2 = hidden((object, key, a, b) => object[key](a, b));
+    const call3 = hidden((object, key, a, b, c) => object[key](a, b, c));
+    const forward = hidden((method, object, a) => method.call(object, a));
+    const spread = hidden((callee, values) => callee(...values));
+    const map = hidden(new Map([[1, item]]));
+    const heir = hidden(Object.create(item));
+    // The long one is over maxListLengthCopiedTwice.
+    const [few, long] = [list(3), list(5000)];
+    function callAll() {
+      // Long enough for the thread to own the lists.
+      for (let i = 0, stack = list(3); i < 2000; i++) {
+        stack.push(item);
+        isItem(call0(stack, "pop"));
+      }
+      for (let i = 0; i < 2000; i++) {
+        isItem(call1(map, "get", 1));
+        isItem(forward(map.get, map, 1));
+        isItem(forward(Object.getPrototypeOf, undefined, heir));
+        isItem(call0(few, "slice")[2]);
+        isItem(call1(few, "slice", 1)[1]);
+        isItem(call2(few, "slice", 1, 2)[0]);
+        isItem(call1(few, "concat", few)[5]);
+        isItem(call0(few, "pop"));
+        isItem(call0(few, "shift"));
+        isItem(call2(few, "splice", 0, 1)[0]);
+        check(few.push(item, item, item) === 3, few.length);
+      }
+      // The stubs leave these to the runtime.
+      isItem(call0(list(3), "pop"));
+      isItem(call0(list(300), "shift"));
+      isItem(call1(few, "concat", item)[3]);
+      isItem(call2(list(3), "splice", 0, 2)[1]);
+      isItem(call3(few, "splice", 0, 1, item)[0]);
+      isItem(spread(Array.of, long)[4999]);
+      isItem(opaque(Array.of)(...long)[4999]);
+    }
+    new Thread(callAll).join();
+    callAll();
+
+    const even = hidden((pair, n) => (n ? pair[opaque("odd")](pair, n - 1) : item));
+    const odd = hidden((pair, n) => pair.even.call(pair, pair, n - 1));
+    isItem(even({ even, odd }, 1e6));
+  },
+
+  stubsCallCodeWithSharedValues() {
+    const item = hidden({ x: 1 });
+    const isItem = value => check(value === item, value);
+    let stores = 0;
+    const store = value => (isItem(value), ++stores);
+    const object = hidden(Object.defineProperty(JSON.parse("{}"), "a", { get: () => item, set: store }));
+    const handler = hidden({ get: () => item, set: (target, key, value) => store(value), has: () => true });
+    const proxy = hidden(new Proxy({}, handler));
+    const tester = hidden(Object.defineProperty(function () {}, Symbol.hasInstance, { value: () => true }));
+    const last = hidden(function (...values) {
+      return values[values.length - 1];
+    });
+    const lists = [1, 4, 5, 6, 7, 8, 20].map(length => hidden([...range(length - 1), item]));
+    const map = hidden(new Map());
+    const getInTailPosition = hidden(table => table.get(1));
+    function callAll() {
+      for (let i = 0; i < 200; i++) {
+        isItem(object[opaque("a")]);
+        object[opaque("a")] = item;
+        isItem(proxy.a);
+        proxy.a = item;
+        check("a" in proxy, "in");
+        check(item instanceof tester, "instanceof");
+        for (const list of lists) {
+          isItem(last(...list));
+          isItem(last(0, ...list));
+          isItem(new last(...list));
+        }
+        isItem(last.apply(null, opaque({ length: 1, 0: item })));
+        map.set(1, item);
+        isItem(getInTailPosition(map));
+      }
+    }
+    new Thread(callAll).join();
+    callAll();
+    check(stores === 800, stores);
+  },
 };
 
 Promise.resolve(cases[process.argv[2]]()).then(() => console.log(process.argv[2]));

@@ -415,10 +415,15 @@ impl<'a> Printer<'a> {
         self.print_legal_comments(|comment| comment.position == CommentPosition::Leading)
     }
 
+    #[inline]
     pub(crate) fn print_legal_comments_before(&mut self, rule: Location) -> PrintResult<()> {
+        if self.unprinted_legal_comments.is_empty() {
+            return Ok(());
+        }
         self.print_legal_comments(|it| (it.loc.line, it.loc.column) <= (rule.line, rule.column))
     }
 
+    #[cold]
     fn print_legal_comments(&mut self, is_due: impl Fn(&LegalComment) -> bool) -> PrintResult<()> {
         while let [comment, rest @ ..] = self.unprinted_legal_comments
             && is_due(comment)

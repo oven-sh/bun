@@ -775,10 +775,13 @@ fn parse_compound_selector<'bump, Impl: BunSelectorImpl<'bump>>(
 }
 
 /// In a CSS module, consumes a bare `:global` or `:local` and switches to that scope.
+#[inline]
 pub(crate) fn eat_scope_switch(input: &mut CssParser) -> bool {
-    if !input.flags.css_modules() {
-        return false;
-    }
+    input.flags.css_modules() && eat_global_or_local(input)
+}
+
+#[inline(never)]
+fn eat_global_or_local(input: &mut CssParser) -> bool {
     let start = input.state();
     if let Ok(Token::Colon) = input.next_including_whitespace()
         && let Ok(&Token::Ident(name)) = input.next_including_whitespace()

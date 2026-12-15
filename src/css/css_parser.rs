@@ -252,6 +252,12 @@ pub trait EnumProperty: Sized + Copy + Into<&'static str> {
 /// closing token was found, `false` if the end of input was reached first
 /// (the block is unclosed).
 fn consume_until_end_of_block(block_type: BlockType, tokenizer: &mut Tokenizer) -> bool {
+    if let (BlockType::CurlyBracket, Some(b'}')) | (BlockType::Parenthesis, Some(b')')) =
+        (block_type, tokenizer.next_byte())
+    {
+        tokenizer.advance(1);
+        return true;
+    }
     let mut stack = SmallList::<BlockType, 16>::with_one(block_type);
 
     while let Ok(tok) = tokenizer.next() {

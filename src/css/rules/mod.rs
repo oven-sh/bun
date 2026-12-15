@@ -437,7 +437,7 @@ impl<'bump, R> CssRuleList<'bump, R> {
         // The `:dir()` rules of later nested declarations go before the nested rules.
         let mut dir_rules: Vec<CssRule<R>> = Vec::new();
         let mut dir_slot = 0;
-        let mut rules: Vec<CssRule<R>> = Vec::new();
+        let mut rules: Vec<CssRule<R>> = Vec::with_capacity(self.v.len());
 
         let mut source = self.v.iter_mut().peekable();
         while let Some(rule) = source.next() {

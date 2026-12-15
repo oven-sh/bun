@@ -1595,12 +1595,11 @@ fn first_name_of_a_path_in_place_of_a_name_is_bound_where_it_stands() {
                 decision(s, s.ident("LEVEL", nth)),
                 Decision::GlobalPath(&path)
             );
-            let found = s
-                .bound
-                .runtime
-                .binding_of_defined_path(s.ident("LEVEL", nth));
-            assert!(matches!(found, Binding::Symbol(_)));
         }
+        let runtime = &s.bound.runtime;
+        let binding = |nth| runtime.binding_of_defined_path(s.ident("LEVEL", nth));
+        assert_eq!(binding(0), Binding::Free);
+        assert!(matches!(binding(1), Binding::Symbol(_)));
     });
 }
 
@@ -1609,6 +1608,8 @@ fn store_through_a_path_in_place_is_no_store_to_its_first_name() {
     let text = "function put() { const settings = { level: 1 }; LEVEL = 2; }";
     folded("a.mjs", text, NAME_IN_PLACE_OF_PATH, |s| {
         let target = s.ident("LEVEL", 0);
+        let settings = Binding::Symbol(s.variable("settings", 0));
+        assert_eq!(s.bound.runtime.binding_of_defined_path(target), settings);
         let mut stores = s.bound.runtime.stores().iter();
         assert!(stores.all(|store| store.target != target));
     });

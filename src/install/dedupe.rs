@@ -11,8 +11,8 @@ use crate::lockfile::package::{PackageColumns as _, PackageKind};
 use crate::lockfile::{LoadResult, Lockfile, Package, PackageIndexEntry, print_log_errors};
 use crate::package_manager::Options::{Enable, LogLevel};
 use crate::{
-    Dependency, DependencyID, Features, GetJsonResult, PackageID, PackageManager, ResolutionTag,
-    dependency, invalid_package_id,
+    Dependency, DependencyID, Features, GetJsonResult, OptionalPackageID, PackageID,
+    PackageManager, ResolutionTag, dependency,
 };
 
 struct Pass<'a> {
@@ -161,9 +161,9 @@ impl<'a> Pass<'a> {
     // Keeps the fewest versions that satisfy every group edge owned by `voters` and re-points only edges whose version is dropped; `voted` records who voted.
     fn vote(
         &mut self,
-        cur: &IdSlice<DependencyID, PackageID>,
+        cur: &IdSlice<DependencyID, OptionalPackageID>,
         live: &IdSet<PackageID>,
-    ) -> IdVec<DependencyID, PackageID> {
+    ) -> IdVec<DependencyID, OptionalPackageID> {
         let lockfile = self.lockfile;
         let groups = self.groups;
         let group_of = self.group_of;
@@ -190,7 +190,7 @@ impl<'a> Pass<'a> {
             }
             for dep_id in slice.ids() {
                 let target = cur[dep_id];
-                if target == invalid_package_id || !self.counts(&deps[dep_id]) {
+                if target.is_none() || !self.counts(&deps[dep_id]) {
                     continue;
                 }
                 let Some(&g) = group_of.get(target) else {
@@ -204,7 +204,7 @@ impl<'a> Pass<'a> {
             }
         }
 
-        let mut next: IdVec<DependencyID, PackageID> = cur.to_vec().into();
+        let mut next: IdVec<DependencyID, OptionalPackageID> = cur.to_vec().into();
         for (g, group) in groups.iter().enumerate() {
             if self.edges[g].is_empty() {
                 continue;
@@ -235,10 +235,8 @@ impl<'a> Pass<'a> {
             for (e, &(dep_id, owner)) in edges.iter().enumerate() {
                 let dep = &deps[dep_id];
                 let target = cur[dep_id];
-                let cur_c = self
-                    .candidates
-                    .iter()
-                    .position(|&c| c == target)
+                let (cur_c, &target) = (self.candidates.iter().enumerate())
+                    .find(|&(_, &c)| target == c)
                     .expect("edge target is a live candidate of its group");
                 self.cur_c[e] = cur_c;
                 let row = e * n;
@@ -356,7 +354,7 @@ impl<'a> Pass<'a> {
                     self.placement(e)
                 };
                 if let Some(p) = placement {
-                    next[dep_id] = self.candidates[p];
+                    next[dep_id] = self.candidates[p].into();
                 }
             }
             self.edges[g] = edges;
@@ -367,11 +365,11 @@ impl<'a> Pass<'a> {
     // Packages the pass itself removes must not vote (pnpm/pnpm#9213): shrink voters until the outcome agrees.
     fn settle(
         &mut self,
-        cur: &IdSlice<DependencyID, PackageID>,
+        cur: &IdSlice<DependencyID, OptionalPackageID>,
         live: &IdSet<PackageID>,
-    ) -> IdVec<DependencyID, PackageID> {
+    ) -> IdVec<DependencyID, OptionalPackageID> {
         self.voters.copy_from(live);
-        let mut best: Option<IdVec<DependencyID, PackageID>> = None;
+        let mut best: Option<IdVec<DependencyID, OptionalPackageID>> = None;
         loop {
             let next = self.vote(cur, live);
             let after = reachable(self.lockfile, &next, self.frozen_below);
@@ -518,7 +516,7 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
     // Walked over the original resolutions: pinning every removed version that led to the orphan keeps those paths intact on the re-run.
     let (cur, live) = loop {
         let mut live = initial.clone().unwrap_or_oom();
-        let mut cur: IdVec<DependencyID, PackageID> = lockfile.buffers.resolutions.clone();
+        let mut cur: IdVec<DependencyID, OptionalPackageID> = lockfile.buffers.resolutions.clone();
         {
             let mut pass = Pass::new(
                 lockfile,
@@ -548,7 +546,9 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
             for dep_id in slice.ids() {
                 let target = lockfile.buffers.resolutions[dep_id];
                 let bundled = lockfile.buffers.dependencies[dep_id].behavior.is_bundled();
-                if pkg_res.has(target) && !(bundled && frozen_below.is_some()) {
+                if let Some(target) = target.within(pkg_res)
+                    && !(bundled && frozen_below.is_some())
+                {
                     held.set(target);
                 }
             }
@@ -655,7 +655,9 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
             if s == u32::MAX {
                 continue;
             }
-            let to = cur[dep_id];
+            let Some(to) = cur[dep_id].get() else {
+                continue;
+            };
             if !to.is_in(&targets[s as usize]) {
                 targets[s as usize].push(to);
             }
@@ -765,7 +767,7 @@ fn version_under(
 // would cost a download.
 fn reachable(
     lockfile: &Lockfile,
-    resolutions: &IdSlice<DependencyID, PackageID>,
+    resolutions: &IdSlice<DependencyID, OptionalPackageID>,
     frozen_below: Option<PackageID>,
 ) -> IdSet<PackageID> {
     crate::lockfile::reachable::packages(

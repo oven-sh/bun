@@ -12,9 +12,9 @@ use bun_semver::{self as semver, SlicedString, String as SemverString};
 use crate::dependency::{self, Behavior, TagExt as _, VersionTag};
 use crate::lockfile_real::override_selector::parse_package_segment;
 use crate::lockfile_real::package::{Package, PackageColumns as _};
-use crate::lockfile_real::{DependencySlice, Lockfile, PackageIDSlice};
+use crate::lockfile_real::{DependencySlice, Lockfile, ResolutionSlice};
 use crate::resolution_real::{Kind as ResolutionKind, Tag as ResolutionTag};
-use crate::{Dependency, DependencyID, PackageID, PackageNameHash, invalid_package_id};
+use crate::{Dependency, DependencyID, OptionalPackageID, PackageID, PackageNameHash};
 
 #[derive(Default)]
 pub(crate) struct PackageExtensions {
@@ -442,7 +442,7 @@ impl Lockfile {
 
         let slice = self.packages.items_dependencies()[id];
         let (off, len) = (slice.off as usize, slice.len as usize);
-        let mut rows: Vec<(Dependency, PackageID)> = Vec::with_capacity(len + wanted.len());
+        let mut rows: Vec<(Dependency, OptionalPackageID)> = Vec::with_capacity(len + wanted.len());
         let mut changed = false;
         for i in slice.ids() {
             let mut row = self.buffers.dependencies[i].clone();
@@ -463,7 +463,7 @@ impl Lockfile {
                 };
                 if !rule.is_row(&row, self.buffers.string_bytes.as_slice()) {
                     row = self.package_extension_row(rule, log);
-                    resolved = invalid_package_id;
+                    resolved = OptionalPackageID::NONE;
                     changed = true;
                 }
                 now.push(Applied(package, name_hash, kind));
@@ -494,7 +494,7 @@ impl Lockfile {
             }
             let row = self.package_extension_row(rule, log);
             now.push(Applied(package, row.name_hash, Kind::of(row.behavior)));
-            rows.push((row, invalid_package_id));
+            rows.push((row, OptionalPackageID::NONE));
             changed = true;
         }
         if !changed {
@@ -515,14 +515,14 @@ impl Lockfile {
         let len = rows.len() as u32;
         for (row, resolved) in rows {
             // An optional peer isn't resolved here. It waits for another package to install it.
-            if resolved == invalid_package_id && !row.behavior.is_optional_peer() {
+            if resolved.is_none() && !row.behavior.is_optional_peer() {
                 unresolved.push(dependencies.next_id());
             }
             dependencies.push(row);
             resolutions.push(resolved);
         }
         self.packages.items_dependencies_mut()[id] = DependencySlice::new(off, len);
-        self.packages.items_resolutions_mut()[id] = PackageIDSlice::new(off, len);
+        self.packages.items_resolutions_mut()[id] = ResolutionSlice::new(off, len);
         true
     }
 

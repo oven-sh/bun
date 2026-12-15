@@ -1,4 +1,5 @@
 use crate::lockfile::package::PackageColumns as _;
+use bun_collections::id::MaybeId as _;
 use bun_core::fmt as bun_fmt;
 use bun_semver::ExternalString;
 use bun_semver::string::JsonFormatterOptions;
@@ -6,7 +7,7 @@ use bun_semver::string::JsonFormatterOptions;
 use crate::bin::Kind as BinKind;
 use crate::dependency::{Behavior, URI, Value};
 use crate::integrity::Tag as IntegrityTag;
-use crate::{Dependency, DependencyID, Npm, Origin, PackageID, invalid_package_id};
+use crate::{Dependency, DependencyID, Npm, Origin, PackageID};
 
 use super::package::scripts::Scripts as PackageScripts;
 use super::tree::IteratorPathStyle;
@@ -21,7 +22,7 @@ fn json_stringify_dependency<W>(
     w: &mut W,
     dep_id: DependencyID,
     dep: &Dependency,
-    res: PackageID,
+    res: Option<PackageID>,
 ) -> Result<(), crate::Error>
 where
     W: JsonWriter,
@@ -117,10 +118,9 @@ where
     }
 
     w.object_field(b"package_id")?;
-    if res == invalid_package_id {
-        w.write_null()?;
-    } else {
-        w.write(res.get())?;
+    match res {
+        None => w.write_null()?,
+        Some(res) => w.write(res.get())?,
     }
 
     w.object_field(b"behavior")?;
@@ -238,7 +238,7 @@ where
                         w.write(tree_dep_id.get())?;
 
                         w.object_field(b"package_id")?;
-                        w.write(package_id.get())?;
+                        w.write(package_id.index_or_past_end())?;
 
                         let _ = w.end_object();
                     }
@@ -262,7 +262,7 @@ where
 
         for dep_id in dependencies.ids() {
             let dep = &dependencies[dep_id];
-            let res = resolutions[dep_id];
+            let res = resolutions[dep_id].get();
             json_stringify_dependency(this, w, dep_id, dep, res)?;
         }
 

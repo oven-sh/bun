@@ -1,11 +1,13 @@
 use crate::dependency::{Behavior, Dependency};
+use crate::lockfile::DependencySlice;
 use crate::lockfile::package::{Meta, PackageColumns as _};
-use crate::lockfile::{DependencySlice, PackageIDSlice};
 use crate::lockfile_real::Lockfile;
 use crate::npm::{Architecture, Libc, OperatingSystem};
 use crate::package_manager::WorkspaceFilter;
 use crate::resolution::Tag as ResolutionTag;
-use crate::{DependencyID, PackageID, PackageManager, PackageNameHash};
+use crate::{
+    DependencyID, ExternalSlice, OptionalPackageID, PackageID, PackageManager, PackageNameHash,
+};
 use bun_collections::{IdSet, IdSlice, IdVec};
 use bun_core::UnwrapOrOom;
 
@@ -104,12 +106,13 @@ impl Linked {
     pub(crate) fn omits_optional_peer(
         &mut self,
         dep_id: DependencyID,
+        pkg_id: PackageID,
         parent_pkg_id: PackageID,
         workspace_filters: &[WorkspaceFilter],
         install_root_dependencies: bool,
         manager: &PackageManager,
         lockfile: &Lockfile,
-        resolutions: &IdSlice<DependencyID, PackageID>,
+        resolutions: &IdSlice<DependencyID, OptionalPackageID>,
     ) -> bool {
         let options = Options::install(manager);
         let deps = lockfile.buffers.dependencies.as_slice();
@@ -128,9 +131,8 @@ impl Linked {
                 roots.push(PackageID::ROOT);
             }
             for row in dep_slices[PackageID::ROOT].ids() {
-                let workspace = resolutions[row];
                 if deps[row].behavior.is_workspace()
-                    && dep_slices.has(workspace)
+                    && let Some(workspace) = resolutions[row].within(dep_slices)
                     && !pruned.contains(&deps[row].name_hash)
                     && WorkspaceFilter::is_selected(workspace_filters, workspace)
                 {
@@ -139,14 +141,14 @@ impl Linked {
             }
             packages_from(lockfile, resolutions, &roots, Skip::WorkspaceEdges, options)
         });
-        !linked.is_set(resolutions[dep_id])
+        !linked.is_set(pkg_id)
     }
 }
 
 // `resolutions` is passed separately so callers can walk a candidate resolution buffer (dedupe).
 pub fn packages(
     lockfile: &Lockfile,
-    resolutions: &IdSlice<DependencyID, PackageID>,
+    resolutions: &IdSlice<DependencyID, OptionalPackageID>,
     options: Options,
 ) -> IdSet<PackageID> {
     packages_from(
@@ -161,7 +163,7 @@ pub fn packages(
 // `options.root` is ignored.
 pub fn packages_from(
     lockfile: &Lockfile,
-    resolutions: &IdSlice<DependencyID, PackageID>,
+    resolutions: &IdSlice<DependencyID, OptionalPackageID>,
     roots: &[PackageID],
     skip: Skip<'_>,
     options: Options,
@@ -172,7 +174,7 @@ pub fn packages_from(
 // `roots`, plus every package a non-optional edge leads to. Skips optional edges to `left_out`.
 pub(crate) fn required_without(
     lockfile: &Lockfile,
-    resolutions: &IdSlice<DependencyID, PackageID>,
+    resolutions: &IdSlice<DependencyID, OptionalPackageID>,
     roots: &[PackageID],
     options: Options,
     left_out: &IdSet<PackageID>,
@@ -187,7 +189,8 @@ pub(crate) fn required_without(
     for parent in reached.iter() {
         for (target, behavior) in walk.edges(parent) {
             if !behavior.contains(Behavior::OPTIONAL)
-                && reached.is_set_allow_out_of_bound(target, false)
+                && let Some(target) = target.within_set(&reached)
+                && reached.is_set(target)
             {
                 required.set(target);
             }
@@ -208,7 +211,7 @@ pub(crate) struct PeerProviders {
     /// make the result depend on when this is called.
     below: Vec<PackageID>,
     /// The part of `below` that belongs to each package.
-    below_of: IdVec<PackageID, PackageIDSlice>,
+    below_of: IdVec<PackageID, ExternalSlice<PackageID>>,
 }
 
 /// The packages that lack a provider for a peer dependency on one name.
@@ -225,7 +228,7 @@ pub(crate) struct PeerProvided {
 impl PeerProviders {
     pub(crate) fn new(
         lockfile: &Lockfile,
-        resolutions: &IdSlice<DependencyID, PackageID>,
+        resolutions: &IdSlice<DependencyID, OptionalPackageID>,
     ) -> PeerProviders {
         let deps = lockfile.buffers.dependencies.as_slice();
         let packages = lockfile.packages.items_resolution();
@@ -244,9 +247,9 @@ impl PeerProviders {
                 let (dep, target) = (&deps[row], resolutions[row]);
                 let is_provider = if dep.behavior.is_peer() {
                     is_project && !dep.behavior.is_optional_peer()
-                } else if let Some(&name_hash) = names.get(target) {
+                } else if let Some(target) = target.within(names) {
                     below.push(target);
-                    name_hash == dep.name_hash
+                    names[target] == dep.name_hash
                 } else {
                     false
                 };
@@ -254,7 +257,7 @@ impl PeerProviders {
                     provides.push((dep.name_hash, owner));
                 }
             }
-            below_of.push(PackageIDSlice::new(
+            below_of.push(ExternalSlice::new(
                 start as u32,
                 (below.len() - start) as u32,
             ));
@@ -302,7 +305,7 @@ impl PeerProviders {
     }
 }
 
-// Out-of-range ids (invalid_package_id) are treated as already seen.
+// Out-of-range ids are treated as already seen.
 fn mark(seen: &mut IdSet<PackageID>, id: PackageID) -> bool {
     if seen.is_set_allow_out_of_bound(id, true) {
         return false;
@@ -314,7 +317,7 @@ fn mark(seen: &mut IdSet<PackageID>, id: PackageID) -> bool {
 // What the devDependencies of `roots` (and of the workspaces they own) pull in — `bun pm licenses --dev`.
 pub fn dev_packages_from(
     lockfile: &Lockfile,
-    resolutions: &IdSlice<DependencyID, PackageID>,
+    resolutions: &IdSlice<DependencyID, OptionalPackageID>,
     roots: &[PackageID],
     skip: Skip<'_>,
     options: Options,
@@ -332,7 +335,9 @@ pub fn dev_packages_from(
         let slice = walk.dep_slices[importer];
         for dep_id in slice.ids() {
             let behavior = walk.deps[dep_id].behavior;
-            let target = walk.resolutions[dep_id];
+            let Some(target) = walk.resolutions[dep_id].within_set(&seen) else {
+                continue;
+            };
             if behavior.is_workspace() {
                 if walk.follows_workspace_edges() && mark(&mut seen, target) {
                     importers.push(target);
@@ -352,7 +357,7 @@ struct Walk<'a> {
     dep_slices: &'a IdSlice<PackageID, DependencySlice>,
     metas: &'a IdSlice<PackageID, Meta>,
     deps: &'a IdSlice<DependencyID, Dependency>,
-    resolutions: &'a IdSlice<DependencyID, PackageID>,
+    resolutions: &'a IdSlice<DependencyID, OptionalPackageID>,
     skip: Skip<'a>,
     options: Options,
 }
@@ -360,7 +365,7 @@ struct Walk<'a> {
 impl<'a> Walk<'a> {
     fn new(
         lockfile: &'a Lockfile,
-        resolutions: &'a IdSlice<DependencyID, PackageID>,
+        resolutions: &'a IdSlice<DependencyID, OptionalPackageID>,
         skip: Skip<'a>,
         options: Options,
     ) -> Walk<'a> {
@@ -421,7 +426,7 @@ impl<'a> Walk<'a> {
         seen: &mut IdSet<PackageID>,
         worklist: &mut Vec<PackageID>,
     ) {
-        if seen.is_set_allow_out_of_bound(target, true) {
+        if seen.is_set(target) {
             return;
         }
         if behavior.contains(Behavior::OPTIONAL)
@@ -440,7 +445,7 @@ impl<'a> Walk<'a> {
     }
 
     // The edges of `parent` that the walk follows.
-    fn edges(&self, parent: PackageID) -> impl Iterator<Item = (PackageID, Behavior)> {
+    fn edges(&self, parent: PackageID) -> impl Iterator<Item = (OptionalPackageID, Behavior)> {
         let slice = self.dep_slices[parent];
         let siblings = slice.get(self.deps);
         let follows_all = self.follows_all();
@@ -455,7 +460,9 @@ impl<'a> Walk<'a> {
     fn drain(&self, seen: &mut IdSet<PackageID>, worklist: &mut Vec<PackageID>) {
         while let Some(parent) = worklist.pop() {
             for (target, behavior) in self.edges(parent) {
-                self.admit(target, behavior, seen, worklist);
+                if let Some(target) = target.within_set(seen) {
+                    self.admit(target, behavior, seen, worklist);
+                }
             }
         }
     }

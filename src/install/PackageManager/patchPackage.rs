@@ -1670,13 +1670,12 @@ fn pkg_info_for_name_and_version(
     let mut resolution_label = Vec::new();
 
     for ((dep_id, dep), &pkg_id) in dependencies.iter_enumerated().zip(resolutions) {
-        // `invalid_package_id` and any other id past the end: the dependency did not resolve.
-        let Some(&pkg_name_hash) = pkg_name_hashes.get(pkg_id) else {
+        let Some(pkg_id) = pkg_id.within(pkg_name_hashes) else {
             continue;
         };
         let matches = if dep.name_hash == name_hash {
             &mut pairs
-        } else if pkg_name_hash == name_hash {
+        } else if pkg_name_hashes[pkg_id] == name_hash {
             &mut aliased
         } else {
             continue;

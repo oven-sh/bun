@@ -7,7 +7,7 @@ use super::{
 };
 use crate::package_manager_real::package_manager_options::Options as PackageManagerOptions;
 use crate::{
-    Aligner, DependencyID, PackageID, dependency, invalid_dependency_id, invalid_package_id,
+    Aligner, DependencyID, OptionalPackageID, PackageID, dependency, invalid_dependency_id,
 };
 use bun_collections::{IdSlice, IdVec};
 use bun_io::Write as _;
@@ -194,7 +194,7 @@ pub(crate) fn save(
     save_generic_field!(
         resolutions,
         "resolutions",
-        PackageID,
+        OptionalPackageID,
         "\n<u32> 4 sizeof, 4 alignof\n"
     );
 
@@ -267,7 +267,6 @@ impl Buffers {
     ) -> crate::Result<DependencyID> {
         match package_id {
             PackageID::ROOT => Ok(tree::ROOT_DEP_ID),
-            id if id == invalid_package_id => Ok(invalid_dependency_id),
             _ => (self.resolutions)
                 .find_id(|&pkg_id| pkg_id == package_id)
                 .ok_or(crate::Error::LockfileIsMissingResolutionData),
@@ -309,7 +308,7 @@ pub(crate) fn load(
     load_generic_field!(hoisted_dependencies, "hoisted_dependencies", DependencyID);
 
     // -- resolutions --
-    load_generic_field!(resolutions, "resolutions", PackageID);
+    load_generic_field!(resolutions, "resolutions", OptionalPackageID);
 
     // -- dependencies --
     {
@@ -362,10 +361,13 @@ pub(crate) fn load(
         let take = |heads: &mut IdSlice<PackageID, DependencyID>,
                     id: &mut DependencyID|
          -> crate::Result<()> {
+            if *id == invalid_dependency_id {
+                return Ok(());
+            }
             let package_id = PackageID::new(id.get());
             if package_id == PackageID::ROOT {
                 *id = tree::ROOT_DEP_ID;
-            } else if package_id != invalid_package_id {
+            } else {
                 let head = (heads.get_mut(package_id))
                     .filter(|head| **head != invalid_dependency_id)
                     .ok_or(crate::Error::LockfileIsMissingResolutionData)?;

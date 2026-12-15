@@ -429,10 +429,10 @@ impl Subject {
         }
     }
 
-    pub(crate) fn package(self, lockfile: &Lockfile) -> PackageID {
+    pub(crate) fn package(self, lockfile: &Lockfile) -> Option<PackageID> {
         match self {
-            Subject::Dependency(id) => lockfile.buffers.resolutions[id],
-            Subject::Package { id, .. } => id,
+            Subject::Dependency(id) => lockfile.buffers.resolutions[id].get(),
+            Subject::Package { id, .. } => Some(id),
         }
     }
 

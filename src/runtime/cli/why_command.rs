@@ -10,8 +10,8 @@ use bun_install::dependency::Behavior;
 use bun_install::lockfile::Lockfile;
 use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::{
-    CommandLineArguments, Dependency, DependencyExt as _, DependencyID, PackageID, PackageManager,
-    ResolutionKind, ResolutionTag, Subcommand, package_manager,
+    CommandLineArguments, Dependency, DependencyExt as _, DependencyID, OptionalPackageID,
+    PackageID, PackageManager, ResolutionKind, ResolutionTag, Subcommand, package_manager,
 };
 use bun_install_types::NodeLinker::NodeLinker;
 use bun_semver as semver;
@@ -292,14 +292,14 @@ Explain why a package is installed
 
         // A peer dependency leads to the copy that each placement of its owner resolves, regardless
         // of which one the resolver bound it to.
-        let mut peer_targets: HashMap<DependencyID, Vec<PackageID>> = HashMap::default();
+        let mut peer_targets: HashMap<DependencyID, Vec<OptionalPackageID>> = HashMap::default();
         let served_peers = if linker == NodeLinker::Isolated {
             bun_install::isolated_install::served_peers(&*pm, lockfile)?
         } else {
             bun_install::lockfile::tree::served_peers(lockfile)
         };
         for (dep_id, pkg_id) in served_peers {
-            peer_targets.entry(dep_id).or_default().push(pkg_id);
+            peer_targets.entry(dep_id).or_default().push(pkg_id.into());
         }
 
         let glob = GlobPattern::init(package_pattern);
@@ -326,7 +326,7 @@ Explain why a package is installed
 
             for (dep_idx, dependency) in dependencies.iter().enumerate() {
                 let dep_id = pkg_dep_slices[pkg_idx].at(dep_idx);
-                let targets: &[PackageID] = match peer_targets.get(&dep_id) {
+                let targets: &[OptionalPackageID] = match peer_targets.get(&dep_id) {
                     Some(served) => served,
                     None => core::slice::from_ref(&resolutions[dep_idx]),
                 };
@@ -358,9 +358,9 @@ Explain why a package is installed
                     || dep_pkg_version.is_empty();
 
                 for &target_id in targets {
-                    if !pkg_names.has(target_id) {
+                    let Some(target_id) = target_id.within(pkg_names) else {
                         continue;
-                    }
+                    };
 
                     pkg_matched_by_dep_name[target_id] |= glob.matches_name(dep_name);
 

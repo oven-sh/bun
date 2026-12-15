@@ -24,19 +24,19 @@ use crate::npm::Negatable;
 use crate::package_manager_real::Options as PackageManagerOptions;
 use crate::repository::RepositoryExt as _;
 use crate::{
-    DependencyID, Npm, Origin, PackageID, PackageNameHash, Resolution, TruncatedPackageNameHash,
+    DependencyID, Npm, OptionalPackageID, Origin, PackageID, PackageNameHash, Resolution,
+    TruncatedPackageNameHash,
     bin::{Bin, Tag as BinTag},
     dependency,
     dependency::{
         Behavior, Dependency, Value as DependencyVersionValue, Version as DependencyVersion,
     },
-    invalid_package_id,
     resolution::{Kind as ResolutionKind, Tag as ResolutionTag},
 };
 use bun_install_types::DependencyVersionTag;
 // this file is `crate::lockfile_real::bun_lock`; `super` is the
 // real `Lockfile` module, distinct from the `crate::lockfile` stub.
-use super::PackageIDSlice;
+use super::ResolutionSlice;
 use super::override_map::ScopedOverride;
 use super::override_selector::{PackageSelector, parse_package_segment};
 use super::package::{Meta, PackageColumns as _, value_loc_of};
@@ -248,10 +248,9 @@ impl Stringifier {
 
         while let Some(node) = iter.next() {
             for &dep_id in node.dependencies {
-                let pkg_id = resolution_buf[dep_id];
-                if pkg_id == invalid_package_id {
+                let Some(pkg_id) = resolution_buf[dep_id].get() else {
                     continue;
-                }
+                };
                 let res = &pkg_resolutions[pkg_id];
                 match res.kind() {
                     ResolutionKind::Npm(npm) => {
@@ -329,13 +328,13 @@ impl Stringifier {
         // name. They are written as "unresolved" so that loading does not resolve them to it.
         let placed_rows = lockfile.buffers.hoisted_dependencies.as_slice();
         let any_unresolved = (resolution_buf.iter().zip(deps_buf))
-            .any(|(&id, dep)| id == invalid_package_id && dep.behavior.is_optional());
+            .any(|(&id, dep)| id.is_none() && dep.behavior.is_optional());
         let unresolved_names = |dep_ids: &[DependencyID]| -> Vec<String> {
             if !any_unresolved {
                 return Vec::new();
             }
             (dep_ids.iter().copied())
-                .filter(|&id| resolution_buf[id] == invalid_package_id)
+                .filter(|&id| resolution_buf[id].is_none())
                 .map(|id| &deps_buf[id])
                 .filter(|dep| dep.behavior.is_optional())
                 .filter(|dep| {
@@ -463,10 +462,9 @@ impl Stringifier {
                 ));
 
                 for &dep_id in node.dependencies {
-                    let pkg_id = resolution_buf[dep_id];
-                    if pkg_id == invalid_package_id {
+                    let Some(pkg_id) = resolution_buf[dep_id].get() else {
                         continue;
-                    }
+                    };
 
                     let pkg_name = pkg_names[pkg_id];
                     let pkg_name_hash = pkg_name_hashes[pkg_id];
@@ -667,10 +665,9 @@ impl Stringifier {
                 sort_by_name(&mut tree_deps_sort_buf, deps_buf, buf);
 
                 for &dep_id in &tree_deps_sort_buf {
-                    let pkg_id = resolution_buf[dep_id];
-                    if pkg_id == invalid_package_id {
+                    let Some(pkg_id) = resolution_buf[dep_id].get() else {
                         continue;
-                    }
+                    };
 
                     let res = &pkg_resolutions[pkg_id];
                     if !res.tag.belongs_in_lockfile() {
@@ -2218,7 +2215,7 @@ pub(crate) fn parse_into_binary_lockfile(
         }
 
         root_pkg.dependencies = DependencySlice::new(off, len);
-        root_pkg.resolutions = PackageIDSlice::new(off, len);
+        root_pkg.resolutions = ResolutionSlice::new(off, len);
 
         root_pkg.meta.id = PackageID::ROOT;
         root_pkg.meta.origin = Origin::Local;
@@ -2269,7 +2266,7 @@ pub(crate) fn parse_into_binary_lockfile(
             )?;
 
             pkg.dependencies = DependencySlice::new(off, len);
-            pkg.resolutions = PackageIDSlice::new(off, len);
+            pkg.resolutions = ResolutionSlice::new(off, len);
             pkg.bin = parse_bin(&value, lockfile)?;
 
             // there should be no duplicates
@@ -2550,7 +2547,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         )?;
 
                         pkg.dependencies = DependencySlice::new(off, len);
-                        pkg.resolutions = PackageIDSlice::new(off, len);
+                        pkg.resolutions = ResolutionSlice::new(off, len);
                         pkg.bin = parse_bin(&deps_expr, lockfile)?;
 
                         if res.tag != ResolutionTag::Workspace {
@@ -2725,7 +2722,7 @@ pub(crate) fn parse_into_binary_lockfile(
         }
 
         lockfile.buffers.resolutions =
-            IdVec::from_elem(invalid_package_id, lockfile.buffers.dependencies.len());
+            IdVec::from_elem(OptionalPackageID::NONE, lockfile.buffers.dependencies.len());
 
         let pkgs = &lockfile.packages;
         let pkg_deps = pkgs.items_dependencies();
@@ -2746,7 +2743,8 @@ pub(crate) fn parse_into_binary_lockfile(
         let buffers = &mut lockfile.buffers;
         let string_buf: &[u8] = buffers.string_bytes.as_slice();
         let dependencies: &IdSlice<DependencyID, Dependency> = buffers.dependencies.as_slice();
-        let resolutions: &mut IdSlice<DependencyID, PackageID> = buffers.resolutions.as_mut_slice();
+        let resolutions: &mut IdSlice<DependencyID, OptionalPackageID> =
+            buffers.resolutions.as_mut_slice();
         let link_workspace_packages = options.is_none_or(|options| options.link_workspace_packages);
         let workspace_paths = &lockfile.workspace_paths;
         let workspace_versions = &lockfile.workspace_versions;
@@ -2810,7 +2808,7 @@ pub(crate) fn parse_into_binary_lockfile(
                     ));
                 };
 
-                resolutions[dep_id] = res_id;
+                resolutions[dep_id] = res_id.into();
             }
         }
 
@@ -2875,7 +2873,7 @@ pub(crate) fn parse_into_binary_lockfile(
                         ));
                     };
 
-                    resolutions[dep_id] = res_id;
+                    resolutions[dep_id] = res_id.into();
                 }
             }
         }
@@ -2963,7 +2961,7 @@ pub(crate) fn parse_into_binary_lockfile(
                             Err(ResolveError::Unresolvable) => {
                                 if dep.behavior.is_optional_peer() {
                                     bound_by[dep_id] = RowEvidence::Unprovided;
-                                    resolutions[dep_id] = invalid_package_id;
+                                    resolutions[dep_id] = OptionalPackageID::NONE;
                                 }
                                 if may_stay_unresolved(dep) {
                                     continue 'deps;
@@ -2981,14 +2979,14 @@ pub(crate) fn parse_into_binary_lockfile(
                     }
                 };
 
-                resolutions[dep_id] = res_id;
+                resolutions[dep_id] = res_id.into();
             }
         }
 
         // The install that wrote bun.lock did not resolve these, so they stay unresolved even if
         // the loops above found a package of the same name.
         for &dep_id in &unresolved_rows {
-            resolutions[dep_id] = invalid_package_id;
+            resolutions[dep_id] = OptionalPackageID::NONE;
         }
 
         lockfile.tag_workspace_links(link_workspace_packages);
@@ -3257,14 +3255,16 @@ pub(crate) fn rebind_peers_to_printed_packages(
         }
     }
     for &dep_id in hoisted_dependencies.iter() {
-        let pkg_id = resolutions[dep_id];
-        if pkg_resolutions.has(pkg_id) {
+        if let Some(pkg_id) = resolutions[dep_id].within(pkg_resolutions) {
             printed.set(pkg_id);
         }
     }
 
     for (dep, target) in dependencies.iter().zip(resolutions.iter_mut()) {
-        if !pkg_resolutions.has(*target) || printed.is_set(*target) || !dep.behavior.is_peer() {
+        let Some(pkg_id) = target.within(pkg_resolutions) else {
+            continue;
+        };
+        if printed.is_set(pkg_id) || !dep.behavior.is_peer() {
             continue;
         }
         if let Some(printed_target) = resolve_peer_dep_version_based(
@@ -3276,7 +3276,7 @@ pub(crate) fn rebind_peers_to_printed_packages(
             string_buf,
             |id| printed.is_set(id),
         ) {
-            *target = printed_target;
+            *target = printed_target.into();
         }
     }
 
@@ -3500,7 +3500,7 @@ fn parse_append_dependencies(
                 },
             };
 
-            // `resolutions` is sized and filled with invalid_package_id once every package is in.
+            // `resolutions` is sized and filled with `NONE` once every package is in.
             lockfile.buffers.dependencies.push(dep);
         }
     }

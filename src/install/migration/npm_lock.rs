@@ -27,7 +27,7 @@ use crate::package_manager_real::Options;
 use crate::repository::{Repository, RepositoryExt as _, is_safe_resolved_tag};
 use crate::resolution::{self, Resolution, TaggedValue as ResTagged};
 use crate::versioned_url::VersionedURLType;
-use crate::{DependencyID, ExternalStringList, INVALID_PACKAGE_ID, PackageID, PackageManager};
+use crate::{DependencyID, ExternalStringList, OptionalPackageID, PackageID, PackageManager};
 
 macro_rules! debug {
     ($($args:tt)*) => { bun_output::scoped_log!(super::migrate, $($args)*) };
@@ -151,8 +151,8 @@ struct Migrator<'a> {
     skipped_external: DynamicBitSet,
     /// Targets the root or a workspace depends on directly.
     local_declared: DynamicBitSet,
-    entry_package_ids: Vec<PackageID>,
-    queue: Vec<(u32, PackageID)>,
+    entry_package_ids: Vec<OptionalPackageID>,
+    queue: Vec<(u32, OptionalPackageID)>,
     probe: Vec<u8>,
     url: Vec<u8>,
     patched: String,
@@ -168,7 +168,7 @@ struct Migrator<'a> {
 fn unverified_packages(
     lockfile: &Lockfile,
     unverifiable: &[u32],
-    entry_package_ids: &[PackageID],
+    entry_package_ids: &[OptionalPackageID],
 ) -> Vec<PackageID> {
     let packages = &lockfile.packages;
     let (resolutions, metas) = (packages.items_resolution(), packages.items_meta());
@@ -177,8 +177,7 @@ fn unverified_packages(
         matches!(res.kind(), resolution::Kind::Npm(npm) if npm.url.is_empty())
     });
     let mut ids: Vec<PackageID> = (unverifiable.iter())
-        .map(|&j| entry_package_ids[j as usize])
-        .filter(|&id| id != INVALID_PACKAGE_ID)
+        .filter_map(|&j| entry_package_ids[j as usize].get())
         .chain(without_url)
         .filter(|&id| !metas[id].integrity.tag.is_supported())
         .collect();
@@ -215,7 +214,7 @@ pub(super) fn migrate_packages(
         shadowed: DynamicBitSet::init_empty(entry_count)?,
         skipped_external: DynamicBitSet::init_empty(entry_count)?,
         local_declared: DynamicBitSet::init_empty(entry_count)?,
-        entry_package_ids: vec![INVALID_PACKAGE_ID; entry_count],
+        entry_package_ids: vec![OptionalPackageID::NONE; entry_count],
         queue: Vec::new(),
         probe: Vec::new(),
         url: Vec::new(),
@@ -233,10 +232,9 @@ pub(super) fn migrate_packages(
     while cursor < migrator.queue.len() {
         let (j, id) = migrator.queue[cursor];
         cursor += 1;
-        if id == INVALID_PACKAGE_ID {
-            migrator.shadow_dependencies(j);
-        } else {
-            migrator.link_package(j, id)?;
+        match id.get() {
+            None => migrator.shadow_dependencies(j),
+            Some(id) => migrator.link_package(j, id)?,
         }
     }
 
@@ -346,8 +344,7 @@ impl<'a> Migrator<'a> {
     }
 
     fn build_or_get(&mut self, j: u32, via_link: bool, hint: DepTag) -> Result<PackageID, Error> {
-        let existing = self.entry_package_ids[j as usize];
-        if existing != INVALID_PACKAGE_ID {
+        if let Some(existing) = self.entry_package_ids[j as usize].get() {
             return Ok(existing);
         }
         self.build_package(j, via_link, hint, None)
@@ -393,7 +390,7 @@ impl<'a> Migrator<'a> {
         }
 
         let mut meta = lockfile::Meta {
-            id: INVALID_PACKAGE_ID,
+            id: lockfile::Meta::NOT_APPENDED,
 
             origin: if j == 0 {
                 lockfile::Origin::Local
@@ -481,7 +478,7 @@ impl<'a> Migrator<'a> {
                     }
                 }
                 if folder_in_dependent.is_none() {
-                    self.entry_package_ids[j as usize] = existing;
+                    self.entry_package_ids[j as usize] = existing.into();
                 }
                 self.shadow(j);
                 return Ok(existing);
@@ -503,10 +500,10 @@ impl<'a> Migrator<'a> {
             scripts: Default::default(),
         })?;
         self.this.get_or_put_id(id, name_hash);
-        self.queue.push((j, id));
+        self.queue.push((j, id.into()));
         // `build_or_get` must keep handing other dependents the entry-key build.
         match folder_in_dependent {
-            None => self.entry_package_ids[j as usize] = id,
+            None => self.entry_package_ids[j as usize] = id.into(),
             Some(_) => self.shadowed.set(j as usize),
         }
         Ok(id)
@@ -860,12 +857,12 @@ impl<'a> Migrator<'a> {
                     }
                 }
                 let target = match found {
-                    Some((t, through_link)) => match folder_in_dependent {
+                    Some((t, through_link)) => Some(match folder_in_dependent {
                         Some(folder) => {
                             self.build_package(t, through_link, version_tag, Some(folder))?
                         }
                         None => self.build_or_get(t, through_link, version_tag)?,
-                    },
+                    }),
                     // Left out of the lockfile, so `bun install` resolves it like a newly added
                     // dependency. `--frozen-lockfile` resolves nothing new, so it keeps the edge.
                     None if is_local
@@ -875,9 +872,7 @@ impl<'a> Migrator<'a> {
                     {
                         continue;
                     }
-                    None if behavior.is_peer() || behavior.contains(Behavior::OPTIONAL) => {
-                        INVALID_PACKAGE_ID
-                    }
+                    None if behavior.is_peer() || behavior.contains(Behavior::OPTIONAL) => None,
                     None => {
                         if !has_entry && self.options.log_level.is_verbose() {
                             bun_core::warn!(
@@ -905,11 +900,11 @@ impl<'a> Migrator<'a> {
                 match duplicate_of {
                     Some(k) => {
                         buffers.dependencies[k] = edge;
-                        buffers.resolutions[k] = target;
+                        buffers.resolutions[k] = target.into();
                     }
                     None => {
                         buffers.dependencies.push(edge);
-                        buffers.resolutions.push(target);
+                        buffers.resolutions.push(target.into());
                     }
                 }
             }
@@ -966,7 +961,7 @@ impl<'a> Migrator<'a> {
                 },
                 behavior: Behavior::WORKSPACE,
             });
-            self.this.buffers.resolutions.push(wid);
+            self.this.buffers.resolutions.push(wid.into());
         }
         Ok(())
     }
@@ -1019,8 +1014,7 @@ impl<'a> Migrator<'a> {
         if !bin::bin_target_escapes_package_dir(key) {
             return false;
         }
-        let id = self.entry_package_ids[t as usize];
-        if id != INVALID_PACKAGE_ID {
+        if let Some(id) = self.entry_package_ids[t as usize].get() {
             return self.this.packages.items_resolution()[id].tag == resolution::Tag::Folder;
         }
         let pkg = entry_object(entry);
@@ -1077,7 +1071,7 @@ impl<'a> Migrator<'a> {
             return;
         }
         self.shadowed.set(j as usize);
-        self.queue.push((j, INVALID_PACKAGE_ID));
+        self.queue.push((j, OptionalPackageID::NONE));
     }
 
     fn shadow_dependencies(&mut self, j: u32) {
@@ -1091,7 +1085,7 @@ impl<'a> Migrator<'a> {
             };
             for prop in deps.properties() {
                 if let Some((t, _)) = self.find_target(key, prop.key.slice())
-                    && self.entry_package_ids[t as usize] == INVALID_PACKAGE_ID
+                    && self.entry_package_ids[t as usize].is_none()
                 {
                     self.shadow(t);
                 }
@@ -1107,7 +1101,7 @@ impl<'a> Migrator<'a> {
         let mut list = String::new();
         for (j, entry) in self.entries.iter().enumerate() {
             if self.link_entries.is_set(j)
-                || self.entry_package_ids[j] != INVALID_PACKAGE_ID
+                || self.entry_package_ids[j].is_some()
                 || self.shadowed.is_set(j)
                 || pkg_flag_is_true(entry_object(entry), b"extraneous")
             {

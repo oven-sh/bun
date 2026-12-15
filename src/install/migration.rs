@@ -562,7 +562,7 @@ pub(crate) fn warn_unlocked_dependencies(
     let unlocked = {
         let unbound = (lockfile.buffers.dependencies.iter())
             .zip(lockfile.buffers.resolutions.iter())
-            .filter(|(_, resolution)| **resolution == crate::INVALID_PACKAGE_ID)
+            .filter(|(_, resolution)| resolution.is_none())
             .map(|(dep, _)| dep);
         // Peers and optional dependencies are not always locked, and a workspace is no entry.
         dropped.iter().chain(unbound).filter(|dep| {

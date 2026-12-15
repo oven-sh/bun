@@ -9,9 +9,7 @@ use bun_semver::{SlicedString, String as SemverString, string::Builder as String
 
 use super::NpmAliasMap;
 use bun_install::dependency::{self, DependencyExt as _};
-use bun_install::{
-    Dependency, INVALID_PACKAGE_ID, Lockfile, PackageID, PackageManager, PackageNameHash,
-};
+use bun_install::{Dependency, Lockfile, PackageID, PackageManager, PackageNameHash};
 // `lockfile.packages.items_name()` is provided by an extension trait on
 // `MultiArrayList<Package>`.
 pub struct UpdateRequest {
@@ -20,14 +18,21 @@ pub struct UpdateRequest {
     pub name: &'static [u8],
     pub(crate) name_hash: PackageNameHash,
     pub version: dependency::Version,
-    /// The CLI positional that `version` was parsed from. `None` once `version` comes from a lockfile row.
-    pub(crate) input: Option<&'static [u8]>,
-    pub(crate) package_id: PackageID,
+    pub(crate) source: VersionSource<'static>,
     pub failed: bool,
     /// This must be cloned to handle when the AST store resets.
     /// ARENA-owned (AST `Expr.Data` store);
     /// only valid while the store that allocated it is alive.
     pub(crate) e_string: Option<bun_ast::StoreRef<js_ast::E::String>>,
+}
+
+/// Where `UpdateRequest::version` comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VersionSource<'a> {
+    /// Parsed from this CLI positional.
+    Cli(&'a [u8]),
+    /// Copied from a lockfile row, which resolves to this package.
+    Lockfile(Option<PackageID>),
 }
 
 impl Default for UpdateRequest {
@@ -36,8 +41,7 @@ impl Default for UpdateRequest {
             name: b"",
             name_hash: 0,
             version: dependency::Version::default(),
-            input: Some(b""),
-            package_id: INVALID_PACKAGE_ID,
+            source: VersionSource::Cli(b""),
             failed: false,
             e_string: None,
         }
@@ -65,7 +69,21 @@ fn anchor_cli_bytes(b: Box<[u8]>) -> &'static [u8] {
 impl UpdateRequest {
     /// `lockfile` is the receiver of the last `Lockfile::bind_update_requests`, if there was one.
     pub(crate) fn version_buf<'a>(&self, lockfile: &'a Lockfile) -> &'a [u8] {
-        self.input.unwrap_or(&lockfile.buffers.string_bytes)
+        self.version_buf_or(&lockfile.buffers.string_bytes)
+    }
+
+    fn version_buf_or<'a>(&self, string_buf: &'a [u8]) -> &'a [u8] {
+        match self.source {
+            VersionSource::Cli(input) => input,
+            VersionSource::Lockfile(_) => string_buf,
+        }
+    }
+
+    pub(crate) fn package_id(&self) -> Option<PackageID> {
+        match self.source {
+            VersionSource::Cli(_) => None,
+            VersionSource::Lockfile(package_id) => package_id,
+        }
     }
 
     pub(crate) fn literal<'a>(&'a self, lockfile: &'a Lockfile) -> &'a [u8] {
@@ -92,7 +110,7 @@ impl UpdateRequest {
     pub(crate) fn matches_exactly(&self, dependency: &Dependency, string_buf: &[u8]) -> bool {
         self.matches(dependency, string_buf)
             && if self.name.is_empty() {
-                (self.version.literal).slice(self.input.unwrap_or(string_buf))
+                (self.version.literal).slice(self.version_buf_or(string_buf))
                     == dependency.version.literal.slice(string_buf)
             } else {
                 self.name == dependency.name.slice(string_buf)
@@ -107,13 +125,9 @@ impl UpdateRequest {
         }
     }
 
-    /// If `self.package_id` is not `invalid_package_id`, it must be less than `lockfile.packages.len`.
+    /// `self.package_id()` must be less than `lockfile.packages.len`.
     pub(crate) fn get_name_in_lockfile<'a>(&self, lockfile: &'a Lockfile) -> Option<&'a [u8]> {
-        if self.package_id == INVALID_PACKAGE_ID {
-            None
-        } else {
-            Some(lockfile.str(&lockfile.packages.items_name()[self.package_id]))
-        }
+        Some(lockfile.str(&lockfile.packages.items_name()[self.package_id()?]))
     }
 
     /// It is incorrect to call this function before `bind_update_requests` because
@@ -239,7 +253,7 @@ impl UpdateRequest {
 
         let mut request = UpdateRequest {
             version,
-            input: Some(input),
+            source: VersionSource::Cli(input),
             ..UpdateRequest::default()
         };
         if let Some(name) = alias {
@@ -304,7 +318,7 @@ impl PackageManager {
             && (self
                 .update_requests
                 .iter()
-                .any(|request| request.package_id == package_id)
+                .any(|request| request.package_id() == Some(package_id))
                 || (installed
                     && self
                         .lockfile

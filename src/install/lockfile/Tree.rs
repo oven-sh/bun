@@ -12,13 +12,13 @@ use bun_paths::{MAX_PATH_BYTES, Path, to_portable_in_place};
 
 use crate::lockfile::package::PackageColumns as _;
 use crate::lockfile::{
-    DepSorter, DependencyIDList, DependencyIDSlice, Lockfile, PackageIDSlice, bun_lock,
+    DepSorter, DependencyIDList, DependencyIDSlice, Lockfile, ResolutionSlice, bun_lock,
     pruned_workspaces, reachable,
 };
 use crate::package_manager::{PackageManager, WorkspaceFilter};
 use crate::{
-    Dependency, DependencyID, PackageID, PackageNameHash, Resolution, invalid_dependency_id,
-    invalid_package_id,
+    Dependency, DependencyID, OptionalPackageID, PackageID, PackageNameHash, Resolution,
+    invalid_dependency_id,
 };
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -176,11 +176,13 @@ enum HoistDependencyResult {
     /// to a different package and already has the name's row in tree `id`.
     Contested {
         id: Id,
+        pkg_id: PackageID,
     },
     Resolve(PackageID),
     ResolveReplace {
         id: Id,
         dep_id: DependencyID,
+        pkg_id: PackageID,
     },
     ResolveLater,
     /// `Hoisted`, plus the optional peer's slot now points at the version it deduplicated onto.
@@ -442,7 +444,7 @@ pub(crate) struct Hoisted {
     /// See `Builder::late_bound_peer`.
     pub(crate) late_bound_peer: bool,
     /// See `Builder::places`.
-    pub(crate) places: Vec<(u64, PackageID)>,
+    pub(crate) places: Vec<(u64, OptionalPackageID)>,
 }
 
 /// Returns a key for each tree's `node_modules` folder: the `place_key` of the package that owns
@@ -471,8 +473,8 @@ fn places_of(
     trees: &IdSlice<Id, Tree>,
     rows: &IdSlice<Id, DependencyIDList>,
     dependencies: &IdSlice<DependencyID, Dependency>,
-    resolutions: &IdSlice<DependencyID, PackageID>,
-) -> Vec<(u64, PackageID)> {
+    resolutions: &IdSlice<DependencyID, OptionalPackageID>,
+) -> Vec<(u64, OptionalPackageID)> {
     let folders = folder_keys(trees, dependencies);
     let mut places = Vec::with_capacity(rows.iter().map(Vec::len).sum());
     for (&folder, rows) in folders.iter().zip(rows) {
@@ -487,9 +489,9 @@ fn places_of(
 // `filter`: only for `METHOD == .Filter`.
 pub struct Builder<'a, const METHOD: BuilderMethod> {
     pub(crate) list: MultiArrayList<BuilderEntry>,
-    pub(crate) resolutions: &'a mut IdSlice<DependencyID, PackageID>,
+    pub(crate) resolutions: &'a mut IdSlice<DependencyID, OptionalPackageID>,
     pub(crate) dependencies: &'a IdSlice<DependencyID, Dependency>,
-    pub(crate) resolution_lists: &'a IdSlice<PackageID, PackageIDSlice>,
+    pub(crate) resolution_lists: &'a IdSlice<PackageID, ResolutionSlice>,
     pub(crate) queue: TreeFiller,
     pub(crate) log: &'a bun_ast::Log,
     /// `buffers.resolutions` is empty or stale, also through `filter.manager`: read `resolutions`.
@@ -537,7 +539,7 @@ pub struct Builder<'a, const METHOD: BuilderMethod> {
     pub(crate) layout: Layout,
     /// The `place_key` of every row, with the package placed there. Left empty when `Layout::Older`
     /// would place every row that this install keeps exactly where it is now.
-    pub(crate) places: Vec<(u64, PackageID)>,
+    pub(crate) places: Vec<(u64, OptionalPackageID)>,
     pub(crate) linked: reachable::Linked,
 }
 
@@ -570,15 +572,15 @@ impl PeerProbes {
         &mut self,
         lockfile: &Lockfile,
         deps: &IdSlice<DependencyID, Dependency>,
-        resolutions: &IdSlice<DependencyID, PackageID>,
-        owner_deps: PackageIDSlice,
-        package_id: PackageID,
+        resolutions: &IdSlice<DependencyID, OptionalPackageID>,
+        owner_deps: ResolutionSlice,
+        package_id: OptionalPackageID,
         is_for_peer: bool,
     ) {
         self.0.clear();
-        if package_id == invalid_package_id {
+        let Some(package_id) = package_id.get() else {
             return;
-        }
+        };
 
         let is_probed = |peer: &Dependency| {
             peer.behavior.is_peer() && peer.version.tag() == crate::dependency::VersionTag::Npm
@@ -626,13 +628,11 @@ impl PeerProbes {
             // The owner's own copy of the peer, if any, is the one the package finds from here.
             let owner_copy = owner_deps
                 .ids()
-                .find(|&dep_id| {
+                .filter(|&dep_id| {
                     let dep = &deps[dep_id];
-                    dep.name_hash == peer.name_hash
-                        && !dep.behavior.is_peer()
-                        && resolutions[dep_id] != invalid_package_id
+                    dep.name_hash == peer.name_hash && !dep.behavior.is_peer()
                 })
-                .map(|dep_id| resolutions[dep_id]);
+                .find_map(|dep_id| resolutions[dep_id].get());
             let is_listed = match owner_copy {
                 Some(id) => {
                     pkg_resolutions[id].satisfies_dependency_version(&peer.version, buf, buf)
@@ -669,7 +669,7 @@ impl PeerProbes {
         &mut self,
         lockfile: &Lockfile,
         deps: &IdSlice<DependencyID, Dependency>,
-        resolutions: &IdSlice<DependencyID, PackageID>,
+        resolutions: &IdSlice<DependencyID, OptionalPackageID>,
         placed: &Placed,
         tree_id: Id,
     ) -> bool {
@@ -682,8 +682,7 @@ impl PeerProbes {
             let peer = &deps[peer_dep_id];
             let Some(held) = placed
                 .get(&(tree_id, peer.name_hash))
-                .map(|&row| resolutions[row])
-                .filter(|&res_id| res_id != invalid_package_id)
+                .and_then(|&row| resolutions[row].get())
             else {
                 i += 1;
                 continue;
@@ -721,11 +720,13 @@ impl PeerProbes {
 fn regular_targets(
     lockfile: &Lockfile,
     deps: &IdSlice<DependencyID, Dependency>,
-    resolutions: &IdSlice<DependencyID, PackageID>,
+    resolutions: &IdSlice<DependencyID, OptionalPackageID>,
 ) -> IdSet<PackageID> {
     let mut set = IdSet::init_empty(lockfile.packages.len()).unwrap_or_oom();
     for (dep, &id) in deps.iter().zip(resolutions) {
-        if !dep.behavior.is_peer() && id != invalid_package_id {
+        if !dep.behavior.is_peer()
+            && let Some(id) = id.get()
+        {
             set.set(id);
         }
     }
@@ -793,7 +794,7 @@ pub(crate) fn bind_served_peers(
     served: &mut Vec<(DependencyID, PackageID)>,
     list: &MultiArrayList<BuilderEntry>,
     dependencies: &IdSlice<DependencyID, Dependency>,
-    resolutions: &mut IdSlice<DependencyID, PackageID>,
+    resolutions: &mut IdSlice<DependencyID, OptionalPackageID>,
 ) {
     if served.is_empty() {
         return;
@@ -805,7 +806,7 @@ pub(crate) fn bind_served_peers(
     placed.sort_numbers();
     served.retain(|&(dep_id, _)| placed.binary_search(&dep_id).is_err());
     for (dep_id, pkg_id) in served.drain(..) {
-        resolutions[dep_id] = pkg_id;
+        resolutions[dep_id] = pkg_id.into();
     }
 }
 
@@ -813,7 +814,7 @@ impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
     fn bind_pending_peers(&mut self, name_hash: PackageNameHash, pkg_id: PackageID) {
         if let Some((_, peers)) = self.pending_peers.fetch_swap_remove(&name_hash) {
             for &dep_id in peers.keys() {
-                self.resolutions[dep_id] = pkg_id;
+                self.resolutions[dep_id] = pkg_id.into();
             }
         }
     }
@@ -847,7 +848,7 @@ impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
         }
         let bound = self.peer_by_version(dep_id);
         if let Some(pkg_id) = bound {
-            self.resolutions[dep_id] = pkg_id;
+            self.resolutions[dep_id] = pkg_id.into();
         }
         bound.is_some()
     }
@@ -874,7 +875,9 @@ impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
 
         let mut cycle = String::new();
         for &dep_id in round.iter().rev() {
-            let pkg_id = self.resolutions[dep_id];
+            let Some(pkg_id) = self.resolutions[dep_id].get() else {
+                continue;
+            };
             let separator = if cycle.is_empty() { "" } else { " > " };
             let _ = write!(
                 cycle,
@@ -1006,8 +1009,8 @@ struct LinkedRows<'b> {
     lockfile: &'b Lockfile,
     trees: &'b IdSlice<Id, Tree>,
     dependencies: &'b IdSlice<DependencyID, Dependency>,
-    resolutions: &'b IdSlice<DependencyID, PackageID>,
-    resolution_lists: &'b IdSlice<PackageID, PackageIDSlice>,
+    resolutions: &'b IdSlice<DependencyID, OptionalPackageID>,
+    resolution_lists: &'b IdSlice<PackageID, ResolutionSlice>,
     placed: &'b Placed,
     replaced_row: bool,
     shipped_rows: &'b bun_collections::HashMap<(Id, DependencyID), ()>,
@@ -1022,10 +1025,9 @@ impl LinkedRows<'_> {
     fn leaves_out(&mut self, dep_id: DependencyID, pkg_id: PackageID) -> bool {
         let (manager, lockfile) = (self.filter.manager, self.lockfile);
         let dep = &self.dependencies[dep_id];
-        let target = self.resolutions[dep_id];
-        if target == invalid_package_id {
+        let Some(target) = self.resolutions[dep_id].get() else {
             return true;
-        }
+        };
         // A bundled dependency is never skipped here: see `shipped_rows`.
         if dep.behavior.is_bundled() {
             return false;
@@ -1066,7 +1068,7 @@ impl LinkedRows<'_> {
             for dep_id in lists[pkg_id].ids() {
                 let out = self.leaves_out(dep_id, pkg_id);
                 left_out[dep_id] = out;
-                any_left_out |= out && self.resolutions[dep_id] != invalid_package_id;
+                any_left_out |= out && self.resolutions[dep_id].is_some();
             }
         }
         // Even if nothing is skipped, only one of the trees at a contested place is installed.
@@ -1094,8 +1096,10 @@ impl LinkedRows<'_> {
             let list = self.resolution_lists[pkg_id];
             'dep: for dep_id in list.ids() {
                 let dep = &dependencies[dep_id];
-                let target = self.resolutions[dep_id];
-                if target == invalid_package_id || (!shipped && left_out[dep_id]) {
+                let Some(target) = self.resolutions[dep_id].get() else {
+                    continue;
+                };
+                if !shipped && left_out[dep_id] {
                     continue;
                 }
 
@@ -1149,8 +1153,7 @@ impl LinkedRows<'_> {
                     continue;
                 }
                 kept.insert(tree_id, row, if follows { dep_id } else { row });
-                let filler_pkg_id = self.resolutions[filler];
-                if filler_pkg_id != invalid_package_id {
+                if let Some(filler_pkg_id) = self.resolutions[filler].get() {
                     let own = own_folder.get(tree_id, filler);
                     let shipped = self.shipped_rows.contains_key(&(tree_id, row));
                     todo.push((own.unwrap_or(tree_id), filler_pkg_id, shipped));
@@ -1180,7 +1183,7 @@ impl LinkedRows<'_> {
                     idle[dep_id] = true;
                 } else if idle[dep_id]
                     && self.dependencies[dep_id].behavior.is_peer()
-                    && self.resolutions[dep_id] != invalid_package_id
+                    && self.resolutions[dep_id].is_some()
                 {
                     return true;
                 }
@@ -1195,8 +1198,10 @@ impl LinkedRows<'_> {
         }
         let mut in_the_way: Vec<PackageNameHash> = Vec::new();
         for (&(tree_id, name_hash), &row) in self.placed.iter() {
-            let target = self.resolutions[row];
-            if !walked.has(target) || kept.get(tree_id, row).is_some() {
+            let Some(target) = self.resolutions[row].within(walked) else {
+                continue;
+            };
+            if kept.get(tree_id, row).is_some() {
                 continue;
             }
             if walked[target] && self.resolution_lists[target].len > 0 {
@@ -1243,8 +1248,7 @@ impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
             let child = core::mem::take(child);
             let off: u32 = dep_ids.len() as u32;
             for &dep_id in child.iter() {
-                let pkg_id = self.resolutions[dep_id];
-                if pkg_id == invalid_package_id {
+                if self.resolutions[dep_id].is_none() {
                     // peers that never resolved
                     continue;
                 }
@@ -1282,14 +1286,13 @@ pub(crate) fn is_filtered_dependency_or_workspace(
     install_root_dependencies: bool,
     manager: &PackageManager,
     lockfile: &Lockfile,
-    resolutions: &IdSlice<DependencyID, PackageID>,
+    resolutions: &IdSlice<DependencyID, OptionalPackageID>,
     linked: &mut reachable::Linked,
 ) -> bool {
-    let pkg_id = resolutions[dep_id];
     let dep = &lockfile.buffers.dependencies.as_slice()[dep_id];
-    if pkg_id.index() >= lockfile.packages.len() {
+    let Some(pkg_id) = resolutions[dep_id].within(lockfile.packages.items_meta()) else {
         return !dep.behavior.is_optional_peer();
-    }
+    };
 
     let pkgs = &lockfile.packages;
     let pkg_names = pkgs.items_name();
@@ -1329,6 +1332,7 @@ pub(crate) fn is_filtered_dependency_or_workspace(
     if dep.behavior.is_optional_peer()
         && linked.omits_optional_peer(
             dep_id,
+            pkg_id,
             parent_pkg_id,
             workspace_filters,
             install_root_dependencies,
@@ -1382,7 +1386,10 @@ impl Tree {
     ) -> Result<(), SubtreeError> {
         let parent_pkg_id = match dependency_id {
             ROOT_DEP_ID => PackageID::ROOT,
-            id => builder.resolutions[id],
+            id => match builder.resolutions[id].within(builder.resolution_lists) {
+                Some(pkg_id) => pkg_id,
+                None => return Ok(()),
+            },
         };
         let resolution_list = builder.resolution_lists[parent_pkg_id];
 
@@ -1400,7 +1407,7 @@ impl Tree {
             let mut tree_id = self.id;
             while tree_id != INVALID_ID {
                 let tree: Tree = builder.list.items_tree()[tree_id];
-                if builder.resolutions.get(tree.dependency_id) == Some(&parent_pkg_id) {
+                if builder.resolutions.get(tree.dependency_id) == Some(&parent_pkg_id.into()) {
                     return Ok(());
                 }
                 tree_id = tree.parent;
@@ -1461,7 +1468,7 @@ impl Tree {
             if METHOD == BuilderMethod::Filter
                 && !shipped
                 && !dependency.behavior.is_bundled()
-                && pkg_id == invalid_package_id
+                && pkg_id.is_none()
             {
                 continue;
             }
@@ -1493,7 +1500,7 @@ impl Tree {
                         Tree::hoist_dependency::<true, METHOD>(
                             next_id,
                             hoist_root_id,
-                            res_id,
+                            res_id.into(),
                             dep_id,
                             resolution_list,
                             builder,
@@ -1512,12 +1519,13 @@ impl Tree {
                     };
                 }
 
-                if pkg_id == invalid_package_id {
+                let is_folder = match pkg_id.get() {
+                    Some(pkg_id) => pkg_resolutions[pkg_id].tag == crate::resolution::Tag::Folder,
                     // skip unresolvable dependencies. An unbound peer binds to the nearest copy.
-                    if !dependency.behavior.is_peer() {
-                        continue 'dep;
-                    }
-                } else if pkg_resolutions[pkg_id].tag == crate::resolution::Tag::Folder {
+                    None if !dependency.behavior.is_peer() => continue 'dep,
+                    None => false,
+                };
+                if is_folder {
                     // A peer an ancestor edge already provides dedupes instead of nesting
                     // a second copy of the folder.
                     if dependency.behavior.is_peer()
@@ -1559,7 +1567,7 @@ impl Tree {
                         builder.served.push((dep_id, res_id));
                     }
                 }
-                HoistDependencyResult::Contested { id } => {
+                HoistDependencyResult::Contested { id, pkg_id } => {
                     builder.contested.insert((id, dependency.name_hash), ());
                     // The dependency gets no row but still gets a tree, so its own dependencies are
                     // placed in case `keep_linked_rows` picks it.
@@ -1574,12 +1582,11 @@ impl Tree {
                     }
                 }
                 HoistDependencyResult::Resolve(res_id) => {
-                    debug_assert!(pkg_id == invalid_package_id);
-                    debug_assert!(res_id != invalid_package_id);
+                    debug_assert!(pkg_id.is_none());
                     // As in `Rebind`, only the first walk resolves an optional peer. Resolved on a
                     // later walk, it would get its own copy at the package's first placement.
                     if first_walk || !dependency.behavior.is_optional_peer() {
-                        builder.resolutions[dep_id] = res_id;
+                        builder.resolutions[dep_id] = res_id.into();
                         // Once resolved, it may get a copy of its own next to a peer of `res_id`.
                         if !stays_on(res_id, &mut *builder) {
                             builder.late_bound_peer = true;
@@ -1589,14 +1596,14 @@ impl Tree {
                 HoistDependencyResult::ResolveReplace {
                     id,
                     dep_id: replaced,
+                    pkg_id,
                 } => {
-                    debug_assert!(pkg_id != invalid_package_id);
                     builder.replaced_row = true;
                     // A replaced workspace package keeps its resolution and only loses its symlink.
                     // Its tree is already queued, and holds the dependencies that cannot hoist.
                     if !dependencies[replaced].behavior.is_workspace() {
                         builder.late_bound_peer = true;
-                        builder.resolutions[replaced] = pkg_id;
+                        builder.resolutions[replaced] = pkg_id.into();
                         builder.bind_pending_peers(dependency.name_hash, pkg_id);
                     }
                     for placed_dep_id in &mut builder.list.items_dependencies_mut()[id] {
@@ -1626,7 +1633,7 @@ impl Tree {
                     // A dependency has one resolution, however many times its package is placed.
                     // The first placement decides it, and that is the same one in every pass.
                     if first_walk {
-                        builder.resolutions[dep_id] = res_id;
+                        builder.resolutions[dep_id] = res_id.into();
                         if !stays_on(res_id, &mut *builder) {
                             builder.late_bound_peer = true;
                         }
@@ -1646,14 +1653,15 @@ impl Tree {
                     // wherever it was placed. A copy for the peer would shadow it.
                     if dependency.behavior.is_peer()
                         && !bundled
-                        && let Some(own) = resolution_list.ids().find(|&own| {
-                            let own_row = &dependencies[own];
-                            own_row.name_hash == dependency.name_hash
-                                && !own_row.behavior.is_peer()
-                                && builder.resolutions[own] != invalid_package_id
-                        })
+                        && let Some((own, own_pkg_id)) = resolution_list
+                            .ids()
+                            .filter(|&own| {
+                                let own_row = &dependencies[own];
+                                own_row.name_hash == dependency.name_hash
+                                    && !own_row.behavior.is_peer()
+                            })
+                            .find_map(|own| Some((own, builder.resolutions[own].get()?)))
                     {
-                        let own_pkg_id = builder.resolutions[own];
                         let own_behavior = dependencies[own].behavior;
                         let buf = lockfile.buffers.string_bytes.as_slice();
                         // Recorded under the same conditions as a `Served` result.
@@ -1676,7 +1684,7 @@ impl Tree {
                     let dependency_name = dependency
                         .name
                         .slice(lockfile.buffers.string_bytes.as_slice());
-                    if pkg_id != invalid_package_id
+                    if pkg_id.is_some()
                         && !dependency_name.is_empty()
                         && !crate::package_installer::alias_is_safe_install_target(dependency_name)
                     {
@@ -1699,7 +1707,9 @@ impl Tree {
                     if METHOD == BuilderMethod::Filter && (shipped || bundled) {
                         builder.shipped_rows.insert((id, dep_id), ());
                     }
-                    if pkg_id != invalid_package_id && builder.resolution_lists[pkg_id].len > 0 {
+                    if let Some(pkg_id) = pkg_id.get()
+                        && builder.resolution_lists[pkg_id].len > 0
+                    {
                         builder.queue.write_item(FillItem {
                             tree_id: id,
                             dependency_id: dep_id,
@@ -1727,18 +1737,15 @@ impl Tree {
     fn hoist_dependency<const AS_DEFINED: bool, const METHOD: BuilderMethod>(
         self_id: Id,
         hoist_root_id: Id,
-        package_id: PackageID,
+        package_id: OptionalPackageID,
         input_dep_id: DependencyID,
-        input_dep_range: PackageIDSlice,
+        input_dep_range: ResolutionSlice,
         builder: &mut Builder<'_, METHOD>,
     ) -> HoistDependencyResult {
         let deps: &IdSlice<DependencyID, Dependency> = builder.dependencies;
         let dependency: &Dependency = &deps[input_dep_id];
 
         let this: Tree = builder.list.items_tree()[self_id];
-        let this_deps: &[DependencyID] = this
-            .dependencies
-            .get(builder.list.items_dependencies()[self_id].as_slice());
         if !AS_DEFINED
             && !builder.peer_probes.0.is_empty()
             && builder.peer_probes.is_hidden_by(
@@ -1753,7 +1760,8 @@ impl Tree {
         }
         debug_assert_eq!(
             builder.placed.get(&(this.id, dependency.name_hash)),
-            this_deps
+            this.dependencies
+                .get(builder.list.items_dependencies()[self_id].as_slice())
                 .iter()
                 .find(|&&dep_id| deps[dep_id].name_hash == dependency.name_hash),
         );
@@ -1765,7 +1773,7 @@ impl Tree {
             // exception is a peer, which shares the bundled copy.
             if METHOD == BuilderMethod::Filter
                 && !builder.in_shipped_folder
-                && package_id != invalid_package_id
+                && package_id.is_some()
                 && !(dependency.behavior.is_peer() && dep.behavior.is_bundled())
                 && builder.shipped_rows.contains_key(&(this.id, dep_id))
             {
@@ -1779,33 +1787,33 @@ impl Tree {
                 return HoistDependencyResult::DependencyLoop; // 3
             }
 
-            // The copy that a tarball ships stays in this folder, whether or not it's resolved.
-            if res_id == invalid_package_id && dep.behavior.is_bundled() {
-                return HoistDependencyResult::DependencyLoop; // 3
-            }
-
-            if res_id == invalid_package_id && package_id == invalid_package_id {
-                debug_assert!(dep.behavior.is_peer());
-                debug_assert!(dependency.behavior.is_peer());
-                // both peers will need to be resolved if they can resolve later.
-                // remember input package_id and dependency for later
-                return HoistDependencyResult::ResolveLater;
-            }
-
-            if res_id == invalid_package_id {
-                debug_assert!(dep.behavior.is_peer());
-                return HoistDependencyResult::ResolveReplace {
-                    id: this.id,
-                    dep_id,
-                };
-            }
-
-            if package_id == invalid_package_id {
-                debug_assert!(dependency.behavior.is_peer());
-                debug_assert!(res_id != invalid_package_id);
-                // resolve peer to `builder.resolutions[dep_id]`
-                return HoistDependencyResult::Resolve(res_id); // 1
-            }
+            let (res_id, package_id) = match (res_id.get(), package_id.get()) {
+                // The copy that a tarball ships stays in this folder, whether or not it's resolved.
+                (None, _) if dep.behavior.is_bundled() => {
+                    return HoistDependencyResult::DependencyLoop; // 3
+                }
+                (None, None) => {
+                    debug_assert!(dep.behavior.is_peer());
+                    debug_assert!(dependency.behavior.is_peer());
+                    // both peers will need to be resolved if they can resolve later.
+                    // remember input package_id and dependency for later
+                    return HoistDependencyResult::ResolveLater;
+                }
+                (None, Some(pkg_id)) => {
+                    debug_assert!(dep.behavior.is_peer());
+                    return HoistDependencyResult::ResolveReplace {
+                        id: this.id,
+                        dep_id,
+                        pkg_id,
+                    };
+                }
+                (Some(res_id), None) => {
+                    debug_assert!(dependency.behavior.is_peer());
+                    // resolve peer to `builder.resolutions[dep_id]`
+                    return HoistDependencyResult::Resolve(res_id); // 1
+                }
+                (Some(res_id), Some(package_id)) => (res_id, package_id),
+            };
 
             if res_id == package_id {
                 // this dependency is the same package as the other, hoist
@@ -1851,6 +1859,7 @@ impl Tree {
                     return HoistDependencyResult::ResolveReplace {
                         id: this.id,
                         dep_id,
+                        pkg_id: package_id,
                     };
                 }
                 // The package's own dependency of this name is always installed, so the peer
@@ -1869,7 +1878,10 @@ impl Tree {
                 }
                 // same package lists this name in another dependency group
                 if METHOD == BuilderMethod::Filter {
-                    return HoistDependencyResult::Contested { id: this.id };
+                    return HoistDependencyResult::Contested {
+                        id: this.id,
+                        pkg_id: package_id,
+                    };
                 }
                 return HoistDependencyResult::Hoisted; // 1
             }
@@ -1961,9 +1973,11 @@ impl Tree {
             && this.id == hoist_root_id
         {
             // A bundle's dependency stops here, but it must not shadow a package that other
-            // dependencies resolve through this folder.
+            // dependencies resolve through this folder. An unbound optional peer has no entry in
+            // bun.lock. Once it's bound, `Lockfile::resolve` hoists again.
             if METHOD == BuilderMethod::Resolvable
                 && !AS_DEFINED
+                && let Some(package_id) = package_id.get()
                 && Tree::hoist_root_resolves_elsewhere(
                     this.id,
                     package_id,
@@ -1998,12 +2012,6 @@ impl Tree {
         name_hash: PackageNameHash,
         builder: &Builder<'_, METHOD>,
     ) -> bool {
-        // An unbound optional peer has no entry in bun.lock. Once it's bound, `Lockfile::resolve`
-        // hoists again.
-        if package_id == invalid_package_id {
-            return false;
-        }
-
         let trees = builder.list.items_tree();
         if trees[hoist_root].parent == INVALID_ID {
             return false;
@@ -2011,7 +2019,7 @@ impl Tree {
 
         let entry_lists = builder.list.items_dependencies();
         let deps: &IdSlice<DependencyID, Dependency> = builder.dependencies;
-        let resolutions: &IdSlice<DependencyID, PackageID> = &*builder.resolutions;
+        let resolutions: &IdSlice<DependencyID, OptionalPackageID> = &*builder.resolutions;
         let resolution_lists = builder.resolution_lists;
 
         let resolves_elsewhere = |pkg_id: PackageID| -> bool {
@@ -2022,7 +2030,8 @@ impl Tree {
                 // wrote in `bind_served_peers`. Ask `peer_by_version` first, as `bind_peer` will.
                 dep.name_hash == name_hash
                     && !dep.behavior.is_bundled()
-                    && (builder.peer_by_version(dep_id)).unwrap_or(resolutions[dep_id])
+                    && (builder.peer_by_version(dep_id))
+                        .map_or(resolutions[dep_id], OptionalPackageID::some)
                         != package_id
             })
         };
@@ -2038,11 +2047,13 @@ impl Tree {
                 .filter(move |&&dep_id| {
                     own_deps.contains(dep_id) && !deps[dep_id].behavior.is_bundled()
                 })
-                .map(move |&dep_id| resolutions[dep_id])
-                .filter(|&pkg_id| pkg_id != invalid_package_id)
+                .filter_map(move |&dep_id| resolutions[dep_id].get())
         };
 
-        let owner = resolutions[trees[hoist_root].dependency_id];
+        let Some(owner) = resolutions[trees[hoist_root].dependency_id].within(resolution_lists)
+        else {
+            return false;
+        };
         if resolves_elsewhere(owner) {
             return true;
         }
@@ -2072,7 +2083,9 @@ impl Tree {
             {
                 continue;
             }
-            let tree_owner = resolutions[tree.dependency_id];
+            let Some(tree_owner) = resolutions[tree.dependency_id].within(resolution_lists) else {
+                continue;
+            };
             if nested_in(id, tree_owner).any(&resolves_elsewhere) {
                 return true;
             }
@@ -2128,7 +2141,7 @@ pub fn served_peers(lockfile: &Lockfile) -> Vec<(DependencyID, PackageID)> {
         own_folder.insert((tree.parent, name_hash), tree.id);
     }
 
-    let mut placed: HashMap<(Id, PackageNameHash), PackageID> = HashMap::default();
+    let mut placed: HashMap<(Id, PackageNameHash), OptionalPackageID> = HashMap::default();
     for (tree_id, tree) in trees.iter_enumerated() {
         for &dep_id in tree.dependencies.get(hoisted) {
             placed
@@ -2140,7 +2153,7 @@ pub fn served_peers(lockfile: &Lockfile) -> Vec<(DependencyID, PackageID)> {
     let resolve_from = |mut tree_id: Id, name_hash: PackageNameHash| -> Option<PackageID> {
         while let Some(tree) = trees.get(tree_id) {
             if let Some(&pkg_id) = placed.get(&(tree_id, name_hash)) {
-                return Some(pkg_id);
+                return pkg_id.get();
             }
             tree_id = tree.parent;
         }
@@ -2155,7 +2168,6 @@ pub fn served_peers(lockfile: &Lockfile) -> Vec<(DependencyID, PackageID)> {
                 continue;
             }
             if let Some(target) = resolve_from(from, dep.name_hash)
-                && target != invalid_package_id
                 && seen.insert((dep_id, target), ()).is_none()
             {
                 served.push((dep_id, target));
@@ -2166,10 +2178,9 @@ pub fn served_peers(lockfile: &Lockfile) -> Vec<(DependencyID, PackageID)> {
     visit(PackageID::ROOT, Id::ROOT);
     for tree in trees {
         for &dep_id in tree.dependencies.get(hoisted) {
-            let pkg_id = resolutions[dep_id];
-            if pkg_id == invalid_package_id {
+            let Some(pkg_id) = resolutions[dep_id].get() else {
                 continue;
-            }
+            };
             let from = own_folder
                 .get(&(tree.id, dependencies[dep_id].name_hash))
                 .copied()

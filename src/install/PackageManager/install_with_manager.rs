@@ -31,8 +31,8 @@ use crate::update_transitive::{
     warn_unchecked_sources,
 };
 use crate::{
-    Dependency, DependencyID, Features, PackageID, PackageNameHash, PatchTask, Resolution,
-    TaskCallbackContext, invalid_package_id,
+    Dependency, DependencyID, Features, OptionalPackageID, PackageID, PackageNameHash, PatchTask,
+    Resolution, TaskCallbackContext,
 };
 use bun_install_types::NodeLinker::NodeLinker;
 
@@ -279,7 +279,7 @@ pub fn install_with_manager(
                     let new_dependencies =
                         maybe_root.dependencies.get(&lockfile.buffers.dependencies);
 
-                    let kept_pruned: Vec<(Dependency, PackageID)> = if summary
+                    let kept_pruned: Vec<(Dependency, OptionalPackageID)> = if summary
                         .pruned_workspaces
                         .is_empty()
                         && summary.second_entries.is_empty()
@@ -306,7 +306,7 @@ pub fn install_with_manager(
                     let old_resolutions_list = lf.packages.items_resolutions()[PackageID::ROOT];
                     lf.packages.items_dependencies_mut()[PackageID::ROOT] = rows;
                     lf.packages.items_resolutions_mut()[PackageID::ROOT] =
-                        lockfile::PackageIDSlice::new(off, len);
+                        lockfile::ResolutionSlice::new(off, len);
 
                     let all_name_hashes: Vec<PackageNameHash> = if !summary.overrides_changed {
                         Vec::new()
@@ -336,7 +336,7 @@ pub fn install_with_manager(
                     // copy `old_resolutions` to a temporary Vec —
                     // the slice indexes into `buffers.resolutions`, which we're
                     // about to grow via spare-capacity writes / `set_len` below.
-                    let old_resolutions: Vec<PackageID> =
+                    let old_resolutions: Vec<OptionalPackageID> =
                         old_resolutions_list.get(lf.resolutions).to_vec();
 
                     // `extend_from_fn`
@@ -345,7 +345,7 @@ pub fn install_with_manager(
                     debug_assert_eq!(lf.dependencies.len(), off as usize);
                     debug_assert_eq!(lf.resolutions.len(), off as usize);
                     (lf.dependencies).extend_from_fn(len as usize, |_| Dependency::default());
-                    (lf.resolutions).extend_from_fn(len as usize, |_| invalid_package_id);
+                    (lf.resolutions).extend_from_fn(len as usize, |_| OptionalPackageID::NONE);
                     debug_assert_eq!(lf.dependencies.len(), (off + len) as usize);
                     debug_assert_eq!(lf.resolutions.len(), (off + len) as usize);
 
@@ -505,7 +505,7 @@ pub fn install_with_manager(
                     }
 
                     for row in extension_rows {
-                        manager.lockfile.buffers.resolutions[row] = invalid_package_id;
+                        manager.lockfile.buffers.resolutions[row] = OptionalPackageID::NONE;
                         enqueue_row(manager, row);
                     }
 
@@ -1401,13 +1401,15 @@ fn warn_unsupported_platform(
     let importers = (install_root_dependencies
         .then_some(PackageID::ROOT)
         .into_iter())
-    .chain(members.map(|row| resolutions[row]));
+    .chain(members.filter_map(|row| resolutions[row].get()));
 
     let mut warned: Vec<PackageID> = Vec::new();
     for row in importers.flat_map(rows_of) {
-        let (dep, id) = (&dependencies[row], resolutions[row]);
-        if id.index() >= pkgs.len()
-            || dep.behavior.is_optional()
+        let dep = &dependencies[row];
+        let Some(id) = resolutions[row].within(pkgs.items_meta()) else {
+            continue;
+        };
+        if dep.behavior.is_optional()
             || dep.behavior.is_optional_peer()
             || !dep.behavior.is_placed(options.local_package_features)
             || id.is_in(&warned)
@@ -1570,7 +1572,7 @@ fn reresolve_owned_rows(
             {
                 continue;
             }
-            manager.lockfile.buffers.resolutions[dep_id] = invalid_package_id;
+            manager.lockfile.buffers.resolutions[dep_id] = OptionalPackageID::NONE;
             enqueue_row(manager, dep_id);
         }
     }
@@ -1578,7 +1580,7 @@ fn reresolve_owned_rows(
 
 fn enqueue_row(manager: &mut PackageManager, row: DependencyID) {
     let dependency = manager.lockfile.buffers.dependencies[row].clone();
-    let resolution = manager.lockfile.buffers.resolutions[row];
+    let resolution = manager.lockfile.buffers.resolutions[row].get();
     if let Err(err) = enqueue_dependency_with_main(manager, row, &dependency, resolution, false) {
         add_dependency_error(manager, &dependency, err);
     }
@@ -1603,10 +1605,8 @@ fn reresolve_links_to_dropped_workspaces(manager: &mut PackageManager) -> bool {
                 continue;
             }
             for row in owned.ids() {
-                let target = resolutions[row];
-                if pkg_resolutions
-                    .get(target)
-                    .is_some_and(|resolution| resolution.tag == ResolutionTag::Workspace)
+                if let Some(target) = resolutions[row].within(pkg_resolutions)
+                    && pkg_resolutions[target].tag == ResolutionTag::Workspace
                     && !target.is_in(root_edges)
                     && reached
                         .get_or_insert_with(|| {
@@ -1631,7 +1631,7 @@ fn reresolve_links_to_dropped_workspaces(manager: &mut PackageManager) -> bool {
             continue;
         }
         any = true;
-        manager.lockfile.buffers.resolutions[row] = invalid_package_id;
+        manager.lockfile.buffers.resolutions[row] = OptionalPackageID::NONE;
         enqueue_row(manager, row);
     }
     if any {
@@ -1669,9 +1669,9 @@ fn enqueue_named_updates(
         let dependency = manager.lockfile.buffers.dependencies[row].clone();
         // A dependency that is refreshed is already queued, like one that has no package.
         let package_id = if manager.lockfile.is_refreshing(row) {
-            invalid_package_id
+            None
         } else {
-            manager.lockfile.buffers.resolutions[row]
+            manager.lockfile.buffers.resolutions[row].get()
         };
         let Some(request) = index_of_named_update(manager, &dependency, package_id) else {
             continue;
@@ -1684,11 +1684,13 @@ fn enqueue_named_updates(
         if collect_latest_rows {
             named.latest_rows.push(row);
         }
+        let Some(package_id) = package_id else {
+            continue;
+        };
         // The root's link to a workspace has no version to update. Other dependencies on that name
         // can only link to the workspace while it stays resolved. The differ has just resolved a row
         // that is at an appended package.
-        if package_id == invalid_package_id
-            || package_id >= manager.lockfile.loaded_package_count
+        if package_id >= manager.lockfile.loaded_package_count
             || dependency.behavior.is_bundled()
             || dependency.behavior.is_workspace()
         {
@@ -1707,7 +1709,7 @@ fn enqueue_named_updates(
         if refreshes_in_place {
             manager.lockfile.mark_refreshing(row);
         } else {
-            manager.lockfile.buffers.resolutions[row] = invalid_package_id;
+            manager.lockfile.buffers.resolutions[row] = OptionalPackageID::NONE;
         }
         named.moved.push((row, package_id));
         enqueue_row(manager, row);
@@ -1726,7 +1728,7 @@ fn enqueue_named_updates(
 fn index_of_named_update(
     manager: &PackageManager,
     dependency: &Dependency,
-    package_id: PackageID,
+    package_id: Option<PackageID>,
 ) -> Option<usize> {
     let buf = manager.lockfile.buffers.string_bytes.as_slice();
     if let Some(i) =
@@ -1734,7 +1736,7 @@ fn index_of_named_update(
     {
         return Some(i);
     }
-    if package_id != invalid_package_id {
+    if let Some(package_id) = package_id {
         let name_hash = manager.lockfile.packages.items_name_hash()[package_id];
         if name_hash == dependency.name_hash {
             return None;
@@ -1826,7 +1828,7 @@ fn workspaces_reaching_request<'a>(
             .get(all_deps)
             .iter()
             .zip(res_list.get(all_resolutions))
-            .any(|(dep, &res)| index_of_named_update(manager, dep, res) == Some(request_index))
+            .any(|(dep, res)| index_of_named_update(manager, dep, res.get()) == Some(request_index))
         {
             owners.set(pkg_id);
         }
@@ -1915,9 +1917,9 @@ fn record_updating_package_versions(manager: &mut PackageManager) {
             ) {
                 continue;
             }
-            if package_id == invalid_package_id {
+            let Some(package_id) = package_id.get() else {
                 continue;
-            }
+            };
 
             let name = dep.name.slice(&lockfile.buffers.string_bytes);
             let entry_ptr = if register_rows {
@@ -2142,13 +2144,12 @@ fn refresh_children_of_named(
         let pkg_res = lockfile.packages.items_resolution();
         latest_rows
             .iter()
-            .map(|&dep_id| resolutions[dep_id])
+            .filter_map(|&dep_id| resolutions[dep_id].within(pkg_res))
             .filter(|&id| {
-                pkg_res.has(id)
-                    && !matches!(
-                        pkg_res[id].tag,
-                        ResolutionTag::Root | ResolutionTag::Workspace
-                    )
+                !matches!(
+                    pkg_res[id].tag,
+                    ResolutionTag::Root | ResolutionTag::Workspace
+                )
             })
             .collect()
     };
@@ -2302,11 +2303,11 @@ fn rows_outside_overrides(lockfile: &Lockfile) -> Vec<(DependencyID, PackageID)>
     let resolutions = lockfile.packages.items_resolution();
     (lockfile.buffers.dependencies.iter_enumerated())
         .zip(lockfile.buffers.resolutions.iter())
-        .filter(|&((row, dependency), &package_id)| {
-            lockfile.overrides.has_rule_for_name(dependency.name_hash)
+        .filter_map(|((row, dependency), package_id)| {
+            if lockfile.overrides.has_rule_for_name(dependency.name_hash)
                 && !dependency.behavior.is_bundled()
                 && !dependency.behavior.is_optional_peer()
-                && resolutions.has(package_id)
+                && let Some(package_id) = package_id.within(resolutions)
                 && resolutions[package_id].tag == ResolutionTag::Npm
                 && crate::dedupe::applied_override(lockfile, row, dependency).is_some()
                 && crate::dedupe::effective_version(lockfile, row, dependency).is_some_and(
@@ -2326,8 +2327,11 @@ fn rows_outside_overrides(lockfile: &Lockfile) -> Vec<(DependencyID, PackageID)>
                         })
                     },
                 )
+            {
+                return Some((row, package_id));
+            }
+            None
         })
-        .map(|((row, _), &package_id)| (row, package_id))
         .collect()
 }
 
@@ -2379,7 +2383,9 @@ fn reresolve_rows_outside_overrides(
     // them.
     let mut held = IdSet::<PackageID>::init_empty(lockfile.packages.len()).unwrap_or_oom();
     for (row, &package_id) in lockfile.buffers.resolutions.iter_enumerated() {
-        if !is_outside.is_set(row) && package_id.index() < held.bit_length() {
+        if !is_outside.is_set(row)
+            && let Some(package_id) = package_id.within_set(&held)
+        {
             held.set(package_id);
         }
     }
@@ -2421,7 +2427,7 @@ fn reresolve_rows_outside_overrides(
             peer_rows.push(row);
             continue;
         }
-        manager.lockfile.buffers.resolutions[row] = invalid_package_id;
+        manager.lockfile.buffers.resolutions[row] = OptionalPackageID::NONE;
         moved.push((row, package_id));
         enqueue_row(manager, row);
     }
@@ -2473,9 +2479,6 @@ fn run_security_scanner(
                 }
                 crate::Error::SecurityScannerRetryFailed => {
                     "security scanner failed after partial install. This is probably a bug in Bun. Please report it at https://github.com/oven-sh/bun/issues"
-                }
-                crate::Error::InvalidPackageID => {
-                    "cannot perform partial install: security scanner package ID is invalid"
                 }
                 crate::Error::PartialInstallFailed => "failed to install security scanner package",
                 crate::Error::NoPackagesInstalled => {

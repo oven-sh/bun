@@ -5,7 +5,6 @@ use bun_install_types::resolver_hooks::Requirement;
 
 use crate::NetworkTask;
 use crate::PackageID;
-use crate::invalid_package_id;
 // Import the
 // *module* under the `Task` name so `Task::Id` resolves as a path (matches
 // `runTasks.rs` / `PackageManagerEnqueue.rs`).
@@ -104,10 +103,9 @@ pub fn populate_manifest_cache(
             for dep_id in manager.lockfile.buffers.dependencies.ids() {
                 let lockfile = &*manager.lockfile;
 
-                let pkg_id = lockfile.buffers.resolutions[dep_id];
-                if pkg_id == invalid_package_id {
+                let Some(pkg_id) = lockfile.buffers.resolutions[dep_id].get() else {
                     continue;
-                }
+                };
 
                 if seen_pkg_ids.insert(pkg_id, ()).is_some() {
                     continue;
@@ -153,10 +151,9 @@ pub fn populate_manifest_cache(
                     let Some(dep) = lockfile.buffers.dependencies.get(dep_id) else {
                         continue;
                     };
-                    let pkg_id = lockfile.buffers.resolutions[dep_id];
-                    if pkg_id == invalid_package_id {
+                    let Some(pkg_id) = lockfile.buffers.resolutions[dep_id].get() else {
                         continue;
-                    }
+                    };
 
                     let resolution = &lockfile.packages.items_resolution()[pkg_id];
                     if resolution.tag != ResolutionTag::Npm {

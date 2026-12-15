@@ -21,6 +21,7 @@ use super::update_package_json_and_install::{
     package_json_entry_or_crash, remove_dependencies_from_package_json,
     remove_leftover_node_modules, save_entry,
 };
+use super::update_request::VersionSource;
 use super::workspace_package_json_cache::{
     GetJSONOptions, GetResult, MapEntry, WorkspacePackageJSONCache,
 };
@@ -479,7 +480,7 @@ fn assign_requests(
                     Slot::Shared(name_hash) => *name_hash,
                     Slot::PerTarget(spellings) => requests
                         .iter()
-                        .find(|request| request.input == Some(spellings[i].as_slice()))
+                        .find(|request| request.source == VersionSource::Cli(&spellings[i]))
                         .unwrap_or_else(|| {
                             Output::err_generic(
                                 "\"{}\" is spelled differently relative to each selected workspace; add it to one workspace at a time",

@@ -300,9 +300,9 @@ fn build_dependency_tree(pm: &mut PackageManager) -> StringHashMap<Vec<Box<[u8]>
         let res_slice = pkg_resolutions[pkg_idx].get(resolutions);
 
         for (_, &resolved_pkg_id) in dep_slice.iter().zip(res_slice.iter()) {
-            if !pkg_names.has(resolved_pkg_id) {
+            let Some(resolved_pkg_id) = resolved_pkg_id.within(pkg_names) else {
                 continue;
-            }
+            };
 
             let resolved_name = pkg_names[resolved_pkg_id].slice(buf);
 

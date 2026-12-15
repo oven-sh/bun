@@ -318,8 +318,10 @@ pub(crate) fn install_hoisted_packages(
                     let mut set = IdSet::init_empty(trees_count)?;
                     if !self_contained.is_empty() {
                         for tid in tree::Id::range(0..trees_count) {
-                            let owner = this.lockfile.owning_workspace_of_tree(tid);
-                            if owner != PackageID::ROOT && owner.is_in(&self_contained) {
+                            if let Some(owner) = this.lockfile.owning_workspace_of_tree(tid)
+                                && owner != PackageID::ROOT
+                                && owner.is_in(&self_contained)
+                            {
                                 set.set(tid);
                             }
                         }

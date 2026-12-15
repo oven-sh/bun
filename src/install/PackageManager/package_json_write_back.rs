@@ -9,7 +9,7 @@ use crate::lockfile::override_map::OverrideMap;
 use crate::lockfile::package::PackageColumns as _;
 use crate::lockfile::{Lockfile, Package};
 use crate::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
-use crate::{DependencyID, Features, PackageID, PackageNameHash, invalid_package_id};
+use crate::{DependencyID, Features, OptionalPackageID, PackageID, PackageNameHash};
 
 use super::add_catalog;
 use super::add_remove_with_filter::{
@@ -418,17 +418,16 @@ fn edit_cwd(
     Ok(())
 }
 
-/// Package id of each edited file's row in `lockfile` (`invalid_package_id` when the workspace has none).
-fn target_package_ids(lockfile: &Lockfile, edited: &[EditedPackageJson]) -> Vec<PackageID> {
+/// Package id of each edited file's row in `lockfile` (`NONE` when the workspace has none).
+fn target_package_ids(lockfile: &Lockfile, edited: &[EditedPackageJson]) -> Vec<OptionalPackageID> {
     let resolutions = lockfile.packages.items_resolution();
     let name_hashes = lockfile.packages.items_name_hash();
     let id_of = |hash: PackageNameHash| {
         (resolutions.ids())
             .find(|&id| resolutions[id].tag == ResolutionTag::Workspace && name_hashes[id] == hash)
-            .unwrap_or(invalid_package_id)
     };
     (edited.iter())
-        .map(|e| e.target.name_hash.map_or(PackageID::ROOT, id_of))
+        .map(|e| (e.target.name_hash.map_or(Some(PackageID::ROOT), id_of)).into())
         .collect()
 }
 
@@ -489,10 +488,9 @@ fn sync_lockfile(
     }
     let mut rewritten: Vec<DependencyID> = Vec::new();
     for (i, pkg) in &parsed {
-        let target_id = target_ids[*i];
-        if target_id == invalid_package_id {
+        let Some(target_id) = target_ids[*i].get() else {
             continue;
-        }
+        };
         let is_root = edited[*i].target.name_hash.is_none();
         let row = manager.lockfile.packages.items_dependencies()[target_id];
         let scratch_deps = pkg

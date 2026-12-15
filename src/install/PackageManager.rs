@@ -2779,7 +2779,7 @@ fn init_with_runtime_once(
                         .get(*package_id)
                         .is_some_and(|it| !matches!(it.tag, Tag::Npm | Tag::Workspace | Tag::Root))
                 {
-                    *package_id = bun_install::INVALID_PACKAGE_ID;
+                    *package_id = bun_install::OptionalPackageID::NONE;
                 }
             }
             return Ok(());

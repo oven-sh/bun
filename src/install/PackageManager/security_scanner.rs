@@ -15,9 +15,7 @@ use bun_core::strings;
 use bun_core::{self, Output, ZStr, zstr};
 use bun_event_loop::EventLoopHandle;
 use bun_install::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
-use bun_install::{
-    DependencyID, PackageID, PackageManager, invalid_dependency_id, invalid_package_id,
-};
+use bun_install::{DependencyID, PackageID, PackageManager, invalid_dependency_id};
 #[cfg(unix)]
 use bun_io::pipe_reader::ReaderFlags;
 use bun_io::{BufferedReader, IoEvent, Owner, PollTag, ReadResult};
@@ -88,10 +86,6 @@ fn do_partial_install_of_security_scanner(
         return Ok(());
     }
 
-    if security_scanner_pkg_id == invalid_package_id {
-        return Err(crate::Error::InvalidPackageID);
-    }
-
     let packages_to_install: Option<&[PackageID]> = Some(&[security_scanner_pkg_id]);
 
     // The linker of the install that follows. `bun pm scan` has not chosen a configVersion.
@@ -154,11 +148,11 @@ impl<'a> ScannerFinder<'a> {
         let root_deps = pkgs.items_dependencies()[PackageID::ROOT];
 
         for dep_id in root_deps.ids() {
-            let dep_pkg_id = self.manager.lockfile.buffers.resolutions[dep_id];
+            let Some(dep_pkg_id) = self.manager.lockfile.buffers.resolutions[dep_id].get() else {
+                continue;
+            };
 
-            if dep_pkg_id == invalid_package_id
-                || pkgs.items_resolution()[dep_pkg_id].tag != ResolutionTag::Npm
-            {
+            if pkgs.items_resolution()[dep_pkg_id].tag != ResolutionTag::Npm {
                 continue;
             }
 
@@ -438,8 +432,10 @@ impl<'a> PackageCollector<'a> {
 
     /// Queues the package `dep_id` resolves to, unless it was queued before.
     fn enqueue(&mut self, pkg_path: &[PackageID], dep_path: &[DependencyID], dep_id: DependencyID) {
-        let pkg_id = self.manager.lockfile.buffers.resolutions[dep_id];
-        if pkg_id == invalid_package_id || self.dedupe.insert(pkg_id, ()).is_some() {
+        let Some(pkg_id) = self.manager.lockfile.buffers.resolutions[dep_id].get() else {
+            return;
+        };
+        if self.dedupe.insert(pkg_id, ()).is_some() {
             return;
         }
         self.queue.push_back(QueueItem {
@@ -470,9 +466,9 @@ impl<'a> PackageCollector<'a> {
         let resolutions = manager.lockfile.buffers.resolutions.as_slice();
 
         for req in manager.update_requests.iter() {
-            if req.package_id.index() >= pkgs.len() {
+            let Some(package_id) = req.package_id().filter(|id| id.index() < pkgs.len()) else {
                 continue;
-            }
+            };
             let importers = pkgs.items_resolution().ids().filter(|&pkg_id| {
                 matches!(
                     pkgs.items_resolution()[pkg_id].tag,
@@ -481,10 +477,7 @@ impl<'a> PackageCollector<'a> {
             });
             for pkg_id in importers {
                 let deps = pkgs.items_dependencies()[pkg_id];
-                if let Some(dep_id) = deps
-                    .ids()
-                    .find(|&dep_id| resolutions[dep_id] == req.package_id)
-                {
+                if let Some(dep_id) = deps.ids().find(|&dep_id| resolutions[dep_id] == package_id) {
                     self.enqueue(&[pkg_id], &[], dep_id);
                     break;
                 }
@@ -509,8 +502,9 @@ impl<'a> PackageCollector<'a> {
 
         for (parent, deps) in pkgs.items_dependencies().iter_enumerated() {
             for dep_id in deps.ids() {
-                let target = resolutions[dep_id];
-                if target != invalid_package_id && wanted.is_set(target) {
+                if let Some(target) = resolutions[dep_id].get()
+                    && wanted.is_set(target)
+                {
                     self.enqueue(&[parent], &[], dep_id);
                 }
             }

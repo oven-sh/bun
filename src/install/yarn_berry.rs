@@ -34,7 +34,7 @@ use crate::repository::Repository;
 use crate::resolution::{Kind as ResolutionKind, Resolution, Tag as ResolutionTag, TaggedValue};
 use crate::versioned_url::VersionedURLType;
 use crate::{
-    DependencyID, Error, GetJsonOptions, INVALID_PACKAGE_ID, PackageID, PackageManager,
+    DependencyID, Error, GetJsonOptions, OptionalPackageID, PackageID, PackageManager,
     PackageNameHash, WorkspacePackageJsonCacheEntry,
 };
 
@@ -527,7 +527,7 @@ struct Entry {
     name: &'static [u8],
     /// text after `name@` in `resolution`
     reference: &'static [u8],
-    package_id: PackageID,
+    package_id: OptionalPackageID,
 }
 
 /// (the dependency, its package.json range that bun reads differently, what `yarn_only_range_for_bun` makes of it)
@@ -554,7 +554,6 @@ struct Workspace {
     /// relative to the project root, posix separators
     path: Box<[u8]>,
     name: Box<[u8]>,
-    package_id: PackageID,
     rewrites: Rewrites,
 }
 
@@ -716,7 +715,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             expr: *value,
             name,
             reference,
-            package_id: INVALID_PACKAGE_ID,
+            package_id: OptionalPackageID::NONE,
         });
         // Yarn splits on `,` and the spaces around it, so a space at the end of the key is kept.
         let descriptors: Vec<&[u8]> = strings::split(key, b",").collect();
@@ -770,7 +769,6 @@ pub(crate) fn migrate_yarn_berry_lockfile(
         workspaces.push(Workspace {
             path: path.clone(),
             name: ws.name.clone(),
-            package_id: INVALID_PACKAGE_ID,
             rewrites: Vec::new(),
         });
     }
@@ -849,9 +847,10 @@ pub(crate) fn migrate_yarn_berry_lockfile(
         let hash = pkg.name_hash;
         this.packages.append(pkg)?;
         this.get_or_put_id(PackageID::ROOT, hash);
-        entries[root_entry].package_id = PackageID::ROOT;
+        entries[root_entry].package_id = PackageID::ROOT.into();
     }
 
+    let mut workspace_ids: Vec<PackageID> = Vec::with_capacity(workspaces.len());
     for ws in workspaces.iter_mut() {
         let json_path = workspace_package_json_path(&ws.path);
         let manifest = package_json(cache, log, &json_path, Default::default())?.root;
@@ -873,11 +872,17 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             &being_added,
         );
         parse_manifest_bin(this, &mut pkg, &manifest)?;
-        ws.package_id = this.append_package_dedupe(&mut pkg)?;
+        let pid = this.append_package_dedupe(&mut pkg)?;
+        workspace_ids.push(pid);
         if let Some(&idx) = lockfile_workspaces.get(&ws.path) {
-            entries[idx].package_id = ws.package_id;
+            entries[idx].package_id = pid.into();
         }
     }
+    let workspace_at = |path: &[u8]| -> Option<PackageID> {
+        (workspaces.iter().zip(&workspace_ids))
+            .find(|(ws, _)| &*ws.path == path)
+            .map(|(_, &pid)| pid)
+    };
 
     // -- 3. third-party packages -----------------------------------------------
     let mut entry_of_package: IdVec<PackageID, Option<usize>> = IdVec::new();
@@ -985,7 +990,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             (pkg.meta.os, pkg.meta.arch, pkg.meta.libc) = parse_conditions(cond);
         }
         let pid = this.append_package_dedupe(&mut pkg)?;
-        entries[i].package_id = pid;
+        entries[i].package_id = pid.into();
         this.record_package_extensions(pid, &added);
         if !entry_of_package.has(pid) {
             entry_of_package.resize(pid.index() + 1, None);
@@ -1018,14 +1023,13 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                     shown(&inner_key),
                 );
             };
-            let pid = entries[inner_idx].package_id;
-            if pid == INVALID_PACKAGE_ID {
+            let Some(pid) = entries[inner_idx].package_id.get() else {
                 if entries[inner_idx].kind == EntryKind::Patch {
                     still_pending.push(i);
                 }
                 continue;
-            }
-            entries[i].package_id = pid;
+            };
+            entries[i].package_id = pid.into();
             patched_packages.insert(pid, ());
             let paths = project_patch_paths(&source, &params);
             let outside = match &paths {
@@ -1113,7 +1117,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
     this.buffers.resolutions.clear();
     this.buffers
         .resolutions
-        .resize(dep_count, INVALID_PACKAGE_ID);
+        .resize(dep_count, OptionalPackageID::NONE);
     let mut key: Vec<u8> = Vec::with_capacity(128);
     // yarn binds the target of a `resolutions` rule to the root workspace
     let mut root_locator = Vec::new();
@@ -1244,8 +1248,8 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                 {
                     if let Some(ws_path) = this.workspace_paths.get(&dep.name_hash) {
                         let ws_path = ws_path.slice(string_bytes!(this));
-                        if let Some(ws) = workspaces.iter().find(|w| &*w.path == ws_path) {
-                            this.buffers.resolutions[dep_id] = ws.package_id;
+                        if let Some(ws) = workspace_at(ws_path) {
+                            this.buffers.resolutions[dep_id] = ws.into();
                             continue;
                         }
                     }
@@ -1266,17 +1270,16 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                     );
                     if let Some(ws_path) = linked {
                         let ws_path = ws_path.slice(string_bytes!(this));
-                        if let Some(ws) = workspaces.iter().find(|w| &*w.path == ws_path) {
-                            this.buffers.resolutions[dep_id] = ws.package_id;
+                        if let Some(ws) = workspace_at(ws_path) {
+                            this.buffers.resolutions[dep_id] = ws.into();
                             continue;
                         }
                     }
                 }
             }
 
-            match found.map(|i| entries[i].package_id) {
-                Some(pid) if pid != INVALID_PACKAGE_ID => {
-                    let mut pid = pid;
+            match found.and_then(|i| entries[i].package_id.get()) {
+                Some(mut pid) => {
                     let mut bound = this.packages.items_resolution()[pid];
                     // Bun links every workspace into the root's node_modules under its name.
                     if pkg_id == PackageID::ROOT
@@ -1297,9 +1300,9 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                                 }
                                 _ => false,
                             };
-                            match workspaces.iter().find(|w| &*w.path == ws_path) {
+                            match workspace_at(ws_path) {
                                 Some(ws) if same_folder => {
-                                    pid = ws.package_id;
+                                    pid = ws;
                                     bound = this.packages.items_resolution()[pid];
                                 }
                                 _ => {
@@ -1349,7 +1352,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                             );
                         }
                     }
-                    this.buffers.resolutions[dep_id] = pid;
+                    this.buffers.resolutions[dep_id] = pid.into();
                 }
                 // a peer is bound at install time, to a package another edge brought in
                 _ if dep.behavior.is_peer() || dep.behavior.is_workspace() => {}

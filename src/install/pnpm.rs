@@ -26,7 +26,7 @@ use crate::package_manager_real::workspace_package_json_cache::WorkspacePackageJ
 use crate::repository::Repository;
 use crate::resolution::{self, Resolution, TaggedValue};
 use crate::yarn_berry::scalar_text;
-use crate::{DependencyID, INVALID_PACKAGE_ID, PackageID, PackageManager};
+use crate::{DependencyID, OptionalPackageID, PackageID, PackageManager};
 
 use MigratePnpmLockfileError::InvalidPnpmLockfile;
 
@@ -1051,7 +1051,7 @@ pub(crate) fn migrate_pnpm_lockfile(
     lockfile
         .buffers
         .resolutions
-        .resize(dep_len, INVALID_PACKAGE_ID);
+        .resize(dep_len, OptionalPackageID::NONE);
 
     // the root's dependencies first, then the workspaces'
     for pkg_id in PackageID::range(0..workspace_pkgs_end) {
@@ -1073,13 +1073,13 @@ pub(crate) fn migrate_pnpm_lockfile(
                 && let Some(path) = join_top_level_dir(&[path.slice(string_buf)])
                 && let Some(workspace_pkg_id) = pkg_map.get(path.as_bytes())
             {
-                lockfile.buffers.resolutions[dep_id] = *workspace_pkg_id;
+                lockfile.buffers.resolutions[dep_id] = (*workspace_pkg_id).into();
                 continue;
             }
 
             let dep_name = dep.name.slice(string_buf);
             if let Some(peer_pkg_id) = resolve_peer_like_bun_lock(lockfile, &dep) {
-                lockfile.buffers.resolutions[dep_id] = peer_pkg_id;
+                lockfile.buffers.resolutions[dep_id] = peer_pkg_id.into();
                 continue;
             }
             let Some(version_maybe_alias) = importer_versions.get(dep_name) else {
@@ -1114,7 +1114,7 @@ pub(crate) fn migrate_pnpm_lockfile(
                 .and_then(|link_path| join_top_level_dir(&[workspace_path, link_path]))
                 .and_then(|path| pkg_map.get(path.as_bytes()))
             {
-                lockfile.buffers.resolutions[dep_id] = *link_pkg_id;
+                lockfile.buffers.resolutions[dep_id] = (*link_pkg_id).into();
                 continue;
             }
 
@@ -1129,7 +1129,7 @@ pub(crate) fn migrate_pnpm_lockfile(
                 ));
             };
 
-            lockfile.buffers.resolutions[dep_id] = *res_pkg_id;
+            lockfile.buffers.resolutions[dep_id] = (*res_pkg_id).into();
         }
 
         // Drop these peers from the lockfile so that `bun install` resolves them, the same way it
@@ -1151,7 +1151,7 @@ pub(crate) fn migrate_pnpm_lockfile(
             let string_buf = string_bytes!(lockfile);
             let dep_name = dep.name.slice(string_buf);
             if let Some(peer_pkg_id) = resolve_peer_like_bun_lock(lockfile, &dep) {
-                lockfile.buffers.resolutions[dep_id] = peer_pkg_id;
+                lockfile.buffers.resolutions[dep_id] = peer_pkg_id.into();
                 continue;
             }
             let literal = dep.version.literal.slice(string_buf);
@@ -1169,7 +1169,7 @@ pub(crate) fn migrate_pnpm_lockfile(
                     join_top_level_dir(&[strings::without_prefix(reference, b"link:")])
                         .and_then(|path| pkg_map.get(path.as_bytes()))
                 {
-                    lockfile.buffers.resolutions[dep_id] = *link_pkg_id;
+                    lockfile.buffers.resolutions[dep_id] = (*link_pkg_id).into();
                     continue;
                 }
 
@@ -1186,7 +1186,7 @@ pub(crate) fn migrate_pnpm_lockfile(
                 ));
             };
 
-            lockfile.buffers.resolutions[dep_id] = *res_pkg_id;
+            lockfile.buffers.resolutions[dep_id] = (*res_pkg_id).into();
         }
     }
 

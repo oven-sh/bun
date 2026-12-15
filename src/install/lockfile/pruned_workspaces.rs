@@ -104,7 +104,7 @@ pub(crate) fn exit_if_survivor_depends_on_missing(
             .find(|(from_dep, _)| {
                 from_dep.name_hash == dep.name_hash && from_dep.behavior == dep.behavior
             })
-            .map(|(_, &bound)| bound)
+            .and_then(|(_, bound)| bound.get())
             .filter(|bound| bound.is_in(missing))
     };
 

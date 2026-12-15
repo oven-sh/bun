@@ -13,10 +13,7 @@ use crate::lockfile::package::{
 };
 use crate::lockfile::{self, DependencySlice, Lockfile, Package};
 use crate::npm::{FindResult, FindVersionResult, MinimumReleaseAgeExcludes, PackageManifest};
-use crate::{
-    Dependency, DependencyID, Features, PackageID, PackageNameHash, ResolutionTag,
-    invalid_package_id,
-};
+use crate::{Dependency, DependencyID, Features, PackageID, PackageNameHash, ResolutionTag};
 
 use super::PackageManager;
 use super::add_remove_with_filter::{
@@ -269,10 +266,12 @@ impl DeclaredDependencies {
                 else {
                     continue;
                 };
-                let package_id = manager.lockfile.buffers.resolutions[installed_dep_id];
-                if package_id == invalid_package_id
-                    || manager.lockfile.packages.items_resolution()[package_id].tag
-                        != ResolutionTag::Npm
+                let Some(package_id) = manager.lockfile.buffers.resolutions[installed_dep_id].get()
+                else {
+                    continue;
+                };
+                if manager.lockfile.packages.items_resolution()[package_id].tag
+                    != ResolutionTag::Npm
                 {
                     continue;
                 }

@@ -20,15 +20,15 @@ use crate::package_manager_real::{
 };
 use crate::update_scope::UpdateScope;
 use crate::{
-    DependencyID, DependencyVersionTag, GetJsonOptions, GetJsonResult, PackageID, PackageManager,
-    PackageNameHash, Resolution, ResolutionKind, ResolutionTag, invalid_package_id,
+    DependencyID, DependencyVersionTag, GetJsonOptions, GetJsonResult, OptionalPackageID,
+    PackageID, PackageManager, PackageNameHash, Resolution, ResolutionKind, ResolutionTag,
 };
 
 /// Root/workspace dependency rows as loaded from bun.lock, taken before the differ re-enqueues them.
 #[derive(Default)]
 pub struct DirectDependencies {
     owners: Vec<(PackageID, u32, u32)>,
-    rows: Vec<(PackageNameHash, Behavior, PackageID)>,
+    rows: Vec<(PackageNameHash, Behavior, OptionalPackageID)>,
 }
 
 impl DirectDependencies {
@@ -95,7 +95,7 @@ impl DirectDependencies {
                 .iter()
                 .zip(res_slices[owner].get(resolutions));
             for (i, (dep, &new)) in current.enumerate() {
-                let same = |row: &(PackageNameHash, Behavior, PackageID)| {
+                let same = |row: &(PackageNameHash, Behavior, OptionalPackageID)| {
                     row.0 == dep.name_hash && row.1 == dep.behavior
                 };
                 let index = if claimed.is_none() && rows.get(i).is_some_and(same) {
@@ -125,10 +125,13 @@ impl DirectDependencies {
                     k
                 };
                 let old = rows[index].2;
-                if old == new
-                    || !pkg_res.has(old)
-                    || !pkg_res.has(new)
-                    || pkg_res[new].tag != ResolutionTag::Npm
+                if old == new {
+                    continue;
+                }
+                let (Some(old), Some(new)) = (old.within(pkg_res), new.within(pkg_res)) else {
+                    continue;
+                };
+                if pkg_res[new].tag != ResolutionTag::Npm
                     || name_hashes[old] != name_hashes[new]
                     // A peer shares the version of a regular dependency of its owner or of the root.
                     // If that dependency still resolves to `old`, or already resolves to `new`, only
@@ -207,11 +210,10 @@ fn named_pairs(
     let resolutions = lockfile.buffers.resolutions.as_slice();
     moved
         .iter()
-        .map(|&(dep_id, from)| (from, resolutions[dep_id]))
+        .filter_map(|&(dep_id, from)| Some((from, resolutions[dep_id].within(pkg_res)?)))
         .filter(|&(from, to)| {
             from != to
                 && pkg_res.has(from)
-                && pkg_res.has(to)
                 && pkg_res[to].tag == ResolutionTag::Npm
                 && name_hashes[from] == name_hashes[to]
         })
@@ -230,12 +232,12 @@ fn redirect(lockfile: &mut Lockfile, pairs: Vec<(PackageID, PackageID)>, direct_
         }
         rows
     });
-    let mut new_of: IdVec<PackageID, PackageID> =
-        IdVec::from_elem(invalid_package_id, lockfile.packages.len());
+    let mut new_of: IdVec<PackageID, OptionalPackageID> =
+        IdVec::from_elem(OptionalPackageID::NONE, lockfile.packages.len());
     for (old, new) in pairs {
         let slot = &mut new_of[old];
-        if *slot == invalid_package_id {
-            *slot = new;
+        if slot.is_none() {
+            *slot = new.into();
         }
     }
 
@@ -246,12 +248,9 @@ fn redirect(lockfile: &mut Lockfile, pairs: Vec<(PackageID, PackageID)>, direct_
         let deps = lockfile.buffers.dependencies.as_slice();
         let mut moved = Vec::new();
         for (j, &target) in lockfile.buffers.resolutions.iter_enumerated() {
-            let Some(&new) = new_of.get(target) else {
+            let Some(new) = new_of.get(target).and_then(|new| new.get()) else {
                 continue;
             };
-            if new == invalid_package_id {
-                continue;
-            }
             let dep = &deps[j];
             if dep.behavior.is_bundled() || transitive_rows.as_ref().is_some_and(|r| r.is_set(j)) {
                 continue;
@@ -270,7 +269,7 @@ fn redirect(lockfile: &mut Lockfile, pairs: Vec<(PackageID, PackageID)>, direct_
         moved
     };
     for (j, new) in moved {
-        lockfile.buffers.resolutions[j] = new;
+        lockfile.buffers.resolutions[j] = new.into();
     }
 }
 
@@ -325,7 +324,7 @@ impl TransitiveUpdate {
                 continue;
             }
             match pin.to {
-                Some(to) => audit_fix::enqueue_pinned(manager, pin.dep_id, to)?,
+                Some(to) => audit_fix::enqueue_pinned(manager, pin.dep_id, pin.from, to)?,
                 None => reresolve(manager, pin.dep_id)?,
             }
             pinned.set(pin.dep_id);
@@ -433,8 +432,8 @@ pub(crate) fn refresh_children_of(
 fn reresolve(manager: &mut PackageManager, dep_id: DependencyID) -> crate::Result<()> {
     let mut dep = manager.lockfile.buffers.dependencies[dep_id].clone();
     dep.behavior = dep.behavior.with(Behavior::PEER, false);
-    manager.lockfile.buffers.resolutions[dep_id] = invalid_package_id;
-    enqueue_dependency_with_main(manager, dep_id, &dep, invalid_package_id, false)
+    manager.lockfile.buffers.resolutions[dep_id] = OptionalPackageID::NONE;
+    enqueue_dependency_with_main(manager, dep_id, &dep, None, false)
 }
 
 /// `bun update <name>`: the `plannable_peer_rows` naming a requested package, re-resolved after their manifests are fetched; each is appended to `moved` for `redirect_moved_edges`, and every package in `moved` is registered so the summary prints its update row.
@@ -446,14 +445,16 @@ pub(crate) fn enqueue_peer_rows(
     if !rows.is_empty() {
         let mut targets: Vec<PackageID> = rows
             .iter()
-            .map(|&row| manager.lockfile.buffers.resolutions[row])
+            .filter_map(|&row| manager.lockfile.buffers.resolutions[row].get())
             .collect();
         index_sort::sort_ids_unstable(&mut targets, |a, b| a.cmp(&b));
         targets.dedup();
         populate_manifest_cache::populate_manifest_cache(manager, Packages::Exact(&targets))?;
         print_log(manager)?;
         for &row in rows {
-            moved.push((row, manager.lockfile.buffers.resolutions[row]));
+            if let Some(from) = manager.lockfile.buffers.resolutions[row].get() {
+                moved.push((row, from));
+            }
             reresolve(manager, row)?;
         }
     }
@@ -489,10 +490,8 @@ pub(crate) fn redirect_moved_edges(
         let resolutions = lockfile.buffers.resolutions.as_slice();
         moved
             .iter()
-            .map(|&(dep_id, from)| (from, resolutions[dep_id]))
-            .filter(|&(from, to)| {
-                to != from && pkg_res.has(to) && pkg_res[to].tag == ResolutionTag::Npm
-            })
+            .filter_map(|&(dep_id, from)| Some((from, resolutions[dep_id].within(pkg_res)?)))
+            .filter(|&(from, to)| to != from && pkg_res[to].tag == ResolutionTag::Npm)
             .collect()
     };
     redirect(lockfile, pairs, direct_only);
@@ -519,9 +518,10 @@ pub(crate) fn moved_targets_after_clean(
     moved: &[(DependencyID, PackageID)],
 ) -> Vec<PackageID> {
     let old_resolutions = before_clean.buffers.resolutions.as_slice();
+    let old_pkg_res = before_clean.packages.items_resolution();
     (moved.iter())
-        .filter_map(|&(dep_id, _)| old_resolutions.get(dep_id))
-        .filter_map(|&old_id| package_after_clean(before_clean, cleaned, old_id))
+        .filter_map(|&(dep_id, _)| old_resolutions.get(dep_id)?.within(old_pkg_res))
+        .filter_map(|old_id| package_after_clean(before_clean, cleaned, old_id))
         .collect()
 }
 
@@ -1064,7 +1064,9 @@ pub(crate) fn plannable_peer_rows(
 
     let mut providers = IdSet::<PackageID>::init_empty(pkg_res.len()).unwrap_or_oom();
     for &(_, behavior, resolved) in &direct.rows {
-        if !behavior.is_peer() && pkg_res.has(resolved) {
+        if !behavior.is_peer()
+            && let Some(resolved) = resolved.within(pkg_res)
+        {
             providers.set(resolved);
         }
     }
@@ -1074,7 +1076,9 @@ pub(crate) fn plannable_peer_rows(
             .iter()
             .zip(res_slices[owner].get(resolutions));
         for (dep, &resolved) in owned {
-            if !dep.behavior.is_peer() && pkg_res.has(resolved) {
+            if !dep.behavior.is_peer()
+                && let Some(resolved) = resolved.within(pkg_res)
+            {
                 providers.set(resolved);
             }
         }
@@ -1096,7 +1100,7 @@ pub(crate) fn plannable_peer_rows(
         for (i, (dep, &resolved)) in owned.enumerate() {
             if dep.behavior.is_peer()
                 && !dep.behavior.is_optional_peer()
-                && pkg_res.has(resolved)
+                && let Some(resolved) = resolved.within(pkg_res)
                 && !providers.is_set(resolved)
             {
                 rows.set(slice.at(i));
@@ -1131,9 +1135,10 @@ fn plan_edges(
             let Some(&target) = resolutions.get(dep_id) else {
                 break;
             };
-            let Some(&slot) = instance_of.get(target) else {
+            let Some(target) = target.within(&instance_of) else {
                 continue;
             };
+            let slot = instance_of[target];
             let dep = &deps[dep_id];
             if slot == SKIP || dep.behavior.is_bundled() {
                 continue;

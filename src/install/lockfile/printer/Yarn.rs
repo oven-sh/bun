@@ -1,5 +1,6 @@
 use crate::lockfile::package::PackageColumns as _;
 
+use crate::OptionalPackageID;
 use bun_collections::{IdSlice, IdVec, index_sort};
 use bun_core::strings;
 use bun_semver::String as SemverString;
@@ -37,7 +38,7 @@ fn packages(lockfile: &Lockfile, writer: &mut impl bun_io::Write) -> Result<(), 
         return Ok(());
     }
     let dependency_lists = pkgs.items_dependencies();
-    let resolutions_buffer: &IdSlice<DependencyID, PackageID> =
+    let resolutions_buffer: &IdSlice<DependencyID, OptionalPackageID> =
         lockfile.buffers.resolutions.as_slice();
     let dependencies_buffer: &IdSlice<DependencyID, Dependency> =
         lockfile.buffers.dependencies.as_slice();
@@ -50,7 +51,7 @@ fn packages(lockfile: &Lockfile, writer: &mut impl bun_io::Write) -> Result<(), 
     // The dependencies that resolved to package `i` are `requested[starts[i]..starts[i + 1]]`.
     let mut starts: Vec<usize> = vec![0; package_count + 1];
     for &package_id in resolutions_buffer {
-        if names.has(package_id) {
+        if let Some(package_id) = package_id.within(names) {
             starts[package_id.index() + 1] += 1;
         }
     }
@@ -60,7 +61,7 @@ fn packages(lockfile: &Lockfile, writer: &mut impl bun_io::Write) -> Result<(), 
     let mut requested = vec![DependencyID::default(); starts[package_count]];
     let mut cursors: IdVec<PackageID, usize> = starts.clone().into();
     for (dependency_id, &package_id) in resolutions_buffer.iter_enumerated() {
-        if names.has(package_id) {
+        if let Some(package_id) = package_id.within(names) {
             requested[cursors[package_id]] = dependency_id;
             cursors[package_id] += 1;
         }
@@ -78,18 +79,19 @@ fn packages(lockfile: &Lockfile, writer: &mut impl bun_io::Write) -> Result<(), 
         version.literal.slice(string_buf)
     };
     // Yarn looks up an `npm:` alias by its name in package.json, not by the package's real name.
-    let requested_name = |dependency_id: DependencyID| -> &[u8] {
+    let requested_name = |package_id: PackageID, dependency_id: DependencyID| -> &[u8] {
         let name = if requested_as(dependency_id).starts_with(b"npm:") {
             &dependencies_buffer[dependency_id].name
         } else {
-            &names[resolutions_buffer[dependency_id]]
+            &names[package_id]
         };
         name.slice(string_buf)
     };
     for i in 1..package_count {
+        let package_id = PackageID::from_index(i);
         index_sort::sort_ids(&mut requested[starts[i]..starts[i + 1]], |a, b| {
             let tag_of = |id: DependencyID| dependencies_buffer[id].version.tag();
-            strings::order(requested_name(a), requested_name(b))
+            strings::order(requested_name(package_id, a), requested_name(package_id, b))
                 .then_with(|| tag_of(a).cmp(tag_of(b)))
                 .then_with(|| strings::order(requested_as(a), requested_as(b)))
         });
@@ -127,11 +129,11 @@ fn packages(lockfile: &Lockfile, writer: &mut impl bun_io::Write) -> Result<(), 
 
             let mut needs_comma = false;
             for (nth, &request) in requests.iter().enumerate() {
-                let name: &[u8] = requested_name(request);
+                let name: &[u8] = requested_name(i, request);
                 let version_name: &[u8] = requested_as(request);
                 // one key per requested spec as written
                 if requests[..nth].iter().any(|&earlier| {
-                    requested_name(earlier) == name && requested_as(earlier) == version_name
+                    requested_name(i, earlier) == name && requested_as(earlier) == version_name
                 }) {
                     continue;
                 }

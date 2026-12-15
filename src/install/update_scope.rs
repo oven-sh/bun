@@ -16,7 +16,7 @@ use crate::package_manager::{Importer, UpdateTargetWorkspace};
 use crate::package_manager_real::command_line_arguments::UpdateGroups;
 use crate::package_manager_real::install_with_manager::loaded_lockfile_name;
 use crate::resolution::Tag as ResolutionTag;
-use crate::{DependencyID, PackageID, PackageManager, PackageNameHash, invalid_package_id};
+use crate::{DependencyID, PackageID, PackageManager, PackageNameHash};
 
 /// Which workspaces a `bun update` may re-resolve and rewrite; a non-workspace package's rows are in scope when one of those workspaces reaches it.
 pub struct UpdateScope<'a> {
@@ -432,13 +432,13 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
                 if !walk.is_set(i) {
                     continue;
                 }
-                let target = resolutions[i];
-                if target == invalid_package_id
-                    || matches!(
-                        pkg_res[target].tag,
-                        ResolutionTag::Root | ResolutionTag::Workspace
-                    )
-                {
+                let Some(target) = resolutions[i].get() else {
+                    continue;
+                };
+                if matches!(
+                    pkg_res[target].tag,
+                    ResolutionTag::Root | ResolutionTag::Workspace
+                ) {
                     continue;
                 }
                 checked += 1;

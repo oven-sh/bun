@@ -443,7 +443,7 @@ pub(super) fn remove_leftover_node_modules(manager: &mut PackageManager) {
             None => {
                 let hash = bun_semver::semver_string::Builder::string_hash(request.name);
                 !(buffers.dependencies.iter().zip(buffers.resolutions.iter()))
-                    .any(|(dep, &id)| dep.name_hash == hash && id != crate::invalid_package_id)
+                    .any(|(dep, id)| dep.name_hash == hash && id.is_some())
             }
         };
         if !left {

@@ -40,12 +40,15 @@ bun_collections::define_id! {
     /// A row of `Buffers::dependencies` and of `Buffers::resolutions`.
     pub struct DependencyID;
 }
+bun_collections::define_optional_id! {
+    /// What a dependency resolved to.
+    pub struct OptionalPackageID(PackageID);
+}
 impl PackageID {
     pub const ROOT: Self = Self::new(0);
 }
 pub type PackageNameHash = u64;
 pub type TruncatedPackageNameHash = u32;
-pub const INVALID_PACKAGE_ID: PackageID = PackageID::new(u32::MAX);
 pub const INVALID_DEPENDENCY_ID: DependencyID = DependencyID::new(u32::MAX);
 
 // ─── ExternalSlice ────────────────────────────────────────────────────────
@@ -174,7 +177,7 @@ impl<T> ExternalSlice<T> {
 /// What a table with one row for each [`DependencyID`] holds.
 pub trait DependencyColumn {}
 impl DependencyColumn for Dependency {}
-impl DependencyColumn for PackageID {}
+impl DependencyColumn for OptionalPackageID {}
 
 impl<T: DependencyColumn> ExternalSlice<T> {
     #[inline]
@@ -214,7 +217,7 @@ pub type ExternalStringList = ExternalSlice<ExternalString>;
 pub type ExternalPackageNameHashList = ExternalSlice<PackageNameHash>;
 pub type VersionSlice = ExternalSlice<SemverVersion>;
 pub type DependencySlice = ExternalSlice<Dependency>;
-pub type ResolutionSlice = ExternalSlice<PackageID>;
+pub type ResolutionSlice = ExternalSlice<OptionalPackageID>;
 
 // ─── Dependency / Behavior ────────────────────────────────────────────────
 
@@ -1294,7 +1297,7 @@ pub trait AutoInstaller {
     fn lockfile_package_resolutions(&self, id: PackageID) -> ResolutionSlice;
     fn lockfile_package_resolution(&self, id: PackageID) -> Resolution;
     fn lockfile_dependencies_buf(&self) -> &[Dependency];
-    fn lockfile_resolutions_buf(&self) -> &[PackageID];
+    fn lockfile_resolutions_buf(&self) -> &[OptionalPackageID];
     fn lockfile_string_bytes(&self) -> &[u8];
     /// `version_buf` holds the strings `version` was parsed against.
     fn lockfile_resolve(

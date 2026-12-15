@@ -77,7 +77,7 @@ pub struct Summary {
     pub(crate) old_modules: Option<crate::prune::OldModules>,
 
     /// Set by the hoisted linker only. A copy of `tree::Builder::places`.
-    pub(crate) places: Vec<(u64, PackageID)>,
+    pub(crate) places: Vec<(u64, crate::OptionalPackageID)>,
 
     pub(crate) offline_misses: OfflineMisses,
 }
@@ -857,6 +857,7 @@ pub(crate) struct LinkJob {
     /// A package that is nested in two places has its dependencies, with the same ids, in two trees.
     pub(crate) tree_id: crate::lockfile::tree::Id,
     pub(crate) dependency_id: DependencyID,
+    pub(crate) package_id: PackageID,
     /// The `node_modules` to install into. The creator of the batch keeps it open.
     pub(crate) tree_dir: Fd,
     #[cfg(windows)]

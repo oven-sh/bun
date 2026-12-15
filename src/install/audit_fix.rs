@@ -19,8 +19,8 @@ use crate::package_manager_real::enqueue_dependency_with_main;
 use crate::package_manager_real::populate_manifest_cache::{self, Packages};
 use crate::update_transitive::{pretty_update_row, row_glyphs};
 use crate::{
-    Dependency, DependencyID, PackageID, PackageManager, PackageNameHash, ResolutionKind,
-    ResolutionTag, dependency, invalid_package_id,
+    Dependency, DependencyID, OptionalPackageID, PackageID, PackageManager, PackageNameHash,
+    ResolutionKind, ResolutionTag, dependency,
 };
 
 mod json;
@@ -51,7 +51,7 @@ pub struct PlannedFix {
 #[derive(Clone, Copy)]
 pub struct PlannedEdge {
     pub dep_id: DependencyID,
-    pub parent: PackageID,
+    pub parent: OptionalPackageID,
 }
 
 #[derive(PartialEq, Eq)]
@@ -206,7 +206,7 @@ pub struct FixOutcome {
 
 struct Edge {
     dep_id: DependencyID,
-    parent: PackageID,
+    parent: OptionalPackageID,
     /// The range after overrides and catalogs are applied. `None` unless that's an npm range.
     range: Option<crate::dedupe::NpmRange>,
     /// The override's value, or else the dependent's specifier. Shown when `range` is `None`.
@@ -355,10 +355,10 @@ fn importer_file(lockfile: &Lockfile, parent: PackageID) -> Option<Box<[u8]>> {
     }
 }
 
-fn dependent_label(lockfile: &Lockfile, parent: PackageID) -> Box<[u8]> {
-    if parent == invalid_package_id {
+fn dependent_label(lockfile: &Lockfile, parent: Option<PackageID>) -> Box<[u8]> {
+    let Some(parent) = parent else {
         return Box::from(&b"package.json"[..]);
-    }
+    };
     if let Some(file) = importer_file(lockfile, parent) {
         return file;
     }
@@ -457,7 +457,7 @@ fn pin_for(
     lockfile: &Lockfile,
     root_json: Option<&Expr>,
     dep: &Dependency,
-    parent: PackageID,
+    parent: Option<PackageID>,
     rule: Option<OverrideRule<'_>>,
     latest: bool,
 ) -> Option<PackageJsonEdit> {
@@ -469,12 +469,10 @@ fn pin_for(
     let holder = match rule {
         Some(rule) => rule.dep(),
         None => {
-            if parent == invalid_package_id
-                || !matches!(
-                    lockfile.packages.items_resolution()[parent].tag,
-                    ResolutionTag::Root | ResolutionTag::Workspace
-                )
-            {
+            if !matches!(
+                lockfile.packages.items_resolution()[parent?].tag,
+                ResolutionTag::Root | ResolutionTag::Workspace
+            ) {
                 return None;
             }
             dep
@@ -524,8 +522,8 @@ fn pin_for(
                     })
                 }
                 None => Some(PackageJsonEdit {
-                    owner: parent,
-                    file: importer_file(lockfile, parent)?,
+                    owner: parent?,
+                    file: importer_file(lockfile, parent?)?,
                     site: EditSite::Dependencies,
                     key: Box::from(name),
                     old_literal: Box::from(literal),
@@ -593,19 +591,16 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
         let lockfile = &*manager.lockfile;
         let buf = lockfile.buffers.string_bytes.as_slice();
         let deps = lockfile.buffers.dependencies.as_slice();
-        let mut parent_of: IdVec<DependencyID, PackageID> =
-            IdVec::from_elem(invalid_package_id, deps.len());
+        let mut parent_of: IdVec<DependencyID, OptionalPackageID> =
+            IdVec::from_elem(OptionalPackageID::NONE, deps.len());
         for (pkg_id, slice) in lockfile.packages.items_dependencies().iter_enumerated() {
             let end = (slice.end() as usize).min(deps.len());
             for slot in &mut parent_of.raw_mut()[(slice.begin() as usize).min(end)..end] {
-                *slot = pkg_id;
+                *slot = pkg_id.into();
             }
         }
 
         for (dep_id, &target) in lockfile.buffers.resolutions.iter_enumerated() {
-            if target == invalid_package_id {
-                continue;
-            }
             let Some(&instance) = instance_of.get(target) else {
                 continue;
             };
@@ -613,7 +608,7 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
                 continue;
             }
             let dep = &deps[dep_id];
-            let parent = parent_of[dep_id];
+            let parent = parent_of[dep_id].get();
             // A bundled copy ships inside its dependent whatever an override says.
             let rule = if dep.behavior.is_bundled() {
                 None
@@ -627,7 +622,7 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
             }
             instances[instance as usize].edges.push(Edge {
                 dep_id,
-                parent,
+                parent: parent.into(),
                 range: crate::dedupe::effective_npm_range(lockfile, dep_id, dep),
                 literal: Box::from(
                     rule.map_or(&dep.version, OverrideRule::version)
@@ -1373,9 +1368,9 @@ fn live_edge(
     edge: PlannedEdge,
 ) -> Option<(DependencyID, Semver::String)> {
     let deps = lockfile.buffers.dependencies.as_slice();
-    let target = *lockfile.buffers.resolutions.get(edge.dep_id)?;
-    let res = lockfile.packages.items_resolution().get(target)?;
-    let ResolutionKind::Npm(npm) = res.kind() else {
+    let res = lockfile.packages.items_resolution();
+    let target = lockfile.buffers.resolutions.get(edge.dep_id)?.within(res)?;
+    let ResolutionKind::Npm(npm) = res[target].kind() else {
         return None;
     };
     if lockfile.packages.items_name_hash()[target] != pin.name_hash
@@ -1398,13 +1393,13 @@ fn live_edge(
     Some((slice.at(live), pkg_name))
 }
 
-/// Re-resolves the edge `dep_id` (which must currently resolve to an npm package) to exactly `to_version`.
+/// Re-resolves the edge `dep_id` (which must currently resolve to the npm package `target`) to exactly `to_version`.
 pub(crate) fn enqueue_pinned(
     manager: &mut PackageManager,
     dep_id: DependencyID,
+    target: PackageID,
     to_version: Semver::Version,
 ) -> crate::Result<()> {
-    let target = manager.lockfile.buffers.resolutions[dep_id];
     let pkg_name = manager.lockfile.packages.items_name()[target];
     enqueue_pinned_as(manager, dep_id, pkg_name, to_version)
 }
@@ -1429,6 +1424,6 @@ fn enqueue_pinned_as(
             }),
         },
     };
-    manager.lockfile.buffers.resolutions[dep_id] = invalid_package_id;
-    enqueue_dependency_with_main(manager, dep_id, &pinned, invalid_package_id, false)
+    manager.lockfile.buffers.resolutions[dep_id] = OptionalPackageID::NONE;
+    enqueue_dependency_with_main(manager, dep_id, &pinned, None, false)
 }

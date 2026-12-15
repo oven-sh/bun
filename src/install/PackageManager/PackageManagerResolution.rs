@@ -6,12 +6,10 @@ use bun_core::strings;
 use bun_semver as semver;
 
 use crate::dependency;
-use crate::lockfile::{DependencySlice, PackageIDSlice};
+use crate::lockfile::{DependencySlice, ResolutionSlice};
 use crate::npm;
 use crate::resolution::Kind as ResolutionKind;
-use crate::{
-    DependencyID, GetJsonResult, PackageID, PackageNameHash, Resolution, invalid_package_id,
-};
+use crate::{DependencyID, GetJsonResult, PackageID, PackageNameHash, Resolution};
 
 use super::PackageManager;
 use super::add_remove_with_filter::root_package_json_path;
@@ -76,10 +74,10 @@ impl PackageManager {
         // reshaped for borrowck — capture lengths before mutable borrows.
         debug_assert!(self.lockfile.buffers.resolutions.has(dependency_id));
         debug_assert!(package_id.index() < self.lockfile.packages.len());
-        // debug_assert!(self.lockfile.buffers.resolutions.as_slice()[dependency_id] == invalid_package_id);
+        // debug_assert!(self.lockfile.buffers.resolutions.as_slice()[dependency_id].is_none());
         self.lockfile.take_refreshing(dependency_id);
         let buffers = &mut self.lockfile.buffers;
-        buffers.resolutions.as_mut_slice()[dependency_id] = package_id;
+        buffers.resolutions.as_mut_slice()[dependency_id] = package_id.into();
         let string_buf = buffers.string_bytes.as_slice();
         let dep = &mut buffers.dependencies.as_mut_slice()[dependency_id];
         if dep.name.is_empty()
@@ -98,11 +96,9 @@ impl PackageManager {
         // reshaped for borrowck — capture lengths before mutable borrows.
         debug_assert!(self.lockfile.buffers.resolutions.has(dependency_id));
         debug_assert!(package_id.index() < self.lockfile.packages.len());
-        debug_assert!(
-            self.lockfile.buffers.resolutions.as_slice()[dependency_id] == invalid_package_id
-        );
+        debug_assert!(self.lockfile.buffers.resolutions.as_slice()[dependency_id].is_none());
         let buffers = &mut self.lockfile.buffers;
-        buffers.resolutions.as_mut_slice()[dependency_id] = package_id;
+        buffers.resolutions.as_mut_slice()[dependency_id] = package_id.into();
         let string_buf = buffers.string_bytes.as_slice();
         let dep = &mut buffers.dependencies.as_mut_slice()[dependency_id];
         if dep.name.is_empty()
@@ -115,14 +111,13 @@ impl PackageManager {
 
     pub(crate) fn verify_resolutions(&mut self, log_level: LogLevel) {
         let lockfile = &self.lockfile;
-        let resolutions_lists: &IdSlice<PackageID, PackageIDSlice> =
+        let resolutions_lists: &IdSlice<PackageID, ResolutionSlice> =
             lockfile.packages.items_resolutions();
         let dependency_lists: &IdSlice<PackageID, DependencySlice> =
             lockfile.packages.items_dependencies();
         let pkg_resolutions = lockfile.packages.items_resolution();
         let dependencies_buffer = lockfile.buffers.dependencies.as_slice();
         let resolutions_buffer = lockfile.buffers.resolutions.as_slice();
-        let end: PackageID = pkg_resolutions.next_id();
 
         let mut any_failed = false;
         // Read for the first `catalog:` row without an entry.
@@ -138,7 +133,7 @@ impl PackageManager {
             let dep_slice = dependency_list.get(dependencies_buffer);
             debug_assert_eq!(res_slice.len(), dep_slice.len());
             for (package_id, failed_dep) in res_slice.iter().copied().zip(dep_slice.iter()) {
-                if package_id < end {
+                if package_id.within(pkg_resolutions).is_some() {
                     continue;
                 }
 

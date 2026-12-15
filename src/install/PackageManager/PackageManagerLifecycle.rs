@@ -23,7 +23,7 @@ use crate::lifecycle_script_runner::{
 use crate::lockfile_real::package::scripts::List as ScriptsList;
 use crate::resolution_real::{Kind as ResolutionKind, Tag as ResolutionTag};
 use bun_install::lockfile::{Lockfile, Package};
-use bun_install::{Behavior, PackageID, PackageManager, PreinstallState, invalid_package_id};
+use bun_install::{Behavior, PackageID, PackageManager, PreinstallState};
 
 /// Indexed by package id.
 #[derive(Default)]
@@ -406,10 +406,10 @@ impl PackageManager {
                 let root_dep = &self.lockfile.buffers.dependencies[dep_id];
                 for request in self.update_requests.iter() {
                     if request.matches(root_dep, self.lockfile.buffers.string_bytes.as_slice()) {
-                        let package_id = self.lockfile.buffers.resolutions[dep_id];
-                        if package_id == invalid_package_id {
+                        let Some(package_id) = self.lockfile.buffers.resolutions[dep_id].get()
+                        else {
                             continue;
-                        }
+                        };
 
                         add_package_to_set(&mut set, &self.lockfile, package_id);
                         break;
@@ -536,10 +536,9 @@ fn add_package_to_set(
     while let Some(current) = stack.pop() {
         let rows = lockfile.packages.items_dependencies()[current];
         for dep_id in rows.ids() {
-            let dep_package_id = lockfile.buffers.resolutions[dep_id];
-            if dep_package_id == invalid_package_id {
+            let Some(dep_package_id) = lockfile.buffers.resolutions[dep_id].get() else {
                 continue;
-            }
+            };
             if !core::mem::replace(&mut visited[dep_package_id], true) {
                 stack.push(dep_package_id);
             }

@@ -173,10 +173,11 @@ impl Blocked {
             }
 
             for &dep_id in node_modules.dependencies {
-                let package_id = resolutions[dep_id];
-                if package_id.index() >= lockfile.packages.len()
-                    || lockfile.is_folder_inside_declarer(dep_id)
-                {
+                let Some(package_id) = resolutions[dep_id].within(lockfile.packages.items_name())
+                else {
+                    continue;
+                };
+                if lockfile.is_folder_inside_declarer(dep_id) {
                     continue;
                 }
                 let alias = &lockfile.buffers.dependencies.as_slice()[dep_id].name;

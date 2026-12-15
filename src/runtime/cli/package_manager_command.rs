@@ -66,11 +66,11 @@ impl InstalledFilter {
         dep_id: DependencyID,
         or_in_store: bool,
     ) -> bool {
-        let package_id = lockfile.buffers.resolutions.as_slice()[dep_id];
-        if package_id.index() >= lockfile.packages.len() {
+        let names = lockfile.packages.items_name();
+        let Some(package_id) = lockfile.buffers.resolutions[dep_id].within(names) else {
             return false;
-        }
-        let name = lockfile.packages.items_name()[package_id];
+        };
+        let name = names[package_id];
         let resolution = &lockfile.packages.items_resolution()[package_id];
         let buf = lockfile.buffers.string_bytes.as_slice();
         // Local sources live outside of node_modules.
@@ -656,7 +656,9 @@ impl PackageManagerCommand {
             let mut is_installed =
                 |dir: &[u8], dep_id: DependencyID, or_in_store: bool| match on_disk.as_mut() {
                     Some(on_disk) => on_disk.is_installed(lockfile, dir, dep_id, or_in_store),
-                    None => lockfile.buffers.resolutions[dep_id].index() < lockfile.packages.len(),
+                    None => lockfile.buffers.resolutions[dep_id]
+                        .within(lockfile.packages.items_name())
+                        .is_some(),
                 };
 
             let resolutions = lockfile.buffers.resolutions.as_slice();
@@ -930,7 +932,9 @@ fn print_node_modules_folder_structure(
             more_packages[depth] = false;
         }
 
-        let package_id = lockfile.buffers.resolutions[dependency_id];
+        let Some(package_id) = lockfile.buffers.resolutions[dependency_id].get() else {
+            continue;
+        };
 
         let mut dir_index: usize = 0;
         let mut found_node_modules = false;
@@ -1003,7 +1007,9 @@ fn print_selected_dependencies_flat(
     let mut listed: Vec<DependencyID> = Vec::new();
     for folder in core::iter::once(first_directory).chain(directories) {
         for &dep_id in folder.dependencies.iter() {
-            let package_id = lockfile.buffers.resolutions[dep_id];
+            let Some(package_id) = lockfile.buffers.resolutions[dep_id].get() else {
+                continue;
+            };
             if !seen.is_set(package_id) && selected(dep_id) {
                 seen.set(package_id);
                 listed.push(dep_id);
@@ -1020,7 +1026,9 @@ fn print_selected_dependencies_flat(
 fn is_trusted(pm: &PackageManager, dep_id: DependencyID) -> bool {
     let lockfile: &Lockfile = &pm.lockfile;
     let buf = lockfile.buffers.string_bytes.as_slice();
-    let package_id = lockfile.buffers.resolutions[dep_id];
+    let Some(package_id) = lockfile.buffers.resolutions[dep_id].get() else {
+        return false;
+    };
     lockfile.has_trusted_dependency(
         &pm.options,
         lockfile.buffers.dependencies[dep_id].name.slice(buf),
@@ -1032,7 +1040,9 @@ fn is_trusted(pm: &PackageManager, dep_id: DependencyID) -> bool {
 fn print_flat_list(lockfile: &Lockfile, dependency_ids: &[DependencyID]) {
     let string_bytes = lockfile.buffers.string_bytes.as_slice();
     for (index, &dep_id) in dependency_ids.iter().enumerate() {
-        let package_id = lockfile.buffers.resolutions[dep_id];
+        let Some(package_id) = lockfile.buffers.resolutions[dep_id].get() else {
+            continue;
+        };
         let name = lockfile.buffers.dependencies[dep_id]
             .name
             .slice(string_bytes);

@@ -587,7 +587,9 @@ impl<'a> LinkOrder<'a> {
                 .iter()
                 .zip(resolutions.get(lockfile.buffers.resolutions.as_slice()))
             {
-                if Self::declares(dependency.behavior) && package_id.index() < pkgs.len() {
+                if Self::declares(dependency.behavior)
+                    && let Some(package_id) = package_id.within_set(&direct)
+                {
                     direct.set(package_id);
                 }
             }
@@ -602,9 +604,8 @@ pub(crate) struct PriorityQueueContext<'a> {
 }
 
 impl PriorityQueueContext<'_> {
-    fn link_order(&self, dependency_id: DependencyID) -> LinkOrder<'_> {
+    fn link_order(&self, (dependency_id, package_id): QueuedBin) -> LinkOrder<'_> {
         let lockfile = self.lockfile;
-        let package_id = lockfile.buffers.resolutions.as_slice()[dependency_id];
         LinkOrder::new(
             self.direct_packages
                 .is_set_allow_out_of_bound(package_id, false),
@@ -616,15 +617,17 @@ impl PriorityQueueContext<'_> {
     }
 }
 
-impl bun_collections::PriorityCompare<DependencyID> for PriorityQueueContext<'_> {
+impl bun_collections::PriorityCompare<QueuedBin> for PriorityQueueContext<'_> {
     #[inline]
-    fn compare(&self, a: &DependencyID, b: &DependencyID) -> core::cmp::Ordering {
+    fn compare(&self, a: &QueuedBin, b: &QueuedBin) -> core::cmp::Ordering {
         self.link_order(*a).cmp(&self.link_order(*b))
     }
 }
 
+pub(crate) type QueuedBin = (DependencyID, PackageID);
+
 // Min-heap keyed by `LinkOrder`.
-pub(crate) type PriorityQueue = bun_collections::PriorityQueue<DependencyID>;
+pub(crate) type PriorityQueue = bun_collections::PriorityQueue<QueuedBin>;
 
 // https://github.com/npm/npm-normalize-package-bin/blob/574e6d7cd21b2f3dee28a216ec2053c2551f7af9/lib/index.js#L38
 fn normalized_bin_name(name: &[u8]) -> &[u8] {
@@ -1505,7 +1508,7 @@ pub(crate) fn link_free_global_bins(lockfile: &Lockfile, global_bin_path: &ZStr)
     let dependencies = dependencies.get(lockfile.buffers.dependencies.as_slice());
     let resolutions = resolutions.get(lockfile.buffers.resolutions.as_slice());
     let placed: Vec<(&[u8], crate::PackageID)> = (dependencies.iter().zip(resolutions))
-        .map(|(dependency, &package_id)| (dependency.name.slice(string_buf), package_id))
+        .filter_map(|(dependency, id)| Some((dependency.name.slice(string_buf), id.get()?)))
         .collect();
     link_free_bins(lockfile, b"node_modules", Some(global_bin_path), &placed);
 }
@@ -1616,7 +1619,9 @@ pub fn find_bin_conflicts(
         current = trees[current].parent;
     }
 
-    let package_id = resolutions[dependency_id];
+    let Some(package_id) = resolutions[dependency_id].get() else {
+        return Vec::new();
+    };
     let mut conflicts = dependency_bins(lockfile, package_id, &ancestors);
     if conflicts.is_empty() {
         return conflicts;
@@ -1629,8 +1634,10 @@ pub fn find_bin_conflicts(
         .map(|(i, &id)| {
             let mut owners = bin_owners(lockfile, direct_packages, id, package_id);
             // The package that a tree is nested in may link its dependencies into the tree's `.bin`.
-            if Some(id) != nested_id && !lockfile.is_importer_tree_id(id) {
-                let parent_id = resolutions[trees[id].dependency_id];
+            if Some(id) != nested_id
+                && !lockfile.is_importer_tree_id(id)
+                && let Some(parent_id) = resolutions[trees[id].dependency_id].get()
+            {
                 for bins in dependency_bins(lockfile, parent_id, &ancestors[i..]) {
                     if !is_own(bins.package_id) {
                         for name in &bins.names {
@@ -1673,11 +1680,10 @@ fn dependency_bins(
 
     let mut result = Vec::new();
     for row in rows.ids() {
-        let dependency_package_id = resolutions[row];
-        let Some(&bin) = bins.get(dependency_package_id) else {
+        let Some(dependency_package_id) = resolutions[row].within(bins) else {
             continue;
         };
-        if bin.tag == Tag::None {
+        if bins[dependency_package_id].tag == Tag::None {
             continue;
         }
         let name_hash = dependencies[row].name_hash;
@@ -1739,8 +1745,8 @@ fn bin_owners(
         .get(buffers.hoisted_dependencies.as_slice())
         .iter())
     .filter_map(|&dependency_id| {
-        let package_id = buffers.resolutions.as_slice()[dependency_id];
-        let bin = bins.get(package_id)?;
+        let package_id = buffers.resolutions.as_slice()[dependency_id].within(bins)?;
+        let bin = &bins[package_id];
         let alias = &buffers.dependencies.as_slice()[dependency_id].name;
         let order = LinkOrder::new(
             direct_packages.is_set_allow_out_of_bound(package_id, false),

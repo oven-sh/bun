@@ -13,6 +13,18 @@ pub trait Id: Copy {
     fn index(self) -> usize;
 }
 
+/// An `I` or an optional `I`, for the lookups that accept an index past the end. `None` is past it.
+pub trait MaybeId<I>: Copy {
+    fn index_or_past_end(self) -> usize;
+}
+
+impl<I: Id> MaybeId<I> for I {
+    #[inline(always)]
+    fn index_or_past_end(self) -> usize {
+        self.index()
+    }
+}
+
 /// Declares a `u32` that is an [`Id`]. It has the layout, order and hash of the number.
 #[macro_export]
 macro_rules! define_id {
@@ -53,8 +65,11 @@ macro_rules! define_id {
             }
             /// `ids.contains(&self)`, which the standard library only vectorises for integers.
             #[inline(always)]
-            pub fn is_in(self, ids: &[Self]) -> bool {
-                Self::numbers(ids).contains(&self.0)
+            pub fn is_in<T>(self, ids: &[T]) -> bool
+            where
+                T: $crate::id::MaybeId<Self> + ::bun_core::NoUninit,
+            {
+                ::bun_core::cast_slice::<T, u32>(ids).contains(&self.0)
             }
         }
 
@@ -85,6 +100,94 @@ macro_rules! define_id {
                 self.0.fmt(f)
             }
         }
+    };
+}
+
+/// Declares an `Option` of a [`define_id!`] type that is as small as the id, for tables and files.
+#[macro_export]
+macro_rules! define_optional_id {
+    ($(#[$meta:meta])* pub struct $name:ident($id:ident);) => {
+        $(#[$meta])*
+        #[repr(transparent)]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name(u32);
+
+        impl $name {
+            pub const NONE: Self = Self(u32::MAX);
+
+            #[inline(always)]
+            pub const fn some(id: $id) -> Self {
+                Self(id.get())
+            }
+            #[inline(always)]
+            pub const fn get(self) -> Option<$id> {
+                match self {
+                    Self::NONE => None,
+                    Self(number) => Some($id::new(number)),
+                }
+            }
+            #[inline(always)]
+            pub const fn is_some(self) -> bool {
+                self.get().is_some()
+            }
+            #[inline(always)]
+            pub const fn is_none(self) -> bool {
+                self.get().is_none()
+            }
+            /// The id, if it names a row of `table`, with one comparison.
+            #[inline(always)]
+            pub fn within<T>(self, table: &$crate::IdSlice<$id, T>) -> Option<$id> {
+                Some($id::new(self.0)).filter(|&id| table.has(id))
+            }
+            /// The id, if `set` has a bit for it, with one comparison.
+            #[inline(always)]
+            pub fn within_set(self, set: &$crate::IdSet<$id>) -> Option<$id> {
+                Some($id::new(self.0)).filter(|id| id.index() < set.bit_length())
+            }
+        }
+
+        impl Default for $name {
+            #[inline(always)]
+            fn default() -> Self {
+                Self::NONE
+            }
+        }
+
+        impl $crate::id::MaybeId<$id> for $name {
+            #[inline(always)]
+            fn index_or_past_end(self) -> usize {
+                self.0 as usize
+            }
+        }
+
+        impl PartialEq<$id> for $name {
+            #[inline(always)]
+            fn eq(&self, id: &$id) -> bool {
+                self.0 == id.get()
+            }
+        }
+
+        impl From<$id> for $name {
+            #[inline(always)]
+            fn from(id: $id) -> Self {
+                Self::some(id)
+            }
+        }
+
+        impl From<Option<$id>> for $name {
+            #[inline(always)]
+            fn from(id: Option<$id>) -> Self {
+                id.map_or(Self::NONE, Self::some)
+            }
+        }
+
+        impl ::core::fmt::Debug for $name {
+            fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                self.get().fmt(f)
+            }
+        }
+
+        ::bun_core::impl_pod!($name);
     };
 }
 
@@ -120,13 +223,13 @@ impl<I, T> IdSlice<I, T> {
 
 impl<I: Id, T> IdSlice<I, T> {
     #[inline(always)]
-    pub fn get(&self, id: I) -> Option<&T> {
-        self.rows.get(id.index())
+    pub fn get(&self, id: impl MaybeId<I>) -> Option<&T> {
+        self.rows.get(id.index_or_past_end())
     }
 
     #[inline(always)]
-    pub fn get_mut(&mut self, id: I) -> Option<&mut T> {
-        self.rows.get_mut(id.index())
+    pub fn get_mut(&mut self, id: impl MaybeId<I>) -> Option<&mut T> {
+        self.rows.get_mut(id.index_or_past_end())
     }
 
     /// Whether `id` names a row.
@@ -447,8 +550,8 @@ impl<I: Id> IdSet<I> {
     }
 
     #[inline(always)]
-    pub fn is_set_allow_out_of_bound(&self, id: I, out_of_bounds: bool) -> bool {
-        (self.bits).is_set_allow_out_of_bound(id.index(), out_of_bounds)
+    pub fn is_set_allow_out_of_bound(&self, id: impl MaybeId<I>, out_of_bounds: bool) -> bool {
+        (self.bits).is_set_allow_out_of_bound(id.index_or_past_end(), out_of_bounds)
     }
 
     #[inline(always)]

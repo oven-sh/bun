@@ -18,9 +18,7 @@ use crate::npm::ManifestFormat;
 use crate::patch_install::Callback as PatchTaskCallback;
 use crate::retry_timer;
 use crate::tarball_stream::TarballStream;
-use bun_install::{
-    DependencyID, ExtractTarball, INVALID_PACKAGE_ID, NetworkTask, PackageID, Repository,
-};
+use bun_install::{DependencyID, ExtractTarball, NetworkTask, Repository};
 // Import the *module* under the `Task` name so `Task::Id` resolves as a path.
 use super::{
     FailureCause, ManifestFailure, PackageInstaller, PackageManager, ProgressStrings, RemoteTurn,
@@ -908,26 +906,27 @@ pub(crate) fn run_tasks(
                     manager.keep_arrived_package(task.id, resolution, data);
                     name_progress(manager, alias, EXTRACT);
                     continue;
-                } else if let Some(pkg) = manager.process_extracted_tarball_package(
-                    &mut package_id,
-                    resolution,
-                    data,
-                    log_level,
-                ) {
+                } else if let Some(pkg) =
+                    manager.process_extracted_tarball_package(resolution, data, log_level)
+                {
+                    package_id = Some(pkg.meta.id);
                     resolve_waiters_of_appended_package(manager, task.id, &pkg, install_peer)?;
-                } else if let Some(dependency_list_entry) =
-                    manager.task_queue.get_mut(&Task::Id::for_manifest(
-                        manager
-                            .lockfile
-                            .str(&manager.lockfile.packages.items_name()[package_id]),
-                    ))
+                } else if let Some(package_id) = package_id
+                    && let Some(dependency_list_entry) =
+                        manager.task_queue.get_mut(&Task::Id::for_manifest(
+                            manager
+                                .lockfile
+                                .str(&manager.lockfile.packages.items_name()[package_id]),
+                        ))
                 {
                     // Peer dependencies do not initiate any downloads of their own, thus need to be resolved here instead
                     let dependency_list = core::mem::take(dependency_list_entry);
                     process_dependency_list(manager, &dependency_list, install_peer)?;
                 }
 
-                manager.set_preinstall_state(package_id, crate::PreinstallState::Done);
+                if let Some(package_id) = package_id {
+                    manager.set_preinstall_state(package_id, crate::PreinstallState::Done);
+                }
 
                 name_progress(manager, alias, EXTRACT);
             }
@@ -1101,7 +1100,6 @@ pub(crate) fn run_tasks(
             } => {
                 let alias = &git_checkout.name;
                 let resolution = &git_checkout.resolution;
-                let mut package_id: PackageID = INVALID_PACKAGE_ID;
 
                 let Some(data) = data else {
                     let err = task.err.unwrap_or(crate::Error::Failed);
@@ -1149,12 +1147,9 @@ pub(crate) fn run_tasks(
                     installer.on_package_extracted(task.id, data);
                 } else if manager.defers_remote_package(task.id, resolution) {
                     manager.keep_arrived_package(task.id, resolution, data);
-                } else if let Some(pkg) = manager.process_extracted_tarball_package(
-                    &mut package_id,
-                    resolution,
-                    data,
-                    log_level,
-                ) {
+                } else if let Some(pkg) =
+                    manager.process_extracted_tarball_package(resolution, data, log_level)
+                {
                     resolve_waiters_of_appended_package(manager, task.id, &pkg, install_peer)?;
                 }
 
@@ -1437,13 +1432,11 @@ pub(crate) fn fail_update_requests(
     // A dependency that is refreshed still has the package of bun.lock, which the task was not for.
     let package_id = tarball.and_then(|subject| match subject {
         Task::Subject::Dependency(id) if lockfile.is_refreshing(id) => None,
-        Task::Subject::Dependency(id) => {
-            (resolutions.get(id).copied()).filter(|&package_id| package_id != INVALID_PACKAGE_ID)
-        }
+        Task::Subject::Dependency(id) => resolutions.get(id)?.get(),
         Task::Subject::Package { id, .. } => Some(id),
     });
     let was_for = |id: DependencyID| {
-        package_id.is_some_and(|package_id| resolutions.get(id) == Some(&package_id))
+        package_id.is_some_and(|package_id| resolutions.get(id) == Some(&package_id.into()))
             || waiters.iter().any(|waiter| {
                 matches!(
                     waiter,

@@ -20,7 +20,7 @@ use crate::resolution_real::{Kind as ResolutionKind, Tag as ResolutionTag};
 use bun_ast::Log;
 use bun_collections::{ArrayHashMap, ArrayIdentityContextU64};
 use bun_core::strings;
-use bun_install::{PackageID, PackageNameAndVersionHash, PackageNameHash};
+use bun_install::{OptionalPackageID, PackageID, PackageNameAndVersionHash, PackageNameHash};
 use bun_io::Write as _;
 use bun_semver::{self as semver, String as SemverString};
 
@@ -612,7 +612,7 @@ pub(crate) fn load(
 
 /// Everything after the load indexes with these unchecked. Not `String`s: `slice` checks them.
 fn ids_and_windows_are_in_range(lockfile: &mut Lockfile) -> bool {
-    let packages_len = lockfile.packages.len();
+    let metas = lockfile.packages.items_meta();
     let dependencies_len = lockfile.buffers.dependencies.len();
     // One dependency id indexes both `dependencies` and `resolutions`.
     if lockfile.buffers.resolutions.len() != dependencies_len {
@@ -621,12 +621,12 @@ fn ids_and_windows_are_in_range(lockfile: &mut Lockfile) -> bool {
     for (package_id, dependency) in
         (lockfile.buffers.resolutions.iter_mut()).zip(lockfile.buffers.dependencies.iter())
     {
-        if package_id.index() >= packages_len && *package_id != crate::invalid_package_id {
+        if package_id.within(metas).is_none() && package_id.is_some() {
             // Writers before v0.6.11 left the id of a peer they did not resolve uninitialized.
             if !dependency.behavior.is_peer() {
                 return false;
             }
-            *package_id = crate::invalid_package_id;
+            *package_id = OptionalPackageID::NONE;
         }
     }
 

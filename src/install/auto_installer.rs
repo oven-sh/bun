@@ -34,7 +34,7 @@ use crate::lockfile;
 use crate::package_manager::package_manager_directories as directories;
 use crate::package_manager::package_manager_enqueue as enqueue;
 use crate::resolution;
-use crate::{PackageID, PackageManager, PreinstallState};
+use crate::{OptionalPackageID, PackageID, PackageManager, PreinstallState};
 
 // ─── Static layout asserts (Resolution overlay) ───────────────────────────
 // `resolution::ResolutionType<u64>` and `hooks::Resolution` are distinct
@@ -196,7 +196,7 @@ impl hooks::AutoInstaller for PackageManager {
         self.lockfile.buffers.dependencies.as_slice()
     }
 
-    fn lockfile_resolutions_buf(&self) -> &[PackageID] {
+    fn lockfile_resolutions_buf(&self) -> &[OptionalPackageID] {
         self.lockfile.buffers.resolutions.as_slice()
     }
 

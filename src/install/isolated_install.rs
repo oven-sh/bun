@@ -51,8 +51,8 @@ use crate::package_manager::Options::LogLevel;
 use crate::package_manager::{self, PackageManager, WorkspaceFilter, run_tasks};
 use crate::prune::{LinkedNodeModules, OldModules};
 use crate::{
-    self as install, DependencyID, PackageID, PackageInstall, PackageNameHash, Resolution,
-    invalid_dependency_id, invalid_package_id,
+    self as install, DependencyID, OptionalPackageID, PackageID, PackageInstall, PackageNameHash,
+    Resolution, invalid_dependency_id,
 };
 use installer::{CompleteState, PatchInfo, Step, TaskError, Which};
 use store::{Entry as StoreEntry, EntryColumns as _, Node as StoreNode, NodeColumns as _};
@@ -277,7 +277,6 @@ fn peers_served_in(
                 })
                 .map(|ids| ids.pkg_id);
             if let Some(target) = target
-                && target != invalid_package_id
                 && seen.insert((dep_id, target), ()).is_none()
             {
                 served.push((dep_id, target));
@@ -394,11 +393,10 @@ fn contained_folders(
 
     for (pkg_id, pkg_deps) in pkgs.items_dependencies().iter_enumerated() {
         for dep_id in pkg_deps.ids() {
-            let target = resolutions[dep_id];
-            if target == invalid_package_id
-                || !pkg_resolutions.has(target)
-                || pkg_resolutions[target].tag != ResolutionTag::Folder
-            {
+            let Some(target) = resolutions[dep_id].within(pkg_resolutions) else {
+                continue;
+            };
+            if pkg_resolutions[target].tag != ResolutionTag::Folder {
                 continue;
             }
             if dependency_is_contained_folder(
@@ -554,9 +552,9 @@ fn build_store(
         let mut peer_targets: Vec<Vec<PackageID>> = vec![Vec::new(); peer_name_count as usize];
         debug_assert_eq!(dependencies.len(), resolutions.len());
         for (dep, &res) in dependencies.iter().zip(resolutions) {
-            if res == invalid_package_id {
+            let Some(res) = res.get() else {
                 continue;
-            }
+            };
             let Some(bit) = peer_name_idx.get_index(&dep.name_hash) else {
                 continue;
             };
@@ -616,11 +614,8 @@ fn build_store(
                                 scratch.set_union(&leaking_peers.at(child.get()));
                             }
                         }
-                    } else {
-                        let res_pkg = resolutions[dep_id];
-                        if res_pkg != invalid_package_id {
-                            scratch.set_union(&leaking_peers.at(res_pkg.get()));
-                        }
+                    } else if let Some(res_pkg) = resolutions[dep_id].get() {
+                        scratch.set_union(&leaking_peers.at(res_pkg.get()));
                     }
                 }
                 scratch.set_exclude(&provides.at(pkg_id.get()));
@@ -644,10 +639,9 @@ fn build_store(
         if !dependencies[dep_idx].behavior.is_workspace() {
             continue;
         }
-        let res = resolutions[dep_idx];
-        if res == invalid_package_id {
+        let Some(res) = resolutions[dep_idx].get() else {
             continue;
-        }
+        };
         // Only mark workspaces that root will actually queue; an entry excluded
         // by --filter or `bun install <pkgs>` never gets a root-declared node,
         // so a `workspace:` reference must keep its dependencies.
@@ -787,7 +781,7 @@ fn build_store(
                         let mut it = leaks.iterator::<true, true>();
                         while let Some(bit) = it.next() {
                             let peer_name_hash = peer_names[bit];
-                            let resolved: PackageID = 'resolved: {
+                            let resolved: OptionalPackageID = 'resolved: {
                                 let mut curr_id = entry.parent_id;
                                 while curr_id != store::node::Id::INVALID {
                                     for ids in dependencies_named(
@@ -799,21 +793,21 @@ fn build_store(
                                         if dependencies[ids.dep_id].name_hash == peer_name_hash
                                             && !is_contained_folder(ids.dep_id)
                                         {
-                                            break 'resolved ids.pkg_id;
+                                            break 'resolved ids.pkg_id.into();
                                         }
                                     }
                                     for ids in &node_peers[curr_id.get() as usize].list {
                                         if !ids.auto_installed
                                             && dependencies[ids.dep_id].name_hash == peer_name_hash
                                         {
-                                            break 'resolved ids.pkg_id;
+                                            break 'resolved ids.pkg_id.into();
                                         }
                                     }
                                     curr_id = node_parent_ids[curr_id.get() as usize];
                                 }
-                                break 'resolved invalid_package_id;
+                                break 'resolved OptionalPackageID::NONE;
                             };
-                            // `invalid_package_id` is part of the key: an
+                            // `NONE` is part of the key: an
                             // unresolved peer auto-installs the declarer's own
                             // `resolutions[peer_dep_id]`, which is position-
                             // independent, so two positions that both leave
@@ -955,10 +949,9 @@ fn build_store(
                 if node_id == store::node::Id::ROOT {
                     // TODO: print an error when scanner is actually a dependency of a workspace (we should not support this)
                     for &dep_id in &dep_ids_sort_buf {
-                        let pkg_id = resolutions[dep_id];
-                        if pkg_id == invalid_package_id {
+                        let Some(pkg_id) = resolutions[dep_id].get() else {
                             continue;
-                        }
+                        };
 
                         for &package_to_install in packages {
                             if package_to_install == pkg_id {
@@ -994,12 +987,13 @@ fn build_store(
                     continue;
                 }
 
-                let pkg_id = resolutions[dep_id];
-
                 // TODO: handle duplicate dependencies. should be similar logic
                 // like we have for dev dependencies in `hoistDependency`
 
                 if !dep.behavior.is_peer() {
+                    let Some(pkg_id) = resolutions[dep_id].get() else {
+                        continue;
+                    };
                     // simple case:
                     // - add it as a dependency
                     // - queue it
@@ -1028,13 +1022,13 @@ fn build_store(
                 // ids are equal.
                 let peer_dep = &dependencies[peer_dep_id];
                 let best_version = (peer_ranges.shared_version(entry.pkg_id, peer_dep))
-                    .unwrap_or(resolutions[peer_dep_id]);
+                    .map_or(resolutions[peer_dep_id], OptionalPackageID::some);
                 let best_version = if is_omitted_peer(peer_dep)
                     || nested_folders.is_set_allow_out_of_bound(best_version, false)
                 {
-                    invalid_package_id
+                    None
                 } else {
-                    best_version
+                    best_version.get()
                 };
 
                 // TODO: double check this
@@ -1066,15 +1060,15 @@ fn build_store(
                         // As in `hoist_dependency`, no other package stands in for an overridden
                         // peer.
                         if curr_id != node_id
-                            && best_version != invalid_package_id
+                            && let Some(best_version) = best_version
                             && pkgs.items_name_hash()[ids.pkg_id]
                                 != pkgs.items_name_hash()[best_version]
                             && lockfile.is_overridden_dependency(peer_dep_id)
                         {
-                            break 'resolved_pkg_id (best_version, true);
+                            break 'resolved_pkg_id (Some(best_version), true);
                         }
 
-                        break 'resolved_pkg_id (ids.pkg_id, false);
+                        break 'resolved_pkg_id (Some(ids.pkg_id), false);
                     }
 
                     let curr_peers = &node_peers[curr_id.get() as usize];
@@ -1091,7 +1085,7 @@ fn build_store(
                         if !ids.auto_installed {
                             // The resolution was found here or above. Choose the same
                             // peer resolution. No need to mark this node or above.
-                            break 'resolved_pkg_id (ids.pkg_id, false);
+                            break 'resolved_pkg_id (Some(ids.pkg_id), false);
                         }
 
                         // It didn't find a matching name and auto installed
@@ -1099,12 +1093,12 @@ fn build_store(
                         // version. Only mark all parents if resolution is
                         // different from this transitive peer.
 
-                        if best_version == invalid_package_id {
-                            break 'resolved_pkg_id (invalid_package_id, true);
-                        }
+                        let Some(best_version) = best_version else {
+                            break 'resolved_pkg_id (None, true);
+                        };
 
                         if best_version == ids.pkg_id {
-                            break 'resolved_pkg_id (ids.pkg_id, true);
+                            break 'resolved_pkg_id (Some(ids.pkg_id), true);
                         }
 
                         // add the remaining parent ids
@@ -1113,7 +1107,7 @@ fn build_store(
                             curr_id = node_parent_ids[curr_id.get() as usize];
                         }
 
-                        break 'resolved_pkg_id (best_version, true);
+                        break 'resolved_pkg_id (Some(best_version), true);
                     }
 
                     // TODO: prevent marking workspace and symlink deps with transitive peers
@@ -1128,10 +1122,10 @@ fn build_store(
                 break 'resolved_pkg_id (best_version, true);
             };
 
-            if resolved_pkg_id == invalid_package_id {
+            let Some(resolved_pkg_id) = resolved_pkg_id else {
                 // no parent provides the peer, and it is optional or omitted
                 continue;
-            }
+            };
 
             if lockfile::pruned_workspaces::skips_link_to_pruned_workspace(
                 manager,

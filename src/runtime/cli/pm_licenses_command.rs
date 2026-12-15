@@ -352,8 +352,10 @@ fn tree_locations(lockfile: &Lockfile) -> IdVec<PackageID, Option<Box<[u8]>>> {
     let mut it = tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
     while let Some(folder) = it.next() {
         for &dep_id in folder.dependencies {
-            let pkg_id = resolutions[dep_id];
-            if pkg_id.index() >= len || out[pkg_id].is_some() {
+            let Some(pkg_id) = resolutions[dep_id].within(&out) else {
+                continue;
+            };
+            if out[pkg_id].is_some() {
                 continue;
             }
             let relative_path = folder.relative_path.as_bytes();

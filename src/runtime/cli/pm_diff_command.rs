@@ -457,7 +457,7 @@ fn installed_version(pm: &mut PackageManager, name: &[u8]) -> Option<(Vec<u8>, V
     let by_installed_name = (own.copied().unwrap_or_default().ids())
         .chain(hoisted.iter().copied())
         .filter(|&dep| lockfile.buffers.dependencies[dep].name.slice(string_buf) == name)
-        .map(|dep| lockfile.buffers.resolutions[dep]);
+        .filter_map(|dep| lockfile.buffers.resolutions[dep].within(resolutions));
     // Fall back to a copy that is nested deeper, or that is only installed under an alias.
     let by_own_name = names
         .ids()

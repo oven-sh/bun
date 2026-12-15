@@ -474,6 +474,13 @@ inBothModes("the engine itself uses", flags => {
     "the value of a promise that an async function returns": adopting(`(async () => promise)()`),
     "the value of a promise that asyncHold() waits for": adopting(`new Lock().asyncHold(() => promise)`),
     "the value of a promise that asyncJoin() waits for": adopting(`new Thread(() => promise).asyncJoin()`),
+    "the value that finally() passes on after a promise": `
+      const value = {}, { promise, resolve } = Promise.withResolvers();
+      Promise.resolve(value).finally(() => promise);
+      await Bun.sleep(0);
+      const thread = new Thread(() => resolve());
+      value.added = 1; // shared
+      console.log(!thread.join());`,
     "the reason of a promise that join() returns": rejecting(`() => Promise.reject({ inner: {} })`, `thread`),
     "the reason of an async function that is joined": rejecting(`async () => { throw { inner: {} }; }`, `thread`),
     "the reason of a promise that untracked code joins": rejecting(

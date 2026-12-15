@@ -1053,6 +1053,8 @@ pub mod bv2_impl {
             pub(crate) enum ResolveOwner {
                 Bundle,
                 Waiter(core::ptr::NonNull<crate::aot::plugins::PluginWaiter>),
+                /// One request of a batch, and its place there.
+                Batch(core::ptr::NonNull<crate::aot::plugins::ResolveBatch>, usize),
             }
 
             /// Both `js_task` and `task`
@@ -2127,6 +2129,8 @@ pub mod bv2_impl {
                     }
                 }
             }
+
+            self.validate_imports(&reachable)?;
 
             Ok(reachable.into_boxed_slice())
         }
@@ -4116,6 +4120,11 @@ pub mod bv2_impl {
                 unsafe { waiter.as_ref() }.answer_resolve(resolve.value);
                 return;
             }
+            if let jsc_api::JSBundler::ResolveOwner::Batch(batch, place) = resolve.owner {
+                // SAFETY: `PluginRequests::resolve_all` keeps the batch until each of its requests is answered.
+                unsafe { batch.as_ref() }.answer(place, resolve.value);
+                return;
+            }
             self.answer_sent();
             let resolve = bun_core::heap::into_raw(resolve);
             // See `on_load_async` — must dispatch on the bundler's own loop.
@@ -5554,6 +5563,68 @@ pub mod bv2_impl {
         pub(crate) plugin_answer: PluginAnswer<'r, 'a>,
     }
 
+    /// `import defer * as ns` can be bundled as `import * as ns`.
+    pub(crate) fn needs_its_phase(record: &ImportRecord) -> bool {
+        use bun_ast::ImportPhase;
+        match record.phase {
+            ImportPhase::Evaluation => false,
+            ImportPhase::Defer => record.kind == ImportKind::Dynamic,
+            ImportPhase::Source => true,
+        }
+    }
+
+    pub(crate) fn report_explicit_phase_import(
+        log: &bun_ast::Log,
+        source: &bun_ast::Source,
+        record: &ImportRecord,
+        format: options::Format,
+    ) {
+        use bun_ast::ImportPhase;
+        use options::Format;
+        let phase = match record.phase {
+            ImportPhase::Evaluation => return,
+            ImportPhase::Defer => "deferred",
+            ImportPhase::Source => "source phase",
+        };
+        // The printer replaces a statement whose path the `browser` map turns off with an empty object.
+        let is_turned_off = record.kind == ImportKind::Stmt
+            && record.path.is_disabled
+            && !record
+                .flags
+                .contains(bun_ast::ImportRecordFlags::WAS_UNRESOLVED);
+        let condition = match format {
+            Format::Esm if record.source_index.is_invalid() && !is_turned_off => return,
+            Format::Esm => "unless they are external",
+            Format::Cjs => "with the \"cjs\" output format",
+            Format::Iife => "with the \"iife\" output format",
+            Format::InternalBakeDev => "in the development server",
+        };
+        let text = format_args!("Bundling {phase} imports is not supported {condition}");
+        if needs_its_phase(record) {
+            log.add_range_error_fmt(Some(source), record.range, text);
+        }
+    }
+
+    impl BundleV2<'_> {
+        pub(crate) fn validate_imports(&self, reachable: &[Index]) -> Result<(), crate::Error> {
+            let log = self.transpiler.log();
+            let format = self.transpiler.options.output_format;
+            let sources = self.graph.input_files.items_source();
+            for importer in reachable {
+                let importer = importer.get() as usize;
+                for record in self.graph.ast.items_import_records()[importer].iter() {
+                    if !record.flags.contains(bun_ast::ImportRecordFlags::IS_UNUSED) {
+                        report_explicit_phase_import(log, &sources[importer], record, format);
+                    }
+                }
+            }
+            if log.has_errors() {
+                return Err(crate::Error::BuildFailed);
+            }
+            Ok(())
+        }
+    }
+
     /// `only_records`: barrel un-deferral passes the ascending indices of the records
     /// it just un-deferred. A missing `source_index` does not mean a record is still
     /// unresolved (external, failed, or waiting for an onResolve plugin).
@@ -5635,6 +5706,17 @@ pub mod bv2_impl {
                 // Don't resolve pre-resolved imports
                 || import_record.source_index.is_valid()
                 {
+                    continue;
+                }
+
+                // The dev server does not call `validate_imports`, and takes any message in this log for a failure.
+                if for_dev_server && needs_its_phase(import_record) {
+                    report_explicit_phase_import(
+                        self.log_for_resolution_failures(source.path.text, ctx.target.bake_graph()),
+                        source,
+                        import_record,
+                        options::Format::InternalBakeDev,
+                    );
                     continue;
                 }
 

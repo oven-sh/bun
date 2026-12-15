@@ -472,6 +472,17 @@ impl HasDebugLogs for Resolver<'_> {
     }
 }
 
+/// The module of `CompiledProgram::entry_point_from_working_directory`.
+pub fn entry_point_from_working_directory(
+    graph: &'static dyn StandaloneModuleGraph,
+    specifier: &[u8],
+) -> Option<&'static [u8]> {
+    let public_root = graph.base_public_path_with_default_suffix();
+    let program = graph.compiled_program()?;
+    let entry_point = program.entry_point_from_working_directory(public_root, specifier)?;
+    Some(entry_point.module_path)
+}
+
 impl<'a> Resolver<'a> {
     /// Per-worker constructor — replaces the bundler's prior bitwise
     /// copy-from-`from` for the resolver
@@ -1054,11 +1065,7 @@ impl<'a> Resolver<'a> {
         &self,
         specifier: &[u8],
     ) -> Option<&'static [u8]> {
-        let graph = self.standalone_module_graph?;
-        let public_root = graph.base_public_path_with_default_suffix();
-        let program = graph.compiled_program()?;
-        let entry_point = program.entry_point_from_working_directory(public_root, specifier)?;
-        Some(entry_point.module_path)
+        entry_point_from_working_directory(self.standalone_module_graph?, specifier)
     }
 
     /// What an executable compiled in place holds under the path that `specifier` names from `source_dir`: a compiled module, then a file that `--asset` gave it.
@@ -2959,7 +2966,7 @@ impl<'a> Resolver<'a> {
                     {
                         // check if this package.json was already added to the lockfile
                         // and try to look up the dependency from there
-                        let id_in_lockfile = package_json.package_manager_package_id;
+                        let id_in_lockfile = package_json.package_manager_package_id.get();
 
                         let dependencies_list: &[Dependency::Dependency] =
                             if let Some(id) = id_in_lockfile {
@@ -5558,9 +5565,7 @@ impl<'a> Resolver<'a> {
             // Start watching it automatically,
             if let Some(watcher) = this.watcher.as_ref() {
                 if let Some(dir) = dir_entry.get().dir() {
-                    bun_removable_features::removable_body_of_either!(HotReload, Bundler, {
-                        watcher.on_maybe_watch_directory(dir)
-                    });
+                    watch_directory(watcher, dir);
                 }
             }
         }
@@ -6213,4 +6218,12 @@ pub fn rewritten_file_extensions(
         b".cjs" => &[b".cts"],
         _ => &[],
     }
+}
+
+// Only the code of these features sets `Resolver::watcher`.
+#[inline(never)]
+fn watch_directory(watcher: &bun_watcher::Watcher, directory: &'static [u8]) {
+    bun_removable_features::removable_definition!(HotReload, watch_directory);
+    bun_removable_features::removable_definition!(Bundler, watch_directory);
+    watcher.on_maybe_watch_directory(directory);
 }

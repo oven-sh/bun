@@ -1,0 +1,19 @@
+# A bundle keeps TypeScript's helpers inside the function around a module. A call of one in line is behind a test of the function that the variable holds.
+# -- source: a-function-that-a-helper-is-tested-for-is-known.mjs
+# var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
+# var require_text = __commonJS(function(exports, module) { module.exports = function(text) { return text; }; });
+# var require_main = __commonJS(function(exports) {
+#   var __importDefault = exports && exports.__importDefault || function(mod) { return mod && mod.__esModule ? mod : { default: mod }; };
+#   var one = __importDefault(require_text());
+#   var two = __importDefault(require_text());
+#   var three = __importDefault(require_text());
+#   var four = __importDefault(require_text());
+#   var five = __importDefault(require_text());
+#   new RegExp("found" + (0, one.default)("A"));
+#   new RegExp("found" + (0, five.default)("E"));
+# });
+# require_main();
+# -- end of source
+# RUN: regexp-texts mechanisms=all
+# CHECK: text /foundA/
+# CHECK: text /foundE/

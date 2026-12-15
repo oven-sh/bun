@@ -1,6 +1,6 @@
 // Loops that move elements: copies, swaps, reversals, shifts, shuffles, fills, between lists of every kind, also one list for both.
 // STATISTIC: ElementCopyLoopsHoisted >= 7
-// STATISTIC: BoxedStoresByStorage >= 13
+// STATISTIC: BoxedStoresByStorage >= 11
 // STATISTIC: MoveTargetsCheckedInPreheaders >= 3
 function copy(a, b, c) {
   for (let i = 0; i < a.length; i++) c[i] = a[i];

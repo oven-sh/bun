@@ -1,0 +1,22 @@
+# f1 = sum
+# -- source: json-rows-of-other-shapes-stay-in-the-typed-loop.ts
+# declare function print(...values: unknown[]): void;
+# interface Row { id: number; price: number; qty: number }
+# const read = (text: string) => JSON.parse(text) as Row[];
+# function sum(list: Row[]) { let total = 0; for (const row of list) total += row.id + row.price * row.qty; return total; }
+# print([
+#     '[{"id":1,"price":2,"qty":3},{"id":4,"price":1.5,"qty":2}]',
+#     '[{"_id":"x","id":1,"price":2,"qty":3},{"id":4,"price":1.5,"qty":2}]',
+#     '[{"id":1,"price":2,"qty":null},{"qty":2,"id":4,"price":1.5}]',
+#     '[{"id":1,"price":2},{"id":4,"price":1.5,"qty":2}]',
+#     '[{"id":"1","price":2,"qty":3},{"id":4,"price":"1.5","qty":2}]',
+#     '[{"id":1,"price":2,"qty":3},null]',
+# ].map((text) => { try { return String(sum(read(text))); } catch (error) { return (error as Error).name; } }).join(";"));
+# -- end of source
+# RUN: walk f1 mechanisms=all
+# CHECK-LABEL: code f1
+# CHECK: ShapeTest {{*}}layouts=[L
+# CHECK: GetValueAtSiteOrAbsent {{*}}key="id"
+# RUN(ANSWERS): run-in-shell
+# ANSWERS: 14;14;8;NaN;0167;TypeError
+# ANSWERS-NEXT: exited with 0

@@ -304,7 +304,14 @@ for (const load of loads) await load().catch(error => console.log(said(error)));
           "wantsPackage",
         ]);
         const obfuscated = await spawned([await compile(folder, "obfuscated", buildFlags.obfuscate)], folder, env);
-        expect({ ...obfuscated }).toMatchObject({ stdout: plain.stdout, stderr: plain.stderr, exitCode: 0 });
+        // The error of a require() that would have to wait names the module by its number.
+        const withoutPath = (text: string) => text.replace(/async module "[^"]*"/, "async module");
+        expect(obfuscated.stdout).toMatch(/async module "#\d+"/);
+        expect({ ...obfuscated, stdout: withoutPath(obfuscated.stdout) }).toMatchObject({
+          stdout: withoutPath(plain.stdout),
+          stderr: plain.stderr,
+          exitCode: 0,
+        });
       }),
     buildLimit,
   );

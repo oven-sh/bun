@@ -171,6 +171,11 @@ impl CommonJsNames {
         entries.is_some_and(|entries| entries.exports_ordinary_object)
     }
 
+    pub(in crate::modules) fn exports_ignore_this(&self, module: ModuleRef) -> bool {
+        let entries = self.entries_of(module);
+        entries.is_some_and(|entries| entries.exports_ignore_this)
+    }
+
     pub(in crate::modules) fn exports_function(&self, module: ModuleRef) -> bool {
         let entries = self.entries_of(module);
         entries.is_some_and(|entries| entries.exports_function)
@@ -518,6 +523,7 @@ mod tests {
             is_replaced_late: false,
             exports_ordinary_object: true,
             exports_function: false,
+            exports_ignore_this: false,
             marker: Some(KnownMarker::Absent),
             names,
         }

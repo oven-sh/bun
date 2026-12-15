@@ -377,6 +377,10 @@ fn exports_stored_by_calls_of_a_function_that_stores_its_second_argument_under_i
         "function put(id, v) { return exports[id] = 1; } put('f', function f() {});",
         "var other = {}; function put(id, v) { return other[id] = v; } put('f', function f() {});",
         "function put(id, v) { id = 'g'; return exports[id] = v; } put('f', function f() {});",
+        "function put({ id }, v) { return exports[id] = v; } put('f', function f() {});",
+        "function put([id], v) { return exports[id] = v; } put('f', function f() {});",
+        "function put(id, { v }) { return exports[id] = v; } put('f', function f() {});",
+        "const put = ({ id } = {}, ...v) => exports[id] = v; put('f', function f() {});",
         "function make(o, next) { return function (id, v) { return o[id] = next ? next(id, v) : v; }; } \
          var a = make({}, function (id, v) { return b(id, v); }); var b = make({}, a); b('f', function f() {});",
     ];

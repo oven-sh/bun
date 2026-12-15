@@ -672,7 +672,7 @@ class Arm64(Exact, brotli_enter.Arm64):
 
 
 def kernels():
-    for it in (brotli_enter.kernel(it, X64, Arm64) for it in ["x64", "arm64", "arm64/marked"]):
+    for it in (brotli_enter.kernel(it, X64, Arm64) for it in ["x64", "arm64"]):
         it.dead_paths += ["* broken*", "*_copy -> exit through ?_copy ?_overlap leave_appended_copy *"]
         it.has_dead_code = True
         yield it

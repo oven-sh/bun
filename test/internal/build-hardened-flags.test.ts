@@ -18,7 +18,6 @@ import {
 } from "../../scripts/build/flags.ts";
 import { cargoBuildInvocation } from "../../scripts/build/rust.ts";
 import type { DirectBuild } from "../../scripts/build/source.ts";
-import { unmarkedBranchTargets } from "../../scripts/build/verify-binary.ts";
 
 function mockToolchain(overrides: Partial<Toolchain> = {}): Toolchain {
   return {
@@ -192,88 +191,6 @@ test("only --hardened-malloc=on keeps kinds of memory apart, in every part at on
   expect(() => linuxConfig({ abi: "musl", hardenedMalloc: true }, String(dir))).toThrow(
     "hardenedMalloc=true requires os=linux and abi=gnu",
   );
-});
-
-test("on arm64 --hardened-malloc=on signs return addresses and marks branch targets, in every part at once", () => {
-  using dir = tempDir("build-hardened-flags-branches", {});
-  const ofCompiler = [
-    "-mbranch-protection=pac-ret+bti",
-    "-DENABLE_RETURN_ADDRESS_SIGNING=1",
-    "-DENABLE_BRANCH_TARGET_IDENTIFICATION=1",
-  ];
-  const ofRust = ["-Zbranch-protection=pac-ret,bti", "--cfg=bun_marks_branch_targets"];
-  const ofLink = [`-Wl,-T,${join(import.meta.dir, "../../src/unmarked-code.ld")}`, "-Wl,-z,force-bti"];
-  const on = linuxConfig({ arch: "aarch64", hardened: true, hardenedMalloc: true }, String(dir));
-  const flags = everyFlagOf(on);
-  for (const list of [flags.c, flags.cxx, flags.dependencyC, flags.dependencyCxx])
-    expect(list).toEqual(expect.arrayContaining(ofCompiler));
-  expect(flags.rust).toEqual(expect.arrayContaining(ofRust));
-  expect(flags.link).toEqual(expect.arrayContaining(ofLink));
-  expect(binaryExpectations(on).addressesThatNothingBranchesTo).toBeArray();
-
-  for (const partial of [{ arch: "aarch64" }, { hardened: true, hardenedMalloc: true }] as PartialConfig[]) {
-    const off = linuxConfig(partial, String(dir));
-    const all = Object.values(everyFlagOf(off)).flat();
-    for (const flag of [...ofCompiler, ...ofRust, ...ofLink]) expect(all).not.toContain(flag);
-    expect(binaryExpectations(off).addressesThatNothingBranchesTo).toBeUndefined();
-  }
-});
-
-test("the check of the link finds each address of code that is taken and holds no mark", () => {
-  const [btiC, btiJ, paciasp, nop] = [0xd503245f, 0xd503249f, 0xd503233f, 0xd503201f];
-  const adr = (distance: number) => (0x10000000 | ((distance & 3) << 29) | (((distance >> 2) & 0x7ffff) << 5)) >>> 0;
-  const adrpOfThisPage = (register: number) => (0x90000000 | register) >>> 0;
-  const add = (register: number, offset: number) => (0x91000000 | (offset << 10) | (register << 5) | register) >>> 0;
-  const words = (...values: number[]) => Buffer.from(new Uint32Array(values).buffer);
-  const triples = (...values: number[][]) => Buffer.from(new BigUint64Array(values.flat().map(BigInt)).buffer);
-  const text = 0x10000;
-  const sections: [name: string, type: number, flags: number, address: number, bytes: Buffer][] = [
-    [".dynsym", 11, 2, 0x100, triples([0, text, 0], [0, text + 12, 0])],
-    [
-      ".rela.dyn",
-      4,
-      2,
-      0x200,
-      triples([0, 1027, text + 8], [0, 1027, text + 16], [0, 1027, 0x20000], [0, 257, text + 20]),
-    ],
-    [
-      ".text",
-      1,
-      6,
-      text,
-      words(
-        btiC,
-        btiJ,
-        paciasp,
-        nop,
-        nop,
-        nop,
-        nop,
-        nop,
-        adr(-28),
-        adr(-12),
-        adr(0),
-        adr(-13),
-        adrpOfThisPage(3),
-        nop,
-        add(4, 20),
-        add(3, 28),
-      ),
-    ],
-    [".text.unmarked", 1, 6, 0x20000, words(nop)],
-    [".plt", 1, 6, 0x20010, words(nop)],
-    [".text.unlikely", 1, 6, 0x20020, words(nop)],
-  ];
-  expect(
-    unmarkedBranchTargets(
-      sections.map(([name, type, flags, address, bytes]) => ({ name, type, flags, address, size: bytes.length })),
-      index => sections[index][4],
-    ),
-  ).toEqual({
-    taken: 7,
-    unmarked: [text + 12, text + 16, text + 24, text + 28],
-    unguardedSections: [".text.unlikely"],
-  });
 });
 
 test("only --require-mdwe=off lets a hardened build's executables start on a kernel without PR_SET_MDWE", () => {

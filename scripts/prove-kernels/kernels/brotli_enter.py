@@ -255,7 +255,7 @@ class Enter(Data):
         return self.has_written(s, s[self.end], spoilt=s[self.end]) | is_behind
 
     def name_places(self, image, code):
-        code.labels, self.starts, named, count = {}, {}, "start", 0
+        code.labels, named, count = {}, "start", 0
         for address, name in sorted((it[0], name) for name, it in image.symbols.items()):
             if code.start < address < code.end:
                 if name.startswith(".Lbrotli_"):
@@ -268,7 +268,7 @@ class Enter(Data):
                 while (it := self.isa.decode(image.read(address, 16), address)).text != self.guessed:
                     address = it.next
                 address = code.labels[f"{v}guessed{at}"] = it.next
-            start = self.starts[v] = code.labels.pop(v + "handlers")
+            start = code.labels.pop(v + "handlers")
             code.labels |= {f"{v}h{it}": start + it for it in self.handlers if start + it not in code.labels.values()}
 
     def kernel(self, name, image, code, **options):
@@ -280,7 +280,7 @@ class Enter(Data):
         )
         kernel.dead_paths = ["?_enter#1,?_many_literals -> exit *", "?_enter#0,?_after_literals -> exit *"]
         for v in VARIANTS:
-            starts = [self.starts[v] + it for it in self.handlers]
+            starts = [code.labels[v + "distance"] + it for it in self.handlers]
             kernel.jumps[v + "command"] = [name for name, address in code.labels.items() if address in starts]
         return kernel
 
@@ -372,22 +372,15 @@ class Arm64(Enter):
         yield Cut("ldrb w15, [x13]", self.has_word, forget=("x13",))
 
 
-EDITS = {
-    "": {},
-    "windows": {"!cfg!(windows)": "false"},
-    "marked": {"cfg!(bun_marks_branch_targets)": "true", "bun_marks_branch_targets =>": "all() =>"},
-}
-
-
-def image_for(arch, variant=""):
-    return rust_image(arch, [Probe(FILE, VALUES, SIZE_OF_FIELD, EDITS[variant])])
+def image_for(arch, is_windows=False):
+    return rust_image(arch, [Probe(FILE, VALUES, SIZE_OF_FIELD, {"!cfg!(windows)": str(not is_windows).lower()})])
 
 
 def kernel(name, X64=X64, Arm64=Arm64):
-    arch, _, variant = name.partition("/")
-    image = image_for(arch, variant)
+    arch, _, is_windows = name.partition("/")
+    image = image_for(arch, is_windows)
     if arch == "arm64":
-        targets = ["aarch64-" + it for it in {"": UNIXES, "windows": WINDOWS, "marked": []}[variant]]
+        targets = ["aarch64-" + it for it in (WINDOWS if is_windows else UNIXES)]
         return Arm64(image).kernel(name, image, *image.asm_blocks(f"{FILE}:enter"), targets=targets)
     code = image.function("brotli_decoder::enter", x64, [8])
     code.features = FEATURES
@@ -395,6 +388,6 @@ def kernel(name, X64=X64, Arm64=Arm64):
 
 
 def kernels():
-    yield from map(kernel, ["x64", "arm64", "arm64/windows", "arm64/marked"])
+    yield from map(kernel, ["x64", "arm64", "arm64/windows"])
     image = rust_image("x64", [Probe(FILE, {}, "#[inline(never)] pub fn instance() -> Frame { Frame::current() }")])
     yield Kernel("frame", x64, image, *image.asm_blocks(f"{FILE}:current"), [], [lambda s: {}], [], lambda s: {})

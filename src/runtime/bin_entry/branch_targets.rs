@@ -2,7 +2,6 @@
 //!
 //! The ELF note that asks the loader for this would cover src/unmarked-code.ld's section too, and glibc ignores a refusal.
 
-use bun_core::ZStr;
 use bun_sys::{CloseOnDrop, O};
 use core::ffi::{c_int, c_ulong};
 use core::ops::Range;
@@ -36,51 +35,24 @@ pub(super) fn guard_own_code() {
         }
         // SAFETY: the pages stay readable and executable.
         if unsafe { libc::mprotect(pages.start as *mut _, pages.len(), GUARDED) } != 0 {
-            let offset = header.p_offset as usize - in_page;
-            map_again(pages, offset, own.base_address, headers);
+            map_again(pages, header.p_offset as usize - in_page);
         }
     }
 }
 
 /// What a hardened compiled program starts inherits a filter that refuses mprotect() whatever has `PROT_EXEC`.
-/// In a sandbox that refuses this too, the code runs unguarded.
 #[cold]
-fn map_again(
-    pages: Range<usize>,
-    offset: usize,
-    base_address: usize,
-    headers: &[libc::Elf64_Phdr],
-) {
-    // SAFETY: the kernel puts a string that ends with a NUL there, and it lives as long as the process.
-    let started_as = unsafe { ZStr::from_c_ptr(libc::getauxval(libc::AT_EXECFN) as *const _) };
-    let Some(file) = [bun_core::zstr!("/proc/self/exe"), started_as]
-        .into_iter()
-        .filter_map(|path| bun_sys::open(path, O::RDONLY | O::CLOEXEC, 0).ok())
-        .map(CloseOnDrop::new)
-        .find(|file| is_this_executable(file, base_address, headers))
-    else {
+fn map_again(pages: Range<usize>, offset: usize) {
+    // SAFETY: the call takes and returns integers only.
+    let is_started_by_the_name_of_the_loader = unsafe { libc::getauxval(libc::AT_BASE) } == 0;
+    if is_started_by_the_name_of_the_loader {
+        return;
+    }
+    let path = bun_core::zstr!("/proc/self/exe");
+    let Ok(file) = bun_sys::open(path, O::RDONLY | O::CLOEXEC, 0).map(CloseOnDrop::new) else {
         return;
     };
     let (start, flags) = (pages.start as *mut u8, libc::MAP_PRIVATE | libc::MAP_FIXED);
     // SAFETY: the same bytes take the place of what is mapped there.
     let _ = unsafe { bun_sys::mmap(start, pages.len(), GUARDED, flags, file.fd(), offset as i64) };
-}
-
-/// By the notes, which hold the hash of the link. Where the loader was started by name, /proc/self/exe is the loader.
-fn is_this_executable(
-    file: &CloseOnDrop,
-    base_address: usize,
-    headers: &[libc::Elf64_Phdr],
-) -> bool {
-    headers
-        .iter()
-        .filter(|it| matches!(it.p_type, libc::PT_PHDR | libc::PT_NOTE))
-        .all(|it| {
-            let start = (base_address + it.p_vaddr as usize) as *const u8;
-            // SAFETY: both kinds lie in a segment that is loaded, readable and never written.
-            let loaded = unsafe { core::slice::from_raw_parts(start, it.p_filesz as usize) };
-            let mut stored = vec![0; loaded.len()];
-            bun_sys::pread(file.fd(), &mut stored, it.p_offset as i64)
-                .is_ok_and(|length| stored[..length] == *loaded)
-        })
 }

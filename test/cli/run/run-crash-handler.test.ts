@@ -16,6 +16,7 @@ import {
 import { readFileSync, rmSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import path from "path";
+import { hasHardenedMalloc } from "../../aot/hardened-malloc";
 import { without } from "../../aot/harness/capabilities";
 import { withoutCoreDump } from "../../aot/harness/commands";
 import { unsupported } from "../../aot/harness/compiler";
@@ -137,6 +138,38 @@ console.log(descend(process.argv.length + 9));
     expect(stderr).toMatch(/ x30=code\+0x\w+ sp=stack\+0x0 pc=code\+0x\w+$/m);
   });
 });
+
+// The program calls a return. No mark stands on one, and it does nothing else.
+const hasBranchTargetIdentification = isLinux && isArm64 && /\bbti\b/.test(readFileSync("/proc/cpuinfo", "utf8"));
+test.if(hasBranchTargetIdentification && hasHardenedMalloc && !without("hardened build"))(
+  "a call through a register to what is not marked as a target ends the program",
+  async () => {
+    using dir = tempDir("marked-branch-targets", {
+      "app.ts": `import { CFunction, toArrayBuffer } from "bun:ffi";
+import { readFileSync } from "node:fs";
+
+const [where, under] = process.argv.slice(2);
+if (under) process.exit(Bun.spawnSync([process.execPath, where]).signalCode === "SIGILL" ? 132 : 0);
+const code = readFileSync("/proc/self/maps", "utf8")
+  .split("\\n")
+  .filter(line => / ..x. /.test(line) && line.endsWith(process.execPath))
+  .map(line => line.split(/[- ]/).map(digits => parseInt(digits, 16)))
+  .sort((a, b) => a[4] - b[4]);
+const [start, end] = code.at(where === "runtime" ? 0 : -1)!;
+const words = new Uint32Array(toArrayBuffer(start as never, 0, end - start));
+CFunction({ ptr: (start + 4 * words.indexOf(0xd65f03c0)) as never, returns: "void", args: [] })();
+`,
+    });
+    const built = await run([bunExe(), "build", "--compile", "--aot", "app.ts", "--outfile", "app"], String(dir));
+    expect(built).toMatchObject({ stderr: expect.not.stringMatching(/^error\b/m), exitCode: 0 });
+    for (const args of [["runtime"], ["compiled"], ["runtime", "in a child"], ["compiled", "in a child"]]) {
+      const cmd = withoutCoreDump([path.join(String(dir), "app"), ...args]);
+      const { exitCode } = await run(cmd, String(dir), noReportEnv, 20_000);
+      expect({ args, exitCode }).toEqual({ args, exitCode: 128 + osConstants.signals.SIGILL });
+    }
+  },
+  60_000,
+);
 
 // `crash()` resets fatal-signal dispositions to SIG_DFL before re-raising so
 // that JS-registered listeners (`process.on("SIGABRT")` etc., installed by

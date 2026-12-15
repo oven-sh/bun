@@ -959,8 +959,6 @@ function getTestBunStep(platform: Platform, options: PipelineOptions, testOption
       // The build, which test/aot/the-build-under-test-is-the-one-its-step-names.test.ts asks the Bun about. Whether the
       // build behind `buildId` is a canary is not known here.
       ...(profile ? { EXPECTED_PLATFORM_PROFILE: profile } : {}),
-      // test/aot/run-parallel.ts: a hardened Bun refuses a file that holds a program alone.
-      ...(profile === "hardened-malloc" ? { AOT_REAL_EXECUTABLES: "1" } : {}),
       ...(options.canary && !buildId ? { EXPECTED_PLATFORM_CANARY: "1" } : {}),
     },
     command:
@@ -1679,7 +1677,7 @@ function getPlatformsOfBuild({ buildPlatforms = [], testPlatforms = [], changedF
     distro: "ubuntu",
     release: "25.04",
     tier: "latest",
-    // This only picks the number of shards and the kind of machine.
+    // None of test/aot runs here: this only picks the number of shards and the kind of machine.
     shardsForPartOfAot: 12,
     excludeTests: [
       // Most of these run compiled code out of a file of its own, which a hardened Bun refuses.
@@ -1704,38 +1702,9 @@ function getPlatformsOfBuild({ buildPlatforms = [], testPlatforms = [], changedF
       "bundler/compile-trim-runtime-texts.test.ts",
     ],
   };
-  // Only arm64 guards the code of a compiled program, and only running it shows a branch target without its mark.
-  const withCompiledPrograms: Platform = {
-    ...everythingElse,
-    arch: "aarch64",
-    shardsForPartOfAot: 36,
-    excludeTests: [
-      ...everythingElse.excludeTests!.filter(test => test !== "aot/"),
-      // --aot-allow-code-from-disk, and workers of text.
-      "code-from-disk",
-      "code-may-come-from-disk",
-      "aot/parallel/closed-world/file-from-disk-",
-      "aot/parallel/closed-world/worker-from-text-",
-      "aot/parallel/disk-copy-of-compiled-file/",
-      "aot/parallel/module-loaders/file-on-disk-",
-      "aot/parallel/texts-evaluated-in-turn/caches-of-sites-change-modes",
-      "aot/parallel/texts-evaluated-in-turn/constructors-of-one-executable",
-      "aot/parallel/the-library-keeps-its-guarded-forms/a-server-of-node-http-",
-      "aot/parallel/workers-started-from-urls/absent-file-beside-disk/",
-      "aot/parallel/workers-started-from-urls/unknown-url-from-disk/",
-      "aot/parallel/workers/how-a-worker-of-text-fails",
-      "aot/trimmed-is-whole/programs-1.",
-      "aot/trimmed-is-whole/programs-2.",
-      // BUN_BE_BUN
-      "aot/parallel/what-hangs-on-an-option-a-text-or-a-store/a-handler-",
-      "aot/parallel/what-hangs-on-an-option-a-text-or-a-store/a-listener-laid-through-an-object-that-holds-process",
-      // It fills a heap of 64 MB.
-      "aot/parallel/allocations-near-a-full-heap/numbers-in-frames-are-no-references",
-    ],
-  };
   return {
     buildPlatforms: buildPlatforms.flatMap(onBoth),
-    testPlatforms: [...testPlatforms.flatMap(onBoth), everythingElse, withCompiledPrograms],
+    testPlatforms: [...testPlatforms, everythingElse].flatMap(onBoth),
   };
 }
 
@@ -1961,29 +1930,6 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
           );
         }),
       );
-      const guarded = relevantTestPlatforms.find(
-        ({ profile, arch, distro }) => profile === "hardened-malloc" && arch === "aarch64" && distro === "ubuntu",
-      );
-      if (guarded) {
-        steps.push({
-          key: "cost-of-branch-targets",
-          label: "cost of branch targets",
-          depends_on: getImageDependsOn(guarded, baking),
-          agents: getTestAgent(guarded),
-          soft_fail: true,
-          timeout_in_minutes: 60,
-          command: "node .buildkite/cost-of-branch-targets.mjs",
-        });
-        steps.push({
-          key: "jstests-in-guarded-code",
-          label: "JSTests in guarded code",
-          depends_on: getImageDependsOn(guarded, baking),
-          agents: getEc2Agent(guarded, { instanceType: "r8g.8xlarge" }),
-          soft_fail: true,
-          timeout_in_minutes: 60,
-          command: ".buildkite/jstests-in-guarded-code.sh",
-        });
-      }
       if (!testFiles?.length) {
         const step = getCargoTestStep(buildId);
         steps.push(

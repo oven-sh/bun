@@ -16,9 +16,6 @@
 .rept (\start-(.-\V\()handlers))/4
     brk #0
 .endr
-.if {marks}
-    hint #36 // BTI j
-.endif
 .endm
 
 // Leaves 56 bits or more, and all 64 are from the input.
@@ -171,7 +168,6 @@
 
     align 5
 \V\()handlers:
-    handler \V, 0
 \V\()distance:
     and w15, w12, #0xFF
     cmp w15, #29

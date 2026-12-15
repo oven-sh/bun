@@ -2255,7 +2255,6 @@ export const webkit: Dependency = {
       const symbols = [
         ...(cfg.guardedPages ? ["JSC__AOT__mapsGuardedPages"] : []),
         ...(!cfg.executeOnlyStart ? ["JSC__AOT__startsOnlyWhereItsFileCanBeRead"] : []),
-        ...(protectsBranches(cfg) ? ["JSC__AOT__marksBranchTargets"] : []),
       ];
       const requireDefined = symbols.length > 0 ? { lib: wkLib(cfg, "JavaScriptCore"), symbols } : undefined;
       return { libs, includes, files, ...(requireDefined && { requireDefined }) };

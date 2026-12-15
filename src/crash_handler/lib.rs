@@ -583,8 +583,6 @@ mod draft {
 
         SegmentationFault(usize),
         IllegalInstruction(usize),
-        /// Linux on ARM64. In guarded pages (`PROT_BTI`) that is any instruction that is not marked as a target.
-        IllegalTargetOfIndirectBranch(usize),
 
         /// Posix-only
         BusError(usize),
@@ -615,8 +613,7 @@ mod draft {
         fn terminal_signal(&self) -> c_int {
             match self {
                 CrashReason::SegmentationFault(_) => libc::SIGSEGV,
-                CrashReason::IllegalInstruction(_)
-                | CrashReason::IllegalTargetOfIndirectBranch(_) => libc::SIGILL,
+                CrashReason::IllegalInstruction(_) => libc::SIGILL,
                 CrashReason::BusError(_) => libc::SIGBUS,
                 CrashReason::FloatingPointError(_) => libc::SIGFPE,
                 CrashReason::Trap(_) => libc::SIGTRAP,
@@ -642,11 +639,6 @@ mod draft {
                 CrashReason::IllegalInstruction(addr) => {
                     write!(writer, "Illegal instruction at address 0x{:X}", addr)
                 }
-                CrashReason::IllegalTargetOfIndirectBranch(addr) => write!(
-                    writer,
-                    "Illegal instruction at address 0x{:X}, the target of an indirect branch",
-                    addr
-                ),
                 CrashReason::BusError(addr) => write!(writer, "Bus error at address 0x{:X}", addr),
                 CrashReason::FloatingPointError(addr) => {
                     write!(writer, "Floating point error at address 0x{:X}", addr)
@@ -1542,16 +1534,6 @@ mod draft {
             self.0
         }
 
-        fn is_behind_indirect_branch(self) -> bool {
-            cfg_select! {
-                all(target_os = "linux", target_arch = "aarch64") => {
-                    const PSTATE_BTYPE: u64 = 3 << 10;
-                    self.mcontext().pstate & PSTATE_BTYPE != 0
-                }
-                _ => false,
-            }
-        }
-
         /// Seeds the frame-pointer walk from the faulting frame.
         fn pc_fp_sp(self) -> (usize, usize, usize) {
             let mc = self.mcontext();
@@ -1650,9 +1632,6 @@ mod draft {
         crash_handler(
             match sig {
                 libc::SIGSEGV => CrashReason::SegmentationFault(addr),
-                libc::SIGILL if context.is_some_and(SignalContext::is_behind_indirect_branch) => {
-                    CrashReason::IllegalTargetOfIndirectBranch(addr)
-                }
                 libc::SIGILL => CrashReason::IllegalInstruction(addr),
                 libc::SIGBUS => CrashReason::BusError(addr),
                 libc::SIGFPE => CrashReason::FloatingPointError(addr),
@@ -2850,8 +2829,7 @@ mod draft {
                 writer.write_byte(b'2')?;
                 write_u64_as_two_vlqs(writer, addr)?;
             }
-            CrashReason::IllegalInstruction(addr)
-            | CrashReason::IllegalTargetOfIndirectBranch(addr) => {
+            CrashReason::IllegalInstruction(addr) => {
                 writer.write_byte(b'3')?;
                 write_u64_as_two_vlqs(writer, addr)?;
             }

@@ -1,4 +1,4 @@
-/* The sysroot's objects were compiled without -mbranch-protection. */
+/* What has no marks on its branch targets: the sysroot's objects, and the assembly of the Brotli decoder. */
 SECTIONS {
   HIDDEN(startOfMarkedCode = ADDR(.text));
   .text.unmarked : ALIGN(CONSTANT(MAXPAGESIZE)) {
@@ -15,6 +15,7 @@ SECTIONS {
     *libgcc_eh.a:* (.text .text.*)
     *libatomic.a:* (.text .text.*)
     *libclang_rt.*.a:* (.text .text.*)
+    *(.text.*brotli_decoder5enter*)
   }
   .init : { KEEP(*(SORT_NONE(.init))) }
   .fini : { KEEP(*(SORT_NONE(.fini))) }

@@ -1177,7 +1177,6 @@ impl<'a> Machine<'a> {
 const HANDLERS: [u16; 14] = {
     let sizes = cfg_select! {
         target_arch = "x86_64" => [256, 128, 192, 288, 352, 448, 64, 96, 160, 256, 320, 416, 32],
-        bun_marks_branch_targets => [224, 96, 128, 192, 256, 320, 64, 64, 96, 160, 224, 256, 32],
         _ => [192, 96, 128, 192, 256, 288, 32, 32, 96, 160, 224, 256, 16],
     };
     let (mut starts, mut i) = ([0; _], 0);
@@ -1266,7 +1265,6 @@ unsafe fn enter(machine: &mut Machine<'_>) -> u32 {
                 last_bytes copy_length value context_parts literal_trees
             ],
             aligns = const !cfg!(windows) as u8,
-            marks = const cfg!(bun_marks_branch_targets) as u8,
             in("x0") &raw mut *machine,
             out("x15") exit,
             out("x1") _, out("x2") _, out("x3") _, out("x4") _, out("x5") _, out("x6") _, out("x7") _,

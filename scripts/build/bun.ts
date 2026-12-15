@@ -22,8 +22,8 @@ import { allDeps, engineDeps } from "./deps/index.ts";
 import { lolhtml } from "./deps/lolhtml.ts";
 import { rustArgon2 } from "./deps/rust-argon2.ts";
 import { jscPrograms, webkitEngineSources } from "./deps/webkit.ts";
-import { asPartOf, emitEngineCache, type EngineOutput, type EnginePart } from "./engine-cache.ts";
 import { generateDepVersionsHeader, generateWebKitVersionSource } from "./depVersionsHeader.ts";
+import { asPartOf, emitEngineCache, type EngineOutput, type EnginePart } from "./engine-cache.ts";
 import { assert } from "./error.ts";
 import {
   bunIncludes,

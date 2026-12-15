@@ -1682,8 +1682,9 @@ pub(crate) mod __gated_printer {
         /// For the anonymous function or class that is printed next. See `keep_names.rs`.
         pub(crate) name_to_keep: Option<&'a [u8]>,
         pub(crate) shadows_naming_global: bool,
-        /// In the parameters or the body of a function of the source. The wrapper of a module has no location.
+        /// In the parameters or the body of a function of the source. The wrapper of a module has no location and no name.
         pub(crate) is_in_function: bool,
+        pub(crate) is_in_class: bool,
         /// In a default value of a destructuring pattern, which libraries parse in `fn.toString()`.
         pub(crate) is_in_pattern: bool,
 
@@ -2570,7 +2571,7 @@ pub(crate) mod __gated_printer {
 
         pub(crate) fn print_func(&mut self, func: &G::Fn) {
             let was_in_function = self.is_in_function;
-            self.is_in_function |= !func.body.loc.is_empty();
+            self.is_in_function |= !func.body.loc.is_empty() || func.name.is_some();
             self.print_fn_args(
                 Some(func.open_parens_loc),
                 slice_of(func.args),
@@ -2587,6 +2588,7 @@ pub(crate) mod __gated_printer {
             } else {
                 None
             };
+            let was_in_class = core::mem::replace(&mut self.is_in_class, true);
             if let Some(extends) = &class.extends {
                 self.print(b" extends");
                 self.print_space();
@@ -2633,6 +2635,15 @@ pub(crate) mod __gated_printer {
                 self.add_source_mapping(class.close_brace_loc);
             }
             self.print(b"}");
+            self.is_in_class = was_in_class;
+        }
+
+        fn print_class_declaration(&mut self, class: &G::Class) {
+            self.print_class(class);
+            self.print_newline();
+            if self.keeps_names() {
+                self.print_name_after_class(class);
+            }
         }
 
         pub(crate) fn best_quote_char_for_e_string(
@@ -4186,6 +4197,9 @@ pub(crate) mod __gated_printer {
                     }
                 }
                 ExprData::EClass(e) => {
+                    if self.keeps_names() && self.keep_expr_symbol_name(expr, level, flags) {
+                        return;
+                    }
                     let n = self.writer.written();
                     let wrap = self.stmt_start == n || self.export_default_start == n;
                     if wrap {
@@ -5732,7 +5746,7 @@ pub(crate) mod __gated_printer {
                     let name_str = self.name_for_symbol(name_ref);
                     self.add_source_mapping_for_name(name_loc, name_str, name_ref);
                     self.print_identifier(name_str);
-                    self.print_class(&s.class);
+                    self.print_class_declaration(&s.class);
 
                     if s.is_export {
                         if let Some(mi) = self.module_info() {
@@ -5740,8 +5754,6 @@ pub(crate) mod __gated_printer {
                             mi.add_export_info_local(name_id, name_id);
                         }
                     }
-
-                    self.print_newline();
                 }
                 StmtData::SEmpty(_) => {
                     if prev_stmt_tag == StmtTag::SEmpty && self.options.indent.count == 0 {
@@ -5842,7 +5854,7 @@ pub(crate) mod __gated_printer {
                                         self.print(b"class");
                                     }
 
-                                    self.print_class(&class.class);
+                                    self.print_class_declaration(&class.class);
 
                                     if let Some(mi) = self.module_info() {
                                         let local_name = match class_name {
@@ -5854,8 +5866,6 @@ pub(crate) mod __gated_printer {
                                         let default_id = mi.str(b"default");
                                         mi.add_export_info_local(default_id, local_name);
                                     }
-
-                                    self.print_newline();
                                 }
                                 _ => Output::panic(format_args!(
                                     "Internal error: unexpected export default stmt data"
@@ -7179,6 +7189,7 @@ pub(crate) mod __gated_printer {
                 name_to_keep: None,
                 shadows_naming_global: false,
                 is_in_function: false,
+                is_in_class: false,
                 is_in_pattern: false,
                 was_lazy_export: false,
                 module_info: None,
@@ -7903,6 +7914,9 @@ pub fn print_ast<'a>(
         top_level_symbols.sort_by_number(rename::StableSymbolCount::order);
 
         minify_renamer.allocate_top_level_symbol_slots(&symbols, &top_level_symbols)?;
+        if opts.keep_names {
+            minify_renamer.keep_names(&symbols, &mut core::iter::once(module_scope));
+        }
         // `None` if the JS parser did not build `tree`: an empty file, a data loader.
         let char_freq = tree.char_freq.as_deref().copied().unwrap_or_default();
         minify_renamer.assign_names_by_frequency(&char_freq.compile());

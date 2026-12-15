@@ -2,8 +2,10 @@
 //!
 //! esbuild has the parser add a call of its `__name` helper to everything. That breaks a function whose
 //! text leaves the bundle: through `toString()`, or as one of Bun's builtins, which use this option.
+//! So here no function or class calls a helper that is declared outside of it.
 
 use crate::__gated_printer::Printer;
+use crate::renamer::{MinifyRenamer, Renamer, SymbolSlot};
 use crate::{ExprFlag, ExprFlagSet, WriterTrait};
 use bun_ast::b::B;
 use bun_ast::op::Level;
@@ -13,6 +15,134 @@ use bun_ast::{
 };
 
 pub(crate) const NAMING_GLOBALS: [&[u8]; 2] = [b"Object", b"Reflect"];
+
+/// Does not throw. See `print_function_name`.
+const HELPER: &[u8] = br#"(f,value)=>(Reflect.defineProperty(Object(f),"name",{value}),f)"#;
+const HELPER_DECLARATION_LEN: usize = "var n=;".len() + HELPER.len();
+const HELPER_CALL_LEN: usize = r#"n(ab,"");"#.len();
+const INLINE_CALL_LEN: usize = r#"Object.defineProperty(ab,"name",{value:""});"#.len();
+const MINIFIED_NAME_LEN: usize = "ab".len();
+
+/// A script can declare them, and a module cannot.
+const SCRIPT_ONLY_NAMES: [&[u8]; 3] = [b"arguments", b"await", b"eval"];
+
+fn is_helper_shorter(calls: usize) -> bool {
+    HELPER_DECLARATION_LEN + calls * HELPER_CALL_LEN < calls * INLINE_CALL_LEN
+}
+
+fn gives_name(symbol: &symbol::Symbol) -> bool {
+    symbol.kind.is_function() || symbol.kind == symbol::Kind::Class || symbol.names_its_value()
+}
+
+/// The function declarations of a scope share one helper. The minifier needs the shortest names for itself.
+fn is_better_unrenamed(symbol: &symbol::Symbol, functions_in_scope: usize) -> bool {
+    let len = symbol.original_name.len();
+    let sharers = match symbol.kind {
+        kind if kind.is_function() => functions_in_scope,
+        symbol::Kind::Class => 1,
+        // The only way to name a default value in a pattern. See `maybe_print_default_binding_value`.
+        _ => return len >= MINIFIED_NAME_LEN,
+    };
+    len > MINIFIED_NAME_LEN
+        && (symbol.use_count_estimate as usize + 1) * (len - MINIFIED_NAME_LEN)
+            <= len + HELPER_CALL_LEN + HELPER_DECLARATION_LEN / sharers
+}
+
+pub(crate) struct KeptNames {
+    unrenamed: bun_collections::HashMap<Ref, ()>,
+    pub(crate) helper_slot: usize,
+    pub(crate) has_top_level_helper: bool,
+}
+
+impl KeptNames {
+    pub(crate) fn is_unrenamed(&self, ref_: Ref, symbol: &symbol::Symbol) -> bool {
+        gives_name(symbol) && self.unrenamed.contains_key(&ref_)
+    }
+}
+
+impl MinifyRenamer {
+    /// Picks the locals that are not renamed, and adds a slot for the helper that names the rest.
+    /// Top-level names are all minified, because they can clash with a banner or with a global.
+    #[cold]
+    pub fn keep_names<'s>(
+        &mut self,
+        symbols: &symbol::Map,
+        files: &mut dyn Iterator<Item = &'s Scope>,
+    ) {
+        let mut unrenamed = bun_collections::HashMap::<Ref, ()>::default();
+        let mut names = Vec::new();
+        let (mut top_level_calls, mut local_calls) = (0, 0);
+        let mut enclosing: Vec<&Scope> = Vec::new();
+        let mut pending: Vec<(&Scope, usize)> = files.map(|file| (file, 0)).collect();
+        while let Some((scope, depth)) = pending.pop() {
+            enclosing.truncate(depth);
+            let candidates: Vec<(Ref, &symbol::Symbol)> = (scope.members.values())
+                .filter_map(|it| Some((it.ref_, symbols.get_const(it.ref_)?)))
+                .filter(|(_, symbol)| gives_name(symbol) && !symbol.has_link())
+                .collect();
+            let functions = (candidates.iter())
+                .filter(|(_, symbol)| symbol.kind.is_function())
+                .count();
+            for (ref_, symbol) in candidates {
+                let name = symbol.original_name;
+                // Lowered code can refer to a symbol that the source shadows.
+                let is_taken_in = |scope: &&Scope| {
+                    (scope.members.get(name))
+                        .is_some_and(|it| unrenamed.contains_key(&symbols.follow(it.ref_)))
+                };
+                if enclosing.is_empty() {
+                    top_level_calls +=
+                        usize::from(self.top_level_symbol_to_slot.contains_key(&ref_));
+                } else if symbol.nested_scope_slot().is_some()
+                    && is_better_unrenamed(symbol, functions)
+                    && name != PLUGIN_FRAME
+                    && !SCRIPT_ONLY_NAMES.contains(&name)
+                    && !self.reserved_names.contains_key(name)
+                    && !enclosing.iter().any(is_taken_in)
+                {
+                    unrenamed.insert(ref_, ());
+                    names.push(name);
+                } else {
+                    local_calls += 1;
+                }
+            }
+            enclosing.push(scope);
+            pending.extend(scope.children().map(|child| (child, depth + 1)));
+        }
+        for name in names {
+            self.reserved_names.put(name, 1);
+        }
+
+        let slots = &mut self.slots[symbol::SlotNamespace::Default];
+        self.kept_names = Some(KeptNames {
+            unrenamed,
+            helper_slot: slots.len(),
+            has_top_level_helper: is_helper_shorter(top_level_calls),
+        });
+        slots.push(SymbolSlot {
+            count: (top_level_calls + local_calls) as u32,
+            ..Default::default()
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct NameHelper<'a> {
+    pub(crate) name: &'a [u8],
+    pub(crate) is_at_top_level: bool,
+}
+
+impl NameHelper<'_> {
+    fn declaration(self) -> Vec<u8> {
+        [b"var ", self.name, b"=", HELPER, b";"].concat()
+    }
+}
+
+/// The line that has to come before the code of an output file.
+pub fn top_level_helper(renamer: Renamer) -> Option<Box<[u8]>> {
+    let helper = renamer.name_helper().filter(|it| it.is_at_top_level)?;
+    Some([helper.declaration().as_slice(), b"\n"].concat().into())
+}
 
 fn declared_naming_globals<'s, 'a>(
     scope: &Scope,
@@ -54,7 +184,9 @@ pub fn may_capture_naming_global(
     false
 }
 
-/// fastify-plugin searches the stack with this pattern. It throws if `plugin` was called
+const PLUGIN_FRAME: &[u8] = b"plugin";
+
+/// Code that searches the stack with this pattern throws if `plugin` was called
 /// from a file without an extension, such as an executable.
 pub fn searches_for_plugin_frame(source: &[u8]) -> bool {
     bun_core::strings::contains(source, br"(?:.*\.)?plugin\s")
@@ -75,7 +207,7 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
         Some(symbol.original_name)
             .filter(|&name| name != self.name_for_symbol(ref_))
             .filter(|&name| {
-                name != b"plugin" || !self.options.hides_plugin_frames.is_some_and(|it| it())
+                name != PLUGIN_FRAME || !self.options.hides_plugin_frames.is_some_and(|it| it())
             })
     }
 
@@ -115,21 +247,39 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
         self.print(global);
     }
 
-    fn print_name_call(
-        &mut self,
-        global: &[u8],
-        name: &[u8],
-        print_target: impl FnOnce(&mut Self),
-    ) {
-        self.print_global(global);
-        self.print(b".defineProperty(");
-        print_target(self);
-        self.print_whitespacer(ws!(b", \"name\", { value: "));
-        self.print_string_literal_utf8(name, false);
-        self.print_whitespacer(ws!(b" })"));
+    fn name_helper(&self) -> Option<NameHelper<'a>> {
+        (self.renamer.name_helper()).filter(|_| !self.shadows_naming_global)
     }
 
-    /// Prints the function or arrow `expr` inside a call that names it. Returns false if it needs none.
+    fn helper_in_reach(&self) -> Option<NameHelper<'a>> {
+        (self.name_helper())
+            .filter(|it| it.is_at_top_level && !self.is_in_function && !self.is_in_class)
+    }
+
+    fn print_name_call(
+        &mut self,
+        helper: Option<NameHelper>,
+        global: &[u8],
+        name: &[u8],
+        print_target: &dyn Fn(&mut Self),
+    ) {
+        let (before_name, after_name) = if let Some(helper) = helper {
+            self.print_space_before_identifier();
+            self.print(helper.name);
+            (ws!(b", "), ws!(b")"))
+        } else {
+            self.print_global(global);
+            self.print(b".defineProperty");
+            (ws!(b", \"name\", { value: "), ws!(b" })"))
+        };
+        self.print(b"(");
+        print_target(self);
+        self.print_whitespacer(before_name);
+        self.print_string_literal_utf8(name, false);
+        self.print_whitespacer(after_name);
+    }
+
+    /// Prints the function or class `expr` inside a call that names it. Returns false if it needs none.
     #[cold]
     pub(crate) fn keep_expr_symbol_name(
         &mut self,
@@ -140,7 +290,12 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
         if flags.contains(ExprFlag::DidKeepName) {
             return false;
         }
-        let own_name = expr.data.e_function().and_then(|e| e.func.name);
+        let own_name = match expr.data {
+            ExprData::EFunction(e) => e.func.name,
+            ExprData::EClass(e) if self.is_named_from_inside(&e) => return false,
+            ExprData::EClass(e) => e.class_name,
+            _ => None,
+        };
         let Some(name) = self
             .name_to_keep
             .take()
@@ -154,7 +309,7 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
             self.print(b"(");
         }
         self.print_pure();
-        self.print_name_call(b"Object", name, |p| {
+        self.print_name_call(self.helper_in_reach(), b"Object", name, &|p| {
             p.print_expr(expr, Level::Comma, ExprFlag::DidKeepName.into());
         });
         if wrap {
@@ -163,8 +318,30 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
         true
     }
 
+    /// A static member can read or replace the name before the class is complete.
+    fn is_named_from_inside(&self, class: &G::Class) -> bool {
+        self.helper_in_reach().is_none()
+            || class.properties.iter().any(|it| {
+                it.kind == G::PropertyKind::ClassStaticBlock
+                    || it.flags.contains(flags::Property::IsStatic)
+            })
+    }
+
+    #[cold]
+    pub(crate) fn print_name_after_class(&mut self, class: &G::Class) {
+        if !self.is_named_from_inside(class)
+            && let Some(own_name) = class.class_name
+            && let Some(name) = self.lost_name(own_name.ref_)
+        {
+            self.print_name_statement(self.helper_in_reach(), own_name.ref_, name);
+        }
+    }
+
     #[cold]
     pub(crate) fn class_name_to_keep(&mut self, class: &G::Class) -> Option<&'a [u8]> {
+        if !self.is_named_from_inside(class) {
+            return None;
+        }
         let name = (self.name_to_keep.take()).or_else(|| self.lost_name(class.class_name?.ref_))?;
 
         // A static method or accessor is defined before the first static block runs.
@@ -196,7 +373,7 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
                 b".getOwnPropertyDescriptor(this, \"name\").writable === false && "
             ));
         }
-        self.print_name_call(b"Object", name, |p| p.print(b"this"));
+        self.print_name_call(None, b"Object", name, &|p| p.print(b"this"));
         self.print_whitespacer(ws!(b" }"));
         self.print_newline();
     }
@@ -238,6 +415,9 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
         // The renamer reserves them, but here an export keeps its name.
         self.shadows_naming_global =
             declared_naming_globals(&tree.module_scope, self.symbols()).count() > 0;
+        if let Some(helper) = self.helper_in_reach() {
+            self.print_helper(helper);
+        }
         self.print_function_names_of_parts(&tree.parts);
     }
 
@@ -257,7 +437,7 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
     pub(crate) fn print_function_names_of_cases(&mut self, cases: &[Case]) {
         for stmt in cases.iter().flat_map(|case| case.body.iter()) {
             if let Some((ref_, name)) = self.renamed_function(*stmt) {
-                self.print_function_name(ref_, name);
+                self.print_function_name(self.helper_in_reach(), ref_, name);
                 self.print_whitespacer(ws!(b", "));
             }
         }
@@ -265,15 +445,33 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
 
     #[cold]
     pub(crate) fn print_function_names(&mut self, stmts: &[Stmt]) {
-        for stmt in stmts {
-            if let Some((ref_, name)) = self.renamed_function(*stmt) {
-                self.print_semicolon_if_needed();
-                self.print_newline_past_line_limit();
-                self.print_indent();
-                self.print_function_name(ref_, name);
-                self.print_semicolon_after_statement();
-            }
+        let functions: Vec<_> = (stmts.iter())
+            .filter_map(|stmt| self.renamed_function(*stmt))
+            .collect();
+        let own_helper = (self.name_helper())
+            .filter(|_| self.is_in_function && is_helper_shorter(functions.len()));
+        if let Some(helper) = own_helper {
+            self.print_helper(helper);
         }
+        let helper = own_helper.or_else(|| self.helper_in_reach());
+        for (ref_, name) in functions {
+            self.print_name_statement(helper, ref_, name);
+        }
+    }
+
+    fn print_helper(&mut self, helper: NameHelper) {
+        self.print_semicolon_if_needed();
+        self.print_indent();
+        self.print(helper.declaration().as_slice());
+        self.print_newline();
+    }
+
+    fn print_name_statement(&mut self, helper: Option<NameHelper>, ref_: Ref, name: &[u8]) {
+        self.print_semicolon_if_needed();
+        self.print_newline_past_line_limit();
+        self.print_indent();
+        self.print_function_name(helper, ref_, name);
+        self.print_semicolon_after_statement();
     }
 
     fn renamed_function(&self, mut stmt: Stmt) -> Option<(Ref, &'a [u8])> {
@@ -290,10 +488,10 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
     }
 
     /// Does not throw: in an import cycle, another output file can freeze or replace the function first.
-    fn print_function_name(&mut self, ref_: Ref, name: &[u8]) {
-        self.print_name_call(b"Reflect", name, |p| {
+    fn print_function_name(&mut self, helper: Option<NameHelper>, ref_: Ref, name: &[u8]) {
+        self.print_name_call(helper, b"Reflect", name, &|p| {
             let symbol = p.symbols().get_const(p.symbols().follow(ref_));
-            if symbol.is_some_and(|it| it.has_been_assigned_to()) {
+            if helper.is_none() && symbol.is_some_and(|it| it.has_been_assigned_to()) {
                 p.print_global(b"Object");
                 p.print(b"(");
                 p.print_symbol(ref_);

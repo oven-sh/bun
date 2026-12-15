@@ -618,7 +618,7 @@ describe("bundler", () => {
             function inner() {}
             return [arrow.name, inner.name, class Local {}.name];
           }
-          class Processor {}
+          class Processor { static id = 1 }
           const elsewhere = value => new Function("return " + value)();
           console.log(worker.name, ...elsewhere(worker)(), elsewhere(Processor).name);
         `,
@@ -628,6 +628,28 @@ describe("bundler", () => {
       minifySyntax: true,
       minifyIdentifiers: true,
       run: { stdout: "worker arrow inner Local Processor" },
+    });
+    itBundled(`minify/KeepNamesUsesNoHelperOutsideOfAFunction${bundling ? "" : "NoBundle"}`, {
+      files: {
+        "/entry.js": /* js */ `
+          function many() { function f1() {} function f2() {} function f3() {} return [f1, f2, f3]; }
+          function one() { function f4() {} const a = () => {}; class C1 {} return [f4, a, C1]; }
+          const parameter = (b = () => {}) => [b];
+          class Fields { #c = () => {}; all = [this.#c, function f5() {}, class C2 {}] }
+          const Expression = class {};
+          const elsewhere = value => new Function("return " + value)();
+          const log = values => console.log(values.map(value => value.name).join());
+          log([many, one, parameter, Fields, Expression]);
+          log([many, one, parameter].flatMap(value => elsewhere(value)()));
+          log(new (elsewhere(Fields))().all);
+          export {};
+        `,
+      },
+      bundling,
+      keepNames: true,
+      minifyIdentifiers: true,
+      minifyWhitespace: true,
+      run: { stdout: "many,one,parameter,Fields,Expression\nf1,f2,f3,f4,a,C1,b\n#c,f5,C2" },
     });
     for (const [name, prologue, shadow, stdout] of [
       ["PinnedByEval", `"use strict";`, `var Object, Reflect, globalThis; eval("");`, "false"],
@@ -699,6 +721,57 @@ describe("bundler", () => {
       run: { stdout: "inCycle\nfrozen replaced mine\ninCase\ninCase\ninDefault" },
     });
   }
+  itBundled("minify/KeepNamesDoesNotRenameLocals", {
+    files: {
+      "/entry.js": /* js */ `
+        const outer = ({ onChange = () => {} }, [fn = () => {}] = []) => {
+          function declared() { const returned = function () {}; return returned; }
+          class Local {}
+          let assigned;
+          assigned = () => {};
+          return [onChange, fn, declared, declared(), Local, assigned, function named() {}];
+        };
+        console.log(outer({}).map(value => value.name).join(), /defineProperty/.test(outer));
+      `,
+    },
+    target: "bun",
+    keepNames: true,
+    minifySyntax: true,
+    minifyIdentifiers: true,
+    run: { stdout: "onChange,fn,declared,returned,Local,assigned,named false" },
+  });
+  itBundled("minify/KeepNamesRenamesWhatWouldClash", {
+    files: {
+      "/entry.cjs": /* js */ `
+        function hoisted() { function twice() { return 1; } { function twice() { return 2; } } return twice; }
+        function reserved() { function await() {} function static() {} function NaN() {} return [await, static, NaN, 0 / 0]; }
+        function dirname() {}
+        console.log(hoisted()(), [hoisted(), ...reserved(), dirname].map(value => value.name ?? typeof value).join());
+      `,
+    },
+    banner: "const dirname = 1;",
+    outfile: "/out.mjs",
+    keepNames: true,
+    minifySyntax: true,
+    minifyIdentifiers: true,
+    run: { stdout: "2 twice,await,static,NaN,number,dirname" },
+  });
+  test.each([
+    ["function someName#() {}", "@"],
+    ["const someName# = () => {};", "@"],
+    ["class someName# {}", "@"],
+    ["function someName#() {}", "use(() => { @ });"],
+  ])("keepNames adds little more than the name for each `%s` in `%s`", async (declaration, place) => {
+    const statement = `${declaration} use(${Array(10).fill("someName#")});`;
+    const statements = Array.from({ length: 40 }, (_, i) => statement.replaceAll("#", String(10 + i)));
+    using dir = tempDir("keep-names-size", { "entry.js": place.replace("@", statements.join("\n")) });
+    async function size(keepNames: boolean) {
+      const minify = { whitespace: true, identifiers: true, keepNames };
+      return (await Bun.build({ entrypoints: [`${dir}/entry.js`], minify })).outputs[0].size;
+    }
+    const added = ((await size(true)) - (await size(false))) / statements.length;
+    expect(added).toBeWithin("someName10".length, `name(a,"someName10");`.length);
+  });
   itBundled("minify/KeepNamesAddsNoPluginFrame", {
     files: {
       "/entry.js": /* js */ `

@@ -5109,10 +5109,12 @@ describe.concurrent("bundler", () => {
       // file and THEN check for the names. we do this separatly just so that we know that
       // the bundler's minifier doesn't mess anything up.
       const { code } = await transform(api.readFile("/out.js"), { minifyIdentifiers: true });
-      const checks = ["fnStmtKeep", "keepFn", "clsStmtKeep", "keepClass"];
+      const checks = ["fnStmtKeep", "clsStmtKeep", "keepClass"];
       for (const check of checks) {
         assert(code.includes(check), `code should contain ${check} past minifying`);
       }
+      // Unlike esbuild, Bun does not rename this one.
+      api.expectFile("/out.js").toContain("function keepFn()");
     },
   });
   itBundled("default/KeepNamesClassStaticName", {

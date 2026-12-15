@@ -12,6 +12,7 @@ use crate::bun_renamer::{
     ChunkRenamer, MinifyRenamer, NestedRenamer, NumberRenamer, ScopeUses, StableSymbolCount,
 };
 use crate::chunk::{ChunkOutput, Content};
+use crate::options::Format;
 use crate::{Chunk, LinkerContext, StableRef, ThreadPool, WrapKind};
 
 /// TODO: investigate if we need to parallelize this function
@@ -204,6 +205,12 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
         }
         top_level_symbols_all.extend_from_slice(&top_level_symbols);
         minify_renamer.allocate_top_level_symbol_slots(symbols, &top_level_symbols_all)?;
+        if c.options.keep_names && c.options.output_format != Format::InternalBakeDev {
+            let mut files = (files_in_order.iter())
+                .filter(|&&index| index != bun_ast::Index::RUNTIME.get())
+                .map(|&index| &all_module_scopes[index as usize]);
+            minify_renamer.keep_names(symbols, &mut files);
+        }
 
         minify_renamer.name_minifier = Some(freq.compile());
         // With code splitting, names are assigned (`MinifyRenamer::finish`)

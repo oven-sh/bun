@@ -664,6 +664,11 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
         }
     }
 
+    if let Some(helper) = js_printer::keep_names::top_level_helper(renamer) {
+        line_offset.advance(&helper);
+        j.push_owned(helper);
+    }
+
     // Functions are hoisted to the start of the chunk, so any of its code can use them.
     for compile_result in compile_results.iter() {
         if let CompileResult::Javascript {

@@ -1,6 +1,7 @@
 use bun_sort::SortByNumber;
 use core::cmp::Reverse;
 
+use crate::keep_names::{KeptNames, NameHelper};
 use bun_alloc::Arena as Bump;
 
 use bun_ast as js_ast;
@@ -103,6 +104,19 @@ impl<'a> Renamer<'a> {
             RenamerKind::Minify(r) => r.name_for_symbol(self.symbols, ref_),
         }
     }
+
+    pub(crate) fn name_helper(&self) -> Option<NameHelper<'a>> {
+        let RenamerKind::Minify(r) = self.kind else {
+            return None;
+        };
+        let kept = r.kept_names.as_ref()?;
+        Some(NameHelper {
+            name: r.slots[SlotNamespace::Default][kept.helper_slot]
+                .name
+                .slice(),
+            is_at_top_level: kept.has_top_level_helper,
+        })
+    }
 }
 
 fn original_name_for_symbol<'a>(
@@ -164,6 +178,7 @@ pub struct MinifyRenamer {
     /// Set once use counts are in; `finish` names the slots with it. Kept
     /// here so the bundler can pin cross-chunk names between the two steps.
     pub name_minifier: Option<js_ast::NameMinifier>,
+    pub(crate) kept_names: Option<KeptNames>,
 }
 
 pub(crate) type TopLevelSymbolSlotMap = HashMap<Ref, usize>;
@@ -190,6 +205,7 @@ impl MinifyRenamer {
             slots,
             top_level_symbol_to_slot: TopLevelSymbolSlotMap::default(),
             name_minifier: None,
+            kept_names: None,
         })
     }
 
@@ -203,7 +219,9 @@ impl MinifyRenamer {
         let symbol = symbol.unwrap();
 
         let ns = symbol.slot_namespace();
-        if ns == SlotNamespace::MustNotBeRenamed {
+        if ns == SlotNamespace::MustNotBeRenamed
+            || (self.kept_names.as_ref()).is_some_and(|it| it.is_unrenamed(ref_, symbol))
+        {
             return symbol.original_name;
         }
 
@@ -378,16 +396,12 @@ impl MinifyRenamer {
                 // with a "#" character.
                 match ns {
                     symbol::SlotNamespace::Default => {
-                        while self.reserved_names.contains_key(name_buf.as_slice()) {
+                        let needs_capital = slots[data.slot as usize].needs_capital_for_jsx;
+                        while (needs_capital && name_buf[0].is_ascii_lowercase())
+                            || self.reserved_names.contains_key(name_buf.as_slice())
+                        {
                             name_minifier.number_to_minified_name(&mut name_buf, next_name);
                             next_name += 1;
-                        }
-
-                        if slots[data.slot as usize].needs_capital_for_jsx {
-                            while name_buf[0] >= b'a' && name_buf[0] <= b'z' {
-                                name_minifier.number_to_minified_name(&mut name_buf, next_name);
-                                next_name += 1;
-                            }
                         }
                     }
                     symbol::SlotNamespace::Label => {

@@ -149,6 +149,9 @@ bitflags::bitflags! {
 
         /// No call of this name is inlined. An import has its own flag.
         const CALLS_ARE_KEPT = 1 << 13;
+
+        /// The `a` of `a = () => {}` or `a = class {}`. Only set for `--keep-names`.
+        const NAMES_ITS_VALUE = 1 << 14;
     }
 }
 
@@ -182,6 +185,7 @@ symbol_flag_accessors! {
     is_default_export_name, set_is_default_export_name => IS_DEFAULT_EXPORT_NAME;
     is_only_arg, set_is_only_arg => IS_ONLY_ARG;
     calls_are_kept, set_calls_are_kept => CALLS_ARE_KEPT;
+    names_its_value, set_names_its_value => NAMES_ITS_VALUE;
 }
 
 const _: () = assert!(core::mem::size_of::<Option<bun_alloc::AstBox<G::NamespaceAlias>>>() == 8);

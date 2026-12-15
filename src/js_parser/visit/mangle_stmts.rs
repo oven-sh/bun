@@ -266,6 +266,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let must_stay = match last.value {
+            Some(value) if self.options.features.minify_keep_names => value.is_anonymous_named(),
             Some(value) => {
                 self.must_stay_for_its_name(&value)
                     && !(self.may_lose_name_for_text() && starts_returned_value(stmt, id, value))

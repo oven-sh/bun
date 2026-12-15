@@ -5151,17 +5151,26 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     #[inline]
     pub(crate) fn propagate_name_of_binding(&mut self, binding: Binding, value: &Expr) {
-        self.propagate_name(value, |p| match binding.data {
-            js_ast::b::B::BIdentifier(id) => Some(p.load_name_from_ref(id.r#ref)),
+        self.propagate_name_of_variable(value, || match binding.data {
+            js_ast::b::B::BIdentifier(id) => Some(id.r#ref),
             _ => None,
         });
     }
 
     #[inline]
     pub(crate) fn propagate_name_of_target(&mut self, target: &Expr, value: &Expr) {
-        self.propagate_name(value, |p| {
-            Some(p.load_name_from_ref(target.data.e_identifier()?.ref_))
-        });
+        self.propagate_name_of_variable(value, || Some(target.data.e_identifier()?.ref_));
+    }
+
+    #[inline]
+    fn propagate_name_of_variable(&mut self, value: &Expr, variable: impl Fn() -> Option<Ref>) {
+        self.propagate_name(value, |p| Some(p.load_name_from_ref(variable()?)));
+        if self.options.features.minify_keep_names
+            && value.is_anonymous_named()
+            && let Some(ref_) = variable().filter(|it| it.is_symbol())
+        {
+            self.symbols[ref_.inner_index() as usize].set_names_its_value(true);
+        }
     }
 
     #[inline]

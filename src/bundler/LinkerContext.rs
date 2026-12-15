@@ -38,7 +38,9 @@ use bun_resolver::Resolver;
 use crate::Graph::{CssAsts, Graph};
 use crate::bun_renamer::ChunkRenamer;
 use crate::chunk::ChunkOutput;
-use crate::linker_graph::{is_external_dynamic_import, top_level_symbol_to_parts};
+use crate::linker_graph::{
+    LiftedNamespace, LiftedNamespaces, is_external_dynamic_import, top_level_symbol_to_parts,
+};
 use crate::options::{BundleOptions, CompileMode, Format, Loader, SourceMapOption, Target};
 use crate::{
     AdditionalFile, BundleV2, Chunk, CompileResultForSourceMap, ContentHasher, ImportTracker,
@@ -2872,6 +2874,7 @@ struct ImportMatcher<'m, 'a> {
     meta_flags: &'m [crate::js_meta::Flags],
     resolved_exports: &'m [crate::ResolvedExports],
     resolved_export_star: &'m [crate::ExportData],
+    lifted_namespaces: &'m LiftedNamespaces,
     top_level_symbol_to_parts_overlay: &'m [crate::linker_graph::TopLevelSymbolToParts],
     entry_point_kinds: &'m [EntryPoint::Kind],
     code_splitting: bool,
@@ -2892,7 +2895,13 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
     }
 
     fn is_esm_namespace_ref(&self, source_index: crate::IndexInt, ref_: Ref) -> bool {
-        is_esm_namespace_ref(self.ast, self.meta_flags, source_index, ref_)
+        is_esm_namespace_ref(
+            self.ast,
+            self.meta_flags,
+            self.lifted_namespaces,
+            source_index,
+            ref_,
+        )
     }
 
     /// Follows one step of an import chain: resolves what `tracker`'s import
@@ -3012,9 +3021,8 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         }
 
         // The default import of a lifted CommonJS module is `module.exports`,
-        // which is its namespace: bind it like `import * as X`. `ns.default` on
-        // `import * as ns` (a generated item) reads the namespace object's own
-        // `default` key when the module exports one.
+        // so its exports object. `ns.default` on `import * as ns` (a generated
+        // item) reads that object's own `default` key when the module exports one.
         if is_import_stmt
             && !alias_is_star
             && flags.contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
@@ -3044,6 +3052,19 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
 
         // Match this import star with an export star from the imported file
         if alias_is_star {
+            if let Some(namespace_ref) =
+                self.lifted_namespaces.held_by(other_id, tracker.import_ref)
+            {
+                return ImportTrackerIterator {
+                    value: ImportTracker {
+                        source_index: crate::Index::init(other_source_index),
+                        import_ref: namespace_ref,
+                        ..Default::default()
+                    },
+                    status: ImportTrackerStatus::Found,
+                    ..Default::default()
+                };
+            }
             let matching_export = &self.resolved_export_star[other_id as usize];
             if matching_export.data.import_ref.is_valid() {
                 // Check to see if this is a re-export of another import
@@ -3598,6 +3619,8 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                 .symbols
                 .get_const(ref_)
                 .is_some_and(|symbol| symbol.call_ignores_this())
+            // `X.default` of a module with no `default` export is its exports object. No call of that reads `this`.
+            && !self.is_esm_namespace_ref(source_index, ref_)
     }
 
     /// `ns.name()` for `import * as ns`. An unbound item prints as `ns.name`.
@@ -3686,14 +3709,14 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                             &self.ast.items_named_exports()[target_source as usize],
                         )
                     {
-                        // `default` of a lifted CommonJS module is the namespace itself.
+                        // `default` of a lifted CommonJS module is its `module.exports`.
                         let name = bun_ast::StoreStr::new(b"default");
                         member_resolutions
                             .entry((target_source, name))
                             .or_insert_with(|| {
                                 Some(ImportMemberResolution {
                                     source_index: target_source,
-                                    r#ref: target.import_ref,
+                                    r#ref: self.ast.items_exports_ref()[target_source as usize],
                                     re_exports: Vec::new(),
                                 })
                             });
@@ -3758,16 +3781,19 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
     }
 }
 
-/// Is `ref_` the `exports` object, so the namespace, of ES module `source_index`?
+/// Is `ref_` what an `import *` of ES module `source_index` binds to: its `exports` object, or the
+/// `LiftedNamespace` of a lifted CommonJS module?
 fn is_esm_namespace_ref(
     ast: &MultiArrayList<JSAst<'_>>,
     meta_flags: &[crate::js_meta::Flags],
+    lifted_namespaces: &LiftedNamespaces,
     source_index: crate::IndexInt,
     ref_: Ref,
 ) -> bool {
     let id = source_index as usize;
     id < ast.len()
-        && ref_ == ast.items_exports_ref()[id]
+        && (ref_ == ast.items_exports_ref()[id]
+            || lifted_namespaces.is_namespace_ref(source_index, ref_))
         && matches!(
             ast.items_exports_kind()[id],
             ExportsKind::Esm
@@ -3884,6 +3910,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             return is_esm_namespace_ref(
                 &self.graph.ast,
                 self.graph.meta.items_flags(),
+                &self.graph.lifted_namespaces,
                 target.source_index.get(),
                 target.import_ref,
             );
@@ -3891,7 +3918,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         false
     }
 
-    /// The chunk of a lifted CommonJS module exports its namespace object as `default`.
+    /// The chunk of a lifted CommonJS module exports its exports object as `default`.
     pub(crate) fn chunk_default_export_is_namespace(
         meta_flags: crate::js_meta::Flags,
         ast_flags: AstFlags,
@@ -3918,6 +3945,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             meta_flags: meta.flags,
             resolved_exports: meta.resolved_exports,
             resolved_export_star: meta.resolved_export_star,
+            lifted_namespaces: &self.graph.lifted_namespaces,
             top_level_symbol_to_parts_overlay: meta.top_level_symbol_to_parts_overlay,
             entry_point_kinds: self.graph.files.items_entry_point_kind(),
             code_splitting: self.graph.code_splitting,
@@ -4050,6 +4078,23 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             }
         }
 
+        // The call passes `module.exports` as `this`, also where `ns` is the module's `LiftedNamespace`.
+        for (item, namespace_ref) in method_call_items.iter_mut() {
+            let Some(bound) = imports_to_bind.get(namespace_ref) else {
+                continue;
+            };
+            let target = bound.data.source_index.get();
+            if matcher
+                .lifted_namespaces
+                .is_namespace_ref(target, bound.data.import_ref)
+            {
+                *namespace_ref = matcher.ast.items_exports_ref()[target as usize];
+                if let Some(alias) = &mut matcher.symbol_mut(*item).namespace_alias {
+                    alias.namespace_ref = *namespace_ref;
+                }
+            }
+        }
+
         let (accesses, keeps_this) = matcher.resolve_import_property_accesses(
             source_index,
             imports_to_bind,
@@ -4058,9 +4103,12 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
         // A part that calls such an item reads its namespace.
         if !method_call_items.is_empty() {
-            let mut namespace_uses: Vec<(Ref, u32)> = Vec::new();
-            for part in self.graph.ast.items_parts_mut()[source_index as usize].as_mut_slice() {
-                namespace_uses.clear();
+            let mut namespace_uses: Vec<(u32, Ref, u32)> = Vec::new();
+            for (part_index, part) in self.graph.ast.items_parts()[source_index as usize]
+                .as_slice()
+                .iter()
+                .enumerate()
+            {
                 for (item, item_use) in part
                     .symbol_uses
                     .keys()
@@ -4071,14 +4119,32 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                         continue;
                     }
                     if let Some(&namespace_ref) = method_call_items.get(item) {
-                        namespace_uses.push((namespace_ref, item_use.count_estimate()));
+                        namespace_uses.push((
+                            part_index as u32,
+                            namespace_ref,
+                            item_use.count_estimate(),
+                        ));
                     }
                 }
-                for &(namespace_ref, count) in &namespace_uses {
-                    part.symbol_uses
+            }
+            for (part_index, namespace_ref, count) in namespace_uses {
+                if namespace_ref.source_index() == source_index {
+                    self.graph.ast.items_parts_mut()[source_index as usize].as_mut_slice()
+                        [part_index as usize]
+                        .symbol_uses
                         .entry(namespace_ref)
                         .or_default()
                         .merge(SymbolUse::unscoped(count));
+                } else {
+                    self.graph
+                        .generate_symbol_import_and_use(
+                            source_index,
+                            part_index,
+                            namespace_ref,
+                            count,
+                            crate::Index::init(namespace_ref.source_index()),
+                        )
+                        .expect("OOM");
                 }
             }
         }
@@ -4127,15 +4193,56 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             bound_bases.clear();
             for access in part_accesses {
                 let (base, name, count) = (access.base, access.name, access.count);
-                if keeps_this.contains(&(base, name)) {
-                    continue;
-                }
-                let Some(resolved) = member_resolutions
-                    .get(&(access.target_source, name))
-                    .unwrap()
-                else {
-                    continue;
-                };
+                // What prints in place of `X.name`, and the symbol that is a use of.
+                let (binding, used_source, used_ref, re_exports): (Ref, u32, Ref, &[Dependency]) =
+                    if keeps_this.contains(&(base, name)) {
+                        // `X` is the module's `LiftedNamespace`, and the call passes `module.exports` as `this`.
+                        let target = imports_to_bind.get(&base).unwrap().data;
+                        if !self
+                            .graph
+                            .lifted_namespaces
+                            .is_namespace_ref(access.target_source, target.import_ref)
+                        {
+                            continue;
+                        }
+                        let exports_ref = ast.exports_ref[access.target_source as usize];
+                        let existing = self
+                            .graph
+                            .import_member_bindings
+                            .get(&base)
+                            .and_then(|bindings| bindings.get(name.slice()))
+                            .copied();
+                        let member = existing.unwrap_or_else(|| {
+                            let member = crate::linker_graph::generate_new_symbol(
+                                &mut self.graph.symbols,
+                                ast.module_scope,
+                                source_index,
+                                bun_ast::symbol::Kind::Other,
+                                name.slice(),
+                            );
+                            self.graph.symbols.get_mut(member).unwrap().namespace_alias =
+                                Some(bun_alloc::ast_box(G::NamespaceAlias {
+                                    namespace_ref: exports_ref,
+                                    alias: name,
+                                    ..Default::default()
+                                }));
+                            member
+                        });
+                        (member, access.target_source, exports_ref, &[])
+                    } else {
+                        let Some(resolved) = member_resolutions
+                            .get(&(access.target_source, name))
+                            .unwrap()
+                        else {
+                            continue;
+                        };
+                        (
+                            resolved.r#ref,
+                            resolved.source_index,
+                            resolved.r#ref,
+                            &resolved.re_exports,
+                        )
+                    };
 
                 if !bound_bases.contains(&base) {
                     // First bound member of `base` in this part: depend on this
@@ -4156,7 +4263,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     .import_member_bindings
                     .entry(base)
                     .or_default()
-                    .put_static_key(name.slice(), resolved.r#ref)
+                    .put_static_key(name.slice(), binding)
                     .expect("OOM");
 
                 // From here on this is an ordinary use of the target's symbol by this
@@ -4169,20 +4276,18 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     let uses = part.import_symbol_property_uses.as_mut().unwrap();
                     let _ = uses.get_ptr_mut(&base).unwrap().remove(name.slice());
                     part.symbol_uses
-                        .entry(resolved.r#ref)
+                        .entry(used_ref)
                         .or_default()
                         .merge(SymbolUse::unscoped(count));
                 }
-                if resolved.source_index != source_index
-                    && !imports_to_bind.contains(&resolved.r#ref)
-                {
+                if used_source != source_index && !imports_to_bind.contains(&used_ref) {
                     imports_to_bind
                         .put(
-                            resolved.r#ref,
+                            used_ref,
                             crate::ImportData {
                                 data: ImportTracker {
-                                    source_index: crate::Index::init(resolved.source_index),
-                                    import_ref: resolved.r#ref,
+                                    source_index: crate::Index::init(used_source),
+                                    import_ref: used_ref,
                                     ..Default::default()
                                 },
                                 ..Default::default()
@@ -4190,13 +4295,13 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                         )
                         .expect("OOM");
                 }
-                for &part in parts_declaring(resolved.source_index, resolved.r#ref) {
+                for &part in parts_declaring(used_source, used_ref) {
                     dependencies.push(Dependency {
-                        source_index: bun_ast::Index::source(resolved.source_index as usize),
+                        source_index: bun_ast::Index::source(used_source as usize),
                         part_index: part,
                     });
                 }
-                dependencies.extend_from_slice(&resolved.re_exports);
+                dependencies.extend_from_slice(re_exports);
             }
             if !dependencies.is_empty() {
                 let part = &mut ast.parts[id].as_mut_slice()[part_index];
@@ -4222,6 +4327,100 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             log,
             source_index,
         )
+    }
+
+    /// Declares the `LiftedNamespace` of `source_index` in a part of its own that tree shaking can drop.
+    pub(crate) fn create_lifted_namespace_part(
+        &mut self,
+        source_index: crate::IndexInt,
+    ) -> Result<(), AllocError> {
+        debug!("createLiftedNamespacePart({})", source_index);
+        let id = source_index as usize;
+        let arena = self.arena();
+        let exports_ref = self.graph.ast.items_exports_ref()[id];
+        let to_esm_ref = self.runtime_function(b"__toESM");
+        let loc = Loc::EMPTY;
+
+        let mut name = bun_alloc::ArenaString::new_in(arena);
+        core::fmt::Write::write_fmt(
+            &mut name,
+            format_args!(
+                "import_{}",
+                self.parse_graph().input_files.items_source()[id].fmt_identifier()
+            ),
+        )
+        .expect("infallible: in-memory write");
+        let namespace_ref = self.graph.generate_new_symbol(
+            source_index,
+            bun_ast::symbol::Kind::Other,
+            name.into_bump_str().as_bytes(),
+        );
+
+        // One cache of `__toESM` for every importer: `default` is `module.exports` whatever `__esModule` says.
+        let value = Expr::allocate(
+            arena,
+            E::Call {
+                target: Expr::init_identifier(to_esm_ref, loc),
+                args: bun_ast::ExprNodeList::from_slice(&[
+                    Expr::init_identifier(exports_ref, loc),
+                    Expr::allocate(arena, E::Number::new(1.0), loc),
+                ]),
+                ..Default::default()
+            },
+            loc,
+        );
+        let stmts: &mut [Stmt] = arena.alloc_slice_fill_iter(core::iter::once(Stmt::allocate(
+            arena,
+            S::Local {
+                decls: G::DeclList::from_slice(&[G::Decl {
+                    binding: Binding::alloc(
+                        arena,
+                        bun_ast::b::Identifier {
+                            r#ref: namespace_ref,
+                        },
+                        loc,
+                    ),
+                    value: Some(value),
+                }]),
+                ..Default::default()
+            },
+            loc,
+        )));
+        let part_index = self.graph.add_part_to_file(
+            source_index,
+            Part {
+                stmts: bun_ast::StoreSlice::new_mut(stmts),
+                declared_symbols: DeclaredSymbolList::from_slice(&[DeclaredSymbol {
+                    ref_: namespace_ref,
+                    is_top_level: true,
+                }])?,
+                can_be_removed_if_unused: true,
+                force_tree_shaking: true,
+                ..Default::default()
+            },
+        )?;
+        self.graph.generate_symbol_import_and_use(
+            source_index,
+            part_index,
+            exports_ref,
+            1,
+            crate::Index::init(source_index),
+        )?;
+        self.graph.generate_symbol_import_and_use(
+            source_index,
+            part_index,
+            to_esm_ref,
+            1,
+            crate::Index::RUNTIME,
+        )?;
+        self.graph.lifted_namespaces.insert(
+            source_index,
+            LiftedNamespace {
+                ref_: namespace_ref,
+                part_index,
+            },
+        );
+        Ok(())
     }
 
     /// Synthesizes a named export symbol in a file (creating a new part for

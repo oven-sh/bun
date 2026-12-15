@@ -5143,7 +5143,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             E::Identifier::init(result.r#ref)
                 .with_must_keep_due_to_with_stmt(result.is_inside_with_scope)
                 .with_can_be_removed_if_unused(true),
-            Some(parts[0]),
+            // `find_symbol` above counted this use. A name here makes `handle_identifier` count it again.
+            None,
             if parts.len() > 1 {
                 UsedAs::Object
             } else {

@@ -37,7 +37,7 @@ pub struct Ast<'a> {
 
     pub force_cjs_to_esm: bool,
     /// `force_cjs_to_esm` for a file with no ES module syntax: its exports were
-    /// lifted from `exports.foo = ...`, so its `module.exports` is the namespace.
+    /// lifted from `exports.foo = ...`, so its exports object is `module.exports`.
     pub commonjs_lifted_to_esm: bool,
     pub exports_kind: ExportsKind,
 

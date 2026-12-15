@@ -360,7 +360,7 @@ export var __rawTemplate = raw => strings => {
 export var __MEMO_CACHE_SENTINEL = /* @__PURE__ */ Symbol.for("react.memo_cache_sentinel");
 export var __EARLY_RETURN_SENTINEL = /* @__PURE__ */ Symbol.for("react.early_return_sentinel");
 
-// The namespace of a CommonJS module whose `exports.x = ...` were lifted to
+// The exports object of a CommonJS module whose `exports.x = ...` were lifted to
 // bindings stands in for `module.exports`: a write through it assigns the
 // binding, so every importer sees it.
 export var __exportCjs = /* @__PURE__ */ (target, getters, setters) => {

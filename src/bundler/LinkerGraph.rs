@@ -158,7 +158,7 @@ pub mod js_meta {
         pub cjs_export_copies: CjsExportCopies,
         pub wrapper_part_index: Index,
         pub dynamic_import_referenced_aliases: DynamicImportReferencedAliases,
-        /// The parameter of the setters on a lifted CommonJS module's namespace
+        /// The parameter of the setters on a lifted CommonJS module's exports
         /// object (`set: (value) => $foo = value`). `Ref::NONE` for other files.
         pub lifted_setter_param: Ref,
         pub flags: Flags,
@@ -247,11 +247,67 @@ pub struct LinkerGraph<'a> {
     /// This is for cross-module inlining of TypeScript enum constants
     pub(crate) ts_enums: bun_ast::ast_result::TsEnumsMap,
     pub(crate) import_member_bindings: bun_ast::ast_result::ImportMemberBindings,
+    pub(crate) lifted_namespaces: LiftedNamespaces,
 
     /// The files to copy to the output directory, which `AdditionalFile::OutputFile` refers to.
     pub(crate) additional_output_files: Vec<crate::options::OutputFile>,
     /// Source index of the HTML file that each of `Graph::html_imports` stands for.
     pub(crate) html_source_indices: Vec<u32>,
+}
+
+/// `var import_foo = __toESM(exports_foo, 1)` in a CommonJS module whose `exports.x = ...` became ES module exports:
+/// what an `import * as ns` that keeps `ns` as a value binds to. `exports_foo`, the exports object, stands in for
+/// `module.exports` and has no `default`.
+#[derive(Clone, Copy)]
+pub(crate) struct LiftedNamespace {
+    pub(crate) ref_: Ref,
+    /// Prints right after the namespace export part, where `exports_foo` gets its properties.
+    pub(crate) part_index: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct LiftedNamespaces {
+    /// By source index. Only the modules that some `import *` holds have an entry.
+    by_source: bun_collections::HashMap<u32, LiftedNamespace>,
+    /// The `import * as ns` and `export * as ns` symbols that bind to one: some live code keeps `ns` as a value.
+    holders: bun_collections::HashMap<Ref, ()>,
+}
+
+impl LiftedNamespaces {
+    #[inline]
+    pub(crate) fn get(&self, source_index: u32) -> Option<LiftedNamespace> {
+        if self.by_source.is_empty() {
+            return None;
+        }
+        self.by_source.get(&source_index).copied()
+    }
+
+    pub(crate) fn is_namespace_ref(&self, source_index: u32, ref_: Ref) -> bool {
+        self.get(source_index)
+            .is_some_and(|namespace| namespace.ref_ == ref_)
+    }
+
+    /// What the star import `import_ref` of `source_index` binds to, if it is not the exports object.
+    pub(crate) fn held_by(&self, source_index: u32, import_ref: Ref) -> Option<Ref> {
+        let namespace = self.get(source_index)?;
+        self.holders
+            .contains_key(&import_ref)
+            .then_some(namespace.ref_)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (u32, LiftedNamespace)> + '_ {
+        self.by_source
+            .iter()
+            .map(|(&source_index, &namespace)| (source_index, namespace))
+    }
+
+    pub(crate) fn insert(&mut self, source_index: u32, namespace: LiftedNamespace) {
+        self.by_source.insert(source_index, namespace);
+    }
+
+    pub(crate) fn add_holder(&mut self, import_ref: Ref) {
+        self.holders.insert(import_ref, ());
+    }
 }
 
 impl Drop for LinkerGraph<'_> {
@@ -299,6 +355,7 @@ impl<'a> LinkerGraph<'a> {
             is_scb_bitset: BitSet::default(),
             ts_enums: bun_ast::ast_result::TsEnumsMap::default(),
             import_member_bindings: bun_ast::ast_result::ImportMemberBindings::default(),
+            lifted_namespaces: LiftedNamespaces::default(),
             additional_output_files: Vec::new(),
             html_source_indices: Vec::new(),
         }

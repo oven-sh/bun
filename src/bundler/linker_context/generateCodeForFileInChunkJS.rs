@@ -209,6 +209,11 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     let mut needs_wrapper = false;
 
     let namespace_export_part_index = bun_ast::NAMESPACE_EXPORT_PART_INDEX;
+    let lifted_namespace_part_index = c
+        .graph
+        .lifted_namespaces
+        .get(source_index as u32)
+        .map_or(u32::MAX, |namespace| namespace.part_index);
 
     stmts.reset();
 
@@ -274,6 +279,28 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
             return PrintResult::Err(err.into());
         }
 
+        // Outside the wrapper, so that a file which runs first in a cycle can read it.
+        if lifted_namespace_part_index != u32::MAX
+            && parts_live.is_set(lifted_namespace_part_index as usize)
+        {
+            let lifted_namespace_stmts: &[Stmt] = c.graph.ast.items_parts()[source_index]
+                .as_slice()[lifted_namespace_part_index as usize]
+                .stmts
+                .slice();
+            if let Err(err) = convert_stmts_for_chunk(
+                c,
+                source_index as u32,
+                stmts,
+                lifted_namespace_stmts,
+                chunk,
+                temp_arena,
+                flags.wrap,
+                &ast,
+            ) {
+                return PrintResult::Err(err.into());
+            }
+        }
+
         match flags.wrap {
             WrapKind::Esm => {
                 // Borrowck: `append_slice` borrows `stmts` mutably while
@@ -311,6 +338,11 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
         if index == wrapper_part_index.get() {
             // Skip the wrapper part because we already handled it above
             needs_wrapper = true;
+            continue;
+        }
+
+        if index == lifted_namespace_part_index {
+            // Printed with the namespace export part above
             continue;
         }
 

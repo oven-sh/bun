@@ -665,6 +665,11 @@ impl LoadTimeReads {
         for i in 2..dependents_start.len() {
             dependents_start[i] += dependents_start[i - 1];
         }
+        // A `LiftedNamespace` prints with the exports object of its file, ahead of every file.
+        for (file, namespace) in c.graph.lifted_namespaces.iter() {
+            effects[(first_part_id[file as usize] + namespace.part_index) as usize] =
+                LoadEffect::Hoisted;
+        }
         let mut dependents: Vec<u32> = vec![0; dependents_start[parts_len + 1] as usize];
         for_each_live_part(&mut |_, id, part| {
             for dependency in part.dependencies.iter() {

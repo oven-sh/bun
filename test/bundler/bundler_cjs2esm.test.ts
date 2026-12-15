@@ -526,7 +526,7 @@ describe("bundler", () => {
     cjs2esm: true,
     minifySyntax: true,
     run: {
-      stdout: "side effect\nrendered render,version object",
+      stdout: "side effect\nrendered default,render,version object",
     },
   });
   // `module.exports = ns` re-exports the whole namespace, so `default` of an
@@ -1252,8 +1252,8 @@ describe("bundler", () => {
     },
   });
   // `.default` of a lifted module that sets `__esModule` but exports no
-  // `default` is the namespace for every importer, as `__toESM` and `bun run`
-  // give `module.exports`. Both routes to the namespace, `import * as ns` and
+  // `default` is `module.exports` for every importer, as `__toESM` and `bun run`
+  // give it. Both routes to the namespace, `import * as ns` and
   // `export * as Lib`, must agree.
   const esModuleNoDefault = {
     "/lib.js": /* js */ `
@@ -1269,28 +1269,28 @@ describe("bundler", () => {
       "/entry.js": /* js */ `
         import * as ns from "./lib.js";
         import { Lib } from "./mid.js";
-        console.log(Lib === ns, Lib.default === ns, ns.default === ns, Lib.foo);
+        console.log(Lib === ns, Lib.default === ns.default, ns.default === ns, ns.default.foo, Lib.foo);
       `,
       ...esModuleNoDefault,
     },
     cjs2esm: true,
     run: {
-      stdout: "true true true 1",
+      stdout: "true true false 1 1",
     },
   });
-  // The default import of that module is the namespace too, so the module
+  // The default import of that module is `module.exports` too, so the module
   // stays lifted for a `.js` importer
   itBundled("cjs2esm/DefaultImportWithEsModuleNoDefaultFromCjsImporter", {
     files: {
       "/entry.js": /* js */ `
         import lib, * as ns from "./lib.js";
-        console.log(lib.default === ns, lib.__esModule, lib.foo);
+        console.log(lib.default === ns.default, lib.default === ns, lib.__esModule, lib.foo);
       `,
       ...esModuleNoDefault,
     },
     cjs2esm: true,
     run: {
-      stdout: "true true 1",
+      stdout: "true false true 1",
     },
   });
   itBundled("cjs2esm/DotDefaultWithEsModuleNoDefaultFromEsmImporter", {
@@ -1298,13 +1298,13 @@ describe("bundler", () => {
       "/entry.mjs": /* js */ `
         import * as ns from "./lib.js";
         import { Lib } from "./mid.js";
-        console.log(Lib === ns, Lib.default === ns, ns.default === ns, Lib.foo);
+        console.log(Lib === ns, Lib.default === ns.default, ns.default === ns, ns.default.foo, Lib.foo);
       `,
       ...esModuleNoDefault,
     },
     cjs2esm: true,
     run: {
-      stdout: "true true true 1",
+      stdout: "true true false 1 1",
     },
   });
   // A re-export hands `module.exports` to importers step 1 of the linker does
@@ -1746,7 +1746,7 @@ describe("bundler", () => {
     splitting: true,
     run: [
       { file: "/out/a.js", stdout: "a a id" },
-      { file: "/out/b.js", stdout: "b 2 true 4" },
+      { file: "/out/b.js", stdout: "b 2 true 5" },
     ],
   });
   // The chunk a split `import()` of a lifted CommonJS module loads exports the
@@ -1766,7 +1766,7 @@ describe("bundler", () => {
         const m = await import("./lib.cjs");
         lib.expando = 1;
         m.default.version = "patched";
-        console.log(m.default === ns, m.default.expando, lib.version, m.version, Object.keys(m.default).join(","));
+        console.log(m.default === ns.default, m.default === ns, m.default.expando, lib.version, m.version, Object.keys(m.default).join(","));
       `,
       "/lib.cjs": liftedLib,
     },
@@ -1778,7 +1778,7 @@ describe("bundler", () => {
       expect(splitChunk(api, "lib")).not.toContain("get createElement()");
     },
     // `m.default.expando` reads what `lib.expando = 1` wrote: one object
-    run: { file: "/out/entry.js", stdout: "true 1 patched patched createElement,version,expando" },
+    run: { file: "/out/entry.js", stdout: "true false 1 patched patched createElement,version,expando" },
   });
   itBundled("cjs2esm/SplitDynamicImportOnlyOfLiftedCommonJS", {
     files: {
@@ -2157,8 +2157,8 @@ describe("bundler", () => {
       stdout: "42 undefined",
     },
   });
-  // A lone `import * as ns` of a lifted CommonJS module: `ns.default` is
-  // `module.exports`, which is the namespace itself.
+  // A lone `import * as ns` of a lifted CommonJS module that code holds as a
+  // value: `ns` has its own `default` key, which is `module.exports`.
   itBundled("cjs2esm/ImportStarOfLiftedCommonJSHasDefault", {
     files: {
       "/entry.mjs": /* js */ `
@@ -2171,7 +2171,607 @@ describe("bundler", () => {
     },
     cjs2esm: true,
     run: {
-      stdout: "object 7 true n",
+      stdout: "object 7 false default,n",
+    },
+  });
+
+  // https://github.com/oven-sh/bun/issues/50743
+  // An `import * as ns` of a lifted CommonJS module that code holds as a value
+  // is an object of its own with `default` set to `module.exports`, as in Node
+  // and `bun run`. `exports_lib`, the stand-in for `module.exports`, has no
+  // `default` key.
+  const heldLib = {
+    "/lib.cjs": /* js */ `
+      exports.a = 1;
+      exports.b = 2;
+      exports.setA = function (value) { this.a = value; return this; };
+    `,
+  };
+  itBundled("cjs2esm/HeldImportStarOfLiftedCommonJSReadsDefaultByKey", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import * as ns from "./lib.cjs";
+        const registry = { lib: ns };
+        const key = "default" + "";
+        const { default: d } = ns;
+        console.log(JSON.stringify(Object.keys(ns)), typeof registry.lib[key], key in ns, d === ns.default, ns[key].a);
+      `,
+      ...heldLib,
+    },
+    cjs2esm: true,
+    run: {
+      stdout: '["default","a","b","setA"] object true true 1',
+    },
+  });
+  // `minify.syntax` with the define folds the `if`, so the import binds to
+  // the lifted `prod.js`. Without them `index.js` keeps its wrapper.
+  for (const minifySyntax of [true, false]) {
+    itBundled(`cjs2esm/HeldImportStarThroughNodeEnvBranch${minifySyntax ? "MinifySyntax" : ""}`, {
+      files: {
+        "/entry.mjs": /* js */ `
+          import * as ns from "cjs";
+          console.log(JSON.stringify(Object.keys(ns)), ns.default.a);
+        `,
+        "/node_modules/cjs/package.json": /* json */ `
+          { "name": "cjs", "main": "index.js" }
+        `,
+        "/node_modules/cjs/index.js": /* js */ `
+          'use strict';
+          if (process.env.NODE_ENV === 'production') { module.exports = require('./prod.js'); } else { module.exports = require('./dev.js'); }
+        `,
+        "/node_modules/cjs/prod.js": /* js */ `
+          'use strict'; exports.a = 1; exports.b = 2;
+        `,
+        "/node_modules/cjs/dev.js": /* js */ `
+          'use strict'; exports.a = 1; exports.b = 2;
+        `,
+      },
+      target: "node",
+      minifySyntax,
+      define: { "process.env.NODE_ENV": '"production"' },
+      run: {
+        stdout: '["default","a","b"] 1',
+      },
+    });
+  }
+  // Two importers hold one namespace object. A write through the default
+  // import reaches `module.exports`, which `ns.default` is.
+  itBundled("cjs2esm/HeldImportStarIsOneObjectForEveryImporter", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import lib, * as ns from "./lib.cjs";
+        import { other } from "./other.js";
+        lib.extra = 1;
+        console.log(ns === other, ns.default === other.default, lib.a, ns.default.extra, Object.keys(other).join(","));
+      `,
+      "/other.js": /* js */ `
+        import * as other from "./lib.cjs";
+        export { other };
+      `,
+      ...heldLib,
+    },
+    cjs2esm: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").match(/__toESM\(exports_lib, 1\)/g)).toHaveLength(1);
+    },
+    run: {
+      stdout: "true true 1 1 default,a,b,setA",
+    },
+  });
+  // `export * as ns` hands the namespace to importers that can hold it.
+  itBundled("cjs2esm/ExportStarAsOfLiftedCommonJSHasDefault", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import { ns } from "./mid.mjs";
+        export * as lib from "./lib.cjs";
+        console.log(ns.a, ns.default.b, Object.keys(ns).join(","));
+      `,
+      "/mid.mjs": /* js */ `
+        export * as ns from "./lib.cjs";
+      `,
+      "/run.mjs": /* js */ `
+        import { lib } from "./out.js";
+        console.log(Object.keys(lib).join(","), lib.default.a);
+      `,
+      ...heldLib,
+    },
+    cjs2esm: true,
+    run: {
+      file: "/run.mjs",
+      stdout: "1 2 default,a,b,setA\ndefault,a,b,setA 1",
+    },
+  });
+  // A call through the namespace passes `module.exports` as `this`, also in a
+  // file that holds the namespace: a write through `this` assigns the binding.
+  itBundled("cjs2esm/HeldImportStarMethodCallKeepsModuleExportsAsThis", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import * as ns from "./lib.cjs";
+        console.log(ns.setA(5) === ns.default, ns.a, Object.keys(ns).length);
+      `,
+      ...heldLib,
+    },
+    cjs2esm: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js")).toContain("exports_lib.setA(5) === exports_lib");
+    },
+    run: {
+      stdout: "true 5 4",
+    },
+  });
+  itBundled("cjs2esm/HeldExportStarAsMethodCallKeepsModuleExportsAsThis", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import { Lib } from "./mid.mjs";
+        console.log(Lib.setA(6) === Lib.default, Lib.a, Object.keys(Lib).length);
+      `,
+      "/mid.mjs": /* js */ `
+        export * as Lib from "./lib.cjs";
+      `,
+      ...heldLib,
+    },
+    cjs2esm: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js")).toContain("exports_lib.setA(6) === exports_lib");
+    },
+    run: {
+      stdout: "true 6 4",
+    },
+  });
+  // The call is in live code of a file that is not the entry point. The code
+  // that holds the namespace is dropped, and the namespace object with it.
+  itBundled("cjs2esm/MethodCallNextToDeadHolderOfImportStarNeedsNoNamespace", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import { live } from "./user.mjs";
+        console.log(live());
+      `,
+      "/user.mjs": /* js */ `
+        import * as ns from "./lib.cjs";
+        export function unused() { return ns; }
+        export function live() { return typeof ns.setA(5) + " " + ns.a; }
+      `,
+      ...heldLib,
+    },
+    cjs2esm: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js")).not.toContain("__toESM");
+    },
+    run: {
+      stdout: "object 5",
+    },
+  });
+  // Static `ns.default` and a read by key agree, also in a file that calls
+  // `ns.default()`. The call throws: the exports object is not a function.
+  for (const [name, importer] of [
+    ["ImportStar", `import * as Lib from "./lib.cjs";`],
+    ["ExportStarAs", `import { Lib } from "./mid.mjs";`],
+  ]) {
+    itBundled(`cjs2esm/Held${name}OfLiftedCommonJSDotDefaultCall`, {
+      files: {
+        "/entry.mjs": /* js */ `
+          ${importer}
+          const key = "default" + "";
+          let threw = false;
+          try { Lib.default(); } catch (e) { threw = e instanceof TypeError; }
+          const value = typeof Lib.default === "function" ? Lib.default() : Lib.default;
+          console.log(threw, typeof Lib.default, typeof Lib[key], value === Lib[key], value.a);
+        `,
+        "/mid.mjs": /* js */ `
+          export * as Lib from "./lib.cjs";
+        `,
+        ...heldLib,
+      },
+      cjs2esm: true,
+      run: {
+        stdout: "true object object true 1",
+      },
+    });
+  }
+  // `ns?.a` keeps `ns` as a value. A method called through it gets the
+  // namespace as `this`, as in Node.js, not `module.exports`.
+  itBundled("cjs2esm/OptionalChainOnImportStarOfLiftedCommonJSHoldsNamespace", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import * as ns from "./lib.cjs";
+        console.log(ns?.a, ns?.getThis() === ns, ns.getThis() === ns.default, Object.keys(ns).join(","));
+      `,
+      "/lib.cjs": /* js */ `
+        exports.a = 1;
+        exports.getThis = function () { return this; };
+      `,
+    },
+    cjs2esm: true,
+    run: {
+      stdout: "1 true true default,a,getThis",
+    },
+  });
+  // An eager `import.meta.glob` gives the same namespace as `import *`.
+  itBundled("cjs2esm/EagerImportMetaGlobOfLiftedCommonJSHasDefault", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import * as star from "./mods/x.cjs";
+        const all = import.meta.glob("./mods/*.cjs", { eager: true });
+        const glob = all["./mods/x.cjs"];
+        console.log(Object.keys(glob).join(","), typeof glob["default" + ""], glob === star);
+      `,
+      "/mods/x.cjs": /* js */ `
+        exports.a = 1;
+        exports.b = 2;
+      `,
+    },
+    cjs2esm: true,
+    run: {
+      stdout: "default,a,b object true",
+    },
+  });
+  // A write through a held namespace throws, as a write to a module namespace
+  // does. A write through the default import assigns the binding.
+  itBundled("cjs2esm/HeldImportStarIsReadOnly", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import lib, * as ns from "./lib.cjs";
+        const held = ns;
+        let threw = false;
+        try { held.a = 5; } catch (e) { threw = e instanceof TypeError; }
+        lib.b = 7;
+        console.log(threw, held.a, held.b);
+      `,
+      ...heldLib,
+    },
+    cjs2esm: true,
+    run: {
+      stdout: "true 1 7",
+    },
+  });
+  // Each form reads a member and does not keep the namespace as a value: the
+  // output has no namespace object and no `__toESM`.
+  for (const [name, use] of [
+    ["Dot", "ns.a"],
+    ["StringKey", 'ns["b"]'],
+    ["DotDefault", "typeof ns.default"],
+    ["DotDefaultMember", "ns.default.a"],
+    ["MethodCall", "ns.setA(3).a"],
+    ["Typeof", "typeof ns.setA"],
+    ["MissingMember", "ns.missing"],
+  ]) {
+    itBundled(`cjs2esm/ImportStarOfLiftedCommonJS${name}IsNotAHold`, {
+      files: {
+        "/entry.mjs": /* js */ `
+          import * as ns from "./lib.cjs";
+          console.log(${use});
+        `,
+        ...heldLib,
+      },
+      cjs2esm: true,
+      onAfterBundle(api) {
+        expect(api.readFile("/out.js")).not.toContain("__toESM");
+      },
+    });
+  }
+  // A type in decorator metadata reads a member of the exports object.
+  itBundled("cjs2esm/DecoratorMetadataTypeThroughImportStarOfLiftedCommonJS", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import * as lib from "./lib.cjs";
+        const seen: string[] = [];
+        (Reflect as any).metadata = (key: string, value: any) => () => {
+          seen.push(key + "=" + (value === lib.C ? "C" : value === Object ? "Object" : String(value)));
+        };
+        function dec(...args: any[]): any {}
+        class A {
+          @dec x: lib.C;
+        }
+        console.log(seen.join(","), lib.sum(["q"]));
+      `,
+      "/lib.cjs": /* js */ `
+        exports.a = 1;
+        exports.C = function C() {};
+        exports.sum = function (list) { return this.a + list[0]; };
+      `,
+      "/tsconfig.json": /* json */ `
+        { "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }
+      `,
+    },
+    cjs2esm: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js")).not.toContain("__toESM");
+    },
+    run: {
+      stdout: "design:type=C 1q",
+    },
+  });
+  // With the automatic runtime a `key` after a spread calls the imported
+  // `createElement`. It is not a use of `React`.
+  itBundled("cjs2esm/KeyAfterSpreadJsxWithImportStarOfLiftedCommonJSNeedsNoNamespace", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        import * as React from "react";
+        const element = (props) => <div {...props} key="k" />;
+        console.log(React.useState()[0], element({ id: "x" }).type);
+      `,
+      "/node_modules/react/package.json": /* json */ `
+        { "name": "react", "version": "19.0.0", "main": "index.js" }
+      `,
+      "/node_modules/react/index.js": /* js */ `
+        exports.createElement = function (type, props) { return { type, props }; };
+        exports.useState = function () { return [1]; };
+      `,
+    },
+    jsx: { runtime: "automatic" },
+    cjs2esm: true,
+    bundleWarnings: {
+      "/entry.jsx": [`"key" prop after a {...spread} is deprecated in JSX. Falling back to classic runtime.`],
+    },
+    onAfterBundle(api) {
+      const out = api.readFile("/out.js");
+      expect(out).not.toContain("__toESM");
+      expect(out).not.toContain("exports_react");
+    },
+    run: {
+      stdout: "1 div",
+    },
+  });
+  // Uses that only read members need no namespace object and no `__toESM`.
+  itBundled("cjs2esm/MemberOnlyImportStarOfLiftedCommonJSNeedsNoNamespace", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import * as ns from "./lib.cjs";
+        import "./holder.mjs";
+        console.log(ns.a, ns["b"], typeof ns.default, ns.setA(3) === ns.default, ns.a);
+      `,
+      "/holder.mjs": /* js */ `
+        import * as ns from "./lib.cjs";
+        if (globalThis.never) console.log(Object.keys(ns));
+      `,
+      ...heldLib,
+    },
+    cjs2esm: true,
+    onAfterBundle(api) {
+      const out = api.readFile("/out.js");
+      expect(out).toContain("__toESM(exports_lib, 1)");
+      expect(out).toContain("exports_lib.setA(3) === exports_lib");
+    },
+    run: {
+      stdout: "1 2 object true 3",
+    },
+  });
+  itBundled("cjs2esm/MemberOnlyImportStarOfLiftedCommonJSPrintsNoToESM", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import * as ns from "./lib.cjs";
+        console.log(ns.a, ns["b"], typeof ns.default, ns.setA(3) === ns.default, ns.a);
+      `,
+      ...heldLib,
+    },
+    cjs2esm: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js")).not.toContain("__toESM");
+    },
+    run: {
+      stdout: "1 2 object true 3",
+    },
+  });
+  // The classic JSX factory is a member read of the namespace.
+  itBundled("cjs2esm/ClassicJsxThroughImportStarOfLiftedCommonJSNeedsNoNamespace", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        import * as React from "./react.cjs";
+        console.log(JSON.stringify(<div id={React.version} />));
+      `,
+      "/react.cjs": /* js */ `
+        exports.createElement = function (type, props) { return { type, props }; };
+        exports.version = "19";
+      `,
+    },
+    jsx: { runtime: "classic" },
+    cjs2esm: true,
+    onAfterBundle(api) {
+      const out = api.readFile("/out.js");
+      expect(out).not.toContain("__toESM");
+      expect(out).not.toContain("exports_react");
+    },
+    run: {
+      stdout: '{"type":"div","props":{"id":"19"}}',
+    },
+  });
+  // `require()` returns `module.exports`, which has no `default`.
+  itBundled("cjs2esm/UnwrappedRequireOfLiftedCommonJSHasNoDefault", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import * as ns from "react";
+        import { keys } from "react-dom";
+        console.log(Object.keys(ns).join(","), keys);
+      `,
+      "/node_modules/react/package.json": /* json */ `
+        { "name": "react", "version": "19.0.0", "main": "index.js" }
+      `,
+      "/node_modules/react/index.js": /* js */ `
+        exports.version = "19.0.0";
+      `,
+      "/node_modules/react-dom/package.json": /* json */ `
+        { "name": "react-dom", "version": "19.0.0", "main": "index.js" }
+      `,
+      "/node_modules/react-dom/index.js": /* js */ `
+        var React = require("react");
+        exports.keys = Object.keys(React).join(",");
+      `,
+    },
+    cjs2esm: true,
+    run: {
+      stdout: "default,version version",
+    },
+  });
+  // A module that assigns `exports.default` keeps its exports object as the
+  // namespace. This differs from Node.js, where `default` is `module.exports`.
+  itBundled("cjs2esm/HeldImportStarOfLiftedCommonJSWithOwnDefault", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import * as ns from "./lib.cjs";
+        console.log(Object.keys(ns).join(","), ns.default, ns["default" + ""]);
+      `,
+      "/lib.cjs": /* js */ `
+        exports.default = "own";
+        exports.a = 1;
+      `,
+    },
+    cjs2esm: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js")).not.toContain("__toESM");
+    },
+    run: {
+      stdout: "default,a own own",
+    },
+  });
+  // The namespace exists before any file runs: a file that runs first in an
+  // import cycle can hold it.
+  itBundled("cjs2esm/HeldImportStarOfLiftedCommonJSInCycle", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import * as ns from "react";
+        console.log(Object.keys(ns).join(","), ns.first);
+      `,
+      "/node_modules/react/package.json": /* json */ `
+        { "name": "react", "version": "19.0.0", "main": "index.js" }
+      `,
+      "/node_modules/react/index.js": /* js */ `
+        var first = require("./first.mjs");
+        exports.first = first.keys;
+        exports.version = "19.0.0";
+      `,
+      "/node_modules/react/first.mjs": /* js */ `
+        import * as ns from "./index.js";
+        export const keys = Object.keys(ns).join("+");
+      `,
+    },
+    cjs2esm: true,
+    run: {
+      stdout: "default,first,version default+first+version",
+    },
+  });
+  // The namespace prints with the exports object, ahead of every file, and
+  // is not code that runs where the module prints: the files keep their order.
+  itBundled("cjs2esm/HeldImportStarOfLiftedCommonJSKeepsRunOrder", {
+    files: {
+      "/e1.js": /* js */ `
+        import "./lib.cjs";
+        import "./holder.mjs";
+        console.log("e1");
+      `,
+      "/esm.mjs": /* js */ `
+        import "./holder.mjs";
+        console.log("esm");
+      `,
+      "/holder.mjs": /* js */ `
+        import * as ns from "./lib.cjs";
+        console.log("holder", Object.keys(ns).join(","), ns.a, ns.b);
+      `,
+      "/lib.cjs": /* js */ `
+        exports.a = 1;
+        exports.b = 2;
+        require("./esm.mjs");
+      `,
+    },
+    entryPoints: ["/e1.js"],
+    outdir: "/out",
+    target: "bun",
+    splitting: true,
+    run: { file: "/out/e1.js", stdout: "holder default,a,b 1 2\nesm\ne1" },
+  });
+  // Each chunk imports the namespace or the exports object of the module by
+  // its minified name.
+  itBundled("cjs2esm/HeldImportStarOfLiftedCommonJSSplittingMinifyIdentifiers", {
+    files: {
+      "/a.js": /* js */ `
+        import * as ns from "./lib.cjs";
+        function unused() { return ns; }
+        console.log("a", Object.keys(ns).length, ns.setA(5).a);
+      `,
+      "/b.js": /* js */ `
+        import { Lib } from "./barrel.js";
+        console.log("b", Object.keys(Lib).length, Lib.setA(7).a);
+      `,
+      "/barrel.js": /* js */ `
+        export * as Lib from "./lib.cjs";
+      `,
+      ...heldLib,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    outdir: "/out",
+    splitting: true,
+    minifyIdentifiers: true,
+    run: [
+      { file: "/out/a.js", stdout: "a 4 5" },
+      { file: "/out/b.js", stdout: "b 4 7" },
+    ],
+  });
+  // With code splitting the namespace is in the chunk of the module, and
+  // every chunk imports that one object.
+  itBundled("cjs2esm/HeldImportStarOfLiftedCommonJSSplitting", {
+    files: {
+      "/a.js": /* js */ `
+        import * as ns from "./lib.cjs";
+        globalThis.a = ns;
+        console.log("a", Object.keys(ns).join(","));
+      `,
+      "/b.js": /* js */ `
+        import * as ns from "./lib.cjs";
+        await import("./a.js");
+        const m = await import("./lib.cjs");
+        console.log("b", globalThis.a === ns, m.default === ns.default, Object.keys(ns).join(","));
+      `,
+      ...heldLib,
+    },
+    entryPoints: ["/a.js", "/b.js"],
+    outdir: "/out",
+    splitting: true,
+    run: [
+      { file: "/out/a.js", stdout: "a default,a,b,setA" },
+      { file: "/out/b.js", stdout: "a default,a,b,setA\nb true true default,a,b,setA" },
+    ],
+  });
+  // A lifted module that a lazily loaded ES module imports gets an `init_`
+  // wrapper. The namespace prints outside of it.
+  itBundled("cjs2esm/HeldImportStarOfLiftedCommonJSWithInitWrapper", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import * as ns from "./lib.cjs";
+        const lazy = require("./lazy.mjs");
+        console.log(Object.keys(ns).join(","), lazy.keys, lazy.ns === ns);
+      `,
+      "/lazy.mjs": /* js */ `
+        import * as ns from "./lib.cjs";
+        export const keys = Object.keys(ns).join("+");
+        export { ns };
+      `,
+      ...heldLib,
+    },
+    cjs2esm: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js")).toContain("init_lib");
+    },
+    run: {
+      stdout: "default,a,b,setA default+a+b+setA true",
+    },
+  });
+  // Another importer that holds the default import gives the module its
+  // CommonJS wrapper. The namespace has the same keys.
+  itBundled("cjs2esm/HeldImportStarWithHeldDefaultImportElsewhere", {
+    files: {
+      "/entry.mjs": /* js */ `
+        import * as ns from "./lib.cjs";
+        import "./other.mjs";
+        console.log(Object.keys(ns).join(","), globalThis.held === ns.default);
+      `,
+      "/other.mjs": /* js */ `
+        import lib from "./lib.cjs";
+        globalThis.held = lib;
+      `,
+      ...heldLib,
+    },
+    cjs2esm: { unhandled: ["/lib.cjs"] },
+    run: {
+      stdout: "default,a,b,setA true",
     },
   });
 

@@ -2,6 +2,7 @@
 
 #include "Bindgen/IDLConvert.h"
 #include "BunString.h"
+#include "CanStayInClone.h"
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/StringConstructor.h>
 #include <wtf/UnalignedAccess.h>
@@ -61,11 +62,7 @@ extern "C" JSString* JSC__JSValue__toUSVString(EncodedJSValue value, JSGlobalObj
     return WebCore::convert<Bun::Bindgen::IDLRawUSVString>(*globalObject, JSValue::decode(value));
 }
 
-extern "C" bool JSC__JSString__ownsItsCharacters(JSString* string)
-{
-    auto* impl = string->tryGetValueImpl();
-    return impl && !impl->isSubString();
-}
+extern "C" bool JSC__JSString__ownsItsCharacters(JSString* string) { return ownsItsCharacters(string); }
 
 extern "C" StringImpl* JSC__Identifier__latin1AtomFor(JSGlobalObject* globalObject, StringImpl& string)
 {

@@ -36,6 +36,98 @@
     "default": 3000,
     "asan": 12000
   },
+  "aot/a-folder-of-the-executable-leads-to-the-main-file-of-its-package-json.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/addons-without-a-temporary-folder.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-broken-file-beside-a-worker-stops-no-build.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-page-under-another-name-fails-its-own-test-file-alone.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-trimmed-executable-keeps-what-its-own-build-asks-for.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-name-that-one-file-lists-behind-stars-is-not-resolved.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/a-read-that-meets-more-structures-than-it-remembers-answers-as-in-bun.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
+  "aot/a-require-of-a-module-looks-at-as-many-files-in-a-larger-program.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/joined-and-cut-keys.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/what-a-function-puts-in-place-of-matches.test.ts": {
+    "default": 7000,
+    "asan": 28000
+  },
+  "aot/a-class-has-any-number-of-private-names.test.ts": {
+    "default": 20000,
+    "asan": 20000
+  },
+  "aot/arguments-and-eval-as-variables.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/proof-checks-hear-a-wrong-type.test.ts": {
+    "default": 6000,
+    "asan": 24000
+  },
+  "aot/a-field-that-several-bit-operators-of-a-loop-take-is-converted-once.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "aot/a-function-that-makes-a-large-literal-is-not-copied-into-its-callers.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "aot/errors-of-node-fs-that-can-be-seen.test.ts": {
+    "default": 7000,
+    "asan": 7000
+  },
+  "aot/objects-created-below-one-prototype.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/trim-knows-what-the-host-answers.test.ts": {
+    "default": 6000,
+    "asan": 24000
+  },
+  "aot/test-file-written-by-another-program.test.ts": {
+    "default": 500,
+    "asan": 2000
+  },
+  "aot/trimmed-built-ins-that-share-a-function.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "aot/an-async-generator-rejects-with-what-its-body-throws.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
+  "aot/perf/patterns-with-back-references.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/effects-of-a-method-that-is-only-called-on-another-object.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
   "aot/an-import-of-a-required-module-beside-the-async-factory-of-its-mock.test.ts": {
     "default": 2300,
     "asan": 9200
@@ -228,6 +320,14 @@
     "default": 3000,
     "asan": 12000
   },
+  "aot/a-load-goes-on-in-jobs-that-uncompiled-code-drains.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/loads-that-overlap-run-their-modules-in-the-loaders-order.test.ts": {
+    "default": 12000,
+    "asan": 48000
+  },
   "aot/mocked-file-that-imports-a-missing-file.test.ts": {
     "default": 5000,
     "asan": 14000
@@ -284,9 +384,33 @@
     "default": 4000,
     "asan": 16000
   },
+  "aot/type-errors-behind-computed-imports.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/objects-of-one-literal-have-room-for-their-own-names.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/files-that-import-many-files-start-them-by-their-requests.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/the-transpiler-is-made-when-a-program-first-needs-it.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/names-that-a-literal-defines-after-a-spread-keep-their-types.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
   "aot/twelve-parameters-stored-in-a-try.test.ts": {
     "default": 1200,
     "asan": 4800
+  },
+  "aot/standard-streams-beside-run-time-code-in-a-trimmed-executable.test.ts": {
+    "default": 6500,
+    "asan": 26000
   },
   "aot/promise-all-and-await-of-thenables.test.ts": {
     "default": 1100,

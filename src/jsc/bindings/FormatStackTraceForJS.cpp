@@ -940,11 +940,16 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
         stackTraceLimit = DEFAULT_ERROR_STACK_TRACE_LIMIT;
     }
 
-    WTF::Vector<JSC::StackFrame> stackTrace;
-    JSCStackTrace::getFramesForCaller(vm, callFrame, errorObject, caller, stackTrace, stackTraceLimit);
-    RETURN_IF_EXCEPTION(scope, {});
+    auto* instance = dynamicDowncast<JSC::ErrorInstance>(errorObject);
+    bool hasReplacedStackTrace = instance && caller.isObject() && !instance->hasMaterializedErrorInfo() && instance->tryReplaceStackTraceByFramesBelow(vm, caller.getObject(), stackTraceLimit);
 
-    if (auto* instance = dynamicDowncast<JSC::ErrorInstance>(errorObject)) {
+    WTF::Vector<JSC::StackFrame> stackTrace;
+    if (!hasReplacedStackTrace) {
+        JSCStackTrace::getFramesForCaller(vm, callFrame, errorObject, caller, stackTrace, stackTraceLimit);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+
+    if (instance) {
         JSC::CellLocker locker { instance };
         if (JSC::threadsEnabled() && instance->hasMaterializedErrorInfo()) [[unlikely]] {
             // Waits for a thread that is formatting the old frames, which would store its result over the new one.
@@ -965,7 +970,8 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
             errorObject->putDirect(vm, vm.propertyNames->stack, result, JSC::PropertyAttribute::DontEnum | 0);
         } else {
             // Not yet materialized — safe to install new frames with a lazy getter.
-            instance->setStackFrames(vm, WTF::move(stackTrace));
+            if (!hasReplacedStackTrace)
+                instance->setStackFrames(vm, WTF::move(stackTrace));
 
             {
                 const auto& propertyName = vm.propertyNames->stack;

@@ -1,5 +1,6 @@
 #include "config.h"
 #include "BunStreamConsumers.h"
+#include "RemovableFeatures.h"
 
 #include "BufferEncodingType.h"
 #include "BunClientData.h"
@@ -1302,7 +1303,7 @@ JSValue readableStreamToJSON(JSGlobalObject* globalObject, WebCore::JSReadableSt
             auto scope = DECLARE_THROW_SCOPE(vm);
             WTF::String text = textPromise->result().toWTFString(globalObject);
             RETURN_IF_EXCEPTION(scope, nullptr);
-            JSValue parsed = JSONParseWithException(globalObject, text);
+            JSValue parsed = JSC::callRemovable<JSC::RemovableFeature::JSONParse, JSC::RemovedFeatureStub::Throw, JSC::JSONParseWithException>(globalObject, text);
             RETURN_IF_EXCEPTION(scope, nullptr);
             auto* fulfilled = JSPromise::create(vm, globalObject->promiseStructure());
             fulfilled->fulfill(vm, parsed);
@@ -1553,7 +1554,7 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onReadableStreamToJSONFulfilled, (J
     auto scope = DECLARE_THROW_SCOPE(vm);
     WTF::String text = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    RELEASE_AND_RETURN(scope, JSValue::encode(JSONParseWithException(globalObject, text)));
+    RELEASE_AND_RETURN(scope, JSValue::encode(JSC::callRemovable<JSC::RemovableFeature::JSONParse, JSC::RemovedFeatureStub::Throw, JSC::JSONParseWithException>(globalObject, text)));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onReadableStreamToBlobFulfilled, (JSGlobalObject * globalObject, CallFrame* callFrame))

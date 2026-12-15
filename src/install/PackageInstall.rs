@@ -862,7 +862,6 @@ pub(crate) struct LinkJob {
     pub(crate) tree_dir: Fd,
     #[cfg(windows)]
     pub(crate) tree_path: Box<[u8]>,
-    pub(crate) cache: &'static crate::package_manager::directories::CacheDirectory,
     pub(crate) cache_dir_subpath: bun_core::ZBox,
     pub(crate) destination_dir_subpath: bun_core::ZBox,
     /// See `PackageInstaller::copy_trees`.
@@ -879,6 +878,7 @@ pub(crate) struct LinkJob {
 /// exists at any of them.
 pub(crate) struct LinkBatch {
     pub(crate) jobs: Vec<LinkJob>,
+    pub(crate) cache: &'static crate::package_manager::directories::CacheDirectory,
     pub(crate) staging: Staging,
     pub(crate) next: AtomicUsize,
     /// The number of threads that are still running. The last one to finish wakes the main thread.
@@ -901,8 +901,8 @@ impl LinkBatch {
             move_aside(tree_dir, &job.destination_dir_subpath, job.random)
         };
         let result = PackageFiles {
-            cache_dir: job.cache.handle.fd(),
-            cache_dir_path: &job.cache.path,
+            cache_dir: self.cache.handle.fd(),
+            cache_dir_path: &self.cache.path,
             cache_dir_subpath: &job.cache_dir_subpath,
             #[cfg(windows)]
             destination_dir_path: &job.tree_path,

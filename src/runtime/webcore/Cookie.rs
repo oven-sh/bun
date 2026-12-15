@@ -503,7 +503,8 @@ pub(super) fn options_are_no_object<'a>(heap: &JsHeap<'a>) -> Error<'a> {
 
 #[inline(never)]
 fn create_expires<'a>(this: JsWrapper<'a, Cookie>, heap: &JsHeap<'a>, expires: f64) -> JsLocal<'a> {
-    let date = heap.create_date(expires);
+    let date =
+        bun_removable_features::removable_body_behind_value!(Date, { heap.create_date(expires) });
     js::set_expires(this, heap, date);
     date
 }

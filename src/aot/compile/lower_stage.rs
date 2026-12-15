@@ -24,7 +24,8 @@ use crate::lower::{
     LoweringOptions, NamesCreatedOnExports, SaidTypes, lower_file, lower_file_that_throws,
 };
 use crate::modules::{
-    ExportBinding, ImportBinding, Library, LinkedProject, ModuleGraph, ModuleKind, ModuleRef,
+    ClassesPassedToMixins, ExportBinding, ImportBinding, Library, LinkedProject, ModuleGraph,
+    ModuleKind, ModuleRef,
 };
 use crate::report::{self, Links, ModuleOrigin, Outline};
 use crate::statistics::{Stage, StatisticId, instructions_of_all_threads, logs_stages};
@@ -51,6 +52,7 @@ use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::num::NonZeroUsize;
 use std::sync::OnceLock;
@@ -436,7 +438,7 @@ impl Build<'_> {
         let unit_count = checked.application.lowered.len() + checked.runtime.lowered.len();
         let mut units = Vec::with_capacity(unit_count);
         checked.map(|project, checked| {
-            self.report_project(loaded, project, &decided, checked, &mut units);
+            self.report_project(loaded, bound, project, &decided, checked, &mut units);
         });
         units
     }
@@ -537,6 +539,7 @@ impl Build<'_> {
         let start = StartOfRun {
             keeps_code_without_names: loaded.keeps_library_code_without_names,
             stays_in_compiled_files: self.stays_in_compiled_files,
+            may_ask_module_loader: false,
         };
         let used_at_start = builtins_used_at_start(self.options.aot, start);
         let rewrites_no_text = self.options.load.react_compiler == ReactCompilerMode::Disabled;
@@ -550,6 +553,7 @@ impl Build<'_> {
                 platform: self.platform,
                 replaced: &loaded.contents.replaced_builtins,
                 runs_tests: self.options.load.runs_tests(),
+                may_let_in_nothing: loaded.is_held_only_for_loads_by_unknown_names,
             }),
             false => None,
         };
@@ -676,6 +680,7 @@ impl Build<'_> {
     fn report_project(
         &mut self,
         loaded: &LoadedBuild<'_, '_>,
+        bound: &BoundBuild,
         project: ProjectId,
         decided: &PerProject<DecidedProject>,
         checked: CheckedProgram<Option<LoweredUnit>>,
@@ -759,6 +764,13 @@ impl Build<'_> {
                 || it.effect == Effect::StopsBuild && !type_errors_warn
                 || REPEATED_NAME_CODES.contains(&it.diagnostic.code)
                 || file.is_some_and(|file| files.hir(file).script_for_project.is_some())
+        });
+        let graph = &bound.projects.get(project).graph;
+        let is_named = |file| !graph.is_found_by_computed_names_alone(file);
+        let checked_by_project = OnceCell::new();
+        warn_of_type_errors_where(&mut found, |file| {
+            let find = || program.find_files_checked_by_project(host, is_named);
+            !is_named(file) && !checked_by_project.get_or_init(find)[file.idx()]
         });
         self.report_check_diagnostics(found, &checked.incomplete, &packages);
         self.diagnostics.add_load_messages(loaded.messages);
@@ -1185,6 +1197,7 @@ impl Build<'_> {
                 library: None,
                 known_helpers: None,
                 may_replace_evaluators: false,
+                classes_passed_to_mixins: None,
             },
             sources: &loaded.project(ProjectId::Runtime).sources,
         };
@@ -1199,6 +1212,14 @@ impl Build<'_> {
             },
             known_helpers: Some(&bound_project.known_helpers),
             may_replace_evaluators,
+            classes_passed_to_mixins: None,
+        };
+        let mut classes_passed_to_mixins =
+            ClassesPassedToMixins::find(&linked_project, &self.parallel_runner());
+        files.refer_to_files_beside_imports(classes_passed_to_mixins.take_files_referred_to());
+        let linked_project = LinkedProject {
+            classes_passed_to_mixins: Some(&classes_passed_to_mixins),
+            ..linked_project
         };
         let unreached_files: &[FileId] = match project {
             ProjectId::Application => &[],
@@ -1398,6 +1419,20 @@ fn drop_reports_on_unloadable_modules(
                 Some(file) => !lowered.contains(&file),
                 None => !paths.contains(&reported.diagnostic.path[..]),
             });
+    }
+}
+
+fn warn_of_type_errors_where(
+    diagnostics: &mut [BuildDiagnostic],
+    is_found: impl Fn(FileId) -> bool,
+) {
+    for reported in diagnostics {
+        if reported.effect == Effect::StopsBuild
+            && reported.diagnostic.class != DiagnosticClass::EarlyError
+            && reported.diagnostic.file.is_some_and(&is_found)
+        {
+            reported.effect = Effect::Warns;
+        }
     }
 }
 

@@ -20,6 +20,9 @@ icu-data confusables : Tools
 icu-data character-names : Tools
 icu-data nfkc-simple-case-fold : Tools
 icu-data windows-zones except-windows : Tools
+icu-data locale-fallback except-windows : Date Temporal Cron IntlCollation IntlNumberFormat IntlDateTimeFormat IntlUnits IntlSegmenter IntlDisplayNames IntlOther IntlLocale IntlPluralRules StringLocaleCase ElementsToLocaleString Lint Fmt ReactCompiler Toml Xml Json5 Jsonc DataFileLoaders RuntimeTranspiler Bundler Test InternalForTesting Install TestCommand BuildCommand AotCompiler Repl Create
+icu-data character-properties : Interpreter StringWidth UrlPattern IntlCollation IntlNumberFormat IntlDateTimeFormat IntlUnits IntlSegmenter IntlDisplayNames IntlOther IntlLocale IntlPluralRules
+icu-data compatibility-normalization : StringNormalize Lint IntlCollation IntlNumberFormat IntlDateTimeFormat IntlUnits IntlSegmenter IntlDisplayNames IntlOther IntlLocale IntlPluralRules
 
 icu-language-group nb nn no
 icu-language-group en hi

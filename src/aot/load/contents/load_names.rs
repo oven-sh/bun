@@ -76,7 +76,10 @@ pub(crate) struct NamedLoads {
     pub loads_by_unknown_name: bool,
     pub loads_by_path_alone: bool,
     pub loads_by_unknown_path: bool,
+    pub loads_by_unknown_name_without_site: bool,
     pub may_go_to_loader_of_host: bool,
+    pub known_name_may_go_to_loader_of_host: bool,
+    sites_left_to_loader_of_host: Vec<u32>,
     pub unknown_names_at: Vec<u32>,
     pub sought_from_unknown_folders: Vec<(Atom, bool)>,
     pub written_arms_of_unknown_names: Vec<(Atom, bool)>,
@@ -1117,12 +1120,15 @@ impl ContentsScan<'_, '_> {
         {
             names.whole_exports_at = Some(index as u32);
         }
-        names.may_go_to_loader_of_host |= !matches!(
+        if !matches!(
             request.resolutions[index],
             SiteResolution::Constant(
                 CodeResolution::File(_) | CodeResolution::HostModule(_) | CodeResolution::Erased
             )
-        );
+        ) {
+            names.may_go_to_loader_of_host = true;
+            names.sites_left_to_loader_of_host.push(index as u32);
+        }
         if input.loads_code_from_disk {
             let resolution = request.resolutions[index];
             if names_file_missing_at_build(request, input, site, resolution) {
@@ -1234,6 +1240,7 @@ impl ContentsScan<'_, '_> {
         if self.builtins.builtin_of_expression(callee) == Some(BuiltinId::ProcessGetBuiltinModule) {
             let has_unknown_name = add_names_in(self, argument, true);
             self.found.names.loads_by_unknown_name |= has_unknown_name;
+            self.found.names.loads_by_unknown_name_without_site |= has_unknown_name;
             return;
         }
         if is_made_with_own_require(request, callee)
@@ -1253,6 +1260,7 @@ impl ContentsScan<'_, '_> {
                 let has_unknown_name = add_names_in(self, argument, true);
                 self.found.names.loads_by_unknown_name |= has_unknown_name;
                 self.found.names.loads_by_unknown_path |= has_unknown_name;
+                self.found.names.loads_by_unknown_name_without_site |= has_unknown_name;
             }
             Some(LoaderAlias::Import(symbol)) => {
                 let first_new = self.found.names.modules.len();
@@ -1461,5 +1469,9 @@ impl ContentsScan<'_, '_> {
             sites.shared_sort_unstable();
             sites.dedup();
         }
+        let unknown = &names.unknown_names_at;
+        names.known_name_may_go_to_loader_of_host = take(&mut names.sites_left_to_loader_of_host)
+            .iter()
+            .any(|site| unknown.binary_search(site).is_err());
     }
 }

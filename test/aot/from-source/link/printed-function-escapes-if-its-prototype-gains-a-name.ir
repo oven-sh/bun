@@ -1,0 +1,12 @@
+# `console.log(twice)` reads "stack" off `twice`, and the file lays a function under that name on Function.prototype. Whoever reads it has `twice` and may call it with anything.
+# The other side stands in a-list-and-a-function-that-are-printed-stay-known.ir
+# f1 = twice
+# -- source: printed-function-escapes-if-its-prototype-gains-a-name.js
+# function twice(text) { return text + text; }
+# Function.prototype.stack = function () {};
+# console.log(twice);
+# console.log(twice("c"));
+# -- end of source
+# DIAGNOSTIC: LockedBuiltinWriteAlwaysRuns 1
+# RUN: link functions mechanisms=all
+# CHECK-NOT: function f1 callers-known

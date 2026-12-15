@@ -27,6 +27,7 @@
 // that shares its tail with every other capture.
 //
 const setAsyncHooksEnabled = $newCppFunction("NodeAsyncHooks.cpp", "jsSetAsyncHooksEnabled", 1);
+const asyncContext = $asyncContext;
 const { validateFunction, validateString, validateObject } = require("internal/validators");
 // SameValue in pure operators. Node compares stores with the primordial
 // ObjectIs; capturing Object.is here would still inherit a patch applied
@@ -96,8 +97,8 @@ function debugFormatContextValue(frame: Frame | undefined) {
 let frameMutations = 0;
 
 function get(): Frame | undefined {
-  $debug("get", debugFormatContextValue($getInternalField($asyncContext, 0)));
-  return $getInternalField($asyncContext, 0);
+  $debug("get", debugFormatContextValue($getInternalField(asyncContext, 0)));
+  return $getInternalField(asyncContext, 0);
 }
 
 // Until a frame is put in place for the first time, every context that a job could capture is undefined, and the engine captures and restores nothing.
@@ -123,7 +124,7 @@ function set(frame: Frame | undefined) {
     setAsyncHooksEnabled(true);
     isTrackingEnabled = true;
   }
-  return $putInternalField($asyncContext, 0, frame);
+  return $putInternalField(asyncContext, 0, frame);
 }
 
 function isMasked(frame: Frame | undefined, storage: AsyncLocalStorage): boolean {
@@ -311,7 +312,7 @@ class AsyncLocalStorage<T = any> {
     try {
       // $apply, not a spread: spreading goes through Array.prototype[Symbol.iterator],
       // which userland can delete (node uses ReflectApply here for the same reason).
-      return callback.$apply(undefined, args);
+      return args.length === 0 ? callback.$call(undefined) : callback.$apply(undefined, args);
     } finally {
       var head = get();
       if (

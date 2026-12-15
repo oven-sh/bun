@@ -1,13 +1,15 @@
 use std::collections::{HashMap, HashSet};
 
+use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
-use rustc_hir::{Expr, ExprKind, Item, ItemKind, Node};
+use rustc_hir::{Expr, ExprKind, HirId, Item, ItemKind, Node};
 use rustc_lint::{LateContext, LateLintPass};
 use rustc_middle::ty::layout::LayoutOf;
 use rustc_middle::ty::{self, BottomUpFolder, Ty, TypeFoldable, TypeVisitableExt};
 use rustc_span::sym;
 
-use crate::baseline::emit;
+use crate::adt_facts::has_fixed_repr;
+use crate::baseline::emit_hir_then;
 use crate::hir_shapes::callee_of;
 
 rustc_lint::declare_lint! {
@@ -117,17 +119,13 @@ impl PaddedOption {
             return None;
         }
         let tcx = cx.tcx;
-        let row = |pointee: Ty<'tcx>, seen: &mut HashSet<Ty<'tcx>>| {
-            let row = match *pointee.kind() {
-                ty::Slice(row) => row,
-                _ => pointee,
-            };
+        let row = |row: Ty<'tcx>, seen: &mut HashSet<Ty<'tcx>>| {
             Saving::new(size_of(cx, row), size_of(cx, self.pack(cx, row)))
                 .or_else(|| self.rows(cx, row, seen))
         };
         match *ty.kind() {
             ty::Adt(adt, args) if adt.is_phantom_data() => row(args.type_at(0), seen),
-            ty::RawPtr(pointee, _) => row(pointee, seen),
+            ty::RawPtr(inner, _) | ty::Slice(inner) => row(inner, seen),
             // One that borrows, such as an iterator, leaves the rows to their owner.
             ty::Adt(_, args) if args.regions().next().is_some() => None,
             ty::Adt(adt, args) => adt.all_fields().find_map(|field| {
@@ -182,16 +180,14 @@ impl PaddedOption {
         cx: &LateContext<'tcx>,
         adt: ty::AdtDef<'tcx>,
     ) -> Option<(Saving, Vec<DefId>)> {
-        let repr = adt.repr();
         let ty = declared_type(cx, adt.did());
         let mut needed: Vec<DefId> = (adt.all_fields().map(|field| field.did))
             .filter(|&field| self.packable(cx, declared_type(cx, field)).is_some())
             .collect();
         if needed.is_empty()
             || ty.has_param()
-            || repr.inhibit_struct_field_reordering()
-            || repr.packed()
-            || repr.align.is_some()
+            || has_fixed_repr(adt)
+            || adt.repr().align.is_some()
             || adt.variants().len() > 256
         {
             return None;
@@ -209,7 +205,7 @@ impl PaddedOption {
     fn report<'tcx>(
         &self,
         cx: &LateContext<'tcx>,
-        span: rustc_span::Span,
+        node: HirId,
         ty: Ty<'tcx>,
         subject: &str,
         Saving { from, to }: &Saving,
@@ -218,13 +214,13 @@ impl PaddedOption {
             return;
         };
         let packed = cx.tcx.item_name(packed);
-        emit(
-            cx,
-            PADDED_OPTION,
-            span,
-            format!("{subject} takes {from} bytes with `{option}` and {to} with `{packed}`"),
-            format!("store a `{packed}`, and convert it where it is read"),
-        );
+        let msg = format!("{subject} takes {from} bytes with `{option}` and {to} with `{packed}`");
+        let span = cx.tcx.hir_span(node);
+        emit_hir_then(cx, PADDED_OPTION, node, span, msg, |diag| {
+            diag.help(format!(
+                "store a `{packed}`, and convert it where it is read"
+            ));
+        });
     }
 }
 
@@ -261,14 +257,14 @@ impl<'tcx> LateLintPass<'tcx> for PaddedOption {
         let own = self.own(cx, adt);
         for field in adt.all_fields() {
             let ty = declared_type(cx, field.did);
-            let span = tcx.def_span(field.did);
+            let node = tcx.local_def_id_to_hir_id(field.did.expect_local());
             if let Some((saving, needed)) = &own
                 && needed.contains(&field.did)
             {
                 let subject = format!("`{}`", tcx.item_name(adt.did()));
-                self.report(cx, span, ty, &subject, saving);
+                self.report(cx, node, ty, &subject, saving);
             } else if let Some(rows) = self.table(cx, ty) {
-                self.report(cx, span, ty, "each row", &rows);
+                self.report(cx, node, ty, "each row", &rows);
             }
         }
     }
@@ -291,15 +287,26 @@ impl<'tcx> LateLintPass<'tcx> for PaddedOption {
         let Some(rows) = self.table(cx, ty) else {
             return;
         };
-        let is_declared = callee_of(cx, expr).is_none_or(|callee| {
-            let sig = tcx.fn_sig(callee.def()).instantiate_identity();
-            let output = sig.skip_normalization().skip_binder().output();
-            self.packable(cx, output).is_some()
+        let is_picked_here = callee_of(cx, expr).is_some_and(|callee| {
+            let def = callee.def();
+            matches!(
+                tcx.def_kind(def),
+                DefKind::Fn | DefKind::AssocFn | DefKind::Ctor(..)
+            ) && {
+                let sig = tcx.fn_sig(def).instantiate_identity();
+                let output = sig.skip_normalization().skip_binder().output();
+                self.packable(cx, output).is_none()
+            }
         });
-        let is_handed_in = (receiver.into_iter().chain(args))
-            .any(|input| self.table(cx, erased(input).peel_refs()).is_some());
-        if !is_declared && !is_handed_in {
-            self.report(cx, local.pat.span, ty, "each row", &rows);
+        let is_handed_in = (receiver.into_iter().chain(args)).any(|input| {
+            let input = erased(input).peel_refs();
+            match *input.kind() {
+                ty::Slice(row) | ty::Array(row, _) => self.packable(cx, row).is_some(),
+                _ => self.table(cx, input).is_some(),
+            }
+        });
+        if is_picked_here && !is_handed_in {
+            self.report(cx, local.pat.hir_id, ty, "each row", &rows);
         }
     }
 }

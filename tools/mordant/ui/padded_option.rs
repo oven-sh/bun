@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 #[derive(Clone, Copy)]
 pub struct Id(u32);
@@ -76,6 +77,8 @@ pub struct Tables<'a> {
     // Flagged.
     pub edges: Box<[(Id, Option<Id>)]>,
     // Flagged.
+    pub shared: Rc<[Option<Id>]>,
+    // Flagged.
     pub by_number: HashMap<u32, Option<Id>>,
     // Fine: the key pads the row.
     pub by_hash: HashMap<u64, Option<Id>>,
@@ -92,6 +95,18 @@ pub struct Tables<'a> {
 pub struct Header {
     pub len: u32,
     pub parent: Option<Id>,
+}
+
+// Fine: the same.
+#[repr(transparent)]
+pub struct Wrapped(pub Option<Id>);
+
+// Fine: allowed where it is reported.
+pub struct Allowed {
+    #[allow(padded_option)]
+    pub parent: Option<Id>,
+    #[allow(padded_option)]
+    pub parents: Vec<Option<Id>>,
 }
 
 pub fn parents(len: usize) -> Vec<Option<Id>> {
@@ -113,6 +128,21 @@ pub fn count(tables: &mut Tables<'_>, numbers: &[u32]) -> usize {
     // Fine: one value.
     let one = (tables.lookup)(0);
     found.len() + made.len() + rows.len() + usize::from(one.is_some())
+}
+
+static MAKE: fn(usize) -> Vec<Option<Id>> = parents;
+
+pub fn copies(slice: &[Option<Id>], array: [Option<Id>; 2]) -> usize {
+    // Fine: the type comes from the parameter.
+    let first = slice.to_vec();
+    // Fine: the same.
+    let second = array.to_vec();
+    // Fine: the type comes from the `static`.
+    let third = MAKE(1);
+    // Fine: allowed where it is reported.
+    #[allow(padded_option)]
+    let fourth: Vec<Option<Id>> = Vec::new();
+    first.len() + second.len() + third.len() + fourth.len()
 }
 
 // Fine: what `Summary` drops cannot be read back.

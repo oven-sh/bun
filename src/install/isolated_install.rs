@@ -491,11 +491,7 @@ fn build_store(
     let dependencies = &lockfile.buffers.dependencies[..];
     let string_buf = &lockfile.buffers.string_bytes[..];
 
-    let peer_range_cache = lockfile::bun_lock::PeerRangeCache::default();
-    let peer_ranges = lockfile::bun_lock::PeerRanges {
-        cache: &peer_range_cache,
-        lockfile,
-    };
+    let mut peer_ranges = lockfile::bun_lock::PeerRanges::new(lockfile);
 
     let peer_ctx = store::node::TransitivePeerOrderedArraySetCtx {
         string_buf,

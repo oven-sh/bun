@@ -1,5 +1,6 @@
 //! Text lockfile (bun.lock) stringifier and parser.
 
+use core::cell::OnceCell;
 use core::fmt::Write as _;
 use std::alloc::Global;
 
@@ -3062,26 +3063,31 @@ pub(crate) fn resolve_peer_dep_version_based(
     )
 }
 
-/// For each package name: the packages that have no provider for a peer dependency on that name, and
-/// the required peer dependencies on it that have no provider in at least one place, one per
-/// distinct range. Filled on demand.
-#[derive(Default)]
-pub(crate) struct PeerRangeCache(
-    core::cell::RefCell<HashMap<PackageNameHash, (DynamicBitSet, Box<[DependencyID]>)>>,
-);
-
 /// Finds the version that packages with a peer dependency on the same name can share.
-#[derive(Clone, Copy)]
 pub(crate) struct PeerRanges<'a> {
-    pub(crate) cache: &'a PeerRangeCache,
-    pub(crate) lockfile: &'a BinaryLockfile,
+    lockfile: &'a BinaryLockfile,
+    peers: OnceCell<Peers>,
+    /// `Peers::on`
+    by_name: HashMap<PackageNameHash, (DynamicBitSet, Box<[DependencyID]>)>,
 }
 
-impl PeerRanges<'_> {
+impl<'a> PeerRanges<'a> {
+    pub(crate) fn new(lockfile: &'a BinaryLockfile) -> Self {
+        Self {
+            lockfile,
+            peers: OnceCell::new(),
+            by_name: HashMap::default(),
+        }
+    }
+
     /// `peer` is a peer dependency of `owner`. If no package provides it, returns the highest
     /// installed version that satisfies it and every other required peer range on that name that no
     /// package provides. As in pnpm, those packages share one copy.
-    pub(crate) fn shared_version(self, owner: PackageID, peer: &Dependency) -> Option<PackageID> {
+    pub(crate) fn shared_version(
+        &mut self,
+        owner: PackageID,
+        peer: &Dependency,
+    ) -> Option<PackageID> {
         let lockfile = self.lockfile;
         let string_buf = lockfile.buffers.string_bytes.as_slice();
         let pkg_resolutions = lockfile.packages.items_resolution();
@@ -3092,10 +3098,10 @@ impl PeerRanges<'_> {
             return None;
         }
         let dependencies = lockfile.buffers.dependencies.as_slice();
-        let mut cache = self.cache.0.borrow_mut();
-        let (missing, rows) = cache
-            .entry(name_hash)
-            .or_insert_with(|| self.collect(name_hash));
+        let (missing, rows) = (self.by_name.entry(name_hash)).or_insert_with(|| {
+            let peers = self.peers.get_or_init(|| Peers::new(lockfile));
+            peers.on(name_hash)
+        });
         if !missing.is_set(owner as usize) {
             return None;
         }
@@ -3109,20 +3115,29 @@ impl PeerRanges<'_> {
                 })
         })
     }
+}
 
-    fn collect(self, name_hash: PackageNameHash) -> (DynamicBitSet, Box<[DependencyID]>) {
-        let lockfile = self.lockfile;
+/// A required peer dependency of a registry package on a range of versions.
+struct RangedPeer {
+    asks_for: PackageNameHash,
+    range_hash: u64,
+    owner: PackageID,
+    id: DependencyID,
+}
+
+struct Peers {
+    providers: PeerProviders,
+    ranged: Vec<RangedPeer>,
+}
+
+impl Peers {
+    fn new(lockfile: &BinaryLockfile) -> Peers {
         let string_buf = lockfile.buffers.string_bytes.as_slice();
         let dependencies = lockfile.buffers.dependencies.as_slice();
         let packages = lockfile.packages.items_resolution();
-        let resolutions = lockfile.buffers.resolutions.as_slice();
-        let PeerProvided {
-            nowhere: missing,
-            not_everywhere: somewhere,
-        } = PeerProviders::new(lockfile, resolutions).of(name_hash);
-        let mut rows: Vec<(u64, DependencyID)> = Vec::new();
+        let mut ranged = Vec::new();
         for (owner, list) in lockfile.packages.items_dependencies().iter().enumerate() {
-            if !somewhere.is_set(owner) || packages[owner].tag != ResolutionTag::Npm {
+            if packages[owner].tag != ResolutionTag::Npm {
                 continue;
             }
             for id in list.begin()..list.end() {
@@ -3131,16 +3146,37 @@ impl PeerRanges<'_> {
                     &lockfile.catalogs,
                     &lockfile.overrides,
                     string_buf,
-                ) && asks_for == name_hash
-                    && range.tag() == DependencyVersionTag::Npm
+                ) && range.tag() == DependencyVersionTag::Npm
                 {
-                    rows.push((bun_wyhash::hash(range.literal.slice(string_buf)), id));
+                    ranged.push(RangedPeer {
+                        asks_for,
+                        range_hash: bun_wyhash::hash(range.literal.slice(string_buf)),
+                        owner: owner as PackageID,
+                        id,
+                    });
                 }
             }
         }
+        Peers {
+            providers: PeerProviders::new(lockfile, lockfile.buffers.resolutions.as_slice()),
+            ranged,
+        }
+    }
+
+    /// The packages that have no provider for a peer dependency on `name_hash`, and the required
+    /// peer dependencies on it that have no provider in at least one place, one per distinct range.
+    fn on(&self, name_hash: PackageNameHash) -> (DynamicBitSet, Box<[DependencyID]>) {
+        let PeerProvided {
+            nowhere,
+            not_everywhere,
+        } = self.providers.of(name_hash);
+        let mut rows: Vec<(u64, DependencyID)> = (self.ranged.iter())
+            .filter(|peer| peer.asks_for == name_hash && not_everywhere.is_set(peer.owner as usize))
+            .map(|peer| (peer.range_hash, peer.id))
+            .collect();
         index_sort::sort_slice_unstable_by(&mut rows, |a, b| a.cmp(b));
         rows.dedup_by_key(|row| row.0);
-        (missing, rows.into_iter().map(|row| row.1).collect())
+        (nowhere, rows.into_iter().map(|row| row.1).collect())
     }
 }
 

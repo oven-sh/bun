@@ -16,6 +16,14 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-broken-file-beside-a-worker-stops-no-build.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
+  "aot/a-page-under-another-name-fails-its-own-test-file-alone.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
   "aot/a-trimmed-executable-keeps-what-its-own-build-asks-for.test.ts": {
     "default": 60000,
     "asan": 240000

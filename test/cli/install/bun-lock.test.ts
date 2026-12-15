@@ -4786,13 +4786,20 @@ it.each([
   expect(await installOverExpiredManifests(String(dir))).toBe(lock);
 });
 
-it("a broken manifest that only an expired manifest leads to does not fail the install", async () => {
+it.each([
+  { what: "is not needed", dependencies: { x: "^1.0.0" }, junk: {} },
+  {
+    what: "is cached with the exact version",
+    dependencies: { x: "^1.0.0", y: "^1.0.0" },
+    junk: { junk: "junk@1.0.0" },
+  },
+])("a broken manifest that an expired manifest leads to $what", async ({ dependencies, junk }) => {
   const x = { "1.0.0": { dependencies: { junk: "^1.0.0" } }, "1.1.0": {} };
-  const manifests: OrderedManifests = { x, junk: { "1.0.0": {} } };
+  const manifests: OrderedManifests = { x, y: { "1.0.0": { dependencies: { junk: "1.0.0" } } }, junk: { "1.0.0": {} } };
   const broken: string[] = [];
   const ordered = await registryWithHolds(manifests, broken);
   using server = ordered.server;
-  using dir = projectOn(server, { "package.json": { name: "foo", dependencies: { x: "^1.0.0" } } });
+  using dir = projectOn(server, { "package.json": { name: "foo", dependencies } });
   manifests.x = { "1.0.0": x["1.0.0"] };
   expect(instancesOf(await installAndReadLock(String(dir)), "junk")).toEqual({ "junk": "junk@1.0.0" });
 
@@ -4801,7 +4808,7 @@ it("a broken manifest that only an expired manifest leads to does not fail the i
   ordered.hold([{ manifest: "x", until: "/junk" }]);
   const lock = await installOverExpiredManifests(String(dir));
   expect(instancesOf(lock, "x")).toEqual({ "x": "x@1.1.0" });
-  expect(instancesOf(lock, "junk")).toEqual({});
+  expect(instancesOf(lock, "junk")).toEqual(junk);
 });
 
 it("manifests that were cached without publish times are fetched again for minimumReleaseAge", async () => {

@@ -1970,7 +1970,7 @@ pub(crate) fn bind_row(
     } else {
         resolution
     };
-    let mut loaded_manifest: Option<Npm::PackageManifest> = None;
+    let mut loaded_manifest: Option<(Npm::PackageManifest, Freshness)> = None;
 
     match version.tag() {
         dependency::version::Tag::DistTag
@@ -2032,19 +2032,6 @@ pub(crate) fn bind_row(
 
                     debug_assert!(task_id.get() != 0);
 
-                    if this.has_created_network_task(task_id, dependency.behavior.requirement()) {
-                        if this.manifest_failures.contains_key(&task_id) {
-                            report_manifest_failure(this, task_id, id, dependency, &name_str);
-                            return Ok(Row::Done);
-                        }
-                        // The code that marked the task as failed also reported why, like
-                        // `--offline` does.
-                        if this.network_task_has_failed(task_id) {
-                            return Ok(Row::Done);
-                        }
-                        return Ok(wait_for(this, task_id));
-                    }
-
                     let needs_extended_manifest = this.options.minimum_release_age_ms.is_some();
                     if this.options.enable.manifest_cache() {
                         let scope = this.options.scope_for_package_name(&name_str);
@@ -2057,11 +2044,12 @@ pub(crate) fn bind_row(
                                 needs_extended_manifest,
                             )
                         {
-                            let manifest: &Npm::PackageManifest =
-                                loaded_manifest.insert(manifest.clone());
+                            let (manifest, _) =
+                                &*loaded_manifest.insert((manifest.clone(), freshness));
                             let excludes = this.options.minimum_release_age_excludes;
 
-                            // An exact version in an expired manifest needs no request.
+                            // An exact version in an expired manifest needs no request, so one
+                            // that was made on a guess can neither hold it back nor fail it.
                             let exact = (version.try_npm())
                                 .filter(|npm| npm.version.is_exact())
                                 .map(|npm| npm.version.head.head.range.left.version);
@@ -2094,7 +2082,6 @@ pub(crate) fn bind_row(
                                 {
                                     // Report it the same way as for a fresh manifest.
                                     resolve_result_ = Err(crate::Error::TooRecentVersion);
-                                    let _ = this.network_dedupe_map.remove(&task_id);
                                     continue 'retry_with_new_resolve_result;
                                 }
                                 if let Some(new_resolve_result) =
@@ -2115,21 +2102,33 @@ pub(crate) fn bind_row(
                                     .flatten()
                                 {
                                     resolve_result_ = Ok(Some(new_resolve_result));
-                                    let _ = this.network_dedupe_map.remove(&task_id);
                                     continue 'retry_with_new_resolve_result;
                                 }
                             }
-
-                            // The offline modes treat every cached manifest as fresh. In that case
-                            // `Expired` means the full manifest is needed.
-                            if freshness == Freshness::Fresh
-                                && (this.options.enable.manifest_cache_control()
-                                    || this.options.offline != OfflineMode::Online)
-                            {
-                                let _ = this.network_dedupe_map.remove(&task_id);
-                                continue 'retry_from_manifests_ptr;
-                            }
                         }
+                    }
+
+                    if this.has_created_network_task(task_id, dependency.behavior.requirement()) {
+                        if this.manifest_failures.contains_key(&task_id) {
+                            report_manifest_failure(this, task_id, id, dependency, &name_str);
+                            return Ok(Row::Done);
+                        }
+                        // The code that marked the task as failed also reported why, like
+                        // `--offline` does.
+                        if this.network_task_has_failed(task_id) {
+                            return Ok(Row::Done);
+                        }
+                        return Ok(wait_for(this, task_id));
+                    }
+
+                    // The offline modes treat every cached manifest as fresh. In that case
+                    // `Expired` means the full manifest is needed.
+                    if let Some((_, Freshness::Fresh)) = loaded_manifest
+                        && (this.options.enable.manifest_cache_control()
+                            || this.options.offline != OfflineMode::Online)
+                    {
+                        let _ = this.network_dedupe_map.remove(&task_id);
+                        continue 'retry_from_manifests_ptr;
                     }
 
                     if this.options.offline == OfflineMode::Offline {
@@ -2162,7 +2161,7 @@ pub(crate) fn bind_row(
                         this,
                         task_id,
                         &name_str,
-                        loaded_manifest.as_ref(),
+                        loaded_manifest.as_ref().map(|(manifest, _)| manifest),
                         dependency.behavior.requirement(),
                     )?;
                     return Ok(wait_for(this, task_id));

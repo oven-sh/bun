@@ -11,7 +11,7 @@ use std::cell::Cell;
 use boring::CheckMatch;
 pub use bun_boringssl_sys as boring;
 use bun_core::ip_address::IpText;
-use bun_core::strings;
+use bun_core::{CStrRef, strings};
 
 /// BoringSSL's translated C API
 pub use boring as c;
@@ -464,19 +464,9 @@ pub fn check_x509_server_identity(x509: &boring::X509, hostname: &[u8]) -> bool 
 }
 
 /// [`check_x509_server_identity`] for the HTTP/3 client in quic.cpp.
-///
-/// # Safety
-/// `host_ptr[..host_len]` must be readable.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__X509__checkServerIdentity(
-    x509: &boring::X509,
-    host_ptr: *const u8,
-    host_len: usize,
-) -> bool {
-    // SAFETY: caller contract.
-    check_x509_server_identity(x509, unsafe {
-        core::slice::from_raw_parts(host_ptr, host_len)
-    })
+extern "C" fn Bun__X509__checkServerIdentity(x509: &boring::X509, host: CStrRef<'_>) -> bool {
+    check_x509_server_identity(x509, host.to_cstr().to_bytes())
 }
 
 /// OpenSSL's `X509_CHECK_FLAG_*`. BoringSSL has the same values for two, and ignores the other four.
@@ -519,7 +509,7 @@ pub fn check_x509_host(x509: &boring::X509, host: &[u8], flags: u32) -> CheckMat
         },
         multi_label_wildcards: flags & host_check::MULTI_LABEL_WILDCARDS != 0,
     };
-    let dot_host = host.len() > 1 && host[0] == b'.';
+    let dot_host = matches!(host, [b'.', _, ..]);
     let single_label = flags & host_check::SINGLE_LABEL_SUBDOMAINS != 0;
 
     let matches = |name: &[u8]| {

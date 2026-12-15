@@ -2501,11 +2501,7 @@ unsafe extern "C" fn Bun__napi_register_cleanup_zig(env: &NapiEnv) {
     let rare_data = env.to_js().bun_vm().rare_data();
     // SAFETY: fn contract.
     unsafe {
-        rare_data.push_cleanup_hook(
-            env.to_js(),
-            env.as_mut_ptr().cast::<c_void>(),
-            Bun__napi_cleanup_env_cpp,
-        )
+        rare_data.push_cleanup_hook(env.as_mut_ptr().cast::<c_void>(), Bun__napi_cleanup_env_cpp)
     };
 }
 
@@ -2520,7 +2516,6 @@ unsafe extern "C" fn Bun__napi_run_finalizers_after_teardown_wait(env: &NapiEnv)
     // SAFETY: fn contract.
     unsafe {
         rare_data.push_cleanup_hook_after_teardown_wait(
-            env.to_js(),
             env.as_mut_ptr().cast::<c_void>(),
             NapiEnv__runFinalizers,
         )
@@ -2640,7 +2635,7 @@ type TsfnQueue = LinearFifo<AddonData, DynamicBuffer<AddonData>>;
 
 struct TsfnShared {
     queue: TsfnQueue,
-    thread_count: i64,
+    thread_count: usize,
     closing: ClosingState,
     /// The reference that a dispatch runs on. `None` while one is queued or running.
     dispatch_ref: Option<Arc<ThreadSafeFunction>>,
@@ -2737,7 +2732,7 @@ impl TsfnShared {
 
     /// Node's MaybeDelete. Drop the result after unlocking.
     fn take_if_orphaned(&mut self) -> Option<Arc<ThreadSafeFunction>> {
-        if self.closing == ClosingState::Finalized && self.thread_count <= 0 {
+        if self.closing == ClosingState::Finalized && self.thread_count == 0 {
             return self.threads_ref.take();
         }
         None
@@ -2971,7 +2966,7 @@ impl ThreadSafeFunction {
         if shared.is_closing() {
             // `env_teardown` sets `closing` under this same lock, so an env that
             // dies while we wait above lands here, never below.
-            if shared.thread_count <= 0 {
+            if shared.thread_count == 0 {
                 return NapiStatus::invalid_arg;
             }
             // Consumes this thread's reference, like Node's `Push`, so a thread
@@ -3118,12 +3113,15 @@ impl ThreadSafeFunction {
         if shared.is_closing() {
             return NapiStatus::closing;
         }
-        shared.thread_count += 1;
+        let Some(thread_count) = shared.thread_count.checked_add(1) else {
+            return NapiStatus::generic_failure;
+        };
+        shared.thread_count = thread_count;
         NapiStatus::ok
     }
 
     fn release(&self, shared: &mut TsfnShared, abort: bool) -> NapiStatus {
-        if shared.thread_count <= 0 {
+        if shared.thread_count == 0 {
             return NapiStatus::invalid_arg;
         }
 
@@ -3181,6 +3179,9 @@ unsafe extern "C" fn napi_create_threadsafe_function(
     let result = get_out!(env, result_);
     let func = func_.get();
 
+    if initial_thread_count == 0 {
+        return env.invalid_arg();
+    }
     if call_js_cb.is_none()
         && (func.is_empty_or_undefined_or_null()
             || (!func.is_callable() && !func.is_async_context_frame()))
@@ -3201,7 +3202,7 @@ unsafe extern "C" fn napi_create_threadsafe_function(
     let function = ThreadSafeFunction::new(ThreadSafeFunction {
         shared: Guarded::new(TsfnShared {
             queue: TsfnQueue::init(),
-            thread_count: i64::try_from(initial_thread_count).expect("int cast"),
+            thread_count: initial_thread_count,
             closing: ClosingState::NotClosing,
             dispatch_ref: None,
             threads_ref: None,
@@ -4771,11 +4772,8 @@ impl NapiFinalizerTask {
             let this = bun_core::heap::into_raw(self);
             // SAFETY: the hook owns the box from here.
             unsafe {
-                vm.rare_data().push_cleanup_hook(
-                    vm.global(),
-                    this.cast::<c_void>(),
-                    Self::run_as_cleanup_hook,
-                )
+                vm.rare_data()
+                    .push_cleanup_hook(this.cast::<c_void>(), Self::run_as_cleanup_hook)
             };
         } else {
             vm.event_loop().enqueue_task(Task::from_boxed(self));

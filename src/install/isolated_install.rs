@@ -1900,10 +1900,9 @@ pub(crate) fn install_isolated_packages(
                             for &m in &members {
                                 on_stack[m as usize] = false;
                             }
-                            if members.len() == 1 {
+                            if let [m] = members[..] {
                                 // SCCs come in reverse topological order, so the hash of each
                                 // dependency is already final.
-                                let m = members[0];
                                 if entry_hashes[m as usize] != 0 {
                                     let mut sub = hash_entry(0x9E3779B97F4A7C15, m);
                                     let mut poisoned = false;

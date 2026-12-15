@@ -1684,6 +1684,8 @@ pub(crate) mod __gated_printer {
         pub(crate) shadows_naming_global: bool,
         /// In the parameters or the body of a function of the source. The wrapper of a module has no location and no name.
         pub(crate) is_in_function: bool,
+        /// Where in the output the body of the innermost function starts, if that is a method.
+        pub(crate) method_body_start: Option<usize>,
         pub(crate) is_in_class: bool,
 
         pub(crate) was_lazy_export: bool,
@@ -2576,7 +2578,11 @@ pub(crate) mod __gated_printer {
                 func.flags.contains(G::FnFlags::HasRestArg),
             );
             self.print_space();
+            let is_method = func.flags.contains(G::FnFlags::IsUniqueFormalParameters);
+            let start = is_method.then(|| self.writer.slice().len());
+            let outer_start = core::mem::replace(&mut self.method_body_start, start);
             self.print_block(func.body.loc, slice_of(func.body.stmts), None);
+            self.method_body_start = outer_start;
             self.is_in_function = was_in_function;
         }
 
@@ -5423,7 +5429,15 @@ pub(crate) mod __gated_printer {
                 }
                 self.print(b":");
                 self.print_space();
-                self.print_expr(*val, Level::Comma, ExprFlagSet::empty());
+                let print_value =
+                    |p: &mut Self| p.print_expr(*val, Level::Comma, ExprFlagSet::empty());
+                match val.data {
+                    // "({ key: target = initial } = x)"
+                    ExprData::EBinary(e) if e.op == Op::Code::BinAssign => {
+                        self.print_pattern_default(print_value)
+                    }
+                    _ => print_value(self),
+                }
             }
 
             if self.dialect == Dialect::Json {
@@ -5436,12 +5450,18 @@ pub(crate) mod __gated_printer {
         }
 
         fn print_property_initializer(&mut self, item: &G::Property, initial: Expr) {
-            // "({ key: target = initial } = x)" or "class { #target = initial }"
-            let private_key = item
-                .key
-                .filter(|key| matches!(key.data, ExprData::EPrivateIdentifier(_)));
-            if let Some(target) = item.value.or(private_key) {
-                self.propagate_name_of_target(&target, &initial);
+            // "({ target = initial } = x)"
+            if let Some(target) = item.value {
+                return self.print_pattern_default(|p| {
+                    p.propagate_name_of_target(&target, &initial);
+                    p.print_initializer(initial);
+                });
+            }
+            // "class { #target = initial }"
+            if let Some(key) = item.key
+                && let ExprData::EPrivateIdentifier(_) = key.data
+            {
+                self.propagate_name_of_target(&key, &initial);
             }
             self.print_initializer(initial);
         }
@@ -5650,12 +5670,10 @@ pub(crate) mod __gated_printer {
 
         fn maybe_print_default_binding_value(&mut self, binding: Binding, default: Option<Expr>) {
             if let Some(default) = default {
-                // Libraries parse these patterns in `fn.toString()`.
-                let keep_names = self.options.keep_names;
-                self.options.keep_names &= self.options.minify_restructure || !self.is_in_function;
-                self.propagate_name_of_binding(binding, &default);
-                self.print_initializer(default);
-                self.options.keep_names = keep_names;
+                self.print_pattern_default(|p| {
+                    p.propagate_name_of_binding(binding, &default);
+                    p.print_initializer(default);
+                });
             }
         }
 
@@ -7186,6 +7204,7 @@ pub(crate) mod __gated_printer {
                 name_to_keep: None,
                 shadows_naming_global: false,
                 is_in_function: false,
+                method_body_start: None,
                 is_in_class: false,
                 was_lazy_export: false,
                 module_info: None,

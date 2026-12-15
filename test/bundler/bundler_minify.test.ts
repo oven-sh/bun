@@ -742,6 +742,32 @@ describe("bundler", () => {
     minifyIdentifiers: true,
     run: { stdout: "onChange,fn,declared,returned,Local,assigned,named false" },
   });
+  itBundled("minify/KeepNamesLeavesWhatLibrariesReadInFunctionText", {
+    files: {
+      "/entry.js": /* js */ `
+        console.log([
+          a => { let b; ({ b = () => {} } = a); },
+          a => { let b; ({ key: b = () => {} } = a); },
+          a => { const b = () => {}; return [b]; },
+          { method(a) { a.b = class B {}; } }.method,
+        ].map(String).filter(text => text.includes("defineProperty")));
+        console.log({ afterCall(a) { a(); return class B {}; } }.afterCall(Date).name);
+      `,
+    },
+    target: "bun",
+    keepNames: true,
+    minifySyntax: true,
+    minifyWhitespace: true,
+    minifyIdentifiers: true,
+    run: { stdout: "[]\nB" },
+  });
+  itBundled("minify/KeepNamesAddsNoSpaceAfterAFunction", {
+    files: { "/entry.js": String.raw`console.log(/=> \S+\(/.test((a, b) => { return (b = () => a)(); }))` },
+    target: "bun",
+    keepNames: true,
+    minifyIdentifiers: true,
+    run: { stdout: "true" },
+  });
   itBundled("minify/KeepNamesRenamesWhatWouldClash", {
     files: {
       "/entry.cjs": /* js */ `

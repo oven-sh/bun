@@ -40,7 +40,7 @@ fn is_better_unrenamed(symbol: &symbol::Symbol, functions_in_scope: usize) -> bo
     let sharers = match symbol.kind {
         kind if kind.is_function() => functions_in_scope,
         symbol::Kind::Class => 1,
-        // The only way to name a default value in a pattern. See `maybe_print_default_binding_value`.
+        // The only way to name a default value in a pattern. See `print_pattern_default`.
         _ => return len >= MINIFIED_NAME_LEN,
     };
     len > MINIFIED_NAME_LEN
@@ -239,6 +239,15 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
         }
     }
 
+    /// Sets no names in a pattern of a function, which libraries parse in `fn.toString()`.
+    #[inline]
+    pub(crate) fn print_pattern_default(&mut self, print: impl FnOnce(&mut Self)) {
+        let keep_names = self.options.keep_names;
+        self.options.keep_names &= self.options.minify_restructure || !self.is_in_function;
+        print(self);
+        self.options.keep_names = keep_names;
+    }
+
     fn print_global(&mut self, global: &[u8]) {
         self.print_space_before_identifier();
         if self.shadows_naming_global {
@@ -256,6 +265,7 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
             .filter(|it| it.is_at_top_level && !self.is_in_function && !self.is_in_class)
     }
 
+    /// Without spaces, which would split a word of `fn.toString()`.
     fn print_name_call(
         &mut self,
         helper: Option<NameHelper>,
@@ -263,20 +273,20 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
         name: &[u8],
         print_target: &dyn Fn(&mut Self),
     ) {
-        let (before_name, after_name) = if let Some(helper) = helper {
+        let (before_name, after_name): (&[u8], &[u8]) = if let Some(helper) = helper {
             self.print_space_before_identifier();
             self.print(helper.name);
-            (ws!(b", "), ws!(b")"))
+            (b",", b")")
         } else {
             self.print_global(global);
             self.print(b".defineProperty");
-            (ws!(b", \"name\", { value: "), ws!(b" })"))
+            (br#","name",{value:"#, b"})")
         };
         self.print(b"(");
         print_target(self);
-        self.print_whitespacer(before_name);
+        self.print(before_name);
         self.print_string_literal_utf8(name, false);
-        self.print_whitespacer(after_name);
+        self.print(after_name);
     }
 
     /// Prints the function or class `expr` inside a call that names it. Returns false if it needs none.
@@ -343,6 +353,17 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
             return None;
         }
         let name = (self.name_to_keep.take()).or_else(|| self.lost_name(class.class_name?.ref_))?;
+
+        // Libraries end the parameters of a method at the last ")" of its first line.
+        if self.options.minify_whitespace
+            && !self.options.minify_restructure
+            && let Some(body) =
+                (self.method_body_start).and_then(|it| self.writer.slice().get(it..))
+            && !bun_core::strings::contains_char(body, b')')
+            && class.properties.iter().all(|it| it.value.is_none())
+        {
+            return None;
+        }
 
         // A static method or accessor is defined before the first static block runs.
         let defines_name = |property: &G::Property| {

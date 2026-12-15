@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use bun_ast::Loader;
 use bun_bundler::options::BundleOptions;
+use bun_removable_features::{removable_body, removable_body_behind_value};
 use bun_resolver::tsconfig_json::TSConfigJSON;
 use bun_threading::Guarded;
 
@@ -14,7 +15,8 @@ use crate::node_module_module::{self, CustomLoader};
 use crate::virtual_machine::VirtualMachine;
 
 pub(crate) struct SharedLoaderSettings {
-    options: Guarded<Options>,
+    /// `None` in an executable without a resolver.
+    options: Option<Guarded<Options>>,
     /// A thread has version 0 until it loads something.
     version: AtomicU32,
     /// `require.extensions`
@@ -48,16 +50,9 @@ enum Handler {
 impl SharedLoaderSettings {
     pub(super) fn of(root: &VirtualMachine) -> Self {
         root.loader_settings_version.set(1);
-        let transpiler = root.transpiler.get();
-        let resolver = &transpiler.resolver;
         Self {
-            options: Guarded::new(Options {
-                transpiler: transpiler.options.for_worker(),
-                preserve_symlinks: resolver.opts.preserve_symlinks,
-                load_tsconfig_json: resolver.opts.load_tsconfig_json,
-                load_package_json: resolver.opts.load_package_json,
-                tsconfig_override_json: resolver.opts.tsconfig_override_json.clone(),
-                watcher: resolver.watcher.clone(),
+            options: removable_body!(FileResolution, ReturnDefault, {
+                Some(Guarded::new(Options::of(root)))
             }),
             version: AtomicU32::new(1),
             extensions: Guarded::new(extensions_of(root)),
@@ -68,7 +63,12 @@ impl SharedLoaderSettings {
     #[cold]
     fn copy_to(&self, vm: &VirtualMachine) {
         if vm.loader_settings_version.get() == 0 {
-            self.options.lock().copy_to(vm);
+            if let Some(options) = &self.options {
+                removable_body_behind_value!(FileResolution, { options.lock().copy_to(vm) });
+            }
+            vm.has_loaded.set(true);
+            // A thread fetches one module at a time.
+            vm.transpiler_store.enabled.set(false);
         }
         let _locker = self.extensions_lock.lock();
         let extensions = Arc::clone(&self.extensions.lock());
@@ -97,6 +97,20 @@ impl SharedLoaderSettings {
 }
 
 impl Options {
+    /// Makes the root's transpiler, which no other thread can do once it needs the options.
+    fn of(root: &VirtualMachine) -> Self {
+        let transpiler = root.transpiler.get();
+        let resolver = &transpiler.resolver;
+        Self {
+            transpiler: transpiler.options.for_worker(),
+            preserve_symlinks: resolver.opts.preserve_symlinks,
+            load_tsconfig_json: resolver.opts.load_tsconfig_json,
+            load_package_json: resolver.opts.load_package_json,
+            tsconfig_override_json: resolver.opts.tsconfig_override_json.clone(),
+            watcher: resolver.watcher.clone(),
+        }
+    }
+
     fn copy_to(&self, vm: &VirtualMachine) {
         vm.transpiler.with_mut(|transpiler| {
             // The package manager belongs to the main thread.
@@ -111,9 +125,6 @@ impl Options {
             (resolver.opts.tsconfig_override_json).clone_from(&self.tsconfig_override_json);
             resolver.watcher.clone_from(&self.watcher);
         });
-        vm.has_loaded.set(true);
-        // A thread fetches one module at a time.
-        vm.transpiler_store.enabled.set(false);
     }
 }
 

@@ -373,7 +373,7 @@ impl WebWorker {
         // its own thread; the worker never dereferences `parent`.
         let mut transform_options = parent.transpiler.transform_options().clone();
         // A compiled program that found no `.env` file at start doesn't load one later.
-        transform_options.disable_default_env_files = parent.transpiler.skips_env_files();
+        transform_options.disable_default_env_files = parent.skips_env_files();
         if let Some(exec_argv) = &plan.options.exec_argv {
             let hooks = runtime_hooks();
             if let Some(flags) = (hooks.parse_worker_exec_argv_flags)(exec_argv) {

@@ -167,7 +167,7 @@ impl Blocked {
 
         let mut tree_iterator =
             tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
-        while let Some(node_modules) = tree_iterator.next(None) {
+        while let Some(node_modules) = tree_iterator.next() {
             let mut path = top_level_dir.push_scoped(node_modules.relative_path);
             if !bun_sys::exists_z(&path) {
                 continue;

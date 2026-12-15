@@ -5,6 +5,10 @@ import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
 import { readdirSync, readFileSync, statSync, utimesSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { endChildren, spawn } from "../children";
+import { labelsOf } from "./oracle/plugins/oxlint/projects";
+import typeArgumentsExpected from "./oracle/plugins/oxlint/type-arguments.expected.json";
+import typeArguments from "./oracle/plugins/oxlint/type-arguments.json";
+import typeArgumentsLabels from "./oracle/plugins/oxlint/type-arguments.labels.json";
 
 afterAll(endChildren);
 
@@ -435,6 +439,70 @@ C.propTypes = {
       expect({ found, stderr }).toEqual({ found: ["a.jsx react(sort-prop-types)"], stderr: "" });
       expect(readFileSync(join(String(dir), "a.jsx"), "utf8")).toBe(text);
     }
+  });
+});
+
+// tsgolint 7.0.2003 reported a type parameter that is written once, as a type argument. Since 7.0.2005 it counts one
+// that is a whole type argument of anything but an array as repeated, as typescript-eslint does.
+describe.concurrent("no-unnecessary-type-parameters with an oxlint config", () => {
+  async function run(files: Record<string, string>, args: string[], read?: string) {
+    using dir = tempDir("bun-lint-rules", files);
+    const cmd = [bunExe(), "lint", "--type-aware", ...args];
+    await using proc = spawn({ cmd, env, cwd: String(dir), stdout: "pipe", stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode, text: read && readFileSync(join(String(dir), read), "utf8") };
+  }
+
+  // type-arguments.expected.json and type-arguments.labels.json are what oxlint 1.87.0 reports for type-arguments.json
+  // with tsgolint 7.0.2009, in the formats of expected.json and labels.json. compare.ts records them.
+  test("a whole type argument is a repeated use, like for tsgolint 7.0.2005", async () => {
+    const compilerOptions = { strict: true, target: "esnext", module: "esnext", lib: ["esnext", "dom"] };
+    const files: Record<string, string> = { ".oxlintrc.json": `{ "categories": { "correctness": "off" } }` };
+    for (const { name, config, files: texts } of typeArguments) {
+      files[`${name}/.oxlintrc.json`] = JSON.stringify(config);
+      files[`${name}/tsconfig.json`] = JSON.stringify({ compilerOptions });
+      for (const [path, text] of Object.entries(texts)) files[`${name}/${path}`] = text;
+    }
+    const { stdout, stderr, exitCode } = await run(files, ["-f", "json"]);
+    const names = Object.keys(typeArgumentsExpected);
+    const reports = Object.fromEntries(names.map((it): [string, string[]] => [it, []]));
+    const labels = Object.fromEntries(names.map((it): [string, string[]] => [it, []]));
+    let diagnostics: { filename: string; code?: string; labels: Parameters<typeof labelsOf>[0]["labels"] }[];
+    try {
+      ({ diagnostics } = JSON.parse(stdout));
+    } catch {
+      throw new Error(`exit code ${exitCode}\n${stdout}\n${stderr}`);
+    }
+    for (const it of diagnostics) {
+      // A syntax error has no code.
+      if (!it.code) continue;
+      const name = names.find(name => it.filename.startsWith(name + "/"))!;
+      const file = it.filename.slice(name.length + 1);
+      const { line, column, length } = it.labels[0].span;
+      reports[name].push(`${file}:${line}:${column}+${length} ${it.code}`);
+      labels[name].push(`${file} ${it.code} ${labelsOf(it)}`);
+    }
+    for (const name of names) (reports[name].sort(), labels[name].sort());
+    expect({ reports, labels }).toEqual({ reports: typeArgumentsExpected, labels: typeArgumentsLabels });
+    expect(exitCode).toBe(1);
+  });
+
+  test("a type argument in a branch of a conditional type is not replaced with `unknown`", async () => {
+    const text = `interface Box<T> {
+  value: T;
+}
+
+export function conditional<K, T>(key: K, box: K extends string ? null : Box<T>): void {
+  console.log(key, box);
+}
+`;
+    const files = {
+      ".oxlintrc.json": `{ "rules": { "typescript/no-unnecessary-type-parameters": "error" } }`,
+      "tsconfig.json": `{ "compilerOptions": { "strict": true, "noEmit": true, "types": [] } }`,
+      "index.ts": text,
+    };
+    const { stdout, exitCode, text: after } = await run(files, ["-f", "unix", "--fix-suggestions"], "index.ts");
+    expect({ stdout, text: after, exitCode }).toEqual({ stdout: "", text, exitCode: 0 });
   });
 });
 

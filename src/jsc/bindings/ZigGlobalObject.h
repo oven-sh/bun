@@ -336,11 +336,6 @@ public:
         return m_nativeModuleDefaults[static_cast<size_t>(slot)];
     }
 
-    // The structures of the last objects that were made for `req.headers`, and the names that they were made for.
-    using RequestHeadersStructures = std::array<WriteBarrier<Structure>, 4>;
-    std::array<WTF::Vector<uint8_t>, std::tuple_size_v<RequestHeadersStructures>> m_requestHeadersNames;
-    size_t m_nextRequestHeadersStructure = 0;
-
     using DiagnosticsHooksArray = std::array<WriteBarrier<JSObject>, static_cast<size_t>(Bun::DiagnosticsHook::Count)>;
     // Null while nobody is subscribed.
     JSObject* diagnosticsHook(Bun::DiagnosticsHook hook) const { return m_diagnosticsHooks[static_cast<size_t>(hook)].get(); }
@@ -405,9 +400,6 @@ public:
     V(private, ThenablesArray, m_thenables)                                                                  \
     V(private, NativeModuleDefaultsArray, m_nativeModuleDefaults)                                            \
     V(private, DiagnosticsHooksArray, m_diagnosticsHooks)                                                    \
-    V(public, RequestHeadersStructures, m_requestHeadersStructures)                                          \
-    /* Of Object.prototype, when they were made. */                                                          \
-    V(public, WriteBarrier<Structure>, m_requestHeadersPrototypeStructure)                                   \
                                                                                                              \
     /* Error.prepareStackTrace */                                                                            \
     V(public, WriteBarrier<JSC::Unknown>, m_errorConstructorPrepareStackTraceValue)                          \

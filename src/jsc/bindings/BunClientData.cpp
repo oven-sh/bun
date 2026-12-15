@@ -272,6 +272,14 @@ void JSVMClientData::reconcileWeakReferencesAtGCEnd(JSC::VM& vm, JSC::Collection
 {
     Bun::JSCTaskScheduler::cancelWorkOfDeadRealms(this, vm);
     m_cloneStructures.fill({});
+
+    auto clearIfDead = [&](JSC::Structure*& structure) {
+        if (structure && !vm.heap.isMarked(structure))
+            structure = nullptr;
+    };
+    clearIfDead(m_requestHeadersStructures.ofObjectPrototype);
+    for (auto& entry : m_requestHeadersStructures.entries)
+        clearIfDead(entry.structure);
 }
 
 void JSVMClientData::setDecoderStringTable(std::span<const uint8_t> bytes)

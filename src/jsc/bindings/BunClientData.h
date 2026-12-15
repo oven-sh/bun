@@ -308,6 +308,19 @@ public:
     };
     CloneStructure& cloneStructureFor(uint64_t keyListID) { return m_cloneStructures[(keyListID * 0x9E3779B97F4A7C15) >> 58]; }
 
+    // The structures of the last objects that were made for `req.headers`, and the names that they were made for.
+    struct RequestHeadersStructures {
+        struct Entry {
+            Vector<uint8_t> names;
+            JSC::Structure* structure { nullptr };
+        };
+        std::array<Entry, 4> entries;
+        size_t next { 0 };
+        // Of Object.prototype, when they were made. Each realm has one of its own.
+        JSC::Structure* ofObjectPrototype { nullptr };
+    };
+    RequestHeadersStructures& requestHeadersStructures() { return m_requestHeadersStructures; }
+
     JSC::DecoderStringTable* decoderStringTable() final { return m_decoderStringTable.get(); }
     void setDecoderStringTable(std::span<const uint8_t>);
 
@@ -319,6 +332,7 @@ private:
     bool isWebCoreJSClientData() const final { return true; }
 
     std::array<CloneStructure, 64> m_cloneStructures {};
+    RequestHeadersStructures m_requestHeadersStructures;
     std::unique_ptr<JSC::DecoderStringTable> m_decoderStringTable;
     RefPtr<JSC::PrelinkedModuleGraph> m_prelinkedModuleGraph;
     bool m_prelinkedModuleGraphChecked { false };

@@ -172,34 +172,30 @@ extern "C" EncodedJSValue JSC__Structure__emptyWithRoomFor(JSGlobalObject* globa
 
 extern "C" EncodedJSValue JSC__Structure__forRequestHeaders(JSGlobalObject* globalObject, const FfiSlice<uint8_t>& names)
 {
-    auto* realm = dynamicDowncast<Zig::GlobalObject>(globalObject);
-    if (!realm || realm->m_requestHeadersPrototypeStructure.get() != realm->objectPrototype()->structure())
+    auto& known = WebCore::clientData(globalObject->vm())->requestHeadersStructures();
+    if (known.ofObjectPrototype != globalObject->objectPrototype()->structure())
         return {};
-    for (size_t i = 0; i < realm->m_requestHeadersStructures.size(); ++i) {
-        Structure* structure = realm->m_requestHeadersStructures[i].get();
-        if (structure && equalSpans(realm->m_requestHeadersNames[i].span(), names.span()))
-            return JSValue::encode(structure);
+    for (auto& entry : known.entries) {
+        if (entry.structure && equalSpans(entry.names.span(), names.span()))
+            return JSValue::encode(entry.structure);
     }
     return {};
 }
 
 extern "C" void JSC__Structure__rememberForRequestHeaders(JSGlobalObject* globalObject, const FfiSlice<uint8_t>& names, JSFinalObject* object)
 {
-    VM& vm = globalObject->vm();
     Structure* structureOfObject = object->structure();
-    auto* realm = dynamicDowncast<Zig::GlobalObject>(globalObject);
     Structure* structureOfPrototype = globalObject->objectPrototype()->structure();
     // A dictionary gets and loses properties without another structure.
-    if (!realm || structureOfObject->isDictionary() || structureOfPrototype->isDictionary())
+    if (structureOfObject->isDictionary() || structureOfPrototype->isDictionary())
         return;
-    if (realm->m_requestHeadersPrototypeStructure.get() != structureOfPrototype) {
-        for (auto& structure : realm->m_requestHeadersStructures)
-            structure.clear();
-        realm->m_requestHeadersPrototypeStructure.set(vm, realm, structureOfPrototype);
+    auto& known = WebCore::clientData(globalObject->vm())->requestHeadersStructures();
+    if (known.ofObjectPrototype != structureOfPrototype) {
+        for (auto& entry : known.entries)
+            entry.structure = nullptr;
+        known.ofObjectPrototype = structureOfPrototype;
     }
-    size_t index = realm->m_nextRequestHeadersStructure++ % realm->m_requestHeadersStructures.size();
-    realm->m_requestHeadersNames[index] = Vector<uint8_t>(names.span());
-    realm->m_requestHeadersStructures[index].set(vm, realm, structureOfObject);
+    known.entries[known.next++ % known.entries.size()] = { Vector<uint8_t>(names.span()), structureOfObject };
 }
 
 template<typename CharacterType>

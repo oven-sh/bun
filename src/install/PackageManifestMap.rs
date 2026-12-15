@@ -14,6 +14,7 @@ pub struct PackageManifestMap {
 pub enum Value {
     Expired(npm::PackageManifest),
     Manifest(npm::PackageManifest),
+    Offered(Box<npm::registry::Offer>),
 
     // Avoid checking the filesystem again.
     NotFound,
@@ -24,6 +25,7 @@ impl Value {
         match self {
             Value::Manifest(m) => Some((m, Freshness::Fresh)),
             Value::Expired(m) => Some((m, Freshness::Expired)),
+            Value::Offered(offer) => Some((&mut offer.expired, Freshness::Superseded)),
             Value::NotFound => None,
         }
     }
@@ -33,6 +35,8 @@ impl Value {
 pub enum Freshness {
     Fresh,
     Expired,
+    /// It has expired, and `accept_offer` replaces it.
+    Superseded,
 }
 
 type ManifestHashMap =
@@ -72,19 +76,23 @@ impl PackageManifestMap {
         name: &[u8],
         needs_extended_manifest: bool,
     ) -> Option<&mut npm::PackageManifest> {
-        self.by_name_hash(
-            ctx,
-            scope,
-            name,
-            StringBuilder::string_hash(name),
-            needs_extended_manifest,
-        )
+        let name_hash = StringBuilder::string_hash(name);
+        self.accept_offer(name_hash);
+        self.by_name_hash(ctx, scope, name, name_hash, needs_extended_manifest)
     }
 
-    pub(crate) fn insert(&mut self, name_hash: PackageNameHash, manifest: npm::PackageManifest) {
-        self.hash_map.insert(name_hash, Value::Manifest(manifest));
+    /// Returns false if there is none.
+    pub(crate) fn accept_offer(&mut self, name_hash: PackageNameHash) -> bool {
+        if let Some(value) = self.hash_map.get_mut(&name_hash)
+            && let Value::Offered(offer) = value
+        {
+            *value = Value::Manifest(offer.answer.clone().save());
+            return true;
+        }
+        false
     }
 
+    /// `None` while an offer is open.
     pub(crate) fn by_name_hash(
         &mut self,
         ctx: DiskCacheCtx,
@@ -93,15 +101,9 @@ impl PackageManifestMap {
         name_hash: PackageNameHash,
         needs_extended_manifest: bool,
     ) -> Option<&mut npm::PackageManifest> {
-        match self.by_name_hash_allow_expired(
-            ctx,
-            scope,
-            name,
-            name_hash,
-            needs_extended_manifest,
-        )? {
+        match self.leaving_offer_open(ctx, scope, name, name_hash, needs_extended_manifest)? {
             (m, Freshness::Fresh) => Some(m),
-            (_, Freshness::Expired) => None,
+            (_, Freshness::Expired | Freshness::Superseded) => None,
         }
     }
 
@@ -112,6 +114,7 @@ impl PackageManifestMap {
         name: &[u8],
         name_hash: PackageNameHash,
     ) -> Option<&mut npm::PackageManifest> {
+        self.accept_offer(name_hash);
         match self.hash_map.get_mut(&name_hash)? {
             Value::Manifest(m) if m.name() == name => Some(m),
             _ => None,
@@ -125,6 +128,7 @@ impl PackageManifestMap {
     ) -> Option<&npm::PackageManifest> {
         match self.hash_map.get(&name_hash)? {
             Value::Manifest(m) | Value::Expired(m) if m.name() == name => Some(m),
+            Value::Offered(offer) if offer.expired.name() == name => Some(&offer.answer.manifest),
             _ => None,
         }
     }
@@ -158,13 +162,23 @@ impl PackageManifestMap {
         name_hash: PackageNameHash,
         needs_extended_manifest: bool,
     ) -> Option<(&mut npm::PackageManifest, Freshness)> {
+        self.accept_offer(name_hash);
+        self.leaving_offer_open(ctx, scope, name, name_hash, needs_extended_manifest)
+    }
+
+    pub(crate) fn leaving_offer_open(
+        &mut self,
+        ctx: DiskCacheCtx,
+        scope: &npm::registry::Scope,
+        name: &[u8],
+        name_hash: PackageNameHash,
+        needs_extended_manifest: bool,
+    ) -> Option<(&mut npm::PackageManifest, Freshness)> {
         match self.hash_map.entry(name_hash) {
             Entry::Occupied(occ) => {
                 let value_ptr = occ.into_mut();
-                if let Value::Manifest(m) | Value::Expired(m) = &*value_ptr {
-                    if m.name() != name {
-                        return None;
-                    }
+                if value_ptr.with_freshness()?.0.name() != name {
+                    return None;
                 }
                 if let Value::Manifest(m) = value_ptr
                     && needs_extended_manifest

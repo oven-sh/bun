@@ -1143,7 +1143,7 @@ fn prefetch_manifest(
     exact: &dyn Fn() -> Option<Semver::Version>,
 ) -> ManifestState {
     let cache_ctx = this.manifest_disk_cache_ctx();
-    let cached = this.manifests.by_name_hash_allow_expired(
+    let cached = this.manifests.leaving_offer_open(
         cache_ctx,
         this.options.scope_for_package_name(name),
         name,
@@ -1151,7 +1151,7 @@ fn prefetch_manifest(
         this.options.minimum_release_age_ms.is_some(),
     );
     let cached: Option<Npm::PackageManifest> = match cached {
-        Some((_, Freshness::Fresh)) => return ManifestState::Ready,
+        Some((_, Freshness::Fresh | Freshness::Superseded)) => return ManifestState::Ready,
         // `bind_row` takes an exact version from an expired manifest without asking the registry.
         Some((manifest, Freshness::Expired)) => {
             if exact().is_some_and(|exact| manifest.find_by_version(exact).is_some()) {
@@ -2035,15 +2035,13 @@ pub(crate) fn bind_row(
                     let needs_extended_manifest = this.options.minimum_release_age_ms.is_some();
                     if this.options.enable.manifest_cache() {
                         let scope = this.options.scope_for_package_name(&name_str);
-                        if let Some((manifest, freshness)) =
-                            this.manifests.by_name_hash_allow_expired(
-                                cache_ctx,
-                                scope,
-                                &name_str,
-                                name_hash,
-                                needs_extended_manifest,
-                            )
-                        {
+                        if let Some((manifest, freshness)) = this.manifests.leaving_offer_open(
+                            cache_ctx,
+                            scope,
+                            &name_str,
+                            name_hash,
+                            needs_extended_manifest,
+                        ) {
                             let (manifest, _) =
                                 &*loaded_manifest.insert((manifest.clone(), freshness));
                             let excludes = this.options.minimum_release_age_excludes;
@@ -2106,6 +2104,10 @@ pub(crate) fn bind_row(
                                 }
                             }
                         }
+                    }
+
+                    if this.manifests.accept_offer(name_hash) {
+                        continue 'retry_from_manifests_ptr;
                     }
 
                     if this.has_created_network_task(task_id, dependency.behavior.requirement()) {

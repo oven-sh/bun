@@ -827,13 +827,13 @@ pub(crate) fn run_tasks(
 
                     continue;
                 };
-                let name_hash = manifest.pkg.name.hash;
+                let name_hash = bun_semver::string::Builder::string_hash(name.slice());
                 let progress_name: Option<Vec<u8>> = (log_level.show_progress()
                     && !has_updated_this_run.get()
                     && !matches!(caller, Caller::ManifestCache))
-                .then(|| manifest.name().to_vec());
+                .then(|| name.slice().to_vec());
 
-                manager.manifests.insert(name_hash, manifest);
+                manager.manifests.hash_map.insert(name_hash, manifest);
                 manager.look_ahead.arrived.push(task.id);
                 if let Some(entry) = manager.network_dedupe_map.get_mut(&task.id) {
                     entry.manifest = crate::network_task::ManifestOrigin::Registry;

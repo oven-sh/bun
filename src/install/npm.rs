@@ -732,7 +732,36 @@ pub mod registry {
     pub(crate) enum PackageVersionResponse {
         Cached(PackageManifest),
         Fresh(PackageManifest),
+        Offered(Box<Offer>),
         NotFound,
+    }
+
+    /// The registry removed a version that the cached manifest has. The request may have been a
+    /// guess, so the cached one stays, in memory and on disk, until somebody needs the answer.
+    pub struct Offer {
+        pub(crate) expired: PackageManifest,
+        pub(crate) answer: Unsaved,
+    }
+
+    #[derive(Clone)]
+    pub(crate) struct Unsaved {
+        pub(crate) manifest: PackageManifest,
+        registry: ManifestCacheKey,
+        temp_dir: Option<&'static TemporaryDirectory>,
+    }
+
+    impl Unsaved {
+        pub(crate) fn save(self) -> PackageManifest {
+            if let Some(temp_dir) = self.temp_dir {
+                package_manifest::Serializer::save_async(
+                    &self.manifest,
+                    self.registry,
+                    temp_dir,
+                    package_manifest::Changed::Everything,
+                );
+            }
+            self.manifest
+        }
     }
 
     /// How long a cached manifest stays fresh, in seconds. This is the `max-age` that
@@ -798,7 +827,7 @@ pub mod registry {
             new_etag = &new_etag_buf[..new_etag.len()];
         }
 
-        if let Some(package) = PackageManifest::parse(
+        if let Some(manifest) = PackageManifest::parse(
             registry,
             log,
             body,
@@ -808,16 +837,17 @@ pub mod registry {
             manifest_expiry(response),
             format,
         ) {
-            if let Some(temp_dir) = temp_dir {
-                package_manifest::Serializer::save_async(
-                    &package,
-                    registry,
-                    temp_dir,
-                    package_manifest::Changed::Everything,
-                );
-            }
-
-            return Ok(PackageVersionResponse::Fresh(package));
+            let answer = Unsaved {
+                manifest,
+                registry,
+                temp_dir,
+            };
+            return Ok(match loaded_manifest {
+                Some(expired) if !answer.manifest.has_every_version_of(&expired) => {
+                    PackageVersionResponse::Offered(Box::new(Offer { expired, answer }))
+                }
+                _ => PackageVersionResponse::Fresh(answer.save()),
+            });
         }
 
         Err(crate::Error::PackageFailedToParse)
@@ -1791,6 +1821,16 @@ impl PackageManifest {
     /// Published prerelease versions, oldest first, as sorted at serialization time.
     pub fn prerelease_versions(&self) -> &[Semver::Version] {
         self.pkg.prereleases.keys.get(&self.versions)
+    }
+
+    fn has_every_version_of(&self, other: &PackageManifest) -> bool {
+        // Both are sorted, so one pass is enough.
+        let has_all = |ours: &[Semver::Version], theirs: &[Semver::Version]| {
+            let mut ours = ours.iter();
+            (theirs.iter()).all(|&version| ours.any(|ours| ours.eql(version)))
+        };
+        has_all(self.release_versions(), other.release_versions())
+            && has_all(self.prerelease_versions(), other.prerelease_versions())
     }
 
     /// Like `npm view`: an exact dist-tag name wins, and otherwise the best match for the range.

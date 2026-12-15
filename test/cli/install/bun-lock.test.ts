@@ -4104,9 +4104,9 @@ function projectOn(server: Bun.Server, files: Record<string, object>) {
   });
 }
 
-async function installAndReadLock(cwd: string, moreEnv: Record<string, string> = {}) {
+async function installAndReadLock(cwd: string, moreEnv: Record<string, string> = {}, args: string[] = []) {
   await using proc = spawn({
-    cmd: [bunExe(), "install"],
+    cmd: [bunExe(), "install", ...args],
     cwd,
     env: { ...env, BUN_INSTALL_CACHE_DIR: join(cwd, ".bun-cache"), ...moreEnv },
     stdout: "pipe",
@@ -4809,6 +4809,30 @@ it.each([
   const lock = await installOverExpiredManifests(String(dir));
   expect(instancesOf(lock, "x")).toEqual({ "x": "x@1.1.0" });
   expect(instancesOf(lock, "junk")).toEqual(junk);
+});
+
+it.each([
+  { asked: "1.0.0", found: "z@1.0.0" },
+  { asked: "^1.0.0", found: "z@1.1.0" },
+])("z@$asked is $found after a guess learns that the registry removed z@1.0.0", async ({ asked, found }) => {
+  const x = { "1.0.0": { dependencies: { z: "^1.0.0" } }, "1.1.0": {} };
+  const z = { "1.0.0": {}, "1.1.0": { dependencies: { last: "^1.0.0" } } };
+  const y = { "1.0.0": { dependencies: { z: asked } } };
+  const manifests: OrderedManifests = { x, y, z, last: { "1.0.0": {} } };
+  const ordered = await registryWithHolds(manifests);
+  using server = ordered.server;
+  using dir = projectOn(server, { "package.json": { name: "foo", dependencies: { x: "^1.0.0", y: "^1.0.0" } } });
+  Object.assign(manifests, { x: { "1.0.0": x["1.0.0"] }, z: { "1.0.0": z["1.0.0"] } });
+  await installAndReadLock(String(dir));
+
+  // Only the new manifest of z leads to `last`.
+  Object.assign(manifests, { x, z: { "1.1.0": z["1.1.0"] } });
+  ordered.hold([{ manifest: "x", until: "/last" }]);
+  const lock = await installOverExpiredManifests(String(dir));
+  expect({ ...instancesOf(lock, "x"), ...instancesOf(lock, "z") }).toEqual({ x: "x@1.1.0", z: found });
+
+  await rm(join(String(dir), "bun.lock"));
+  expect(await installAndReadLock(String(dir), {}, ["--offline"])).toBe(lock);
 });
 
 it("manifests that were cached without publish times are fetched again for minimumReleaseAge", async () => {

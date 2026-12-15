@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 
 const fixture = join(import.meta.dir, "compiled-object-loops-fixture.ts");
@@ -53,6 +54,10 @@ async function compile(name: string, text: string) {
   return source + ".exe";
 }
 
+// With ASAN each takes a gigabyte. What Windows still has open is left to afterAll().
+const discard = (program: string) => rm(program).catch(() => {});
+const runOnce = (program: string) => run({}, program).finally(() => discard(program));
+
 test("a loop over a shared list stores to a field that a class without instances has too", async () => {
   const program = await compile(
     "unused-class.ts",
@@ -68,7 +73,7 @@ test("a loop over a shared list stores to a field that a class without instances
     new Thread(() => void data.push(4)).join();
     console.log(tally(new Reads()), tally(new Writes()), tally((globalThis as any).counter ?? new Reads()));`,
   );
-  expect(await run({}, program)).toEqual({ stdout: "1 1 1\n", stderr: "", exitCode: 0 });
+  expect(await runOnce(program)).toEqual({ stdout: "1 1 1\n", stderr: "", exitCode: 0 });
 }, 120_000);
 
 // No two threads use the queue, so nothing locks it. If the main thread has it, nothing in the program counts as shared.
@@ -144,7 +149,7 @@ describe("a loop over rows reads nothing ahead of its tests", () => {
       "beside a list that only %s uses",
       async owner => {
         const program = await compile("rows.ts", prelude(turns[form]) + besideOwnerOfQueue(owner, call));
-        expect(await run({}, program)).toEqual({ stdout: `${results[form]}\n`, stderr: "", exitCode: 0 });
+        expect(await runOnce(program)).toEqual({ stdout: `${results[form]}\n`, stderr: "", exitCode: 0 });
       },
       120_000,
     );
@@ -179,7 +184,7 @@ test.each(owners)(
       for (let i = 0; i < 20000; i++) list.push(i % 2 ? new Mesh(i) : inbox);
       ${besideOwnerOfQueue(owner, "total(list)")}`,
     );
-    expect(await run({}, program)).toEqual({ stdout: "500010000\n", stderr: "", exitCode: 0 });
+    expect(await runOnce(program)).toEqual({ stdout: "500010000\n", stderr: "", exitCode: 0 });
   },
   120_000,
 );
@@ -282,7 +287,7 @@ test.concurrent.each(["Error", "URL"])(
       } while (Date.now() < end);
       console.log(before, thread.join());`,
     );
-    expect(await run({}, program)).toEqual({ stdout: "14 4\n", stderr: "", exitCode: 0 });
+    expect(await runOnce(program)).toEqual({ stdout: "14 4\n", stderr: "", exitCode: 0 });
   },
   120_000,
 );
@@ -311,7 +316,7 @@ test.concurrent(
     bus.emit("job", new Job());
     ${besideOwnerOfQueue(owners[1], "before + job.run()")}`,
     );
-    expect(await run({}, program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
+    expect(await runOnce(program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
   },
   120_000,
 );
@@ -343,7 +348,7 @@ test.concurrent(
     }
     console.log(new Thread(main).join());`,
     );
-    expect(await run({}, program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
+    expect(await runOnce(program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
   },
   120_000,
 );
@@ -369,7 +374,7 @@ describe.concurrent("a loop does not read another thread's list", () => {
       const before = total(reads, withOwn) + total(reads, withOwn);
       ${besideOwnerOfQueue(owners[0], "before + total(skips, withQueue)")}`,
       );
-      expect(await run({}, program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
+      expect(await runOnce(program)).toEqual({ stdout: "16\n", stderr: "", exitCode: 0 });
     },
     120_000,
   );
@@ -417,7 +422,7 @@ describe.concurrent("a loop does not read another thread's list that each turn g
         for (let i = 0; i < turns; i++) before += total(reads, held, turns);
         ${besideOwnerOfQueue(owners[0], "before + total(skips, held, turns)")}`,
       );
-      expect(await run({}, program)).toEqual({ stdout: "20\n", stderr: "", exitCode: 0 });
+      expect(await runOnce(program)).toEqual({ stdout: "20\n", stderr: "", exitCode: 0 });
     },
     120_000,
   );
@@ -427,6 +432,7 @@ async function count(statistic: string, text: string) {
   const source = join(String(dir), `${Bun.hash(text)}.js`);
   await Bun.write(source, text);
   const built = await run({}, bunExe(), "compile", source, "--explain=statistics", "--outfile", source + ".exe");
+  await discard(source + ".exe");
   expect(built).toMatchObject({ exitCode: 0 });
   return Number((built.stdout + built.stderr).match(new RegExp(`^${statistic} (\\d+)`, "m"))![1]);
 }

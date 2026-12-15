@@ -1220,14 +1220,14 @@ pub fn normalize_posix_t<'a, T: PathCharCwd>(path: &[T], buf: &'a mut [T]) -> &'
     &buf[0..buf_size]
 }
 
-/// Whether Windows could take `tail`, what is left of the relative `path`, for a path on a drive: `a/../C:/b` leaves
+/// Whether Windows could take `tail`, what is left of a relative path, for a path on a drive: `a/../C:/b` leaves
 /// `C:\b`. Based on Node v24 path.win32.normalize.
-fn relative_tail_may_name_a_drive_t<T: PathCharCwd>(path: &[T], tail: &[T]) -> bool {
+fn relative_tail_may_name_a_drive_t<T: PathCharCwd>(tail: &[T]) -> bool {
     if tail.starts_with(&[T::from_u8(CHAR_DOT); 2]) {
         return false;
     }
     let colon = T::from_u8(CHAR_COLON);
-    let Some(mut index) = strings::index_of_scalar(path, colon) else {
+    let Some(mut index) = strings::index_of_scalar(tail, colon) else {
         return false;
     };
     if let [letter, second, ..] = tail
@@ -1237,7 +1237,7 @@ fn relative_tail_may_name_a_drive_t<T: PathCharCwd>(path: &[T], tail: &[T]) -> b
         return true;
     }
     loop {
-        let rest = &path[index + 1..];
+        let rest = &tail[index + 1..];
         if rest.first().is_none_or(|unit| is_sep_windows_t(*unit)) {
             return true;
         }
@@ -1406,9 +1406,7 @@ pub fn normalize_windows_t<'a, T: PathCharCwd>(path: &[T], buf: &'a mut [T]) -> 
         tail_len += 1;
     }
 
-    if !_is_absolute
-        && device_len.is_none()
-        && relative_tail_may_name_a_drive_t(path, &buf[0..tail_len])
+    if !_is_absolute && device_len.is_none() && relative_tail_may_name_a_drive_t(&buf[0..tail_len])
     {
         // Translated from the following JS code:
         //   return `.\\${tail}`;

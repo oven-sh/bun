@@ -381,7 +381,8 @@ impl<'a> Transpiler<'a> {
     /// `options.defines_loaded` is set.
     pub fn configure_defines(&mut self) -> crate::Result<()> {
         use crate::defines::{DefineData, DefineDataExt};
-        use {dot_env::DotEnvFileSuffix, options::ForceNodeEnv};
+        use dot_env::{DotEnvBehavior, DotEnvFileSuffix};
+        use options::ForceNodeEnv;
         if self.options.defines_loaded {
             return Ok(());
         }
@@ -399,7 +400,9 @@ impl<'a> Transpiler<'a> {
         // `load_defines` reports what is wrong with the value.
         let parse =
             |it| DefineData::parse(key, it, false, false, &bun_ast::Log::init(), self.arena);
-        let text = defined_node_env.and_then(|it| parse(it).ok()?.value.e_string());
+        let text = defined_node_env
+            .filter(|_| self.options.env.node_env != ForceNodeEnv::Unspecified)
+            .and_then(|it| parse(it).ok()?.value.e_string());
         let is_defined_as = |mode: &'static [u8]| text.is_some_and(|it| it.eql_comptime(mode));
         let build_mode = match self.options.env.node_env {
             ForceNodeEnv::Unspecified => None,
@@ -410,8 +413,22 @@ impl<'a> Transpiler<'a> {
             ForceNodeEnv::Development => Some(DotEnvFileSuffix::Development),
         };
         if let Some(build_mode) = build_mode {
-            self.env_mut().load_process();
-            self.env_mut().set_node_env(build_mode)?;
+            self.env_mut().set_node_env(build_mode);
+            // `Bun.build` starts with the `.env` files of its script's mode.
+            if let DotEnvBehavior::Prefix | DotEnvBehavior::LoadAll = self.options.env.behavior
+                && let Err((directory, err)) = self.env_mut().choose_default_files_again()
+            {
+                self.log().add_error_fmt(
+                    None,
+                    bun_ast::Loc::EMPTY,
+                    format_args!(
+                        "could not load the .env files in {}: {}",
+                        bun_core::fmt::quote(directory),
+                        bun_core::coreutils_error_map::Described(err.name()),
+                    ),
+                );
+                return Err(err.into());
+            }
         }
 
         self.run_env_loader(self.options.env.disable_default_env_files)?;

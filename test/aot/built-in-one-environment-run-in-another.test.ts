@@ -227,7 +227,9 @@ await Bun.build({ entrypoints: ["moved/main.jsx"], ...JSON.parse(process.argv[2]
     [[], "production"],
     [["--no-aot"], "production"],
     [["--development"], "development"],
-  ])("bun compile %j: the .env file is that of NODE_ENV at the run, or else .env.%s", (flags, mode) =>
+    [['--define=process.env.NODE_ENV="test"'], "development", "test"],
+    [["--no-aot", '--define=process.env.NODE_ENV="test"'], "development", "test"],
+  ])("bun compile %j: the .env file is that of NODE_ENV at the run, or else .env.%s", (flags, mode, inlined = mode) =>
     slot(async () => {
       using dir = tempDir("aot-defaults-dotenv", {
         "build/main.js": `import "./worker.js";\nnew Worker(new URL("./worker.js", import.meta.url));\n`,
@@ -244,7 +246,7 @@ await Bun.build({ entrypoints: ["moved/main.jsx"], ...JSON.parse(process.argv[2]
           .trim()
           .split(/\r?\n/);
       const onBothThreads = (file: string) =>
-        Array(2).fill(`${mode} .env.${file} ${file === "development" ? "set" : undefined}`);
+        Array(2).fill(`${inlined} .env.${file} ${file === "development" ? "set" : undefined}`);
       expect({
         unset: await under(),
         empty: await under("", ""),
@@ -256,6 +258,28 @@ await Bun.build({ entrypoints: ["moved/main.jsx"], ...JSON.parse(process.argv[2]
         development: onBothThreads("development"),
         production: onBothThreads("production"),
       });
+    }),
+  );
+
+  test.each([
+    [{ development: false }, "production"],
+    [{ development: false, define: { "process.env.NODE_ENV": '"test"' } }, "development"],
+  ])("Bun.build(%j) makes an executable that reads .env.%s", (options, mode) =>
+    slot(async () => {
+      using dir = tempDir("aot-defaults-dotenv-api", {
+        "build.ts": `await Bun.build({ entrypoints: ["main.js"], ...JSON.parse(process.argv[2]) });`,
+        "main.js": `console.log(Bun.env.FROM_FILE);\n`,
+        "run/.env.development": "FROM_FILE=development\n",
+        "run/.env.production": "FROM_FILE=production\n",
+      });
+      const outfile = join(String(dir), isWindows ? "program.exe" : "program");
+      const command = [bunExe(), "build.ts", JSON.stringify({ ...options, compile: { outfile } })];
+      built(await spawned(command, String(dir), bunEnv));
+      const { stdout, exitCode } = await spawned([outfile], join(String(dir), "run"), {
+        ...bunEnv,
+        BUN_ENV: undefined,
+      });
+      expect({ stdout: stdout.trim(), exitCode }).toEqual({ stdout: mode, exitCode: 0 });
     }),
   );
 

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir, unprivilegedSpawnOptions } from "harness";
+import { mkfifo } from "mkfifo";
 import { join } from "node:path";
 import { itBundled } from "./expectBundled";
 
@@ -272,76 +273,193 @@ for (const development of [false, true, false]) {
   expect(exitCode).toBe(0);
 });
 
-test.concurrent.each([
-  [`delete process.env.HTTP_PROXY`, "http://process.example", ".env", "undefined"],
-  [`process.env.HTTP_PROXY = "http://file.example"`, undefined, ".env.development", "http://file.example"],
-  [``, undefined, ".env.development", "undefined"],
-])("Bun.build after %j with HTTP_PROXY=%s in the process and one in %s", async (write, ambient, file, expected) => {
-  using dir = tempDir("bun-build-proxy", {
-    "entry.ts": `console.log(process.env.HTTP_PROXY);`,
-    "build.ts": `${write};
-const { outputs } = await Bun.build({ entrypoints: ["./entry.ts"], env: "inline", development: false });
-new Function("process", await outputs[0].text())({ env: {} });`,
-    [file]: "HTTP_PROXY=http://file.example\n",
-  });
+const printsWhatItBuilt = (options: string) => `{
+  const { outputs } = await Bun.build({ entrypoints: ["./entry.ts"], ${options} });
+  new Function("process", await outputs[0].text())({ env: {} });
+}`;
+
+async function printedBy(cmd: string[], cwd: string, env = {}, options = {}) {
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "build.ts"],
-    env: { ...bunEnv, HTTP_PROXY: ambient },
-    cwd: String(dir),
-    stderr: "inherit",
+    cmd: [bunExe(), ...cmd],
+    env: { ...bunEnv, BUN_ENV: undefined, HTTP_PROXY: undefined, http_proxy: undefined, ...env },
+    cwd,
+    stderr: "pipe",
+    ...options,
   });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(stdout.trim()).toBe(expected);
-  expect(exitCode).toBe(0);
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  if (exitCode !== 0) return { stdout, stderr, exitCode };
+  return stdout.split(/\r?\n/).filter(line => line && !/^(\[macro\]|bun test v)/.test(line));
+}
+
+test.concurrent.each([
+  ["--isolate", `process.env.HTTP_PROXY = "http://assigned.example"`],
+  ["--isolate", `delete process.env.HTTP_PROXY`],
+  ["--isolate=modules", `process.env.HTTP_PROXY = "http://assigned.example"`],
+  ["--isolate=modules", `delete process.env.HTTP_PROXY`],
+])("Bun.build under bun test %s after %j in another file", async (flag, write) => {
+  using dir = tempDir("bun-build-proxy-isolate", {
+    "a.test.ts": write,
+    "b.test.ts": printsWhatItBuilt(`env: "inline", development: false`),
+    "entry.ts": `console.log(process.env.HTTP_PROXY);`,
+    ".env.test": "HTTP_PROXY=http://test.example\n",
+    ".env.production": "HTTP_PROXY=http://production.example\n",
+  });
+  const cmd = ["test", flag, "./a.test.ts", "./b.test.ts"];
+  expect(await printedBy(cmd, String(dir))).toEqual(["http://production.example"]);
 });
 
-test.concurrent("Bun.build in a Worker has the .env files of the directory that the Worker started in", async () => {
+test.concurrent("Bun.build in a Worker has the .env files of each directory that was looked in", async () => {
   using dir = tempDir("bun-build-worker-after-chdir", {
     "build.ts": `if (Bun.isMainThread) {
   process.chdir("sub");
-  new Worker(import.meta.url);
+  const worker = new Worker(import.meta.url);
+  worker.onmessage = () => (process.chdir("../last"), worker.postMessage("moved"));
 } else {
-  const { outputs } = await Bun.build({ entrypoints: ["./entry.ts"], env: "PUBLIC_*", development: false });
-  new Function("process", await outputs[0].text())({ env: {} });
+  postMessage("started");
+  await new Promise(resolve => addEventListener("message", resolve, { once: true }));
+  ${printsWhatItBuilt(`env: "PUBLIC_*", development: false`)}
 }`,
-    ".env": "PUBLIC_A=a\n",
+    ".env.local": "PUBLIC_A=a\n",
     "sub/.env": "PUBLIC_B=b\n",
     "sub/.env.development": "PUBLIC_MODE=development\n",
-    "sub/entry.ts": `console.log(process.env.PUBLIC_A, process.env.PUBLIC_B, process.env.PUBLIC_MODE);`,
+    "last/.env.local": "PUBLIC_C=c\n",
+    "last/entry.ts": `console.log(process.env.PUBLIC_A, process.env.PUBLIC_B, process.env.PUBLIC_C, process.env.PUBLIC_MODE);`,
   });
-  await using proc = Bun.spawn({ cmd: [bunExe(), "build.ts"], env: bunEnv, cwd: String(dir), stderr: "ignore" });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(stdout.trim()).toBe("a b undefined");
-  expect(exitCode).toBe(0);
+  expect(await printedBy(["build.ts"], String(dir))).toEqual(["a b c undefined"]);
 });
 
-test.concurrent.skipIf(isWindows || process.getuid?.() === 0)(
-  "Bun.build goes on where its script can no longer read the directory that it started in",
-  async () => {
+test.concurrent("Bun.build skips the .env files that a dev server skipped", async () => {
+  using dir = tempDir("bun-build-after-dev-server", {
+    "build.ts": `import page from "./web/index.html";
+process.chdir("web");
+Bun.serve({ port: 0, routes: { "/": page }, development: true });
+${printsWhatItBuilt(`env: "PUBLIC_*", development: false`)}
+process.exit(0);`,
+    "bunfig.toml": `[serve.static]\nenv = "PUBLIC_*"\n`,
+    ".env": "PUBLIC_A=a\n",
+    ".env.development": "PUBLIC_MODE=development\n",
+    "web/.env": "PUBLIC_B=b\n",
+    "web/index.html": "",
+    "web/entry.ts": `console.log(process.env.PUBLIC_A, process.env.PUBLIC_B, process.env.PUBLIC_MODE);`,
+  });
+  expect(await printedBy(["build.ts"], String(dir))).toEqual(["a undefined undefined"]);
+});
+
+test.concurrent.each([undefined, "development", "production", "test"])(
+  "under NODE_ENV=%s, Bun.build has the .env that its script started with",
+  async NODE_ENV => {
+    using dir = tempDir("bun-build-edited-env", {
+      "build.ts": `await Bun.write(".env", "PUBLIC_A=edited");
+for (const development of [true, false]) ${printsWhatItBuilt(`env: "PUBLIC_*", development`)}`,
+      ".env": "PUBLIC_A=started $NODE_ENV\n",
+      "entry.ts": `console.log(process.env.PUBLIC_A);`,
+    });
+    const printed = await printedBy(["build.ts"], String(dir), { NODE_ENV });
+    expect(printed).toEqual(["started development", "started production"]);
+  },
+);
+
+test.concurrent.each([undefined, "production"])(
+  "under NODE_ENV=%s, .env files do not choose the mode of Bun.build",
+  async NODE_ENV => {
+    using dir = tempDir("bun-build-mode-in-env", {
+      "build.ts": `for (const development of [true, false]) ${printsWhatItBuilt(`env: "PUBLIC_*", development`)}`,
+      ".env": "NODE_ENV=production\n",
+      ".env.local": "PUBLIC_A=$NODE_ENV\n",
+      ".env.development": "BUN_ENV=production\n",
+      ".env.production": "PUBLIC_B=b\n",
+      "entry.ts": `console.log(process.env.PUBLIC_A, process.env.PUBLIC_B);`,
+    });
+    const printed = await printedBy(["build.ts"], String(dir), { NODE_ENV });
+    expect(printed).toEqual(["development undefined", "production b"]);
+  },
+);
+
+// Windows has no mode bits for a directory and no FIFO, and a symbolic link takes a privilege.
+describe.skipIf(isWindows)("Bun.build where its script's first directory", () => {
+  const files = {
+    "start/.env": "PUBLIC_A=a\n",
+    "start/.env.development": "PUBLIC_MODE=development\n",
+    "other/entry.ts": `console.log(process.env.NODE_ENV, process.env.PUBLIC_A, process.env.PUBLIC_MODE);`,
+  };
+
+  test.serial("is no longer readable", async () => {
     using dir = tempDir("bun-build-unreadable-start", {
+      ...files,
       "start/build.ts": `import { chmodSync } from "node:fs";
 process.chdir("../other");
 chmodSync("../start", 0);
-try {
-  const { outputs } = await Bun.build({ entrypoints: ["./entry.ts"], env: "PUBLIC_*", development: false });
-  new Function("process", await outputs[0].text())({ env: {} });
-} finally {
+try ${printsWhatItBuilt(`env: "PUBLIC_*", development: false`)} finally {
   chmodSync("../start", 0o755);
 }`,
-      "start/.env.development": "PUBLIC_MODE=development\n",
-      "other/entry.ts": `console.log(process.env.PUBLIC_MODE);`,
     });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "build.ts"],
-      env: bunEnv,
-      cwd: join(String(dir), "start"),
-      stderr: "inherit",
+    using unprivileged = unprivilegedSpawnOptions(String(dir));
+    const printed = await printedBy(["build.ts"], join(String(dir), "start"), {}, unprivileged);
+    expect(printed).toEqual(["production a undefined"]);
+  });
+
+  test.concurrent("fails to open in another way", async () => {
+    using dir = tempDir("bun-build-looping-start", {
+      ...files,
+      "start/build.ts": `import { renameSync, symlinkSync } from "node:fs";
+process.chdir("../other");
+renameSync("../start", "../moved");
+symlinkSync("start", "../start");
+${printsWhatItBuilt(`development: false`)}
+${printsWhatItBuilt(`env: "PUBLIC_*", development: true`)}
+try ${printsWhatItBuilt(`env: "PUBLIC_*", development: false`)} catch ({ errors }) {
+  console.log(errors.join("\\n"));
+}`,
     });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout.trim()).toBe("undefined");
-    expect(exitCode).toBe(0);
-  },
-);
+    const start = join(String(dir), "start");
+    expect(await printedBy(["build.ts"], start)).toEqual([
+      "production undefined undefined",
+      "development a development",
+      `BuildMessage: could not load the .env files in "${start}": Too many levels of symbolic links (ELOOP)`,
+    ]);
+  });
+
+  test.concurrent("has a FIFO with the name of a .env file", async () => {
+    using dir = tempDir("bun-build-env-fifo", {
+      ...files,
+      "start/build.ts": `import { constants, openSync, promises } from "node:fs";
+process.chdir("../other");
+let hasReader = false;
+const writer = promises.open("../start/.env.production", "w").then(() => (hasReader = true));
+${printsWhatItBuilt(`env: "PUBLIC_*", development: false`)}
+console.log(hasReader);
+openSync("../start/.env.production", constants.O_RDONLY | constants.O_NONBLOCK);
+await writer;`,
+    });
+    mkfifo(join(String(dir), "start", ".env.production"));
+    expect(await printedBy(["build.ts"], join(String(dir), "start"))).toEqual(["production a undefined", "false"]);
+  });
+});
+
+test.concurrent("a macro's Worker has the mode of bun build, and its child the NODE_ENV that it passes", async () => {
+  using dir = tempDir("bun-build-macro-hands-on", {
+    "seen.ts": `const seen = Bun.env.NODE_ENV + " " + Bun.env.FROM;
+Bun.isMainThread ? console.log(seen) : postMessage(seen);`,
+    "macro.ts": `export function inWorker() {
+  const { promise, resolve, reject } = Promise.withResolvers();
+  const worker = new Worker("./seen.ts");
+  worker.onmessage = event => resolve(event.data);
+  worker.onerror = reject;
+  worker.addEventListener("close", reject);
+  return promise;
+}
+const env = { ...process.env, NODE_ENV: "development", FROM: undefined };
+export const inChild = () => Bun.spawnSync([process.execPath, "seen.ts"], { env }).stdout.toString().trim();`,
+    "entry.ts": `import { inChild, inWorker } from "./macro.ts" with { type: "macro" };
+console.log(inWorker(), inChild());`,
+    ".env": "BUN_ENV=test\n",
+    ".env.development": "FROM=.env.development\n",
+    ".env.production": "FROM=.env.production\n",
+  });
+  expect(await printedBy(["build", "entry.ts", "--production"], String(dir), { NODE_ENV: "development" })).toEqual([
+    `console.log("production .env.production","development .env.development");`,
+  ]);
+});
 
 test.concurrent("Bun.build finds .env.production where its script found no .env file", async () => {
   using dir = tempDir("bun-build-only-env-production", {

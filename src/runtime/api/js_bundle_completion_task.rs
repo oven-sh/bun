@@ -516,7 +516,7 @@ impl JSBundleCompletionTask {
         if !compile_options.autoload_package_json {
             flags |= StandaloneFlags::DISABLE_AUTOLOAD_PACKAGE_JSON;
         }
-        if config.node_env != options::ForceNodeEnv::Unspecified && env.is_production() {
+        if env.is_set_to_production() {
             flags |= StandaloneFlags::BUILT_FOR_PRODUCTION;
         }
 

@@ -69,7 +69,12 @@ const readers = [
   s => s + s,
   s => `<${s}|${s.length}>`,
   s => [s, "-", s].join(""),
+  s => [s, 1.5, s].join() + ["世", s].join(),
   s => s.split("a").join(),
+  s => s.split("a", 2).join() + s.split(/t/).join(),
+  s => "a-b".replace(/-/, () => s) + "a-b-c".replace(/-/g, () => s),
+  s => s.replace(/(l)(p)?(h)?(a)?/g, (all, l, p, h, a) => a + s),
+  s => decodeURIComponent(encodeURIComponent(s.toWellFormed())),
   s => s.trim().padEnd(12, "."),
   s => s.toUpperCase(),
   s => s.replaceAll("a", "世"),
@@ -297,6 +302,39 @@ const cases = {
         error = thrown;
       }
       same(error?.name, "TypeError", "cycle");
+    });
+  },
+
+  "nested lists and records change while JSON is written"() {
+    const leaf = id => ({ id, value: words[0], last: true });
+    const leaves = () => [leaf(1), leaf(2), leaf(3)];
+    const make = () => ({ leaf: leaf(0), leaves: leaves(), rows: [[1, 2], leaves(), ["a"]], dates: [new Date(0)] });
+    const values = [1, 0.5, null, words[6], leaf(4), [1]];
+    const allowed = new Set([...values, words[0], undefined].map(value => JSON.stringify(value)));
+    const box = { tree: make(), written: 0 };
+    // A toJSON() below the root leaves all of the text to the general stringifier.
+    const roots = [() => box.tree, () => ({ toJSON: () => box.tree }), () => [{ toJSON: () => 0 }, box.tree]];
+    inThreads(2, id => {
+      for (let i = 0; box.written < 3000 * scale; i++) {
+        if (id) {
+          box.written++;
+          JSON.parse(JSON.stringify(roots[i % roots.length]()), (key, value) => {
+            if (key === "value") same(allowed.has(JSON.stringify(value)), true, `${value} was stored`);
+            else if (typeof value === "number") same(value * 2, (value * 2) & 15, "number");
+            return value;
+          });
+          continue;
+        }
+        const tree = i % 16 ? box.tree : (box.tree = make());
+        const [numbers, records] = tree.rows;
+        for (const value of values) tree.leaf.value = tree.leaves[1].value = records[0].value = value;
+        numbers.push(i % 16 < 4 ? 3 : i % 16 < 8 ? 0.5 : "a");
+        numbers.shift();
+        records.unshift(leaf(5));
+        records.length = 2;
+        if (i % 16 === 8) tree.leaf[words[7]] = 6;
+        if (i % 16 === 12) delete tree.leaves[2].last;
+      }
     });
   },
 

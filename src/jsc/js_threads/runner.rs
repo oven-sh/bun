@@ -68,6 +68,7 @@ pub struct Group {
     /// `--watch` and `--hot`, where an uncaught error does not end the process.
     root_outlives_errors: bool,
     root_runs_no_compiled_program: bool,
+    root_skips_env_files: bool,
     seed: Guarded<Seed>,
     pub(crate) settings: SharedSettings,
     pub(super) loader: SharedLoaderSettings,
@@ -121,7 +122,6 @@ struct Seed {
 
 impl Group {
     fn new(root: &VirtualMachine) -> Self {
-        let options = &root.transpiler.get().options;
         let mut env_loader = bun_core::handle_oom(root.env_loader().clone_loaded());
         env_loader.map.map.share();
         Self {
@@ -130,11 +130,12 @@ impl Group {
             root_is_main_thread: root.is_main_thread.get(),
             root_outlives_errors: root.is_watcher_enabled(),
             root_runs_no_compiled_program: bun_core::runs_no_compiled_program(),
+            root_skips_env_files: root.transpiler.skips_env_files(),
             seed: Guarded::new(Seed {
-                transform_options: (*options.transform_options).clone(),
-                cli_args: Arc::clone(options.cli_args()),
+                transform_options: root.transpiler.transform_options().clone(),
+                cli_args: Arc::clone(root.transpiler.cli_args()),
                 env_loader,
-                mode: if options.production {
+                mode: if root.transpiler.is_production() {
                     Mode::Production
                 } else {
                     Mode::Development
@@ -186,6 +187,14 @@ impl VirtualMachine {
             // SAFETY: the root is freed after its threads have ended.
             Some(group) => unsafe { group.root.0.as_ref() },
             None => self,
+        }
+    }
+
+    /// Whether a worker of this realm loads no `.env` files.
+    pub(crate) fn skips_env_files(&self) -> bool {
+        match self.js_thread_group() {
+            Some(group) => group.root_skips_env_files,
+            None => self.transpiler.skips_env_files(),
         }
     }
 
@@ -613,11 +622,12 @@ fn configure(vm: &VirtualMachine, mode: Mode) {
     // A collection is of every thread's heap, so the root's timers do for all.
     vm.gc_controller.disabled.set(true);
 
-    vm.transpiler.with_mut(|transpiler| {
+    let graph = vm.standalone_module_graph;
+    vm.transpiler.configure(move |transpiler| {
         transpiler.resolver.env_loader = NonNull::new(transpiler.env);
         transpiler.options.production = mode == Mode::Production;
         transpiler.options.env.behavior = DotEnvBehavior::LoadAllWithoutInlining;
-        if let Some(graph) = vm.standalone_module_graph {
+        if let Some(graph) = graph {
             transpiler.resolver.standalone_module_graph = Some(graph);
             bun_standalone_graph::StandaloneModuleGraph::apply_standalone_runtime_flags(
                 transpiler, graph,

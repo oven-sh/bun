@@ -25,6 +25,7 @@ const cases = [
   "sharedIterators",
   "readOnly",
   "views",
+  "callbacksOfViewsWhileResizing",
   "restrict",
 ];
 

@@ -561,6 +561,23 @@ const cases = {
     );
   },
 
+  callbacksOfViewsWhileResizing() {
+    const buffer = new ArrayBuffer(8000, { maxByteLength: 8000 });
+    const zero = value => (check(String(value) === "0", "was given " + value), value);
+    const resize = () => {
+      for (let round = 0; round < 60 * SCALE; round++) {
+        for (const end = performance.now() + 0.1; performance.now() < end; );
+        buffer.resize(round % 2 ? 8000 : 80 * (round % 5));
+      }
+    };
+    // The compiled forms of sort() and filter() are for a view that is known to have no names of its own.
+    whileWriting(resize, () => BigInt64Array.from(new BigInt64Array(buffer), x => zero(x * 2n)));
+    whileWriting(resize, () => Float64Array.from(new Float64Array(buffer), x => zero(x)));
+    whileWriting(resize, () => void new BigInt64Array(buffer).sort((a, b) => Number(zero(a - b))));
+    whileWriting(resize, () => void new Float64Array(buffer).toSorted((a, b) => zero(a - b)));
+    whileWriting(resize, () => new BigInt64Array(buffer).filter(x => x !== 1n).forEach(zero));
+  },
+
   restrict() {
     const list = [1, 2, 3];
     const sizeOf = either => (either instanceof Map ? either.size : either.length);

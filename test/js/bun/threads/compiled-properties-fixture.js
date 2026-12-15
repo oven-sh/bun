@@ -454,6 +454,25 @@ const cases = {
     );
   },
 
+  siteReadsStorageOfSeveralStructures() {
+    const make = number => {
+      const object = hide(new Map());
+      for (let i = 0; i < number; i++) put(object, "inFront" + i, -1);
+      put(object, "inStorage", number);
+      return object;
+    };
+    const objects = [0, 1, 2].map(make);
+    const read = hide(object => object.inStorage);
+    const reader = i => check(read(objects[i % 3]) ?? i % 3, i % 3);
+    const givePlaceAway = i => {
+      const [object, next] = [objects[i % 3], make(i % 3)];
+      remove(object, "inStorage");
+      put(object, "inItsPlace", -1);
+      objects[i % 3] = next;
+    };
+    race(givePlaceAway, reader, reader);
+  },
+
   absentKeyAppearsAbove() {
     const key = hide("y2");
     seesChangeOfPrototype(

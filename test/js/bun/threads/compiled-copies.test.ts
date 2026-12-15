@@ -27,4 +27,11 @@ describe.each([
   test.each(["sourceHasOtherKeys", "sourceChangesDuringCopy"])("%s", async name => {
     expect(await run(executable, name)).toEqual({ stdout: name + "\n", stderr: "", exitCode: 0 });
   });
+
+  test("a copy has the layout of its source", async () => {
+    const program = join(String(dir), isWindows ? "layouts.exe" : "layouts");
+    const fixture = join(import.meta.dir, "compiled-copies-layouts-fixture.ts");
+    expect(await run(bunExe(), "compile", ...flags, fixture, "--outfile", program)).toMatchObject({ exitCode: 0 });
+    expect(await run(program)).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
+  }, 120_000);
 });

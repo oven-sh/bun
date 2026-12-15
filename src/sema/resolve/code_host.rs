@@ -1,6 +1,6 @@
 use super::{
-    CodeFailure, CodeImportKind, CodeRequest, ComputedCodeRequest, ExternalKind, Host,
-    ParseOptions, SiteResolution, TranspileSettings, find_file_plainly,
+    CodeFailure, CodeImportForm, CodeImportKind, CodeRequest, ComputedCodeRequest, ExternalKind,
+    Host, ParseOptions, SiteResolution, TranspileSettings, find_file_plainly,
 };
 use crate::atom::Interner;
 use crate::bind::Bound;
@@ -37,6 +37,14 @@ pub trait CodeHost: Host {
 
     fn resolve_code(&self, _request: &CodeRequest<'_>) -> HostResolution {
         HostResolution::Unclaimed
+    }
+
+    /// `resolve_code()` is about to be asked each of `imports`, which the file `importer` has.
+    fn prepare_to_resolve<'n>(
+        &self,
+        _importer: &'n [u8],
+        _imports: &mut dyn Iterator<Item = (&'n [u8], CodeImportKind, CodeImportForm)>,
+    ) {
     }
 
     fn find_code_file(&self, search: &FileSearch<'_>) -> FoundCode {
@@ -308,6 +316,16 @@ pub trait CodeHost: Host {
         _atoms: &Interner<'s>,
     ) -> Vec<CallId> {
         Vec::new()
+    }
+
+    /// Makes constants of the variables of the top of a file that are assigned where they are declared alone.
+    fn declare_constants<'s>(
+        &self,
+        _hir: &mut File<'s>,
+        _bound: &Bound<'s>,
+        _payload: &mut Option<HostPayload>,
+    ) -> TreeChange {
+        TreeChange::Unchanged
     }
 
     /// Writes the copies of factories into a tree. See `hir::CopiedFactory`.

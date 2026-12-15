@@ -23,6 +23,7 @@
 #include <ctime>
 #include <map>
 #include <memory>
+#include <string_view>
 #include <utility>
 
 #include <wtf/Assertions.h>
@@ -78,7 +79,6 @@ public:
 
     LoopData() {
         allocateCorkBuffers();
-        updateDate();
     }
 
     void allocateCorkBuffers() {
@@ -166,7 +166,7 @@ public:
         return nullptr;
     }
 
-    void updateDate() {
+    NEVER_INLINE void updateDate() {
         time_t now = time(0);
         /* Every connection that finds the server idle gets here. */
         if (std::exchange(dateSecond, now) == now) {
@@ -193,6 +193,14 @@ public:
             tstruct.tm_hour % 99,
             tstruct.tm_min % 99,
             tstruct.tm_sec % 99);
+    }
+
+    /* The first response asks for it, and then a timer keeps it up to date. */
+    ALWAYS_INLINE std::string_view dateHeader() {
+        if (dateSecond == -1) [[unlikely]] {
+            updateDate();
+        }
+        return std::string_view(date, 29);
     }
 
     char date[32];

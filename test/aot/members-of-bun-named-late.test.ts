@@ -77,6 +77,24 @@ const ways: [string, string, string][] = [
     `() => new (Object.getOwnPropertyDescriptor(Bun, "SQL").value)(${url})`,
   ],
   ["named on require()", "", `() => new (import.meta.require("bun").SQL)(${url})`],
+  ["named on what a function returns", "const find = () => Bun;\n", `() => new (find().SQL)(${url})`],
+  [
+    "named on what a function returns that looks for Bun first",
+    `function find() {\n  return typeof Bun === "undefined" ? null : Bun;\n}\n`,
+    `() => new (find()?.SQL)(${url})`,
+  ],
+  [
+    "named on a variable that a function fills when it is first called",
+    "let held;\nconst find = () => (held ??= globalThis.Bun);\n",
+    `() => new (find().SQL)(${url})`,
+  ],
+  ["named on what a getter returns", "const box = { get bun() { return Bun; } };\n", `() => new box.bun.SQL(${url})`],
+  ["named on what a function returns that a list calls", "", `() => new ([0].map(() => Bun)[0].SQL)(${url})`],
+  [
+    "named on what a function returns that nobody follows",
+    `const hide = Function("value", process.argv[4] ?? "return value");\n`,
+    `() => new (hide(() => Bun)().SQL)(${url})`,
+  ],
   ["named on an object below Bun", "", `() => new (Object.create(Bun).SQL)(${url})`],
   ["named on a literal below Bun", "", `() => new ({ __proto__: Bun }).SQL(${url})`],
   [
@@ -137,6 +155,7 @@ const walks: [string, string, string][] = [
 const followed = [
   "named on Bun",
   "taken out of Bun by a pattern",
+  "taken out of import()",
   "named on a constant",
   "named on a constant of the module",
   "named on globalThis.Bun",
@@ -144,6 +163,10 @@ const followed = [
   "named on require()",
   "named on a parameter",
   "named on a parameter that takes globalThis.Bun",
+  "named on what a function returns",
+  "named on what a function returns that looks for Bun first",
+  "named on what a function returns that a list calls",
+  "named on what an async function returns",
 ];
 
 const members = Reflect.ownKeys(Bun).filter(

@@ -23,14 +23,14 @@ const replacer = `(all, group, at, text, groups) => { ${check("groups")} return 
 // prettier-ignore
 const operands: Operand[] = [
   { make: "[round, null]", look: "object.slice()", calls: {
-    ...methods("Array", "object", "concat()", "concat(object)", "filter(x => x)", "flat()", "flatMap(x => x)", "map(x => x)", "slice()", "splice(0, 0)", "toString()"),
+    ...methods("Array", "object", "concat()", "concat(object)", "filter(x => x)", "flat()", "flat(1)", "flatMap(x => x)", "map(x => x)", "slice()", "splice(0, 0)", "toString()"),
     "Array.from": ["Array.from(object)", "Array.from(object, x => x)"],
     "%TypedArray%.from": ["Uint8Array.from(object)"],
     "Buffer.from": ["Buffer.from(object)"],
   } },
   { make: "[{ round }]", look: "object.slice()", calls: methods("Array", "object", "toString()") },
   { make: "new Uint8Array(2)", look: "object.map(x => x)", calls: {
-    ...methods("%TypedArray%", "object", "map(x => x)", "slice()", "subarray(0)"),
+    ...methods("%TypedArray%", "object", "filter(x => x)", "map(x => x)", "slice()", "subarray(0)"),
     "Array.from": ["Array.from(object)"],
   } },
   { make: "new Date(round)", look: "object.toJSON()", calls: {

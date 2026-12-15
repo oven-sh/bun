@@ -1178,21 +1178,25 @@ impl CompiledProgram {
         let position = self
             .package_names
             .binary_search_by_key(&path, |name| name.path);
-        let Ok(position) = position else {
-            let further = &self.further_package_names;
-            let position = further.binary_search_by_key(&path, |name| name.path).ok()?;
-            let name = &further[position];
-            return Some(match load_kind {
+        let entry_point = position.ok().map(|position| {
+            let name = &self.package_names[position];
+            match load_kind {
                 LoadKind::Require => name.required,
                 LoadKind::Import => name.imported,
-            });
-        };
-        let name = &self.package_names[position];
-        let entry_point = match load_kind {
-            LoadKind::Require => name.required,
-            LoadKind::Import => name.imported,
-        };
-        Some(entry_point.map(|index| self.entry_points[index as usize].module_path))
+            }
+        });
+        if let Some(Some(index)) = entry_point {
+            return Some(Some(self.entry_points[index as usize].module_path));
+        }
+        let further = &self.further_package_names;
+        let position = further.binary_search_by_key(&path, |name| name.path);
+        match position {
+            Ok(position) => Some(match load_kind {
+                LoadKind::Require => further[position].required,
+                LoadKind::Import => further[position].imported,
+            }),
+            Err(_) => entry_point.map(|_| None),
+        }
     }
 
     pub fn find_name_that_build_followed(

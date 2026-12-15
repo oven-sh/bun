@@ -15,8 +15,8 @@ use crate::js_final_object::{InlineSlots, Listing, Shape};
 use crate::js_map::JSMapOrSetIterator;
 use crate::webcore::DOMException;
 use crate::{
-    JSArray, JSArrayBuffer, JSArrayBufferView, JSFinalObject, JSObject, JSString, JSValue,
-    MarkedList, MarkedValues,
+    JSArray, JSArrayBuffer, JSArrayBufferView, JSCompiledObject, JSFinalObject, JSObject, JSString,
+    JSValue, MarkedList, MarkedValues,
 };
 
 const MAX_DEPTH: u32 = 1000;
@@ -136,6 +136,7 @@ fn try_copy_flat<'a>(heap: &JsHeap<'a>, value: Kind<'a>) -> Option<JsLocal<'a>> 
         {
             Some(source.try_copy(heap)?.as_value())
         }
+        Kind::CompiledObject(source) => Some(source.try_copy_flat(heap)?.as_value()),
         _ => None,
     }
 }
@@ -282,6 +283,23 @@ impl<'h, 'a> Copier<'_, 'h, 'a> {
     }
 
     #[inline]
+    fn compiled_object(
+        &mut self,
+        source: JsLocal<'a, JSCompiledObject>,
+    ) -> Copied<'a, Fresh<'h, JSFinalObject>> {
+        if let Some(copy) = source.try_copy(self.heap) {
+            return Ok(copy);
+        }
+        self.check_cloneable(source.upcast())?;
+        let copy = source
+            .upcast::<JSObject>()
+            .try_copy_enumerable_properties(self.heap);
+        let copy = copy.ok_or(GAVE_UP)?;
+        source.remember_structure_of_copy(self.heap, copy);
+        Ok(copy)
+    }
+
+    #[inline]
     fn members(&mut self, copy: JsLocal<'a, Fresh<'h, JSFinalObject>>) -> Copied<'a> {
         self.remember(copy);
         self.descend()?;
@@ -352,13 +370,11 @@ impl<'h, 'a> Copier<'_, 'h, 'a> {
             Kind::Buffer(buffer) => Ok(self.buffer(buffer)?.as_value()),
             Kind::View(view) => self.view(view),
             Kind::CompiledObject(source) => {
-                let source = source.upcast();
-                if let Some(copy) = self.existing_copy(source) {
+                if let Some(copy) = self.existing_copy(source.upcast()) {
                     return Ok(copy);
                 }
-                self.check_cloneable(source)?;
-                let copy = source.try_copy_enumerable_properties(heap);
-                self.members(copy.ok_or(GAVE_UP)?)
+                let copy = self.compiled_object(source)?;
+                self.members(copy)
             }
             Kind::Map(source) => {
                 if let Some(copy) = self.existing_copy(source.upcast()) {
@@ -366,6 +382,10 @@ impl<'h, 'a> Copier<'_, 'h, 'a> {
                 }
                 if source.upcast::<Collection>().may_have_enumerable_names() {
                     return Err(GAVE_UP);
+                }
+                if let Some(copy) = source.try_copy(heap) {
+                    self.remember(copy);
+                    return Ok(copy.as_value());
                 }
                 let copy = heap.create_map();
                 self.remember(copy);
@@ -379,6 +399,10 @@ impl<'h, 'a> Copier<'_, 'h, 'a> {
                 }
                 if source.upcast::<Collection>().may_have_enumerable_names() {
                     return Err(GAVE_UP);
+                }
+                if let Some(copy) = source.try_copy(heap) {
+                    self.remember(copy);
+                    return Ok(copy.as_value());
                 }
                 let copy = heap.create_set();
                 self.remember(copy);

@@ -125,6 +125,32 @@ const cases = {
     }
   },
 
+  async "reactions under a store race with settling"() {
+    const storage = new AsyncLocalStorage();
+    for (let round = 0, end = performance.now() + 300 * scale; round < 2 || performance.now() < end; round++) {
+      const gates = Array.from({ length: 200 }, () => Promise.withResolvers());
+      // A derived promise is fulfilled by the job of a reaction, and not by a resolving function.
+      const promises = gates.map(({ promise }) => (round & 1 ? promise.then(value => value) : promise));
+      const tally = { count: 0, arrived: 0 };
+      await inThreads(3, id =>
+        storage.run(id, async () => {
+          const note = value => void (storage.getStore() === id && Atomics.add(tally, "count", value));
+          for (let n = 0; n < 200; n++) {
+            if (n % 10 === 0) {
+              Atomics.add(tally, "arrived", 1);
+              while (Atomics.load(tally, "arrived") < 3 * (n / 10 + 1));
+            }
+            if (!id) await gates[n].resolve(1);
+            else if (n & 1) promises[n].then(note);
+            else promises[n].catch(note).then(note);
+          }
+        }),
+      );
+      same(tally.count, 400, "reactions");
+      same((await Promise.all(promises)).length, 200, "promises");
+    }
+  },
+
   "a callee ends before its caller awaits it": () =>
     Settlers.run(async settlers => {
       const leaf = async i => (await settlers.later(i)) + 1;

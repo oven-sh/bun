@@ -1053,6 +1053,8 @@ pub mod bv2_impl {
             pub(crate) enum ResolveOwner {
                 Bundle,
                 Waiter(core::ptr::NonNull<crate::aot::plugins::PluginWaiter>),
+                /// One request of a batch, and its place there.
+                Batch(core::ptr::NonNull<crate::aot::plugins::ResolveBatch>, usize),
             }
 
             /// Both `js_task` and `task`
@@ -4116,6 +4118,11 @@ pub mod bv2_impl {
             if let jsc_api::JSBundler::ResolveOwner::Waiter(waiter) = resolve.owner {
                 // SAFETY: as in `on_load_async`.
                 unsafe { waiter.as_ref() }.answer_resolve(resolve.value);
+                return;
+            }
+            if let jsc_api::JSBundler::ResolveOwner::Batch(batch, place) = resolve.owner {
+                // SAFETY: `PluginRequests::resolve_all` keeps the batch until each of its requests is answered.
+                unsafe { batch.as_ref() }.answer(place, resolve.value);
                 return;
             }
             self.answer_sent();

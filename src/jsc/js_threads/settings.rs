@@ -71,8 +71,9 @@ impl Settings {
             vm.set_main_of_this_thread(main);
             vm.main_resolved_path.set(bun_core::String::EMPTY);
         }
-        (vm.proxy_env_storage.lock())
-            .restore(&mut vm.transpiler.get().env_mut().map, &self.proxy_env);
+        // SAFETY: `restore` reaches the loader's map through this reference alone.
+        let env = unsafe { vm.transpiler.env_mut() };
+        (vm.proxy_env_storage.lock()).restore(&mut env.map, &self.proxy_env);
         if vm.tls_default_ca() != self.tls_ca.as_deref()
             || vm.tls_default_ciphers() != self.tls_ciphers.as_deref()
         {

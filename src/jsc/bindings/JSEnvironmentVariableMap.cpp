@@ -3,6 +3,7 @@
 
 #include "helpers.h"
 #include "JSEnvironmentVariableMap.h"
+#include "RemovableFeatures.h"
 #include <JavaScriptCore/VMGroup.h>
 
 #include <JavaScriptCore/AOTHost.h>
@@ -760,7 +761,7 @@ static void applyTZFromString(JSGlobalObject* globalObject, const String& value)
 {
     if (!shouldApplyTZSideEffect(globalObject))
         return;
-    if (value.length() < 32 && WTF::setTimeZoneOverride(value))
+    if (value.length() < 32 && callRemovable<RemovableFeature::Date, RemovedFeatureStub::ReturnDefault, WTF::setTimeZoneOverride>(value))
         resetDateCachesAfterTimeZoneChange(JSC::getVM(globalObject));
 }
 extern "C" void Bun__VM__restoreTestTimeZone(void* bunVM);

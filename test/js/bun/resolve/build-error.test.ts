@@ -140,6 +140,37 @@ test.concurrent(
   },
 );
 
+// An import statement makes a file an ES module. A file for several module systems also asks for `typeof module`.
+const guarded = `import { sep } from "node:path";
+if (typeof module === "object" && module.exports) module.exports = { sep };
+function browserify() {
+  exports.sep = sep;
+}
+console.log(typeof module, typeof exports, typeof require, typeof sep);
+`;
+test.concurrent.each(["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"])(
+  "an import statement next to typeof module makes a .%s file an ES module on every path",
+  async extension => {
+    const file = `./guarded.${extension}`;
+    using dir = tempDir("build-error-guarded", {
+      [file]: guarded,
+      "imports.mjs": `await import("${file}");`,
+      "requires.cjs": `require("${file}");`,
+      [`guarded.test.${extension}`]: `${guarded}test("loads", () => {});\n`,
+    });
+    const commands = [[file], ["imports.mjs"], ["requires.cjs"], ["test", `./guarded.test.${extension}`]];
+    const runs = await Promise.all(
+      commands.map(async args => {
+        await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout: stdout.split("\n").at(-2), stderr: exitCode ? stderr : "", exitCode };
+      }),
+    );
+    const loads = { stdout: "undefined undefined function string", stderr: "", exitCode: 0 };
+    expect(runs).toEqual(commands.map(() => loads));
+  },
+);
+
 // `require()` of a WebAssembly file gives its path. What stands in for `import source` in a CommonJS file is `import.source()`.
 test.concurrent("the note for a source phase import next to module.exports names import.source()", async () => {
   using dir = tempDir("build-error-mixed-source-phase", {

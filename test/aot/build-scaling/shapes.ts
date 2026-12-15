@@ -4586,6 +4586,15 @@ console.log(typeof outmost.inner);
     }),
   },
   {
+    name: "returns of one generator that each hand back a value from in front",
+    counted: "returns",
+    size: 4000,
+    entry: "main.js",
+    write: size => ({
+      "main.js": `function* run(a, v) {\n  const x = a.b;\n${lines(size, index => `  if (v === ${index}) return x;`)}  yield 1;\n}\nlet sum = 0;\nfor (const value of run({ b: 1 }, process.argv.length + 5)) sum += value;\nconsole.log(sum);\n`,
+    }),
+  },
+  {
     name: "lists that each spread one written list and are read at the end",
     counted: "lists",
     size: 4000,
@@ -8729,6 +8738,20 @@ export {};
         `const kinds = JSON.parse('["a", "b"]');\nconst o = {};\nlet sum = 0;\n` +
         lines(size, index => `class C${index} { own() { return ${index}; } }\nfor (const kind of kinds) C${index}.prototype[kind + "Sync"] = function () { return this.own(); };\nsum += new C${index}().aSync();\n${upTo(40, name => `o.name${index}_${name} = ${index};`).join(" ")}`) +
         `console.log(sum, Object.keys(o).length);\n`,
+    }),
+  },
+  {
+    // Each call beside a class that extends a parameter was looked up by walking all the calls in front of it in its chain: 8,000 calls in chains of 1,000 took 16.4 G instructions, and those of 5 took 0.9.
+    name: "chains of calls, beside a class that extends a parameter",
+    counted: "calls in each of 60 chains",
+    size: 100,
+    entry: "main.js",
+    write: size => ({
+      "mixin.js": `export const mixin = Base => class extends Base { own() { return 1; } };\n`,
+      "main.js":
+        `import { mixin } from "./mixin.js";\nclass Base { add(value) { this.sum = (this.sum | 0) + (value === Base ? 1 : 0); return this; } }\nconst made = new (mixin(Base))();\n` +
+        lines(60, () => `made${".add(Base)".repeat(size)};`) +
+        `console.log(made.sum, made.own());\n`,
     }),
   },
 ];

@@ -257,6 +257,8 @@ describe.concurrent("what can reach any object", () => {
     [`import { cc } from "bun:ffi"; if (process.argv[9]) cc({ source: "a.c", symbols: {} });`, false],
     [`import jsc from "bun:jsc"; ${lose} if (process.argv[9]) lose(jsc)[process.argv[9]]();`, false],
     [`if (process.argv[9]) (0, eval)(process.argv[9]);`, false],
+    [`if (process.argv[9]) require(process.argv[9]).dlopen({}, "a.node");`, false],
+    [`if (process.argv[9]) await import(process.argv[9]);`, false],
     [`import { dlopen } from "bun:ffi"; if (process.argv[9]) dlopen("a", { a: {} });`, true],
     [`import { heapSize } from "bun:jsc"; heapSize();`, true],
     [`import http from "node:http"; import fs from "node:fs"; http.createServer(() => fs.readFileSync("a"));`, true],

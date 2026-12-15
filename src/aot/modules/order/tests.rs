@@ -206,13 +206,84 @@ fn what_a_late_site_may_run_is_exposed() {
 }
 
 #[test]
-fn what_an_import_call_names_is_exposed() {
+fn an_import_call_on_a_thread_may_find_a_commonjs_file_half_done() {
     let files = [
         ("main.cjs", "import('./a.cjs');"),
-        ("a.cjs", "require('./b.cjs');"),
-        ("b.cjs", "exports.x = console.log();"),
+        ("a.cjs", "exports.x = console.log();"),
     ];
-    assert_eq!(half(&files), ["a.cjs", "b.cjs"]);
+    with_graph(&files, |_, input| {
+        let input = &BindInput {
+            may_use_threads: true,
+            ..*input
+        };
+        let scans = scan_files(input);
+        let modules = collect_modules(input, &scans);
+        let (order, _) = compute_order(input, &scans, &modules);
+        assert!(order.half(ModuleRef::File(file_named(input, "a.cjs"))));
+    });
+}
+
+#[test]
+fn an_import_call_never_finds_a_commonjs_file_half_done() {
+    let a = ("a.cjs", "require('./b.cjs');");
+    let b = ("b.cjs", "exports.x = console.log();");
+    let calls = [
+        "import('./a.cjs');",
+        "exports.f = () => import('./a.cjs');",
+        "exports.f = (name) => import(`./${name}.cjs`);",
+        "import('./m.mjs');",
+    ];
+    for call in calls {
+        let files = [
+            ("main.cjs", call),
+            a,
+            b,
+            ("m.mjs", "import './a.cjs'; export const x = 1;"),
+        ];
+        for runs_tests in [false, true] {
+            with_graph(&files, |_, input| {
+                let input = &BindInput {
+                    runs_tests,
+                    ..*input
+                };
+                let scans = scan_files(input);
+                let modules = collect_modules(input, &scans);
+                let (order, _) = compute_order(input, &scans, &modules);
+                for name in ["a.cjs", "b.cjs"] {
+                    let file = ModuleRef::File(file_named(input, name));
+                    assert!(!order.half(file), "{call}, tests: {runs_tests}");
+                }
+            });
+        }
+    }
+    let ring = [
+        ("main.cjs", "require('./a.cjs');"),
+        ("a.cjs", "import('./b.cjs'); exports.x = console.log();"),
+        ("b.cjs", "require('./a.cjs');"),
+    ];
+    assert!(half(&ring).is_empty());
+    let drains = [("main.cjs", "import('./a.cjs'); require('bun:jsc');"), a, b];
+    assert_eq!(half(&drains), ["a.cjs", "b.cjs"]);
+    let also_late = [
+        (
+            "main.cjs",
+            "import('./a.cjs'); exports.f = () => require('./b.cjs');",
+        ),
+        a,
+        b,
+    ];
+    assert_eq!(half(&also_late), ["b.cjs"]);
+    let late_behind_the_call = [
+        (
+            "main.cjs",
+            "import('./m.mjs'); exports.f = () => require('./m.mjs');",
+        ),
+        ("m.mjs", "import './a.cjs'; export const x = 1;"),
+        a,
+        b,
+    ];
+    let found = half(&late_behind_the_call);
+    assert!(found.contains(&"a.cjs") && found.contains(&"b.cjs"));
 }
 
 #[test]

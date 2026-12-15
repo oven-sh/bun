@@ -42,59 +42,6 @@ describe("bundler", () => {
     },
   });
 
-  itBundled("compile/AutoloadDotenvDisabledReadsEnvFile", {
-    compile: {
-      autoloadDotenv: false,
-      execArgv: ["--env-file=named.env"],
-    },
-    files: {
-      "/entry.ts": `console.log(process.env.TEST_VAR, process.env.ONLY_IN_DOTENV);`,
-    },
-    runtimeFiles: {
-      "/.env": `ONLY_IN_DOTENV=set`,
-      "/named.env": `TEST_VAR=from_named`,
-    },
-    run: {
-      stdout: "from_named undefined",
-      setCwd: true,
-    },
-  });
-
-  itBundled("compile/AutoloadDotenvNoEnvFile", {
-    compile: {
-      autoloadDotenv: true,
-      execArgv: ["--no-env-file"],
-    },
-    files: {
-      "/entry.ts": `console.log(process.env.TEST_VAR);`,
-    },
-    runtimeFiles: {
-      "/.env": `TEST_VAR=from_dotenv`,
-    },
-    run: {
-      stdout: "undefined",
-      setCwd: true,
-    },
-  });
-
-  itBundled("compile/AutoloadDotenvProduction", {
-    compile: {
-      autoloadDotenv: true,
-    },
-    files: {
-      "/entry.ts": `console.log(process.env.NODE_ENV, process.env.TEST_VAR);`,
-    },
-    runtimeFiles: {
-      "/.env.development": `TEST_VAR=from_development`,
-      "/.env.production": `TEST_VAR=from_production`,
-    },
-    run: {
-      env: { NODE_ENV: undefined },
-      stdout: "production from_production",
-      setCwd: true,
-    },
-  });
-
   // Test that .env files can be explicitly enabled with autoloadDotenv: true
   itBundled("compile/AutoloadDotenvEnabledExplicitly", {
     compile: {

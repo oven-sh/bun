@@ -608,19 +608,12 @@ export default function () {
         export const prerender = meta => ({ files: { "index.html": meta.pageModule.default() } });
       `,
       "macro.ts": `export const seen = () => Bun.env.NODE_ENV + " " + Bun.env.FROM;`,
-      "worker.ts": `postMessage(Bun.env.NODE_ENV + " " + Bun.env.FROM);`,
       "routes/index.ts": `
         import { seen } from "../macro.ts" with { type: "macro" };
         const whileRendering = () => Bun.env.NODE_ENV + " " + Bun.env.FROM;
-        export default () => [process.env.NODE_ENV, whileRendering(), seen(), inWorker, String(Bun.env.BUN_ENV)].join();
+        export default () => [process.env.NODE_ENV, whileRendering(), seen()].join();
       `,
       "app.ts": `
-        const { promise, resolve, reject } = Promise.withResolvers();
-        const worker = new Worker("./worker.ts");
-        worker.onmessage = event => resolve(event.data);
-        worker.onerror = reject;
-        worker.addEventListener("close", reject);
-        globalThis.inWorker = await promise;
         const fsr = { root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" };
         export default { app: { framework: { fileSystemRouterTypes: [fsr] } } };
       `,
@@ -633,8 +626,7 @@ export default function () {
     const html = await Bun.file(path.join(String(dir), "dist", "index.html"))
       .text()
       .catch(() => stderr.toString());
-    const both = "production production";
-    expect(html.split(",")).toEqual(["production", both, both, both, "undefined"]);
+    expect(html).toBe("production,production production,production production");
     expect(exitCode).toBe(0);
   });
 

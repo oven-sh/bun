@@ -562,7 +562,7 @@ impl BuildCommand {
             .prefix
             .clone_from(&ctx.bundler_options.env_prefix);
 
-        this_transpiler.options.env.node_env = ctx.bundler_options.node_env;
+        this_transpiler.set_node_env_of_process(ctx.bundler_options.node_env);
         this_transpiler.configure_defines()?;
         this_transpiler.configure_from_tsconfig();
         if this_transpiler.options.react_fast_refresh && this_transpiler.options.production {
@@ -655,7 +655,6 @@ impl BuildCommand {
         let opt_output_format = this_transpiler.options.output_format;
         let opt_source_map = this_transpiler.options.source_map;
         let opt_transform_only = this_transpiler.options.transform_only;
-        let is_set_to_production = this_transpiler.env().is_set_to_production();
         let env_ptr = this_transpiler.env;
 
         let _watcher;
@@ -1013,7 +1012,6 @@ impl BuildCommand {
                     if !ctx.bundler_options.compile_autoload_package_json {
                         flags |= Flags::DISABLE_AUTOLOAD_PACKAGE_JSON;
                     }
-                    flags.set(Flags::BUILT_FOR_PRODUCTION, is_set_to_production);
                     flags
                 };
                 let trim_plan = match plan_bundle_trimming(

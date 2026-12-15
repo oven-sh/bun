@@ -22,6 +22,15 @@ use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 
 type GettersOfHelpers = FxHashMap<(SymbolId, Atom), (u32, Option<SymbolId>)>;
 
+#[derive(Default)]
+struct NamespacesOfHelpers {
+    getters: GettersOfHelpers,
+    /// The calls that fill objects whose getters may be defined again.
+    redefinable: FxHashMap<SymbolId, ExprId>,
+    /// In the order of their keys.
+    names: FxHashMap<SymbolId, Vec<(Atom, Option<SymbolId>)>>,
+}
+
 #[derive(Copy, Clone)]
 struct Root {
     symbol: SymbolId,
@@ -97,6 +106,9 @@ impl FileBinder<'_, '_> {
             .accessed
             .shared_sort_unstable_by_key(|&(member, _)| member);
         imports
+            .namespaces_spread
+            .shared_sort_unstable_by_key(|it| it.0);
+        imports
             .fixed_members
             .shared_sort_unstable_by_key(|&(member, _)| member);
     }
@@ -104,16 +116,26 @@ impl FileBinder<'_, '_> {
     fn bind_members_of_export_helpers(&mut self) {
         let (hir, bound, context) = (self.hir, self.bound, self.context);
         if !hir.enums.is_empty()
-            || !context.known_helpers.has_functions(self.file)
+            || !context.known_helpers.may_call_helpers(self.file)
             || context.modules.may_be_reevaluated(self.file)
         {
             return;
         }
         let statements: Vec<hir::StmtId> = hir.ids(hir.body).collect();
-        let mut getters = GettersOfHelpers::default();
+        let mut namespaces = NamespacesOfHelpers::default();
         for (&first, &second) in statements.iter().zip(statements.iter().skip(1)) {
-            self.find_getters_of_export_helper(first, second, &mut getters);
+            self.find_getters_of_export_helper(first, second, &mut namespaces);
         }
+        let spreads = match namespaces.redefinable.is_empty() {
+            true => FxHashSet::default(),
+            false => self.find_names_spread_into_literals(),
+        };
+        let NamespacesOfHelpers {
+            mut getters,
+            redefinable,
+            names: names_in_order,
+        } = namespaces;
+        self.leave_objects_handed_out(&mut getters, &redefinable, &spreads);
         if getters.is_empty() {
             return;
         }
@@ -156,13 +178,54 @@ impl FileBinder<'_, '_> {
                 self.imports.fixed_members.push((member, fixed));
             }
         }
+        let is_index = |name: Atom| {
+            let text = context.files.atoms.bytes(name);
+            text.first().is_some_and(u8::is_ascii_digit)
+        };
+        for spread in spreads {
+            let Binding::Symbol(target) = bound.binding(spread) else {
+                continue;
+            };
+            let Some(names) = names_in_order.get(&target) else {
+                continue;
+            };
+            let is_read = bound.is_evaluated_ident(spread)
+                && !self.analysis.decisions.is_dead_expr(spread)
+                && bound.dynamic_lookup_scope(NodeData::Expr(spread)).is_none();
+            let stands_for_variables = !names.is_empty()
+                && names.iter().all(|&(name, _)| {
+                    let getter = getters.get(&(target, name));
+                    getter.is_some_and(|getter| getter.0 <= hir[spread].pos && getter.1.is_some())
+                        && !names_spied_on.contains(&name)
+                        && !is_index(name)
+                });
+            if is_read && redefinable.contains_key(&target) && stands_for_variables {
+                let read = names.iter().filter_map(|&(name, read)| Some((name, read?)));
+                let read = (spread, read.collect());
+                self.imports.namespaces_spread.push(read);
+            }
+        }
+    }
+
+    fn find_names_spread_into_literals(&self) -> FxHashSet<ExprId> {
+        let hir = self.hir;
+        let literals = hir.exprs.iter().filter_map(|it| match it.kind {
+            ExprKind::Object(properties) => Some(properties),
+            _ => None,
+        });
+        let properties = literals.flat_map(|it| it.iter()).map(|it| hir[it]);
+        properties
+            .filter(|property| property.kind == PropKind::Spread)
+            .map(|property| hir.skip_type_assertions(property.value))
+            .filter(|&spread| matches!(hir[spread].kind, ExprKind::Ident(_)))
+            .collect()
     }
 
     fn find_getters_of_export_helper(
         &self,
         declared: hir::StmtId,
         called: hir::StmtId,
-        getters: &mut GettersOfHelpers,
+        namespaces: &mut NamespacesOfHelpers,
     ) -> Option<()> {
         let (hir, bound, context) = (self.hir, self.bound, self.context);
         let decisions = &self.analysis.decisions;
@@ -203,12 +266,17 @@ impl FileBinder<'_, '_> {
         if call.chain != Chain::No || call.args.len() != 2 {
             return None;
         }
-        let known =
-            (context.known_helpers).certain_callee(context.files, self.file, call.callee)?;
+        let helpers = context.known_helpers;
+        let known = helpers.known_callee_in_any_file(context.files, self.file, call.callee)?;
+        let may_be_redefined = match known.shape {
+            HelperShape::ExportDefinesGetters => false,
+            HelperShape::ExportDefinesGettersAndBoundSetters => true,
+            _ => return None,
+        };
         let object = hir.skip_type_assertions(hir.id_at::<ExprId>(call.args, 0));
         let fills_target = matches!(hir[object].kind, ExprKind::Ident(_))
             && bound.binding(object) == Binding::Symbol(target);
-        if known.shape != HelperShape::ExportDefinesGetters || !fills_target {
+        if !fills_target {
             return None;
         }
         let literal = hir.skip_type_assertions(hir.id_at::<ExprId>(call.args, 1));
@@ -223,17 +291,78 @@ impl FileBinder<'_, '_> {
                 return None;
             };
             let value = hir[hir.skip_type_assertions(property.value)].kind;
-            if !is_value || !matches!(value, ExprKind::Fn(_)) || hir::is_proto_setter(&property) {
+            let ExprKind::Fn(getter) = value else {
+                return None;
+            };
+            let sees_object = may_be_redefined && hir[getter].kind != hir::FnKind::Arrow;
+            if !is_value || sees_object || hir::is_proto_setter(&property) {
                 return None;
             }
             found.push((name, self.find_binding_returned_by_arrow(property.value)));
         }
-        for (name, returned) in found {
+        let getters = &mut namespaces.getters;
+        for &(name, returned) in &found {
             if getters.insert((target, name), (end, returned)).is_some() {
                 getters.insert((target, name), (end, None));
             }
         }
+        if may_be_redefined {
+            namespaces.redefinable.insert(target, object);
+        }
+        namespaces.names.insert(target, found);
         Some(())
+    }
+
+    /// Getters that may be defined again stay as they are while nothing but reads of names gets hold of their object.
+    fn leave_objects_handed_out(
+        &self,
+        getters: &mut GettersOfHelpers,
+        redefinable: &FxHashMap<SymbolId, ExprId>,
+        spreads: &FxHashSet<ExprId>,
+    ) {
+        if redefinable.is_empty() {
+            return;
+        }
+        let (hir, bound) = (self.hir, self.bound);
+        let exported = redefinable.keys().copied();
+        let mut handed_out: FxHashSet<SymbolId> = exported
+            .filter(|&object| self.is_exported(object))
+            .collect();
+        for binding in self.analysis.bindings_read_without_expression(hir, bound) {
+            if let Binding::Symbol(object) = binding {
+                handed_out.insert(object);
+            }
+        }
+        for mention in (0..hir.exprs.len() as u32).map(ExprId) {
+            let Binding::Symbol(object) = bound.binding(mention) else {
+                continue;
+            };
+            let Some(&filled) = redefinable.get(&object) else {
+                continue;
+            };
+            if mention == filled
+                || !bound.is_evaluated_ident(mention)
+                || self.analysis.decisions.is_dead_expr(mention)
+                || bound.is_in_type_query(mention)
+            {
+                continue;
+            }
+            let is_resolved_at_run_time = bound
+                .dynamic_lookup_scope(NodeData::Expr(mention))
+                .is_some();
+            let member = enclosing_member(hir, bound, mention);
+            let is_only_read = spreads.contains(&mention)
+                || member.is_some_and(|(member, _)| {
+                    is_outside_optional_chain(hir, member)
+                        && !is_assignment_target(hir, bound, member)
+                        && !is_deleted(hir, bound, member)
+                        && !is_callee(hir, bound, member)
+                });
+            if is_resolved_at_run_time || !is_only_read {
+                handed_out.insert(object);
+            }
+        }
+        getters.retain(|(object, _), _| !handed_out.contains(object));
     }
 
     fn find_binding_returned_by_arrow(&self, getter: ExprId) -> Option<SymbolId> {
@@ -267,8 +396,6 @@ impl FileBinder<'_, '_> {
     }
 
     fn settle_copies(&mut self, holders: &mut [Holder]) {
-        let mut called_through = core::mem::take(&mut self.imports.copies_called_through);
-        called_through.shared_sort_unstable();
         let members = &mut self.imports.answer_members;
         members.shared_sort_unstable_by_key(|&(member, _)| member);
         let read_whole = members.iter().filter(|it| it.1.name.is_none());
@@ -286,7 +413,6 @@ impl FileBinder<'_, '_> {
             let Some(copy) = &mut holder.copy else {
                 continue;
             };
-            copy.is_called_through = called_through.binary_search(&holder.symbol).is_ok();
             if copy.passes_marked_answer_on || read_whole.binary_search(&holder.symbol).is_ok() {
                 holder.is_needed_as_value = true;
                 let (View::Namespace(module) | View::Exports(module)) = holder.view;
@@ -850,7 +976,8 @@ impl FileBinder<'_, '_> {
         };
         let is_called = is_callee(hir, bound, member);
         if name == known::default {
-            if kind == CopyKind::Star || is_called {
+            let gets_this = is_called && !self.context.tables.commonjs.exports_ignore_this(module);
+            if kind == CopyKind::Star || gets_this {
                 return None;
             }
             let whole = AnswerMember { holder, name: None };
@@ -870,7 +997,7 @@ impl FileBinder<'_, '_> {
         };
         self.imports.answer_members.push((member, named));
         if is_called {
-            self.imports.copies_called_through.push(holder);
+            (self.imports.copies_called_through).push((holder, module, name));
         }
         Some(kind == CopyKind::Star || matches!(module, ModuleRef::Runtime(_)))
     }
@@ -1021,7 +1148,7 @@ impl FileBinder<'_, '_> {
                     && let Binding::Symbol(holder) =
                         bound.binding(hir.skip_type_assertions(reference))
                 {
-                    self.imports.copies_called_through.push(holder);
+                    (self.imports.copies_called_through).push((holder, module, name));
                 }
             }
             StandsFor::ImportedNamespace(_)

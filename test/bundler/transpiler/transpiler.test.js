@@ -734,7 +734,7 @@ describe("Bun.Transpiler", () => {
       exp("if (x) {} else function g(): void;\nfor (z in {}) {}", "if (x) {}\nfor (z in {}) {}");
 
       // A function declaration with a body in the same position is still wrapped.
-      exp("if(l)function f(ag): g {}\nfor (g in {}) {}", "if (l) {\n  let f = function(ag) {};\n}\nfor (g in {}) {}");
+      exp("if(l)function f(ag): g {}\nfor (g in {}) {}", "if (l) {\n  function f(ag) {}\n}\nfor (g in {}) {}");
 
       // The exact fuzz repro: ts loader, dead-code elimination, trailing \r.
       const dce = new Bun.Transpiler({ loader: "ts", target: "browser", deadCodeElimination: true });
@@ -3271,6 +3271,17 @@ console.log(<div {...obj} key="after" />);`),
       expect(imports.filter(({ path }) => path === "react")).toHaveLength(1);
       expect(imports).toHaveLength(2);
     });
+
+    it("reports the path of a source import and of import.source()", () => {
+      const code = `import source x from "./add.wasm"; x; import.source("./dynamic.wasm"); import.defer("./deferred.js");`;
+      const imports = [
+        { kind: "import-statement", path: "./add.wasm" },
+        { kind: "dynamic-import", path: "./dynamic.wasm" },
+        { kind: "dynamic-import", path: "./deferred.js" },
+      ];
+      expect(new Bun.Transpiler().scanImports(code)).toEqual(imports);
+      expect(new Bun.Transpiler().scan(code)).toEqual({ exports: [], imports });
+    });
   });
 
   const parsed = (code, trim = true, autoExport = false, transpiler_ = transpiler) => {
@@ -3506,6 +3517,51 @@ console.log(<div {...obj} key="after" />);`),
       expectPrinted_(`import json from "./foo.json" assert { type: "json" };`, `import json from "./foo.json"`);
       expectPrinted_(`import json from "./foo.json";`, `import json from "./foo.json"`);
       expectPrinted_(`import("./foo.json", { type: "json" });`, `import("./foo.json", { type: \"json\" })`);
+    });
+
+    it("import source, import.source() and import.defer()", () => {
+      expectPrinted_(`import source x from "./add.wasm"; x`, `import source x from "./add.wasm";\nx`);
+      expectPrinted_(`import source from from "./add.wasm"; from`, `import source from from "./add.wasm";\nfrom`);
+      expectPrinted_(
+        `import source source from "./add.wasm"; source`,
+        `import source source from "./add.wasm";\nsource`,
+      );
+      expectPrinted_(`import.source("./add.wasm")`, `import.source("./add.wasm")`);
+      expectPrinted_(`import.source(a + b)`, `import.source(a + b)`);
+      expectPrinted_(`import.defer("./x.js")`, `import.defer("./x.js")`);
+      expectPrinted_(`import.defer(a + b)`, `import.defer(a + b)`);
+
+      ts.expectPrinted_(
+        `import source x from "./add.wasm"; const y: WebAssembly.Module = x;`,
+        `import source x from "./add.wasm";\nconst y = x`,
+      );
+      ts.expectPrinted_(
+        `const x: WebAssembly.Module = await import.source("./add.wasm")`,
+        `const x = await import.source("./add.wasm")`,
+      );
+      ts.expectPrinted_(`const ns: object = await import.defer("./x.js")`, `const ns = await import.defer("./x.js")`);
+
+      const minified = new Bun.Transpiler({ loader: "js", minify: { whitespace: true } });
+      expect(minified.transformSync(`import source x from "./add.wasm"; x; import.source("./add.wasm");`)).toBe(
+        `import source x from"./add.wasm";x;import.source("./add.wasm");`,
+      );
+    });
+
+    it("import source from '...' is a default import named source", () => {
+      // These were default imports before source phase imports too.
+      expectPrinted_(`import source from "./x.js"; source`, `import source from "./x.js";\nsource`);
+      expectPrinted_(`import source, { a } from "./x.js"; source, a`, `import source, { a } from "./x.js";\nsource, a`);
+    });
+
+    it("an unused import source is removed from TypeScript and kept in JavaScript", () => {
+      const code = `import source x from "./add.wasm";\nconsole.log(1);\n`;
+      const options = { trimUnusedImports: true };
+      expect(new Bun.Transpiler({ loader: "ts", ...options }).transformSync(code)).toBe("console.log(1);\n");
+      expect(new Bun.Transpiler({ loader: "js", ...options }).transformSync(code)).toBe(code);
+      // A binding that is read is kept.
+      expect(
+        new Bun.Transpiler({ loader: "ts", ...options }).transformSync(`import source x from "./add.wasm";\nx;\n`),
+      ).toBe(`import source x from "./add.wasm";\nx;\n`);
     });
 
     it("import with unicode", () => {
@@ -6313,7 +6369,7 @@ describe("export of a block-scoped function declaration", () => {
   it("does not affect block-level function declarations in sloppy mode", () => {
     const transpiler = new Bun.Transpiler({ loader: "js" });
     const out = transpiler.transformSync("{\n  function f() {}\n}\nmodule.exports = f;");
-    expect(out).toContain("let f = function");
+    expect(out).toContain("function f() {}");
     expect(out).toContain("module.exports = f");
   });
 

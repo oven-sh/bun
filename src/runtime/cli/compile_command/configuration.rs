@@ -520,7 +520,7 @@ fn finish(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) -> Result<(),
         .prefix
         .clone_from(&ctx.bundler_options.env_prefix);
 
-    this_transpiler.options.env.node_env = ctx.bundler_options.node_env;
+    this_transpiler.set_node_env_of_process(ctx.bundler_options.node_env);
     this_transpiler.configure_defines()?;
     this_transpiler.configure_from_tsconfig();
 

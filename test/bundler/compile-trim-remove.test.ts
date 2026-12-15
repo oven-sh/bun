@@ -207,7 +207,7 @@ ${removedOrTried(`(Bun as any).registerMacro()`)}`,
   };
   console.log(await ask("/static"), await ask("/files/macro.ts"), await ask("/other"));
   console.log((await ask("/bun:info")).slice(0, 5), await ask("/bun:info", "example.com:80"));
-  server.reload({ development: true, routes: { ...routes, "/pages/*": { dir: process.cwd(), style: "nextjs-pages" } }, fetch: () => new Response("reloaded") } as any);
+  server.reload({ routes: { ...routes, "/pages/*": { dir: process.cwd(), style: "nextjs-pages" } }, fetch: () => new Response("reloaded") } as any);
   console.log(await ask("/pages/a"), require("bun:jsc").estimateShallowMemoryUsageOf(server) > 0);
   try { console.log(typeof (await import(process.cwd() + "/page.html")).default); } catch (error: any) { console.log(error.code); }
 }`,

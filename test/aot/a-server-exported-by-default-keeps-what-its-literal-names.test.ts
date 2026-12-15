@@ -4,7 +4,7 @@ import { describe, test } from "./supported";
 
 type Files = Record<string, string>;
 
-const env = { ...bunEnv, NO_COLOR: "1", NODE_ENV: "production" };
+const env = { ...bunEnv, NO_COLOR: "1" };
 const first = `fetch() { return new Response("first"); }`;
 const tls = `{ key: "a", cert: "b" }`;
 

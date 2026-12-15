@@ -6,9 +6,6 @@ import { moreBuildFlags, slot } from "../harness/commands";
 import { removedAtTheEnd, run } from "../harness/run";
 import { beforeAll, test } from "../supported";
 
-// `--development` also chooses the "development" exports of packages, which `bun run` doesn't.
-const inDevelopment = '--define=process.env.NODE_ENV="development"';
-
 /** Each program of apps/<group> uses public packages as their documentation does, and prints the same from an executable as under `bun run`. */
 export function testPrograms(group: string) {
   const source = join(import.meta.dir, "apps", group);
@@ -44,7 +41,7 @@ export function testPrograms(group: string) {
           const executable = join(String(dir), file.replace(/\.tsx?$/, ""));
           await using _ = removedAtTheEnd(executable);
           const built = await run(
-            [bunExe(), "build", "--compile", "--aot", inDevelopment, ...moreBuildFlags, file, "--outfile", executable],
+            [bunExe(), "compile", "--development", ...moreBuildFlags, file, "--outfile", executable],
             project,
           );
           expect({ output: built.exitCode === 0 ? "" : built.stdout + built.stderr, exitCode: built.exitCode }).toEqual(

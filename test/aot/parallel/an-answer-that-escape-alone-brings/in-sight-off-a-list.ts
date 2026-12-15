@@ -1,4 +1,3 @@
-// Flags: --development
 const kept = JSON.parse("[]");
 kept.push(new URL("http://made.up/a"));
 const server = Bun.serve({ port: 0, fetch() { return kept[0]; } });

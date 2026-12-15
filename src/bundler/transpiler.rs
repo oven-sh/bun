@@ -377,12 +377,22 @@ impl<'a> Transpiler<'a> {
         Err(crate::Error::ResolveMessage)
     }
 
+    /// For a process that has loaded no `.env` file yet: the mode also chooses those.
+    pub fn set_node_env_of_process(&mut self, node_env: options::ForceNodeEnv) {
+        self.options.env.node_env = node_env;
+        if let Some(value) = node_env.value() {
+            self.env_mut().set_node_env(value);
+        }
+    }
+
+    /// Whether this is a production build, as opposed to `NODE_ENV=production` in the process.
+    pub fn builds_for_production(&self) -> bool {
+        self.options.production && self.options.env.node_env != options::ForceNodeEnv::Unspecified
+    }
+
     /// Load env files and build `options.define`. Idempotent — a no-op once
     /// `options.defines_loaded` is set.
     pub fn configure_defines(&mut self) -> crate::Result<()> {
-        use crate::defines::{DefineData, DefineDataExt};
-        use dot_env::{DotEnvBehavior, DotEnvFileSuffix};
-        use options::ForceNodeEnv;
         if self.options.defines_loaded {
             return Ok(());
         }
@@ -392,59 +402,30 @@ impl<'a> Transpiler<'a> {
             self.options.env.prefix = Box::from(b"BUN_".as_slice());
         }
 
-        let key = options::default_user_defines::node_env::KEY;
-        let defined_node_env = (self.options.transform_options.define.as_ref())
-            .and_then(|m| Some(&*m.values[m.keys.iter().rposition(|k| &**k == key)?]));
-        let defines_node_env = defined_node_env.is_some();
-
-        // `load_defines` reports what is wrong with the value.
-        let parse =
-            |it| DefineData::parse(key, it, false, false, &bun_ast::Log::init(), self.arena);
-        let text = defined_node_env
-            .filter(|_| self.options.env.node_env != ForceNodeEnv::Unspecified)
-            .and_then(|it| parse(it).ok()?.value.e_string());
-        let is_defined_as = |mode: &'static [u8]| text.is_some_and(|it| it.eql_comptime(mode));
-        let build_mode = match self.options.env.node_env {
-            ForceNodeEnv::Unspecified => None,
-            _ if is_defined_as(b"production") => Some(DotEnvFileSuffix::Production),
-            _ if is_defined_as(b"development") => Some(DotEnvFileSuffix::Development),
-            _ if is_defined_as(b"test") => Some(DotEnvFileSuffix::Test),
-            ForceNodeEnv::Production => Some(DotEnvFileSuffix::Production),
-            ForceNodeEnv::Development => Some(DotEnvFileSuffix::Development),
-        };
-        if let Some(build_mode) = build_mode {
-            self.env_mut().set_node_env(build_mode);
-            // `Bun.build` starts with the `.env` files of its script's mode.
-            if let DotEnvBehavior::Prefix | DotEnvBehavior::LoadAll = self.options.env.behavior
-                && let Err((directory, err)) = self.env_mut().choose_default_files_again()
-            {
-                self.log().add_error_fmt(
-                    None,
-                    bun_ast::Loc::EMPTY,
-                    format_args!(
-                        "could not load the .env files in {}: {}",
-                        bun_core::fmt::quote(directory),
-                        bun_core::coreutils_error_map::Described(err.name()),
-                    ),
-                );
-                return Err(err.into());
-            }
-        }
-
         self.run_env_loader(self.options.env.disable_default_env_files)?;
 
         let env_loader = self.env_mut();
-        let mut mode = match build_mode {
-            Some(DotEnvFileSuffix::Development) => ForceNodeEnv::Development,
-            Some(DotEnvFileSuffix::Test) => self.options.env.node_env,
-            _ if env_loader.is_production() => ForceNodeEnv::Production,
-            _ => ForceNodeEnv::Unspecified,
+        let mut mode = match self.options.env.node_env {
+            options::ForceNodeEnv::Unspecified if env_loader.is_production() => {
+                options::ForceNodeEnv::Production
+            }
+            mode => mode,
         };
 
         // `load_defines` injects a default `process.env.NODE_ENV`; sample the
         // explicit sources first so that default isn't mistaken for user intent
         // and `force_node_env` stays `Unspecified` (tsconfig jsx stays in control).
-        let had_explicit_node_env = env_loader.get_node_env().is_some() || defines_node_env;
+        let had_explicit_node_env = env_loader.get_node_env().is_some()
+            || self
+                .options
+                .transform_options
+                .define
+                .as_ref()
+                .is_some_and(|m| {
+                    m.keys
+                        .iter()
+                        .any(|k| &**k == options::default_user_defines::node_env::KEY)
+                });
 
         // `parse_env_json` needs a thread-local AST store to build
         // `E::String` nodes in. That work
@@ -461,14 +442,14 @@ impl<'a> Transpiler<'a> {
         self.options
             .load_defines(self.resolver.log, self.arena, Some(env_loader))?;
 
-        if build_mode.is_some() && mode == ForceNodeEnv::Development {
-            // The compiler and the type checker only take the conditions that were asked for.
-            (self.options.custom_conditions).push(Box::from(&b"development"[..]));
-        }
-        if build_mode.is_none() && had_explicit_node_env {
+        if had_explicit_node_env {
             if let Some(node_env) = self.options.define.dots.get(b"NODE_ENV".as_slice()) {
-                if !node_env.is_empty() {
-                    if let Some(s) = node_env[0].data.value.e_string() {
+                let parts = [&b"process"[..], b"env", b"NODE_ENV"];
+                let mut node_env = node_env.iter();
+                if let Some(node_env) =
+                    node_env.find(|it| it.parts.iter().map(|it| &**it).eq(parts))
+                {
+                    if let Some(s) = node_env.data.value.e_string() {
                         if s.eql_comptime(b"production") {
                             mode = options::ForceNodeEnv::Production;
                         } else if s.eql_comptime(b"development") {
@@ -493,11 +474,6 @@ impl<'a> Transpiler<'a> {
             options::ForceNodeEnv::Unspecified => {}
         }
         Ok(())
-    }
-
-    /// Whether this is a production build, as opposed to `NODE_ENV=production` in a process that runs code.
-    pub fn builds_for_production(&self) -> bool {
-        self.options.production && self.options.env.node_env != options::ForceNodeEnv::Unspecified
     }
 
     /// The resolver
@@ -599,7 +575,7 @@ impl<'a> Transpiler<'a> {
         match self.options.env.behavior {
             DotEnvBehavior::prefix
             | DotEnvBehavior::load_all
-            | DotEnvBehavior::load_all_without_inlining => 'load: {
+            | DotEnvBehavior::load_all_without_inlining => {
                 // Process always has highest priority. Load process env vars
                 // unconditionally before attempting directory traversal, so
                 // that inherited environment variables are always available
@@ -616,14 +592,6 @@ impl<'a> Transpiler<'a> {
                     // (conditional-export `"production"` matching) stays in
                     // sync, instead of the partial single-field write.
                     self.resolver.opts.set_production(true);
-                }
-
-                // An executable with nothing to look for does not list its working directory.
-                if skip_default_env
-                    && self.options.env.files.is_empty()
-                    && !self.resolver.opts.load_tsconfig_json
-                {
-                    break 'load;
                 }
 
                 // Load the project root for .env file discovery. If the cwd
@@ -968,54 +936,7 @@ impl<'a> Transpiler<'a> {
         opts: api::TransformOptions,
         env_loader_: Option<*mut dot_env::Loader>,
     ) -> crate::Result<Transpiler<'a>> {
-        bun_ast::expr::data::Store::create();
-        bun_ast::stmt::data::Store::create();
-        // These two `create()`s are eager (not deferred to the first `parse()`)
-        // because option setup below needs the AST stores *unconditionally*:
-        // `from_api` → `defines_from_transform_options` always materialises at
-        // least `process.env.NODE_ENV` via `parse_env_json`, whose `E::String`
-        // payload lands in the thread-local Expr store (then a `StoreResetGuard`
-        // resets it — which asserts that the store exists). So there is no
-        // "transpile nothing" spawn that skips them. They are *cheap*, though:
-        // `create()` only marks the store — the first
-        // `~BLOCK_SIZE` `Block` buffer is malloc'd lazily on the first
-        // `append()` (`ast/new_store.rs`), so a store that is `create()`d but
-        // never written to here (the `Stmt` store — `load_defines` only emits
-        // `E::String` expression nodes) allocates nothing.
-        // `store_ast_alloc_heap::enter()` is NOT called here: `--define`
-        // object-literal JSON is parsed below (during option setup) and the
-        // bundler holds its `StoreRef<E::Object>` across every `reset_store()`,
-        // so its embedded `Vec<Property>` must stay on the global heap.
-        // `reset_store()`'s first call lazily `enter()`s (the side arena's
-        // `reset()` branches to `enter()` on null ARENA), so per-file ASTs
-        // *do* get the side arena from the first parsed file onward.
-
-        Fs::FileSystem::init(opts.absolute_working_dir.as_deref())?;
-
-        let env_loader: *mut dot_env::Loader = match env_loader_ {
-            Some(l) => l,
-            None => match dot_env::instance() {
-                Some(l) => l,
-                None => {
-                    // PORTING.md §Forbidden bars `Box::leak` even for
-                    // process-lifetime singletons. Transfer ownership into the
-                    // global singleton via `heap::alloc` (the AtomicPtr becomes
-                    // the owner).
-                    bun_core::heap::into_raw(Box::new(dot_env::Loader::init()))
-                }
-            },
-        };
-
-        if dot_env::instance().is_none() {
-            dot_env::set_instance(env_loader);
-        }
-
-        // hide elapsed time when loglevel is warn or error
-        // SAFETY: caller contract — `env_loader` is either caller-owned or the
-        // leak above; no other live `&mut` to it at this point.
-        unsafe {
-            (*env_loader).quiet = !log.level.get().at_least(bun_ast::Level::Info);
-        }
+        let env_loader = Self::prepare(log, opts.absolute_working_dir.as_deref(), env_loader_)?;
 
         // var pool = try arena.create(ThreadPool);
         // try pool.init(ThreadPool.InitConfig{
@@ -1049,6 +970,65 @@ impl<'a> Transpiler<'a> {
             // .thread_pool = pool,
             env: env_loader,
         })
+    }
+
+    /// The part of [`Transpiler::init`] that the rest of the process relies on: the AST stores of this thread, the
+    /// `FileSystem` and the env loader.
+    pub fn prepare(
+        log: &bun_ast::Log,
+        absolute_working_dir: Option<&[u8]>,
+        env_loader_: Option<*mut dot_env::Loader>,
+    ) -> crate::Result<*mut dot_env::Loader> {
+        bun_ast::expr::data::Store::create();
+        bun_ast::stmt::data::Store::create();
+        // These two `create()`s are eager (not deferred to the first `parse()`)
+        // because option setup below needs the AST stores *unconditionally*:
+        // `from_api` → `defines_from_transform_options` always materialises at
+        // least `process.env.NODE_ENV` via `parse_env_json`, whose `E::String`
+        // payload lands in the thread-local Expr store (then a `StoreResetGuard`
+        // resets it — which asserts that the store exists). So there is no
+        // "transpile nothing" spawn that skips them. They are *cheap*, though:
+        // `create()` only marks the store — the first
+        // `~BLOCK_SIZE` `Block` buffer is malloc'd lazily on the first
+        // `append()` (`ast/new_store.rs`), so a store that is `create()`d but
+        // never written to here (the `Stmt` store — `load_defines` only emits
+        // `E::String` expression nodes) allocates nothing.
+        // `store_ast_alloc_heap::enter()` is NOT called here: `--define`
+        // object-literal JSON is parsed below (during option setup) and the
+        // bundler holds its `StoreRef<E::Object>` across every `reset_store()`,
+        // so its embedded `Vec<Property>` must stay on the global heap.
+        // `reset_store()`'s first call lazily `enter()`s (the side arena's
+        // `reset()` branches to `enter()` on null ARENA), so per-file ASTs
+        // *do* get the side arena from the first parsed file onward.
+
+        Fs::FileSystem::init(absolute_working_dir)?;
+
+        let env_loader: *mut dot_env::Loader = match env_loader_ {
+            Some(l) => l,
+            None => match dot_env::instance() {
+                Some(l) => l,
+                None => {
+                    // PORTING.md §Forbidden bars `Box::leak` even for
+                    // process-lifetime singletons. Transfer ownership into the
+                    // global singleton via `heap::alloc` (the AtomicPtr becomes
+                    // the owner).
+                    bun_core::heap::into_raw(Box::new(dot_env::Loader::init()))
+                }
+            },
+        };
+
+        if dot_env::instance().is_none() {
+            dot_env::set_instance(env_loader);
+        }
+
+        // hide elapsed time when loglevel is warn or error
+        // SAFETY: caller contract — `env_loader` is either caller-owned or the
+        // leak above; no other live `&mut` to it at this point.
+        unsafe {
+            (*env_loader).quiet = !log.level.get().at_least(bun_ast::Level::Info);
+        }
+
+        Ok(env_loader)
     }
 
     /// `'p` is the parse's own lifetime (arena, path, virtual source), not the `Transpiler`'s.

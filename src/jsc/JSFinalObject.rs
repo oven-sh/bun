@@ -8,7 +8,7 @@ use bun_core::{EncodedSlice, WTFString};
 use crate::bindgen::{DirectValue, Fresh, JsHeap, JsHidden, JsLocal, Maybe, OrEmpty};
 use crate::js_object::Identifier;
 use crate::marked_list::RawMarkedList;
-use crate::{JSObject, JSValue, JsResult, MarkedList, MarkedValues};
+use crate::{JSObject, JSString, JSValue, JsResult, MarkedList, MarkedValues};
 
 bun_opaque::opaque_handle! {
     /// `JSC::JSFinalObject`: what `{}` and `new` on a class make.
@@ -37,6 +37,19 @@ pub struct OwnProperty<'p> {
 impl OwnProperty<'_> {
     #[inline]
     pub fn to_identifier(self) -> Identifier {
+        Identifier::from_atom(self.name).expect("the name of a property")
+    }
+}
+
+#[repr(C)]
+pub struct StringField<'a> {
+    name: &'a WTFStringImplStruct,
+    pub value: JsLocal<'a, JSString>,
+}
+
+impl StringField<'_> {
+    #[inline]
+    pub fn to_identifier(&self) -> Identifier {
         Identifier::from_atom(self.name).expect("the name of a property")
     }
 }
@@ -88,6 +101,11 @@ unsafe extern "C" {
         values: &RawMarkedList,
         others: OtherProperties,
     ) -> isize;
+    fn JSC__CompiledObject__stringFields<'a>(
+        object: JsLocal<'a, JSCompiledObject>,
+        fields: *mut StringField<'a>,
+        capacity: usize,
+    ) -> isize;
     safe fn JSC__JSFinalObject__slot<'a>(
         object: JsLocal<'a, JSFinalObject>,
         slot: i32,
@@ -112,6 +130,7 @@ unsafe extern "C" {
     );
 }
 
+pub type StringFields<'a> = SmallVec<[StringField<'a>; 16]>;
 type OwnProperties<'p> = SmallVec<[OwnProperty<'p>; 32]>;
 
 impl<'a> JsLocal<'a, JSFinalObject> {
@@ -179,6 +198,17 @@ impl<'a> JsLocal<'a, JSFinalObject> {
 }
 
 impl<'a> JsLocal<'a, JSCompiledObject> {
+    /// Adds all of its properties to `fields`, which is empty, if they are few and strings.
+    pub fn list_string_fields(self, fields: &mut StringFields<'a>) -> bool {
+        let (room, capacity) = (fields.as_mut_ptr(), fields.capacity());
+        // SAFETY: C++ writes `capacity` at most, and returns how many it wrote.
+        unsafe {
+            let count = usize::try_from(JSC__CompiledObject__stringFields(self, room, capacity));
+            fields.set_len(count.unwrap_or(0));
+            count.is_ok()
+        }
+    }
+
     /// As for a final object, but a slot is an index in `values`. `None` if it takes [`own_enumerable_names`](JsLocal::own_enumerable_names).
     pub fn with_enumerable_fields<R>(
         self,
@@ -320,6 +350,15 @@ unsafe extern "C" {
         heap: &JsHeap<'a>,
         property_count: usize,
     ) -> OrEmpty<Shape<'a>>;
+    safe fn JSC__Structure__forRequestHeaders<'a>(
+        heap: &JsHeap<'a>,
+        names: &FfiSlice<'_>,
+    ) -> OrEmpty<Shape<'a>>;
+    safe fn JSC__Structure__rememberForRequestHeaders(
+        heap: &JsHeap<'_>,
+        names: &FfiSlice<'_>,
+        object: New<'_, '_>,
+    );
     safe fn JSC__Structure__createWithPermanentProperties<'a>(
         heap: &JsHeap<'a>,
         prototype: JsLocal<'a, JSObject>,
@@ -373,6 +412,16 @@ impl<'a> JsHeap<'a> {
     /// What [`create_object_with_room_for`](Self::create_object_with_room_for) starts from, unless that many properties make a dictionary.
     pub fn empty_shape(&self, property_count: usize) -> Option<Shape<'a>> {
         JSC__Structure__emptyWithRoomFor(self, property_count).get()
+    }
+
+    /// What [`remember_shape_for_request_headers`](Self::remember_shape_for_request_headers) was told, unless `Object.prototype` has changed since.
+    pub fn shape_for_request_headers(&self, names: &[u8]) -> Option<Shape<'a>> {
+        JSC__Structure__forRequestHeaders(self, &names.into()).get()
+    }
+
+    /// `object` is what `req.headers` is for these names.
+    pub fn remember_shape_for_request_headers(&self, names: &[u8], object: New<'_, 'a>) {
+        JSC__Structure__rememberForRequestHeaders(self, &names.into(), object);
     }
 
     /// The properties cannot be deleted. Aborts unless the names differ, name no element and fit in a cell.
@@ -523,6 +572,16 @@ unsafe extern "C" {
         source: JsLocal<'a, JSObject>,
         heap: &'h JsHeap<'a>,
     ) -> Maybe<'a, Fresh<'h, JSFinalObject>>;
+    safe fn JSC__CompiledObject__tryCopy<'h, 'a>(
+        source: JsLocal<'a, JSCompiledObject>,
+        heap: &'h JsHeap<'a>,
+        only_if_flat: bool,
+    ) -> Maybe<'a, Fresh<'h, JSFinalObject>>;
+    safe fn JSC__CompiledObject__rememberStructureOfCopy(
+        source: JsLocal<'_, JSCompiledObject>,
+        heap: &JsHeap<'_>,
+        copy: New<'_, '_>,
+    );
 }
 
 /// A copy has the values of its source. None is made of an object with accessors.
@@ -543,6 +602,25 @@ impl<'a> JsLocal<'a, JSFinalObject> {
     #[inline]
     pub fn try_copy_slots<'h>(self, heap: &'h JsHeap<'a>, shape: Shape<'a>) -> Option<New<'h, 'a>> {
         JSC__JSFinalObject__tryCopySlots(self, heap, shape).get()
+    }
+}
+
+impl<'a> JsLocal<'a, JSCompiledObject> {
+    /// `None` if it takes [`try_copy_enumerable_properties`](JsLocal::try_copy_enumerable_properties).
+    #[inline]
+    pub fn try_copy<'h>(self, heap: &'h JsHeap<'a>) -> Option<New<'h, 'a>> {
+        JSC__CompiledObject__tryCopy(self, heap, false).get()
+    }
+
+    /// As [`try_copy`](Self::try_copy). `None` as well if a value cannot stay in a clone.
+    #[inline]
+    pub fn try_copy_flat<'h>(self, heap: &'h JsHeap<'a>) -> Option<New<'h, 'a>> {
+        JSC__CompiledObject__tryCopy(self, heap, true).get()
+    }
+
+    /// `copy` has its enumerable properties. The next object like it can be copied with [`try_copy`](Self::try_copy).
+    pub fn remember_structure_of_copy(self, heap: &JsHeap<'a>, copy: New<'_, 'a>) {
+        JSC__CompiledObject__rememberStructureOfCopy(self, heap, copy);
     }
 }
 

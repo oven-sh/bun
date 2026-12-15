@@ -195,6 +195,37 @@ describe.concurrent.skipIf(!!unsupported)("--aot-testing=LowersInParts", () => {
   );
 });
 
+test.skipIf(!!unsupported)("a file that imports what isn't there is not lowered in parts", () =>
+  slot(async () => {
+    using dir = tempDir("aot-in-parts-missing", {
+      "bundle.mjs": `import missing from "a-package-that-is-not-there";
+export function find(list, test) {
+  for (let n = 0; n < list.length; n++) {
+    const item = test(list[n], n);
+    if (item) return () => item + n;
+  }
+}
+export function count(list) { let total = 0; for (const item of list) total += find([item], x => x)(); return () => total; }
+export function name(a) { const b = a + missing; return () => b; }
+`,
+      "required.js": `try { require("./bundle.mjs"); } catch { console.log("thrown"); }`,
+      "imported.js": `try { console.log(await import("./bundle.mjs")); } catch { console.log("thrown"); }`,
+      "worker.js": `const worker = new Worker("./bundle.mjs"); worker.onerror = () => { console.log("thrown"); process.exit(0); };`,
+    });
+    const folder = String(dir);
+    for (const main of ["required", "imported", "worker"]) {
+      const built = await spawned(
+        [bunExe(), "build", "--compile", "--aot", "--aot-testing=LowersInParts", "--outfile", main, `./${main}.js`],
+        folder,
+        env,
+      );
+      expect(built.exitCode, built.stderr).toBe(0);
+      const ran = await spawned([join(folder, main)], folder, env);
+      expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({ stdout: "thrown\n", exitCode: 0 });
+    }
+  }),
+);
+
 // Two chains of functions, each of which calls the next one, through twelve files. The checker reaches a limit in some part of them, and which part that is depends on the order of the threads.
 function writeChains() {
   const fileCount = 12;

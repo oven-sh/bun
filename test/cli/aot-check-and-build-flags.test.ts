@@ -69,18 +69,20 @@ console.log(result.success, result.logs.filter(log => String(log.message).includ
 });
 
 test.concurrent.skipIf(!!unsupported).each([
-  [[], 0],
-  [["--development"], 1],
+  [[], false],
+  [["--development"], true],
 ])(
   "bun check --aot %j of an error that only a development build has",
-  async (flags, exitCode) => {
+  async (flags, isReported) => {
     using dir = tempDir("aot-check-development", {
       "a.ts": `declare const process: { env: Record<string, string> };
 if (process.env.NODE_ENV !== "production") console.log(<number>"text");
 `,
       "tsconfig.json": tsconfig,
     });
-    expect(await bun(String(dir), "check", "--aot", ...flags, "a.ts")).toMatchObject({ exitCode });
+    const { stdout, stderr, exitCode } = await bun(String(dir), "check", "--aot", ...flags, "a.ts");
+    expect((stdout + stderr).includes("TS2352")).toBe(isReported);
+    expect(exitCode).toBe(isReported ? 1 : 0);
   },
   120_000,
 );

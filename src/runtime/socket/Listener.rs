@@ -554,6 +554,10 @@ impl Listener {
         );
         flags.set(SocketFlags::PAUSE_ON_CONNECT, self.pause_on_connect);
         flags.set(SocketFlags::ENDS_ON_PEER_FIN, !self.allow_half_open);
+        flags.set(
+            SocketFlags::UNIX,
+            matches!(self.connection.get(), Some(UnixOrHost::Unix(_))),
+        );
         flags
     }
 
@@ -906,6 +910,7 @@ fn connect_finish<const IS_SSL: bool>(
     } else {
         NewSocket::<IS_SSL>::new(Some(handlers))
     };
+    let is_unix = matches!(connection, UnixOrHost::Unix(_));
     socket_ref.connection.set(Some(connection));
     socket_ref.local_binding.set(local_binding);
     socket_ref
@@ -926,6 +931,7 @@ fn connect_finish<const IS_SSL: bool>(
         f.set(SocketFlags::ENDS_ON_PEER_FIN, !allow_half_open);
         f.set(SocketFlags::PAUSE_ON_CONNECT, pause_on_connect);
         f.set(SocketFlags::WRITE_ONLY_FD, fd_is_write_only);
+        f.set(SocketFlags::UNIX, is_unix);
     });
     // Held for the connect attempt regardless of `ref_pollref_on_connect`; `on_open` applies that.
     socket_ref.poll_ref.ref_(bun_io::js_vm_ctx());

@@ -159,6 +159,11 @@ impl us_socket_t {
         let _ = c::us_socket_close_fin_then_reset(self);
     }
 
+    pub(crate) fn close_after_fin(&self) {
+        bun_core::scoped_log!(uws, "us_socket_close_after_fin({:p})", self);
+        let _ = c::us_socket_close_after_fin(self);
+    }
+
     pub(crate) fn close_lingering(&self) {
         bun_core::scoped_log!(uws, "us_socket_close_lingering({:p})", self);
         let _ = c::us_socket_close_lingering(self);
@@ -602,6 +607,7 @@ pub(crate) mod c {
         ) -> *mut us_socket_t;
         pub(super) safe fn us_socket_close_now(s: &us_socket_t) -> *mut us_socket_t;
         pub(super) safe fn us_socket_close_fin_then_reset(s: &us_socket_t) -> *mut us_socket_t;
+        pub(super) safe fn us_socket_close_after_fin(s: &us_socket_t) -> *mut us_socket_t;
         pub(super) safe fn us_socket_close_lingering(s: &us_socket_t) -> *mut us_socket_t;
         pub(super) safe fn us_socket_shutdown(s: &us_socket_t);
         pub(super) safe fn us_socket_is_closed(s: &us_socket_t) -> i32;

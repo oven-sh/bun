@@ -716,6 +716,8 @@ struct us_socket_t *us_socket_close(us_socket_r s, int code, void *reason) __att
 struct us_socket_t *us_socket_close_now(us_socket_r s) nonnull_fn_decl;
 /* Linux sends a FIN and resets once that is acknowledged, which leaves no TIME_WAIT. Skips the FIN where it would queue behind unsent bytes, and on other systems. */
 struct us_socket_t *us_socket_close_fin_then_reset(us_socket_r s) nonnull_fn_decl;
+/* For an owner that has sent its last byte and does not wait for the peer. Linux resets on close(2) over unread input, and a reset drops what the kernel accepted and has not sent yet. A FIN ahead of the close sends as much of that as the peer's window and the congestion window take: us_socket_close_lingering is the close that delivers all of it. Other systems, and TLS, close as us_socket_close does with LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN. */
+struct us_socket_t *us_socket_close_after_fin(us_socket_r s) nonnull_fn_decl;
 /* How long a socket whose owner let go waits for its peer: to answer the FIN, or over TLS to take the unsent ciphertext and then to answer the close_notify. */
 #define LIBUS_LINGER_SECONDS 10
 /* How much input us_socket_close_lingering drops. Past it the socket stops reading, so the peer's send blocks and it turns to what it hasn't read yet. */

@@ -8,7 +8,7 @@ import {
   sweepSocketTimers,
 } from "bun:internal-for-testing";
 import { estimateShallowMemoryUsageOf } from "bun:jsc";
-import { afterAll, afterEach, describe, expect, it, jest } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, jest } from "bun:test";
 import { generateKeyPairSync, randomFillSync } from "crypto";
 import { closeSync, existsSync, fstatSync, readFileSync, readSync, writeFileSync, writeSync } from "fs";
 import {
@@ -9746,6 +9746,224 @@ describe.skipIf(!isLinux)("a peer that refuses the rest of a write and stays ope
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
     expect(stdout.trim().split("\n")).toEqual(events);
     expect(exitCode).toBe(0);
+  });
+});
+
+// Linux resets a connection that is closed over unread input, and the reset drops what the kernel took and has not sent yet.
+// This tail fits the peer's window, so the FIN sends all of it. A larger one needs the wait of "end(data) larger than the send buffer".
+it.skipIf(!isLinux)("end(data) over unread input sends its FIN ahead of the close", async () => {
+  const events: string[] = [];
+  const peerEvents: string[] = [];
+  const received: Buffer[] = [];
+  const peerClosed = Promise.withResolvers<void>();
+  let peer: Socket;
+  using listener = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      data(socket) {
+        // Loopback delivers these bytes before write() returns, and nothing reads them.
+        peer.write("more");
+        socket.write(Buffer.alloc(32, "a"));
+        events.push(`end ${socket.end(Buffer.alloc(10, "b"))}`);
+      },
+      close: (_socket, error) => void events.push(`close ${error}`),
+    },
+  });
+  peer = await Bun.connect({
+    hostname: "127.0.0.1",
+    port: listener.port,
+    socket: {
+      data: (_socket, chunk) => void received.push(chunk),
+      end: () => void peerEvents.push("end"),
+      error: (_socket, error) => void peerEvents.push(`error ${error.code}`),
+      close: (_socket, error) => (peerEvents.push(`close ${error?.code}`), peerClosed.resolve()),
+    },
+  });
+  peer.write("request");
+  await peerClosed.promise;
+  expect({ events, peerEvents, received: Buffer.concat(received).toString() }).toEqual({
+    events: ["close undefined", "end 10"],
+    peerEvents: ["end", "close undefined"],
+    received: Buffer.alloc(32, "a") + "bbbbbbbbbb",
+  });
+});
+
+const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
+
+// The shim names each call on stderr. Clearing TCP_CORK is the push of flush(): end() sends a FIN in its place, if it wrote, and drain has nothing to push.
+describe.skipIf(!isLinux || !cc)("system calls of flush(), end() and drain", () => {
+  let dir: ReturnType<typeof tempDir>;
+  beforeAll(async () => {
+    dir = tempDir("socket-calls", {
+      "cert.pem": tls.cert,
+      "key.pem": tls.key,
+      "shim.c": /* c */ `
+        #define _GNU_SOURCE
+        #include <dlfcn.h>
+        #include <netinet/in.h>
+        #include <netinet/tcp.h>
+        #include <string.h>
+        #include <sys/socket.h>
+        #include <unistd.h>
+        #define REAL(name) ((__typeof__(&name)) dlsym(RTLD_NEXT, #name))
+
+        static void note(const char *line) { (void) !write(2, line, strlen(line)); }
+
+        int setsockopt(int fd, int level, int name, const void *value, socklen_t length) {
+          if (level == IPPROTO_TCP && name == TCP_CORK) note("TCP_CORK\\n");
+          return REAL(setsockopt)(fd, level, name, value, length);
+        }
+        ssize_t send(int fd, const void *bytes, size_t length, int flags) {
+          note(flags & MSG_MORE ? "MSG_MORE\\n" : "send\\n");
+          return REAL(send)(fd, bytes, length, flags);
+        }
+        ssize_t sendmsg(int fd, const struct msghdr *message, int flags) {
+          note(flags & MSG_MORE ? "MSG_MORE\\n" : "send\\n");
+          return REAL(sendmsg)(fd, message, flags);
+        }
+        int shutdown(int fd, int how) {
+          if (how == SHUT_WR) note("FIN\\n");
+          return REAL(shutdown)(fd, how);
+        }
+      `,
+      // The server's socket writes, flushes and ends outside a socket handler. The peer only reads.
+      "end.js": /* js */ `
+        const [kind, writes] = process.argv.slice(2);
+        const where = kind === "unix" ? { unix: "end.sock" } : { hostname: "127.0.0.1", port: 0 };
+        const opened = Promise.withResolvers();
+        const closed = Promise.withResolvers();
+        let received = 0;
+        const server = Bun.listen({
+          ...where,
+          ...(kind === "tls" && { tls: { cert: Bun.file("cert.pem"), key: Bun.file("key.pem") } }),
+          socket: { open: opened.resolve, data() {} },
+        });
+        await Bun.connect({
+          ...(kind === "unix" ? where : { hostname: "127.0.0.1", port: server.port }),
+          ...(kind === "tls" && { tls: { rejectUnauthorized: false } }),
+          socket: { data: (_, chunk) => void (received += chunk.length), close: closed.resolve },
+        });
+        const socket = await opened.promise;
+        const payload = Buffer.alloc(32, "z");
+        for (let i = 1; i < writes; i++) {
+          socket.write(payload);
+          socket.flush();
+        }
+        if (writes > 0) socket.end(payload);
+        else socket.end();
+        await closed.promise;
+        server.stop(true);
+        console.log(received);
+      `,
+      // A write larger than the send buffer, ended when it has drained.
+      "drain.js": /* js */ `
+        const big = Buffer.alloc(8 * 1024 * 1024, "z");
+        const closed = Promise.withResolvers();
+        let received = 0;
+        let written = 0;
+        let drains = 0;
+        const push = socket => {
+          written += socket.write(big.subarray(written));
+          if (written === big.length) socket.end();
+        };
+        const server = Bun.listen({
+          hostname: "127.0.0.1",
+          port: 0,
+          socket: { open: push, drain: socket => (drains++, push(socket)), data() {} },
+        });
+        await Bun.connect({
+          hostname: "127.0.0.1",
+          port: server.port,
+          socket: { data: (_, chunk) => void (received += chunk.length), close: closed.resolve },
+        });
+        await closed.promise;
+        server.stop(true);
+        console.log(received, drains > 0);
+      `,
+      // node:net ends with a FIN of its own, from shutdown().
+      "net.js": /* js */ `
+        const net = require("node:net");
+        const big = Buffer.alloc(8 * 1024 * 1024, "z");
+        let received = 0;
+        const server = net.createServer(socket => {
+          const drained = socket.write(big);
+          socket.once("drain", () => socket.end());
+          socket.on("close", () => server.close(() => console.log(received, drained)));
+        });
+        server.listen(0, "127.0.0.1", () => {
+          const client = net.connect(server.address().port, "127.0.0.1");
+          client.on("data", chunk => void (received += chunk.length));
+        });
+      `,
+    });
+    await using compile = Bun.spawn({
+      cmd: [cc!, "-shared", "-fPIC", "-o", "shim.so", "shim.c", "-ldl"],
+      cwd: String(dir),
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    expect({ stderr: await compile.stderr.text(), exitCode: await compile.exited }).toEqual({
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+  afterAll(() => dir[Symbol.dispose]());
+
+  async function run(...args: string[]) {
+    const shim = join(String(dir), "shim.so");
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      cwd: String(dir),
+      env: { ...bunEnv, LD_PRELOAD: bunEnv.LD_PRELOAD ? `${shim}:${bunEnv.LD_PRELOAD}` : shim },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const calls: Record<string, number> = {};
+    for (const line of stderr.split("\n").filter(Boolean)) calls[line] = (calls[line] ?? 0) + 1;
+    return { stdout, calls, exitCode };
+  }
+
+  it.concurrent("tcp: two flushed writes and end(data)", async () => {
+    expect(await run("end.js", "tcp", "3")).toEqual({
+      stdout: "96\n",
+      calls: { send: 3, TCP_CORK: 2, FIN: 1 },
+      exitCode: 0,
+    });
+  });
+
+  // Nothing to push, and a close over unread input drops nothing that was sent.
+  it.concurrent("unix: two flushed writes and end(data)", async () => {
+    expect(await run("end.js", "unix", "3")).toEqual({ stdout: "96\n", calls: { send: 3 }, exitCode: 0 });
+  });
+
+  it.concurrent("tcp: end() of a socket that wrote nothing", async () => {
+    expect(await run("end.js", "tcp", "0")).toEqual({ stdout: "0\n", calls: {}, exitCode: 0 });
+  });
+
+  it.concurrent("tls: two flushed writes and end(data)", async () => {
+    expect(await run("end.js", "tls", "3")).toEqual({
+      stdout: "96\n",
+      calls: { send: expect.any(Number), TCP_CORK: 2 },
+      exitCode: 0,
+    });
+  });
+
+  it.concurrent("the drain of a Bun.listen socket, then end()", async () => {
+    expect(await run("drain.js")).toEqual({
+      stdout: "8388608 true\n",
+      calls: { send: expect.any(Number), FIN: 1 },
+      exitCode: 0,
+    });
+  });
+
+  it.concurrent("the drain of a node:net socket, then end()", async () => {
+    expect(await run("net.js")).toEqual({
+      stdout: "8388608 false\n",
+      calls: { send: expect.any(Number), FIN: 2 },
+      exitCode: 0,
+    });
   });
 });
 

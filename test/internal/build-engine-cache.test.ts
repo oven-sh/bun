@@ -7,7 +7,7 @@ import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "
 import { sha256OfFile } from "../../scripts/build/download.ts";
 import { emitEngineCache } from "../../scripts/build/engine-cache.ts";
 import { lookUpEngine } from "../../scripts/build/engine-lookup.ts";
-import { cachedRecord, signRecord } from "../../scripts/build/engine-store.ts";
+import { cachedRecord, signRecord, unusableFile, unusableKey } from "../../scripts/build/engine-store.ts";
 import { computeDepFlags } from "../../scripts/build/flags.ts";
 import { Graph } from "../../scripts/build/graph.ts";
 
@@ -92,6 +92,21 @@ describe("the store", () => {
     expect([miss, hit].map(({ n }) => n.description(n.target("VM.o")))).toEqual(["cc", "engine unpack"]);
     expect(hit.n.target("bun")).toEqual(miss.n.target("bun"));
     expect(graphOf(String(dir), { engineStore: { ...engineStore, publicKeys: [] } }).fromArchive).toBe(false);
+
+    await Bun.write(join(hit.cfg.buildDir, unusableFile), hit.key);
+    expect(graphOf(String(dir), { engineStore }).fromArchive).toBe(false);
+  });
+
+  test("a release takes nothing from it", () => {
+    const store = { url: "https://store.invalid", publicKeys };
+    using dir = tempDir("engine-release", { "store.json": JSON.stringify(store) });
+    const storeOf = (partial: PartialConfig) =>
+      linux({ webkit: "vendored", ci: true, engineStore: join(String(dir), "store.json"), ...partial }).engineStore;
+    expect([{ canary: true }, { canary: false }, { engineStore: "off" }].map(storeOf)).toEqual([
+      store,
+      undefined,
+      undefined,
+    ]);
   });
 
   const invalid = [" has no valid signature"];
@@ -124,6 +139,7 @@ describe("the store", () => {
   });
 });
 
+// Each of its five processes needs what the one before left, and takes two seconds in a debug build.
 test("unpacking restores what changed, and refuses other bytes and other generated sources", async () => {
   using dir = tempDir("engine-archive", {
     "engine-list.json": JSON.stringify({ key: "k", files: ["VM.o"], directories: ["icu"], compiledWith: ["ids.h"] }),
@@ -145,6 +161,8 @@ test("unpacking restores what changed, and refuses other bytes and other generat
 
   rmSync(at("VM.o"));
   expect([...(await unpack()), existsSync(at("VM.o"))]).toEqual([expect.stringContaining("sha256"), 1, false]);
+
+  expect(unusableKey(String(dir))).toBe("k");
 
   served = "k.tar.gz";
   const { mtimeMs } = statSync(at("icu/a.h"));

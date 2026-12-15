@@ -22,6 +22,7 @@ import {
   fetchRecord,
   readStore,
   signRecord,
+  unusableKey,
   verifiedRecord,
   type EngineStore,
 } from "../../scripts/build/engine-store.ts";
@@ -29,6 +30,7 @@ import {
   getEnv,
   isMainBranch,
   isPullRequest,
+  markBuildkiteStepReported,
   readSecret,
   reportAnnotationToBuildkite,
 } from "../../scripts/buildkite.ts";
@@ -146,6 +148,8 @@ async function buildFromTrial(cmd: string[], buildDir: string): Promise<void> {
     );
     if (missed !== undefined) throw new Error(`The build asked for ${missed}`);
     await run(...cmd, `--engine-store=${file}`);
+    if (unusableKey(buildDir) !== undefined)
+      throw new Error("The build gave up on the archive and compiled the engine");
   } finally {
     await server.stop(true);
   }
@@ -217,6 +221,7 @@ async function report(targets: string[]): Promise<void> {
     content,
     style: notes.length > 0 ? "error" : "info",
   });
+  markBuildkiteStepReported();
   process.exitCode = notes.length > 0 ? 1 : 0;
 }
 

@@ -24,6 +24,11 @@ export function fail(message: string): never {
 const scratch = mkdtempSync(join(tmpdir(), "bun-jsc-"));
 process.on("exit", () => rmSync(scratch, { recursive: true, force: true }));
 
+// Git sets these for a hook and for `rebase -x`. They win over -C, and would turn Bun's repository into the cache.
+for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"]) {
+  delete process.env[name];
+}
+
 interface GitOptions {
   input?: string | Buffer;
   env?: Record<string, string>;

@@ -49,7 +49,7 @@ import {
   summaryFiles,
   type ConfigureInput,
 } from "./build/configure.ts";
-import { lookUpEngine } from "./build/engine-lookup.ts";
+import { unusableFile, unusableKey } from "./build/engine-store.ts";
 import { BuildError } from "./build/error.ts";
 import { build } from "./build/execute.ts";
 import type { Graph } from "./build/graph.ts";
@@ -135,7 +135,15 @@ async function main(): Promise<void> {
         if (!asking) graph.writeFiles();
         return graph;
       };
-      const exitCode = await build(first, configureAgain, args.targets, { ...args, env, progress });
+      const attempt = (graph: Graph) => build(graph, configureAgain, args.targets, { ...args, env, progress });
+      const unusable = unusableKey(first.buildDir);
+      let exitCode = await attempt(first);
+      // Not after a signal.
+      if (exitCode > 0 && exitCode < 128 && unusableKey(first.buildDir) !== unusable) {
+        status(`[engine] Compiling it instead. Delete ${first.abs(unusableFile)} to try the archive again.`);
+        output = "";
+        exitCode = await attempt(configureAgain());
+      }
       return { exitCode, output, graph };
     } catch (error) {
       if (!(error instanceof BuildError)) throw error;
@@ -171,12 +179,23 @@ async function main(): Promise<void> {
     const cfg = asking ? wanted : await provision(wanted);
     let result = configure(cfg, toolchain);
     const { engine } = result.output;
-    if (!asking && cfg.engineStore !== undefined && engine?.fromArchive === false) {
-      const warn = (text: string) => status(`[engine] ${text}. Compiling it instead.`);
-      if (await lookUpEngine(cfg.engineStore, cfg.cacheDir, engine.key, warn)) result = configure(cfg, toolchain);
+    if (!asking && cfg.engineStore !== undefined && engine?.isPublished === false) {
+      const lookUp = [
+        join(import.meta.dirname, "build", "engine-lookup.ts"),
+        JSON.stringify(cfg.engineStore),
+        cfg.cacheDir,
+        engine.key,
+      ];
+      const found = spawnSync(process.execPath, lookUp, {
+        env: commandEnv({}, false),
+        stdio: ["ignore", "ignore", "inherit"],
+      });
+      if (found.status === 0) result = configure(cfg, toolchain);
     }
-    const buildsBun = !asking && !configureOnly && args.targets.length === 0;
-    if (buildsBun && cfg.webkit === "local" && !result.output.engine?.fromArchive) checkEngineGenerators();
+    if (!asking && cfg.webkit === "local" && !result.output.engine?.fromArchive) {
+      // Not every target needs ruby: `codegen` does not.
+      checkEngineGenerators(configureOnly || args.targets.length > 0 ? ["perl"] : ["perl", "ruby"]);
+    }
     const written = writeFiles(result.graph);
     return {
       ...result,

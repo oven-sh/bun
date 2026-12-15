@@ -60,8 +60,8 @@ async function repositories(edits: Edits = {}, deletedTests: string[] = []) {
     BUN_WEBKIT_REMOTE: pathToFileURL(webkit).href,
     BUILDKITE: undefined,
   };
-  async function run(cwd: string, cmd: string[]) {
-    await using proc = Bun.spawn({ cmd, cwd, env, stderr: "pipe" });
+  async function run(cwd: string, cmd: string[], more = {}) {
+    await using proc = Bun.spawn({ cmd, cwd, env: { ...env, ...more }, stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     return { stdout, stderr, exitCode };
   }
@@ -83,7 +83,8 @@ async function repositories(edits: Edits = {}, deletedTests: string[] = []) {
   await commit(vendor, { ...engine, ...edits, ...deleting(deletedTests) });
   return {
     ...{ bun, webkit, vendor, first, git, commit, deleting },
-    jsc: (...args: string[]) => run(bun, [bunExe(), join(scripts, "jsc.ts"), ...args]),
+    // With GIT_DIR, as under `git rebase -x`.
+    jsc: (...args: string[]) => run(bun, [bunExe(), join(scripts, "jsc.ts"), ...args], { GIT_DIR: join(bun, ".git") }),
     jscTest: (...args: string[]) => run(bun, [bunExe(), join(scripts, "jsc-test.ts"), "--no-build", ...args]),
     record: () => JSON.parse(readFileSync(join(vendor, "upstream.json"), "utf8")),
     [Symbol.dispose]: () => dir[Symbol.dispose](),
@@ -104,7 +105,10 @@ test.concurrent(
     write(r.vendor, { [vm + ".swp"]: "" });
     expect(hashOfJscTree(r.bun)).toBe(original);
 
-    write(r.vendor, { [vm + ".swp"]: null, [vm]: text("edited") });
+    write(r.vendor, { "Source/WTF/Untracked.h": "" });
+    expect(hashOfJscTree(r.bun)).not.toBe(original);
+
+    write(r.vendor, { [vm + ".swp"]: null, "Source/WTF/Untracked.h": null, [vm]: text("edited") });
     const edited = hashOfJscTree(r.bun);
     expect(edited).not.toBe(original);
     await r.commit(r.bun);

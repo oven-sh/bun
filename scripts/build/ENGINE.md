@@ -10,7 +10,7 @@ archive of what that compile writes. Every other command of the build is the sam
 | A release, or `--engine-store=off`              | compiled                                       |
 | `--webkit=prebuilt`                             | oven-sh/WebKit's tarball; ignores `vendor/jsc` |
 
-All but the last need `python3`.
+All but the last need `python3`. If an archive cannot be downloaded or does not fit, the build says so and compiles.
 
 An archive's debug info names CI's checkout. `.vscode/launch.json` maps it; in a bare lldb, run
 `settings set target.source-map /var/lib/buildkite-agent/build <your checkout>`.

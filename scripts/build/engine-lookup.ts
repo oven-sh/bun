@@ -32,3 +32,10 @@ export async function lookUpEngine(
   renameSync(`${file}.${process.pid}`, file);
   return true;
 }
+
+// A process of its own, for the environment of the build's commands: it names the system's root certificates.
+if (import.meta.main) {
+  const [store, cacheDir, key] = process.argv.slice(2) as [string, string, string];
+  const warn = (text: string) => console.error(`[engine] ${text}. Compiling it instead.`);
+  process.exitCode = (await lookUpEngine(JSON.parse(store), cacheDir, key, warn)) ? 0 : 1;
+}

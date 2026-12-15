@@ -271,8 +271,8 @@ export function configure(cfg: Config, toolchain: Toolchain): ConfigureResult {
 }
 
 /** For a build that compiles the engine. One that unpacks it runs none of its generators. */
-export function checkEngineGenerators(): void {
-  for (const tool of ["perl", "ruby"]) {
+export function checkEngineGenerators(tools: string[]): void {
+  for (const tool of tools) {
     if (findSystemTool(tool) === undefined) {
       throw new BuildError(`${tool} not found in PATH`, {
         hint: "This build compiles JavaScriptCore, whose code generators need it",

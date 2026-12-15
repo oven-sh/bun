@@ -65,3 +65,11 @@ export function cachedRecord(store: EngineStore, cacheDir: string, key: string):
   const file = join(engineCacheDir(cacheDir), `${key}.json`);
   return existsSync(file) ? verifiedRecord(store, key, readFileSync(file, "utf8")) : undefined;
 }
+
+/** In a build directory: the key whose archive could not be downloaded or unpacked, so that it is compiled instead. */
+export const unusableFile = "engine-unusable";
+
+export function unusableKey(buildDir: string): string | undefined {
+  const file = join(buildDir, unusableFile);
+  return existsSync(file) ? readFileSync(file, "utf8") : undefined;
+}

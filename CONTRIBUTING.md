@@ -270,9 +270,9 @@ In CI, we run our test suite with at least one target that is built with Address
 
 JavaScriptCore, WTF and bmalloc are in `vendor/jsc`. Edit them there, run `bun bd`, and send the change in the same pull request as the rest.
 
-While `vendor/jsc` is as on `main`, a build downloads the compiled engine. After your first edit it compiles the engine once, and incrementally from then on. [`scripts/build/ENGINE.md`](https://github.com/oven-sh/bun/blob/main/scripts/build/ENGINE.md) explains how.
+A build downloads the compiled engine if one has been published for these sources. Otherwise it compiles the engine once, and incrementally from then on. [`scripts/build/ENGINE.md`](https://github.com/oven-sh/bun/blob/main/scripts/build/ENGINE.md) explains how.
 
-`bun run jsc:import <clone> <commit>` merges a commit of [oven-sh/WebKit](https://github.com/oven-sh/WebKit) into `vendor/jsc`. `bun run jsc:export <clone> <branch>` makes a branch there with the edits made here.
+`bun run jsc:test` runs JavaScriptCore's own tests, and `bun run jsc:merge` merges upstream WebKit. See [`vendor/jsc/README.md`](https://github.com/oven-sh/bun/blob/main/vendor/jsc/README.md).
 
 ### Building with the system's ICU, or another checkout
 

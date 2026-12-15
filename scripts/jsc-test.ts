@@ -9,7 +9,7 @@ import { parseArgs } from "node:util";
 import { testedBuildPath, type TestedBuild } from "./build/jsc-tests.ts";
 import { jscTestsPath, jscTreePath } from "./build/jsc-tree.ts";
 import { lockBuildDir } from "./build/lock.ts";
-import { escapeHtml, isBuildkite, reportAnnotationToBuildkite } from "./buildkite.ts";
+import { escapeHtml, isBuildkite, markBuildkiteStepReported, reportAnnotationToBuildkite } from "./buildkite.ts";
 import { checkOutTests, fail, repo } from "./jsc-upstream.ts";
 
 const usage = `usage: bun run jsc:test [filter] [options] [--<option of scripts/build.ts>=<value>...]
@@ -283,5 +283,6 @@ if (values.symbols === undefined) await buildAndTest();
 else for (const executable of values.symbols) await checkSymbols(resolve(executable));
 if (failed.length > 0) {
   console.error(`Failed: ${failed.join(", ")}`);
+  markBuildkiteStepReported();
   process.exitCode = 1;
 }

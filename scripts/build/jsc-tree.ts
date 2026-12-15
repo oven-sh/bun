@@ -65,17 +65,22 @@ function blobId(file: string): string {
   return createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
 }
 
-/** vendor/jsc as it is on disk. A new file counts once git knows it, so an editor's swap file starts no compile. */
+/** What editors and merges leave behind, which should start no compile. */
+const leftOver = /(^|\/)[.#]|(~|\.(sw.|orig|rej|bak|tmp))$/;
+
+/** vendor/jsc as it is on disk. */
 export function hashOfJscTree(repo: string): string {
   const tree = join(repo, jscTreePath);
-  const args = ["ls-files", "-z", "-t", "--stage", "--modified", "--", jscTreePath];
+  const args = ["ls-files", "-z", "-t", "--stage", "--modified", "--others", "--exclude-standard", "--", jscTreePath];
   const listed = spawnSync("git", args, { cwd: repo, encoding: "utf8", maxBuffer: 1 << 28 });
   const blobs = new Map<string, string>();
   if (listed.status === 0 && listed.stdout !== "") {
     // `<tag> <mode> <id> <stage>\t<path>`. A file that differs from the index is listed again, with the tag C.
-    for (const [, tag, id, inRepo] of listed.stdout.matchAll(/(\S) \d+ (\w+) \d\t([^\0]+)\0/g)) {
+    // An untracked one is `? <path>`.
+    for (const [, tag, id, inRepo] of listed.stdout.matchAll(/(\S) (?:\d+ (\w+) \d\t)?([^\0]+)\0/g)) {
       const path = inRepo!.slice(jscTreePath.length + 1);
-      if (tag === "H" || tag === "S") blobs.set(path, id!);
+      if (tag === "?" && (leftOver.test(path) || path.endsWith("/"))) continue;
+      if (tag === "H" || (tag === "S" && !existsSync(join(tree, path)))) blobs.set(path, id!);
       else if (existsSync(join(tree, path))) blobs.set(path, blobId(join(tree, path)));
       else blobs.delete(path);
     }

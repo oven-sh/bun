@@ -928,10 +928,13 @@ function getJscTestSteps(built: Platform[], options: PipelineOptions, baking: Re
         ...on(lane, lane.arch === "x64" ? "r8a.2xlarge" : "r8g.4xlarge", build),
         key: `${getTargetKey(lane)}-jsc-test`,
         label: `${getTargetLabel(lane)} - jsc-test`,
-        // Also when one of the checks failed.
-        allow_dependency_failure: true,
+        // Also when one of the checks failed, but not when the bake of its image did.
+        allow_dependency_failure: getImageDependsOn(lane, baking).length === 0,
         command: [
-          ...files.map(file => `buildkite-agent artifact download ${file} . --step ${build}`),
+          // Not into the checkout: it is named build too, and the agent takes the two for one directory.
+          "mkdir -p tmp/jsc",
+          ...files.map(file => `buildkite-agent artifact download ${file} tmp/jsc --step ${build}`),
+          "cp -rlf tmp/jsc/build .",
           "chmod +x build/release/*",
           `${script} --no-build --skip=checks`,
         ],
@@ -1778,28 +1781,31 @@ function getEngineStorePipeline(): Pipeline {
   };
 }
 
-function getEngineCheckSteps(platforms: Platform[], options: PipelineOptions): CommandStep[] {
+function getEngineCheckSteps(
+  platforms: Platform[],
+  options: PipelineOptions,
+  baking: ReadonlySet<string>,
+): CommandStep[] {
   const targets = platforms.map(getTargetKey);
-  const developerMachines: Record<string, CommandStep["agents"]> = {
-    "linux-x64": getEc2Agent(cargoTestPlatform, { instanceType: "c7i.4xlarge" }),
-    "windows-x64": getEc2Agent(
-      { os: "windows", arch: "x64", release: "2019" },
-      { instanceType: getAzureVmSize("windows", "x64") },
-    ),
-    "darwin-aarch64": getTestAgent({ os: "darwin", arch: "aarch64", release: "26", tier: "latest" }),
-  };
+  const developerMachines: Platform[] = [
+    cargoTestPlatform,
+    { os: "windows", arch: "x64", release: "2019" },
+    { os: "darwin", arch: "aarch64", release: "26", tier: "latest" },
+  ];
   return [
     ...platforms.map(platform =>
       getEngineStep(getTargetKey(platform), "check", getBuildArgs(platform, options), platform),
     ),
     ...getDeveloperEngines().flatMap(({ name, os, arch, profile, args }) => {
       const offer = getEngineStep(name, "offer", args);
-      const agents = developerMachines[`${os}-${arch}`];
-      if (agents === undefined || profile !== "debug") return [offer];
+      const machine = developerMachines.find(machine => machine.os === os && machine.arch === arch);
+      if (machine === undefined || profile !== "debug") return [offer];
+      const instanceType = os === "windows" ? getAzureVmSize(os, arch) : "c7i.4xlarge";
+      const agents = os === "darwin" ? getTestAgent(machine) : getEc2Agent(machine, { instanceType });
       // A Mac's toolchain is in its guest, where scripts/darwin-ci/hooks/command.ts runs what names the test runner.
       const inGuest = os === "darwin" ? " # in the guest, like runner.node.ts" : "";
       const take = getEngineStep(name, "take", `${offer.key} ${profile}${inGuest}`);
-      return [offer, { ...take, agents, depends_on: [offer.key] }];
+      return [offer, { ...take, agents, depends_on: [offer.key, ...getImageDependsOn(machine, baking)] }];
     }),
     {
       key: "engine-check-report",
@@ -2037,7 +2043,7 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
       const group = {
         key: "engine-check",
         group: "engine check",
-        steps: getEngineCheckSteps(relevantBuildPlatforms, options),
+        steps: getEngineCheckSteps(relevantBuildPlatforms, options, baking),
       };
       steps.push(getStepWithDependsOn(group, ...getImageDependsOn(buildHostPlatform, baking)));
     }

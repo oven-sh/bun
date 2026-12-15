@@ -1221,7 +1221,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     localDeps.WebKit ??= expandLocalPath((ownCheckout && process.env.BUN_WEBKIT_PATH) || jscTreePath, cwd);
   }
   // What is released is compiled from the reviewed sources.
-  const storeFile = partial.engineStore ?? (ci && !canary ? "off" : defaultStoreFile);
+  const storeFile = ci && !canary ? "off" : (partial.engineStore ?? defaultStoreFile);
   const engineStore = vendoredJsc && storeFile !== "off" ? readStore(resolve(cwd, storeFile)) : undefined;
 
   // ─── Validation ───
@@ -1659,7 +1659,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
 }
 
 /** Minimum macOS SDK version we support. */
-const MIN_OSX_DEPLOYMENT_TARGET = "13.0";
+export const MIN_OSX_DEPLOYMENT_TARGET = "13.0";
 
 /**
  * Detect macOS SDK paths.

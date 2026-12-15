@@ -8,14 +8,15 @@ import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { basename, join, sep } from "node:path";
 import { pins } from "./ci-images/spec.ts";
-import type { Config } from "./config.ts";
+import { MIN_OSX_DEPLOYMENT_TARGET, type Config } from "./config.ts";
 import { buildsIcu, builtIcu } from "./deps/icu.ts";
 import type { EngineList } from "./engine-cli.ts";
-import { cachedRecord, engineCacheDir } from "./engine-store.ts";
+import { cachedRecord, engineCacheDir, unusableKey } from "./engine-store.ts";
 import { computeDepFlags } from "./flags.ts";
 import type { Edge, Graph } from "./graph.ts";
 import { jscTreePath } from "./jsc-tree.ts";
 import { quoteArgs, slash } from "./shell.ts";
+import { toolchainOverride } from "./tools.ts";
 
 /** The engine's edges, and the files that configure writes for them. */
 export interface EnginePart {
@@ -69,13 +70,17 @@ function portableKey(n: Graph, cfg: Config, edges: Edge[], files: string[]): str
   const ofHost = { crossTarget: undefined, sysroot: undefined, winsysroot: undefined, osxSysroot: undefined };
   const common = new Set(wordsOf(Object.values(computeDepFlags(cfg)).flat().join(" ")));
   const own = [...new Set(edges.map(edge => edge.vars.cxxflags ?? edge.vars.cflags ?? ""))].flatMap(wordsOf);
-  const scripts = ["deps/webkit.ts", "deps/icu.ts", "icu-cli.ts", "engine-cli.ts"];
+  const scripts = ["compile.ts", "deps/webkit.ts", "deps/icu.ts", "icu-cli.ts", "engine-cli.ts"];
   return JSON.stringify(
     [
       [cfg.jscHash, cfg.os, cfg.arch, pins.llvm.version, sdkPins(cfg)],
+      // A Mac builds for its own version, and links what was compiled for the oldest.
+      cfg.darwin && (cfg.crossTarget === undefined ? MIN_OSX_DEPLOYMENT_TARGET : cfg.osxDeploymentTarget),
       computeDepFlags({ ...cfg, ...ofHost }),
       [...new Set(own)].filter(word => !common.has(word) && !word.startsWith("-I")).sort(),
-      files.filter(path => /^(cmakeconfig\.h|mach_excServer\.c)$/.test(basename(path))).map(path => n.files.get(path)),
+      files
+        .filter(path => /^(cmakeconfig\.h|mach_excServer\.c|MachExceptionsServer\.h)$/.test(basename(path)))
+        .map(path => n.files.get(path)),
       scripts.map(name => `${name} ${hash("sha256", readFileSync(join(import.meta.dirname, name)))}`),
     ],
     null,
@@ -85,6 +90,7 @@ function portableKey(n: Graph, cfg: Config, edges: Edge[], files: string[]): str
 
 export interface EngineOutput {
   key: string;
+  isPublished: boolean;
   fromArchive: boolean;
 }
 
@@ -117,7 +123,10 @@ export function emitEngineCache(n: Graph, cfg: Config, part: EnginePart): Engine
     directories: inBuildDir(buildsIcu(cfg) ? [builtIcu(cfg).headers] : []),
     compiledWith: inBuildDir(generated),
   };
-  const keyOf = !cfg.ci && (cfg.darwin || cfg.windows || cfg.abi === "gnu") ? portableKey : exactKey;
+  const keyOf =
+    !cfg.ci && toolchainOverride.llvm === undefined && (cfg.darwin || cfg.windows || cfg.abi === "gnu")
+      ? portableKey
+      : exactKey;
   const hashed = `${keyOf(n, cfg, edges, [...part.files, script])}\n${JSON.stringify(contents, null, 1)}\n`;
   const key = hash("sha256", hashed).slice(0, 40);
   n.file("engine-key.txt", hashed);
@@ -137,7 +146,8 @@ export function emitEngineCache(n: Graph, cfg: Config, part: EnginePart): Engine
     });
 
   const record = cfg.engineStore && cachedRecord(cfg.engineStore, cfg.cacheDir, key);
-  if (record !== undefined) {
+  const fromArchive = record !== undefined && unusableKey(cfg.buildDir) !== key;
+  if (fromArchive) {
     const name = `${record.sha256}.tar.gz`;
     n.removeEdges(engine);
     step(
@@ -155,5 +165,5 @@ export function emitEngineCache(n: Graph, cfg: Config, part: EnginePart): Engine
     step("pack", [archive], [manifest], archive);
     n.phony("engine-archive", [archive]);
   }
-  return { key, fromArchive: record !== undefined };
+  return { key, isPublished: record !== undefined, fromArchive };
 }

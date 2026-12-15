@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::mem::replace;
@@ -18,7 +19,9 @@ use bun_sema::resolve::{ancestors, basename, inside, parent_directory};
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sema_driver::host::{from_argument, from_native, to_native};
-use bun_sema_parser::{CompileParseOptions, parse_for_compile, parse_for_compile_in};
+use bun_sema_parser::{
+    CompileParseOptions, JsDocComments, parse_for_compile, parse_for_compile_in,
+};
 
 use super::texts::{inputs_of_file_that_nobody_describes, without_extension};
 use super::{RunInput, WhoseFile};
@@ -91,7 +94,8 @@ impl Manifests {
             script_kind: None,
             experimental_decorators: false,
             every_file_is_a_module: false,
-            reads_jsdoc: false,
+            jsdoc: JsDocComments::Ignored,
+            accepts_legacy_octal: false,
             ignores_pure_comments: false,
         };
         let literal = [b"(", text, b");"].concat();
@@ -204,7 +208,7 @@ fn list(path: &[u8]) -> Folder {
     let mut entries = bun_sys::dir_iterator::iterate(folder.fd());
     while let Ok(Some(entry)) = entries.next() {
         let name = entry.name.slice_u8();
-        match entry.kind {
+        match entry.kind() {
             bun_sys::EntryKind::File => found.files.push(name.to_vec()),
             bun_sys::EntryKind::Directory if name != b"node_modules" && !name.starts_with(b".") => {
                 found.folders.push(name.to_vec());
@@ -311,7 +315,7 @@ fn has_sites_that_need_folding(hir: &File<'_>, atoms: &Interner<'_>) -> bool {
         ExprKind::Ident(name) => names_loader(name),
         ExprKind::String(text) => is_test_module(atoms.bytes(text)),
         ExprKind::Dot { name, .. } => names_loader(name),
-        ExprKind::ImportCall { args } => !is_string(hir.ids(args).next()),
+        ExprKind::ImportCall { args, .. } => !is_string(hir.ids(args).next()),
         ExprKind::Call(call) => {
             let callee = hir.skip_type_assertions(hir[call].callee);
             let Some((object, MemberKey::Name(name))) = hir.member_key(callee) else {
@@ -480,7 +484,8 @@ fn read_what_file_writes_by(
         script_kind: None,
         experimental_decorators: false,
         every_file_is_a_module: false,
-        reads_jsdoc: false,
+        jsdoc: JsDocComments::Ignored,
+        accepts_legacy_octal: true,
         ignores_pure_comments: false,
     };
     let text: &[u8] = arena.alloc_slice_copy(text);
@@ -577,7 +582,7 @@ fn find_last_words_written(text: &[u8], words: &LastWords<'_>) -> Option<WordsWr
             }
         }
     }
-    written.sort_unstable();
+    written.sort_numbers();
     written.dedup();
     Some(WordsWritten {
         numbers: written,
@@ -691,7 +696,7 @@ fn find_importers_outside_run(disk: &CodeOnDisk<'_>, asked: &[Vec<u8>]) -> Vec<O
                 to_parse.append(&mut writers);
             }
         }
-        to_parse.sort_unstable();
+        to_parse.sort_numbers();
         to_parse.retain(|&file| !replace(&mut is_parsed[file as usize], true));
         counts.parsed_later += to_parse.len();
         let parse = |file: u32| -> Option<Written> {
@@ -858,7 +863,7 @@ impl FilesByImports<'_, '_> {
             (0..count).filter(|&index| parsed_source(files, FileId(index as u32)).is_some())
         {
             let mut imported: Vec<FileId> = files.module(FileId(index as u32)).code_edges.to_vec();
-            imported.sort_unstable();
+            imported.sort_numbers();
             imported.dedup();
             for target in imported.into_iter().filter(|it| it.idx() != index) {
                 is_imported[target.idx()] = true;
@@ -875,7 +880,7 @@ impl FilesByImports<'_, '_> {
         while let Some(&file) = found.get(next) {
             next += 1;
             let mut imported: Vec<FileId> = files.module(file).code_edges.to_vec();
-            imported.sort_unstable();
+            imported.sort_numbers();
             imported.dedup();
             for target in imported.into_iter().filter(|&it| it != file) {
                 others[target.idx()] -= 1;

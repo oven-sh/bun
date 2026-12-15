@@ -34,7 +34,7 @@
 #include "ZigGlobalObject.h"
 #include "helpers.h"
 #include "JavaScriptCore/JSObjectInlines.h"
-#include "JSDOMException.h"
+#include "GeneratedDOMException.h"
 
 #include "wtf/Assertions.h"
 #include "wtf/text/OrdinalNumber.h"
@@ -549,7 +549,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
         return;
     }
 
-    if (auto* domException = dynamicDowncast<WebCore::JSDOMException>(err))
+    if (auto* domException = dynamicDowncast<Bun::Bindgen::Generated::JSDOMException>(err))
         except.name = Bun::toStringRef(domException->displayName(global));
     else
         except.name = Bun::toStringRef(err->sanitizedNameString(global));

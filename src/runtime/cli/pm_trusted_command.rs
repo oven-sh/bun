@@ -29,7 +29,7 @@ type TrustedDependenciesSet =
 /// Trust comes from what the package.json files say now, like for an install. Returns what the
 /// lockfile had recorded.
 pub(crate) fn read_trusted_dependencies(pm: &mut PackageManager) -> Option<TrustedDependenciesSet> {
-    let log = pm.log_mut();
+    let log = pm.log;
     match pm
         .lockfile
         .read_trusted_dependencies_from_manifests(&mut pm.workspace_package_json_cache, log)
@@ -101,7 +101,7 @@ impl Blocked {
 
         let mut scripts = packages.items_scripts()[package_id];
         // Pass `true` to get the scripts that will run once the package is trusted.
-        match scripts.get_list(pm.log_mut(), folder, alias, resolution, true) {
+        match scripts.get_list(pm.log, folder, alias, resolution, true) {
             Ok(list) => Ok(list.filter(|list| list.total > 0)),
             Err(bun_install::Error::Sys(bun_errno::SystemErrno::ENOENT)) => Ok(None),
             Err(e) => Err(e.into()),
@@ -167,7 +167,7 @@ impl Blocked {
 
         let mut tree_iterator =
             tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
-        while let Some(node_modules) = tree_iterator.next(None) {
+        while let Some(node_modules) = tree_iterator.next() {
             let mut path = top_level_dir.push_scoped(node_modules.relative_path);
             if !bun_sys::exists_z(&path) {
                 continue;
@@ -324,7 +324,7 @@ pub(crate) struct TrustCommand;
 
 impl TrustCommand {
     fn error_expected_args() -> ! {
-        Output::err_generic("expected package names(s) or --all", ());
+        Output::err_generic("expected package name(s) or --all", ());
         Global::crash();
     }
 
@@ -421,7 +421,7 @@ impl TrustCommand {
 
         if pm.options.enable.frozen_lockfile() && !pm.options.dry_run {
             Output::err_generic(
-                "lockfile is frozen. refusing to update package.json & lockfile",
+                "the lockfile is frozen, so bun pm trust can't update package.json and the lockfile",
                 (),
             );
             Global::crash();
@@ -576,20 +576,16 @@ impl TrustCommand {
         );
 
         let bump = Bump::new();
-        // SAFETY: `ctx.log` set by `Command::init`, non-null for the command.
-        let mut package_json: bun_ast::Expr = match bun_parsers::json::parse_utf8(
-            &package_json_source,
-            unsafe { ctx.log_mut() },
-            &bump,
-        ) {
-            Ok(v) => v,
-            Err(err) => {
-                let _ = ctx.log_ref().print(Output::error_writer());
+        let mut package_json: bun_ast::Expr =
+            match bun_parsers::json::parse_utf8(&package_json_source, ctx.log, &bump) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = ctx.log.print(Output::error_writer());
 
-                Output::err_generic("failed to parse package.json: {s}", (err.name(),));
-                Global::crash();
-            }
-        };
+                    Output::err_generic("failed to parse package.json: {s}", (err.name(),));
+                    Global::crash();
+                }
+            };
 
         let mut total_scripts_ran: usize = 0;
         let mut total_packages_with_scripts: usize = 0;
@@ -641,8 +637,7 @@ impl TrustCommand {
         buffer_writer.buffer.list.reserve(
             (package_json_contents.len() + 1).saturating_sub(buffer_writer.buffer.list.len()),
         );
-        buffer_writer.append_newline = !package_json_contents.is_empty()
-            && package_json_contents[package_json_contents.len() - 1] == b'\n';
+        buffer_writer.append_newline = package_json_contents.last() == Some(&b'\n');
         let mut package_json_writer = bun_js_printer::BufferPrinter::init(buffer_writer);
 
         if let Err(err) = bun_js_printer::print_json(

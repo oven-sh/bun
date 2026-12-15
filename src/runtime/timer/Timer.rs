@@ -2,9 +2,10 @@
 
 use bun_core::String as BunString;
 use bun_core::{Timespec, TimespecMockMode};
-use bun_jsc::bindgen::{self, JsHeap};
+use bun_jsc::bindgen::{self, JsHeap, JsLocal};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _};
+use bun_removable_features::removable_body_behind_value;
 use bun_uws::Loop as UwsLoop;
 
 use super::timeout_object::Kind;
@@ -264,8 +265,7 @@ impl All {
     const MAX_ID: u64 = bun_jsc::MAX_SAFE_INTEGER as u64;
 
     /// The id a JS number names, whether JSC holds it as an int32 or as a double.
-    fn timer_id_from_number(value: JSValue) -> Option<u64> {
-        let number = value.as_number();
+    fn timer_id_from_number(number: f64) -> Option<u64> {
         // `as` saturates and maps NaN to 0. The range check and the round trip reject those and fractions.
         let id = number as i64;
         ((1..=Self::MAX_ID as i64).contains(&id) && id as f64 == number).then_some(id as u64)
@@ -287,8 +287,8 @@ impl All {
     /// `clearTimeout()` and `clearInterval()`.
     fn clear_timeout(global: &JSGlobalObject, timer: JSValue) -> JsResult<JSValue> {
         bun_jsc::mark_binding!();
-        let id = if timer.is_number() {
-            Self::timer_id_from_number(timer)
+        let id = if let Some(number) = timer.get_number() {
+            Self::timer_id_from_number(number)
         } else if timer.is_string_literal() {
             let string = timer.to_bun_string(global)?;
             if string.is_utf16() {
@@ -388,7 +388,7 @@ pub(crate) fn set_timeout_export(
         callback,
         arguments,
         countdown,
-        Clock::Real,
+        timer_all().fake_timers.replaced_set_timeout_clock(),
     )
 }
 
@@ -482,9 +482,11 @@ pub(crate) fn fake_queue_tick_export(
     callback: JSValue,
     arguments: JSValue,
 ) {
-    timer_all()
-        .fake_timers
-        .queue_tick(global, callback, arguments);
+    removable_body_behind_value!(Test, {
+        timer_all()
+            .fake_timers
+            .queue_tick(global, callback, arguments);
+    })
 }
 
 // HOST_EXPORT(Bun__FakeTimers__isInstalled, c)
@@ -499,9 +501,11 @@ pub(crate) fn fake_timers_fakes_export(api: u8) -> bool {
 
 // HOST_EXPORT(Bun__FakeTimers__runStep, c)
 pub(crate) fn fake_timers_run_step_export(global: &JSGlobalObject, id: u32) {
-    if let Err(err) = FakeTimers::run_step(global, id) {
-        let _ = bun_jsc::task::report_error_or_terminate(global, err);
-    }
+    removable_body_behind_value!(Test, {
+        if let Err(err) = FakeTimers::run_step(global, id) {
+            let _ = bun_jsc::task::report_error_or_terminate(global, err);
+        }
+    })
 }
 
 // HOST_EXPORT(Bun__readHRTime, c)
@@ -547,6 +551,13 @@ pub(crate) mod internal_bindings {
     /// clock that is used to schedule timers.
     pub(crate) fn timer_clock_ms() -> f64 {
         Timespec::now(TimespecMockMode::AllowMockedTime).ms() as f64
+    }
+
+    pub(crate) fn timer_clock_ms_if_armed(timer: JsLocal<'_>, idle_timeout: f64) -> f64 {
+        match TimeoutObject::is_armed_for(timer.to_js(), idle_timeout) {
+            true => timer_clock_ms(),
+            false => -1.0,
+        }
     }
 
     /// Unlike `Date.now()` and `performance.now()`, this ignores bun:test's fake timers.

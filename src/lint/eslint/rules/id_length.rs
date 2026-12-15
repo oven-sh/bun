@@ -297,9 +297,9 @@ impl IdLength {
         let file = cx.file();
         self.check(cx, name, || {
             // For oxlint the options of `import("a", { with: { type: "json" } })` are an ordinary object.
-            let is_attribute = match file.language().is_oxlint {
-                true => prop.is_import_attribute(),
-                false => is_import_attribute_key(prop),
+            let is_attribute = match file.language().tool() {
+                Tool::Oxlint => prop.is_import_attribute(),
+                Tool::Eslint => is_import_attribute_key(prop),
             };
             let is_supported = !prop.is_jsx_attribute()
                 && !is_attribute
@@ -461,7 +461,7 @@ impl IdLength {
         if let Some(start) = e.member_name_start()
             && !self.has_valid_length_at(cx.file(), start)
             // oxlint's rule visits private names separately.
-            && !(cx.language().is_oxlint && e.is_private_member())
+            && !(cx.language().is_oxlint() && e.is_private_member())
         {
             self.check_member_expression(e, cx);
         }
@@ -472,9 +472,9 @@ impl IdLength {
         let Some(name) = e.member_name() else {
             return;
         };
-        match cx.language().is_oxlint {
-            true => self.check_member_expression_as_oxlint(e, name, cx),
-            false => self.check(cx, name.name(), || {
+        match cx.language().tool() {
+            Tool::Oxlint => self.check_member_expression_as_oxlint(e, name, cx),
+            Tool::Eslint => self.check(cx, name.name(), || {
                 is_assigned_member(e).then(|| name.span())
             }),
         }
@@ -599,7 +599,7 @@ impl Rule for IdLength {
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             let mut on = On::new()
                 .pats(&[PatTag::Ident])
                 .funcs()
@@ -677,7 +677,7 @@ impl Rule for IdLength {
     }
 
     fn stmt<'a>(&self, statement: Stmt<'a>, cx: &mut Cx<'a, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             return self.check_statement_as_oxlint(statement, cx);
         }
         let Some(import) = statement.as_import() else {
@@ -694,15 +694,15 @@ impl Rule for IdLength {
         if ty.as_ref().is_some_and(|(name, _)| name.len() == 1) {
             return;
         }
-        match (ty.tag(), cx.language().is_oxlint) {
-            (TypeTag::Import, false) => self.check_import_type(ty, cx),
+        match (ty.tag(), cx.language().tool()) {
+            (TypeTag::Import, Tool::Eslint) => self.check_import_type(ty, cx),
             (
                 TypeTag::Import
                 | TypeTag::Tuple
                 | TypeTag::Ref
                 | TypeTag::Typeof
                 | TypeTag::Predicate,
-                true,
+                Tool::Oxlint,
             ) => {
                 self.check_type_as_oxlint(ty, cx);
             }
@@ -712,17 +712,17 @@ impl Rule for IdLength {
 
     #[inline]
     fn pat<'a>(&self, pat: Pat<'a>, cx: &mut Cx<'a, Self>) {
-        match (pat.tag(), cx.language().is_oxlint) {
-            (PatTag::Ident, false) => self.check_binding(pat, cx),
-            (PatTag::Ident, true) => self.check_binding_as_oxlint(pat, cx),
-            (PatTag::Object, true) => self.check_keys_of_pattern(pat, cx),
+        match (pat.tag(), cx.language().tool()) {
+            (PatTag::Ident, Tool::Eslint) => self.check_binding(pat, cx),
+            (PatTag::Ident, Tool::Oxlint) => self.check_binding_as_oxlint(pat, cx),
+            (PatTag::Object, Tool::Oxlint) => self.check_keys_of_pattern(pat, cx),
             _ => {}
         }
     }
 
     #[inline]
     fn func<'a>(&self, func: Func<'a>, cx: &mut Cx<'a, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             if let Some(name) = func.name() {
                 self.check_ident(name, cx);
             }
@@ -735,7 +735,7 @@ impl Rule for IdLength {
 
     #[inline]
     fn class<'a>(&self, class: Class<'a>, cx: &mut Cx<'a, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             if let Some(name) = class.name() {
                 self.check_ident(name, cx);
             }
@@ -750,7 +750,7 @@ impl Rule for IdLength {
 
     #[inline]
     fn member<'a>(&self, member: Member<'a>, cx: &mut Cx<'a, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             return self.check_member_as_oxlint(member, cx);
         }
         self.check_member(member, cx);
@@ -776,7 +776,7 @@ impl Rule for IdLength {
 
     #[inline]
     fn import_spec<'a>(&self, specifier: ImportSpec<'a>, cx: &mut Cx<'a, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             if specifier.imported().name() != specifier.local().name() {
                 self.check_ident(specifier.local(), cx);
             }

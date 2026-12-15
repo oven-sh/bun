@@ -5,7 +5,6 @@ use super::entry_points::{
     EntryPointError, NamedEntryPoint, find_default_entry_point, find_named_entry_point,
     find_package_name, is_script_without_extension,
 };
-use super::library::find_default_library_entry_points;
 use super::{BundlerInputs, CompileProduct, CompileRequest, ExecutableSettings, RequestOrigin};
 pub(super) use crate::cli::build_command::compile_outfile;
 use crate::cli::command::Context;
@@ -28,8 +27,8 @@ use bun_sys::Fd;
 
 pub(crate) const DEFAULT_LIBRARY_OUTDIR: &[u8] = b"dist";
 
-pub(super) struct Configuration {
-    pub(super) transpiler: &'static mut Transpiler<'static>,
+pub(super) struct Configuration<'a> {
+    pub(super) transpiler: &'a mut Transpiler<'a>,
     pub(super) arena: &'static bun_alloc::Arena,
     pub(super) outfile: Box<[u8]>,
     pub(super) was_renamed_from_index: bool,
@@ -54,12 +53,6 @@ pub(super) fn use_default_entry_point(ctx: &mut ContextData) {
         .absolute_working_dir
         .as_deref()
         .expect("Arguments::parse sets the working directory");
-    if ctx.bundler_options.library {
-        let found =
-            find_default_library_entry_points(working_directory, &ctx.bundler_options.outdir);
-        ctx.args.entry_points = found.unwrap_or_else(|error| error.exit());
-        return;
-    }
     match find_default_entry_point(working_directory) {
         Ok(found) => {
             ctx.args.entry_points = vec![found.path];
@@ -73,9 +66,6 @@ pub(super) fn use_default_entry_point(ctx: &mut ContextData) {
 
 /// `bun compile rollup` compiles the file that `bun run rollup` runs.
 pub(super) fn use_installed_executable(ctx: &mut ContextData) {
-    if ctx.bundler_options.library {
-        return;
-    }
     let Some(written) = ctx.args.entry_points.first() else {
         return;
     };
@@ -159,14 +149,17 @@ fn note_installed_executable(working_directory: &[u8], name: &[u8], path: &[u8])
 fn exit_with_error(error: &EntryPointError) -> ! {
     let mut message = Vec::new();
     error.write_message(&mut message);
-    exit_without_entry_point(&message)
+    exit_without_entry_point("bun compile", "", &message)
 }
 
 #[cold]
-pub(super) fn exit_without_entry_point(message: &[u8]) -> ! {
+pub(super) fn exit_without_entry_point(command: &str, flags: &str, message: &[u8]) -> ! {
     Output::err_generic("{}", (bstr::BStr::new(message),));
     bun_core::pretty_error!(
-        "\nUsage:\n  <d>$<r> <b><green>bun compile<r> \\<entrypoint\\> <cyan>[...flags]<r>\n\nTo see full documentation:\n  <d>$<r> <b><green>bun compile<r> --help\n"
+        "\nUsage:\n  <d>$<r> <b><green>{}<r>{} \\<entrypoint\\> <cyan>[...flags]<r>\n\nTo see full documentation:\n  <d>$<r> <b><green>{}<r> --help\n",
+        command,
+        flags,
+        command
     );
     Output::flush();
     Global::exit(1);
@@ -203,7 +196,7 @@ fn add_target_defines(ctx: &mut ContextData) {
     }
 }
 
-pub(super) fn configure(ctx: Context<'_>) -> Result<Configuration, crate::Error> {
+pub(super) fn configure<'a>(ctx: Context<'_>) -> Result<Configuration<'a>, crate::Error> {
     if let Some(aot) = ctx.bundler_options.aot.as_mut() {
         let user_defines = ctx.args.define.as_ref();
         aot.user_defined_names = user_defines.map_or(Vec::new(), |define| define.keys.clone());
@@ -228,8 +221,7 @@ pub(super) fn configure(ctx: Context<'_>) -> Result<Configuration, crate::Error>
         .is_some_and(|aot| aot.missing_tsconfig_override.is_some());
 
     let arena: &'static bun_alloc::Arena = crate::cli::cli_arena();
-    let this_transpiler: &'static mut Transpiler<'static> =
-        arena.alloc(Transpiler::init(arena, ctx.log, ctx.args.clone(), None)?);
+    let this_transpiler = arena.alloc(Transpiler::init(arena, ctx.log, ctx.args.clone(), None)?);
     if reads_no_configuration {
         this_transpiler.options.load_tsconfig_json = false;
         this_transpiler.resolver.opts.load_tsconfig_json = false;
@@ -263,7 +255,7 @@ pub(super) fn configure(ctx: Context<'_>) -> Result<Configuration, crate::Error>
 }
 
 /// A preload is named like an import, where `\` is `/`. In an entry point it is not.
-fn find_preloads_with_backslash(ctx: &ContextData, this_transpiler: &mut Transpiler<'static>) {
+fn find_preloads_with_backslash(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) {
     for entry in this_transpiler.options.entry_points.iter_mut() {
         if cfg!(windows) || !strings::contains_char(entry, b'\\') || !ctx.preloads.contains(entry) {
             continue;
@@ -278,14 +270,14 @@ fn find_preloads_with_backslash(ctx: &ContextData, this_transpiler: &mut Transpi
     }
 }
 
-fn expand_entry_patterns(this_transpiler: &mut Transpiler<'static>) {
+fn expand_entry_patterns(this_transpiler: &mut Transpiler<'_>) {
     // After a failure the patterns stay as written: the build expands them again and reports it.
-    let mut unreported = bun_ast::Log::init();
+    let unreported = bun_ast::Log::init();
     let expanded = expand_entry_points(
         &this_transpiler.options.entry_points,
         FileSystem::get().top_level_dir(),
         run_compiled::files_in_memory(),
-        &mut unreported,
+        &unreported,
     );
     if let Some(expanded) = expanded {
         this_transpiler.options.entry_points =
@@ -294,9 +286,9 @@ fn expand_entry_patterns(this_transpiler: &mut Transpiler<'static>) {
 }
 
 /// A native addon among the assets is a further entry point.
-fn add_addons_among_assets(ctx: &ContextData, this_transpiler: &mut Transpiler<'static>) {
+fn add_addons_among_assets(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) {
     let working_directory = FileSystem::get().top_level_dir();
-    let mut unreported = bun_ast::Log::init();
+    let unreported = bun_ast::Log::init();
     let mut addons: Vec<Vec<u8>> = Vec::new();
     for asset in &ctx.bundler_options.compile_assets {
         let asset = bun_paths::without_trailing_sep(asset);
@@ -305,7 +297,7 @@ fn add_addons_among_assets(ctx: &ContextData, this_transpiler: &mut Transpiler<'
             continue;
         }
         let in_folder = [[asset, b"/**/*.node"].concat()];
-        let found = expand_entry_points(&in_folder, working_directory, None, &mut unreported);
+        let found = expand_entry_points(&in_folder, working_directory, None, &unreported);
         addons.extend(found.unwrap_or_default());
     }
     if addons.is_empty() {
@@ -318,14 +310,13 @@ fn add_addons_among_assets(ctx: &ContextData, this_transpiler: &mut Transpiler<'
         .map(|path| path.to_vec());
     let all: Vec<Vec<u8>> = written.chain(addons).collect();
     let in_memory = run_compiled::files_in_memory();
-    if let Some(distinct) = expand_entry_points(&all, working_directory, in_memory, &mut unreported)
-    {
+    if let Some(distinct) = expand_entry_points(&all, working_directory, in_memory, &unreported) {
         this_transpiler.options.entry_points =
             distinct.into_iter().map(Vec::into_boxed_slice).collect();
     }
 }
 
-fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'static>) {
+fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) {
     this_transpiler.options.source_map = options::SourceMapOption::from_api(ctx.args.source_map);
 
     this_transpiler.options.compile_mode = options::CompileMode::Executable;
@@ -423,7 +414,7 @@ fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'st
 
 fn name_executable(
     ctx: &ContextData,
-    this_transpiler: &mut Transpiler<'static>,
+    this_transpiler: &mut Transpiler<'_>,
     first_entry_point: &[u8],
 ) -> ExecutableName {
     let compile_target = &ctx.bundler_options.compile_target;
@@ -483,7 +474,7 @@ fn name_executable(
     }
 }
 
-fn resolve_root_directory(ctx: &ContextData, this_transpiler: &mut Transpiler<'static>) {
+fn resolve_root_directory(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) {
     let path: &[u8] = &ctx.bundler_options.root_dir;
     if path.is_empty() {
         // The build derives it from the entry points, once their patterns are expanded.
@@ -495,9 +486,9 @@ fn resolve_root_directory(ctx: &ContextData, this_transpiler: &mut Transpiler<'s
         Ok(d) => bun_sys::Dir { fd: d },
         Err(err) => {
             bun_core::pretty_errorln!(
-                "<r><red>{}<r> opening root directory {}",
-                bstr::BStr::new(err.name()),
+                "<r><red>error<r><d>:<r> could not open the root directory {}: {}",
                 bun_fmt::quote(path),
+                bstr::BStr::new(err.name()),
             );
             Global::exit(1);
         }
@@ -508,9 +499,9 @@ fn resolve_root_directory(ctx: &ContextData, this_transpiler: &mut Transpiler<'s
         Ok(p) => &*p,
         Err(err) => {
             bun_core::pretty_errorln!(
-                "<r><red>{}<r> resolving root directory {}",
-                bstr::BStr::new(err.name()),
+                "<r><red>error<r><d>:<r> could not resolve the root directory {}: {}",
                 bun_fmt::quote(path),
+                bstr::BStr::new(err.name()),
             );
             Global::exit(1);
         }
@@ -519,10 +510,7 @@ fn resolve_root_directory(ctx: &ContextData, this_transpiler: &mut Transpiler<'s
     this_transpiler.options.root_dir = src_root_dir.into();
 }
 
-fn finish(
-    ctx: &ContextData,
-    this_transpiler: &mut Transpiler<'static>,
-) -> Result<(), crate::Error> {
+fn finish(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) -> Result<(), crate::Error> {
     this_transpiler.options.code_splitting = ctx.bundler_options.code_splitting;
 
     this_transpiler.options.env.behavior = ctx.bundler_options.env_behavior;
@@ -538,7 +526,7 @@ fn finish(
     }
 
     this_transpiler.configure_defines()?;
-    this_transpiler.configure_linker();
+    this_transpiler.configure_from_tsconfig();
 
     this_transpiler.options.compile_target_builtins = options::CompileTargetBuiltins::Host;
 
@@ -551,6 +539,14 @@ fn finish(
 
     this_transpiler.sync_resolver_opts();
     this_transpiler.resolver.env_loader = NonNull::new(this_transpiler.env);
+
+    if (ctx.bundler_options.aot.as_ref()).is_some_and(|aot| aot.runs_in_place) {
+        let preserves_symlinks = match this_transpiler.env().get(b"NODE_PRESERVE_SYMLINKS") {
+            Some(value) => value == b"1",
+            None => ctx.args.preserve_symlinks == Some(true),
+        };
+        this_transpiler.resolver.opts.preserve_symlinks = preserves_symlinks;
+    }
 
     if ctx.bundler_options.production {
         this_transpiler.options.jsx.development = false;
@@ -581,14 +577,14 @@ fn finish(
     Ok(())
 }
 
-pub(super) fn request_from_context<'r>(
+pub(super) fn request_from_context<'r, 'a>(
     ctx: &'r mut ContextData,
-    configuration: Configuration,
-    event_loop: &'r AnyEventLoop,
+    configuration: Configuration<'a>,
+    event_loop: &'a AnyEventLoop,
     product: CompileProduct<'r>,
     root_dir: Fd,
     origin: RequestOrigin,
-) -> CompileRequest<'r, 'static> {
+) -> CompileRequest<'r, 'a> {
     let Configuration {
         transpiler, arena, ..
     } = configuration;
@@ -611,7 +607,7 @@ pub(super) fn request_from_context<'r>(
         bundler: Some(BundlerInputs {
             transpiler,
             arena,
-            event_loop: Some(NonNull::from(event_loop)),
+            event_loop,
             worker_pool: None,
             plugins: None,
             file_map: run_compiled::files_in_memory(),

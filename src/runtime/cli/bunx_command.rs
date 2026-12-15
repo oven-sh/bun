@@ -16,7 +16,7 @@ use bun_install::CommandLineArguments;
 use bun_install::bin::bin_target_in_package;
 use bun_install::dependency::{self, VersionTag};
 use bun_install::postinstall_optimizer;
-use bun_install::update_request::{self, UpdateRequest};
+use bun_install::update_request::UpdateRequest;
 use bun_parsers::json;
 use bun_paths::{self, DELIMITER, Path, from_portable, without_trailing_sep};
 use bun_resolver::fs::RealFS;
@@ -106,7 +106,7 @@ pub(crate) fn count_cached_packages(base: &[u8]) -> usize {
     let mut count = 0;
     while let Ok(Some(entry)) = entries.next() {
         // The files are the locks beside the trees.
-        count += usize::from(entry.kind != bun_sys::EntryKind::File);
+        count += usize::from(entry.kind() != bun_sys::EntryKind::File);
     }
     count
 }
@@ -195,7 +195,7 @@ impl Options {
                 continue;
             }
 
-            if !positional.is_empty() && positional[0] == b'-' {
+            if positional.first() == Some(&b'-') {
                 if positional == b"--version" || positional == b"-v" {
                     has_version = true;
                 } else if positional == b"--revision" {
@@ -279,7 +279,10 @@ impl Options {
                 } else {
                     // Skipping it would make the value of `--flag value` the package that is downloaded and run.
                     Output::err_generic(
-                        "bunx has no <b>{}<r> flag. Flags for the package go after its name.",
+                        bun_core::pretty_str!(
+                            stderr,
+                            "bunx has no <b>{}<r> flag. Flags for the package go after its name."
+                        ),
                         (BStr::new(positional),),
                     );
                     Global::exit(1);
@@ -358,6 +361,7 @@ impl BunxCommand {
             && name != b".."
             && strings::index_of_char(name, b'/').is_none()
             && strings::index_of_char(name, b'\\').is_none()
+            && !strings::contains_char(name, 0)
     }
 
     /// Returns the package's bin named `preferred` if it has one, and otherwise its first bin.
@@ -379,7 +383,7 @@ impl BunxCommand {
 
         bun_ast::initialize_store();
 
-        let parsed = json::ParsedJson::parse_package_json(&source, transpiler.log_mut())?;
+        let parsed = json::ParsedJson::parse_package_json(&source, transpiler.log())?;
         let expr = parsed.root;
 
         if let Some(bin_expr) = expr.get(b"bin") {
@@ -411,6 +415,7 @@ impl BunxCommand {
                         && let Some(name) = name_expr.as_utf8_string_literal()
                         && !name.is_empty()
                         && let Some(target) = bin_expr.as_utf8_string_literal()
+                        && !strings::contains_char(target, 0)
                     {
                         let bin_name = bun_install::dependency::unscoped_package_name(name);
                         if Self::is_safe_bin_name(bin_name) {
@@ -437,7 +442,7 @@ impl BunxCommand {
                 |name: &[u8]| package_bin(name, &[&dir_name, &b"/"[..], name].concat());
             let mut first: Option<PackageBin> = None;
             while let Ok(Some(current)) = iterator.next() {
-                if current.kind == bun_sys::EntryKind::File && !current.name.slice().is_empty() {
+                if current.kind() == bun_sys::EntryKind::File && !current.name.slice().is_empty() {
                     if current.name.slice_u8() == preferred {
                         return Ok(bin_in_dir(preferred));
                     }
@@ -647,7 +652,7 @@ impl BunxCommand {
         let contents = bun_sys::File::read_from(Fd::cwd(), path).ok()?;
         let source = bun_ast::Source::init_path_string(path, contents.as_slice());
         bun_ast::initialize_store();
-        let parsed = json::ParsedJson::parse_package_json(&source, transpiler.log_mut()).ok()?;
+        let parsed = json::ParsedJson::parse_package_json(&source, transpiler.log()).ok()?;
         Some(read(&parsed.root))
     }
 
@@ -778,7 +783,10 @@ impl BunxCommand {
     fn exit_if_no_bin<T>(found: crate::Result<T>, package_name: &[u8]) -> crate::Result<T> {
         if matches!(found, Err(crate::Error::NoBinFound)) {
             Output::err_generic(
-                "could not determine executable to run for package <b>{}<r>",
+                bun_core::pretty_str!(
+                    stderr,
+                    "could not determine executable to run for package <b>{}<r>"
+                ),
                 format_args!("{}", BStr::new(package_name)),
             );
             Global::exit(1);
@@ -797,7 +805,7 @@ impl BunxCommand {
         let package_name = BStr::new(package_name);
         Output::err(
             err,
-            "could not find the bin of <b>{}<r>: {}",
+            bun_core::pretty_str!(stderr, "could not find the bin of <b>{}<r>: {}"),
             (package_name, bun_core::fmt::quote(file)),
         );
         if is_in_node_modules {
@@ -851,27 +859,16 @@ impl BunxCommand {
 
     pub(crate) fn exec(ctx: &mut ContextData, argv: &[&'static ZStr]) -> crate::Result<()> {
         // Don't log stuff
-        ctx.debug.silent = true;
+        ctx.args.silent = true;
 
         let opts = Options::parse(ctx, argv)?;
 
-        let mut requests_buf = update_request::Array::with_capacity(64);
-        // SAFETY: single-threaded, and `UpdateRequest::parse` consumes `ctx_log` before anything reborrows it.
-        let ctx_log = unsafe { ctx.log_mut() };
-        let update_requests = UpdateRequest::parse(
+        let (mut update_request, input) = UpdateRequest::parse_positional(
             None,
-            ctx_log,
-            &[opts.package_name],
-            &mut requests_buf,
+            ctx.log,
+            opts.package_name,
             bun_install::Subcommand::Add,
         );
-
-        if update_requests.is_empty() {
-            Self::exit_with_usage();
-        }
-
-        debug_assert!(update_requests.len() == 1); // One positional cannot parse to multiple requests
-        let update_request = &mut update_requests[0];
 
         // `bunx tsc` installs TypeScript, then runs tsc.
         if opts.specified_package.is_none() {
@@ -893,7 +890,7 @@ impl BunxCommand {
         } else if update_request.name == b"@anthropic-ai/claude-code" {
             b"claude"
         } else if let dependency::Value::Github(github) = &update_request.version.value {
-            github.repo.slice(update_request.version_buf())
+            github.repo.slice(input)
         } else if let Some(index) = strings::last_index_of_char(update_request.name, b'/') {
             initial_bin_name_is_a_guess = true;
             &update_request.name[index + 1..]
@@ -955,10 +952,7 @@ impl BunxCommand {
         let display_version: &[u8] = if update_request.version.literal.is_empty() {
             b"latest"
         } else {
-            update_request
-                .version
-                .literal
-                .slice(update_request.version_buf())
+            update_request.version.literal.slice(input)
         };
 
         // Includes the delimiters because we use this as a part of $PATH
@@ -1208,7 +1202,10 @@ impl BunxCommand {
             Self::cache_dir(env_loader, configured_cache, &package_fmt, true)
         else {
             Output::err_generic(
-                "failed to create private cache directory. Set <b>BUN_INSTALL_CACHE_DIR<r> to a directory you own.",
+                bun_core::pretty_str!(
+                    stderr,
+                    "failed to create private cache directory. Set <b>BUN_INSTALL_CACHE_DIR<r> to a directory you own."
+                ),
                 (),
             );
             Global::exit(1);
@@ -1358,22 +1355,11 @@ impl BunxCommand {
             stderr: proc_sync::SyncStdio::Inherit,
             stdout: proc_sync::SyncStdio::Inherit,
             stdin: proc_sync::SyncStdio::Inherit,
-
-            #[cfg(windows)]
-            windows: proc_sync::WindowsOptions {
-                loop_: bun_jsc::EventLoopHandle::init_mini(
-                    bun_event_loop::MiniEventLoop::init_global(
-                        // SAFETY: a reborrow through the live `env_loader`, not a second `env_mut()` aliasing it.
-                        Some(unsafe { &mut *(env_loader as *mut _) }),
-                    ),
-                ),
-                ..Default::default()
-            },
             ..Default::default()
         }) {
             Err(err) => {
                 bun_core::pretty_errorln!(
-                    "<r><red>error<r>: bunx failed to install <b>{}<r> due to error <b>{}<r>",
+                    "<r><red>error<r>: bunx failed to install <b>{}<r>: <b>{}<r>",
                     bun_core::fmt::for_terminal(BStr::new(&install_param)),
                     err.name(),
                 );
@@ -1435,7 +1421,7 @@ impl BunxCommand {
             SpawnStatus::Signaled(sig) => raise(*sig),
             SpawnStatus::Err(err) => {
                 bun_core::pretty_errorln!(
-                    "<r><red>error<r>: bunx failed to install <b>{}<r> due to error:\n{}",
+                    "<r><red>error<r>: bunx failed to install <b>{}<r>:\n{}",
                     bun_core::fmt::for_terminal(BStr::new(&install_param)),
                     err,
                 );
@@ -1469,7 +1455,10 @@ impl BunxCommand {
 
         if let (Some(_), Some(binary_name)) = (opts.specified_package, opts.binary_name) {
             Output::err_generic(
-                "Package <b>{}<r> does not provide a binary named <b>{}<r>",
+                bun_core::pretty_str!(
+                    stderr,
+                    "Package <b>{}<r> does not provide a binary named <b>{}<r>"
+                ),
                 (BStr::new(&update_request.name), BStr::new(binary_name)),
             );
             bun_core::prettyln!(
@@ -1478,7 +1467,10 @@ impl BunxCommand {
             );
         } else {
             Output::err_generic(
-                "could not determine executable to run for package <b>{}<r>",
+                bun_core::pretty_str!(
+                    stderr,
+                    "could not determine executable to run for package <b>{}<r>"
+                ),
                 format_args!("{}", BStr::new(&update_request.name)),
             );
         }

@@ -15,7 +15,7 @@ type WrappedIterator = dir_iterator::WrappedIterator;
 
 pub struct Walker {
     stack: Vec<StackItem>,
-    root: Root,
+    _root: Root,
     name_buffer: OSPath,
     // `skip_filenames`/`skip_dirnames` are index ranges into `skip_all` rather
     // than sub-slices: self-referential slices are not expressible without raw
@@ -69,11 +69,6 @@ impl Drop for StackItem {
 }
 
 impl Walker {
-    /// The directory the walk started from; open for as long as the walker is.
-    pub fn root(&self) -> Fd {
-        self.root.fd()
-    }
-
     /// After each call to this function, and on drop, the memory returned
     /// from this function becomes invalid. A copy must be made in order to keep
     /// a reference to the path.
@@ -95,7 +90,7 @@ impl Walker {
                         #[cfg(not(windows))]
                         let kind: sys::EntryKind = if self.resolve_unknown_entry_types
                             && matches!(
-                                base.kind,
+                                base.kind(),
                                 sys::EntryKind::Unknown | sys::EntryKind::SymLink
                             ) {
                             match sys::lstatat(dir_fd, base.name.as_zstr()) {
@@ -103,10 +98,10 @@ impl Walker {
                                 Err(_) => continue, // skip entries we can't stat
                             }
                         } else {
-                            base.kind
+                            base.kind()
                         };
                         #[cfg(windows)]
-                        let kind: sys::EntryKind = base.kind;
+                        let kind: sys::EntryKind = base.kind();
 
                         match kind {
                             sys::EntryKind::Directory => {
@@ -210,7 +205,8 @@ fn walk_root(
 ) -> Result<Walker, AllocError> {
     let name_buffer = OSPath::new();
 
-    let mut stack: Vec<StackItem> = Vec::new();
+    // An item holds the buffer of its iterator, so moving one is slow.
+    let mut stack: Vec<StackItem> = Vec::with_capacity(4);
 
     let mut skip_names = vec![0u64; skip_filenames.len() + skip_dirnames.len()].into_boxed_slice();
     let seed = (skip_filenames.len() + skip_dirnames.len()) as u64;
@@ -233,7 +229,7 @@ fn walk_root(
     });
 
     Ok(Walker {
-        root,
+        _root: root,
         stack,
         name_buffer,
         skip_all: skip_names,

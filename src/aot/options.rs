@@ -19,6 +19,7 @@ pub struct Options<'a> {
     pub removable: RemovableOptions,
     pub lists_modules: bool,
     pub minifies_identifiers: bool,
+    pub minifies_whitespace: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
@@ -27,11 +28,17 @@ pub struct RemovableOptions {
     pub jsx_has_side_effects: bool,
     pub has_no_bundle: bool,
     pub is_told_to_minify_syntax: bool,
+    pub keeps_names: bool,
 }
 
 impl RemovableOptions {
     pub fn minifies_syntax(self) -> bool {
         self.has_no_bundle || self.is_told_to_minify_syntax
+    }
+
+    /// Whether a bundle of the program leaves out the name of a function or class expression that nothing reads.
+    pub fn leaves_out_unread_names(self) -> bool {
+        self.is_told_to_minify_syntax && !self.has_no_bundle && !self.keeps_names
     }
 }
 
@@ -55,12 +62,23 @@ pub struct LoadOptions {
     pub in_memory_file_keys: Vec<(Vec<u8>, Vec<u8>)>,
     pub entry_texts: Vec<EntryText>,
     pub omits_builtin_modules: bool,
-    pub runs_tests: bool,
-    pub has_globals_of_vitest: bool,
-    pub entry_point_imports_vitest: bool,
+    pub test_run: Option<TestRunOptions>,
     pub replaced_builtins: Vec<u32>,
     pub test_files: Vec<Vec<u8>>,
     pub paths_of_preloads: Vec<Vec<u8>>,
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+pub struct TestRunOptions {
+    pub has_globals_of_vitest: bool,
+    pub entry_point_imports_vitest: bool,
+}
+
+impl LoadOptions {
+    #[inline]
+    pub fn runs_tests(&self) -> bool {
+        self.test_run.is_some()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -121,9 +139,7 @@ impl LoadOptions {
             in_memory_file_keys: Vec::new(),
             entry_texts: Vec::new(),
             omits_builtin_modules: false,
-            runs_tests: false,
-            has_globals_of_vitest: false,
-            entry_point_imports_vitest: false,
+            test_run: None,
             replaced_builtins: Vec::new(),
             test_files: Vec::new(),
             paths_of_preloads: Vec::new(),
@@ -136,6 +152,17 @@ fn default_thread_count(processors: usize, memory: usize) -> usize {
     const MEMORY_PER_THREAD: usize = 256 << 20;
     let fit_into_memory = (memory / MEMORY_PER_THREAD).max(THREADS_WHATEVER_THE_MEMORY);
     processors.min(fit_into_memory)
+}
+
+pub fn thread_count_of(options: &AotOptions) -> NonZeroUsize {
+    let count = match options.thread_count {
+        Some(count) => count.get() as usize,
+        None => default_thread_count(
+            usize::from(bun_core::get_thread_count()),
+            bun_core::get_total_memory_size(),
+        ),
+    };
+    NonZeroUsize::new(count).unwrap_or(NonZeroUsize::MIN)
 }
 
 impl Options<'_> {
@@ -153,14 +180,7 @@ impl Options<'_> {
     }
 
     pub fn thread_count(&self) -> NonZeroUsize {
-        let count = match self.aot.thread_count {
-            Some(count) => count.get() as usize,
-            None => default_thread_count(
-                usize::from(bun_core::get_thread_count()),
-                bun_core::get_total_memory_size(),
-            ),
-        };
-        NonZeroUsize::new(count).unwrap_or(NonZeroUsize::MIN)
+        thread_count_of(self.aot)
     }
 
     pub fn debug_assert_valid(&self) {
@@ -177,7 +197,7 @@ impl Options<'_> {
             !self.aot.isolates_code_from_disk
                 || (self.aot.loads_code_from_disk
                     && !self.aot.runs_in_place
-                    && !self.load.runs_tests)
+                    && !self.load.runs_tests())
         );
         debug_assert!(is_strictly_ascending(
             loaders.iter().map(|(extension, _)| extension)
@@ -230,6 +250,7 @@ mod tests {
             removable: RemovableOptions::default(),
             lists_modules: false,
             minifies_identifiers: false,
+            minifies_whitespace: false,
         }
     }
 

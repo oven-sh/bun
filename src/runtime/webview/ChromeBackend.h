@@ -22,6 +22,7 @@
 // sessionId routes replies to the right JSWebView.
 
 #include "root.h"
+#include "GeneratedChromeSocket.h"
 #include <JavaScriptCore/Weak.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <wtf/Vector.h>
@@ -32,10 +33,6 @@ struct us_socket_t;
 
 namespace Zig {
 class GlobalObject;
-}
-
-namespace WebCore {
-class WebSocket;
 }
 
 namespace Bun {
@@ -175,7 +172,7 @@ public:
     // sink("\0", 1). Two syscalls in the best case; a writev would be
     // one, but the pipe buffer coalesces anyway.
     // WebSocket mode: return the JSON body as a WTF::String for
-    // WebSocket::sendTextNative. No NUL terminator — WS text-frame
+    // ChromeSocket::send. No NUL terminator — WS text-frame
     // framing IS the delimiter. toString() moves the builder's buffer
     // into the String if nothing else holds a ref — zero-copy for the
     // 8-bit-ASCII case (our templates are ASCII, user strings go
@@ -202,7 +199,7 @@ public:
             }
         }
         // Non-ASCII path: transcode. The NUL terminator is the frame delimiter.
-        auto utf8 = m_sb.toString().utf8();
+        auto utf8 = WTF::makeUTF8CString(m_sb.toString());
         auto bytes = byteCast<char>(utf8.spanIncludingNullTerminator());
         sink(bytes.data(), bytes.size());
     }
@@ -316,7 +313,7 @@ for (;;) {
 // writes go through the same fd via us_socket_write. Socketpair not two
 // pipes because usockets' bsd_recv calls recv() which fails ENOTSOCK on a
 // pipe — the error was misread as EOF and onClose fired before any data.
-// Windows has no inheritable sockets: ChromeProcess.rs drives two libuv pipes instead and everything from onData on is shared.
+// Windows has no inheritable sockets: ChromeProcess.rs drives two pipes instead and everything from onData on is shared.
 //
 // pending maps CDP id → {methodTag, slot selector, weak view}. Promises
 // live in the WriteBarrier slots on JSWebView (visitChildren marks them);
@@ -354,7 +351,7 @@ struct Pending {
 // already-running Chrome's /devtools/browser endpoint over ws://, one JSON
 // message per text frame (WS framing IS the delimiter).
 //
-// WebSocket mode reuses WebCore::WebSocket in native-callback mode — no
+// WebSocket mode uses a ChromeSocket (chrome_socket.rs) — no
 // MessageEvent, no dispatchEvent, no postTask deferral. The onMessage
 // callback calls handleMessage directly with the text frame's UTF-8 bytes.
 // handleMessage/handleResponse/handleEvent are mode-agnostic — they take
@@ -384,14 +381,14 @@ public:
     // singleton semantics as ensureSpawned: first call wins.
     //
     // When autoDetected=true, the trailing spawn args are stashed for
-    // the wsOnClose fallback (stale-file → spawn). createChrome only
+    // the didClose fallback (stale-file → spawn). createChrome only
     // takes the auto-detect branch when path/argv are empty, so those
     // aren't carried. When autoDetected=false (explicit backend.url),
     // there's no fallback and the args are ignored.
     //
     // autoDetected=true means we read DevToolsActivePort ourselves and
     // the user didn't explicitly ask for WS mode — if the connect fails
-    // (stale file: Chrome crashed/restarted), wsOnClose falls back to
+    // (stale file: Chrome crashed/restarted), didClose falls back to
     // ensureSpawned instead of rejecting the user's promise with a
     // confusing WebSocket error. autoDetected=false means explicit
     // backend.url; connect failure surfaces directly.
@@ -403,7 +400,7 @@ public:
 
     // Finish the command and write. Zero-copy when the body is all-ASCII.
     // Pipe mode: NUL-delimited via writeRaw. WebSocket mode: one text
-    // frame via sendTextNative, or queue with its CDP id pre-open so
+    // frame, or queue with its CDP id pre-open so
     // close() can cancel (m_pending.removeIf erases the id, drain skips).
     void send(uint32_t cdpId, Command&& cmd);
 
@@ -420,14 +417,12 @@ public:
     TransportMode m_mode = TransportMode::None;
     // POSIX pipe mode: the usockets-adopted socketpair fd. Null on Windows.
     us_socket_t* m_readSock = nullptr;
-    // WebSocket mode: RefPtr keeps the WebCore::WebSocket alive across
-    // the singleton's lifetime. The WebSocket's native callbacks point
-    // back at this Transport (via static trampolines, not a captured
-    // lambda — the callbacks are plain C function pointers).
-    RefPtr<WebCore::WebSocket> m_ws;
+    // WebSocket mode. Letting go of it starts the closing handshake, and
+    // ChromeSocket::did* hear no more of it.
+    RefPtr<ChromeSocket> m_ws;
     // Commands queued while the WS handshake is in flight. The first
     // navigate() on a view runs before onOpen fires; we can't
-    // sendTextNative until m_state == OPEN. Drained in wsOnOpen.
+    // send until it is open. Drained in ChromeSocket::didOpen.
     //
     // Keyed by CDP id so Ops::close() can cancel: m_pending.removeIf
     // erases the id, and drain skips bodies whose id is gone. Without
@@ -441,9 +436,9 @@ public:
     bool m_wsOpen = false;
     // True when ensureConnected was called from auto-detect (the
     // constructor read DevToolsActivePort) — gates the stale-file
-    // fallback in wsOnClose. False for explicit backend.url.
+    // fallback in didClose. False for explicit backend.url.
     bool m_wasAutoDetected = false;
-    // Stashed for the wsOnClose fallback spawn. Auto-detect only runs
+    // Stashed for the didClose fallback spawn. Auto-detect only runs
     // when path/argv are empty (createChrome branches to spawn-mode
     // otherwise), so userDataDir + stdio are the only carry-over. Set in
     // ensureConnected when autoDetected=true.

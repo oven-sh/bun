@@ -128,6 +128,52 @@ describe("DOMException in Node.js environment", () => {
     expect(reason.stack).toStartWith("AbortError");
   });
 
+  it("throwIfAborted rethrows the reason with the abort site's stack", () => {
+    function cancel(controller) {
+      controller.abort();
+    }
+    function alreadyAborted() {
+      const signal = AbortSignal.abort();
+      return signal;
+    }
+    const controller = new AbortController();
+    cancel(controller);
+    const aborted = alreadyAborted();
+    for (const signal of [controller.signal, aborted]) {
+      let thrown;
+      try {
+        signal.throwIfAborted();
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toBe(signal.reason);
+      expect(thrown.stack).toContain("domexception-node.test.js");
+    }
+    expect(controller.signal.reason.stack).toContain("at cancel ");
+    expect(aborted.reason.stack).toContain("at alreadyAborted ");
+  });
+
+  it.concurrent("console.log shows the original abort frame after throwIfAborted", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `function cancel(controller) {
+           controller.abort();
+         }
+         const controller = new AbortController();
+         cancel(controller);
+         try { controller.signal.throwIfAborted(); } catch (error) { console.log(error); }`,
+      ],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout).toMatch(/AbortError: The operation was aborted\.\r?\n +at cancel \(.*:2:\d+\)/);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+  });
+
   it("AbortSignal.timeout() reason is a DOMException with a stack", async () => {
     // AbortSignal.timeout()'s timer is not ref'd and awaiting only its abort
     // event hangs the Windows test runner, so drive the loop with a ref'd
@@ -143,7 +189,7 @@ describe("DOMException in Node.js environment", () => {
     expect(reason.stack).toStartWith("TimeoutError: The operation timed out.");
   });
 
-  it("gets a header-only stack when no frames are captured", async () => {
+  it.concurrent("gets a header-only stack when no frames are captured", async () => {
     // Error.stackTraceLimit is process-global, so mutate it in a subprocess.
     // `undefined` makes getStackTrace return no trace; `0` returns an empty one.
     await using proc = Bun.spawn({
@@ -220,7 +266,8 @@ describe("DOMException in Node.js environment", () => {
     const original = new DOMException("boom", "AbortError");
     const { port1, port2 } = new MessageChannel();
     try {
-      const { promise, resolve } = Promise.withResolvers();
+      const { promise, resolve, reject } = Promise.withResolvers();
+      port2.onmessageerror = reject;
       port2.onmessage = event => resolve(event.data);
       port1.postMessage(original);
       const received = await promise;
@@ -237,13 +284,28 @@ describe("DOMException in Node.js environment", () => {
     }
   });
 
+  it("structuredClone reads a stack getter once per object and propagates its errors", () => {
+    const error = new DOMException("boom", "AbortError");
+    let reads = 0;
+    Object.defineProperty(error, "stack", {
+      get() {
+        if (++reads > 1) throw new RangeError("stack read again");
+        return structuredClone("custom stack");
+      },
+    });
+    const [first, second] = structuredClone([error, error]);
+    expect(first).toBe(second);
+    expect(first.stack).toBe("custom stack");
+    expect(reads).toBe(1);
+    expect(() => structuredClone(error)).toThrow(new RangeError("stack read again"));
+  });
+
   it("works with Error.captureStackTrace", () => {
+    const error = new DOMException("boom", "NetworkError");
     function frameName() {
-      const error = new DOMException("boom", "NetworkError");
       Error.captureStackTrace(error);
-      return error;
     }
-    const error = frameName();
+    frameName();
     expect(typeof error.stack).toBe("string");
     expect(error.stack).toStartWith("NetworkError: boom");
     expect(error.stack).toContain("frameName");
@@ -306,7 +368,7 @@ describe("DOMException in Node.js environment", () => {
     });
   });
 
-  it("own name property wins in the uncaught exception report", async () => {
+  it.concurrent("own name property wins in the uncaught exception report", async () => {
     await using proc = Bun.spawn({
       cmd: [
         bunExe(),
@@ -353,27 +415,31 @@ describe("DOMException in Node.js environment", () => {
     }
   });
 
-  it("keeps its stack header when the function in its stack is collected", async () => {
-    // Each `new Function` is unreachable once it returns, so a full GC collects the frame's callee.
+  it.concurrent("keeps its stack header when the function in its stack is collected", async () => {
     await using proc = Bun.spawn({
       cmd: [
         bunExe(),
         "-e",
-        `function make() { return new Function("return new DOMException('dead frame', 'AbortError')")(); }
-         const errors = [];
-         for (let i = 0; i < 50; i++) errors.push(make());
-         Bun.gc(true);
-         Bun.gc(true);
-         Object.defineProperty(errors[0], "name", { value: "CustomError" });
-         const headers = new Set(errors.map(e => e.stack.split("\\n")[0]));
-         console.log(JSON.stringify([...headers]), errors.every(e => e.stack.includes("\\n    at ")));`,
+        `function make() {
+           const fn = new Function("return new DOMException('dead frame', 'AbortError')");
+           return [fn(), new WeakRef(fn)];
+         }
+         const [renamed, first] = make();
+         const [original, second] = make();
+         setImmediate(() => {
+           Bun.gc(true);
+           Object.defineProperty(renamed, "name", { value: "CustomError" });
+           console.log(first.deref(), second.deref());
+           console.log(JSON.stringify([renamed, original].map(e => e.stack.split("\\n")[0])));
+           console.log([renamed, original].every(e => e.stack.includes("\\n    at ")));
+         });`,
       ],
       env: bunEnv,
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({
-      stdout: '["CustomError: dead frame","AbortError: dead frame"] true\n',
+      stdout: 'undefined undefined\n["CustomError: dead frame","AbortError: dead frame"]\ntrue\n',
       stderr: "",
       exitCode: 0,
     });

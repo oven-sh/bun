@@ -1,24 +1,25 @@
 use bstr::BStr;
-use std::io::Write as _;
 
 use bun_ast::{ExprData, e as E};
 use bun_collections::{DynamicBitSet, HashMap, StringHashMap, index_sort};
+use bun_core::fmt::PushFmt as _;
 use bun_core::fmt::escape_control_chars;
 use bun_core::{Global, Output, pretty, prettyln};
 use bun_core::{MutableString, strings};
-use bun_deflate::{Format, Level};
 use bun_http::{self as http, HeaderBuilder};
 use bun_install::audit_fix::{self, Advisory};
 use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::lockfile::reachable;
 use bun_install::package_manager_real::command_line_arguments::AuditLevel;
 use bun_install::package_manager_real::install_with_manager;
-use bun_install::resolution::Tag as ResolutionTag;
+use bun_install::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 use bun_install::{
     CommandLineArguments, Dependency, LogLevel, PackageManager, PackageNameHash, Subcommand,
 };
 use bun_parsers::json as bun_json;
 use bun_url::URL;
+use bun_zlib::deflate::Container;
+use bun_zlib::one_shot::{Level, compress_to_vec};
 
 use crate::cli::Command;
 use crate::cli::install_command::InstallCommand;
@@ -256,7 +257,7 @@ impl AuditCommand {
 
         let root_package_json_path = pm.root_package_json_path;
         if let Err(e) = install_with_manager(pm, &mut *ctx, root_package_json_path, original_cwd) {
-            InstallCommand::handle_error(crate::Error::from(e))?;
+            InstallCommand::handle_error(ctx.log, crate::Error::from(e))?;
             Global::exit(1);
         }
 
@@ -306,9 +307,10 @@ fn build_dependency_tree(
 
             let resolved_name = pkg_names[resolved_pkg_id as usize].slice(buf);
 
-            // `StringHashMap::get_or_put` always boxes the key on miss.
-            let result = dependency_tree.get_or_put(resolved_name)?;
-            result.value_ptr.push(Box::<[u8]>::from(package_name));
+            dependency_tree
+                .entry_ref(resolved_name)
+                .or_default()
+                .push(Box::<[u8]>::from(package_name));
         }
     }
 
@@ -451,10 +453,13 @@ fn collect_packages_for_audit(
     let mut ver_scratch: Vec<u8> = Vec::new();
 
     for (idx, (name, res)) in pkg_names.iter().zip(pkg_resolutions.iter()).enumerate() {
-        if idx as u32 == root_id
-            || res.tag != ResolutionTag::Npm
-            || (wanted_packages.as_ref()).is_some_and(|wanted| !wanted.is_set(idx))
-        {
+        if idx as u32 == root_id {
+            continue;
+        }
+        let ResolutionKind::Npm(npm) = res.kind() else {
+            continue;
+        };
+        if (wanted_packages.as_ref()).is_some_and(|wanted| !wanted.is_set(idx)) {
             continue;
         }
 
@@ -486,7 +491,7 @@ fn collect_packages_for_audit(
         let found_package = &mut groups[group_idx].1[list_idx];
 
         ver_scratch.clear();
-        write!(&mut ver_scratch, "{}", res.npm().version.fmt(buf)).expect("unreachable");
+        ver_scratch.push_fmt(format_args!("{}", npm.version.fmt(buf)));
 
         let versions = &mut found_package.versions;
         if !versions.iter().any(|existing| **existing == *ver_scratch) {
@@ -516,24 +521,20 @@ fn build_body(packages_list: &[PackageVersions]) -> Box<[u8]> {
         if pkg_idx > 0 {
             body.push(b',');
         }
-        write!(
-            &mut body,
+        body.push_fmt(format_args!(
             "{}",
             bun_core::fmt::format_json_string_utf8(&package.name, Default::default())
-        )
-        .expect("unreachable");
+        ));
         body.push(b':');
         body.push(b'[');
         for (ver_idx, version) in package.versions.iter().enumerate() {
             if ver_idx > 0 {
                 body.push(b',');
             }
-            write!(
-                &mut body,
+            body.push_fmt(format_args!(
                 "{}",
                 bun_core::fmt::format_json_string_utf8(version, Default::default())
-            )
-            .expect("unreachable");
+            ));
         }
         body.push(b']');
     }
@@ -644,7 +645,7 @@ fn send_audit_request(
     body: &[u8],
     echo_json: bool,
 ) -> Result<Result<Box<[u8]>, SkipReason>, bun_alloc::AllocError> {
-    let compressed_body = bun_deflate::compress_to_vec(body, Format::Gzip, Level::DEFAULT)
+    let compressed_body = compress_to_vec(body, Container::Gzip, Level::DEFAULT)
         .map_err(|_| bun_alloc::AllocError)?;
 
     let mut pairs: Vec<(&[u8], &[u8])> = vec![
@@ -900,9 +901,9 @@ fn collect_vulnerabilities(
     }
 
     let source = bun_ast::Source::init_path_string(b"audit-response.json", response_text);
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
 
-    let parsed = match bun_json::ParsedJson::parse_json(&source, &mut log) {
+    let parsed = match bun_json::ParsedJson::parse_json(&source, &log) {
         Ok(e) => e,
         Err(_) => return Ok(Err(SkipReason::NotJson)),
     };
@@ -1019,7 +1020,7 @@ fn print_enhanced_audit_report(
     }
     let total = vulnerabilities.len() as u32;
 
-    index_sort::sort_vec_by(&mut vulnerabilities, |a, b| {
+    index_sort::sort_slice_by(&mut vulnerabilities, |a, b| {
         strings::order(&a.package_name, &b.package_name)
     });
 

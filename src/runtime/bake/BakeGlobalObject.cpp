@@ -247,7 +247,7 @@ extern "C" GlobalObject* BakeCreateProdGlobal()
     vm.heap.acquireAccess();
     JSC::JSLockHolder locker(vm);
     BunVirtualMachine* bunVM = Bun__getVM();
-    WebCore::JSVMClientData::create(&vm, bunVM, /* worker */ nullptr);
+    WebCore::JSVMClientData::create(&vm, bunVM, WorkerKind::None);
 
     JSC::Structure* structure = Bake::GlobalObject::createStructure(vm);
     Bake::GlobalObject* global = Bake::GlobalObject::create(

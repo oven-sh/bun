@@ -33,7 +33,7 @@ const withSteadyCollections = {
 // A debug or ASAN build counts other instructions.
 const isSlowBuild = isDebug || isASAN;
 
-describe.skipIf(isSlowBuild || !!without("a counter of instructions"))("compile/aot/perf/copies-in-cold-code", () => {
+describe.skipIf(isSlowBuild || !!without("instruction counter"))("compile/aot/perf/copies-in-cold-code", () => {
   const folder = String(tempDir("aot-copies-in-cold-code", {}));
   const executable = join(folder, "main");
   const env = { ...bunEnv, ...withSteadyCollections };

@@ -6,7 +6,8 @@ use bun_sys::{Dir, Fd, FdDirExt};
 
 use bun_install::Features;
 use bun_install::bin_real as bin;
-use bun_install::lockfile_real::{Lockfile, package::Package};
+use bun_install::lockfile_real::Lockfile;
+use bun_install::lockfile_real::package::{Package, PackageKind};
 use bun_install::package_manager_real::{
     self as pm, CommandLineArguments, PackageManager, Subcommand, attempt_to_create_package_json,
     options::LogLevel, package_manager_options, setup_global_dir,
@@ -48,9 +49,9 @@ pub(crate) fn init_for_link(
     }
 
     // Print the messages from loading the config files, because nothing below does.
-    if manager.log_mut().has_any() {
-        let _ = manager.log_mut().print(Output::error_writer());
-        manager.log_mut().reset();
+    if manager.log.has_any() {
+        let _ = manager.log.print(Output::error_writer());
+        manager.log.reset();
     }
 
     Ok((manager, original_cwd))
@@ -82,13 +83,14 @@ pub(crate) fn load_package_for_link(
     };
     lockfile.init_empty();
 
-    let log = manager.log_mut();
+    let log = manager.log;
     package.parse::<()>(
         &mut lockfile,
-        manager,
+        manager.parse_context(),
         log,
         &package_json_source,
         &mut (),
+        PackageKind::Folder,
         Features::FOLDER,
     )?;
     let name = lockfile.str(&package.name);
@@ -151,7 +153,7 @@ pub(crate) fn open_global_node_modules(
         Err(e) => {
             if manager.options.log_level != LogLevel::Silent {
                 bun_core::pretty_errorln!(
-                    "<r><red>error:<r> failed to create node_modules in global dir due to error {}",
+                    "<r><red>error:<r> failed to create node_modules in the global directory: {}",
                     BStr::new(e.name()),
                 );
             }
@@ -228,7 +230,7 @@ fn link(ctx: command::Context) -> crate::Result<()> {
         {
             if manager.options.log_level != LogLevel::Silent {
                 bun_core::pretty_errorln!(
-                    "<r><red>error:<r> failed to create scope in global dir due to error {}",
+                    "<r><red>error:<r> failed to create the scope folder in the global directory: {}",
                     e,
                 );
             }
@@ -237,13 +239,12 @@ fn link(ctx: command::Context) -> crate::Result<()> {
 
         #[cfg(windows)]
         {
-            if let Err(e) = bun_sys::sys_uv::symlink_uv(
+            if let Err(e) = bun_sys::windows::create_junction(
                 &bun_paths::Path::from_top_level_dir(),
                 &bun_paths::Path::resolve(&[pm::global_link_dir_path(manager), name]),
-                bun_sys::windows::libuv::UV_FS_SYMLINK_JUNCTION,
             ) {
                 bun_core::pretty_errorln!(
-                    "<r><red>error:<r> failed to create junction to node_modules in global dir due to error {}",
+                    "<r><red>error:<r> failed to create a junction in the global node_modules: {}",
                     e,
                 );
                 Global::crash();
@@ -259,7 +260,7 @@ fn link(ctx: command::Context) -> crate::Result<()> {
             ) {
                 if manager.options.log_level != LogLevel::Silent {
                     bun_core::pretty_errorln!(
-                        "<r><red>error:<r> failed to create symlink to node_modules in global dir due to error {}",
+                        "<r><red>error:<r> failed to create a symlink in the global node_modules: {}",
                         BStr::new(e.name()),
                     );
                 }
@@ -270,7 +271,7 @@ fn link(ctx: command::Context) -> crate::Result<()> {
         if let Some(e) = link_global_bins(manager, &node_modules, &lockfile, &package, false) {
             if manager.options.log_level != LogLevel::Silent {
                 bun_core::pretty_errorln!(
-                    "<r><red>error:<r> failed to link bin due to error {}",
+                    "<r><red>error:<r> failed to link the package's bin: {}",
                     e.name(),
                 );
             }

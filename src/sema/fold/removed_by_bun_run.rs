@@ -21,11 +21,19 @@ enum Rule {
     UndecidedTest,
 }
 
+/// Whose removal of unused code is asked about.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Remover {
+    #[default]
+    BunRun,
+    Build,
+}
+
 #[derive(Default)]
 struct Removal {
     parts: Vec<(TreeNode, Rule)>,
     depends_on_module_format: bool,
-    is_of_build: bool,
+    remover: Remover,
 }
 
 impl Folder<'_, '_> {
@@ -98,7 +106,7 @@ impl Folder<'_, '_> {
             return answer;
         }
         let mut removal = Removal {
-            is_of_build: true,
+            remover: Remover::Build,
             ..Default::default()
         };
         (removal.parts).push((TreeNode::Expr(e), Rule::UnusedValue));
@@ -166,7 +174,7 @@ impl Folder<'_, '_> {
     }
 
     fn push_parts_of_unused_value(&self, e: ExprId, rule: Rule, removal: &mut Removal) -> bool {
-        if removal.is_of_build && matches!(rule, Rule::UnusedValue) {
+        if removal.remover == Remover::Build && matches!(rule, Rule::UnusedValue) {
             let asked = (e, self.assumes_minify_syntax.get());
             if let Some(&answer) = self.unused_values_asked_of_build.borrow().get(&asked) {
                 return answer;
@@ -283,7 +291,7 @@ impl Folder<'_, '_> {
                     _ => None,
                 };
                 let has_items = |array: ExprId| matches!(hir[array].kind, ExprKind::Array(items) if !items.is_empty());
-                let inlines_arrays = (!removal.is_of_build || self.minifies_syntax())
+                let inlines_arrays = (removal.remover == Remover::BunRun || self.minifies_syntax())
                     && hir.ids(items).filter_map(spread_array).any(has_items);
                 parts.extend(hir.ids(items).map(|item| {
                     let part = spread_array(item).filter(|_| inlines_arrays);
@@ -301,7 +309,8 @@ impl Folder<'_, '_> {
             }
             ExprKind::Dot { .. } => self.is_listed_read(e),
             ExprKind::New(call)
-                if !hir[call].is_pure && (!removal.is_of_build || self.minifies_syntax()) =>
+                if !hir[call].is_pure
+                    && (removal.remover == Remover::BunRun || self.minifies_syntax()) =>
             {
                 match self.find_known_construction(hir[call]) {
                     Some(KnownConstruction::EmptyObject) => {}

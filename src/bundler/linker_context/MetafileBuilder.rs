@@ -44,7 +44,9 @@ use bun_ast::ExportsKind;
 use bun_ast::ImportKind;
 use bun_ast::ImportRecordFlags;
 
-use crate::chunk::{Content as ChunkContent, ReferencePathStyle, SourceMapShiftTracking};
+use crate::chunk::{
+    ChunkOutput, Content as ChunkContent, ReferencePathStyle, SourceMapShiftTracking,
+};
 use crate::options::Loader;
 use crate::{Chunk, Index, LinkerContext};
 
@@ -243,6 +245,18 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
         }
     }
 
+    // A file that is bundled for the server and for a page has a source for each, and one entry in "inputs".
+    let mut sources_of_path: StringHashMap<Vec<u32>> = StringHashMap::default();
+    for (i, source) in sources.iter().enumerate() {
+        if i != Index::RUNTIME.get() as usize
+            && seen_sources.is_set(i)
+            && !source.path.text.is_empty()
+        {
+            let same_path = sources_of_path.get_or_put(source.path.pretty)?.value_ptr;
+            same_path.push(i as u32);
+        }
+    }
+
     // Write inputs
     let mut source_index: u32 = 0;
     while (source_index as usize) < sources.len() {
@@ -269,6 +283,10 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
         if path.is_empty() {
             continue;
         }
+        let same_path = sources_of_path.get(path).map_or(&[][..], Vec::as_slice);
+        if same_path.first() != Some(&source_index) {
+            continue;
+        }
 
         if !first_input {
             j.push_static(b",");
@@ -287,26 +305,27 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
         }
         {
             let mut buf: Vec<u8> = Vec::new();
-            write!(buf, ": {{\n      \"bytes\": {}", source.contents.len())?;
+            let bytes = same_path
+                .iter()
+                .map(|&i| sources[i as usize].contents.len());
+            write!(buf, ": {{\n      \"bytes\": {}", bytes.max().unwrap_or(0))?;
             j.push_owned(buf.into_boxed_slice());
         }
 
         // Write imports
         j.push_static(b",\n      \"imports\": [");
-        if (source_index as usize) < import_records_list.len() {
-            let import_records = &import_records_list[source_index as usize];
-            let mut first_import = true;
+        let mut written: Vec<Vec<u8>> = Vec::new();
+        for &same in same_path {
+            let Some(import_records) = import_records_list.get(same as usize) else {
+                continue;
+            };
+            let written_before = written.len();
             for record in import_records.as_slice() {
                 if record.kind == ImportKind::Internal {
                     continue;
                 }
 
-                if !first_import {
-                    j.push_static(b",");
-                }
-                first_import = false;
-
-                j.push_static(b"\n        {\n          \"path\": ");
+                let mut import = b"\n        {\n          \"path\": ".to_vec();
                 // Bundled imports use the target source's pretty path (same string as the
                 // "inputs" key). `record.path.text` is unreliable here: dedup can set
                 // `source_index` without rewriting the path. Externals/chunk refs fall through.
@@ -324,29 +343,15 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
                     }
                     record.path.text
                 };
-                {
-                    let mut buf: Vec<u8> = Vec::new();
-                    write!(
-                        buf,
-                        "{}",
-                        bfmt::format_json_string_utf8(import_path, Default::default())
-                    )?;
-                    j.push_owned(buf.into_boxed_slice());
-                }
-                j.push_static(b",\n          \"kind\": \"");
-                j.push_static(record.kind.label());
-                j.push_static(b"\"");
+                write_json_string(&mut import, import_path)?;
+                import.extend_from_slice(b",\n          \"kind\": \"");
+                import.extend_from_slice(record.kind.label());
+                import.extend_from_slice(b"\"");
 
                 // Add "original" field if different from path
                 if !record.original_path.is_empty() && record.original_path != import_path {
-                    j.push_static(b",\n          \"original\": ");
-                    let mut buf: Vec<u8> = Vec::new();
-                    write!(
-                        buf,
-                        "{}",
-                        bfmt::format_json_string_utf8(record.original_path, Default::default())
-                    )?;
-                    j.push_owned(buf.into_boxed_slice());
+                    import.extend_from_slice(b",\n          \"original\": ");
+                    write_json_string(&mut import, record.original_path)?;
                 }
 
                 if record.flags.contains(ImportRecordFlags::IMPORTS_CHUNK)
@@ -354,10 +359,8 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
                     && let Some(entry_source) = sources.get(entry_point as usize)
                     && !entry_source.path.pretty.is_empty()
                 {
-                    j.push_static(b",\n          \"entryPoint\": ");
-                    let mut buf: Vec<u8> = Vec::new();
-                    write_json_string(&mut buf, entry_source.path.pretty)?;
-                    j.push_owned(buf.into_boxed_slice());
+                    import.extend_from_slice(b",\n          \"entryPoint\": ");
+                    write_json_string(&mut import, entry_source.path.pretty)?;
                 }
 
                 // Add "external": true for external imports
@@ -366,7 +369,7 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
                     .contains(ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS)
                     || !record.source_index.is_valid()
                 {
-                    j.push_static(b",\n          \"external\": true");
+                    import.extend_from_slice(b",\n          \"external\": true");
                 }
 
                 // Add "with" for import attributes (json, toml, text loaders)
@@ -381,14 +384,24 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
                         _ => None,
                     };
                     if let Some(wt) = with_type {
-                        j.push_static(b",\n          \"with\": { \"type\": \"");
-                        j.push_static(wt);
-                        j.push_static(b"\" }");
+                        import.extend_from_slice(b",\n          \"with\": { \"type\": \"");
+                        import.extend_from_slice(wt);
+                        import.extend_from_slice(b"\" }");
                     }
                 }
 
-                j.push_static(b"\n        }");
+                import.extend_from_slice(b"\n        }");
+                // The other sources of the path have most imports in common with the first.
+                if !written[..written_before].contains(&import) {
+                    written.push(import);
+                }
             }
+        }
+        for (i, import) in written.into_iter().enumerate() {
+            if i > 0 {
+                j.push_static(b",");
+            }
+            j.push_owned(import.into_boxed_slice());
         }
         j.push_static(b"\n      ]");
 
@@ -446,17 +459,16 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
     }
 
     // Break output into pieces and resolve chunk references to final paths
-    let alloc = c.arena();
-    let mut intermediate = c.break_output_into_pieces(
-        alloc,
-        &mut j,
-        u32::try_from(chunks.len()).expect("int cast"),
-    )?;
+    let mut output = ChunkOutput {
+        intermediate_output: c
+            .break_output_into_pieces(j, u32::try_from(chunks.len()).expect("int cast"))?,
+        ..Default::default()
+    };
 
     // Get final output with all chunk references resolved.
     // `code()` takes the dummy chunk and the full slice as `&`, so pass
     // `&chunks[0]` directly — overlapping shared borrows are fine.
-    let code_result = intermediate.code(
+    let code_result = output.code(
         None,
         c.bundle,
         &c.graph,
@@ -855,12 +867,7 @@ pub fn generate_markdown(metafile_json: &[u8]) -> crate::Result<Box<[u8]>> {
                         if let Some(bio) = mi_obj.get(b"bytesInOutput") {
                             if let JsonValue::Integer(bio_int) = bio {
                                 let bytes_val: u64 = u64::try_from(*bio_int).expect("int cast");
-                                let gop = bytes_in_output.get_or_put(module_path)?;
-                                if gop.found_existing {
-                                    *gop.value_ptr += bytes_val;
-                                } else {
-                                    *gop.value_ptr = bytes_val;
-                                }
+                                *bytes_in_output.entry_ref(module_path).or_default() += bytes_val;
                             }
                         }
                     }
@@ -961,11 +968,7 @@ pub fn generate_markdown(metafile_json: &[u8]) -> crate::Result<Box<[u8]>> {
                                 }
 
                                 if let Some(key) = matched_key {
-                                    let gop = imported_by.get_or_put(key)?;
-                                    if !gop.found_existing {
-                                        *gop.value_ptr = Vec::new();
-                                    }
-                                    gop.value_ptr.push(path);
+                                    imported_by.entry_ref(key).or_default().push(path);
                                 }
                             }
                         }

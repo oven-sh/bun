@@ -110,14 +110,8 @@ pub(crate) fn write_ts_union_type_in<'a>(
         return;
     }
     if union_breaks_one_per_line(f) {
-        return write_union_one_per_line(
-            ty,
-            types,
-            parent,
-            prints_own_comments,
-            own_trailing_comments,
-            f,
-        );
+        write_union_one_per_line(ty, types, parent, prints_own_comments, f);
+        return write!(f, own_trailing_comments);
     }
 
     let members = UnionMembers {
@@ -246,7 +240,6 @@ fn write_union_one_per_line<'a>(
     types: List<'a, TypeNode<'a>>,
     parent: AstNodes<'a>,
     prints_own_comments: bool,
-    own_trailing_comments: Option<FormatTrailingComments<'a>>,
     f: &mut Formatter<'a>,
 ) {
     let needs_parentheses = needs_parentheses(ty, f);
@@ -357,7 +350,6 @@ fn write_union_one_per_line<'a>(
         true => write!(f, group(&indent(&inner))),
         false => write!(f, group(&inner)),
     }
-    write!(f, own_trailing_comments);
 }
 
 fn is_jsdoc(comment: Comment<'_>) -> bool {

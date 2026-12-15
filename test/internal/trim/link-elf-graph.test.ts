@@ -1,5 +1,5 @@
 import { expect, setDefaultTimeout, test } from "bun:test";
-import { isMusl, tempDir } from "harness";
+import { isCI, isMusl, tempDir } from "harness";
 import { closeSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ArchiveCache } from "../../../scripts/build/trim/archive.ts";
@@ -22,7 +22,8 @@ import {
 } from "./link-elf-support.ts";
 import { entryCalling, mixingFunction, run, skipNotice, start } from "./toy-program.ts";
 
-setDefaultTimeout(60_000);
+// CI has a limit of its own.
+if (!isCI) setDefaultTimeout(60_000);
 
 const testFile = "link-elf-graph.test.ts";
 if (!canLink) skipNotice(testFile, linkSkipReason);

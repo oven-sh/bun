@@ -1,10 +1,11 @@
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { binaryExpectations, strippedExpectations } from "../../scripts/build/binary-expectations.ts";
 import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../scripts/build/config.ts";
-import { mimalloc } from "../../scripts/build/deps/mimalloc.ts";
+import { boringssl } from "../../scripts/build/deps/boringssl.ts";
 import { webkit } from "../../scripts/build/deps/webkit.ts";
 import { fetchCliPath } from "../../scripts/build/fetch-cli.ts";
 import {
@@ -80,9 +81,6 @@ function everyFlagOf(cfg: Config) {
     dependencyCxx: dependencies.cxxflags,
     link: own.ldflags,
     rust: cargoBuildInvocation(cfg).env.CARGO_ENCODED_RUSTFLAGS.split("\x1f"),
-    allocator: Object.entries((mimalloc.build(cfg) as DirectBuild).defines ?? {}).map(
-      ([name, value]) => name + "=" + value,
-    ),
   };
 }
 
@@ -102,25 +100,16 @@ const compilerFlags = [
   "-DBUN_HARDENED=1",
   "-DENABLE_AOT_POSITION_INDEPENDENT_IMAGE=1",
 ];
-const namesAllocatorReads = (cfg: Config) =>
-  everyFlagOf(cfg)
-    .allocator.find(define => define.startsWith("MI_GETENV_ALLOWED="))
-    ?.slice("MI_GETENV_ALLOWED=".length)
-    .split(",");
 // Written out a second time on purpose: a name that prints, writes a file or changes what is checked does not get in by one edit.
 const namesOfSizesAndPace = [
   "mimalloc_allow_thp",
   "mimalloc_arena_eager_commit",
   "mimalloc_arena_purge_mult",
   "mimalloc_arena_reserve",
-  "mimalloc_generic_collect",
   "mimalloc_minimal_purge_size",
-  "mimalloc_page_full_retain",
   "mimalloc_purge_decommits",
   "mimalloc_purge_delay",
   "mimalloc_purge_holes",
-  "mimalloc_purge_holes_eager_zero",
-  "mimalloc_purge_holes_full_every",
   "mimalloc_purge_holes_large_floor",
   "mimalloc_purge_holes_large_floor_epochs",
   "mimalloc_purge_holes_min_interval",
@@ -135,6 +124,8 @@ const rustFlags = [
   "-Zub-checks=yes",
 ];
 const linkFlags = ["-pie", "-Wl,-z,now", "-Wl,-z,relro", "-Wl,-z,separate-code", "-Wl,-z,noexecstack"];
+const flagsOfBoringSSL = (cfg: Config) => (boringssl.build(cfg) as DirectBuild).cflags;
+const recordBufferMalloc = "-DBORINGSSL_RECORD_BUFFER_MALLOC=Bun__allocateBytes";
 
 test("--hardened=on gives every C and C++ source, every crate and the link its mitigations", () => {
   using dir = tempDir("build-hardened-flags", {});
@@ -148,8 +139,12 @@ test("--hardened=on gives every C and C++ source, every crate and the link its m
   }
   expect(flags.rust).toEqual(expect.arrayContaining(rustFlags));
   expect(flags.link).toEqual(expect.arrayContaining(linkFlags));
-  expect(flags.allocator).toContain("MI_SECURE=1");
-  expect(namesAllocatorReads(cfg)).toEqual(namesOfSizesAndPace);
+});
+
+test("the allocator reads only sizes and pace from a locked environment", async () => {
+  const source = await Bun.file(new URL("../../src/malloc/options.rs", import.meta.url)).text();
+  const [, table] = /const ALLOWED_IN_LOCKED_ENVIRONMENT: [^=]*= &\[([^\]]*)\]/.exec(source)!;
+  expect(table.match(/\w+/g)).toEqual(namesOfSizesAndPace as RegExpMatchArray);
 });
 
 test("a build without --hardened has none of them", () => {
@@ -158,9 +153,44 @@ test("a build without --hardened has none of them", () => {
   const flags = everyFlagOf(cfg);
   expect(computeHardeningFlags(cfg)).toEqual([]);
   const all = Object.values(flags).flat();
-  for (const flag of [...compilerFlags, ...rustFlags, ...linkFlags, "MI_SECURE=1"]) expect(all).not.toContain(flag);
+  for (const flag of [...compilerFlags, ...rustFlags, ...linkFlags]) expect(all).not.toContain(flag);
   expect(flags.c).toContain("-fno-stack-protector");
-  expect(namesAllocatorReads(cfg)).toBeUndefined();
+});
+
+test("the file that --hardened-malloc=on makes is checked for a message that only each part of its allocator has", () => {
+  using dir = tempDir("build-hardened-flags-strings", {});
+  const cfg = linuxConfig({ hardenedMalloc: true }, String(dir));
+  const [ofAllocator, ofWebKit, ofRust, ...more] = binaryExpectations(cfg).requiredStrings!;
+  expect({ ofWebKit, more }).toEqual({ ofWebKit: "error: no memory for the heaps of WebKit's allocator", more: [] });
+  const sourceOf = (file: string) => readFileSync(join(import.meta.dir, "../../src", file), "utf8");
+  expect(sourceOf("malloc/domain.rs")).toContain(`"${ofAllocator} {domain} is full"`);
+  expect(sourceOf("global_allocator/sorted.rs")).toContain(`exit_with(b"${ofRust}`);
+  expect(strippedExpectations(cfg)!.requiredStrings).toEqual([ofAllocator, ofWebKit, ofRust]);
+  // The address sanitizer has its own allocator.
+  expect(binaryExpectations(linuxConfig({ hardenedMalloc: true, asan: true }, String(dir))).requiredStrings).toEqual(
+    [],
+  );
+  expect(binaryExpectations(linuxConfig({}, String(dir))).requiredStrings).toEqual([]);
+});
+
+test("only --hardened-malloc=on keeps kinds of memory apart, in every part at once", () => {
+  using dir = tempDir("build-hardened-flags-domains", {});
+  for (const hardened of [true, false]) {
+    const on = linuxConfig({ hardened, hardenedMalloc: true }, String(dir));
+    const flags = everyFlagOf(on);
+    expect(flags.cxx).toContain("-DBUN_HARDENED_MALLOC=1");
+    expect(flags.c).toContain("-DBUN_HARDENED_MALLOC=1");
+    expect(flags.rust).toContain("--cfg=bun_hardened_malloc");
+    expect(flagsOfBoringSSL(on)).toContain(recordBufferMalloc);
+
+    const off = linuxConfig({ hardened }, String(dir));
+    const all = Object.values(everyFlagOf(off)).flat();
+    for (const flag of ["-DBUN_HARDENED_MALLOC=1", "--cfg=bun_hardened_malloc"]) expect(all).not.toContain(flag);
+    expect(flagsOfBoringSSL(off)).not.toContain(recordBufferMalloc);
+  }
+  expect(() => linuxConfig({ abi: "musl", hardenedMalloc: true }, String(dir))).toThrow(
+    "hardenedMalloc=true requires os=linux and abi=gnu",
+  );
 });
 
 test("only --require-mdwe=off lets a hardened build's executables start on a kernel without PR_SET_MDWE", () => {
@@ -177,15 +207,12 @@ test("only --lock-environment=off lets tests steer a hardened build by the envir
   const locked = linuxConfig({ hardened: true }, String(dir));
   expect(everyFlagOf(locked).rust).toContain("--cfg=bun_locked_environment");
   expect(everyFlagOf(locked).cxx).toContain("-DBUN_LOCKED_ENVIRONMENT=1");
-  // What the first compiles calls a function of each of the other two.
-  expect(namesAllocatorReads(locked)).toEqual(namesOfSizesAndPace);
   for (const cfg of [
     linuxConfig({ hardened: true, lockEnvironment: false }, String(dir)),
     linuxConfig({}, String(dir)),
   ]) {
     expect(everyFlagOf(cfg).rust).not.toContain("--cfg=bun_locked_environment");
     expect(everyFlagOf(cfg).cxx).not.toContain("-DBUN_LOCKED_ENVIRONMENT=1");
-    expect(namesAllocatorReads(cfg)).toBeUndefined();
   }
   expect(() => linuxConfig({ lockEnvironment: true }, String(dir))).toThrow(
     "lockEnvironment=true requires hardened=true",
@@ -241,9 +268,8 @@ test("a hardened build fails by a sentence where the prebuilt WebKit was compile
   const asked = (partial: PartialConfig) =>
     webkit.provides(linuxConfig({ webkit: "prebuilt", ...partial }, String(dir))).requireDefined;
   const symbols = ["JSC__AOT__mapsGuardedPages", "JSC__AOT__startsOnlyWhereItsFileCanBeRead"];
-  expect(asked({ hardened: true, aot: true })).toEqual({ lib: "lib/libJavaScriptCore.a", symbols });
-  expect(asked({ hardened: true, aot: false, lto: true })).toBeUndefined();
-  expect(asked({ aot: true })).toBeUndefined();
+  expect(asked({ hardened: true })).toEqual({ lib: "lib/libJavaScriptCore.a", symbols });
+  expect(asked({})).toBeUndefined();
 
   async function check(lib: string) {
     const stamp = join(String(dir), lib + ".stamp");
@@ -307,7 +333,7 @@ test("--hardened=on strips with llvm-strip, which keeps PT_GNU_RELRO, or not at 
   expect(linuxConfig({}, String(dir), mockToolchain({ llvmStrip: undefined })).strip).toEndWith("strip");
 });
 
-test("the kernels of zstd, which never call back into JavaScript, keep their arrays on a second stack", () => {
+test("the kernels of Brotli, DEFLATE and zstd, which never call back into JavaScript, keep their arrays on a second stack", () => {
   using dir = tempDir("build-hardened-flags-safe-stack", {});
   const on = linuxConfig({ hardened: true }, String(dir));
   const off = linuxConfig({}, String(dir));
@@ -317,7 +343,14 @@ test("the kernels of zstd, which never call back into JavaScript, keep their arr
       fileOverrides.map(it => it.file).filter(file => extraFlagsFor(cfg, file).includes("-fsanitize=safe-stack")),
     ),
   ];
-  expect(filesWithIt(on)).toEqual(["src/jsc/bindings/highway_zstd.cpp"]);
+  expect(filesWithIt(on)).toEqual([
+    "src/jsc/bindings/highway_brotli_quick.cpp",
+    "src/jsc/bindings/highway_inflate.cpp",
+    "src/jsc/bindings/highway_deflate.cpp",
+    "src/jsc/bindings/highway_zstd_stages.cpp",
+    "src/jsc/bindings/highway_zstd.cpp",
+    "src/jsc/bindings/highway_zstd_ladder.cpp",
+  ]);
   expect(filesWithIt({ ...on, debug: true })).toEqual(filesWithIt(on));
   expect(filesWithIt(off)).toEqual([]);
   expect(filesWithIt(withAddressSanitizer)).toEqual([]);

@@ -33,14 +33,14 @@ struct ColorBox {
 }
 
 impl ColorBox {
-    fn widest_channel(self) -> u8 {
-        let mut best: u8 = 0;
+    fn widest_channel(self) -> usize {
+        let mut best: usize = 0;
         let mut span: i32 = -1;
         for c in 0..4usize {
             let s: i32 = i32::from(self.max[c]) - i32::from(self.min[c]);
             if s > span {
                 span = s;
-                best = u8::try_from(c).expect("int cast");
+                best = c;
             }
         }
         best
@@ -97,7 +97,7 @@ pub(crate) fn quantize(
         let mut best: i32 = -1;
         for (i, b) in boxes.iter().enumerate() {
             let c = b.widest_channel();
-            let s: i32 = i32::from(b.max[c as usize]) - i32::from(b.min[c as usize]);
+            let s: i32 = i32::from(b.max[c]) - i32::from(b.min[c]);
             if s > best {
                 best = s;
                 pick = i;
@@ -116,7 +116,7 @@ pub(crate) fn quantize(
         let slice = &mut order[b.lo as usize..b.hi as usize];
         // u32 ×4 overflows past ~1.07B pixels (allowed when the user raises
         // `maxPixels`); the other order-index sites already widen first.
-        slice.sort_unstable_by_key(|&p| rgba[p as usize * 4 + ch as usize]);
+        slice.sort_unstable_by_key(|&p| rgba[p as usize * 4 + ch]);
         let mid = b.lo + (b.hi - b.lo) / 2;
         boxes[pick] = shrink(rgba, &order, b.lo, mid);
         boxes.push(shrink(rgba, &order, mid, b.hi));
@@ -194,11 +194,12 @@ fn map_floyd_steinberg(
     let mut y: u32 = 0;
     while y < h {
         let ltr = (y & 1) == 0;
-        let step: i64 = if ltr { 1 } else { -1 };
-        let mut x: i64 = if ltr { 0 } else { i64::from(w) - 1 };
-        while x >= 0 && x < i64::from(w) {
-            let px: usize = y as usize * w as usize + usize::try_from(x).expect("int cast");
-            let off: usize = usize::try_from(x).expect("int cast") * 4;
+        for visited in 0..w {
+            let x = if ltr { visited } else { w - 1 - visited };
+            let px: usize = y as usize * w as usize + x as usize;
+            let off: usize = x as usize * 4;
+            let (left, right) = (off.checked_sub(4), Some(off + 4).filter(|&it| it < stride));
+            let (ahead, behind) = if ltr { (right, left) } else { (left, right) };
 
             // Candidate colour = source + accumulated error (clamped for the
             // search; the *unclamped* error is what propagates so rounding
@@ -213,23 +214,16 @@ fn map_floyd_steinberg(
 
             for c in 0..4usize {
                 let err: i32 = cand[c] - i32::from(palette[idx as usize * 4 + c]);
-                // Push to the four neighbours. `dir` is +1 for L→R, −1 for R→L.
-                let dir = step;
-                let xr = x + dir;
-                let xl = x - dir;
-                if xr >= 0 && xr < i64::from(w) {
-                    cur[usize::try_from(xr).expect("int cast") * 4 + c] += (err * 7) >> 4;
+                // Push to the four neighbours.
+                if let Some(ahead) = ahead {
+                    cur[ahead + c] += (err * 7) >> 4;
+                    nxt[ahead + c] += err >> 4;
                 }
-                if xl >= 0 && xl < i64::from(w) {
-                    nxt[usize::try_from(xl).expect("int cast") * 4 + c] += (err * 3) >> 4;
+                if let Some(behind) = behind {
+                    nxt[behind + c] += (err * 3) >> 4;
                 }
                 nxt[off + c] += (err * 5) >> 4;
-                if xr >= 0 && xr < i64::from(w) {
-                    nxt[usize::try_from(xr).expect("int cast") * 4 + c] += err >> 4;
-                }
             }
-
-            x += step;
         }
         // Slide: next row's error becomes current; clear next.
         core::mem::swap(&mut cur, &mut nxt);

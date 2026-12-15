@@ -221,6 +221,9 @@ pub struct New {
     pub can_be_unwrapped_if_unused: CallUnwrap,
 
     pub close_parens_loc: crate::Loc,
+
+    /// `return new Error()` is not a tail call. `return Error()` is one, and it drops the frame of the function.
+    pub is_in_tail_position: bool,
 }
 impl Default for New {
     fn default() -> Self {
@@ -229,6 +232,7 @@ impl Default for New {
             args: bun_alloc::AstAlloc::vec(),
             can_be_unwrapped_if_unused: CallUnwrap::Never,
             close_parens_loc: crate::Loc::EMPTY,
+            is_in_tail_position: false,
         }
     }
 }
@@ -842,7 +846,7 @@ impl BigInt {
     /// one character is a radix literal.
     #[inline]
     pub(crate) fn has_radix(v: &[u8]) -> bool {
-        v.len() >= 2 && v[0] == b'0'
+        matches!(v, [b'0', _, ..])
     }
 
     /// `Some(equal)` when the comparison is decidable from the source text, or
@@ -953,29 +957,20 @@ const _: () = assert!(core::mem::offset_of!(PropertyJSON, value) == 16);
 
 /// Where a [`JsonTape`]'s buffers (and, in arena mode, the tape itself) live.
 #[derive(Clone, Copy)]
-pub enum TapeAlloc {
+pub enum TapeAlloc<'a> {
     Global,
-    Arena(core::ptr::NonNull<Bump>),
+    Arena(&'a Bump),
 }
 
-// SAFETY: an arena tape is built and read on the thread that owns the arena.
-unsafe impl Send for TapeAlloc {}
-// SAFETY: see the `Send` impl.
-unsafe impl Sync for TapeAlloc {}
-
 // SAFETY: both arms forward to allocators that uphold the `Allocator` contract.
-unsafe impl core::alloc::Allocator for TapeAlloc {
+unsafe impl core::alloc::Allocator for TapeAlloc<'_> {
     fn allocate(
         &self,
         layout: core::alloc::Layout,
     ) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
         match self {
             TapeAlloc::Global => core::alloc::Allocator::allocate(&std::alloc::Global, layout),
-            TapeAlloc::Arena(a) => {
-                // SAFETY: the arena outlives the tape (the type's contract).
-                let arena: &Bump = unsafe { a.as_ref() };
-                core::alloc::Allocator::allocate(&arena, layout)
-            }
+            TapeAlloc::Arena(arena) => core::alloc::Allocator::allocate(arena, layout),
         }
     }
 
@@ -985,12 +980,10 @@ unsafe impl core::alloc::Allocator for TapeAlloc {
             TapeAlloc::Global => unsafe {
                 core::alloc::Allocator::deallocate(&std::alloc::Global, ptr, layout)
             },
-            TapeAlloc::Arena(a) => {
-                // SAFETY: the arena outlives the tape (the type's contract).
-                let arena: &Bump = unsafe { a.as_ref() };
-                // SAFETY: forwarding the caller's contract to the arena.
-                unsafe { core::alloc::Allocator::deallocate(&arena, ptr, layout) }
-            }
+            // SAFETY: forwarding the caller's contract to the arena.
+            TapeAlloc::Arena(arena) => unsafe {
+                core::alloc::Allocator::deallocate(arena, ptr, layout)
+            },
         }
     }
 }
@@ -1007,23 +1000,23 @@ pub enum StrEncoding {
 }
 
 /// Everything one parsed JSON document allocates that does not borrow the source.
-pub struct JsonTape {
-    props: Vec<PropertyJSON, TapeAlloc>,
-    items: Vec<JsonValue, TapeAlloc>,
-    prop_value_locs: Vec<crate::Loc, TapeAlloc>,
-    item_locs: Vec<crate::Loc, TapeAlloc>,
-    str_chunks: Vec<Vec<u8, TapeAlloc>, TapeAlloc>,
+pub struct JsonTape<'a> {
+    props: Vec<PropertyJSON, TapeAlloc<'a>>,
+    items: Vec<JsonValue, TapeAlloc<'a>>,
+    prop_value_locs: Vec<crate::Loc, TapeAlloc<'a>>,
+    item_locs: Vec<crate::Loc, TapeAlloc<'a>>,
+    str_chunks: Vec<Vec<u8, TapeAlloc<'a>>, TapeAlloc<'a>>,
     pub encoding: StrEncoding,
 }
 
-impl JsonTape {
+impl<'a> JsonTape<'a> {
     const STR_CHUNK: usize = 4096;
 
-    pub fn empty() -> JsonTape {
+    pub fn empty() -> Self {
         Self::empty_in(TapeAlloc::Global)
     }
 
-    pub fn empty_in(alloc: TapeAlloc) -> JsonTape {
+    pub fn empty_in(alloc: TapeAlloc<'a>) -> Self {
         JsonTape {
             props: Vec::new_in(alloc),
             items: Vec::new_in(alloc),
@@ -1051,12 +1044,12 @@ impl JsonTape {
     /// Build the pointer with this rather than a bare `NonNull::from`, so the
     /// borrow it is derived from cannot silently be the wrong one.
     #[inline]
-    pub fn root_ptr(&mut self) -> core::ptr::NonNull<JsonTape> {
+    pub fn root_ptr(&mut self) -> core::ptr::NonNull<Self> {
         core::ptr::NonNull::from(self)
     }
 
     #[inline]
-    fn alloc(&self) -> TapeAlloc {
+    fn alloc(&self) -> TapeAlloc<'a> {
         *self.props.allocator()
     }
 
@@ -1076,6 +1069,23 @@ impl JsonTape {
         (first, rows.len() as u32)
     }
 
+    /// Each value is located at its key.
+    #[inline]
+    pub fn append_props_at_keys(&mut self, rows: &[PropertyJSON]) -> (u32, u32) {
+        let first = self.props.len() as u32;
+        self.props.extend_from_slice(rows);
+        (self.prop_value_locs).extend(rows.iter().map(|row| row.key_loc));
+        (first, rows.len() as u32)
+    }
+
+    #[inline]
+    pub fn append_located_items(&mut self, rows: &[(JsonValue, crate::Loc)]) -> (u32, u32) {
+        let first = self.items.len() as u32;
+        self.items.extend(rows.iter().map(|row| row.0));
+        self.item_locs.extend(rows.iter().map(|row| row.1));
+        (first, rows.len() as u32)
+    }
+
     /// Copy decoded string bytes into the tape; chunks grow only within capacity and so never move.
     pub fn alloc_str(&mut self, bytes: &[u8]) -> Str {
         self.alloc_str_join(bytes, b"")
@@ -1090,7 +1100,7 @@ impl JsonTape {
             .is_some_and(|c| c.capacity() - c.len() >= len);
         if !fits {
             let cap = len.max(Self::STR_CHUNK);
-            let chunk: Vec<u8, TapeAlloc> = Vec::with_capacity_in(cap, self.alloc());
+            let chunk = Vec::with_capacity_in(cap, self.alloc());
             self.str_chunks.push(chunk);
         }
         let chunk = self.str_chunks.last_mut().expect("chunk pushed above");
@@ -1142,7 +1152,7 @@ impl JsonTape {
 /// `Data::EObjectJSON`: a `(first, count)` span of the document's property-row tape.
 #[repr(C)]
 pub struct ObjectJSON {
-    tape: core::ptr::NonNull<JsonTape>,
+    tape: core::ptr::NonNull<JsonTape<'static>>,
     first: u32,
     count: u32,
     pub close_brace_loc: crate::Loc,
@@ -1169,16 +1179,17 @@ impl ObjectJSON {
     /// (sibling properties, the enclosing object, later strings), and each of
     /// those writes would invalidate a reborrow-derived pointer, making every
     /// later [`properties`](Self::properties) read UB.
+    /// The tape's arena must not move while the node is read.
     #[inline]
     pub unsafe fn new(
-        tape: core::ptr::NonNull<JsonTape>,
+        tape: core::ptr::NonNull<JsonTape<'_>>,
         first: u32,
         count: u32,
         is_single_line: bool,
         close_brace_loc: crate::Loc,
     ) -> Self {
         ObjectJSON {
-            tape,
+            tape: tape.cast(),
             first,
             count,
             close_brace_loc,
@@ -1188,7 +1199,7 @@ impl ObjectJSON {
 
     /// The tape this node's rows live on.
     #[inline]
-    pub fn tape(&self) -> &JsonTape {
+    pub fn tape(&self) -> &JsonTape<'_> {
         // SAFETY: per the constructor's contract the tape outlives this node.
         unsafe { self.tape.as_ref() }
     }
@@ -1231,7 +1242,7 @@ impl ObjectJSON {
 /// `Data::EArrayJSON`: a `(first, count)` span of the document's item tape.
 #[repr(C)]
 pub struct ArrayJSON {
-    tape: core::ptr::NonNull<JsonTape>,
+    tape: core::ptr::NonNull<JsonTape<'static>>,
     first: u32,
     count: u32,
     pub close_bracket_loc: crate::Loc,
@@ -1250,14 +1261,14 @@ impl ArrayJSON {
     /// Same provenance contract as [`ObjectJSON::new`].
     #[inline]
     pub unsafe fn new(
-        tape: core::ptr::NonNull<JsonTape>,
+        tape: core::ptr::NonNull<JsonTape<'_>>,
         first: u32,
         count: u32,
         is_single_line: bool,
         close_bracket_loc: crate::Loc,
     ) -> Self {
         ArrayJSON {
-            tape,
+            tape: tape.cast(),
             first,
             count,
             close_bracket_loc,
@@ -1267,7 +1278,7 @@ impl ArrayJSON {
 
     /// The tape this node's rows live on.
     #[inline]
-    pub fn tape(&self) -> &JsonTape {
+    pub fn tape(&self) -> &JsonTape<'_> {
         // SAFETY: see `ObjectJSON::properties`.
         unsafe { self.tape.as_ref() }
     }
@@ -1593,13 +1604,21 @@ pub struct EString {
     pub end: Option<StoreRef<EString>>,
     pub rope_len: u32,
     pub prefer_template: bool,
-    pub is_utf16: bool,
+    pub content: StringContent,
+}
+
+/// What [`EString::data`] holds.
+#[derive(Clone, Copy)]
+pub enum StringContent {
+    Utf8,
+    Utf16,
     /// Set only by the TOML parser on a date/time literal (`data` is its
     /// ASCII source text). The TOML AST never enters the JS visit passes;
     /// the sinks that materialize or print it check this tag and produce a
     /// Temporal value instead of a string.
-    pub toml_datetime: Option<TomlDateTimeKind>,
+    TomlDateTime(TomlDateTimeKind),
 }
+
 // Also exported as `String`; `EString` avoids colliding with bun_core::String.
 pub use EString as String;
 
@@ -1628,8 +1647,7 @@ impl Default for EString {
             next: None,
             end: None,
             rope_len: 0,
-            is_utf16: false,
-            toml_datetime: None,
+            content: StringContent::Utf8,
         }
     }
 }
@@ -1638,16 +1656,27 @@ impl Default for EString {
 impl EString {
     #[inline]
     pub const fn is_utf8(&self) -> bool {
-        !self.is_utf16
+        !self.is_utf16()
+    }
+    #[inline]
+    pub const fn is_utf16(&self) -> bool {
+        matches!(self.content, StringContent::Utf16)
+    }
+    #[inline]
+    pub fn toml_datetime(&self) -> Option<TomlDateTimeKind> {
+        match self.content {
+            StringContent::TomlDateTime(kind) => Some(kind),
+            StringContent::Utf8 | StringContent::Utf16 => None,
+        }
     }
     #[inline]
     pub fn slice8(&self) -> &[u8] {
-        debug_assert!(!self.is_utf16);
+        debug_assert!(!self.is_utf16());
         self.data.slice()
     }
     #[inline]
     pub fn slice16(&self) -> &[u16] {
-        debug_assert!(self.is_utf16);
+        debug_assert!(self.is_utf16());
         // SAFETY: when `is_utf16`, `data` was constructed by `init_utf16` from a
         // `&[u16]`: `data.ptr` is the original u16-aligned pointer (reinterpreted
         // as `*const u8` for storage only) and `data.len` deliberately stores the
@@ -1676,8 +1705,7 @@ impl EString {
             next: None,
             end: None,
             rope_len: 0,
-            is_utf16: false,
-            toml_datetime: None,
+            content: StringContent::Utf8,
         }
     }
     /// `data` is arena-owned (source text or `Expr.Data.Store` / bump arena)
@@ -1694,7 +1722,7 @@ impl EString {
     pub fn init_toml_datetime(data: &[u8], kind: TomlDateTimeKind) -> Self {
         Self {
             data: Str::new(data),
-            toml_datetime: Some(kind),
+            content: StringContent::TomlDateTime(kind),
             ..Default::default()
         }
     }
@@ -1712,7 +1740,7 @@ impl EString {
         let bytes = &bun_core::slice_as_bytes(data)[..data.len()];
         Self {
             data: Str::new(bytes),
-            is_utf16: true,
+            content: StringContent::Utf16,
             ..Default::default()
         }
     }
@@ -1725,22 +1753,19 @@ impl EString {
         } else {
             // PERF: transcodes to a heap Vec then copies into the bump
             // arena — profile.
-            // `fail_if_invalid = false` means the only possible error is `OutOfMemory`.
-            let utf16 = bun_core::handle_oom(strings::to_utf16_alloc_for_real(utf8, false, false));
+            let utf16 = bun_core::handle_oom(strings::to_utf16_alloc_for_real(utf8, false));
             let arena_slice: &mut [u16] = bump.alloc_slice_copy(&utf16);
             Self::init_utf16(arena_slice)
         }
     }
     /// Ensure `data` is UTF-8 (transcode from UTF-16 rope if needed).
-    /// `lexer.rs::to_utf8_e_string` only ever calls this on a freshly-decoded
-    /// non-rope string; the heavy rope-walk path is in the gated impl below.
     pub fn to_utf8(&mut self, bump: &Bump) -> Result<(), AllocError> {
-        if !self.is_utf16 {
+        if !self.is_utf16() {
             return Ok(());
         }
         let v = strings::to_utf8_alloc(self.slice16());
         self.data = Str::new(bump.alloc_slice_copy(&v));
-        self.is_utf16 = false;
+        self.content = StringContent::Utf8;
         Ok(())
     }
 }
@@ -1877,10 +1902,8 @@ impl EString {
 }
 
 // ── EString surface ────────────────────────────────────────────────────────
-// Ordering / equality / const-literal / rope-mutation helpers.
+// Ordering / equality / rope-mutation helpers.
 impl EString {
-    pub const EMPTY: EString = EString::from_static(b"");
-
     pub fn is_identifier(&mut self, bump: &Bump) -> bool {
         if !self.is_utf8() {
             return crate::lexer_tables::is_identifier_utf16(self.slice16());
@@ -1940,8 +1963,7 @@ impl EString {
             next: self.next,
             end: self.end,
             rope_len: self.rope_len,
-            is_utf16: self.is_utf16,
-            toml_datetime: self.toml_datetime,
+            content: self.content,
         }
     }
 
@@ -2159,39 +2181,20 @@ impl Template {
                 _ => {}
             }
 
-            if matches!(part.value.data, crate::expr::Data::EString(_))
+            if let crate::expr::Data::EString(value) = part.value.data
                 && part.tail.cooked().is_utf8()
-                && part
-                    .value
-                    .data
-                    .e_string()
-                    .expect("infallible: variant checked")
-                    .is_utf8()
+                && value.is_utf8()
             {
                 if parts.is_empty() {
-                    if part
-                        .value
-                        .data
-                        .e_string()
-                        .expect("infallible: variant checked")
-                        .len()
-                        > 0
-                    {
+                    if value.len() > 0 {
                         head.data
                             .e_string_mut()
                             .expect("infallible: variant checked")
                             .push(
-                                Expr::init(
-                                    part.value
-                                        .data
-                                        .e_string()
-                                        .expect("infallible: variant checked")
-                                        .shallow_clone(),
-                                    crate::Loc::EMPTY,
-                                )
-                                .data
-                                .e_string_mut()
-                                .unwrap(),
+                                Expr::init(value.shallow_clone(), crate::Loc::EMPTY)
+                                    .data
+                                    .e_string_mut()
+                                    .unwrap(),
                             );
                     }
 
@@ -2213,26 +2216,12 @@ impl Template {
                     debug_assert!(matches!(prev_part.tail, TemplateContents::Cooked(_)));
 
                     if prev_part.tail.cooked().is_utf8() {
-                        if part
-                            .value
-                            .data
-                            .e_string()
-                            .expect("infallible: variant checked")
-                            .len()
-                            > 0
-                        {
+                        if value.len() > 0 {
                             prev_part.tail.cooked_mut().push(
-                                Expr::init(
-                                    part.value
-                                        .data
-                                        .e_string()
-                                        .expect("infallible: variant checked")
-                                        .shallow_clone(),
-                                    crate::Loc::EMPTY,
-                                )
-                                .data
-                                .e_string_mut()
-                                .unwrap(),
+                                Expr::init(value.shallow_clone(), crate::Loc::EMPTY)
+                                    .data
+                                    .e_string_mut()
+                                    .unwrap(),
                             );
                         }
 
@@ -2395,7 +2384,7 @@ impl Import {
         };
         let str_ = Object::get(with_obj, b"type")?.data.as_e_string()?;
 
-        if !str_.is_utf16 {
+        if !str_.is_utf16() {
             if let Some(loader) = crate::Loader::from_string(&str_.data) {
                 if loader == crate::Loader::Sqlite {
                     let Some(embed) = Object::get(with_obj, b"embed") else {
@@ -2444,7 +2433,7 @@ mod json_tape_tests {
     /// Mirrors `Parser`'s ownership: the tape is a heap allocation the parser
     /// holds as a `NonNull` and reaches only through that pointer, handing the
     /// same pointer to every node it builds.
-    struct TapeOwner(NonNull<JsonTape>);
+    struct TapeOwner(NonNull<JsonTape<'static>>);
 
     impl TapeOwner {
         fn new() -> Self {
@@ -2453,12 +2442,12 @@ mod json_tape_tests {
                     .expect("non-null"),
             )
         }
-        fn ptr(&self) -> NonNull<JsonTape> {
+        fn ptr(&self) -> NonNull<JsonTape<'static>> {
             self.0
         }
         /// `Parser::tape_mut` — a fresh reborrow of the root pointer per call.
         #[allow(clippy::mut_from_ref)]
-        fn get(&self) -> &mut JsonTape {
+        fn get(&self) -> &mut JsonTape<'static> {
             // SAFETY: sole owner; each call hands out one short-lived borrow.
             unsafe { &mut *self.0.as_ptr() }
         }
@@ -2559,7 +2548,9 @@ mod json_tape_tests {
         let tape_ptr = owner.root_ptr();
         // From here on reach the tape only through `tape_ptr`, as the parser does.
         // SAFETY: `tape_ptr` roots the tape; `owner` is untouched until it drops.
-        let tape = |p: NonNull<JsonTape>| -> &mut JsonTape { unsafe { &mut *p.as_ptr() } };
+        let tape = |p: NonNull<JsonTape<'static>>| -> &mut JsonTape<'static> {
+            unsafe { &mut *p.as_ptr() }
+        };
 
         let kb = tape(tape_ptr).alloc_str(b"b");
         let (first, count) = tape(tape_ptr).append_props(&[prop(kb, JsonValue::Null)], &[]);

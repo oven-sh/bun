@@ -16,7 +16,7 @@ type SymbolList<'a> = bun_ast::symbol::List<'a>;
 
 pub(crate) fn generate_code_for_lazy_export(
     this: &mut LinkerContext,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source_index: IndexInt,
 ) -> Result<(), AllocError> {
     let mut exports_kind = this.graph.ast.items_exports_kind()[source_index as usize];
@@ -137,8 +137,7 @@ pub(crate) fn generate_code_for_lazy_export(
                     )
                 };
 
-                // `Symbol.original_name: StoreStr` — arena-owned for the link pass.
-                let key: &[u8] = symbols[ref_.inner_index() as usize].original_name.slice();
+                let key = symbols[ref_.inner_index() as usize].original_name;
                 exports.put(arena, key, value)?;
             }
 

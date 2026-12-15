@@ -20,6 +20,16 @@ use bun_semver::{
     self as semver, ExternalString, String as SemverString, Version as SemverVersion,
 };
 
+/// Whether the install fails without a package.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Requirement {
+    /// A failure is not an error.
+    #[default]
+    Optional,
+    /// A failure is an error.
+    Required,
+}
+
 // ─── Identity / sentinel ──────────────────────────────────────────────────
 
 pub type PackageID = u32;
@@ -242,6 +252,14 @@ impl Behavior {
     pub fn is_required(self) -> bool {
         !self.is_optional()
     }
+    #[inline]
+    pub fn requirement(self) -> Requirement {
+        if self.is_optional() {
+            Requirement::Optional
+        } else {
+            Requirement::Required
+        }
+    }
 
     #[inline]
     pub fn add(self, kind: Behavior) -> Behavior {
@@ -384,7 +402,6 @@ impl TarballInfo {
 #[derive(Default, Clone, bun_core::EnumTag)]
 #[enum_tag(existing = DependencyVersionTag)]
 #[repr(u8)]
-#[expect(clippy::large_enum_variant, reason = "`Npm` is the common case")]
 pub enum DependencyVersionValue {
     #[default]
     Uninitialized,
@@ -913,14 +930,6 @@ impl Repository {
         self.resolved.order(rhs.resolved, lhs_buf, rhs_buf)
     }
 
-    pub fn count<B: bun_semver::StringBuilder>(&self, buf: &[u8], builder: &mut B) {
-        builder.count(self.owner.slice(buf));
-        builder.count(self.repo.slice(buf));
-        builder.count(self.committish.slice(buf));
-        builder.count(self.resolved.slice(buf));
-        builder.count(self.package_name.slice(buf));
-    }
-
     /// Re-interns each field
     /// into `builder`. Named `clone` so existing `repo.clone(buf, builder)`
     /// call sites resolve; bitwise copy goes through `Copy`/`*repo`.
@@ -991,11 +1000,6 @@ impl<SemverInt: bun_semver::version::VersionInt> VersionedURLType<SemverInt> {
     #[inline]
     pub fn order(&self, other: &Self, lhs_buf: &[u8], rhs_buf: &[u8]) -> core::cmp::Ordering {
         self.version.order(other.version, lhs_buf, rhs_buf)
-    }
-
-    pub fn count<B: bun_semver::StringBuilder>(&self, buf: &[u8], builder: &mut B) {
-        self.version.count(buf, builder);
-        builder.count(self.url.slice(buf));
     }
 
     pub fn clone<B: bun_semver::StringBuilder>(&self, buf: &[u8], builder: &mut B) -> Self {
@@ -1085,9 +1089,6 @@ pub enum PreinstallState {
 pub struct Features {
     pub dependencies: bool,
     pub dev_dependencies: bool,
-    pub is_main: bool,
-    pub is_workspace: bool,
-    pub is_folder: bool,
     pub optional_dependencies: bool,
     pub peer_dependencies: bool,
     pub trusted_dependencies: bool,
@@ -1102,9 +1103,6 @@ impl Default for Features {
         Self {
             dependencies: true,
             dev_dependencies: false,
-            is_main: false,
-            is_workspace: false,
-            is_folder: false,
             optional_dependencies: false,
             peer_dependencies: true,
             trusted_dependencies: false,
@@ -1126,9 +1124,6 @@ impl Features {
         Self {
             dependencies: true,
             dev_dependencies: false,
-            is_main: false,
-            is_workspace: false,
-            is_folder: false,
             optional_dependencies: false,
             peer_dependencies: true,
             trusted_dependencies: false,
@@ -1142,7 +1137,6 @@ impl Features {
     pub(crate) const MAIN: Self = Self {
         check_for_duplicate_dependencies: true,
         dev_dependencies: true,
-        is_main: true,
         optional_dependencies: true,
         trusted_dependencies: true,
         patched_dependencies: true,
@@ -1152,14 +1146,12 @@ impl Features {
 
     pub const FOLDER: Self = Self {
         dev_dependencies: true,
-        is_folder: true,
         optional_dependencies: true,
         ..Self::base()
     };
 
     pub const WORKSPACE: Self = Self {
         dev_dependencies: true,
-        is_workspace: true,
         optional_dependencies: true,
         trusted_dependencies: true,
         ..Self::base()
@@ -1179,82 +1171,61 @@ impl Features {
 
 // ─── DependencyGroup (lockfile::Package::DependencyGroup) ─────────────────
 //
-// Canonical {package.json key, snake_case field, Behavior bit} triple for the
-// four dependency sections. Callers that iterate sections build their OWN
-// ordered slice from the named constants below — there is intentionally no
-// single `ALL` array because iteration order is load-bearing and diverges per
-// caller (PackageJSONEditor precedence ≠ migration.rs scan order ≠ `bun pack`
-// edit order). `FOUR` is provided only as an *unordered set* for callers that
-// genuinely do not care about precedence.
+// Callers that iterate sections build their OWN ordered slice from the
+// variants below — there is intentionally no single `ALL` array because
+// iteration order is load-bearing and diverges per caller (PackageJSONEditor
+// precedence ≠ migration.rs scan order ≠ `bun pack` edit order).
 
-#[derive(Clone, Copy)]
-pub struct DependencyGroup {
-    pub prop: &'static [u8],
-    pub field: &'static [u8],
-    pub behavior: Behavior,
-}
-impl Default for DependencyGroup {
-    fn default() -> Self {
-        Self::DEPENDENCIES
-    }
+/// A section of package.json, ordered the way `bun update --interactive` lists them.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DependencyGroup {
+    #[default]
+    Dependencies,
+    Dev,
+    Peer,
+    Optional,
+    Workspaces,
 }
 impl DependencyGroup {
-    pub const DEPENDENCIES: Self = Self {
-        prop: b"dependencies",
-        field: b"dependencies",
-        behavior: Behavior::PROD,
-    };
-    pub const DEV: Self = Self {
-        prop: b"devDependencies",
-        field: b"dev_dependencies",
-        behavior: Behavior::DEV,
-    };
-    pub const OPTIONAL: Self = Self {
-        prop: b"optionalDependencies",
-        field: b"optional_dependencies",
-        behavior: Behavior::OPTIONAL,
-    };
-    pub const PEER: Self = Self {
-        prop: b"peerDependencies",
-        field: b"peer_dependencies",
-        behavior: Behavior::PEER,
-    };
-    pub const WORKSPACES: Self = Self {
-        prop: b"workspaces",
-        field: b"workspaces",
-        behavior: Behavior::WORKSPACE,
-    };
+    /// The four dependency sections, in the order `bun add` looks for an existing entry.
+    pub const FOUR: [Self; 4] = [Self::Dependencies, Self::Dev, Self::Optional, Self::Peer];
 
-    /// Unordered set of the four package.json dependency sections. Use the
-    /// named constants and build your own ordered array when iteration order
-    /// matters (it usually does — see module comment).
-    pub const FOUR: [Self; 4] = [Self::DEPENDENCIES, Self::DEV, Self::OPTIONAL, Self::PEER];
-
-    /// Reverse map a [`Behavior`] back to the package.json section key. Tests
-    /// dev → optional → peer → prod; falls through to `"dependencies"` for
-    /// PROD/WORKSPACE/BUNDLED/empty.
+    /// The key in package.json.
     #[inline]
-    pub fn prop_for_behavior(b: Behavior) -> &'static [u8] {
-        if b.is_dev() {
-            Self::DEV.prop
-        } else if b.is_optional() {
-            Self::OPTIONAL.prop
-        } else if b.is_peer() {
-            Self::PEER.prop
-        } else {
-            Self::DEPENDENCIES.prop
+    pub const fn prop(self) -> &'static [u8] {
+        match self {
+            Self::Dependencies => b"dependencies",
+            Self::Dev => b"devDependencies",
+            Self::Peer => b"peerDependencies",
+            Self::Optional => b"optionalDependencies",
+            Self::Workspaces => b"workspaces",
         }
     }
 
-    /// Exact-match a package.json section key back to its group.
     #[inline]
-    pub fn from_prop(prop: &[u8]) -> Option<Self> {
-        match prop {
-            b"dependencies" => Some(Self::DEPENDENCIES),
-            b"devDependencies" => Some(Self::DEV),
-            b"optionalDependencies" => Some(Self::OPTIONAL),
-            b"peerDependencies" => Some(Self::PEER),
-            _ => None,
+    pub const fn behavior(self) -> Behavior {
+        match self {
+            Self::Dependencies => Behavior::PROD,
+            Self::Dev => Behavior::DEV,
+            Self::Peer => Behavior::PEER,
+            Self::Optional => Behavior::OPTIONAL,
+            Self::Workspaces => Behavior::WORKSPACE,
+        }
+    }
+
+    /// Reverse map a [`Behavior`] back to the package.json section. Tests
+    /// dev → optional → peer → prod; falls through to `Dependencies` for
+    /// PROD/WORKSPACE/BUNDLED/empty.
+    #[inline]
+    pub fn for_behavior(b: Behavior) -> Self {
+        if b.is_dev() {
+            Self::Dev
+        } else if b.is_optional() {
+            Self::Optional
+        } else if b.is_peer() {
+            Self::Peer
+        } else {
+            Self::Dependencies
         }
     }
 }
@@ -1334,7 +1305,7 @@ pub trait AutoInstaller {
         name_hash: Option<u64>,
         version: &[u8],
         sliced: &bun_semver::SlicedString,
-        log: Option<&mut bun_ast::Log>,
+        log: Option<&bun_ast::Log>,
     ) -> Option<DependencyVersion>;
     /// A package's own `version`: records nothing.
     fn parse_dependency_with_tag(
@@ -1344,7 +1315,7 @@ pub trait AutoInstaller {
         version: &[u8],
         tag: DependencyVersionTag,
         sliced: &bun_semver::SlicedString,
-        log: Option<&mut bun_ast::Log>,
+        log: Option<&bun_ast::Log>,
     ) -> Option<DependencyVersion>;
     /// Pure string
     /// classification, but the table lives in `bun_install`.

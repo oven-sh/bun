@@ -1,14 +1,16 @@
 use crate::mal_prelude::*;
 use bun_alloc::ArenaVecExt as _;
 use bun_collections::{ArrayHashMap, AutoBitSet, VecExt, index_sort};
+use bun_sort::SortByNumber;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::LinkerContext;
 use crate::js_meta;
 use crate::linker_context_mod::{ChunkMeta, ChunkMetaMap, debug};
 use crate::linker_graph::is_external_dynamic_import;
 use crate::{
-    Chunk, CrossChunkImportItem, CrossChunkImportItemList, Index, IndexInt, Ref, RefImportData,
-    ResolvedExports, StableRef, WrapKind, chunk,
+    Chunk, CrossChunkImportItem, Index, IndexInt, Ref, RefImportData, ResolvedExports, StableRef,
+    WrapKind, chunk,
 };
 
 pub(crate) fn compute_cross_chunk_dependencies<'a>(
@@ -70,7 +72,7 @@ struct CrossChunkDependencies<'a, 'bump> {
     import_records: &'a mut [bun_ast::import_record::List<'bump>],
     flags: &'a [js_meta::Flags],
     ast_flags: &'a [crate::bundled_ast::Flags],
-    entry_point_chunk_indices: &'a [IndexInt],
+    entry_point_chunk_indices: &'a [AtomicU32],
     imports_to_bind: &'a [RefImportData],
     wrapper_refs: &'a [Ref],
     exports_refs: &'a [Ref],
@@ -80,7 +82,7 @@ struct CrossChunkDependencies<'a, 'bump> {
     parts_live: &'a [AutoBitSet],
     preload_entries: Option<&'a AutoBitSet>,
     chunks_runtime_ref: Ref,
-    symbols: &'a bun_ast::symbol::Map,
+    symbols: &'a bun_ast::symbol::Map<'a>,
 }
 
 impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
@@ -133,8 +135,9 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                             source_index,
                         )
                     {
-                        let other_chunk_index =
-                            entry_point_chunk_indices[import_record.source_index.get() as usize];
+                        let other_chunk_index = entry_point_chunk_indices
+                            [import_record.source_index.get() as usize]
+                            .load(Ordering::Relaxed);
                         import_record.path.text = chunks[other_chunk_index as usize].unique_key;
                         import_record.path.pretty = chunks[other_chunk_index as usize].id_key;
                         import_record.source_index = Index::INVALID;
@@ -205,8 +208,7 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                     };
 
                     if cfg!(debug_assertions) {
-                        // SAFETY: `original_name` is an arena slice valid for the link pass.
-                        let name = symbols.get_const(ref_to_use).unwrap().original_name.slice();
+                        let name = symbols.get_const(ref_to_use).unwrap().original_name;
                         debug!(
                             "Cross-chunk import: {} {:?}",
                             bstr::BStr::new(name),
@@ -264,8 +266,7 @@ impl<'a, 'bump> CrossChunkDependencies<'a, 'bump> {
                         }
 
                         if cfg!(debug_assertions) {
-                            // SAFETY: arena slice valid for the link pass.
-                            let name = symbols.get_const(target_ref).unwrap().original_name.slice();
+                            let name = symbols.get_const(target_ref).unwrap().original_name;
                             debug!("Cross-chunk export: {}", bstr::BStr::new(name),);
                         }
 
@@ -363,7 +364,7 @@ fn inert_chunks(c: &LinkerContext, chunks: &[Chunk]) -> Result<AutoBitSet, bun_a
         }
     }
     for imported in imported_chunks.iter_mut() {
-        imported.sort_unstable();
+        imported.sort_numbers();
         imported.dedup();
     }
     loop {
@@ -411,8 +412,7 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
             if let Some(other_chunk_index) = symbol.chunk_index() {
                 if other_chunk_index as usize != chunk_index {
                     if cfg!(debug_assertions) {
-                        // SAFETY: arena slices valid for the link pass.
-                        let name = symbol.original_name.slice();
+                        let name = symbol.original_name;
                         let path = {
                             &c.parse_graph().input_files.items_source()
                                 [import_ref.source_index() as usize]
@@ -428,20 +428,16 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
 
                     {
                         let js = chunks[chunk_index].content.javascript_mut();
-                        let entry = js.imports_from_other_chunks.get_or_put_value(
-                            other_chunk_index,
-                            CrossChunkImportItemList::default(),
-                        )?;
-                        entry
-                            .value_ptr
+                        js.imports_from_other_chunks
+                            .entry(other_chunk_index)
+                            .or_default()
                             .push(CrossChunkImportItem { r#ref: import_ref });
                     }
-                    let _ = chunk_metas[other_chunk_index as usize]
+                    chunk_metas[other_chunk_index as usize]
                         .exports
-                        .get_or_put(import_ref);
+                        .insert(import_ref, ());
                 } else {
-                    // SAFETY: arena slice valid for the link pass.
-                    let name = symbol.original_name.slice();
+                    let name = symbol.original_name;
                     debug!(
                         "{} imports from itself (chunk {})",
                         bstr::BStr::new(name),
@@ -478,17 +474,17 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
                     continue;
                 }
                 // Nothing is used from it; skip it if loading it runs nothing.
-                if inert.is_none() {
-                    inert = Some(inert_chunks(c, chunks)?);
-                }
-                if inert.as_ref().unwrap().is_set(other_chunk_index) {
+                let inert = match &inert {
+                    Some(inert) => inert,
+                    None => inert.insert(inert_chunks(c, chunks)?),
+                };
+                if inert.is_set(other_chunk_index) {
                     continue;
                 }
                 let js = chunks[chunk_index].content.javascript_mut();
-                let _ = js.imports_from_other_chunks.get_or_put_value(
-                    other_chunk_index as u32,
-                    CrossChunkImportItemList::default(),
-                );
+                js.imports_from_other_chunks
+                    .entry(other_chunk_index as u32)
+                    .or_default();
             }
         }
 
@@ -535,11 +531,9 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
 
         debug_assert_eq!(chunks.len(), chunk_metas.len());
         for (chunk, chunk_meta) in chunks.iter_mut().zip(chunk_metas.iter_mut()) {
-            if !matches!(chunk.content, chunk::Content::Javascript(_)) {
+            let chunk::Content::Javascript(repr) = &mut chunk.content else {
                 continue;
-            }
-
-            let repr = chunk.content.javascript_mut();
+            };
 
             match c.options.output_format {
                 OutputFormat::Esm => {
@@ -602,15 +596,10 @@ fn compute_cross_chunk_dependencies_with_chunk_metas(
         // (which only reads `chunks[other].exports_to_other_chunks` — disjoint), then write
         // the fields back at loop end.
         for chunk_index in 0..chunks.len() {
-            if !matches!(chunks[chunk_index].content, chunk::Content::Javascript(_)) {
+            let chunk::Content::Javascript(js) = &mut chunks[chunk_index].content else {
                 continue;
-            }
-            let mut imports_from_other_chunks = core::mem::take(
-                &mut chunks[chunk_index]
-                    .content
-                    .javascript_mut()
-                    .imports_from_other_chunks,
-            );
+            };
+            let mut imports_from_other_chunks = core::mem::take(&mut js.imports_from_other_chunks);
             let mut cross_chunk_imports =
                 core::mem::take(&mut chunks[chunk_index].cross_chunk_imports);
             // `take` expresses the move-out/move-in: mutate the Vec, then

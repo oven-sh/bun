@@ -10,7 +10,7 @@ use crate::dependency as Dependency;
 use crate::hosted_git_info;
 use crate::resolution::fmt_store_url;
 
-// MOVE_DOWN: data struct + Default + buffer-relative `order`/`count`/`clone`/
+// MOVE_DOWN: data struct + Default + buffer-relative `order`/`clone`/
 // `eql` now live in `bun_install_types::resolver_hooks` so the resolver and
 // `Resolution.Value`/`Dependency.Version.Value` can name a real type. The
 // install-tier behaviour below (parsing, formatting, git CLI, download/
@@ -25,8 +25,6 @@ pub(crate) struct GitEnv {
     pub(crate) envp: bun_core::CStringList,
     /// `git` resolved on the env's `PATH`. `None` when git is not installed.
     pub(crate) git: Option<ZBox>,
-    /// False for the provisional environment that only `CONFIG_QUERY` itself runs in.
-    pub(crate) is_settled: bool,
 }
 
 impl GitEnv {
@@ -77,7 +75,6 @@ impl GitEnv {
         GitEnv {
             envp: map.to_envp(),
             git,
-            is_settled: configured.is_some(),
         }
     }
 }
@@ -150,8 +147,8 @@ pub trait RepositoryExt: Sized {
 impl RepositoryExt for Repository {
     fn parse_append_git(input: &[u8], buf: &mut StringBuf<'_>) -> Result<Repository, AllocError> {
         let mut remain = input;
-        if remain.starts_with(b"git+") {
-            remain = &remain[b"git+".len()..];
+        if let Some(rest) = remain.strip_prefix(b"git+") {
+            remain = rest;
         }
         if let Some(hash) = strings::last_index_of_char(remain, b'#') {
             return Ok(Repository {
@@ -171,8 +168,8 @@ impl RepositoryExt for Repository {
         buf: &mut StringBuf<'_>,
     ) -> Result<Repository, AllocError> {
         let mut remain = input;
-        if remain.starts_with(b"github:") {
-            remain = &remain[b"github:".len()..];
+        if let Some(rest) = remain.strip_prefix(b"github:") {
+            remain = rest;
         }
         let (before_hash, committish) = match strings::last_index_of_char(remain, b'#') {
             Some(hash) => (&remain[..hash], Some(&remain[hash + 1..])),

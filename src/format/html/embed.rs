@@ -10,28 +10,30 @@ use super::utilities::{
 };
 use super::writer::Attempt;
 use super::{Parser, data};
-use crate::markdown::infer_parser;
-use crate::options::{HtmlRoot, InHtml, LineEnding, LineWidth};
-use crate::{FormatError, FormatOptions};
+use crate::front_matter::Language;
+use crate::ir::element::PrintMode;
+use crate::markdown::{self, EmbeddedParser, infer_parser};
+use crate::options::{HtmlPlace, HtmlRoot, InHtml, LineEnding, LineWidth, ScriptLanguage};
+use crate::{FormatError, FormatOptions, css, json};
 use bun_core::strings;
 
 /// `inferParserByTypeAttribute`
-pub(crate) fn infer_parser_by_type_attribute(kind: &[u8]) -> Option<&'static [u8]> {
+pub(crate) fn infer_parser_by_type_attribute(kind: &[u8]) -> Option<EmbeddedParser> {
     Some(match kind {
         b"module"
         | b"text/javascript"
         | b"text/babel"
         | b"text/jsx"
-        | b"application/javascript" => b"babel",
-        b"application/x-typescript" => b"typescript",
-        b"text/markdown" => b"markdown",
-        b"text/html" => b"html",
-        b"text/x-handlebars-template" => b"glimmer",
+        | b"application/javascript" => EmbeddedParser::Script(ScriptLanguage::JavaScript),
+        b"application/x-typescript" => EmbeddedParser::Script(ScriptLanguage::TypeScript),
+        b"text/markdown" => EmbeddedParser::Markdown(markdown::Parser::Markdown),
+        b"text/html" => EmbeddedParser::Html(Parser::Html),
+        b"text/x-handlebars-template" => EmbeddedParser::Handlebars,
         _ if kind.ends_with(b"json")
             || kind.ends_with(b"importmap")
             || kind == b"speculationrules" =>
         {
-            b"json"
+            EmbeddedParser::Json(json::Parser::Json)
         }
         _ => return None,
     })
@@ -204,25 +206,21 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         })
     }
 
-    /// Writes the output that `format` appends to its vector, without trailing line breaks.
-    fn write_printed_text(
-        &mut self,
-        is_markdown: bool,
+    /// The output that `format` appends to its vector.
+    fn printed_text(
+        &self,
         format: impl FnOnce(&FormatOptions, &mut Vec<u8>) -> Result<(), FormatError>,
-    ) -> bool {
-        let Some(options) = self.options_for_printed_text() else {
+    ) -> Option<Vec<u8>> {
+        let options = self.options_for_printed_text()?;
+        let mut printed = Vec::new();
+        format(&options, &mut printed).is_ok().then_some(printed)
+    }
+
+    /// Writes `printed` without trailing line breaks.
+    fn write_printed_text(&mut self, printed: Option<Vec<u8>>) -> bool {
+        let Some(printed) = printed else {
             return false;
         };
-        let mut printed = Vec::new();
-        if format(&options, &mut printed).is_err() {
-            return false;
-        }
-        // A line break inside a text, printed as `\r\n` here, doesn't always lead to the same column in Markdown's
-        // output. It's column 0 in code but the current indentation in HTML, and the printed text doesn't tell which.
-        if is_markdown && self.out.indent_level() != Some(0) && strings::contains(&printed, b"\r\n")
-        {
-            return false;
-        }
         let end = printed
             .iter()
             .rposition(|byte| !matches!(byte, b'\n' | b'\r'))
@@ -236,7 +234,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
     pub(crate) fn text_to_doc(
         &mut self,
         code: &[u8],
-        parser: &[u8],
+        parser: EmbeddedParser,
         source_type: SourceType,
     ) -> bool {
         let in_html = InHtml {
@@ -249,69 +247,79 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
                 .out
                 .foreign(|f| js::write_program(f, code, syntax, source_type, in_html, flavor))
         };
-        if let Some(parser) = crate::css::Parser::from_name(parser)
-            && self.out.indent_level().is_some()
-            && !self.options.has_parent_parser
-        {
+        match parser {
             // A style sheet's output only depends on its surroundings through the remaining width, which is known in an
             // HTML file.
-            let mut scratch = std::mem::take(&mut self.css_scratch);
-            let is_written = self.write_printed_text(false, |options, out| {
-                let options = FormatOptions {
-                    in_html,
-                    ..options.clone()
-                };
-                crate::css::format(code, parser, &options, &mut scratch, out)?;
-                match out.is_empty() {
-                    true => Err(FormatError::SyntaxError),
-                    false => Ok(()),
-                }
-            });
-            self.css_scratch = scratch;
-            return is_written;
-        }
-        if let Some(parser) = crate::css::Parser::from_name(parser) {
-            let options = js::options_in_html(self.options.format, in_html);
-            return match crate::css::document(code, parser, &options) {
-                Ok(document) if !document.is_empty_text() => {
-                    self.out
-                        .foreign(|f| crate::css::embed::write_document(&document, f));
-                    true
-                }
-                _ => false,
-            };
-        }
-        if let Some(parser) = crate::json::Parser::from_name(parser) {
-            // These parsers treat an empty text as a syntax error.
-            return !strings::trim_js_whitespace(code).is_empty()
-                && self.write_printed_text(false, |options, out| {
-                    crate::json::format(code, parser, options, &mut Default::default(), out)
+            EmbeddedParser::Css(parser)
+                if self.out.indent_level().is_some() && !self.options.has_parent_parser =>
+            {
+                let mut scratch = std::mem::take(&mut self.css_scratch);
+                let printed = self.printed_text(|options, out| {
+                    let options = FormatOptions {
+                        in_html,
+                        ..options.clone()
+                    };
+                    css::format(code, parser, &options, &mut scratch, out)
                 });
-        }
-        if let Some(parser) = Parser::from_name(parser) {
-            return self.print_embedded_html(code, parser);
-        }
-        match parser {
-            b"babel" => program(Syntax::Babel, self),
+                self.css_scratch = scratch;
+                self.write_printed_text(printed.filter(|it| !it.is_empty()))
+            }
+            EmbeddedParser::Css(parser) => {
+                let options = js::options_in_html(self.options.format, in_html);
+                match css::document(code, parser, &options) {
+                    Ok(document) if !document.is_empty_text() => {
+                        self.out
+                            .foreign(|f| css::embed::write_document(&document, f));
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            // These parsers treat an empty text as a syntax error.
+            EmbeddedParser::Json(parser) => {
+                !strings::trim_js_whitespace(code).is_empty()
+                    && self.write_printed_text(self.printed_text(|options, out| {
+                        json::format(code, parser, options, &mut Default::default(), out)
+                    }))
+            }
+            EmbeddedParser::Html(parser) => self.print_embedded_html(code, parser),
+            EmbeddedParser::Script(ScriptLanguage::JavaScript) => program(Syntax::Babel, self),
             // oxfmt parses every script of a file with the same syntax.
-            b"typescript" if self.options.script_flavor.is_oxfmt() => match self.has_tsx_script() {
-                true => program(Syntax::Tsx, self),
-                false => program(Syntax::Ts, self),
-            },
-            b"typescript" => program(Syntax::TypeScript, self),
-            b"yaml" => self.write_printed_text(false, |options, out| {
+            EmbeddedParser::Script(ScriptLanguage::TypeScript)
+                if self.options.script_flavor.is_oxfmt() =>
+            {
+                match self.has_tsx_script() {
+                    true => program(Syntax::Tsx, self),
+                    false => program(Syntax::Ts, self),
+                }
+            }
+            EmbeddedParser::Script(ScriptLanguage::TypeScript) => program(Syntax::TypeScript, self),
+            EmbeddedParser::Yaml => self.write_printed_text(self.printed_text(|options, out| {
                 crate::yaml::format(code, options, &mut Default::default(), out)
-            }),
-            b"markdown" => self.write_printed_text(true, |options, out| {
-                crate::markdown::format(code, options, &mut Default::default(), out)
-            }),
-            b"graphql" => self.write_printed_text(false, |options, out| {
-                crate::graphql::format(code, options, &mut Default::default(), out)
-            }),
-            b"glimmer" => self.write_printed_text(false, |options, out| {
-                crate::handlebars::format(code, options, &mut Default::default(), out)
-            }),
-            _ => false,
+            })),
+            EmbeddedParser::Markdown(markdown::Parser::Markdown) => {
+                let printed = self.printed_text(|options, out| {
+                    markdown::format(code, options, &mut Default::default(), out)
+                });
+                // A line break inside a text, printed as `\r\n` here, doesn't always lead to the same column in
+                // Markdown's output. It's column 0 in code but the current indentation in HTML, and the printed text
+                // doesn't tell which.
+                let is_indented = self.out.indent_level() != Some(0);
+                self.write_printed_text(
+                    printed.filter(|it| !(is_indented && strings::contains(it, b"\r\n"))),
+                )
+            }
+            EmbeddedParser::GraphQl => {
+                self.write_printed_text(self.printed_text(|options, out| {
+                    crate::graphql::format(code, options, &mut Default::default(), out)
+                }))
+            }
+            EmbeddedParser::Handlebars => {
+                self.write_printed_text(self.printed_text(|options, out| {
+                    crate::handlebars::format(code, options, &mut Default::default(), out)
+                }))
+            }
+            EmbeddedParser::Markdown(markdown::Parser::Mdx) | EmbeddedParser::Svelte => false,
         }
     }
 
@@ -332,7 +340,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
     // ───────────────────────────── `embed` ─────────────────────────────
 
     /// `inferElementParser`
-    fn infer_element_parser(&self, id: Id) -> Option<&'static [u8]> {
+    fn infer_element_parser(&self, id: Id) -> Option<EmbeddedParser> {
         let (tree, node) = (self.tree, &self.tree[id]);
         let by_attributes = || {
             let language = tree.attribute_value(id, b"lang").and_then(infer_parser);
@@ -346,7 +354,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
             if tree.attribute_value(id, b"lang").is_none()
                 && tree.attribute_value(id, b"type").is_none()
             {
-                return Some(b"babel");
+                return Some(EmbeddedParser::Script(ScriptLanguage::JavaScript));
             }
             if let Some(parser) = by_attributes() {
                 return Some(parser);
@@ -355,7 +363,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         // `inferStyleParser`
         if &node.name[..] == b"style" {
             match tree.attribute_value(id, b"lang") {
-                None => return Some(b"css"),
+                None => return Some(EmbeddedParser::Css(css::Parser::Css)),
                 Some(language) => {
                     if let Some(parser) = infer_parser(language) {
                         return Some(parser);
@@ -364,7 +372,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
             }
         }
         if &node.name[..] == b"mj-style" && self.options.parser == Parser::Mjml {
-            return Some(b"css");
+            return Some(EmbeddedParser::Css(css::Parser::Css));
         }
         // `inferVueSfcBlockParser`
         if !tree.is_vue_non_html_block(id, self.options) || tree.attribute(id, b"src").is_some() {
@@ -393,15 +401,17 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
             return false;
         };
         let language = strings::trim_js_whitespace(&raw[3..first_line_end]);
-        let is_toml = language == b"toml" || (language.is_empty() && raw.starts_with(b"+++"));
-        let is_yaml = language == b"yaml" || (language.is_empty() && !is_toml);
+        let kind = Language::of(language, raw);
         let value = crate::front_matter::trim_end_to_last_line(strings::trim_js_whitespace_start(
             raw.get(first_line_end..last_line_start).unwrap_or_default(),
         ));
-        // There's no TOML formatter.
-        if !(is_yaml || (is_toml && value.is_empty()))
-            || crate::front_matter::has_indented_delimiter(raw)
-        {
+        let can_format = match kind {
+            Some(Language::Yaml) => true,
+            // There's no TOML formatter.
+            Some(Language::Toml) => value.is_empty(),
+            None => false,
+        };
+        if !can_format || crate::front_matter::has_indented_delimiter(raw) {
             return false;
         }
         let attempt = self.out.start_attempt();
@@ -409,7 +419,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         self.out.text(language);
         self.out.hardline();
         let is_written = value.is_empty() || {
-            let is_written = self.text_to_doc(value, b"yaml", SourceType::Unknown);
+            let is_written = self.text_to_doc(value, EmbeddedParser::Yaml, SourceType::Unknown);
             self.out.hardline_after(value);
             is_written
         };
@@ -460,7 +470,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
             };
             let dedented;
             let value = match parser {
-                b"markdown" => {
+                EmbeddedParser::Markdown(markdown::Parser::Markdown) => {
                     // `.replace(/^[^\S\n]*\n/, "")`
                     let whitespace_len =
                         value.len() - strings::trim_js_whitespace_start(value).len();
@@ -473,7 +483,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
                 _ => value,
             };
             let source_type = match (self.options.parser, parser) {
-                (Parser::Html, b"babel") => {
+                (Parser::Html, EmbeddedParser::Script(ScriptLanguage::JavaScript)) => {
                     let kind = tree.attribute(parent, b"type").flatten();
                     let is_module = kind == Some(b"module")
                         || (matches!(kind, Some(b"text/babel" | b"text/jsx"))
@@ -502,7 +512,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
                 Parser::Vue => HtmlRoot::VueExpression,
                 _ => HtmlRoot::JsExpression,
             },
-            is_in_interpolation: true,
+            place: HtmlPlace::Interpolation,
             ..InHtml::default()
         };
         let attempt = self.out.start_attempt();
@@ -511,10 +521,15 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         let is_written = match self.options.parser {
             Parser::Angular => self.write_angular_expression(value, in_html, Hug::Bare),
             _ => {
-                let is_typescript =
-                    self.options.parser == Parser::Vue && self.is_vue_sfc_with_typescript_script();
+                let language = if self.options.parser == Parser::Vue
+                    && self.is_vue_sfc_with_typescript_script()
+                {
+                    ScriptLanguage::TypeScript
+                } else {
+                    ScriptLanguage::JavaScript
+                };
                 self.out
-                    .foreign(|f| js::write_expression(f, value, is_typescript, in_html, Hug::Bare))
+                    .foreign(|f| js::write_expression(f, value, language, in_html, Hug::Bare))
             }
         };
         self.out.end_indent();
@@ -613,14 +628,17 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
                     && self.options.script_flavor.is_oxfmt() =>
                 {
                     return self.print_attribute_with(attr, |printer| {
-                        printer.text_to_doc(value, b"babel", SourceType::Unknown)
+                        printer.text_to_doc(
+                            value,
+                            EmbeddedParser::Script(ScriptLanguage::JavaScript),
+                            SourceType::Unknown,
+                        )
                     });
                 }
                 name if is_plain && data::is_event_attribute(name) => {
                     let in_html = InHtml {
                         root: HtmlRoot::Program,
-                        is_in_attribute: true,
-                        is_inline_event_handler: true,
+                        place: HtmlPlace::EventHandler,
                         ..InHtml::default()
                     };
                     return self.print_attribute_with(attr, |printer| {
@@ -713,10 +731,10 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
                     + 1
                     + max_descriptor_left_len
                     - left_len(descriptor);
-                printer.out.start_if(true, None);
+                printer.out.start_if(PrintMode::Expanded, None);
                 printer.out.text(&b" ".repeat(alignment));
                 printer.out.end_if();
-                printer.out.start_if(false, None);
+                printer.out.start_if(PrintMode::Flat, None);
                 printer.out.token(" ");
                 printer.out.end_if();
                 printer.out.text(descriptor);
@@ -730,7 +748,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
     fn print_style(&mut self, value: &[u8]) -> bool {
         let in_html = InHtml {
             root: HtmlRoot::Program,
-            is_style_attribute: true,
+            place: HtmlPlace::StyleAttribute,
             ..InHtml::default()
         };
         let options = js::options_in_html(self.options.format, in_html);

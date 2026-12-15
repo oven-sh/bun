@@ -2487,13 +2487,16 @@ describe.concurrent.skipIf(isWindows)("cache directory setting longer than the p
     expect(exitCode).toBe(0);
   });
 
-  test.skipIf(!isLinux)("bun install works when a cache entry fits but <entry>/package.json does not", async () => {
+  test.skipIf(!isLinux).each([
+    ["a cache entry fits but <entry>/package.json does not", 0],
+    ["the cache fits but its entry does not", 8],
+  ])("bun install works when %s", async (_, over) => {
     using dir = tempDir("pm-cache-entry-just-fits", {
       ...project,
       "package.json": JSON.stringify({ dependencies: { bar: "file:bar.tgz" } }),
       "bar.tgz": await Bun.file(join(import.meta.dir, "bar-0.0.2.tgz")).bytes(),
     });
-    const length = MAX_PATH_BYTES - "/@T@sha512-0123456789abcdef0123456789abcdef@@@1\0".length;
+    const length = MAX_PATH_BYTES - "/@T@sha512-0123456789abcdef0123456789abcdef@@@1\0".length + over;
     let cacheDir = String(dir);
     // Each name has to stay under NAME_MAX (255).
     while (length - cacheDir.length > 255) cacheDir = join(cacheDir, Buffer.alloc(200, "d").toString());
@@ -2520,7 +2523,7 @@ describe.concurrent.skipIf(isWindows)("cache directory setting longer than the p
 
     const { stdout, stderr, exitCode } = await runPm(String(dir), ["cache", "rm"], { BUN_INSTALL_CACHE_DIR: tooLong });
 
-    expect(stderr).toContain("ENAMETOOLONG getting cache directory");
+    expect(stderr).toContain("error: could not get the cache directory: ENAMETOOLONG");
     expect(stdout).toBe("");
     expect(exitCode).toBe(1);
     expect(await exists(join(String(dir), "node_modules"))).toBeFalse();
@@ -3558,7 +3561,7 @@ describe.concurrent("usage text keeps its indent", () => {
     expect(lines).toContain("  bun pm default-trusted      print the default trusted dependencies list");
 
     expect([bare.stderr, help.stderr]).toEqual(["", ""]);
-    expect(unknown.stderr).toBe('\nerror: "no-such-subcommand" unknown command\n');
+    expect(unknown.stderr).toBe('\nerror: unknown command "no-such-subcommand"\n');
     expect([bare.exitCode, help.exitCode, unknown.exitCode]).toEqual([0, 0, 1]);
   });
 

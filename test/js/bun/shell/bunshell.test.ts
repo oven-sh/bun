@@ -21,6 +21,7 @@ import {
   tmpdirSync,
 } from "harness";
 import { join, sep } from "path";
+import { TestRegistry } from "registry";
 import { createTestBuilder, sortedShellOutput } from "./util";
 const TestBuilder = createTestBuilder(import.meta.path);
 
@@ -3000,27 +3001,30 @@ if [[ "123abc" == *?(a)bc ]]; then echo ok 43; else echo bad 43; fi
 });
 
 describe("subshell", () => {
-  const sharppkgjson = /* json */ `{
-    "name": "sharp-test",
+  const registry = new TestRegistry().start();
+  afterAll(() => registry.stop());
+
+  const pkgjson = /* json */ `{
+    "name": "install-test",
     "module": "index.ts",
     "type": "module",
     "dependencies": {
-      "sharp": "0.33.3"
+      "no-deps": "1.0.0"
     }
   }`;
 
   TestBuilder.command /* sh */ `
-  mkdir sharp-test
-  cd sharp-test
-  echo ${sharppkgjson} > package.json
+  mkdir install-test
+  cd install-test
+  echo ${pkgjson} > package.json
   ${BUN} i
   `
     .ensureTempDir()
-    .stdout(out => expect(out).toInclude("+ sharp@0.33.3"))
+    .stdout(out => expect(out).toInclude("+ no-deps@1.0.0"))
     .stderr(() => {})
     .exitCode(0)
-    .env(bunEnv)
-    .runAsTest("sharp");
+    .env({ ...bunEnv, BUN_CONFIG_REGISTRY: registry.url })
+    .runAsTest("install");
 
   TestBuilder.command /* sh */ `( ( ( ( echo HI! ) ) ) )`.stdout("HI!\n").runAsTest("multiple levels");
   TestBuilder.command /* sh */ `(
@@ -3636,8 +3640,12 @@ test("output redirect buffer for an external command stays attached until the co
   // owns. (The builtin equivalent of this test is directly above; this one
   // spawns a real subprocess so it goes through the subprocess output path.)
   const buffer = new Uint8Array(new ArrayBuffer(1 << 16));
-  const childCode = "console.log('external-redirect-output')";
-  const promise = $`${BUN} -e ${childCode} > ${buffer}`.env(bunEnv).nothrow();
+  using dir = tempDir("redirect-buffer-external", {});
+  const childCode = `
+    while (!require("fs").existsSync("go")) Bun.sleepSync(1);
+    console.log("external-redirect-output");
+  `;
+  const promise = $`${BUN} -e ${childCode} > ${buffer}`.cwd(String(dir)).env(bunEnv).nothrow();
   // Calling .then() starts the interpreter synchronously, so the redirect
   // slot already holds the buffer while the child process is still running.
   const running = promise.then(o => o);
@@ -3648,6 +3656,7 @@ test("output redirect buffer for an external command stays attached until the co
   try {
     buffer.buffer.transfer();
   } catch {}
+  await Bun.write(join(String(dir), "go"), "");
   expect(buffer.buffer.detached).toBe(false);
 
   const result = await running;

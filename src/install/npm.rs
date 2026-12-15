@@ -1,5 +1,4 @@
 use bun_collections::VecExt;
-use std::io::Write as _;
 use std::sync::LazyLock;
 
 use crate::Error;
@@ -28,6 +27,15 @@ use crate::{
     VersionSlice, initialize_mini_store as initialize_store,
 };
 
+/// Which of the registry's two documents about a package.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ManifestFormat {
+    /// `application/vnd.npm.install-v1+json`
+    Abbreviated,
+    /// The full document, which has `time` and `libc`.
+    Extended,
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 
 #[derive(thiserror::Error, Debug, strum::IntoStaticStr)]
@@ -45,9 +53,8 @@ pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
     let registry = &manager.options.scope;
     let registry_url = registry.url.url();
 
-    if !registry.user.is_empty() {
-        let sep = strings::index_of_char(&registry.user, b':').unwrap();
-        return Ok(registry.user[..sep as usize].to_vec());
+    if let Some((username, _)) = strings::split_once_char(&registry.user, b':') {
+        return Ok(username.to_vec());
     }
 
     if !registry_url.username.is_empty() {
@@ -86,13 +93,11 @@ pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
     ];
     let headers = HeaderBuilder::from_pairs(&header_list)?;
 
-    let mut print_buf: Vec<u8> = Vec::new();
-    write!(
-        &mut print_buf,
+    let print_buf = format!(
         "{}/-/whoami",
         bstr::BStr::new(strings::without_trailing_slash(registry_url.href)),
     )
-    .unwrap();
+    .into_bytes();
 
     let mut response_buf = MutableString::init(1024)?;
     let url = URL::parse(&print_buf);
@@ -107,7 +112,11 @@ pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
             return Err(WhoamiError::OutOfMemory);
         }
         Err(e) => {
-            Output::err(e, "whoami request failed to send", format_args!(""));
+            Output::err(
+                e,
+                "could not send the whoami request to the registry",
+                format_args!(""),
+            );
             Global::crash();
         }
     };
@@ -123,9 +132,9 @@ pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
         Output::flush();
     }
 
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
     let source = bun_ast::Source::init_path_string("???", response_buf.list.as_slice());
-    let parsed = match JSON::ParsedJson::parse_json(&source, &mut log) {
+    let parsed = match JSON::ParsedJson::parse_json(&source, &log) {
         Ok(j) => j,
         Err(bun_parsers::Error::Alloc(bun_alloc::AllocError)) => {
             return Err(WhoamiError::OutOfMemory);
@@ -160,9 +169,9 @@ pub fn response_error<const OTP_RESPONSE: bool>(
     response_body: &mut MutableString,
 ) -> Result<core::convert::Infallible, AllocError> {
     let message: Option<Vec<u8>> = 'message: {
-        let mut log = bun_ast::Log::init();
+        let log = bun_ast::Log::init();
         let source = bun_ast::Source::init_path_string("???", response_body.list.as_slice());
-        let parsed = match JSON::ParsedJson::parse_json(&source, &mut log) {
+        let parsed = match JSON::ParsedJson::parse_json(&source, &log) {
             Ok(j) => j,
             Err(bun_parsers::Error::Alloc(bun_alloc::AllocError)) => {
                 return Err(AllocError);
@@ -731,8 +740,7 @@ pub mod registry {
     const MAX_MANIFEST_AGE: u32 = 300;
 
     fn seconds_from_now(seconds: u32) -> u32 {
-        (u64::try_from(bun_core::time::timestamp().max(0)).expect("int cast") as u32)
-            .saturating_add(seconds)
+        (bun_core::time::timestamp().max(0) as u32).saturating_add(seconds)
     }
 
     /// True for a cached manifest that was written while the system clock was set in the future.
@@ -762,11 +770,11 @@ pub mod registry {
         registry: ManifestCacheKey,
         response: &bun_http::HTTPResponseMetadata,
         body: &[u8],
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         package_name: &[u8],
         loaded_manifest: Option<PackageManifest>,
         temp_dir: Option<&'static TemporaryDirectory>,
-        is_extended_manifest: bool,
+        format: ManifestFormat,
     ) -> Result<PackageVersionResponse, Error> {
         match response.status_code() {
             400 => return Err(crate::Error::BadRequest),
@@ -798,7 +806,7 @@ pub mod registry {
             newly_last_modified,
             new_etag,
             manifest_expiry(response),
-            is_extended_manifest,
+            format,
         )? {
             if let Some(temp_dir) = temp_dir {
                 package_manifest::Serializer::save_async(&package, registry, temp_dir);
@@ -1005,17 +1013,6 @@ impl Default for PackageVersion {
 impl PackageVersion {
     pub(crate) fn all_dependencies_bundled(&self) -> bool {
         self.bundled_dependencies.is_invalid()
-    }
-
-    /// Used by `Package.fromNPM` to walk dependency groups by name.
-    pub(crate) fn dep_group(&self, field: &[u8]) -> ExternalStringMap {
-        match field {
-            b"dependencies" => self.dependencies,
-            b"dev_dependencies" => self.dev_dependencies,
-            b"optional_dependencies" => self.optional_dependencies,
-            b"peer_dependencies" => self.peer_dependencies,
-            _ => unreachable!("PackageVersion::dep_group: unknown field"),
-        }
     }
 }
 
@@ -1644,7 +1641,7 @@ pub struct MinimumReleaseAgeExcludes(Vec<(&'static [u8], Option<Semver::Version>
 
 impl MinimumReleaseAgeExcludes {
     /// A malformed entry (`foo@`, `foo@^1`) is dropped with a warning, never widened to the name.
-    pub(crate) fn parse(entries: &[&'static [u8]], log: &mut bun_ast::Log) -> Self {
+    pub(crate) fn parse(entries: &[&'static [u8]], log: &bun_ast::Log) -> Self {
         let mut list = Vec::new();
         for &entry in entries {
             // Skip a scope's leading `@` so `@types/node@20.0.0` splits after the name.
@@ -2254,9 +2251,9 @@ type ExternalStringMapDeduper = HashMap<u64, ExternalStringList, IdentityContext
 use bun_install_types::DependencyGroup;
 /// Abbreviated registry metadata never carries `devDependencies` — keep this 3-wide intentionally.
 const DEPENDENCY_GROUPS: [DependencyGroup; 3] = [
-    DependencyGroup::DEPENDENCIES,
-    DependencyGroup::OPTIONAL,
-    DependencyGroup::PEER,
+    DependencyGroup::Dependencies,
+    DependencyGroup::Optional,
+    DependencyGroup::Peer,
 ];
 
 /// npm accepts both spellings. `bundleDependencies` is the documented one.
@@ -2294,13 +2291,13 @@ impl PackageManifest {
     /// This parses [Abbreviated metadata](https://github.com/npm/registry/blob/master/docs/responses/package-metadata.md#abbreviated-metadata-format)
     pub fn parse(
         registry: registry::ManifestCacheKey,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         json_buffer: &[u8],
         expected_name: &[u8],
         last_modified: &[u8],
         etag: &[u8],
         public_max_age: u32,
-        is_extended_manifest: bool,
+        format: ManifestFormat,
     ) -> Result<Option<PackageManifest>, Error> {
         let source = bun_ast::Source::init_path_string(expected_name, json_buffer);
         initialize_store();
@@ -2312,7 +2309,7 @@ impl PackageManifest {
             Ok(j) => j,
             Err(_) => {
                 // It knows a source by its address, and `json_buffer` is about to be freed.
-                log.line_column_tracker = None;
+                log.line_column_tracker.set(None);
                 return Ok(None);
             }
         };
@@ -2397,7 +2394,7 @@ impl PackageManifest {
                 let sliced_version = SlicedString::init(version_name, version_name);
                 let parsed_version = Semver::Version::parse(sliced_version);
 
-                if !parsed_version.valid {
+                if !parsed_version.is_valid() {
                     // Not an error: an error fails the install. npm skips such a key in silence.
                     if PackageManager::verbose_install() {
                         log.add_warning_fmt(
@@ -2495,9 +2492,9 @@ impl PackageManifest {
                         .count();
                 }
 
-                for pair in &DEPENDENCY_GROUPS {
+                for group in DEPENDENCY_GROUPS {
                     if let Some(obj) = version_obj
-                        .and_then(|o| o.get(pair.prop))
+                        .and_then(|o| o.get(group.prop()))
                         .and_then(|deps| deps.as_object())
                     {
                         let properties = obj.properties();
@@ -2662,10 +2659,9 @@ impl PackageManifest {
             if !time_props.is_empty() {
                 time_index.ensure_total_capacity(time_props.len())?;
                 for (i, p) in time_props.iter().enumerate() {
-                    let gop = time_index.get_or_put(Wyhash11::hash(0, p.key.slice()))?;
-                    if !gop.found_existing {
-                        *gop.value_ptr = i as u32;
-                    }
+                    time_index
+                        .entry(Wyhash11::hash(0, p.key.slice()))
+                        .or_insert(i as u32);
                 }
             }
 
@@ -2674,7 +2670,7 @@ impl PackageManifest {
                 let mut sliced_version = SlicedString::init(version_name, version_name);
                 let mut parsed_version = Semver::Version::parse(sliced_version);
 
-                if !parsed_version.valid {
+                if !parsed_version.is_valid() {
                     continue;
                 }
                 // We only need to copy the version tags if it contains pre and/or build
@@ -2682,7 +2678,7 @@ impl PackageManifest {
                     let version_string = string_builder.append::<SemverString>(version_name);
                     sliced_version = version_string.sliced(string_builder.allocated_slice());
                     parsed_version = Semver::Version::parse(sliced_version);
-                    debug_assert!(parsed_version.valid);
+                    debug_assert!(parsed_version.is_valid());
                     debug_assert!(
                         parsed_version.version.tag.has_build()
                             || parsed_version.version.tag.has_pre()
@@ -2758,17 +2754,15 @@ impl PackageManifest {
                         match bin {
                             JSON::E::JsonValue::Object(obj) => {
                                 // npm (normalize-package-bin) skips a value that is not a string.
-                                let mut entries = obj
+                                let entries = obj
                                     .get()
                                     .properties()
                                     .iter()
                                     .filter_map(|p| Some((p.key.slice(), p.value.as_str()?)));
-                                match entries.clone().count() {
-                                    0 => {}
-                                    1 => {
-                                        let (bin_name, value) =
-                                            entries.next().expect("counted: one entry");
-
+                                let mut counted = entries.clone();
+                                match (counted.next(), counted.count()) {
+                                    (None, _) => {}
+                                    (Some((bin_name, value)), 0) => {
                                         package_version.bin = Bin {
                                             tag: bin::Tag::NamedFile,
                                             _padding_tag: [0; 3],
@@ -2778,14 +2772,13 @@ impl PackageManifest {
                                             ]),
                                         };
                                     }
-                                    len => {
+                                    (Some(_), others) => {
                                         let group_start = extern_strings_bin_entries_cursor;
-                                        let group_len = len * 2;
+                                        let group_len = (others + 1) * 2;
 
-                                        let mut is_identical = match &prev_extern_bin_group {
-                                            Some(r) => r.len() == group_len,
-                                            None => false,
-                                        };
+                                        let mut identical_to = prev_extern_bin_group
+                                            .clone()
+                                            .filter(|prev| prev.len() == group_len);
 
                                         // The boxed slice is fully initialised
                                         // (`vec![Default; n].into_boxed_slice()` in the counting
@@ -2799,16 +2792,16 @@ impl PackageManifest {
                                             let cur = string_builder.append::<ExternalString>(s);
                                             all_extern_strings_bin_entries[group_start + group_i] =
                                                 cur;
-                                            if is_identical {
-                                                let prev = prev_extern_bin_group.as_ref().unwrap();
-                                                let prev_item = all_extern_strings_bin_entries
-                                                    [prev.start + group_i];
-                                                is_identical = cur.hash == prev_item.hash;
-                                            }
+                                            identical_to = identical_to.filter(|prev| {
+                                                cur.hash
+                                                    == all_extern_strings_bin_entries
+                                                        [prev.start + group_i]
+                                                        .hash
+                                            });
                                         }
 
-                                        let final_range = if is_identical {
-                                            prev_extern_bin_group.clone().unwrap()
+                                        let final_range = if let Some(prev) = identical_to {
+                                            prev
                                         } else {
                                             let r = group_start..group_start + group_len;
                                             prev_extern_bin_group = Some(r.clone());
@@ -2931,14 +2924,19 @@ impl PackageManifest {
 
                 let mut non_optional_peer_dependency_offset: usize = 0;
 
-                for (group_idx, pair) in DEPENDENCY_GROUPS.iter().enumerate() {
-                    let is_peer = pair.prop == b"peerDependencies";
+                let maps: [_; DEPENDENCY_GROUPS.len()] = [
+                    &mut package_version.dependencies,
+                    &mut package_version.optional_dependencies,
+                    &mut package_version.peer_dependencies,
+                ];
+                for (group, map) in DEPENDENCY_GROUPS.into_iter().zip(maps) {
+                    let is_peer = group == DependencyGroup::Peer;
                     // For peer deps, fall through with an empty `items`
                     // slice when `peerDependencies` is absent so that
                     // `peerDependenciesMeta`-only entries (synthesised
                     // below) still get a build pass.
                     let items: &[JSON::E::PropertyJSON] = version_obj
-                        .and_then(|o| o.get(pair.prop))
+                        .and_then(|o| o.get(group.prop()))
                         .and_then(|deps| deps.as_object())
                         .map(JSON::E::ObjectJSON::properties)
                         .unwrap_or(&[]);
@@ -3111,23 +3109,19 @@ impl PackageManifest {
                             let name_map_hash = name_hasher.final_();
                             let version_map_hash = version_hasher.final_();
 
-                            let name_entry =
-                                all_extern_strings_dedupe_map.get_or_put(name_map_hash)?;
-                            if name_entry.found_existing {
-                                name_list = *name_entry.value_ptr;
-                            } else {
-                                *name_entry.value_ptr = name_list;
-                                dependency_names_cursor += count;
-                            }
+                            name_list = *all_extern_strings_dedupe_map
+                                .entry(name_map_hash)
+                                .or_insert_with(|| {
+                                    dependency_names_cursor += count;
+                                    name_list
+                                });
 
-                            let version_entry =
-                                version_extern_strings_dedupe_map.get_or_put(version_map_hash)?;
-                            if version_entry.found_existing {
-                                version_list = *version_entry.value_ptr;
-                            } else {
-                                *version_entry.value_ptr = version_list;
-                                dependency_values_cursor += count;
-                            }
+                            version_list = *version_extern_strings_dedupe_map
+                                .entry(version_map_hash)
+                                .or_insert_with(|| {
+                                    dependency_values_cursor += count;
+                                    version_list
+                                });
                         }
 
                         if is_peer && !optional_peer_dep_names.is_empty() {
@@ -3135,16 +3129,10 @@ impl PackageManifest {
                             dependency_values_cursor += count;
                         }
 
-                        let map = ExternalStringMap {
+                        *map = ExternalStringMap {
                             name: name_list,
                             value: version_list,
                         };
-                        match group_idx {
-                            0 => package_version.dependencies = map,
-                            1 => package_version.optional_dependencies = map,
-                            2 => package_version.peer_dependencies = map,
-                            _ => unreachable!("DEPENDENCY_GROUPS has 3 entries"),
-                        }
                     }
                 }
 
@@ -3376,7 +3364,7 @@ impl PackageManifest {
         };
         result.bundled_deps_buf = bundled_deps_buf;
         result.pkg.public_max_age = public_max_age;
-        result.pkg.has_extended_manifest = u8::from(is_extended_manifest);
+        result.pkg.has_extended_manifest = u8::from(format == ManifestFormat::Extended);
 
         if let Some(buf) = string_builder.ptr.take() {
             let mut v = buf.into_vec();

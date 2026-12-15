@@ -1,6 +1,6 @@
 //! Formats the code embedded in a component. This is the plugin's `embed.ts`, from `textToDoc` on.
 
-use super::doc::{self, Brace, Code, Js, JsKind, Parser};
+use super::doc::{self, Brace, Code, Js, JsKind, JsPlace, Parser};
 use super::print::preformatted_body;
 use crate::html::js::{self, Hug, Parse, Piece, SourceType, Syntax};
 use crate::html::writer::Writer;
@@ -9,7 +9,7 @@ use crate::js::format::{ExprOptions, write_expression};
 use crate::js::parentheses::expression::needs_parentheses;
 use crate::js::print::function::{FormatFunctionOptions, write_function};
 use crate::js::print::parameters::should_hug_function_parameters;
-use crate::options::{Flavor, HtmlRoot, InHtml};
+use crate::options::{Flavor, HtmlRoot, InHtml, ScriptLanguage};
 use crate::prelude::*;
 use crate::stack::Stack;
 use crate::syntax_error::{Message, SyntaxError};
@@ -22,7 +22,7 @@ use std::cmp::Reverse;
 pub(crate) struct CodeSettings<'o> {
     pub(crate) options: &'o FormatOptions,
     /// `_svelte_ts`
-    pub(crate) is_typescript: bool,
+    pub(crate) language: ScriptLanguage,
     /// `svelteIndentScriptAndStyle`
     pub(crate) indents_script_and_style: bool,
     /// Which formatter's output the scripts must match.
@@ -134,16 +134,17 @@ fn write_js_expression(
     f: &mut Formatter<'_>,
     js: &Js<'_>,
     in_html: InHtml,
-    is_typescript: bool,
+    language: ScriptLanguage,
 ) -> Option<bool> {
-    if !js.is_on_one_line && js::write_path(f, &js.text, Hug::Bare) {
+    let is_on_one_line = js.place == JsPlace::BlockExpression;
+    if !is_on_one_line && js::write_path(f, &js.text, Hug::Bare) {
         return Some(false);
     }
     let mut ends_with_line_comment = false;
     let wrapped = [b"(", &js.text[..], b"\n)"].concat();
-    let paths: &[&[u8]] = match is_typescript {
-        true => &[js::EXPRESSION_TSX, js::EXPRESSION_TS],
-        false => &[js::EXPRESSION_JSX],
+    let paths: &[&[u8]] = match language {
+        ScriptLanguage::TypeScript => &[js::EXPRESSION_TSX, js::EXPRESSION_TS],
+        ScriptLanguage::JavaScript => &[js::EXPRESSION_JSX],
     };
     let (source_type, piece) = (SourceType::Unknown, Piece::Other);
     let is_written = js::with_file(
@@ -170,8 +171,10 @@ fn write_js_expression(
             ends_with_line_comment = (comments.iter())
                 .filter(|it| it.span().start >= e.span().end)
                 .any(|it| it.is_line() || it.has_newline_before());
-            let is_in_parentheses =
-                (js.follows).is_some_and(|brace| starts_like_a_tag(e, brace, f));
+            let is_in_parentheses = match js.place {
+                JsPlace::AfterBrace { brace, .. } => starts_like_a_tag(e, brace, f),
+                JsPlace::BlockExpression | JsPlace::Elsewhere => false,
+            };
             let content = format_with(|f| {
                 if is_in_parentheses {
                     return write!(f, ["(", e, ")"]);
@@ -190,7 +193,7 @@ fn write_js_expression(
             });
             // After removing the line breaks, the plugin prints whatever follows a `//` comment before it:
             // `{#if a && b} // c`.
-            match js.is_on_one_line && !comments.iter().any(|it| it.is_line()) {
+            match is_on_one_line && !comments.iter().any(|it| it.is_line()) {
                 true => f.write_with_lines_removed(&content),
                 false => write!(f, content),
             }
@@ -205,10 +208,10 @@ fn write_js_function(
     f: &mut Formatter<'_>,
     js: &Js<'_>,
     in_html: InHtml,
-    is_typescript: bool,
+    language: ScriptLanguage,
 ) -> bool {
     let program = [b"function ", &js.text[..], b" {}"].concat();
-    let paths = js::paths_of(syntax_of(is_typescript), &program);
+    let paths = js::paths_of(Syntax::babel_for(language), &program);
     let (source_type, piece) = (SourceType::Unknown, Piece::Other);
     js::with_file(
         f,
@@ -311,9 +314,9 @@ fn write_js_statement(
     f: &mut Formatter<'_>,
     js: &Js<'_>,
     in_html: InHtml,
-    is_typescript: bool,
+    language: ScriptLanguage,
 ) -> bool {
-    let paths = js::paths_of(syntax_of(is_typescript), &js.text);
+    let paths = js::paths_of(Syntax::babel_for(language), &js.text);
     let (source_type, piece) = (SourceType::Unknown, Piece::Other);
     js::with_file(
         f,
@@ -337,32 +340,26 @@ fn write_js_statement(
     )
 }
 
-/// `babel` or `babel-ts`
-fn syntax_of(is_typescript: bool) -> Syntax {
-    match is_typescript {
-        true => Syntax::BabelTs,
-        false => Syntax::Babel,
-    }
-}
-
 fn write_js(js: &Js<'_>, out: &mut Writer<'_, '_>, settings: &CodeSettings<'_>) {
     let in_html = InHtml {
         root: match js.kind {
             JsKind::Statement => HtmlRoot::SvelteStatement,
             JsKind::Expression | JsKind::Function => HtmlRoot::SvelteExpression,
         },
-        has_single_quotes: js.has_single_quotes,
+        has_single_quotes: matches!(
+            js.place,
+            JsPlace::AfterBrace {
+                has_single_quotes: true,
+                ..
+            }
+        ),
         has_babel_tree: true,
         ..InHtml::default()
     };
     let ends_with_line_comment = out.foreign(|f| match js.kind {
-        JsKind::Expression => write_js_expression(f, js, in_html, settings.is_typescript),
-        JsKind::Function => {
-            write_js_function(f, js, in_html, settings.is_typescript).then_some(false)
-        }
-        JsKind::Statement => {
-            write_js_statement(f, js, in_html, settings.is_typescript).then_some(false)
-        }
+        JsKind::Expression => write_js_expression(f, js, in_html, settings.language),
+        JsKind::Function => write_js_function(f, js, in_html, settings.language).then_some(false),
+        JsKind::Statement => write_js_statement(f, js, in_html, settings.language).then_some(false),
     });
     match ends_with_line_comment {
         // The plugin prints whatever follows the code before the comment: `{@const a = b} // c`.
@@ -371,7 +368,7 @@ fn write_js(js: &Js<'_>, out: &mut Writer<'_, '_>, settings: &CodeSettings<'_>) 
         // `catch (e) { return getText(node, options, true); }`
         None => {
             // The text may have lost its parentheses: `{(/a/b)}`.
-            let is_in_parentheses = js.follows.is_some()
+            let is_in_parentheses = matches!(js.place, JsPlace::AfterBrace { .. })
                 && matches!(js.text.trim_ascii_start(), [b'/' | b'#' | b'@' | b':', ..])
                 && !matches!(js.text.trim_ascii_start(), [b'/', b'/' | b'*', ..]);
             match is_in_parentheses {
@@ -426,7 +423,7 @@ fn write_printed_text(
 #[cold]
 fn error_in_script(content: &[u8], parse: Parse<'_>) -> (Vec<u8>, u32) {
     let mut error = None;
-    parse.call(b"dummy.ts", content, false, &mut |file| {
+    parse.module(b"dummy.ts", content, &mut |file| {
         error = prettier_rejection(file, TypesInJavaScript::Rejected);
     });
     error.map_or_else(

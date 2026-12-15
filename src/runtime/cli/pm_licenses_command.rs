@@ -9,7 +9,7 @@ use bun_core::{FileKind, Global, Output, strings};
 use bun_install::isolated_install::store::entry::fmt_store_key;
 use bun_install::lockfile::{Lockfile, package::PackageColumns as _, reachable, tree};
 use bun_install::package_manager::{LogLevel, workspace_selection};
-use bun_install::{PackageID, PackageManager, Resolution, ResolutionTag};
+use bun_install::{PackageID, PackageManager, Resolution, ResolutionKind, ResolutionTag};
 use bun_install_types::NodeLinker::NodeLinker;
 use bun_parsers::json as JSON;
 use bun_paths::Path;
@@ -70,8 +70,7 @@ impl PmLicensesCommand {
         let log_level = pm.options.log_level;
         let not_silent = log_level != LogLevel::Silent;
 
-        if positionals.len() > 1 {
-            let subcommand = positionals[1];
+        if let Some(&subcommand) = positionals.get(1) {
             if !strings::eql_comptime(subcommand, b"list")
                 && !strings::eql_comptime(subcommand, b"ls")
             {
@@ -121,11 +120,10 @@ impl PmLicensesCommand {
         }
 
         let filter_patterns = pm.options.filter_patterns;
-        let (roots, follow_workspace_edges): (Vec<PackageID>, bool) = if filter_patterns.is_empty()
-        {
+        let (roots, skip): (Vec<PackageID>, _) = if filter_patterns.is_empty() {
             (
                 vec![pm.root_package_id.get(lockfile, pm.workspace_name_hash)],
-                true,
+                reachable::Skip::Nothing,
             )
         } else {
             let selection = workspace_selection::select_lockfile_workspaces(
@@ -148,7 +146,7 @@ impl PmLicensesCommand {
             if not_silent {
                 workspace_selection::warn_unmatched(filter_patterns, &selection.unmatched_patterns);
             }
-            (selection.ids, false)
+            (selection.ids, reachable::Skip::WorkspaceEdges)
         };
 
         // After the exits above so error output keeps a clean stdout.
@@ -175,20 +173,14 @@ impl PmLicensesCommand {
         } else {
             reachable::packages_from
         };
-        let wanted = walk(
-            lockfile,
-            resolutions,
-            &roots,
-            follow_workspace_edges,
-            options,
-        );
+        let wanted = walk(lockfile, resolutions, &roots, skip, options);
         let production: Option<DynamicBitSet> =
             (!json_output && features.dev_dependencies).then(|| {
                 reachable::packages_from(
                     lockfile,
                     resolutions,
                     &roots,
-                    follow_workspace_edges,
+                    skip,
                     reachable::Options {
                         dev: false,
                         ..options
@@ -202,7 +194,7 @@ impl PmLicensesCommand {
         let pkg_resolution = packages.items_resolution();
         let buf = lockfile.buffers.string_bytes.as_slice();
 
-        let mut log = Log::init();
+        let log = Log::init();
         let mut store = BunStore::init();
         let mut disk = DiskIndex { entries: None };
         let mut entries: Vec<Entry> = Vec::new();
@@ -230,7 +222,7 @@ impl PmLicensesCommand {
             let is_npm = resolution.tag == ResolutionTag::Npm;
 
             let mut info = if isolated {
-                store.read_info(top_level_dir, pkg_names[pkg_id], resolution, buf, &mut log)
+                store.read_info(top_level_dir, pkg_names[pkg_id], resolution, buf, &log)
             } else {
                 None
             };
@@ -238,8 +230,7 @@ impl PmLicensesCommand {
             let mut other_version: Option<PackageInfo> = None;
             if info.is_none() {
                 if let Some(location) = &locations[pkg_id] {
-                    info =
-                        read_package_info(&Path::from_parts(&[top_level_dir, location]), &mut log);
+                    info = read_package_info(&Path::from_parts(&[top_level_dir, location]), &log);
                 }
                 if is_npm {
                     other_version = info.take_if(|info| match &info.version {
@@ -250,16 +241,11 @@ impl PmLicensesCommand {
             }
 
             if info.is_none() && !isolated {
-                info = store.read_info(top_level_dir, pkg_names[pkg_id], resolution, buf, &mut log);
+                info = store.read_info(top_level_dir, pkg_names[pkg_id], resolution, buf, &log);
             }
 
             if info.is_none() && is_npm {
-                info = disk.take(
-                    top_level_dir,
-                    &mut log,
-                    pkg_names[pkg_id].slice(buf),
-                    &version,
-                );
+                info = disk.take(top_level_dir, &log, pkg_names[pkg_id].slice(buf), &version);
             }
 
             let (info, list) = match (info, other_version) {
@@ -281,7 +267,10 @@ impl PmLicensesCommand {
                 name: pkg_names[pkg_id].slice(buf).into(),
                 version: version.into_boxed_slice(),
                 path: info.path,
-                semver: is_npm.then(|| resolution.npm().version),
+                semver: match resolution.kind() {
+                    ResolutionKind::Npm(npm) => Some(npm.version),
+                    _ => None,
+                },
                 homepage: info.homepage,
                 author: info.author,
                 description: info.description,
@@ -299,7 +288,7 @@ impl PmLicensesCommand {
             }
         }
 
-        index_sort::sort_vec_by(&mut entries, |a, b| {
+        index_sort::sort_slice_by(&mut entries, |a, b| {
             license_order(&a.license, &b.license)
                 .then_with(|| a.name.cmp(&b.name))
                 .then_with(|| match (a.semver, b.semver) {
@@ -362,7 +351,7 @@ fn tree_locations(lockfile: &Lockfile) -> Vec<Option<Box<[u8]>>> {
     let buf = lockfile.buffers.string_bytes.as_slice();
 
     let mut it = tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
-    while let Some(folder) = it.next(None) {
+    while let Some(folder) = it.next() {
         for &dep_id in folder.dependencies {
             let pkg_id = resolutions[dep_id as usize];
             if (pkg_id as usize) >= len || out[pkg_id as usize].is_some() {
@@ -378,7 +367,7 @@ fn tree_locations(lockfile: &Lockfile) -> Vec<Option<Box<[u8]>>> {
     out
 }
 
-fn read_package_info(dir: &[u8], log: &mut Log) -> Option<PackageInfo> {
+fn read_package_info(dir: &[u8], log: &Log) -> Option<PackageInfo> {
     let path = Path::from_parts(&[dir, b"package.json"]);
     let contents = File::read_from(Fd::cwd(), &path).ok()?;
     bun_ast::initialize_store_or_reset();
@@ -504,7 +493,7 @@ impl BunStore {
         pkg_name: bun_semver::String,
         resolution: &Resolution,
         buf: &[u8],
-        log: &mut Log,
+        log: &Log,
     ) -> Option<PackageInfo> {
         let entry = self.lookup(top_level_dir, pkg_name, resolution, buf)?;
         let dir = Path::from_parts(&[
@@ -552,9 +541,9 @@ fn list_dir(path: &[u8]) -> Vec<(Box<[u8]>, FileKind)> {
     };
     let mut iter = bun_sys::iterate_dir(dir.fd());
     while let Ok(Some(entry)) = iter.next() {
-        out.push((entry.name.slice_u8().into(), entry.kind));
+        out.push((entry.name.slice_u8().into(), entry.kind()));
     }
-    index_sort::sort_vec_unstable_by(&mut out, |a, b| a.0.cmp(&b.0));
+    index_sort::sort_slice_unstable_by(&mut out, |a, b| a.0.cmp(&b.0));
     out
 }
 
@@ -566,7 +555,7 @@ impl DiskIndex {
     fn take(
         &mut self,
         top_level_dir: &[u8],
-        log: &mut Log,
+        log: &Log,
         name: &[u8],
         version: &[u8],
     ) -> Option<PackageInfo> {
@@ -582,7 +571,7 @@ impl DiskIndex {
     fn scan_node_modules(
         path: &mut Path,
         depth: usize,
-        log: &mut Log,
+        log: &Log,
         out: &mut StringHashMap<PackageInfo>,
     ) {
         for (name, kind) in list_dir(path) {
@@ -608,7 +597,7 @@ impl DiskIndex {
     fn scan_package(
         path: &mut Path,
         depth: usize,
-        log: &mut Log,
+        log: &Log,
         out: &mut StringHashMap<PackageInfo>,
     ) {
         if let Some(info) = read_package_info(path, log) {

@@ -1,6 +1,7 @@
 //! Builds a Markdown text's document: Prettier's `src/language-markdown/print/*.js`.
 
-use super::ast::{Align, Kind, NONE, Node, NodeId, ReferenceType, Str, Tree};
+use super::Parser;
+use super::ast::{Align, Checkbox, Kind, NONE, Node, NodeId, ReferenceType, Str, Tree};
 use super::parse::{Syntax, leaves_paragraph};
 use super::preprocess::{
     self, Token, TokenKind, is_indented_code, is_punctuation, is_punctuation_unit,
@@ -10,7 +11,9 @@ use super::strings::character_reference;
 use crate::css::doc::{
     self, Alignment, Doc, Line, align_with_spaces, docs, fill, group, hardline, indent,
 };
+use crate::front_matter::Language;
 use crate::options::ProseWrap;
+use crate::range::Edge;
 use crate::stack::Stack;
 use crate::text::{first_char, last_char};
 use crate::{FormatError, FormatOptions};
@@ -35,7 +38,7 @@ pub(crate) struct Printer<'a, 'e> {
     pub(crate) embed: &'e mut dyn FnMut(&Embedded<'_>) -> Option<Vec<u8>>,
     /// The document is for a JavaScript template, so no backticks.
     pub(crate) is_in_template: bool,
-    pub(crate) is_mdx: bool,
+    pub(crate) parser: Parser,
     /// How many columns the current node is indented by.
     pub(crate) indentation: usize,
     /// The current node is in a reference whose label is its text, which has to stay unchanged.
@@ -142,9 +145,18 @@ fn lines_of<'a>(formatted: &[u8]) -> Doc<'a> {
     Doc::Array(parts)
 }
 
+/// Where a URL is printed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    /// `[label]: url`
+    Definition,
+    /// `[text](url)`, where it can't contain an unescaped `)`.
+    Inline,
+}
+
 /// oxfmt's `print_url`, which matches Prettier after 3.9: a backslash that would escape something is doubled, an `&`
 /// that would start a character reference is escaped, and between `<` and `>` those two characters are escaped.
-fn oxfmt_url(url: &[u8], is_in_parentheses: bool) -> Vec<u8> {
+fn oxfmt_url(url: &[u8], destination: Destination) -> Vec<u8> {
     let is_balanced = || {
         let mut depth = 0i32;
         for &byte in url {
@@ -163,9 +175,9 @@ fn oxfmt_url(url: &[u8], is_in_parentheses: bool) -> Vec<u8> {
         .iter()
         .any(|byte| byte.is_ascii_control() || *byte == b' ')
         || url.starts_with(b"<")
-        || match is_in_parentheses {
-            true => bun_core::strings::index_of_any(url, b"()").is_some(),
-            false => !is_balanced(),
+        || match destination {
+            Destination::Inline => bun_core::strings::index_of_any(url, b"()").is_some(),
+            Destination::Definition => !is_balanced(),
         };
     let mut printed = Vec::with_capacity(url.len() + 2);
     if needs_brackets {
@@ -239,30 +251,37 @@ fn is_commonmark_whitespace(c: char) -> bool {
 /// If lines aren't wrapped, every separator is a forced line break, and a `fill` prints the same as its parts
 /// concatenated. So a plain array is built instead, which is cheaper.
 struct FillParts<'a> {
-    is_fill: bool,
     parts: Vec<Doc<'a>>,
-    /// The content being assembled, for a `fill`.
-    content: Vec<Doc<'a>>,
+    /// The content being assembled. `None` for a plain array.
+    content: Option<Vec<Doc<'a>>>,
 }
 
 impl<'a> FillParts<'a> {
-    fn new(is_fill: bool) -> Self {
+    fn new(prose_wrap: ProseWrap) -> Self {
         FillParts {
-            is_fill,
             parts: Vec::new(),
-            content: Vec::new(),
+            content: (prose_wrap == ProseWrap::Always).then(Vec::new),
+        }
+    }
+
+    fn array() -> Self {
+        FillParts {
+            parts: Vec::new(),
+            content: None,
         }
     }
 
     fn content(&mut self, doc: Doc<'a>) {
-        match self.is_fill {
-            true => self.content.push(doc),
-            false => self.parts.push(doc),
+        match &mut self.content {
+            Some(content) => content.push(doc),
+            None => self.parts.push(doc),
         }
     }
 
     fn end_content(&mut self) {
-        let mut content = std::mem::take(&mut self.content);
+        let Some(mut content) = self.content.as_mut().map(std::mem::take) else {
+            return;
+        };
         self.parts.push(match content.len() {
             0 => Doc::EMPTY,
             1 => content.pop().unwrap_or(Doc::EMPTY),
@@ -271,16 +290,14 @@ impl<'a> FillParts<'a> {
     }
 
     fn separator(&mut self, separator: Doc<'a>) {
-        if self.is_fill {
-            self.end_content();
-        }
+        self.end_content();
         self.parts.push(separator);
     }
 
     fn hardline(&mut self) {
-        match self.is_fill {
-            true => self.separator(hardline()),
-            false => self.parts.extend([Doc::Line(Line::Hard), Doc::BreakParent]),
+        match self.content {
+            Some(_) => self.separator(hardline()),
+            None => self.parts.extend([Doc::Line(Line::Hard), Doc::BreakParent]),
         }
     }
 
@@ -291,10 +308,10 @@ impl<'a> FillParts<'a> {
         loop {
             if let Doc::Array(docs) = &mut doc {
                 let mut docs = std::mem::take(docs);
-                match (self.is_fill, self.parts.is_empty()) {
-                    (true, _) => outer.push(docs.into_iter()),
-                    (false, true) => self.parts = docs,
-                    (false, false) => self.parts.append(&mut docs),
+                match (&self.content, self.parts.is_empty()) {
+                    (Some(_), _) => outer.push(docs.into_iter()),
+                    (None, true) => self.parts = docs,
+                    (None, false) => self.parts.append(&mut docs),
                 }
             } else if let Doc::Fill(parts) = &mut doc {
                 for (index, part) in std::mem::take(parts).into_iter().enumerate() {
@@ -317,7 +334,7 @@ impl<'a> FillParts<'a> {
     }
 
     fn finish(mut self) -> Doc<'a> {
-        if !self.is_fill {
+        if self.content.is_none() {
             return Doc::Array(self.parts);
         }
         self.end_content();
@@ -331,6 +348,21 @@ enum Whitespace {
     Line,
     Softline,
     Hardline,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CodeBlock {
+    Fenced,
+    Indented,
+}
+
+/// What goes between lines that are printed verbatim.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EndOfLine {
+    /// `hardline`
+    Hard,
+    /// `markAsRoot(literalline)`
+    Literal,
 }
 
 impl<'a> Printer<'a, '_> {
@@ -390,17 +422,19 @@ impl<'a> Printer<'a, '_> {
     /// The lines of `text`, with `hardline` between them, or with `markAsRoot(literalline)`.
     ///
     /// If lines aren't indented and nothing has to be trimmed at their ends, the text is printed as is.
-    fn lines(&self, text: &'a [u8], is_literal: bool) -> Doc<'a> {
+    fn lines(&self, text: &'a [u8], end_of_line: EndOfLine) -> Doc<'a> {
         let is_verbatim = self.indentation == 0
             && !self.is_in_template
             && !self.options.is_in_markdown
-            && (is_literal
+            && (end_of_line == EndOfLine::Literal
                 || !(bun_core::strings::contains(text, b" \n")
                     || bun_core::strings::contains(text, b"\t\n")));
-        match (is_verbatim, is_literal) {
+        match (is_verbatim, end_of_line) {
             (true, _) => Doc::from(text),
-            (false, false) => replace_end_of_line(text, hardline),
-            (false, true) => replace_end_of_line(text, || mark_as_root(literalline())),
+            (false, EndOfLine::Hard) => replace_end_of_line(text, hardline),
+            (false, EndOfLine::Literal) => {
+                replace_end_of_line(text, || mark_as_root(literalline()))
+            }
         }
     }
 
@@ -432,11 +466,15 @@ impl<'a> Printer<'a, '_> {
                 )
             }
             Kind::EsComment => self.str(node.value),
-            Kind::Paragraph if self.is_mdx && node.first_child == node.last_child => self.str(
-                self.node(node.first_child)
-                    .filter(|child| child.kind == Kind::EsComment)?
-                    .value,
-            ),
+            Kind::Paragraph
+                if self.parser == Parser::Mdx && node.first_child == node.last_child =>
+            {
+                self.str(
+                    self.node(node.first_child)
+                        .filter(|child| child.kind == Kind::EsComment)?
+                        .value,
+                )
+            }
             _ => return None,
         };
         let flavor = self.options.flavor;
@@ -537,7 +575,7 @@ impl<'a> Printer<'a, '_> {
         let Some(node) = self.node(id).filter(|node| node.kind == Kind::ListItem) else {
             return false;
         };
-        if self.is_mdx {
+        if self.parser == Parser::Mdx {
             return self.is_loose_list_item_legacy(node);
         }
         node.spread
@@ -610,7 +648,7 @@ impl<'a> Printer<'a, '_> {
         else {
             return false;
         };
-        if !self.is_mdx
+        if self.parser == Parser::Markdown
             && self.is_setext_heading(node)
             && self.start_line(node) < self.end_line(previous)
         {
@@ -638,7 +676,8 @@ impl<'a> Printer<'a, '_> {
             && match previous.kind {
                 Kind::Html => true,
                 Kind::Paragraph => {
-                    (!self.is_mdx || parent.kind == Kind::ListItem) && !self.is_lazy_html(node)
+                    (self.parser == Parser::Markdown || parent.kind == Kind::ListItem)
+                        && !self.is_lazy_html(node)
                 }
                 _ => false,
             };
@@ -764,7 +803,7 @@ impl<'a> Printer<'a, '_> {
     fn print_ignored(&self, id: NodeId, node: &Node) -> Doc<'a> {
         let mut source = self.source(node);
         if node.kind == Kind::List
-            && !self.is_mdx
+            && self.parser == Parser::Markdown
             && (self.options.prose_wrap != ProseWrap::Always || self.options.flavor.is_oxfmt())
             && self.has_ancestor(id, |it| it.kind == Kind::Blockquote)
         {
@@ -783,7 +822,8 @@ impl<'a> Printer<'a, '_> {
     fn is_on_single_line(&self, id: NodeId) -> bool {
         self.has_ancestor(id, |node| {
             matches!(node.kind, Kind::TableCell | Kind::Link | Kind::WikiLink)
-                || (node.kind == Kind::Heading && (self.is_mdx || !self.is_setext_heading(node)))
+                || (node.kind == Kind::Heading
+                    && (self.parser == Parser::Mdx || !self.is_setext_heading(node)))
         })
     }
 
@@ -923,7 +963,7 @@ impl<'a> Printer<'a, '_> {
         let text = self.str(node.value);
         let is_white = |byte: u8| matches!(byte, b'\t' | b'\n' | b' ');
         let is_preserved = self.options.prose_wrap == ProseWrap::Preserve;
-        let mut parts = FillParts::new(false);
+        let mut parts = FillParts::array();
         // The start of the text that hasn't been printed yet.
         let mut start = 0;
         let mut index = 0;
@@ -984,7 +1024,7 @@ impl<'a> Printer<'a, '_> {
                 && is_whole_line
                 && (word.iter().all(|&byte| byte == b'=') || word.iter().all(|&byte| byte == b'-'))
                 && !node.is_aligned
-                && !self.is_mdx;
+                && self.parser == Parser::Markdown;
             if is_fake_setext_line {
                 parts.content(Doc::from("\\"));
             }
@@ -1012,10 +1052,10 @@ impl<'a> Printer<'a, '_> {
             [first @ (b'=' | b'-' | b'_' | b'*'), rest @ ..] => rest.iter().all(|it| it == first),
             _ => false,
         };
-        let syntax = match (self.is_mdx, self.options.flavor.is_oxfmt()) {
-            (true, _) => Syntax::Mdx,
-            (false, true) => Syntax::TwoLines,
-            (false, false) => Syntax::MarkdownTwoLines,
+        let syntax = match (self.parser, self.options.flavor.is_oxfmt()) {
+            (Parser::Mdx, _) => Syntax::Mdx,
+            (Parser::Markdown, true) => Syntax::TwoLines,
+            (Parser::Markdown, false) => Syntax::MarkdownTwoLines,
         };
         if !is_candidate || !leaves_paragraph(None, word, syntax) {
             return false;
@@ -1046,6 +1086,16 @@ impl<'a> Printer<'a, '_> {
         true
     }
 
+    /// True if `id` is in the paragraph behind the `[ ] ` of a task. Its other lines are printed four columns to the
+    /// right of the item's content, so whatever they start with is text. oxfmt keeps markup off the start of those
+    /// lines too.
+    fn can_start_lines_with_markup(&self, id: NodeId) -> bool {
+        let paragraph = self.find_ancestor(id, |it| it.kind == Kind::Paragraph);
+        let item = paragraph.and_then(|it| self.node(self.node(it)?.parent));
+        !self.options.flavor.is_oxfmt()
+            && item.is_some_and(|it| it.checkbox.is_some() && Some(it.first_child) == paragraph)
+    }
+
     /// Prettier's `printSentence`
     fn print_sentence(&mut self, id: NodeId, node: &Node) -> Doc<'a> {
         if node.number == preprocess::PLAIN {
@@ -1057,7 +1107,7 @@ impl<'a> Printer<'a, '_> {
             self.find_ancestor(id, |it| matches!(it.kind, Kind::Emphasis | Kind::Strong));
         let is_newline =
             |token: Option<&Token>| token.is_some_and(|it| it.kind == TokenKind::Newline);
-        let mut parts = FillParts::new(self.options.prose_wrap == ProseWrap::Always);
+        let mut parts = FillParts::new(self.options.prose_wrap);
         for (index, token) in tokens.iter().enumerate() {
             if token.is_word() {
                 parts.content(self.print_word(node, tokens, index, emphasis));
@@ -1071,7 +1121,9 @@ impl<'a> Printer<'a, '_> {
             let joins = (next.is_some_and(|it| Self::may_start_block(self.str(it.value)))
                 && !after_next.is_some_and(|it| it.kind == TokenKind::NoSpace)
                 && !(self.options.prose_wrap == ProseWrap::Preserve && is_next_fake_setext_line))
-                || (can_break && self.must_not_start_line(node, tokens, index + 1));
+                || (can_break
+                    && !self.can_start_lines_with_markup(id)
+                    && self.must_not_start_line(node, tokens, index + 1));
             let prose_wrap = if joins {
                 ProseWrap::Never
             } else {
@@ -1094,7 +1146,7 @@ impl<'a> Printer<'a, '_> {
         emphasis: Option<NodeId>,
     ) -> Doc<'a> {
         let text = self.str(tokens[index].value);
-        if self.is_mdx {
+        if self.parser == Parser::Mdx {
             return self.print_word_legacy(sentence, text, index == 0);
         }
         let is_newline =
@@ -1127,7 +1179,7 @@ impl<'a> Printer<'a, '_> {
         {
             units.insert(0, u16::from(b'\\'));
         }
-        let unit_of = |token: Option<&Token>, is_last: bool| -> Option<u16> {
+        let unit_of = |token: Option<&Token>, edge: Edge| -> Option<u16> {
             let token = token?;
             match token.kind {
                 TokenKind::NoSpace => None,
@@ -1135,22 +1187,24 @@ impl<'a> Printer<'a, '_> {
                 TokenKind::Newline => Some(u16::from(b'\n')),
                 _ => {
                     let value = self.str(token.value);
-                    let c = if is_last {
-                        last_char(value)?.0
-                    } else {
-                        first_char(value)?.0
+                    let c = match edge {
+                        Edge::End => last_char(value)?.0,
+                        Edge::Start => first_char(value)?.0,
                     };
                     let mut buffer = [0; 2];
                     let encoded = c.encode_utf16(&mut buffer);
-                    if is_last {
-                        encoded.last().copied()
-                    } else {
-                        encoded.first().copied()
+                    match edge {
+                        Edge::End => encoded.last().copied(),
+                        Edge::Start => encoded.first().copied(),
                     }
                 }
             }
         };
-        let escaped = escape_delimiter_runs(&units, unit_of(previous, true), unit_of(next, false));
+        let escaped = escape_delimiter_runs(
+            &units,
+            unit_of(previous, Edge::End),
+            unit_of(next, Edge::Start),
+        );
         Doc::from(String::from_utf16_lossy(&escaped).into_bytes())
     }
 
@@ -1244,7 +1298,7 @@ impl<'a> Printer<'a, '_> {
             &mut tokens,
         );
         let can_break = self.options.prose_wrap == ProseWrap::Always && !self.is_on_single_line(id);
-        let mut parts = FillParts::new(self.options.prose_wrap == ProseWrap::Always);
+        let mut parts = FillParts::new(self.options.prose_wrap);
         for (index, token) in tokens.iter().enumerate() {
             match token.is_word() {
                 true => parts.content(Doc::from(self.str(token.value))),
@@ -1266,25 +1320,27 @@ impl<'a> Printer<'a, '_> {
     /// Prettier's `prevOrNextWord`: true if a word is right before or after `node`.
     fn has_word_next_to(&self, node: &Node) -> bool {
         // For the word at that end of the sentence `sibling`: whether it has punctuation there, and the character.
-        let word = |sibling: NodeId, is_last: bool| -> Option<(bool, char)> {
+        let word = |sibling: NodeId, edge: Edge| -> Option<(bool, char)> {
             let sentence = self.node(sibling).filter(|it| it.kind == Kind::Sentence)?;
             if sentence.number == preprocess::PLAIN {
                 let text = self.str(sentence.value);
-                let byte = *if is_last { text.last() } else { text.first() }?;
+                let byte = *match edge {
+                    Edge::End => text.last(),
+                    Edge::Start => text.first(),
+                }?;
                 return (!matches!(byte, b'\t' | b'\n' | b' '))
                     .then_some((byte.is_ascii_punctuation(), byte as char));
             }
             let tokens = self.tokens(sentence);
-            let word = if is_last {
-                tokens.last()
-            } else {
-                tokens.first()
+            let word = match edge {
+                Edge::End => tokens.last(),
+                Edge::Start => tokens.first(),
             }
             .filter(|token| token.is_word())?;
             let value = self.str(word.value);
-            match is_last {
-                true => Some((word.has_trailing_punctuation, last_char(value)?.0)),
-                false => Some((word.has_leading_punctuation, first_char(value)?.0)),
+            match edge {
+                Edge::End => Some((word.has_trailing_punctuation, last_char(value)?.0)),
+                Edge::Start => Some((word.has_leading_punctuation, first_char(value)?.0)),
             }
         };
         let is_word = |it: (bool, char)| {
@@ -1295,22 +1351,22 @@ impl<'a> Printer<'a, '_> {
             };
             !is_punctuation && !is_commonmark_whitespace(it.1)
         };
-        word(node.previous, true).is_some_and(is_word)
-            || word(node.next, false).is_some_and(is_word)
+        word(node.previous, Edge::End).is_some_and(is_word)
+            || word(node.next, Edge::Start).is_some_and(is_word)
     }
 
     // ───────────────────────────── strings ─────────────────────────────
 
-    /// Prettier's `printUrl`. `is_in_parentheses` means it can't contain an unescaped `)`.
-    fn print_url(&self, url: &'a [u8], is_in_parentheses: bool) -> Doc<'a> {
-        if url.is_empty() && !self.is_mdx {
+    /// Prettier's `printUrl`.
+    fn print_url(&self, url: &'a [u8], destination: Destination) -> Doc<'a> {
+        if url.is_empty() && self.parser == Parser::Markdown {
             return Doc::from("<>");
         }
         if self.options.flavor.is_oxfmt() {
-            return Doc::from(oxfmt_url(url, is_in_parentheses));
+            return Doc::from(oxfmt_url(url, destination));
         }
         let is_dangerous = bun_core::strings::contains_char(url, b' ')
-            || (is_in_parentheses && bun_core::strings::contains_char(url, b')'));
+            || (destination == Destination::Inline && bun_core::strings::contains_char(url, b')'));
         if !is_dangerous {
             return Doc::from(url);
         }
@@ -1334,7 +1390,7 @@ impl<'a> Printer<'a, '_> {
             return Doc::EMPTY;
         }
         // `title.replaceAll(/\\(?=["')])/g, "")`
-        if self.is_mdx && bun_core::strings::contains_char(&title, b'\\') {
+        if self.parser == Parser::Mdx && bun_core::strings::contains_char(&title, b'\\') {
             let is_kept = |it: &(usize, &u8)| {
                 *it.1 != b'\\' || !matches!(title.get(it.0 + 1), Some(b'"' | b'\'' | b')'))
             };
@@ -1476,7 +1532,7 @@ impl<'a> Printer<'a, '_> {
         }
         match self
             .bracket_content(node)
-            .filter(|it| !it.is_empty() && !self.is_mdx)
+            .filter(|it| !it.is_empty() && self.parser == Parser::Markdown)
         {
             Some(alt) => Doc::from(alt),
             None => Doc::from(self.str(node.third)),
@@ -1515,7 +1571,7 @@ impl<'a> Printer<'a, '_> {
         let (start, end) = (node.start as usize, node.end as usize);
         let is_in_run = (start > 0 && byte_at(start - 1) == Some(b'*') && is_text(node.previous))
             || (byte_at(end) == Some(b'*') && is_text(node.next));
-        if self.is_mdx || byte_at(start) != Some(b'*') || !is_in_run {
+        if self.parser == Parser::Mdx || byte_at(start) != Some(b'*') || !is_in_run {
             return false;
         }
         let is_star = |byte: &&u8| **byte == b'*';
@@ -1557,7 +1613,7 @@ impl<'a> Printer<'a, '_> {
             },
             Kind::FrontMatter => self.print_front_matter(node),
             Kind::Paragraph => {
-                let mut parts = FillParts::new(self.options.prose_wrap == ProseWrap::Always);
+                let mut parts = FillParts::new(self.options.prose_wrap);
                 let mut child = node.first_child;
                 while let Some(next) = self.node(child).map(|it| it.next) {
                     let doc = self.print(child);
@@ -1631,7 +1687,7 @@ impl<'a> Printer<'a, '_> {
                     "[",
                     self.print_children(id),
                     "](",
-                    self.print_url(self.str(node.value), true),
+                    self.print_url(self.str(node.value), Destination::Inline),
                     self.print_title(node.second, true),
                     ")"
                 ],
@@ -1641,7 +1697,7 @@ impl<'a> Printer<'a, '_> {
                 "![",
                 self.print_image_alt(node),
                 "](",
-                self.print_url(self.str(node.value), true),
+                self.print_url(self.str(node.value), Destination::Inline),
                 self.print_title(node.second, true),
                 ")"
             ],
@@ -1655,7 +1711,9 @@ impl<'a> Printer<'a, '_> {
                 // In MDX a setext heading is printed as `## text`. That form ends at the first line break, so a heading
                 // that still has one keeps its underline. Prettier never gets here: remark-parse 8 reads two lines of
                 // text above `---` as a paragraph and a thematic break.
-                if self.is_setext_heading(node) && (!self.is_mdx || has_line_break(&children)) {
+                if self.is_setext_heading(node)
+                    && (self.parser == Parser::Markdown || has_line_break(&children))
+                {
                     let last_line = &self.original[self.tree.line_start(node.end.saturating_sub(1))
                         as usize
                         ..node.end as usize];
@@ -1680,19 +1738,25 @@ impl<'a> Printer<'a, '_> {
                 if self.options.flavor.is_oxfmt() {
                     value = value.strip_suffix(b"\n").unwrap_or(value);
                 }
-                let is_comment =
-                    value.len() >= 7 && value.starts_with(b"<!--") && value.ends_with(b"-->");
+                let end_of_line =
+                    if value.len() >= 7 && value.starts_with(b"<!--") && value.ends_with(b"-->") {
+                        EndOfLine::Hard
+                    } else {
+                        EndOfLine::Literal
+                    };
                 // In inline content, what follows it is measured from its last line break on.
                 match (
                     self.kind(node.parent).is_some_and(Self::is_inline_wrapper),
-                    is_comment,
+                    end_of_line,
                 ) {
-                    (false, _) => self.lines(value, !is_comment),
+                    (false, _) => self.lines(value, end_of_line),
                     (true, _) if self.options.flavor.is_oxfmt() => {
                         replace_end_of_line(value, verbatim_line)
                     }
-                    (true, true) => replace_end_of_line(value, hardline),
-                    (true, false) => replace_end_of_line(value, || mark_as_root(literalline())),
+                    (true, EndOfLine::Hard) => replace_end_of_line(value, hardline),
+                    (true, EndOfLine::Literal) => {
+                        replace_end_of_line(value, || mark_as_root(literalline()))
+                    }
                 }
             }
             Kind::List => self.print_list(id, node),
@@ -1738,10 +1802,10 @@ impl<'a> Printer<'a, '_> {
                     "]",
                     self.print_label(node.value)
                 ],
-                ReferenceType::Collapsed if self.is_mdx => {
+                ReferenceType::Collapsed if self.parser == Parser::Mdx => {
                     docs!["![", self.print_image_alt(node), "][]"]
                 }
-                ReferenceType::Shortcut if self.is_mdx => {
+                ReferenceType::Shortcut if self.parser == Parser::Mdx => {
                     docs!["![", self.print_image_alt(node), "]"]
                 }
                 ReferenceType::Collapsed => docs!["!", self.print_label(node.value), "[]"],
@@ -1761,7 +1825,7 @@ impl<'a> Printer<'a, '_> {
                     ":",
                     indent(docs![
                         line_or_space(),
-                        self.print_url(self.str(node.value), false),
+                        self.print_url(self.str(node.value), Destination::Definition),
                         title
                     ])
                 ])
@@ -1873,7 +1937,7 @@ impl<'a> Printer<'a, '_> {
                     .collect(),
             );
         }
-        if !self.is_mdx
+        if self.parser == Parser::Markdown
             && bun_core::strings::contains_char(&code, b'|')
             && self.has_ancestor(id, |it| it.kind == Kind::TableCell)
         {
@@ -1954,8 +2018,8 @@ impl<'a> Printer<'a, '_> {
 
     /// Prints `code` verbatim. Trailing spaces and tabs are part of the code. Prettier and oxfmt put a `hardline` after
     /// every line, which trims them.
-    fn verbatim_code(&self, code: &'a [u8], is_indented: bool) -> Doc<'a> {
-        if !is_indented
+    fn verbatim_code(&self, code: &'a [u8], block: CodeBlock) -> Doc<'a> {
+        if block == CodeBlock::Fenced
             && self.indentation == 0
             && !self.is_in_template
             && !self.options.is_in_markdown
@@ -1990,14 +2054,17 @@ impl<'a> Printer<'a, '_> {
                 }
                 _ => Doc::KeepTrailingWhitespace,
             };
-            let code = docs!["    ", self.verbatim_code(value, true), end];
+            let code = docs!["    ", self.verbatim_code(value, CodeBlock::Indented), end];
             return align_with_spaces(4, code);
         }
         let style_unit = self.fence_unit(node);
         let (code, run) = match formatted {
             Some(formatted) => formatted,
             None => (
-                docs![self.verbatim_code(value, false), line_break_after(value)],
+                docs![
+                    self.verbatim_code(value, CodeBlock::Fenced),
+                    line_break_after(value)
+                ],
                 max_continuous_count(value, style_unit),
             ),
         };
@@ -2094,20 +2161,19 @@ impl<'a> Printer<'a, '_> {
         };
         let language =
             &self.original[front_matter.explicit_language.0..front_matter.explicit_language.1];
-        let is_toml = language == b"toml" || (language.is_empty() && raw.starts_with(b"+++"));
-        let is_yaml = language == b"yaml" || (language.is_empty() && !is_toml);
+        let kind = Language::of(language, raw);
         let value = &self.original[front_matter.value.0..front_matter.value.1];
         let value = super::front_matter::trim_end_to_last_line(
             bun_core::strings::trim_js_whitespace_start(value),
         );
         let formatted = match value {
-            b"" if is_yaml || is_toml => (self.embed)(&Embedded {
+            b"" if kind.is_some() => (self.embed)(&Embedded {
                 language: b"",
                 code: b"",
                 width: 0,
             }),
             _ if super::front_matter::has_indented_delimiter(raw) => None,
-            _ if is_yaml => (self.embed)(&Embedded {
+            _ if kind == Some(Language::Yaml) => (self.embed)(&Embedded {
                 language: b"yaml",
                 code: value,
                 width: self.options.line_width.value() as usize,
@@ -2226,7 +2292,7 @@ impl<'a> Printer<'a, '_> {
                     let number = match index {
                         0 => u64::from(list.number),
                         _ if is_git_diff_friendly => 1,
-                        _ if printer.is_mdx => u64::from(list.number) + index,
+                        _ if printer.parser == Parser::Mdx => u64::from(list.number) + index,
                         _ => (u64::from(list.number) + index).min(999_999_999),
                     };
                     let mut prefix = number.to_string().into_bytes();
@@ -2236,7 +2302,7 @@ impl<'a> Printer<'a, '_> {
                 false => (if uses_alternate_marker { b"* " } else { b"- " }).to_vec(),
             };
             index += 1;
-            if (list.is_aligned || (printer.is_mdx && list.checked != 0)) && list.ordered {
+            if list.is_aligned && list.ordered {
                 // Prettier's `alignListPrefix`. Four or more would make it indented code.
                 let additional = (tab_width - prefix.len() % tab_width) % tab_width;
                 prefix.resize(
@@ -2244,7 +2310,7 @@ impl<'a> Printer<'a, '_> {
                     b' ',
                 );
             }
-            if prefix.len() < min_indent && !printer.is_mdx {
+            if prefix.len() < min_indent && printer.parser == Parser::Markdown {
                 prefix.truncate(prefix.trim_ascii_end().len());
                 let trailing = (min_indent - prefix.len()).min(4);
                 prefix.resize(prefix.len() + trailing, b' ');
@@ -2283,10 +2349,10 @@ impl<'a> Printer<'a, '_> {
 
     /// Prettier's `printListItem`
     fn print_list_item(&mut self, id: NodeId, item: &Node, list_prefix_len: usize) -> Doc<'a> {
-        let prefix = match item.checked {
-            0 => "",
-            1 => "[ ] ",
-            _ => "[x] ",
+        let prefix = match item.checkbox {
+            None => "",
+            Some(Checkbox::Unchecked) => "[ ] ",
+            Some(Checkbox::Checked) => "[x] ",
         };
         let first = item.first_child;
         let tab_width = self.options.indent_width.value() as usize;
@@ -2296,7 +2362,9 @@ impl<'a> Printer<'a, '_> {
             if kind == Kind::Html && child != first && printer.options.flavor.is_oxfmt() {
                 return Some(printer.print(child));
             }
-            if (child == first && kind != Kind::List) || (kind == Kind::Html && !printer.is_mdx) {
+            if (child == first && kind != Kind::List)
+                || (kind == Kind::Html && printer.parser == Parser::Markdown)
+            {
                 let doc = printer.indented(prefix.len(), |printer| printer.print(child));
                 return Some(align_with_spaces(prefix.len() as u32, doc));
             }
@@ -2345,10 +2413,9 @@ impl<'a> Printer<'a, '_> {
             }
             rows.push(cells);
         }
-        let head_len = if self.is_mdx {
-            usize::MAX
-        } else {
-            rows.first().map_or(0, Vec::len)
+        let head_len = match self.parser {
+            Parser::Mdx => usize::MAX,
+            Parser::Markdown => rows.first().map_or(0, Vec::len),
         };
 
         let print_contents = |is_compact: bool| -> Doc<'a> {

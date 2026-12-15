@@ -1,7 +1,7 @@
 #include "root.h"
 
 #include "BunClientData.h"
-#include "WorkerMessagingProxy.h"
+#include "GeneratedDOMException.h"
 #include "WebCoreJSBuiltins.h"
 
 #include "ExtendedDOMClientIsoSubspaces.h"
@@ -101,13 +101,12 @@ JSVMClientData::~JSVMClientData()
 
     m_normalWorld = nullptr;
 }
-void JSVMClientData::create(VM* vm, void* bunVM, WorkerMessagingProxy* worker)
+void JSVMClientData::create(VM* vm, void* bunVM, WorkerKind workerKind)
 {
     auto provider = WebCore::createBuiltinsSourceProvider();
     JSVMClientData* clientData = new JSVMClientData(*vm, provider);
     clientData->bunVM = bunVM;
-    clientData->m_isWorkerVM = !!worker;
-    clientData->m_isNodeWorkerVM = worker && worker->options().kind == WorkerOptions::Kind::Node;
+    clientData->m_workerKind = workerKind;
     clientData->vmHandle = adoptRef(Bun__VmHandle__retain(bunVM));
     clientData->vmHandleState = Bun__VmHandle__stateAddress(clientData->vmHandle.get());
     vm->deferredWorkTimer->onAddPendingWork = [clientData](Ref<JSC::DeferredWorkTimer::Ticket>&& ticket, JSC::DeferredWorkTimer::WorkType kind) -> void {
@@ -211,8 +210,6 @@ JSC::GCClient::IsoSubspace* subspaceForImplSlow(JSC::VM& vm, const SubspaceForIn
 
         if (init.hasOutputConstraints)
             heapData.outputConstraintSpaces().append(space);
-        if (init.reconcileWeakReferencesAtGCEnd)
-            heapData.weakReconciliationSpaces().append({ space, init.reconcileWeakReferencesAtGCEnd });
     }
 
     clientSlot = makeUnique<JSC::GCClient::IsoSubspace>(*space).release();
@@ -272,14 +269,16 @@ DOMClientIsoSubspaces::~DOMClientIsoSubspaces()
     deleteSubspaceTable<JSC::GCClient::IsoSubspace>(this);
 }
 
-void JSVMClientData::reconcileWeakReferencesAtGCEnd(JSC::VM& vm, JSC::CollectionScope collectionScope)
+void JSVMClientData::reconcileWeakReferencesAtGCEnd(JSC::VM& vm, JSC::CollectionScope scope)
 {
     Bun::JSCTaskScheduler::cancelWorkOfDeadRealms(this, vm);
 
-    for (auto& [space, reconcileCell] : m_heapData->weakReconciliationSpaces()) {
+    // JSC reconciles weak stack frames only in its own ErrorInstance subspace.
+    using DOMException = Bun::Bindgen::Generated::JSDOMException;
+    if (auto* space = m_heapData->subspaces().m_subspaceForBindgenClass[DOMException::classIndex]) {
         space->forEachMarkedCell([&](JSC::HeapCell* cell, JSC::HeapCell::Kind kind) {
             RELEASE_ASSERT(kind == JSC::HeapCell::Kind::JSCell);
-            reconcileCell(cell, vm, collectionScope);
+            static_cast<DOMException*>(cell)->reconcileWeakReferencesAtGCEnd(vm, scope);
         });
     }
 }

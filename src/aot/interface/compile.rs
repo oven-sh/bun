@@ -27,6 +27,7 @@ pub struct Compilation {
     pub levels_above_root: usize,
     pub holds_source_paths: bool,
     pub program_files: Vec<EntryPointPaths>,
+    pub prefixed_forms: Vec<u8>,
     pub names_added_to_builtins: Vec<(u32, Vec<u8>)>,
 }
 

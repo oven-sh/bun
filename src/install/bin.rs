@@ -1,3 +1,4 @@
+use bun_sort::SharedSort;
 use core::fmt;
 use std::borrow::Cow;
 
@@ -25,6 +26,8 @@ use crate::resolution;
 #[cfg(windows)]
 use crate::windows_shim::BinLinkingShim as WinBinLinkingShim;
 #[cfg(windows)]
+use crate::windows_shim::BinPathKind;
+#[cfg(windows)]
 use crate::windows_shim::Shebang as WinShimShebang;
 
 bun_output::declare_scope!(BinLinker, hidden);
@@ -51,32 +54,6 @@ impl Default for Bin {
 }
 
 impl Bin {
-    pub(crate) fn count<B: StringBuilder>(
-        &self,
-        buf: &[u8],
-        extern_strings: &[ExternalString],
-        builder: &mut B,
-    ) -> u32 {
-        match self.tag {
-            Tag::File => builder.count(self.file().slice(buf)),
-            Tag::NamedFile => {
-                builder.count(self.named_file()[0].slice(buf));
-                builder.count(self.named_file()[1].slice(buf));
-            }
-            Tag::Dir => builder.count(self.dir().slice(buf)),
-            Tag::Map => {
-                let list = self.map().get(extern_strings);
-                for extern_string in list {
-                    builder.count(extern_string.slice(buf));
-                }
-                return list.len() as u32; // @truncate
-            }
-            _ => {}
-        }
-
-        0
-    }
-
     pub(crate) fn eql(
         l: &Bin,
         r: &Bin,
@@ -85,21 +62,16 @@ impl Bin {
         r_buf: &[u8],
         r_extern_strings: &[ExternalString],
     ) -> bool {
-        if l.tag != r.tag {
-            return false;
-        }
-
-        match l.tag {
-            Tag::None => true,
-            Tag::File => l.file().eql(*r.file(), l_buf, r_buf),
-            Tag::Dir => l.dir().eql(*r.dir(), l_buf, r_buf),
-            Tag::NamedFile => {
-                l.named_file()[0].eql(r.named_file()[0], l_buf, r_buf)
-                    && l.named_file()[1].eql(r.named_file()[1], l_buf, r_buf)
+        match (l.kind(), r.kind()) {
+            (Kind::None, Kind::None) => true,
+            (Kind::File(l), Kind::File(r)) => l.eql(*r, l_buf, r_buf),
+            (Kind::Dir(l), Kind::Dir(r)) => l.eql(*r, l_buf, r_buf),
+            (Kind::NamedFile(l), Kind::NamedFile(r)) => {
+                l[0].eql(r[0], l_buf, r_buf) && l[1].eql(r[1], l_buf, r_buf)
             }
-            Tag::Map => {
-                let l_list = l.map().get(l_extern_strings);
-                let r_list = r.map().get(r_extern_strings);
+            (Kind::Map(l), Kind::Map(r)) => {
+                let l_list = l.get(l_extern_strings);
+                let r_list = r.get(r_extern_strings);
                 if l_list.len() != r_list.len() {
                     return false;
                 }
@@ -126,51 +98,46 @@ impl Bin {
 
                 true
             }
+            (Kind::None | Kind::File(_) | Kind::Dir(_) | Kind::NamedFile(_) | Kind::Map(_), _) => {
+                false
+            }
         }
     }
 
-    /// Callers pass the precomputed offset of the writable tail within
-    /// `all_extern_strings` (a full-buffer view would alias the writable
-    /// tail, which is UB under Stacked Borrows) and we build the
-    /// `ExternalStringList` directly. Named `clone_with_buffers` to avoid
-    /// shadowing `Clone::clone`.
+    /// Named `clone_with_buffers` to avoid shadowing `Clone::clone`.
     pub(crate) fn clone_with_buffers<B: StringBuilder>(
         &self,
         buf: &[u8],
         prev_external_strings: &[ExternalString],
-        extern_strings_slice_off: u32,
-        extern_strings_slice: &mut [ExternalString],
+        extern_strings: &mut Vec<ExternalString>,
         builder: &mut B,
     ) -> Bin {
-        match self.tag {
-            Tag::None => Bin::init(),
-            Tag::File => Bin::new(
+        match self.kind() {
+            Kind::None => Bin::init(),
+            Kind::File(file) => Bin::new(
                 Tag::File,
-                Value::init_file(builder.append_string(self.file().slice(buf))),
+                Value::init_file(builder.append_string(file.slice(buf))),
             ),
-            Tag::NamedFile => Bin::new(
+            Kind::NamedFile([name, target]) => Bin::new(
                 Tag::NamedFile,
                 Value::init_named_file([
-                    builder.append_string(self.named_file()[0].slice(buf)),
-                    builder.append_string(self.named_file()[1].slice(buf)),
+                    builder.append_string(name.slice(buf)),
+                    builder.append_string(target.slice(buf)),
                 ]),
             ),
-            Tag::Dir => Bin::new(
+            Kind::Dir(dir) => Bin::new(
                 Tag::Dir,
-                Value::init_dir(builder.append_string(self.dir().slice(buf))),
+                Value::init_dir(builder.append_string(dir.slice(buf))),
             ),
-            Tag::Map => {
-                for (i, extern_string) in self.map().get(prev_external_strings).iter().enumerate() {
-                    extern_strings_slice[i] =
-                        builder.append_external_string(extern_string.slice(buf));
-                }
+            Kind::Map(map) => {
+                let list = map.get(prev_external_strings);
+                let off = extern_strings.len() as u32;
+                extern_strings
+                    .extend((list.iter()).map(|s| builder.append_external_string(s.slice(buf))));
 
                 Bin::new(
                     Tag::Map,
-                    Value::init_map(ExternalStringList::new(
-                        extern_strings_slice_off,
-                        extern_strings_slice.len() as u32,
-                    )),
+                    Value::init_map(ExternalStringList::new(off, list.len() as u32)),
                 )
             }
         }
@@ -263,7 +230,8 @@ impl Bin {
         Ok(Bin::default())
     }
 
-    pub(crate) fn to_json<W: fmt::Write, const STYLE: ToJsonStyle>(
+    /// On a single line if there is no `indent`.
+    pub(crate) fn to_json<W: fmt::Write>(
         &self,
         indent: Option<&mut u32>,
         buf: &[u8],
@@ -272,28 +240,28 @@ impl Bin {
         write_indent: fn(&mut W, &mut u32) -> fmt::Result,
     ) -> fmt::Result {
         debug_assert!(self.tag != Tag::None);
-        if STYLE == ToJsonStyle::SingleLine {
-            match self.tag {
-                Tag::None => {}
-                Tag::File => {
-                    write!(writer, "{}", self.file().fmt_json(buf, Default::default()))?;
+        let Some(indent) = indent else {
+            match self.kind() {
+                Kind::None => {}
+                Kind::File(file) => {
+                    write!(writer, "{}", file.fmt_json(buf, Default::default()))?;
                 }
-                Tag::NamedFile => {
+                Kind::NamedFile([name, target]) => {
                     writer.write_char('{')?;
                     write!(
                         writer,
                         " {}: {} ",
-                        self.named_file()[0].fmt_json(buf, Default::default()),
-                        self.named_file()[1].fmt_json(buf, Default::default()),
+                        name.fmt_json(buf, Default::default()),
+                        target.fmt_json(buf, Default::default()),
                     )?;
                     writer.write_char('}')?;
                 }
-                Tag::Dir => {
-                    write!(writer, "{}", self.dir().fmt_json(buf, Default::default()))?;
+                Kind::Dir(dir) => {
+                    write!(writer, "{}", dir.fmt_json(buf, Default::default()))?;
                 }
-                Tag::Map => {
+                Kind::Map(map) => {
                     writer.write_char('{')?;
-                    let list = self.map().get(extern_strings);
+                    let list = map.get(extern_strings);
                     let mut first = true;
                     let mut i: usize = 0;
                     while i < list.len() {
@@ -314,37 +282,35 @@ impl Bin {
             }
 
             return Ok(());
-        }
+        };
 
-        let indent = indent.unwrap();
-
-        match self.tag {
-            Tag::None => {}
-            Tag::File => {
-                write!(writer, "{}", self.file().fmt_json(buf, Default::default()))?;
+        match self.kind() {
+            Kind::None => {}
+            Kind::File(file) => {
+                write!(writer, "{}", file.fmt_json(buf, Default::default()))?;
             }
-            Tag::NamedFile => {
+            Kind::NamedFile([name, target]) => {
                 writer.write_str("{\n")?;
                 *indent += 1;
                 write_indent(writer, indent)?;
                 writeln!(
                     writer,
                     "{}: {},",
-                    self.named_file()[0].fmt_json(buf, Default::default()),
-                    self.named_file()[1].fmt_json(buf, Default::default()),
+                    name.fmt_json(buf, Default::default()),
+                    target.fmt_json(buf, Default::default()),
                 )?;
                 *indent -= 1;
                 write_indent(writer, indent)?;
                 writer.write_char('}')?;
             }
-            Tag::Dir => {
-                write!(writer, "{}", self.dir().fmt_json(buf, Default::default()))?;
+            Kind::Dir(dir) => {
+                write!(writer, "{}", dir.fmt_json(buf, Default::default()))?;
             }
-            Tag::Map => {
+            Kind::Map(map) => {
                 writer.write_char('{')?;
                 *indent += 1;
 
-                let list = self.map().get(extern_strings);
+                let list = map.get(extern_strings);
                 let mut any = false;
                 let mut i: usize = 0;
                 while i < list.len() {
@@ -387,39 +353,21 @@ impl Bin {
         }
     }
 
+    /// The tag, and the payload that it selects.
     #[inline]
-    pub(crate) fn file(&self) -> &String {
-        debug_assert!(self.tag == Tag::File);
-        &self.value.0[0]
+    pub(crate) fn kind(&self) -> Kind<'_> {
+        match self.tag {
+            Tag::None => Kind::None,
+            Tag::File => Kind::File(&self.value.0[0]),
+            Tag::NamedFile => Kind::NamedFile(&self.value.0),
+            Tag::Dir => Kind::Dir(&self.value.0[0]),
+            Tag::Map => Kind::Map(&bun_core::cast_slice(core::slice::from_ref(&self.value))[0]),
+        }
     }
-
-    #[inline]
-    pub(crate) fn named_file(&self) -> &[String; 2] {
-        debug_assert!(self.tag == Tag::NamedFile);
-        &self.value.0
-    }
-
-    #[inline]
-    pub(crate) fn dir(&self) -> &String {
-        debug_assert!(self.tag == Tag::Dir);
-        &self.value.0[0]
-    }
-
-    #[inline]
-    pub(crate) fn map(&self) -> &ExternalStringList {
-        debug_assert!(self.tag == Tag::Map);
-        &bun_core::cast_slice(core::slice::from_ref(&self.value))[0]
-    }
-}
-
-#[derive(core::marker::ConstParamTy, PartialEq, Eq)]
-pub enum ToJsonStyle {
-    SingleLine,
-    MultiLine,
 }
 
 // The canonical
-// `bun_semver::StringBuilder` trait (count + append<T> + provided
+// `bun_semver::StringBuilder` trait (append<T> + provided
 // append_string/append_external_string wrappers). Re-exported so
 // `bin_real::StringBuilder` paths still resolve.
 pub use bun_semver::StringBuilder;
@@ -494,6 +442,16 @@ pub enum Tag {
     Map = 4,
 }
 
+/// What [`Bin::kind`] returns.
+#[derive(Clone, Copy)]
+pub(crate) enum Kind<'a> {
+    None,
+    File(&'a String),
+    NamedFile(&'a [String; 2]),
+    Dir(&'a String),
+    Map(&'a ExternalStringList),
+}
+
 pub(crate) struct NamesIterator<'a> {
     pub(crate) bin: Bin,
     pub(crate) i: usize,
@@ -510,21 +468,22 @@ pub(crate) struct NamesIterator<'a> {
 }
 
 impl<'a> NamesIterator<'a> {
-    fn next_in_dir(&mut self) -> Result<Option<&[u8]>, Error> {
+    fn next_in_dir(&mut self, dir: String) -> Result<Option<&[u8]>, Error> {
         if self.done {
             return Ok(None);
         }
-        if self.dir_iterator.is_none() {
-            let package_name = self.package_name.slice(self.string_buffer);
-            let target = path::from_portable(self.bin.dir().slice(self.string_buffer));
-            let bin_dir = Path::join(&[package_name, &target]);
-            let child_dir = sys::Dir::borrow(&self.destination_node_modules)
-                .open_at(&bin_dir)
-                .map_err(Error::from)?;
-            self.dir_iterator = Some(sys::dir_iterator::iterate_owned(child_dir));
-        }
-
-        let iter = self.dir_iterator.as_mut().unwrap();
+        let iter = match &mut self.dir_iterator {
+            Some(iter) => iter,
+            unopened @ None => {
+                let package_name = self.package_name.slice(self.string_buffer);
+                let target = path::from_portable(dir.slice(self.string_buffer));
+                let bin_dir = Path::join(&[package_name, &target]);
+                let child_dir = sys::Dir::borrow(&self.destination_node_modules)
+                    .open_at(&bin_dir)
+                    .map_err(Error::from)?;
+                unopened.insert(sys::dir_iterator::iterate_owned(child_dir))
+            }
+        };
         while let Some(entry) = iter.next().unwrap_or(None) {
             if !is_bin_entry(&entry) {
                 continue;
@@ -540,22 +499,20 @@ impl<'a> NamesIterator<'a> {
 
     /// next filename, e.g. "babel" instead of "cli.js"
     pub(crate) fn next(&mut self) -> Result<Option<&[u8]>, Error> {
-        let name: String = match self.bin.tag {
-            Tag::File | Tag::NamedFile => {
+        let name: String = match self.bin.kind() {
+            kind @ (Kind::File(_) | Kind::NamedFile(_)) => {
                 if self.i > 0 {
                     return Ok(None);
                 }
                 self.i += 1;
                 self.done = true;
-                if self.bin.tag == Tag::File {
-                    self.package_name
-                } else {
-                    self.bin.named_file()[0]
+                match kind {
+                    Kind::NamedFile(&[name, _]) => name,
+                    _ => self.package_name,
                 }
             }
-            Tag::Dir => return self.next_in_dir(),
-            Tag::Map => {
-                let map = *self.bin.map();
+            Kind::Dir(&dir) => return self.next_in_dir(dir),
+            Kind::Map(&map) => {
                 if self.i >= map.len as usize {
                     return Ok(None);
                 }
@@ -639,17 +596,14 @@ impl<'a> LinkOrder<'a> {
     }
 }
 
-// BACKREF — the `PackageInstaller` that owns these queues also borrows the `Lockfile` mutably.
-pub struct PriorityQueueContext {
-    pub(crate) lockfile: bun_ptr::BackRef<Lockfile>,
-    pub(crate) direct_packages: bun_ptr::BackRef<DynamicBitSet>,
+pub(crate) struct PriorityQueueContext<'a> {
+    pub(crate) lockfile: &'a Lockfile,
+    pub(crate) direct_packages: &'a DynamicBitSet,
 }
 
-impl PriorityQueueContext {
+impl PriorityQueueContext<'_> {
     fn link_order(&self, dependency_id: DependencyID) -> LinkOrder<'_> {
-        // Read these again on every comparison, because the buffers and the package list can grow
-        // during the install.
-        let lockfile = self.lockfile.get();
+        let lockfile = self.lockfile;
         let package_id = lockfile.buffers.resolutions.as_slice()[dependency_id as usize] as usize;
         LinkOrder::new(
             self.direct_packages
@@ -662,16 +616,15 @@ impl PriorityQueueContext {
     }
 }
 
-impl bun_collections::PriorityCompare<DependencyID> for PriorityQueueContext {
+impl bun_collections::PriorityCompare<DependencyID> for PriorityQueueContext<'_> {
     #[inline]
     fn compare(&self, a: &DependencyID, b: &DependencyID) -> core::cmp::Ordering {
         self.link_order(*a).cmp(&self.link_order(*b))
     }
 }
 
-// Port of `std.PriorityQueue(DependencyID, PriorityQueueContext, lessThan)`.
 // Min-heap keyed by `LinkOrder`.
-pub(crate) type PriorityQueue = bun_collections::PriorityQueue<DependencyID, PriorityQueueContext>;
+pub(crate) type PriorityQueue = bun_collections::PriorityQueue<DependencyID>;
 
 // https://github.com/npm/npm-normalize-package-bin/blob/574e6d7cd21b2f3dee28a216ec2053c2551f7af9/lib/index.js#L38
 fn normalized_bin_name(name: &[u8]) -> &[u8] {
@@ -748,7 +701,7 @@ fn bin_dir_path(node_modules: &[u8]) -> Path {
 
 /// For the entries of `directories.bin`. A bin name never has a `\`, see `normalized_bin_name`.
 fn is_bin_entry(entry: &sys::dir_iterator::IteratorResult<'_>) -> bool {
-    matches!(entry.kind, sys::EntryKind::SymLink | sys::EntryKind::File)
+    matches!(entry.kind(), sys::EntryKind::SymLink | sys::EntryKind::File)
         && !strings::contains_char(entry.name.slice_u8(), b'\\')
 }
 
@@ -918,8 +871,7 @@ impl<'a> Linker<'a> {
         }
 
         if let Some(seen) = self.seen.as_deref_mut() {
-            // StringHashMap::get_or_put boxes the key on insert.
-            let _ = seen.get_or_put(abs_dest.as_bytes());
+            seen.fetch_put(abs_dest.as_bytes(), ());
         }
 
         bun_core::analytics::Features::binlinks_inc();
@@ -999,9 +951,7 @@ impl<'a> Linker<'a> {
         };
         let newline = newline as usize;
         let chunk_without_newline = &chunk[0..newline];
-        if !(!chunk_without_newline.is_empty()
-            && chunk_without_newline[chunk_without_newline.len() - 1] == b'\r')
-        {
+        if chunk_without_newline.last() != Some(&b'\r') {
             // Nothing to do!
             return;
         }
@@ -1139,10 +1089,10 @@ impl<'a> Linker<'a> {
 
         // The shim resolves `bin_path` relative to the parent of its directory. Other targets are
         // absolute.
-        let (bin_path, is_absolute_target): (&[u8], bool) =
+        let (bin_path, bin_path_kind) =
             match strings::without_prefix_if_possible_comptime(rel_target.as_bytes(), b"..\\") {
-                Some(rel_to_parent) => (rel_to_parent, false),
-                None => (abs_target.as_bytes(), true),
+                Some(rel_to_parent) => (rel_to_parent, BinPathKind::Relative),
+                None => (abs_target.as_bytes(), BinPathKind::Absolute),
             };
 
         let bin_path_w: &[u16] = &OSPath::from(bin_path);
@@ -1156,7 +1106,7 @@ impl<'a> Linker<'a> {
 
         let shim = WinBinLinkingShim {
             bin_path: bin_path_w,
-            is_absolute_target,
+            bin_path_kind,
             shebang,
         };
 
@@ -1441,26 +1391,25 @@ impl<'a> Linker<'a> {
             );
         };
 
-        match bin.tag {
-            Tag::None => {}
-            Tag::File => {
+        match bin.kind() {
+            Kind::None => {}
+            Kind::File(file) => {
                 let name = Dependency::unscoped_package_name(self.package_name);
-                link_named(self, name, bin.file().slice(string_buf));
+                link_named(self, name, file.slice(string_buf));
             }
-            Tag::NamedFile => {
-                let [name, target] = bin.named_file();
+            Kind::NamedFile([name, target]) => {
                 let name = normalized_bin_name(name.slice(string_buf));
                 link_named(self, name, target.slice(string_buf));
             }
-            Tag::Map => {
-                for i in (bin.map().begin()..bin.map().end()).step_by(2) {
+            Kind::Map(map) => {
+                for i in (map.begin()..map.end()).step_by(2) {
                     let name = normalized_bin_name(extern_string_buf[i as usize].slice(string_buf));
                     let target = extern_string_buf[(i + 1) as usize].slice(string_buf);
                     link_named(self, name, target);
                 }
             }
-            Tag::Dir => {
-                let Some(target) = bin_target_in_package(bin.dir().slice(string_buf)) else {
+            Kind::Dir(dir) => {
+                let Some(target) = bin_target_in_package(dir.slice(string_buf)) else {
                     return Ok(());
                 };
                 let mut abs_target_dir = bin_target_path(&package_dir, &target);
@@ -1511,20 +1460,20 @@ impl<'a> Linker<'a> {
             }
         };
 
-        match bin.tag {
-            Tag::None => {}
-            Tag::File => unlink_name(Dependency::unscoped_package_name(self.package_name)),
-            Tag::NamedFile => {
-                unlink_name(normalized_bin_name(bin.named_file()[0].slice(string_buf)));
+        match bin.kind() {
+            Kind::None => {}
+            Kind::File(_) => unlink_name(Dependency::unscoped_package_name(self.package_name)),
+            Kind::NamedFile([name, _]) => {
+                unlink_name(normalized_bin_name(name.slice(string_buf)));
             }
-            Tag::Map => {
-                for i in (bin.map().begin()..bin.map().end()).step_by(2) {
+            Kind::Map(map) => {
+                for i in (map.begin()..map.end()).step_by(2) {
                     let name = extern_string_buf[i as usize].slice(string_buf);
                     unlink_name(normalized_bin_name(name));
                 }
             }
-            Tag::Dir => {
-                let target = path::from_portable(bin.dir().slice(string_buf));
+            Kind::Dir(dir) => {
+                let target = path::from_portable(dir.slice(string_buf));
                 if target.is_empty() {
                     return Ok(());
                 }
@@ -1804,13 +1753,10 @@ fn bin_owners(
         (bin.tag != Tag::None && package_id != excluded).then_some((order, package_id, alias))
     })
     .collect();
-    packages.sort_by_key(|&(order, ..)| order);
+    packages.shared_sort_by_key(|&(order, ..)| order);
     for (_, package_id, alias) in packages {
         for_each_bin_name(lockfile, package_id, *alias, &node_modules, |name| {
-            let entry = bun_core::handle_oom(owners.get_or_put(name));
-            if !entry.found_existing {
-                *entry.value_ptr = package_id;
-            }
+            owners.entry_ref(name).or_insert(package_id);
         });
     }
     owners
@@ -1826,15 +1772,13 @@ fn for_each_bin_name(
 ) {
     let bin = lockfile.packages.items_bin()[package_id as usize];
     let string_buf = lockfile.buffers.string_bytes.as_slice();
-    let dir = match bin.tag {
-        Tag::Dir
-            if bin_target_escapes_package_dir(&path::from_portable(
-                bin.dir().slice(string_buf),
-            )) =>
+    let dir = match bin.kind() {
+        Kind::Dir(dir)
+            if bin_target_escapes_package_dir(&path::from_portable(dir.slice(string_buf))) =>
         {
             return;
         }
-        Tag::Dir => match sys::Dir::open(node_modules) {
+        Kind::Dir(_) => match sys::Dir::open(node_modules) {
             Ok(dir) => Some(dir),
             Err(_) => return,
         },

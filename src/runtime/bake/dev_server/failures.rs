@@ -1,6 +1,7 @@
 //! Build failures: collecting, indexing and sending them to clients.
 
 use super::*;
+use bun_core::fmt::PushFmt as _;
 
 impl DevServer {
     pub(super) fn encode_serialized_failures(
@@ -50,8 +51,7 @@ impl DevServer {
         let mut buf: Vec<u8> = Vec::with_capacity(2048);
 
         let page_title = "Build Failed";
-        write!(
-            buf,
+        buf.push_fmt(format_args!(
             concat!(
                 "<!doctype html>\n",
                 "<html lang=\"en\">\n",
@@ -66,8 +66,7 @@ impl DevServer {
                 "<script>let error=Uint8Array.from(atob(\"",
             ),
             page_title
-        )
-        .unwrap();
+        ));
 
         self.encode_serialized_failures(failures, &mut buf, inspector_agent)?;
 
@@ -84,7 +83,7 @@ impl DevServer {
 
         StaticRoute::send_blob_then_deinit(
             resp,
-            crate::webcore::blob::Any::from_array_list(buf),
+            crate::webcore::blob::Any::from_owned_slice(buf),
             crate::server::static_route::InitFromBytesOptions {
                 mime_type: Some(&MimeType::HTML),
                 server: self.server,
@@ -162,7 +161,7 @@ impl DevServer {
             let route_bundle::Data::Html(html) = &route_bundle.data else {
                 continue;
             };
-            if html.bundled_html_text.is_some() {
+            if html.bundled_html.is_some() {
                 continue;
             }
             let file_index = html.bundled_file;
@@ -396,7 +395,7 @@ impl DevServer {
         &mut self,
         abs_path: &[u8],
         graph: bake::Graph,
-    ) -> crate::Result<&mut Log> {
+    ) -> crate::Result<&Log> {
         debug_assert!(self.current_bundle.is_some());
 
         let _g = self.graph_safety_lock.guard();
@@ -416,13 +415,10 @@ impl DevServer {
             .current_bundle
             .as_mut()
             .expect("infallible: bundle active");
-        let gop = current_bundle
+        Ok(current_bundle
             .resolution_failure_entries
-            .get_or_put(owner)?;
-        if !gop.found_existing {
-            *gop.value_ptr = Log::init();
-        }
-        Ok(gop.value_ptr)
+            .entry(owner)
+            .or_insert_with(Log::init))
     }
 
     fn mark_all_route_children_failed(&mut self, route_index: router::RouteIndex) {

@@ -37,7 +37,7 @@ impl Rule for NoDangerWithChildren {
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let on = On::new().exprs(&[ExprTag::Jsx]);
         // For upstream `a.#createElement` counts too.
-        if !file.mentions("createElement") && (file.language().is_oxlint || !file.mentions("#createElement")) {
+        if !file.mentions("createElement") && (file.language().is_oxlint() || !file.mentions("#createElement")) {
             return on;
         }
         on.method_calls(&["createElement"])
@@ -67,15 +67,15 @@ impl NoDangerWithChildren {
         if jsx.attrs().is_empty() {
             return;
         }
-        let is_oxlint = cx.language().is_oxlint;
-        let props = props_of_element(e, jsx, &mut cx.state.props_of_variables, is_oxlint);
+        let tool = cx.language().tool();
+        let props = props_of_element(e, jsx, &mut cx.state.props_of_variables, tool);
         // Children are either passed as `children={}` or placed between the tags.
-        let has_children = || match is_oxlint {
-            true => children(cx.file(), jsx).next().is_some_and(|first| !is_padding_spaces(first)),
-            false => jsx.children_with_whitespace().next().is_some_and(|first| !is_line_break(cx.file(), first)),
+        let has_children = || match tool {
+            Tool::Oxlint => children(cx.file(), jsx).next().is_some_and(|first| !is_padding_spaces(first)),
+            Tool::Eslint => jsx.children_with_whitespace().next().is_some_and(|first| !is_line_break(cx.file(), first)),
         };
         if props & DANGER != 0 && (props & CHILDREN != 0 || has_children()) {
-            cx.report(e, message(is_oxlint));
+            cx.report(e, message(tool));
         }
     }
 
@@ -83,43 +83,43 @@ impl NoDangerWithChildren {
         let Some(call) = e.as_call() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let (arguments, callee) = (call.args(), call.callee());
         // oxlint's AST has a node for parentheses, and it only accepts `a.createElement`.
         let is_create_element = || match callee.member_name() {
-            Some(name) if is_oxlint => name.name().is("createElement") && !callee.is_parenthesized(),
-            _ => !is_oxlint && is_member_called(callee, "createElement"),
+            Some(name) if tool == Tool::Oxlint => name.name().is("createElement") && !callee.is_parenthesized(),
+            _ => tool == Tool::Eslint && is_member_called(callee, "createElement"),
         };
         if arguments.len() <= 1 || !is_create_element() {
             return;
         }
-        let is_plain = |it: &Expr| it.tag() != ExprTag::Spread && !(is_oxlint && it.is_parenthesized());
+        let is_plain = |it: &Expr| it.tag() != ExprTag::Spread && !(tool == Tool::Oxlint && it.is_parenthesized());
         let Some(props) = arguments.get(1).filter(is_plain) else {
             return;
         };
         let known = &mut cx.state.props_of_variables;
         let props = match props.kind() {
             // oxlint doesn't follow spreads here.
-            ExprKind::Object(properties) if is_oxlint => props_of_object(properties, is_oxlint),
+            ExprKind::Object(properties) if tool == Tool::Oxlint => props_of_object(properties, tool),
             ExprKind::Object(properties) => {
-                let spread = variables_spread_in(props, properties, is_oxlint).into_iter();
-                let own = props_of_object(properties, is_oxlint);
-                spread.fold(own, |props, it| props | props_of_variable(it, known, is_oxlint))
+                let spread = variables_spread_in(props, properties, tool).into_iter();
+                let own = props_of_object(properties, tool);
+                spread.fold(own, |props, it| props | props_of_variable(it, known, tool))
             }
             ExprKind::Ident(_) => {
-                variable(props, Node::Expr(e), is_oxlint).map_or(0, |it| props_of_variable(it, known, is_oxlint))
+                variable(props, Node::Expr(e), tool).map_or(0, |it| props_of_variable(it, known, tool))
             }
             _ => 0,
         };
         // A third argument is a child.
         if props & DANGER != 0 && (props & CHILDREN != 0 || arguments.len() > 2) {
-            cx.report(e, message(is_oxlint));
+            cx.report(e, message(tool));
         }
     }
 }
 
-fn message(is_oxlint: bool) -> &'static Message {
-    if is_oxlint { NO_DANGER_WITH_CHILDREN } else { DANGER_WITH_CHILDREN }
+fn message(tool: Tool) -> &'static Message {
+    if tool == Tool::Oxlint { NO_DANGER_WITH_CHILDREN } else { DANGER_WITH_CHILDREN }
 }
 
 fn prop(name: &[u8]) -> u8 {
@@ -140,22 +140,22 @@ fn is_line_break<'a>(file: &'a File<'a>, child: JsxChild<'a>) -> bool {
 }
 
 /// Returns the flags for the element's own attributes plus the properties of the variables it spreads.
-fn props_of_element<'a>(e: Expr<'a>, jsx: Jsx<'a>, known: &mut VariableFlags<'a>, is_oxlint: bool) -> u8 {
+fn props_of_element<'a>(e: Expr<'a>, jsx: Jsx<'a>, known: &mut VariableFlags<'a>, tool: Tool) -> u8 {
     jsx.attrs().iter().fold(0, |props, attribute| {
         props
             | match attribute.kind() {
                 PropKind::Spread => (attribute.value())
-                    .and_then(|argument| variable(argument, Node::Expr(e), is_oxlint))
-                    .map_or(0, |it| props_of_variable(it, known, is_oxlint)),
+                    .and_then(|argument| variable(argument, Node::Expr(e), tool))
+                    .map_or(0, |it| props_of_variable(it, known, tool)),
                 _ => attribute.key().and_then(Key::name).map_or(0, |name| prop(name.bytes())),
             }
     })
 }
 
 /// Returns the variable that `ident` refers to at `node`.
-fn variable<'a>(ident: Expr<'a>, node: Node<'a>, is_oxlint: bool) -> Option<Symbol<'a>> {
+fn variable<'a>(ident: Expr<'a>, node: Node<'a>, tool: Tool) -> Option<Symbol<'a>> {
     // oxlint looks through parentheses and TypeScript wrappers.
-    if is_oxlint {
+    if tool == Tool::Oxlint {
         return get_inner_expression(ident).symbol();
     }
     get_variable_from_context(node, ident.as_ident()?)
@@ -163,30 +163,32 @@ fn variable<'a>(ident: Expr<'a>, node: Node<'a>, is_oxlint: bool) -> Option<Symb
 
 /// For a variable initialized with an object literal: returns the flags for the object's properties, plus those of the
 /// variables it spreads.
-fn props_of_variable<'a>(variable: Symbol<'a>, known: &mut VariableFlags<'a>, is_oxlint: bool) -> u8 {
-    known.of_variable(variable, |it| declared_with(it, is_oxlint))
+fn props_of_variable<'a>(variable: Symbol<'a>, known: &mut VariableFlags<'a>, tool: Tool) -> u8 {
+    known.of_variable(variable, |it| declared_with(it, tool))
 }
 
-fn declared_with(variable: Symbol<'_>, is_oxlint: bool) -> (u8, Variables<'_>) {
+fn declared_with(variable: Symbol<'_>, tool: Tool) -> (u8, Variables<'_>) {
     let init = match variable.declarations().next().and_then(Declaration::node) {
-        Some(Node::VarDecl(declarator)) => declarator.init().filter(|it| !(is_oxlint && it.is_parenthesized())),
+        Some(Node::VarDecl(declarator)) => {
+            declarator.init().filter(|it| !(tool == Tool::Oxlint && it.is_parenthesized()))
+        }
         _ => None,
     };
     match init.map(|it| (it, it.kind())) {
         Some((init, ExprKind::Object(properties))) => {
-            (props_of_object(properties, is_oxlint), variables_spread_in(init, properties, is_oxlint))
+            (props_of_object(properties, tool), variables_spread_in(init, properties, tool))
         }
         _ => (0, Variables::new()),
     }
 }
 
-fn variables_spread_in<'a>(object: Expr<'a>, properties: List<'a, Prop<'a>>, is_oxlint: bool) -> Variables<'a> {
+fn variables_spread_in<'a>(object: Expr<'a>, properties: List<'a, Prop<'a>>, tool: Tool) -> Variables<'a> {
     let spread = properties.iter().filter(|it| it.kind() == PropKind::Spread).filter_map(Prop::value);
-    spread.filter_map(|it| variable(it, Node::Expr(object), is_oxlint)).collect()
+    spread.filter_map(|it| variable(it, Node::Expr(object), tool)).collect()
 }
 
-fn props_of_object<'a>(properties: List<'a, Prop<'a>>, is_oxlint: bool) -> u8 {
+fn props_of_object<'a>(properties: List<'a, Prop<'a>>, tool: Tool) -> u8 {
     // oxlint uses the key's static value, upstream the name as written: `[children]`, not `"children"`.
-    let name = |key: Key<'a>| if is_oxlint { static_name(key).map(Name::bytes) } else { name_of_key(key) };
+    let name = |key: Key<'a>| if tool == Tool::Oxlint { static_name(key).map(Name::bytes) } else { name_of_key(key) };
     properties.iter().filter_map(|it| it.key().and_then(name)).fold(0, |props, key| props | prop(key))
 }

@@ -24,35 +24,33 @@ use ::bun_semver as Semver;
 
 // LAYERING: `PackageManager.initWithRuntime` lives in
 // `bun_install`, which depends on this crate. It and `Dependency.parse` are defined
-// `#[no_mangle]` in `bun_install::auto_installer` and resolved at link time
-// (same pattern as `__bun_regex_*` / `__BUN_RUNTIME_HOOKS`). `install` is the
-// `?*Api.BunInstall` (`self.opts.install`); `env` is the `*DotEnv.Loader`.
-unsafe extern "Rust" {
-    /// SAFETY (genuine FFI precondition — NOT a `safe fn` candidate): impl
-    /// reborrows `&mut *log` / `&mut *env` and reads `*install` if non-null.
-    /// All three must point at process-lifetime Transpiler-owned storage; the
+// in `bun_install::auto_installer` and resolved at link time.
+bun_core::declare_linked! {
+    /// SAFETY: impl reborrows `&mut *env`, which
+    /// must point at process-lifetime Transpiler-owned storage; the
     /// returned `NonNull` names the `'static` `PackageManager` singleton.
+    /// The manager stores `log`; only the calling thread may access that field.
     /// Errs when the one-time init fails (e.g. the top-level directory is
     /// unreadable) or auto-install is off; the failure is sticky across calls.
-    fn __bun_resolver_init_package_manager(
-        log: NonNull<bun_ast::Log>,
-        install: Option<NonNull<bun_options_types::schema::api::BunInstall>>,
+    unsafe fn __bun_resolver_init_package_manager(
+        log: &'static bun_ast::Log,
+        bun_install: Option<&bun_options_types::schema::api::BunInstall>,
         env: NonNull<bun_dotenv::Loader>,
         prefer_offline: bool,
         importer_dir: &[u8],
     ) -> crate::CrateResult<NonNull<dyn AutoInstaller>>;
 
     /// `Dependency.parse` with no `PackageManager`, which it only uses to record `npm:` aliases.
-    safe fn __bun_resolver_parse_dependency(
+    fn __bun_resolver_parse_dependency(
         name: Semver::String,
         name_hash: Install::PackageNameHash,
         version: &[u8],
         sliced: &Semver::SlicedString,
-        log: Option<&mut bun_ast::Log>,
+        log: Option<&bun_ast::Log>,
     ) -> Option<Dependency::Version>;
 }
 use crate::cache::Set as CacheSet;
-use crate::compiled_program::PackageLookup;
+use crate::compiled_program::{LoadKind, PackageLookup};
 use ::bun_resolve_builtins::{Alias as HardcodedAlias, Cfg as HardcodedAliasCfg};
 
 /// `Dependency` namespace as the body spells it (`Dependency::Version` /
@@ -74,8 +72,8 @@ mod strings {
     }
 }
 // bun_sys shim — adds the `std.fs`-shaped dir-open surface the resolver names
-// (`openDirAbsoluteZ` / `Dir.openDirZ`) on top of the real `::bun_sys` crate.
-// `open` / `open_dir_for_iteration` / `get_fd_path` / `OpenDirOptions` /
+// (`openDirAbsoluteZ`) on top of the real `::bun_sys` crate.
+// `open` / `open_dir_for_iteration` / `OpenDirOptions` /
 // `iterate_dir` are now provided by the `pub use ::bun_sys::*` glob.
 mod bun_sys {
     pub(super) use ::bun_sys::*;
@@ -96,21 +94,6 @@ mod bun_sys {
         };
         ::bun_sys::open(path, O::DIRECTORY | O::CLOEXEC | O::RDONLY | nofollow, 0)
             .map_err(Into::into)
-    }
-    /// Opens a directory relative to `dir`: `openat(dir, path, O_DIRECTORY|O_RDONLY|O_CLOEXEC)`.
-    pub(super) fn open_dir_z(
-        dir: Fd,
-        path: &[u8],
-        _opts: OpenDirOptions,
-    ) -> crate::CrateResult<Fd> {
-        // NOTE: callers pass either a `&'static [u8]` literal or a NUL-terminated
-        // slice; `open_dir_at` builds its own ZStr internally so we strip the sentinel.
-        let path = if path.last() == Some(&0) {
-            &path[..path.len() - 1]
-        } else {
-            path
-        };
-        ::bun_sys::open_dir_at(dir, path).map_err(Into::into)
     }
     // `iterate_dir` / `dir_iterator::WrappedIterator` are real ports in
     // `::bun_sys::dir_iterator` (POSIX getdents / Windows NtQueryDirectoryFile)
@@ -228,7 +211,6 @@ pub struct Bufs {
     pub(crate) resolve_without_remapping: AbsPath,
     pub(crate) index: AbsPath,
     pub(crate) dir_info_uncached_filename: AbsPath,
-    pub(crate) node_bin_path: PathBuffer,
     pub(crate) dir_info_uncached_path: PathBuffer,
     pub(crate) relative_abs_path: AbsPath,
     pub(crate) load_as_file_or_directory_via_tsconfig_base_path: AbsPath,
@@ -363,8 +345,6 @@ fn path_for_tsconfig(text: &[u8], as_written: bool) -> Cow<'_, [u8]> {
 }
 
 // This is a global so even if multiple resolvers are created, the mutex will still work
-// `pub(crate)` so the `fs::EntriesMap::inner` debug-assert can verify it is held
-// (the resolver mutex is one of the two documented guards for the entries singleton).
 static RESOLVER_MUTEX: Mutex = Mutex::new();
 
 static BIN_FOLDERS: bun_threading::Guarded<BoundedArray<&'static [u8], 128>> =
@@ -372,14 +352,7 @@ static BIN_FOLDERS: bun_threading::Guarded<BoundedArray<&'static [u8], 128>> =
 
 pub struct Resolver<'a> {
     pub opts: options::BundleOptions,
-    // NOTE: `fs` / `log` are raw aliasing
-    // pointers — the bundler builds a `Resolver` per worker thread sharing the
-    // process-wide `FileSystem` singleton, so `&'a mut` here would manufacture
-    // aliased unique refs across threads (instant UB). Model as `*mut` /
-    // `NonNull` (never-null but raw-aliasing) and deref through the `fs()` /
-    // `log()` accessors below.
-    pub(crate) fs: *mut Fs::FileSystem,
-    pub log: NonNull<bun_ast::Log>,
+    pub log: &'a bun_ast::Log,
     // allocator dropped — global mimalloc
     /// NOTE: saved/restored across nested resolves.
     /// Stored as a `Copy` enum tag (no self-reference) and resolved on demand
@@ -410,6 +383,10 @@ pub struct Resolver<'a> {
     /// factory and caches the pointer here. A failed init (e.g. unreadable
     /// top-level directory) is returned as an error and leaves this `None`.
     pub package_manager: Option<NonNull<dyn AutoInstaller>>,
+    /// Stored by the package manager on creation. `None` except in the VM of the CLI thread.
+    pub package_manager_log: Option<&'static bun_ast::Log>,
+    /// Read by the package manager on creation.
+    pub install: Option<Box<bun_options_types::schema::api::BunInstall>>,
     // Stored as `NonNull` (not `&'a Loader`) because the same allocation is
     // mutably reborrowed via `Transpiler.env: *mut Loader` after this field is
     // set (e.g. bake/production/mod.rs assigns this then calls `configure_defines()`
@@ -466,12 +443,7 @@ pub struct Resolver<'a> {
     /// This cache maps a directory path to information about that directory and
     /// all parent directories. When interacting with this structure, make sure
     /// to validate your keys with `Resolver.assertValidCacheKey`
-    // NOTE: a raw aliasing pointer to the
-    // `DirInfo::hash_map_instance()` singleton. Modeled as `*mut` (not `&'static mut`)
-    // for the same reason as `fs`/`log` above — every per-worker `Resolver` shares the
-    // singleton, so a `&'static mut` here would manufacture aliased unique refs (UB).
-    // Deref through the `dir_cache()` accessor below.
-    pub(crate) dir_cache: *mut DirInfo::HashMap,
+    pub(crate) dir_cache: &'static DirInfo::HashMap,
 
     /// This is set to false for the runtime. The runtime should choose "main"
     /// over "module" in package.json
@@ -500,23 +472,6 @@ impl HasDebugLogs for Resolver<'_> {
     }
 }
 
-/// RAII guard returned by [`Resolver::scoped_log`]. Restores the previous
-/// `Resolver::log` pointer on drop.
-pub struct ResolverLogScope {
-    slot: *mut NonNull<bun_ast::Log>,
-    prev: NonNull<bun_ast::Log>,
-}
-
-impl Drop for ResolverLogScope {
-    #[inline]
-    fn drop(&mut self) {
-        // SAFETY: `slot` was derived via `addr_of_mut!` from the raw resolver
-        // pointer in `scoped_log` (SharedReadWrite provenance); caller contract
-        // guarantees the resolver outlives this guard.
-        unsafe { *self.slot = self.prev };
-    }
-}
-
 impl<'a> Resolver<'a> {
     /// Per-worker constructor — replaces the bundler's prior bitwise
     /// copy-from-`from` for the resolver
@@ -529,14 +484,13 @@ impl<'a> Resolver<'a> {
     /// fresh `BundleOptions` subset and arena-allocates its own `Log`).
     pub fn for_worker(
         from: &Resolver<'a>,
-        log: NonNull<bun_ast::Log>,
+        log: &'a bun_ast::Log,
         mut opts: options::BundleOptions,
     ) -> Resolver<'a> {
         opts.tsconfig_override_json
             .clone_from(&from.opts.tsconfig_override_json);
         Resolver {
             opts,
-            fs: from.fs,
             log,
             extension_order: from.extension_order,
             timer: Timer::start().unwrap_or_else(|_| panic!("Timer fail")),
@@ -550,6 +504,8 @@ impl<'a> Resolver<'a> {
             caches: CacheSet::init(),
             generation: from.generation,
             package_manager: from.package_manager,
+            package_manager_log: None,
+            install: None,
             env_loader: from.env_loader,
             store_fd: from.store_fd,
             standalone_module_graph: from.standalone_module_graph,
@@ -566,172 +522,20 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// NOTE (Stacked Borrows): returns the RAW `*mut` (NOT `&'a mut`). A
-    /// `&'a mut` accessor would let two `fs()` calls manufacture coexisting
-    /// aliased unique refs to the same singleton (PORTING.md §Forbidden:
-    /// aliased-&mut), and any later `&mut *self.fs` retag would pop a previously
-    /// returned `&'a mut`'s SB tag while it's still nominally live for `'a`.
-    /// Callers dereference it at the narrowest use site and let
-    /// the projection die at end-of-expression.
     #[inline(always)]
-    pub fn fs(&self) -> *mut Fs::FileSystem {
-        self.fs
+    pub(crate) fn fs(&self) -> &'static Fs::FileSystem {
+        Fs::FileSystem::get()
     }
 
-    /// Shared-borrow of the FileSystem singleton for read-only methods
-    /// (`dirname_store`, `filename_store`,
-    /// `top_level_dir`). Preferred over `unsafe { &mut *self.fs() }` whenever
-    /// the callee takes `&self` — avoids materializing a `&mut FileSystem`
-    /// that could (under Stacked Borrows) pop a coexisting `rfs_ptr()` tag
-    /// derived from the same allocation.
     #[inline(always)]
-    pub(crate) fn fs_ref(&self) -> &Fs::FileSystem {
-        // SAFETY: BACKREF — `self.fs` is the process-global FileSystem singleton
-        // (LIFETIMES.tsv: STATIC); resolver mutex serializes all mutation. A
-        // shared `&` cannot alias-UB with the raw `*mut RealFS` projections
-        // used elsewhere because no Unique tag is pushed.
-        unsafe { &*self.fs }
-    }
-
-    /// Shared borrow of the inner `RealFS`. See [`fs_ref`](Self::fs_ref).
-    #[inline(always)]
-    fn rfs_ref(&self) -> &Fs::file_system::RealFS {
-        &self.fs_ref().fs
-    }
-
-    /// Unique-borrow of the `FileSystem` singleton. Centralizes the
-    /// `unsafe { &mut *self.fs() }` retag for call sites that hold no other
-    /// borrow of `self` across the call.
-    #[inline(always)]
-    pub(crate) fn fs_mut(&mut self) -> &mut Fs::FileSystem {
-        // SAFETY: BACKREF — `self.fs` is the never-null process-global
-        // `FileSystem` singleton (set in `init1`); resolver mutex serializes
-        // all mutation across worker clones; `&mut self` rules out
-        // intra-instance aliasing.
-        unsafe { &mut *self.fs }
-    }
-
-    /// Raw-pointer projection to the inner `RealFS` (`self.fs.fs`).
-    ///
-    /// NOTE (Stacked Borrows): derived directly from the raw `*mut
-    /// FileSystem` field via `addr_of_mut!` so the resulting `*mut RealFS`
-    /// carries SharedReadWrite provenance — later `fs_ref()` (Shared) or
-    /// short-lived `&mut *self.fs()` retags do NOT invalidate it. Callers
-    /// re-borrow `&mut *self.rfs_ptr()` per use; do not bind a `&mut RealFS`
-    /// across another `fs()` deref.
-    #[inline(always)]
-    pub(crate) fn rfs_ptr(&self) -> *mut Fs::file_system::RealFS {
-        // SAFETY: `self.fs` is the process-global FileSystem singleton; valid
-        // for the resolver's lifetime. `addr_of_mut!` creates a raw place
-        // projection without an intermediate `&mut FileSystem`.
-        unsafe { core::ptr::addr_of_mut!((*self.fs).fs) }
-    }
-
-    /// NOTE (Stacked Borrows): returns RAW `*mut` (see `fs()` note). BACKREF
-    /// — owner (Transpiler/BundleV2) outlives the Resolver; worker clones share
-    /// the same Log under the resolver mutex. Caller `unsafe { &mut *r.log() }`
-    /// at each use site; do not bind the projected `&mut Log` across another
-    /// `log()` deref.
-    #[inline(always)]
-    pub(crate) fn log(&self) -> *mut bun_ast::Log {
-        self.log.as_ptr()
-    }
-
-    /// Temporarily redirect `self.log` to `log`, returning a guard that
-    /// restores the previous pointer on drop.
-    ///
-    /// Takes a raw `*mut Self` (not `&mut self`) so the stored slot pointer
-    /// carries SharedReadWrite provenance and stays valid under Stacked
-    /// Borrows when the caller subsequently reborrows the resolver
-    /// (`read_dir_info` etc.) before the guard drops.
-    ///
-    /// # Safety
-    /// `self_` must point at a `Resolver` that outlives the returned guard,
-    /// and `log` must remain valid for that same duration (declare the guard
-    /// *after* the temporary `Log` so it drops first).
-    #[inline]
-    pub unsafe fn scoped_log(self_: *mut Self, log: NonNull<bun_ast::Log>) -> ResolverLogScope {
-        // SAFETY: caller contract — `self_` is live; `addr_of_mut!` projects
-        // the field place without an intermediate `&mut Resolver`.
-        let slot = unsafe { core::ptr::addr_of_mut!((*self_).log) };
-        // SAFETY: `slot` just derived from a live resolver.
-        let prev = unsafe { *slot };
-        // SAFETY: same as above — `slot` points at a live resolver field.
-        unsafe { *slot = log };
-        ResolverLogScope { slot, prev }
-    }
-
-    /// Shared-borrow of the resolver's `Log` for read-only inspection
-    /// (e.g. `log.level`). Preferred over `unsafe { &*self.log() }`.
-    #[inline(always)]
-    pub(crate) fn log_ref(&self) -> &bun_ast::Log {
-        // SAFETY: BACKREF — `self.log` is set in `init1` / `scoped_log`,
-        // owner-allocated, outlives the Resolver. Resolver mutex serializes
-        // mutation; a Shared `&` here pushes no Unique tag and so cannot
-        // alias-UB with the narrow `log_mut()` retags elsewhere (none are live
-        // across a `log_ref()` call).
-        unsafe { self.log.as_ref() }
-    }
-
-    /// Unique-borrow of the resolver's `Log` for `add_*_fmt` / `add_msg`.
-    ///
-    /// Centralizes the per-site `unsafe { &mut *self.log() }` retag. `&mut
-    /// self` rules out two coexisting `&mut Log` from the SAME `Resolver`;
-    /// cross-clone aliasing (worker copies share the owner's `Log`) is
-    /// guarded by the resolver `mutex` — same invariant the open-coded sites
-    /// already relied on.
-    ///
-    /// Sites that need `&mut Log` while holding a disjoint `&mut self.<field>`
-    /// (`flush_debug_logs` ↔ `self.debug_logs`, `parse_tsconfig` ↔
-    /// `self.caches.json`) cannot route through `&mut self` and continue to
-    /// narrow-retag via the raw [`log()`](Self::log) accessor.
-    #[inline(always)]
-    pub fn log_mut(&mut self) -> &mut bun_ast::Log {
-        // SAFETY: BACKREF — `self.log` is set in `init1` / `scoped_log`; the
-        // pointee (owner-allocated `Log`, or a stack `Log` pinned by a live
-        // `ResolverLogScope`) outlives every borrow returned here. Resolver
-        // mutex serializes mutation across worker clones.
-        unsafe { self.log.as_mut() }
-    }
-
-    /// NOTE (Stacked Borrows): returns RAW `*mut` (see `fs()` note). ARENA —
-    /// `DirInfo::hash_map_instance()` singleton; never freed. Caller
-    /// `unsafe { &mut *r.dir_cache() }` at each use site.
-    #[inline(always)]
-    pub(crate) fn dir_cache(&self) -> *mut DirInfo::HashMap {
-        self.dir_cache
-    }
-
-    /// Unique-borrow of the `DirInfo` BSSMap singleton.
-    ///
-    /// Centralizes the `unsafe { &mut *self.dir_cache() }` retag that every
-    /// call site previously open-coded. `&mut self` ensures no two coexisting
-    /// `&mut HashMap` are produced from the SAME `Resolver`; cross-clone
-    /// aliasing (per-worker `Resolver`s share the singleton) is
-    /// guarded by the resolver `mutex` — identical invariant to the prior
-    /// per-site `unsafe`.
-    ///
-    /// Stacked Borrows: each call pushes a fresh Unique tag on the BSSMap
-    /// allocation, so any `*mut DirInfo` previously projected from an earlier
-    /// `dir_cache_mut()` borrow is popped. Slot pointers that must survive a
-    /// subsequent map access are re-derived from the raw singleton via
-    /// `DirInfo::put_slot` / `DirInfo::slot_ptr_at`; refs from `at_index` /
-    /// `ref_at_index` are only durable until the next map access.
-    #[inline(always)]
-    pub(crate) fn dir_cache_mut(&mut self) -> &mut DirInfo::HashMap {
-        // SAFETY: ARENA — `self.dir_cache` is the never-null
-        // `DirInfo::hash_map_instance()` static (set in `init1`, never
-        // reassigned, never freed). Resolver mutex serializes all mutation
-        // across worker clones; `&mut self` rules out intra-instance aliasing.
-        unsafe { &mut *self.dir_cache }
+    pub(crate) fn rfs(&self) -> &'static Fs::file_system::RealFS {
+        &self.fs().fs
     }
 
     /// Lazily initializing
     /// `PackageManager.initWithRuntime` here directly would
     /// be a `bun_resolver → bun_install` cycle, so the lazy init is
-    /// dispatched through the link-time `extern "Rust"` factory
-    /// [`__bun_resolver_init_package_manager`] (defined `#[no_mangle]` in
-    /// `bun_install::auto_installer`). The factory performs
+    /// dispatched through [`__bun_resolver_init_package_manager`], a factory that performs
     /// `HTTPThread.init` + `PackageManager.initWithRuntime` and returns the
     /// process-static singleton as a `dyn AutoInstaller`. Reached from
     /// the auto-install path (`load_node_modules` global-cache block) when
@@ -740,7 +544,7 @@ impl<'a> Resolver<'a> {
     /// directory was deleted or is unreadable — callers surface that as a
     /// resolve failure rather than panicking.
     pub fn get_package_manager(&mut self) -> crate::CrateResult<*mut dyn AutoInstaller> {
-        let top_level_dir = self.fs_ref().top_level_dir();
+        let top_level_dir = self.fs().top_level_dir();
         self.get_package_manager_for(top_level_dir)
     }
 
@@ -753,21 +557,19 @@ impl<'a> Resolver<'a> {
         if let Some(pm) = self.package_manager {
             return Ok(pm.as_ptr());
         }
+        let log = self.package_manager_log.ok_or(crate::Error::Unusable)?;
         let env: NonNull<DotEnv::Loader> = self
             .env_loader
             .expect("Resolver.env_loader must be set before auto-install");
-        // SAFETY: `__bun_resolver_init_package_manager` is defined
-        // `#[no_mangle]` in `bun_install::auto_installer` and linked into the
-        // final binary; `self.log` / `self.opts.install` / `env` point at
-        // process-lifetime storage (Transpiler-owned). The returned pointer
-        // names the `PackageManager` singleton (`'static`).
+        // SAFETY: `env` points at process-lifetime storage (Transpiler-owned). The returned pointer
+        // names the `PackageManager` singleton (`'static`). `log` is this thread's.
         let pm: NonNull<dyn AutoInstaller> = unsafe {
             bun_removable_features::call_removable!(
                 Install,
                 Abort,
                 __bun_resolver_init_package_manager,
-                self.log,
-                self.opts.install,
+                log,
+                self.install.as_deref(),
                 env,
                 self.opts.install_preference
                     == bun_options_types::offline_mode::OfflineMode::Offline,
@@ -802,7 +604,7 @@ impl<'a> Resolver<'a> {
         name_hash: Install::PackageNameHash,
         version: &[u8],
         sliced: &Semver::SlicedString,
-        log: Option<&mut bun_ast::Log>,
+        log: Option<&bun_ast::Log>,
         // The package manager only records the `npm:` aliases of the project's own package.json
         // files. An alias that an installed package declares applies to that package alone.
         is_project: bool,
@@ -880,24 +682,17 @@ impl<'a> Resolver<'a> {
         self.opts.global_cache.is_enabled()
     }
 
-    pub fn init1(
-        log: NonNull<bun_ast::Log>,
-        _fs: *mut Fs::FileSystem,
-        opts: options::BundleOptions,
-    ) -> Self {
+    pub fn init1(log: &'a bun_ast::Log, opts: options::BundleOptions) -> Self {
         // resolver_Mutex_loaded check elided; static is const-inited in Rust.
 
         let care_about_browser_field = opts.target == options::Target::Browser;
         Resolver {
             // allocator dropped
-            // Route through the per-monomorphization singleton so this field and
-            // `DirInfo::get_parent()` / `get_enclosing_browser_scope()` share storage.
             dir_cache: DirInfo::hash_map_instance(),
             mutex: &RESOLVER_MUTEX,
             caches: CacheSet::init(),
             opts,
             timer: Timer::start().unwrap_or_else(|_| panic!("Timer fail")),
-            fs: _fs,
             log,
             extension_order: options::ExtOrder::DefaultDefault,
             care_about_browser_field,
@@ -908,6 +703,8 @@ impl<'a> Resolver<'a> {
             watcher: None,
             generation: 0,
             package_manager: None,
+            package_manager_log: None,
+            install: None,
             env_loader: None,
             store_fd: false,
             standalone_module_graph: None,
@@ -931,15 +728,7 @@ impl<'a> Resolver<'a> {
     /// pattern. Does NOT consider `packages = external`; use
     /// `isExternalPattern` for the combined check.
     pub(crate) fn matches_user_external_pattern(&self, import_path: &[u8]) -> bool {
-        for pattern in self.opts.external.patterns.iter() {
-            if import_path.len() >= pattern.prefix.len() + pattern.suffix.len()
-                && (import_path.starts_with(pattern.prefix.as_ref())
-                    && import_path.ends_with(pattern.suffix.as_ref()))
-            {
-                return true;
-            }
-        }
-        false
+        self.opts.external.matches_pattern(import_path)
     }
 
     /// Resolves `import_path` via the enclosing tsconfig's `paths`. Returns
@@ -963,7 +752,7 @@ impl<'a> Resolver<'a> {
         let Some(dir_info) = self.dir_info_cached(source_dir).ok().flatten() else {
             return MatchStatus::NotFound;
         };
-        let Some(tsconfig) = self.enclosing_tsconfig_json(&dir_info) else {
+        let Some(tsconfig) = self.enclosing_tsconfig_json(dir_info) else {
             return MatchStatus::NotFound;
         };
         if tsconfig.paths.count() == 0 {
@@ -972,14 +761,20 @@ impl<'a> Resolver<'a> {
         self.match_tsconfig_paths(&tsconfig, import_path, kind, kind.is_entry_point(), out)
     }
 
+    /// The enclosing tsconfig's `paths` lead from `import_path` to a file on disk.
+    pub fn is_named_by_tsconfig(
+        &mut self,
+        source_dir: &[u8],
+        import_path: &[u8],
+        kind: ast::ImportKind,
+    ) -> bool {
+        let mut found = MatchResult::default();
+        self.resolve_via_tsconfig_paths(source_dir, import_path, kind, &mut found)
+            .is_success()
+    }
+
     pub(crate) fn flush_debug_logs(&mut self, flush_mode: FlushMode) -> crate::CrateResult<()> {
-        // NOTE: capture `log` before partially borrowing `self.debug_logs`
-        // so the method call doesn't conflict with the field borrow (`log()`
-        // derefs the raw `*mut Log` and is lifetime-decoupled from `&self`).
-        // SAFETY: BACKREF — `self.log` points at owner-allocated `Log`; disjoint from
-        // `self.debug_logs` (separate allocation), so the `&mut Log` does not alias the
-        // `self.debug_logs.as_mut()` borrow below.
-        let log = unsafe { &mut *self.log() };
+        let log = self.log;
         if let Some(debug) = self.debug_logs.as_mut() {
             // NOTE: only consume `what`/`notes` inside
             // the arm that actually emits, so the success-at-non-verbose path touches
@@ -988,7 +783,7 @@ impl<'a> Resolver<'a> {
             // the `what` buffer via `Data.text: Cow::Owned` (no `Box::leak`, PORTING.md
             // §Forbidden). The `should_print` gate mirrors the bypassed wrappers.
             if flush_mode == FlushMode::Fail {
-                if bun_ast::Kind::Debug.should_print(log.level) {
+                if bun_ast::Kind::Debug.should_print(log.level.get()) {
                     let what = core::mem::take(&mut debug.what);
                     let notes = core::mem::take(&mut debug.notes).into_boxed_slice();
                     log.add_msg(Msg {
@@ -1005,8 +800,8 @@ impl<'a> Resolver<'a> {
                         ..Default::default()
                     });
                 }
-            } else if (log.level as u32) <= (bun_ast::Level::Verbose as u32) {
-                if bun_ast::Kind::Verbose.should_print(log.level) {
+            } else if (log.level.get() as u32) <= (bun_ast::Level::Verbose as u32) {
+                if bun_ast::Kind::Verbose.should_print(log.level.get()) {
                     let what = core::mem::take(&mut debug.what);
                     let notes = core::mem::take(&mut debug.notes).into_boxed_slice();
                     log.add_msg(Msg {
@@ -1049,7 +844,7 @@ impl<'a> Resolver<'a> {
         self.standalone_module_graph?.resolve_module(
             source_dir,
             &path_of_specifier(specifier, kind),
-            is_require(kind),
+            load_kind(kind),
             &search,
         )
     }
@@ -1073,7 +868,7 @@ impl<'a> Resolver<'a> {
         let Some(graph) = self.standalone_module_graph else {
             return PackageLookup::Unknown;
         };
-        graph.resolve_package(source_dir, specifier, is_require(kind), &search)
+        graph.resolve_package(source_dir, specifier, load_kind(kind), &search)
     }
 
     /// What the executable holds under `import_path` for whoever looks from `source_dir`.
@@ -1094,11 +889,13 @@ impl<'a> Resolver<'a> {
         }
         let followed = graph.compiled_program().and_then(|program| {
             let public_root = graph.base_public_path_with_default_suffix();
+            // A path that the program has from `__filename` is of the build machine.
+            let known_to_program = program.public_path_of_source(public_root, source_dir);
             program.find_name_that_build_followed(
                 public_root,
-                source_dir,
+                known_to_program.as_deref().unwrap_or(source_dir),
                 import_path,
-                is_require(kind),
+                load_kind(kind),
             )
         });
         if let Some(file_name) = followed.filter(|_| self.custom_dir_paths.is_none()) {
@@ -1294,7 +1091,7 @@ impl<'a> Resolver<'a> {
         };
         let how = crate::compiled_program::HowNamed {
             names_directory: Self::import_path_names_directory(specifier),
-            is_require: is_require(kind),
+            load_kind: load_kind(kind),
         };
         program
             .resolve_module_at_source_path(path, how, &search)
@@ -1362,7 +1159,7 @@ impl<'a> Resolver<'a> {
         });
         let this = &mut **traced;
 
-        if this.log_ref().level == bun_ast::Level::Verbose {
+        if this.log.level.get() == bun_ast::Level::Verbose {
             if this.debug_logs.is_some() {
                 // deinit → drop
                 this.debug_logs = None;
@@ -1807,7 +1604,7 @@ impl<'a> Resolver<'a> {
                         // resolver's lifetime; the `'static` erase only releases the `&self` borrow.
                         let path: &'static [u8] =
                             unsafe { &*std::ptr::from_ref::<[u8]>(path.as_ref()) };
-                        let top = self.fs_ref().top_level_dir();
+                        let top = self.fs().top_level_dir();
                         return self.resolve(top, path, ast::ImportKind::EntryPointBuild);
                     }
                 }
@@ -1860,7 +1657,7 @@ impl<'a> Resolver<'a> {
                 }
             }
 
-            result.package_json = result.package_json.or_else(|| dir.enclosing_package_json);
+            result.package_json = result.package_json.or(dir.enclosing_package_json);
 
             if needs_side_effects {
                 if let Some(package_json) = result.package_json {
@@ -1879,7 +1676,7 @@ impl<'a> Resolver<'a> {
                 (result.flags).set_use_define_for_class_fields(
                     own.use_define_for_class_fields != Some(false),
                 );
-            } else if let Some(tsconfig) = self.enclosing_tsconfig_json(&dir) {
+            } else if let Some(tsconfig) = self.enclosing_tsconfig_json(dir) {
                 result.jsx = tsconfig.merge_jsx(core::mem::take(&mut result.jsx));
                 result.flags.set_emit_decorator_metadata(
                     result.flags.emit_decorator_metadata() || tsconfig.emit_decorator_metadata,
@@ -1892,16 +1689,16 @@ impl<'a> Resolver<'a> {
                 }
             }
 
-            // Probe the listing in one `entries_mutex` critical section: a
-            // concurrent resolver at a newer generation rewrites this `DirEntry`'s
+            // Probe the listing in one `entries` critical section: a
+            // concurrent resolver at another generation rewrites this `DirEntry`'s
             // map in place under that lock. The entry stays valid after
             // unlock (EntryStore-owned).
             if let Some(query) = dir.get_entry(self.generation, name.filename) {
-                let symlink_path = query.entry().symlink(self.rfs_ref(), self.store_fd);
+                let symlink_path = query.entry().symlink(self.rfs(), self.store_fd);
                 if !symlink_path.is_empty() {
                     path.set_realpath(symlink_path);
                     if !result.file_fd.is_valid() {
-                        result.file_fd = query.entry().cache().fd;
+                        result.file_fd = query.entry().fd();
                     }
 
                     if let Some(debug) = self.debug_logs.as_mut() {
@@ -1920,7 +1717,7 @@ impl<'a> Resolver<'a> {
                 {
                     let store_fd = self.store_fd;
 
-                    if !query.entry().cache().fd.is_valid() && store_fd {
+                    if !query.entry().fd().is_valid() && store_fd {
                         // I/O errors propagate so `resolveAndAutoInstall` can
                         // return them as `Result.Union.failure` — never
                         // panic on EACCES/EMFILE/ELOOP here.
@@ -1928,23 +1725,23 @@ impl<'a> Resolver<'a> {
                             .map_err(Into::<crate::Error>::into)?;
                         {
                             // Every cached-`Entry` rewrite takes the per-entry mutex.
-                            let _entry_guard = query.entry().mutex.lock_guard();
-                            query.entry().set_cache_fd(file);
+                            let _entry_guard = query.entry().lock();
+                            query.entry().set_fd_locked(file);
                         }
                         Fs::FileSystem::set_max_fd(file.native());
                     }
 
                     // NOTE: snapshot `need_to_close_files` so the guard does not borrow `self`.
-                    let need_close = self.fs_ref().fs.need_to_close_files();
+                    let need_close = self.rfs().need_to_close_files();
                     let e = query.entry();
                     scopeguard::defer! {
                         if need_close {
                             // Every cached-`Entry` rewrite takes the per-entry mutex.
-                            let _entry_guard = e.mutex.lock_guard();
-                            let fd = e.cache().fd;
+                            let _entry_guard = e.lock();
+                            let fd = e.fd();
                             if fd.is_valid() {
                                 fd.close();
-                                e.set_cache_fd(FD::INVALID);
+                                e.set_fd_locked(FD::INVALID);
                             }
                         }
                     }
@@ -1957,15 +1754,9 @@ impl<'a> Resolver<'a> {
                             bstr::BStr::new(path.text())
                         ));
                     }
-                    {
-                        // Every cached-`Entry` rewrite takes the per-entry mutex.
-                        let _entry_guard = query.entry().mutex.lock_guard();
-                        query
-                            .entry()
-                            .set_cache_symlink(Interned::from_static(symlink));
-                    }
+                    query.entry().set_symlink(Interned::from_static(symlink));
                     if !result.file_fd.is_valid() && store_fd {
-                        result.file_fd = query.entry().cache().fd;
+                        result.file_fd = query.entry().fd();
                     }
 
                     path.set_realpath(symlink);
@@ -2039,7 +1830,7 @@ impl<'a> Resolver<'a> {
 
             // First, check path overrides from the nearest enclosing TypeScript "tsconfig.json" file
             if let Ok(Some(dir_info)) = self.dir_info_cached(source_dir) {
-                if let Some(tsconfig) = self.enclosing_tsconfig_json(&dir_info) {
+                if let Some(tsconfig) = self.enclosing_tsconfig_json(dir_info) {
                     if tsconfig.paths.count() > 0 {
                         let mut res = MatchResult::default();
                         if self
@@ -2181,7 +1972,7 @@ impl<'a> Resolver<'a> {
                         .get_enclosing_browser_scope()
                         .is_some_and(|scope| {
                             self.check_browser_map::<{ BrowserMapPathKind::PackagePath }>(
-                                &scope,
+                                scope,
                                 &path_of_specifier(import_path_without_node_prefix, kind),
                             )
                             .is_some()
@@ -2241,36 +2032,22 @@ impl<'a> Resolver<'a> {
 
             // Check for external packages first
             if !kind.is_entry_point()
-                && self.opts.external.node_modules.count() > 0
-                // Imports like "process/" need to resolve to the filesystem, not a builtin
-                && !import_path.ends_with(b"/")
+                && let Some(query) = self.opts.external.package_of(import_path)
             {
-                let mut query = import_path;
-                loop {
-                    if self.opts.external.node_modules.contains(query) {
-                        if let Some(debug) = self.debug_logs.as_mut() {
-                            debug.add_note_fmt(format_args!(
-                                "The path \"{}\" was marked as external by the user",
-                                bstr::BStr::new(query)
-                            ));
-                        }
-                        return ResultUnion::Success(Result {
-                            path_pair: PathPair {
-                                primary: Fs::Path::init(query),
-                                secondary: None,
-                            },
-                            flags: ResultFlags::IS_EXTERNAL,
-                            ..Default::default()
-                        });
-                    }
-
-                    // If the module "foo" has been marked as external, we also want to treat
-                    // paths into that module such as "foo/bar" as external too.
-                    let Some(slash) = strings::last_index_of_char(query, b'/') else {
-                        break;
-                    };
-                    query = &query[0..slash];
+                if let Some(debug) = self.debug_logs.as_mut() {
+                    debug.add_note_fmt(format_args!(
+                        "The path \"{}\" was marked as external by the user",
+                        bstr::BStr::new(query)
+                    ));
                 }
+                return ResultUnion::Success(Result {
+                    path_pair: PathPair {
+                        primary: Fs::Path::init(query),
+                        secondary: None,
+                    },
+                    flags: ResultFlags::IS_EXTERNAL,
+                    ..Default::default()
+                });
             }
 
             if let Some(custom_paths) = self.custom_dir_paths {
@@ -2363,10 +2140,7 @@ impl<'a> Resolver<'a> {
             return ResultUnion::Success(Result {
                 path_pair: PathPair {
                     primary: Path::init(
-                        self.fs_ref()
-                            .dirname_store
-                            .append_slice(abs_path)
-                            .expect("oom"),
+                        self.fs().dirname_store.append_slice(abs_path).expect("oom"),
                     ),
                     secondary: None,
                 },
@@ -2384,14 +2158,14 @@ impl<'a> Resolver<'a> {
                     let pkg = import_dir_info.package_json.unwrap();
                     if let Some(remap) = self
                         .check_browser_map::<{ BrowserMapPathKind::AbsolutePath }>(
-                            &import_dir_info,
+                            import_dir_info,
                             abs_path,
                         )
                     {
                         // Is the path disabled?
                         if remap.is_empty() {
                             let mut _path = Path::init(
-                                self.fs_ref()
+                                self.fs()
                                     .dirname_store
                                     .append_slice(abs_path)
                                     .expect("unreachable"),
@@ -2419,11 +2193,7 @@ impl<'a> Resolver<'a> {
                             .is_success()
                         {
                             let mut flags = ResultFlags::default();
-                            flags.set_external_kind(if match_result.is_external {
-                                ExternalKind::ExternalRewritePath
-                            } else {
-                                ExternalKind::NotExternal
-                            });
+                            flags.set_external_kind(match_result.external_kind);
                             return ResultUnion::Success(Result {
                                 path_pair: match_result.path_pair,
                                 dirname_fd: match_result.dirname_fd,
@@ -2526,7 +2296,7 @@ impl<'a> Resolver<'a> {
                 if let Some(package_json) = browser_scope.package_json {
                     if let Some(remapped) = self
                         .check_browser_map::<{ BrowserMapPathKind::PackagePath }>(
-                            &browser_scope,
+                            browser_scope,
                             &path_of_specifier(import_path, kind),
                         )
                     {
@@ -2610,11 +2380,7 @@ impl<'a> Resolver<'a> {
                 result.module_type = res.module_type;
                 // Potentially rewrite the import path if it's external that
                 // was remapped to a different path
-                result.flags.set_external_kind(if res.is_external {
-                    ExternalKind::ExternalRewritePath
-                } else {
-                    ExternalKind::NotExternal
-                });
+                result.flags.set_external_kind(res.external_kind);
 
                 if result.path_pair.primary.is_disabled && result.path_pair.secondary.is_none() {
                     return ResultUnion::Success(result);
@@ -2631,7 +2397,7 @@ impl<'a> Resolver<'a> {
                     if let Some(browser_scope) = base_dir_info.get_enclosing_browser_scope() {
                         if let Some(remap) = self
                             .check_browser_map::<{ BrowserMapPathKind::AbsolutePath }>(
-                                &browser_scope,
+                                browser_scope,
                                 result.path_pair.primary.text(),
                             )
                         {
@@ -2660,11 +2426,7 @@ impl<'a> Resolver<'a> {
 
                                     // Potentially rewrite the import path if it's external that
                                     // was remapped to a different path
-                                    result.flags.set_external_kind(if remapped.is_external {
-                                        ExternalKind::ExternalRewritePath
-                                    } else {
-                                        ExternalKind::NotExternal
-                                    });
+                                    result.flags.set_external_kind(remapped.external_kind);
 
                                     result.flags.set_is_from_node_modules(
                                         result.flags.is_from_node_modules()
@@ -2715,17 +2477,15 @@ impl<'a> Resolver<'a> {
 
     /// Bust the directory cache for the given path, which may end in a separator.
     pub fn bust_dir_cache(&mut self, path: &[u8]) -> bool {
-        Self::bust_dir_cache_in(&mut self.fs_mut().fs, path)
+        Self::bust_dir_cache_in(self.rfs(), path)
     }
 
     /// [`Self::bust_dir_cache`] without a resolver: both caches are process-wide.
-    pub fn bust_dir_cache_in(fs: &mut Fs::file_system::RealFS, path: &[u8]) -> bool {
+    pub fn bust_dir_cache_in(fs: &Fs::file_system::RealFS, path: &[u8]) -> bool {
         let path = bun_paths::without_trailing_sep(path);
         Self::assert_valid_cache_key(path);
         let first_bust = fs.bust_entries_cache(path);
-        // SAFETY: the never-freed singleton of `dir_cache_mut`. Other threads can hold it too:
-        // `remove` touches nothing of the map before it takes the map's mutex.
-        let second_bust = unsafe { (*DirInfo::hash_map_instance()).remove(path) };
+        let second_bust = DirInfo::hash_map_instance().remove(path);
         bun_core::scoped_log!(
             ResolverDev,
             "Bust {} = {}, {}",
@@ -2768,12 +2528,6 @@ impl<'a> Resolver<'a> {
         &mut self,
         import_path: &[u8],
         kind: ast::ImportKind,
-        // NOTE: `DirInfoRef` (not `&mut`) — body re-enters `dir_cache` via
-        // `dir_info_cached()` which, in the self-reference branch, returns the
-        // SAME BSSMap slot. A `&mut` param carries an FnEntry protector under
-        // Stacked Borrows; the inner retag would pop it (aliased-&mut UB).
-        // The arena handle Derefs
-        // to `&DirInfo` per use so overlapping shared reads are sound.
         _dir_info: DirInfoRef,
         global_cache: GlobalCache,
         written_in: WrittenIn,
@@ -2792,7 +2546,7 @@ impl<'a> Resolver<'a> {
 
         // First, check path overrides from the nearest enclosing TypeScript "tsconfig.json" file
 
-        if let Some(tsconfig) = this.enclosing_tsconfig_json(&dir_info) {
+        if let Some(tsconfig) = this.enclosing_tsconfig_json(dir_info) {
             let as_written = kind.is_entry_point() && written_in == WrittenIn::Code;
 
             // Try path substitutions first
@@ -2827,7 +2581,7 @@ impl<'a> Resolver<'a> {
             if d.package_json.is_some() {
                 break;
             }
-            dir_info_package_json = d.get_parent();
+            dir_info_package_json = d.parent;
         }
 
         // Check for subpath imports: https://nodejs.org/api/packages.html#subpath-imports
@@ -3067,7 +2821,7 @@ impl<'a> Resolver<'a> {
                     }
                 }
 
-                match dir_info.get_parent() {
+                match dir_info.parent {
                     Some(p) => dir_info = p,
                     None => break,
                 }
@@ -3131,7 +2885,7 @@ impl<'a> Resolver<'a> {
                 // NOTE (Stacked Borrows): `get_package_manager` returns the
                 // `*mut dyn AutoInstaller` raw pointer; the body below re-borrows
                 // `self` for `enqueue_dependency_to_resolve` / `debug_logs` /
-                // `log()`. The PackageManager lives in a separate allocation, so
+                // `log`. The PackageManager lives in a separate allocation, so
                 // derive a raw pointer once and re-borrow per use — disjoint
                 // from `self`'s storage.
                 let manager = this.get_package_manager_for(source_dir_info.abs_path);
@@ -3143,7 +2897,7 @@ impl<'a> Resolver<'a> {
                         // network drive). Report it as a catchable resolve
                         // error; the `Metadata::Resolve` msg carries the text
                         // for `import.meta.resolveSync` & co.
-                        let top_level_dir = this.fs_ref().top_level_dir();
+                        let top_level_dir = this.fs().top_level_dir();
                         let off_because = match err {
                             crate::Error::SecurityScannerConfigured => {
                                 Some("a security scanner is configured")
@@ -3153,8 +2907,8 @@ impl<'a> Resolver<'a> {
                             }
                             _ => None,
                         };
-                        let log = this.log_mut();
-                        let mut add = |text: core::fmt::Arguments<'_>| {
+                        let log = this.log;
+                        let add = |text: core::fmt::Arguments<'_>| {
                             log.add_resolve_error(
                                 None,
                                 bun_ast::Range::NONE,
@@ -3261,7 +3015,7 @@ impl<'a> Resolver<'a> {
                                 Semver::semver_string::Builder::string_hash(name),
                                 range,
                                 &Semver::SlicedString::init(&buf, range),
-                                Some(this.log_mut()),
+                                Some(this.log),
                             );
                             if let Some(version) = version {
                                 dependency_version = version;
@@ -3273,12 +3027,10 @@ impl<'a> Resolver<'a> {
                         }
 
                         listing_dir =
-                            core::iter::successors(dir.get_parent(), |up| up.get_parent()).find(
-                                |up| {
-                                    up.package_json_for_dependencies
-                                        .is_none_or(|it| !core::ptr::eq(it, package_json))
-                                },
-                            );
+                            core::iter::successors(dir.parent, |up| up.parent).find(|up| {
+                                up.package_json_for_dependencies
+                                    .is_none_or(|it| !core::ptr::eq(it, package_json))
+                            });
                     }
 
                     // If we get here, it means that the lockfile doesn't have this package at all.
@@ -3314,7 +3066,7 @@ impl<'a> Resolver<'a> {
                     {
                         let found = this.dir_info_cached(&folder);
                         if !matches!(found, Ok(Some(_))) {
-                            this.log_mut().add_error_fmt(
+                            this.log.add_error_fmt(
                                 None,
                                 bun_ast::Loc::EMPTY,
                                 format_args!(
@@ -3339,7 +3091,7 @@ impl<'a> Resolver<'a> {
                                     None,
                                     esm.version,
                                     &sliced_string,
-                                    Some(this.log_mut()),
+                                    Some(this.log),
                                 ) {
                                     Some(v) => v,
                                     None => break 'load_module_from_cache,
@@ -3574,30 +3326,16 @@ impl<'a> Resolver<'a> {
         let dir_path = bun_paths::without_trailing_sep(dir_path_maybe_trail_slash);
 
         Self::assert_valid_cache_key(dir_path);
-        let mut dir_cache_info_result = self.dir_cache_mut().get_or_put(dir_path)?;
-        if dir_cache_info_result.status == allocators::ItemStatus::Exists {
+        let dir_cache_info_result = self.dir_cache.get_or_put(dir_path);
+        if let Some(dir_info) = dir_cache_info_result.value() {
             // we've already looked up this package before
-            // SAFETY: `Exists` index was assigned by `put`; resolver mutex held.
-            // The slot pointer is rooted at the singleton, so the returned ref
-            // survives the caller's later map reborrows.
-            return Ok(unsafe { DirInfo::slot_ptr_at(dir_cache_info_result.index) }
-                .map(|p| unsafe { DirInfoRef::from_raw(p) }));
+            return Ok(Some(dir_info));
         }
-        // SAFETY: PORT (Stacked Borrows) — derive `rfs` from the raw `*mut FileSystem`
-        // field via `addr_of_mut!` so later `&mut *self.log()` / `&mut *self.dir_cache()`
-        // retags below don't pop its provenance. Re-borrow `&mut *rfs` per use.
-        let rfs: *mut Fs::file_system::RealFS = self.rfs_ptr();
-        macro_rules! rfs {
-            () => {
-                // SAFETY: `rfs` points at the process-global RealFS singleton; see note above.
-                unsafe { &mut *rfs }
-            };
-        }
-        // Hold `entries_mutex` across the in-place `DirEntry` rewrite below and
+        // Hold the `entries` lock across the in-place `DirEntry` rewrite below and
         // the `dir_info_uncached` call, mirroring `dir_info_cached_miss`: the
         // route loaders iterate the `DirEntry.data` map under this lock.
-        let _entries_unlock = rfs!().entries_mutex.lock_guard();
-        let mut cached_dir_entry_result = rfs!().entries.get_or_put(dir_path)?;
+        let mut entries_map = self.rfs().entries.lock();
+        let mut cached_dir_entry_result = entries_map.get_or_put(dir_path)?;
 
         // NOTE: always assigned by either the cached-hit arm or the
         // `needs_iter` block below; null-init so rustc accepts the proof.
@@ -3609,7 +3347,7 @@ impl<'a> Resolver<'a> {
             Ok(d) => d,
             Err(err) => {
                 // TODO: handle this error better
-                let _ = self.log_mut().add_error_fmt(
+                let _ = self.log.add_error_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!("Unable to open directory: {}", bstr::BStr::new(err.name())),
@@ -3617,10 +3355,11 @@ impl<'a> Resolver<'a> {
                 return Err(err.into());
             }
         };
+        let close_dir = bun_sys::CloseOnDrop::new(open_dir);
 
-        if let Some(cached_entry) = rfs!().entries.at_index(cached_dir_entry_result.index) {
+        if let Some(cached_entry) = entries_map.at_index(cached_dir_entry_result.index) {
             if let Fs::file_system::real_fs::EntriesOption::Entries(entries) = cached_entry {
-                if entries.generation >= self.generation {
+                if !entries.is_stale_for(self.generation) {
                     dir_entries_option = cached_entry;
                     needs_iter = false;
                 } else {
@@ -3632,7 +3371,7 @@ impl<'a> Resolver<'a> {
         if needs_iter {
             // SAFETY: (block-wide) `in_place`/`dir_entries_ptr`/`dir_entries_option` point to slots
             // in `rfs.entries` (BSSMap singleton) or a fresh leaked Box; both outlive this fn and
-            // are accessed under `rfs.entries_mutex` (see LIFETIMES.tsv).
+            // are accessed under its lock.
             let mut new_entry = Fs::file_system::DirEntry::init(
                 if let Some(existing) = in_place {
                     // SAFETY: see block-wide note above.
@@ -3673,7 +3412,7 @@ impl<'a> Resolver<'a> {
             }
 
             if self.store_fd {
-                new_entry.fd = open_dir;
+                new_entry.fd = close_dir.into_raw();
             }
             // NOTE: see `dir_info_cached_maybe_log` — `DirEntry.data` holds a `NonNull`,
             // so a zeroed slot is UB; box `new_entry` directly for the fresh case.
@@ -3696,8 +3435,7 @@ impl<'a> Resolver<'a> {
                 unsafe { (*dir_entries_ptr).data.count() },
             );
 
-            dir_entries_option = rfs!()
-                .entries
+            dir_entries_option = entries_map
                 .put(
                     &mut cached_dir_entry_result,
                     Fs::file_system::real_fs::EntriesOption::Entries(
@@ -3708,39 +3446,25 @@ impl<'a> Resolver<'a> {
                 .expect("unreachable");
         }
 
-        // We must initialize it as empty so that the result index is correct.
-        // This is important so that browser_scope has a valid index.
-        // SAFETY: `dir_cache()` is the live singleton; resolver mutex held.
-        let dir_info_ptr: *mut DirInfo::DirInfo = unsafe {
-            DirInfo::put_slot(
-                self.dir_cache(),
-                &mut dir_cache_info_result,
-                DirInfo::DirInfo::default(),
-            )
-        }
-        .expect("unreachable");
-
         // SAFETY: ARENA — `dir_entries_option` is a slot in `rfs.entries` (BSSMap) and
         // outlives the resolver. Hoist the `&'static [u8] dir` read out so no `&EntriesOption`
         // temporary is live when the raw `*mut` is passed below (avoids a needless Unique
         // retag that would pop the shared tag mid-argument-list under Stacked Borrows).
         let dir_entries_dir = unsafe { &*dir_entries_option }.entries().dir;
         self.dir_info_uncached(
-            dir_info_ptr,
+            &mut entries_map,
             dir_entries_dir,
             // already `*mut EntriesOption` — pass raw, no intermediate `&mut` retag
             dir_entries_option,
-            dir_cache_info_result,
+            &dir_cache_info_result,
             cached_dir_entry_result.index,
             // Packages in the global disk cache are top-level, we shouldn't try
             // to check for a parent package.json
             None,
-            allocators::NOT_FOUND,
             open_dir,
             Some(package_id),
-        )?;
-        // SAFETY: `dir_info_ptr` is the BSSMap slot just filled by `dir_info_uncached`.
-        Ok(Some(unsafe { DirInfoRef::from_raw(dir_info_ptr) }))
+        )
+        .map(Some)
     }
 
     fn enqueue_dependency_to_resolve(
@@ -3884,14 +3608,14 @@ impl<'a> Resolver<'a> {
                     };
 
                 let base = bun_paths::basename(abs_esm_path);
-                // One `entries_mutex` critical section for the probe and the
-                // listing fd: a concurrent resolver at a newer generation
+                // One `entries` critical section for the probe and the
+                // listing fd: a concurrent resolver at another generation
                 // rewrites the `DirEntry` in place under that lock. The entry
                 // stays valid after unlock (EntryStore-owned).
                 let looked_up = {
-                    let _entries_lock = self.rfs_ref().entries_mutex.lock_guard();
+                    let mut entries_map = self.rfs().entries.lock();
                     resolved_dir_info
-                        .get_entries_ref_locked(self.generation)
+                        .get_entries(&mut entries_map, self.generation)
                         .map(|entries| (entries.get(base), entries.fd))
                 };
                 let Some((entry_lookup, dirname_fd)) = looked_up else {
@@ -3900,7 +3624,7 @@ impl<'a> Resolver<'a> {
                 };
                 let entry_kind = entry_lookup
                     .as_ref()
-                    .map(|q| q.entry().kind(self.rfs_ref(), self.store_fd));
+                    .map(|q| q.entry().kind(self.rfs(), self.store_fd));
                 let entry_query = match entry_lookup {
                     Some(q) if entry_kind != Some(Fs::file_system::EntryKind::Dangling) => q,
                     _ => {
@@ -3951,7 +3675,7 @@ impl<'a> Resolver<'a> {
                                 let index_query =
                                     dir_info_ref.get_entry(self.generation, file_name);
                                 if let Some(iq) = index_query {
-                                    if iq.entry().kind(self.rfs_ref(), self.store_fd)
+                                    if iq.entry().kind(self.rfs(), self.store_fd)
                                         == Fs::file_system::EntryKind::File
                                     {
                                         if let Some(debug) = self.debug_logs.as_mut() {
@@ -3982,7 +3706,7 @@ impl<'a> Resolver<'a> {
                     .entry()
                     .abs_path_or_fill(|| {
                         Interned::from_static(
-                            self.fs_ref()
+                            self.fs()
                                 .dirname_store
                                 .append_slice(abs_esm_path)
                                 .expect("unreachable"),
@@ -4001,7 +3725,7 @@ impl<'a> Resolver<'a> {
                         secondary: None,
                     },
                     dirname_fd,
-                    file_fd: entry_query.entry().cache().fd,
+                    file_fd: entry_query.entry().fd(),
                     dir_info: Some(resolved_dir_info),
                     is_node_module: true,
                     package_json: Some(resolved_dir_info.package_json.unwrap_or(package_json)),
@@ -4034,7 +3758,7 @@ impl<'a> Resolver<'a> {
     /// TypeScript rewrite (oven-sh/bun#10001) runs for every target, as in esbuild.
     ///
     /// Each probe goes through [`DirInfo::get_entry`] so the map walk happens
-    /// under `entries_mutex`; `dirname_fd` was captured under the caller's
+    /// under the `entries` lock; `dirname_fd` was captured under the caller's
     /// critical section.
     fn probe_target_extensions(
         &mut self,
@@ -4052,7 +3776,7 @@ impl<'a> Resolver<'a> {
                     continue;
                 };
                 if let Some(ext_query) = resolved_dir_info.get_entry(self.generation, file_name) {
-                    if ext_query.entry().kind(self.rfs_ref(), self.store_fd)
+                    if ext_query.entry().kind(self.rfs(), self.store_fd)
                         == Fs::file_system::EntryKind::File
                     {
                         if let Some(debug) = self.debug_logs.as_mut() {
@@ -4091,7 +3815,7 @@ impl<'a> Resolver<'a> {
                     };
                     if let Some(ts_query) = resolved_dir_info.get_entry(self.generation, file_name)
                     {
-                        if ts_query.entry().kind(self.rfs_ref(), self.store_fd)
+                        if ts_query.entry().kind(self.rfs(), self.store_fd)
                             == Fs::file_system::EntryKind::File
                         {
                             if let Some(debug) = self.debug_logs.as_mut() {
@@ -4127,7 +3851,7 @@ impl<'a> Resolver<'a> {
     ) -> bool {
         let Ok(abs_path) = query.entry().abs_path_or_try_fill(|| {
             Ok::<_, ()>(Interned::from_static(
-                self.fs_ref()
+                self.fs()
                     .dirname_store
                     .append_slice(&query.entry().build_abs_path().ok_or(())?)
                     .expect("unreachable"),
@@ -4148,7 +3872,7 @@ impl<'a> Resolver<'a> {
                 secondary: None,
             },
             dirname_fd,
-            file_fd: query.entry().cache().fd,
+            file_fd: query.entry().fd(),
             dir_info: Some(resolved_dir_info),
             is_node_module: true,
             package_json: Some(resolved_dir_info.package_json.unwrap_or(package_json)),
@@ -4160,8 +3884,6 @@ impl<'a> Resolver<'a> {
 
     pub(crate) fn resolve_without_remapping(
         &mut self,
-        // NOTE: `DirInfoRef` (not `&mut`) — forwards into `load_node_modules`
-        // which re-enters `dir_cache` and may re-derive the same DirInfo slot.
         source_dir_info: DirInfoRef,
         import_path: &[u8],
         kind: ast::ImportKind,
@@ -4196,13 +3918,13 @@ impl<'a> Resolver<'a> {
     ) -> crate::CrateResult<Option<Box<TSConfigJSON>>> {
         // Since tsconfig.json is cached permanently, in our DirEntries cache
         // we must use the global allocator
-        let contents = self.caches.fs.read_file_and_close(file, dirname_fd)?;
+        let contents = crate::cache::Fs::read_file_and_close(file, dirname_fd)?;
 
         // The file name needs to be persistent because it can have errors
         // and if those errors need to print the filename
         // then it will be undefined memory if we parse another tsconfig.json later
         let key_path = self
-            .fs_ref()
+            .fs()
             .dirname_store
             .append_slice(file)
             .expect("unreachable");
@@ -4211,14 +3933,10 @@ impl<'a> Resolver<'a> {
         let source = bun_ast::Source::init_path_string_owned(key_path, contents);
         let file_dir = source.path.source_dir();
 
-        // SAFETY: BACKREF — `self.log` (see `log()` NOTE); disjoint from `self.caches`,
-        // narrow `&mut` for this call only.
-        let mut result =
-            match TSConfigJSON::parse(unsafe { &mut *self.log() }, &source, &mut self.caches.json)?
-            {
-                Some(r) => r,
-                None => return Ok(None),
-            };
+        let mut result = match TSConfigJSON::parse(self.log, &source, &mut self.caches.json)? {
+            Some(r) => r,
+            None => return Ok(None),
+        };
 
         // `baseUrl` can be longer than a path buffer. Joins against it are checked, so a long one never matches.
         let in_file_dir = |path: &[u8]| -> Box<[u8]> {
@@ -4246,6 +3964,7 @@ impl<'a> Resolver<'a> {
         Ok(Some(result))
     }
 
+    /// One of them may not exist.
     pub fn bin_dirs() -> Vec<&'static [u8]> {
         BIN_FOLDERS.lock().const_slice().to_vec()
     }
@@ -4253,7 +3972,7 @@ impl<'a> Resolver<'a> {
     fn add_bin_dir(&self, bin_path: &[u8]) {
         let mut folders = BIN_FOLDERS.lock();
         if !folders.const_slice().contains(&bin_path)
-            && let Ok(stored) = self.fs_ref().dirname_store.append_slice(bin_path)
+            && let Ok(stored) = self.fs().dirname_store.append_slice(bin_path)
         {
             let _ = folders.append(stored);
         }
@@ -4324,7 +4043,7 @@ impl<'a> Resolver<'a> {
         let mut input_path = raw_input_path;
 
         if is_dot_slash(input_path) || input_path == b"." {
-            input_path = self.fs_ref().top_level_dir();
+            input_path = self.fs().top_level_dir();
         }
 
         // A path longer than MAX_PATH_BYTES cannot name a real directory.
@@ -4369,14 +4088,9 @@ impl<'a> Resolver<'a> {
 
         let path_without_trailing_slash = bun_paths::without_trailing_sep(input_path);
         Self::assert_valid_cache_key(path_without_trailing_slash);
-        let top_result = self
-            .dir_cache_mut()
-            .get_or_put(path_without_trailing_slash)?;
-        if top_result.status != allocators::ItemStatus::Unknown {
-            return Ok(self
-                .dir_cache_mut()
-                .at_index(top_result.index)
-                .map(DirInfoRef::from_slot));
+        let top_result = self.dir_cache.get_or_put(path_without_trailing_slash);
+        if top_result.has_checked_if_exists() {
+            return Ok(top_result.value());
         }
 
         self.dir_info_cached_miss(enable_logging, input_path, top_result)
@@ -4393,7 +4107,7 @@ impl<'a> Resolver<'a> {
         &mut self,
         enable_logging: bool,
         input_path: &[u8],
-        top_result: allocators::Result,
+        top_result: allocators::OnceResult<DirInfo::DirInfo>,
     ) -> crate::CrateResult<Option<DirInfoRef>> {
         let dir_info_uncached_path_buf = bufs!(dir_info_uncached_path);
 
@@ -4410,40 +4124,20 @@ impl<'a> Resolver<'a> {
 
         queue[0].write(DirEntryResolveQueueItem {
             result: top_result,
-            unsafe_path: bun_ptr::RawSlice::new(&path[..input_path_len]),
+            path_len: input_path_len,
             safe_path: b"",
             fd: FD::INVALID,
         });
 
-        let mut top_parent = allocators::Result {
-            index: allocators::NOT_FOUND,
-            hash: 0,
-            status: allocators::ItemStatus::NotFound,
-        };
+        let mut top_parent = None;
 
-        // NOTE: hold RealFS as a raw `*mut` so the entries-mutex/close-dirs
-        // scopeguards can capture it by Copy without keeping a `self.rfs_ptr()`
-        // borrow live across the loop body (which calls `&mut self` methods).
-        // SAFETY: ARENA — `self.fs` points at the process-global FileSystem singleton.
-        // Derive provenance from the raw `*mut FileSystem` field directly so later
-        // `unsafe { &mut *self.fs() }` calls (e.g. `dirname_store.append_*`) cannot pop `rfs`'s tag
-        // under Stacked Borrows (PORTING.md §Forbidden: aliased-&mut).
-        let rfs: *mut Fs::file_system::RealFS = self.rfs_ptr();
-        macro_rules! rfs {
-            () => {
-                // SAFETY: `rfs` points at the process-global RealFS singleton; see note above.
-                unsafe { &mut *rfs }
-            };
-        }
-
-        // SAFETY: `rfs` points at process-global storage; outlives this guard.
-        let _entries_unlock = rfs!().entries_mutex.lock_guard();
+        let mut entries_map = self.rfs().entries.lock();
 
         for top in bun_paths::ancestors(&path[..input_path_len]).skip(1) {
-            let result = self.dir_cache_mut().get_or_put(top)?;
+            let result = self.dir_cache.get_or_put(top);
 
-            if result.status != allocators::ItemStatus::Unknown {
-                top_parent = result;
+            if result.has_checked_if_exists() {
+                top_parent = result.value();
                 break;
             }
             // Path has more uncached components than our fixed queue can hold.
@@ -4453,13 +4147,13 @@ impl<'a> Resolver<'a> {
                 return Ok(None);
             }
             let slot = queue[i].write(DirEntryResolveQueueItem {
-                unsafe_path: bun_ptr::RawSlice::new(top),
+                path_len: top.len(),
                 result,
                 safe_path: b"",
                 fd: FD::INVALID,
             });
 
-            if let Some(top_entry) = rfs!().entries.get(top) {
+            if let Some(top_entry) = entries_map.get(top) {
                 match top_entry {
                     Fs::file_system::real_fs::EntriesOption::Entries(entries) => {
                         slot.safe_path = entries.dir;
@@ -4492,8 +4186,7 @@ impl<'a> Resolver<'a> {
         // body. `need_to_close_files()` is evaluated AT DROP TIME,
         // not snapshotted up-front — the loop body calls
         // `Fs.FileSystem.setMaxFd()` which can flip `needToCloseFiles()`
-        // mid-walk. Reach the RealFS via the `&'static` singleton accessor
-        // instead of capturing a raw `*mut RealFS` (the read is `&self`-only).
+        // mid-walk.
         let close_dirs_store_fd = self.store_fd;
         scopeguard::defer! {
             let n = open_dir_count.get();
@@ -4522,11 +4215,7 @@ impl<'a> Resolver<'a> {
         // Start at the top.
         while queue_slice_len > 0 {
             // SAFETY: every slot in `0..queue_slice_len` was `.write()`-initialised above.
-            let mut queue_top = unsafe { queue[queue_slice_len - 1].assume_init_ref() }.clone();
-            // Copy the `RawSlice` out so `.slice()` doesn't keep `queue_top` borrowed.
-            let qt_unsafe_path = queue_top.unsafe_path;
-            let queue_top_unsafe_path: &[u8] = qt_unsafe_path.slice();
-            let queue_top_safe_path = queue_top.safe_path;
+            let queue_top = unsafe { queue[queue_slice_len - 1].assume_init_ref() };
             queue_slice_len -= 1;
 
             let open_dir: FD = if queue_top.fd.is_valid() {
@@ -4535,10 +4224,10 @@ impl<'a> Resolver<'a> {
                 'open_dir: {
                     // This saves us N copies of .toPosixPath
                     // which was likely the perf gain from resolving directories relative to the parent directory, anyway.
-                    // `queue_top_unsafe_path.len()` is ≤ `input_path_len` < `path.len()` for
+                    // `queue_top.path_len` is ≤ `input_path_len` < `path.len()` for
                     // every queue item, so this indexes in-bounds (the +1 sentinel slot for
                     // queue index 0 — see the `path` construction above).
-                    let nul_at = queue_top_unsafe_path.len();
+                    let nul_at = queue_top.path_len;
                     let prev_char = path[nul_at];
                     let sentinel = bun_core::ZStr::nul_terminate(path, nul_at);
 
@@ -4574,6 +4263,7 @@ impl<'a> Resolver<'a> {
                     // Restore the byte we NUL-terminated above.
                     // No early-return path exists between the write and here, so a guard is unnecessary.
                     path[nul_at] = prev_char;
+                    let queue_top_path = &path[..nul_at];
 
                     match open_req {
                         Ok(fd) => break 'open_dir fd,
@@ -4602,26 +4292,24 @@ impl<'a> Resolver<'a> {
                             {
                                 debuglog!(
                                     "treating permission-denied ancestor \"{}\" as empty: {}",
-                                    bstr::BStr::new(queue_top_unsafe_path),
+                                    bstr::BStr::new(queue_top_path),
                                     bstr::BStr::new(err.name())
                                 );
                                 break 'open_dir FD::INVALID;
                             }
-                            let cached_dir_entry_result = rfs!()
-                                .entries
-                                .get_or_put(queue_top_unsafe_path)
-                                .expect("unreachable");
+                            let cached_dir_entry_result =
+                                entries_map.get_or_put(queue_top_path).expect("unreachable");
                             // If we don't properly cache not found, then we repeatedly attempt to open the same directories,
                             // which causes a perf trace that looks like this stupidity;
                             //
                             //   openat(dfd: CWD, filename: "node_modules/react", flags: RDONLY|DIRECTORY) = -1 ENOENT (No such file or directory)
                             //   ...
-                            self.dir_cache_mut().mark_not_found(queue_top.result);
-                            rfs!().entries.mark_not_found(cached_dir_entry_result);
+                            self.dir_cache.mark_not_found(&queue_top.result);
+                            entries_map.mark_not_found(cached_dir_entry_result);
                             if err != crate::Error::Sys(bun_errno::SystemErrno::ENOENT) {
                                 if enable_logging {
-                                    let pretty = queue_top_unsafe_path;
-                                    let _ = self.log_mut().add_error_fmt(
+                                    let pretty = queue_top_path;
+                                    let _ = self.log.add_error_fmt(
                                         None,
                                         bun_ast::Loc::default(),
                                         format_args!(
@@ -4648,8 +4336,8 @@ impl<'a> Resolver<'a> {
                 open_dir_count.set(open_dir_count.get() + 1);
             }
 
-            let dir_path: &'static [u8] = if !queue_top_safe_path.is_empty() {
-                queue_top_safe_path
+            let dir_path: &'static [u8] = if !queue_top.safe_path.is_empty() {
+                queue_top.safe_path
             } else {
                 // ensure trailing slash
                 if _safe_path.is_none() {
@@ -4659,15 +4347,15 @@ impl<'a> Resolver<'a> {
                     let input = &path[..input_path_len];
                     if input[input.len() - 1] != SEP {
                         let parts: [&[u8]; 2] = [input, SEP_STR.as_bytes()];
-                        _safe_path = Some(self.fs_ref().dirname_store.append_parts(&parts)?);
+                        _safe_path = Some(self.fs().dirname_store.append_parts(&parts)?);
                     } else {
-                        _safe_path = Some(self.fs_ref().dirname_store.append_slice(input)?);
+                        _safe_path = Some(self.fs().dirname_store.append_slice(input)?);
                     }
                 }
 
                 // Every path in the queue is a start of the input.
                 let safe_path = _safe_path.unwrap();
-                let mut end = queue_top_unsafe_path.len();
+                let mut end = queue_top.path_len;
 
                 // Directories must always end in a trailing slash or else various bugs can occur.
                 // This covers "what happens when the trailing"
@@ -4681,16 +4369,16 @@ impl<'a> Resolver<'a> {
             };
 
             let mut cached_dir_entry_result =
-                rfs!().entries.get_or_put(dir_path).expect("unreachable");
+                entries_map.get_or_put(dir_path).expect("unreachable");
 
             let mut dir_entries_option: *mut Fs::file_system::real_fs::EntriesOption =
                 core::ptr::null_mut();
             let mut needs_iter = true;
             let mut in_place: Option<*mut Fs::file_system::DirEntry> = None;
 
-            if let Some(cached_entry) = rfs!().entries.at_index(cached_dir_entry_result.index) {
+            if let Some(cached_entry) = entries_map.at_index(cached_dir_entry_result.index) {
                 if let Fs::file_system::real_fs::EntriesOption::Entries(entries) = cached_entry {
-                    if entries.generation >= self.generation {
+                    if !entries.is_stale_for(self.generation) {
                         dir_entries_option = cached_entry;
                         needs_iter = false;
                     } else {
@@ -4702,7 +4390,7 @@ impl<'a> Resolver<'a> {
             if needs_iter {
                 // SAFETY: (block-wide) `in_place`/`dir_entries_ptr`/`dir_entries_option` point to
                 // slots in `rfs.entries` (BSSMap singleton) or a fresh leaked Box; both outlive this
-                // fn and are accessed under `rfs.entries_mutex` (see LIFETIMES.tsv).
+                // fn and are accessed under its lock.
                 let mut new_entry = Fs::file_system::DirEntry::init(
                     if let Some(existing) = in_place {
                         // SAFETY: see block-wide note above.
@@ -4776,7 +4464,7 @@ impl<'a> Resolver<'a> {
                     // freshly boxed entry (see block-wide note above).
                     unsafe { (*dir_entries_ptr).data.count() },
                 );
-                dir_entries_option = rfs!().entries.put(
+                dir_entries_option = entries_map.put(
                     &mut cached_dir_entry_result,
                     Fs::file_system::real_fs::EntriesOption::Entries(
                         // SAFETY: `dir_entries_ptr` is a live BSSMap slot (`in_place`) or a freshly boxed entry.
@@ -4785,41 +4473,20 @@ impl<'a> Resolver<'a> {
                 )?;
             }
 
-            // We must initialize it as empty so that the result index is correct.
-            // This is important so that browser_scope has a valid index.
-            // SAFETY: `dir_cache()` is the live singleton; resolver mutex held.
-            // Both slot pointers are rooted at the singleton, so the map
-            // reborrows inside `dir_info_uncached` cannot pop them.
-            let dir_info_ptr: *mut DirInfo::DirInfo = unsafe {
-                DirInfo::put_slot(
-                    self.dir_cache(),
-                    &mut queue_top.result,
-                    DirInfo::DirInfo::default(),
-                )
-            }?;
-            // SAFETY: `top_parent.index` is a sentinel or a slot assigned by
-            // `put`; resolver mutex held.
-            let parent_dir_ptr = unsafe { DirInfo::slot_ptr_at(top_parent.index) }
-                .map(|p| unsafe { DirInfoRef::from_raw(p) });
-
-            self.dir_info_uncached(
-                dir_info_ptr,
+            top_parent = Some(self.dir_info_uncached(
+                &mut entries_map,
                 dir_path,
                 // SAFETY: ARENA — `dir_entries_option` is a slot in `rfs.entries` (BSSMap) and outlives the resolver.
                 dir_entries_option,
-                queue_top.result,
+                &queue_top.result,
                 cached_dir_entry_result.index,
-                parent_dir_ptr,
-                top_parent.index,
+                top_parent,
                 open_dir,
                 None,
-            )?;
-
-            top_parent = queue_top.result;
+            )?);
 
             if queue_slice_len == 0 {
-                // SAFETY: `dir_info_ptr` is the BSSMap slot just filled by `dir_info_uncached`.
-                return Ok(Some(unsafe { DirInfoRef::from_raw(dir_info_ptr) }));
+                return Ok(top_parent);
 
                 // Is the directory we're searching for actually a file?
             } else if queue_slice_len == 1 {
@@ -4994,11 +4661,6 @@ impl<'a> Resolver<'a> {
     pub(crate) fn load_package_imports(
         &mut self,
         import_path: &[u8],
-        // NOTE: `DirInfoRef` (not `&mut`) — `handle_esm_resolution` re-enters
-        // `dir_cache` via `dir_info_cached(dirname(abs_esm_path))`; for any
-        // imports-map entry resolving to `./<file>` that dirname equals
-        // `dir_info.abs_path`, re-deriving `&mut` to the SAME slot while a
-        // `&mut` param's FnEntry protector is live is aliased-&mut UB.
         dir_info: DirInfoRef,
         kind: ast::ImportKind,
         global_cache: GlobalCache,
@@ -5069,7 +4731,7 @@ impl<'a> Resolver<'a> {
                             primary: Fs::Path::init(alias.path.as_bytes()),
                             secondary: None,
                         },
-                        is_external: true,
+                        external_kind: ExternalKind::ExternalRewritePath,
                         ..Default::default()
                     };
                     return MatchStatus::Success;
@@ -5166,7 +4828,7 @@ impl<'a> Resolver<'a> {
                     // parent package to override this in a child package. So this behavior
                     // is disallowed if there is a "node_modules" folder in between the child
                     // package and the parent package.
-                    let is_in_same_package = match dir_info.get_parent() {
+                    let is_in_same_package = match dir_info.parent {
                         Some(parent) => !parent.is_node_modules(),
                         None => true,
                     };
@@ -5184,9 +4846,6 @@ impl<'a> Resolver<'a> {
     pub(crate) fn load_from_main_field(
         &mut self,
         path: &[u8],
-        // NOTE: `DirInfoRef` (not `&mut`) — `get_enclosing_browser_scope()`
-        // may return `dir_info` itself (self-browser-scope),
-        // which would alias a live `&mut`.
         dir_info: DirInfoRef,
         _field_rel_path: &[u8],
         field: &[u8],
@@ -5217,13 +4876,13 @@ impl<'a> Resolver<'a> {
                 if let Some(browser_json) = browser_scope.package_json {
                     if let Some(remap) = this
                         .check_browser_map::<{ BrowserMapPathKind::AbsolutePath }>(
-                            &browser_scope,
+                            browser_scope,
                             field_abs_path,
                         )
                     {
                         // Is the path disabled?
                         if remap.is_empty() {
-                            let store = &this.fs_ref().dirname_store;
+                            let store = &this.fs().dirname_store;
                             let mut _path =
                                 Path::init(store.append_slice(field_abs_path).expect("oom"));
                             _path.is_disabled = true;
@@ -5294,8 +4953,6 @@ impl<'a> Resolver<'a> {
     // node_module_paths / Resolver__propForRequireMainPaths: see src/jsc/resolver_jsc.rs
     // (exported to C++ only)
 
-    // NOTE: `dir_info` is a `DirInfoRef` (matching spec `*DirInfo`) so
-    // `load_index_with_extension` may re-borrow without aliasing the caller's `&mut`.
     pub(crate) fn load_as_index(
         &mut self,
         dir_info: DirInfoRef,
@@ -5303,33 +4960,13 @@ impl<'a> Resolver<'a> {
         out: &mut MatchResult,
     ) -> MatchStatus {
         // Try the "index" file with extensions
-        // NOTE: index by `0..len` so each iteration takes a fresh short
-        // borrow of `self.opts` that ends before `&mut self` is taken by
-        // `load_index_with_extension` (matches `extra_cjs_extensions` loop below).
+        // Iterate by index: the borrow of `self.opts` ends before `load_index_file` takes `&mut self`.
         let n = self.opts.ext_order_slice(extension_order).len();
-        for i in 0..n {
-            // BACKREF: `RawSlice` detaches the `&self.opts` borrow so the loop
-            // body can take `&mut self`. Backing `Box<[u8]>` is owned by
-            // `self.opts` and never mutated while the resolver runs.
-            let ext = bun_ptr::RawSlice::new(&*self.opts.ext_order_slice(extension_order)[i]);
-            if self
-                .load_index_with_extension(dir_info, &ext, out)
-                .is_success()
-            {
-                return MatchStatus::Success;
-            }
-        }
-        // NOTE: index by `0..len` so each iteration takes a fresh short
-        // borrow of `self.opts` that ends before `&mut self` is taken by
-        // `load_index_with_extension` (avoids the forbidden lifetime-extension cast).
-        let n = self.opts.extra_cjs_extensions.len();
-        for i in 0..n {
-            // BACKREF: see `RawSlice` note above — backing `Box<[u8]>` in
-            // `extra_cjs_extensions` is heap-stable for the resolver's life.
-            let ext = bun_ptr::RawSlice::new(&*self.opts.extra_cjs_extensions[i]);
-            if self
-                .load_index_with_extension(dir_info, &ext, out)
-                .is_success()
+        for i in 0..n + self.opts.extra_cjs_extensions.len() {
+            let ext = self.opts.ext_order_slice(extension_order).get(i);
+            let ext = ext.unwrap_or_else(|| &self.opts.extra_cjs_extensions[i - n]);
+            if let Some(base) = with_suffix_in(bufs!(extension_path), b"index", ext)
+                && self.load_index_file(dir_info, base, out).is_success()
             {
                 return MatchStatus::Success;
             }
@@ -5338,23 +4975,19 @@ impl<'a> Resolver<'a> {
         MatchStatus::NotFound
     }
 
-    fn load_index_with_extension(
+    fn load_index_file(
         &mut self,
         dir_info: DirInfoRef,
-        ext: &[u8],
+        base: &[u8],
         out: &mut MatchResult,
     ) -> MatchStatus {
-        let Some(base) = with_suffix_in(bufs!(extension_path), b"index", ext) else {
-            return MatchStatus::NotFound;
-        };
-
         // Lookup + listing fd in one critical section (see `DirInfo::get_entry`
         // for the rewrite this guards against); the fd gate matches
         // `DirInfo::get_file_descriptor`.
         let looked_up = {
-            let _entries_lock = self.rfs_ref().entries_mutex.lock_guard();
+            let mut entries_map = self.rfs().entries.lock();
             dir_info
-                .get_entries_ref_locked(self.generation)
+                .get_entries(&mut entries_map, self.generation)
                 .map(|entries| {
                     (
                         entries.get(base),
@@ -5367,14 +5000,12 @@ impl<'a> Resolver<'a> {
                 })
         };
         if let Some((Some(lookup), dirname_fd)) = looked_up {
-            if lookup.entry().kind(self.rfs_ref(), self.store_fd)
-                == Fs::file_system::EntryKind::File
-            {
+            if lookup.entry().kind(self.rfs(), self.store_fd) == Fs::file_system::EntryKind::File {
                 let Ok(out_buf) = lookup.entry().abs_path_or_try_fill(|| {
                     let parts = [dir_info.abs_path, base];
                     let out_buf_ = abs_path_in(bufs!(index), &parts).ok_or(())?;
                     Ok::<_, ()>(Interned::from_static(
-                        self.fs_ref()
+                        self.fs()
                             .dirname_store
                             .append_slice(out_buf_)
                             .expect("unreachable"),
@@ -5427,9 +5058,6 @@ impl<'a> Resolver<'a> {
 
     pub(crate) fn load_as_index_with_browser_remapping(
         &mut self,
-        // NOTE: `DirInfoRef` (not `&mut`) — `get_enclosing_browser_scope()`
-        // may return `dir_info` itself (self-browser-scope),
-        // which would alias a live `&mut`.
         dir_info: DirInfoRef,
         path_: &[u8],
         extension_order: options::ExtOrder,
@@ -5459,13 +5087,13 @@ impl<'a> Resolver<'a> {
                     };
                     if let Some(remap) = self
                         .check_browser_map::<{ BrowserMapPathKind::AbsolutePath }>(
-                            &browser_scope,
+                            browser_scope,
                             index_abs_path,
                         )
                     {
                         // Is the path disabled?
                         if remap.is_empty() {
-                            let store = &self.fs_ref().dirname_store;
+                            let store = &self.fs().dirname_store;
                             let mut _path =
                                 Path::init(store.append_slice(index_abs_path).expect("oom"));
                             _path.is_disabled = true;
@@ -5582,9 +5210,6 @@ impl<'a> Resolver<'a> {
         let mut indented = Indented::new(self);
         let this = &mut *indented;
 
-        // NOTE: `DirInfoRef` (not `&mut`).
-        // The callees fetch `get_enclosing_browser_scope()` which can resolve
-        // back to this same BSSMap slot — holding a `&mut` here would alias.
         let dir_info: DirInfoRef = match this.dir_info_cached(path) {
             Ok(Some(d)) => d,
             Ok(None) => return MatchStatus::NotFound,
@@ -5605,11 +5230,6 @@ impl<'a> Resolver<'a> {
             package_json = Some(pkg_json);
             if pkg_json.main_fields.count() > 0 {
                 let main_field_values = &pkg_json.main_fields;
-                // BACKREF: `RawSlice` detaches the `&self.opts.main_fields`
-                // borrow so the loop body can take `&mut self`. Backing
-                // `Box<[Box<[u8]>]>` heap buffer is owned by `self.opts` and
-                // never mutated during resolve.
-                let main_field_keys = bun_ptr::RawSlice::<Box<[u8]>>::new(&this.opts.main_fields);
                 let mf_ext_order = options::ExtOrder::MainField;
                 // The bundler projects "user did not pass --main-fields" as an
                 // explicit bool because the owned `Box<[Box<[u8]>]>` can never
@@ -5623,10 +5243,14 @@ impl<'a> Resolver<'a> {
                     ));
                 }
 
-                for key in main_field_keys.iter() {
-                    let key: &[u8] = key;
-                    let field_rel_path = match main_field_values.get(key) {
-                        Some(v) => v,
+                for i in 0..this.opts.main_fields.len() {
+                    let key: &[u8] = &this.opts.main_fields[i];
+                    // The key stored in the package's map does not borrow `this`.
+                    let (key, field_rel_path) = match main_field_values.get_index(key) {
+                        Some(index) => (
+                            &*main_field_values.keys()[index],
+                            &*main_field_values.values()[index],
+                        ),
                         None => {
                             if let Some(debug) = this.debug_logs.as_mut() {
                                 debug.add_note_fmt(format_args!(
@@ -5789,24 +5413,18 @@ impl<'a> Resolver<'a> {
         // (debug_logs / load_extension / dirname_store) don't trip borrowck
         // while each read goes through safe `BackRef: Deref` (pointee outlives
         // holder by ARENA invariant).
-        // SAFETY: `rfs_ptr()` points at the process-global RealFS singleton.
-        let dir_entry: bun_ptr::BackRef<Fs::file_system::real_fs::EntriesOption> =
-            match unsafe { &mut *this.rfs_ptr() }.read_directory(
-                dir_path,
-                None,
-                this.generation,
-                this.store_fd,
-            ) {
-                Ok(e) => bun_ptr::BackRef::new(e),
-                Err(_) => return None,
-            };
+        let dir_entry = bun_ptr::BackRef::new(
+            this.rfs()
+                .read_directory(dir_path, None, this.generation, this.store_fd)
+                .ok()?,
+        );
 
         if let Fs::file_system::real_fs::EntriesOption::Err(err) = dir_entry.get() {
             match err.original_err {
                 crate::Error::Sys(bun_errno::SystemErrno::ENOENT)
                 | crate::Error::Sys(bun_errno::SystemErrno::ENOTDIR) => {}
                 _ => {
-                    let _ = this.log_mut().add_error_fmt(
+                    let _ = this.log.add_error_fmt(
                         None,
                         bun_ast::Loc::EMPTY,
                         format_args!(
@@ -5832,19 +5450,18 @@ impl<'a> Resolver<'a> {
         }
 
         // Each probe of the listing goes through `EntriesOption::lookup`, a
-        // single `entries_mutex` critical section (see its doc for the
+        // single `entries` critical section (see its doc for the
         // in-place rewrite this guards against).
         let (plain_query, plain_dirname_fd) = dir_entry.get().lookup(base);
         if let Some(query) = plain_query {
-            if query.entry().kind(this.rfs_ref(), this.store_fd) == Fs::file_system::EntryKind::File
-            {
+            if query.entry().kind(this.rfs(), this.store_fd) == Fs::file_system::EntryKind::File {
                 if let Some(debug) = this.debug_logs.as_mut() {
                     debug.add_note_fmt(format_args!("Found file \"{}\" ", bstr::BStr::new(base)));
                 }
 
                 let Ok(abs_path) = query.entry().abs_path_or_try_fill(|| {
                     Ok::<_, ()>(Interned::from_static(
-                        this.fs_ref()
+                        this.fs()
                             .dirname_store
                             .append_slice(&query.entry().build_abs_path().ok_or(())?)
                             .expect("unreachable"),
@@ -5862,7 +5479,7 @@ impl<'a> Resolver<'a> {
                     return Some(LoadResult {
                         path: abs_path.as_bytes(),
                         dirname_fd: plain_dirname_fd,
-                        file_fd: query.entry().cache().fd,
+                        file_fd: query.entry().fd(),
                     });
                 }
             }
@@ -5874,29 +5491,23 @@ impl<'a> Resolver<'a> {
             return None;
         }
         let base_start = path.len() - base.len();
-        // NOTE: index by `0..len` so each iteration takes a fresh short
-        // borrow of `self.opts` that ends before `&mut self` is taken by
-        // `load_extension` (matches `extra_cjs_extensions` loop below).
-        let n = this.opts.ext_order_slice(extension_order).len();
-        for i in 0..n {
-            // BACKREF: `RawSlice` detaches the `&self.opts` borrow so the loop
-            // body can take `&mut self`. Backing `Box<[u8]>` is owned by
-            // `self.opts` and never mutated while the resolver runs.
-            let ext = bun_ptr::RawSlice::new(&*this.opts.ext_order_slice(extension_order)[i]);
-            if let Some(result) = this.load_extension(candidate, base_start, &ext, dir_entry) {
+        // Iterate by index: the borrow of `this.opts` ends before `load_extension` takes `&mut self`.
+        for i in 0..this.opts.ext_order_slice(extension_order).len() {
+            let ext = &this.opts.ext_order_slice(extension_order)[i];
+            let mut buffer = candidate.save();
+            if buffer.extend_from_slice(ext).is_ok()
+                && let Some(result) = this.load_extension(&buffer, base_start, dir_entry)
+            {
                 return Some(result);
             }
         }
 
-        // NOTE: index by `0..len` so each iteration takes a fresh short
-        // borrow of `self.opts` that ends before `&mut self` is taken by
-        // `load_extension` (avoids the forbidden lifetime-extension cast).
-        let n = this.opts.extra_cjs_extensions.len();
-        for i in 0..n {
-            // BACKREF: see `RawSlice` note above — backing `Box<[u8]>` in
-            // `extra_cjs_extensions` is heap-stable for the resolver's life.
-            let ext = bun_ptr::RawSlice::new(&*this.opts.extra_cjs_extensions[i]);
-            if let Some(result) = this.load_extension(candidate, base_start, &ext, dir_entry) {
+        for i in 0..this.opts.extra_cjs_extensions.len() {
+            let ext = &this.opts.extra_cjs_extensions[i];
+            let mut buffer = candidate.save();
+            if buffer.extend_from_slice(ext).is_ok()
+                && let Some(result) = this.load_extension(&buffer, base_start, dir_entry)
+            {
                 return Some(result);
             }
         }
@@ -5920,7 +5531,7 @@ impl<'a> Resolver<'a> {
 
                     let (ts_query, ts_dirname_fd) = dir_entry.get().lookup(file_name);
                     if let Some(query) = ts_query {
-                        if query.entry().kind(this.rfs_ref(), this.store_fd)
+                        if query.entry().kind(this.rfs(), this.store_fd)
                             == Fs::file_system::EntryKind::File
                         {
                             if let Some(debug) = this.debug_logs.as_mut() {
@@ -5936,14 +5547,14 @@ impl<'a> Resolver<'a> {
                                     .abs_path_or_fill(|| {
                                         let mut path = bun_paths::Path::from(query.entry().dir);
                                         path.push(file_name);
-                                        let store = &this.fs_ref().filename_store;
+                                        let store = &this.fs().filename_store;
                                         Interned::from_static(
                                             store.append_slice(&path).expect("unreachable"),
                                         )
                                     })
                                     .as_bytes(),
                                 dirname_fd: ts_dirname_fd,
-                                file_fd: query.entry().cache().fd,
+                                file_fd: query.entry().fd(),
                             });
                         }
                     }
@@ -5980,31 +5591,24 @@ impl<'a> Resolver<'a> {
 
     fn load_extension(
         &mut self,
-        path: &mut StackPath<MAX_PATH_BYTES>,
+        path: &[u8],
         base_start: usize,
-        ext: &[u8],
         dir_entry: bun_ptr::BackRef<Fs::file_system::real_fs::EntriesOption>,
     ) -> Option<LoadResult> {
-        let mut buffer = path.save();
-        buffer.extend_from_slice(ext).ok()?;
-        let file_name = &buffer[base_start..];
+        let file_name = &path[base_start..];
 
         if let Some(debug) = self.debug_logs.as_mut() {
             debug.add_note_fmt(format_args!(
                 "Checking for file \"{}\" ",
-                bstr::BStr::new(&buffer[..])
+                bstr::BStr::new(path)
             ));
         }
 
         let (ext_query, dirname_fd) = dir_entry.get().lookup(file_name);
         if let Some(query) = ext_query {
-            if query.entry().kind(self.rfs_ref(), self.store_fd) == Fs::file_system::EntryKind::File
-            {
+            if query.entry().kind(self.rfs(), self.store_fd) == Fs::file_system::EntryKind::File {
                 if let Some(debug) = self.debug_logs.as_mut() {
-                    debug.add_note_fmt(format_args!(
-                        "Found file \"{}\" ",
-                        bstr::BStr::new(&buffer[..])
-                    ));
+                    debug.add_note_fmt(format_args!("Found file \"{}\" ", bstr::BStr::new(path)));
                 }
 
                 // now that we've found it, we allocate it.
@@ -6013,15 +5617,15 @@ impl<'a> Resolver<'a> {
                         .entry()
                         .abs_path_or_fill(|| {
                             Interned::from_static(
-                                self.fs_ref()
+                                self.fs()
                                     .dirname_store
-                                    .append_slice(&buffer[..])
+                                    .append_slice(path)
                                     .expect("unreachable"),
                             )
                         })
                         .as_bytes(),
                     dirname_fd,
-                    file_fd: query.entry().cache().fd,
+                    file_fd: query.entry().fd(),
                 });
             }
         }
@@ -6031,22 +5635,19 @@ impl<'a> Resolver<'a> {
 
     fn dir_info_uncached(
         &mut self,
-        info: *mut DirInfo::DirInfo,
+        entries_map: &mut Fs::EntriesMap,
         path: &'static [u8],
         _entries: *mut Fs::file_system::real_fs::EntriesOption,
-        _result: allocators::Result,
+        result: &allocators::OnceResult<DirInfo::DirInfo>,
         dir_entry_index: allocators::IndexType,
         parent: Option<DirInfoRef>,
-        parent_index: allocators::IndexType,
         fd: FD,
         package_id: Option<Install::PackageID>,
-    ) -> crate::CrateResult<()> {
-        let result = _result;
-
+    ) -> crate::CrateResult<DirInfoRef> {
         // SAFETY: `_entries` is a live slot (caller contract); the payload
         // `DirEntry` is a separate process-lifetime allocation, so the shared
         // `BackRef` survives entries-map traffic. All uses below are `&self`
-        // reads under `entries_mutex`.
+        // reads under the `entries` lock.
         let dir_entries = bun_ptr::BackRef::new(unsafe { &*_entries }.entries());
         macro_rules! entries {
             () => {
@@ -6054,12 +5655,10 @@ impl<'a> Resolver<'a> {
             };
         }
 
-        // SAFETY: info is a slot in the BSSMap-backed dir_cache
-        let info = unsafe { &mut *info };
-        *info = DirInfo::DirInfo {
+        let mut info = DirInfo::DirInfo {
             abs_path: path,
             // .abs_real_path = path,
-            parent: parent_index,
+            parent,
             entries: dir_entry_index,
             ..Default::default()
         };
@@ -6075,56 +5674,24 @@ impl<'a> Resolver<'a> {
             if let Some(entry) = entries!().get_comptime_query(b"node_modules") {
                 info.flags.set_present(
                     DirInfo::Flag::HasNodeModules,
-                    entry.entry().kind(self.rfs_ref(), self.store_fd)
+                    entry.entry().kind(self.rfs(), self.store_fd)
                         == Fs::file_system::EntryKind::Dir,
                 );
             }
         }
 
         if self.care_about_bin_folder {
-            'append_bin_dir: {
-                if info.has_node_modules() {
-                    if entries!().has_comptime_query(b"node_modules") {
-                        let Ok(file) = bun_sys::open_dir_z(
-                            fd,
-                            bun_paths::path_literal!("node_modules/.bin").as_bytes(),
-                            Default::default(),
-                        )
-                        .map(bun_sys::Dir::from_fd) else {
-                            break 'append_bin_dir;
-                        };
-                        let Ok(bin_path) = file.get_fd_path(bufs!(node_bin_path)) else {
-                            break 'append_bin_dir;
-                        };
-                        self.add_bin_dir(bin_path);
-                    }
-                }
-
-                if info.is_node_modules() {
-                    if let Some(q) = entries!().get_comptime_query(b".bin") {
-                        if q.entry().kind(self.rfs_ref(), self.store_fd)
-                            == Fs::file_system::EntryKind::Dir
-                        {
-                            let Ok(file) = bun_sys::open_dir_z(fd, b".bin\0", Default::default())
-                                .map(bun_sys::Dir::from_fd)
-                            else {
-                                break 'append_bin_dir;
-                            };
-                            let Ok(bin_path) = file.get_fd_path(bufs!(node_bin_path)) else {
-                                break 'append_bin_dir;
-                            };
-                            self.add_bin_dir(bin_path);
-                        }
-                    }
-                }
+            if info.has_node_modules() {
+                self.add_bin_dir(&bun_paths::Path::from_parts(&[path, b"node_modules/.bin"]));
+            } else if info.is_node_modules() && entries!().has_comptime_query(b".bin") {
+                self.add_bin_dir(&bun_paths::Path::from_parts(&[path, b".bin"]));
             }
         }
         // }
 
         if let Some(parent_) = parent {
             // Propagate the browser scope into child directories
-            info.enclosing_browser_scope = parent_.enclosing_browser_scope;
-            info.package_json_for_browser_field = parent_.package_json_for_browser_field;
+            info.parent_browser_scope = parent_.get_enclosing_browser_scope();
             info.enclosing_tsconfig_json = parent_.enclosing_tsconfig_json;
 
             if let Some(parent_package_json) = parent_.package_json {
@@ -6147,22 +5714,17 @@ impl<'a> Resolver<'a> {
 
             // Make sure "absRealPath" is the real path of the directory (resolving any symlinks)
             if !self.opts.preserve_symlinks {
-                // The only caller that reaches this with `parent` set
-                // (`dir_info_cached_miss`) already holds `entries_mutex`, and that
-                // mutex is non-recursive, so go through the `_locked` accessor.
-                if let Some(parent_entries) = parent_.get_entries_ref_locked(self.generation) {
+                if let Some(parent_entries) = parent_.get_entries(entries_map, self.generation) {
                     if let Some(lookup) = parent_entries.get(base) {
                         let entries_fd = entries!().fd;
-                        if entries_fd.is_valid()
-                            && !lookup.entry().cache().fd.is_valid()
-                            && self.store_fd
+                        if entries_fd.is_valid() && !lookup.entry().fd().is_valid() && self.store_fd
                         {
                             // Every cached-`Entry` rewrite takes the per-entry mutex.
-                            let _entry_guard = lookup.entry().mutex.lock_guard();
-                            lookup.entry().set_cache_fd(entries_fd);
+                            let _entry_guard = lookup.entry().lock();
+                            lookup.entry().set_fd_locked(entries_fd);
                         }
 
-                        let mut symlink = lookup.entry().symlink(self.rfs_ref(), self.store_fd);
+                        let mut symlink = lookup.entry().symlink(self.rfs(), self.store_fd);
                         if !symlink.is_empty() {
                             if let Some(logs) = self.debug_logs.as_mut() {
                                 let mut buf = Vec::new();
@@ -6180,7 +5742,7 @@ impl<'a> Resolver<'a> {
                         {
                             // this might leak a little i'm not sure
                             symlink = self
-                                .fs_ref()
+                                .fs()
                                 .dirname_store
                                 .append_slice(&joined)
                                 .expect("unreachable");
@@ -6195,13 +5757,7 @@ impl<'a> Resolver<'a> {
                                 );
                                 logs.add_note(buf);
                             }
-                            {
-                                // Every cached-`Entry` rewrite takes the per-entry mutex.
-                                let _entry_guard = lookup.entry().mutex.lock_guard();
-                                lookup
-                                    .entry()
-                                    .set_cache_symlink(Interned::from_static(symlink));
-                            }
+                            lookup.entry().set_symlink(Interned::from_static(symlink));
                             info.abs_real_path = symlink;
                         }
                     }
@@ -6217,7 +5773,7 @@ impl<'a> Resolver<'a> {
         // Record if this directory has a package.json file
         if self.opts.load_package_json {
             if let Some(lookup) = entries!().get_comptime_query(b"package.json") {
-                if lookup.entry().kind(self.rfs_ref(), self.store_fd)
+                if lookup.entry().kind(self.rfs(), self.store_fd)
                     == Fs::file_system::EntryKind::File
                 {
                     // A package in the global cache has a `package_id`, and keeps it even if its
@@ -6253,8 +5809,7 @@ impl<'a> Resolver<'a> {
 
                     if let Some(pkg) = info.package_json {
                         if pkg.browser_map.count() > 0 {
-                            info.enclosing_browser_scope = result.index;
-                            info.package_json_for_browser_field = Some(pkg);
+                            info.flags.insert(DirInfo::Flag::IsBrowserScope);
                         }
 
                         if !pkg.name.is_empty() || self.care_about_bin_folder {
@@ -6280,11 +5835,14 @@ impl<'a> Resolver<'a> {
             .package_json
             .or_else(|| parent.and_then(|parent_| parent_.package_json_for_module_type));
 
+        // A directory is cached even if its tsconfig.json fails to load.
+        let mut loaded = Ok(());
+
         // Record if this directory has a tsconfig.json or jsconfig.json file
         if self.opts.load_tsconfig_json {
             let mut tsconfig_path = None;
             if let Some(lookup) = entries!().get_comptime_query(b"tsconfig.json") {
-                if lookup.entry().kind(self.rfs_ref(), self.store_fd)
+                if lookup.entry().kind(self.rfs(), self.store_fd)
                     == Fs::file_system::EntryKind::File
                 {
                     let parts = [path, b"tsconfig.json".as_slice()];
@@ -6293,7 +5851,7 @@ impl<'a> Resolver<'a> {
             }
             if tsconfig_path.is_none() {
                 if let Some(lookup) = entries!().get_comptime_query(b"jsconfig.json") {
-                    if lookup.entry().kind(self.rfs_ref(), self.store_fd)
+                    if lookup.entry().kind(self.rfs(), self.store_fd)
                         == Fs::file_system::EntryKind::File
                     {
                         let parts = [path, b"jsconfig.json".as_slice()];
@@ -6310,19 +5868,19 @@ impl<'a> Resolver<'a> {
                 };
                 // It is for the resolvers that read it. What is wrong with it is not an error of
                 // one that reads another in its place.
-                let (mut ignored, log) = (bun_ast::Log::init(), self.log);
-                if self.opts.tsconfig_override.is_some() {
-                    self.log = NonNull::from(&mut ignored);
-                }
-                let loaded = self.load_tsconfig(tsconfigpath, fd);
-                self.log = log;
-                // A leaked Box, interned into DirInfo: it outlives the resolver.
-                info.tsconfig_json = loaded?.map(|it| &*Box::leak(it));
-                info.enclosing_tsconfig_json = info.tsconfig_json;
+                let is_ignored = self.opts.tsconfig_override.is_some();
+                let _ignored = is_ignored.then(|| self.log.set_for_scope(bun_ast::Log::init()));
+                loaded = self.load_tsconfig(tsconfigpath, fd).map(|tsconfig| {
+                    // A leaked Box, interned into DirInfo: it outlives the resolver.
+                    info.tsconfig_json = tsconfig.map(|it| &*Box::leak(it));
+                    info.enclosing_tsconfig_json = info.tsconfig_json;
+                });
             }
         }
 
-        Ok(())
+        // If another thread cached the directory meanwhile, the value with a package ID wins.
+        let info = self.dir_cache.put(result, info, package_id.is_some())?;
+        loaded.map(|()| info)
     }
 
     /// The configuration file at `tsconfigpath`, with what it inherits from those that it extends.
@@ -6337,7 +5895,7 @@ impl<'a> Resolver<'a> {
             Err(err) => {
                 let pretty = tsconfigpath;
                 if err == crate::Error::Sys(bun_errno::SystemErrno::ENOENT) {
-                    let _ = self.log_mut().add_error_fmt(
+                    let _ = self.log.add_error_fmt(
                         None,
                         bun_ast::Loc::EMPTY,
                         format_args!("Cannot find tsconfig file {}", bun_core::fmt::quote(pretty)),
@@ -6345,7 +5903,7 @@ impl<'a> Resolver<'a> {
                 } else if err != crate::Error::ParseErrorAlreadyLogged
                     && err != crate::Error::Sys(bun_errno::SystemErrno::EISDIR)
                 {
-                    let _ = self.log_mut().add_error_fmt(
+                    let _ = self.log.add_error_fmt(
                         None,
                         bun_ast::Loc::EMPTY,
                         format_args!(
@@ -6366,7 +5924,7 @@ impl<'a> Resolver<'a> {
                 let parent_config_maybe = match self.parse_tsconfig(&extended, FD::INVALID) {
                     Ok(v) => v,
                     Err(err) => {
-                        let _ = self.log_mut().add_debug_fmt(
+                        let _ = self.log.add_debug_fmt(
                             None,
                             bun_ast::Loc::EMPTY,
                             format_args!(
@@ -6491,12 +6049,12 @@ impl<'a> Resolver<'a> {
                     package = Some((info.abs_path, names_aot(manifest)));
                 }
             }
-            next = info.get_parent();
+            next = info.parent;
         }
         let (package_directory, true) = package? else {
             return None;
         };
-        let working_directory = self.fs_ref().top_level_dir();
+        let working_directory = self.fs().top_level_dir();
         if bun_paths::is_parent_or_equal(package_directory, working_directory)
             != bun_paths::ParentEqual::Unrelated
         {
@@ -6640,11 +6198,11 @@ pub fn module_type_from_ext(ext: &[u8]) -> Option<options::ModuleType> {
     MODULE_TYPE_FROM_EXT.get(ext).copied()
 }
 
-fn is_require(kind: ast::ImportKind) -> bool {
-    matches!(
-        kind,
-        ast::ImportKind::Require | ast::ImportKind::RequireResolve
-    )
+fn load_kind(kind: ast::ImportKind) -> LoadKind {
+    match kind {
+        ast::ImportKind::Require | ast::ImportKind::RequireResolve => LoadKind::Require,
+        _ => LoadKind::Import,
+    }
 }
 
 /// The package folder in node_modules that contains `path`, with a trailing separator.

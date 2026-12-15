@@ -1,7 +1,7 @@
 use std::io::Write as _;
 
 use bun_core::Global;
-use bun_core::{ZStr, strings};
+use bun_core::{LosslessFrom, ZStr, strings};
 use bun_dotenv as dot_env;
 use bun_paths::{self, MAX_PATH_BYTES, Path};
 use bun_resolver::fs as Fs;
@@ -146,7 +146,7 @@ impl Editor {
 
         push_arg!(binary);
 
-        if self == Editor::Vscode && line.is_some() && !line.unwrap().is_empty() {
+        if self == Editor::Vscode && line.is_some_and(|line| !line.is_empty()) {
             push_arg!(b"--goto");
         }
 
@@ -174,7 +174,7 @@ impl Editor {
                         }
                     }
                 }
-                let pos = usize::try_from(cursor.position()).expect("int cast");
+                let pos = usize::lossless_from(cursor.position());
                 if pos > 0 {
                     push_arg!(file_path_buf[0..pos]);
                 }
@@ -183,7 +183,7 @@ impl Editor {
                 cursor
                     .write_all(file)
                     .map_err(|_| crate::Error::WriteFailed)?;
-                let file_path_len = usize::try_from(cursor.position()).expect("int cast");
+                let file_path_len = usize::lossless_from(cursor.position());
 
                 let mut end_pos = file_path_len;
                 if let Some(line_) = line {
@@ -200,7 +200,7 @@ impl Editor {
                             }
                         }
 
-                        end_pos = usize::try_from(cursor.position()).expect("int cast");
+                        end_pos = usize::lossless_from(cursor.position());
                     }
                 }
 
@@ -217,7 +217,7 @@ impl Editor {
                     cursor
                         .write_all(file)
                         .map_err(|_| crate::Error::WriteFailed)?;
-                    let pos = usize::try_from(cursor.position()).expect("int cast");
+                    let pos = usize::lossless_from(cursor.position());
                     push_arg!(file_path_buf[0..pos]);
                 }
             }
@@ -316,14 +316,6 @@ fn bin_path(editor: Editor) -> Option<&'static [&'static ZStr]> {
 fn auto_close(argv: Vec<Box<[u8]>>) {
     Global::set_thread_name(bun_core::zstr!("Open Editor"));
 
-    // FIXME(windows-leak): the sync::spawn path
-    // requires a `WindowsOptions.loop_`; `MiniEventLoop::init_global` heap-allocates a
-    // MiniEventLoop + uv_loop_t into a thread-local that is NEVER torn down. Because this
-    // runs on a fresh detached std::thread per `Editor::open()` call, every editor-open on
-    // Windows leaks one MiniEventLoop + uv_loop_t (+ DotEnv Loader/Map if env was null).
-    // Proper fix needs either (a) a MiniEventLoop teardown helper (none exists today), or
-    // (b) plumbing the caller's existing EventLoopHandle through to this thread
-    // (signature change to Editor::open + callers). Both are out-of-scope for this file.
     let _ = sync::spawn(&sync::Options {
         argv,
         envp: None,
@@ -331,12 +323,7 @@ fn auto_close(argv: Vec<Box<[u8]>>) {
         stdout: sync::SyncStdio::Inherit,
         stdin: sync::SyncStdio::Inherit,
         #[cfg(windows)]
-        windows: crate::api::bun::process::WindowsOptions {
-            loop_: bun_jsc::EventLoopHandle::init_mini(bun_event_loop::MiniEventLoop::init_global(
-                None,
-            )),
-            ..Default::default()
-        },
+        inherits_all_handles: false,
         ..Default::default()
     });
 }

@@ -342,7 +342,7 @@ impl<'a> VNode<'a> {
     pub(crate) fn for_each_child(self, mut visit: impl FnMut(VNode<'a>)) {
         let dialect = self.dialect();
         for entry in self.node_type().fields() {
-            if !entry.is_child {
+            if !entry.is_child() {
                 break;
             }
             if !entry.is_in(dialect) {
@@ -375,8 +375,8 @@ impl<'a> VNode<'a> {
                 let parts = node_type
                     .fields()
                     .iter()
-                    .take_while(|it| it.is_child)
-                    .filter(|it| it.is_part);
+                    .take_while(|it| it.is_child())
+                    .filter(|it| it.role == super::Role::Part);
                 for entry in parts {
                     if !entry.is_in(v.dialect()) {
                         continue;

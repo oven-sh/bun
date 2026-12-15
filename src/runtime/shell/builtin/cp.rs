@@ -5,9 +5,9 @@ use bun_paths::Path;
 use bun_threading::work_pool::{OwnedTask, WorkPool};
 
 use crate::node::PathLike;
-use crate::node::fs::{ShellAsyncCpTask, args};
+use crate::node::fs::{CpOwner, ShellAsyncCpTask, args};
 use crate::shell::ShellErr;
-use crate::shell::builtin::{BadFlag, Builtin, Kind};
+use crate::shell::builtin::{Arg, BadFlag, Builtin, Kind, split_flags};
 use crate::shell::builtins::batch::Batch;
 use crate::shell::interpreter::{
     Interpreter, NodeId, ShellTask, WorkPoolTask, shell_join_path, shell_resolve_operand,
@@ -16,8 +16,8 @@ use crate::shell::yield_::Yield;
 
 const USAGE: &[u8] = b"usage: cp [-R [-H | -L | -P]] [-fi | -n] [-aclpsvXx] source_file target_file\n       cp [-R [-H | -L | -P]] [-fi | -n] [-aclpsvXx] source_file ... target_directory\n";
 
-pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
-    let (flags, operands) = Builtin::of(interp, cmd).split_flags();
+pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &[Arg]) -> Yield {
+    let (flags, operands) = split_flags(args);
     let mut opts = Opts::default();
     if let Err(flag) = flags.iter().try_for_each(|flag| opts.parse(flag)) {
         return Builtin::fail_flag(interp, cmd, flag);
@@ -98,11 +98,11 @@ pub(crate) struct ShellCpTask {
     pub(crate) src: Vec<u8>,
     pub(crate) tgt: Vec<u8>,
     /// The absolute paths handed to the `ShellAsyncCpTask`, moved back by
-    /// [`cp_on_finish`](Self::cp_on_finish) for the EBUSY bookkeeping.
+    /// [`on_finish`](Self::on_finish) for the EBUSY bookkeeping.
     pub(crate) src_absolute: Option<Vec<u8>>,
     pub(crate) tgt_absolute: Option<Vec<u8>>,
     pub(crate) cwd_path: Vec<u8>,
-    /// `cp_on_copy` is invoked from work-pool threads (concurrently per
+    /// `on_copy` is invoked from work-pool threads (concurrently per
     /// copied file) while the directory walk is still fanning out, so the
     /// buffer must live inside the mutex.
     pub(crate) verbose_output: bun_threading::Guarded<Vec<u8>>,
@@ -161,23 +161,8 @@ impl ShellCpTask {
         out.push(b'\n');
     }
 
-    /// Called from the node:fs `NewAsyncCpTask<true>`
-    /// work-pool thread for every successfully-copied file. Records the pair
-    /// for `-v`; on Windows the paths arrive as WTF-16 and are transcoded.
-    /// Takes `&self` because subtasks fan out concurrently — the only mutated
-    /// state is the locked `verbose_output` buffer.
-    pub(crate) fn cp_on_copy(&self, src: &[bun_paths::OSPathChar], dest: &[bun_paths::OSPathChar]) {
-        if !self.opts.verbose {
-            return;
-        }
-        let (mut src, mut dest) = (Path::from(src), Path::from(dest));
-        src.strip_nt_prefix();
-        dest.strip_nt_prefix();
-        self.on_copy_impl(&src, &dest);
-    }
-
     /// The `ShellAsyncCpTask`'s completion, on the thread that runs the script.
-    pub(crate) fn cp_on_finish(
+    pub(crate) fn on_finish(
         mut self: Box<Self>,
         src: PathLike<'static>,
         dest: PathLike<'static>,
@@ -220,7 +205,7 @@ impl ShellCpTask {
         #[cfg(windows)]
         {
             match bun_sys::get_file_attributes(path) {
-                Some(attrs) => Ok(attrs.is_directory),
+                Some(attrs) => Ok(attrs.kind == bun_sys::ExistsAtType::Directory),
                 None => Err(
                     bun_sys::Error::from_code(bun_sys::E::ENOENT, bun_sys::Tag::copyfile)
                         .with_path(path.as_bytes()),
@@ -398,14 +383,31 @@ impl ShellCpTask {
 
 impl OwnedTask for ShellCpTask {
     fn run(mut self: Box<Self>) {
-        let resolved = self.resolve();
-        let poster = self.task.take_poster();
-        match resolved {
-            Ok(args) => return ShellAsyncCpTask::create_for_shell(args, poster, self),
+        match self.resolve() {
+            Ok(args) => return ShellAsyncCpTask::schedule_new(self, args),
             Err(Stop::Fail(err)) => self.err = Some(*err),
             Err(Stop::Skip) => {}
         }
+        let poster = self.task.take_poster();
         poster.post_intrusive(self, |this| &mut this.task.concurrent_task);
+    }
+}
+
+impl CpOwner for Box<ShellCpTask> {
+    fn on_copy(&self, src: &[bun_paths::OSPathChar], dest: &[bun_paths::OSPathChar]) {
+        if !self.opts.verbose {
+            return;
+        }
+        let (mut src, mut dest) = (Path::from(src), Path::from(dest));
+        src.strip_nt_prefix();
+        dest.strip_nt_prefix();
+        self.on_copy_impl(&src, &dest);
+    }
+
+    fn post(mut copy: Box<ShellAsyncCpTask>) {
+        let poster = copy.owner.task.take_poster();
+        // This node is free once a copy has started.
+        poster.post_intrusive(copy, |copy| &mut copy.owner.task.concurrent_task);
     }
 }
 
@@ -420,24 +422,27 @@ impl bun_event_loop::BoxedTask for ShellCpTask {
 
 impl MiniTask for ShellCpTask {
     fn run_from_main_thread(self: Box<Self>) {
-        let task = self;
-        // SAFETY: see the field; this is its thread.
-        let interp = unsafe { &*task.task.interp };
-        let cmd = task.cmd;
-        #[cfg(windows)]
-        let Some(batch) = Batch::of(interp, cmd) else {
-            return;
-        };
-        #[cfg(windows)]
-        let Some(task) = batch.ebusy.get_or_insert_default().admit(task) else {
-            let running = &Builtin::of(interp, cmd).running;
-            running.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
-            return Batch::settle(interp, cmd).run(interp);
-        };
-        let (err, out) = task.take_report();
-        drop(task);
-        Batch::report(interp, cmd, err, out).run(interp);
+        // SAFETY: the interpreter is live (see `ShellTask::interp`), and this runs on its thread.
+        let interp = unsafe { self.task.interp.get() };
+        interp.resume(|interp| report(interp, self));
     }
+}
+
+fn report(interp: &mut Interpreter, task: Box<ShellCpTask>) -> Yield {
+    let cmd = task.cmd;
+    #[cfg(windows)]
+    let Some(batch) = Batch::of(interp, cmd) else {
+        return Yield::suspended();
+    };
+    #[cfg(windows)]
+    let Some(task) = batch.ebusy.get_or_insert_default().admit(task) else {
+        let running = &Builtin::of(interp, cmd).running;
+        running.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+        return Batch::settle(interp, cmd);
+    };
+    let (err, out) = task.take_report();
+    drop(task);
+    Batch::report(interp, cmd, err, out)
 }
 
 #[derive(Clone, Copy, Default)]

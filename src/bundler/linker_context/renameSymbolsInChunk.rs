@@ -1,5 +1,6 @@
 use crate::mal_prelude::*;
 use bun_collections::{VecExt, index_sort};
+use bun_sort::SortByNumber;
 use core::cmp::Ordering;
 
 use crate::bundled_ast::Flags as AstFlags;
@@ -10,7 +11,7 @@ use crate::bun_renamer as renamer;
 use crate::bun_renamer::{
     ChunkRenamer, MinifyRenamer, NestedRenamer, NumberRenamer, ScopeUses, StableSymbolCount,
 };
-use crate::chunk::Content;
+use crate::chunk::{ChunkOutput, Content};
 use crate::{Chunk, LinkerContext, StableRef, ThreadPool, WrapKind};
 
 /// TODO: investigate if we need to parallelize this function
@@ -19,7 +20,8 @@ use crate::{Chunk, LinkerContext, StableRef, ThreadPool, WrapKind};
 // callback) — runs on worker threads, one task per chunk.
 pub(crate) fn rename_symbols_in_chunk<'a>(
     c: &LinkerContext<'_, 'a>,
-    chunk: &mut Chunk,
+    chunk: &Chunk,
+    output: &mut ChunkOutput,
 ) -> Result<ChunkRenamer<'a>, crate::Error> {
     let _trace = bun_core::perf::trace("Bundler.renameSymbolsInChunk");
 
@@ -174,7 +176,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
                 }
             }
 
-            top_level_symbols.sort_unstable_by(StableSymbolCount::less_than);
+            top_level_symbols.sort_by_number(StableSymbolCount::order);
             top_level_symbols_all.extend_from_slice(&top_level_symbols);
         }
 
@@ -231,16 +233,13 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
     // Renamed in a second pass, once every top-level symbol in the chunk is
     // in the root scope. Interleaving the passes let a nested local shadow a
     // later part's top-level symbol (#41054).
-    let mut nested_scopes: Vec<(u32, *const bun_ast::Scope)> = Vec::new();
+    let mut nested_scopes = Vec::new();
 
     for &source_index in files_in_order {
         // A dev server module is a closure that nothing outside refers to, like a
         // CommonJS closure. `bun build --format=internal_bake_dev` links across files.
         if c.dev_server.is_some() {
-            nested_scopes.push((
-                source_index,
-                &raw const all_module_scopes[source_index as usize],
-            ));
+            nested_scopes.push((source_index, None));
             continue;
         }
 
@@ -258,10 +257,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
             // The symbol "require_foo" is stored in "file.ast.WrapperRef". We want
             // to be able to minify everything inside the closure without worrying
             // about collisions with other CommonJS modules. Set up the scopes such
-            // that it appears as if the file was structured this way all along. It's
-            // not completely accurate (e.g. we don't set the parent of the module
-            // scope to this new top-level scope) but it's good enough for the
-            // renaming code.
+            // that it appears as if the file was structured this way all along.
             WrapKind::Cjs => {
                 r.add_top_level_symbol(symbols, all_wrapper_refs[source_index as usize]);
 
@@ -320,10 +316,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
                         }
                     }
                 }
-                nested_scopes.push((
-                    source_index,
-                    &raw const all_module_scopes[source_index as usize],
-                ));
+                nested_scopes.push((source_index, None));
                 continue;
             }
 
@@ -355,13 +348,10 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
             }
 
             r.add_top_level_declared_symbols(symbols, &part.declared_symbols);
-            // `part.scopes` lists every scope visited for the part; the walk
-            // below recurses, so only the module scope's children go in.
-            for &scope in part.scopes.iter() {
-                // SAFETY: live arena-allocated scope (see below).
-                let parent = unsafe { (*scope).parent };
-                if parent.is_some_and(|parent| parent.parent.is_none()) {
-                    nested_scopes.push((source_index, scope.cast_const()));
+            let children = &all_module_scopes[source_index as usize].children;
+            for i in part.scopes[0]..part.scopes[1] {
+                if matches!(&children[i as usize], Some(child) if child.visit_span().is_some()) {
+                    nested_scopes.push((source_index, Some(i)));
                 }
             }
         }
@@ -373,7 +363,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
         r.add_top_level_symbol(symbols, copy);
     }
 
-    chunk.nested_scopes_to_rename = nested_scopes;
+    output.nested_scopes_to_rename = nested_scopes;
     Ok(ChunkRenamer::Number(r))
 }
 
@@ -401,9 +391,10 @@ pub(crate) fn renamer_rows<'a>(c: &LinkerContext<'_, 'a>, chunks: &[Chunk]) -> O
 }
 
 /// What each chunk's renamer holds, on `BUN_DEBUG_ChunkRenamer=1`.
-pub(crate) fn log_renamer_tables(chunks: &[Chunk]) {
-    for chunk in chunks {
-        if let (Content::Javascript(js), ChunkRenamer::Number(r)) = (&chunk.content, &chunk.renamer)
+pub(crate) fn log_renamer_tables(chunks: &[Chunk], outputs: &[ChunkOutput]) {
+    for (chunk, output) in chunks.iter().zip(outputs) {
+        if let (Content::Javascript(js), ChunkRenamer::Number(r)) =
+            (&chunk.content, &output.renamer)
         {
             let (rows, name_slots) = r.table_size();
             bun_core::scoped_log!(
@@ -420,15 +411,15 @@ pub(crate) fn log_renamer_tables(chunks: &[Chunk]) {
 /// One `NestedRenamer` task: the nested scopes of one file of one chunk.
 pub(crate) struct NestedRenameTask {
     pub chunk_index: u32,
-    /// Range into `chunk.nested_scopes_to_rename`.
+    /// Range into `ChunkOutput::nested_scopes_to_rename`.
     pub scopes: core::ops::Range<u32>,
     pub names: Option<renamer::NestedNames>,
 }
 
-pub(crate) fn nested_rename_tasks(chunks: &[Chunk]) -> Vec<NestedRenameTask> {
+pub(crate) fn nested_rename_tasks(outputs: &[ChunkOutput]) -> Vec<NestedRenameTask> {
     let mut tasks = Vec::new();
-    for (chunk_index, chunk) in chunks.iter().enumerate() {
-        let scopes = &chunk.nested_scopes_to_rename;
+    for (chunk_index, output) in outputs.iter().enumerate() {
+        let scopes = &output.nested_scopes_to_rename;
         let mut start = 0;
         for group in scopes.chunk_by(|a, b| a.0 == b.0) {
             let end = start + group.len();
@@ -448,17 +439,17 @@ pub(crate) fn nested_rename_tasks(chunks: &[Chunk]) -> Vec<NestedRenameTask> {
 // every task has finished) and `graph.{ast,symbols,parts_live}`; writes only
 // `task.names`.
 pub(crate) fn run_nested_rename_task(
-    &(c, chunks): &(&LinkerContext, &[Chunk]),
+    &(c, outputs): &(&LinkerContext, &[ChunkOutput]),
     task: &mut NestedRenameTask,
     _task_index: usize,
 ) {
     let (chunk_index, scope_range) = (task.chunk_index, task.scopes.clone());
-    let chunk = &chunks[chunk_index as usize];
-    let ChunkRenamer::Number(root) = &chunk.renamer else {
+    let output = &outputs[chunk_index as usize];
+    let ChunkRenamer::Number(root) = &output.renamer else {
         unreachable!()
     };
     let scopes =
-        &chunk.nested_scopes_to_rename[scope_range.start as usize..scope_range.end as usize];
+        &output.nested_scopes_to_rename[scope_range.start as usize..scope_range.end as usize];
     let source_index = scopes[0].0;
     let uses = ScopeUses::new(
         source_index,
@@ -477,16 +468,19 @@ pub(crate) fn run_nested_rename_task(
         source_index,
         worker.arena(),
     );
+    let module_scope = &c.graph.ast.items_module_scope()[source_index as usize];
     if c.dev_server.is_some() {
-        let module_scope = &c.graph.ast.items_module_scope()[source_index as usize];
         renamer::for_each_reserved_name_in_scope(module_scope, &c.graph.symbols, &mut |name| {
             nested.reserve(name)
         });
     }
     let mut sorted: Vec<u32> = Vec::new();
-    for &(_, scope) in scopes {
-        // SAFETY: live arena-allocated scope (see `rename_symbols_in_chunk`).
-        nested.assign_names_recursive(unsafe { &*scope }, &mut sorted);
+    for &(_, child) in scopes {
+        let scope = match child {
+            Some(i) => module_scope.children[i as usize].as_deref().unwrap(),
+            None => module_scope,
+        };
+        nested.assign_names_recursive(scope, scope.visit_span(), &mut sorted);
     }
     let names = nested.into_names();
     drop(worker);

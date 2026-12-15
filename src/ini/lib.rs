@@ -16,7 +16,7 @@ pub(crate) use bun_core::strings::{
 #[inline]
 pub(crate) fn should_skip_line(line: &[u8]) -> bool {
     let line = trim_js_whitespace(line);
-    line.is_empty() || line[0] == b';' || line[0] == b'#'
+    matches!(line.first(), None | Some(b';' | b'#'))
 }
 
 #[inline]
@@ -148,7 +148,7 @@ mod draft {
     pub struct Parser<'a> {
         pub(crate) source: &'a Source<'a>,
         pub(crate) src: &'a [u8],
-        pub out: Expr,
+        pub out: StoreRef<E::Object>,
         pub(crate) env: &'a DotEnvLoader,
     }
 
@@ -183,7 +183,7 @@ mod draft {
         pub fn init(source: &'a Source<'a>, env: &'a DotEnvLoader) -> Parser<'a> {
             Parser {
                 src: source.contents.as_ref(),
-                out: Expr::init(E::Object::default(), Loc::EMPTY),
+                out: bun_ast::expr::Store::append(E::Object::default()),
                 source,
                 env,
             }
@@ -199,19 +199,17 @@ mod draft {
             // `StoreRef` is the arena-backed handle `ExprData` already stores;
             // it is `Copy`, so keeping the root and the current-section head as
             // separate values is a split borrow, not an alias.
-            let root: StoreRef<E::Object> =
-                self.out.data.e_object().expect("Parser.out is E.Object");
-            let mut head: StoreRef<E::Object> = root;
+            let root = self.out;
+            let mut head = root;
 
             let ropealloc = bump;
 
             let mut skip_until_next_section = false;
 
             while let Some(line_) = iter.next() {
-                let line = if !line_.is_empty() && line_[line_.len() - 1] == b'\r' {
-                    &line_[..line_.len() - 1]
-                } else {
-                    line_
+                let line = match line_ {
+                    [rest @ .., b'\r'] => rest,
+                    _ => line_,
                 };
                 if should_skip_line(line) {
                     continue;
@@ -382,12 +380,9 @@ mod draft {
                 // array by accidentally forgetting the brackets
                 let mut was_already_array = false;
                 if let Some(mut val) = E::Object::get(&head, key) {
-                    if matches!(val.data, ExprData::EArray(_)) {
+                    if let Some(array) = val.data.e_array_mut() {
                         was_already_array = true;
-                        val.data
-                            .e_array_mut()
-                            .expect("infallible: variant checked")
-                            .push(bump, value)?;
+                        array.push(bump, value)?;
                         head.put(bump, key, val)?;
                     }
                 }
@@ -431,10 +426,10 @@ mod draft {
                     // `bun_ast::expr`) so the rest of this body works
                     // against a single `ExprData`.
                     let src = Source::init_path_string(source_path, val);
-                    let mut log = Log::init();
+                    let log = Log::init();
                     // Try to parse it and if it fails will just treat it as a string
                     let json_val: Expr =
-                        match bun_parsers::json::parse_utf8_impl::<true>(&src, &mut log, bump) {
+                        match bun_parsers::json::parse_utf8_impl::<true>(&src, &log, bump) {
                             Ok(v) => v,
                             Err(_) => {
                                 // JSON parse failed (e.g., single-quoted string like '${VAR}')
@@ -769,8 +764,7 @@ mod draft {
                     }
                     if depth == 0 {
                         let env_var_raw = &val[i + 2..j];
-                        let optional =
-                            !env_var_raw.is_empty() && env_var_raw[env_var_raw.len() - 1] == b'?';
+                        let optional = env_var_raw.last() == Some(&b'?');
                         let env_var = if optional {
                             &env_var_raw[..env_var_raw.len() - 1]
                         } else {
@@ -860,8 +854,7 @@ mod draft {
                 }
 
                 let env_var_raw = &val[i + 2..j];
-                let optional =
-                    !env_var_raw.is_empty() && env_var_raw[env_var_raw.len() - 1] == b'?';
+                let optional = env_var_raw.last() == Some(&b'?');
                 let env_var = if optional {
                     &env_var_raw[..env_var_raw.len() - 1]
                 } else {
@@ -1090,10 +1083,7 @@ mod draft {
                 bun_ast::ToSourceOptions { convert_bom: true },
             ) {
                 Ok(source) => {
-                    if source
-                        .check_parseable_len(&mut log, "INI document")
-                        .is_err()
-                    {
+                    if source.check_parseable_len(&log, "INI document").is_err() {
                         report_log(&mut log, diagnostics);
                         continue;
                     }
@@ -1106,7 +1096,7 @@ mod draft {
             bun_core::handle_oom(parse_npmrc_into(
                 install,
                 env,
-                &mut log,
+                &log,
                 &sources[source_idx],
                 source_idx as u32,
                 &mut configs,
@@ -1114,7 +1104,7 @@ mod draft {
             report_log(&mut log, diagnostics);
         }
 
-        resolve_url_auth(install, bunfig, &configs, &sources, &mut log);
+        resolve_url_auth(install, bunfig, &configs, &sources, &log);
         report_log(&mut log, diagnostics);
     }
 
@@ -1125,15 +1115,13 @@ mod draft {
             return;
         }
         if log.has_errors() {
-            let path: &[u8] = log
-                .msgs
-                .iter()
+            let path: &[u8] = (log.msgs.get_mut().iter())
                 .find(|msg| msg.kind == bun_ast::Kind::Err)
                 .and_then(|msg| msg.data.location.as_ref())
                 .map_or(b"", |loc| &loc.file);
             bun_core::warn!(
                 "Encountered {} while reading <b>{}<r>:\n\n",
-                if log.errors == 1 {
+                if log.errors.get() == 1 {
                     "an error"
                 } else {
                     "errors"
@@ -1251,7 +1239,7 @@ mod draft {
             return value.into();
         }
         let mut decoded = vec![0u8; bun_base64::decode_lenient_len(value.len())];
-        let count = bun_base64::decode_lenient(&mut decoded[..], value, false);
+        let count = bun_base64::decode_lenient(&mut decoded[..], value, Alphabet::Standard);
         decoded.truncate(count);
         decoded.into_boxed_slice()
     }
@@ -1284,7 +1272,7 @@ mod draft {
         bunfig: &BunInstall,
         configs: &[ConfigItem],
         sources: &[Source],
-        log: &mut Log,
+        log: &Log,
     ) {
         install.url_auth.clear();
         for ConfigItem {
@@ -1354,7 +1342,7 @@ mod draft {
     pub fn load_npmrc(
         install: &mut BunInstall,
         env: &DotEnvLoader,
-        log: &mut Log,
+        log: &Log,
         source: &Source,
     ) -> OOM<()> {
         let mut configs: Vec<ConfigItem> = Vec::new();
@@ -1368,7 +1356,7 @@ mod draft {
     fn parse_npmrc_into(
         install: &mut BunInstall,
         env: &DotEnvLoader,
-        log: &mut Log,
+        log: &Log,
         source: &Source,
         source_idx: u32,
         configs: &mut Vec<ConfigItem>,
@@ -1381,7 +1369,7 @@ mod draft {
         // They are allocated in the Parser's arena, which of course gets
         // deinitialized at the end of the scope.
         // We need to dupe all strings
-        let out = &parser.out;
+        let out: &E::Object = &parser.out;
         // Relative paths in a `.npmrc` are resolved against the directory that contains it.
         let dir = bun_paths::dirname_or_root(source.path.text);
         let resolve_path =
@@ -1518,12 +1506,7 @@ mod draft {
 
         let mut registry_map = install.scoped.take().unwrap_or_default();
 
-        let out_obj = parser
-            .out
-            .data
-            .e_object()
-            .expect("ini parser always yields object");
-        for prop in out_obj.properties.slice() {
+        for prop in out.properties.slice() {
             let (Some(keyexpr), Some(value)) = (&prop.key, &prop.value) else {
                 continue;
             };
@@ -1604,16 +1587,17 @@ mod draft {
         Ok(())
     }
 
+    use bun_base64::Alphabet;
     use bun_install_types::NodeLinker::{
         Behavior as PnpmBehavior, FromExprError, Matcher as PnpmMatcherEntry, PnpmMatcher,
-        create_matcher,
+        Polarity, create_matcher,
     };
 
     /// `PnpmMatcher.fromExpr` operating on `bun_ast::Expr`. The matcher construction is delegated
     /// to the shared `create_matcher` helper in `bun_install_types::NodeLinker`.
     fn pnpm_matcher_from_expr(
         expr: &Expr,
-        log: &mut Log,
+        log: &Log,
         source: &Source,
         bump: &Arena,
     ) -> Result<PnpmMatcher, FromExprError> {
@@ -1639,8 +1623,8 @@ mod draft {
                 return Err(FromExprError::UnexpectedExpr);
             };
             let matcher = create_matcher(pattern);
-            has_include = has_include || !matcher.is_exclude;
-            has_exclude = has_exclude || matcher.is_exclude;
+            has_include = has_include || matcher.polarity == Polarity::Include;
+            has_exclude = has_exclude || matcher.polarity == Polarity::Exclude;
             matchers.push(matcher);
         }
 

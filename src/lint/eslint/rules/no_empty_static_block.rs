@@ -42,12 +42,12 @@ impl NoEmptyStaticBlock {
         // Without statements, only whitespace and comments can be between the braces.
         let inside = braces.shrink(1, 1);
         // For oxlint a comment before the `{` also makes it non-empty.
-        let is_filled = cx.language().is_oxlint && cx.file().comments_in(member.span()).next().is_some();
+        let is_filled = cx.language().is_oxlint() && cx.file().comments_in(member.span()).next().is_some();
         if !is_filled && strings::is_all_js_whitespace(cx.slice(inside)) {
             // oxlint's report starts at the `static`, and its fix removes the block.
-            match cx.language().is_oxlint {
-                true => cx.report(member.span(), UNEXPECTED).fix(|fixer| fixer.remove(member.span())),
-                false => (cx.report(braces, UNEXPECTED))
+            match cx.language().tool() {
+                Tool::Oxlint => cx.report(member.span(), UNEXPECTED).fix(|fixer| fixer.remove(member.span())),
+                Tool::Eslint => (cx.report(braces, UNEXPECTED))
                     .suggest(SUGGEST_COMMENT, |fixer| fixer.replace(inside, " /* empty */ ")),
             };
         }

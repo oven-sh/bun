@@ -158,7 +158,7 @@ pub struct Printer<'a> {
     pub(crate) scratchbuf: BumpVec<'a, u8>,
     pub(crate) error_kind: Option<css::PrinterError>,
     pub(crate) import_info: Option<ImportInfo<'a>>,
-    pub(crate) symbols: &'a SymbolMap,
+    pub(crate) symbols: &'a SymbolMap<'a>,
     pub(crate) local_names: Option<&'a css::LocalsResultsMap>,
     /// NOTE This should be the same mimalloc heap arena arena
     pub(crate) arena: &'a Bump,
@@ -176,8 +176,7 @@ impl<'a> Printer<'a> {
             }
         }
 
-        // `original_name` is `StoreStr` (arena-erased); `.slice()` yields `&'a [u8]`.
-        symbols.get_const(final_ref).unwrap().original_name.slice()
+        symbols.get_const(final_ref).unwrap().original_name
     }
 
     // The `Write` trait exposes `written_len()` directly
@@ -227,7 +226,7 @@ impl<'a> Printer<'a> {
         options: &PrinterOptions<'a>,
         import_info: Option<ImportInfo<'a>>,
         local_names: Option<&'a css::LocalsResultsMap>,
-        symbols: &'a SymbolMap,
+        symbols: &'a SymbolMap<'a>,
     ) -> Self {
         Printer {
             dest,
@@ -468,7 +467,7 @@ impl<'a> Printer<'a> {
             let Some(symbol) = self.symbols.get_const(ref_) else {
                 return Err(self.add_fmt_error());
             };
-            return self.write_ident(symbol.original_name.slice(), true);
+            return self.write_ident(symbol.original_name, true);
         }
 
         let name: &'a [u8] = self.lookup_symbol(ref_);
@@ -480,13 +479,12 @@ impl<'a> Printer<'a> {
     /// is added.
     pub(crate) fn write_ident(&mut self, ident: &[u8], handle_css_module: bool) -> PrintResult<()> {
         if handle_css_module {
-            if self.css_module.is_some() {
+            if let Some(m) = &self.css_module {
                 // Copy the `'a`-lifetime references out of `css_module` up front so
                 // the closure can hold the sole `&mut self`.
                 let source_index = self.loc.source_index as usize;
                 let arena = self.arena;
                 let (config, hash, source): (&'a css::css_modules::Config, &'a [u8], &'a [u8]) = {
-                    let m = self.css_module.as_ref().unwrap();
                     let sources: &'a Vec<Box<[u8]>> = m.sources;
                     (
                         m.config,
@@ -725,4 +723,4 @@ impl<'a> Printer<'a> {
 }
 
 // bun.ast.Symbol.Map — lives in bun_logger.
-type SymbolMap = bun_ast::symbol::Map;
+type SymbolMap<'a> = bun_ast::symbol::Map<'a>;

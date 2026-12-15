@@ -46,10 +46,7 @@ impl<'a> From<&'a CStr> for CStrRef<'a> {
 impl<'a> From<&'a ZStr> for CStrRef<'a> {
     #[inline]
     fn from(string: &'a ZStr) -> Self {
-        Self(
-            NonNull::from(string.as_bytes_with_nul()).cast(),
-            PhantomData,
-        )
+        Self(NonNull::from(string).cast(), PhantomData)
     }
 }
 

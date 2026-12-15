@@ -3,7 +3,6 @@
 // A counted reference to a VM's handle (bun_jsc::VmHandle): what any thread other than the
 // VM's own uses to post work to it, keep its loop alive, or ask whether it may still run
 // script. Valid however long it is held.
-#include "BunLoopKind.h"
 #include <wtf/SharedTask.h>
 struct BunVmHandleRef;
 extern "C" const BunVmHandleRef* Bun__VmHandle__retain(void* bunVM); // JS thread
@@ -26,12 +25,13 @@ bool takeTerminationOutsideScript(JSC::VM&, JSC::TopExceptionScope&);
 }
 extern "C" bool Bun__VM__takeTerminationOutsideScript(JSC::JSGlobalObject*);
 
-namespace WebCore {
-class WorkerMessagingProxy;
-class EventLoopTask;
-}
-extern "C" void Bun__VmHandle__post(const BunVmHandleRef*, WebCore::EventLoopTask*, BunLoopKind);
-extern "C" void Bun__VmHandle__refKeepAlive(const BunVmHandleRef*, BunLoopKind, int delta);
+// `bun_jsc::web_worker::WorkerKind`, or none.
+enum class WorkerKind : uint8_t {
+    None,
+    Web,
+    Node,
+};
+extern "C" void Bun__VmHandle__refKeepAlive(const BunVmHandleRef*, int delta);
 extern "C" void Bun__VmHandle__wake(const BunVmHandleRef*); // any thread
 // Node's can_call_into_js(): false once the VM's stop was requested (terminate()/exit/teardown). Any thread.
 extern "C" bool Bun__VmHandle__scriptAllowed(const BunVmHandleRef*);
@@ -64,7 +64,9 @@ class DOMWrapperWorld;
 // #include "WebCoreJSBuiltins.h"
 // #include "WorkerThreadType.h"
 #include <wtf/AbstractRefCountedAndCanMakeWeakPtr.h>
+#include <wtf/Box.h>
 #include <wtf/Function.h>
+#include <wtf/HashCountedSet.h>
 #include <wtf/HashSet.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/RefPtr.h>
@@ -74,11 +76,8 @@ class DOMWrapperWorld;
 #include <wtf/StdLibExtras.h>
 #include <wtf/WeakHashSet.h>
 #include "JSCTaskScheduler.h"
-#include "HTTPHeaderIdentifiers.h"
 #include "BunCommonStrings.h"
 #include "Bindgen/SchemaStrings.h"
-#include "DOMURLBaseCache.h"
-#include "NodeHTTPRequestHeaderValues.h"
 #include "NodeVMOptionNames.h"
 #include "NodeVMSourceOriginCache.h"
 #include <JavaScriptCore/HeapObserver.h>
@@ -159,9 +158,6 @@ using namespace Zig;
 enum class UseCustomHeapCellType { Yes,
     No };
 
-// Settles a marked cell's weak references after a collection; see JSVMClientData::reconcileWeakReferencesAtGCEnd.
-using ReconcileWeakReferencesAtGCEndFunction = void (*)(JSC::HeapCell*, JSC::VM&, JSC::CollectionScope);
-
 class JSHeapData {
     WTF_MAKE_NONCOPYABLE(JSHeapData);
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(JSHeapData);
@@ -185,9 +181,6 @@ public:
             func(*space);
     }
 
-    // The Heap reconciles only its own ErrorInstance space; cell types in these subspaces need the client to.
-    Vector<std::pair<JSC::IsoSubspace*, ReconcileWeakReferencesAtGCEndFunction>>& weakReconciliationSpaces() { return m_weakReconciliationSpaces; }
-
 private:
     Lock m_lock;
 
@@ -197,14 +190,12 @@ private:
     JSC::IsoSubspace m_domNamespaceObjectSpace;
 
     Vector<JSC::IsoSubspace*> m_outputConstraintSpaces;
-    Vector<std::pair<JSC::IsoSubspace*, ReconcileWeakReferencesAtGCEndFunction>> m_weakReconciliationSpaces;
 };
 
 DECLARE_ALLOCATOR_WITH_HEAP_IDENTIFIER(JSVMClientData);
 
 // WebCore's JSVMClientDataClient: something holding JSC::Weak<> handles into a VM whose C++ owner
-// can outlive that VM (a JSEventListener on an AbortSignal an in-flight request holds, or on a
-// MessagePort in transit) registers here so ~JSVMClientData can tell it to let go first
+// can outlive that VM registers here so ~JSVMClientData can tell it to let go first
 // (willDestroyVM). As upstream, only worker VMs' clients register — the main VM lives for the
 // process. Unlike upstream (WeakHashSet), Bun links clients intrusively: two pointer stores to
 // register, and the client unlinks itself in its destructor (VM thread, which the Weak<> handles
@@ -224,8 +215,7 @@ public:
 
     virtual ~JSVMClientData();
 
-    // `worker` is the WorkerMessagingProxy this VM is being created for, or null on the main thread.
-    static void create(JSC::VM*, void* bunVM, WorkerMessagingProxy* worker);
+    static void create(JSC::VM*, void* bunVM, WorkerKind);
 
     JSHeapData& heapData() { return *m_heapData; }
     BunBuiltinNames& builtinNames() { return m_builtinNames; }
@@ -244,19 +234,10 @@ public:
 
     ExtendedDOMClientIsoSubspaces& clientSubspaces() { return *m_clientSubspaces.get(); }
 
-    // Constructed eagerly so the concurrent GC marker
-    // (Zig::GlobalObject::visitChildrenImpl) never races the mutator on a
-    // lazy std::optional::emplace(). The ctor only calls
-    // LazyProperty::initLater ~90 times (stores a tagged function pointer),
-    // so there is no startup cost worth deferring.
-    WebCore::HTTPHeaderIdentifiers& httpHeaderIdentifiers() { return m_httpHeaderIdentifiers; }
-
     // Public so Bun::commonStrings(vm) below is a static_cast and a member load.
     Bun::CommonStrings commonStrings;
     Bun::Bindgen::SchemaStrings schemaStrings;
 
-    WebCore::DOMURLBaseCache& urlBaseCache() { return m_urlBaseCache; }
-    Bun::NodeHTTPRequestHeaderValues& nodeHTTPRequestHeaderValues() { return m_nodeHTTPRequestHeaderValues; }
     Bun::NodeVMOptionNames& nodeVMOptionNames() { return m_nodeVMOptionNames; }
     Bun::NodeVMSourceOriginCache& nodeVMSourceOriginCache() { return m_nodeVMSourceOriginCache; }
 
@@ -287,6 +268,9 @@ public:
     ALWAYS_INLINE bool isStoppingOrStopped(const JSC::VM& vm) const { return !scriptAllowed() || vm.executionForbidden(); }
     Bun::JSCTaskScheduler deferredWorkTimer;
 
+    // Of their long external strings that are alive, which stay on this thread. The last of them can outlive this.
+    const Box<HashCountedSet<const void*>> charactersOfAddons { Box<HashCountedSet<const void*>>::create() };
+
     // One slot per string of the executable's module-info string table,
     // filled on first use so each name is atomized once however many chunks
     // import or export it (BunAnalyzeTranspiledModule.cpp).
@@ -313,7 +297,7 @@ public:
     // downcasts on lookup. Values hold strong refs by design: this map is the
     // only owner once the previous global is GC'd, so a weak map would empty
     // after every swap.
-    WTF::UncheckedKeyHashMap<WTF::String, RefPtr<JSC::SourceProvider>> isolationSourceProviderCache;
+    WTF::HashMap<WTF::String, RefPtr<JSC::SourceProvider>> isolationSourceProviderCache;
     Vector<Bun::IsolatedInternalModule> isolationInternalModules;
 
     void reconcileWeakReferencesAtGCEnd(JSC::VM&, JSC::CollectionScope) final;
@@ -358,10 +342,6 @@ private:
 
     std::unique_ptr<ExtendedDOMClientIsoSubspaces> m_clientSubspaces;
 
-    WebCore::HTTPHeaderIdentifiers m_httpHeaderIdentifiers;
-
-    WebCore::DOMURLBaseCache m_urlBaseCache;
-    Bun::NodeHTTPRequestHeaderValues m_nodeHTTPRequestHeaderValues;
     Bun::NodeVMOptionNames m_nodeVMOptionNames;
     Bun::NodeVMSourceOriginCache m_nodeVMSourceOriginCache;
 
@@ -369,14 +349,12 @@ private:
 
     SentinelLinkedList<JSVMClientDataClient, BasicRawSentinelNode<JSVMClientDataClient>> m_clients;
     Vector<VersionSqlite3*> m_sqliteDatabases;
-    bool m_isWorkerVM { false };
-    bool m_isNodeWorkerVM { false };
+    WorkerKind m_workerKind { WorkerKind::None };
 
 public:
     // upstream's `&vm != commonVMOrNull()`
-    bool isWorkerVM() const { return m_isWorkerVM; }
-    // Created by node:worker_threads' Worker (WorkerOptions::Kind::Node), as opposed to the Web Worker constructor.
-    bool isNodeWorkerVM() const { return m_isNodeWorkerVM; }
+    bool isWorkerVM() const { return m_workerKind != WorkerKind::None; }
+    bool isNodeWorkerVM() const { return m_workerKind == WorkerKind::Node; }
     // VM thread. Unlinking is the client's own (`remove()` in its destructor).
     void addClient(JSVMClientDataClient& client) { m_clients.append(&client); }
     // VM thread. The bun:sqlite connections this VM has; each one removes itself in its destructor.
@@ -415,7 +393,6 @@ struct SubspaceForInit {
         Destructible,
         Custom } cellType;
     bool hasOutputConstraints;
-    ReconcileWeakReferencesAtGCEndFunction reconcileWeakReferencesAtGCEnd = nullptr;
 };
 
 JSC::GCClient::IsoSubspace* subspaceForImplSlow(JSC::VM&, const SubspaceForInit&, SubspaceSlots, const JSC::HeapCellType& (*getCustomHeapCellType)());
@@ -428,12 +405,6 @@ inline constexpr SubspaceForInit subspaceForInit {
         : std::is_base_of_v<JSC::JSDestructibleObject, T> ? SubspaceForInit::CellType::Destructible
                                                           : SubspaceForInit::CellType::Cell,
     static_cast<void (*)(JSC::JSCell*, JSC::SlotVisitor&)>(T::visitOutputConstraints) != static_cast<void (*)(JSC::JSCell*, JSC::SlotVisitor&)>(JSC::JSCell::visitOutputConstraints),
-    []() -> ReconcileWeakReferencesAtGCEndFunction {
-        if constexpr (requires(T* cell, JSC::VM& vm, JSC::CollectionScope scope) { cell->reconcileWeakReferencesAtGCEnd(vm, scope); }) {
-            return [](JSC::HeapCell* cell, JSC::VM& vm, JSC::CollectionScope scope) { static_cast<T*>(cell)->reconcileWeakReferencesAtGCEnd(vm, scope); };
-        } else
-            return nullptr;
-    }(),
 };
 
 // Holds only `T::destroy`, so every VM uses the same one.

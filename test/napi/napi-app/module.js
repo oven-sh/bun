@@ -1154,8 +1154,8 @@ nativeTests.test_reference_unref_in_finalizer = async gc => {
     }
   }
 
-  // Wait for async operations
-  await new Promise(resolve => setTimeout(resolve, 50));
+  // Node calls the finalizers ahead of the immediates. A timer that is due comes before both.
+  await new Promise(resolve => setImmediate(resolve));
 
   // Force final GC
   if (gc) {
@@ -1722,6 +1722,30 @@ nativeTests.test_external_buffer_untransferable = () => {
   console.log("stats:", JSON.stringify(nativeTests.external_for_transfer_stats()));
 };
 
+// A key that is not a string becomes one that nothing but the call refers to.
+nativeTests.test_property_key_outlives_user_code = (_gc, operation) => {
+  const print = (_, key) => (console.log(String(key)), true);
+  let lookups = 0;
+  const collect = () => {
+    // JSC holds on to the last string that it made a key of.
+    Reflect.has({}, Buffer.from(`other-${lookups++}`).toString());
+    collectGarbage();
+  };
+  const target = new Proxy(new Proxy({}, { has: print, deleteProperty: print }), {
+    get has() {
+      collect();
+    },
+    get deleteProperty() {
+      collect();
+    },
+  });
+  for (let i = 0; i < 2; i++) {
+    nativeTests[operation](target, 10n ** 20n + BigInt(i));
+    nativeTests[operation](target, { toString: () => Buffer.from(`string-${i}`).toString() });
+    nativeTests[operation](target, { toString: () => Symbol(i) });
+  }
+};
+
 // A worker creates the buffers and exits: the parent can only ever have copies,
 // and the worker's env teardown finalizes both on the thread that created them.
 nativeTests.test_external_buffer_worker_exit = async () => {
@@ -2018,17 +2042,26 @@ nativeTests.test_gated_calls_worker_terminate = async () => {
   console.log("napi_throw:", report[1], "exception pending:", report[2]);
 };
 
-// See ungated_calls_through_timeout in standalone_tests.cpp: 600ms of ungated
-// calls under a 150ms timeout. The timeout is wall-clock from the start of the
-// run, so it must comfortably cover reaching the addon on the slowest lane.
+// See ungated_calls_through_timeout in standalone_tests.cpp: ungated calls for
+// four times as long as the timeout. The timeout is wall-clock from the start
+// of the run, so a busy machine may need a longer one to reach the addon.
 nativeTests.test_ungated_calls_through_vm_timeout = () => {
   const vm = require("node:vm");
-  try {
-    vm.runInNewContext("f(600)", { f: nativeTests.ungated_calls_through_timeout }, { timeout: 150 });
-    console.log("returned");
-  } catch (e) {
-    console.log(e.code);
+  const armed = new Uint8Array(1);
+  let outcome;
+  for (let timeout = 150; !armed[0] && timeout <= 600; timeout *= 2) {
+    try {
+      vm.runInNewContext(
+        "f(ms, armed)",
+        { f: nativeTests.ungated_calls_through_timeout, ms: timeout * 4, armed },
+        { timeout },
+      );
+      outcome = "returned";
+    } catch (e) {
+      outcome = e.code;
+    }
   }
+  console.log(outcome);
 };
 
 nativeTests.test_threadsafe_function_call_js_throws = async () => {

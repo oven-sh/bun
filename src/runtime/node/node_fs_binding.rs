@@ -89,7 +89,7 @@ sync_functions! {
     fstat_sync       => Fstat,      args::Fstat,               ret::Fstat;
     lstat_sync       => Lstat,      args::Lstat<'static>,      ret::Lstat;
     readdir_sync     => Readdir,    args::Readdir<'static>,    ret::Readdir;
-    read_file_sync   => ReadFile,   args::ReadFile<'static>,   ret::ReadFile;
+    read_file_sync   => ReadFile,   args::ReadFile<'static>,   ret::ReadFileSync;
     stat_sync        => Stat,       args::Stat<'static>,       ret::Stat;
 }
 
@@ -120,19 +120,12 @@ fn split_callback<'a>(
 
 /// `Bindings(FunctionEnum).runAsync` for every operation except `.cp` /
 /// `.readdir` (those have bespoke entry points below).
-///
-/// `create_task` is `async_::<FunctionName>::create` — passed in because the
-/// Windows path picks `UVFSRequest` for a handful of fds-only ops while
-/// everything else uses `AsyncFSTask`, and that choice is encoded in the
-/// `async_::*` type aliases rather than derivable from `F` alone.
 fn run_async<A: FsArgument>(
-    this: &Binding,
     cx: &mut JsScope<'_>,
     args: &[JsLocal<'_>],
     arm: AsyncArm,
-    create_task: fn(
+    schedule: fn(
         &bun_jsc::JsThread<'_>,
-        &Binding,
         ThreadIsolated<A>,
         &VirtualMachine,
         Option<JSValue>,
@@ -147,7 +140,7 @@ fn run_async<A: FsArgument>(
     };
     let vm: &VirtualMachine = global.bun_vm();
     move_waiting_descriptors();
-    Ok(create_task(&cx, this, args, vm, callback))
+    Ok(schedule(&cx, args, vm, callback))
 }
 
 enum ParsedAsyncArgs<A> {
@@ -173,13 +166,16 @@ fn parse_async_args<A: FsArgument>(
             return Ok(ParsedAsyncArgs::Rejected(abort_error));
         }
     }
-    if let Some(err) = slice.deferred_error.take() {
+    if let bun_jsc::CallKind::Async {
+        deferred_error: Some(err),
+    } = slice.call
+    {
         return Ok(ParsedAsyncArgs::Rejected((*err).to_error_instance(global)));
     }
     Ok(ParsedAsyncArgs::Args(args))
 }
 
-/// An error found before scheduling. The callback goes to nextTick bare: it asserts against an `AsyncContextFrame`.
+/// An error found before scheduling.
 fn reject_before_schedule(
     global: &JSGlobalObject,
     callback: Option<JSValue>,
@@ -230,7 +226,7 @@ impl Binding {
             ParsedAsyncArgs::Rejected(error) => return reject_before_schedule(global, None, error),
         };
         let vm: &VirtualMachine = global.bun_vm();
-        Ok(AsyncCpTask::create(&cx, self, cp_args, vm))
+        Ok(AsyncCpTask::create(&cx, cp_args, vm))
     }
 
     /// `callSync(.cp)`.
@@ -287,7 +283,7 @@ impl Binding {
                 &cx, &rd_args, vm, callback,
             ));
         }
-        Ok(async_::Readdir::create(&cx, self, rd_args, vm, callback))
+        Ok(async_::Readdir::schedule(&cx, rd_args, vm, callback))
     }
 
     /// `callSync(.watch)` — `args::Watch` borrows `globalThis` so it can't go
@@ -317,18 +313,9 @@ impl Binding {
         args: &[JsLocal<'_>],
     ) -> JsResult<JSValue> {
         let cx = cx.js_thread();
-        let global = cx.global();
         let mut slice = ArgumentsSlice::init(cx.vm(), JsLocal::to_js_slice(args));
 
-        let wf_args = fs::StatWatcher::Arguments::from_js(&cx, &mut slice)?;
-
-        match self
-            .node_fs
-            .with_mut(|nfs| nfs.watch_file(wf_args, Flavor::Sync))
-        {
-            Err(ref err) => Err(global.throw_value(err.to_js(global))),
-            Ok(res) => Ok(res),
-        }
+        Ok(fs::StatWatcher::Arguments::from_js(&cx, &mut slice)?.create_stat_watcher())
     }
 }
 
@@ -350,14 +337,14 @@ macro_rules! node_fs_bindings {
                     cx: &mut JsScope<'_>,
                     args: &[JsLocal<'_>],
                 ) -> JsResult<JSValue> {
-                    run_async::<$Args>(self, cx, args, AsyncArm::Promise, async_::$F::create)
+                    run_async::<$Args>(cx, args, AsyncArm::Promise, async_::$F::schedule)
                 }
                 pub(crate) fn $callback(
                     &self,
                     cx: &mut JsScope<'_>,
                     args: &[JsLocal<'_>],
                 ) -> JsResult<JSValue> {
-                    run_async::<$Args>(self, cx, args, AsyncArm::Callback, async_::$F::create)
+                    run_async::<$Args>(cx, args, AsyncArm::Callback, async_::$F::schedule)
                 }
             )*
         }
@@ -388,7 +375,7 @@ node_fs_bindings! {
     open_sync            / open            / open_cb            => Open,              args::Open<'static>,       ret::Open;
     read_sync            / read            / read_cb            => Read,              args::Read,                ret::Read;
     write_sync           / write           / write_cb           => Write,             args::Write<'static>,      ret::Write;
-    read_file_sync       / read_file       / read_file_cb       => ReadFile,          args::ReadFile<'static>,   ret::ReadFile;
+    read_file_sync       / read_file       / read_file_cb       => ReadFile,          args::ReadFile<'static>,   ret::ReadFileSync;
     write_file_sync      / write_file      / write_file_cb      => WriteFile,         args::WriteFile<'static>,  ret::WriteFile;
     readlink_sync        / readlink        / readlink_cb        => Readlink,          args::Readlink<'static>,   ret::Readlink;
     rm_sync              / rm              / rm_cb              => Rm,                args::Rm<'static>,         ret::Rm;
@@ -488,7 +475,7 @@ pub(crate) fn windows_handle_to_fd(cx: &mut JsScope<'_>, handle: JsLocal<'_>) ->
         let handle =
             bun_jsc::JSBigInt::from_js(&value).expect("windowsHandle is validated as a bigint");
         let fd =
-            bun_core::fd::uv_open_osfhandle(handle.to_int64() as isize as *mut core::ffi::c_void);
+            bun_sys::windows::open_osfhandle(handle.to_int64() as isize as *mut core::ffi::c_void);
         if fd == -1 {
             let err =
                 bun_sys::Error::from_code_int(bun_sys::last_errno(), bun_sys::Tag::_open_osfhandle);
@@ -511,7 +498,7 @@ pub(crate) fn string_to_flags_for_testing(
     // MSVCRT `_O_*` values at the open boundary; node's stringToFlags and
     // fs.constants both speak MSVCRT, so translate here too.
     #[cfg(windows)]
-    let bits = bun_sys::windows::libuv::O::from_bun_o(flags.as_int());
+    let bits = bun_sys::windows_format::open_flags::to_uv(flags.as_int());
     #[cfg(not(windows))]
     let bits = flags.as_int();
     Ok(bits)

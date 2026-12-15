@@ -4,7 +4,7 @@ use bun_sema::hir::{ClassId, Flags, MemberId, MemberKind, PropKey};
 use bun_sema::util::SharedSort;
 
 use super::walker::{bindings_of, entries_of};
-use super::{Context, Task, WalkedFunctionId, Walker};
+use super::{Access, Context, Task, WalkedFunctionId, Walker};
 use crate::ir::{ClassSlot, FunctionKey};
 use crate::lower::class::{self, ClassText};
 use crate::lower::scope::ScopeSlot;
@@ -43,6 +43,7 @@ impl<'s> Walker<'_, 's> {
             }
             None => self.add_function(FunctionKey::ImplicitConstructor(reference), Some(creator)),
         };
+        self.hold_run_of_test_file(constructor);
         let instance_key = FunctionKey::InstanceInitializer(reference);
         let instance_initializer = self.add_function(instance_key, Some(constructor));
         let static_key = FunctionKey::StaticInitializer(reference);
@@ -51,7 +52,7 @@ impl<'s> Walker<'_, 's> {
         self.enter_scope(scope, context);
         for binding in bindings_of(&self.metadata_uses, class) {
             self.note_binding_is_looked_at(binding);
-            self.record_binding_use(context, binding, false);
+            self.record_binding_use(context, binding, Access::Read);
         }
         let get_text = || self.class_text();
         let in_constructor = class::find_fields_evaluated_in_constructor(

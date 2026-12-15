@@ -2012,4 +2012,20 @@ describe.concurrent("bundler", () => {
       stdout: '{"inner":{"a":1,"b":2,"default":"d"},"innerDefault":"d","top":0}',
     },
   });
+  itBundled("importstar/NamespaceKeysInCodeUnitOrder", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as ns from './c'
+        globalThis.ns = ns
+        console.log(Object.keys(globalThis.ns).join())
+      `,
+      // U+FF21 comes before U+20BB7 in UTF-8, and after it in UTF-16.
+      "/c.js": /* js */ `
+        export const \uFF21 = 1, \u{20BB7} = 2, z = 3
+      `,
+    },
+    run: {
+      stdout: "z,\u{20BB7},\uFF21",
+    },
+  });
 });

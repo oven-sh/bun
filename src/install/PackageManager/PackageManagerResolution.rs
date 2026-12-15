@@ -7,7 +7,7 @@ use bun_semver as semver;
 use crate::dependency;
 use crate::lockfile::{DependencyIDSlice, DependencySlice};
 use crate::npm;
-use crate::resolution::Tag as ResolutionTag;
+use crate::resolution::Kind as ResolutionKind;
 use crate::{
     DependencyID, GetJsonResult, PackageID, PackageNameHash, Resolution, invalid_package_id,
 };
@@ -23,9 +23,9 @@ impl PackageManager {
         name_hash: PackageNameHash,
         resolution: &Resolution,
     ) -> Option<semver::version::Formatter<'_, u64>> {
-        match resolution.tag {
-            ResolutionTag::Npm => {
-                let npm_version = resolution.npm().version;
+        match resolution.kind() {
+            ResolutionKind::Npm(npm) => {
+                let npm_version = npm.version;
                 if npm_version.tag.has_pre() {
                     // TODO:
                     return None;
@@ -165,7 +165,7 @@ impl PackageManager {
                         _ => None,
                     };
                     if missing_from.is_some() && root_has_workspaces.is_none() {
-                        let log = self.log_mut();
+                        let log = self.log;
                         root_has_workspaces = Some(
                             match self.workspace_package_json_cache.get_with_path(
                                 log,
@@ -200,7 +200,10 @@ impl PackageManager {
                                 .any(|k| k.slice(string_buf) == catalog_name);
                         if !catalog_exists {
                             Output::err_generic(
-                                "<b>{}@{}<r>: there is no catalog named \"{}\" in the root package.json",
+                                bun_core::pretty_str!(
+                                    stderr,
+                                    "<b>{}@{}<r>: there is no catalog named \"{}\" in the root package.json"
+                                ),
                                 (
                                     name,
                                     literal,
@@ -208,13 +211,16 @@ impl PackageManager {
                                 ),
                             );
                         } else if is_default {
-                            Output::err_generic("<b>{}@{}<r> not in catalog", (name, literal));
+                            Output::err_generic(
+                                bun_core::pretty_str!(stderr, "<b>{}@{}<r> not in catalog"),
+                                (name, literal),
+                            );
                             if can_add {
                                 bun_core::pretty_errorln!("  bun add --catalog {}", name);
                             }
                         } else {
                             Output::err_generic(
-                                "<b>{}@{}<r> not in catalog \"{}\"",
+                                bun_core::pretty_str!(stderr, "<b>{}@{}<r> not in catalog \"{}\""),
                                 (name, literal, bstr::BStr::new(catalog_name)),
                             );
                             if can_add {
@@ -232,14 +238,17 @@ impl PackageManager {
                         )
                     {
                         Output::err_generic(
-                            "<b>{}<r><d> failed to resolve<r>",
+                            bun_core::pretty_str!(stderr, "<b>{}<r><d> failed to resolve<r>"),
                             (bun_core::fmt::for_terminal(
                                 failed_dep.version.literal.fmt(string_buf),
                             ),),
                         );
                     } else {
                         Output::err_generic(
-                            "<b>{}<r><d>@<b>{}<r><d> failed to resolve<r>",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "<b>{}<r><d>@<b>{}<r><d> failed to resolve<r>"
+                            ),
                             (
                                 bun_core::fmt::for_terminal(bstr::BStr::new(
                                     failed_dep.name.slice(string_buf),

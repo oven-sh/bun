@@ -24,7 +24,7 @@ pub(crate) fn generate(
         find_react_component_export(result.bundle_v2, result.linker_graph)
     else {
         Output::err_generic(
-            "No component export found in <b>{}<r>",
+            bun_core::pretty_str!(stderr, "No component export found in <b>{}<r>"),
             (bun_core::fmt::quote(entry_point),),
         );
         Output::flush();
@@ -185,14 +185,6 @@ fn run_bun(argv: &mut [&[u8]], failure: &str) -> Result<(), crate::Error> {
         stderr: spawn_sync::SyncStdio::Inherit,
         stdout: spawn_sync::SyncStdio::Inherit,
         stdin: spawn_sync::SyncStdio::Inherit,
-
-        #[cfg(windows)]
-        windows: bun_process::WindowsOptions {
-            loop_: bun_jsc::EventLoopHandle::init_mini(bun_event_loop::MiniEventLoop::init_global(
-                None,
-            )),
-            ..Default::default()
-        },
         ..Default::default()
     }) {
         Ok(Ok(spawn_result)) => spawn_result.status,
@@ -436,8 +428,8 @@ fn get_shadcn_components(
             continue;
         }
         for import_record in all[file.get() as usize].as_slice() {
-            if import_record.path.text.starts_with(b"@/components/ui/") {
-                icons.insert(&import_record.path.text[b"@/components/ui/".len()..])?;
+            if let Some(rest) = import_record.path.text.strip_prefix(b"@/components/ui/") {
+                icons.insert(rest)?;
             }
         }
     }

@@ -1137,7 +1137,9 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
     `,
     "style.css": `@import "./child.css"; .a { color: red; }`,
     "child.css": `.b { color: red; }`,
+    "other.css": `@import "./style.css";`,
   };
+  const withoutStylesheet = files["routes/index.ts"].replace(`import "../style.css";`, "");
   // Refuses to load `file` for the server while the unwatched file "refuse" exists.
   const refuseOnServer = (file: string) => `
     import { existsSync } from "node:fs";
@@ -1154,20 +1156,35 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
   `;
 
   for (const file of ["style.css", "child.css"] as const) {
-    for (const { name, broken, error } of [
-      { name: "syntax error", broken: `.b {\n color: red;\n color\n}\n`, error: "4:1: error: Unexpected end of input" },
+    for (const { name, broken, error, pluginFile } of [
+      {
+        name: "syntax error",
+        broken: `.b {\n color: red;\n color\n}\n`,
+        error: ":4:1: error: Unexpected end of input",
+      },
       {
         name: "failed import",
         broken: `@import "./missing.css";`,
-        error: `1:1: error: Could not resolve: "./missing.css"`,
+        error: `:1:1: error: Could not resolve: "./missing.css"`,
+      },
+      // The stylesheet still has a chunk.
+      {
+        name: "import that a plugin refuses",
+        broken: `@import "./missing.css";`,
+        error: ": error: refused",
+        pluginFile: `
+          const refuse = () => { throw "refused" };
+          export default [{ name: "refuse", setup: build => build.onResolve({ filter: /missing/ }, refuse) }];
+        `,
       },
     ]) {
       devTest(`fixing a stylesheet that failed for the server graph clears the error (${file}, ${name})`, {
         framework,
         files,
+        pluginFile,
         async test(dev) {
           await using c = await dev.client("/");
-          await dev.write(file, broken, { dedent: false, errors: [`${file}:${error}`] });
+          await dev.write(file, broken, { dedent: false, errors: [file + error] });
           await dev.write("routes/index.ts", files["routes/index.ts"], { errors: null });
           await dev.write(file, files[file], { errors: [] });
           // The server doesn't ask for a reload while it knows of a failure.
@@ -1189,7 +1206,32 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
         await c.expectMessage("server side reload");
       },
     });
+    devTest(`a build for the browser keeps the error of a stylesheet that failed for the server graph (${file})`, {
+      framework,
+      files: { ...files, "client.ts": `import.meta.hot.accept();` },
+      pluginFile: refuseOnServer(file),
+      async test(dev) {
+        await using c = await dev.client("/");
+        fs.writeFileSync(dev.join("refuse"), "");
+        const errors = [`${file}: error: refused`];
+        await dev.write("routes/index.ts", files["routes/index.ts"], { errors });
+        await dev.write("client.ts", `import "./other.css"; import.meta.hot.accept();`, { errors });
+      },
+    });
   }
+  devTest("a script that imports a stylesheet that failed for the server graph keeps its error", {
+    framework,
+    files: { ...files, "client.ts": `import.meta.hot.accept();`, "routes/index.ts": withoutStylesheet },
+    pluginFile: refuseOnServer("style.css"),
+    async test(dev) {
+      await using c = await dev.client("/");
+      fs.writeFileSync(dev.join("refuse"), "");
+      const errors = ["style.css: error: refused"];
+      await dev.write("routes/index.ts", files["routes/index.ts"], { errors });
+      await dev.write("client.ts", `import "./style.css"; import.meta.hot.accept();`, { errors });
+      expect((await dev.fetch("/")).status).toBe(500);
+    },
+  });
   devTest("a stylesheet that fails for the server graph only keeps its error", {
     framework,
     files: { ...files, "client.ts": `import "./style.css";`, "refuse": "" },

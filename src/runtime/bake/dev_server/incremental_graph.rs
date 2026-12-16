@@ -11,6 +11,7 @@
 use core::ops::ControlFlow;
 use std::io::Write as _;
 
+use bun_bundler::options_impl::TargetExt as _;
 use bun_collections::{ArrayHashMap, MapEntry, StringArrayHashMap};
 use bun_core::strings;
 
@@ -1039,7 +1040,7 @@ impl Graphs {
                     ctx.gts.resize(SIDE, index.get() as usize + 1)?;
                     if kind == FileKind::Css {
                         self.receive_css_child(index);
-                        if self.failed_on_server(key) {
+                        if self.recovered_on_server(ctx, ir_source_index, key) {
                             self.insert_css_file_on_server(ctx, ir_source_index, key);
                         }
                     }
@@ -1528,8 +1529,14 @@ impl Graphs {
     }
 
     /// A stylesheet that a server file imports is parsed for the server graph, which then owns its failure.
-    pub(crate) fn failed_on_server(&self, abs_path: &[u8]) -> bool {
-        (self.server.bundled_files.get(abs_path)).is_some_and(File::failed)
+    pub(crate) fn recovered_on_server(
+        &self,
+        ctx: &HotUpdateContext<'_>,
+        index: bun_ast::Index,
+        abs_path: &[u8],
+    ) -> bool {
+        ctx.targets[index.get() as usize].bake_graph() != bake::Graph::Client
+            && (self.server.bundled_files.get(abs_path)).is_some_and(File::failed)
     }
 
     /// `IncrementalGraph(side).insertFailure` (spec :1419).

@@ -10,6 +10,8 @@ pub(crate) struct HotUpdateContext<'a> {
     pub import_records: &'a [bun_ast::import_record::List<'a>],
     /// bundle_v2.Graph.input_files.items(.loader)
     pub loaders: &'a [Loader],
+    /// bundle_v2.Graph.ast.items(.target)
+    pub targets: &'a [bun_ast::Target],
     /// Which files have a server-component boundary.
     pub server_to_client_bitset: DynamicBitSet,
     /// Used to reduce calls to the IncrementalGraph hash table.
@@ -270,6 +272,7 @@ pub(super) fn finalize_bundle(
         import_records,
         sources: input_file_sources,
         loaders: input_file_loaders,
+        targets,
         server_to_client_bitset: scb_bitset,
         resolved_index_cache: &mut resolved_index_cache,
         server_seen_bit_set: DynamicBitSet::default(), // assigned below
@@ -366,7 +369,7 @@ pub(super) fn finalize_bundle(
         }
     }
 
-    for (chunk_index, metadata) in (1..).zip(result.css_file_list.values()) {
+    for chunk_index in 1..=n_css {
         let (chunk, output) = (&chunks[chunk_index], &mut outputs[chunk_index]);
         debug_assert!(matches!(chunk.content, bundler::chunk::Content::Css(_)));
 
@@ -414,11 +417,6 @@ pub(super) fn finalize_bundle(
             dev.graphs
                 .client
                 .restore_failed_css_root(file_index, hash(entry_key));
-            // This lets a server route's trace reach the failed client file.
-            if metadata.imported_on_server {
-                dev.graphs
-                    .insert_css_file_on_server(&mut ctx, index, entry_key);
-            }
             output.intermediate_output = Default::default();
             continue;
         }
@@ -470,12 +468,6 @@ pub(super) fn finalize_bundle(
             index,
             incremental_graph::ReceiveChunkContent::Css(h),
         );
-
-        // If imported on server, there needs to be a server-side file entry
-        // so that edges can be attached.
-        if metadata.imported_on_server || dev.graphs.failed_on_server(key) {
-            dev.graphs.insert_css_file_on_server(&mut ctx, index, key);
-        }
     }
 
     debug_assert_eq!(outputs.len(), 1 + n_css);
@@ -544,6 +536,21 @@ pub(super) fn finalize_bundle(
 
     dev.leave_out_pages_that_changed_on_server_only();
 
+    // First: a stylesheet with a failed import keeps its server-side entry as it is.
+    dev.prepare_and_log_resolution_failures();
+
+    // If imported on server, there needs to be a server-side file entry
+    // so that edges can be attached, also to a chunk that failed to print.
+    for (chunk, metadata) in css_chunks.iter().zip(result.css_file_list.values()) {
+        let index = bun_ast::Index::init(chunk.entry_point.source_index());
+        let key = input_file_sources[index.get() as usize]
+            .path
+            .key_for_incremental_graph();
+        if metadata.imported_on_server || dev.graphs.recovered_on_server(&ctx, index, key) {
+            dev.graphs.insert_css_file_on_server(&mut ctx, index, key);
+        }
+    }
+
     // Sized AFTER
     // Pass 1 so server/client bitsets cover files just inserted.
     *ctx.gts = dev.graphs.init_graph_trace_state(if n_css > 0 {
@@ -555,7 +562,6 @@ pub(super) fn finalize_bundle(
 
     dev.graphs.incremental_result.had_adjusted_edges = false;
 
-    dev.prepare_and_log_resolution_failures();
     dev.report_html_routes_without_html();
 
     // Pass 2, update the graph's edges by performing import diffing on each

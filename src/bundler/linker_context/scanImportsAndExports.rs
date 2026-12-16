@@ -966,6 +966,7 @@ pub(crate) fn scan_imports_and_exports(
                     let exp = meta.resolved_exports[id].get(alias).unwrap();
                     let mut target_source_index = exp.data.source_index;
                     let mut target_ref = exp.data.import_ref;
+                    dependencies.extend(exp.initialized_by);
 
                     // If this is an import, then target what the import points to
                     if let Some(import_data) =
@@ -1688,6 +1689,8 @@ impl ExportStarContext {
         let meta = graph.meta.split_mut();
         let resolved_exports = &mut meta.resolved_exports[source_index as usize];
 
+        let mut initialized_by: Option<Dependency> = None;
+
         debug_assert!(self.stack.is_empty());
         self.push(source_index);
 
@@ -1729,6 +1732,20 @@ impl ExportStarContext {
                 continue;
             }
 
+            // Everything that a wrapped file imports is wrapped too, and initialized by it
+            if meta.flags[source_index as usize].wrap == WrapKind::None {
+                initialized_by = None;
+                if meta.flags[other_id].wrap == WrapKind::Esm {
+                    initialized_by = graph.ast.items_parts()[source_index as usize]
+                        .iter()
+                        .position(|part| part.import_record_indices.contains(&import_id))
+                        .map(|part_index| Dependency {
+                            source_index: bun_ast::Index::init(source_index),
+                            part_index: part_index as u32,
+                        });
+                }
+            }
+
             let exports = &named_exports[other_id];
             'next_export: for (alias, &name) in exports.keys().iter().zip(exports.values()) {
                 // ES6 export star statements ignore exports named "default"
@@ -1753,6 +1770,7 @@ impl ExportStarContext {
                             source_index: Index::source(other_source_index),
                             name_loc: name.alias_loc,
                         },
+                        initialized_by,
                         ..Default::default()
                     };
 

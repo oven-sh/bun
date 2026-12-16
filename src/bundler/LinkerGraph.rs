@@ -82,12 +82,16 @@ pub mod js_meta {
     pub struct ExportData {
         pub(crate) potentially_ambiguous_export_star_refs: AstVec<ImportData>,
         pub(crate) data: ImportTracker,
+        /// The `export *` on the way to this export that calls the wrapper of its file. Nothing
+        /// else keeps that statement if it is in a file without side effects.
+        pub(crate) initialized_by: Option<bun_ast::Dependency>,
     }
     impl Default for ExportData {
         fn default() -> Self {
             Self {
                 potentially_ambiguous_export_star_refs: AstAlloc::vec(),
                 data: ImportTracker::default(),
+                initialized_by: None,
             }
         }
     }

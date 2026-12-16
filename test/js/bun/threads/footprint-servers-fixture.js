@@ -28,7 +28,7 @@ const worker = new Thread(
 );
 
 async function runJobs(count) {
-  Atomics.store(jobs, "left", count);
+  Atomics.add(jobs, "left", count);
   Atomics.notify(jobs, "left");
   for (let left; (left = Atomics.load(jobs, "left"));) await Atomics.waitAsync(jobs, "left", left).value;
 }
@@ -42,7 +42,13 @@ async function startAndStop() {
 
 async function useServers(rounds) {
   for (let round = 0; round < rounds; round++) {
-    await Promise.all([new Thread(startAndStop).asyncJoin(), new Thread(startAndStop).asyncJoin()]);
+    const ended = new Thread(startAndStop);
+    // Its server is collected while its event loop still runs.
+    const running = new Thread(async () => {
+      await startAndStop();
+      await runJobs(1);
+    });
+    await Promise.all([ended.asyncJoin(), running.asyncJoin()]);
     await runJobs(1);
   }
 }

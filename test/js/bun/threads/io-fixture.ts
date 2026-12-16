@@ -73,35 +73,35 @@ const scenarios: Record<string, () => unknown> = {
   },
 
   async "dropped requests of a thread that never yields"() {
+    const certificate = JSON.parse(process.env.TEST_TLS!);
     const state = { open: 4 };
     const collecting = new Thread(() => {
-      while (Atomics.load(state, "open")) {
+      for (let open; (open = Atomics.load(state, "open"));) {
         Bun.gc(true);
-        Atomics.wait(state, "open", 0, 1);
+        Atomics.wait(state, "open", open, 1);
       }
     });
-    const threads = Array.from({ length: state.open }, () =>
-      new Thread(async () => {
-        const { promise: received, resolve: onReceive } = Promise.withResolvers<void>();
-        const server = Bun.serve({
-          hostname: "127.0.0.1",
-          port: 0,
-          fetch() {
-            onReceive();
-            return new Promise<Response>(() => {});
-          },
-        });
-        const client = new AbortController();
-        const response = fetch(server.url, { signal: client.signal }).catch(error => error.name);
-        await received;
-        client.abort();
-        const result = await response;
-        await server.stop();
-        Atomics.sub(state, "open", 1);
-        return result;
-      }).asyncJoin(),
-    );
-    const results = await Promise.all(threads);
+    async function dropRequest(tls?: object) {
+      let response: WeakRef<Promise<Response>> | undefined;
+      const server = serve(
+        () => {
+          const neverSettles = new Promise<Response>(() => {});
+          response = new WeakRef(neverSettles);
+          return neverSettles;
+        },
+        { tls },
+      );
+      const client = new AbortController();
+      const options = { signal: client.signal, tls: { rejectUnauthorized: false } };
+      const received = fetch(server.url, options).catch(error => error.name);
+      while (!response || response.deref()) await Bun.sleep(1);
+      client.abort();
+      const result = await received;
+      await server.stop();
+      Atomics.sub(state, "open", 1);
+      return result;
+    }
+    const results = await onThreads(index => dropRequest(index % 2 ? certificate : undefined));
     await collecting.asyncJoin();
     return results;
   },

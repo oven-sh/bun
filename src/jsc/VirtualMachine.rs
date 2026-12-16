@@ -4367,7 +4367,7 @@ impl VirtualMachine {
                 ..ResolvedSource::printed(ast, Default::default())
             });
         }
-        let source = bun_core::String::adopt_wtf_impl(self.ref_counted_string(code)?.into_raw());
+        let source = bun_core::String::from_wtf(self.ref_counted_string(code)?);
         Ok(ResolvedSource {
             source_url: specifier.create_if_different(source_url),
             ..ResolvedSource::printed(ast, source)

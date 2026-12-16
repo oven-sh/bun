@@ -1,9 +1,8 @@
 //! The requests of a session, in the order in which the server answers them, and the statements they run.
 
-use core::cell::Cell;
 use std::collections::VecDeque;
 
-use bun_ptr::{JsCell, RefPtr};
+use bun_ptr::{JsCell, RefCount, RefPtr};
 
 use super::AnyPostgresError;
 
@@ -22,9 +21,9 @@ enum State<E> {
 }
 
 /// `E`: what it failed with. `C`: what the host makes of its columns.
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub struct Statement<E, C> {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     /// Empty: the unnamed statement, which no other request runs.
     pub name: Box<[u8]>,
     /// The type Parse declares for each parameter. 0 leaves it to the server.
@@ -39,7 +38,7 @@ impl<E, C> Statement<E, C> {
     pub fn new(id: Option<u64>, declared: Box<[u32]>, columns: C) -> RefPtr<Self> {
         let name = id.map(|id| format!("P{id}").into_bytes().into());
         RefPtr::new(Statement {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             name: name.unwrap_or_default(),
             declared,
             described: JsCell::default(),

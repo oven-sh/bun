@@ -221,7 +221,7 @@ impl Lazy {
 
 impl FileReader {
     pub(crate) fn ref_guard(self: &Source) -> NativeRef<Self> {
-        // SAFETY: `NewSource::new` is the only constructor, and returns a `RefPtr`.
+        // SAFETY: only `NewSource::new` makes a value, inside `RefPtr::new`, and its `Drop` passes no `&Source` on.
         NativeRef::new(unsafe { RefPtr::init_ref(self.as_ctx_ptr()) })
     }
 

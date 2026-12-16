@@ -226,10 +226,9 @@ impl StatWatcherScheduler {
         unsafe { WorkPool::schedule(&raw mut (*self.into_raw()).task) };
     }
 
-    /// Thread-pool callback (safe fn — coerces to the `WorkPoolTask.callback`
-    /// field type at the struct-init site in `init`).
-    fn work_pool_callback(task: *mut WorkPoolTask) {
-        // SAFETY: `task` is the field `timer_callback` scheduled, giving up a ref on its owner.
+    /// SAFETY: `task` is the field `timer_callback` scheduled, giving up a ref on its owner.
+    unsafe fn work_pool_callback(task: *mut WorkPoolTask) {
+        // SAFETY: fn contract.
         let scheduler = unsafe {
             RefPtr::from_raw(bun_core::from_field_ptr!(StatWatcherScheduler, task, task))
         };

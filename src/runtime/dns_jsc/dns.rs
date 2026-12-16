@@ -1803,7 +1803,7 @@ type Client = bun_dns_client::Client<Os<DnsPoll>, PendingQuery>;
 /// `ChannelWrap`, declared in `dns_internals.bind.ts`.
 #[derive(bun_ptr::RefCounted)]
 pub(crate) struct Resolver {
-    pub(crate) ref_count: bun_ptr::RefCount<Resolver>,
+    ref_count: bun_ptr::RefCount<Resolver>,
     /// Borrowed for no longer than a call into it, which runs no script.
     client: JsCell<Option<Client>>,
     /// The context whose script made the resolver: its client is that context's, whoever is first

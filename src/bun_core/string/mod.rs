@@ -503,20 +503,6 @@ impl String {
             Self::clone_utf16(os_path)
         }
     }
-    /// `WTF::adoptRef` — wrap a raw `*mut WTFStringImplStruct`, **adopting**
-    /// an existing +1 ref (no inc). Inverse of [`leak_wtf_impl`]. Null → `EMPTY`.
-    #[inline]
-    pub fn adopt_wtf_impl(wtf: WTFStringImpl) -> Self {
-        if wtf.is_null() {
-            return Self::EMPTY;
-        }
-        Self {
-            tag: Tag::WTFStringImpl,
-            value: StringImpl {
-                wtf_string_impl: wtf,
-            },
-        }
-    }
     /// Extract the raw `*mut WTFStringImplStruct`
     /// from a WTF-backed string, transferring ownership of the +1 ref to the caller. Returns
     /// null for non-WTF tags.
@@ -530,11 +516,17 @@ impl String {
             core::ptr::null_mut()
         }
     }
+    #[inline]
     pub fn from_wtf(wtf: crate::WTFString) -> Self {
         if wtf.length() == 0 {
             return Self::EMPTY;
         }
-        Self::adopt_wtf_impl(wtf.into_raw())
+        Self {
+            tag: Tag::WTFStringImpl,
+            value: StringImpl {
+                wtf_string_impl: wtf.into_raw(),
+            },
+        }
     }
     /// The `WTF::StringImpl` of a WTF-backed string, with this string's ref on it.
     pub fn into_wtf(self) -> Option<crate::WTFString> {
@@ -586,12 +578,6 @@ impl String {
     fn ref_(&self) {
         if self.tag == Tag::WTFStringImpl {
             self.as_wtf().r#ref()
-        }
-    }
-    #[inline]
-    fn deref(&self) {
-        if self.tag == Tag::WTFStringImpl {
-            self.as_wtf().deref()
         }
     }
 
@@ -1039,7 +1025,10 @@ unsafe impl Sync for String {}
 impl Drop for String {
     #[inline]
     fn drop(&mut self) {
-        self.deref();
+        if self.tag == Tag::WTFStringImpl {
+            // SAFETY: the reference that `self` owns.
+            unsafe { self.as_wtf().deref() }
+        }
     }
 }
 impl Clone for String {

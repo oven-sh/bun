@@ -118,15 +118,15 @@ feature Bundler "Bun.build, HTML imports and the development server"
   c-function Bun__loadBuiltinEntryPoint BunServe__onResolvePlugins BunServe__onRejectPlugins
   cxx-function dev_server ^<*bun_runtime::bake::dev_server::(?!http::is_allowed_host_header|http::host_without_port|get_deinit_count_for_testing)
   cxx-function dev_server ^_R((?!Cs)\w)*Cs[0-9A-Za-z]+_11bun_runtime4bake10dev_server
-  cxx-function dev_server ^core::ptr::drop_glue::<alloc::boxed::Box<bun_runtime::bake::dev_server::DevServer>>$
+  cxx-function dev_server ^core::ptr::drop_glue::<(alloc::boxed::Box<)?bun_runtime::bake::dev_server::DevServer>+$
   cxx-function bake ^(<|core::ptr::drop_glue::<)bun_runtime::bake::config::(\w+::)?(Framework|SplitBundlerOptions|UserOptions)>
   cxx-function html_bundle ^<*bun_runtime::server::html_bundle::(?!\w+\sas\sbun_jsc::JsClass>)
   cxx-function html_bundle ::(apply_static_route|route_raw::cb)::<bun_runtime::server::html_bundle::Route,
-  cxx-function html_bundle ^core::ptr::drop_glue::<bun_ptr::ref_count::RefPtr<bun_runtime::server::html_bundle::Route>>$
+  cxx-function html_bundle ^(core::ptr::drop_glue::)?<([\w:]+(RefPtr|RefCount|Box)<)?bun_runtime::server::html_bundle::(Route|HTMLBundle)>
   cxx-function bake_types ^(<*|<alloc::rcs::arc::Arc<)bun_bundler::bundle_v2::bv2_impl::bake_types::
   cxx-function ServePlugins ServePlugins>::(get_or_start_load|init_pending|load_and_resolve_plugins)
   cxx-function JSBundlerPlugin JSBundlerPlugin
-  cxx-function ParkedBuild ^core::ptr::drop_glue::<bun_ptr::ref_count::RefPtr<bun_runtime::api::\S*ParkedBuild>>$
+  cxx-function ParkedBuild ^(core::ptr::drop_glue::)?<([\w:]+(RefPtr|RefCount|Box)<)?bun_runtime::api::[\w:]+::ParkedBuild>
   cxx-function InspectorBunFrontendDevServerAgent InspectorBunFrontendDevServerAgent(__notify|::)
 
 feature CssParser "the CSS parser"
@@ -203,9 +203,10 @@ feature S3Responses "S3 response parsing"
 
 feature S3Client "Bun.s3, Bun.S3Client and s3: URLs"
   c-function S3Error__toErrorInstance Bun__Bindgen__S3Client__create
-  cxx-function bun_s3_signing ^(<*|core::ptr::drop_glue::<|<bun_ptr::ref_count::RefCount<)bun_s3_signing::(credentials|upload|acl|storage_class)::
+  cxx-function bun_s3_signing ^(core::ptr::drop_glue::)?<*([\w:]+(RefPtr|RefCount|Box)<)?bun_s3_signing::(credentials|upload|acl|storage_class)::
   cxx-function bun_s3_signing ::get_optional_enum_from_map::<bun_s3_signing::
   cxx-function __s3_ ^<*bun_runtime::webcore::__s3_(client|credentials_jsc|multipart|simple_request|download_stream)::
+  cxx-function NetworkSink ^(core::ptr::drop_glue::)?<([\w:]+(RefPtr|RefCount|Box)<)?bun_runtime::webcore::__s3_multipart::NetworkSink>
   cxx-function __s3_ ::FnOnce<\(bun_runtime::webcore::__s3_simple_request::S3UploadResult,\)>>::call_once
   cxx-function s3_client ^<*bun_runtime::webcore::s3_client::(?!\w+\sas\sbun_jsc::JsClass>|.*::test_runner::)
   cxx-function S3BlobDownloadTask ^<*bun_runtime::webcore::blob::S3BlobDownloadTask\b

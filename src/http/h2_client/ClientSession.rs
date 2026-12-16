@@ -15,7 +15,7 @@ use bun_http_types::h2::frame::{ErrorCode, FrameHeader, FrameType, MAX_STREAM_ID
 use bun_http_types::h2::header_block::HeaderBlockAssembler;
 use bun_http_types::h2::settings::DEFAULT_MAX_FRAME_SIZE;
 use bun_http_types::h2::stream::State as StreamState;
-use bun_ptr::{AliasableBox, RefPtr};
+use bun_ptr::{AliasableBox, RefCount, RefPtr};
 
 use super::stream::Stream;
 use super::{dispatch, encode};
@@ -45,10 +45,10 @@ type u31 = u32;
 #[allow(non_camel_case_types)]
 type u24 = u32;
 
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub struct ClientSession {
     /// One ref moves between `active_h2_sessions`, while the socket ext points here, and the keep-alive pool.
-    pub(crate) ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
 
     pub(crate) encoder: bun_hpack::Encoder,
     pub(crate) decoder: bun_hpack::Decoder,
@@ -294,7 +294,7 @@ impl ClientSession {
         client: &HTTPClient,
     ) -> RefPtr<Self> {
         let this = RefPtr::new(ClientSession {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             encoder: bun_hpack::Encoder::new(),
             decoder: bun_hpack::Decoder::new(),
             socket,

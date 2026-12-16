@@ -10,7 +10,7 @@ use bun_jsc::{
     GlobalRef, JSGlobalObject, JSPromise, JSPromiseStrong, JSPromiseStrongCell, JSValue, JsCell,
     JsResult,
 };
-use bun_ptr::RefPtr;
+use bun_ptr::{RefCount, RefPtr};
 use bun_s3_signing::error::S3Error;
 use bun_s3_signing::upload::{Request, Step, Upload};
 use bun_s3_signing::{ACL, MultiPartUploadOptions, S3Credentials, StorageClass};
@@ -30,10 +30,10 @@ use crate::webcore::streams::{
 bun_core::declare_scope!(S3Upload, hidden);
 
 // (Aligned for `NativePromiseContext`, which packs its tag into the pointer's low bits.)
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 #[repr(align(16))]
 pub(crate) struct NetworkSink {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     /// Until the upload finishes. `source` is attached only that long.
     self_ref: JsCell<Option<RefPtr<NetworkSink>>>,
     upload: JsCell<Upload>,
@@ -84,7 +84,7 @@ pub(crate) enum Owed {
 }
 
 bun_jsc::impl_abort_handle_owner!(NetworkSink, abort_handle, |this, _cause| {
-    // SAFETY: trait contract.
+    // SAFETY: trait contract. `self_ref` owns a ref while the handle is armed.
     unsafe { RefPtr::init_ref(this) }.abort();
 });
 
@@ -114,7 +114,7 @@ impl NetworkSink {
         owed: Owed,
     ) -> RefPtr<Self> {
         let this = RefPtr::new(Self {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             self_ref: JsCell::new(None),
             upload: JsCell::new(Upload::new(options)),
             target,

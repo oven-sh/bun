@@ -259,7 +259,7 @@ pub struct FetchTasklet {
     pub(crate) tracker: AsyncTaskTracker,
     trace: OnceCell<Box<FetchTrace>>,
 
-    pub(crate) ref_count: bun_ptr::ThreadSafeRefCount<FetchTasklet>,
+    ref_count: bun_ptr::ThreadSafeRefCount<FetchTasklet>,
 }
 
 // Boxing `AnyBlob` is not viable: the `AnyBlob` arm is constructed/matched in

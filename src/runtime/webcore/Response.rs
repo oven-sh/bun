@@ -3,7 +3,7 @@ use core::cell::{Cell, OnceCell};
 use bun_jsc::JsCell;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::{AbortSignal, GlobalRef, HasJsRef as _};
-use bun_ptr::RefPtr;
+use bun_ptr::{RefCount, RefPtr};
 
 use crate::server::RangeRequest;
 use crate::webcore::jsc::{
@@ -34,7 +34,7 @@ pub(crate) struct BodyAbortListener {
 }
 
 bun_jsc::impl_abort_handle_owner!(BodyAbortListener, abort_handle, |this, cause| {
-    // SAFETY: the `Response` owns this box, so it is live while the handle is armed.
+    // SAFETY: the `Response` owns this box. Releasing its last ref drops the box, which disarms the handle.
     let _response = unsafe { RefPtr::init_ref((*this).response.as_mut_ptr()) };
     if let bun_jsc::AbortCause::Signal(reason) = cause {
         // SAFETY: `_response` keeps the owner of the box alive.
@@ -84,8 +84,8 @@ impl bun_jsc::JsClass for Response {
 /// scalars) or `JsCell` (non-Copy `init`/`url`). Both are
 /// `#[repr(transparent)]`, so `#[repr(C)]` field layout is unchanged.
 #[repr(C)]
-#[derive(bun_ptr::CellRefCounted)]
-#[ref_count(destroy = bun_ptr::weak_ptr::destroy)]
+#[derive(bun_ptr::RefCounted)]
+#[ref_count(destroy_box = bun_ptr::weak_ptr::destroy_box)]
 pub(crate) struct Response {
     body: Body,
     init: JsCell<Init>,
@@ -93,7 +93,7 @@ pub(crate) struct Response {
     redirected: Cell<bool>,
     /// The JS wrapper, fetch (so a discarded JS Response can still resolve
     /// its body) and HTMLRewriter each hold a ref.
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     /// Bun.serve's RequestContext holds a weak reference so `onAbort` /
     /// `handleResolveStream` / `handleRejectStream` can safely observe that the
     /// Response was GC'd (null) instead of dereferencing a freed pointer when
@@ -115,7 +115,7 @@ impl Default for Response {
             init: JsCell::new(Init::default()),
             url: JsCell::new(BunString::EMPTY),
             redirected: Cell::new(false),
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             weak_ptr_data: WeakPtrData::EMPTY,
             js_ref: JsRef::empty(),
             reported_estimated_size: Cell::new(0),
@@ -125,7 +125,7 @@ impl Default for Response {
 }
 
 bun_ptr::intrusive_field!(Response, weak_ptr_data: WeakPtrData);
-// SAFETY: see its `#[ref_count(destroy = …)]`. No field reaches a `WeakRef`.
+// SAFETY: see its `#[ref_count(destroy_box = …)]`. No field reaches a `WeakRef`.
 unsafe impl bun_ptr::weak_ptr::HasWeakPtrData for Response {}
 pub(crate) type WeakRef = bun_ptr::WeakPtr<Response>;
 

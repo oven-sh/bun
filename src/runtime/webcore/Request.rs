@@ -30,11 +30,11 @@ use bun_jsc::HasJsRef as _;
 use bun_jsc::StringJsc as _;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::webcore_types::BlobInterface;
-use bun_ptr::RefPtr;
 use bun_ptr::weak_ptr::WeakPtrData;
+use bun_ptr::{RefCount, RefPtr};
 
 bun_ptr::intrusive_field!(Request, weak_ptr_data: WeakPtrData);
-// SAFETY: see its `#[ref_count(destroy = …)]`. No field reaches a `WeakRef`.
+// SAFETY: see its `#[ref_count(destroy_box = …)]`. No field reaches a `WeakRef`.
 unsafe impl bun_ptr::weak_ptr::HasWeakPtrData for Request {}
 pub(crate) type WeakRef = bun_ptr::WeakPtr<Request>;
 
@@ -53,11 +53,10 @@ impl bun_jsc::JsClass for Request {
 /// Every JS-facing member takes `&Request` (not
 /// `&mut Request`) so re-entrant JS calls cannot stack two `&mut` to the same
 /// instance. Fields the members mutate are wrapped in `Cell` (Copy scalars)
-/// or `OnceCell`/`JsCell` (Drop types). `method`/`flags`/`body` are only written during construction or via raw-ptr
-/// `destroy`, so stay plain.
+/// or `OnceCell`/`JsCell` (Drop types). `method`/`flags`/`body` are only written during construction, so stay plain.
 #[repr(C)]
-#[derive(bun_ptr::CellRefCounted)]
-#[ref_count(destroy = bun_ptr::weak_ptr::destroy)]
+#[derive(bun_ptr::RefCounted)]
+#[ref_count(destroy_box = bun_ptr::weak_ptr::destroy_box)]
 pub(crate) struct Request {
     pub(crate) url: JsCell<BunString>,
 
@@ -75,9 +74,9 @@ pub(crate) struct Request {
     pub method: OwnedMethod,
     pub(crate) request_context: Cell<AnyRequestContext>,
     /// The JS wrapper holds the only ref.
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     /// Bun.serve's RequestContext holds a weak reference, which can outlive the wrapper.
-    pub(crate) weak_ptr_data: WeakPtrData,
+    weak_ptr_data: WeakPtrData,
     pub(crate) flags: Flags,
     // We must report a consistent value for this
     reported_estimated_size: Cell<usize>,
@@ -297,7 +296,7 @@ impl Request {
             method,
             flags: Flags::default(),
             request_context: Cell::new(AnyRequestContext::NULL),
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             weak_ptr_data: WeakPtrData::EMPTY,
             reported_estimated_size: Cell::new(0),
         }
@@ -882,7 +881,7 @@ impl Request {
             method,
             flags,
             request_context: Cell::new(AnyRequestContext::NULL),
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             weak_ptr_data: WeakPtrData::EMPTY,
             reported_estimated_size: Cell::new(0),
         }
@@ -1127,7 +1126,7 @@ impl Request {
                 ..Flags::default()
             },
             request_context: Cell::new(request_context),
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             weak_ptr_data: WeakPtrData::EMPTY,
             reported_estimated_size: Cell::new(0),
         }

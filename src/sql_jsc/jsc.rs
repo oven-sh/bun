@@ -289,7 +289,7 @@ pub(crate) trait AutoFlush: bun_ptr::AnyRefCounted {
 
     fn register_auto_flusher(&self) {
         extern "C" fn run<T: AutoFlush>(ctx: *mut c_void) -> bool {
-            // SAFETY: a connection unregisters itself before it is freed.
+            // SAFETY: releasing the last ref drops the connection, which unregisters it.
             unsafe { bun_ptr::RefPtr::init_ref(ctx.cast::<T>()) }.on_auto_flush()
         }
         if !self.auto_flush_registered().get() && self.can_flush() {

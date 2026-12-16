@@ -416,17 +416,16 @@ impl DevServer {
         if route_bundle.client_bundle.is_none()
             && let Some(current_bundle) = &mut self.current_bundle
         {
-            let deferred = bun_ptr::RefPtr::new(DeferredScriptRequest {
-                ref_count: ::core::cell::Cell::new(1),
-                route_bundle_index: bundle_index,
+            let deferred = DeferredScriptRequest::new(
+                bundle_index,
                 generation,
-                response: ::core::cell::Cell::new(Some(ResponseAndMethod {
+                ResponseAndMethod {
                     // SAFETY: `resp` is open, as no script has run since the caller received it. The abort handler
                     // clears `response`, and its only reader, `finalize_bundle_cleanup`, responds immediately.
                     response: unsafe { uws::StoredResponse::new(resp) },
                     method,
-                })),
-            });
+                },
+            );
             resp.on_aborted(
                 |deferred: *mut DeferredScriptRequest, _| {
                     // SAFETY: `script_requests` keeps `deferred` alive until the response removes this handler.

@@ -22,7 +22,7 @@ use crate::{
     JSArray, JSAtomString, JSGlobalObject, JSObject, JSString, JSValue, JsClass, JsRef, JsResult,
     WrapperGuard,
 };
-use bun_ptr::RefPtr;
+use bun_ptr::{RefCount, RefPtr};
 
 // This example should be kept in sync with bindgen's documentation
 pub(crate) fn add<'a>(heap: &JsHeap<'a>, a: i32, b: i32) -> bindgen::Result<'a, i32> {
@@ -560,9 +560,9 @@ thread_local! {
 }
 
 /// `TestRefCounted`, declared in `bindgen_test.bind.ts`.
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub(crate) struct TestRefCounted {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     value: Cell<i32>,
     finalized: Cell<bool>,
     pub(crate) this_value: JsRef,
@@ -582,7 +582,7 @@ impl TestRefCounted {
     pub(crate) fn constructor(value: i32) -> RefPtr<Self> {
         REF_COUNTED_ALIVE.fetch_add(1, Ordering::SeqCst);
         RefPtr::new(TestRefCounted {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             value: Cell::new(value),
             finalized: Cell::new(false),
             this_value: JsRef::empty(),
@@ -712,9 +712,9 @@ impl TestNote {
     }
 }
 
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub(crate) struct TestRefCountedNote {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     size: usize,
 }
 
@@ -728,7 +728,7 @@ impl TestRefCountedNote {
         if text.is_undefined() {
             return Err(heap.type_error(format_args!("text is required")));
         }
-        let ref_count = Cell::new(1);
+        let ref_count = RefCount::init();
         let this_value = structure.create(heap, RefPtr::new(Self { ref_count, size }));
         // SAFETY: storing a value runs no JavaScript.
         let global = unsafe { heap.global() };
@@ -845,9 +845,9 @@ impl TestCallable {
     }
 }
 
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub(crate) struct TestNonFinal {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     value: i32,
 }
 
@@ -859,7 +859,7 @@ pub(crate) trait TestNonFinalExt {
 
 impl TestNonFinalExt for TestNonFinal {
     fn constructor(value: i32) -> RefPtr<Self> {
-        let ref_count = Cell::new(1);
+        let ref_count = RefCount::init();
         RefPtr::new(Self { ref_count, value })
     }
 
@@ -868,7 +868,7 @@ impl TestNonFinalExt for TestNonFinal {
     }
 
     fn doubled<'a>(heap: &JsHeap<'a>, value: i32) -> JsLocal<'a> {
-        let ref_count = Cell::new(1);
+        let ref_count = RefCount::init();
         // SAFETY: making the object runs no JavaScript.
         JsLocal::new(
             heap,
@@ -1176,20 +1176,22 @@ pub(crate) fn read_promise_ptr(context: *mut AtomicI32) -> i32 {
 
 pub(crate) fn make_native_promise_context(cx: &mut JsScope<'_>) -> JSValue {
     unsafe extern "C" {
-        safe fn Bun__NativePromiseContext__create(
+        fn Bun__NativePromiseContext__create(
             global: &JSGlobalObject,
             ctx: *mut core::ffi::c_void,
             tag: u8,
             held: JSValue,
         ) -> JSValue;
     }
-    // Only the destructor of a cell that still has its pointer reads the tag, and the test takes the pointer.
-    Bun__NativePromiseContext__create(
-        cx.global(),
-        TestRefCounted::constructor(42).into_raw().cast(),
-        0,
-        JSValue::ZERO,
-    )
+    // SAFETY: only the destructor of a cell that still has its pointer reads the tag, and the test takes the pointer.
+    unsafe {
+        Bun__NativePromiseContext__create(
+            cx.global(),
+            TestRefCounted::constructor(42).into_raw().cast(),
+            0,
+            JSValue::ZERO,
+        )
+    }
 }
 
 pub(crate) fn read_native_promise_context(context: Option<RefPtr<TestRefCounted>>) -> Option<i32> {

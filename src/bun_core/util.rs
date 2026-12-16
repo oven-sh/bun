@@ -1585,8 +1585,7 @@ impl<T> RacyCell<T> {
 // ─── ThreadLock (from bun_safety) ─────────────────────────────────────────
 // Debug-only re-entrancy guard. Release builds compile to a ZST.
 //
-// `locked_at` is `Cell` so `lock()`/`lock_or_assert()` can take `&self`
-// (callers like `RefCount::assert_single_threaded` only have `&self`). The
+// `locked_at` is `Cell` so `lock()` can take `&self`. The
 // whole point of ThreadLock is asserting single-threaded access, so the
 // unsynchronized write to `locked_at` is fine — if two
 // threads race here, the `owning_thread.swap` panic fires first.
@@ -1618,11 +1617,6 @@ impl ThreadLock {
         s.lock();
         s
     }
-    /// Same as [`Self::init_locked`]; kept under the legacy name.
-    #[inline]
-    pub fn init_locked_if_non_comptime() -> Self {
-        Self::init_locked()
-    }
     /// RAII spelling of `lock()` + `defer unlock()`. Returns a guard that
     /// `unlock()`s on `Drop`. The guard stores a raw pointer (not a borrow)
     /// so the caller's surrounding `&mut self` on the owning struct stays
@@ -1632,21 +1626,6 @@ impl ThreadLock {
     pub fn guard(&self) -> ThreadLockGuard {
         self.lock();
         ThreadLockGuard(core::ptr::from_ref::<Self>(self))
-    }
-    /// Acquire if unlocked, else assert this thread holds it.
-    #[inline]
-    pub fn lock_or_assert(&self) {
-        #[cfg(debug_assertions)]
-        {
-            let held = self
-                .owning_thread
-                .load(core::sync::atomic::Ordering::Acquire);
-            if held == INVALID_THREAD_ID {
-                self.lock();
-            } else {
-                self.assert_locked();
-            }
-        }
     }
     #[inline]
     pub fn lock(&self) {

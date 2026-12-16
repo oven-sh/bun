@@ -282,9 +282,9 @@ pub(crate) struct NewServer<const SSL: bool> {
     /// The context of the script that started the server: what a request makes before its
     /// handler runs (its `AbortSignal`) belongs to it.
     pub(crate) context: core::cell::Cell<jsc::ContextId>,
-    pub(crate) request_pool: bun_ptr::BackRef<RequestPool<SSL, false>>,
+    request_pool: bun_ptr::BackRef<RequestPool<SSL, false>>,
     /// Null until `listen()` creates an HTTP/2 or HTTP/3 app.
-    pub(crate) mux_request_pool: core::cell::Cell<*const RequestPool<SSL, true>>,
+    mux_request_pool: core::cell::Cell<*const RequestPool<SSL, true>>,
     /// Authoritative GC root for the `server.stop()` promise. Lazily filled by
     /// `get_all_closed_promise`; read in `apply_phase` (which can run
     /// after the wrapper is collected, so a wrapper-traced slot would not
@@ -435,20 +435,19 @@ impl DispatchedRequest<'_> {
     /// the JS handler until the bundle is actually ready.
     fn save<const SSL: bool>(
         self,
-        dispatch: &request_context::Dispatch<SSL, false>,
+        dispatch: &request_context::DispatchGuard<SSL, false>,
         global: &jsc::JSGlobalObject,
         req: &uws_sys::Request,
         resp: uws::AnyResponse,
-    ) -> SavedRequest {
-        let ctx = AnyRequestContext::init(&raw const **dispatch);
+    ) -> Option<SavedRequest> {
         // Before `to_async`, which releases the context of a request that is already aborted.
-        let ctx = AnyRequestContextRef::new(ctx);
+        let ctx = dispatch.try_ref_guard()?.into();
         // By saving a request, all information from `req` must be
         // copied since the provided uws.Request will be re-used for
         // future requests (stack allocated).
         dispatch.to_async(Some(req), &self);
 
-        SavedRequest {
+        Some(SavedRequest {
             js_request: jsc::Strong::create(self.to_js(), global),
             request: bun_ptr::BackRef::new(&self),
             ctx,
@@ -456,7 +455,7 @@ impl DispatchedRequest<'_> {
             // drops it through `deferred_request` when the response aborts or ends. Code that removes it from the
             // list uses the response only within the same tick.
             response: unsafe { uws::StoredResponse::new(resp) },
-        }
+        })
     }
 }
 
@@ -662,11 +661,8 @@ impl<const SSL: bool> NewServer<SSL> {
                     jsc::WrapperGuard::from_parts(data.js_request.get(), data.request.into())
                 }),
                 // SAFETY: `data.ctx` holds a ref.
-                request_context::Dispatch::new(unsafe {
-                    &*data
-                        .ctx
-                        .get::<ServerRequestContext<SSL, false>>()
-                        .expect("ctx tag mismatch")
+                request_context::DispatchGuard::new(unsafe {
+                    &*data.ctx.get::<SSL, false>().expect("ctx tag mismatch")
                 }),
             ),
         };
@@ -2326,11 +2322,13 @@ impl<const SSL: bool> NewServer<SSL> {
         self.terminated.get()
     }
     /// Returns `ctx` to the pool `prepare_js_request_context` took it from.
-    pub(crate) fn release_request_context<const MUX: bool>(
+    ///
+    /// SAFETY: `ctx` came from that pool, and is not used again.
+    unsafe fn release_request_context<const MUX: bool>(
         &self,
         ctx: *mut ServerRequestContext<SSL, MUX>,
     ) {
-        // SAFETY: the pool is the VM's and outlives the server, and `ctx` is one of its slots.
+        // SAFETY: the pool is the VM's and outlives the server; fn contract.
         unsafe { (*self.request_pool_for::<MUX>()).put(ctx) };
     }
 }
@@ -2607,7 +2605,7 @@ impl AnyServer {
         any_server_dispatch!(self, |s| {
             let (request, ctx) =
                 s.prepare_js_request_context::<false>(req.into(), resp, method, None)?;
-            Some(DispatchedRequest(request.wrap_for_bake(global)).save(&ctx, global, req, resp))
+            DispatchedRequest(request.wrap_for_bake(global)).save(&ctx, global, req, resp)
         })
     }
 

@@ -16,7 +16,7 @@ use bun_jsc::{
     JsCell, JsResult,
 };
 use bun_paths::Path;
-use bun_ptr::RefPtr;
+use bun_ptr::{RefCount, RefPtr};
 use bun_removable_features::removable_body_behind_value;
 use bun_resolver::fs::FileSystem;
 use bun_sys::{self as sys, Fd};
@@ -188,9 +188,9 @@ impl OsJobs {
 }
 
 /// `OsJobs` holds it until `finish`.
-#[derive(bun_ptr::CellRefCounted)]
+#[derive(bun_ptr::RefCounted)]
 pub(crate) struct OsJob {
-    ref_count: Cell<u32>,
+    ref_count: RefCount<Self>,
     promise: Cell<JSPromiseStrong>,
     global: GlobalRef,
     _keep_alive: JsKeepAlive,
@@ -205,7 +205,7 @@ pub(crate) struct OsJob {
 
 bun_spawn::link_impl_ProcessExit! {
     Cron for OsJob => |this| {
-        // SAFETY: a live job installed the handler, and its handle detaches it.
+        // SAFETY: `OsJobs` owns a ref while the job waits for a child. Dropping the job detaches the handler.
         on_process_exit(status, _rusage) => removable_body_behind_value!(Cron, {
             RefPtr::init_ref(this).on_process_exit(status)
         }),
@@ -217,7 +217,7 @@ impl OsJob {
         let promise = JSPromiseStrong::init(global);
         let promise_value = promise.value();
         let job = RefPtr::new(OsJob {
-            ref_count: Cell::new(1),
+            ref_count: RefCount::init(),
             promise: Cell::new(promise),
             global: GlobalRef::from(global),
             _keep_alive: JsKeepAlive::active(),

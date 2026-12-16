@@ -3071,7 +3071,7 @@ describe("classes", () => {
   describe.each(["TestNote", "TestRefCountedNote"])("%s", name => {
     const Note = (bindgen as any)[name];
     // Cell header, one internal field, then the struct or the pointer to it, in 16-byte steps.
-    const ownSize = name === "TestNote" ? 48 : 48 + 16;
+    const ownSize = name === "TestNote" ? 48 : 48 + 24;
 
     it("passStructure: the constructor creates the object and sets an internal field", () => {
       const text = {};
@@ -3675,7 +3675,7 @@ describe("classes", () => {
 
     it("the size of the object includes the struct", () => {
       // The cell, then size_of::<TestRefCounted>().
-      expect(estimateShallowMemoryUsageOf(new TestRefCounted(1))).toBe(48 + 32);
+      expect(estimateShallowMemoryUsageOf(new TestRefCounted(1))).toBe(48 + 40);
     });
   });
 });

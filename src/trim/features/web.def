@@ -55,7 +55,7 @@ feature FetchHttp3 "HTTP/3 in fetch"
   cxx-function lsqpack_ ^lsqpack_
   cxx-function us_quic_ ^us_quic_
   cxx-function h3_client ^<?bun_http::h3_client::
-  cxx-function h3_client ^core::ptr::drop_glue::<bun_ptr::ref_count::RefPtr<bun_http::h3_client::
+  cxx-function h3_client ^(core::ptr::drop_glue::)?<([\w:]+(RefPtr|RefCount|Box)<)?bun_http::h3_client::\w+::ClientSession>
   cxx-function __bun_dns_register_quic __bun_dns_register_quic
 
 feature Url "URL and URLSearchParams"

@@ -137,8 +137,8 @@ reentry-points = [
     "!bun_http::**", "!bun_event_loop::MiniEventLoop::**",
     # These share a `dyn` field or a dispatch table with callers that do run script.
     "!bun_format::**", "!bun_install::git_runner::**", "!Region::work_off", "!TemplateDisplay::fmt",
-    # The last release can come from a finalizer, so a destructor must not run script.
-    "!RefCount::deref*", "!ThreadSafeRefCount::deref*", "!CellRefCounted::deref*",
+    # The last release can come from a finalizer, so these must not run script.
+    "!RefCounted::destroy_box", "!H2FrameParser::destroy", "!ThreadSafeRefCount::deref*",
     # A task is released unrun only once its VM has stopped running script.
     "!EventLoop::release_task_unrun",
     # It makes the renderer that it runs.

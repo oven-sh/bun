@@ -5822,7 +5822,7 @@ fn primary_side_effects(
     found_by: Option<&PackageJSON>,
     found_at: &[u8],
 ) -> SideEffects {
-    use crate::package_json::SideEffects::{Listed, Unspecified};
+    use crate::package_json::SideEffects::Listed;
     const KEPT: SideEffects = SideEffects::HasSideEffects;
 
     let said = found_by.and_then(|pkg| pkg.side_effects_of(found_at));
@@ -5840,9 +5840,8 @@ fn primary_side_effects(
         .take_while(|dir| !dir.is_node_modules())
         .find_map(|dir| {
             let pkg = dir.package_json?;
-            // A copy in "dist" may have only the name of its package, or a list that names nothing from there.
+            // A copy in "dist" may have a list that names nothing from there.
             match (&pkg.side_effects, dir.enclosing_package_json) {
-                (Unspecified, _) if found_by.is_some_and(|it| it.name == pkg.name) => None,
                 (Listed { .. }, Some(named))
                     if pkg.name.is_empty()
                         && matches!(named.side_effects, Listed { .. })

@@ -918,7 +918,7 @@ describe("bundler", () => {
       "FolderOnlyHasTheName",
       "node_modules/pkg",
       { ".": { name: "pkg", sideEffects: ["./a.js"] }, lib: { name: "pkg", type: "module" } },
-      "a.js",
+      "a.js lib/a.js lib/b.css.js lib/[id].js",
     ],
     [
       "VendoredFiles",

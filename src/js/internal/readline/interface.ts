@@ -806,7 +806,8 @@ class Interface extends (InterfaceConstructor as unknown as new (
     const string = StringPrototypeSlice(this.line, 0, this.cursor);
     let value: CompleterResult;
     try {
-      value = await (USES_THREADS ? require("internal/threads").here((this.completer as (line: string) => CompleterResult | Promise<CompleterResult>)(string)) : (this.completer as (line: string) => CompleterResult | Promise<CompleterResult>)(string));
+      const result = (this.completer as (line: string) => CompleterResult | Promise<CompleterResult>)(string);
+      value = await (USES_THREADS ? require("internal/threads").here(result) : result);
     } catch (err) {
       this[kWriteToOutput](`Tab completion error: ${nodeInspect.inspect(err)}`);
       return;
@@ -1580,7 +1581,7 @@ class Interface extends (InterfaceConstructor as unknown as new (
         default:
           if (typeof s === "string" && s) {
             const lineEnding = USES_THREADS ? new RegExp(sharedLineEnding) : sharedLineEnding;
-    // Erase state of previous searches.
+            // Erase state of previous searches.
             lineEnding.lastIndex = 0;
             let nextMatch: RegExpExecArray | null;
             // Keep track of the end of the last match.

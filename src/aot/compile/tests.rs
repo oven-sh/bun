@@ -411,7 +411,9 @@ fn a_store_to_a_name_of_the_runner_costs_no_test_file() {
         assert!(!is_lost(name, stores), "{name}");
     }
     let own = "const own = 1;\nfunction never() { own = 2; }\ntest('a', () => {});\n";
-    assert!(is_lost("a.test.cjs", own));
+    assert!(!is_lost("a.test.cjs", own));
+    let property = "// @ts-nocheck\nnamespace N { export const a = 1; a = 2; }\n";
+    assert!(is_lost("a.test.ts", property));
 }
 
 #[test]
@@ -1270,7 +1272,7 @@ fn file_that_exports_the_object_of_a_module_under_a_name_is_evaluated() {
 fn import_of_uncompiled_code_lets_code_load_at_run_time() {
     let can_load_code = |source: &str| {
         with_loaded_build(&[("a.js", source)], &default_settings(), |_, loaded| {
-            loaded.can_load_code_at_run_time
+            loaded.can_load_code_at_run_time()
         })
     };
     assert!(can_load_code("import \"https://example.com/a.js\";\n"));

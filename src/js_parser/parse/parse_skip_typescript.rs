@@ -219,14 +219,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if self.try_skip_type_script_arrow_args_with_backtracking()? {
             self.skip_typescript_return_type()?;
-            if GET_METADATA {
-                *result.expect("infallible: GET_METADATA implies Some") = Metadata::MFunction;
+            if GET_METADATA && let Some(result) = result {
+                *result = Metadata::MFunction;
             }
         } else {
             self.lexer.expect(T::TOpenParen)?;
-            if GET_METADATA {
-                *result.expect("infallible: GET_METADATA implies Some") =
-                    self.skip_type_script_type_with_metadata(Level::Lowest)?;
+            if GET_METADATA && let Some(result) = result {
+                *result = self.skip_type_script_type_with_metadata(Level::Lowest)?;
             } else {
                 self.skip_type_script_type(Level::Lowest)?;
             }
@@ -257,50 +256,38 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             match self.lexer.token {
                 T::TNumericLiteral => {
                     self.lexer.next()?;
-                    if GET_METADATA {
-                        **result
-                            .as_mut()
-                            .expect("infallible: GET_METADATA implies Some") = Metadata::MNumber;
+                    if GET_METADATA && let Some(result) = &mut result {
+                        **result = Metadata::MNumber;
                     }
                 }
                 T::TBigIntegerLiteral => {
                     self.lexer.next()?;
-                    if GET_METADATA {
-                        **result
-                            .as_mut()
-                            .expect("infallible: GET_METADATA implies Some") = Metadata::MBigint;
+                    if GET_METADATA && let Some(result) = &mut result {
+                        **result = Metadata::MBigint;
                     }
                 }
                 T::TStringLiteral | T::TNoSubstitutionTemplateLiteral => {
                     self.lexer.next()?;
-                    if GET_METADATA {
-                        **result
-                            .as_mut()
-                            .expect("infallible: GET_METADATA implies Some") = Metadata::MString;
+                    if GET_METADATA && let Some(result) = &mut result {
+                        **result = Metadata::MString;
                     }
                 }
                 T::TTrue | T::TFalse => {
                     self.lexer.next()?;
-                    if GET_METADATA {
-                        **result
-                            .as_mut()
-                            .expect("infallible: GET_METADATA implies Some") = Metadata::MBoolean;
+                    if GET_METADATA && let Some(result) = &mut result {
+                        **result = Metadata::MBoolean;
                     }
                 }
                 T::TNull => {
                     self.lexer.next()?;
-                    if GET_METADATA {
-                        **result
-                            .as_mut()
-                            .expect("infallible: GET_METADATA implies Some") = Metadata::MNull;
+                    if GET_METADATA && let Some(result) = &mut result {
+                        **result = Metadata::MNull;
                     }
                 }
                 T::TVoid => {
                     self.lexer.next()?;
-                    if GET_METADATA {
-                        **result
-                            .as_mut()
-                            .expect("infallible: GET_METADATA implies Some") = Metadata::MVoid;
+                    if GET_METADATA && let Some(result) = &mut result {
+                        **result = Metadata::MVoid;
                     }
                 }
                 T::TConst => {
@@ -326,10 +313,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         return Ok(());
                     }
 
-                    if GET_METADATA {
-                        **result
-                            .as_mut()
-                            .expect("infallible: GET_METADATA implies Some") = Metadata::MObject;
+                    if GET_METADATA && let Some(result) = &mut result {
+                        **result = Metadata::MObject;
                     }
                 }
                 T::TMinus => {
@@ -339,19 +324,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     if self.lexer.token == T::TBigIntegerLiteral {
                         self.lexer.next()?;
-                        if GET_METADATA {
-                            **result
-                                .as_mut()
-                                .expect("infallible: GET_METADATA implies Some") =
-                                Metadata::MBigint;
+                        if GET_METADATA && let Some(result) = &mut result {
+                            **result = Metadata::MBigint;
                         }
                     } else {
                         self.lexer.expect(T::TNumericLiteral)?;
-                        if GET_METADATA {
-                            **result
-                                .as_mut()
-                                .expect("infallible: GET_METADATA implies Some") =
-                                Metadata::MNumber;
+                        if GET_METADATA && let Some(result) = &mut result {
+                            **result = Metadata::MNumber;
                         }
                     }
                 }
@@ -447,11 +426,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 self.skip_type_script_type(Level::Prefix)?;
                             }
 
-                            if GET_METADATA {
-                                **result
-                                    .as_mut()
-                                    .expect("infallible: GET_METADATA implies Some") =
-                                    Metadata::MObject;
+                            if GET_METADATA && let Some(result) = &mut result {
+                                **result = Metadata::MObject;
                             }
 
                             break;
@@ -469,11 +445,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             }
 
                             // assume array or tuple literal
-                            if GET_METADATA {
-                                **result
-                                    .as_mut()
-                                    .expect("infallible: GET_METADATA implies Some") =
-                                    Metadata::MArray;
+                            if GET_METADATA && let Some(result) = &mut result {
+                                **result = Metadata::MArray;
                             }
 
                             break;
@@ -536,107 +509,78 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         TsIdentKind::PrimitiveAny => {
                             self.lexer.next()?;
                             check_type_parameters = false;
-                            if GET_METADATA {
-                                **result
-                                    .as_mut()
-                                    .expect("infallible: GET_METADATA implies Some") =
-                                    Metadata::MAny;
+                            if GET_METADATA && let Some(result) = &mut result {
+                                **result = Metadata::MAny;
                             }
                         }
                         TsIdentKind::PrimitiveNever => {
                             self.lexer.next()?;
                             check_type_parameters = false;
-                            if GET_METADATA {
-                                **result
-                                    .as_mut()
-                                    .expect("infallible: GET_METADATA implies Some") =
-                                    Metadata::MNever;
+                            if GET_METADATA && let Some(result) = &mut result {
+                                **result = Metadata::MNever;
                             }
                         }
                         TsIdentKind::PrimitiveUnknown => {
                             self.lexer.next()?;
                             check_type_parameters = false;
-                            if GET_METADATA {
-                                **result
-                                    .as_mut()
-                                    .expect("infallible: GET_METADATA implies Some") =
-                                    Metadata::MUnknown;
+                            if GET_METADATA && let Some(result) = &mut result {
+                                **result = Metadata::MUnknown;
                             }
                         }
                         TsIdentKind::PrimitiveUndefined => {
                             self.lexer.next()?;
                             check_type_parameters = false;
-                            if GET_METADATA {
-                                **result
-                                    .as_mut()
-                                    .expect("infallible: GET_METADATA implies Some") =
-                                    Metadata::MUndefined;
+                            if GET_METADATA && let Some(result) = &mut result {
+                                **result = Metadata::MUndefined;
                             }
                         }
                         TsIdentKind::PrimitiveObject => {
                             self.lexer.next()?;
                             check_type_parameters = false;
-                            if GET_METADATA {
-                                **result
-                                    .as_mut()
-                                    .expect("infallible: GET_METADATA implies Some") =
-                                    Metadata::MObject;
+                            if GET_METADATA && let Some(result) = &mut result {
+                                **result = Metadata::MObject;
                             }
                         }
                         TsIdentKind::PrimitiveNumber => {
                             self.lexer.next()?;
                             check_type_parameters = false;
-                            if GET_METADATA {
-                                **result
-                                    .as_mut()
-                                    .expect("infallible: GET_METADATA implies Some") =
-                                    Metadata::MNumber;
+                            if GET_METADATA && let Some(result) = &mut result {
+                                **result = Metadata::MNumber;
                             }
                         }
                         TsIdentKind::PrimitiveString => {
                             self.lexer.next()?;
                             check_type_parameters = false;
-                            if GET_METADATA {
-                                **result
-                                    .as_mut()
-                                    .expect("infallible: GET_METADATA implies Some") =
-                                    Metadata::MString;
+                            if GET_METADATA && let Some(result) = &mut result {
+                                **result = Metadata::MString;
                             }
                         }
                         TsIdentKind::PrimitiveBoolean => {
                             self.lexer.next()?;
                             check_type_parameters = false;
-                            if GET_METADATA {
-                                **result
-                                    .as_mut()
-                                    .expect("infallible: GET_METADATA implies Some") =
-                                    Metadata::MBoolean;
+                            if GET_METADATA && let Some(result) = &mut result {
+                                **result = Metadata::MBoolean;
                             }
                         }
                         TsIdentKind::PrimitiveBigint => {
                             self.lexer.next()?;
                             check_type_parameters = false;
-                            if GET_METADATA {
-                                **result
-                                    .as_mut()
-                                    .expect("infallible: GET_METADATA implies Some") =
-                                    Metadata::MBigint;
+                            if GET_METADATA && let Some(result) = &mut result {
+                                **result = Metadata::MBigint;
                             }
                         }
                         TsIdentKind::PrimitiveSymbol => {
                             self.lexer.next()?;
                             check_type_parameters = false;
-                            if GET_METADATA {
-                                **result
-                                    .as_mut()
-                                    .expect("infallible: GET_METADATA implies Some") =
-                                    Metadata::MSymbol;
+                            if GET_METADATA && let Some(result) = &mut result {
+                                **result = Metadata::MSymbol;
                             }
                         }
                         TsIdentKind::Normal => {
                             if GET_METADATA {
                                 let ident = self.lexer.identifier;
-                                let find_result = self.find_symbol(bun_ast::Loc::EMPTY, ident)?;
+                                let find_result = self.find_symbol(bun_ast::Loc::EMPTY, ident);
+                                self.note_metadata_use(find_result.r#ref);
                                 **result
                                     .as_mut()
                                     .expect("infallible: GET_METADATA implies Some") =
@@ -672,10 +616,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
 
                     // always `Object`
-                    if GET_METADATA {
-                        **result
-                            .as_mut()
-                            .expect("infallible: GET_METADATA implies Some") = Metadata::MObject;
+                    if GET_METADATA && let Some(result) = &mut result {
+                        **result = Metadata::MObject;
                     }
 
                     if self.lexer.token == T::TImport {
@@ -712,10 +654,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // "[first: number, second: string]"
                     self.lexer.next()?;
 
-                    if GET_METADATA {
-                        **result
-                            .as_mut()
-                            .expect("infallible: GET_METADATA implies Some") = Metadata::MArray;
+                    if GET_METADATA && let Some(result) = &mut result {
+                        **result = Metadata::MArray;
                     }
 
                     while self.lexer.token != T::TCloseBracket {
@@ -743,10 +683,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 T::TOpenBrace => {
                     self.skip_type_script_object_type()?;
-                    if GET_METADATA {
-                        **result
-                            .as_mut()
-                            .expect("infallible: GET_METADATA implies Some") = Metadata::MObject;
+                    if GET_METADATA && let Some(result) = &mut result {
+                        **result = Metadata::MObject;
                     }
                 }
                 T::TTemplateHead => {
@@ -761,10 +699,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             break;
                         }
                     }
-                    if GET_METADATA {
-                        **result
-                            .as_mut()
-                            .expect("infallible: GET_METADATA implies Some") = Metadata::MString;
+                    if GET_METADATA && let Some(result) = &mut result {
+                        **result = Metadata::MString;
                     }
                 }
 
@@ -800,17 +736,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     self.lexer.next()?;
 
-                    if GET_METADATA {
-                        let mut left = **result
-                            .as_mut()
-                            .expect("infallible: GET_METADATA implies Some");
+                    if GET_METADATA && let Some(result) = &mut result {
+                        let mut left = **result;
                         if let Some(final_) =
                             Metadata::finish_union(&mut left, |r| self.load_name_from_ref(r))
                         {
                             // finish skipping the rest of the type without collecting type metadata.
-                            **result
-                                .as_mut()
-                                .expect("infallible: GET_METADATA implies Some") = final_;
+                            **result = final_;
                             self.skip_type_script_type_with_opts::<false>(
                                 Level::BitwiseOr,
                                 opts,
@@ -820,14 +752,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             self.skip_type_script_type_with_opts::<GET_METADATA>(
                                 Level::BitwiseOr,
                                 opts,
-                                result.as_deref_mut(),
+                                Some(result),
                             )?;
-                            Metadata::merge_union(
-                                result
-                                    .as_deref_mut()
-                                    .expect("infallible: GET_METADATA implies Some"),
-                                left,
-                            );
+                            Metadata::merge_union(result, left);
                         }
                     } else {
                         self.skip_type_script_type_with_opts::<false>(
@@ -844,17 +771,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     self.lexer.next()?;
 
-                    if GET_METADATA {
-                        let mut left = **result
-                            .as_mut()
-                            .expect("infallible: GET_METADATA implies Some");
+                    if GET_METADATA && let Some(result) = &mut result {
+                        let mut left = **result;
                         if let Some(final_) =
                             Metadata::finish_intersection(&mut left, |r| self.load_name_from_ref(r))
                         {
                             // finish skipping the rest of the type without collecting type metadata.
-                            **result
-                                .as_mut()
-                                .expect("infallible: GET_METADATA implies Some") = final_;
+                            **result = final_;
                             self.skip_type_script_type_with_opts::<false>(
                                 Level::BitwiseAnd,
                                 opts,
@@ -864,14 +787,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             self.skip_type_script_type_with_opts::<GET_METADATA>(
                                 Level::BitwiseAnd,
                                 opts,
-                                result.as_deref_mut(),
+                                Some(result),
                             )?;
-                            Metadata::merge_intersection(
-                                result
-                                    .as_deref_mut()
-                                    .expect("infallible: GET_METADATA implies Some"),
-                                left,
-                            );
+                            Metadata::merge_intersection(result, left);
                         }
                     } else {
                         self.skip_type_script_type_with_opts::<false>(
@@ -910,8 +828,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
 
                         if GET_METADATA && !names.is_empty() {
-                            let ident = self.lexer.identifier;
-                            names.push(self.find_symbol(bun_ast::Loc::EMPTY, ident)?.r#ref);
+                            names.push(self.store_name_in_ref(self.lexer.identifier));
                         }
 
                         self.lexer.next()?;
@@ -933,10 +850,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
 
                         if self.lexer.token != T::TDot {
-                            **result
-                                .as_mut()
-                                .expect("infallible: GET_METADATA implies Some") =
-                                Metadata::MDot(names.into());
+                            if let Some(result) = &mut result {
+                                **result = Metadata::MDot(names.into());
+                            }
                             break;
                         }
                     }
@@ -954,10 +870,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                     self.lexer.expect(T::TCloseBracket)?;
 
-                    if GET_METADATA {
-                        let r = result
-                            .as_deref_mut()
-                            .expect("infallible: GET_METADATA implies Some");
+                    if GET_METADATA && let Some(r) = result.as_deref_mut() {
                         if matches!(*r, Metadata::MNone) {
                             *r = Metadata::MArray;
                         } else {
@@ -992,7 +905,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         extends_type.as_mut(),
                     )?;
 
-                    if GET_METADATA {
+                    if GET_METADATA && let Some(result) = &mut result {
                         // intersection
                         self.lexer.expect(T::TQuestion)?;
                         let mut left = self.skip_type_script_type_with_metadata(Level::Lowest)?;
@@ -1000,22 +913,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         if let Some(final_) =
                             Metadata::finish_intersection(&mut left, |r| self.load_name_from_ref(r))
                         {
-                            **result
-                                .as_mut()
-                                .expect("infallible: GET_METADATA implies Some") = final_;
+                            **result = final_;
                             self.skip_type_script_type(Level::Lowest)?;
                         } else {
                             self.skip_type_script_type_with_opts::<GET_METADATA>(
                                 Level::BitwiseAnd,
                                 SkipTypeOptionsBitset::empty(),
-                                result.as_deref_mut(),
+                                Some(result),
                             )?;
-                            Metadata::merge_intersection(
-                                result
-                                    .as_deref_mut()
-                                    .expect("infallible: GET_METADATA implies Some"),
-                                left,
-                            );
+                            Metadata::merge_intersection(result, left);
                         }
                     } else {
                         self.lexer.expect(T::TQuestion)?;
@@ -1221,21 +1127,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 if self.lexer.is_contextual_keyword(b"out") {
                     let r = self.lexer.range();
-                    if invalid_modifier_range.len == 0
-                        && !flags.contains(TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS)
-                    {
-                        // Valid:
-                        //   "type Foo<out T> = T"
-                        // Invalid:
-                        //   "type Foo<out out T> = T"
-                        //   "type Foo<in out T> = T"
-                        invalid_modifier_range = r;
-                    }
-
                     self.lexer.next()?;
+                    // Otherwise "out" is the name of the type parameter.
+                    let is_modifier =
+                        matches!(self.lexer.token, T::TIn | T::TConst | T::TIdentifier);
                     if invalid_modifier_range.len == 0
-                        && has_out
-                        && (self.lexer.token == T::TIn || self.lexer.token == T::TIdentifier)
+                        && is_modifier
+                        && (has_out
+                            || !flags
+                                .contains(TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS))
                     {
                         // Valid:
                         //   "type Foo<out T> = T"
@@ -1243,9 +1143,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         //   "type Foo<out out, T> = T"
                         //   "type Foo<out out = T> = T"
                         //   "type Foo<out out extends T> = T"
+                        //   "function foo<out>() {}"
                         // Invalid:
                         //   "type Foo<out out in T> = T"
                         //   "type Foo<out out T> = T"
+                        //   "function foo<out T>() {}"
                         invalid_modifier_range = r;
                     }
                     has_out = true;
@@ -1345,7 +1247,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.lexer.expect(T::TIdentifier)?;
 
         if opts.scope.is_module() {
-            self.local_type_names.put(name, true)?;
+            self.local_type_names.put(name, true);
         }
 
         let _ = self.skip_type_script_type_parameters(
@@ -1367,7 +1269,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.lexer.expect(T::TIdentifier)?;
 
         if opts.scope.is_module() {
-            self.local_type_names.put(name, true)?;
+            self.local_type_names.put(name, true);
         }
 
         let _ = self.skip_type_script_type_parameters(
@@ -1461,6 +1363,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Backtracking goes through a POD `LexerSnapshot` + `restore()`.
         let old_lexer = self.lexer.snapshot();
         let old_log_disabled = self.lexer.is_log_disabled;
+        let old_log = self.log_position();
         self.lexer.is_log_disabled = true;
         let mut backtrack = false;
         let mut exhausted = None;
@@ -1476,6 +1379,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if backtrack {
             self.lexer.restore(&old_lexer);
+            // The parser's own errors are logged also while the lexer's are not.
+            if exhausted.is_none() {
+                self.restore_log(old_log);
+            }
         }
         self.lexer.is_log_disabled = old_log_disabled;
         if let Some(err) = exhausted {
@@ -1493,6 +1400,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.mark_type_script_only();
         let old_lexer = self.lexer.snapshot();
         let old_log_disabled = self.lexer.is_log_disabled;
+        let old_log = self.log_position();
         self.lexer.is_log_disabled = true;
         let mut backtrack = false;
         let mut exhausted = None;
@@ -1509,6 +1417,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if backtrack {
             self.lexer.restore(&old_lexer);
+            // The parser's own errors are logged also while the lexer's are not.
+            if exhausted.is_none() {
+                self.restore_log(old_log);
+            }
         }
         self.lexer.is_log_disabled = old_log_disabled;
         if let Some(err) = exhausted {
@@ -1605,8 +1517,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         arrow_data: &FnOrArrowDataParse,
     ) -> Result<bool, Error> {
         self.mark_type_script_only();
-        debug_assert!(self.lexer.start <= (u32::MAX >> 1) as usize);
-        let memo_key = self.lexer.start as u32;
+        let memo_key = self.lexer.start;
         if let Ok(i) = self
             .ts_conditional_arrow_attempts
             .binary_search_by_key(&memo_key, |&packed| packed >> 1)
@@ -1624,7 +1535,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let result: Result<(), Error> = (|| {
             self.lexer.expect(T::TColon)?;
             self.skip_typescript_return_type()?;
-            self.parse_arrow_body(&mut [], &mut data)?;
+            self.parse_arrow_body(&mut [], &mut data, true)?;
             // The ":" that pairs with the "?"
             self.lexer.expect(T::TColon)?;
             Ok(())
@@ -1646,7 +1557,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             .binary_search_by_key(&memo_key, |&packed| packed >> 1)
         {
             self.ts_conditional_arrow_attempts
-                .insert(insert_at, (memo_key << 1) | is_arrow_fn as u32);
+                .insert(insert_at, (memo_key << 1) | is_arrow_fn as usize);
         }
         Ok(is_arrow_fn)
     }
@@ -1690,12 +1601,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // which repeats the attempts nested inside it; without the memo that's
         // exponential for deeply nested `infer X extends` constraints inside
         // template literal types (found by fuzzing).
-        //
-        // Token offsets fit in 31 bits (`Loc` is an `i32`), so the offset and the
-        // flag bit pack into a `u32`.
-        debug_assert!(self.lexer.start <= (u32::MAX >> 1) as usize);
-        let memo_key = ((self.lexer.start as u32) << 1)
-            | flags.contains(SkipTypeOptions::DisallowConditionalTypes) as u32;
+        let memo_key = (self.lexer.start << 1)
+            | flags.contains(SkipTypeOptions::DisallowConditionalTypes) as usize;
         if self
             .ts_infer_constraint_backtracks
             .binary_search(&memo_key)

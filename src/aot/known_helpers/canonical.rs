@@ -102,6 +102,12 @@ enum Tag {
 
 const USUAL_BYTES: usize = 256;
 
+/// Those of `CanonicalInput::known` that begin with the first `compared` bytes.
+struct Candidates<'a> {
+    known: &'a [Box<[u8]>],
+    compared: usize,
+}
+
 struct Writer<'a, 's> {
     input: &'a CanonicalInput<'a, 's>,
     locals: SmallVec<[SymbolId; 8]>,
@@ -109,9 +115,7 @@ struct Writer<'a, 's> {
     found: CanonicalFunction,
     root: FnId,
     is_unsupported: bool,
-    /// Those of `CanonicalInput::known` that begin with the first `compared` bytes.
-    known: Option<&'a [Box<[u8]>]>,
-    compared: usize,
+    candidates: Option<Candidates<'a>>,
 }
 
 pub(super) fn canonical_function(
@@ -128,8 +132,7 @@ pub(super) fn canonical_function(
         },
         root: function,
         is_unsupported: false,
-        known: input.known,
-        compared: 0,
+        candidates: input.known.map(|known| Candidates { known, compared: 0 }),
     };
     writer.function(function);
     (!writer.is_unsupported).then_some(writer.found)
@@ -149,18 +152,18 @@ impl Writer<'_, '_> {
     }
 
     fn may_become_known(&mut self) -> bool {
-        let Some(known) = self.known else {
+        let Some(candidates) = &mut self.candidates else {
             return true;
         };
-        let written = &self.found.bytes[self.compared..];
+        let (known, from) = (candidates.known, candidates.compared);
+        let written = &self.found.bytes[from..];
         if written.is_empty() {
             return !known.is_empty();
         }
-        let from = self.compared;
         let start = known.partition_point(|it| &it[from..] < written);
         let count = known[start..].partition_point(|it| it[from..].starts_with(written));
-        self.known = Some(&known[start..start + count]);
-        self.compared = self.found.bytes.len();
+        candidates.known = &known[start..start + count];
+        candidates.compared = self.found.bytes.len();
         count != 0
     }
 
@@ -523,6 +526,35 @@ impl Writer<'_, '_> {
         )
     }
 
+    /// `"symbol" == kind` is `kind == "symbol"`: bundlers write either for the other.
+    fn is_constant_compared_from_the_left(&self, left: ExprId, right: ExprId) -> bool {
+        self.is_constant(left) && !self.is_constant(right)
+    }
+
+    fn is_constant(&self, expression: ExprId) -> bool {
+        let hir = self.input.file.hir;
+        let expression = hir.skip_type_assertions(expression);
+        match hir[expression].kind {
+            ExprKind::Null
+            | ExprKind::True
+            | ExprKind::False
+            | ExprKind::Number(_)
+            | ExprKind::String(_) => true,
+            ExprKind::Unary {
+                op: UnOp::Void | UnOp::Not | UnOp::Minus,
+                operand,
+            } => matches!(
+                hir[hir.skip_type_assertions(operand)].kind,
+                ExprKind::Number(_)
+            ),
+            ExprKind::Ident(name) => {
+                name == known::undefined
+                    && matches!(self.input.file.bound.binding(expression), Binding::Free)
+            }
+            _ => false,
+        }
+    }
+
     fn call(&mut self, code: u8, call: hir::CallId) {
         let call = self.input.file.hir[call];
         self.node(&[code, call.chain as u8], &[call.callee], &[]);
@@ -609,7 +641,15 @@ impl Writer<'_, '_> {
                     BinOp::NotEq if self.compares_type_name(left, right) => BinOp::NotEqEq,
                     _ => op,
                 };
-                self.node(&[19, op as u8], &[left, right], &[]);
+                let operands = match op {
+                    BinOp::EqEq | BinOp::NotEq | BinOp::EqEqEq | BinOp::NotEqEq
+                        if self.is_constant_compared_from_the_left(left, right) =>
+                    {
+                        [right, left]
+                    }
+                    _ => [left, right],
+                };
+                self.node(&[19, op as u8], &operands, &[]);
             }
             ExprKind::Assign { op, target, value } => {
                 self.node(

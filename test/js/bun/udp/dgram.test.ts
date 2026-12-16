@@ -827,9 +827,10 @@ test.skipIf(isWindows)("adopting a bound fd sets SO_REUSEADDR like uv_udp_open",
   wrap.close();
 });
 
-test("unconnected socket does not emit ICMP unreachable errors like Node", async () => {
-  const deadPort = await getDeadPort();
+// Datagrams to it get ICMP port unreachable. A port that was free a moment ago can go to the socket that sends them.
+const deadPort = 1;
 
+test("unconnected socket does not emit ICMP unreachable errors like Node", async () => {
   const source = createSocket("udp4");
   const errors: Error[] = [];
   source.on("error", err => errors.push(err));
@@ -961,16 +962,6 @@ test("handleDrain resumes after renewed backpressure and steps past a throwing e
   }
 });
 
-// Reserves an ephemeral UDP port and frees it, so datagrams sent there get
-// ICMP port-unreachable replies on loopback.
-async function getDeadPort() {
-  const target = createSocket("udp4");
-  await new Promise<void>(resolve => target.bind(0, "127.0.0.1", resolve));
-  const deadPort = target.address().port;
-  await new Promise<void>(resolve => target.close(resolve));
-  return deadPort;
-}
-
 // A connected socket's ICMP error must be *emitted*, not treated as fatal.
 // On the BSDs there is no error queue, so the kernel only delivers it via the
 // next recvmsg failing with so_error. On Linux an adopted descriptor has no
@@ -995,7 +986,6 @@ const icmpBindModes = {
 for (const [kind, bind] of Object.entries(icmpBindModes)) {
   test.skipIf(isWindows)(`${kind} socket emits the ICMP error instead of silently dying`, async () => {
     const { kStateSymbol } = require("bun:internal-for-testing").exposedInternals["internal/dgram"];
-    const deadPort = await getDeadPort();
 
     const socket = createSocket("udp4");
     const { promise: errored, resolve: onError } = Promise.withResolvers<any>();

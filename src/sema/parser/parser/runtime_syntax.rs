@@ -123,7 +123,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }) = self.f.stmts.get(statement.idx())
         else {
             return (is_of_file || self.options.compiles)
-                && !self.f.is_js
+                && !self.f.is_js()
                 && self.f.is_erased_statement(statement);
         };
         let is_transpiled = self.options.compiles && find_transpiled_mark(self.lx.src).is_none();
@@ -188,17 +188,39 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     pub(super) fn is_module_declaration(&self, statement: StmtId) -> bool {
         let is_import = |it: &Stmt| matches!(it.kind, StmtKind::Import(_));
         self.f.is_export_declaration(statement)
-            || self.f.is_js && self.f.stmts.get(statement.idx()).is_some_and(is_import)
+            || self.f.is_js() && self.f.stmts.get(statement.idx()).is_some_and(is_import)
     }
 
     pub(super) fn set_file_strictness(&mut self, has_module_declaration: bool) {
         if has_module_declaration {
             return self.f.set_strict_by_syntax();
         }
+        // `<!--` starts a comment in a script.
+        if !self.has_top_level_await {
+            self.lx.flagged.retain(|&(code, ..)| code != 1127);
+        }
         self.f.strictness = match self.has_context(ctx::STRICT) {
             true => Strictness::BySyntax,
             false => Strictness::Sloppy,
         };
+    }
+
+    /// For a file that has been parsed to its end.
+    pub(super) fn is_strict_at(&self, pos: u32) -> bool {
+        let is_in_function = |function: &Func| match function.body {
+            FnBody::Block(body)
+                if function.strictness == Strictness::BySyntax && function.start <= pos =>
+            {
+                let last = self.f.ids(body).last();
+                (last.and_then(|it| self.f.stmts.get(it.idx()))).is_some_and(|it| pos < it.loc.end)
+            }
+            _ => false,
+        };
+        let is_in_member = |member: &Member| (member.start..member.loc.end).contains(&pos);
+        self.f.strictness == Strictness::BySyntax
+            || self.has_top_level_await
+            || self.f.fns.iter().any(is_in_function)
+            || self.f.members.iter().any(is_in_member)
     }
 
     pub(super) fn sort_runtime_side_tables(&mut self) {

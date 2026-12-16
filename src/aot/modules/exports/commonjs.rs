@@ -1,11 +1,11 @@
 use super::{ExportTables, Resolution};
-use crate::modules::ModuleRef;
 use crate::modules::commonjs_exports::{
     AliasTarget, ModuleEntries, NameEntry, is_listed_for_importers,
 };
 use crate::modules::graph;
 use crate::modules::interop::ModuleKind;
 use crate::modules::module_set::ModuleSet;
+use crate::modules::{KnownMarker, ModuleRef};
 use bun_sema::atom::{Atom, known};
 use bun_sema::components::strongly_connected_components;
 use bun_sema::hir::FnId;
@@ -171,6 +171,11 @@ impl CommonJsNames {
         entries.is_some_and(|entries| entries.exports_ordinary_object)
     }
 
+    pub(in crate::modules) fn exports_ignore_this(&self, module: ModuleRef) -> bool {
+        let entries = self.entries_of(module);
+        entries.is_some_and(|entries| entries.exports_ignore_this)
+    }
+
     pub(in crate::modules) fn exports_function(&self, module: ModuleRef) -> bool {
         let entries = self.entries_of(module);
         entries.is_some_and(|entries| entries.exports_function)
@@ -188,7 +193,8 @@ impl CommonJsNames {
 
     fn shows_member(&self, module: ModuleRef, name: Atom) -> bool {
         let entries = self.entries_of(module);
-        name != known::default || entries.is_some_and(|entries| entries.marker == Some(true))
+        name != known::default
+            || entries.is_some_and(|entries| entries.marker == Some(KnownMarker::Present))
     }
 
     pub(in crate::modules) fn names_of(&self, module: ModuleRef) -> Option<Vec<Atom>> {
@@ -517,7 +523,8 @@ mod tests {
             is_replaced_late: false,
             exports_ordinary_object: true,
             exports_function: false,
-            marker: Some(false),
+            exports_ignore_this: false,
+            marker: Some(KnownMarker::Absent),
             names,
         }
     }

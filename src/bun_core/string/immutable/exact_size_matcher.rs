@@ -72,11 +72,7 @@ where
                 tmp[..n].copy_from_slice(str);
                 Self::read_le(&tmp)
             }
-            n if n == MAX_BYTES => {
-                // SAFETY: n == MAX_BYTES, so the slice is exactly MAX_BYTES long.
-                let arr: &[u8; MAX_BYTES] = str.try_into().expect("len == MAX_BYTES");
-                Self::read_le(arr)
-            }
+            _ if let Some(arr) = str.as_array() => Self::read_le(arr),
             0 => Self::ZERO,
             _ => Self::MAX,
         }

@@ -1,5 +1,5 @@
 use core::cell::{Cell, RefCell};
-use std::io::Write as _;
+use bun_core::fmt::PushFmt as _;
 
 use crate::cli::test_command::ReportersConfig;
 use bun_collections::ArrayHashMap;
@@ -329,7 +329,7 @@ pub(crate) mod Jest {
             let properties = jsc::JSPropertyIterator::init(
                 global_object,
                 from.to_object(global_object)?,
-                jsc::JSPropertyIteratorOptions::new(false, true),
+                jsc::JSPropertyIteratorOptions::with_values(),
             )?;
             while let Some((name, value)) = properties.next()? {
                 to.put(global_object, &*name, value);
@@ -553,7 +553,7 @@ pub(crate) fn asked_by_compiled_test_file(own_globals: bool) -> u32 {
 
 /// `setDefaultTimeout(milliseconds)` and `jest.setTimeout(milliseconds)`
 pub(crate) fn set_default_timeout(milliseconds: f64) {
-    let timeout_ms: u32 = u32::try_from((milliseconds as i32).max(0)).unwrap();
+    let timeout_ms: u32 = (milliseconds as i32).max(0).unsigned_abs();
 
     if let Some(test_runner) = Jest::runner() {
         test_runner.default_timeout_override.set(timeout_ms);
@@ -823,8 +823,8 @@ pub(crate) fn format_label(
         rest = after;
         match (char, after.first().copied(), object_row) {
             (b'%', Some(b'%'), _) => title.push(b'%'),
-            (b'%', Some(b'#'), _) | (b'$', Some(b'#'), Some(_)) => write!(&mut title, "{}", test_idx).unwrap(),
-            (b'%', Some(b'$'), _) => write!(&mut title, "{}", test_idx + 1).unwrap(),
+            (b'%', Some(b'#'), _) | (b'$', Some(b'#'), Some(_)) => title.push_fmt(format_args!("{}", test_idx)),
+            (b'%', Some(b'$'), _) => title.push_fmt(format_args!("{}", test_idx + 1)),
             (b'%', Some(specifier @ (b's' | b'd' | b'i' | b'f' | b'j' | b'o' | b'O' | b'p' | b'c')), _) => {
                 let Some(&arg) = args.next() else {
                     title.push(b'%');
@@ -890,7 +890,7 @@ fn write_vitest_placeholder(global: &JSGlobalObject, specifier: u8, value: JSVal
             title.push(b'n');
             return Ok(());
         }
-        b's' if value.is_number() && value.as_number() == 0.0 && value.as_number().is_sign_negative() => {
+        b's' if value.get_number().is_some_and(|n| n == 0.0 && n.is_sign_negative()) => {
             title.extend_from_slice(b"-0");
             return Ok(());
         }
@@ -1031,7 +1031,7 @@ pub(crate) fn format_vitest_title(global: &JSGlobalObject, template: &[u8], item
     let count = strings::count_char(&template, b'%');
 
     // As in Vitest, the n-th `%f` gets the n-th item's `-0` sign, even if another placeholder consumes that item.
-    let is_negative_zero = |item: &JSValue| item.is_number() && item.as_number() == 0.0 && item.as_number().is_sign_negative();
+    let is_negative_zero = |item: &JSValue| item.get_number().is_some_and(|n| n == 0.0 && n.is_sign_negative());
     if items.iter().any(is_negative_zero) && strings::contains(&template, b"%f") {
         let mut signed = Vec::with_capacity(template.len() + items.len());
         let mut rest = &template[..];

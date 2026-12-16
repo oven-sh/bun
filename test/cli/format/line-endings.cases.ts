@@ -54,6 +54,8 @@ export const inputs: Record<string, string> = {
   "css-ignore.css":
     "a {\n  /* prettier-ignore */\n  b:   c\n    d;\n  e:   f;\n}\n/* prettier-ignore */\n.x   >   y {\n  a:b\n}\n",
   "css-string.css": 'a{content:"x\\\ny";b:url(\n  a.png\n)}\n',
+  "css-repeated.css":
+    'a{content:"v\\\nw";filter:progid:X(a=1,\nb=2)}\nb{content:"v\\\nw";filter:progid:X(a=1,\nb=2)}\n',
   "css-custom.css": ":root{--a:{\n  b:c;\n};--d:   e\n  f;--empty:;--j: [\n 1,\n 2 ]}\n",
   "css-media.css":
     '@media (min-width:100px)\n  and (max-width:200px){a{b:c}}\n@import url("a.css")\n  screen;\n@supports (a:b)\n or (c:d){e{f:g}}\n',
@@ -101,6 +103,7 @@ export const inputs: Record<string, string> = {
   "md-front-empty.md": "---\n---\n\n# t\n",
   "md-code-langs.md":
     '```css\na{b:c}\n```\n\n```json\n{"a":1,\n"b":2}\n```\n\n```yaml\na:   1\n```\n\n```ts\nconst a = `x\ny`;\n```\n\n```\nraw  \n\n```\n\n~~~sh\nx\n~~~\n',
+  "md-css-repeated.md": '```css\na{content:"t\\\nu"}\nb{content:"t\\\nu"}\n```\n',
   "md-list.md": "1. a\n\n   b\n2. c\n   - d\n\n     e\n\n\n- [ ] t\n- [x] u\n",
   "md-link-ref.md": '[a]: http://x\n  "t"\n[b]:\n  http://y\n\n[a] [b]\n\n[^1]: note\n    more\n\nx[^1]\n',
   "md-math.md": "$$\na\n b\n$$\n\ninline $x$\n",

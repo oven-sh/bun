@@ -29,6 +29,14 @@ pub(super) enum ReportErrors {
     Yes,
 }
 
+/// The names of a pattern that `patternForType` finds.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum PatternNames {
+    AllKnown,
+    /// Some are only known at run time (`ObjectFlagsObjectLiteralPatternWithComputedProperties`).
+    SomeComputed,
+}
+
 /// `indexOfNode`: returns the index of `e` in `items`, which are in source order.
 pub(super) fn index_of_node(hir: &File, items: IdList<ExprId>, e: ExprId) -> Option<usize> {
     let pos = hir[e].pos;
@@ -755,13 +763,12 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `patternForType`, as `checkObjectLiteral` queries it. Returns `Some` if `ty` was created
     /// from an object pattern as the contextual type of its initializer, or is the type of an
-    /// object literal that's an assignment target. `Some(true)` means the pattern has names that
-    /// are only known at run time (`ObjectFlagsObjectLiteralPatternWithComputedProperties`).
-    pub(super) fn pattern_of_type(&mut self, ty: TypeId) -> Option<bool> {
+    /// object literal that's an assignment target.
+    pub(super) fn pattern_of_type(&mut self, ty: TypeId) -> Option<PatternNames> {
         let (file, e) = match *self.data(ty) {
             TypeData::Synth(ref shape) => match shape.literal {
-                Literalness::Pattern => return Some(false),
-                Literalness::PatternWithComputedNames => return Some(true),
+                Literalness::Pattern => return Some(PatternNames::AllKnown),
+                Literalness::PatternWithComputedNames => return Some(PatternNames::SomeComputed),
                 // `object_literal_with_shape`
                 Literalness::Literal | Literalness::Partial => {
                     let (file, _, e) = shape.symbol_declared_at?;
@@ -783,16 +790,18 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         };
         let keys = self.union(&[TypeId::STRING, TypeId::NUMBER, TypeId::SYMBOL]);
-        let mut has_computed_names = false;
+        let mut names = PatternNames::AllKnown;
         for p in props.iter() {
             if let PropKey::Computed(k) = hir[p].key
                 && self.member_name(file, hir[p].key).is_none()
             {
                 let key = self.type_of_expr(file, k);
-                has_computed_names |= self.is_assignable(key, keys);
+                if self.is_assignable(key, keys) {
+                    names = PatternNames::SomeComputed;
+                }
             }
         }
-        Some(has_computed_names)
+        Some(names)
     }
 
     /// `patternForType[t] != nil`
@@ -1034,7 +1043,7 @@ impl<'p, 's> Checker<'p, 's> {
                 if prop.kind == PropKind::Spread {
                     return self.contextual_type(file, owner, context_flags);
                 }
-                let context = self.apparent_type_of_contextual_type(file, owner, context_flags)?;
+                let context = self.context_of_object_literal_member(file, owner, context_flags)?;
                 let name_expression = match prop.key {
                     PropKey::Computed(k) if is_dynamic_name(hir, k) => k,
                     // `symbol.Name`, as the binder has it. A missing name is the empty string.
@@ -1531,6 +1540,34 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         (!types.is_empty()).then(|| self.union_unreduced(&types))
+    }
+
+    /// `apparent_type_of_contextual_type` of the object literal `literal`, for one of its members. `checkObjectLiteral`
+    /// requests it without flags before it checks a member. So a limit is reported at the literal, and the
+    /// instantiations don't count for the member.
+    fn context_of_object_literal_member(
+        &mut self,
+        file: FileId,
+        literal: ExprId,
+        context_flags: ContextFlags,
+    ) -> Option<TypeId> {
+        // With the inferences made so far, it can be another type.
+        let may_differ = !context_flags.is_empty()
+            && (self.get_inference_context(file, literal))
+                .is_some_and(|level| self.inference_contexts[level].context.is_some());
+        if may_differ || !self.is_in_flight(Query::Expr(file, literal)) {
+            return self.apparent_type_of_contextual_type(file, literal, context_flags);
+        }
+        let current = (CurrentNode::Expr(file, literal), self.stack.len());
+        let outer_expression = self.expression_without_query.replace(current);
+        let count = self.instantiation_count;
+        self.reset_instantiation_count();
+        let context = self.apparent_type_of_contextual_type(file, literal, context_flags);
+        if !self.task.was_discarded() {
+            self.instantiation_count = count;
+        }
+        self.expression_without_query = outer_expression;
+        context
     }
 
     /// `getApparentTypeOfContextualType`
@@ -2948,13 +2985,13 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> Option<TypeId> {
         // `tryGetTypeAtPosition` requests the type of one parameter. A type in JavaScript that nothing requests isn't
         // checked either.
-        if self.hir(file).is_js
+        if self.hir(file).is_js()
             && let SigData::Decl {
                 file: of,
                 func: context,
                 ..
             } = *self.types().sig(sig)
-            && self.hir(of).is_js
+            && self.hir(of).is_js()
             && let Some(p) = self.hir(of)[context].params.iter().nth(index)
             && !self.hir(of)[p].flags.contains(Flags::REST)
             && !self.hir(file)[func]

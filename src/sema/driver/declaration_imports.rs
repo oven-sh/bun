@@ -11,7 +11,9 @@ use bun_sema::hir::{
 };
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::{FileId, Sym};
-use bun_sema::resolve::{Dialect, is_relative, join, parent_directory, remove_file_extension};
+use bun_sema::resolve::{
+    SummaryOptions, is_relative, join, parent_directory, remove_file_extension,
+};
 use bun_sema::session::Session;
 use bun_sort::SortByNumber;
 
@@ -270,9 +272,15 @@ impl Declarations {
     }
 }
 
+fn as_module() -> SummaryOptions {
+    SummaryOptions {
+        every_file_is_a_module: true,
+        ..SummaryOptions::default()
+    }
+}
+
 fn parse<'s>(session: &'s Session, atoms: &Interner<'s>, text: &[u8]) -> File<'s> {
-    let (dialect, arena) = (Dialect::default(), session.arena());
-    bun_sema_parser::summarize_as(dialect, arena, b"a.d.ts", None, text, atoms, false, true)
+    bun_sema_parser::summarize_as(as_module(), session.arena(), b"a.d.ts", text, atoms)
 }
 
 /// `from`: the files that `text` was written for, and the one that it stands for.
@@ -359,21 +367,30 @@ fn resolve_imports_in(
         let is_in_block = kind != SpecifierKind::ImportType && is_in_block(&parsed, start);
         let (mut attributes, end_of_attributes) = attributes_after(end, (&parsed, text), &atoms);
         let of_values = at_top.filter(|&it| imports_values(&parsed, it));
-        // The bundler ignores the attributes of `export .. from`, and a statement in a block isn't rewritten.
-        if is_in_block
-            || of_values.is_some_and(|it| !matches!(parsed[it].kind, StmtKind::Import(_)))
-        {
+        let loading = of_values.filter(|_| end_of_attributes > end);
+        if is_in_block {
             attributes.clear();
         }
-        let named = (specifier, &attributes[..]);
-        let mut declared =
-            checker.resolve_declared_import((file, owner), named, kind, mode, linkage);
-        if let DeclaredImport::Ambient(module, _) = declared
-            && !attributes.is_empty()
-            && checker.describe_module(module).is_none()
-        {
-            declared = DeclaredImport::Unresolved;
-        }
+        let mut resolve = |attributes: &[(&[u8], &[u8])]| {
+            let named = (specifier, attributes);
+            match checker.resolve_declared_import((file, owner), named, kind, mode, linkage) {
+                DeclaredImport::Ambient(module, _)
+                    if !attributes.is_empty() && checker.describe_module(module).is_none() =>
+                {
+                    DeclaredImport::Unresolved
+                }
+                declared => declared,
+            }
+        };
+        let mut declared = match loading.map(|it| parsed[it].kind) {
+            None | Some(StmtKind::Import(_)) => resolve(&attributes),
+            Some(statement) => {
+                // A loader's pattern is usually an `export =`, which `export *` can't name. An external file may lose the attribute.
+                let can_use_pattern = matches!(statement, StmtKind::ExportNamed(_))
+                    && linkage != Some(Linkage::External);
+                resolve_re_export((specifier, &attributes), can_use_pattern, &mut resolve)
+            }
+        };
         let augments = |&it: &StmtId| matches!(parsed[it].kind, StmtKind::Module(it) if parsed[it].name_pos == start);
         let is_meant_to_fail = |it: &CommentDirective| match it.kind {
             CommentDirectiveKind::ExpectError => true,
@@ -511,6 +528,47 @@ fn resolve_imports_in(
     }
     list.sort_by_number(|import| import.start);
     list
+}
+
+/// The file keeps its types unless a `type` attribute makes another kind of value of it.
+#[optimize(size)]
+fn resolve_re_export<'p>(
+    (specifier, attributes): (&[u8], &[(&[u8], &[u8])]),
+    can_use_pattern: bool,
+    resolve: &mut dyn FnMut(&[(&[u8], &[u8])]) -> DeclaredImport<'p>,
+) -> DeclaredImport<'p> {
+    use bun_ast::Loader;
+    let of_file = resolve(&[]);
+    let own = match (Loader::of_specifier(specifier), &of_file) {
+        (_, DeclaredImport::Json(_)) => Loader::Json,
+        (None, DeclaredImport::File(_) | DeclaredImport::Package(_)) => Loader::Js,
+        (own, _) => own.unwrap_or(Loader::File),
+    };
+    let loader = (attributes.iter().find(|it| it.0 == b"type"))
+        .and_then(|it| Loader::from_type_attribute(it.1))
+        .filter(|it| !it.is_ignored_by_re_export_of(specifier))
+        .unwrap_or(own);
+    let both = |is: fn(Loader) -> bool| is(own) && is(loader);
+    if (loader == own && !matches!(of_file, DeclaredImport::Unresolved))
+        || both(Loader::is_data)
+        || both(Loader::is_javascript_like)
+    {
+        return of_file;
+    }
+    // The pattern for data has no named exports.
+    if can_use_pattern
+        && !loader.is_data()
+        && let pattern @ DeclaredImport::Ambient(module, _) = resolve(attributes)
+        && !matches!(of_file, DeclaredImport::Ambient(same, _) if same == module)
+    {
+        return pattern;
+    }
+    // Only the project can have declared what an unknown extension holds.
+    let is_declared = own == Loader::File && loader != Loader::Binary;
+    match is_declared || both(|it| matches!(it, Loader::File | Loader::Text | Loader::Md)) {
+        true => of_file,
+        false => DeclaredImport::Unresolved,
+    }
 }
 
 /// The `@ts-ignore` or `@ts-expect-error` on the line of `pos`, where the emit can move it, or on the one above.
@@ -679,9 +737,7 @@ fn imports_values(parsed: &File<'_>, statement: StmtId) -> bool {
 pub fn declares_globals(path: &[u8], text: &[u8]) -> bool {
     let session = Session::new();
     let atoms = Interner::new_in(&session);
-    let (dialect, arena) = (Dialect::default(), session.arena());
-    let parsed =
-        bun_sema_parser::summarize_as(dialect, arena, path, None, text, &atoms, false, true);
+    let parsed = bun_sema_parser::summarize_as(as_module(), session.arena(), path, text, &atoms);
     has_globals(&parsed, &atoms)
 }
 

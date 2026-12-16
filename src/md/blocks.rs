@@ -2,7 +2,7 @@ use crate::autolinks::is_list_item_mark;
 use crate::compat;
 use crate::helpers;
 use crate::parser::{self, Parser};
-use crate::types::{self, BlockType, Container, Line, OFF, VerbatimLine};
+use crate::types::{self, BlockType, Container, HtmlBlockType, Line, OFF, VerbatimLine};
 
 type BlockHeader = parser::BlockHeader;
 
@@ -28,12 +28,12 @@ impl Parser<'_> {
         }
 
         self.end_current_block()?;
-        if self.track {
-            self.renderer.ptr.line_starts(&self.line_starts);
+        if let Some(track) = &self.track {
+            self.renderer.ptr.line_starts(&track.line_starts);
         }
 
         // Build ref def hashtable
-        self.build_ref_def_hashtable()?;
+        self.build_ref_def_hashtable();
 
         // Process all blocks
         self.line_beg = OFF::MAX;
@@ -53,8 +53,8 @@ impl Parser<'_> {
     ) -> Result<(), parser::Error> {
         let mut off = off_start;
         self.line_beg = off_start;
-        if self.track {
-            self.line_starts.push(off_start);
+        if let Some(track) = &mut self.track {
+            track.line_starts.push(off_start);
         }
         let mut total_indent: u32 = 0;
         let mut n_parents: u32 = 0;
@@ -165,7 +165,7 @@ impl Parser<'_> {
         loop {
             if self.is_directive_end {
                 line.r#type = LineType::Blank;
-                self.html_block_type = 0;
+                self.html_block_type = None;
                 break;
             }
 
@@ -200,22 +200,21 @@ impl Parser<'_> {
             }
 
             // Check for HTML block continuation (BEFORE blank line check, like md4c)
-            if effective_pivot_type == LineType::Html && self.html_block_type > 0 {
+            if effective_pivot_type == LineType::Html
+                && let Some(block_type) = self.html_block_type
+            {
                 if n_parents < self.n_containers {
                     // HTML block is implicitly ended when enclosing container closes
-                    self.html_block_type = 0;
+                    self.html_block_type = None;
                 } else {
-                    if self.is_html_block_end_condition(off, self.html_block_type)
+                    if self.is_html_block_end_condition(off, block_type)
                         && !(line.indent > 0
-                            && self.html_block_type >= 6
+                            && block_type.ends_at_blank_line()
                             && compat::only_a_line_without_blanks_ends_html(&self.flags))
                     {
-                        // Save type before clearing (md4c uses a local variable)
-                        let ended_type = self.html_block_type;
-                        self.html_block_type = 0;
+                        self.html_block_type = None;
 
-                        // Types 6 and 7 end conditions also serve as blank lines
-                        if ended_type == 6 || ended_type == 7 {
+                        if block_type.ends_at_blank_line() {
                             line.r#type = LineType::Blank;
                             line.indent = 0;
                             is_empty = true;
@@ -250,10 +249,7 @@ impl Parser<'_> {
                         && n_brothers + n_children == 0
                         && self.containers[(n_parents - 1) as usize].ch != b'>';
 
-                    // HTML block types 6 and 7 end on a blank line
-                    if self.html_block_type >= 6 {
-                        self.html_block_type = 0;
-                    }
+                    self.html_block_type.take_if(|it| it.ends_at_blank_line());
 
                     // md4c issue #6: Track empty list items that start with 2+ blank lines.
                     // A list item can begin with at most one blank line.
@@ -369,7 +365,7 @@ impl Parser<'_> {
                         self.containers[n_parents as usize].mark_end = container.mark_end;
 
                         // HTML block ends when a new sibling container starts
-                        self.html_block_type = 0;
+                        self.html_block_type = None;
 
                         n_brothers += 1;
                         continue;
@@ -448,7 +444,7 @@ impl Parser<'_> {
                             }
 
                             n_children += 1;
-                            self.push_container(&container)?;
+                            self.push_container(&container);
                             continue;
                         }
                     } else {
@@ -491,7 +487,7 @@ impl Parser<'_> {
                         }
 
                         n_children += 1;
-                        self.push_container(&container)?;
+                        self.push_container(&container);
                         continue;
                     }
                 }
@@ -557,20 +553,22 @@ impl Parser<'_> {
                 && self.text[off as usize] == b'<'
                 && !self.flags.no_html_blocks
             {
-                self.html_block_type = self.is_html_block_start_condition(off);
+                self.html_block_type = self.match_html_block_start(off);
 
-                // Type 7 can't interrupt paragraph
-                if self.html_block_type == 7 && effective_pivot_type == LineType::Text {
+                // A complete tag can't interrupt paragraph
+                if self.html_block_type == Some(HtmlBlockType::CompleteTag)
+                    && effective_pivot_type == LineType::Text
+                {
                     if n_parents < self.n_containers
                         && n_brothers + n_children == 0
                         && compat::complete_tag_ends_lazy_paragraph(&self.flags)
                     {
                         n_parents = self.n_containers;
                     } else {
-                        self.html_block_type = 0;
+                        self.html_block_type = None;
                     }
                 }
-                if self.html_block_type > 0
+                if self.html_block_type.is_some()
                     && effective_pivot_type == LineType::Text
                     && n_brothers + n_children == 0
                     && compat::tag_does_not_end_a_list(&self.flags)
@@ -579,14 +577,14 @@ impl Parser<'_> {
                     n_parents = self.n_containers;
                 }
 
-                if self.html_block_type > 0 {
-                    line.data = if self.html_block_type <= 5 {
-                        types::BLOCK_HTML_UNTIL_TEXT
-                    } else {
+                if let Some(block_type) = self.html_block_type {
+                    line.data = if block_type.ends_at_blank_line() {
                         0
+                    } else {
+                        types::BLOCK_HTML_UNTIL_TEXT
                     };
-                    if self.is_html_block_end_condition(off, self.html_block_type) {
-                        self.html_block_type = 0;
+                    if self.is_html_block_end_condition(off, block_type) {
+                        self.html_block_type = None;
                         line.data |= types::BLOCK_CLOSED;
                     }
                     line.enforce_new_block = true;
@@ -615,19 +613,19 @@ impl Parser<'_> {
                     starts_container: &|line_beg| self.starts_container_in_paragraph(line_beg),
                 });
                 if let Some(end) = end {
-                    self.html_block_type = 0;
+                    self.html_block_type = None;
                     line.data = types::BLOCK_EXTENSION | types::BLOCK_CLOSED;
                     line.enforce_new_block = true;
                     line.r#type = LineType::Html;
                     let end = end.clamp(off, self.size);
-                    while self.track
+                    while let Some(track) = &mut self.track
                         && let Some(len) = bun_core::strings::index_of_char_usize(
                             &self.text[off as usize..end as usize],
                             b'\n',
                         )
                     {
                         off += len as OFF + 1;
-                        self.line_starts.push(off);
+                        track.line_starts.push(off);
                     }
                     off = end;
                     break;
@@ -712,7 +710,7 @@ impl Parser<'_> {
                         &mut container
                     };
                     task_container.task_mark = Some(self.text[(tmp + 1) as usize]);
-                    off = OFF::try_from(tmp + 3).expect("int cast");
+                    off = tmp + 3;
                     while off < self.size && helpers::is_blank(self.text[off as usize]) {
                         off += 1;
                     }
@@ -834,7 +832,7 @@ impl Parser<'_> {
             self.enter_child_containers(n_children)?;
         }
 
-        if self.track {
+        if self.track.is_some() {
             let count = match is_empty {
                 true => self.containers_up_to_quote(),
                 false => self.n_containers,
@@ -858,7 +856,7 @@ impl Parser<'_> {
 
         // Blank line ends current leaf block.
         // Note: blank lines inside fenced code blocks are typed .fencedcode by analyzeLine,
-        // and blank lines inside HTML blocks type 1-5 are typed .html by analyzeLine.
+        // and blank lines inside HTML blocks that they don't end are typed .html by analyzeLine.
         // Only closing fences and actual block-ending blank lines reach here as .blank.
         if line.r#type == LineType::Blank {
             self.end_current_block()?;
@@ -1105,7 +1103,7 @@ impl Parser<'_> {
             // First definition wins
             let label = norm_label.into_boxed_slice();
             if !self.ref_def_labels.contains(&label) {
-                let _ = self.ref_def_labels.insert(&label);
+                self.ref_def_labels.insert(&label);
                 self.ref_defs.push(crate::ref_defs::RefDef {
                     dest: dest_dupe,
                     title: title_dupe,
@@ -1121,7 +1119,7 @@ impl Parser<'_> {
             if end_pos >= merged.len() && (end_pos == pos || merged[end_pos - 1] != b'\n') {
                 newlines += 1;
             }
-            if self.track {
+            if self.track.is_some() {
                 let lines = &self.block_lines[self.current_block_first_line..];
                 let first = lines.get(lines_consumed as usize);
                 let last = lines.get((lines_consumed + newlines).saturating_sub(1) as usize);

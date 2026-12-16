@@ -42,7 +42,7 @@ enum CacheUse {
 #[derive(Default)]
 pub(super) struct EvictedModules {
     cache_use: CacheUse,
-    modules: Vec<ModuleRef>,
+    modules: Vec<FileId>,
     library_modules_stored_in_cache: Vec<RuntimeModule>,
 }
 
@@ -55,7 +55,7 @@ impl EvictedModules {
         self.is_any_module_taken_out() || is_among(&self.modules, module)
     }
 
-    pub(super) fn modules(&self) -> &[ModuleRef] {
+    pub(super) fn modules(&self) -> &[FileId] {
         &self.modules
     }
 
@@ -836,17 +836,27 @@ struct PossibleLoad {
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Stage {
-    InSynchronousWindow,
     BeforeBody,
-    InBody,
+    BeforeFirstEffect,
+    FunctionsAreCallable { from: u32 },
+}
+
+enum Progress {
+    InSynchronousWindow,
+    AmongLoads { next_load: usize, stage: Stage },
+}
+
+impl Progress {
+    const AT_FIRST_LOAD: Progress = Progress::AmongLoads {
+        next_load: 0,
+        stage: Stage::BeforeBody,
+    };
 }
 
 struct StartingFile {
     file: FileId,
     files_run_at_link: Range<u32>,
-    next_load: usize,
-    stage: Stage,
-    functions_callable_from: u32,
+    progress: Progress,
 }
 
 struct SynchronousWindow {
@@ -972,9 +982,9 @@ impl StartupWalk<'_> {
             StartedBy::Loader | StartedBy::Require => 0..0,
         };
         self.files_yet_to_run_at_link += files_run_at_link.len() as u32;
-        let mut stage = Stage::BeforeBody;
+        let mut progress = Progress::AT_FIRST_LOAD;
         if started_by == StartedBy::LoaderAsRootOfSynchronousGraph && files_run_at_link.len() > 1 {
-            stage = Stage::InSynchronousWindow;
+            progress = Progress::InSynchronousWindow;
             self.windows.push(SynchronousWindow {
                 opening_time: self.time,
                 start_time_of_last_file: self.time,
@@ -983,9 +993,7 @@ impl StartupWalk<'_> {
         self.stack.push(StartingFile {
             file,
             files_run_at_link,
-            next_load: 0,
-            stage,
-            functions_callable_from: NEVER,
+            progress,
         });
     }
 
@@ -1083,7 +1091,7 @@ impl StartupWalk<'_> {
             if let Some(index) = top.files_run_at_link.next() {
                 self.files_yet_to_run_at_link -= 1;
                 let imported = self.files_run_at_link[index as usize];
-                if top.stage == Stage::InSynchronousWindow
+                if let Progress::InSynchronousWindow = top.progress
                     && let Some(window) = self.windows.last_mut()
                 {
                     window.start_time_of_last_file = self.time + 1;
@@ -1095,32 +1103,35 @@ impl StartupWalk<'_> {
                 }
                 continue;
             }
-            if top.stage == Stage::InSynchronousWindow {
-                top.stage = Stage::BeforeBody;
+            let Progress::AmongLoads { next_load, stage } = &mut top.progress else {
+                top.progress = Progress::AT_FIRST_LOAD;
                 self.close_window();
                 continue;
-            }
-            let load = loads.of(file).get(top.next_load).copied();
-            top.next_load += 1;
-            if top.stage == Stage::BeforeBody && !load.is_some_and(|load| load.is_hoisted()) {
+            };
+            let load = loads.of(file).get(*next_load).copied();
+            *next_load += 1;
+            if *stage == Stage::BeforeBody && !load.is_some_and(|load| load.is_hoisted()) {
                 self.time += 1;
-                top.stage = Stage::InBody;
+                *stage = Stage::BeforeFirstEffect;
             }
             let first_effect_position = loads.by_file[file.idx()].first_effect_position;
-            if top.stage == Stage::InBody
-                && top.functions_callable_from == NEVER
-                && !load.is_some_and(
-                    |load| matches!(load.place, Place::At(at) if at < first_effect_position),
+            if *stage == Stage::BeforeFirstEffect
+                && load.is_some_and(
+                    |load| !matches!(load.place, Place::At(at) if at < first_effect_position),
                 )
             {
-                top.functions_callable_from = self.time;
+                *stage = Stage::FunctionsAreCallable { from: self.time };
             }
             let is_importer_commonjs = (self.is_commonjs)(file);
             let Some(load) = load else {
                 let is_callable_ahead_of_body = depth >= cycle_depth && !is_importer_commonjs;
-                let earliest_time = match is_callable_ahead_of_body {
-                    true => self.start_times[file.idx()].min(cycle_time),
-                    false => top.functions_callable_from,
+                let earliest_time = if is_callable_ahead_of_body {
+                    self.start_times[file.idx()].min(cycle_time)
+                } else if let Stage::FunctionsAreCallable { from } = *stage {
+                    from
+                } else {
+                    // Every load stands in front of the first effect.
+                    self.time
                 };
                 if depth <= cycle_depth {
                     (cycle_depth, cycle_time) = (NEVER, NEVER);

@@ -62,8 +62,8 @@ use crate::modules::{CommonJsExports, KnownMemberValues, KnownObjects, ModuleGra
 use crate::options::RemovableOptions;
 use crate::statistics::{LimitId, LimitValues};
 
-pub(in crate::lower) use self::function::CreatedRequire;
 pub(crate) use self::function::FunctionLowering;
+pub(in crate::lower) use self::function::{CreatedRequire, TypeofVariable};
 
 pub(super) fn regexp_pattern_as_printed(written: &[u8]) -> Cow<'_, [u8]> {
     let is_printed_as_written = |character: u32| (FIRST_ASCII..=LAST_ASCII).contains(&character);
@@ -77,6 +77,9 @@ pub(super) fn regexp_pattern_as_printed(written: &[u8]) -> Cow<'_, [u8]> {
     let characters = CodepointIterator::init(written);
     let mut cursor = Cursor::default();
     while characters.next(&mut cursor) {
+        if !is_printed_as_written(cursor.c as u32) {
+            pop_unpaired_backslash(&mut printed);
+        }
         match cursor.c as u32 {
             character if is_printed_as_written(character) => printed.push(character as u8),
             character @ 0..=0xFFFF => printed.extend_from_slice(&bmp_escape(character)),
@@ -84,6 +87,12 @@ pub(super) fn regexp_pattern_as_printed(written: &[u8]) -> Cow<'_, [u8]> {
         }
     }
     Cow::Owned(printed)
+}
+
+/// The escape sequence that is printed for `é` replaces the backslash of `\é` too.
+pub(super) fn pop_unpaired_backslash(printed: &mut Vec<u8>) {
+    let backslashes = printed.iter().rev().take_while(|&&c| c == b'\\').count();
+    printed.truncate(printed.len() - backslashes % 2);
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -437,7 +446,7 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
             return;
         }
         let decisions = self.decisions();
-        let mut invalid: Vec<(ExprId, Vec<u8>)> = Vec::new();
+        let mut invalid: Vec<(ExprId, &[u8])> = Vec::new();
         for (index, expression) in self.hir.exprs.iter().enumerate() {
             let ExprKind::Regex { pattern, flags } = expression.kind else {
                 continue;
@@ -469,7 +478,7 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
             } else {
                 let span = self.span_of(NodeData::Expr(literal));
                 self.diagnostics
-                    .report(Code::InvalidRegExp, span, &[&sentence]);
+                    .report(Code::InvalidRegExp, span, &[sentence]);
             }
         }
     }

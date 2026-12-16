@@ -31,7 +31,8 @@ pub(crate) use call_sites::{
 };
 pub use call_sites::{is_load_found_late, is_site_of_handed_url};
 pub use changed_files::{
-    TextsOfFile, find_texts_of_exports, write_from_other_folder, write_start_from_other_folder,
+    FoundPath, TextsOfFile, find_texts_of_exports, write_from_other_folder,
+    write_start_from_other_folder,
 };
 pub use encoders::{ENCODERS, Encoder};
 pub use exported_paths::ExportedPath;
@@ -224,6 +225,18 @@ pub struct ImportSite {
     pub attributes: ExprId,
     pub consults_resolver: bool,
     pub is_host_value: bool,
+}
+
+impl ImportSite {
+    pub fn specifier_of_re_export(&self) -> Option<Atom> {
+        match (self.kind, self.specifier) {
+            (
+                ImportSiteKind::ExportFrom(_) | ImportSiteKind::ExportStar(_),
+                ImportSpecifier::Constant(specifier),
+            ) => Some(specifier),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) struct ScanInputs<'a, 's> {

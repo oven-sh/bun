@@ -8,6 +8,7 @@
  *      can be disabled if necessary. Consult cppbind.ts for details.
  */
 #include "root.h"
+#include "RemovableFeatures.h"
 
 #include "CodeGenerationFromStrings.h"
 #include <JavaScriptCore/OwedOutOfMemoryError.h>
@@ -2991,15 +2992,14 @@ JSC::EncodedJSValue JSC__JSValue__createEmptyObjectWithNullPrototype(JSC::JSGlob
         JSC::constructEmptyObject(globalObject->vm(), globalObject->nullPrototypeObjectStructure()));
 }
 
-JSC::EncodedJSValue JSC__JSValue__createEmptyObject(JSC::JSGlobalObject* globalObject,
+JSC::JSObject* JSC__JSValue__createEmptyObject(JSC::JSGlobalObject* globalObject,
     size_t initialCapacity)
 {
     // 0 means "unsized", not "zero inline slots": JSC's spread fast path
     // (tryCreateObjectViaCloning) asserts hasInlineStorage() on the source.
     if (!initialCapacity)
-        return JSC::JSValue::encode(JSC::constructEmptyObject(globalObject));
-    return JSC::JSValue::encode(
-        JSC::constructEmptyObject(globalObject, globalObject->objectPrototype(), static_cast<unsigned>(std::min(initialCapacity, static_cast<size_t>(JSFinalObject::maxInlineCapacity)))));
+        return JSC::constructEmptyObject(globalObject);
+    return JSC::constructEmptyObject(globalObject, globalObject->objectPrototype(), static_cast<unsigned>(std::min(initialCapacity, static_cast<size_t>(JSFinalObject::maxInlineCapacity))));
 }
 
 extern "C" uint64_t Bun__Blob__getSizeForBindings(void* blob);
@@ -4260,7 +4260,7 @@ JSC::EncodedJSValue JSC__JSGlobalObject__generateHeapSnapshot(JSC::JSGlobalObjec
         JSC::throwOutOfMemoryError(globalObject, scope);
         return {};
     }
-    JSC::JSValue result = JSONParseWithException(globalObject, jsonString);
+    JSC::JSValue result = JSC::callRemovable<JSC::RemovableFeature::JSONParse, JSC::RemovedFeatureStub::Throw, JSC::JSONParseWithException>(globalObject, jsonString);
     RETURN_IF_EXCEPTION(scope, {});
     return JSC::JSValue::encode(result);
 }

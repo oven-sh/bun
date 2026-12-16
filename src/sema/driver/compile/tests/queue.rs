@@ -1,10 +1,10 @@
 use super::support::{TestProgram, check, with_program};
 use crate::Report;
 use crate::compile::queue::{LOWERING_ROUNDS, ROLE_ROUNDS, run_queue};
-use crate::compile::{CompileRequest, FileWork};
+use crate::compile::{CompileRequest, FileWork, Questions};
 use bun_sema::check::aot::{BuiltinTypeSymbols, NamedValue, NamedValues, QueryInputs};
 use bun_sema::check::{Checker, Precedence, Requested};
-use bun_sema::hir::ExprId;
+use bun_sema::hir::{ExprId, FnId};
 use bun_sema::program::{FileId, FileRole, Files, ReadingTask};
 use bun_sema::util::SharedSort;
 use bun_threading::{Condvar, Guarded};
@@ -41,11 +41,13 @@ fn run_pass_over<'s>(
         to_check,
         &FileWork {
             requested,
-            after_file: Some(&|checker, file, _| after_file(checker, file)),
+            questions: Some(Questions {
+                after_file: &|checker, file, _| after_file(checker, file),
+                note_cycles_entered: None,
+            }),
             after_commit: &|_| {},
             frees_tree: &|_| options.frees_trees,
             is_last_pass: &|| false,
-            note_cycles_entered: None,
             cycles_entered_before: &Default::default,
             first_round: options.first_round,
             left_out_bodies: None,
@@ -182,11 +184,14 @@ fn is_tree_of_last_file_gone(is_last_pass: bool) -> bool {
             to_check,
             &FileWork {
                 requested: &|_| Requested::All,
-                after_file: Some(&|_, file, _| {
-                    let mut committed = committed.lock();
-                    while file == last && *committed + 1 < all {
-                        has_committed.wait_guarded(&mut committed);
-                    }
+                questions: Some(Questions {
+                    after_file: &|_, file, _| {
+                        let mut committed = committed.lock();
+                        while file == last && *committed + 1 < all {
+                            has_committed.wait_guarded(&mut committed);
+                        }
+                    },
+                    note_cycles_entered: None,
                 }),
                 after_commit: &|_| {
                     *committed.lock() += 1;
@@ -194,7 +199,6 @@ fn is_tree_of_last_file_gone(is_last_pass: bool) -> bool {
                 },
                 frees_tree: &|_| true,
                 is_last_pass: &|| is_last_pass,
-                note_cycles_entered: None,
                 cycles_entered_before: &Default::default,
                 first_round: LOWERING_ROUNDS,
                 left_out_bodies: None,
@@ -700,6 +704,52 @@ fn ask_for_every_type<'s>(
     })
 }
 
+#[test]
+fn a_discarded_visit_answers_no_more_questions() {
+    let files = [(
+        "main.ts",
+        "export function one() { return 1; }\nexport function two() { return [2]; }\nexport function three() { return two(); }\n",
+    )];
+    with_program(&files, &["./main.ts"], 2, |program| {
+        let (all, main) = (program.files(), program.file("main.ts"));
+        let roles = vec![FileRole::Checked; all.modules.len()];
+        let inputs = QueryInputs {
+            roles: &roles,
+            checked_elsewhere: &[],
+            builtin_types: &BuiltinTypeSymbols::compute(all, &[], Box::new(|| &[])),
+            named_values: &NoNamedValues,
+            alias_mentions: None,
+            max_inference_nodes: 0,
+            limits: Default::default(),
+        };
+        let visits = Guarded::new(Vec::new());
+        run_pass(
+            program,
+            LOWERING_PASS,
+            &|_| Requested::EarlyErrors,
+            &|checker, file| {
+                if file != main {
+                    return;
+                }
+                let mut visits = visits.lock();
+                let is_first = visits.is_empty();
+                visits.push(checker.with_queries(file, &inputs, |queries| {
+                    let mut answered = [false; 3];
+                    for (function, answered) in (0..).map(FnId).zip(&mut answered) {
+                        *answered = queries.return_type(function).is_ok();
+                        if is_first && function == FnId(0) {
+                            queries.discard();
+                        }
+                    }
+                    answered
+                }));
+            },
+        );
+        let visits: Vec<[bool; 3]> = visits.lock().clone();
+        assert_eq!(visits, [[true, false, false], [true, true, true]]);
+    });
+}
+
 const MISSING_PROPERTY: (&str, u32) = ("o.missing", 2339);
 const NOT_ITERABLE: (&str, u32) = ("[...o]", 2488);
 
@@ -879,23 +929,25 @@ fn variances_measured_around_a_type_that_asks_for_them_are_not_shared_before_the
             to_check,
             &FileWork {
                 requested: &|_| Requested::All,
-                after_file: Some(&|_, file, parts| {
-                    if file != ring {
-                        return;
-                    }
-                    let check_reader = |checker: &mut Checker<'_, '_>, part: usize| {
-                        let (path, reader) = readers[part];
-                        checker.set_precedence(Precedence::Behind);
-                        checker.set_requested(Requested::All);
-                        drop(checker.check_file(reader));
-                        found.lock().push((path, checker.was_discarded()));
-                    };
-                    parts.run(readers.len(), &check_reader, &mut || {});
+                questions: Some(Questions {
+                    after_file: &|_, file, parts| {
+                        if file != ring {
+                            return;
+                        }
+                        let check_reader = |checker: &mut Checker<'_, '_>, part: usize| {
+                            let (path, reader) = readers[part];
+                            checker.set_precedence(Precedence::Behind);
+                            checker.set_requested(Requested::All);
+                            drop(checker.check_file(reader));
+                            found.lock().push((path, checker.was_discarded()));
+                        };
+                        parts.run(readers.len(), &check_reader, &mut || {});
+                    },
+                    note_cycles_entered: None,
                 }),
                 after_commit: &|_| {},
                 frees_tree: &|_| false,
                 is_last_pass: &|| false,
-                note_cycles_entered: None,
                 cycles_entered_before: &Default::default,
                 first_round: LOWERING_ROUNDS,
                 left_out_bodies: None,
@@ -966,26 +1018,28 @@ fn measuring_cyclic_variances_returns_unused_ids() {
             to_check,
             &FileWork {
                 requested: &|_| Requested::All,
-                after_file: Some(&|checker, file, parts| {
-                    if file != first {
-                        return;
-                    }
-                    let check_reader = |checker: &mut Checker<'_, '_>, part: usize| {
-                        checker.set_precedence(Precedence::Behind);
-                        checker.set_first_in_round(false);
-                        checker.set_requested(Requested::All);
-                        drop(checker.check_file(readers[part]));
-                        visits.fetch_add(1, Ordering::Relaxed);
-                    };
-                    let types = &checker.p.types;
-                    let before = types.count_unreturned_ids();
-                    parts.run(readers.len(), &check_reader, &mut || {});
-                    assert_eq!(types.count_unreturned_ids(), before);
+                questions: Some(Questions {
+                    after_file: &|checker, file, parts| {
+                        if file != first {
+                            return;
+                        }
+                        let check_reader = |checker: &mut Checker<'_, '_>, part: usize| {
+                            checker.set_precedence(Precedence::Behind);
+                            checker.set_first_in_round(false);
+                            checker.set_requested(Requested::All);
+                            drop(checker.check_file(readers[part]));
+                            visits.fetch_add(1, Ordering::Relaxed);
+                        };
+                        let types = &checker.p.types;
+                        let before = types.count_unreturned_ids();
+                        parts.run(readers.len(), &check_reader, &mut || {});
+                        assert_eq!(types.count_unreturned_ids(), before);
+                    },
+                    note_cycles_entered: None,
                 }),
                 after_commit: &|_| {},
                 frees_tree: &|_| false,
                 is_last_pass: &|| false,
-                note_cycles_entered: None,
                 cycles_entered_before: &Default::default,
                 first_round: LOWERING_ROUNDS,
                 left_out_bodies: None,
@@ -1034,11 +1088,10 @@ fn check_file_at_limits(limited: &str, discards_first_visits: bool) -> (usize, [
             to_check,
             &FileWork {
                 requested: &|_| Requested::All,
-                after_file: None,
+                questions: None,
                 after_commit: &|_| {},
                 frees_tree: &|_| false,
                 is_last_pass: &|| false,
-                note_cycles_entered: None,
                 cycles_entered_before: &Default::default,
                 first_round: LOWERING_ROUNDS,
                 left_out_bodies: None,

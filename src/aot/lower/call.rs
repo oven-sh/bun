@@ -8,21 +8,24 @@ mod intrinsic;
 mod intrinsic_call;
 mod intrinsic_operation;
 mod prototype_makers;
+#[cfg(test)]
+mod tests;
 mod written_operands;
 
 use bun_sema::atom::known;
+use bun_sema::bind::{Binding, CodeUnit, FunctionFlags};
 use bun_sema::fold::Constant;
-use bun_sema::hir::{Call, Chain, ExprId, ExprKind, FnId, IdList, MemberKey};
+use bun_sema::hir::{Call, Chain, ExprId, ExprKind, Flags, FnId, IdList, MemberKey, NodeData};
 use smallvec::SmallVec;
 
 use super::expression::{self, Evaluation, Tail, TailCast};
 use super::function::{self, EntryArguments};
-use super::{FileLowering, FunctionLowering, scope};
+use super::{FileLowering, FunctionLowering, parameters, scope};
 use crate::builtins::id::BuiltinId;
 use crate::builtins::{Resolved, builtin_value_of, table};
 use crate::ir::{
-    DeclaredType, Edge, ExpectedResultId, PositionFlags, PropertyKey, PropertyKeyId, StringId,
-    TypeTable, ValueId,
+    DeclaredType, Edge, ExpectedResultId, FunctionKey, PositionFlags, PropertyKey, PropertyKeyId,
+    StringId, TypeTable, ValueId,
 };
 use crate::load::SourceKind;
 
@@ -129,7 +132,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let exit = evaluation.chain_exit;
         let inner = self.file.skip_type_syntax(site.callee);
         if bound.eval_scope(call).is_some() {
-            return scope::lower_direct_eval(self, call);
+            return scope::lower_direct_eval(self, call, evaluation.tail);
         }
         if let ExprKind::Fn(function) = hir[inner].kind
             && hir.is_evaluated_function(function)
@@ -139,7 +142,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
         if let ExprKind::Call(id) = hir[call].kind {
             if hir.is_settled_eval(id) {
-                return scope::lower_direct_eval(self, call);
+                return scope::lower_direct_eval(self, call, evaluation.tail);
             }
             if !hir.known_evaluations_of(id).is_empty() {
                 return self.lower_known_function_call(call, id, evaluation.tail);
@@ -205,12 +208,66 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             None => self.file.find_callee_by_signature(call),
         };
         let mut callee = self.lower_callee(site.callee, exit, expected);
-        if let Some((_, MemberKey::PrivateName(_))) = hir.member_key(inner) {
-            callee.function = self.emit_test_of_decorated_method(inner, callee.function);
-        }
         callee.function = self.leave_chain_if_nullish(site, callee.function, exit);
-        let arguments = self.lower_arguments(site.args);
+        let arguments = match self.lower_arguments_behind_parameters(site) {
+            Some(arguments) => arguments,
+            None => self.lower_arguments(site.args),
+        };
         self.emit_call_of_named(call, site, named, callee, arguments, evaluation.tail)
+    }
+
+    /// Nothing else in the function names its arguments object.
+    fn is_only_mention_of_arguments(&self, list: ExprId) -> bool {
+        let (hir, bound) = (self.file.hir, self.file.bound);
+        let FunctionKey::Source(source) = self.key else {
+            return false;
+        };
+        let function = source.function;
+        let list = self.file.skip_type_syntax(list);
+        let other_ways = FunctionFlags::HAS_DIRECT_EVAL | FunctionFlags::HAS_ARGUMENTS_VARIABLE;
+        let resumes = Flags::ASYNC | Flags::GENERATOR;
+        matches!(hir[list].kind, ExprKind::Ident(_))
+            && bound.binding(list) == Binding::Arguments(CodeUnit::Function(function))
+            && bound.dynamic_lookup_scope(NodeData::Expr(list)).is_none()
+            && !bound.function_flags(function).intersects(other_ways)
+            && !hir[function].flags.intersects(resumes)
+            && self.file.scopes.names_arguments_once(function)
+    }
+
+    /// What `Array.prototype.slice.call(arguments, n)` passes on, with the list of the arguments behind the parameters in place of the arguments object.
+    fn lower_arguments_behind_parameters(&mut self, site: Call) -> Option<Arguments> {
+        let hir = self.file.hir;
+        let callee = self.file.skip_type_syntax(site.callee);
+        let ExprKind::Dot {
+            obj,
+            name: known::call,
+            chain: Chain::No,
+            ..
+        } = hir[callee].kind
+        else {
+            return None;
+        };
+        let mut written = hir.ids(site.args);
+        let list = written.next()?;
+        let start = match written.next() {
+            Some(start) => Some(parameters::literal_position(hir, start)?),
+            None => None,
+        };
+        if !self.is_only_mention_of_arguments(list)
+            || written.next().is_some()
+            || written_operands::find_locked_builtin(self.file, obj)
+                != Some(BuiltinId::ArrayPrototypeSlice)
+        {
+            return None;
+        }
+        let rest = self.builder.hidden_rest()?;
+        let number_of_parameters = self.builder.function().parameters.len() as u32;
+        let first = start.unwrap_or(0).checked_sub(number_of_parameters)?;
+        let mut values = SmallVec::from_slice(&[rest]);
+        if start.is_some() {
+            values.push(self.builder.integer(i64::from(first)));
+        }
+        Some(Arguments::Values(values))
     }
 
     // `(function () { .. }).call(object, value)`: a new function has no member of its own under this name, so the call enters it.

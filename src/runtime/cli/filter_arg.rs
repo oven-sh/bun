@@ -301,13 +301,15 @@ fn for_each_package_json(
         let mut walker = GlobWalker::init_with_cwd(
             pattern,
             root_dir,
-            true,
-            true,
-            false,
-            true,
-            true,
+            glob::walk::Options {
+                dot: true,
+                absolute: true,
+                follow_symlinks: false,
+                error_on_broken_symlinks: true,
+                only_files: true,
+            },
             Some(glob_ignore_fn),
-        )??;
+        )?;
         let mut iter = glob::walk::Iterator::new(&mut walker);
         iter.init()??;
         loop {

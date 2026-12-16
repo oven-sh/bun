@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 use bun_ast::{Loc, Log, Range, Source};
 use bun_core::ZBox;
+use bun_core::bytes_at;
 use bun_core::{Global, Output};
 use bun_core::{ZStr, strings};
 use bun_patch::SkipReason;
@@ -167,7 +168,7 @@ pub(crate) fn hash_patch(contents: &[u8]) -> u64 {
     hasher.update(contents);
     let mut digest = [0u8; bun_sha_hmac::sha::hashers::SHA1::DIGEST];
     hasher.r#final(&mut digest);
-    u64::from_le_bytes(digest[0..8].try_into().unwrap())
+    u64::from_le_bytes(bytes_at(&digest, 0))
 }
 
 /// Exits before any linker runs when a patch file is missing, because the patched package in
@@ -182,7 +183,7 @@ fn crash_on_missing_patch(
     // Otherwise that patch could be lost too.
     let committed = package_manager::patch_package::write_pending_patch(manager)?;
     if committed.is_some() {
-        package_manager::package_json_write_back::flush(manager)?;
+        package_manager::package_json_write_back::flush(manager);
     }
     if log_level != LogLevel::Silent {
         bun_core::pretty_errorln!(
@@ -214,16 +215,11 @@ impl OwnedTask for PatchTask {
         // There are no early returns in the body, so the ordering
         // (body → push → wake) is inlined below.
         match &mut self.callback {
-            Callback::CalcHash(_) => {
-                let result = self.calc_hash();
-                if let Callback::CalcHash(ch) = &mut self.callback {
-                    ch.result = result;
-                }
-                // Reshaped for borrowck — `calc_hash` borrows `&mut self`, so we
-                // cannot hold a `&mut ch` across the call.
+            Callback::CalcHash(calc_hash) => {
+                calc_hash.result = Self::calc_hash(calc_hash, self.project_dir);
             }
             Callback::Apply(_) => {
-                bun_core::handle_oom(self.apply());
+                self.apply();
             }
         }
         INBOX.patch_tasks.push(self);
@@ -237,11 +233,14 @@ impl PatchTask {
         manager: &mut PackageManager,
         log_level: LogLevel,
     ) -> Result<(), crate::Error> {
-        let result = if matches!(self.callback, Callback::CalcHash(_)) {
-            self.run_from_main_thread_calc_hash(manager, log_level)
-        } else {
-            self.run_from_main_thread_apply();
-            Ok(())
+        let result = match &mut self.callback {
+            Callback::CalcHash(calc_hash) => {
+                Self::run_from_main_thread_calc_hash(calc_hash, manager, log_level)
+            }
+            Callback::Apply(apply) => {
+                Self::run_from_main_thread_apply(apply);
+                Ok(())
+            }
         };
         if self.pre {
             let _ = manager
@@ -251,10 +250,7 @@ impl PatchTask {
         result
     }
 
-    fn run_from_main_thread_apply(&mut self) {
-        let Callback::Apply(apply) = &mut self.callback else {
-            unreachable!()
-        };
+    fn run_from_main_thread_apply(apply: &mut ApplyPatch) {
         if apply.logger.has_errors() {
             Output::err_generic(
                 "failed to apply patchfile ({})",
@@ -265,25 +261,20 @@ impl PatchTask {
     }
 
     fn run_from_main_thread_calc_hash(
-        &mut self,
+        calc_hash: &mut CalcPatchHash,
         manager: &mut PackageManager,
         log_level: LogLevel,
     ) -> Result<(), crate::Error> {
         // TODO only works for npm package
         // need to switch on version.tag and handle each case appropriately
-        let Callback::CalcHash(calc_hash) = &mut self.callback else {
-            unreachable!()
-        };
         match calc_hash.result {
             Some(hash) => {
-                let gop = bun_core::handle_oom(
-                    manager
-                        .lockfile
-                        .patched_dependencies
-                        .get_or_put(calc_hash.name_and_version_hash),
-                );
-                if gop.found_existing {
-                    gop.value_ptr.set_patchfile_hash(Some(hash));
+                if let Some(patched) = manager
+                    .lockfile
+                    .patched_dependencies
+                    .get_mut(&calc_hash.name_and_version_hash)
+                {
+                    patched.set_patchfile_hash(Some(hash));
                 } else {
                     panic!("No entry for patched dependency, this is a bug in Bun.");
                 }
@@ -313,11 +304,11 @@ impl PatchTask {
             let pkg_id = state.pkg_id;
             let dep_id = state.dependency_id;
 
-            let pkg: Package = *manager.lockfile.packages.get(pkg_id as usize);
+            let pkg: Package = *manager.lockfile.packages.get(pkg_id.index());
             let pkg_meta_id = pkg.meta.id;
             let pkg_name = pkg.name;
             let name_and_version_hash = calc_hash.name_and_version_hash;
-            let dep_behavior = manager.lockfile.buffers.dependencies[dep_id as usize].behavior;
+            let dep_behavior = manager.lockfile.buffers.dependencies[dep_id].behavior;
 
             let mut out_name_and_version_hash: Option<u64> = None;
             let mut out_patchfile_hash: Option<u64> = None;
@@ -385,7 +376,7 @@ impl PatchTask {
     // 4. Apply patches to pkg in temp dir
     // 5. Add bun tag for patch hash
     // 6. rename() newly patched pkg to cache
-    pub(crate) fn apply(&mut self) -> Result<(), bun_alloc::AllocError> {
+    pub(crate) fn apply(&mut self) {
         let Callback::Apply(patch) = &mut self.callback else {
             unreachable!()
         };
@@ -403,12 +394,12 @@ impl PatchTask {
                 sys::Result::Ok(txt) => txt,
                 sys::Result::Err(e) => {
                     log.add_sys_error(&e, format_args!("failed to read patchfile"));
-                    return Ok(());
+                    return;
                 }
             };
         let source = Source::init_path_string_owned(&patchfile_path[..], patchfile_txt);
         let Some(patchfile) = parse_patch_source(&source, log) else {
-            return Ok(());
+            return;
         };
 
         // 2. Create temp dir to do all the modifications
@@ -453,7 +444,7 @@ impl PatchTask {
                     ),
                     Default::default(),
                 );
-                return Ok(());
+                return;
             }
         }
 
@@ -473,7 +464,7 @@ impl PatchTask {
                             bun_core::fmt::for_terminal(BStr::new(unpatched.as_bytes()))
                         ),
                     );
-                    return Ok(());
+                    return;
                 }
             };
 
@@ -483,7 +474,7 @@ impl PatchTask {
                     format_args!("failed to apply the patch file: {}", e),
                     Default::default(),
                 );
-                return Ok(());
+                return;
             }
 
             // 5. Add bun tag
@@ -498,7 +489,7 @@ impl PatchTask {
                     ),
                     Default::default(),
                 );
-                return Ok(());
+                return;
             }
         }
 
@@ -515,19 +506,14 @@ impl PatchTask {
                 Default::default(),
             );
         }
-        Ok(())
     }
 
-    pub(crate) fn calc_hash(&mut self) -> Option<u64> {
-        let Callback::CalcHash(calc_hash) = &mut self.callback else {
-            unreachable!()
-        };
+    fn calc_hash(calc_hash: &mut CalcPatchHash, dir: &[u8]) -> Option<u64> {
         if calc_hash.result.is_some() {
             return calc_hash.result;
         }
         let log = &mut calc_hash.logger;
 
-        let dir = self.project_dir;
         let patchfile_path = &calc_hash.patchfile_path;
 
         // parse the patch file
@@ -627,7 +613,7 @@ impl PatchTask {
         patch_hash: u64,
         name_and_version_hash: u64,
     ) -> Box<PatchTask> {
-        let pkg_name = pkg_manager.lockfile.packages.items_name()[pkg_id as usize];
+        let pkg_name = pkg_manager.lockfile.packages.items_name()[pkg_id];
 
         // Borrowck — `compute_cache_dir_and_subpath` borrows `&mut PackageManager`
         // while `pkg_name.slice(..)` and `resolution` borrow `pkg_manager.lockfile` immutably.
@@ -637,9 +623,8 @@ impl PatchTask {
             .to_vec();
         // `Resolution` and `Integrity` are `Copy`; copy out so the lockfile borrow ends
         // before `compute_cache_dir_and_subpath` reborrows `pkg_manager` mutably.
-        let resolution_clone: Resolution =
-            pkg_manager.lockfile.packages.items_resolution()[pkg_id as usize];
-        let integrity = pkg_manager.lockfile.packages.items_meta()[pkg_id as usize].integrity;
+        let resolution_clone: Resolution = pkg_manager.lockfile.packages.items_resolution()[pkg_id];
+        let integrity = pkg_manager.lockfile.packages.items_meta()[pkg_id].integrity;
 
         let mut folder_path_buf = bun_paths::path_buffer_pool::get();
         let stuff = package_manager::compute_cache_dir_and_subpath(

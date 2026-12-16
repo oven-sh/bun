@@ -6,8 +6,8 @@ use crate::hir::ImportPhase;
 use crate::hir_from_data::{DataModule, DataModuleTree, DataValue, HostValue, module_from_data};
 use crate::resolve::{
     CaseSensitivity, CodeHost, CodeImportKind, CodeOptions, CodeParseRequest, CodeRead,
-    CodeRequest, FinishedFile, HostPayload, HostResolution, LoaderRequest, MacroRequest,
-    ParsedCode, ParsedFile, TransformRequest, TreeChange, is_declaration_file_name,
+    CodeRequest, FinishedFile, HostPayload, HostResolution, JsDocComments, LoaderRequest,
+    MacroRequest, ParsedCode, ParsedFile, TransformRequest, TreeChange, is_declaration_file_name,
     parent_directory,
 };
 use bun_threading::io_thread_pool;
@@ -180,8 +180,9 @@ impl StatementsHost {
             return FileKind::Declaration;
         }
         match plugin_language.or_else(|| ScriptKind::from_file_name(path)) {
-            Some(ScriptKind::Ts) | None => FileKind::Ts,
-            Some(ScriptKind::Tsx | ScriptKind::Js | ScriptKind::Jsx) => FileKind::Tsx,
+            Some(ScriptKind::Ts) | None => FileKind::Code(ScriptKind::Ts),
+            Some(ScriptKind::Tsx) => FileKind::Code(ScriptKind::Tsx),
+            Some(ScriptKind::Js | ScriptKind::Jsx) => FileKind::Code(ScriptKind::Jsx),
         }
     }
 }
@@ -247,7 +248,6 @@ impl Host for StatementsHost {
     ) -> hir::File<'s> {
         let file = FileBuilder {
             kind: self.file_kind(path),
-            is_js: is_javascript_file(self, path),
             legacy_decorators: options.experimental_decorators,
             source_len: text.len() as u32,
             ..FileBuilder::default()
@@ -429,7 +429,7 @@ impl CodeHost for StatementsHost {
             host_values,
             payload: Some(Box::new(ParsePayload {
                 path: request.path.to_vec(),
-                reads_jsdoc: request.reads_jsdoc,
+                reads_jsdoc: request.jsdoc == JsDocComments::Read,
             })),
         }
     }
@@ -550,7 +550,7 @@ impl<'s> StatementParser<'_, '_, 's> {
 
     fn finish(mut self, statements: &[StmtId], arena: &'s Arena) -> hir::File<'s> {
         self.file.body = self.file.list(statements);
-        if self.file.is_js && self.file.has_module_syntax {
+        if self.file.is_js() && self.file.has_module_syntax {
             self.file.set_strict_by_syntax();
         }
         let (mut file, _) = self.file.into_arena(arena, self.atoms.session());
@@ -828,7 +828,7 @@ impl<'s> StatementParser<'_, '_, 's> {
 
     fn call(&mut self, callee: ExprId, start: u32) -> Option<ExprId> {
         let arguments = self.arguments()?;
-        let is_require_call = self.file.is_js
+        let is_require_call = self.file.is_js()
             && arguments.len() == 1
             && matches!(self.file[callee].kind, ExprKind::Ident(known::require));
         if is_require_call {
@@ -972,6 +972,7 @@ fn with_compile_inputs<'s, R>(
         code: &build.code,
         fold: &fold,
         atoms: Interner::new_in(session),
+        run: None,
     })
 }
 

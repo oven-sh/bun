@@ -6,6 +6,7 @@ pub mod form_urlencoded;
 pub mod uri_component;
 pub use error::{Error, Result};
 
+use core::mem::ManuallyDrop;
 use std::borrow::Cow;
 
 use bun_collections::bit_set::{ArrayBitSet, num_masks_for};
@@ -361,7 +362,6 @@ pub enum AuthorityEnd {
 // literal default).
 #[derive(Clone)]
 pub struct URL<'a> {
-    pub(crate) hash: &'a [u8],
     /// hostname, but with a port — `localhost:3000`
     pub host: &'a [u8],
     /// hostname does not have a port — `localhost`
@@ -373,7 +373,6 @@ pub struct URL<'a> {
     pub path: &'a [u8],
     pub port: &'a [u8],
     pub protocol: &'a [u8],
-    pub(crate) search: &'a [u8],
     pub username: &'a [u8],
     /// The rule `parse` used, so `href_without_userinfo` cuts the same bytes.
     pub(crate) authority_end: AuthorityEnd,
@@ -382,7 +381,6 @@ pub struct URL<'a> {
 impl<'a> Default for URL<'a> {
     fn default() -> Self {
         Self {
-            hash: b"",
             host: b"",
             hostname: b"",
             href: b"",
@@ -392,7 +390,6 @@ impl<'a> Default for URL<'a> {
             path: b"/",
             port: b"",
             protocol: b"",
-            search: b"",
             username: b"",
             authority_end: AuthorityEnd::LikeNewURL,
         }
@@ -436,11 +433,83 @@ impl OwnedURL {
     }
 }
 
+/// A `URL` that borrows its bytes for `'a` or points into the owned `buf`.
+pub struct ParsedURL<'a> {
+    /// `ManuallyDrop` allows these references to dangle while a by-value `Self` frees `buf`.
+    url: ManuallyDrop<URL<'a>>,
+    /// Not a `Box`: moving one would invalidate the references in `url`.
+    buf: Vec<u8>,
+}
+
+impl<'a> From<URL<'a>> for ParsedURL<'a> {
+    fn from(url: URL<'a>) -> Self {
+        Self {
+            url: ManuallyDrop::new(url),
+            buf: Vec::new(),
+        }
+    }
+}
+
+impl ParsedURL<'_> {
+    pub fn parse(href: Vec<u8>) -> Self {
+        let mut this = Self::unparsed(href);
+        this.parse_with(|href| URL::parse(href));
+        this
+    }
+
+    /// `get` returns the default URL until `parse_with` is called.
+    pub fn unparsed(buf: Vec<u8>) -> Self {
+        Self {
+            url: ManuallyDrop::default(),
+            buf,
+        }
+    }
+
+    pub fn parse_with(&mut self, parse: impl for<'b> FnOnce(&'b [u8]) -> URL<'b>) {
+        // SAFETY: `buf` is never mutated and is dropped with `url`, and `get` ties the borrow of `url` to `self`.
+        let buf = unsafe { &*core::ptr::from_ref(self.buf.as_slice()) };
+        self.url = ManuallyDrop::new(parse(buf));
+    }
+
+    pub fn get(&self) -> &URL<'_> {
+        &self.url
+    }
+
+    pub fn buf(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+#[repr(u8)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum HttpScheme {
     #[default]
     Https,
     Http,
+}
+
+impl HttpScheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Https => "https",
+            Self::Http => "http",
+        }
+    }
+
+    /// `https://` or `http://`.
+    pub fn url_prefix(self) -> &'static [u8] {
+        match self {
+            Self::Https => b"https://",
+            Self::Http => b"http://",
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Https => 443,
+            Self::Http => 80,
+        }
+    }
 }
 
 /// What `S3Credentials` keeps of an endpoint. See `URL::parse_s3_endpoint`.
@@ -451,49 +520,6 @@ pub struct S3Endpoint {
 }
 
 impl<'a> URL<'a> {
-    /// Detach the borrow-checker lifetime from a `URL`.
-    ///
-    /// Centralized helper for the self-referential pattern where a `URL`
-    /// borrows from a buffer that the caller is about to move into a sibling
-    /// field on the same struct (e.g. `self.url = URL::parse(&buf);
-    /// self.redirect = buf;`). All slices in `URL` are `(ptr, len)` views, so
-    /// the value is bitwise unchanged — only the borrow-checker tag widens.
-    ///
-    /// # Safety
-    /// Caller must guarantee every slice the returned `URL<'b>` references
-    /// outlives `'b`. The buffer must NOT be dropped, reallocated, or mutated
-    /// for the lifetime of the returned value.
-    #[inline(always)]
-    #[allow(unsafe_op_in_unsafe_fn)]
-    pub unsafe fn erase_lifetime<'b>(self) -> URL<'b> {
-        // Field-by-field reconstruction — every slice is `(ptr, len)`, so the
-        // value is bitwise unchanged; only the borrow-checker tag widens.
-        // `d` stays `unsafe fn` so a safe-signature wrapper does not hide the
-        // lifetime-widen; the outer fn carries `#[allow(unsafe_op_in_unsafe_fn)]`
-        // so the dozen call sites below need no per-line `unsafe { }`.
-        #[inline(always)]
-        unsafe fn d<'b>(s: &[u8]) -> &'b [u8] {
-            // SAFETY: caller contract on `erase_lifetime` — every slice the
-            // returned `URL<'b>` references outlives `'b`.
-            unsafe { &*core::ptr::from_ref::<[u8]>(s) }
-        }
-        URL {
-            hash: d(self.hash),
-            host: d(self.host),
-            hostname: d(self.hostname),
-            href: d(self.href),
-            origin: d(self.origin),
-            password: d(self.password),
-            pathname: d(self.pathname),
-            path: d(self.path),
-            port: d(self.port),
-            protocol: d(self.protocol),
-            search: d(self.search),
-            username: d(self.username),
-            authority_end: self.authority_end,
-        }
-    }
-
     pub fn is_file(&self) -> bool {
         strings::eql_case_insensitive_ascii(self.protocol, b"file", true)
     }
@@ -669,7 +695,7 @@ impl<'a> URL<'a> {
             } else {
                 None
             },
-            is_https: self.is_https(),
+            default_port: self.get_default_port(),
         }
     }
 
@@ -852,11 +878,12 @@ impl<'a> URL<'a> {
             None => &base[offset as usize..],
         };
 
+        let mut search: &[u8] = b"";
         if let Some(q) = strings::index_of_char(before_hash, b'?') {
             offset += q;
             url.path = &base[path_offset as usize..][0..q as usize];
             can_update_path = false;
-            url.search = &base[offset as usize..];
+            search = &base[offset as usize..];
         }
 
         if let Some(hash) = strings::index_of_char(&base[offset as usize..], b'#') {
@@ -865,18 +892,12 @@ impl<'a> URL<'a> {
             if can_update_path {
                 url.path = &base[path_offset as usize..][0..hash as usize];
             }
-            url.hash = &base[offset as usize..];
-
-            if !url.search.is_empty() {
-                url.search = &url.search[0..url.search.len() - url.hash.len()];
-            }
         }
 
         if base.len() > path_offset as usize && base[path_offset as usize] == b'/' && offset > 0 {
-            if !url.search.is_empty() {
+            if !search.is_empty() {
                 url.pathname = &base[path_offset as usize
-                    ..((offset as usize + url.search.len()).min(base.len()))
-                        .min(hash_offset as usize)];
+                    ..((offset as usize + search.len()).min(base.len())).min(hash_offset as usize)];
             } else if hash_offset < u32::MAX {
                 url.pathname = &base[path_offset as usize..hash_offset as usize];
             }
@@ -1081,9 +1102,7 @@ impl<'a> QueryStringMap<'a> {
         &self.slice[ptr.offset as usize..ptr.offset as usize + ptr.length as usize]
     }
 
-    pub fn init_with_scanner(
-        mut scanner: CombinedScanner<'_>,
-    ) -> Result<Option<Self>, bun_alloc::AllocError> {
+    pub fn init_with_scanner(mut scanner: CombinedScanner<'_>) -> Option<Self> {
         let mut list = ParamList::default();
 
         let mut estimated_str_len: usize = 0;
@@ -1113,7 +1132,7 @@ impl<'a> QueryStringMap<'a> {
         }
 
         if count == 0 {
-            return Ok(None);
+            return None;
         }
 
         list.reserve(count.min(MAX_QUERY_STRING_PARAMS));
@@ -1135,7 +1154,7 @@ impl<'a> QueryStringMap<'a> {
             name.length = u32::try_from(name_slice.len()).unwrap();
             name.offset = buf_writer_pos;
             buf.extend_from_slice(name_slice);
-            buf_writer_pos += u32::try_from(name_slice.len()).unwrap();
+            buf_writer_pos += name.length;
 
             let name_hash: u64 = wyhash(name_slice);
 
@@ -1229,13 +1248,13 @@ impl<'a> QueryStringMap<'a> {
         }
 
         let _ = nothing_needs_decoding;
-        Ok(Some(QueryStringMap {
+        Some(QueryStringMap {
             list,
             slice: Cow::Owned(buf),
-        }))
+        })
     }
 
-    pub fn init(query_string: &'a [u8]) -> Result<Option<Self>, bun_alloc::AllocError> {
+    pub fn init(query_string: &'a [u8]) -> Option<Self> {
         let mut list = ParamList::default();
 
         let mut scanner = Scanner::init(query_string);
@@ -1255,7 +1274,7 @@ impl<'a> QueryStringMap<'a> {
         }
 
         if count == 0 {
-            return Ok(None);
+            return None;
         }
 
         scanner = Scanner::init(query_string);
@@ -1280,10 +1299,10 @@ impl<'a> QueryStringMap<'a> {
                 });
             }
 
-            return Ok(Some(QueryStringMap {
+            return Some(QueryStringMap {
                 list,
                 slice: Cow::Borrowed(query_string),
-            }));
+            });
         }
 
         let mut buf: Vec<u8> = Vec::with_capacity(estimated_str_len);
@@ -1351,10 +1370,10 @@ impl<'a> QueryStringMap<'a> {
             });
         }
 
-        Ok(Some(QueryStringMap {
+        Some(QueryStringMap {
             list,
             slice: Cow::Owned(buf),
-        }))
+        })
     }
 }
 
@@ -1700,7 +1719,7 @@ pub struct Scanner<'a> {
 
 impl<'a> Scanner<'a> {
     pub(crate) fn init(query_string: &'a [u8]) -> Scanner<'a> {
-        if !query_string.is_empty() && query_string[0] == b'?' {
+        if query_string.first() == Some(&b'?') {
             return Scanner {
                 query_string,
                 i: 1,
@@ -1825,7 +1844,7 @@ impl<'a> Scanner<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::URL;
+    use super::{ParsedURL, URL};
 
     const ORIGIN: &[u8] = b"http://localhost:3000";
 
@@ -1839,26 +1858,34 @@ mod tests {
     }
 
     #[test]
+    fn a_parsed_url_moves_and_drops_with_its_bytes() {
+        fn hostname_len(url: ParsedURL<'_>) -> usize {
+            url.get().hostname.len()
+        }
+        let mut url = Box::new(ParsedURL::parse(b"http://a.example/http://bb/".to_vec()));
+        let first = core::mem::replace(&mut *url, ParsedURL::from(URL::parse(ORIGIN)));
+        assert_eq!(url.get().hostname, b"localhost");
+        *url = first;
+        url.parse_with(|buf| URL::parse(&buf[17..]));
+        let url = std::thread::spawn(move || *url).join().unwrap();
+        assert_eq!(hostname_len(url), 2);
+    }
+
+    #[test]
     fn fragment_is_not_part_of_the_path_or_query() {
         let url = URL::parse(b"http://localhost:3000/path#frag?x=1");
         assert_eq!(url.pathname, b"/path");
         assert_eq!(url.path, b"/path");
-        assert_eq!(url.search, b"");
-        assert_eq!(url.hash, b"#frag?x=1");
 
         let url = URL::parse(b"http://localhost:3000/cb#access_token=abc&scope=x?y");
         assert_eq!(url.pathname, b"/cb");
-        assert_eq!(url.hash, b"#access_token=abc&scope=x?y");
 
         let url = URL::parse(b"http://localhost:3000/#?");
         assert_eq!(url.pathname, b"/");
-        assert_eq!(url.hash, b"#?");
 
         let url = URL::parse(b"http://localhost:3000/path?q=1#frag?x=2");
         assert_eq!(url.pathname, b"/path?q=1");
         assert_eq!(url.path, b"/path");
-        assert_eq!(url.search, b"?q=1");
-        assert_eq!(url.hash, b"#frag?x=2");
     }
 
     #[test]

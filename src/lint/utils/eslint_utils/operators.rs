@@ -1,10 +1,10 @@
 //! The unary and binary operators on static values.
 
-use super::calls::pow;
 use super::js_number::{to_int32, to_uint32};
 use super::js_string;
 use super::static_value::{Eval, MAX_LEN, StaticValue, Stop};
 use crate::ast::{BinOp, UnOp};
+use bun_ast::math::libm_pow;
 use std::cmp::Ordering;
 
 /// `ToNumeric`
@@ -47,7 +47,7 @@ fn number_operation(op: BinOp, a: f64, b: f64) -> Eval<f64> {
         BinOp::Mul => a * b,
         BinOp::Div => a / b,
         BinOp::Rem => a % b,
-        BinOp::Pow => pow(a, b),
+        BinOp::Pow => libm_pow(a, b),
         BinOp::Shl => f64::from(to_int32(a).wrapping_shl(shift)),
         BinOp::Shr => f64::from(to_int32(a) >> shift),
         BinOp::UShr => f64::from(to_uint32(a) >> shift),

@@ -143,15 +143,27 @@ pub(crate) enum Application<'a, 's> {
     Asks(&'a RuntimeUses),
 }
 
+#[derive(Copy, Clone)]
+pub(crate) enum UsesReached<'a> {
+    OfFiles,
+    OfFilesAndUnseenCode,
+    OfKeptCode(&'a UsesOfKeptCode),
+}
+
 pub(crate) struct ReachInput<'a, 's> {
     pub application: Application<'a, 's>,
     pub library: &'a dyn Library<'s>,
     pub names: &'a BuiltinNames,
     pub platform: Platforms,
     pub used_at_start: &'a [BuiltinId],
-    pub holds_what_unseen_code_finds: bool,
+    pub uses: UsesReached<'a>,
     pub can_load_code_at_run_time: bool,
-    pub uses_of_kept_code: Option<&'a UsesOfKeptCode>,
+}
+
+impl ReachInput<'_, '_> {
+    fn serves_unseen_code(&self) -> bool {
+        matches!(self.uses, UsesReached::OfFilesAndUnseenCode) || self.can_load_code_at_run_time
+    }
 }
 
 pub(crate) type UsesOfKeptCode = FxHashMap<FileId, RuntimeUses>;
@@ -165,6 +177,7 @@ pub(crate) struct KeptCodeInput<'a, 's> {
     pub platform: Platforms,
     pub replaced: &'a [u32],
     pub runs_tests: bool,
+    pub may_let_in_nothing: bool,
 }
 
 fn text_of_function(application: &Files<'_>, file: FileId, function: FnId) -> Option<Range<u32>> {
@@ -311,7 +324,10 @@ pub(crate) fn find_uses_of_kept_code(input: &KeptCodeInput<'_, '_>) -> Option<Us
     let (letting_in, others): (Vec<_>, Vec<_>) =
         asking.partition(|(_, source)| source.builtins.uses().lets_in_what_nobody_names);
     let mut left_out = find_texts_left_out(input);
-    if letting_in.is_empty() || !(letting_in.iter()).all(|(file, _)| left_out.contains_key(file)) {
+    if letting_in.is_empty() && !input.may_let_in_nothing {
+        return None;
+    }
+    if !(letting_in.iter()).all(|(file, _)| left_out.contains_key(file)) {
         return None;
     }
     let mut found = UsesOfKeptCode::default();
@@ -1327,13 +1343,11 @@ impl<'a, 's> Walk<'a, 's> {
     }
 
     fn units_of(&mut self, file: FileId) -> &mut FileUnits {
-        if self.files[file.idx()].is_none() {
-            let units = self.scan(file);
-            self.files[file.idx()] = Some(Box::new(units));
+        if let Some(units) = &mut self.files[file.idx()] {
+            return units;
         }
-        self.files[file.idx()]
-            .as_mut()
-            .expect("the file was scanned")
+        let units = self.scan(file);
+        self.files[file.idx()].insert(Box::new(units))
     }
 
     fn note_import(&mut self, imported: Option<FileId>) {
@@ -1404,7 +1418,7 @@ impl<'a, 's> Walk<'a, 's> {
             Application::Bound { files, graph } => !loads_modules_by_computed_names(files, graph),
             Application::Asks(_) => false,
         };
-        if self.input.holds_what_unseen_code_finds || self.input.can_load_code_at_run_time {
+        if self.input.serves_unseen_code() {
             self.reach_uses(&RuntimeUses::of_unseen_code(self.input.platform));
         }
         match self.input.application {
@@ -1454,7 +1468,10 @@ impl<'a, 's> Walk<'a, 's> {
                 }
             }
             if let Some(source) = parsed_source(application, file) {
-                let of_kept_code = input.uses_of_kept_code.and_then(|it| it.get(&file));
+                let of_kept_code = match input.uses {
+                    UsesReached::OfKeptCode(uses) => uses.get(&file),
+                    UsesReached::OfFiles | UsesReached::OfFilesAndUnseenCode => None,
+                };
                 let uses = of_kept_code.unwrap_or_else(|| source.builtins.uses());
                 self.reach_uses(uses);
                 asks.add(&uses.asks);
@@ -1464,7 +1481,7 @@ impl<'a, 's> Walk<'a, 's> {
                 }
             }
         }
-        if !(self.input.holds_what_unseen_code_finds || self.input.can_load_code_at_run_time) {
+        if !self.input.serves_unseen_code() {
             asks.roads_to_namespaces |= find_roads_by_module_objects(application);
             self.reach_uses(&RuntimeUses::of_asks(&asks, self.input.platform));
         }
@@ -1646,11 +1663,10 @@ impl<'a, 's> Walk<'a, 's> {
             .collect();
         let input = self.input;
         let (library, names, platform) = (input.library, input.names, input.platform);
-        let language_members =
-            match input.holds_what_unseen_code_finds || input.can_load_code_at_run_time {
-                true => LanguageMembers::Held,
-                false => LanguageMembers::AskedOfText,
-            };
+        let language_members = match input.serves_unseen_code() {
+            true => LanguageMembers::Held,
+            false => LanguageMembers::AskedOfText,
+        };
         let facts = &self.facts;
         for_each_mut(&mut regions, in_parallel, &|(text, uses)| {
             let Some(LibraryTree {

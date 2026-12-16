@@ -37,7 +37,6 @@ use bun_sort::SortByNumber;
 use smallvec::{SmallVec, smallvec};
 use std::cell::RefCell;
 use std::hash::Hash;
-use std::hint::cold_path;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -71,8 +70,7 @@ pub struct Queries<'c, 'p, 's> {
     has_met_inferred_member: bool,
     flow_analysis_was_disabled: Vec<FileId>,
     had_run_out_of_stack: bool,
-    pub(super) infers_nothing_from_use: bool,
-    answers_nothing: bool,
+    pub(super) answers_nothing: bool,
     pub(super) lacks_stack: bool,
 }
 
@@ -216,7 +214,6 @@ impl<'p, 's> Checker<'p, 's> {
             has_met_inferred_member: false,
             flow_analysis_was_disabled,
             had_run_out_of_stack,
-            infers_nothing_from_use: false,
             answers_nothing: false,
             lacks_stack: false,
         };
@@ -277,7 +274,6 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
 
     pub fn answer_nothing_from_now_on(&mut self) {
         self.answers_nothing = true;
-        self.infers_nothing_from_use = true;
     }
 
     pub fn answers_only_what_is_known(&self) -> bool {
@@ -285,14 +281,24 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     }
 
     #[inline]
-    fn forget_what_a_question_leaves(&mut self) {
+    fn forget_what_a_question_leaves(&mut self) -> bool {
         // Nothing has been rejected if the trap isn't set. This is called several times for each question.
-        if self.c.task.work_trap.get() != WORK_TRAP_DISARMED {
-            cold_path();
-            self.c.forget_rejected();
-            self.c.task.work_trap.set(WORK_TRAP_DISARMED);
-        }
+        let is_trapped = self.c.task.work_trap.get() != WORK_TRAP_DISARMED;
+        let ends_visit = is_trapped && self.disarm_unless_discarded();
         debug_assert!(!self.c.has_rejected());
+        ends_visit
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn disarm_unless_discarded(&mut self) -> bool {
+        self.c.forget_rejected();
+        if self.c.was_discarded() {
+            self.answer_nothing_from_now_on();
+            return true;
+        }
+        self.c.task.work_trap.set(WORK_TRAP_DISARMED);
+        false
     }
 
     #[inline(never)]
@@ -329,14 +335,16 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         if self.c.leaves_depth_limit_unreported && self.c.instantiation_limit_hits != limit_hits {
             self.unstable_answers += 1;
         }
-        self.forget_what_a_question_leaves();
+        let ends_visit = self.forget_what_a_question_leaves();
         let ran_out_of_stack = (self.c.ran_out_of_stack).replace(had_run_out_of_stack);
         self.lacks_stack |= ran_out_of_stack;
         let is_flow_analysis_disabled = !self.c.flow_analysis_disabled.is_empty();
         if is_flow_analysis_disabled || !self.flow_analysis_disabled_around.is_empty() {
             self.put_flow_analysis_disabled_back();
         }
-        if ran_out_of_stack {
+        if ends_visit {
+            Some(GaveUp::Unresolved)
+        } else if ran_out_of_stack {
             Some(GaveUp::OutOfStack)
         } else if is_flow_analysis_disabled {
             Some(GaveUp::FlowAnalysisDisabled)
@@ -458,7 +466,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     fn note_answer_is_known(&mut self) {
         match self.depth {
             0 => self.statistics.asked += 1,
-            _ => self.forget_what_a_question_leaves(),
+            _ => {
+                self.forget_what_a_question_leaves();
+            }
         }
     }
 
@@ -1076,7 +1086,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
 
     pub fn constant_enum_access(&mut self, access: ExprId) -> Result<Option<EnumValue>, GaveUp> {
         self.ask_expression(access, |queries| {
-            queries.compute_constant_enum_access(access)
+            Ok(queries.compute_constant_enum_access(access))
         })
     }
 
@@ -1137,7 +1147,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             return Ok(TypeId::ANY);
         }
         let position = match member.source {
-            ClassMemberSource::ThisStore(store) => self.hir()[store].pos,
+            ClassMemberSource::ThisStore { store, .. } => self.hir()[store].pos,
             ClassMemberSource::Member(node) => self.hir()[node].name_pos,
             ClassMemberSource::ParameterProperty(_)
             | ClassMemberSource::PrototypeStore(_)
@@ -1204,7 +1214,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     fn can_ask_about_field(&self, shape: &ClassShape<'_>, member: &ClassMember) -> bool {
         let is_stored = matches!(
             member.source,
-            ClassMemberSource::ThisStore(_) | ClassMemberSource::Member(_)
+            ClassMemberSource::ThisStore { .. } | ClassMemberSource::Member(_)
         );
         is_stored && member.side == ClassSide::Instance && shape.declaration.file() == self.file
     }
@@ -1504,7 +1514,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                     if file[node]
                         .flags
                         .intersects(hir::Flags::AMBIENT | hir::Flags::ABSTRACT) => {}
-                (ObjectMemberKind::Field, ClassMemberSource::ThisStore(_)) => {}
+                (ObjectMemberKind::Field, ClassMemberSource::ThisStore { .. }) => {}
                 _ => return Some(false),
             }
         }
@@ -1811,7 +1821,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     ) -> Result<(Vec<MemberTypedOtherwise>, Option<MethodsAbove>), GaveUp> {
         let unstable_answers = self.unstable_answers;
         let by_names =
-            self.ask(|queries| queries.compute_members_typed_otherwise(object_type, base));
+            self.ask(|queries| Ok(queries.compute_members_typed_otherwise(object_type, base)));
         if let Some((found, methods)) = by_names? {
             return Ok((
                 found,
@@ -1889,7 +1899,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     }
 
     pub fn creation_places(&mut self, object_type: TypeId) -> Vec<u32> {
-        let places = self.ask(|queries| queries.compute_creation_places(object_type));
+        let places = self.ask(|queries| Ok(queries.compute_creation_places(object_type)));
         places.unwrap_or_default()
     }
 

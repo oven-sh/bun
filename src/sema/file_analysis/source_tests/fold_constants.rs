@@ -1,5 +1,6 @@
 mod support;
 use bun_sema::fold::MadeByCall;
+use bun_sema::resolve::ScriptKind;
 use support::*;
 
 use Data::{Boolean, Number, String as Text};
@@ -124,6 +125,11 @@ const REPLACED_AT_AN_END: &[FoldedRow] = &[
 ];
 
 const CONST_READS: &[FoldedRow] = &[
+    (
+        "a.mjs",
+        "switch (a) { case 1: const X = 1; case 2: v(X); }",
+        OutsideDeadZone(Number(1.0)),
+    ),
     (
         "a.mjs",
         "f(); const X = 1; v(X);",
@@ -1131,8 +1137,7 @@ fn check_specifiers(rows: &[SpecifierRow]) {
 
 fn nested_arrays<'s>(w: &Workspace<'s>, depth: usize) -> (File<'s>, ExprId) {
     let mut file = FileBuilder {
-        kind: FileKind::Tsx,
-        is_js: true,
+        kind: FileKind::Code(ScriptKind::Jsx),
         ..FileBuilder::default()
     };
     let mut root = file.expr(ExprKind::Array(IdList::EMPTY), 0, 0);

@@ -1398,6 +1398,76 @@ export { untyped as a } from "./_untyped.js";
     );
   });
 
+  test.each(["json", "jsonc", "json5", "yaml"])(
+    "a named re-export has the type of its loader, but not of %s",
+    async type => {
+      using dir = tempDir("library-re-export-attributes", {
+        "tsconfig.json": JSON.stringify({ compilerOptions: { allowJs: true, module: "preserve", types: [] } }),
+        "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+        "env.d.ts": `declare module "*" with { type: "text" } {\n  var text: string;\n  export = text;\n}
+declare module "*" with { type: "${type}" } {\n  var contents: any;\n  export = contents;\n}\n`,
+        "a.json": `{ "a": 1 }`,
+        "b.json": `{ "b": 1 }`,
+        "c.glsl": "",
+        "index.js": `export { a } from "./a.json" with { type: "${type}" };
+export { default as b } from "./b.json" with { type: "text" };
+export * as c from "./c.glsl" with { type: "text" };
+`,
+      });
+      const built = await bun(String(dir), "build", "--library");
+      expect(text(join(String(dir), "dist/index.d.ts"))).toBe(`export { a } from "./a.json.cjs";
+export { default as b } from "./_.cjs";
+export { untyped as c } from "./_untyped.js";
+`);
+      expect(text(join(String(dir), "dist/_.d.cts"))).toBe(`declare var text: string;\nexport = text;\n`);
+      expect(built.exitCode).toBe(0);
+    },
+  );
+
+  test("a re-export does not have the types of a file that its loader makes something else of", async () => {
+    const rows = [
+      ["{ default as a }", "./a.json", "text", "./_untyped.js", "{ untyped as a }"],
+      ["* as b", "./b.js", "text", "./_untyped.js", "{ untyped as b }"],
+      ["*", "./b", "file", "./_untyped.js", "{}"],
+      ["{ c }", "./c.txt", "toml", "./_untyped.js", "{ untyped as c }"],
+      ["{ default as d }", "./c.txt", "bytes", "./_untyped.js", "{ untyped as d }"],
+      ["{ default as e }", "dep/a.json", "text", "./_untyped.js", "{ untyped as e }"],
+      ["{ default as f }", "./c.txt", "file", "./_.txt.js"],
+      ["{ g }", "./b", "js", "./b.js"],
+      ["{ h }", "./a.json", "jsonc", "./a.json.cjs"],
+    ];
+    using dir = tempDir("library-re-export-without-pattern", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { allowJs: true, module: "preserve", types: [] } }),
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", dependencies: { dep: "1" } }),
+      "env.d.ts": `declare module "*.txt" {\n  const text: string;\n  export default text;\n}\n`,
+      "node_modules/dep/a.json": `{}`,
+      "a.json": `{ "h": 1 }`,
+      "b.js": `export const g = 1;`,
+      "c.txt": `c = 1`,
+      "index.js": rows.map(([what, from, type]) => `export ${what} from "${from}" with { type: "${type}" };`).join(""),
+    });
+    const built = await bun(String(dir), "build", "--library");
+    expect(text(join(String(dir), "dist/index.d.ts")).match(/^export .*/gm)).toEqual(
+      rows.map(([what, , , types, written = what]) => `export ${written} from "${types}";`),
+    );
+    expect(built.exitCode).toBe(0);
+  });
+
+  test("no type is inferred from the contents of a file that is re-exported as text", async () => {
+    using dir = tempDir("library-inferred-through-re-export", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { module: "preserve", types: [] } }),
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "a.json": `{ "a": 1 }`,
+      "middle.ts": `export { default as text } from "./a.json" with { type: "text" };
+export * as all from "./a.json" with { type: "text" };
+export { default as json } from "./a.json" with { type: "json" };`,
+      "index.ts": `import { text, all, json } from "./middle";\nexport const a = text, b = all.default, c = json.a;`,
+    });
+    const built = await bun(String(dir), "build", "--library");
+    expect(text(join(String(dir), "dist/index.d.ts"))).toBe(`export declare const a: any, b: any, c: number;\n`);
+    expect(built.exitCode).toBe(0);
+  });
+
   test("a pattern of a linked package names what it imports by the name of the package", async () => {
     const real = "node_modules/.bun/images@1.0.0/node_modules/images";
     using dir = tempDir("library-pattern-of-linked-package", {
@@ -1769,6 +1839,12 @@ export { untyped as a } from "./_untyped.js";
     ],
     [
       "cjs",
+      `export const count = (import.meta.count ||= 5);\n`,
+      `warn: The "cjs" output format replaces "import.meta.count" with undefined`,
+      `note: Use the "esm" output format to keep "import.meta"`,
+    ],
+    [
+      "cjs",
       `export const here = (null ?? import.meta).url;\n`,
       `warn: The "cjs" output format replaces "import.meta.url" with its value on this machine`,
       `note: Use the "esm" output format to keep "import.meta"`,
@@ -1789,6 +1865,32 @@ export { untyped as a } from "./_untyped.js";
     expect(built.stderr.split("\n").filter(line => /^(warn|note):/.test(line))).toEqual(warning);
     expect(readFileSync(join(String(dir), "dist/index.js"), "utf8")).not.toContain("import.meta");
     expect(built.exitCode).toBe(0);
+  });
+
+  const [ofObject, ofCount] = [`"import.meta" with an empty object`, `"import.meta.count" with undefined`];
+  test.each([
+    [`export const a = (import.meta.url = 1);`, [], [ofObject]],
+    [`export const a = (import.meta.hot = 1);`, [], [ofObject]],
+    [`META.count = 1; export const a = META.count;`, ["--define=META=import.meta"], [ofCount, ofCount]],
+    [
+      `export const a = Object.assign(META, { a: 1 }) && { ...META }.a;`,
+      ["--define=META=import.meta"],
+      [ofObject, ofObject],
+    ],
+    [`export const { a } = import.meta;`, [`--define=import.meta={"a":1}`, "--target=bun"], []],
+  ])("--format=cjs: import.meta that is assigned to or defined: %s", async (source, flags, warnings) => {
+    using dir = tempDir("library-import-meta-declared", {
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "index.js": source,
+    });
+    const built = await bun(String(dir), "build", "--library", "--format=cjs", ...flags);
+    expect(built.stderr.split("\n").filter(line => line.startsWith("warn:"))).toEqual(
+      warnings.map(it => `warn: The "cjs" output format replaces ${it}`),
+    );
+    expect(built.exitCode).toBe(0);
+    const ran = await bun(String(dir), "-e", `console.log(require("./dist/index.js").a)`);
+    expect({ stdout: ran.stdout.trim(), stderr: ran.stderr }).toEqual({ stdout: "1", stderr: "" });
+    expect(ran.exitCode).toBe(0);
   });
 
   test("--format=cjs: code with import.meta is left out if nothing uses it", async () => {
@@ -1905,6 +2007,42 @@ export { untyped as a } from "./_untyped.js";
     });
   });
 
+  test("an entry point that a glob matches is refused before anything is written", async () => {
+    using dir = tempDir("library-glob", { ...sources, "src/a#b.ts": `export const a = 1;\n` });
+    const { stderr, exitCode } = await bun(String(dir), "build", "--library", "./src/*.ts");
+    expect(stderr).toStartWith(`error: could not add "a#b.ts" to "exports" in package.json`);
+    expect(existsSync(join(String(dir), "dist"))).toBe(false);
+    expect(exitCode).toBe(1);
+  });
+
+  test("JSX that is preserved can be written to a .jsx file", async () => {
+    using dir = tempDir("library-jsx", {
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "index.jsx": `export const Shape = () => <svg />;\n`,
+    });
+    const flags = ["--jsx-runtime=preserve", "--entry-naming=[name].jsx"];
+    const built = await bun(String(dir), "build", "--library", "index.jsx", ...flags);
+    expect(built.stderr).toBe("");
+    const dist = join(String(dir), "dist");
+    expect(filesIn(dist)).toEqual(["index.d.ts", "index.jsx", "package.json"]);
+    expect(json(join(dist, "package.json")).exports["."]).toEqual({ types: "./index.d.ts", default: "./index.jsx" });
+    expect(built.exitCode).toBe(0);
+  });
+
+  test("the types keep an --external package that is named like a module of Node.js", async () => {
+    using dir = tempDir("library-external-builtin-name", {
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, paths: { events: ["./vendor/events.ts"] } },
+      }),
+      "vendor/events.ts": `export class Emitter {}\n`,
+      "index.ts": `import type { Emitter } from "events";\nexport function on(emitter: Emitter): void {}\n`,
+    });
+    const built = await bun(String(dir), "build", "--library", "index.ts", "--external=events");
+    expect(text(join(String(dir), "dist/index.d.ts"))).toContain(`from "events"`);
+    expect(built.exitCode).toBe(0);
+  });
+
   const cannotBeImported = (flag: string, naming: string, module = "an ES", extension = ".mjs") =>
     `error: Invalid ${flag}: "${naming}". Node.js can't import ${module} module with this extension\nnote: End it with .[ext], .js or ${extension}\n`;
 
@@ -1928,6 +2066,7 @@ export { untyped as a } from "./_untyped.js";
     [["--bytecode"], () => "error: --library cannot be used with --bytecode\n"],
     [["--app"], () => "error: --library cannot be used with --app\n"],
     [["--no-bundle"], () => "error: --library cannot be used with --no-bundle\n"],
+    [["--development"], () => "error: --library cannot be used with --development\n"],
     [["--entry-naming=[name].cjs"], () => cannotBeImported("--entry-naming", "[name].cjs")],
     [
       ["--entry-naming=[name].mjs", "--format=cjs"],
@@ -2379,8 +2518,8 @@ export function read(keyed: Keyed): string {
     );
     const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
-    expect(typedFile(dir)).toContain("const written: unique symbol = Symbol();");
-    expect(typedFile(dir)).toContain('const inferred = Symbol("inferred");');
+    expect(typedFile(dir)).toContain("const written: unique symbol = /* @__PURE__ */ Symbol();");
+    expect(typedFile(dir)).toContain('const inferred = /* @__PURE__ */ Symbol("inferred");');
   });
 
   test("a constant keeps the literal type that was inferred for it", async () => {

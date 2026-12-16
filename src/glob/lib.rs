@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![warn(unused_must_use)]
 #[path = "GlobWalker.rs"]
 pub mod glob_walker;
@@ -69,7 +70,7 @@ pub fn has_extglob_prefix(text: &[u8]) -> bool {
 /// backslashing, should we just require the user to supply posix filepaths?
 pub fn detect_glob_syntax(potential_pattern: &[u8]) -> bool {
     // Negation only allowed in the beginning of the pattern
-    if !potential_pattern.is_empty() && potential_pattern[0] == b'!' {
+    if potential_pattern.first() == Some(&b'!') {
         return true;
     }
 

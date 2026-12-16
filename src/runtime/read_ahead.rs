@@ -314,7 +314,7 @@ pub(crate) fn load(
         ..Default::default()
     };
     let list = module.mappings.clone();
-    let _ = (vm.source_mappings).put_mappings(&source, MutableString { list });
+    (vm.source_mappings).put_mappings(&source, MutableString { list });
     Some(ResolvedSource {
         source_url: specifier.create_if_different(path.text),
         tag,
@@ -628,12 +628,10 @@ fn transpile(
         macro_remappings: Default::default(),
         macro_last_argument: None,
         jsx: options.jsx.clone(),
-        emit_decorator_metadata: options.emit_decorator_metadata,
-        experimental_decorators: options.experimental_decorators,
-        use_define_for_class_fields: options.use_define_for_class_fields,
+        ts_config: options.ts_config,
         virtual_source,
         data_url_body: Some(&mut data_url_body),
-        replace_exports: Default::default(),
+        replace_exports: None,
         dont_bundle_twice: true,
         allow_commonjs: true,
         test_role: bun_ast::runtime::TestRunRole::None,

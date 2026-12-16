@@ -310,7 +310,7 @@ fn empty_file_format() {
         (DeclaredModuleType::CommonJs, ModuleFormat::CommonJs),
         (DeclaredModuleType::Esm, ModuleFormat::Esm),
     ];
-    let mut hir = File::empty_in(workspace.arena, &session);
+    let mut hir = File::empty_in(workspace.arena);
     hir.finish_nodes();
     for (declared_module_type, format) in cases {
         let file = FileInputs {
@@ -367,10 +367,19 @@ fn fold_errors_precede_format_error() {
     let uses = [known::value, known::module].map(|name| {
         let ident = file.expr(ExprKind::Ident(name), 0, 0);
         let member = file.dot((ident, Chain::No), (known::value, 0), 0);
-        let member = file.expr(member, 0, 0);
-        file.stmt(StmtKind::Expr(member), 0)
+        file.expr(member, 0, 0)
     });
-    let analyzed = workspace.analyze(file, &[import, feature_import, uses[0], uses[1]]);
+    let assignment = file.expr(
+        ExprKind::Assign {
+            op: None,
+            target: uses[1],
+            value: uses[0],
+        },
+        0,
+        0,
+    );
+    let assignment = file.stmt(StmtKind::Expr(assignment), 0);
+    let analyzed = workspace.analyze(file, &[import, feature_import, assignment]);
     let expected = [
         FoldError {
             kind: FoldErrorKind::FeatureImportedTwice,

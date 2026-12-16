@@ -4,10 +4,10 @@
 //! ends in mdast: micromark and mdast-util-from-markdown have their own rules for line breaks and whitespace at the
 //! ends of containers.
 
-use super::ast::{Align, Kind, NONE, Node, NodeId, ReferenceType, Str, Tree};
+use super::ast::{Align, Checkbox, Kind, NONE, Node, NodeId, ReferenceType, Str, Tree};
 use super::spans::{self, push_without_nul};
 use super::strings::{normalize_identifier, push_lowercase, unescape};
-use bun_md::root::{Options, render_with_extensions};
+use bun_md::root::{Options, Strikethrough, render_with_extensions};
 use bun_md::types::{
     AutolinkKind, BLOCK_CLOSED, BLOCK_DIRECTIVE, BLOCK_EXTENSION, BLOCK_FENCED_CODE,
     BLOCK_FOOTNOTE, BLOCK_HTML_UNTIL_TEXT, BLOCK_SETEXT_HEADER, BlockType, Definition,
@@ -535,9 +535,6 @@ struct Builder<'t> {
     can_start_with_check: &'t Cell<bool>,
     /// The open paragraph starts with one.
     starts_with_check: bool,
-    /// The syntax `leaves_paragraph` parses two lines with. If `None`, lines that are paragraph text only because
-    /// they're indented aren't handled specially.
-    two_lines: Option<Syntax>,
     /// A pending line break. How it's printed depends on the node after it.
     guarded_break: Option<GuardedBreak>,
     /// For oxfmt: the current line is one that it prints verbatim.
@@ -553,6 +550,8 @@ struct GuardedBreak {
     /// The line before it, and the line after it without its indentation.
     above: (u32, u32),
     line: (u32, u32),
+    /// The syntax `leaves_paragraph` parses the two lines with.
+    two_lines: Syntax,
 }
 
 #[derive(Copy, Clone)]
@@ -1522,7 +1521,15 @@ impl Builder<'_> {
 
     /// The line break at `self.inline_range`, if how it's printed depends on what follows it.
     fn guarded_break(&mut self, kind: LineBreak) -> Option<GuardedBreak> {
-        self.two_lines?;
+        let two_lines = match self.syntax {
+            Syntax::WithDirectives => Syntax::TwoLines,
+            Syntax::Markdown => Syntax::MarkdownTwoLines,
+            Syntax::TwoLines
+            | Syntax::MarkdownTwoLines
+            | Syntax::Plain
+            | Syntax::Mdx
+            | Syntax::CommonMark { .. } => return None,
+        };
         let next = self
             .lines
             .partition_point(|line| line.beg <= self.inline_range.0);
@@ -1561,12 +1568,13 @@ impl Builder<'_> {
             kind,
             above: (above.beg, above.end),
             line: (line.beg, line.end),
+            two_lines,
         })
     }
 
     /// `follower` comes next, which settles how the line break before it is printed.
     fn end_guarded_break(&mut self, follower: Follower) {
-        let (Some(it), Some(two_lines)) = (self.guarded_break.take(), self.two_lines) else {
+        let Some(it) = self.guarded_break.take() else {
             return;
         };
         let text = self.text;
@@ -1594,7 +1602,8 @@ impl Builder<'_> {
                 && (self.is_on_verbatim_line || is_verbatim_line));
         self.is_on_verbatim_line = is_verbatim_line;
         // After a line break that stays, the line above isn't considered.
-        let ends_paragraph = leaves_paragraph((!stays).then(|| slice(it.above)), line, two_lines);
+        let ends_paragraph =
+            leaves_paragraph((!stays).then(|| slice(it.above)), line, it.two_lines);
         if let LineBreak::Soft { matches_source } = it.kind {
             // A line that looks like a setext underline is escaped.
             let marks = line.trim_ascii_end();
@@ -2110,11 +2119,10 @@ impl RendererImpl for Builder<'_> {
             tag::CHECK => {
                 let item = self.parent();
                 if let Some(item) = self.tree.get_mut(item) {
-                    item.checked = if matches!(content.get(1), Some(b'x' | b'X')) {
-                        2
-                    } else {
-                        1
-                    };
+                    item.checkbox = Some(match content.get(1) {
+                        Some(b'x' | b'X') => Checkbox::Checked,
+                        _ => Checkbox::Unchecked,
+                    });
                 }
                 self.starts_with_check = true;
                 return Ok(());
@@ -2189,7 +2197,7 @@ pub(crate) fn parse_lines(
     let is_mdx = syntax == Syntax::Mdx;
     let mut options = Options::default();
     (options.tables, options.math_blocks) = (!is_plain, !is_plain);
-    (options.footnotes, options.no_single_tilde) = (true, true);
+    (options.footnotes, options.strikethrough) = (true, Strikethrough::TwoTildes);
     let uses_oxfmt_syntax = matches!(syntax, Syntax::WithDirectives | Syntax::TwoLines);
     options.directives = uses_oxfmt_syntax;
     // See `tag::CHECK`.
@@ -2197,8 +2205,11 @@ pub(crate) fn parse_lines(
     (options.micromark, options.mdx) = (true, is_mdx);
     options.micromark_to_the_letter = !uses_oxfmt_syntax;
     if let Syntax::CommonMark { gfm, math } = syntax {
-        (options.tables, options.strikethrough, options.footnotes) = (gfm, gfm, gfm);
-        (options.math_blocks, options.no_single_tilde) = (math, false);
+        (options.tables, options.footnotes, options.math_blocks) = (gfm, gfm, math);
+        options.strikethrough = match gfm {
+            true => Strikethrough::OneOrTwoTildes,
+            false => Strikethrough::Off,
+        };
         (options.micromark, options.micromark_to_the_letter) = (false, false);
     }
     let leaf_memo = Cell::new(LeafMemo::default());
@@ -2265,11 +2276,6 @@ pub(crate) fn parse_lines(
         alt_end: 0,
         can_start_with_check: &can_start_with_check,
         starts_with_check: false,
-        two_lines: match syntax {
-            Syntax::WithDirectives => Some(Syntax::TwoLines),
-            Syntax::Markdown => Some(Syntax::MarkdownTwoLines),
-            _ => None,
-        },
         guarded_break: None,
         is_on_verbatim_line: false,
     };

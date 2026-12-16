@@ -5,6 +5,7 @@ import {
   emptyProcessMaxRSS,
   isASAN,
   isDebug,
+  isLinux,
   isRoot,
   isWindows,
   normalizeBunSnapshot,
@@ -571,6 +572,14 @@ diffme@1.0.0 → diffme@2.0.0
     expect(exitCode).toBe(1);
   });
 
+  test("a -U past the end of the file shows the whole file", async () => {
+    const [whole, huge] = await Promise.all(
+      ["1000", "9223372036854775808"].map(lines => diff(["diffme@1.0.0", "2.0.0", "-U", lines])),
+    );
+    expect(whole.stdout).toContain(" line h\n");
+    expect(huge).toEqual(whole);
+  });
+
   test("on a terminal: per-file headers, a line-number gutter, no patch syntax", async () => {
     await using p = Bun.spawn({
       cmd: [bunExe(), "pm", "diff", "diffme@1.0.0", "2.0.0"],
@@ -1011,6 +1020,17 @@ describe.concurrent("bun pm diff (canonical re-print)", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("optional quotes and parentheses are 'formatting only'", async () => {
+    const { text, exitCode } = await pretty({
+      "a/package.json": `{"name":"x","version":"1.0.0"}`,
+      "b/package.json": `{"name":"x","version":"1.0.0"}`,
+      "a/index.js": `module.exports = { "a": (function () {}), "b": (() => 1) };\n`,
+      "b/index.js": `module.exports = { a: function () {}, b: () => 1 };\n`,
+    });
+    expect(text).toMatch(/\nindex\.js ─+ formatting only\n/);
+    expect(exitCode).toBe(0);
+  });
+
   test("a directive after a banner comment stays where it is written", async () => {
     const filler = Array.from({ length: 40 }, (_, i) => `n.p${i}=t+${i};`).join("");
     const long = (mul: number) => `module.exports=function(n,t){${filler}return n*${mul}};\n`;
@@ -1401,10 +1421,15 @@ describe.concurrent("bun pm diff (canonical re-print)", () => {
 });
 
 describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
-  async function pretty(files: Record<string, any>, args: string[] = [], env: Record<string, string> = {}) {
+  async function pretty(
+    files: Record<string, any>,
+    args: string[] = [],
+    env: Record<string, string> = {},
+    through: string[] = [],
+  ) {
     using dir = tempDir("pm-diff-hx", files);
     await using p = Bun.spawn({
-      cmd: [bunExe(), "pm", "diff", "./a", "./b", ...args],
+      cmd: [...through, bunExe(), "pm", "diff", "./a", "./b", ...args],
       cwd: String(dir),
       env: { ...bunEnv, NO_COLOR: undefined, FORCE_COLOR: "1", COLUMNS: "120", ...env },
       stdout: "pipe",
@@ -1912,11 +1937,12 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
     ["alone", "", ""],
     ["beside a shallow one", `,"b":1`, ",changed"],
   ])("a change deep in package.json is noted at every depth, %s", async (_, more, shallow) => {
-    // Where the printer and then the parser run out of stack depends on the build.
+    // Where the printer and then the parser run out of stack depends on the build. In arrays the two are too close.
     const unread = ["a", "b"].map(side => notCompared(side, "nests too deep to be read")).join();
     const seen = new Set<string>();
-    for (let depth = isDebug || isASAN ? 200 : 1000; !seen.has(unread) && depth < 1e6; depth = Math.ceil(depth * 1.5)) {
-      const file = (value: string, rest = "") => `{"exports":{"a":${nested(depth, value)}${rest}}}`;
+    for (let depth = isDebug || isASAN ? 200 : 1000; !seen.has(unread) && depth < 1e6; depth = Math.ceil(depth * 1.3)) {
+      const [open, close] = [Buffer.alloc(5 * depth, `{"a":`), Buffer.alloc(depth, "}")];
+      const file = (value: string, rest = "") => `{"exports":{"a":${open}${value}${close}${rest}}}`;
       const files = { "a/package.json": file("1"), "b/package.json": file("2", more) };
       const { raw, exitCode } = await pretty(files, ["--json", "--raw"]);
       const notes: string[] = JSON.parse(raw).notes;
@@ -1925,6 +1951,33 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
     }
     expect([...seen]).toEqual(["changed", "exports nests too deep to be compared in full" + shallow, unread]);
   });
+
+  // Each variable is used once, so the parser inlines it, and the tree gets deeper than anything in the file.
+  const levels = isDebug ? 200 : isASAN ? 500 : 2000;
+  // On several lines, as long ones would make the file read as minified.
+  const times = (text: string, count = levels) =>
+    Buffer.alloc(((text.length * 20 + 1) * count) / 20, Buffer.alloc(text.length * 20, text) + "\n").toString();
+  const folded = (link: string, argument = "") => {
+    const links = Array.from({ length: 100 }, (_, i) => `let a${i + 1}=a${i}(${argument})${link};`);
+    return `function f(){let a0=x;${links.join("\n")}return a100}`;
+  };
+  const tooDeep = async (code: string) => {
+    // Elsewhere the size of the stack is set when Bun is linked.
+    const through = isLinux ? ["sh", "-c", 'ulimit -S -s 8192; exec "$@"', "sh"] : [];
+    // A changed file is walked for its symbols first, a new one only for its layout.
+    const changed = await pretty({ "a/x.js": code + "\nf(1);\n", "b/x.js": code + "\nf(2);\n" }, [], {}, through);
+    const added = await pretty({ "a/same": "", "b/same": "", "b/x.js": code }, ["--name-only"], {}, through);
+    expect(changed.text).toMatch(/\nx\.js ─+ not parsed \+1 -1\n/);
+    expect(added.text).toContain("x.js");
+    expect([changed.exitCode, added.exitCode]).toEqual([0, 0]);
+  };
+  test("a file that folds into a tree too deep to walk is not parsed", () => tooDeep(folded(times("()"))));
+
+  // With stack to spare these are printed, which takes gigabytes.
+  test.skipIf(!isLinux).each([
+    ["loops", () => `function(){${times("do ", levels * 3)}g();${times("while(y)", levels * 3)}}`],
+    ["patterns", () => `function(${times("[", levels * 5)}p${times("]", levels * 5)}){}`],
+  ])("a tree too deep to walk can end in %s", (_, argument) => tooDeep(folded(times("()"), argument())));
 
   test("a comment-only change is not 'formatting only', and neither is a TypeScript type change", async () => {
     const { text, exitCode } = await pretty({

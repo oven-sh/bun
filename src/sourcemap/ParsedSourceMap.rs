@@ -2,6 +2,8 @@ use core::ffi::c_void;
 use core::fmt;
 use std::borrow::Cow;
 
+use bun_core::LosslessFrom;
+
 use crate::Ordinal;
 use crate::internal_source_map::ObjectBrace;
 
@@ -23,7 +25,7 @@ pub struct ParsedSourceMap {
     /// transpiled on-demand. If there are items, then it means this is a file
     /// loaded without transpilation but with external sources. This array
     /// maps `source_index` to the correct filename.
-    pub external_source_names: Vec<Box<[u8]>>,
+    pub external_source_names: Box<[Box<[u8]>]>,
     /// In order to load source contents from a source-map after the fact,
     /// a handle to the underlying source provider is stored, along with a
     /// load hint recording whether the map is known to be inline or external.
@@ -43,7 +45,7 @@ impl Default for ParsedSourceMap {
         Self {
             mappings: mapping::List::default(),
             internal: None,
-            external_source_names: Vec::new(),
+            external_source_names: Box::default(),
             underlying_provider: SourceContentPtr::NONE,
             standalone_module_graph: None,
         }
@@ -146,7 +148,7 @@ impl SourceContentPtr {
     /// the `get_source_map` dispatch for `P`.
     pub fn from_source_provider<P: SourceProvider>(p: *const P) -> SourceContentPtr {
         SourceContentPtr {
-            data: u64::try_from(p as usize).expect("int cast"),
+            data: u64::lossless_from(p as usize),
             load_hint: SourceMapLoadHint::None,
             get_source_map: Some(erased_get_source_map::<P>),
         }

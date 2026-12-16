@@ -32,7 +32,7 @@ use crate::modules::{
 };
 use crate::statistics::{Stage, StepClock};
 use bun_ast::{Loader, Log};
-use bun_options_types::aot_options::ExplainSet;
+use bun_options_types::aot_options::{AotOptions, CompiledOutput, ExplainSet};
 use bun_paths::is_absolute;
 use bun_sema::atom::Atom;
 use bun_sema::bind::{
@@ -711,6 +711,18 @@ fn names_paths(analysis: &FileAnalysis<'_>) -> bool {
         || !analysis.kept_paths.is_empty()
 }
 
+/// How `Code::NamedPathNotEmbedded` and `Code::PathNeededOnDisk` go on behind "ship it".
+fn way_to_ship_file(output: CompiledOutput) -> &'static [u8] {
+    match output {
+        CompiledOutput::WithRuntime => {
+            b"next to the executable and find it through process.execPath"
+        }
+        CompiledOutput::ProgramFile => {
+            b"with the program file and pass its path in an argument or an environment variable"
+        }
+    }
+}
+
 fn warn_about_unembedded_reads(
     diagnostics: &mut Diagnostics,
     view: ProgramView<'_, '_>,
@@ -718,9 +730,11 @@ fn warn_about_unembedded_reads(
     left_out: &LeftOutCode,
     project_root: &[u8],
     provider: &dyn SourceProvider,
-    lists_files: bool,
+    options: &AotOptions,
     in_parallel: InParallel<'_>,
 ) {
+    let lists_files = options.explain.contains(ExplainSet::TEXT);
+    let way_to_ship = way_to_ship_file(options.output);
     let (files, sources) = (view.files(), view.sources);
     let is_kept = |file: FileId| left_out.files.binary_search(&file).is_err();
     let path_of = |file: FileId| to_native(files.module(file).file_name());
@@ -919,7 +933,7 @@ fn warn_about_unembedded_reads(
                 b"" => b".",
                 name => name,
             };
-            let warning = Diagnostic::new(code, Some(span), &[name]);
+            let warning = Diagnostic::new(code, Some(span), &[name, way_to_ship]);
             diagnostics.add(Some(view), warning);
         }
         for &(operand, prefix, suffix) in analysis.module_relative_patterns {
@@ -957,6 +971,7 @@ fn warn_about_unembedded_reads(
         provider,
         &files_that_name_paths,
         &folders_entered,
+        way_to_ship,
     );
     if lists_files {
         named_files.describe(diagnostics, view, project_root, provider, noted);
@@ -975,6 +990,7 @@ fn warn_about_kept_paths(
     provider: &dyn SourceProvider,
     files_that_name_paths: &[FileId],
     folders_entered: &[Vec<u8>],
+    way_to_ship: &[u8],
 ) {
     let files = view.files();
     let mut kept: Vec<(FileId, ExprId, Vec<u8>)> = Vec::new();
@@ -1019,7 +1035,8 @@ fn warn_about_kept_paths(
         }
         let span = Span::of_node(files.hir(file), file, NodeData::Expr(operand));
         let name = compute_display_path(project_root, to_native(&path));
-        let warning = Diagnostic::new(Code::NamedPathNotEmbedded, Some(span), &[&name]);
+        let arguments = [&name[..], way_to_ship];
+        let warning = Diagnostic::new(Code::NamedPathNotEmbedded, Some(span), &arguments);
         diagnostics.add(Some(view), warning);
     }
 }
@@ -1036,7 +1053,7 @@ fn collect_paths_created(files: &Files<'_>) -> Vec<Vec<u8>> {
 
 fn is_at_or_below(descendant: &[u8], ancestor: &[u8]) -> bool {
     (descendant.strip_prefix(ancestor))
-        .is_some_and(|below| below.is_empty() || below[0] == b'/' || ancestor.ends_with(b"/"))
+        .is_some_and(|below| matches!(below.first(), None | Some(b'/')) || ancestor.ends_with(b"/"))
 }
 
 /// The folders of the installed packages that list a folder whose path is not known: `fs.readdirSync(folder)`.
@@ -1438,13 +1455,10 @@ impl BoundGraph {
 
 impl Build<'_> {
     fn runner_starts_entry_points(&self) -> bool {
-        self.options.load.runs_tests
+        self.options.load.runs_tests()
     }
 
-    pub(crate) fn bind_modules(
-        &mut self,
-        loaded: &LoadedBuild<'_, '_>,
-    ) -> Result<BoundBuild, Stage> {
+    pub(crate) fn bind_modules(&mut self, loaded: &LoadedBuild<'_, '_>) -> BoundBuild {
         self.clock.start(Stage::BindModules);
         let platform = self.platform;
         let mut steps = StepClock::new(Stage::BindModules);
@@ -1484,7 +1498,7 @@ impl Build<'_> {
             self.diagnostics.add_load_messages(loaded.messages);
         }
         steps.end("pages, embedded files");
-        Ok(BoundBuild {
+        BoundBuild {
             projects: PerProject {
                 application: BoundProject {
                     page_manifests,
@@ -1492,7 +1506,7 @@ impl Build<'_> {
                 },
                 runtime: runtime.with_builtin_types(builtin_types.runtime),
             },
-        })
+        }
     }
 
     fn say_why_forms_under_written_types_are_refused(
@@ -1559,7 +1573,7 @@ impl Build<'_> {
             return Vec::new();
         }
         let found = contents.found_entry_points.iter();
-        let is_guess = found.map(|it| it.is_guess);
+        let is_guess = found.map(|it| it.is_guess || it.only_matches_pattern);
         let written = self.options.entry_points.iter().map(|_| false);
         let entry_points = files.entry_points().iter().zip(written.chain(is_guess));
         let sure = entry_points.filter(|it| !it.1).map(|it| *it.0).collect();
@@ -1574,7 +1588,7 @@ impl Build<'_> {
         loaded: &LoadedBuild<'_, '_>,
         graph: &ModuleGraph,
     ) -> Vec<(FileId, Vec<u8>)> {
-        let has_no_bundle = self.options.load.runs_tests || self.options.aot.runs_in_place;
+        let has_no_bundle = self.options.load.runs_tests() || self.options.aot.runs_in_place;
         if has_no_bundle || !graph.errors().is_empty() {
             return Vec::new();
         }
@@ -1670,7 +1684,7 @@ impl Build<'_> {
         steps.end_with(|| format!("{project_name}: known helpers"));
         let run_of_library = crate::test_runs::RunContents::default();
         let plugin_answers_for_names_left_to_host = project == ProjectId::Application
-            && !self.options.load.runs_tests
+            && !self.options.load.runs_tests()
             && !self.options.load.externals.is_empty()
             && crate::load::contents::load_names::names_plugin(view.files());
         let files_are_named_out_of_sight =
@@ -1694,8 +1708,9 @@ impl Build<'_> {
                 || (project == ProjectId::Application
                     && (contents.run.loader_functions_answer_requires
                         || self.options.aot.admits_inspector)),
-            any_module_loads_again: self.options.load.runs_tests && contents.any_module_loads_again,
-            runs_tests: self.options.load.runs_tests,
+            any_module_loads_again: self.options.load.runs_tests()
+                && contents.any_module_loads_again,
+            runs_tests: self.options.load.runs_tests(),
             runner_starts_entry_points: project == ProjectId::Application
                 && self.runner_starts_entry_points(),
             written_entry_point_count,
@@ -1707,7 +1722,7 @@ impl Build<'_> {
                 && self.options.aot.runs_in_several_realms,
             files_are_named_out_of_sight: files_are_named_out_of_sight
                 && !self.stays_in_compiled_files,
-            helpers_of_tests_name_files: self.options.load.runs_tests
+            helpers_of_tests_name_files: self.options.load.runs_tests()
                 && !self.stays_in_compiled_files,
             run: match project {
                 ProjectId::Application => &contents.run,
@@ -1720,7 +1735,7 @@ impl Build<'_> {
             && crate::load::contents::load_names::mentions_plugin(view.files())
         {
             self.started_workers.names_plugin = true;
-            if self.options.load.runs_tests {
+            if self.options.load.runs_tests() {
                 graph.set_lists_names_of_statements();
             }
         }
@@ -1735,7 +1750,7 @@ impl Build<'_> {
         }
         steps.end_with(|| format!("{project_name}: bind modules"));
         self.diagnostics.add_module_failures(view, &graph);
-        let runs_tests = self.options.load.runs_tests;
+        let runs_tests = self.options.load.runs_tests();
         if runs_tests {
             known_helpers.leave_replaceable_variables(&graph);
         }
@@ -1752,7 +1767,7 @@ impl Build<'_> {
         steps.end_with(|| format!("{project_name}: failures of modules, errors of folding"));
         let left_out = match project {
             ProjectId::Application if graph.errors().is_empty() => {
-                let files_are_named_out_of_sight = !self.options.load.runs_tests
+                let files_are_named_out_of_sight = !self.options.load.runs_tests()
                     && !graph.importers_of_uncompiled_code().is_empty()
                     && (self.options.aot.runs_in_place || files_are_named_out_of_sight);
                 let entry_points = view.files().entry_points().iter().copied();
@@ -1811,15 +1826,15 @@ impl Build<'_> {
                     counts_executions: self.options.aot.counts_executions,
                     any_file_is_named_at_run_time: files_are_named_out_of_sight
                         || self.options.aot.admits_inspector
-                        || (!self.stays_in_compiled_files && self.options.load.runs_tests),
+                        || (!self.stays_in_compiled_files && self.options.load.runs_tests()),
                     files_are_named_out_of_sight,
                     admits_inspector: self.options.aot.admits_inspector,
                     isolates_code_from_disk: self.options.aot.isolates_code_from_disk,
                     mocks_any_module: contents.mocks_any_module || contents.stores_loader_functions,
-                    calls_pass_namespaces: self.options.load.runs_tests
+                    calls_pass_namespaces: self.options.load.runs_tests()
                         || self.options.aot.runs_in_place
                         || contents.mocks_any_module,
-                    makes_executable: !self.options.load.runs_tests
+                    makes_executable: !self.options.load.runs_tests()
                         && !self.options.aot.runs_in_place,
                     files_started_by_runner: &files_started_by_runner,
                     files_with_kept_imports: &files_with_kept_imports,
@@ -1875,7 +1890,7 @@ impl Build<'_> {
                     graph.set_functions_given_namespaces(functions.clone());
                 }
                 steps.end_with(|| format!("{project_name}: finish modules"));
-                if !self.options.load.runs_tests {
+                if !self.options.load.runs_tests() {
                     for &replaced in &reached.replaced_loader_hooks {
                         let ReplacedLoaderHook {
                             file,
@@ -1889,7 +1904,7 @@ impl Build<'_> {
                         self.diagnostics.add(Some(view), warning);
                     }
                 }
-                if !self.options.load.runs_tests && !self.options.aot.runs_in_place {
+                if !self.options.load.runs_tests() && !self.options.aot.runs_in_place {
                     for &(file, entry) in &reached.deletions_from_module_cache {
                         if key_names_no_file_of_program(view.files(), file, entry) {
                             continue;
@@ -1919,8 +1934,9 @@ impl Build<'_> {
                         known_helpers: None,
                         may_replace_evaluators: may_replace_evaluators(
                             view.files(),
-                            loaded.can_load_code_at_run_time,
+                            loaded.can_load_code_at_run_time(),
                         ),
+                        classes_passed_to_mixins: None,
                     };
                     for &(file, place) in &reached.places_that_hand_module_cache_on {
                         if !hands_module_cache_to_code_out_of_sight(&linked, file, place) {
@@ -1973,7 +1989,7 @@ impl Build<'_> {
                         keep_paths_of_code_that_file_system_sees(view, &left_out, self.provider);
                     }
                     keep_where_parsers_refused_data(view, &left_out, self.provider);
-                    if !self.options.load.runs_tests {
+                    if !self.options.load.runs_tests() {
                         self.describe_guesses(view, &graph, &left_out, contents);
                         warn_about_unembedded_reads(
                             &mut self.diagnostics,
@@ -1982,7 +1998,7 @@ impl Build<'_> {
                             &left_out,
                             &self.options.load.project_root,
                             self.provider,
-                            self.options.aot.explain.contains(ExplainSet::TEXT),
+                            self.options.aot,
                             &in_parallel,
                         );
                     }

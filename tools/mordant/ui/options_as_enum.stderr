@@ -1,0 +1,117 @@
+warning: `ok` and `err` of `Outcome` hold one state: exactly one of `ok` and `err` is `Some`
+  --> $DIR/options_as_enum.rs:5:5
+   |
+LL |     ok: Option<u32>,
+   |     ^^
+   |
+note: `ok` can be `Some` from here
+  --> $DIR/options_as_enum.rs:118:13
+   |
+LL |     let _ = success();
+   |             ^^^^^^^^^
+note: `err` can be `Some` from here
+  --> $DIR/options_as_enum.rs:119:13
+   |
+LL |     let _ = failure();
+   |             ^^^^^^^^^
+   = help: replace them with an enum of the 2 of 4 combinations that occur: `ok`, `err`
+   = note: `#[warn(options_as_enum)]` on by default
+
+warning: `left` and `right` of `Spelled` hold one state: exactly one of `left` and `right` is `Some`
+  --> $DIR/options_as_enum.rs:137:5
+   |
+LL |     left: Option<u32>,
+   |     ^^^^
+   |
+note: `left` can be `Some` from here
+  --> $DIR/options_as_enum.rs:142:5
+   |
+LL | /     Spelled {
+LL | |         left: Slot::Some(1),
+LL | |         right: <Option<u32>>::None,
+LL | |     }
+   | |_____^
+note: `right` can be `Some` from here
+  --> $DIR/options_as_enum.rs:149:5
+   |
+LL | /     Spelled {
+LL | |         left: Slot::None,
+LL | |         right: <Option<u32>>::Some(2),
+LL | |     }
+   | |_____^
+   = help: replace them with an enum of the 2 of 4 combinations that occur: `left`, `right`
+
+warning: `ok` and `err` of `DerivedOutcome` hold one state: `ok` and `err` are never both `Some`
+  --> $DIR/options_as_enum.rs:158:5
+   |
+LL |     ok: Option<u32>,
+   |     ^^
+   |
+note: `ok` can be `Some` from here
+  --> $DIR/options_as_enum.rs:163:5
+   |
+LL | /     DerivedOutcome {
+LL | |         ok: Some(1),
+LL | |         err: None,
+LL | |     }
+   | |_____^
+note: `err` can be `Some` from here
+  --> $DIR/options_as_enum.rs:170:5
+   |
+LL | /     DerivedOutcome {
+LL | |         ok: None,
+LL | |         err: Some(2),
+LL | |     }
+   | |_____^
+   = help: replace them with an enum of the 3 of 4 combinations that occur: none, `ok`, `err`
+
+warning: `ok` and `err` of `OutcomeTwin` hold one state: `ok` and `err` are never both `Some`
+  --> $DIR/options_as_enum.rs:201:5
+   |
+LL |     ok: Option<u32>,
+   |     ^^
+   |
+note: `ok` can be `Some` from here
+  --> $DIR/options_as_enum.rs:206:5
+   |
+LL | /     OutcomeTwin {
+LL | |         ok: Some(1),
+LL | |         err: None,
+LL | |     }
+   | |_____^
+note: `err` can be `Some` from here
+  --> $DIR/options_as_enum.rs:213:5
+   |
+LL | /     OutcomeTwin {
+LL | |         ok: None,
+LL | |         err: Some("boom".to_owned()),
+LL | |     }
+   | |_____^
+   = help: replace them with an enum of the 3 of 4 combinations that occur: none, `ok`, `err`
+
+warning: `ok` and `err` of `Filled` hold one state: `ok` and `err` are never both `Some`
+  --> $DIR/options_as_enum.rs:264:5
+   |
+LL |     ok: Option<u32>,
+   |     ^^
+   |
+note: `ok` can be `Some` from here
+  --> $DIR/options_as_enum.rs:269:5
+   |
+LL | /     Filled {
+LL | |         ok: Some(1),
+LL | |         ..Default::default()
+LL | |     }
+   | |_____^
+note: `err` can be `Some` from here
+  --> $DIR/options_as_enum.rs:276:5
+   |
+LL | /     Filled {
+LL | |         err: Some(2),
+LL | |         ..Default::default()
+LL | |     }
+   | |_____^
+   = help: replace them with an enum of the 3 of 4 combinations that occur: none, `ok`, `err`
+
+warning: 5 warnings emitted
+

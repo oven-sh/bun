@@ -347,6 +347,7 @@ const aotTestsThatAskTheSystem = [
   "aot/programs-that-died-in-the-shell-on-one-platform",
   "aot/back-end-options-from-environment",
   "aot/program-handover",
+  "aot/program-file",
   "aot/parallel/process/",
   "aot/parallel/globals/",
   // Workers and threads.

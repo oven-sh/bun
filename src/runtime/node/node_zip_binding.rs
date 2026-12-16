@@ -411,12 +411,12 @@ impl ZipMember {
         })
     }
 
-    fn content(&self, cx: &mut JsScope<'_>, input: Input, verify: bool) -> JSValue {
-        schedule(cx, Work::Content(self.clone(), input, checksum(verify)))
+    fn content(&self, cx: &mut JsScope<'_>, input: Input, checksum: Checksum) -> JSValue {
+        schedule(cx, Work::Content(self.clone(), input, checksum))
     }
 
     pub(crate) fn content_of_file(&self, cx: &mut JsScope<'_>, fd: i32, verify: bool) -> JSValue {
-        self.content(cx, Input::File(Fd::from_crt(fd)), verify)
+        self.content(cx, Input::File(Fd::from_crt(fd)), checksum(verify))
     }
 
     pub(crate) fn content_of_bytes(
@@ -425,11 +425,16 @@ impl ZipMember {
         bytes: PinnedBytes,
         verify: bool,
     ) -> JSValue {
-        self.content(cx, Input::Bytes(bytes), verify)
+        self.content(cx, Input::Bytes(bytes), checksum(verify))
     }
 
-    fn content_sync<'a>(&self, heap: &JsHeap<'a>, source: View<'_>, verify: bool) -> Buffer<'a> {
-        let content = (self.read_all(source, checksum(verify))).map_err(|it| thrown(heap, it))?;
+    fn content_sync<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+        source: View<'_>,
+        checksum: Checksum,
+    ) -> Buffer<'a> {
+        let content = (self.read_all(source, checksum)).map_err(|it| thrown(heap, it))?;
         heap.create_buffer_from_box(content.into_boxed_slice())
     }
 
@@ -439,7 +444,7 @@ impl ZipMember {
         fd: i32,
         verify: bool,
     ) -> Buffer<'a> {
-        self.content_sync(heap, view_of_file(&Fd::from_crt(fd)), verify)
+        self.content_sync(heap, view_of_file(&Fd::from_crt(fd)), checksum(verify))
     }
 
     pub(crate) fn content_of_bytes_sync<'a>(
@@ -448,7 +453,7 @@ impl ZipMember {
         bytes: &[u8],
         verify: bool,
     ) -> Buffer<'a> {
-        self.content_sync(heap, View::Memory(bytes), verify)
+        self.content_sync(heap, View::Memory(bytes), checksum(verify))
     }
 
     pub(crate) fn reader<'a>(

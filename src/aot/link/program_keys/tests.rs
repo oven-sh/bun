@@ -215,7 +215,11 @@ fn next_function_key(key: FunctionKey) -> Option<FunctionKey> {
             }
         }
         FunctionKey::CopiedGetter { .. } => FunctionKey::PrototypeMaker(SYMBOL),
-        FunctionKey::PrototypeMaker(_) => return None,
+        FunctionKey::PrototypeMaker(_) => {
+            let call = ExprId(1);
+            FunctionKey::ExportSetter { file, call }
+        }
+        FunctionKey::ExportSetter { .. } => return None,
     })
 }
 
@@ -252,7 +256,11 @@ fn next_layout_key(key: LayoutKey) -> Option<LayoutKey> {
             environment: 1,
         },
         LayoutKey::Environment { .. } => LayoutKey::ModuleInstance(FILE),
-        LayoutKey::ModuleInstance(_) => return None,
+        LayoutKey::ModuleInstance(_) => LayoutKey::MorePrivateNames {
+            class: CLASS,
+            first: MemberId(1),
+        },
+        LayoutKey::MorePrivateNames { .. } => return None,
     })
 }
 

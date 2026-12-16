@@ -236,7 +236,7 @@ impl Parser<'_> {
         let close = self.slice(close);
         Strip {
             open: self.slice(open).get(2) == Some(&b'~'),
-            close: close.len() >= 3 && close[close.len() - 3] == b'~',
+            close: matches!(close, [.., b'~', _, _]),
         }
     }
 
@@ -333,12 +333,20 @@ impl Parser<'_> {
         matches!(original, Original::Text(text) if self.text(text) == b"...attributes")
     }
 
-    fn literal(&mut self, kind: Kind, original: Original) -> Expression {
+    fn literal(&mut self, original: Original) -> Expression {
         let token = self.next();
+        let (start, end) = (token.start as usize, token.end as usize);
+        let kind = match original {
+            Original::Text(value) => Kind::String { value },
+            Original::Number(_) => Kind::Number {
+                token: Text::source(start, end),
+            },
+            Original::Boolean(value) => Kind::Boolean(value),
+            Original::Undefined => Kind::Undefined,
+            Original::Null => Kind::Null,
+        };
         Expression {
-            node: self
-                .tree
-                .add(kind, token.start as usize, token.end as usize),
+            node: self.tree.add(kind, start, end),
             class: Class::Literal,
             is_valid: true,
             original,
@@ -368,22 +376,21 @@ impl Parser<'_> {
                 let quote = self.slice(token).first().copied().unwrap_or(b'"');
                 let value =
                     self.unescape(token.start as usize + 1, token.end as usize - 1, &[quote]);
-                Ok(self.literal(Kind::String { value }, Original::Text(value)))
+                Ok(self.literal(Original::Text(value)))
             }
             TokenKind::Number => {
                 let value = std::str::from_utf8(self.slice(token))
                     .ok()
                     .and_then(|it| it.parse().ok())
                     .unwrap_or(f64::NAN);
-                let token = Text::source(token.start as usize, token.end as usize);
-                Ok(self.literal(Kind::Number { token }, Original::Number(value)))
+                Ok(self.literal(Original::Number(value)))
             }
             TokenKind::Boolean => {
                 let value = self.slice(token) == b"true";
-                Ok(self.literal(Kind::Boolean(value), Original::Boolean(value)))
+                Ok(self.literal(Original::Boolean(value)))
             }
-            TokenKind::Undefined => Ok(self.literal(Kind::Undefined, Original::Undefined)),
-            TokenKind::Null => Ok(self.literal(Kind::Null, Original::Null)),
+            TokenKind::Undefined => Ok(self.literal(Original::Undefined)),
+            TokenKind::Null => Ok(self.literal(Original::Null)),
             _ => Err(self.error(Message::UnexpectedToken)),
         }
     }
@@ -702,18 +709,13 @@ impl Parser<'_> {
         Ok(self.tree.add_names(&names))
     }
 
-    /// Parses what follows `open`: `helperName expr* hash? blockParams?` and `close`.
-    fn header(
-        &mut self,
-        open: Token,
-        close: TokenKind,
-        allows_block_params: bool,
-    ) -> Result<Header, Error> {
+    /// Parses what follows `open`: `helperName expr* hash? blockParams?` and `close`. A raw block has no `blockParams`.
+    fn header(&mut self, open: Token, close: TokenKind) -> Result<Header, Error> {
         self.has_dropped = false;
         let path = self.helper_name()?;
         let (call, is_valid) = self.call(path)?;
         let block_params = match self.peek().kind {
-            TokenKind::OpenBlockParams if allows_block_params => self.block_params()?,
+            TokenKind::OpenBlockParams if close == TokenKind::Close => self.block_params()?,
             _ => Range::default(),
         };
         let close = self.expect(close)?;
@@ -816,7 +818,7 @@ impl Parser<'_> {
             TokenKind::OpenInverseChain => {
                 self.enter()?;
                 self.next();
-                let header = self.header(open, TokenKind::Close, true)?;
+                let header = self.header(open, TokenKind::Close)?;
                 let index = self.add_statement(StatementKind::Unsupported, open.start, open.end);
                 self.program()?;
                 let first_end = self.statements.len() as u32;
@@ -844,7 +846,7 @@ impl Parser<'_> {
         let open = self.next();
         let is_inverted = open.kind == TokenKind::OpenInverse;
         let is_decorator = strings::contains_char(self.slice(open), b'*');
-        let header = self.header(open, TokenKind::Close, true)?;
+        let header = self.header(open, TokenKind::Close)?;
         let index = self.add_statement(StatementKind::Unsupported, open.start, open.end);
         self.program()?;
         let first_end = self.statements.len() as u32;
@@ -884,7 +886,7 @@ impl Parser<'_> {
         let header = Header {
             strip: Strip::default(),
             is_verbatim: true,
-            ..self.header(open, TokenKind::CloseRawBlock, false)?
+            ..self.header(open, TokenKind::CloseRawBlock)?
         };
         let index = self.add_statement(StatementKind::Unsupported, open.start, open.end);
         while self.peek().kind == TokenKind::Content {

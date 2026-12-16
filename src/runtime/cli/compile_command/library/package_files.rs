@@ -5,7 +5,7 @@ use bun_alloc::Arena;
 use bun_ast::{E, Expr, ExprData, Loc, Log};
 use bun_bundler::options::{OutputFile, OutputKind};
 use bun_core::strings::index_of_any;
-use bun_core::{Global, Output, UnwrapOrOom};
+use bun_core::{Global, Output};
 use bun_options_types::Format;
 use bun_options_types::context::ContextData;
 use bun_paths::{from_portable, to_portable, to_portable_in_place};
@@ -106,7 +106,7 @@ fn add_documents(project_directory: &[u8], output_files: &mut Vec<OutputFile>) {
     let mut names: Vec<Vec<u8>> = Vec::new();
     while let Ok(Some(entry)) = entries.next() {
         let name = entry.name.slice_u8();
-        if entry.kind == bun_sys::FileKind::File && is_document(name) {
+        if entry.kind() == bun_sys::FileKind::File && is_document(name) {
             names.push(name.to_vec());
         }
     }
@@ -206,13 +206,13 @@ impl JsonBuilder<'_> {
 
     fn array(self, items: &mut dyn Iterator<Item = Expr>) -> Expr {
         let mut array = E::Array::default();
-        items.for_each(|it| array.push(self.arena, it).unwrap_or_oom());
+        items.for_each(|it| array.push(self.arena, it));
         Expr::init(array, Loc::EMPTY)
     }
 
     fn put(self, object: &mut E::Object, key: &[u8], value: Expr) {
         let key = self.arena.alloc_slice_copy(key);
-        object.put(self.arena, key, value).unwrap_or_oom();
+        object.put(self.arena, key, value);
     }
 
     fn copy_fields(self, from: Option<&Expr>, fields: &[&[u8]], to: &mut E::Object) {

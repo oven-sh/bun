@@ -109,7 +109,7 @@ impl<'src> HtmlRenderer<'src> {
             }
             BlockType::H => {
                 self.ensure_newline();
-                if self.heading_tracker.enabled {
+                if self.heading_tracker.is_enabled() {
                     self.heading_tracker.enter_heading();
                 } else {
                     let level = data;
@@ -400,7 +400,7 @@ impl<'src> HtmlRenderer<'src> {
     // ========================================
 
     fn write(&mut self, data: &[u8]) {
-        if self.heading_tracker.in_heading {
+        if self.heading_tracker.in_heading() {
             try_extend(&mut self.out.oom, &mut self.heading_buf, data);
         } else {
             self.out.write(data);
@@ -408,7 +408,7 @@ impl<'src> HtmlRenderer<'src> {
     }
 
     fn write_byte(&mut self, b: u8) {
-        if self.heading_tracker.in_heading {
+        if self.heading_tracker.in_heading() {
             try_push(&mut self.out.oom, &mut self.heading_buf, b);
         } else {
             self.out.write_byte(b);
@@ -437,14 +437,14 @@ impl<'src> HtmlRenderer<'src> {
     }
 
     fn ensure_newline(&mut self) {
-        if self.heading_tracker.in_heading {
+        if self.heading_tracker.in_heading() {
             let items = self.heading_buf.as_slice();
-            if !items.is_empty() && items[items.len() - 1] != b'\n' {
+            if items.last().is_some_and(|&it| it != b'\n') {
                 try_push(&mut self.out.oom, &mut self.heading_buf, b'\n');
             }
         } else {
             let items = self.out.list.as_slice();
-            if !items.is_empty() && items[items.len() - 1] != b'\n' {
+            if items.last().is_some_and(|&it| it != b'\n') {
                 self.out.write_byte(b'\n');
             }
         }

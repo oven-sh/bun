@@ -144,7 +144,7 @@ impl DirectoryRoute {
             }
         };
 
-        let size: u64 = u64::try_from(stat.st_size.max(0)).expect("int cast");
+        let size = u64::try_from(stat.st_size).unwrap_or(0);
 
         let (last_modified_ms, lm_buf, lm_len) = route.stat_cache_lookup(rel, &stat);
         let last_modified = (lm_len > 0).then(|| &lm_buf[..lm_len]);
@@ -185,8 +185,9 @@ impl DirectoryRoute {
         }
 
         let (body_offset, body_len): (u64, u64) = match range {
-            RangeRequest::Result::Satisfiable { .. } => {
-                write_content_range(resp, range, size).unwrap()
+            RangeRequest::Result::Satisfiable { start, end } => {
+                write_content_range(resp, range, size);
+                (start, end - start + 1)
             }
             RangeRequest::Result::Unsatisfiable => {
                 write_content_range(resp, range, size);
@@ -220,7 +221,6 @@ impl DirectoryRoute {
             resp: unsafe { StoredResponse::new(resp) },
             vm: bun_ptr::BackRef::new(server.vm()),
             file_type: FileType::File,
-            pollable: false,
             offset: body_offset,
             length: Some(body_len),
             owner: StreamOwner::DirectoryRoute(route),
@@ -410,8 +410,8 @@ fn is_url_path_literal(b: u8) -> bool {
 /// Writes into `out`; returns `(len, had_trailing_slash)`.
 fn resolve_subpath(url: &[u8], url_prefix: &[u8], out: &mut [u8]) -> Option<(usize, bool)> {
     let (path, _query) = path_and_query(url);
-    let after_prefix = if strings::starts_with(path, url_prefix) {
-        &path[url_prefix.len()..]
+    let after_prefix = if let Some(rest) = path.strip_prefix(url_prefix) {
+        rest
     } else if path.len() + 1 == url_prefix.len() && path == &url_prefix[..url_prefix.len() - 1] {
         b""
     } else {

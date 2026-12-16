@@ -314,11 +314,15 @@ test/bundler/bundler_compile.test.ts: bundler > compile/ImportDeferBytecode+cjs
 test/bundler/bundler_compile.test.ts: bundler > compile/ImportDeferBytecode+esm
 test/bundler/bundler_compile.test.ts: bundler > compile/NonAsciiChunkReadsBackAsUTF8
 test/bundler/bundler_compile.test.ts: bundler > compile/RuntimeRequireEmbeddedCJS+bytecode
+test/bundler/bundler_compile.test.ts: bundler > compile/SourcePhaseImportExternal
+test/bundler/bundler_compile.test.ts: bundler > compile/SourcePhaseImportExternal+bytecode
+test/bundler/bundler_compile.test.ts: bundler > compile/SourcePhaseImportOfEmbeddedWasm
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadBothTsconfigAndPackageJson
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadBunfigDefault
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadBunfigEnabled
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadBunfigEnabledCLI
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadBunfigEnabledWithExecArgv
+test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadDotenvDefault
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadPackageJsonExportsCLI
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadPackageJsonExportsEnabled
 test/bundler/bundler_compile_autoload.test.ts: bundler > compile/AutoloadTsconfigPathsCLI
@@ -391,6 +395,9 @@ test/bundler/bundler_compile_splitting.test.ts: bundler > compile with splitting
 test/bundler/bundler_compile_splitting.test.ts: bundler > compile with splitting > compile/splitting/ReExportExternalFromSplitChunk
 test/bundler/bundler_compile_splitting.test.ts: bundler > compile with splitting > compile/splitting/ReExportExternalFromSplitChunk+minify
 ~ test/bundler/bundler_edgecase.test.ts: bundler > edgecase/AwsCdkLib
+test/bundler/bundler_edgecase.test.ts: bundler > edgecase/ComputedPhaseImportCallIsKept+cjs
+test/bundler/bundler_edgecase.test.ts: bundler > edgecase/ComputedPhaseImportCallIsKept+esm
+test/bundler/bundler_edgecase.test.ts: bundler > edgecase/ComputedPhaseImportCallIsKept+iife
 test/bundler/compile-argv.test.ts: bundler > compile/CompileExecArgvDisallowCodeGenerationFromStrings
 test/bundler/compile-argv.test.ts: bundler > compile/CompileExecArgvDisallowCodeGenerationFromStringsBunOptionsCannotLower
 test/bundler/compile-argv.test.ts: bundler > compile/CompileExecArgvDisallowCodeGenerationFromStringsQuotedBunOptionsCannotLower

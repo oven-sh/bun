@@ -65,7 +65,7 @@ mod connection {
 }
 
 // R-2 (host-fn re-entrancy): every JS-exposed method takes `&self`; per-field
-// interior mutability via `Cell` (Copy) / `JsCell` (non-Copy).
+// interior mutability via `Cell` / `JsCell`.
 /// `NodeHTTPResponse`, declared in `NodeHTTPResponse.bind.ts`.
 #[derive(bun_ptr::RefCounted)]
 pub(crate) struct NodeHTTPResponse {
@@ -89,7 +89,7 @@ pub(crate) struct NodeHTTPResponse {
     /// body. Moved off the connection's single per-parse buffer the moment the
     /// body finishes (still inside the parser), because a pipelined request's
     /// parse would otherwise overwrite it before this request's JS reads it.
-    pub(crate) request_trailers: JsCell<Vec<u8>>,
+    pub(crate) request_trailers: Cell<Vec<u8>>,
     /// The JS wrapper. The server socket roots it for as long as `get_this_value()` returns it.
     this_value: Cell<JSValue>,
     /// node:http: this request's header section captured at dispatch as
@@ -97,15 +97,16 @@ pub(crate) struct NodeHTTPResponse {
     /// req.headers materialize lazily instead of paying 2N JSStrings + a
     /// JSArray on every request. headersObject reads it and leaves it in
     /// place; takeRawHeaders empties it.
-    raw_request_headers: JsCell<CapturedHeaders>,
+    raw_request_headers: Cell<CapturedHeaders>,
     pub(crate) bytes_written: Cell<usize>,
 
-    pending_pinned_write: Cell<PendingPinnedWrite>,
-    /// Owns the bytes referenced by `pending_pinned_write`: either a
+    /// Number of bytes at the end of `pending_pinned_write_owner` that the socket has not accepted yet.
+    pending_pinned_write_len: Cell<c_uint>,
+    /// Owns the bytes of a large `res.write()` whose tail is not copied into uWS: either a
     /// `Utf8WithString` (holds the WTFStringImpl ref) or a `Buffer`
     /// view. The cached `pendingWriteBuffer` slot GC-roots the JS cell; for
     /// buffers the underlying ArrayBuffer is additionally `pin()`ed.
-    pending_pinned_write_owner: JsCell<crate::node::StringOrBuffer<'static>>,
+    pending_pinned_write_owner: Cell<crate::node::StringOrBuffer<'static>>,
 
     /// Held while the deferred flush is registered.
     auto_flush_ref: Cell<Option<RefPtr<Self>>>,
@@ -372,46 +373,6 @@ fn any_server_from_packed(packed: u64) -> AnyServer {
     AnyServer {
         tag,
         ptr: repr.get::<()>(),
-    }
-}
-
-/// A large `res.write()` whose unwritten tail is held by reference instead of
-/// being copied into the uWS backpressure std::string. The bytes are kept
-/// valid by `pending_pinned_write_owner` (WTFStringImpl ref / borrowed
-/// ArrayBuffer / owned encoded slice); the JS cell is GC-rooted via the
-/// `pendingWriteBuffer` cached slot; for ArrayBuffer-backed inputs the
-/// backing store is additionally `pin()`ed so `transfer()` copies instead of
-/// detaching.
-#[derive(Clone, Copy)]
-struct PendingPinnedWrite {
-    /// The body bytes not yet accepted by the kernel / cork buffer. Borrows
-    /// `pending_pinned_write_owner`'s storage; advanced in place on drain.
-    remaining: *const [u8],
-    /// The ArrayBuffer/View to `unpin()` on release. ZERO for string inputs
-    /// (strings are kept alive by the native WTFStringImpl ref in the owner).
-    pinned_value: JSValue,
-}
-
-impl Default for PendingPinnedWrite {
-    fn default() -> Self {
-        Self {
-            remaining: ptr::slice_from_raw_parts(ptr::null(), 0),
-            pinned_value: JSValue::ZERO,
-        }
-    }
-}
-
-impl PendingPinnedWrite {
-    #[inline]
-    fn is_some(&self) -> bool {
-        self.remaining.len() > 0
-    }
-
-    #[inline]
-    fn remaining(&self) -> &[u8] {
-        // SAFETY: `remaining` borrows `pending_pinned_write_owner`'s storage,
-        // which is held for the lifetime of the pending write.
-        unsafe { &*self.remaining }
     }
 }
 
@@ -736,7 +697,7 @@ impl NodeHTTPResponse {
         if let Some(raw_response) = self.reader() {
             return raw_response
                 .get_buffered_amount()
-                .saturating_add(self.pending_pinned_write.get().remaining.len() as u64);
+                .saturating_add(self.pending_pinned_write_len.get().into());
         }
         0
     }
@@ -1080,20 +1041,9 @@ impl NodeHTTPResponse {
             return None;
         };
         let (status_code, auto_header_bits, keep_alive_timeout_secs) = (
-            status_code.to_js(),
-            auto_header_bits.to_js(),
-            keep_alive_timeout_secs.to_js(),
-        );
-        if !status_code.is_int32()
-            || !auto_header_bits.is_int32()
-            || !keep_alive_timeout_secs.is_int32()
-        {
-            return None;
-        }
-        let (status_code, auto_header_bits, keep_alive_timeout_secs) = (
-            status_code.as_int32(),
-            auto_header_bits.as_int32(),
-            keep_alive_timeout_secs.as_int32(),
+            status_code.as_int32()?,
+            auto_header_bits.as_int32()?,
+            keep_alive_timeout_secs.as_int32()?,
         );
         if !(100..=999).contains(&status_code)
             || auto_header_bits < 0
@@ -1153,7 +1103,7 @@ impl NodeHTTPResponse {
         let raw_response = self.writer()?;
         if self.flags.get().is_requested_completed_or_ended()
             || self.is_socket_closed_or_closing()
-            || self.pending_pinned_write.get().is_some()
+            || self.pending_pinned_write_len.get() > 0
         {
             return None;
         }
@@ -1193,7 +1143,7 @@ fn strict_content_length_as_given(length: JsLocal<'_>) -> Option<Option<f64>> {
     if length.is_undefined() {
         Some(None)
     } else {
-        length.is_number().then(|| Some(length.as_number()))
+        length.get_number().map(Some)
     }
 }
 
@@ -1284,7 +1234,7 @@ impl NodeHTTPResponse {
         let raw_response = self.writer()?;
         if flags.is_requested_completed_or_ended()
             || self.is_socket_closed_or_closing()
-            || self.pending_pinned_write.get().is_some()
+            || self.pending_pinned_write_len.get() > 0
         {
             return None;
         }
@@ -1558,7 +1508,7 @@ impl NodeHTTPResponse {
         if EVENT == AbortEvent::Abort {
             // Release the pin + owner + GC root atomically before any user JS
             // (on_data_or_aborted runs the ondata callback). Clearing the slot
-            // alone would un-root `pinned_value` while it is still read later.
+            // alone would un-root the pinned buffer while it is still read later.
             self.clear_pending_pinned_write(VirtualMachine::get().global(), js_this);
             let callback = js::on_data_get_cached(js_this);
             self.on_data_or_aborted(b"", true, AbortEvent::Abort, callback);
@@ -1724,11 +1674,10 @@ impl NodeHTTPResponse {
         let flags = self.flags.get();
         let _guard = self.ref_guard();
         let global_object = self.server.global_this();
-        let pinned = self.pending_pinned_write.get();
-        if pinned.is_some() {
+        if self.pending_pinned_write_len.get() > 0 {
             // The bytes that a write() already counted go out before the next response.
             if let Some(raw_response) = self.writer() {
-                raw_response.spill_body(pinned.remaining());
+                self.with_pinned_tail(|tail| raw_response.spill_body(tail));
             }
             self.clear_pending_pinned_write(global_object, js_this);
         }
@@ -2073,21 +2022,16 @@ impl NodeHTTPResponse {
     /// Release the pin + GC root + byte owner taken by a zero-copy write.
     /// `js_this` is the wrapper to clear the cached slot on; pass the value
     /// handed in by C++ on terminal paths where `get_this_value()` is already
-    /// ZERO, or ZERO to have it looked up. The unpin reads `pinned_value`
+    /// ZERO, or ZERO to have it looked up. The unpin reads the buffer's value
     /// before the cached-slot clear, so the cell is still GC-rooted when
     /// `dynamicDowncast` touches it.
     fn clear_pending_pinned_write(&self, global_object: &JSGlobalObject, js_this: JSValue) {
-        let p = self
-            .pending_pinned_write
-            .replace(PendingPinnedWrite::default());
-        if p.is_some() {
-            if p.pinned_value != JSValue::ZERO {
-                p.pinned_value.unpin_array_buffer();
+        if self.pending_pinned_write_len.take() > 0 {
+            let owner = (self.pending_pinned_write_owner).replace(StringOrBuffer::EMPTY);
+            if let StringOrBuffer::Buffer(bytes) = &owner {
+                bytes.unpin();
             }
-            drop(
-                self.pending_pinned_write_owner
-                    .replace(crate::node::StringOrBuffer::EMPTY),
-            );
+            drop(owner);
             let this_value = if js_this.is_empty() {
                 self.get_this_value()
             } else {
@@ -2099,22 +2043,30 @@ impl NodeHTTPResponse {
         }
     }
 
+    fn with_pinned_tail<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        let remaining = self.pending_pinned_write_len.get() as usize;
+        let owner = (self.pending_pinned_write_owner).replace(StringOrBuffer::EMPTY);
+        let bytes = owner.slice();
+        let result = f(&bytes[bytes.len().saturating_sub(remaining)..]);
+        self.pending_pinned_write_owner.set(owner);
+        result
+    }
+
     /// Copy a pending zero-copy write's tail into the uWS backpressure buffer
     /// so a subsequent write()/end() stays ordered behind it, then release.
     fn spill_pending_pinned_write(&self, global_object: &JSGlobalObject) {
-        let p = self.pending_pinned_write.get();
-        if !p.is_some() {
+        if self.pending_pinned_write_len.get() == 0 {
             return;
         }
         if let Some(raw) = self.writer() {
-            raw.spill_body(p.remaining());
+            self.with_pinned_tail(|tail| raw.spill_body(tail));
         }
         self.clear_pending_pinned_write(global_object, JSValue::ZERO);
     }
 
     /// True while the zero-copy tail or the uWS backpressure buffer still holds bytes.
     fn has_unflushed_write(&self) -> bool {
-        self.pending_pinned_write.get().is_some()
+        self.pending_pinned_write_len.get() > 0
             || self
                 .reader()
                 .is_some_and(|raw| raw.get_buffered_amount() > 0)
@@ -2124,17 +2076,15 @@ impl NodeHTTPResponse {
     /// bytes are still outstanding (the caller should wait for another
     /// onWritable before notifying JS).
     fn drain_pending_pinned_write(&self, response: uws::AnyResponse) -> bool {
-        let p = self.pending_pinned_write.get();
-        if !p.is_some() {
+        if self.pending_pinned_write_len.get() == 0 {
             return false;
         }
-        let remaining = p.remaining();
-        let consumed = response.try_write_body(remaining, false);
-        if consumed < remaining.len() {
-            self.pending_pinned_write.set(PendingPinnedWrite {
-                remaining: ptr::from_ref(&remaining[consumed..]),
-                ..p
-            });
+        let remaining = self.with_pinned_tail(|tail| {
+            tail.len()
+                .saturating_sub(response.try_write_body(tail, false))
+        });
+        if remaining > 0 {
+            self.pending_pinned_write_len.set(remaining as c_uint);
             return true;
         }
         self.clear_pending_pinned_write(self.server.global_this(), JSValue::ZERO);
@@ -2200,9 +2150,9 @@ impl NodeHTTPResponse {
         // after the peer's FIN is handed to the buffered path (spill) so the
         // sibling `flushed == 0 && RECEIVED_FIN` close in HttpContext::
         // onWritable decides; without FIN (SSL WANT_READ, ENOBUFS) retries.
-        let pinned_before = self.pending_pinned_write.get().remaining.len();
+        let pinned_before = self.pending_pinned_write_len.get();
         if self.drain_pending_pinned_write(response) {
-            if self.pending_pinned_write.get().remaining.len() < pinned_before {
+            if self.pending_pinned_write_len.get() < pinned_before {
                 return false;
             }
             if response.state().is_node_received_fin() {
@@ -2462,19 +2412,23 @@ impl NodeHTTPResponse {
             );
             // For buffers, pin so `transfer()` copies instead of detaching.
             // If a pin can't keep the bytes mapped, copy them into the backpressure buffer instead.
-            let pinned_value = match buffer_value {
+            let is_pinned = match buffer_value {
                 Some(buffer_value) => match buffer_value.as_pinned_arraybuffer(global_object) {
                     Some(ab) if ab.can_be_freed_while_pinned() => {
                         ab.unpin();
                         None
                     }
-                    Some(ab) if ab.pinned => Some(buffer_value),
-                    Some(_) | None => Some(JSValue::ZERO),
+                    Some(ab) => Some(ab.pinned),
+                    None => Some(false),
                 },
-                None => Some(JSValue::ZERO),
+                None => Some(false),
             };
-            if let Some(pinned_value) = pinned_value {
-                let remaining = ptr::from_ref(tail);
+            if let Some(is_pinned) = is_pinned {
+                let remaining = tail.len() as c_uint;
+                debug_assert!(!is_pinned || matches!(string_or_buffer, StringOrBuffer::Buffer(_)));
+                if let StringOrBuffer::Buffer(bytes) = &mut string_or_buffer {
+                    bytes.pinned = is_pinned;
+                }
                 // `string_or_buffer` owns the bytes (WTFStringImpl ref /
                 // borrowed ArrayBuffer / encoded Vec); move it so it
                 // outlives the write.
@@ -2482,10 +2436,7 @@ impl NodeHTTPResponse {
                     self.pending_pinned_write_owner
                         .replace(core::mem::take(&mut string_or_buffer)),
                 );
-                self.pending_pinned_write.set(PendingPinnedWrite {
-                    remaining,
-                    pinned_value,
-                });
+                self.pending_pinned_write_len.set(remaining);
                 if let Some(buffer_value) = buffer_value {
                     js::pending_write_buffer_set_cached(js_this, global_object, buffer_value);
                 }
@@ -2740,7 +2691,7 @@ impl NodeHTTPResponse {
         cx: &mut JsScope<'a>,
         headers: JsLocal<'a>,
     ) -> bun_jsc::bindgen::Result<'a, JsLocal<'a>> {
-        let captured = self.raw_request_headers.replace(CapturedHeaders::default());
+        let captured = self.raw_request_headers.take();
         if captured.is_empty() {
             return Ok(JsLocal::UNDEFINED);
         }
@@ -2753,7 +2704,7 @@ impl NodeHTTPResponse {
         &self,
         cx: &mut JsScope<'a>,
     ) -> bun_jsc::bindgen::Result<'a, JsLocal<'a>> {
-        let captured = self.raw_request_headers.replace(CapturedHeaders::default());
+        let captured = self.raw_request_headers.take();
         if captured.is_empty() {
             return Ok(JsLocal::UNDEFINED);
         }
@@ -2825,7 +2776,7 @@ impl Drop for NodeHTTPResponse {
     fn drop(&mut self) {
         debug_assert!(!self.body_read_ref.has.get());
         debug_assert!(!self.poll_ref.has.get());
-        debug_assert!(!self.pending_pinned_write.get().is_some());
+        debug_assert_eq!(self.pending_pinned_write_len.get(), 0);
         let flags = self.flags.get();
         debug_assert!(flags.intersects(Flags::SOCKET_CLOSED | Flags::REQUEST_HAS_COMPLETED));
     }
@@ -2868,11 +2819,8 @@ fn expects_continue(value: &[u8]) -> bool {
 /// The bytes for `raw_request_headers`, and what the dispatcher asks of them.
 fn capture_headers(request: &bun_http1::request::Request<'_>) -> (CapturedHeaders, Dispatch) {
     let mut bits = Dispatch::empty();
-    if request.has_in_connection_or_proxy_connection(b"close") || request.ends_connection() {
+    if request.asks_to_close() || request.ends_connection() {
         bits |= Dispatch::CONNECTION_CLOSE;
-    }
-    if request.has_in_connection_or_proxy_connection(b"upgrade") {
-        bits |= Dispatch::CONNECTION_UPGRADE;
     }
     let mut captured = CapturedHeaders::with_room_for(request.fields());
     for Field { name, value } in request.fields() {
@@ -2892,6 +2840,12 @@ fn capture_headers(request: &bun_http1::request::Request<'_>) -> (CapturedHeader
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
             bits |= Dispatch::HAS_TRANSFER_ENCODING;
         }
+    }
+    // Only read together with HAS_UPGRADE.
+    if bits.contains(Dispatch::HAS_UPGRADE)
+        && request.has_in_connection_or_proxy_connection(b"upgrade")
+    {
+        bits |= Dispatch::CONNECTION_UPGRADE;
     }
     (captured, bits)
 }
@@ -2955,12 +2909,12 @@ pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
         body_read_ref: jsc::Ref::default(),
         pending_ref: Cell::new(None),
         promise: Cell::new(None),
-        request_trailers: JsCell::new(Vec::new()),
+        request_trailers: Cell::new(Vec::new()),
         this_value: Cell::new(JSValue::ZERO),
-        raw_request_headers: JsCell::new(raw_request_headers),
+        raw_request_headers: Cell::new(raw_request_headers),
         bytes_written: Cell::new(0),
-        pending_pinned_write: Cell::new(PendingPinnedWrite::default()),
-        pending_pinned_write_owner: JsCell::new(crate::node::StringOrBuffer::EMPTY),
+        pending_pinned_write_len: Cell::new(0),
+        pending_pinned_write_owner: Cell::new(crate::node::StringOrBuffer::EMPTY),
         auto_flush_ref: Cell::new(None),
         held: JsCell::new(None),
     });

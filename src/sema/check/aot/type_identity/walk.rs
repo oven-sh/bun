@@ -75,7 +75,9 @@ fn is_made_by_a_check_of_a_literal(shape: &StoredShape<'_>) -> bool {
     shape.created_from.is_none()
         && shape.props.iter().all(is_written_in_literal)
         && match shape.literal {
-            Literalness::Literal | Literalness::Partial => !shape.props.is_empty(),
+            Literalness::Literal | Literalness::Partial | Literalness::WidenedPartial => {
+                !shape.props.is_empty()
+            }
             Literalness::No => properties.any(|property| property.flags.contains(PropFlags::WIDEN)),
             _ => false,
         }

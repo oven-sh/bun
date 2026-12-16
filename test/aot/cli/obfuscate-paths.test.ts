@@ -181,7 +181,7 @@ console.log(quiet(1), load(import.meta.url, "./seenFolder/seenSubject.json"));
     },
   },
   "message-of-a-require-of-a-module-that-awaits": {
-    held: ["seenFolder", "seenSubject"],
+    held: [],
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport { ask } from "./seenFolder/seenSubject";\nconsole.log(quiet(1), ask());\n',
@@ -209,6 +209,100 @@ console.log(quiet(1), load(import.meta.url, "./seenFolder/seenSubject.json"));
       "quietFolder/quietBystander.ts": "export const quiet = (n: number) => n + 1;\n",
       "seenFolder/seenSubject.ts":
         'const made = Buffer.from("c2VlblN1YmplY3Q=", "base64").toString();\nexport const ask = () => import("./nothing-" + made).catch((e: any) => e.message);\n',
+    },
+  },
+  "require-of-es-modules": {
+    held: [],
+    files: {
+      "main.ts": `import { quiet } from "./quietFolder/quietBystander";
+const given: any = process.argv.length > 0;
+const a = given ? require("./seenFolder/seenSubject-a") : null;
+const b = given && require("./seenFolder/seenSubject-b");
+function load() { return require("./seenFolder/seenSubject-c"); }
+let lazy: any;
+const d = () => (lazy ??= require("./seenFolder/seenSubject-d"));
+let e: any;
+try { e = require("./seenFolder/seenSubject-e"); } catch {}
+function destructure() { const { value } = require("./seenFolder/seenSubject-f"); return value; }
+const { value: g } = require("./seenFolder/seenSubject-g");
+const h = async () => (await import("./seenFolder/seenSubject-h")).value;
+import { value as i } from "./seenFolder/seenSubject-i";
+const again = () => require("./seenFolder/seenSubject-i");
+console.log(quiet(1), a.value, b.value, load().value, d().value, d().value, e.value, destructure(), g, await h(), i, again().value);
+`,
+      "seenFolder/seenSubject-a.ts": `export const value = "a";
+`,
+      "seenFolder/seenSubject-b.ts": `export const value = "b";
+`,
+      "seenFolder/seenSubject-c.ts": `export const value = "c";
+`,
+      "seenFolder/seenSubject-d.ts": `export const value = "d";
+`,
+      "seenFolder/seenSubject-e.ts": `export const value = "e";
+`,
+      "seenFolder/seenSubject-f.ts": `export const value = "f";
+`,
+      "seenFolder/seenSubject-g.ts": `export const value = "g";
+`,
+      "seenFolder/seenSubject-h.ts": `export const value = "h";
+`,
+      "seenFolder/seenSubject-i.ts": `export const value = "i";
+`,
+      "quietFolder/quietBystander.ts": `export const quiet = (n: number) => n + 1;
+`,
+    },
+  },
+  "require-in-a-cycle": {
+    held: [],
+    files: {
+      "main.ts": `import { quiet } from "./quietFolder/quietBystander";
+import { run } from "./middle";
+console.log(quiet(1), run());
+`,
+      "middle.ts": `export const own = () => 1;
+let lazy: any;
+export const run = () => [require("./seenFolder/seenSubject-a").given(), (lazy ??= require("./seenFolder/seenSubject-b")).given()].join();
+`,
+      "seenFolder/seenSubject-a.ts": `import { own } from "../middle";
+export const given = () => own();
+`,
+      "seenFolder/seenSubject-b.ts": `import { own } from "../middle";
+export const given = () => own();
+`,
+      "quietFolder/quietBystander.ts": `export const quiet = (n: number) => n + 1;
+`,
+    },
+  },
+  "require-in-a-commonjs-file": {
+    held: [],
+    files: {
+      "main.cjs": `const { quiet } = require("./quietFolder/quietBystander");
+const load = () => require("./seenFolder/seenSubject-a");
+const b = process.argv.length > 0 ? require("./seenFolder/seenSubject-b") : null;
+console.log(quiet(1), load().value, b.value);
+`,
+      "seenFolder/seenSubject-a.ts": `export const value = "a";
+`,
+      "seenFolder/seenSubject-b.cjs": `exports.value = "b";
+`,
+      "quietFolder/quietBystander.ts": `export const quiet = (n: number) => n + 1;
+`,
+    },
+  },
+  "require-of-json": {
+    held: [],
+    files: {
+      "main.ts": `import { quiet } from "./quietFolder/quietBystander";
+const load = () => require("./seenFolder/seenSubject-a.json");
+const b = process.argv.length > 0 ? require("./seenFolder/seenSubject-b.json") : null;
+console.log(quiet(1), load().value, b.value);
+`,
+      "seenFolder/seenSubject-a.json": `{ "value": "a" }
+`,
+      "seenFolder/seenSubject-b.json": `{ "value": "b" }
+`,
+      "quietFolder/quietBystander.ts": `export const quiet = (n: number) => n + 1;
+`,
     },
   },
   "nobody-reads-anything": {

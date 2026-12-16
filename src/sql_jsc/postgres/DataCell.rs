@@ -2,14 +2,12 @@ use crate::jsc::{JSGlobalObject, JSValue};
 use bun_collections::smallvec::SmallVec;
 use bun_core::strings;
 
-use crate::shared::cached_structure::CachedStructure as PostgresCachedStructure;
 use bun_sql::postgres::postgres_protocol as protocol;
 use bun_sql::postgres::postgres_types as types;
 use bun_sql::postgres::postgres_types::AnyPostgresError;
-use bun_sql::shared::sql_query_result_mode::SQLQueryResultMode as PostgresSQLQueryResultMode;
 
-use crate::shared::sql_data_cell::Flags;
 pub(crate) use crate::shared::sql_data_cell::SQLDataCell;
+use crate::shared::sql_data_cell::{Flags, RowShape};
 
 type Result<T, E = AnyPostgresError> = core::result::Result<T, E>;
 
@@ -28,15 +26,12 @@ fn parse_bytea(hex: &[u8]) -> Result<SQLDataCell> {
     let mut buf: Vec<u8> = Vec::new();
     buf.try_reserve_exact(len)
         .map_err(|_| AnyPostgresError::OutOfMemory)?;
-    // SAFETY: the decoder only writes into the spare bytes and returns how many it filled.
-    unsafe {
-        bun_core::vec::fill_spare(&mut buf, 0, |spare| {
-            match bun_core::decode_hex_to_bytes(&mut spare[..len], hex) {
-                Ok(written) => (written, Ok(())),
-                Err(_) => (0, Err(AnyPostgresError::InvalidByteSequence)),
-            }
-        })
-    }?;
+    bun_core::vec::append_with(&mut buf, len, |spare| {
+        strings::decode_hex_to_bytes_truncate_buf(spare, hex)
+    });
+    if buf.len() < len {
+        return Err(AnyPostgresError::InvalidByteSequence);
+    }
     Ok(SQLDataCell::bytea(buf))
 }
 
@@ -397,9 +392,9 @@ fn from_binary(tag: types::Tag, bytes: &[u8]) -> Result<SQLDataCell> {
             Ok(SQLDataCell::float8(f64::from_be_bytes(bytes)))
         }
         T::timestamp | T::timestamptz => {
-            if bytes.len() != 8 {
-                return Err(AnyPostgresError::InvalidBinaryData);
-            }
+            let bytes: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_| AnyPostgresError::InvalidBinaryData)?;
             Ok(SQLDataCell::date(
                 crate::postgres::types::date::from_binary(bytes),
             ))
@@ -468,26 +463,16 @@ impl<'a> Putter<'a> {
     pub(crate) fn to_js(
         &mut self,
         array: JSValue,
-        structure: JSValue,
         flags: Flags,
-        result_mode: PostgresSQLQueryResultMode,
-        cached_structure: Option<&PostgresCachedStructure>,
+        shape: RowShape<'_>,
     ) -> Result<JSValue, AnyPostgresError> {
         // A short DataRow still has to match the Structure built from these fields.
         for (i, field) in self.fields.iter().enumerate().skip(self.list.len()) {
             self.list
                 .push(SQLDataCell::null_for_column(i as u32, &field.name_or_index));
         }
-        SQLDataCell::to_js_object(
-            self.global_object,
-            array,
-            structure,
-            &mut self.list,
-            flags,
-            result_mode as u8,
-            cached_structure,
-        )
-        .map_err(crate::jsc::js_error_to_postgres)
+        SQLDataCell::to_js_object(self.global_object, array, &mut self.list, flags, shape)
+            .map_err(crate::jsc::js_error_to_postgres)
     }
 
     fn put_impl<const IS_RAW: bool>(

@@ -740,18 +740,24 @@ pub struct Seen {
 pub struct Within<'c> {
     config: &'c Config,
     seen: &'c Seen,
-    /// `seen.before_name`
-    before_name: Option<Candidate<'c>>,
+    /// For `None`, see [`BeforeName`].
+    shared: Option<Shared<'c>>,
     /// The offset of the name in an entry's path.
     name_at: usize,
-    /// [`Config::relative`] of the last entry that was looked up.
-    relative: Vec<u8>,
     /// The last merged objects, and the result.
     merged: Option<(Indices, Arc<ResolvedConfig>)>,
-    directory_verdicts: DirectoryVerdicts,
-    known: Known,
     /// [`Config::missing_frameworks`] for this directory. Set by [`Within::with_frameworks`].
     missing_frameworks: Frameworks,
+}
+
+/// What the entries of a [`Within`]'s directory share.
+struct Shared<'c> {
+    /// `seen.before_name`
+    before_name: Candidate<'c>,
+    /// [`Config::relative`] of the last entry that was looked up.
+    relative: Vec<u8>,
+    directory_verdicts: DirectoryVerdicts,
+    known: Known,
 }
 
 /// What an object means for a file.
@@ -806,20 +812,20 @@ impl Within<'_> {
     /// Returns the entry at `path` and the relative path that patterns match against, which ends with a slash for a
     /// directory. For `None`, see [`BeforeName`].
     fn see<'w>(&'w mut self, path: &'w [u8], kind: PathKind) -> Option<(Candidate<'w>, Entry<'w>)> {
-        let (name, before_name) = (path.get(self.name_at..)?, self.before_name.as_ref()?);
-        self.relative.truncate(before_name.path().len());
-        self.relative.extend_from_slice(name);
-        debug_assert_eq!(self.relative, self.config.relative(path));
+        let (name, shared) = (path.get(self.name_at..)?, self.shared.as_mut()?);
+        shared.relative.truncate(shared.before_name.path().len());
+        shared.relative.extend_from_slice(name);
+        debug_assert_eq!(shared.relative, self.config.relative(path));
         if kind == PathKind::Directory {
-            self.relative.push(b'/');
+            shared.relative.push(b'/');
         }
         Some((
-            before_name.entry(&self.relative),
+            shared.before_name.entry(&shared.relative),
             Entry {
                 name,
                 prefixes_by_object: &self.seen.by_objects,
-                directory_verdicts: &self.directory_verdicts,
-                known: &self.known,
+                directory_verdicts: &shared.directory_verdicts,
+                known: &shared.known,
             },
         ))
     }
@@ -1181,12 +1187,14 @@ impl Config {
         Within {
             config: self,
             seen,
-            before_name: seen.before_name.as_deref().map(Candidate::new),
+            shared: seen.before_name.as_deref().map(|before_name| Shared {
+                before_name: Candidate::new(before_name),
+                relative: before_name.to_vec(),
+                directory_verdicts: DirectoryVerdicts::default(),
+                known: Known::default(),
+            }),
             name_at: directory.len() + usize::from(!directory.ends_with(b"/")),
-            relative: seen.before_name.clone().unwrap_or_default(),
             merged: None,
-            directory_verdicts: DirectoryVerdicts::default(),
-            known: Known::default(),
             missing_frameworks: Frameworks::empty(),
         }
     }
@@ -1709,9 +1717,6 @@ impl Config {
                 .collect(),
         };
         config.linter = linter;
-        config.parser_name = (language_options.get(b"parser"))
-            .and_then(Json::as_str)
-            .map(Box::from);
         config.changes_linter = (indices.iter())
             .any(|index| (self.objects.get(*index as usize)).is_some_and(|it| it.changes_linter));
         if config.may_route_to_eslint() && !config.changes_linter {
@@ -1928,7 +1933,7 @@ impl Config {
             for at in 0..config.rules.len() {
                 let meta = config.rules[at].entry.meta;
                 if !is_on(&config.rules[at], Plugin::TypeScript)
-                    || !meta.requires_types
+                    || !meta.needs_types()
                     || meta.extends_base_rule != Some(meta.name)
                 {
                     continue;
@@ -1970,7 +1975,7 @@ impl Config {
             }
             config.plugins = Some(implemented);
         }
-        config.language.has_rule_that_requires_types = config.has_enabled(|it| it.requires_types);
+        config.language.has_rule_that_requires_types = config.has_enabled(|it| it.needs_types());
         if decides_by_syntax {
             config.language.decide_by_syntax();
             let commonjs = config.language.without_module_syntax.as_deref();

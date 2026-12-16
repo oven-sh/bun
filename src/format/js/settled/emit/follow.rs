@@ -14,6 +14,13 @@ pub(super) enum Pending {
     Indentation,
 }
 
+/// What has to follow a token for it to show that a group is expanded.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum After {
+    LineBreak,
+    Anything,
+}
+
 /// The printer's `Indention`
 #[derive(Copy, Clone, Default)]
 struct Indention {
@@ -108,14 +115,14 @@ pub(in super::super) struct Follow {
     not_flat: i32,
     line_width: i32,
     indent_width: u16,
-    uses_tabs: bool,
+    indent_style: IndentStyle,
 }
 
 impl Follow {
     pub(in super::super) fn set_options(&mut self, options: &FormatOptions) {
         self.line_width = options.line_width.value() as i32;
         self.indent_width = options.indent_width.value() as u16;
-        self.uses_tabs = options.indent_style.is_tab();
+        self.indent_style = options.indent_style;
     }
 
     #[inline]
@@ -132,12 +139,12 @@ impl Follow {
     #[inline]
     pub(super) fn indent(&mut self) -> Indentation {
         let current = self.indentation.current;
-        self.push(match self.uses_tabs {
-            true => Indention {
+        self.push(match self.indent_style {
+            IndentStyle::Tab => Indention {
                 tabs: current.tabs.wrapping_add(current.aligns).wrapping_add(1),
                 ..Indention::default()
             },
-            false => Indention {
+            IndentStyle::Space => Indention {
                 spaces: current.spaces.wrapping_add(self.indent_width),
                 ..current
             },
@@ -206,7 +213,10 @@ impl Emitter<'_, '_> {
         follow.measurements.clear();
         follow.expanded.clear();
         (follow.watch, follow.is_waiting) = (Watch::Off, false);
-        let (tabs, spaces) = if follow.uses_tabs { (len, 0) } else { (0, len) };
+        let (tabs, spaces) = match follow.indent_style {
+            IndentStyle::Tab => (len, 0),
+            IndentStyle::Space => (0, len),
+        };
         let current = Indention {
             tabs,
             spaces,
@@ -384,8 +394,20 @@ impl Emitter<'_, '_> {
     }
 
     /// The mode of the innermost group, which isn't known to be flat. If it's expanded, the source continues with a
-    /// line break, or with `token` and then a line break.
-    pub(super) fn is_expanded(&mut self, token: &str) -> bool {
+    /// line break.
+    pub(super) fn is_expanded(&mut self) -> bool {
+        self.is_expanded_if(|_| false)
+    }
+
+    /// Like [`Emitter::is_expanded`], where the source can also continue with `token`.
+    pub(super) fn is_expanded_at(&mut self, token: &str, after: After) -> bool {
+        self.is_expanded_if(|rest| {
+            (rest.trim_ascii_start().strip_prefix(token.as_bytes()))
+                .is_some_and(|it| after == After::Anything || it.first() == Some(&b'\n'))
+        })
+    }
+
+    fn is_expanded_if(&mut self, starts_expanded: impl FnOnce(&[u8]) -> bool) -> bool {
         if !self.flat.is_following() {
             self.not_flat();
             return false;
@@ -404,13 +426,9 @@ impl Emitter<'_, '_> {
                 .src
                 .get(self.flat.cursor as usize..)
                 .unwrap_or_default();
-            let is_before_token = |rest: &[u8]| {
-                (rest.strip_prefix(token.as_bytes()))
-                    .is_some_and(|it| token == "| " || it.first() == Some(&b'\n'))
-            };
             *is_expanded = (open.forced_breaks, open.lines) != (follow.forced_breaks, follow.lines)
                 || rest.first() == Some(&b'\n')
-                || (!token.is_empty() && is_before_token(rest.trim_ascii_start()));
+                || starts_expanded(rest);
             if !*is_expanded {
                 self.flat.flat_from = self.flat.depth;
             }
@@ -433,7 +451,7 @@ impl Emitter<'_, '_> {
         if mode.will_break() {
             self.force_break();
             self.flat.matches &= !self.follow.is_in_flat_variant();
-        } else if !self.is_expanded("") {
+        } else if !self.is_expanded() {
             self.may_break();
             if is_space {
                 self.space();

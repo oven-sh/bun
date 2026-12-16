@@ -29,8 +29,6 @@ pub(crate) fn write_request(
         return Err(crate::Error::Aborted);
     };
     let verbose = client.verbose;
-    let href: &[u8] = client.url.href;
-    let host: &[u8] = client.url.host;
     let reject_unauthorized = client.flags.reject_unauthorized;
     // h3 body bytes flow into lsquic's send buffer asynchronously — compress
     // into the Vec so the cursor stays valid across event-loop ticks.
@@ -39,7 +37,8 @@ pub(crate) fn write_request(
     let outgoing = client.state.outgoing_body();
 
     let mut buffer = RequestBuffer::default();
-    let request = client.build_request(&mut buffer);
+    let (request, client) = client.build_request(&mut buffer);
+    let bun_url::URL { href, host, .. } = *client.url.get();
     // lsxpack stores a field's length in 16 bits, so a longer method would be truncated.
     if request.method.len() > usize::from(u16::MAX) {
         return Err(crate::Error::HTTP3HeaderEncodingError);
@@ -163,15 +162,14 @@ pub(crate) fn drain_send_body(stream: &mut Stream, qs: &mut quic::Stream) {
             return;
         };
         let mut locked = sb.lock();
-        let buffer = &mut locked.buffer;
+        let buffer = &mut *locked;
         let data_len = buffer.slice().len();
         let mut written: usize = 0;
         while written < data_len {
-            let w = qs.write(&buffer.slice()[written..]);
-            if w <= 0 {
+            let Ok(w @ 1..) = usize::try_from(qs.write(&buffer.slice()[written..])) else {
                 break;
-            }
-            written += usize::try_from(w).expect("int cast");
+            };
+            written += w;
         }
         buffer.cursor += written;
         let drained = buffer.is_empty();
@@ -185,7 +183,7 @@ pub(crate) fn drain_send_body(stream: &mut Stream, qs: &mut quic::Stream) {
         } else if !drained {
             qs.want_write();
         } else if data_len > 0 {
-            locked.report_drain();
+            client.owner.reborrow().on_drain();
         }
         drop(locked);
         if stream.request_body_done {
@@ -196,12 +194,10 @@ pub(crate) fn drain_send_body(stream: &mut Stream, qs: &mut quic::Stream) {
     };
 
     while !remaining.is_empty() {
-        let w = qs.write(remaining.slice());
-        if w <= 0 {
+        let Ok(w @ 1..) = usize::try_from(qs.write(remaining.slice())) else {
             break;
-        }
-        remaining =
-            bun_ptr::RawSlice::new(&remaining.slice()[usize::try_from(w).expect("int cast")..]);
+        };
+        remaining = bun_ptr::RawSlice::new(&remaining.slice()[w..]);
     }
     stream.request_body = RequestBody::Bytes(remaining);
     if remaining.is_empty() {

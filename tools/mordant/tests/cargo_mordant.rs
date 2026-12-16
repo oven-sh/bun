@@ -2690,7 +2690,7 @@ fn a_helper_that_borrows_a_large_constant_is_still_seen_through() {
 }
 
 #[test]
-fn compressible_embed_takes_the_strictest_level_of_a_module() {
+fn compressible_embed_takes_the_level_of_each_file() {
     let main = "#[deny(compressible_embed)]\nstatic A: &str = include_str!(\"a.txt\");\n\
                 static B: &str = include_str!(\"b.txt\");\nfn main() {\n    print!(\"{A}{B}\");\n}\n";
     let (a, b) = ("small\n".repeat(1000), "large\n".repeat(2000));
@@ -2698,6 +2698,7 @@ fn compressible_embed_takes_the_strictest_level_of_a_module() {
     let out = cargo_mordant(&workspace("embed_levels", &files));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("error: the 2 files"), "{stderr}");
+    assert!(stderr.contains("warning: the 2 files"), "{stderr}");
 }
 
 #[test]

@@ -246,6 +246,25 @@ static NEVER_INLINE WTF::String nameInOwnSourceMap(void* bunVM, const StackFrame
     return callerInSameFile ? callerInSameFile->function_name.toWTFString() : WTF::String();
 }
 
+// Node.js calls timers from JavaScript. Here the caller is native and has no frame, so the receiver of the outermost one tells.
+// The positions are those of https://github.com/nodejs/node/blob/v26.12.1/lib/internal/timers.js
+static ASCIILiteral timerDispatchLine(const StackFrame& outermost)
+{
+    JSValue receiver = outermost.thisValue();
+    auto* codeBlock = outermost.codeBlock();
+    if (!codeBlock || !receiver || !receiver.isObject() || outermost.isAsyncFrame())
+        return {};
+    // What follows an `await` is called by the microtask queue.
+    if (isGeneratorOrAsyncFunctionBodyParseMode(codeBlock->unlinkedCodeBlock()->parseMode()))
+        return {};
+    auto className = asObject(receiver)->classInfo()->className;
+    if (className == "Timeout"_s)
+        return "\n    at listOnTimeout (node:internal/timers:685:17)"_s;
+    if (className == "Immediate"_s)
+        return "\n    at process.processImmediate (node:internal/timers:574:21)"_s;
+    return {};
+}
+
 WTF::String formatStackTrace(
     JSC::VM& vm,
     Zig::GlobalObject* globalObject,
@@ -578,6 +597,11 @@ WTF::String formatStackTrace(
         if (!functionName.isEmpty()) {
             sb.append(')');
         }
+    }
+
+    if (JSC::Options::useV8StackTraces() && globalObject && framesCount < globalObject->stackTraceLimit().value_or(0)) {
+        if (auto dispatch = timerDispatchLine(stackTrace.last()); !dispatch.isNull())
+            sb.append(dispatch);
     }
 
     if (sb.hasOverflowed()) [[unlikely]]

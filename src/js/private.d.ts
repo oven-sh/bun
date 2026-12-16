@@ -790,6 +790,8 @@ declare namespace $Node {
     storePluginData(id: number, value: unknown): void;
     /** Stops at the first callback that sets `resolved` or adds an error to `messages`. */
     runOnResolveCallbacks(request: BundlerPlugin.ResolveRequest): Promise<void>;
+    /** What resolve() gave for modules that "browser" disables. A callback may return one without its namespace. */
+    disabledPaths: Set<string> | undefined;
     /** What the `onStart` callbacks returned. The build starts with them in its log. */
     startMessages: Required<BundlerPlugin.Messages> | undefined;
     /** `internalID`: the request's `BundlerPlugin::RequestID`. */

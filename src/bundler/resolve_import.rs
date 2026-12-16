@@ -6,6 +6,7 @@ use bun_paths::{Path, fs};
 use bun_resolver::fs::PathResolverExt as _;
 use bun_resolver::{Error, Result as ResolveResult};
 
+use crate::bundle_v2::BundleV2;
 use crate::options::{BundleOptions, ImportSuffix, ModuleType};
 use crate::transpiler::Transpiler;
 
@@ -14,60 +15,69 @@ pub(crate) const DISABLED_NAMESPACE: &[u8] = b"(disabled)";
 
 pub(crate) fn resolve_import<'a>(
     transpiler: &mut Transpiler<'_>,
-    arena: &'a bun_alloc::Arena,
     source_dir: &[u8],
-    record: &mut ImportRecord<'a>,
+    record: &ImportRecord<'a>,
 ) -> Result<ResolveResult<'a>, Error> {
     let resolver = &mut transpiler.resolver;
     resolver.esm_failure = None;
-    let mut result =
-        match resolver.resolve_with_framework(source_dir, record.path.text, record.kind) {
-            // The resolver does this itself for CSS, whose printer puts the suffix back on the URL.
-            Err(Error::ModuleNotFound) if !record.kind.is_from_css() => {
-                resolve_without_suffix(transpiler, source_dir, record)
-                    .ok_or(Error::ModuleNotFound)?
+    match resolver.resolve_with_framework(source_dir, record.path.text, record.kind) {
+        // The resolver does this itself for CSS, whose printer puts the suffix back on the URL.
+        Err(Error::ModuleNotFound) if !record.kind.is_from_css() => {
+            resolve_without_suffix(transpiler, source_dir, record).ok_or(Error::ModuleNotFound)
+        }
+        result => result,
+    }
+}
+
+/// Its path in `DISABLED_NAMESPACE`.
+pub(crate) fn name_of_disabled(path: &fs::Path) -> Vec<u8> {
+    match bun_paths::is_absolute(path.text) {
+        true => (Path::relative(bun_core::top_level_dir(), path.text).into_portable()).to_vec(),
+        false => path.text.to_vec(),
+    }
+}
+
+impl<'a> BundleV2<'a> {
+    /// For the modules whose extension does not say how to load them, whoever resolved them.
+    pub(crate) fn choose_special_loader(
+        &mut self,
+        result: &mut ResolveResult<'a>,
+        record: &mut ImportRecord<'a>,
+    ) {
+        // Force disabled modules to be empty. The rest is left to the printer: code calls the stub
+        // that `require()` returns, and falls back when `import()` fails.
+        let path = result.path_pair.primary;
+        if (path.is_disabled && path.is_file()) || path.namespace == DISABLED_NAMESPACE {
+            if matches!(
+                record.kind,
+                ImportKind::Composes | ImportKind::Require | ImportKind::Dynamic
+            ) {
+                result.path_pair.primary.is_disabled = true;
+                return;
             }
-            result => result?,
-        };
+            let name = self.graph.heap.alloc_slice_copy(&name_of_disabled(&path));
+            *result = ResolveResult::default();
+            result.path_pair.primary = fs::Path::init_with_namespace(name, DISABLED_NAMESPACE);
+            result.primary_side_effects_data = SideEffects::NoSideEffectsPureData;
+            record.loader = Some(Loader::Empty);
+        }
 
-    // Force disabled modules to be empty. The rest is left to the printer: code calls the stub
-    // that `require()` returns, and falls back when `import()` fails.
-    let path = result.path_pair.primary;
-    if path.is_disabled
-        && path.is_file()
-        && !matches!(
-            record.kind,
-            ImportKind::Composes | ImportKind::Require | ImportKind::Dynamic
-        )
-    {
-        let name = match bun_paths::is_absolute(path.text) {
-            true => arena.alloc_slice_copy(
-                &Path::relative(bun_core::top_level_dir(), path.text).into_portable(),
-            ),
-            false => path.text,
-        };
-        result = ResolveResult::default();
-        result.path_pair.primary = fs::Path::init_with_namespace(name, DISABLED_NAMESPACE);
-        result.primary_side_effects_data = SideEffects::NoSideEffectsPureData;
-        record.loader = Some(Loader::Empty);
+        // `require("yargs/yargs")`. Unlike in esbuild, "./CNAME" or "pkg/LICENSE" is an asset.
+        if record.kind == ImportKind::Require
+            && record.loader.is_none()
+            && !result.flags.is_external()
+            && path.is_file()
+            && !strings::contains_char(path.name().filename, b'.')
+            && path.loader(&self.transpiler.options.loaders).is_none()
+            && path.is_node_module()
+            && *(self.is_javascript_by_path.entry(path.text))
+                .or_insert_with(|| is_javascript_module(path.text))
+        {
+            record.loader = Some(Loader::Js);
+            // The "type" of its package is only for ".js" files.
+            result.module_type = ModuleType::Unknown;
+        }
     }
-
-    // `require("yargs/yargs")`. Unlike in esbuild, "./CNAME" or "pkg/LICENSE" is an asset.
-    if record.kind == ImportKind::Require
-        && record.loader.is_none()
-        && !result.flags.is_external()
-        && path.is_file()
-        && !strings::contains_char(path.name().filename, b'.')
-        && path.loader(&transpiler.options.loaders).is_none()
-        && path.is_node_module()
-        && is_javascript_module(path.text)
-    {
-        record.loader = Some(Loader::Js);
-        // The "type" of its package is only for ".js" files.
-        result.module_type = ModuleType::Unknown;
-    }
-
-    Ok(result)
 }
 
 /// Parsing is not enough: "1.0" and "example.com" are valid JavaScript.
@@ -77,6 +87,9 @@ fn is_javascript_module(path: &[u8]) -> bool {
         return false;
     }
     let contents = bun_sys::File::read_from(bun_sys::Fd::cwd(), path).unwrap_or_default();
+    if !strings::contains(&contents, b"export") && !strings::contains(&contents, b"module") {
+        return false;
+    }
     let source = bun_ast::Source::init_path_string(path, &contents[..]);
     let arena = bun_alloc::Arena::new();
     let mut store = bun_ast::ASTMemoryAllocator::borrowing(&arena);

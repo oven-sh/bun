@@ -476,7 +476,7 @@ export function runSetupFunction(
         throw new TypeError('onResolve plugins "external" field must be boolean or unspecified');
       }
 
-      namespace ||= external ? "" : "file";
+      namespace ||= external ? "" : self.disabledPaths?.$has(path) ? "(disabled)" : "file";
       if (!external && namespace === "file") {
         const isAbsolute = process.platform === "win32" ? require("node:path").isAbsolute(path) : path[0] === "/";
         if (!isAbsolute || (path.includes("..") && /[\\/]\.\.(?:[\\/]|$)/.test(path))) {
@@ -555,6 +555,7 @@ export function runSetupFunction(
       const result = $bindgen("bundler_plugin.bind.ts", "resolve")(self, id, path, resolveDir, kindId);
       collectMessages(result, messages);
       resolved = result.resolved;
+      if (resolved?.namespace === "(disabled)") (self.disabledPaths ??= new Set()).$add(resolved.path);
     }
 
     const complete = (message: string | object) => ({
@@ -715,9 +716,12 @@ export function runOnResolvePlugins(
 
     const { path, namespace, suffix, external, sideEffects, pluginData } = resolved;
     if (!external) {
-      // resolve() also gives data URLs, and the polyfills of Node.js modules.
+      // resolve() also gives data URLs, disabled modules, and the polyfills of Node.js modules.
       const isLoadedByBun =
-        namespace === "file" || namespace === "dataurl" || (namespace === "node" && path.startsWith("/bun-vfs$$/"));
+        namespace === "file" ||
+        namespace === "dataurl" ||
+        namespace === "(disabled)" ||
+        (namespace === "node" && path.startsWith("/bun-vfs$$/node_modules/"));
       if (!isLoadedByBun && !this.onLoad?.$has(namespace)) {
         throw new TypeError(
           `onResolve() returned the namespace "${namespace}", but no onLoad() callback handles that namespace`,

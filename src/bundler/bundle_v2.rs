@@ -97,6 +97,9 @@ pub struct BundleV2<'a> {
     /// The entry point patterns at the onResolve plugins: the first place held in `graph.entry_points`, and the matches.
     globs_at_plugins: Vec<(u32, Vec<Box<[u8]>>)>,
 
+    /// Of required files without an extension.
+    pub(crate) is_javascript_by_path: bun_hash::FxHashMap<&'a [u8], bool>,
+
     /// By source index. A "use client" file is loaded a second time.
     data_of_on_resolve: bun_hash::FxHashMap<u32, bun_resolver::PluginData>,
     /// By source index.
@@ -2773,6 +2776,7 @@ pub mod bv2_impl {
                 late_resolve_queue: ResolveQueue::default(),
                 records_at_plugins: ArrayHashMap::new(),
                 globs_at_plugins: Vec::new(),
+                is_javascript_by_path: Default::default(),
                 data_of_on_resolve: Default::default(),
                 data_of_on_load: Default::default(),
                 plugin_data: Default::default(),
@@ -6166,13 +6170,12 @@ pub mod bv2_impl {
                 }
 
                 let mut had_busted_dir_cache = false;
-                let resolve_result: _resolver::Result<'a> = 'inner: loop {
+                let mut resolve_result: _resolver::Result<'a> = 'inner: loop {
                     // The module that an onResolve callback named stands in for the resolver's answer.
                     let resolved = match &mut ctx.plugin_answer {
                         PluginAnswer::Path(answer) => Ok(core::mem::take(&mut **answer)),
                         _ => crate::resolve_import::resolve_import(
                             self.transpiler_for_target(target),
-                            heap,
                             source_dir,
                             import_record,
                         ),
@@ -6371,6 +6374,8 @@ pub mod bv2_impl {
                 if last_error.is_some() {
                     continue;
                 }
+
+                self.choose_special_loader(&mut resolve_result, import_record);
 
                 let Some(path) = resolve_result.path_const() else {
                     import_record.path.is_disabled = true;

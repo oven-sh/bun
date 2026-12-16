@@ -1779,6 +1779,25 @@ describe("bundler", () => {
         expect(await build(files, resolveEverything, config)).toEqual(expected);
       });
 
+      test("gives the same module for a disabled file and for a file without an extension", async () => {
+        const files = {
+          "entry.js": `import { a } from "./off.js"; import { b } from "ws"; f(a, b, require("ws"), require("pkg/cli"))`,
+          "package.json": `{ "browser": { "./off.js": false, "ws": false } }`,
+          "off.js": `throw 1`,
+          "node_modules/pkg/cli": `module.exports = "cli"`,
+        };
+        const expected = await build(files, () => {});
+        expect(expected.code).toContain(`"cli"`);
+        expect(await build(files, resolveEverything)).toEqual(expected);
+        const returnsOnlyPath = (build: Bun.PluginBuilder) =>
+          build.onResolve({ filter: /./, namespace: "file" }, async ({ path, kind, resolveDir }) => ({
+            path: (await build.resolve(path, { kind, resolveDir })).path,
+          }));
+        expect(await build(files, returnsOnlyPath)).toEqual(expected);
+        const builtin = { "entry.js": `import { readFileSync } from "fs"; f(readFileSync)` };
+        expect(await build(builtin, resolveEverything)).toMatchObject({ success: true, logs: [] });
+      });
+
       test("uses the target of the importer outside of a callback", async () => {
         const resolved: Record<string, string> = {};
         const server = `import page from "./index.html"; import "pkg"; console.log(page)`;
@@ -1857,6 +1876,13 @@ describe("bundler", () => {
         });
         const scripts = await Promise.all(outputs.filter(it => it.path.endsWith(".js")).map(it => it.text()));
         expect(scripts.map(code => code.match(/= "(other|browser)"/)?.[1])).toEqual(["other", "browser"]);
+      });
+
+      test("a path that only starts like that of a polyfill is an error", async () => {
+        const { logs } = await build({ "entry.js": `import "a"` }, build =>
+          build.onResolve({ filter: /^a$/ }, () => ({ path: "/bun-vfs$$/a", namespace: "node" })),
+        );
+        expect(logs).toEqual([expect.stringContaining("no onLoad() callback handles that namespace")]);
       });
 
       test("in a virtual module whose name has a NUL", async () => {

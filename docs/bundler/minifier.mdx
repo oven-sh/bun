@@ -342,7 +342,7 @@ Evaluates template literals with constant expressions.
 
 **Mode:** `--minify-syntax`
 
-Converts template literals with no substitutions to regular strings.
+Converts template literals with no substitutions to regular strings. If the string needs more escapes than the template literal, Bun keeps the template literal. A line break needs an escape in a string and none in a template literal.
 
 ```ts Input
 `Hello World`
@@ -352,7 +352,8 @@ Line 2`
 
 ```js Output
 "Hello World"
-"Line 1\nLine 2"
+`Line 1
+Line 2`
 ```
 
 ### String quote optimization
@@ -629,8 +630,8 @@ if (x) { }
 ```
 
 ```js Output
-;
 // removed
+if(x);
 ```
 
 ### Single statement block unwrapping
@@ -829,7 +830,7 @@ for (let i = 0; i < 10; i++) {
 ```
 
 ```js Output
-if(condition)doSomething();for(let i=0;i<10;i++)console.log(i);
+if(condition){doSomething()}for(let i=0;i<10;i++){console.log(i)}
 ```
 
 ### Function formatting
@@ -1169,9 +1170,7 @@ x = console.error("error");
 ```
 
 ```js Output
-void 0;
-void 0;
-x=void 0;
+x = undefined;
 ```
 
 ### Drop custom function calls
@@ -1186,8 +1185,7 @@ assert.equal(a, b);
 ```
 
 ```js Output with --drop=assert
-void 0;
-void 0;
+// removed entirely
 ```
 
 ## Restructuring

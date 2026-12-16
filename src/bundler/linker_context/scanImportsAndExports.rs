@@ -1293,15 +1293,18 @@ pub(crate) fn scan_imports_and_exports(
 
                     if kind == ImportKind::Stmt
                         && other_export_kind == ExportsKind::EsmWithDynamicFallback
-                        && ast.named_imports[id].values().iter().any(|import| {
+                        && ast.named_imports[id].iter().any(|(&import_ref, import)| {
                             import.import_record_index == import_record_index
-                                && !import.alias_is_star
-                                && import.alias.is_some_and(|alias| {
-                                    !meta.resolved_exports[other_id].contains(alias.slice())
-                                })
+                                && match import.alias_is_star {
+                                    true => (this.graph.symbols.get_const(import_ref))
+                                        .is_some_and(|it| it.starts_dotted_type()),
+                                    false => import.alias.is_some_and(|alias| {
+                                        !meta.resolved_exports[other_id].contains(alias.slice())
+                                    }),
+                                }
                         })
                     {
-                        // This imports a name from the dynamic export fallback object. Unlike
+                        // This reads a name from the dynamic export fallback object. Unlike
                         // esbuild, other imports do not depend on it: it keeps every export alive.
                         uses.generate_symbol_import_and_use(
                             source_index,

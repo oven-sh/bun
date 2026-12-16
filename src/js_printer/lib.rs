@@ -4173,6 +4173,10 @@ pub(crate) mod __gated_printer {
                     }
                 }
                 ExprData::EIf(e) => {
+                    if expr.loc.is_empty() && self.is_dotted_type_without_value(e) {
+                        return self.print_expr(e.yes, level, flags);
+                    }
+
                     let wrap = level.gte(Level::Conditional);
                     if wrap {
                         self.print(b"(");
@@ -7037,6 +7041,18 @@ pub(crate) mod __gated_printer {
                 .get(&import_ref)?
                 .get(name)?;
             Some(Expr::init(E::ImportIdentifier::new(binding), target.loc))
+        }
+
+        /// `typeof X === "undefined" || ... ? Object : X.a.b` in decorator metadata, where the linker found no `X.a.b`.
+        #[cold]
+        fn is_dotted_type_without_value(&self, e: &E::If) -> bool {
+            let mut guard = e.test;
+            while let ExprData::EBinary(binary) = guard.data {
+                guard = binary.left;
+            }
+            matches!(guard.data, ExprData::EUnary(type_of)
+                if type_of.flags.contains(E::UnaryFlags::GUARDS_IMPORT_PROPERTY_USE)
+                    && self.import_member_binding(type_of.value, &js_ast::dotted_type::key(e.no)).is_some())
         }
 
         #[cold]

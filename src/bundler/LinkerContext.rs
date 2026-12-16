@@ -3057,6 +3057,13 @@ struct PropertyAccess {
     is_in_metadata: bool,
 }
 
+/// A `dotted_type` that names no value of the namespace `base`.
+struct TypeAccess {
+    part_index: usize,
+    base: Ref,
+    key: Box<[u8]>,
+}
+
 /// What following an import to its export needs.
 struct ImportMatcher<'m, 'a> {
     bundle: &'m BundleV2<'a>,
@@ -3876,13 +3883,12 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
 
     /// Whether `names`, one inside the other, lead to no value from the namespace of `source_index`.
     #[cold]
-    fn namespace_lacks(
+    fn namespace_lacks<'n>(
         &mut self,
-        import: &NamedImport,
         mut source_index: crate::IndexInt,
-        names: &[bun_ast::StoreStr],
+        names: impl Iterator<Item = &'n [u8]>,
     ) -> bool {
-        for name in names.iter().map(|name| name.slice()) {
+        for name in names {
             let id = source_index as usize;
             let Some(mut export) = self.resolved_exports[id].get(name).map(|it| it.data) else {
                 let exports_kind = self.ast.items_exports_kind();
@@ -3895,11 +3901,8 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                             .get(other.get() as usize)
                             .is_none_or(|it| it.is_dynamic())
                     });
-                // `module.exports` can get more names, which `ns.name` of an `import * as ns` does not see.
-                let is_module_exports = self.ast.items_flags()[id]
-                    .contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
-                    && (!import.alias_is_star || name == b"default");
-                return !re_exports_at_runtime && !is_module_exports;
+                return !re_exports_at_runtime
+                    && !self.ast.items_flags()[id].contains(AstFlags::COMMONJS_LIFTED_TO_ESM);
             };
 
             if self.ast.items_named_imports()[export.source_index.get() as usize]
@@ -3928,6 +3931,7 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         source_index: crate::IndexInt,
         imports_to_bind: &crate::RefImportData,
         member_resolutions: &mut ImportMemberResolutions,
+        types: &mut Vec<TypeAccess>,
         ignored_log: &'m Log,
     ) -> (Vec<PropertyAccess>, Vec<(Ref, bun_ast::StoreStr)>) {
         if self.output_format == Format::InternalBakeDev {
@@ -3953,24 +3957,24 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                     continue;
                 }
                 let resolved_exports = &self.resolved_exports[target_source as usize];
-                for (name, prop_use) in properties.iter() {
-                    // A type such as `z.infer` does not keep all of `z` in the bundle.
-                    for mut dotted_type in prop_use.dotted_types() {
-                        if let Some(import) = self.ast.items_named_imports()[id].get(base)
-                            && self.namespace_lacks(import, target_source, &dotted_type.names)
-                        {
-                            dotted_type.erase();
-                        }
-                    }
-                    let count = prop_use.live_count();
-                    if count == 0 {
+                for (key, prop_use) in properties.iter() {
+                    if let Some(names) = bun_ast::dotted_type::names(key)
+                        && self.namespace_lacks(target_source, names)
+                    {
+                        types.push(TypeAccess {
+                            part_index,
+                            base: *base,
+                            key: Box::from(&**key),
+                        });
                         continue;
                     }
+                    let name_in_metadata = bun_ast::dotted_type::first_name(key);
+                    let name = name_in_metadata.unwrap_or(key);
 
                     // Missing, or only reachable through `export *` from CommonJS: stays an access.
                     let name = if let Some(index) = resolved_exports.get_index(name) {
                         bun_ast::StoreStr::new(&resolved_exports.keys()[index])
-                    } else if &**name == b"default"
+                    } else if name == b"default"
                         && self.ast.items_flags()[target_source as usize]
                             .contains(AstFlags::COMMONJS_LIFTED_TO_ESM)
                         && !LinkerContext::lifted_default_import_needs_wrapper(
@@ -3998,9 +4002,9 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                         base: *base,
                         target_source,
                         name,
-                        count,
+                        count: prop_use.count_estimate,
                         is_call_target: prop_use.is_call_target,
-                        is_in_metadata: prop_use.dotted_types().any(|it| !it.is_erased()),
+                        is_in_metadata: name_in_metadata.is_some(),
                     });
                 }
             }
@@ -4350,13 +4354,34 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             }
         }
 
-        let ignored_log = Log::init();
+        let (mut types, ignored_log) = (Vec::new(), Log::init());
         let (accesses, keeps_this) = matcher.resolve_import_property_accesses(
             source_index,
             imports_to_bind,
             member_resolutions,
+            &mut types,
             &ignored_log,
         );
+
+        // A type such as `z.infer` does not keep all of `z` in the bundle.
+        for TypeAccess {
+            part_index,
+            base,
+            key,
+        } in types
+        {
+            let parts = self.graph.ast.items_parts_mut()[source_index as usize].as_mut_slice();
+            if let Some(uses) = &mut parts[part_index].import_symbol_property_uses
+                && let Some(properties) = uses.get_ptr_mut(&base)
+            {
+                let _ = properties.remove(&*key);
+            }
+            self.graph
+                .import_member_bindings
+                .entry(base)
+                .or_default()
+                .put(&key, Ref::NONE);
+        }
 
         // A part that calls such an item reads its namespace.
         if !method_call_items.is_empty() {
@@ -4468,7 +4493,14 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 {
                     let part = &mut ast.parts[id].as_mut_slice()[part_index];
                     let uses = part.import_symbol_property_uses.as_mut().unwrap();
-                    let _ = uses.get_ptr_mut(&base).unwrap().remove(name.slice());
+                    let properties = uses.get_ptr_mut(&base).unwrap();
+                    if access.is_in_metadata {
+                        properties.retain(|key, _| {
+                            bun_ast::dotted_type::first_name(key) != Some(name.slice())
+                        });
+                    } else {
+                        let _ = properties.remove(name.slice());
+                    }
                     part.symbol_uses
                         .entry(resolved.r#ref)
                         .or_default()

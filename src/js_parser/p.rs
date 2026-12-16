@@ -6773,31 +6773,22 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let Some((&root, members)) = refs.split_first() else {
                     return ident!(b"Object");
                 };
-                let is_linked_import = self.options.bundle
-                    && !self.options.features.hot_module_reloading
-                    && self.symbols[root.inner_index() as usize].kind
-                        == js_ast::symbol::Kind::Import;
                 let mut value = Expr::init_identifier(root, loc);
-                if is_linked_import || self.is_import_item.contains(root) {
+                if self.is_import_item.contains(root) {
                     self.record_usage(root);
                     self.note_metadata_use(root);
                     value = self.new_expr(E::ImportIdentifier::new(root), loc);
+                } else if self.import_items_for_namespace.contains_key(&root) {
+                    self.symbols[root.inner_index() as usize].set_starts_dotted_type(true);
                 }
 
-                let names = (members.iter()).map(|&it| E::Str::new(self.load_name_from_ref(it)));
-                let names: &'a [E::Str] = self.arena.alloc_slice_fill_iter(names);
-                let mut test = self.check_if_defined_helper(value);
-                let mut recorded_name = None;
-                for &name in names {
-                    let is_import_property_use = self.record_metadata_property_use(test, &name);
-                    if is_import_property_use {
-                        recorded_name = Some(name);
-                    }
+                let guard = self.check_if_defined_helper(value);
+                let mut test = guard;
+                for &member in members {
                     let dot = E::Dot {
                         target: value,
-                        name,
+                        name: E::Str::new(self.load_name_from_ref(member)),
                         name_loc: loc,
-                        is_import_property_use,
                         ..Default::default()
                     };
                     value = self.new_expr(dot, loc);
@@ -6808,36 +6799,34 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     };
                     test = self.new_expr(either, loc);
                 }
+                if self.options.bundle {
+                    self.record_metadata_property_use(guard, value);
+                }
 
                 let (yes, no) = (ident!(b"Object"), value);
-                let result = self.new_expr(E::If { test, yes, no }, loc);
-                if let (Some(name), js_ast::ExprData::EIf(expr)) = (recorded_name, result.data)
-                    && let Some(reads) = self.import_symbol_property_uses.get_ptr_mut(&root)
-                    && let Some(read) = reads.get_mut(name.slice())
-                {
-                    let dotted_type = self.arena.alloc(js_ast::DottedType {
-                        names: bun_ast::StoreSlice::new(names),
-                        expr,
-                        previous: read.dotted_type,
-                    });
-                    read.dotted_type = Some(js_ast::StoreRef::from_bump(dotted_type));
-                }
-                result
+                self.new_expr(E::If { test, yes, no }, loc)
             }
         }
     }
 
-    /// `record_import_property_use` for `X.name`, if `guard` is `typeof X === "undefined"`.
-    fn record_metadata_property_use(&mut self, guard: Expr, name: &[u8]) -> bool {
+    /// `record_import_property_use` for the `value` `X.a.b`, whose `guard` is `typeof X === "undefined"`.
+    fn record_metadata_property_use(&mut self, guard: Expr, value: Expr) {
         if let js_ast::ExprData::EBinary(guard) = guard.data
             && let js_ast::ExprData::EUnary(mut type_of) = guard.left.data
             && let js_ast::ExprData::EImportIdentifier(_) = type_of.value.data
-            && self.record_import_property_use(&type_of.value, name, UsedAs::Value)
+            && let js_ast::ExprData::EDot(mut first_dot) = value.data
+            && self.record_import_property_use(
+                &type_of.value,
+                &js_ast::dotted_type::key(value),
+                UsedAs::Value,
+            )
         {
             type_of.flags |= E::UnaryFlags::GUARDS_IMPORT_PROPERTY_USE;
-            return true;
+            while let js_ast::ExprData::EDot(inner) = first_dot.target.data {
+                first_dot = inner;
+            }
+            first_dot.is_import_property_use = true;
         }
-        false
     }
 
     #[cold]

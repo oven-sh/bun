@@ -7,7 +7,7 @@ use bun_collections::{ArrayHashMap, AutoContext, MultiArrayList, StringHashMap};
 use bun_core::Output;
 
 use crate::char_freq::CHAR_FREQ_COUNT;
-use crate::{Binding, E, Expr, ExprData, Index, Ref, Stmt, symbol};
+use crate::{Binding, E, Expr, Index, Ref, Stmt, symbol};
 
 pub use crate::flags as Flags;
 
@@ -1077,40 +1077,34 @@ pub struct PropertyUse {
     pub count_estimate: u32,
     /// Some read is called, as `X.name()` or a template tag, with `X` as `this`.
     pub is_call_target: bool,
-    /// The last of the reads that are in decorator metadata.
-    pub dotted_type: Option<StoreRef<DottedType>>,
 }
 
-impl PropertyUse {
-    pub fn dotted_types(&self) -> impl Iterator<Item = StoreRef<DottedType>> {
-        core::iter::successors(self.dotted_type, |it| it.previous)
-    }
+const _: () = assert!(core::mem::size_of::<PropertyUse>() == 8);
 
-    /// Without the reads that the linker has erased.
-    pub fn live_count(&self) -> u32 {
-        self.count_estimate - self.dotted_types().filter(|it| it.is_erased()).count() as u32
-    }
-}
-
-/// The type `X.a.b` in decorator metadata, where `X` is an import.
+/// The type `X.a.b` in decorator metadata is a property use of `X` with a key of its own, since it may name no value.
 /// Not in esbuild, which has no `emitDecoratorMetadata` and so never reads a type at run time.
-pub struct DottedType {
-    /// `a` and `b`
-    pub names: StoreSlice<StoreStr>,
-    /// `typeof X === "undefined" || ... ? Object : X.a.b`
-    pub expr: StoreRef<E::If>,
-    pub previous: Option<StoreRef<DottedType>>,
-}
+pub mod dotted_type {
+    use crate::{Expr, ExprData};
 
-impl DottedType {
-    /// It names no value, so it gives `Object` without reading `X`.
-    pub fn erase(&mut self) {
-        self.expr.test.data = ExprData::EBoolean(E::Boolean { value: true });
-        self.expr.no.data = ExprData::EUndefined(E::Undefined {});
+    /// In front of each name. It is not UTF-8, so no property has such a key.
+    const DOT: &[u8] = b"\xFF";
+
+    pub fn key(mut value: Expr) -> Vec<u8> {
+        let mut key = Vec::new();
+        while let ExprData::EDot(dot) = value.data {
+            key = [DOT, dot.name.slice(), &key].concat();
+            value = dot.target;
+        }
+        key
     }
 
-    pub fn is_erased(&self) -> bool {
-        matches!(self.expr.no.data, ExprData::EUndefined(_))
+    /// `a` and `b`, or `None` for the key of an ordinary read.
+    pub fn names(key: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
+        Some(bun_core::strings::split(key.strip_prefix(DOT)?, DOT))
+    }
+
+    pub fn first_name(key: &[u8]) -> Option<&[u8]> {
+        names(key)?.next()
     }
 }
 

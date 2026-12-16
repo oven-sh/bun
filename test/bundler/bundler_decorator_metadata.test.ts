@@ -1332,25 +1332,38 @@ describe("bundler", () => {
       "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
     });
 
-    itBundled("decorator_metadata/DottedTypeOfImportStar", {
+    itBundled("decorator_metadata/DottedTypeOfImportStarWithDynamicExports", {
       files: {
         ...entry(`
           import * as Services from "./services";
-          import * as Dynamic from "./dynamic";
-          import * as Lifted from "./lifted.js";
-          import * as events from "node:events";
-          class A {
-            @dec types(a: Services.Type, b: Dynamic.Type, c: Lifted.Type, d: events.Type) {}
-            @dec values(a: Services.Users, b: Dynamic.Readable, c: Lifted.Client, d: events.EventEmitter) {}
-          }
+          import * as Other from "./other";
+          class A { @dec method(a: Services.Users, b: Services.Readable, c: Services.Type) {} }
+          console.log(Other.used);
         `),
-        "/services.ts": `export class Users {} export interface Type {} export const unused = "REMOVE";`,
-        "/dynamic.ts": `export * from "node:stream";`,
-        "/lifted.js": `exports.Client = class Client {}; exports.unused = "REMOVE";`,
+        "/services.ts": `export class Users {} export interface Type {} export * from "node:stream";`,
+        "/other.ts": `export const used = 1, unused = "REMOVE"; export * from "node:events";`,
       },
       target: "node",
       dce: true,
-      run: { stdout: "Object,Object,Object,Object\nUsers,Readable,Client,EventEmitter" },
+      run: { stdout: "Users,Readable,Object\n1" },
+    });
+
+    itBundled("decorator_metadata/DottedTypeOfImportStarIsNotAUse", {
+      files: {
+        ...entry(`import "./models";`),
+        "/models.ts": `export * from "./post"; export * from "./user";`,
+        "/post.ts": /* ts */ `
+          import { dec } from "./dec.js";
+          import * as Models from "./models";
+          import * as pkg from "pkg";
+          export class Post { @dec method(a: Models.User, b: pkg.Type) {} }
+        `,
+        "/user.ts": `import { dec } from "./dec.js"; export class User { @dec id: number }`,
+        "/node_modules/pkg/package.json": `{ "sideEffects": false }`,
+        "/node_modules/pkg/index.js": `module.exports = () => "REMOVE";`,
+      },
+      dce: true,
+      run: { stdout: "Object,Object" },
     });
 
     itBundled("decorator_metadata/DottedTypeInNestedNamespace", {
@@ -1382,6 +1395,21 @@ describe("bundler", () => {
         "/patched.ts": `export const a = 1;`,
       },
       run: { stdout: "Client,Object\nobject object" },
+    });
+
+    itBundled("decorator_metadata/DottedTypeAddedAtRunTimeToNestedCommonJS", {
+      files: {
+        ...entry(`
+          import * as Star from "./barrel";
+          import { Named } from "./lib";
+          class A { @dec method(a: Star.sdk.Client, b: Named.sdk.Client) {} }
+          console.log(Object.keys(Star).join());
+        `),
+        "/lib.ts": `export * as Named from "./barrel";`,
+        "/barrel.ts": `export * as sdk from "./sdk.cjs";`,
+        "/sdk.cjs": `exports.init = function () { this.Client = class Client {} }; exports.init();`,
+      },
+      run: { stdout: "Client,Client\nsdk" },
     });
 
     test("do not repeat the warning about a re-export", async () => {

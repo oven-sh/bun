@@ -161,4 +161,19 @@ pub struct Slots {
     pub all: Vec<Option<Slot>>,
 }
 
+pub fn wrapped(handed: Vec<Option<Id>>) -> usize {
+    // Flagged.
+    let cell = std::cell::RefCell::new(Vec::new());
+    cell.borrow_mut().push(None::<Id>);
+    // Flagged.
+    let shared = Rc::new(vec![None::<Id>; 1]);
+    // Fine: reported where it is declared.
+    let kept = Rc::new(handed);
+    // Fine: reported in `parents`.
+    let made = Rc::new(parents(1));
+    // Fine: a copy of what it is handed.
+    let copied = Rc::new(kept.to_vec());
+    cell.into_inner().len() + shared.len() + made.len() + copied.len()
+}
+
 fn main() {}

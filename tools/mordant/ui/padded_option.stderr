@@ -103,5 +103,21 @@ LL |     let found: Vec<_> = numbers.iter().map(|&n| (tables.lookup)(n)).collect
    |
    = help: store a `OptionalId`, and convert it where it is read
 
-warning: 13 warnings emitted
+warning: each row takes 8 bytes with `std::option::Option<Id>` and 4 with `OptionalId`
+  --> $DIR/padded_option.rs:166:9
+   |
+LL |     let cell = std::cell::RefCell::new(Vec::new());
+   |         ^^^^
+   |
+   = help: store a `OptionalId`, and convert it where it is read
+
+warning: each row takes 8 bytes with `std::option::Option<Id>` and 4 with `OptionalId`
+  --> $DIR/padded_option.rs:169:9
+   |
+LL |     let shared = Rc::new(vec![None::<Id>; 1]);
+   |         ^^^^^^
+   |
+   = help: store a `OptionalId`, and convert it where it is read
+
+warning: 15 warnings emitted
 

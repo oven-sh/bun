@@ -83,6 +83,11 @@ impl Saving {
     }
 }
 
+fn type_of<'tcx>(cx: &LateContext<'tcx>, expr: &Expr<'_>) -> Ty<'tcx> {
+    let ty = cx.typeck_results().expr_ty(expr);
+    cx.tcx.erase_and_anonymize_regions(ty)
+}
+
 impl PaddedOption {
     /// The first `Option` in `ty` that can be packed, and the type that packs it.
     fn packable<'tcx>(&self, cx: &LateContext<'tcx>, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, DefId)> {
@@ -202,6 +207,36 @@ impl PaddedOption {
         Some((saving, needed))
     }
 
+    /// A call whose signature leaves the type of the rows open, and that is not handed the rows.
+    fn picks_rows<'tcx>(&self, cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) -> bool {
+        let (receiver, args) = match expr.kind {
+            ExprKind::Call(_, args) => (None, args),
+            ExprKind::MethodCall(_, receiver, args, _) => (Some(receiver), args),
+            _ => return false,
+        };
+        let tcx = cx.tcx;
+        let leaves_open = callee_of(cx, expr).is_some_and(|callee| {
+            let def = callee.def();
+            matches!(
+                tcx.def_kind(def),
+                DefKind::Fn | DefKind::AssocFn | DefKind::Ctor(..)
+            ) && {
+                let sig = tcx.fn_sig(def).instantiate_identity();
+                let output = sig.skip_normalization().skip_binder().output();
+                self.packable(cx, output).is_none()
+            }
+        });
+        leaves_open
+            && (receiver.into_iter().chain(args)).all(|input| {
+                let ty = type_of(cx, input).peel_refs();
+                let has_rows = match *ty.kind() {
+                    ty::Slice(row) | ty::Array(row, _) => self.packable(cx, row).is_some(),
+                    _ => self.table(cx, ty).is_some(),
+                };
+                !has_rows || self.picks_rows(cx, input)
+            })
+    }
+
     fn report<'tcx>(
         &self,
         cx: &LateContext<'tcx>,
@@ -269,43 +304,20 @@ impl<'tcx> LateLintPass<'tcx> for PaddedOption {
         }
     }
 
-    /// A table is reported at the call that picks the type of its rows.
+    /// A table is reported at the `let` whose call picks the type of its rows.
     fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &'tcx Expr<'tcx>) {
-        let (receiver, args) = match expr.kind {
-            _ if self.packed.is_empty() => return,
-            ExprKind::Call(_, args) => (None, args),
-            ExprKind::MethodCall(_, receiver, args, _) => (Some(receiver), args),
-            _ => return,
-        };
-        let tcx = cx.tcx;
-        let results = cx.typeck_results();
-        let erased = |expr| tcx.erase_and_anonymize_regions(results.expr_ty(expr));
-        let Node::LetStmt(local) = tcx.parent_hir_node(expr.hir_id) else {
+        if self.packed.is_empty()
+            || !matches!(expr.kind, ExprKind::Call(..) | ExprKind::MethodCall(..))
+        {
+            return;
+        }
+        let Node::LetStmt(local) = cx.tcx.parent_hir_node(expr.hir_id) else {
             return;
         };
-        let ty = erased(expr);
-        let Some(rows) = self.table(cx, ty) else {
-            return;
-        };
-        let is_picked_here = callee_of(cx, expr).is_some_and(|callee| {
-            let def = callee.def();
-            matches!(
-                tcx.def_kind(def),
-                DefKind::Fn | DefKind::AssocFn | DefKind::Ctor(..)
-            ) && {
-                let sig = tcx.fn_sig(def).instantiate_identity();
-                let output = sig.skip_normalization().skip_binder().output();
-                self.packable(cx, output).is_none()
-            }
-        });
-        let is_handed_in = (receiver.into_iter().chain(args)).any(|input| {
-            let input = erased(input).peel_refs();
-            match *input.kind() {
-                ty::Slice(row) | ty::Array(row, _) => self.packable(cx, row).is_some(),
-                _ => self.table(cx, input).is_some(),
-            }
-        });
-        if is_picked_here && !is_handed_in {
+        let ty = type_of(cx, expr);
+        if let Some(rows) = self.table(cx, ty)
+            && self.picks_rows(cx, expr)
+        {
             self.report(cx, local.pat.hir_id, ty, "each row", &rows);
         }
     }

@@ -1,2 +1,0 @@
-[bun_lint]
-"tested_then_asserted:src/lint/json.rs" = 1

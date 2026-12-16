@@ -894,6 +894,90 @@ describe.concurrent("socket", () => {
     expect(exitCode).toBe(0);
   });
 
+  // A poll that a signal interrupts after its deadline looks once more without a wait, and does not report no events:
+  // SIGCONT interrupts epoll_wait() so. The child's timeout is due `untilDue` ms after it is set. The parent stops the
+  // child before that, writes to it, and lets it continue after that. The two waits are for real time, which is what
+  // the deadline is in: one lets the child reach its poll, the other lets the deadline pass.
+  it.skipIf(isWindows)(
+    "a process that continues after its poll's deadline reads a socket before that socket's timeout fires",
+    async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+          import { advanceSocketSweepClock, sweepSocketTimers } from "bun:internal-for-testing";
+          let events = [];
+          using server = Bun.listen({
+            hostname: "127.0.0.1",
+            port: 0,
+            socket: {
+              data(socket, chunk) {
+                const untilDue = Number(chunk);
+                if (untilDue) {
+                  events = [];
+                  // A period begins, and a timeout of a second is due at its end, 4 seconds from now.
+                  sweepSocketTimers(1);
+                  socket.timeout(1);
+                  advanceSocketSweepClock(4000 - untilDue, false);
+                  socket.write("armed");
+                } else {
+                  events.push("data");
+                  socket.timeout(0);
+                  socket.write(JSON.stringify(events));
+                }
+              },
+              timeout: () => void events.push("timeout"),
+            },
+          });
+          console.log(server.port);
+          await new Promise(() => {});
+          `,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const reader = proc.stdout.getReader();
+      const port = Number(new TextDecoder().decode((await reader.read()).value));
+      reader.releaseLock();
+
+      let reply = Promise.withResolvers<string>();
+      using client = await connect({
+        hostname: "127.0.0.1",
+        port,
+        socket: { data: (_, chunk) => reply.resolve(String(chunk)) },
+      });
+      async function send(message: string) {
+        reply = Promise.withResolvers<string>();
+        client.write(message);
+        return await reply.promise;
+      }
+
+      let events: string | undefined;
+      // A round counts if the child was stopped well before its timeout was due. A slow machine gets a later timeout.
+      for (let untilDue = 1000; !events && untilDue <= 16_000; untilDue *= 2) {
+        const armedAfter = performance.now();
+        expect(await send(String(untilDue))).toBe("armed");
+        const dueBefore = performance.now() + untilDue;
+        await Bun.sleep(150);
+        process.kill(proc.pid, "SIGSTOP");
+        const stoppedInTime = performance.now() - armedAfter < untilDue / 2;
+        try {
+          reply = Promise.withResolvers<string>();
+          client.write("request");
+          await Bun.sleep(Math.max(0, dueBefore - performance.now()) + 100);
+        } finally {
+          process.kill(proc.pid, "SIGCONT");
+        }
+        const received = await reply.promise;
+        if (stoppedInTime) events = received;
+      }
+      expect(events).toBe(JSON.stringify(["data"]));
+    },
+    30_000,
+  );
+
   it("Bun.serve answers on connections whose idleTimeout passed while a handler held the loop", async () => {
     await using proc = Bun.spawn({
       cmd: [

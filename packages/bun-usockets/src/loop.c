@@ -90,7 +90,10 @@ static __attribute__((noinline, cold)) void us_internal_sweep_discount_hold(stru
     }
     data->sweep_hold_ns += rest;
     data->sweep_base_ns += rest;
-    data->sweep_time_ms += (uint64_t) rest / 1000000;
+    /* From both clocks again, the coarse one first as in us_internal_restart_sweep_timer(): `rest` is on the monotonic
+     * clock, and added to a reading of the coarse one it would carry the difference of their rates over the held time. */
+    const uint64_t coarse_ms = us_internal_coarse_ms();
+    data->sweep_time_ms = coarse_ms - (uint64_t) ((long long) us_internal_monotonic_ns() - data->sweep_base_ns) / 1000000;
     if (data->sweep_wake_period != LIBUS_NO_TIMEOUT) {
         us_internal_set_sweep_deadline(data);
     }

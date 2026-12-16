@@ -953,13 +953,29 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if let StmtData::SFunction(function) = stmt.data
                     && let Some(name) = function.func.name
                 {
-                    // It needs a name that is free in the whole function, in case the output is sloppy
-                    self.declare_temp_var(name.ref_);
+                    self.guard_against_hoisting(name);
                     let decl = self.hoisted_decl_for_block_level_fn(name);
                     body.extend(self.hoisted_decls_to_stmt(decl.as_slice()));
                 }
             }
             case.body = bun_ast::StoreSlice::from_bump(body);
+        }
+    }
+
+    /// Sloppy output also makes a function in a `switch` a variable of the function around it.
+    /// That includes "esm" output without imports or exports, which Node.js runs as CommonJS.
+    fn guard_against_hoisting(&mut self, name: js_ast::LocRef) {
+        if self.symbols[name.ref_.inner_index() as usize].kind != SymbolKind::HoistedFunction {
+            return;
+        }
+        // A top-level name that is free would be taken from another file
+        if !self.options.features.minify_identifiers
+            && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
+            && self.is_strict_mode()
+        {
+            self.functions_kept_in_switch.push(name);
+        } else {
+            self.declare_temp_var(name.ref_);
         }
     }
 

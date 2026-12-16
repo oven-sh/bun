@@ -2,7 +2,9 @@
 //!
 //! The text only has `\n` line breaks. A token's contents are always substrings of the text, so a token stores spans.
 
+use super::Parser;
 use super::error::{ErrorKind, SyntaxError};
+use crate::text::CommentKind;
 use bun_core::strings;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -79,8 +81,8 @@ pub(crate) enum Parts {
     ElseIf,
     /// `default never`, with any amount of whitespace in between.
     DefaultNever,
-    /// The contents of a comment in a start tag, and whether the comment ends at the end of the line.
-    Comment(Span, bool),
+    /// The contents of a comment in a start tag.
+    Comment(Span, CommentKind),
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -104,16 +106,6 @@ pub(crate) struct LexedAttribute<'a> {
     pub(crate) value: Option<&'a [u8]>,
 }
 
-#[derive(Copy, Clone, Default)]
-pub(crate) struct Options {
-    /// `tokenizeExpansionForms` and `tokenizeBlocks`
-    pub(crate) tokenize_angular_blocks: bool,
-    pub(crate) tokenize_let: bool,
-    pub(crate) can_self_close: bool,
-    pub(crate) allow_htm_component_closing_tags: bool,
-    pub(crate) allow_start_tag_comments: bool,
-}
-
 /// `getTagContentType(tagName, prefix, hasParent, attrs)`, without the prefix, which is never used.
 pub(crate) type GetTagContentType<'f> =
     &'f dyn Fn(&[u8], bool, &[LexedAttribute<'_>]) -> ContentType;
@@ -132,10 +124,25 @@ type Result<T> = std::result::Result<T, Fail>;
 #[derive(Copy, Clone)]
 enum End {
     Text,
-    TagStart,
     Quote(u32),
     Name,
     UnquotedValue,
+}
+
+impl End {
+    fn text_token_type(self) -> TokenType {
+        match self {
+            End::Text => TokenType::Text,
+            End::Quote(_) | End::Name | End::UnquotedValue => TokenType::AttrValueText,
+        }
+    }
+
+    fn interpolation_token_type(self) -> TokenType {
+        match self {
+            End::Text => TokenType::Interpolation,
+            End::Quote(_) | End::Name | End::UnquotedValue => TokenType::AttrValueInterpolation,
+        }
+    }
 }
 
 /// The marker that ends a raw text.
@@ -243,7 +250,7 @@ struct Tokenizer<'a, 'f> {
     /// `_cursor`
     pos: usize,
     get_tag_content_type: GetTagContentType<'f>,
-    options: Options,
+    parser: Parser,
     /// `_currentTokenStart` and `_currentTokenType`
     current: Option<(u32, TokenType)>,
     expansion_case_stack: Vec<TokenType>,
@@ -460,7 +467,7 @@ impl<'a> Tokenizer<'a, '_> {
         if self.is_tag_start() || self.peek() == 0 {
             return true;
         }
-        if !self.options.tokenize_angular_blocks {
+        if !self.parser.tokenizes_angular_syntax() {
             return false;
         }
         if self.is_expansion_form_start() || (self.peek() == 125 && self.is_in_expansion_case()) {
@@ -474,10 +481,17 @@ impl<'a> Tokenizer<'a, '_> {
     fn is_end(&self, end: End) -> bool {
         match end {
             End::Text => self.is_text_end(),
-            End::TagStart => self.is_tag_start(),
             End::Quote(quote) => self.peek() == quote,
             End::Name => is_name_end(self.peek()),
             End::UnquotedValue => is_unquoted_value_end(self.peek()),
+        }
+    }
+
+    /// `prematureEndPredicate`, for an interpolation in a text terminated by `end`.
+    fn is_premature_end(&self, end: End) -> bool {
+        match end {
+            End::Text => self.is_tag_start(),
+            End::Quote(_) | End::Name | End::UnquotedValue => self.is_end(end),
         }
     }
 
@@ -485,12 +499,12 @@ impl<'a> Tokenizer<'a, '_> {
     fn skip_plain_text(&mut self, end: End) {
         let rest = self.text.get(self.pos..).unwrap_or_default();
         let next = match end {
-            End::Text if self.options.tokenize_angular_blocks => {
+            End::Text if self.parser.tokenizes_angular_syntax() => {
                 strings::index_of_any(rest, b"<{&\0@}")
             }
             End::Text => strings::index_of_any(rest, b"<{&\0"),
             End::Quote(quote) => strings::index_of_any(rest, &[quote as u8, b'{', b'&']),
-            End::TagStart | End::Name | End::UnquotedValue => return,
+            End::Name | End::UnquotedValue => return,
         };
         self.pos += next.unwrap_or(rest.len());
     }
@@ -523,7 +537,7 @@ impl<'a> Tokenizer<'a, '_> {
 
     fn tokenize_one(&mut self) -> Result<()> {
         let start = self.pos;
-        let blocks = self.options.tokenize_angular_blocks;
+        let is_angular = self.parser.tokenizes_angular_syntax();
         if self.attempt_char_code(60) {
             if self.attempt_char_code(33) {
                 if self.attempt_str(b"[CDATA[") {
@@ -567,25 +581,19 @@ impl<'a> Tokenizer<'a, '_> {
             } else {
                 self.consume_tag_open(start)
             }
-        } else if self.options.tokenize_let && self.is_let_start() {
+        } else if is_angular && self.is_let_start() {
             self.consume_let_declaration(start)
-        } else if blocks && self.is_block_start() {
+        } else if is_angular && self.is_block_start() {
             self.consume_block_start(start)
-        } else if blocks
+        } else if is_angular
             && !self.is_in_expansion_case()
             && !self.is_in_expansion_form()
             && self.attempt_char_code(125)
         {
             self.begin_token_at(TokenType::BlockClose, start);
             self.end_token(Parts::None).map(|_| ())
-        } else if !(blocks && self.tokenize_expansion_form()?) {
-            self.consume_with_interpolation(
-                TokenType::Text,
-                TokenType::Interpolation,
-                End::Text,
-                End::TagStart,
-            )
-            .map(|_| ())
+        } else if !(is_angular && self.tokenize_expansion_form()?) {
+            self.consume_with_interpolation(End::Text).map(|_| ())
         } else {
             Ok(())
         }
@@ -952,13 +960,13 @@ impl<'a> Tokenizer<'a, '_> {
         Ok(Parts::Name(prefix, self.span_from(name_start)))
     }
 
-    fn consume_start_tag_comment(&mut self, start: usize, is_single_line: bool) -> Result<()> {
+    fn consume_start_tag_comment(&mut self, start: usize, kind: CommentKind) -> Result<()> {
         let content_start = self.pos;
-        if is_single_line {
+        if kind == CommentKind::Line {
             self.attempt_char_code_until(|code| is_new_line(code) || code == 0)?;
             let content = self.span_from(content_start);
             self.begin_token_at(TokenType::InElementComment, start);
-            self.end_token(Parts::Comment(content, true))?;
+            self.end_token(Parts::Comment(content, kind))?;
             self.skip_whitespace();
             return Ok(());
         }
@@ -972,7 +980,7 @@ impl<'a> Tokenizer<'a, '_> {
             self.skip_whitespace();
         }
         self.begin_token_at(TokenType::InElementComment, start);
-        self.end_token_at(Parts::Comment(content, false), span_end)?;
+        self.end_token_at(Parts::Comment(content, kind), span_end)?;
         Ok(())
     }
 
@@ -990,14 +998,14 @@ impl<'a> Tokenizer<'a, '_> {
         *open_token = Some(self.end_token(parts)?);
         self.skip_whitespace();
         loop {
-            if self.options.allow_start_tag_comments {
+            if self.parser.tokenizes_angular_syntax() {
                 let comment_start = self.pos;
                 if self.attempt_str(b"//") {
-                    self.consume_start_tag_comment(comment_start, true)?;
+                    self.consume_start_tag_comment(comment_start, CommentKind::Line)?;
                     continue;
                 }
                 if self.attempt_str(b"/*") {
-                    self.consume_start_tag_comment(comment_start, false)?;
+                    self.consume_start_tag_comment(comment_start, CommentKind::Block)?;
                     continue;
                 }
             }
@@ -1039,7 +1047,7 @@ impl<'a> Tokenizer<'a, '_> {
             }
             Err(fail) => return Err(fail),
         }
-        if self.options.can_self_close
+        if self.parser.can_self_close()
             && self
                 .tokens
                 .last()
@@ -1136,27 +1144,20 @@ impl<'a> Tokenizer<'a, '_> {
         self.skip_whitespace();
         if self.attempt_char_code(61) {
             self.skip_whitespace();
-            let (text, interpolation) =
-                (TokenType::AttrValueText, TokenType::AttrValueInterpolation);
             let quote = self.peek();
             value = Some(if quote == 39 || quote == 34 {
                 self.consume_quote(quote)?;
-                let value = self.consume_with_interpolation(
-                    text,
-                    interpolation,
-                    End::Quote(quote),
-                    End::Quote(quote),
-                )?;
+                let value = self.consume_with_interpolation(End::Quote(quote))?;
                 self.consume_quote(quote)?;
                 value
             } else {
                 // This is a port of Angular's lexer, which ends the value where a name would end: `a=b=c` becomes
                 // `a="b" ="c"`. That's right for Angular templates. Prettier parses HTML and Vue that way too.
-                let end = match self.options.tokenize_angular_blocks {
+                let end = match self.parser.tokenizes_angular_syntax() {
                     true => End::Name,
                     false => End::UnquotedValue,
                 };
-                self.consume_with_interpolation(text, interpolation, end, end)?
+                self.consume_with_interpolation(end)?
             });
         }
         self.skip_whitespace();
@@ -1173,7 +1174,7 @@ impl<'a> Tokenizer<'a, '_> {
     fn consume_tag_close(&mut self, start: usize) -> Result<()> {
         self.begin_token_at(TokenType::TagClose, start);
         self.skip_whitespace();
-        if self.options.allow_htm_component_closing_tags && self.attempt_char_code(47) {
+        if self.parser.allows_htm_component_closing_tags() && self.attempt_char_code(47) {
             self.skip_whitespace();
             self.require_char_code(62)?;
             self.end_token(Parts::None)?;
@@ -1190,13 +1191,8 @@ impl<'a> Tokenizer<'a, '_> {
     }
 
     /// Returns the last piece of text.
-    fn consume_with_interpolation(
-        &mut self,
-        text_token_type: TokenType,
-        interpolation_token_type: TokenType,
-        end: End,
-        end_interpolation: End,
-    ) -> Result<Span> {
+    fn consume_with_interpolation(&mut self, end: End) -> Result<Span> {
+        let text_token_type = end.text_token_type();
         self.begin_token(text_token_type);
         let mut text_start = self.pos;
         loop {
@@ -1207,7 +1203,7 @@ impl<'a> Tokenizer<'a, '_> {
             let current = self.pos;
             if self.attempt_str(b"{{") {
                 self.end_token_at(Parts::None, current)?;
-                self.consume_interpolation(interpolation_token_type, current, end_interpolation)?;
+                self.consume_interpolation(current, end)?;
                 self.begin_token(text_token_type);
                 text_start = self.pos;
             } else if self.peek() == 38 {
@@ -1223,16 +1219,11 @@ impl<'a> Tokenizer<'a, '_> {
         Ok(self.span_from(text_start))
     }
 
-    fn consume_interpolation(
-        &mut self,
-        kind: TokenType,
-        start: usize,
-        premature_end: End,
-    ) -> Result<()> {
-        self.begin_token_at(kind, start);
+    fn consume_interpolation(&mut self, start: usize, end: End) -> Result<()> {
+        self.begin_token_at(end.interpolation_token_type(), start);
         let mut in_quote = None;
         let mut in_comment = false;
-        while self.peek() != 0 && !self.is_end(premature_end) {
+        while self.peek() != 0 && !self.is_premature_end(end) {
             if self.is_tag_start() {
                 self.end_token(Parts::None)?;
                 return Ok(());
@@ -1277,13 +1268,13 @@ pub(crate) fn tokenize<'a>(
     text: &'a [u8],
     start: usize,
     get_tag_content_type: GetTagContentType<'_>,
-    options: Options,
+    parser: Parser,
 ) -> (Vec<Token>, Vec<SyntaxError<'a>>) {
     let mut tokenizer = Tokenizer {
         text,
         pos: start,
         get_tag_content_type,
-        options,
+        parser,
         current: None,
         expansion_case_stack: Vec::new(),
         full_name_stack: Vec::new(),

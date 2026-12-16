@@ -1,5 +1,5 @@
 import { expect } from "bun:test";
-import { isLinux, tempDir } from "harness";
+import { isArm64, isLinux, tempDir } from "harness";
 import { sayGoal } from "../aot/harness/goals";
 import { test } from "../aot/supported";
 import {
@@ -33,8 +33,10 @@ const inExecutablesOnly: Record<string, string> = {
 
 // How large compiled code is follows from how Bun was built, so the plain program is the measure. A built-in module is larger than all of it.
 // An image grows by whole pages, and how large a page is and how many the plain program takes follows from the platform. The bound leaves room
-// for four pages on Linux, where it was measured, and is asked there. Every platform is asked for the modules by name.
-const grows = (bytes: number, plain: number) => !(bytes - plain <= plain / 8);
+// for four pages on Linux x64, where it was measured, and is asked on Linux. Every platform is asked for the modules by name.
+// The tables and the code each end on a page, so a few more bytes of both can be two pages, which are more than an eighth on arm64.
+const twoPages = 2 * (isLinux && isArm64 ? 64 : 16) * 1024;
+const grows = (bytes: number, plain: number) => !(bytes - plain <= Math.max(plain / 8, twoPages));
 
 // The goal is not met for these yet: what they reach of Bun's library is not cut down to what they use. The number is the size of the image in
 // sizes of the plain program's image, measured on Linux x64. Each of their cases runs every time and fails once the bound is met: the entry

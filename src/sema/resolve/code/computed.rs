@@ -315,11 +315,14 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
             self.add_exported_candidates(manifest, exports, name)?;
         }
         for ancestor in ancestors(start) {
-            if let Some(node_modules) = resolver.find_node_modules(ancestor) {
-                self.add_installed_candidates(&node_modules, name)?;
+            if let Some(node_modules) = resolver.find_node_modules(ancestor)
+                && !self.add_installed_exports(&node_modules, name)?
+            {
+                self.walk_below(&node_modules, b"", SpecifierForm::Path)?;
             }
         }
         for node_path in &resolver.code_options().node_paths {
+            self.add_installed_exports(node_path, name)?;
             self.walk_below(node_path, b"", SpecifierForm::Path)?;
         }
         Ok(())
@@ -397,19 +400,22 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
         names
     }
 
-    fn add_installed_candidates(
+    /// Whether the package has "exports".
+    fn add_installed_exports(
         &mut self,
         node_modules: &[u8],
         name: &[u8],
-    ) -> Result<(), ComputedUnknown> {
+    ) -> Result<bool, ComputedUnknown> {
         let resolver = self.resolver;
         let manifest = installed_name(name)
             .map(|installed| join_unrooted(node_modules, installed))
             .filter(|package_directory| resolver.is_dir(package_directory))
             .and_then(|package_directory| resolver.code_manifest(&package_directory));
         match manifest.and_then(|manifest| Some((manifest, manifest.exports.as_ref()?))) {
-            Some((manifest, exports)) => self.add_exported_candidates(manifest, exports, name),
-            None => self.walk_below(node_modules, b"", SpecifierForm::Path),
+            Some((manifest, exports)) => self
+                .add_exported_candidates(manifest, exports, name)
+                .map(|()| true),
+            None => Ok(false),
         }
     }
 
@@ -465,7 +471,7 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
         };
         let (target_directory, name_prefix) = split_after_last_slash(&target[..star]);
         let root = join_unrooted(package_directory, target_directory);
-        for entry in self.list_entries(&root, name_prefix)? {
+        for entry in self.list_entries(&root, name_prefix) {
             let relative = match entry {
                 WalkedEntry::File(relative) => relative,
                 WalkedEntry::Directory(_) => continue,
@@ -508,7 +514,7 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
         form: SpecifierForm,
         names_nothing: bool,
     ) -> Result<(), ComputedUnknown> {
-        let entries = self.list_entries(root, name_prefix)?;
+        let entries = self.list_entries(root, name_prefix);
         self.start_names_nothing = names_nothing;
         let outcome = entries.into_iter().try_for_each(|entry| match entry {
             WalkedEntry::File(relative) => {
@@ -524,15 +530,11 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
         outcome
     }
 
-    fn list_entries(
-        &mut self,
-        root: &[u8],
-        name_prefix: &[u8],
-    ) -> Result<Vec<WalkedEntry>, ComputedUnknown> {
+    fn list_entries(&mut self, root: &[u8], name_prefix: &[u8]) -> Vec<WalkedEntry> {
         let (resolver, extensions) = (self.resolver, &self.extensions);
         let mut entries = Vec::new();
         if !resolver.is_dir(root) {
-            return Ok(entries);
+            return entries;
         }
         let has_matching_spelling = |name: &[u8]| {
             let spellings = specifier_spellings(name, extensions);
@@ -600,7 +602,7 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
             }
             entries.push(WalkedEntry::Directory(relative));
         }
-        Ok(entries)
+        entries
     }
 
     fn try_file(&mut self, written: &[u8], form: SpecifierForm) -> Result<(), ComputedUnknown> {
@@ -661,6 +663,7 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
             directory: request.directory,
             kind: request.kind,
             form: request.form,
+            attributes: &[],
         };
         let is_written_out = self.request.suffix.is_empty() && text == self.request.prefix;
         let candidate = match self.resolver.resolve_code(&request) {
@@ -699,7 +702,17 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
                 host.note_file_left_out(&self.request, file.path, needs_extension);
                 return Ok(());
             }
-            CodeResolution::File(file) => ComputedCandidate::File(file),
+            CodeResolution::File(file) => {
+                let host = self.resolver.code_host();
+                if self.start_names_nothing
+                    && !ends_in_extension(self.request.suffix)
+                    && file.host_module.is_none()
+                    && self.request.site.type_attribute.is_some()
+                {
+                    host.note_typed_file(&self.request, file.path);
+                }
+                ComputedCandidate::File(file)
+            }
             CodeResolution::HostModule(module) => ComputedCandidate::HostModule(module),
             CodeResolution::External {
                 specifier,
@@ -854,7 +867,7 @@ fn sorted_spellings_in<'h>(
 fn compare_candidates(a: &ComputedCandidate<'_>, b: &ComputedCandidate<'_>) -> Ordering {
     match (a, b) {
         (ComputedCandidate::File(a), ComputedCandidate::File(b)) => {
-            (a.path, a.host_module).cmp(&(b.path, b.host_module))
+            (a.path, a.host_module, a.required).cmp(&(b.path, b.host_module, b.required))
         }
         (ComputedCandidate::File(_), ComputedCandidate::HostModule(_)) => Ordering::Less,
         (ComputedCandidate::HostModule(_), ComputedCandidate::File(_)) => Ordering::Greater,

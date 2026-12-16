@@ -72,10 +72,10 @@ impl Rule for FunctionComponentDefinition {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Self::State<'a>> {
-        let is_candidate = match file.language().is_oxlint {
+        let is_candidate = match file.language().tool() {
             // A component returns JSX or `null`.
-            true => file.has_exprs([ExprTag::Jsx, ExprTag::Null]) || file.mentions("createElement"),
-            false => Components::may_have_any(file),
+            Tool::Oxlint => file.has_exprs([ExprTag::Jsx, ExprTag::Null]) || file.mentions("createElement"),
+            Tool::Eslint => Components::may_have_any(file),
         };
         let component_wrapper_functions = component_wrapper_functions(file);
         is_candidate.then(|| State {
@@ -96,20 +96,20 @@ impl Rule for FunctionComponentDefinition {
 
 /// upstream's `validate`
 fn check<'a>(rule: &FunctionComponentDefinition, func: Func<'a>, cx: &mut Cx<'a, FunctionComponentDefinition>) {
-    let is_oxlint = cx.language().is_oxlint;
+    let tool = cx.language().tool();
     let actual = match func.kind() {
         _ if !func.has_body() => return,
         FnKind::Decl => FunctionStyle::Declaration,
         FnKind::Expr => FunctionStyle::Expression,
         FnKind::Arrow => FunctionStyle::Arrow,
         // oxlint skips a method's function.
-        FnKind::Method | FnKind::Getter | FnKind::Setter | FnKind::Constructor if !is_oxlint => {
+        FnKind::Method | FnKind::Getter | FnKind::Setter | FnKind::Constructor if tool == Tool::Eslint => {
             FunctionStyle::Expression
         }
         _ => return,
     };
     // oxlint looks through `as T` and the like.
-    let parent = if is_oxlint { component_parent_kind(func) } else { Some(estree_parent(Node::Func(func))) };
+    let parent = if tool == Tool::Oxlint { component_parent_kind(func) } else { Some(estree_parent(Node::Func(func))) };
     let declaration = match parent {
         Some(Node::VarDecl(declaration)) => Some(declaration),
         _ => None,
@@ -124,7 +124,7 @@ fn check<'a>(rule: &FunctionComponentDefinition, func: Func<'a>, cx: &mut Cx<'a,
     }
     let is_in_position = match (actual, parent) {
         // Upstream checks everything in `Program:exit`.
-        (_, Some(parent)) if !is_oxlint => {
+        (_, Some(parent)) if tool == Tool::Eslint => {
             cx.state.components.finish();
             cx.state.components.get(Node::Func(func)).is_some() && !is_property_of(func, parent)
         }
@@ -133,27 +133,27 @@ fn check<'a>(rule: &FunctionComponentDefinition, func: Func<'a>, cx: &mut Cx<'a,
         (_, Some(parent)) => is_component_expression_position(func, parent, cx.state.component_wrapper_functions),
         (_, None) => false,
     };
-    if !is_in_position || (is_oxlint && !function_returns(func, &mut cx.state.returns).has_jsx_or_null()) {
+    if !is_in_position || (tool == Tool::Oxlint && !function_returns(func, &mut cx.state.returns).has_jsx_or_null()) {
         return;
     }
     let expected = allowed.first().copied().unwrap_or(default);
-    let message = match (expected, is_oxlint) {
-        (FunctionStyle::Declaration, false) => FUNCTION_DECLARATION,
-        (FunctionStyle::Expression, false) => FUNCTION_EXPRESSION,
-        (FunctionStyle::Arrow, false) => ARROW_FUNCTION,
-        (FunctionStyle::Declaration, true) => NOT_A_DECLARATION,
-        (FunctionStyle::Expression, true) => NOT_AN_EXPRESSION,
-        (FunctionStyle::Arrow, true) => NOT_AN_ARROW,
+    let message = match (expected, tool) {
+        (FunctionStyle::Declaration, Tool::Eslint) => FUNCTION_DECLARATION,
+        (FunctionStyle::Expression, Tool::Eslint) => FUNCTION_EXPRESSION,
+        (FunctionStyle::Arrow, Tool::Eslint) => ARROW_FUNCTION,
+        (FunctionStyle::Declaration, Tool::Oxlint) => NOT_A_DECLARATION,
+        (FunctionStyle::Expression, Tool::Oxlint) => NOT_AN_EXPRESSION,
+        (FunctionStyle::Arrow, Tool::Oxlint) => NOT_AN_ARROW,
     };
     let report = cx.report(func.estree_span(), message);
-    let fix = |fixer| match can_fix(func, declaration, expected, is_oxlint) {
+    let fix = |fixer| match can_fix(func, declaration, expected, tool) {
         true => replacement(fixer, func, declaration, expected, named, &cx.state.has_es6_or_jsx),
         false => None,
     };
     // For oxlint it's a suggestion.
-    match is_oxlint {
-        true => report.suggest(message, fix),
-        false => report.at_the_end().fix(fix),
+    match tool {
+        Tool::Oxlint => report.suggest(message, fix),
+        Tool::Eslint => report.at_the_end().fix(fix),
     };
 }
 
@@ -219,9 +219,9 @@ fn is_component_expression_position<'a>(
 }
 
 /// True where upstream's `getFixer` returns a function. oxlint is more careful.
-fn can_fix(func: Func, declaration: Option<VarDecl>, expected: FunctionStyle, is_oxlint: bool) -> bool {
+fn can_fix(func: Func, declaration: Option<VarDecl>, expected: FunctionStyle, tool: Tool) -> bool {
     // `has_unsafe_outer_expression`
-    if is_oxlint
+    if tool == Tool::Oxlint
         && let Node::Expr(e) = func.owner()
         && let Node::Expr(outer) = e.parent()
         && (get_inner_expression(outer) != outer || outer.binary_op() == Some(BinOp::Comma))
@@ -233,12 +233,12 @@ fn can_fix(func: Func, declaration: Option<VarDecl>, expected: FunctionStyle, is
             if matches!(statement.kind(), StmtKind::Var(all) if all.len() == 1))
     };
     let type_params = func.type_params();
-    (!is_oxlint || declaration.is_none_or(is_only_declarator))
+    (tool == Tool::Eslint || declaration.is_none_or(is_only_declarator))
         && !matches!(func.owner(), Node::Stmt(statement) if statement.is_default_export())
         && !(func.kind() == FnKind::Expr && func.name().is_some())
         && !(expected == FunctionStyle::Declaration && declaration.is_some_and(|it| it.ty().is_some()))
         && !(expected == FunctionStyle::Arrow
-            && (is_oxlint && (func.this_param().is_some() || func.is_generator())
+            && (tool == Tool::Oxlint && (func.this_param().is_some() || func.is_generator())
                 || type_params.len() == 1 && type_params.first().is_some_and(|it| it.constraint().is_none())))
 }
 
@@ -251,7 +251,7 @@ fn replacement<'a>(
     has_es6_or_jsx: &OnceCell<bool>,
 ) -> Option<Fix> {
     let file = fixer.file();
-    let is_oxlint = file.language().is_oxlint;
+    let is_oxlint = file.language().is_oxlint();
     let source = |span: Option<Span>| span.map_or(&b""[..], |it| file.slice(it));
     let (replace_span, variable_kind) = match declaration {
         Some(declaration) => {

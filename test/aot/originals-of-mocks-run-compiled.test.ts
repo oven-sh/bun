@@ -144,6 +144,6 @@ test("a", () => console.log("SAID", rate));`,
   });
   const { stdout, stderr } = await run([bunExe(), "test", "--aot"], String(directory), { ...bunEnv, BUN_DEBUG_TEST_AOT_WORDS: "" }); // prettier-ignore
   expect(stdout + "\n" + stderr).toContain(
-    "1 mocked file may have run more often, or shown other values, during this run than under `bun test`:\n  tax.ts: ",
+    "1 mocked file may have run more often, or had other values, during this run than without --aot:\n  tax.ts: ",
   );
 });

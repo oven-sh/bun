@@ -1,16 +1,15 @@
 use crate::lockfile::package::PackageColumns as _;
-use std::io::Write as _;
 
-use bun_ast::{Loc, Log};
+use bun_ast::Log;
+use bun_core::fmt::PushFmt as _;
 use bun_core::strings;
 use bun_core::{Global, Output};
 use bun_js_parser as js_ast;
 use bun_semver::{SlicedString, String as SemverString, string::Builder as StringBuilder};
 
+use super::NpmAliasMap;
 use bun_install::dependency::{self, DependencyExt as _};
-use bun_install::{
-    Dependency, INVALID_PACKAGE_ID, Lockfile, PackageID, PackageManager, PackageNameHash,
-};
+use bun_install::{Dependency, Lockfile, PackageID, PackageManager, PackageNameHash};
 // `lockfile.packages.items_name()` is provided by an extension trait on
 // `MultiArrayList<Package>`.
 pub struct UpdateRequest {
@@ -19,24 +18,21 @@ pub struct UpdateRequest {
     pub name: &'static [u8],
     pub(crate) name_hash: PackageNameHash,
     pub version: dependency::Version,
-    /// Backing buffer for `version.literal` (and friends) — either a leaked
-    /// CLI positional (truly process-lifetime) or the active lockfile's
-    /// `buffers.string_bytes`. Stored as a raw fat pointer because the
-    /// lockfile buffer's lifetime cannot be expressed as `'static` without UB
-    /// lifetime extension (PORTING.md §Forbidden patterns), and threading a
-    /// real `<'a>` through every `&mut [UpdateRequest]` in the install
-    /// pipeline is a larger reshape. ARENA-class field per the PORTING.md
-    /// type map: `[]const u8` struct-field, never freed, points into a buffer
-    /// owned elsewhere → `RawSlice<u8>` (centralises the outlives-holder
-    /// invariant; see `version_buf()`).
-    pub(crate) version_buf: bun_ptr::RawSlice<u8>,
-    pub(crate) package_id: PackageID,
-    pub(crate) is_aliased: bool,
+    pub(crate) source: VersionSource<'static>,
     pub failed: bool,
     /// This must be cloned to handle when the AST store resets.
     /// ARENA-owned (AST `Expr.Data` store);
     /// only valid while the store that allocated it is alive.
     pub(crate) e_string: Option<bun_ast::StoreRef<js_ast::E::String>>,
+}
+
+/// Where `UpdateRequest::version` comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VersionSource<'a> {
+    /// Parsed from this CLI positional.
+    Cli(&'a [u8]),
+    /// Copied from a lockfile row, which resolves to this package.
+    Lockfile(Option<PackageID>),
 }
 
 impl Default for UpdateRequest {
@@ -45,16 +41,14 @@ impl Default for UpdateRequest {
             name: b"",
             name_hash: 0,
             version: dependency::Version::default(),
-            version_buf: bun_ptr::RawSlice::EMPTY,
-            package_id: INVALID_PACKAGE_ID,
-            is_aliased: false,
+            source: VersionSource::Cli(b""),
             failed: false,
             e_string: None,
         }
     }
 }
 
-pub type Array = Vec<UpdateRequest>;
+pub(crate) type Array = Vec<UpdateRequest>;
 
 /// name_hash -> first position in PackageManager::update_requests; rebuilt by set_update_requests, read once per lockfile row during resolution.
 #[derive(Default)]
@@ -66,34 +60,39 @@ pub struct UpdateRequestIndex(
     >,
 );
 
-/// Park CLI-lifetime bytes in a process-lifetime static so LSan sees them as
-/// reachable. `UpdateRequest::name`/`version_buf` store raw `&'static`/
-/// `RawSlice` views because they may later be repointed at lockfile buffers.
+/// Leaks `b`.
 fn anchor_cli_bytes(b: Box<[u8]>) -> &'static [u8] {
-    static ANCHOR: bun_threading::Guarded<Vec<Box<[u8]>>> = bun_threading::Guarded::new(Vec::new());
-    let ptr: *const [u8] = &raw const *b;
-    ANCHOR.lock().push(b);
-    // SAFETY: `b`'s heap allocation is owned by `ANCHOR` for the rest of the
-    // process. `Box<[u8]>` is a fat pointer; pushing it into the Vec moves
-    // only the pointer, not the heap data.
-    unsafe { &*ptr }
+    bun_core::asan::ignore_object(b.as_ptr().cast());
+    Box::leak(b)
 }
 
 impl UpdateRequest {
-    /// Borrow the backing string buffer.
-    ///
-    /// SAFETY for callers: the buffer this points into (leaked CLI input, or
-    /// `lockfile.buffers.string_bytes` after `clean_with_logger`) must outlive
-    /// the returned slice and must not be reallocated while the borrow is
-    /// live. Both invariants hold on every call path today — `string_bytes`
-    /// is finalized before assignment in `clean_with_logger`, and the lockfile
-    /// is threaded alongside `updates` everywhere they are read.
+    /// `lockfile` is the receiver of the last `Lockfile::bind_update_requests`, if there was one.
+    pub(crate) fn version_buf<'a>(&self, lockfile: &'a Lockfile) -> &'a [u8] {
+        self.version_buf_or(&lockfile.buffers.string_bytes)
+    }
+
+    fn version_buf_or<'a>(&self, string_buf: &'a [u8]) -> &'a [u8] {
+        match self.source {
+            VersionSource::Cli(input) => input,
+            VersionSource::Lockfile(_) => string_buf,
+        }
+    }
+
+    pub(crate) fn package_id(&self) -> Option<PackageID> {
+        match self.source {
+            VersionSource::Cli(_) => None,
+            VersionSource::Lockfile(package_id) => package_id,
+        }
+    }
+
+    pub(crate) fn literal<'a>(&'a self, lockfile: &'a Lockfile) -> &'a [u8] {
+        self.version.literal.slice(self.version_buf(lockfile))
+    }
+
     #[inline]
-    pub fn version_buf(&self) -> &[u8] {
-        // See fn doc. `RawSlice` encapsulates the deref under the
-        // outlives-holder invariant; `Default` seeds it as `EMPTY` and every
-        // assignment is `RawSlice::new(&[u8])`.
-        self.version_buf.slice()
+    pub(crate) fn is_aliased(&self) -> bool {
+        !self.name.is_empty()
     }
 
     #[inline]
@@ -111,171 +110,50 @@ impl UpdateRequest {
     pub(crate) fn matches_exactly(&self, dependency: &Dependency, string_buf: &[u8]) -> bool {
         self.matches(dependency, string_buf)
             && if self.name.is_empty() {
-                self.version.literal.slice(self.version_buf())
+                (self.version.literal).slice(self.version_buf_or(string_buf))
                     == dependency.version.literal.slice(string_buf)
             } else {
                 self.name == dependency.name.slice(string_buf)
             }
     }
 
-    pub(crate) fn get_name(&self) -> &[u8] {
-        if self.is_aliased {
+    pub(crate) fn get_name<'a>(&'a self, lockfile: &'a Lockfile) -> &'a [u8] {
+        if self.is_aliased() {
             self.name
         } else {
-            self.version.literal.slice(self.version_buf())
+            self.literal(lockfile)
         }
     }
 
-    /// If `self.package_id` is not `invalid_package_id`, it must be less than `lockfile.packages.len`.
-    pub(crate) fn get_name_in_lockfile<'a>(&'a self, lockfile: &'a Lockfile) -> Option<&'a [u8]> {
-        if self.package_id == INVALID_PACKAGE_ID {
-            None
-        } else {
-            Some(lockfile.packages.items_name()[self.package_id as usize].slice(self.version_buf()))
-        }
+    /// `self.package_id()` must be less than `lockfile.packages.len`.
+    pub(crate) fn get_name_in_lockfile<'a>(&self, lockfile: &'a Lockfile) -> Option<&'a [u8]> {
+        Some(lockfile.str(&lockfile.packages.items_name()[self.package_id()?]))
     }
 
-    /// It is incorrect to call this function before Lockfile.cleanWithLogger() because
+    /// It is incorrect to call this function before `bind_update_requests` because
     /// resolved_name should be populated if possible.
-    ///
-    /// `self` needs to be a pointer! If `self` is a copy and the name returned from
-    /// resolved_name is inlined, you will return a pointer to stack memory.
     pub(crate) fn get_resolved_name<'a>(&'a self, lockfile: &'a Lockfile) -> &'a [u8] {
-        if self.is_aliased {
+        if self.is_aliased() {
             self.name
         } else if let Some(name) = self.get_name_in_lockfile(lockfile) {
             name
         } else {
-            self.version.literal.slice(self.version_buf())
+            self.literal(lockfile)
         }
     }
 
-    // NOTE: `from_js` lives on an extension trait in the `*_jsc` crate.
-
-    pub fn parse<'a>(
-        pm: Option<&mut PackageManager>,
-        log: &mut Log,
+    pub(crate) fn parse(
+        aliases: &mut NpmAliasMap,
+        log: &Log,
         positionals: &[&[u8]],
-        update_requests: &'a mut Array,
+        update_requests: &mut Array,
         subcommand: Subcommand,
-    ) -> &'a mut [UpdateRequest] {
-        Self::parse_with_error(pm, log, positionals, update_requests, subcommand, true)
-            .unwrap_or_else(|_| Global::crash())
-    }
-    pub fn parse_with_error<'a>(
-        mut pm: Option<&mut PackageManager>,
-        log: &mut Log,
-        positionals: &[&[u8]],
-        update_requests: &'a mut Array,
-        subcommand: Subcommand,
-        fatal: bool,
-    ) -> crate::Result<&'a mut [UpdateRequest]> {
+    ) {
         // first one is always either:
         // add
         // remove
         'outer: for positional in positionals {
-            let mut input: Vec<u8> = strings::trim(positional, b" \n\r\t").to_vec();
-            if cfg!(windows) || !input.starts_with(b"/") {
-                input = strings::replace_owned(&input, b"\\\\", b"/");
-            }
-            bun_paths::to_portable_in_place(&mut input);
-            match subcommand {
-                Subcommand::Link | Subcommand::Unlink => {
-                    if !input.starts_with(b"link:") {
-                        let mut buf = Vec::with_capacity(input.len() * 2 + 6);
-                        write!(&mut buf, "{0}@link:{0}", bstr::BStr::new(&input))
-                            .expect("unreachable");
-                        input = buf;
-                    }
-                }
-                _ => {}
-            }
-
-            // CLI-lifetime allocation: `version_buf` is later reassigned to
-            // point at lockfile buffers, so the field is a raw `*const [u8]`
-            // rather than `Box<[u8]>`. Park the bytes in a process-lifetime
-            // static so LSan sees them as reachable instead of `Vec::leak`.
-            let input: &'static [u8] = anchor_cli_bytes(input.into_boxed_slice());
-
-            let mut value: &'static [u8] = input;
-            let mut alias: Option<&'static [u8]> = None;
-            if !Dependency::is_tarball(input) && strings::is_npm_package_name(input) {
-                alias = Some(input);
-                value = &input[input.len()..];
-            } else if input.len() > 1 {
-                if let Some(at) = strings::index_of_char(&input[1..], b'@') {
-                    let name = &input[0..at as usize + 1];
-                    if strings::is_npm_package_name(name) {
-                        alias = Some(name);
-                        value = &input[at as usize + 2..];
-                    }
-                }
-            }
-
-            let placeholder = SemverString::from(b"@@@");
-            let Some(mut version) = Dependency::parse_with_optional_tag(
-                if let Some(name) = alias {
-                    SemverString::init(input, name)
-                } else {
-                    placeholder
-                },
-                alias.map(StringBuilder::string_hash),
-                value,
-                None,
-                &SlicedString::init(input, value),
-                Some(&mut *log),
-                pm.as_deref_mut(),
-            )
-            .filter(|_| dependency::nameless_npm_alias(value).is_none()) else {
-                return Err(unrecognised_format(log, positional, fatal));
-            };
-            // scp-style `user@host:path/repo`, where `user` was split off as the alias
-            if alias.is_some_and(|alias| !strings::contains_char(alias, b'/'))
-                && version.tag() == dependency::version::Tag::Git
-            {
-                if let Some(ver) = Dependency::parse_with_optional_tag(
-                    placeholder,
-                    None,
-                    input,
-                    None,
-                    &SlicedString::init(input, input),
-                    Some(&mut *log),
-                    pm.as_deref_mut(),
-                )
-                .filter(|ver| {
-                    matches!(
-                        ver.tag(),
-                        dependency::version::Tag::Git | dependency::version::Tag::Github
-                    )
-                }) {
-                    alias = None;
-                    version = ver;
-                }
-            }
-            if match &version.value {
-                dependency::Value::DistTag(dist_tag) => {
-                    dist_tag.name.eql(placeholder, input, input)
-                }
-                dependency::Value::Npm(npm) => npm.name.eql(placeholder, input, input),
-                _ => false,
-            } {
-                return Err(unrecognised_format(log, positional, fatal));
-            }
-
-            let mut request = UpdateRequest {
-                version,
-                version_buf: bun_ptr::RawSlice::new(input),
-                ..UpdateRequest::default()
-            };
-            if let Some(name) = alias {
-                request.is_aliased = true;
-                request.name = anchor_cli_bytes(name.to_vec().into_boxed_slice());
-                request.name_hash = StringBuilder::string_hash(name);
-            } else {
-                request.name_hash =
-                    StringBuilder::string_hash(request.version.literal.slice(input));
-            }
-
+            let (request, _) = Self::parse_positional(Some(aliases), log, positional, subcommand);
             for prev in update_requests.iter() {
                 if prev.name_hash == request.name_hash && request.name.len() == prev.name.len() {
                     continue 'outer;
@@ -283,27 +161,119 @@ impl UpdateRequest {
             }
             update_requests.push(request);
         }
+    }
 
-        Ok(update_requests.as_mut_slice())
+    /// Also returns the buffer that the strings of `version` point into.
+    pub fn parse_positional(
+        mut aliases: Option<&mut NpmAliasMap>,
+        log: &Log,
+        positional: &[u8],
+        subcommand: Subcommand,
+    ) -> (UpdateRequest, &'static [u8]) {
+        let mut input: Vec<u8> = strings::trim(positional, b" \n\r\t").to_vec();
+        if cfg!(windows) || !input.starts_with(b"/") {
+            input = strings::replace_owned(&input, b"\\\\", b"/");
+        }
+        bun_paths::to_portable_in_place(&mut input);
+        match subcommand {
+            Subcommand::Link | Subcommand::Unlink => {
+                if !input.starts_with(b"link:") {
+                    let mut buf = Vec::with_capacity(input.len() * 2 + 6);
+                    buf.push_fmt(format_args!("{0}@link:{0}", bstr::BStr::new(&input)));
+                    input = buf;
+                }
+            }
+            _ => {}
+        }
+
+        let input: &'static [u8] = anchor_cli_bytes(input.into_boxed_slice());
+
+        let mut value: &'static [u8] = input;
+        let mut alias: Option<&'static [u8]> = None;
+        if !Dependency::is_tarball(input) && strings::is_npm_package_name(input) {
+            alias = Some(input);
+            value = &input[input.len()..];
+        } else if input.len() > 1 {
+            if let Some(at) = strings::index_of_char(&input[1..], b'@') {
+                let name = &input[0..at as usize + 1];
+                if strings::is_npm_package_name(name) {
+                    alias = Some(name);
+                    value = &input[at as usize + 2..];
+                }
+            }
+        }
+
+        let placeholder = SemverString::from(b"@@@");
+        let Some(mut version) = Dependency::parse_with_optional_tag(
+            if let Some(name) = alias {
+                SemverString::init(input, name)
+            } else {
+                placeholder
+            },
+            alias.map(StringBuilder::string_hash),
+            value,
+            None,
+            &SlicedString::init(input, value),
+            Some(log),
+            aliases.as_deref_mut(),
+        )
+        .filter(|_| dependency::nameless_npm_alias(value).is_none()) else {
+            exit_with_unrecognised_format(positional);
+        };
+        // scp-style `user@host:path/repo`, where `user` was split off as the alias
+        if alias.is_some_and(|alias| !strings::contains_char(alias, b'/'))
+            && version.tag() == dependency::version::Tag::Git
+        {
+            if let Some(ver) = Dependency::parse_with_optional_tag(
+                placeholder,
+                None,
+                input,
+                None,
+                &SlicedString::init(input, input),
+                Some(log),
+                aliases,
+            )
+            .filter(|ver| {
+                matches!(
+                    ver.tag(),
+                    dependency::version::Tag::Git | dependency::version::Tag::Github
+                )
+            }) {
+                alias = None;
+                version = ver;
+            }
+        }
+        if match &version.value {
+            dependency::Value::DistTag(dist_tag) => dist_tag.name.eql(placeholder, input, input),
+            dependency::Value::Npm(npm) => npm.name.eql(placeholder, input, input),
+            _ => false,
+        } {
+            exit_with_unrecognised_format(positional);
+        }
+
+        let mut request = UpdateRequest {
+            version,
+            source: VersionSource::Cli(input),
+            ..UpdateRequest::default()
+        };
+        if let Some(name) = alias {
+            request.name = anchor_cli_bytes(name.to_vec().into_boxed_slice());
+            request.name_hash = StringBuilder::string_hash(name);
+        } else {
+            request.name_hash = StringBuilder::string_hash(request.version.literal.slice(input));
+        }
+        (request, input)
     }
 }
 
 #[cold]
-fn unrecognised_format(log: &mut Log, positional: &[u8], fatal: bool) -> crate::Error {
+fn exit_with_unrecognised_format(positional: &[u8]) -> ! {
     let positional = bun_core::fmt::for_terminal(bstr::BStr::new(positional));
-    if fatal {
-        Output::err_generic(
-            "unrecognised dependency format: {}",
-            format_args!("{}", positional),
-        );
-    } else {
-        log.add_error_fmt(
-            None,
-            Loc::EMPTY,
-            format_args!("unrecognised dependency format: {}", positional),
-        );
-    }
-    crate::Error::UnrecognizedDependencyFormat
+    Output::err_generic(
+        "unrecognised dependency format: {}",
+        format_args!("{}", positional),
+    );
+    Global::crash();
 }
 
 impl PackageManager {
@@ -348,7 +318,7 @@ impl PackageManager {
             && (self
                 .update_requests
                 .iter()
-                .any(|request| request.package_id == package_id)
+                .any(|request| request.package_id() == Some(package_id))
                 || (installed
                     && self
                         .lockfile
@@ -356,8 +326,7 @@ impl PackageManager {
                         .items_resolutions()
                         .first()
                         .is_some_and(|root| {
-                            root.get(self.lockfile.buffers.resolutions.as_slice())
-                                .contains(&package_id)
+                            package_id.is_in(root.get(self.lockfile.buffers.resolutions.as_slice()))
                         })))
     }
 }

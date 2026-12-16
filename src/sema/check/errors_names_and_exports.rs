@@ -1,14 +1,15 @@
 //! Property names, names in namespaces, and type-only names used as values: 2464, 2694 2713 2724 2749, 1361 1362.
 //!
 //! Mirrors `checkComputedPropertyName`, `resolveQualifiedName`, `getTypeOnlyAliasDeclarationEx` and the end of
-//! `onSuccessfullyResolvedSymbol` in TypeScript 7.0.2's checker.go, and `IsValidTypeOnlyAliasUseSite` in its
+//! `onSuccessfullyResolvedSymbol` in TypeScript 7.1's checker.go, and `IsValidTypeOnlyAliasUseSite` in its
 //! ast/utilities.go. Also has the position where `declareSymbolEx` in its binder.go reports a conflicting default
 //! export or `export =`.
 
 use super::enclosing_declaration::Enclosing;
-use super::errors::is_close;
+use super::errors::{SpellingSuggestion, get_spelling_suggestion_for_name, is_close};
 use super::*;
-use crate::bind::{PatParent, ScopeId};
+use crate::bind::{PatParent, ScopeId, SymbolId};
+use crate::program::TransientKind;
 
 impl Checker<'_, '_> {
     pub(super) fn check_names_and_exports(&mut self, file: FileId) {
@@ -36,7 +37,6 @@ impl Checker<'_, '_> {
         for (e, start) in keys {
             if bound.is_unchecked(e.idx())
                 || unchecked.contain(start)
-                || self.cached_by_emit.contains(&e)
                 || self.is_never_checked(start)
                 || self.is_computed_name_never_checked(file, e)
             {
@@ -78,11 +78,16 @@ impl Checker<'_, '_> {
             }
             // The loop at the end of `resolveEntityName`: an alias that's merged with a namespace isn't resolved
             // further.
-            let Some(resolved) = files.resolve_alias_as_with(namespace, SymFlags::NAMESPACE, self)
+            let Some(resolved) =
+                files.resolve_alias_as_with(namespace, SymFlags::NAMESPACE, &mut &mut *self)
             else {
                 return;
             };
-            if !files.flags(resolved).intersects(SymFlags::NAMESPACE) {
+            // A local symbol has none of the exports of its `exportSymbol`, whose meanings count where it is found.
+            if !files
+                .flags(resolved)
+                .intersects(SymFlags::NAMESPACE | SymFlags::EXPORT_VALUE)
+            {
                 return;
             }
             let is_last = i + 1 == names.len();
@@ -100,9 +105,13 @@ impl Checker<'_, '_> {
                 if !files.flags(resolved).contains(SymFlags::ALIAS) {
                     return None;
                 }
-                let target = files.canonical(files.alias_target(resolved)?);
+                // The target of a circular alias is `unknownSymbol`, which has no exports.
+                let links = files.alias_links(resolved);
+                let target = links
+                    .immediate_target
+                    .filter(|_| links.circularity.is_none())?;
                 let target = files.resolve_alias_as(
-                    target,
+                    files.canonical(target),
                     SymFlags::VALUE | SymFlags::TYPE | SymFlags::NAMESPACE,
                 )?;
                 files
@@ -129,20 +138,23 @@ impl Checker<'_, '_> {
             if is_misspelt {
                 {
                     let candidates = exports.iter().filter(|&candidate| is_candidate(candidate));
-                    let get_name = |candidate: &(Atom, Sym)| self.atoms().bytes(candidate.0);
-                    let suggested =
-                        get_spelling_suggestion(text, candidates, get_name, |a, b| a.1.cmp(&b.1));
+                    let candidates = candidates.map(|&(other, sym)| {
+                        (self.atoms().bytes(other), SpellingSuggestion::Symbol(sym))
+                    });
+                    let suggested = get_spelling_suggestion_for_name(files, text, candidates);
                     let arg0 = fully_qualified_name(self, resolved, None);
                     let declaration_name = self.declaration_name_to_string(file, hir.node(right));
-                    let arg2 = suggested.map_or(Arg::Bytes(b""), |s| Arg::Sym(s.1));
+                    let arg2 = match suggested {
+                        Some(SpellingSuggestion::Symbol(sym)) => Arg::Sym(sym),
+                        _ => Arg::Bytes(b""),
+                    };
                     let args = [Arg::Bytes(&arg0), Arg::Bytes(&declaration_name), arg2];
                     let subject = self.member_container(resolved);
                     self.error(file, right, 2724, &args).subject = subject;
                 }
                 return;
             }
-            // After `implements`, and after an interface's `extends`, the names form a property access, not a
-            // `QualifiedName`.
+            // In a heritage clause, names with a `?.` between them form a property access, not a `QualifiedName`.
             if hir.kind(hir.node(names)) == Kind::QualifiedName {
                 if expected.intersects(SymFlags::TYPE) {
                     let texts: smallvec::SmallVec<[Atom; 8]> = hir.texts(names).collect();
@@ -186,8 +198,7 @@ impl Checker<'_, '_> {
             return b"(Missing)".to_vec();
         }
         let (start, end) = (hir.start(name), self.end_of_node(file, name));
-        let start = super::spans::start_of_error_range(hir, start, end);
-        let raw_text = self.source_text(file, start, end);
+        let raw_text = super::spans::text_of_node_at(hir, start, end).into_owned();
         // The default library's text isn't stored.
         match hir.text(name) {
             text if raw_text.is_empty() && text.is_some() => self.atoms().bytes(text).to_vec(),
@@ -256,7 +267,7 @@ impl Checker<'_, '_> {
     pub(super) fn type_only_declaration_related(&self, sym: Sym, name: Vec<u8>) -> Vec<Reported> {
         let type_only = self.files().type_only_alias_declaration_ex(sym);
         type_only.map_or_else(Vec::new, |type_only| {
-            self.aliases_type_only_related(type_only, type_only.is_export(), name)
+            self.aliases_type_only_related(type_only, type_only.kind(), name)
         })
     }
 
@@ -269,8 +280,28 @@ impl Checker<'_, '_> {
         // Indexed by symbol, allocated lazily when the first name is checked. Each symbol is examined once, however
         // often it's used. 0 means not computed yet, 1 means nothing is reported.
         let mut inspected: Vec<u8> = Vec::new();
-        for &(e, _) in &bound.alias_idents {
-            let local = bound.symbol_of_expr(e);
+        // What an import shares with an exported value is a local symbol that names the value's own.
+        let shared = SymFlags::ALIAS | SymFlags::EXPORT_VALUE;
+        let locals = bound
+            .scopes
+            .first()
+            .map_or(&[][..], |it| bound.table(it.locals));
+        let shared_locals: smallvec::SmallVec<[(SymbolId, SymbolId); 2]> = (locals.iter())
+            .filter(|it| bound.symbol_flags(it.1) & (shared | SymFlags::VALUE) == shared)
+            .map(|it| (bound.export_symbol_of_value_symbol_if_exported(it.1), it.1))
+            .collect();
+        let index = (!shared_locals.is_empty()).then(|| self.exprs_by_kind(file));
+        let idents = index.as_ref().map_or(&[][..], |it| it.of(ExprTag::Ident));
+        let named = idents.iter().filter_map(|&e| {
+            let symbol = bound.symbol_of_expr(e);
+            let found = shared_locals.iter().find(|it| it.0 == symbol)?;
+            Some((e, found.1))
+        });
+        let aliases = bound.alias_idents.iter();
+        for (e, local) in aliases
+            .map(|it| (it.0, bound.symbol_of_expr(it.0)))
+            .chain(named)
+        {
             if local.is_none() || bound.is_unchecked(e.idx()) {
                 continue;
             }
@@ -282,11 +313,12 @@ impl Checker<'_, '_> {
                 continue;
             }
             let sym = files.sym(file, local);
-            // `getSymbol`: it resolves as a value. An unresolved alias matches the value meaning like any other
-            // meaning.
-            let type_only = files
-                .type_only_alias_declaration_ex(sym)
-                .filter(|_| self.get_symbol_flags(sym).intersects(SymFlags::VALUE));
+            // `getSymbol`: it's an exported value or resolves as a value. An unresolved alias matches the value meaning
+            // like any other meaning.
+            let type_only = files.type_only_alias_declaration_ex(sym).filter(|_| {
+                symbol.flags.contains(SymFlags::EXPORT_VALUE)
+                    || self.get_symbol_flags(sym).intersects(SymFlags::VALUE)
+            });
             inspected[local.idx()] = 1 + u8::from(type_only.is_some());
             let Some(type_only) = type_only else {
                 continue;
@@ -296,13 +328,13 @@ impl Checker<'_, '_> {
             {
                 continue;
             }
-            let is_export = type_only.is_export();
+            let kind = type_only.kind();
             let at = self.span_of_token(file, hir[e].pos);
             self.aliases_error_about_type_only(
                 at,
-                if is_export { 1362 } else { 1361 },
+                kind.code_of_use_as_value(),
                 &[Arg::Atom(symbol.name)],
-                Some((type_only, is_export)),
+                Some((type_only, kind)),
                 symbol.name,
             );
         }
@@ -371,7 +403,7 @@ pub(super) fn fully_qualified_name(
     containing_location: Option<Enclosing>,
 ) -> Vec<u8> {
     // `combineValueAndTypeSymbols`: `result.Parent` is that of the value symbol, if it has one.
-    if let Some((alias, true)) = c.files().alias_of_transient_symbol(sym)
+    if let Some((alias, TransientKind::Combined)) = c.files().alias_of_transient_symbol(sym)
         && let Some((object, name)) = c.symbol_from_variable(alias)
         && let (qualified, true) = fully_qualified_name_of_property(c, object, name)
     {

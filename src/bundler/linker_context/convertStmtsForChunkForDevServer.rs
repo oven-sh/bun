@@ -1,13 +1,13 @@
 use crate::BundledAst as JSAst;
 use crate::mal_prelude::*;
+use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVecExt as _;
-use bun_alloc::{AllocError, Arena as Bump};
 use bun_ast as js_ast;
 use bun_ast::ArrayBinding;
 use bun_ast::ImportRecordFlags;
+use bun_ast::ImportRecordTag;
 use bun_ast::Loc;
 use bun_ast::{Binding, E, Expr, ExprNodeList, G, S, Stmt, StmtData, b};
-use bun_ast::{ImportRecordTag, Loader};
 use bun_collections::VecExt;
 
 use crate::linker_context_mod::{LinkerContext, StmtList, StmtListWhich};
@@ -48,7 +48,7 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
     part_stmts: &[bun_ast::Stmt],
     bump: &'bump Bump,
     ast: &mut JSAst<'a>,
-) -> Result<(), AllocError> {
+) {
     let hmr_api_ref = ast.wrapper_ref;
     let hmr_api_id = Expr::init_identifier(hmr_api_ref, Loc::EMPTY);
     let mut esm_decls: bun_alloc::ArenaVec<'bump, ArrayBinding> = bun_alloc::ArenaVec::new_in(bump);
@@ -61,9 +61,7 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
         if record.path.is_disabled {
             continue;
         }
-        if record.source_index.is_valid()
-            && loaders[record.source_index.get() as usize] == Loader::Css
-        {
+        if record.source_index.is_valid() && loaders[record.source_index.get() as usize].is_css() {
             record.path.is_disabled = true;
             continue;
         }
@@ -107,7 +105,7 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                                     ..Default::default()
                                 },
                                 stmt.loc,
-                            ))?;
+                            ));
                     }
                     continue;
                 }
@@ -171,7 +169,7 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                                     ..Default::default()
                                 },
                                 stmt.loc,
-                            ))?;
+                            ));
                     }
                 } else {
                     let loc = st.star_name_loc.to_nullable().unwrap_or(stmt.loc);
@@ -227,7 +225,7 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                                         },
                                         Loc::EMPTY,
                                     ),
-                                )?,
+                                ),
                                 ..Default::default()
                             },
                             Loc::EMPTY,
@@ -273,7 +271,7 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                     ..Default::default()
                 },
                 Loc::EMPTY,
-            ))?;
+            ));
         // hmr.onUpdate = [ ... ];
         // Capture len before moving `esm_callbacks` (borrowck).
         let callbacks_len = esm_callbacks.len();
@@ -307,8 +305,6 @@ pub(crate) fn convert_stmts_for_chunk_for_dev_server<'a, 'bump>(
                     ..Default::default()
                 },
                 Loc::EMPTY,
-            ))?;
+            ));
     }
-
-    Ok(())
 }

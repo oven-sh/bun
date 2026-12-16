@@ -362,6 +362,9 @@ export function getFileUrl(filename: string, line?: number | string): string | u
   }
 
   const baseUrl = getRepositoryUrl(cwd);
+  if (baseUrl === undefined) {
+    return;
+  }
   const filePath = (cwd ? relative(cwd, filename) : filename).replace(/\\/g, "/");
   const commit = getCommit(cwd);
   const url = new URL(`blob/${commit}/${filePath}`, `${baseUrl}/`).toString();
@@ -761,6 +764,11 @@ export function printEnvironment(): void {
     if (isPosix) {
       show("Limits", ["sh", "bash"], "ulimit -a");
       show("Disk (df)", ["sh", "bash"], "df");
+    }
+    if (isMacOS) {
+      // The cache of coresymbolicationd, which only root can read and which the nightly of a bare agent empties
+      // (scripts/agent.ts). This tool of macOS says its size to any user.
+      show("Symbol cache", ["sh", "bash"], "symbolscache status");
     }
     if (isLinux) {
       show("Memory", ["sh", "bash"], "free -m -w");

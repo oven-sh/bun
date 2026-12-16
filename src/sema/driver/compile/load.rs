@@ -146,7 +146,7 @@ pub fn load_program<'s>(
         EntryPoints::WrittenAndFound(_, find) => {
             let found = find(code);
             let sure = found.named_by.iter();
-            let sure = sure.filter(|(_, load)| !load.is_some_and(|load| load.may_be_left_out));
+            let sure = sure.filter(|(_, load)| !load.is_some_and(|load| load.may_be_left_out()));
             let sure: FxHashSet<&[u8]> = sure.map(|(path, _)| &path[..]).collect();
             let named: FxHashSet<&[u8]> = found.named_by.iter().map(|it| &it.0[..]).collect();
             let mut paths = found_entry_paths.lock();
@@ -181,6 +181,7 @@ pub fn load_program<'s>(
             code: request.code,
             fold: request.fold,
             atoms: request.atoms,
+            run: request.run,
         },
     );
     files.note_types_that_program_leads_to(
@@ -251,6 +252,7 @@ pub fn load_program<'s>(
         bun_types,
         has_configuration_file,
         files_that_project_excludes,
+        roots_of_project: roots_with_and_without_what_is_excluded.map(|(_, kept)| kept),
         files_left_to_loader: Default::default(),
     })
 }
@@ -263,9 +265,19 @@ fn make_checker<'s>(
     checker_session: &'s SessionSlot,
     files: &'s Files<'s>,
     inputs: &ProgramInputs,
-) -> &'s UnsafeCell<Program<'s>> {
+) -> &'s mut UnsafeCell<Program<'s>> {
     let program = Program::with_inputs(checker_session.session(), files, inputs);
     UnsafeCell::from_mut(session.arena().alloc(program))
+}
+
+pub(super) fn reach_by_imports(files: &Files<'_>, mut pending: Vec<FileId>) -> Vec<bool> {
+    let mut is_reached = vec![false; files.modules.len()];
+    while let Some(file) = pending.pop() {
+        if !std::mem::replace(&mut is_reached[file.idx()], true) {
+            pending.extend(files.module(file).imports.values().copied());
+        }
+    }
+    is_reached
 }
 
 fn find_files_that_only_lead_from(files: &Files<'_>, excluded: &[Vec<u8>]) -> Vec<FileId> {
@@ -273,15 +285,7 @@ fn find_files_that_only_lead_from(files: &Files<'_>, excluded: &[Vec<u8>]) -> Ve
         return Vec::new();
     }
     let file_ids = || (0..files.modules.len()).map(|index| FileId(index as u32));
-    let reach = |mut pending: Vec<FileId>| {
-        let mut is_reached = vec![false; files.modules.len()];
-        while let Some(file) = pending.pop() {
-            if !std::mem::replace(&mut is_reached[file.idx()], true) {
-                pending.extend(files.module(file).imports.values().copied());
-            }
-        }
-        is_reached
-    };
+    let reach = |roots: Vec<FileId>| reach_by_imports(files, roots);
     let is_excluded = |file: &FileId| {
         let name = files.module(*file).file_name();
         excluded.iter().any(|path| path == name)
@@ -296,8 +300,8 @@ fn find_files_that_only_lead_from(files: &Files<'_>, excluded: &[Vec<u8>]) -> Ve
 fn free_unread_leaves(files: &Files<'_>, host: &dyn CodeHost) {
     let is_unread = |&file: &FileId| {
         let module = files.module(file);
-        let is_source = matches!(module.facts.kind, FileKind::Ts | FileKind::Tsx);
-        module.is_leaf && is_source && !files.is_compiled(file)
+        let is_source = matches!(module.facts.kind, FileKind::Code(_));
+        module.is_leaf() && is_source && !files.is_compiled(file)
     };
     let file_ids: Vec<FileId> = (0..files.modules.len())
         .map(|index| FileId(index as u32))
@@ -382,6 +386,7 @@ impl<'a> FileFinder<'a> {
             directory: &self.code.working_directory,
             kind: CodeImportKind::EntryPoint,
             form,
+            attributes: &[],
         });
         match resolution {
             CodeResolution::File(file) if file.host_module.is_none() => Some(file.path.to_vec()),
@@ -409,6 +414,7 @@ impl<'a> FileFinder<'a> {
             directory: &self.host.directory_of(importer),
             kind,
             form: CodeImportForm::Macro,
+            attributes: &[],
         });
         match resolution {
             CodeResolution::File(file) if file.host_module.is_none() => Some(file.path.to_vec()),
@@ -468,6 +474,7 @@ fn resolve_entry_points(
             directory: &code.working_directory,
             kind: CodeImportKind::EntryPoint,
             form: CodeImportForm::Static,
+            attributes: &[],
         });
         let failure = match resolution {
             CodeResolution::File(file) if file.host_module.is_none() => {
@@ -506,7 +513,7 @@ fn find_config_of_program(
     let below = code
         .working_directory
         .strip_prefix(&host.directory_of(&found)[..]);
-    let is_of_project = below.is_some_and(|below| below.is_empty() || below[0] == b'/');
+    let is_of_project = below.is_some_and(|below| matches!(below.first(), None | Some(b'/')));
     let is_of_dependency = !is_of_project && bun_core::strings::contains(&found, b"/node_modules/");
     (!is_of_dependency).then_some(found)
 }
@@ -604,7 +611,7 @@ fn find_project_of_first_entry_point(
     else {
         return nearest;
     };
-    let is_entry_point = |path: &Vec<u8>| is_same_path(path, entry_path, host.is_case_sensitive());
+    let is_entry_point = |path: &Vec<u8>| is_same_path(path, entry_path, host.case_sensitivity());
     let referenced = config::load_referenced_projects_for_build(host, &nearest);
     let mut referenced = referenced.into_iter();
     referenced

@@ -1,6 +1,6 @@
 import { spawn } from "bun";
 import { jscDescribe } from "bun:jsc";
-import { beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import {
   bunEnv,
   bunExe,
@@ -48,13 +48,12 @@ if (process.platform == "win32") {
 
 const srcDir = join(__dirname, "v8-module");
 const directories = {
-  bunRelease: "",
-  bunDebug: "",
-  node: "",
+  release: "",
+  debug: "",
   badModules: "",
 };
 
-async function install(srcDir: string, tmpDir: string, runtime: Runtime): Promise<void> {
+async function install(srcDir: string, tmpDir: string): Promise<void> {
   await fs.cp(srcDir, tmpDir, { recursive: true, force: true });
   const install = spawn({
     cmd: [bunExe(), "install", "--ignore-scripts"],
@@ -70,28 +69,22 @@ async function install(srcDir: string, tmpDir: string, runtime: Runtime): Promis
   }
 }
 
-async function build(srcDir: string, tmpDir: string, runtime: Runtime, buildMode: BuildMode): Promise<void> {
+async function build(srcDir: string, tmpDir: string, buildMode: BuildMode): Promise<void> {
   const build = spawn({
-    cmd:
-      runtime == Runtime.bun
-        ? [
-            bunExe(),
-            "--bun",
-            "run",
-            "node-gyp",
-            "rebuild",
-            buildMode == BuildMode.debug ? "--debug" : "--release",
-            "-j",
-            "max",
-          ]
-        : // for node.js we don't bother with debug mode. Run node-gyp under bun
-          // (--bun) here too: a clang-cl-built Node carries thin-LTO flags in
-          // process.config.target_defaults that node-gyp copies into
-          // config.gypi and MSVC's link.exe chokes on (/opt:lldltojobs) — gyp
-          // -D defines can't override target_defaults. Bun reports the same
-          // ABI (147) with clean target_defaults, so the module loads in
-          // node 26 all the same.
-          [bunExe(), "--bun", "run", "node-gyp", "rebuild", "--release", "-j", "max"],
+    // Node loads the release build too. node-gyp runs under bun (--bun): a clang-cl-built Node carries thin-LTO flags in
+    // process.config.target_defaults that node-gyp copies into config.gypi and MSVC's link.exe chokes on
+    // (/opt:lldltojobs), and gyp -D defines can't override target_defaults. Bun reports the same ABI (147) with clean
+    // target_defaults.
+    cmd: [
+      bunExe(),
+      "--bun",
+      "run",
+      "node-gyp",
+      "rebuild",
+      buildMode == BuildMode.debug ? "--debug" : "--release",
+      "-j",
+      "max",
+    ],
     cwd: tmpDir,
     env: bunEnv,
     stdin: "inherit",
@@ -110,7 +103,7 @@ async function build(srcDir: string, tmpDir: string, runtime: Runtime, buildMode
     process.exit(1);
   }
 
-  const description = `build ${basename(srcDir)} with ${Runtime[runtime]} in ${BuildMode[buildMode]} mode`;
+  const description = `build ${basename(srcDir)} in ${BuildMode[buildMode]} mode`;
 
   console.log(description, "stdout:");
   console.log(out);
@@ -120,21 +113,18 @@ async function build(srcDir: string, tmpDir: string, runtime: Runtime, buildMode
 
 describe.skipIf(!canBuildNodeAddons()).todoIf(isBroken && isMusl)("node:v8", () => {
   beforeAll(async () => {
-    // set up clean directories for our 4 builds
-    directories.bunRelease = tmpdirSync();
-    directories.bunDebug = tmpdirSync();
-    directories.node = tmpdirSync();
+    // set up clean directories for our 3 builds
+    directories.release = tmpdirSync();
+    directories.debug = tmpdirSync();
     directories.badModules = tmpdirSync();
 
-    await install(srcDir, directories.bunRelease, Runtime.bun);
-    await install(srcDir, directories.bunDebug, Runtime.bun);
-    await install(srcDir, directories.node, Runtime.node);
-    await install(join(__dirname, "bad-modules"), directories.badModules, Runtime.node);
+    await install(srcDir, directories.release);
+    await install(srcDir, directories.debug);
+    await install(join(__dirname, "bad-modules"), directories.badModules);
 
-    await build(srcDir, directories.bunRelease, Runtime.bun, BuildMode.release);
-    await build(srcDir, directories.bunDebug, Runtime.bun, BuildMode.debug);
-    await build(srcDir, directories.node, Runtime.node, BuildMode.release);
-    await build(join(__dirname, "bad-modules"), directories.badModules, Runtime.node, BuildMode.release);
+    await build(srcDir, directories.release, BuildMode.release);
+    await build(srcDir, directories.debug, BuildMode.debug);
+    await build(join(__dirname, "bad-modules"), directories.badModules, BuildMode.release);
 
     // Resolve (and possibly download) the ABI-matching node here, under the
     // generous hook timeout, instead of inside the first test that needs it.
@@ -271,7 +261,7 @@ describe.skipIf(!canBuildNodeAddons()).todoIf(isBroken && isMusl)("node:v8", () 
     });
     it("frees the internal fields of collected instances", async () => {
       await expectRssDeltaBelow(
-        ["--smol", join(directories.bunRelease, "main.js"), "test_v8_internal_field_object_leak", "[]", "null"],
+        ["--smol", join(directories.release, "main.js"), "test_v8_internal_field_object_leak", "[]", "null"],
         { release: 40, debug: 55 },
       );
     });
@@ -280,7 +270,7 @@ describe.skipIf(!canBuildNodeAddons()).todoIf(isBroken && isMusl)("node:v8", () 
   describe("Worker", () => {
     it.skipIf(!isASAN || isWindows)("frees its templates and the state of its isolate", async () => {
       // leaksan.supp hides what is allocated while a module is evaluated, so the call runs from an immediate.
-      const addon = join(directories.bunRelease, "build/Release/v8tests.node");
+      const addon = join(directories.release, "build/Release/v8tests.node");
       const worker = `const addon = require(${JSON.stringify(addon)}); setImmediate(addon.fill_templates_and_isolate);`;
       await using proc = spawn({
         cmd: [
@@ -545,8 +535,7 @@ describe.skipIf(!canBuildNodeAddons()).todoIf(isBroken && isMusl)("node:v8", () 
   });
 
   describe("uv_queue_work", () => {
-    // TODO: on Windows libuv calls after_work_cb with no handle scope open, so creating a handle aborts.
-    it.skipIf(isWindows)("runs on node::GetCurrentEventLoop and after_work_cb can use a v8::HandleScope", async () => {
+    it("runs on node::GetCurrentEventLoop and after_work_cb can use a v8::HandleScope", async () => {
       await checkSameOutput("test_uv_queue_work_on_current_event_loop");
     });
   });
@@ -588,12 +577,7 @@ async function runOn(runtime: Runtime, buildMode: BuildMode, testName: string, j
   if (runtime == Runtime.node) {
     assert(buildMode == BuildMode.release);
   }
-  const baseDir =
-    runtime == Runtime.node
-      ? directories.node
-      : buildMode == BuildMode.debug
-        ? directories.bunDebug
-        : directories.bunRelease;
+  const baseDir = buildMode == BuildMode.debug ? directories.debug : directories.release;
   const exe = runtime == Runtime.node ? await nodeExeMatchingAbi() : bunExe();
 
   const cmd = [
@@ -623,33 +607,39 @@ async function runOn(runtime: Runtime, buildMode: BuildMode, testName: string, j
   return out.trim();
 }
 
-function standaloneAddonFiles(targetName: string, addonCpp: string, runJs: string) {
-  return {
-    "package.json": JSON.stringify({
-      name: `${targetName}-test`,
-      version: "1.0.0",
-      devDependencies: { "node-gyp": "~11.2.0" },
-    }),
-    "binding.gyp": JSON.stringify({
-      targets: [
-        {
-          target_name: targetName,
-          sources: ["addon.cpp"],
-          cflags: ["-Wno-deprecated-declarations"],
-          cflags_cc: ["-Wno-deprecated-declarations"],
-          xcode_settings: {
-            OTHER_CFLAGS: ["-Wno-deprecated-declarations"],
-            OTHER_CPLUSPLUSFLAGS: ["-Wno-deprecated-declarations"],
-          },
-        },
-      ],
-    }),
-    "addon.cpp": addonCpp,
-    "run.js": runJs,
-  };
+const standaloneAddons: Record<string, { addonCpp: string; runJs: string }> = {};
+let standaloneDir: ReturnType<typeof tempDir> | undefined;
+let standaloneBuild: Promise<string> | undefined;
+afterAll(() => standaloneDir?.[Symbol.dispose]());
+
+/** Most of the time of a build is node-gyp's own, so these are the targets of one build. */
+function standaloneAddon(targetName: string, addonCpp: string, runJs: string) {
+  standaloneAddons[targetName] = { addonCpp, runJs };
+  return async () => runStandaloneAddon(await (standaloneBuild ??= buildStandaloneAddons()), targetName);
 }
 
-async function buildStandaloneAddon(cwd: string) {
+async function buildStandaloneAddons() {
+  const files: Record<string, string> = {
+    "package.json": await fs.readFile(join(srcDir, "package.json"), "utf8"),
+    "bun.lock": await fs.readFile(join(srcDir, "bun.lock"), "utf8"),
+    "binding.gyp": JSON.stringify({
+      targets: Object.keys(standaloneAddons).map(targetName => ({
+        target_name: targetName,
+        sources: [`${targetName}.cpp`],
+        cflags: ["-Wno-deprecated-declarations"],
+        cflags_cc: ["-Wno-deprecated-declarations"],
+        xcode_settings: {
+          OTHER_CFLAGS: ["-Wno-deprecated-declarations"],
+          OTHER_CPLUSPLUSFLAGS: ["-Wno-deprecated-declarations"],
+        },
+      })),
+    }),
+  };
+  for (const [targetName, { addonCpp, runJs }] of Object.entries(standaloneAddons)) {
+    files[`${targetName}.cpp`] = addonCpp;
+    files[`${targetName}.js`] = runJs;
+  }
+  const cwd = String((standaloneDir = tempDir("v8-standalone", files)));
   {
     await using install = spawn({
       cmd: [bunExe(), "install", "--ignore-scripts"],
@@ -693,11 +683,12 @@ async function buildStandaloneAddon(cwd: string) {
   if (exitCode !== 0) {
     throw new Error(`node-gyp rebuild failed with code ${exitCode}:\n${err}\n${out}`);
   }
+  return cwd;
 }
 
-async function runStandaloneAddon(cwd: string) {
+async function runStandaloneAddon(cwd: string, targetName: string) {
   await using proc = spawn({
-    cmd: [bunExe(), join(cwd, "run.js")],
+    cmd: [bunExe(), join(cwd, `${targetName}.js`)],
     cwd,
     env: bunEnv,
     stdin: "inherit",
@@ -714,14 +705,9 @@ async function runStandaloneAddon(cwd: string) {
 }
 
 describe.skipIf(!canBuildNodeAddons()).todoIf(isBroken && isMusl)("String::Utf8Length surrogates", () => {
-  it(
-    "counts each unpaired surrogate as three bytes",
-    async () => {
-      using dir = tempDir(
-        "v8-utf8-length-surrogate",
-        standaloneAddonFiles(
-          "utf8lensurrogate",
-          `#include <node.h>
+  const run = standaloneAddon(
+    "utf8lensurrogate",
+    `#include <node.h>
 #include <cstdio>
 #ifdef _WIN32
 #include <windows.h>
@@ -769,18 +755,19 @@ NODE_MODULE_CONTEXT_AWARE(NODE_GYP_MODULE_NAME, initialize)
 
 } // namespace utf8len_surrogate_test
 `,
-          `const addon = require("./build/Release/utf8lensurrogate");
+    `const addon = require("./build/Release/utf8lensurrogate");
 addon.string_utf8_length("a\\u00e9b");
 addon.string_utf8_length("a\\ud83d\\ude00b");
 addon.string_utf8_length("a\\ud800b");
 addon.string_utf8_length("\\ud800");
 addon.string_utf8_length("a\\udfffb");
 `,
-        ),
-      );
-      const cwd = String(dir);
-      await buildStandaloneAddon(cwd);
-      const { lines, err, exitCode } = await runStandaloneAddon(cwd);
+  );
+
+  it(
+    "counts each unpaired surrogate as three bytes",
+    async () => {
+      const { lines, err, exitCode } = await run();
       expect(lines, `stderr:\n${err}`).toEqual([
         "Utf8Length = 4, Utf8LengthV2 = 4",
         "Utf8Length = 6, Utf8LengthV2 = 6",
@@ -795,14 +782,9 @@ addon.string_utf8_length("a\\udfffb");
 });
 
 describe.skipIf(!canBuildNodeAddons()).todoIf(isBroken && isMusl)("Number::New", () => {
-  it(
-    "returns a numeric NaN for every NaN bit pattern",
-    async () => {
-      using dir = tempDir(
-        "v8-number-nan",
-        standaloneAddonFiles(
-          "numbernan",
-          `#include <node.h>
+  const run = standaloneAddon(
+    "numbernan",
+    `#include <node.h>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -834,7 +816,7 @@ NODE_MODULE_CONTEXT_AWARE(NODE_GYP_MODULE_NAME, initialize)
 
 } // namespace number_nan_test
 `,
-          `const addon = require("./build/Release/numbernan");
+    `const addon = require("./build/Release/numbernan");
 for (const [hi, lo] of [
   [0x7ff80000, 0x00000000],
   [0xfffe0000, 0x00010000],
@@ -846,11 +828,12 @@ for (const [hi, lo] of [
   console.log(typeof value, Number.isNaN(value));
 }
 `,
-        ),
-      );
-      const cwd = String(dir);
-      await buildStandaloneAddon(cwd);
-      const { lines, err, exitCode } = await runStandaloneAddon(cwd);
+  );
+
+  it(
+    "returns a numeric NaN for every NaN bit pattern",
+    async () => {
+      const { lines, err, exitCode } = await run();
       expect(lines, `stderr:\n${err}`).toEqual([
         "isnan = 1",
         "number true",
@@ -873,16 +856,11 @@ for (const [hi, lo] of [
 // from one doesn't need to open its own scope. With the Node 26 headers, an addon's
 // v8::HandleScope is inlined and never calls into Bun either.
 describe.skipIf(!canBuildNodeAddons()).todoIf(isBroken && isMusl)("V8 API from Node-API callbacks", () => {
-  it(
-    "creates handles in the Node-API scope, keeps them alive, and releases them when it closes",
-    async () => {
-      using dir = tempDir(
-        "v8-api-from-napi",
-        standaloneAddonFiles(
-          "hybridnapi",
-          `// A Node-API addon whose callbacks also use the V8 C++ API. Node runs every Node-API callback
+  const run = standaloneAddon(
+    "hybridnapi",
+    `// A Node-API addon whose callbacks also use the V8 C++ API. Node runs every Node-API callback
 // inside a v8::HandleScope, so the callbacks below only open one when that's what they test.
-// Each callback returns its result as a string so run.js can print everything in order.
+// Each callback returns its result as a string so the script can print everything in order.
 #include <node.h>
 #include <node_api.h>
 #include <cstdio>
@@ -1010,7 +988,7 @@ napi_value napi_scopes_release(napi_env env, napi_callback_info info) {
   return describe_released(env, info);
 }
 
-// Doesn't open a scope. run.js checks that the buffers are released once this returns.
+// Doesn't open a scope. The script checks that the buffers are released once this returns.
 napi_value create_buffers(napi_env env, napi_callback_info info) {
   Isolate* isolate = Isolate::GetCurrent();
   for (int i = 0; i < num_buffers; i++) {
@@ -1071,7 +1049,7 @@ napi_value init(napi_env env, napi_value exports) {
 }  // namespace hybrid_test
 
 NAPI_MODULE(NODE_GYP_MODULE_NAME, hybrid_test::init)`,
-          `const addon = require("./build/Release/hybridnapi");
+    `const addon = require("./build/Release/hybridnapi");
 const { heapStats } = require("bun:jsc");
 
 function gc() {
@@ -1093,11 +1071,12 @@ addon.createBuffers();
 console.log("no scope:", liveArrayBuffers() < 100 ? "released when the callback returned" : "still alive after the callback returned");
 addon.stashArray();
 console.log("global handle:", addon.readStashedArray());`,
-        ),
-      );
-      const cwd = String(dir);
-      await buildStandaloneAddon(cwd);
-      const { lines, err, exitCode } = await runStandaloneAddon(cwd);
+  );
+
+  it(
+    "creates handles in the Node-API scope, keeps them alive, and releases them when it closes",
+    async () => {
+      const { lines, err, exitCode } = await run();
       expect(lines, `stderr:\n${err}`).toEqual([
         "function without scope: arrays of length 3 and 4, 'string from v8'",
         "function with scope: arrays of length 3 and 4, 'string from v8'",
@@ -1115,35 +1094,14 @@ console.log("global handle:", addon.readStashedArray());`,
 });
 
 describe.skipIf(!canBuildNodeAddons()).todoIf(isBroken && isMusl)("String::Utf8Length bounds", () => {
-  it(
-    "reports sizes beyond INT32_MAX without wrapping",
-    async () => {
-      // Build a tiny standalone V8-API addon that just reports String::Utf8LengthV2 of its
-      // argument, then feed it a Latin-1 string whose UTF-8 expansion is larger than INT32_MAX.
-      // Utf8LengthV2 returns size_t, so the reported length must be the exact byte count
-      // instead of wrapping to a negative or small value (the legacy int-returning Utf8Length
-      // saturated at INT32_MAX here).
-      using dir = tempDir("v8-utf8-length", {
-        "package.json": JSON.stringify({
-          name: "v8-utf8-length-test",
-          version: "1.0.0",
-          devDependencies: { "node-gyp": "~11.2.0" },
-        }),
-        "binding.gyp": JSON.stringify({
-          targets: [
-            {
-              target_name: "utf8len",
-              sources: ["addon.cpp"],
-              cflags: ["-Wno-deprecated-declarations"],
-              cflags_cc: ["-Wno-deprecated-declarations"],
-              xcode_settings: {
-                OTHER_CFLAGS: ["-Wno-deprecated-declarations"],
-                OTHER_CPLUSPLUSFLAGS: ["-Wno-deprecated-declarations"],
-              },
-            },
-          ],
-        }),
-        "addon.cpp": `#include <node.h>
+  // Build a tiny standalone V8-API addon that just reports String::Utf8LengthV2 of its
+  // argument, then feed it a Latin-1 string whose UTF-8 expansion is larger than INT32_MAX.
+  // Utf8LengthV2 returns size_t, so the reported length must be the exact byte count
+  // instead of wrapping to a negative or small value (the legacy int-returning Utf8Length
+  // saturated at INT32_MAX here).
+  const run = standaloneAddon(
+    "utf8len",
+    `#include <node.h>
 #include <cstdio>
 
 using namespace v8;
@@ -1166,79 +1124,19 @@ NODE_MODULE_CONTEXT_AWARE(NODE_GYP_MODULE_NAME, initialize)
 
 } // namespace utf8len_test
 `,
-        "run.js": `const addon = require("./build/Release/utf8len");
+    `const addon = require("./build/Release/utf8len");
 // sanity check: 3 two-byte characters encode to 6 UTF-8 bytes
 addon.string_utf8_length("\\u00e9".repeat(3));
 // 2**30 + 1 Latin-1 characters that each take 2 UTF-8 bytes encode to 2**31 + 2 UTF-8 bytes,
 // which is larger than INT32_MAX
 addon.string_utf8_length("\\u00ff".repeat(2 ** 30 + 1));
 `,
-      });
-      const cwd = String(dir);
+  );
 
-      {
-        const install = spawn({
-          cmd: [bunExe(), "install", "--ignore-scripts"],
-          cwd,
-          env: bunEnv,
-          stdin: "inherit",
-          stdout: "inherit",
-          stderr: "inherit",
-        });
-        expect(await install.exited).toBe(0);
-      }
-
-      {
-        const build = spawn({
-          cmd: [
-            bunExe(),
-            "--bun",
-            "run",
-            "node-gyp",
-            "rebuild",
-            "--release",
-            "-j",
-            "max",
-            "--",
-            "-Denable_lto=false",
-            "-Denable_thin_lto=false",
-            "-Dlto_jobs=",
-          ],
-          cwd,
-          env: bunEnv,
-          stdin: "inherit",
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        const [exitCode, out, err] = await Promise.all([
-          build.exited,
-          new Response(build.stdout).text(),
-          new Response(build.stderr).text(),
-        ]);
-        if (exitCode !== 0) {
-          throw new Error(`node-gyp rebuild failed with code ${exitCode}:\n${err}\n${out}`);
-        }
-      }
-
-      const proc = spawn({
-        cmd: [bunExe(), join(cwd, "run.js")],
-        cwd,
-        env: bunEnv,
-        stdin: "inherit",
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [out, err, exitCode] = await Promise.all([
-        new Response(proc.stdout).text(),
-        new Response(proc.stderr).text(),
-        proc.exited,
-      ]);
-      // strip debug-build scoped log lines, same as checkSameOutput does
-      const lines = out
-        .replaceAll(/^\[\w+\].+$/gm, "")
-        .trim()
-        .split(/\r?\n/)
-        .filter(Boolean);
+  it(
+    "reports sizes beyond INT32_MAX without wrapping",
+    async () => {
+      const { lines, err, exitCode } = await run();
       // Both strings report their exact UTF-8 size: Utf8LengthV2 returns size_t, so the
       // oversized string's 2**31 + 2 bytes are reported exactly instead of wrapping or
       // saturating at INT32_MAX like the legacy Utf8Length did.

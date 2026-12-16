@@ -132,9 +132,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             self.set_position(self.file.hir[call].pos);
             return self.claim_call_result(call, made);
         };
-        let position = self.file.find_position_of_returned_call(call);
         let cast = TailCast {
-            positions: std::slice::from_ref(&position),
+            position: self.file.find_position_of_returned_call(call),
             outer: casts,
             breaks_no_int32_promise: false,
         };
@@ -231,7 +230,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let is_new_collection =
             iterator.is_some_and(|iterator| self.file.is_fixed_method(iterator));
         let value = self.lower_expression(items);
-        if is_new_collection {
+        if is_new_collection || self.is_only_mention_of_arguments(items) {
             return self.emit_copy_by_spread(call, items, value);
         }
         self.set_position(self.file.hir[items].pos);

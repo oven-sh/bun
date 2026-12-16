@@ -8,14 +8,14 @@
 //!
 //! For the parser that builds a JavaScript file's HIR ([`syntax::read`]), the same reader is all of
 //! jsdoc.go. A [`syntax::Syntax`] parses what the reader otherwise skips and receives the errors,
-//! and the result is the tags in [`syntax`]. One jsdoc.go function isn't ported: `parseSeeTag`. A
-//! `@see` tag is read as an unknown tag.
+//! and the result is the tags in [`syntax`].
 
 use self::syntax::{
     Callback, ClassName, DeclaredName, Name, Property, Signature, Syntax, TagKind, TagType,
     Template, TypeArguments, TypeExpr, TypeParameter, TypeShape, Typedef,
 };
 use super::spans::{end_of_brackets, skip_trivia, token_end};
+use crate::check::spans::LanguageVariant;
 use crate::hir::Flags;
 use bstr::ByteSlice;
 use bun_core::{lexer, strings};
@@ -173,6 +173,8 @@ impl Outline {
 pub(super) struct Link<'a> {
     /// `a.b`. A missing name is empty.
     pub(super) name: Vec<Cow<'a, [u8]>>,
+    #[cfg_attr(not(feature = "baselines"), expect(dead_code))]
+    pub(super) start_of_name: usize,
     /// The position of the tag whose comment contains it, if that tag is nested in another tag and
     /// so isn't in `jsdoc.Tags`.
     pub(super) nested_tag: Option<usize>,
@@ -218,9 +220,8 @@ pub(super) fn closing_bracket_after(text: &[u8], from: usize) -> u32 {
     text.len() as u32
 }
 
-/// From `parseTag`. True if the parser for the tag `name` consumes a `{` that follows the name, as
-/// `tryParseTypeExpression`, `parseJSDocTypeExpression`,
-/// `parseExpressionWithTypeArgumentsForAugments` and `tryParseImportClause` do.
+/// From `parseTag`. True if the parser for the tag `name` consumes any `{` that follows the name, as
+/// `parseJSDocTypeExpression`, `parseJSDocHeritageTypeReference` and `tryParseImportClause` do.
 fn jsdoc_tag_takes_brace(name: &[u8]) -> bool {
     matches!(
         name,
@@ -228,13 +229,9 @@ fn jsdoc_tag_takes_brace(name: &[u8]) -> bool {
             | b"augments"
             | b"extends"
             | b"this"
-            | b"return"
-            | b"returns"
             | b"template"
             | b"type"
             | b"satisfies"
-            | b"exception"
-            | b"throws"
             | b"import"
     )
 }
@@ -348,11 +345,11 @@ fn is_object_or_object_array_type_reference(text: &[u8]) -> bool {
     let token_after = |at: usize| {
         let mut start = skip_trivia(text, at);
         if text.get(start) == Some(&b'*')
-            && (at..start).any(|i| super::spans::line_break_len(text, i) != 0)
+            && (at..start).any(|i| super::spans::is_line_break_at(text, i))
         {
             start = skip_trivia(text, start + 1);
         }
-        (start, token_end(text, start, false))
+        (start, token_end(text, start, LanguageVariant::Standard))
     };
     let (start, mut end) = token_after(0);
     if !matches!(&text[start..end], b"Object" | b"object") {
@@ -543,6 +540,13 @@ fn is_property_of(child: &[Name<'_>], parent: &[Name<'_>]) -> bool {
     })
 }
 
+/// The name test of `parseChildParameterOrPropertyTag`: a `@param` or `@property` named `child`
+/// stays in the tag named `parent` if its name is missing (`ast.NodeIsMissing`) or is a property
+/// of `parent`.
+fn is_child_of(child: &[Name<'_>], parent: &[Name<'_>]) -> bool {
+    matches!(child, [only] if only.is_missing()) || is_property_of(child, parent)
+}
+
 /// `isObjectOrObjectArrayTypeReference(node.Type())`
 fn is_object_or_object_array(type_expression: TypeExpr) -> bool {
     type_expression
@@ -649,11 +653,17 @@ impl<'a, 's> Reader<'a, 's> {
         self.error(1223, start, end, &[&*tag_name.text]);
     }
 
-    /// Reports that a `@template` tag, whose name is at `name_pos`, can't follow a `@typedef`,
-    /// `@callback` or `@overload` tag.
-    fn report_misplaced_template_tag(&mut self, name_pos: u32) {
-        let start = name_pos as usize;
+    /// Reports that a `@template` tag can't follow a `@typedef`, `@callback` or `@overload` tag.
+    fn report_misplaced_template_tag(&mut self, tag: &syntax::Tag<'_>) {
+        let start = tag.name_pos as usize;
         self.error(8039, start, start + b"template".len(), &[]);
+        self.drop_tag(tag);
+    }
+
+    fn drop_tag(&mut self, tag: &syntax::Tag<'_>) {
+        if let Some(syntax) = self.syntax.as_deref_mut() {
+            syntax.drop_tag(tag);
+        }
     }
 
     /// True if no more tags should be parsed inside another tag. All recursion in this parser goes
@@ -811,7 +821,7 @@ impl<'a, 's> Reader<'a, 's> {
         }
         let (text, full_start) = (self.text, self.scanner.pos);
         let start = skip_trivia(text, full_start);
-        let pos = token_end(text, start, false);
+        let pos = token_end(text, start, LanguageVariant::Standard);
         let token = match text.get(start) {
             None => JSDocToken::EndOfFile,
             Some(b'@') => JSDocToken::At,
@@ -834,7 +844,7 @@ impl<'a, 's> Reader<'a, 's> {
             stale_start: start,
             pos,
             has_preceding_line_break: (full_start..start)
-                .any(|at| super::spans::line_break_len(text, at) != 0),
+                .any(|at| super::spans::is_line_break_at(text, at)),
             is_from_scan: true,
         };
         token
@@ -1114,6 +1124,7 @@ impl<'a, 's> Reader<'a, 's> {
             b"satisfies" => self.parse_satisfies_tag(start, margin, indent_text),
             b"exception" | b"throws" => self.parse_throws_tag(start, margin, indent_text),
             b"import" => self.parse_import_tag(start, margin, indent_text),
+            b"see" => self.parse_see_tag(start, margin, indent_text),
             _ => self.parse_unknown_tag(start, margin, indent_text),
         };
         let tag = self.finish_tag(kind, start, &tag_name);
@@ -1193,8 +1204,15 @@ impl<'a, 's> Reader<'a, 's> {
         margin: usize,
         indent_text: usize,
     ) -> TagKind<'a> {
-        if self.scanner.token == JSDocToken::OpenBrace && jsdoc_tag_takes_brace(tag_name) {
-            self.parse_jsdoc_type_expression(false);
+        match tag_name {
+            // `parseReturnTag`, `parseThrowsTag`
+            b"return" | b"returns" | b"exception" | b"throws" => {
+                self.try_parse_type_expression();
+            }
+            _ if self.scanner.token == JSDocToken::OpenBrace && jsdoc_tag_takes_brace(tag_name) => {
+                self.parse_jsdoc_type_expression(false);
+            }
+            _ => {}
         }
         self.parse_unknown_tag(start, margin, indent_text)
     }
@@ -1208,6 +1226,45 @@ impl<'a, 's> Reader<'a, 's> {
     ) -> TagKind<'a> {
         self.parse_trailing_tag_comments(start, self.scanner.full_start, indent, indent_text);
         TagKind::Other
+    }
+
+    /// `parseSeeTag`
+    fn parse_see_tag(&mut self, start: usize, margin: usize, indent_text: usize) -> TagKind<'a> {
+        let has_name_reference = match self.scanner.token {
+            // `isIdentifier`
+            JSDocToken::Identifier => {
+                let rest = self.text.get(self.scanner.pos..).unwrap_or_default();
+                !super::errors_declaration_emit::is_reserved_word(&self.token_value())
+                    && !rest.starts_with(b"://")
+            }
+            JSDocToken::OpenBrace => {
+                let state = self.mark();
+                let next = self.next_token();
+                self.rewind(state);
+                matches!(next, JSDocToken::Identifier | JSDocToken::PrivateIdentifier)
+            }
+            _ => false,
+        };
+        if has_name_reference {
+            self.parse_jsdoc_name_reference();
+        }
+        self.parse_unknown_tag(start, margin, indent_text)
+    }
+
+    /// `parseJSDocNameReference`. Consumes nothing if there's no name.
+    fn parse_jsdoc_name_reference(&mut self) {
+        let state = self.mark();
+        let has_brace = self.parse_optional(JSDocToken::OpenBrace);
+        if self.parse_jsdoc_link_name().is_empty() {
+            self.rewind(state);
+            return;
+        }
+        if has_brace && !self.parse_optional_jsdoc(JSDocToken::CloseBrace) {
+            self.error_at_token(1005, &[b"}"]);
+        }
+        // `Scan` may have read the token after the name to the end of the comment.
+        self.reset_pos(self.scanner.full_start);
+        self.next_token_jsdoc();
     }
 
     /// `parseSimpleTag` for a tag that represents `modifier`.
@@ -1327,11 +1384,19 @@ impl<'a, 's> Reader<'a, 's> {
         }
     }
 
-    /// `tryParseTypeExpression`
+    /// `tryParseTypeExpression`. A `{` that starts an inline link is the tag's comment, not a type.
     fn try_parse_type_expression(&mut self) -> Option<TypeExpr> {
         self.skip_whitespace_or_asterisk();
-        (self.scanner.token == JSDocToken::OpenBrace)
+        (self.scanner.token == JSDocToken::OpenBrace && !self.is_at_jsdoc_link())
             .then(|| self.parse_jsdoc_type_expression(false))
+    }
+
+    /// `lookAhead` of `parseJSDocLinkPrefix`
+    fn is_at_jsdoc_link(&mut self) -> bool {
+        let state = self.scanner;
+        let is_link = self.parse_jsdoc_link_prefix();
+        self.scanner = state;
+        is_link
     }
 
     /// `parseBracketNameInPropertyAndParamTag`
@@ -1408,15 +1473,10 @@ impl<'a, 's> Reader<'a, 's> {
         let mut comment: Box<[u8]> = Box::default();
         // Otherwise the caller rewinds. jsdoc.go keeps reading, and tries each following tag as a
         // child of this one.
-        if parent.is_none_or(|parent| is_property_of(&name, parent)) {
+        if parent.is_none_or(|parent| is_child_of(&name, parent)) {
             let indent_text = self.skip_whitespace_or_asterisk();
             if is_name_first {
-                let state = self.scanner;
-                let is_at_link = self.parse_jsdoc_link_prefix();
-                self.scanner = state;
-                if !is_at_link {
-                    type_expression = self.try_parse_type_expression();
-                }
+                type_expression = self.try_parse_type_expression();
             }
             self.parse_trailing_tag_comments(start, self.scanner.full_start, indent, indent_text);
             comment = self.comment_of_nested_tag();
@@ -1475,7 +1535,7 @@ impl<'a, 's> Reader<'a, 's> {
                 TagKind::Param(_) | TagKind::Property(_) if self.syntax.is_some() => {
                     properties.push(child);
                 }
-                TagKind::Template(_) => self.report_misplaced_template_tag(child.name_pos),
+                TagKind::Template(_) => self.report_misplaced_template_tag(&child),
                 _ => {}
             }
         }
@@ -1539,7 +1599,7 @@ impl<'a, 's> Reader<'a, 's> {
         margin: usize,
         indent_text: usize,
     ) -> TagKind<'a> {
-        let class_name = self.parse_expression_with_type_arguments_for_augments();
+        let class_name = self.parse_jsdoc_heritage_type_reference();
         self.parse_trailing_tag_comments(start, self.scanner.full_start, margin, indent_text);
         TagKind::Implements(class_name)
     }
@@ -1552,7 +1612,7 @@ impl<'a, 's> Reader<'a, 's> {
         margin: usize,
         indent_text: usize,
     ) -> TagKind<'a> {
-        let class_name = self.parse_expression_with_type_arguments_for_augments();
+        let class_name = self.parse_jsdoc_heritage_type_reference();
         self.parse_trailing_tag_comments(start, self.scanner.full_start, margin, indent_text);
         TagKind::Augments(class_name, tag_name.text.clone())
     }
@@ -1588,16 +1648,15 @@ impl<'a, 's> Reader<'a, 's> {
         kind
     }
 
-    /// `parseExpressionWithTypeArgumentsForAugments`
-    fn parse_expression_with_type_arguments_for_augments(&mut self) -> ClassName<'a> {
+    /// `parseJSDocHeritageTypeReference`
+    fn parse_jsdoc_heritage_type_reference(&mut self) -> ClassName<'a> {
         let used_brace = self.parse_optional(JSDocToken::OpenBrace);
-        // `parsePropertyAccessEntityNameExpression`
         let mut name = vec![self.parse_jsdoc_identifier_name(Some(1003))];
         while self.parse_optional(JSDocToken::Dot) {
             name.push(self.parse_jsdoc_identifier_name(Some(1003)));
         }
         let type_args = self.parse_type_arguments();
-        let end = self.scanner.start as u32;
+        let end = self.scanner.full_start as u32;
         if used_brace {
             self.skip_whitespace();
             self.parse_expected(JSDocToken::CloseBrace);
@@ -1668,11 +1727,14 @@ impl<'a, 's> Reader<'a, 's> {
             {
                 has_children = true;
                 match child.kind {
-                    TagKind::Template(_) => self.report_misplaced_template_tag(child.name_pos),
+                    TagKind::Template(_) => self.report_misplaced_template_tag(&child),
                     TagKind::Type(type_expr) if child_type_tag.is_none() => {
                         child_type_tag = Some((type_expr, child.end as usize));
                     }
-                    TagKind::Type(_) => self.error_at_token(8033, &[]),
+                    TagKind::Type(_) => {
+                        self.error_at_token(8033, &[]);
+                        self.drop_tag(&child);
+                    }
                     _ if self.syntax.is_some() => properties.push(child),
                     _ => {}
                 }
@@ -1706,7 +1768,7 @@ impl<'a, 's> Reader<'a, 's> {
             self.parse_child_parameter_or_property_tag(CALLBACK_PARAMETER, indent, None)
         {
             match child.kind {
-                TagKind::Template(_) => self.report_misplaced_template_tag(child.name_pos),
+                TagKind::Template(_) => self.report_misplaced_template_tag(&child),
                 _ if self.syntax.is_some() => params.push(child),
                 _ => {}
             }
@@ -1780,7 +1842,8 @@ impl<'a, 's> Reader<'a, 's> {
     }
 
     /// `parseChildParameterOrPropertyTag`, plus its callers' `rewind` if there's no child tag.
-    /// `name` is the name of the tag that a `@param` or `@property` has to name a property of.
+    /// `name` is the name of the tag that a `@param` or `@property` has to be a child of, see
+    /// `is_child_of`.
     fn parse_child_parameter_or_property_tag(
         &mut self,
         target: u8,
@@ -1828,7 +1891,7 @@ impl<'a, 's> Reader<'a, 's> {
         };
         let child = child.filter(|child| match (&child.kind, name) {
             (TagKind::Param(child) | TagKind::Property(child), Some(name)) => {
-                is_property_of(&child.name, name)
+                is_child_of(&child.name, name)
             }
             _ => true,
         });
@@ -1876,9 +1939,11 @@ impl<'a, 's> Reader<'a, 's> {
             b"type" if target == PROPERTY && has_syntax => {
                 Some(self.parse_type_tag(&[], start, &tag_name, None, 0))
             }
-            // Its type counts if it's in braces.
+            // Its type counts if it's in braces, which `parseTypeTag` reads as a type even where
+            // they start an inline link.
             b"type" if target == PROPERTY => {
-                let type_expression = self.try_parse_type_expression();
+                let type_expression = (self.scanner.token == JSDocToken::OpenBrace)
+                    .then(|| self.parse_jsdoc_type_expression(false));
                 Some(type_expression.map_or(TagKind::Other, TagKind::Type))
             }
             b"template" if has_syntax => Some(self.parse_template_tag(start, indent, indent_text)),
@@ -2095,10 +2160,15 @@ impl<'a, 's> Reader<'a, 's> {
         }
         self.next_token_jsdoc();
         self.skip_whitespace();
+        let start_of_name = self.scanner.start;
         let name = self.parse_jsdoc_link_name();
         if self.collects_links && !name.is_empty() {
             let nested_tag = self.nested_tag;
-            self.links.push(Link { name, nested_tag });
+            self.links.push(Link {
+                name,
+                start_of_name,
+                nested_tag,
+            });
         }
         while !matches!(
             self.scanner.token,
@@ -2112,10 +2182,15 @@ impl<'a, 's> Reader<'a, 's> {
     /// `parseJSDocLinkName`. Returns an empty list if there's no name.
     fn parse_jsdoc_link_name(&mut self) -> Vec<Cow<'a, [u8]>> {
         let mut name = Vec::new();
-        if self.scanner.token != JSDocToken::Identifier {
+        // `tokenIsIdentifierOrKeyword`
+        if !matches!(
+            self.scanner.token,
+            JSDocToken::Identifier | JSDocToken::PrivateIdentifier
+        ) {
             return name;
         }
-        name.push(self.parse_identifier_name());
+        name.push(self.token_value());
+        self.next_token();
         while self.scanner.token == JSDocToken::Dot {
             name.push(match self.next_token() {
                 JSDocToken::PrivateIdentifier => Cow::default(),
@@ -2165,7 +2240,12 @@ impl<'a, 's> Reader<'a, 's> {
         self.skip_whitespace_or_asterisk();
         self.scanner.token == JSDocToken::OpenBrace
             && self.next_token_jsdoc() == JSDocToken::At
-            && self.next_token_jsdoc() == JSDocToken::Identifier
+            && self.is_next_jsdoc_token_link()
+    }
+
+    /// `isJSDocLinkTag`
+    fn is_next_jsdoc_token_link(&mut self) -> bool {
+        self.next_token_jsdoc() == JSDocToken::Identifier
             && matches!(&*self.token_value(), b"link" | b"linkcode" | b"linkplain")
     }
 }
@@ -2221,6 +2301,9 @@ pub mod syntax {
 
         /// The matching part of `rewind`.
         fn rewind(&mut self, mark: usize);
+
+        /// `tag` was parsed, but doesn't become a node of the comment.
+        fn drop_tag(&mut self, tag: &Tag<'_>);
     }
 
     /// `parseJSDocComment` for the closed comment at `start..end` in `source`. `syntax` parses
@@ -2280,8 +2363,6 @@ pub mod syntax {
             const ARRAY = 1 << 3;
             /// `isConstTypeReference`: `const` without type arguments, and not in parentheses.
             const CONST = 1 << 4;
-            /// A reference to `Array` or `ReadonlyArray`, not qualified, with or without type arguments.
-            const ARRAY_REFERENCE = 1 << 5;
         }
     }
 
@@ -2373,12 +2454,12 @@ pub mod syntax {
         pub entry: JSDocScannerState,
     }
 
-    /// The `ExpressionWithTypeArguments` of `@implements`, `@augments` and `@extends`.
+    /// The `TypeReference` of `@implements`, `@augments` and `@extends`.
     pub struct ClassName<'a> {
         /// `a.b.c`
         pub name: Vec<Name<'a>>,
         pub type_args: Option<TypeArguments>,
-        /// Where the token after the type arguments starts.
+        /// `TokenFullStart` of the token after the type arguments.
         pub end: u32,
     }
 

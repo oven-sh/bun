@@ -1,11 +1,12 @@
 #[cfg(not(windows))]
-use core::ffi::{c_char, c_int, c_uint};
+use core::ffi::{c_char, c_uint};
 
 use bun_core::String as BunString;
 use bun_jsc::bindgen::JsScope;
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{JSGlobalObject, JSValue, JsResult};
 
+#[cfg(not(windows))]
 unsafe extern "C" {
     safe fn bun_sysconf__SC_NPROCESSORS_ONLN() -> i32;
 }
@@ -19,6 +20,7 @@ pub(crate) struct CPUTimes {
     pub irq: u64,
 }
 
+#[cfg(not(windows))]
 pub(crate) fn freemem() -> u64 {
     // OsBinding.cpp
     unsafe extern "C" {
@@ -27,19 +29,24 @@ pub(crate) fn freemem() -> u64 {
     Bun__Os__getFreeMemory()
 }
 
+#[cfg(windows)]
+#[unsafe(export_name = "Bun__Os__getFreeMemory")]
+pub(crate) extern "C" fn freemem() -> u64 {
+    bun_sys::windows::system::physical_memory().map_or(0, |memory| memory.available)
+}
+
 mod _impl {
     use super::*;
+    use bun_core::env_var;
     #[cfg(not(windows))]
-    use bun_core::strings;
-    use bun_core::{env_var, fmt as bun_fmt};
+    use bun_core::{fmt as bun_fmt, strings};
     use bun_jsc::{StringJsc as _, SysErrorJsc as _, SystemError};
 
-    #[cfg(windows)]
-    use bun_sys::ReturnCodeExt as _;
     #[cfg(not(windows))]
     use bun_sys::c;
     #[cfg(windows)]
-    use bun_sys::windows::{self, libuv};
+    use bun_sys::windows;
+    #[cfg(not(windows))]
     use std::io::Write as _;
 
     // ─── local shims for upstream API gaps (Phase D) ──────────────────────────
@@ -69,15 +76,25 @@ mod _impl {
 
     // Neither `bun_core` nor `bun_sys` re-exports HOST_NAME_MAX yet; 256 is a
     // safe upper bound for the stack buffer on every platform.
+    #[cfg(not(windows))]
     const HOST_NAME_MAX: usize = 256;
 
     pub(crate) fn host_cpu_count() -> i32 {
-        bun_sysconf__SC_NPROCESSORS_ONLN().max(1)
+        #[cfg(not(windows))]
+        let count = bun_sysconf__SC_NPROCESSORS_ONLN();
+        #[cfg(windows)]
+        let count = windows::cpu::count() as i32;
+        count.max(1)
     }
 
     impl CPUTimes {
-        fn to_value(self, global_this: &JSGlobalObject) -> JSValue {
+        pub(crate) fn to_value(self, global_this: &JSGlobalObject) -> JSValue {
             let ret = JSValue::create_empty_object(global_this, 5);
+            self.put_fields(ret, global_this);
+            ret
+        }
+
+        pub(crate) fn put_fields(self, ret: JSValue, global_this: &JSGlobalObject) {
             ret.put(
                 global_this,
                 b"user",
@@ -103,7 +120,6 @@ mod _impl {
                 b"irq",
                 JSValue::js_number_from_uint64(self.irq),
             );
-            ret
         }
     }
 
@@ -148,8 +164,7 @@ mod _impl {
                         // hidepid mounts (common on Android) deny /proc/stat. lazyCpus in os.ts
                         // pre-creates hostCpuCount lazy proxies, so return that many stub
                         // entries (zeroed times / unknown model / speed 0) — matches Node.
-                        let count: u32 =
-                            u32::try_from(1i32.max(bun_sysconf__SC_NPROCESSORS_ONLN())).unwrap();
+                        let count: u32 = bun_sysconf__SC_NPROCESSORS_ONLN().max(1).unsigned_abs();
                         let stubs = JSValue::create_empty_array(global_this, count as usize)?;
                         let mut i: u32 = 0;
                         while i < count {
@@ -186,7 +201,7 @@ mod _impl {
                 // CPU lines are formatted as `cpu0 user nice sys idle iowait irq softirq`
                 let mut toks = strings::tokenize_any(line, b" \t");
                 let cpu_name = toks.next();
-                if cpu_name.is_none() || !cpu_name.unwrap().starts_with(b"cpu") {
+                if !cpu_name.is_some_and(|name| name.starts_with(b"cpu")) {
                     break; // done with CPUs
                 }
 
@@ -248,9 +263,8 @@ mod _impl {
                         return Err(OsError::Any);
                     }
                     has_model_name = false;
-                } else if line.starts_with(KEY_MODEL_NAME) {
+                } else if let Some(model_name) = line.strip_prefix(KEY_MODEL_NAME) {
                     // If this is the model name, extract it and store on the current cpu
-                    let model_name = &line[KEY_MODEL_NAME.len()..];
                     let cpu = values.get_index(global_this, cpu_index)?;
                     cpu.put(
                         global_this,
@@ -336,11 +350,9 @@ mod _impl {
         bun_sys::posix::sysctl_read_slice(c"kern.cp_times", &mut times_buf[..])
             .map_err(|_| OsError::Any)?;
 
-        let ticks: i64 = bun_sysconf__SC_CLK_TCK() as i64;
-        let mult: u64 = if ticks > 0 {
-            1000 / u64::try_from(ticks).expect("int cast")
-        } else {
-            1
+        let mult: u64 = match u64::try_from(bun_sysconf__SC_CLK_TCK()) {
+            Ok(ticks @ 1..) => 1000 / ticks,
+            _ => 1,
         };
 
         let values = JSValue::create_empty_array(global_this, ncpu as usize)?;
@@ -348,11 +360,11 @@ mod _impl {
         while i < ncpu {
             let off = i as usize * CPU_STATES;
             let times = CPUTimes {
-                user: u64::try_from(times_buf[off + 0].max(0)).expect("int cast") * mult,
-                nice: u64::try_from(times_buf[off + 1].max(0)).expect("int cast") * mult,
-                sys: u64::try_from(times_buf[off + 2].max(0)).expect("int cast") * mult,
-                irq: u64::try_from(times_buf[off + 3].max(0)).expect("int cast") * mult,
-                idle: u64::try_from(times_buf[off + 4].max(0)).expect("int cast") * mult,
+                user: times_buf[off + 0].max(0).unsigned_abs() * mult,
+                nice: times_buf[off + 1].max(0).unsigned_abs() * mult,
+                sys: times_buf[off + 2].max(0).unsigned_abs() * mult,
+                irq: times_buf[off + 3].max(0).unsigned_abs() * mult,
+                idle: times_buf[off + 4].max(0).unsigned_abs() * mult,
             };
             let cpu = JSValue::create_empty_object(global_this, 3);
             cpu.put(global_this, b"model", model);
@@ -470,59 +482,42 @@ mod _impl {
 
     #[cfg(windows)]
     fn cpus_impl_windows(global_this: &JSGlobalObject) -> Result<JSValue, OsError> {
-        let infos = libuv::List::<libuv::uv_cpu_info_t>::get().map_err(|_| OsError::Any)?;
-        let values = JSValue::create_empty_array(global_this, infos.len())?;
-        for (i, cpu_info) in infos.iter().enumerate() {
-            let times = CPUTimes {
-                user: cpu_info.cpu_times.user,
-                nice: cpu_info.cpu_times.nice,
-                sys: cpu_info.cpu_times.sys,
-                idle: cpu_info.cpu_times.idle,
-                irq: cpu_info.cpu_times.irq,
-            };
-
-            let cpu = JSValue::create_empty_object(global_this, 3);
-            // SAFETY: cpu_info.model is a NUL-terminated C string from libuv
-            let model = unsafe { bun_core::ffi::cstr(cpu_info.model) }.to_bytes();
-            cpu.put(
-                global_this,
-                b"model",
-                bun_string_jsc::create_utf8_for_js(global_this, model)?,
-            );
-            cpu.put(
-                global_this,
-                b"speed",
-                JSValue::js_number(cpu_info.speed as f64),
-            );
-            cpu.put(global_this, b"times", times.to_value(global_this));
-
-            values.put_index(global_this, u32::try_from(i).expect("int cast"), cpu)?;
-        }
-
-        Ok(values)
+        crate::node::os_windows::cpus(global_this)?.ok_or(OsError::Any)
     }
 
-    unsafe extern "C" {
-        safe fn get_process_priority(pid: i32) -> i32;
+    #[cfg(not(windows))]
+    fn get_process_priority_impl(pid: i32) -> Result<i32, bun_sys::E> {
+        unsafe extern "C" {
+            safe fn get_process_priority(pid: i32) -> i32;
+        }
+        match get_process_priority(pid) {
+            i32::MAX => Err(bun_sys::E::ESRCH),
+            priority => Ok(priority),
+        }
+    }
+
+    #[cfg(windows)]
+    fn get_process_priority_impl(pid: i32) -> Result<i32, bun_sys::E> {
+        windows::process_info::priority(pid as u32)
+    }
+
+    fn throw_priority_error(
+        global: &JSGlobalObject,
+        errno: bun_sys::E,
+        syscall: &'static str,
+    ) -> bun_jsc::JsError {
+        let err = bun_sys::Error::from_code(errno, bun_sys::Tag::uv_os_setpriority);
+        let mut sys_err: SystemError = err.to_system_error().into();
+        sys_err.syscall = BunString::static_(syscall);
+        // Node's message here is the bare libuv label, not "ESRCH: …, uv_os_setpriority".
+        sys_err.message =
+            BunString::static_(err.uv_code_label().map_or("unknown error", |(_, l)| l));
+        global.throw_value(sys_err.to_error_instance_with_info_object(global))
     }
 
     pub(crate) fn get_priority(cx: &mut JsScope<'_>, pid: i32) -> JsResult<i32> {
-        let global = cx.global();
-        let result = get_process_priority(pid);
-        if result == i32::MAX {
-            let err = SystemError {
-                message: BunString::static_("no such process"),
-                code: BunString::static_("ESRCH"),
-                #[cfg(not(windows))]
-                errno: -(bun_sys::posix::E::ESRCH as c_int),
-                #[cfg(windows)]
-                errno: libuv::UV_ESRCH,
-                syscall: BunString::static_("uv_os_getpriority"),
-                ..Default::default()
-            };
-            return Err(global.throw_value(err.to_error_instance_with_info_object(global)));
-        }
-        Ok(result)
+        get_process_priority_impl(pid)
+            .map_err(|errno| throw_priority_error(cx.global(), errno, "uv_os_getpriority"))
     }
 
     pub(crate) fn homedir(cx: &mut JsScope<'_>) -> JsResult<BunString> {
@@ -530,15 +525,12 @@ mod _impl {
         // In Node.js, this is a wrapper around uv_os_homedir.
         #[cfg(windows)]
         {
-            let mut out = bun_paths::path_buffer_pool::get();
-            let mut size: usize = out.len();
-            // SAFETY: valid buffer + size out-param
-            if let Some(err) = unsafe { libuv::uv_os_homedir(out.as_mut_ptr(), &mut size) }
-                .to_error(bun_sys::Tag::uv_os_homedir)
-            {
-                return Err(global.throw_value(err.to_js(global)));
-            }
-            return Ok(BunString::clone_utf8(&out[0..size]));
+            return match windows::home_directory() {
+                Ok(home) => Ok(BunString::clone_utf16(&home)),
+                Err(errno) => Err(global.throw_value(
+                    bun_sys::Error::from_code(errno, bun_sys::Tag::uv_os_homedir).to_js(global),
+                )),
+            };
         }
         #[cfg(not(windows))]
         {
@@ -550,81 +542,64 @@ mod _impl {
                 }
             }
 
-            // From libuv:
-            // > Calling sysconf(_SC_GETPW_R_SIZE_MAX) would get the suggested size, but it
-            // > is frequently 1024 or 4096, so we can just use that directly. The pwent
-            // > will not usually be large.
-            // Instead of always using an allocation, first try a stack allocation
-            // of 4096, then fallback to heap.
-            let mut stack_string_bytes = [0u8; 4096];
-            let mut heap_bytes: Vec<u8>;
-            let mut string_bytes: &mut [u8] = &mut stack_string_bytes[..];
-            let mut using_heap = false;
-
-            let mut pw: libc::passwd = bun_core::ffi::zeroed();
-            let mut result: *mut libc::passwd = core::ptr::null_mut();
-
-            let ret: c_int = loop {
-                // SAFETY: valid buffers and out-pointer
-                let ret = unsafe {
-                    libc::getpwuid_r(
-                        libc::geteuid(),
-                        &raw mut pw,
-                        string_bytes.as_mut_ptr().cast::<c_char>(),
-                        string_bytes.len(),
-                        &raw mut result,
-                    )
-                };
-
-                if ret == bun_sys::E::EINTR as c_int {
-                    continue;
-                }
-
-                // If the system call wants more memory, double it.
-                if ret == bun_sys::E::ERANGE as c_int {
-                    let len = string_bytes.len();
-                    heap_bytes = vec![0u8; len * 2];
-                    string_bytes = &mut heap_bytes[..];
-                    using_heap = true;
-                    continue;
-                }
-
-                break ret;
-            };
-            let _ = using_heap;
-
-            if ret != 0 {
-                return Err(global.throw_value(
-                    bun_sys::Error::from_code(
-                        // `ret` is a libc errno; a code outside the table is `EUNKNOWN`.
-                        bun_sys::E::from_raw(ret as u16),
-                        bun_sys::Tag::uv_os_homedir,
-                    )
-                    .to_js(global),
-                ));
-            }
-
-            if result.is_null() {
+            let found = find_passwd_entry(|entry| c_text(entry.pw_dir));
+            match found {
+                Ok(Some(home)) => Ok(home),
                 // bionic has no passwd entries for app uids; with HOME also unset
                 // (zygote/run-as), return a usable default rather than throwing.
                 #[cfg(target_os = "android")]
-                {
-                    return Ok(BunString::static_("/data/local/tmp"));
-                }
+                Ok(None) => Ok(BunString::static_("/data/local/tmp")),
                 // in uv__getpwuid_r, null result throws UV_ENOENT.
                 #[cfg(not(target_os = "android"))]
-                return Err(global.throw_value(
+                Ok(None) => Err(global.throw_value(
                     bun_sys::Error::from_code(bun_sys::E::ENOENT, bun_sys::Tag::uv_os_homedir)
                         .to_js(global),
-                ));
+                )),
+                Err(errno) => Err(global.throw_value(
+                    bun_sys::Error::from_code(errno, bun_sys::Tag::uv_os_homedir).to_js(global),
+                )),
             }
+        }
+    }
 
-            return Ok(if !pw.pw_dir.is_null() {
-                // SAFETY: pw_dir is a NUL-terminated C string from getpwuid_r
-                BunString::clone_utf8(unsafe { bun_core::ffi::cstr(pw.pw_dir) }.to_bytes())
-            } else {
-                BunString::EMPTY
-            });
+    /// The entry of the user that this process runs as. What it points to is gone once `read` returns.
+    #[cfg(not(windows))]
+    fn find_passwd_entry<R>(
+        read: impl FnOnce(&libc::passwd) -> R,
+    ) -> Result<Option<R>, bun_sys::E> {
+        // > Calling sysconf(_SC_GETPW_R_SIZE_MAX) would get the suggested size, but it
+        // > is frequently 1024 or 4096, so we can just use that directly. The pwent
+        // > will not usually be large. (libuv)
+        let mut texts = vec![0u8; 4096];
+        loop {
+            let mut entry: libc::passwd = bun_core::ffi::zeroed();
+            let mut found: *mut libc::passwd = core::ptr::null_mut();
+            // SAFETY: the buffer has the length that is passed, and the out-pointers are valid.
+            let result = unsafe {
+                libc::getpwuid_r(
+                    libc::geteuid(),
+                    &raw mut entry,
+                    texts.as_mut_ptr().cast::<c_char>(),
+                    texts.len(),
+                    &raw mut found,
+                )
+            };
+            match result {
+                0 => return Ok((!found.is_null()).then(|| read(&entry))),
+                libc::EINTR => {}
+                libc::ERANGE => texts = vec![0u8; texts.len() * 2],
+                // A code outside the table is `EUNKNOWN`.
+                errno => return Err(bun_sys::E::from_raw(errno as u16)),
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn c_text(text: *const c_char) -> BunString {
+        match text.is_null() {
+            true => BunString::EMPTY,
+            // SAFETY: the texts of a passwd entry end with NUL.
+            false => BunString::clone_utf8(unsafe { bun_core::ffi::cstr(text) }.to_bytes()),
         }
     }
 
@@ -703,10 +678,10 @@ mod _impl {
         result
     }
 
+    #[cfg(windows)]
+    pub(crate) use crate::node::os_windows::network_interfaces;
     #[cfg(unix)]
     pub(crate) use network_interfaces_posix as network_interfaces;
-    #[cfg(windows)]
-    pub(crate) use network_interfaces_windows as network_interfaces;
 
     #[cfg(unix)]
     pub(crate) fn network_interfaces_posix(cx: &mut JsScope<'_>) -> JsResult<JSValue> {
@@ -863,24 +838,13 @@ mod _impl {
                     None
                 };
 
-                if let Some(addr_data) = maybe_ll_addr {
-                    if addr_data.len() < 6 {
-                        let mac = b"00:00:00:00:00:00";
-                        interface.put(
-                            global_this,
-                            b"mac",
-                            bun_string_jsc::create_utf8_for_js(global_this, mac)?,
-                        );
-                    } else {
-                        let mac_buf = bun_fmt::mac_address_lower(
-                            addr_data[..6].try_into().expect("len>=6 checked above"),
-                        );
-                        interface.put(
-                            global_this,
-                            b"mac",
-                            bun_string_jsc::create_utf8_for_js(global_this, &mac_buf)?,
-                        );
-                    }
+                if let Some(&mac) = maybe_ll_addr.and_then(|addr| addr.first_chunk()) {
+                    let mac_buf = bun_fmt::mac_address_lower(mac);
+                    interface.put(
+                        global_this,
+                        b"mac",
+                        bun_string_jsc::create_utf8_for_js(global_this, &mac_buf)?,
+                    );
                 } else {
                     let mac = b"00:00:00:00:00:00";
                     interface.put(
@@ -920,137 +884,15 @@ mod _impl {
     }
 
     #[cfg(windows)]
-    pub(crate) fn network_interfaces_windows(cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let global_this = cx.global();
-        let iface_slice = libuv::List::<libuv::uv_interface_address_t>::get().map_err(|err| {
-            let sys_err = SystemError {
-                message: BunString::static_("uv_interface_addresses failed").into(),
-                code: BunString::static_("ERR_SYSTEM_ERROR").into(),
-                //.info = info,
-                errno: err,
-                syscall: BunString::static_("uv_interface_addresses").into(),
-                ..Default::default()
-            };
-            global_this.throw_value(sys_err.to_error_instance(global_this))
-        })?;
-
-        let ret = JSValue::create_empty_object(global_this, 8);
-
-        // 65 comes from: https://stackoverflow.com/questions/39443413/why-is-inet6-addrstrlen-defined-as-46-in-c
-        let mut ip_buf = [0u8; 65];
-
-        for iface in iface_slice.iter() {
-            let interface = JSValue::create_empty_object(global_this, 7);
-            let addr = bun_sys::net::Address::from_bytes(&iface.address);
-            let netmask = bun_sys::net::Address::from_bytes(&iface.netmask);
-
-            // address <string> The assigned IPv4 or IPv6 address
-            // cidr <string> The assigned IPv4 or IPv6 address with the routing prefix in CIDR notation. If the netmask is invalid, this property is set to null.
-            let mut cidr = JSValue::NULL;
-            {
-                // Compute the CIDR suffix; returns null if the netmask cannot
-                //  be converted to a CIDR suffix
-                let maybe_suffix = cidr_suffix(&netmask);
-
-                // Format the address and then, if valid, the CIDR suffix; both
-                //  the address and cidr values can be slices into this same buffer
-                // e.g. addr_str = "192.168.88.254", cidr_str = "192.168.88.254/24"
-                let addr_str = bun_fmt::format_ip(&addr, &mut ip_buf).expect("unreachable");
-                let addr_len = addr_str.len();
-                let start = addr_str.as_ptr() as usize - ip_buf.as_ptr() as usize;
-                if let Some(suffix) = maybe_suffix {
-                    //NOTE addr_str might not start at buf[0] due to slicing in formatIp
-                    // Start writing the suffix immediately after the address
-                    let suffix_len = {
-                        let mut cursor = &mut ip_buf[start + addr_len..];
-                        write!(cursor, "/{}", suffix).expect("unreachable");
-                        let remaining = cursor.len();
-                        (ip_buf.len() - (start + addr_len)) - remaining
-                    };
-                    // The full cidr value is the address + the suffix
-                    let cidr_str = &ip_buf[start..start + addr_len + suffix_len];
-                    cidr = bun_string_jsc::create_utf8_for_js(global_this, cidr_str)?;
-                }
-
-                interface.put(
-                    global_this,
-                    b"address",
-                    bun_string_jsc::create_utf8_for_js(
-                        global_this,
-                        &ip_buf[start..start + addr_len],
-                    )?,
-                );
-            }
-
-            // netmask
-            {
-                let str = bun_fmt::format_ip(&netmask, &mut ip_buf).expect("unreachable");
-                interface.put(
-                    global_this,
-                    b"netmask",
-                    bun_string_jsc::create_utf8_for_js(global_this, str)?,
-                );
-            }
-            // family
-            interface.put(
-                global_this,
-                b"family",
-                match addr.family() {
-                    bun_sys::posix::AF::INET => global_this.common_strings().ipv4(),
-                    bun_sys::posix::AF::INET6 => global_this.common_strings().ipv6(),
-                    _ => global_this.common_strings().unknown(),
-                },
-            );
-
-            // mac
-            {
-                let mac_buf = bun_fmt::mac_address_lower(iface.phys_addr);
-                interface.put(
-                    global_this,
-                    b"mac",
-                    bun_string_jsc::create_utf8_for_js(global_this, &mac_buf)?,
-                );
-            }
-
-            // internal
-            {
-                interface.put(
-                    global_this,
-                    b"internal",
-                    JSValue::from(iface.is_internal != 0),
-                );
-            }
-
-            // cidr. this is here to keep ordering consistent with the node implementation
-            interface.put(global_this, b"cidr", cidr);
-
-            // scopeid
-            if let Some(addr) = addr.as_in6() {
-                let scope_id = JSValue::js_number(addr.scope_id as f64);
-                interface.put(global_this, b"scopeid", scope_id);
-            }
-
-            // Does this entry already exist?
-            // SAFETY: iface.name is a NUL-terminated C string from libuv
-            let interface_name = unsafe { bun_core::ffi::cstr(iface.name) }.to_bytes();
-            // The OS picks the interface name, so it can be an array index like "0".
-            let key = bun_core::StringView::from_bytes(interface_name);
-            if let Some(array) = ret.get_own(global_this, &key)? {
-                // Add this interface entry to the existing array
-                let next_index: u32 =
-                    u32::try_from(array.get_length(global_this)?).expect("int cast");
-                array.put_index(global_this, next_index, interface)?;
-            } else {
-                // Add it as an array with this interface as an element
-                let array = JSValue::create_empty_array(global_this, 1)?;
-                array.put_index(global_this, 0, interface)?;
-                ret.put_may_be_index(global_this, &key, array)?;
-            }
-        }
-
-        Ok(ret)
+    pub(crate) fn release() -> BunString {
+        let version = windows::system::version();
+        BunString::create_format(format_args!(
+            "{}.{}.{}",
+            version.dwMajorVersion, version.dwMinorVersion, version.dwBuildNumber
+        ))
     }
 
+    #[cfg(not(windows))]
     pub(crate) fn release() -> BunString {
         let mut name_buffer = [0u8; HOST_NAME_MAX];
 
@@ -1069,24 +911,13 @@ mod _impl {
             }
             bun_core::slice_to_nul(&name_buffer)
         };
-        #[cfg(windows)]
-        let value: &[u8] = 'slice: {
-            let mut info: libuv::uv_utsname_s = bun_core::ffi::zeroed();
-            // SAFETY: valid out-pointer
-            let err = unsafe { libuv::uv_os_uname(&mut info) };
-            if err != 0 {
-                break 'slice b"unknown";
-            }
-            let value = bun_core::slice_to_nul(&info.release);
-            name_buffer[0..value.len()].copy_from_slice(value);
-            &name_buffer[0..value.len()]
-        };
 
         BunString::clone_utf8(value)
     }
 
+    #[cfg(not(windows))]
     unsafe extern "C" {
-        pub(crate) safe fn set_process_priority(pid: i32, priority: i32) -> i32;
+        safe fn set_process_priority(pid: i32, priority: i32) -> i32;
     }
 
     fn set_process_priority_impl(pid: i32, priority: i32) -> bun_sys::E {
@@ -1094,15 +925,12 @@ mod _impl {
             return bun_sys::E::ESRCH;
         }
 
-        let code: i32 = set_process_priority(pid, priority);
-        if code == 0 {
-            return bun_sys::E::SUCCESS;
-        }
-        // POSIX `setpriority` returns -1 and sets errno; Windows returns a libuv code.
         #[cfg(windows)]
-        return bun_sys::windows::translate_uv_error_to_e(code);
+        return windows::process_info::set_priority(pid as u32, priority)
+            .err()
+            .unwrap_or(bun_sys::E::SUCCESS);
         #[cfg(not(windows))]
-        return bun_sys::get_errno(code);
+        return bun_sys::get_errno(set_process_priority(pid, priority));
     }
 
     pub(crate) fn set_priority_of_current_process(
@@ -1118,12 +946,7 @@ mod _impl {
         if errno == bun_sys::E::SUCCESS {
             return Ok(());
         }
-        let err = bun_sys::Error::from_code(errno, bun_sys::Tag::uv_os_setpriority);
-        let mut sys_err: SystemError = err.to_system_error().into();
-        // Node's message here is the bare libuv label, not "ESRCH: …, uv_os_setpriority".
-        sys_err.message =
-            BunString::static_(err.uv_code_label().map_or("unknown error", |(_, l)| l));
-        Err(global.throw_value(sys_err.to_error_instance_with_info_object(global)))
+        Err(throw_priority_error(global, errno, "uv_os_setpriority"))
     }
 
     pub(crate) fn totalmem() -> u64 {
@@ -1153,26 +976,14 @@ mod _impl {
         }
         #[cfg(windows)]
         {
-            return libuv::uv_get_total_memory();
+            return windows::system::physical_memory().map_or(0, |memory| memory.total);
         }
     }
 
     pub(crate) fn uptime() -> Result<f64, Box<SystemError>> {
         #[cfg(windows)]
         {
-            let mut uptime_value: f64 = 0.0;
-            // SAFETY: valid out-pointer
-            let err = unsafe { libuv::uv_uptime(&mut uptime_value) };
-            if err != 0 {
-                return Err(Box::new(SystemError {
-                    message: BunString::static_("failed to get system uptime").into(),
-                    code: BunString::static_("ERR_SYSTEM_ERROR").into(),
-                    errno: err,
-                    syscall: BunString::static_("uv_uptime").into(),
-                    ..Default::default()
-                }));
-            }
-            return Ok(uptime_value);
+            return Ok(windows::system::GetTickCount64() as f64 / 1000.0);
         }
         #[cfg(any(target_os = "macos", target_os = "freebsd"))]
         {
@@ -1196,6 +1007,27 @@ mod _impl {
         options: &crate::generated_bindgen::node_os::UserInfoOptions<'_>,
     ) -> JsResult<JSValue> {
         let _ = options; // TODO:
+
+        // What the passwd file says, whatever HOME, USER and SHELL say. A container may run as a user that the file doesn't list.
+        #[cfg(not(windows))]
+        if let Ok(Some((username, home, shell, uid, gid))) = find_passwd_entry(|entry| {
+            (
+                c_text(entry.pw_name),
+                c_text(entry.pw_dir),
+                c_text(entry.pw_shell),
+                entry.pw_uid,
+                entry.pw_gid,
+            )
+        }) {
+            let global_this = cx.global();
+            let result = JSValue::create_empty_object(global_this, 5);
+            result.put(global_this, b"homedir", home.into_js(global_this)?);
+            result.put(global_this, b"username", username.into_js(global_this)?);
+            result.put(global_this, b"shell", shell.into_js(global_this)?);
+            result.put(global_this, b"uid", JSValue::js_number(uid as f64));
+            result.put(global_this, b"gid", JSValue::js_number(gid as f64));
+            return Ok(result);
+        }
 
         let home = homedir(cx)?;
         let global_this = cx.global();
@@ -1243,6 +1075,13 @@ mod _impl {
         Ok(result)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn version() -> JsResult<BunString> {
+        let name = windows::system::version().product_name();
+        Ok(BunString::clone_utf8(&name))
+    }
+
+    #[cfg(not(windows))]
     pub(crate) fn version() -> JsResult<BunString> {
         let mut name_buffer = [0u8; HOST_NAME_MAX];
 
@@ -1261,25 +1100,14 @@ mod _impl {
             name_buffer[..result.len()].copy_from_slice(result);
             &name_buffer[0..result.len()]
         };
-        #[cfg(windows)]
-        let slice: &[u8] = 'slice: {
-            let mut info: libuv::uv_utsname_s = bun_core::ffi::zeroed();
-            // SAFETY: valid out-pointer
-            let err = unsafe { libuv::uv_os_uname(&mut info) };
-            if err != 0 {
-                break 'slice b"unknown";
-            }
-            let s = bun_core::slice_to_nul(&info.version);
-            name_buffer[0..s.len()].copy_from_slice(s);
-            &name_buffer[0..s.len()]
-        };
 
         Ok(BunString::clone_utf8(slice))
     }
 } // mod _impl
 pub(crate) use _impl::*;
 
-fn cidr_suffix(netmask: &bun_sys::net::Address) -> Option<u8> {
+#[cfg(unix)]
+fn cidr_suffix(netmask: &bun_sys::net::Address) -> Option<u32> {
     match netmask.as_in4() {
         Some(mask) => netmask_to_cidr_suffix(mask.addr),
         None => netmask_to_cidr_suffix(u128::from_ne_bytes(netmask.as_in6()?.addr)),
@@ -1288,7 +1116,8 @@ fn cidr_suffix(netmask: &bun_sys::net::Address) -> Option<u8> {
 
 /// Given a netmask returns a CIDR suffix.  Returns null if the mask is not valid.
 /// `T` must be one of u32 (IPv4) or u128 (IPv6)
-fn netmask_to_cidr_suffix<T: NetmaskInt>(mask: T) -> Option<u8> {
+#[cfg(unix)]
+fn netmask_to_cidr_suffix<T: NetmaskInt>(mask: T) -> Option<u32> {
     let mask_bits = mask.swap_bytes();
 
     // Validity check: set bits should be left-contiguous
@@ -1297,16 +1126,18 @@ fn netmask_to_cidr_suffix<T: NetmaskInt>(mask: T) -> Option<u8> {
     if first_zero < T::BITS && first_zero < last_one {
         return None;
     }
-    Some(u8::try_from(first_zero).expect("int cast"))
+    Some(first_zero)
 }
 
 // Helper trait for netmask_to_cidr_suffix (u32 / u128)
+#[cfg(unix)]
 trait NetmaskInt: Copy + core::ops::Not<Output = Self> {
     const BITS: u32;
     fn swap_bytes(self) -> Self;
     fn leading_zeros(self) -> u32;
     fn trailing_zeros(self) -> u32;
 }
+#[cfg(unix)]
 impl NetmaskInt for u32 {
     const BITS: u32 = u32::BITS;
     fn swap_bytes(self) -> Self {
@@ -1319,6 +1150,7 @@ impl NetmaskInt for u32 {
         u32::trailing_zeros(self)
     }
 }
+#[cfg(unix)]
 impl NetmaskInt for u128 {
     const BITS: u32 = u128::BITS;
     fn swap_bytes(self) -> Self {

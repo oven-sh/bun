@@ -5,47 +5,45 @@
 //! path streams instead of buffering the whole file.
 //!
 //! The caller writes status + headers first, then hands off body streaming by
-//! calling `start()`. Exactly one of `on_complete` / `on_error` fires, exactly
+//! calling `start()`. Exactly one of complete / abort / error fires, exactly
 //! once; after it fires the caller must not touch `resp` body methods again.
 
 use core::cell::Cell;
-use core::ffi::c_void;
 
 use bun_io::Closer;
 use bun_io::pipe_reader::ReaderFlags;
 use bun_io::{BufferedReader, FileType, IoEvent, Owner, PollTag, ReadResult, ReadState};
-use bun_jsc::JsCell;
-use bun_ptr::RefPtr;
-use bun_sys::{self as sys, Fd, File, MaybeOwnedFile};
-use bun_uws::{AnyResponse, WriteResult};
+use bun_ptr::{CellExt as _, OptionCellExt as _, RefPtr};
+use bun_removable_features::removable_body_behind_value;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use bun_sys as sys;
+use bun_sys::{Fd, File, MaybeOwnedFile};
+use bun_uws::{AnyResponse, StoredResponse, WriteResult};
 
 use crate::server::jsc::VirtualMachine;
-use crate::server::{DirectoryRoute, FileRoute, PendingRequest};
+use crate::server::{AnyRequestContext, DirectoryRoute, FileRoute, PendingRequest};
 
 bun_output::declare_scope!(FileResponseStream, hidden);
 
 #[derive(bun_ptr::CellRefCounted)]
 pub(crate) struct FileResponseStream {
     ref_count: Cell<u32>,
-    resp: Cell<AnyResponse>,
+    /// Not used after the call that sets `RESPONSE_DONE` has returned. `on_aborted` is one such call.
+    resp: StoredResponse,
     event_loop: bun_io::EventLoopCtx,
     reader: BufferedReader,
     /// After `reader`, whose poll goes first.
     fd: StreamFd,
-    idle_timeout: Cell<u8>,
 
     /// Taken by whichever of complete / abort / error fires first.
     owner: Cell<Option<StreamOwner>>,
 
     mode: Cell<Mode>,
-    sendfile: JsCell<Sendfile>,
+    sendfile: Cell<Sendfile>,
 
     state: Cell<State>,
     /// For the uWS callbacks and the reader, until `finish()`.
-    self_ref: JsCell<Option<RefPtr<Self>>>,
-    /// A uv read in flight outlives `finish()`.
-    #[cfg(windows)]
-    read_ref: JsCell<Option<RefPtr<Self>>>,
+    self_ref: Cell<Option<RefPtr<Self>>>,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, strum::IntoStaticStr)]
@@ -55,6 +53,7 @@ pub enum Mode {
     Sendfile,
 }
 
+#[derive(Copy, Clone)]
 struct Sendfile {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     socket_fd: Fd,
@@ -87,12 +86,11 @@ bitflags::bitflags! {
     #[repr(transparent)]
     struct State: u8 {
         const RESPONSE_DONE = 1 << 0;
-        const ERRORED       = 1 << 1;
         const RESP_DETACHED = 1 << 2;
     }
 }
 
-/// The descriptor that a response is read from. Closed off this thread.
+/// The descriptor that a response is read from.
 pub(crate) struct StreamFd(MaybeOwnedFile);
 
 impl StreamFd {
@@ -114,26 +112,21 @@ impl From<File> for StreamFd {
 impl Drop for StreamFd {
     fn drop(&mut self) {
         if let MaybeOwnedFile::Owned(file) = core::mem::take(&mut self.0) {
-            #[cfg(windows)]
-            Closer::close(file, bun_sys::windows::libuv::Loop::get());
-            #[cfg(not(windows))]
-            Closer::close(file, ());
+            Closer::close(file);
         }
     }
 }
 
 pub(crate) struct StartOptions {
     pub fd: StreamFd,
-    pub resp: AnyResponse,
+    pub resp: StoredResponse,
     pub vm: bun_ptr::BackRef<VirtualMachine>,
     pub file_type: FileType,
-    pub pollable: bool,
     /// Byte offset into the file to begin reading from.
     pub offset: u64,
     /// Maximum bytes to send; `None` reads to EOF. For regular files this
     /// should be `stat.size - offset` (after Range/slice clamping).
     pub length: Option<u64>,
-    pub idle_timeout: u8,
     pub owner: StreamOwner,
 }
 
@@ -143,70 +136,64 @@ pub(crate) enum StreamOwner {
     /// A reload can remove the route from the route table meanwhile.
     FileRoute(PendingRequest<RefPtr<FileRoute>>),
     DirectoryRoute(PendingRequest<RefPtr<DirectoryRoute>>),
-    Ctx {
-        ctx: *mut c_void,
-        on_complete: fn(*mut c_void, AnyResponse),
-        /// Fires instead of `on_complete` when the client disconnects
-        /// mid-stream. If `None`, abort is reported via `on_complete`.
-        on_abort: Option<fn(*mut c_void, AnyResponse)>,
-        on_error: fn(*mut c_void, AnyResponse, sys::Error),
-    },
+    RequestContext(AnyRequestContext),
 }
 
-enum StreamEnd {
+#[derive(Clone, Copy)]
+enum StreamEnd<'a> {
     Complete,
-    Abort,
-    Error(sys::Error),
+    Abort(AnyResponse<'a>),
+    /// `force_close()` already ran.
+    Error,
 }
 
 impl StreamOwner {
-    fn deliver(self, resp: AnyResponse, end: StreamEnd) {
+    fn deliver(self, end: StreamEnd) {
         match self {
             StreamOwner::FileRoute(route) => drop(route),
             StreamOwner::DirectoryRoute(route) => drop(route),
-            StreamOwner::Ctx {
-                ctx,
-                on_complete,
-                on_abort,
-                on_error,
-            } => match end {
-                StreamEnd::Complete => on_complete(ctx, resp),
-                StreamEnd::Abort => on_abort.unwrap_or(on_complete)(ctx, resp),
-                StreamEnd::Error(err) => on_error(ctx, resp, err),
-            },
+            StreamOwner::RequestContext(ctx) => removable_body_behind_value!(Serve, {
+                match end {
+                    StreamEnd::Complete | StreamEnd::Error => ctx.on_file_stream_complete(),
+                    StreamEnd::Abort(resp) => ctx.on_abort(resp),
+                }
+            }),
         }
     }
 }
 
 impl FileResponseStream {
     pub(crate) fn start(opts: StartOptions) {
-        let use_sendfile = can_sendfile(opts.resp, opts.file_type, opts.length);
+        let sendfile_length = opts
+            .length
+            .filter(|&length| can_sendfile(opts.resp.get(), opts.file_type, length));
 
         let owned = RefPtr::new(FileResponseStream {
             ref_count: Cell::new(1),
-            resp: Cell::new(opts.resp),
+            resp: opts.resp,
             event_loop: opts.vm.loop_ctx(),
             fd: opts.fd,
-            idle_timeout: Cell::new(opts.idle_timeout),
             owner: Cell::new(Some(opts.owner)),
-            mode: Cell::new(if use_sendfile {
+            mode: Cell::new(if sendfile_length.is_some() {
                 Mode::Sendfile
             } else {
                 Mode::Reader
             }),
             reader: BufferedReader::init(),
-            sendfile: JsCell::new(Sendfile::default()),
+            sendfile: Cell::new(Sendfile::default()),
             state: Cell::new(State::default()),
-            self_ref: JsCell::new(None),
-            #[cfg(windows)]
-            read_ref: JsCell::new(None),
+            self_ref: Cell::new(None),
         });
         owned.self_ref.set(Some(owned.clone()));
         let this = owned.as_ptr();
         let this_ref: &Self = &owned;
 
         let resp = this_ref.resp.get();
-        resp.timeout(opts.idle_timeout);
+        // Arm without storing a value: `server.timeout()` may have set one, and sendfile(2) makes no uWS write that would arm it.
+        resp.reset_timeout();
+        if opts.length.is_some() {
+            resp.mark_fixed_length_file_body();
+        }
         resp.on_aborted(
             |p: *mut FileResponseStream, r| {
                 // SAFETY: uWS hands back the userdata pointer set below; the
@@ -226,12 +213,12 @@ impl FileResponseStream {
             opts.length
         );
 
-        if use_sendfile {
+        if let Some(remain) = sendfile_length {
             this_ref.sendfile.set(Sendfile {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
-                socket_fd: opts.resp.get_native_handle(),
+                socket_fd: resp.get_native_handle(),
                 offset: opts.offset,
-                remain: opts.length.expect("can_sendfile gates None"),
+                remain,
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 has_set_on_writable: false,
             });
@@ -240,42 +227,56 @@ impl FileResponseStream {
             return;
         }
 
-        // BufferedReader path
-        let reader = &this_ref.reader;
+        // The caller's fd can be at any position, so read its file at `offset` even when that's 0.
+        let positional =
+            opts.offset > 0 || (!this_ref.fd.0.is_owned() && opts.file_type == FileType::File);
+        this_ref.start_reader(
+            opts.file_type,
+            positional.then_some(opts.offset),
+            opts.length,
+        );
+    }
+
+    /// Reads with `pread` from `offset`, or with `read` from the fd's position if `None`.
+    fn start_reader(&self, file_type: FileType, offset: Option<u64>, length: Option<u64>) {
+        let Some(this) = self.root_ptr() else {
+            return;
+        };
+        let reader = &self.reader;
+        let pollable = file_type != FileType::File;
         reader.update_flags(|f| {
-            f.set(ReaderFlags::POLLABLE, opts.pollable);
-            f.set(ReaderFlags::NONBLOCKING, opts.file_type != FileType::File);
-            #[cfg(unix)]
-            f.set(ReaderFlags::SOCKET, opts.file_type == FileType::Socket);
+            f.set(ReaderFlags::POLLABLE | ReaderFlags::NONBLOCKING, pollable);
+            f.set(ReaderFlags::SOCKET, file_type == FileType::Socket);
         });
         // The reader reports the end of the body as EOF, so `on_read_chunk` ends the response there like at a real EOF.
-        reader.set_limit(opts.length.map(|len| len as usize));
+        reader.set_limit(length.map(|len| len as usize));
         let owner = Owner::new(PollTag::FileResponseStream, this.cast());
         // SAFETY: `owner` points to the heap allocation that holds this reader.
         unsafe { reader.set_owner(owner) };
 
-        let event_loop = this_ref.event_loop;
-        let fd = MaybeOwnedFile::Borrowed(this_ref.fd.get());
-        let start_result = if opts.offset > 0 {
-            reader.start_file_offset(event_loop, fd, opts.pollable, opts.offset as usize)
-        } else {
-            reader.start(event_loop, fd, opts.pollable)
+        let event_loop = self.event_loop;
+        let fd = MaybeOwnedFile::Borrowed(self.fd.get());
+        let start_result = match offset {
+            Some(offset) => reader.start_file_offset(event_loop, fd, pollable, offset as usize),
+            None => reader.start(event_loop, fd, pollable),
         };
         match start_result {
-            Ok(result) => this_ref.on_read_result(result),
-            Err(err) => return this_ref.fail_with(err),
+            Ok(result) => self.on_read_result(&result),
+            Err(_) => return self.fail(),
         }
 
         reader.update_ref(true);
 
-        #[cfg(windows)]
-        this_ref.hold_read_ref();
-        this_ref.read(None);
+        self.read(None);
+    }
+
+    /// Has the allocation's provenance, unlike `self`: a callback may free through it. `None` after `finish()`.
+    fn root_ptr(&self) -> Option<*mut Self> {
+        self.self_ref.read(|this| this.as_ref().map(RefPtr::as_ptr))
     }
 
     fn arm_on_writable(&self) {
-        // Not a pointer made from `self`: the callback's guard may free through it.
-        let Some(this) = self.self_ref.get() else {
+        let Some(this) = self.root_ptr() else {
             return;
         };
         self.resp.get().on_writable(
@@ -287,7 +288,7 @@ impl FileResponseStream {
                     (*p).on_writable(off, r)
                 }
             },
-            this.as_ptr(),
+            this,
         );
     }
 
@@ -296,9 +297,9 @@ impl FileResponseStream {
         self.state.set(self.state.get() | flags);
     }
 
-    fn deliver(&self, resp: AnyResponse, end: StreamEnd) {
+    fn deliver(&self, end: StreamEnd) {
         if let Some(owner) = self.owner.take() {
-            owner.deliver(resp, end);
+            owner.deliver(end);
         }
     }
 
@@ -310,7 +311,7 @@ impl FileResponseStream {
             .read_chunks(self.event_loop, event, |chunk, state| {
                 self.on_read_chunk(&chunk, state)
             });
-        self.on_read_result(result);
+        self.on_read_result(&result);
     }
 
     fn on_read_chunk(&self, chunk: &[u8], state: ReadState) -> bool {
@@ -319,21 +320,17 @@ impl FileResponseStream {
         }
 
         let resp = self.resp.get();
-        resp.timeout(self.idle_timeout.get());
 
         if state == ReadState::Eof {
             self.insert_state(State::RESPONSE_DONE);
             self.detach_resp();
-            resp.end(chunk, resp.should_close_connection());
-            self.deliver(resp, StreamEnd::Complete);
+            resp.end(chunk, self.should_close_connection());
+            self.deliver(StreamEnd::Complete);
             return false;
         }
 
         match resp.write(chunk) {
             WriteResult::Backpressure(_) => {
-                // `on_writable` takes it again.
-                #[cfg(windows)]
-                let _read_ref = self.read_ref.take();
                 self.arm_on_writable();
                 self.reader.pause();
                 false
@@ -342,20 +339,11 @@ impl FileResponseStream {
         }
     }
 
-    fn on_read_result(&self, result: ReadResult) {
+    fn on_read_result(&self, result: &ReadResult) {
         match result {
-            ReadResult::Pending => return,
+            ReadResult::Pending => {}
             ReadResult::Done => self.finish(),
-            ReadResult::Err(err) => self.fail_with(err),
-        }
-        #[cfg(windows)]
-        self.read_ref.set(None);
-    }
-
-    #[cfg(windows)]
-    fn hold_read_ref(&self) {
-        if self.read_ref.get().is_none() {
-            self.read_ref.set(self.self_ref.get().clone());
+            ReadResult::Err(_) => self.fail(),
         }
     }
 
@@ -370,11 +358,8 @@ impl FileResponseStream {
             self.finish();
             return true;
         }
-        self.resp.get().timeout(self.idle_timeout.get());
-        #[cfg(windows)]
-        self.hold_read_ref();
         // A paused POSIX reader ignores `read()`.
-        self.on_read_result(self.reader.unpause());
+        self.on_read_result(&self.reader.unpause());
         self.read(None);
         true
     }
@@ -411,27 +396,25 @@ impl FileResponseStream {
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
         loop {
-            let (errno, sent, remain) = self.sendfile.with_mut(|sf| {
-                let adjusted = sf.remain.min(i32::MAX as u64);
-                let mut off: i64 = i64::try_from(sf.offset).expect("int cast");
-                let rc = sys::linux::sendfile(
-                    sf.socket_fd.native(),
-                    self.fd.get().native(),
-                    Some(&mut off),
-                    adjusted as usize,
-                );
-                let errno = sys::get_errno(rc);
-                let sent: u64 =
-                    u64::try_from((off - i64::try_from(sf.offset).expect("int cast")).max(0))
-                        .unwrap();
-                sf.offset = u64::try_from(off).expect("int cast");
-                sf.remain = sf.remain.saturating_sub(sent);
-                (errno, sent, sf.remain)
-            });
+            let mut sf = self.sendfile.get();
+            let adjusted = sf.remain.min(i32::MAX as u64);
+            let start: i64 = i64::try_from(sf.offset).expect("int cast");
+            let mut off = start;
+            let rc = sys::linux::sendfile(
+                sf.socket_fd.native(),
+                self.fd.get().native(),
+                Some(&mut off),
+                adjusted as usize,
+            );
+            let errno = sys::get_errno(rc);
+            let sent: u64 = (off - start).max(0).unsigned_abs();
+            sf.offset = u64::try_from(off).expect("int cast");
+            sf.remain = sf.remain.saturating_sub(sent);
+            self.sendfile.set(sf);
 
             match errno {
                 sys::E::SUCCESS => {
-                    if remain == 0 || sent == 0 {
+                    if sf.remain == 0 || sent == 0 {
                         self.end_sendfile();
                         return false;
                     }
@@ -439,10 +422,14 @@ impl FileResponseStream {
                 }
                 sys::E::EINTR => continue,
                 sys::E::EAGAIN => return self.arm_sendfile_writable(),
+                // The kernel, a seccomp filter or the file's filesystem doesn't allow sendfile(2).
+                sys::E::EINVAL | sys::E::ENOSYS | sys::E::ENOTSUP | sys::E::EPERM => {
+                    self.mode.set(Mode::Reader);
+                    self.start_reader(FileType::File, Some(sf.offset), Some(sf.remain));
+                    return true;
+                }
                 _ => {
-                    self.fail_with(
-                        sys::Error::from_code(errno, sys::Tag::sendfile).with_fd(self.fd.get()),
-                    );
+                    self.fail();
                     return false;
                 }
             }
@@ -457,10 +444,13 @@ impl FileResponseStream {
     fn arm_sendfile_writable(&self) -> bool {
         bun_output::scoped_log!(FileResponseStream, "armSendfileWritable");
         if !self.sendfile.get().has_set_on_writable {
-            self.sendfile.with_mut(|sf| sf.has_set_on_writable = true);
+            self.sendfile.update(|sf| Sendfile {
+                has_set_on_writable: true,
+                ..sf
+            });
             self.arm_on_writable();
         }
-        self.resp.get().mark_needs_more();
+        self.resp.get().request_writable();
         true
     }
 
@@ -473,24 +463,23 @@ impl FileResponseStream {
         self.insert_state(State::RESPONSE_DONE);
         self.detach_resp();
         let resp = self.resp.get();
-        resp.end_send_file(self.sendfile.get().offset, resp.should_close_connection());
-        self.deliver(resp, StreamEnd::Complete);
+        resp.end_send_file(self.sendfile.get().offset, self.should_close_connection());
+        self.deliver(StreamEnd::Complete);
         // `end_send_file` bypasses every shouldCloseConnection() gate: it does
         // not go through internalEnd, and the onWritable gate is skipped
         // because this frame returns `false` to it. Run the gate here — after
-        // `on_complete`, which must see a live socket — so Connection: close
+        // `deliver`, because the owner must see a live socket — so Connection: close
         // and the graceful-stop close-when-idle mark actually close.
         //
         // `resp` is still valid here: usockets never frees a socket
         // synchronously — us_socket_close only links it onto the loop's
         // closed list, freed by us_internal_free_closed_sockets at the end of
         // the loop iteration — so the allocation outlives this frame no
-        // matter what `on_complete` did (the same invariant that makes
-        // passing `resp` to `on_complete` after the end sound). It is still
+        // matter what `deliver` did. It is still
         // *this* HTTP socket: an upgrade (us_socket_adopt) is only reachable
         // from a live in-flight request, and this one just completed. And if
         // anything in the frame closed it, the shim's leading
-        // us_socket_is_closed check returns before touching the destructed
+        // us_socket_is_closed check returns before touching the
         // ext. Only `finish()` runs after this, and it never touches `resp`.
         resp.close_if_done_and_marked();
         self.finish();
@@ -504,20 +493,27 @@ impl FileResponseStream {
             self.insert_state(State::RESPONSE_DONE);
             self.detach_resp();
             // An `abort` listener may close the fd, and epoll cannot remove a closed fd.
-            #[cfg(unix)]
             self.reader.release_handle();
-            self.deliver(self.resp.get(), StreamEnd::Abort);
+            self.deliver(StreamEnd::Abort(self.resp.get()));
         }
         self.finish();
     }
 
-    fn fail_with(&self, err: sys::Error) {
+    /// A file that ran out before `StartOptions::length` leaves the client waiting for the rest of its Content-Length, so close.
+    fn should_close_connection(&self) -> bool {
+        let ended_short = match self.mode.get() {
+            Mode::Reader => self.reader.is_below_limit(),
+            Mode::Sendfile => self.sendfile.get().remain > 0,
+        };
+        ended_short || self.resp.get().should_close_connection()
+    }
+
+    fn fail(&self) {
         if !self.state.get().contains(State::RESPONSE_DONE) {
-            self.insert_state(State::RESPONSE_DONE | State::ERRORED);
+            self.insert_state(State::RESPONSE_DONE);
             self.detach_resp();
-            let resp = self.resp.get();
-            resp.force_close();
-            self.deliver(resp, StreamEnd::Error(err));
+            self.resp.get().force_close();
+            self.deliver(StreamEnd::Error);
         }
         self.finish();
     }
@@ -538,7 +534,7 @@ impl FileResponseStream {
         bun_output::scoped_log!(
             FileResponseStream,
             "finish (already={})",
-            self.self_ref.get().is_none()
+            self.self_ref.is_none()
         );
         // Never the last ref: every entry point that can reach here holds its own.
         let Some(_self_ref) = self.self_ref.take() else {
@@ -551,13 +547,13 @@ impl FileResponseStream {
             let resp = self.resp.get();
             // `end` writes a chunked body's final chunk, or `Content-Length: 0` if no
             // length was declared, and runs the uWS close check.
-            resp.end(b"", resp.should_close_connection());
-            self.deliver(resp, StreamEnd::Complete);
+            resp.end(b"", self.should_close_connection());
+            self.deliver(StreamEnd::Complete);
         }
     }
 }
 
-fn can_sendfile(resp: AnyResponse, file_type: FileType, length: Option<u64>) -> bool {
+fn can_sendfile(resp: AnyResponse, file_type: FileType, length: u64) -> bool {
     // Matches the cfg on `on_sendfile`. macOS is excluded: XNU's sendfile can
     // sleep uninterruptibly under mbuf pressure, leaving the process unkillable;
     // the BufferedReader path stays non-blocking.
@@ -576,8 +572,7 @@ fn can_sendfile(resp: AnyResponse, file_type: FileType, length: Option<u64>) -> 
         if file_type != FileType::File {
             return false;
         }
-        let Some(len) = length else { return false };
         // Below ~1MB the syscall + dual-readiness overhead doesn't pay off.
-        len >= (1 << 20)
+        length >= (1 << 20)
     }
 }

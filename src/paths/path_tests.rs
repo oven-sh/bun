@@ -18,6 +18,7 @@ mod ffi_stubs {
     use bun_core::strings;
     use bun_simdutf_sys::simdutf::{SIMDUTFResult, Status};
 
+    const TOO_SHORT: Status = Status(2);
     const SURROGATE: Status = Status(6);
 
     unsafe fn slice_from_raw<'a, T>(units: *const T, len: usize) -> &'a [T] {
@@ -220,7 +221,7 @@ mod ffi_stubs {
                 )
             } else {
                 return SIMDUTFResult {
-                    status: Status::TOO_SHORT,
+                    status: TOO_SHORT,
                     count: i,
                 };
             };

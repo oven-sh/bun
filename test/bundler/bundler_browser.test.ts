@@ -271,13 +271,12 @@ describe("bundler", () => {
     },
   });
   itBundled("browser/NodePolyfillExternal", {
-    todo: true,
     skipOnEsbuild: true,
     files: {
       "/entry.js": NodePolyfills.options.files["/entry.js"],
     },
     target: "browser",
-    external: Object.keys(nodePolyfillList),
+    external: Object.keys(nodePolyfillList).map(x => "node:" + x),
     onAfterBundle(api) {
       const file = api.readFile("/out.js");
       const imports = new Bun.Transpiler().scanImports(file);
@@ -496,7 +495,7 @@ describe("bundler", () => {
     entryPointsRaw: ["./entry.js"],
     target: "browser",
     bundleErrors: {
-      "<bun>": ['"./entry.js" is disabled due to "browser" field in package.json (entry point)'],
+      "<bun>": ['Cannot use "./entry.js" as an entry point: the "browser" field in package.json disables it'],
     },
   });
   itBundled("browser/EntryPointDisabledByBrowserFieldNextToLiveEntryPoint", {
@@ -506,7 +505,7 @@ describe("bundler", () => {
     entryPointsRaw: ["./entry.js", "./other.js"],
     target: "browser",
     bundleErrors: {
-      "<bun>": ['"./entry.js" is disabled due to "browser" field in package.json (entry point)'],
+      "<bun>": ['Cannot use "./entry.js" as an entry point: the "browser" field in package.json disables it'],
     },
   });
   itBundled("browser/EntryPointDisabledByBrowserFieldOnlyAppliesToBrowserTarget", {
@@ -536,7 +535,7 @@ describe("bundler", () => {
     entryPointsRaw: ["pkg"],
     target: "browser",
     bundleErrors: {
-      "<bun>": ['"pkg" is disabled due to "browser" field in package.json (entry point)'],
+      "<bun>": ['Cannot use "pkg" as an entry point: the "browser" field in package.json disables it'],
     },
   });
   for (const [name, entryPoints, plugins] of [
@@ -546,7 +545,7 @@ describe("bundler", () => {
   ] as const) {
     itBundled("browser/ModuleFieldDisabledByBrowserFieldHasRelativePathComment" + name, {
       files: {
-        "/entry.js": `import { value } from "./pkg"; console.log(value);`,
+        "/entry.js": `import * as pkg from "./pkg"; console.log(pkg);`,
         "/pkg/package.json": JSON.stringify({
           main: "./main.js",
           module: "./module.js",
@@ -559,7 +558,9 @@ describe("bundler", () => {
       plugins,
       target: "browser",
       onAfterBundle(api) {
-        expect(api.readFile("out.js")).toMatch(/^\/\/ pkg\/\w+\.js$/m);
+        expect(api.readFile("out.js")).toContain(
+          name === "EntryPoint" ? "// pkg/main.js\n" : "// (disabled):pkg/module.js\n",
+        );
       },
     });
   }

@@ -17,12 +17,13 @@ fixtures = []
 workspace = true
 
 [dependencies]
+bun_sort.workspace = true
 bun_ast = { path = "../ast" }
 bun_alloc.workspace = true
 bun_core.workspace = true
 bun_collections.workspace = true
 bun_removable_features.workspace = true
 bun_threading.workspace = true
-rustc-hash = "2"
+rustc-hash.workspace = true
 enumset.workspace = true
 smallvec.workspace = true

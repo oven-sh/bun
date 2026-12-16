@@ -4,6 +4,8 @@ import * as table from "../../codegen/builtins/lib.ts";
 export default b.module({ rustPath: "crate::timer::timer::internal_bindings" });
 
 export const timerClockMs = b.fn({ returns: b.f64 });
+/** `timerClockMs()` if `timer` still waits and its `_idleTimeout` is `idleTimeout`, -1 if not. */
+export const timerClockMsIfArmed = b.fn({ args: { timer: b.any, idleTimeout: b.f64 }, returns: b.f64 });
 export const monotonicNowMs = b.fn({ returns: b.f64 });
 export const setNextTimerId = b.fn({ args: { id: b.u64.optional }, length: 1, capability: "heap", throws: true });
 

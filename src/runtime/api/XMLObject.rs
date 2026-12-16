@@ -79,8 +79,7 @@ pub(crate) fn parse<'a>(
         if matches!(result, Err(bun_parsers::Error::NeedsWiderEncoding)) {
             // A character reference the Latin-1 result cannot hold: once
             // more, over the same text as UTF-8.
-            utf8 = strings::allocate_latin1_into_utf8(&source.contents)
-                .map_err(|_| JsError::OutOfMemory)?;
+            utf8 = strings::allocate_latin1_into_utf8(&source.contents);
             utf8_source = bun_ast::Source::init_path_string(b"input.xml", &utf8[..]);
             *log = bun_ast::Log::init();
             let options = xml::Options {
@@ -98,7 +97,7 @@ pub(crate) fn parse<'a>(
                 return Err(JsError::OutOfMemory);
             }
             Err(_) => {
-                if let Some(first_msg) = log.msgs.first() {
+                if let Some(first_msg) = log.msgs.get_mut().first() {
                     return Err(global.throw_value(global.create_syntax_error_instance(
                         format_args!("XML Parse error: {}", bstr::BStr::new(&first_msg.data.text),),
                     )));
@@ -216,11 +215,13 @@ enum Space {
 }
 
 impl Space {
-    /// Same interpretation as `JSON.stringify`'s `space`.
+    /// How many code units of a string `space` are written per level.
+    const MAX_STR_LEN: usize = 10;
+
+    /// `JSON.stringify`'s `space`, except that a string must be XML whitespace.
     fn init(global: &JSGlobalObject, space_value: JSValue) -> JsResult<Space> {
         let space = space_value.unwrap_boxed_primitive(global)?;
-        if space.is_number() {
-            let n = space.as_number();
+        if let Some(n) = space.get_number() {
             if n.is_nan() || n < 1.0 {
                 return Ok(Space::Minified);
             }
@@ -230,6 +231,12 @@ impl Space {
             let str = space.to_bun_string(global)?;
             if str.length() == 0 {
                 return Ok(Space::Minified);
+            }
+            let written = str.trunc(Self::MAX_STR_LEN);
+            if !(0..written.length()).all(|i| xml::is_whitespace(u32::from(written.char_at(i)))) {
+                return Err(global.throw(format_args!(
+                    "XML.stringify: a 'space' string can only contain XML whitespace (space, tab, newline, carriage return)"
+                )));
             }
             return Ok(Space::Str(str));
         }
@@ -262,7 +269,7 @@ struct Stringifier {
 }
 
 fn iter_options() -> jsc::JSPropertyIteratorOptions {
-    jsc::JSPropertyIteratorOptions::new(false, true)
+    jsc::JSPropertyIteratorOptions::with_values()
 }
 
 /// Values `stringify` leaves out entirely, as `JSON.stringify` does.
@@ -272,12 +279,7 @@ fn skipped(value: JSValue) -> bool {
 
 impl Stringifier {
     fn mark_visiting(&mut self, global: &JSGlobalObject, value: JSValue) -> StringifyResult<()> {
-        let was_present = self
-            .visiting
-            .get_or_put(value)
-            .map_err(|_| StringifyError::Js(JsError::OutOfMemory))?
-            .found_existing;
-        if was_present {
+        if self.visiting.insert(value, ()).is_some() {
             return Err(global
                 .throw(format_args!("Converting circular structure to XML"))
                 .into());
@@ -870,7 +872,7 @@ impl Stringifier {
         self.builder.append_lchar(b' ');
         self.builder.append_string(name);
         self.builder.append_latin1(b"=\"");
-        self.append_escaped(global, value, true)?;
+        self.append_escaped(global, value, Escape::Attribute)?;
         self.builder.append_lchar(b'"');
         Ok(())
     }
@@ -878,14 +880,14 @@ impl Stringifier {
     /// Character data with `& < >` and CR escaped (`>` for the `]]>` rule,
     /// CR because a literal one would be normalized to LF when parsed).
     fn append_text(&mut self, global: &JSGlobalObject, text: &BunString) -> StringifyResult<()> {
-        self.append_escaped(global, text, false)
+        self.append_escaped(global, text, Escape::Text)
     }
 
     fn append_escaped(
         &mut self,
         global: &JSGlobalObject,
         text: &BunString,
-        attribute: bool,
+        escape: Escape,
     ) -> StringifyResult<()> {
         let len = text.length();
         let mut i = 0;
@@ -896,9 +898,9 @@ impl Stringifier {
                 0x26 => self.builder.append_latin1(b"&amp;"),
                 0x3C => self.builder.append_latin1(b"&lt;"),
                 0x3E => self.builder.append_latin1(b"&gt;"),
-                0x22 if attribute => self.builder.append_latin1(b"&quot;"),
-                0x09 if attribute => self.builder.append_latin1(b"&#x9;"),
-                0x0A if attribute => self.builder.append_latin1(b"&#xA;"),
+                0x22 if escape == Escape::Attribute => self.builder.append_latin1(b"&quot;"),
+                0x09 if escape == Escape::Attribute => self.builder.append_latin1(b"&#x9;"),
+                0x0A if escape == Escape::Attribute => self.builder.append_latin1(b"&#xA;"),
                 0x0D => self.builder.append_latin1(b"&#xD;"),
                 _ if !xml::is_xml_char(cp) => {
                     return Err(global
@@ -929,13 +931,19 @@ impl Stringifier {
             }
             Space::Str(s) => {
                 self.builder.append_lchar(b'\n');
-                let clamped = s.trunc(10);
+                let clamped = s.trunc(Space::MAX_STR_LEN);
                 for _ in 0..self.indent {
                     self.builder.append_string(&clamped);
                 }
             }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Escape {
+    Attribute,
+    Text,
 }
 
 /// The code point starting at UTF-16 index `i` and how many code units it

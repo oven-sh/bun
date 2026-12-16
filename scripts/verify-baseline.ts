@@ -239,6 +239,10 @@ if (values["skip-emulation"]) {
   const simdTestPath = join(repoRoot, "test", "js", "bun", "jsc-stress", "fixtures", "simd-baseline.test.ts");
   // Under SDE code is slow the first time it runs: the first test to use a codec took 3 to 6 s. The default is 5 s.
   await runTest("SIMD baseline tests", ["test", "--timeout=15000", simdTestPath], { live: true });
+  if (!isWindows) {
+    const fuzzed = join(repoRoot, "test", "js", "node", "zlib", "fuzzed");
+    await runTest("Compression", ["test", "--timeout=30000", fuzzed], { live: true });
+  }
 
   const aotDir = mkdtempSync(join(tmpdir(), "verify-baseline-aot-"));
   const aotProgram = join(aotDir, "baseline-cpu.ts");

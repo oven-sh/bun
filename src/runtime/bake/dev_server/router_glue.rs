@@ -118,7 +118,7 @@ impl router::InsertionHandler for Graphs {
         self.route_lookup.put(
             index,
             RouteIndexAndRecurseFlag::new(associated_route, file_kind == router::FileKind::Layout),
-        )?;
+        );
         Ok(to_opaque_file_id::<{ bake::Side::Server }>(index))
     }
 

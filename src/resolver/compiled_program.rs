@@ -1,3 +1,4 @@
+use bun_sort::SharedSort;
 use core::cell::RefCell;
 use core::cmp::Ordering;
 use std::sync::OnceLock;
@@ -49,6 +50,13 @@ pub struct CompiledFurtherPackageName {
     pub hides_other_paths: bool,
 }
 
+/// The option of the tsconfig.json that an alias comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AliasKind {
+    Paths,
+    BaseUrl,
+}
+
 /// One target of a key of "paths" in a tsconfig.json, or its "baseUrl".
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct CompiledPathAlias {
@@ -58,7 +66,7 @@ pub struct CompiledPathAlias {
     pub key: &'static [u8],
     /// A path relative to `folder`, with a `*` where the text that the key's `*` matched goes.
     pub target: &'static [u8],
-    pub is_base_url: bool,
+    pub kind: AliasKind,
 }
 
 /// Names that are decoded when one is first looked up.
@@ -116,8 +124,17 @@ impl<T> core::ops::Deref for NamesReadLater<T> {
 pub static FILE_IN_PLACE_OF_EXECUTABLE: OnceLock<FileInPlaceOfExecutable> = OnceLock::new();
 
 pub struct FileInPlaceOfExecutable {
-    pub path: Box<[u8]>,
-    pub can_be_started: bool,
+    pub path: bun_core::ZBox,
+    pub start: ProgramFileStart,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ProgramFileStart {
+    /// `bun --aot-program-file=<path>`
+    ByFlag = 0,
+    /// For Bun's own tests: a shell script at the head of the file passes the flag, so the file starts as an executable does.
+    ByLauncher = 1,
 }
 
 pub struct CompiledProgram {
@@ -190,11 +207,18 @@ pub struct ExtensionSearch<'a> {
     pub rewritten_extensions: &'a dyn Fn(&[u8], &[u8]) -> &'static [&'static [u8]],
 }
 
+/// How code asks for a name: a package can lead `import` and `require` to different files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadKind {
+    Import,
+    Require,
+}
+
 #[derive(Copy, Clone)]
 pub struct HowNamed {
     /// The specifier was written as the name of a directory, like `./a/`.
     pub names_directory: bool,
-    pub is_require: bool,
+    pub load_kind: LoadKind,
 }
 
 /// What an executable answers for a bare specifier.
@@ -520,8 +544,13 @@ pub fn encode_refused_data(path: &[u8], refused: &RefusedData<'_>) -> Vec<u8> {
     record
 }
 
-const FILE_FOR_FILE_SYSTEM_RECORD: usize =
-    4 * size_of::<u32>() + size_of::<i64>() + size_of::<u64>();
+const FILE_FOR_FILE_SYSTEM_RECORD: usize = 4 * size_of::<u32>() + size_of::<i64>();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PathKind {
+    File,
+    Folder,
+}
 
 /// A file that the build laid into the executable for `node:fs` to find, or a folder that only such files bring into sight.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -529,11 +558,9 @@ pub struct PathForFileSystemAlone {
     pub path_below_root: Vec<u8>,
     /// When it was last changed on the disk of the build, in milliseconds. A folder is as new as the newest file in it that the executable holds.
     pub modified_at: i64,
-    pub is_folder: bool,
+    pub kind: PathKind,
     /// Passed as `--asset`, so `Bun.embeddedFiles` lists it.
     pub is_asset: bool,
-    /// Its size on the disk of the build, if the executable has none of its bytes because the program only asks about it.
-    pub size_without_bytes: Option<u64>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -541,9 +568,8 @@ pub struct FoundForFileSystemAlone {
     /// Its place among them, from 1.
     pub number: u32,
     pub modified_at: i64,
-    pub is_folder: bool,
+    pub kind: PathKind,
     pub is_asset: bool,
-    pub size_without_bytes: Option<u64>,
 }
 
 /// The folders that hold `path`, from its own upward, as long as their paths have `least_length` bytes.
@@ -560,18 +586,16 @@ pub fn encode_files_for_file_system_alone(mut paths: Vec<PathForFileSystemAlone>
     if paths.is_empty() {
         return Vec::new();
     }
-    paths.sort_unstable();
+    paths.shared_sort();
     paths.dedup_by(|later, earlier| later.path_below_root == earlier.path_below_root);
     let mut records = (paths.len() as u32).to_le_bytes().to_vec();
     let mut start = 0u32;
     for path in &paths {
         records.extend_from_slice(&start.to_le_bytes());
         records.extend_from_slice(&(path.path_below_root.len() as u32).to_le_bytes());
-        records.extend_from_slice(&u32::from(path.is_folder).to_le_bytes());
+        records.extend_from_slice(&u32::from(path.kind == PathKind::Folder).to_le_bytes());
         records.extend_from_slice(&u32::from(path.is_asset).to_le_bytes());
         records.extend_from_slice(&path.modified_at.to_le_bytes());
-        let size = path.size_without_bytes.unwrap_or(u64::MAX);
-        records.extend_from_slice(&size.to_le_bytes());
         start += path.path_below_root.len() as u32;
     }
     records.extend(paths.iter().flat_map(|path| &path.path_below_root));
@@ -589,17 +613,18 @@ fn find_for_file_system_alone(records: &[u8], path: &[u8]) -> Option<FoundForFil
         let (length, record) = record.split_first_chunk::<4>()?;
         let (is_folder, record) = record.split_first_chunk::<4>()?;
         let (is_asset, record) = record.split_first_chunk::<4>()?;
-        let (modified_at, record) = record.split_first_chunk::<8>()?;
-        let (size, _) = record.split_first_chunk::<8>()?;
-        let size = u64::from_le_bytes(*size);
+        let (modified_at, _) = record.split_first_chunk::<8>()?;
         let start = u32::from_le_bytes(*start) as usize;
         let listed = paths.get(start..start.checked_add(u32::from_le_bytes(*length) as usize)?)?;
         let found = FoundForFileSystemAlone {
             number: index as u32 + 1,
             modified_at: i64::from_le_bytes(*modified_at),
-            is_folder: u32::from_le_bytes(*is_folder) != 0,
+            kind: if u32::from_le_bytes(*is_folder) != 0 {
+                PathKind::Folder
+            } else {
+                PathKind::File
+            },
             is_asset: u32::from_le_bytes(*is_asset) != 0,
-            size_without_bytes: (size != u64::MAX).then_some(size),
         };
         Some((listed, found))
     };
@@ -873,7 +898,7 @@ impl CompiledProgram {
         let root = self.root_from_executable?;
         let executable;
         let path = if let Some(file) = FILE_IN_PLACE_OF_EXECUTABLE.get() {
-            &file.path[..]
+            file.path.as_bytes()
         } else {
             executable = bun_core::self_exe_path().ok()?;
             executable.as_bytes()
@@ -1027,7 +1052,7 @@ impl CompiledProgram {
         public_root: &[u8],
         source_dir: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        load_kind: LoadKind,
         search: &ExtensionSearch<'_>,
     ) -> Option<&'static [u8]> {
         self.search_image(|lookup| {
@@ -1036,7 +1061,7 @@ impl CompiledProgram {
                 public_root,
                 source_dir,
                 specifier,
-                is_require,
+                load_kind,
                 search,
             )
         })?
@@ -1048,7 +1073,7 @@ impl CompiledProgram {
         public_root: &[u8],
         source_dir: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        load_kind: LoadKind,
         search: &ExtensionSearch<'_>,
     ) -> Option<&'static [u8]> {
         if self.preserves_source_paths {
@@ -1057,7 +1082,7 @@ impl CompiledProgram {
         let path = self.join_public_path(public_root, source_dir, specifier)?;
         let how = HowNamed {
             names_directory: Resolver::import_path_names_directory(specifier),
-            is_require,
+            load_kind,
         };
         self.find_file_or_directory(&path, how, search, lookup)
     }
@@ -1068,11 +1093,11 @@ impl CompiledProgram {
         public_root: &[u8],
         source_dir: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        load_kind: LoadKind,
     ) -> bool {
         let how = HowNamed {
             names_directory: Resolver::import_path_names_directory(specifier),
-            is_require,
+            load_kind,
         };
         !self.preserves_source_paths
             && (self.join_public_path(public_root, source_dir, specifier))
@@ -1084,8 +1109,7 @@ impl CompiledProgram {
             true => LEADS_OUTSIDE_AS_FOLDER,
             false => LEADS_OUTSIDE,
         };
-        !self.package_names.is_empty()
-            && self.is_hidden_name(&[path, mark].concat(), how.is_require)
+        !self.package_names.is_empty() && self.is_hidden_name(&[path, mark].concat(), how.load_kind)
     }
 
     /// Removes `..` steps that the next name undoes: `../app/note.txt` is `note.txt` in the root directory `app`.
@@ -1118,7 +1142,7 @@ impl CompiledProgram {
         public_root: &[u8],
         source_dir: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        load_kind: LoadKind,
         search: &ExtensionSearch<'_>,
     ) -> Option<&'static [u8]> {
         if self.root_folders_spelled.is_empty() {
@@ -1135,7 +1159,7 @@ impl CompiledProgram {
         let path = [public_root, &parts[above * 2..].join(&b"/"[..])].concat();
         let how = HowNamed {
             names_directory: Resolver::import_path_names_directory(specifier),
-            is_require,
+            load_kind,
         };
         self.search_image(|lookup| self.find_file_or_directory(&path, how, search, lookup))?
     }
@@ -1146,7 +1170,7 @@ impl CompiledProgram {
         public_root: &[u8],
         source_dir: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        load_kind: LoadKind,
         search: &ExtensionSearch<'_>,
     ) -> Option<&'static [u8]> {
         let base = match is_relative_specifier(specifier) {
@@ -1160,33 +1184,35 @@ impl CompiledProgram {
         let path = self.public_path_of_source(public_root, &file)?;
         let how = HowNamed {
             names_directory: Resolver::import_path_names_directory(specifier),
-            is_require,
+            load_kind,
         };
         self.search_image(|lookup| self.find_file_or_directory(&path, how, search, lookup))?
     }
 
     /// `Some(None)`: the build wrote the name down, and loaded that way it leads to no entry point.
-    fn find_package_name(&self, path: &[u8], is_require: bool) -> Option<Option<&'static [u8]>> {
+    fn find_package_name(&self, path: &[u8], load_kind: LoadKind) -> Option<Option<&'static [u8]>> {
         let position = self
             .package_names
             .binary_search_by_key(&path, |name| name.path);
-        let Ok(position) = position else {
-            let further = &self.further_package_names;
-            let position = further.binary_search_by_key(&path, |name| name.path).ok()?;
-            let name = &further[position];
-            return Some(if is_require {
-                name.required
-            } else {
-                name.imported
-            });
-        };
-        let name = &self.package_names[position];
-        let entry_point = if is_require {
-            name.required
-        } else {
-            name.imported
-        };
-        Some(entry_point.map(|index| self.entry_points[index as usize].module_path))
+        let entry_point = position.ok().map(|position| {
+            let name = &self.package_names[position];
+            match load_kind {
+                LoadKind::Require => name.required,
+                LoadKind::Import => name.imported,
+            }
+        });
+        if let Some(Some(index)) = entry_point {
+            return Some(Some(self.entry_points[index as usize].module_path));
+        }
+        let further = &self.further_package_names;
+        let position = further.binary_search_by_key(&path, |name| name.path);
+        match position {
+            Ok(position) => Some(match load_kind {
+                LoadKind::Require => further[position].required,
+                LoadKind::Import => further[position].imported,
+            }),
+            Err(_) => entry_point.map(|_| None),
+        }
     }
 
     pub fn find_name_that_build_followed(
@@ -1194,10 +1220,10 @@ impl CompiledProgram {
         public_root: &[u8],
         source_dir: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        load_kind: LoadKind,
     ) -> Option<&'static [u8]> {
         let folder = self.join_public_path(public_root, source_dir, b".")?;
-        self.find_package_name(&[&folder[..], b"//", specifier].concat(), is_require)?
+        self.find_package_name(&[&folder[..], b"//", specifier].concat(), load_kind)?
     }
 
     /// The order of `bun run`: the file as spelled, with each extension, with a TypeScript extension in place of the written one, then the directory: the main file that its `package.json` names, then its index file. No extension is added to a name that was written as that of a directory, like `./a/`.
@@ -1214,7 +1240,7 @@ impl CompiledProgram {
         if let Some(file) = find_file(path, how.names_directory, search, lookup) {
             return Some(file);
         }
-        if let Some(listed) = self.find_package_name(&[path, b"/"].concat(), how.is_require) {
+        if let Some(listed) = self.find_package_name(&[path, b"/"].concat(), how.load_kind) {
             return listed;
         }
         // A program that runs in place has the paths of the host.
@@ -1236,13 +1262,13 @@ impl CompiledProgram {
                 .is_ok_and(|position| further[position].hides_other_paths)
     }
 
-    fn is_hidden_name(&self, path: &[u8], is_require: bool) -> bool {
+    fn is_hidden_name(&self, path: &[u8], load_kind: LoadKind) -> bool {
         let position = self
             .package_names
             .binary_search_by_key(&path, |name| name.path);
-        position.is_ok_and(|position| match is_require {
-            true => self.package_names[position].is_hidden_from_require,
-            false => self.package_names[position].is_hidden_from_import,
+        position.is_ok_and(|position| match load_kind {
+            LoadKind::Require => self.package_names[position].is_hidden_from_require,
+            LoadKind::Import => self.package_names[position].is_hidden_from_import,
         })
     }
 
@@ -1253,7 +1279,7 @@ impl CompiledProgram {
         public_root: &[u8],
         source_dir: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        load_kind: LoadKind,
         search: &ExtensionSearch<'_>,
     ) -> Option<&'static [u8]> {
         let source_dir = bun_paths::without_trailing_sep(source_dir);
@@ -1268,7 +1294,7 @@ impl CompiledProgram {
             return None;
         }
         let aliases = || self.path_aliases.iter().filter(|it| it.folder == folder);
-        let paths = || aliases().filter(|alias| !alias.is_base_url);
+        let paths = || aliases().filter(|alias| alias.kind == AliasKind::Paths);
         let find = |alias: &CompiledPathAlias, matched: &[u8]| {
             let matched = bun_core::strings::replace_char(matched, b'\\', b'/');
             let target = match split_at_star(alias.target) {
@@ -1277,7 +1303,7 @@ impl CompiledProgram {
             };
             let how = HowNamed {
                 names_directory: Resolver::import_path_names_directory(&target),
-                is_require,
+                load_kind,
             };
             let path = self.join_public_path(public_root, folder, &target)?;
             self.find_file_or_directory(&path, how, search, lookup)
@@ -1307,7 +1333,7 @@ impl CompiledProgram {
                 return Some(found);
             }
         }
-        let mut base_url = aliases().filter(|alias| alias.is_base_url);
+        let mut base_url = aliases().filter(|alias| alias.kind == AliasKind::BaseUrl);
         base_url.find_map(|alias| find(alias, specifier))
     }
 
@@ -1317,7 +1343,7 @@ impl CompiledProgram {
         public_root: &[u8],
         source_dir: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        load_kind: LoadKind,
         search: &ExtensionSearch<'_>,
     ) -> PackageLookup {
         let found = self.search_image(|lookup| {
@@ -1326,7 +1352,7 @@ impl CompiledProgram {
                 public_root,
                 source_dir,
                 specifier,
-                is_require,
+                load_kind,
                 search,
             )
         });
@@ -1339,7 +1365,7 @@ impl CompiledProgram {
         public_root: &[u8],
         source_dir: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        load_kind: LoadKind,
         search: &ExtensionSearch<'_>,
     ) -> PackageLookup {
         use PackageLookup::{Found, Hidden, Unknown};
@@ -1355,20 +1381,20 @@ impl CompiledProgram {
             public_root,
             source_dir,
             specifier,
-            is_require,
+            load_kind,
             search,
         );
         if let Some(found) = alias {
             return Found(found);
         }
-        let kind = match is_require {
-            true => ImportKind::Require,
-            false => ImportKind::Stmt,
+        let kind = match load_kind {
+            LoadKind::Require => ImportKind::Require,
+            LoadKind::Import => ImportKind::Stmt,
         };
         let as_path: &[u8] = &path_in_node_modules(specifier, kind, WrittenIn::Code);
         let how = HowNamed {
             names_directory: as_path.ends_with(&[SEP]),
-            is_require,
+            load_kind,
         };
         let package = find_name_of_package_with_exports(specifier);
         let levels = self.levels_above_root;
@@ -1393,7 +1419,7 @@ impl CompiledProgram {
                 segments.push(b"node_modules");
                 let mut node_modules = spell_public_path(public_root, levels, &segments);
                 node_modules.push(b'/');
-                if self.is_hidden_name(&[&node_modules[..], specifier].concat(), is_require) {
+                if self.is_hidden_name(&[&node_modules[..], specifier].concat(), load_kind) {
                     return Hidden;
                 }
                 if let Some(package) = package
@@ -1402,10 +1428,8 @@ impl CompiledProgram {
                     // A key of `exports` is compared as it is written, and none is written down with a separator at its end.
                     let listed = match specifier.ends_with(b"/") {
                         true => None,
-                        false => self.find_package_name(
-                            &[&node_modules[..], specifier].concat(),
-                            is_require,
-                        ),
+                        false => self
+                            .find_package_name(&[&node_modules[..], specifier].concat(), load_kind),
                     };
                     return match listed {
                         Some(Some(found)) => Found(found),
@@ -1417,10 +1441,10 @@ impl CompiledProgram {
                 push_segments(&mut segments, split_path(as_path));
                 let path = spell_public_path(public_root, levels, &segments);
                 let folder = match how.names_directory {
-                    true => self.find_package_name(&[&path[..], b"/"].concat(), is_require),
+                    true => self.find_package_name(&[&path[..], b"/"].concat(), load_kind),
                     false => None,
                 };
-                if let Some(listed) = folder.or_else(|| self.find_package_name(&path, is_require)) {
+                if let Some(listed) = folder.or_else(|| self.find_package_name(&path, load_kind)) {
                     return listed.map_or(Unknown, Found);
                 }
                 if let Some(found) = self.find_file_or_directory(&path, how, search, lookup) {
@@ -1431,8 +1455,8 @@ impl CompiledProgram {
                     let mark = [&node_modules[..], package, ENDS_SEARCH].concat();
                     let is_name_of_package = matches!(&specifier[package.len()..], b"" | b"/");
                     match is_name_of_package && !self.allows_code_from_disk {
-                        true => self.is_hidden_name(&mark, is_require),
-                        false => self.find_package_name(&mark, is_require).is_some(),
+                        true => self.is_hidden_name(&mark, load_kind),
+                        false => self.find_package_name(&mark, load_kind).is_some(),
                     }
                 });
                 if ends_search {
@@ -1479,19 +1503,19 @@ impl CompiledProgram {
             let Some(path) = self.join_public_path(public_root, public_root, specifier) else {
                 // `..` has left nothing of the root in a path that began there. The build wrote down what it leads to.
                 let written = bun_paths::to_portable(specifier);
-                return self.find_package_name(&written, false)?;
+                return self.find_package_name(&written, LoadKind::Import)?;
             };
             if let Some(found) = self.entry_point_from_working_directory(public_root, specifier) {
                 return Some(found.module_path);
             }
-            match self.find_package_name(&path, false) {
+            match self.find_package_name(&path, LoadKind::Import) {
                 Some(listed) if !names_directory => listed,
                 _ => self.resolve_module_among(
                     &lookup,
                     public_root,
                     public_root,
                     specifier,
-                    false,
+                    LoadKind::Import,
                     search,
                 ),
             }
@@ -1503,8 +1527,14 @@ impl CompiledProgram {
                 return found;
             }
         }
-        let package =
-            self.resolve_package_among(&lookup, public_root, public_root, specifier, false, search);
+        let package = self.resolve_package_among(
+            &lookup,
+            public_root,
+            public_root,
+            specifier,
+            LoadKind::Import,
+            search,
+        );
         let module = match package {
             PackageLookup::Found(module) => Some(module),
             PackageLookup::Hidden => None,
@@ -1528,7 +1558,7 @@ impl CompiledProgram {
         let levels = self.levels_above_root;
         let segments = join_below_public_root(public_root, levels, public_root, specifier)?;
         let name = [b"./", &segments.join(&b"/"[..])[..]].concat();
-        self.entry_point_by_module_path(self.find_package_name(&name, false)??)
+        self.entry_point_by_module_path(self.find_package_name(&name, LoadKind::Import)??)
     }
 
     pub fn entry_point_by_source_path(&self, path: &[u8]) -> Option<&CompiledEntryPoint> {
@@ -1696,7 +1726,7 @@ mod tests {
                 extra_extensions: &[],
                 rewritten_extensions: &rewrite,
             };
-            program.resolve_module(ROOT, source_dir, specifier, true, &search)
+            program.resolve_module(ROOT, source_dir, specifier, LoadKind::Require, &search)
         }
 
         fn program_with_lookup(preserves_source_paths: bool) -> CompiledProgram {
@@ -1750,7 +1780,13 @@ mod tests {
                 rewritten_extensions: &rewrite,
             };
             let find = |source_dir: &[u8], specifier: &[u8]| {
-                program.resolve_module_on_disk(ROOT, source_dir, specifier, false, &search)
+                program.resolve_module_on_disk(
+                    ROOT,
+                    source_dir,
+                    specifier,
+                    LoadKind::Import,
+                    &search,
+                )
             };
             assert_eq!(
                 find(b"/work/app/test/", b"../src/plugins.js"),
@@ -2049,7 +2085,11 @@ mod tests {
                     folder,
                     key,
                     target,
-                    is_base_url,
+                    kind: if is_base_url {
+                        AliasKind::BaseUrl
+                    } else {
+                        AliasKind::Paths
+                    },
                 });
                 let program =
                     CompiledProgram::new(b"image", None, Box::new([]), Box::new([]), false)
@@ -2061,7 +2101,7 @@ mod tests {
                     extra_extensions: &[],
                     rewritten_extensions: &rewrite,
                 };
-                program.resolve_package(ROOT, source_dir, specifier, true, &search)
+                program.resolve_package(ROOT, source_dir, specifier, LoadKind::Require, &search)
             }
 
             #[test]
@@ -2203,7 +2243,7 @@ mod tests {
                 program: &CompiledProgram,
                 source_dir: &[u8],
                 specifier: &[u8],
-                is_require: bool,
+                load_kind: LoadKind,
             ) -> PackageLookup {
                 let extensions = [&b".js"[..], b".cjs"].map(Box::<[u8]>::from);
                 let search = ExtensionSearch {
@@ -2211,11 +2251,11 @@ mod tests {
                     extra_extensions: &[],
                     rewritten_extensions: &rewrite,
                 };
-                program.resolve_package(ROOT, source_dir, specifier, is_require, &search)
+                program.resolve_package(ROOT, source_dir, specifier, load_kind, &search)
             }
 
             fn require(source_dir: &[u8], specifier: &[u8]) -> PackageLookup {
-                find_in(&program(false), source_dir, specifier, true)
+                find_in(&program(false), source_dir, specifier, LoadKind::Require)
             }
 
             #[test]
@@ -2242,7 +2282,7 @@ mod tests {
                     &program,
                     b"/$bunfs/root/node_modules/orm/lib/",
                     b"driver",
-                    false,
+                    LoadKind::Import,
                 );
                 assert_eq!(imported, Unknown);
             }
@@ -2252,21 +2292,30 @@ mod tests {
                 let held: &[u8] = b"/$bunfs/root/held/deep/";
                 assert_eq!(require(held, b"driver"), Unknown);
                 assert_eq!(require(held, b"driver/"), Unknown);
-                let imported = find_in(&program(false), held, b"driver", false);
+                let imported = find_in(&program(false), held, b"driver", LoadKind::Import);
                 assert_eq!(imported, Found(FILES[1]));
                 assert_eq!(require(held, b"driver/lib/extra.js"), Unknown);
                 assert_eq!(require(held, b"both"), Found(FILES[4]));
                 assert_eq!(require(ROOT, b"driver"), Found(FILES[1]));
                 let open = program(false).with_code_from_disk(true);
-                assert_eq!(find_in(&open, held, b"driver", true), Unknown);
-                assert_eq!(find_in(&open, held, b"driver/lib/extra.js", true), Unknown);
+                assert_eq!(find_in(&open, held, b"driver", LoadKind::Require), Unknown);
+                assert_eq!(
+                    find_in(&open, held, b"driver/lib/extra.js", LoadKind::Require),
+                    Unknown
+                );
             }
 
             #[test]
             fn kind_of_load_chooses() {
                 let program = program(false);
-                assert_eq!(find_in(&program, ROOT, b"both", true), Found(FILES[4]));
-                assert_eq!(find_in(&program, ROOT, b"both", false), Found(FILES[3]));
+                assert_eq!(
+                    find_in(&program, ROOT, b"both", LoadKind::Require),
+                    Found(FILES[4])
+                );
+                assert_eq!(
+                    find_in(&program, ROOT, b"both", LoadKind::Import),
+                    Found(FILES[3])
+                );
             }
 
             #[test]
@@ -2287,20 +2336,29 @@ mod tests {
             #[test]
             fn folder_leads_to_the_main_file_that_was_written_down() {
                 let program = program(false);
-                let load = |specifier: &[u8], is_require| {
+                let load = |specifier: &[u8], load_kind| {
                     let extensions = [&b".js"[..]].map(Box::<[u8]>::from);
                     let search = ExtensionSearch {
                         extensions: &extensions,
                         extra_extensions: &[],
                         rewritten_extensions: &rewrite,
                     };
-                    program.resolve_module(ROOT, ROOT, specifier, is_require, &search)
+                    program.resolve_module(ROOT, ROOT, specifier, load_kind, &search)
                 };
-                assert_eq!(load(b"./node_modules/driver", true), Some(FILES[2]));
-                assert_eq!(load(b"./node_modules/driver/", true), Some(FILES[2]));
-                assert_eq!(load(b"./node_modules/driver", false), None);
-                assert_eq!(load(b"./node_modules/orm", true), None);
-                assert_eq!(load(b"./node_modules/orm/index", true), Some(FILES[8]));
+                assert_eq!(
+                    load(b"./node_modules/driver", LoadKind::Require),
+                    Some(FILES[2])
+                );
+                assert_eq!(
+                    load(b"./node_modules/driver/", LoadKind::Require),
+                    Some(FILES[2])
+                );
+                assert_eq!(load(b"./node_modules/driver", LoadKind::Import), None);
+                assert_eq!(load(b"./node_modules/orm", LoadKind::Require), None);
+                assert_eq!(
+                    load(b"./node_modules/orm/index", LoadKind::Require),
+                    Some(FILES[8])
+                );
                 let directory = [&b"driver"[..], &[bun_paths::SEP]].concat();
                 assert_eq!(require(ROOT, &directory), Found(FILES[2]));
                 assert_eq!(require(ROOT, b"driver"), Found(FILES[1]));
@@ -2312,7 +2370,7 @@ mod tests {
                 assert_eq!(require(b"/$bunfs/root/lib/deep/", b"orm/index.js"), Hidden);
                 assert_eq!(require(ROOT, b"driver/lib/absent.js"), Hidden);
                 assert_eq!(require(ROOT, b"orm/index"), Found(FILES[8]));
-                let imported = find_in(&program(false), ROOT, b"orm/index.js", false);
+                let imported = find_in(&program(false), ROOT, b"orm/index.js", LoadKind::Import);
                 assert_eq!(imported, Found(FILES[8]));
             }
 
@@ -2384,16 +2442,25 @@ mod tests {
                 program.set_module_lookup(find_file);
                 program.set_test_of_path_starts(|start| FILES[0].starts_with(start));
                 assert_eq!(
-                    find_in(&program, ROOT, b"closed/lib/inner.js", true),
+                    find_in(&program, ROOT, b"closed/lib/inner.js", LoadKind::Require),
                     Hidden
                 );
                 assert_eq!(
-                    find_in(&program, ROOT, b"closed/lib/inner.js", false),
+                    find_in(&program, ROOT, b"closed/lib/inner.js", LoadKind::Import),
                     Hidden
                 );
-                assert_eq!(find_in(&program, ROOT, b"open/absent.js", true), Hidden);
-                assert_eq!(find_in(&program, ROOT, b"open/absent.js", false), Unknown);
-                assert_eq!(find_in(&program, ROOT, b"other", true), Unknown);
+                assert_eq!(
+                    find_in(&program, ROOT, b"open/absent.js", LoadKind::Require),
+                    Hidden
+                );
+                assert_eq!(
+                    find_in(&program, ROOT, b"open/absent.js", LoadKind::Import),
+                    Unknown
+                );
+                assert_eq!(
+                    find_in(&program, ROOT, b"other", LoadKind::Require),
+                    Unknown
+                );
             }
 
             #[test]
@@ -2405,7 +2472,10 @@ mod tests {
                 assert_eq!(require(ROOT, b""), Unknown);
                 assert_eq!(require(b"/project/app/", b"driver"), Unknown);
                 assert_eq!(require(b"/$bunfs/shared/", b"driver"), Unknown);
-                assert_eq!(find_in(&program(true), ROOT, b"driver", true), Unknown);
+                assert_eq!(
+                    find_in(&program(true), ROOT, b"driver", LoadKind::Require),
+                    Unknown
+                );
             }
         }
 

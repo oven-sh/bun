@@ -1,15 +1,22 @@
 use super::*;
 
+/// The statement that a `{ a, b as c }` is in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpecifiersOf {
+    Export,
+    Import,
+}
+
 impl Parser<'_> {
     /// Replaces the tree with that of the next statement of the file.
     pub(in super::super) fn top_level_statement(&mut self, allows_directive: bool) -> P {
         self.tree.clear();
         self.lx.forget_past();
         self.ctx = ctx::MODULE_ITEM;
-        if self.language.allows_module_syntax {
+        if self.language.allows_module_syntax() {
             self.ctx |= ctx::AWAIT;
         }
-        if self.language.is_declaration_file {
+        if self.language == Language::Dts {
             self.ctx = ctx::MODULE_ITEM | ctx::AMBIENT;
         }
         (self.links, self.may_be_too_high) = (0, false);
@@ -20,7 +27,7 @@ impl Parser<'_> {
 
     fn list_item(&mut self, allows_directive: bool) -> P {
         let outer = (self.is_unsure, self.shorthand_defaults);
-        (self.is_unsure, self.shorthand_defaults) = (std::mem::take(&mut self.is_after_skipped), 0);
+        (self.is_unsure, self.shorthand_defaults) = (self.move_past_skipped(), 0);
         let before = self.snapshot();
         let id = match self.statement(true) {
             Some(id) if self.shorthand_defaults == 0 => id,
@@ -73,12 +80,21 @@ impl Parser<'_> {
         let text = src.get(start as usize..at)?.trim_ascii_end();
         self.has_skipped_export |= self.depth == 0
             && strings::contains(text, b"export")
-            && (!self.language.is_typescript || strings::contains(text, b"default"));
+            && (!self.language.is_typescript() || strings::contains(text, b"default"));
         self.lx.skip_to(start + text.len() as u32);
-        (self.has_skipped, self.is_after_skipped, self.is_unsure) = (true, true, true);
+        (self.skipped, self.is_unsure) = (Skipped::JustBefore, true);
         let id = self.add1(K::Empty, start, NONE);
         self.flag(id, flag::COMMENT);
         Some(id)
+    }
+
+    /// True, once, for what follows a skipped statement.
+    fn move_past_skipped(&mut self) -> bool {
+        let is_after_skipped = self.skipped == Skipped::JustBefore;
+        if is_after_skipped {
+            self.skipped = Skipped::FurtherBack;
+        }
+        is_after_skipped
     }
 
     /// Up to a `}`, `case` or `default`.
@@ -97,7 +113,7 @@ impl Parser<'_> {
         self.statements(kind == K::Body)?;
         require(self.eat_suffix(T::CloseBrace))?;
         self.odd_if(kind != K::Body || self.list_base() > base);
-        self.is_unsure |= std::mem::take(&mut self.is_after_skipped);
+        self.is_unsure |= self.move_past_skipped();
         self.add_list(kind, 0, start, base)
     }
 
@@ -225,12 +241,12 @@ impl Parser<'_> {
                 Some(id)
             }
             T::Export => {
-                require(is_module_item && self.language.allows_module_syntax)?;
+                require(is_module_item && self.language.allows_module_syntax())?;
                 self.has_module_syntax |= self.depth == 1;
                 self.export(start)
             }
             T::Import if !matches!(self.peek().0, T::OpenParen | T::Dot) => {
-                require(is_module_item && self.language.allows_module_syntax)?;
+                require(is_module_item && self.language.allows_module_syntax())?;
                 self.has_module_syntax |= self.depth == 1;
                 self.import(start)
             }
@@ -245,7 +261,7 @@ impl Parser<'_> {
                 }
                 self.semicolon()?;
                 let may_continue_line = !token.is_word() || self.kind(e) == K::Arrow;
-                self.odd_if(!self.style.has_semicolons && may_continue_line);
+                self.odd_if(self.style.semicolons.is_as_needed() && may_continue_line);
                 Some(self.add1(K::ExprStmt, start, e))
             }
         }
@@ -285,7 +301,7 @@ impl Parser<'_> {
         let statement = match self.token() {
             T::Class | T::Abstract => self.declaration(self.start(), 0)?,
             T::Export => {
-                require(is_module_item && self.language.allows_module_syntax)?;
+                require(is_module_item && self.language.allows_module_syntax())?;
                 self.has_module_syntax |= self.depth == 1;
                 let export = self.export(self.start())?;
                 let class = self.node(self.node(export).a);
@@ -634,7 +650,7 @@ impl Parser<'_> {
                 require(self.eat_infix(T::As))?;
                 namespace = self.binding_name()?;
             } else {
-                specifiers = self.specifiers(true, flags)?;
+                specifiers = self.specifiers(SpecifiersOf::Import, flags)?;
                 self.odd_if(default != NONE && self.node(specifiers).len == 0);
             }
         }
@@ -643,7 +659,7 @@ impl Parser<'_> {
         self.end_with_attributes(K::Import, T::Unknown, flags, start, children)
     }
 
-    fn specifiers(&mut self, is_import: bool, outer_flags: u32) -> P {
+    fn specifiers(&mut self, owner: SpecifiersOf, outer_flags: u32) -> P {
         let (start, base) = (self.start(), self.list_base());
         require(self.token() == T::OpenBrace)?;
         self.pass_open_brace();
@@ -658,12 +674,12 @@ impl Parser<'_> {
             let token = p.token();
             let name = p.word()?;
             let alias = match p.eat_infix(T::As) {
-                true if is_import => p.binding_name()?,
+                true if owner == SpecifiersOf::Import => p.binding_name()?,
                 true => p.word()?,
                 false => NONE,
             };
             let is_binding = token.is_identifier() && token != T::Eval;
-            require(!is_import || alias != NONE || is_binding)?;
+            require(owner == SpecifiersOf::Export || alias != NONE || is_binding)?;
             Some(p.add(K::Specifier, token, flags, start, [name, alias, NONE, NONE]))
         })?;
         self.add_list(K::Specifiers, flags, start, base)
@@ -698,7 +714,7 @@ impl Parser<'_> {
             }
             T::OpenBrace => {
                 require(self.depth == 1)?;
-                let specifiers = self.specifiers(false, flags)?;
+                let specifiers = self.specifiers(SpecifiersOf::Export, flags)?;
                 let source = match self.token() {
                     T::From => self.source()?,
                     _ => NONE,
@@ -723,7 +739,7 @@ impl Parser<'_> {
                 let declaration = self.declaration(self.start(), 0)?;
                 let node = *self.node(declaration);
                 match node.kind {
-                    _ if self.language.is_typescript => {}
+                    _ if self.language.is_typescript() => {}
                     K::Var => {
                         for i in 0..node.len as usize {
                             let declarator = *self.tree.list_of(&node).get(i)?;
@@ -762,7 +778,7 @@ impl Parser<'_> {
             K::Ident if node.op == T::Default => {
                 require(!std::mem::replace(&mut self.has_default_export, true))?;
             }
-            K::Ident if !self.language.is_typescript => {
+            K::Ident if !self.language.is_typescript() => {
                 self.buffers.exports.push((node.start, node.end));
             }
             K::ObjectPattern | K::ArrayPattern => {

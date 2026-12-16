@@ -2060,6 +2060,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    /// esbuild visits the values first anyway, so it reads a "const enum" that has not run.
+    fn may_read_enum_of_earlier_case(cases: &[js_ast::Case]) -> bool {
+        (cases.iter())
+            .skip_while(|case| !(case.body.iter()).any(|it| matches!(it.data, StmtData::SEnum(_))))
+            .skip(1)
+            .any(|case| case.value.is_some_and(|it| !it.is_primitive_literal()))
+    }
+
     fn s_switch(p: &mut Self, stmts: &mut StmtList<'a>, stmt: &mut Stmt, data: &mut S::Switch) {
         let written = data.test;
         p.visit_expr(&mut data.test);
@@ -2076,7 +2084,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             // Which cases are dead depends on all of the values, so those come first
             let mut liveness = Vec::new();
-            if data.test.unwrap_inlined().is_primitive_literal() && p.should_find_dead_clauses() {
+            if data.test.unwrap_inlined().is_primitive_literal()
+                && p.should_find_dead_clauses()
+                && !Self::may_read_enum_of_earlier_case(&data.cases)
+            {
                 for value in data
                     .cases
                     .slice_mut()

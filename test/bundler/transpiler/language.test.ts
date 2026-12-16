@@ -102,6 +102,14 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     output: "2 function 2function 2 function function 2 function object 2 3 3 2function",
     runs: ["run"],
   },
+  "a const enum of an earlier case": {
+    file: "entry.ts",
+    code: `
+      const level = Number("7");
+      switch (true) { case level === 0: const enum E { A = 7 } break; case level === E.A: console.log("seven"); }
+      switch (1) { case 1: enum F { A } break; case 2: require("missing"); }`,
+    output: "seven",
+  },
   "a function that gets no name": {
     code: `
       var a = (0, function () {}), { b = (0, () => {}) } = {}, c, d = { e: (0, class {}) }, f = true ? (0, () => {}) : 1, g;

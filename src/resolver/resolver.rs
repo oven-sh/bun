@@ -2390,14 +2390,40 @@ impl<'a> Resolver<'a> {
             return self.bust_dir_cache_and_parent(specifier);
         }
 
-        if !bun_paths::is_absolute(import_source_file)
-            || !(specifier.starts_with(b"./") || specifier.starts_with(b"../"))
-        {
+        if !bun_paths::is_absolute(import_source_file) {
             return false;
+        }
+        if !(specifier.starts_with(b"./") || specifier.starts_with(b"../")) {
+            return self.bust_dir_cache_for_new_node_modules(import_source_file);
         }
         let specifier = path_of_specifier(specifier, kind);
         let joined = bun_paths::Path::resolve(&[import_source_file, b"..", &specifier]);
         self.bust_dir_cache_and_parent(&joined)
+    }
+
+    /// The first dependency of the package of `file` makes a "node_modules" that its `DirInfo` lacks.
+    fn bust_dir_cache_for_new_node_modules(&mut self, file: &[u8]) -> bool {
+        let cached = self.dir_cache.get_or_put(bun_paths::dirname_or_root(file));
+        let dirs = core::iter::successors(cached.value(), |dir| dir.parent);
+        let Some(package) = (dirs.clone())
+            .find(|dir| dir.package_json.is_some_and(|pkg| !pkg.name.is_empty()))
+            .filter(|dir| !dir.has_node_modules())
+        else {
+            return false;
+        };
+        let node_modules = bun_paths::Path::resolve(&[package.abs_path, b"node_modules"]);
+        if !matches!(
+            bun_sys::exists_at_type(FD::cwd(), &node_modules),
+            Ok(bun_sys::ExistsAtType::Directory)
+        ) {
+            return false;
+        }
+        // Each of these leads to the stale one through `parent`.
+        for dir in dirs.take_while(|dir| !core::ptr::eq(*dir, package)) {
+            self.bust_dir_cache(dir.abs_path);
+        }
+        self.bust_dir_cache(package.abs_path);
+        true
     }
 
     fn bust_dir_cache_and_parent(&mut self, path: &[u8]) -> bool {

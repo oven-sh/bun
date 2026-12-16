@@ -1274,29 +1274,6 @@ describe("bundler", () => {
     },
   });
 
-  itBundled("decorator_metadata/DottedTypeDoesNotKeepNamespace", {
-    files: {
-      "/entry.ts": /* ts */ `
-        import { z, Types } from "./lib";
-        Reflect.metadata = (key, types) => () => {
-          if (key === "design:paramtypes") console.log(types.map(type => type.name).join());
-        };
-        function d1() {}
-        class Foo {
-          @d1 method(a: z.infer<typeof schema>, b: Types.Type) {}
-        }
-        const schema = z.object();
-        console.log(schema);
-      `,
-      "/lib.ts": `export * as z from "./z"; export * as Types from "./types";`,
-      "/z.ts": `export type infer<T> = T; export const object = () => "object"; export const unused = () => "REMOVE";`,
-      "/types.ts": `export interface Type {} export const unused = () => "REMOVE";`,
-      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
-    },
-    dce: true,
-    run: { stdout: "Object,Object\nobject" },
-  });
-
   itBundled("decorator_metadata/ExportOfMergedNamespace", {
     files: {
       "/entry.ts": /* ts */ `

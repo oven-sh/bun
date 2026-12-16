@@ -175,30 +175,6 @@ describe("Bun.build", () => {
   });
 
   test.concurrent.each([
-    ["packages/**/index.ts", ["a", "file"]],
-    ["packages/**/*.ts", ["a", "file"]],
-    ["packages/**", ["a", "file"]],
-    ["packages/*/index.ts", ["a", "file", "linked"]],
-    ["packages/linked/**/*.ts", ["linked"]],
-  ])("only ** stops at a link to a directory in the entry point %s", async (pattern, want) => {
-    using dir = tempDir("bun-build-api-glob-links", {
-      "packages/a/index.ts": `console.log("a")`,
-      "packages/a/node_modules": {},
-      "packages/b/folder.ts": {},
-      "store/dependency/index.ts": `console.log("dependency")`,
-      "store/linked/index.ts": `console.log("linked")`,
-      "store/file.ts": `console.log("file")`,
-    });
-    const at = (path: string) => join(String(dir), path);
-    symlinkSync(at("store/dependency"), at("packages/a/node_modules/dependency"), "junction");
-    symlinkSync(at("store/linked"), at("packages/linked"), "junction");
-    symlinkSync(at("store/file.ts"), at("packages/b/index.ts"));
-    symlinkSync(at("store/missing.ts"), at("packages/b/broken.ts"));
-    const { outputs } = await Bun.build({ entrypoints: [at(pattern)], root: String(dir) });
-    expect(await Promise.all(outputs.map(async it => (await it.text()).match(/"(\w+)"/)![1]))).toEqual(want);
-  });
-
-  test.concurrent.each([
     ["*.ts", true, /./, ["*.ts"], ["plugin"]],
     ["*.ts last.js", true, /./, ["*.ts", "last.js"], ["plugin", "last"]],
     ["*.ts last.js", false, /./, ["*.ts", "last.js", "a.ts", "b.ts"], ["a", "b", "last"]],

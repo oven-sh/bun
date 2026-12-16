@@ -127,6 +127,11 @@ const REPLACED_AT_AN_END: &[FoldedRow] = &[
 const CONST_READS: &[FoldedRow] = &[
     (
         "a.mjs",
+        "switch (a) { case 1: const X = 1; case 2: v(X); }",
+        OutsideDeadZone(Number(1.0)),
+    ),
+    (
+        "a.mjs",
         "f(); const X = 1; v(X);",
         OutsideDeadZone(Number(1.0)),
     ),

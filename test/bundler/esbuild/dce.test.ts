@@ -894,7 +894,11 @@ describe("bundler", () => {
     ["GlobInAnyFolder", "pkg", { ".": { name: "pkg", sideEffects: ["*.css.js"] } }, "lib/b.css.js"],
     ["PathInOneFolder", "pkg", { ".": { name: "pkg", sideEffects: ["./a.js"] } }, "a.js"],
     ["GlobSyntaxInFileName", "pkg", { ".": { name: "pkg", sideEffects: ["./lib/[id].js"] } }, "lib/[id].js"],
+    ["GlobSyntaxInBareName", "pkg", { ".": { name: "pkg", sideEffects: ["[id].js"] } }, "lib/[id].js"],
     ["GlobSyntaxInPackagePath", "[pkg]", { ".": { name: "pkg", sideEffects: ["./*.js"] } }, "a.js"],
+    ["NegatedGlob", "pkg", { ".": { name: "pkg", sideEffects: ["./a.js", "!**/*.other.js"] } }, "a.js"],
+    ["PathThroughParent", "pkg", { ".": { name: "pkg", sideEffects: ["../pkg/a.js"] } }, "a.js"],
+    ["GlobThroughParent", "pkg", { ".": { name: "pkg", sideEffects: ["../**/a.js"] } }, "a.js lib/a.js"],
     ["NoName", "pkg", { ".": { sideEffects: false } }, "a.js lib/a.js lib/b.css.js lib/[id].js"],
     ["FolderSaysNothing", "pkg", { ".": { name: "pkg", sideEffects: ["./a.js"] }, lib: { type: "module" } }, "a.js"],
     [

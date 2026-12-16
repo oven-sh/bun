@@ -980,7 +980,10 @@ impl Msg {
         &self,
         to: &mut impl fmt::Write,
     ) -> fmt::Result {
-        self.write_format_to(to, ENABLE_ANSI_COLORS)
+        // `to` can be stderr without a buffer.
+        let mut text = String::new();
+        self.write_format_to(&mut text, ENABLE_ANSI_COLORS)?;
+        to.write_str(&text)
     }
 
     fn write_format_to(&self, to: &mut dyn fmt::Write, enable_ansi_colors: bool) -> fmt::Result {

@@ -89,6 +89,11 @@ describe("minified syntax", () => {
     "try { const C = [class extends a {}]; return C ? 'yes' : 'no' } catch { return 'no' }",
     "try { const C = class { static D = class extends a {} }; return C ? 'yes' : 'no' } catch { return 'no' }",
     "try { return { C: class extends a {}, is: true }.is } catch { return false }",
+    "switch (0) { case class extends a {}: } return 1",
+    "switch (0) { case class extends a {}: break; case 1: } return 1",
+    "switch (class extends a {}) { case 1: } return 1",
+    "a = { toString() { log(1) } }; switch (0) { case class { [a] = 1 }: } return 1",
+    "if (0 === class extends a {}) {} return 1",
     "try { [0].map(() => { (() => { class C extends a {} })() }) } catch { return false }",
     "if (a) x: for (;;) { if (b) break x } else log(1)",
     "return [null?.a[(0, 'b')], undefined?.()[true && 'b'].c()]",
@@ -110,6 +115,14 @@ describe("minified syntax", () => {
     const expected = await run(code);
     expect(expected).not.toContain("SyntaxError");
     expect(await run(minify(code))).toEqual(expected);
+  });
+
+  test("an empty `if` still tests whether a class extends a constructor", () => {
+    const transpiler = new Bun.Transpiler({ minify: { syntax: true } });
+    expect(transpiler.transformSync("export default b => { if (0 === class extends b {}) {} }")).toContain(
+      "class extends b",
+    );
+    expect(transpiler.transformSync("export default b => { if (0 === class {}) {} }")).not.toContain("class");
   });
 
   test.each([

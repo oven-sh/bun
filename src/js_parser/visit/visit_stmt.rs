@@ -1761,7 +1761,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 StmtData::SBlock(yes) => yes.stmts.is_empty(),
                 _ => false,
             };
-            if is_empty && data.no.is_none() && p.expr_can_be_removed_if_unused(&data.test) {
+            if is_empty && data.no.is_none() && p.can_skip_evaluating(&data.test) {
                 return;
             }
         }

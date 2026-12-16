@@ -1684,8 +1684,8 @@ impl<'a> Resolver<'a> {
                     development: result.jsx.development,
                     ..Default::default()
                 });
-                (result.flags).set_emit_decorator_metadata(own.emit_decorator_metadata);
-                (result.flags).set_experimental_decorators(own.experimental_decorators);
+                (result.flags).set_emit_decorator_metadata(own.emits_decorator_metadata());
+                (result.flags).set_experimental_decorators(own.uses_experimental_decorators());
                 (result.flags).set_use_define_for_class_fields(
                     own.use_define_for_class_fields != Some(false),
                 );
@@ -1693,10 +1693,11 @@ impl<'a> Resolver<'a> {
                 result.jsx =
                     tsconfig.merge_jsx_under(&self.stated_jsx, core::mem::take(&mut result.jsx));
                 result.flags.set_emit_decorator_metadata(
-                    result.flags.emit_decorator_metadata() || tsconfig.emit_decorator_metadata,
+                    result.flags.emit_decorator_metadata() || tsconfig.emits_decorator_metadata(),
                 );
                 result.flags.set_experimental_decorators(
-                    result.flags.experimental_decorators() || tsconfig.experimental_decorators,
+                    result.flags.experimental_decorators()
+                        || tsconfig.uses_experimental_decorators(),
                 );
                 if let Some(v) = tsconfig.use_define_for_class_fields {
                     result.flags.set_use_define_for_class_fields(v);
@@ -5881,8 +5882,12 @@ impl<'a> Resolver<'a> {
             // successively apply the inheritable attributes to the next config
             while let Some(mut parent_config) = parent_configs.pop() {
                 let mc = &mut *merged_config;
-                mc.emit_decorator_metadata =
-                    mc.emit_decorator_metadata || parent_config.emit_decorator_metadata;
+                if let Some(v) = parent_config.emit_decorator_metadata {
+                    mc.emit_decorator_metadata = Some(v);
+                }
+                if let Some(v) = parent_config.experimental_decorators {
+                    mc.experimental_decorators = Some(v);
+                }
                 if let Some(v) = parent_config.use_define_for_class_fields {
                     mc.use_define_for_class_fields = Some(v);
                 }

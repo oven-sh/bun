@@ -279,6 +279,68 @@ export interface Answer extends Record<Column, string> {
   );
 
   test(
+    "lists the files whose text is compiled",
+    () =>
+      slot(async () => {
+        const text = (number: number) => `return n + ${number}; // text ${number}\n`;
+        using dir = tempDir("aot-metafile-texts", {
+          "main.mjs": "",
+          "other.mjs": `console.log(new Function("return 1")());\n`,
+          "beside/one.txt": text(1),
+          "beside/two.txt": text(10),
+          "beside/only-read.txt": "not compiled\n",
+          "node_modules/kit/package.json": `{ "name": "kit", "version": "1.0.0", "main": "./index.js" }\n`,
+          "node_modules/kit/index.js": `const { readFileSync } = require("fs");
+const text = name => readFileSync(require.resolve(name), "utf8");
+exports.third = new Function("n", text("./third.txt"));
+`,
+          "node_modules/kit/third.txt": text(100),
+        });
+        const folder = String(dir).replaceAll("\\", "/");
+        // On Windows a path begins with a drive, and the build evaluates no text out of a file that is named that way.
+        const ofWholePaths = isWindows ? [] : ["beside/one.txt", "beside/two.txt"];
+        const program = isWindows
+          ? `console.log(third(1));\n`
+          : `const one = new Function("n", readFileSync(import.meta.require.resolve("${folder}/beside/one.txt"), "utf8"));
+const two = new Function("n", readFileSync(require.resolve("${folder}/beside/two.txt"), "utf8"));
+const read = readFileSync(import.meta.require.resolve("${folder}/beside/only-read.txt"), "utf8");
+console.log(one(1), two(1), third(1), read.length);
+`;
+        await Bun.write(
+          join(folder, "main.mjs"),
+          `import { readFileSync } from "node:fs";\nimport { third } from "kit";\n${program}`,
+        );
+        const build = (name: string) =>
+          bun(
+            ...[folder, "build", "--compile", "--aot", `--metafile=${name}.json`, `--metafile-md=${name}.md`],
+            ...[name + ".mjs", "--outfile", name],
+          );
+        built(await build("main"));
+        built(await build("other"));
+
+        const texts = [...ofWholePaths, "node_modules/kit/third.txt"];
+        const { inputs, outputs } = read(join(folder, "main.json"));
+        const listed = ["main.mjs", "node_modules/kit/index.js", ...texts].sort();
+        expect(Object.keys(inputs).sort()).toEqual(listed);
+        expect(Object.values(outputs).map(output => Object.keys(output.inputs).sort())).toEqual([listed]);
+        for (const path of texts) {
+          const bytes = readFileSync(join(folder, path)).length;
+          expect({ path, ...inputs[path] }).toEqual({ path, bytes, imports: [] });
+        }
+        const markdown = readFileSync(join(folder, "main.md"), "utf8");
+        expect(texts.filter(path => !markdown.includes(path))).toEqual([]);
+        expect(Object.keys(read(join(folder, "other.json")).inputs)).toEqual(["other.mjs"]);
+
+        const ran = await spawned([executable(folder, "main")], folder, env);
+        expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({
+          stdout: isWindows ? "101\n" : "2 11 101 13\n",
+          exitCode: 0,
+        });
+      }),
+    buildLimit,
+  );
+
+  test(
     "lists the files of an HTML page that the build without --aot lists",
     () =>
       slot(async () => {

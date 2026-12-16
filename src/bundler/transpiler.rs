@@ -563,8 +563,8 @@ impl<'a> Transpiler<'a> {
                 {
                     self.options.jsx.development = development;
                 }
-                self.options.emit_decorator_metadata = tsconfig.emit_decorator_metadata;
-                self.options.experimental_decorators = tsconfig.experimental_decorators;
+                self.options.emit_decorator_metadata = tsconfig.emits_decorator_metadata();
+                self.options.experimental_decorators = tsconfig.uses_experimental_decorators();
                 if let Some(v) = tsconfig.use_define_for_class_fields {
                     self.options.use_define_for_class_fields = v;
                 }
@@ -764,8 +764,8 @@ impl ParseOptions<'_, '_> {
             development: self.jsx.development,
             ..Default::default()
         });
-        self.emit_decorator_metadata = own.emit_decorator_metadata;
-        self.experimental_decorators = own.experimental_decorators;
+        self.emit_decorator_metadata = own.emits_decorator_metadata();
+        self.experimental_decorators = own.uses_experimental_decorators();
         self.use_define_for_class_fields = own.use_define_for_class_fields != Some(false);
     }
 }

@@ -2470,3 +2470,65 @@ file();
   const { stdout } = fakeNodeRun(String(dir), ["--enable-source-maps", "gen.cjs"]);
   expect(stdout.split(/\r?\n/)).toEqual(["orig.ts", "gen.cjs", "orig.ts", "gen.cjs", "orig.ts"]);
 });
+
+describe("URL specifiers", () => {
+  test.each(["application/javascript-jsx", "application/typescript-jsx", "text/tsx"])("data:%s runs", mime => {
+    using dir = tempDir("as-node-data", { "main.mjs": `import "data:${mime},console.log(1)";` });
+    expect(fakeNodeRun(String(dir), "main.mjs").stdout).toBe("1");
+  });
+
+  test("a type attribute picks the loader of a data: URL", () => {
+    using dir = tempDir("as-node-data", {
+      "main.mjs": `console.log((await import("data:text/plain,a=1", { with: { type: "toml" } })).default.a);`,
+    });
+    expect(fakeNodeRun(String(dir), "main.mjs").stdout).toBe("1");
+  });
+
+  test("a decoded path follows a symlink, but guesses no file", () => {
+    using dir = tempDir("as-node-decode", {
+      "c.js": "",
+      "c/index.js": "",
+      "d.js": "",
+      "main.mjs": `for (const url of ["./a%20b.js", "./c#/x.js", "./d#/x.js"])
+        console.log(await import(url).then(() => "loaded", () => "refused"));`,
+    });
+    symlinkSync("c.js", join(String(dir), "a b.js"));
+    expect(fakeNodeRun(String(dir), "main.mjs").stdout).toBe("loaded\nrefused\nrefused");
+  });
+
+  test("import.meta.resolve() returns a URL that has no host", () => {
+    const urls = ["npm:foo", "mailto:x", "node:fs", "bun:sqlite"];
+    using dir = tempDir("as-node-scheme", {
+      "main.mjs": `for (const url of ${JSON.stringify(urls)}) console.log(import.meta.resolve(url));`,
+    });
+    expect(fakeNodeRun(String(dir), "main.mjs").stdout).toBe(urls.join("\n"));
+  });
+
+  test("import.meta.resolve() prefers a tsconfig alias to a URL", () => {
+    using dir = tempDir("as-node-alias", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "app:*": ["./src/*"] } } }),
+      "src/worker.ts": "",
+      "main.mjs": `console.log(import.meta.resolve("app:worker"));`,
+    });
+    expect(fakeNodeRun(String(dir), "main.mjs").stdout).toEndWith("/src/worker.ts");
+  });
+
+  test("import.meta.resolve() warns about a guessed entry point", () => {
+    using dir = tempDir("as-node-dep0151", {
+      "node_modules/p/package.json": `{ "type": "module" }`,
+      "node_modules/p/index.js": "",
+      "main.mjs": `process.on("warning", w => console.log(w.code)); import.meta.resolve("p");`,
+    });
+    expect(fakeNodeRun(String(dir), "main.mjs").stdout).toBe("DEP0151");
+  });
+});
+
+// /dev/pts has only character devices, and making one takes privileges.
+test.skipIf(!isLinux)("cpSync() passes over nested devices", () => {
+  using dir = tempDir("as-node-cp", {
+    "main.cjs": `const fs = require("fs");
+      fs.cpSync("/dev/pts", "out", { recursive: true });
+      console.log(fs.existsSync("/dev/pts/ptmx"), fs.readdirSync("out").length);`,
+  });
+  expect(fakeNodeRun(String(dir), "main.cjs").stdout).toBe("true 0");
+});

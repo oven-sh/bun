@@ -716,6 +716,20 @@ pub(crate) fn relative_latin1(from: &[u8], to: &[u8]) -> Relative {
     relative_ignoring_case(from, to)
 }
 
+/// The basic Latin, Greek and Cyrillic pairs. Node's `toLowerCase()` also merges names that Windows keeps apart, such as "k" and U+212A.
+#[cold]
+#[inline(never)]
+fn fold_case(unit: u16) -> u16 {
+    match unit {
+        0xC0..=0xD6 | 0xD8..=0xDE | 0x391..=0x3A1 | 0x3A3..=0x3AB | 0x410..=0x42F => unit + 0x20,
+        0x100..=0x12F | 0x132..=0x137 | 0x14A..=0x177 => unit | 1,
+        0x139..=0x148 | 0x179..=0x17E => unit + (unit & 1),
+        0x178 => 0xFF,
+        0x400..=0x40F => unit + 0x50,
+        _ => unit,
+    }
+}
+
 #[inline(always)]
 fn relative_ignoring_case<U: CodeUnit>(from: &[U], to: &[U]) -> Relative {
     relative_units(from, to, |from, to| {
@@ -724,8 +738,12 @@ fn relative_ignoring_case<U: CodeUnit>(from: &[U], to: &[U]) -> Relative {
             common += scan::common_prefix_length(&from[common..], &to[common..]);
             let pairs = from[common..].iter().zip(&to[common..]);
             let differing_in_case = pairs.take_while(|&(&a, &b)| {
-                let (a, b) = (a.to_u8_saturating(), b.to_u8_saturating());
-                a != b && a.eq_ignore_ascii_case(&b)
+                let (a, b): (u16, u16) = (a.into(), b.into());
+                if (a | b) < 0x80 {
+                    a != b && (a as u8).eq_ignore_ascii_case(&(b as u8))
+                } else {
+                    a != b && (a | b) < 0x800 && fold_case(a) == fold_case(b)
+                }
             });
             match differing_in_case.count() {
                 0 => return common,

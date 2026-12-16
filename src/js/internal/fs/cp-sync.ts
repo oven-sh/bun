@@ -480,7 +480,7 @@ function copyDir(src: string, dest: string, opts: CpOptions) {
     // Without a filter, Node walks the tree natively and passes over these (CpSyncCopyDir in src/node_file.cc).
     if (
       !opts.filter &&
-      (dirent.isSocket() || dirent.isFIFO()) &&
+      (dirent.isSocket() || dirent.isFIFO() || dirent.isCharacterDevice() || dirent.isBlockDevice()) &&
       $bindgen("node_options_binding.bind.ts", "startedAsNode")()
     )
       continue;

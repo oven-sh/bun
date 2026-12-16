@@ -337,7 +337,7 @@ void throwIfUnknownDataURLFormat(Zig::GlobalObject* globalObject, const String& 
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     String mime = url.left(std::min(url.find(','), url.find(';'))).substring(5).trim(isASCIIWhitespace<char16_t>);
     // More than Node.js knows: Bun also runs TypeScript and JSX.
-    for (auto suffix : { "script"_s, "/jsx"_s, "/tsx"_s, "/json"_s, "/wasm"_s }) {
+    for (auto suffix : { "javascript"_s, "ecmascript"_s, "typescript"_s, "script-jsx"_s, "/jsx"_s, "/tsx"_s, "/json"_s, "/wasm"_s }) {
         if (mime.endsWithIgnoringASCIICase(suffix))
             return;
     }

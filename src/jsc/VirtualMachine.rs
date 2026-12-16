@@ -5903,7 +5903,16 @@ impl VirtualMachine {
                 // No guessed extension or index file: `./C#/missing.js` is not `./C.js`.
                 .filter(|_| {
                     let path = normalize_specifier_for_resolution(&decoded, &mut &b""[..]);
-                    bun_paths::basename(result.path) == bun_paths::basename(path)
+                    bun_paths::basename(result.path) == bun_paths::basename(path) || {
+                        // The target of a symlink can have another name.
+                        let up: &[u8] = if is_a_file_path { b".." } else { b"." };
+                        let link: bun_paths::Path =
+                            <bun_paths::Path>::join(&[normalize_source(source), up, path]);
+                        matches!(
+                            bun_sys::exists_at_type(bun_sys::Fd::cwd(), &link),
+                            Ok(bun_sys::ExistsAtType::File)
+                        )
+                    }
                 })
                 .map_or(resolve_result, Ok);
         }
@@ -6054,7 +6063,7 @@ impl VirtualMachine {
                 )
             }?;
         } else if let Some(package) = package_with_legacy_main
-            && mode == ResolveMode::Esm
+            && mode.is_esm()
             && pretends_to_be_node()
             && package.module_type == bun_bundler::options::ModuleType::Esm
             && bun_resolver::is_package_path(specifier)

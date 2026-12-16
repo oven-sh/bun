@@ -625,6 +625,12 @@ JSC_DEFINE_HOST_FUNCTION(functionImportMeta__resolve,
         // Run it through the module resolver, errors at this point are actual errors.
         Bun__importMetaResolve(&result, globalObject, &a, &b, &query);
         RETURN_IF_EXCEPTION(scope, {});
+
+        // `npm:foo` resolves to itself in Node.js. This comes last because a tsconfig alias can have that shape.
+        if (!result.success && Bun__pretendsToBeNode && globalObject->onResolvePlugins.isEmpty() && !isAbsolutePath(specifier)) {
+            if (WTF::URL url(specifier); url.isValid())
+                return JSValue::encode(jsString(vm, url.string()));
+        }
     }
 
     if (!result.success) {

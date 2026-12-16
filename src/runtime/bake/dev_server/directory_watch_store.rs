@@ -117,7 +117,7 @@ impl DevServer {
 
         let _g = self.graph_safety_lock.guard();
         let source_file = self.file_with_failed_import(import_source, renderer)?;
-        let specifier = if specifier[0] == b'.' || bun_paths::is_absolute(specifier) {
+        let specifier = if specifier.starts_with(b".") || bun_paths::is_absolute(specifier) {
             Box::from(specifier)
         } else {
             [b"./", specifier].concat().into_boxed_slice()

@@ -301,8 +301,8 @@ impl ImportOrder {
         self.add_unfinished(index, unfinished);
     }
 
-    fn is_below(&self, index: ModuleIndex, above: ModuleIndex) -> bool {
-        let mut current = Some(index);
+    fn is_below(&self, module: ModuleIndex, above: ModuleIndex) -> bool {
+        let mut current = Some(module);
         while let Some(index) = current {
             if index == above {
                 return true;

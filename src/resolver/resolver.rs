@@ -2493,10 +2493,10 @@ impl<'a> Resolver<'a> {
                 .map(|info| bun_paths::without_trailing_sep(info.abs_path));
             folders.extend(known);
         }
-        if folders.is_empty() {
-            folders.extend(bun_paths::ancestors(source_dir));
-        } else if folders[0] != source_dir {
-            folders.insert(0, source_dir);
+        match folders.first().copied() {
+            None => folders.extend(bun_paths::ancestors(source_dir)),
+            Some(first) if first != source_dir => folders.insert(0, source_dir),
+            Some(_) => {}
         }
         let is_installed_in = |folder: &&[u8]| {
             let package = bun_core::ZBox::from_vec([*folder, b"/node_modules/", name].concat());

@@ -286,6 +286,32 @@ await client.unsubscribe(channel); // Unsubscribe a particular channel.
 await client.unsubscribe(channel, listener); // Unsubscribe a particular listener.
 ```
 
+### Pattern Subscriptions
+
+Subscribe to every channel whose name matches a glob-style pattern with the `.psubscribe()` method. The listener receives the message, the channel and the pattern that matched:
+
+```typescript redis.ts icon="/icons/typescript.svg"
+await client.psubscribe("news.*", (message, channel, pattern) => {
+  console.log(`${channel} (${pattern}): ${message}`);
+});
+
+await client.psubscribe(["orders.*", "payments.*"], (message, channel, pattern) => {});
+```
+
+Redis matches the channel against each pattern. A message on a channel that matches two patterns calls the listeners of both patterns. A listener of `.subscribe()` for the same channel gets the message as well.
+
+Unsubscribe with the `.punsubscribe()` method:
+
+```typescript redis.ts icon="/icons/typescript.svg"
+await client.punsubscribe(); // Unsubscribe from all patterns.
+await client.punsubscribe(pattern); // Unsubscribe a particular pattern.
+await client.punsubscribe(pattern, listener); // Unsubscribe a particular listener.
+```
+
+`.punsubscribe()` keeps the channels of `.subscribe()`, and `.unsubscribe()` keeps the patterns. The client stays in the subscription state while a channel or a pattern has a listener.
+
+The client does not restore pattern subscriptions after a reconnect. To subscribe again, call `.punsubscribe()` and then `.psubscribe()` with the listener.
+
 ## Advanced Usage
 
 ### Command Execution and Pipelining

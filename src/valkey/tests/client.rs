@@ -45,6 +45,11 @@ fn show(value: &RESPValue) -> String {
     }
 }
 
+fn push_of(parts: &[&str]) -> String {
+    let parts = parts.iter().map(|it| format!("${}\r\n{it}\r\n", it.len()));
+    format!(">{}\r\n{}", parts.len(), parts.collect::<String>())
+}
+
 fn push(kind: &str, name: &str) -> String {
     format!(
         ">3\r\n${}\r\n{kind}\r\n${}\r\n{name}\r\n:1\r\n",
@@ -189,7 +194,11 @@ impl Driver {
                     format!("reject #{promise} {}", message.escape_ascii())
                 }
                 Event::Message(data) => format!("message {}", show(&data[0])),
-                Event::PatternMessage => "pattern message".into(),
+                Event::PatternMessage(data) => {
+                    let data = data.iter().map(show).collect::<Vec<_>>();
+                    format!("pattern message {}", data.join(" "))
+                }
+                Event::ShardMessage => "shard message".into(),
                 Event::Subscribed(it) => acked("subscribed", it),
                 Event::Unsubscribed(it) => {
                     if !self.has_listeners {
@@ -1437,25 +1446,25 @@ mod subscriptions {
         }
         it.checkpoint();
         it.log.clear();
-        for (kind, name) in [
-            ("psubscribe", "a"),
-            ("pmessage", "a"),
-            ("punsubscribe", "a"),
-            ("ssubscribe", "x"),
-            ("ssubscribe", "y"),
-            ("smessage", "x"),
+        for push in [
+            push("psubscribe", "a"),
+            push_of(&["pmessage", "a", "channel", "payload"]),
+            push("punsubscribe", "a"),
+            push("ssubscribe", "x"),
+            push("ssubscribe", "y"),
+            push_of(&["smessage", "x", "payload"]),
         ] {
-            it.read(&push(kind, name));
+            it.read(&push);
         }
         assert_eq!(
             it.take(),
             [
                 "subscribed #1 >psubscribe a",
-                "pattern message",
+                "pattern message a channel payload",
                 "unsubscribed #2 >punsubscribe a",
                 "subscribed #3 >ssubscribe x",
                 "subscribed",
-                "pattern message",
+                "shard message",
             ]
         );
     }

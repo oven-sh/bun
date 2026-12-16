@@ -6866,6 +6866,99 @@ for (const connectionType of [ConnectionType.TLS, ConnectionType.TCP]) {
         expect(await ctx.redis.publish(`${prefixB}2`, testMessage())).toBe(0);
       });
 
+      test("psubscribe with a listener receives the messages of every matching channel", async () => {
+        const TEST_MESSAGE_COUNT = 32;
+        const subscriber = await ctx.newSubscriberClient(connectionType);
+        const prefix = `${randomUUIDv7()}:`;
+        const pattern = `${prefix}*`;
+
+        const received: unknown[][] = [];
+        const counter = awaitableCounter();
+        await subscriber.psubscribe(pattern, (...args) => {
+          received.push(args);
+          counter.increment();
+        });
+
+        for (let i = 0; i < TEST_MESSAGE_COUNT; i++) {
+          expect(await ctx.redis.publish(`${prefix}${i}`, `msg${i}`)).toBe(1);
+        }
+
+        await counter.untilValue(TEST_MESSAGE_COUNT);
+        expect(received).toEqual(
+          Array.from({ length: TEST_MESSAGE_COUNT }, (_, i) => [`msg${i}`, `${prefix}${i}`, pattern]),
+        );
+
+        await subscriber.punsubscribe(pattern);
+        expect(await ctx.redis.publish(`${prefix}x`, "after")).toBe(0);
+      });
+
+      test("a channel listener and the listeners of two patterns each get a message once", async () => {
+        const subscriber = await ctx.newSubscriberClient(connectionType);
+        const prefix = `${randomUUIDv7()}:`;
+        const channel = `${prefix}sports`;
+        const patterns = [`${prefix}*`, `${prefix}s*`];
+
+        const received: unknown[][] = [];
+        const counter = awaitableCounter();
+        const listener = (...args: unknown[]) => {
+          received.push(args);
+          counter.increment();
+        };
+        await subscriber.subscribe(channel, listener);
+        await subscriber.psubscribe(patterns, listener);
+
+        expect(await ctx.redis.publish(channel, "hello")).toBe(3);
+        await counter.untilValue(3);
+        expect(received.sort((a, b) => a.length - b.length || String(a[2]).localeCompare(String(b[2])))).toEqual([
+          ["hello", channel],
+          ["hello", channel, patterns[0]],
+          ["hello", channel, patterns[1]],
+        ]);
+
+        // The patterns keep subscriber mode after the last channel.
+        await subscriber.unsubscribe();
+        expect(() => subscriber.set(testKey(), testValue())).toThrow("subscriber mode");
+        expect(await ctx.redis.publish(channel, "again")).toBe(2);
+        await counter.untilValue(5);
+
+        await subscriber.punsubscribe(patterns[0]);
+        expect(() => subscriber.set(testKey(), testValue())).toThrow("subscriber mode");
+        await subscriber.punsubscribe(patterns[1]);
+        expect(await subscriber.set(testKey(), testValue())).toBe("OK");
+      });
+
+      test("punsubscribe(pattern, listener) removes only that listener", async () => {
+        const subscriber = await ctx.newSubscriberClient(connectionType);
+        const prefix = `${randomUUIDv7()}:`;
+        const pattern = `${prefix}*`;
+
+        const calls: string[] = [];
+        const counter = awaitableCounter();
+        const first = () => {
+          calls.push("first");
+          counter.increment();
+        };
+        const second = () => {
+          calls.push("second");
+          counter.increment();
+        };
+        await subscriber.psubscribe(pattern, first);
+        await subscriber.psubscribe(pattern, second);
+
+        expect(await ctx.redis.publish(`${prefix}x`, "m1")).toBe(1);
+        await counter.untilValue(2);
+        expect(calls).toEqual(["first", "second"]);
+
+        await subscriber.punsubscribe(pattern, first);
+        expect(await ctx.redis.publish(`${prefix}x`, "m2")).toBe(1);
+        await counter.untilValue(3);
+        expect(calls).toEqual(["first", "second", "second"]);
+
+        await subscriber.punsubscribe(pattern, second);
+        expect(await ctx.redis.publish(`${prefix}x`, "m3")).toBe(0);
+        expect(await subscriber.set(testKey(), testValue())).toBe("OK");
+      });
+
       test("unsubscribe with an undefined channel throws and keeps the channel subscribed", async () => {
         const subscriber = await ctx.newSubscriberClient(connectionType);
         const channel = testChannel();

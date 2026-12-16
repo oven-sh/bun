@@ -90,6 +90,12 @@ declare module "bun" {
 
     type StringPubSubListener = (message: string, channel: string) => void;
 
+    /**
+     * A listener of {@link RedisClient.psubscribe `.psubscribe()`}. `pattern` is
+     * the pattern that `channel` matched.
+     */
+    type StringPatternPubSubListener = (message: string, channel: string, pattern: string) => void;
+
     // Buffer subscriptions are not yet implemented
     // type BufferPubSubListener = (message: Uint8Array<ArrayBuffer>, channel: string) => void;
   }
@@ -3455,8 +3461,12 @@ declare module "bun" {
      *
      * Subscribing moves the channel to a dedicated subscription state which
      * prevents most other commands from being executed until unsubscribed. Only
-     * {@link ping `.ping()`}, {@link pubsub `.pubsub()`}, {@link subscribe `.subscribe()`},
-     * and {@link unsubscribe `.unsubscribe()`} can be called while subscribed.
+     * {@link ping `.ping()`}, {@link pubsub `.pubsub()`}, {@link client `.client()`},
+     * {@link send `.send()`}, {@link subscribe `.subscribe()`},
+     * {@link unsubscribe `.unsubscribe()`}, {@link psubscribe `.psubscribe()`}
+     * and {@link punsubscribe `.punsubscribe()`} can be called while subscribed.
+     * The client leaves the subscription state when the server acknowledges an
+     * unsubscription and no channel and no pattern has a listener.
      *
      * @param channel The channel to subscribe to.
      * @param listener The listener to call when a message is received on the
@@ -3488,7 +3498,7 @@ declare module "bun" {
     /**
      * Unsubscribe from a single Redis channel.
      *
-     * Once all channels have been unsubscribed from, the client leaves the
+     * Once no channel and no pattern has a listener, the client leaves the
      * subscription state. For further details on the subscription state, see
      * {@link subscribe `.subscribe()`}.
      *
@@ -3499,7 +3509,7 @@ declare module "bun" {
     /**
      * Remove a listener from a given Redis channel.
      *
-     * Once all channels have been unsubscribed from, the client leaves the
+     * Once no channel and no pattern has a listener, the client leaves the
      * subscription state. For further details on the subscription state, see
      * {@link subscribe `.subscribe()`}.
      *
@@ -3513,7 +3523,7 @@ declare module "bun" {
     /**
      * Unsubscribe from all registered Redis channels.
      *
-     * Once all channels have been unsubscribed from, the client leaves the
+     * Once no channel and no pattern has a listener, the client leaves the
      * subscription state. For further details on the subscription state, see
      * {@link subscribe `.subscribe()`}.
      */
@@ -3522,13 +3532,86 @@ declare module "bun" {
     /**
      * Unsubscribe from multiple Redis channels.
      *
-     * Once all channels have been unsubscribed from, the client leaves the
+     * Once no channel and no pattern has a listener, the client leaves the
      * subscription state. For further details on the subscription state, see
      * {@link subscribe `.subscribe()`}.
      *
      * @param channels An array of channels to unsubscribe from.
      */
     unsubscribe(channels: string[]): Promise<void>;
+
+    /**
+     * Subscribe to every channel whose name matches a glob-style pattern.
+     *
+     * In a pattern `?` matches one character, `*` matches any number of
+     * characters and `[ab]` matches one of the characters listed. The server
+     * matches: a message on a channel that matches two patterns reaches the
+     * listeners of both, and a listener of {@link subscribe `.subscribe()`} for
+     * that channel gets the message as well.
+     *
+     * The client enters the subscription state of
+     * {@link subscribe `.subscribe()`}. After a reconnect the client does not
+     * subscribe to the pattern again.
+     *
+     * @param pattern The pattern to subscribe to.
+     * @param listener The listener to call for a message on a channel that
+     * matches. It receives the message, the channel and the pattern.
+     *
+     * @example
+     * ```ts
+     * await client.psubscribe("news.*", (message, channel, pattern) => {
+     *   console.log(`Received message on ${channel} (${pattern}): ${message}`);
+     * });
+     * ```
+     */
+    psubscribe(pattern: string, listener: RedisClient.StringPatternPubSubListener): Promise<void>;
+
+    /**
+     * Subscribe to several patterns with one listener.
+     *
+     * @param patterns The patterns to subscribe to.
+     * @param listener The listener to call for a message on a channel that
+     * matches one of the patterns. It receives the message, the channel and the
+     * pattern.
+     */
+    psubscribe(patterns: string[], listener: RedisClient.StringPatternPubSubListener): Promise<void>;
+
+    /**
+     * Unsubscribe from a pattern and remove its listeners.
+     *
+     * Once no channel and no pattern has a listener, the client leaves the
+     * subscription state. For further details on the subscription state, see
+     * {@link subscribe `.subscribe()`}.
+     *
+     * @param pattern The pattern to unsubscribe from.
+     */
+    punsubscribe(pattern: string): Promise<void>;
+
+    /**
+     * Remove one listener of a pattern.
+     *
+     * The client unsubscribes from the pattern when this was its last listener.
+     *
+     * @param pattern The pattern that the listener was subscribed to.
+     * @param listener The listener to remove. This is tested against
+     * referential equality so you must pass the exact same listener instance as
+     * when subscribing.
+     */
+    punsubscribe(pattern: string, listener: RedisClient.StringPatternPubSubListener): Promise<void>;
+
+    /**
+     * Unsubscribe from every pattern and remove the listeners of all of them.
+     *
+     * The channels of {@link subscribe `.subscribe()`} stay subscribed to.
+     */
+    punsubscribe(): Promise<void>;
+
+    /**
+     * Unsubscribe from several patterns and remove their listeners.
+     *
+     * @param patterns The patterns to unsubscribe from.
+     */
+    punsubscribe(patterns: string[]): Promise<void>;
 
     /**
      * Create a new RedisClient instance with the same configuration as the

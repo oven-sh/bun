@@ -47,12 +47,6 @@ pub struct ZigStackTrace<'a> {
 }
 
 impl<'a> ZigStackTrace<'a> {
-    /// Whether its frames come from the text of `error.stack`, but for those of the throw.
-    pub(crate) fn is_text_of_stack(&self) -> bool {
-        const NONE: u8 = 0;
-        self.frames_source == NONE
-    }
-
     /// For C++ to fill.
     pub(crate) fn empty(
         frames: &'a mut [ZigStackFrame<'a>; FRAME_COUNT],
@@ -121,6 +115,19 @@ impl<'a> ZigStackTrace<'a> {
 
     pub(crate) fn truncate_frames(&mut self, len: u8) {
         self.frames_len = self.frames_len.min(len);
+    }
+
+    /// Leaves out the frames of the throw where those of the error's own stack show it. Only the ones of a text,
+    /// `error.stack`, may: C++ has compared the functions themselves of the others.
+    pub(crate) fn leave_out_repeated_frames(&mut self) {
+        const TEXT: u8 = 0;
+        let frames = self.frames();
+        let made = frames.iter().take_while(|it| !it.is_of_throw).count();
+        let (made, thrown) = frames.split_at(made);
+        if self.frames_source == TEXT && ZigStackFrame::lists_throw(made, thrown) {
+            let length = made.len() as u8;
+            self.truncate_frames(length);
+        }
     }
 
     /// `lines[i]` is the text of line `last_line - i`.

@@ -183,6 +183,31 @@ try {
   }
 }
 
+test.concurrent("a report lists the frames of an assertion once", async () => {
+  using dir = tempDir("uncaught-trace-reports", {
+    "listed.test.ts": `import { test } from "bun:test";
+import assert from "node:assert";
+function check(name: string) {
+  assert.strictEqual(name, "b");
+}
+test("assertion", () => {
+  check("a");
+});`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--reporter=junit", "--reporter-outfile=report.xml"],
+    cwd: String(dir),
+    env: { ...bunEnv, GITHUB_ACTIONS: "true" },
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  const linesIn = (text: string) => [...text.matchAll(/listed\.test\.ts:(\d+):\d+/g)].map(it => Number(it[1]));
+  const annotation = stderr.split("\n").find(line => line.startsWith("::error"))!;
+  expect(linesIn(annotation)).toEqual([4, 7]);
+  expect(linesIn(await Bun.file(`${dir}/report.xml`).text())).toEqual([4, 7]);
+  expect(exitCode).toBe(1);
+});
+
 test.concurrent("an error made in a helper names the helper", async () => {
   const { frames } = await traceOf(
     `function make() { return new TypeError("x"); }\nfunction thrower() {\n  throw make();\n}\nsetTimeout(thrower, 1);`,

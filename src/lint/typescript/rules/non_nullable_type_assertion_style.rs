@@ -74,7 +74,7 @@ impl Rule for NonNullableTypeAssertionStyle {
             let outer = expr.outer_span();
             let end = node.span().end.max(outer.end);
             // `a as B===c` must not become `a!===c`, which parses as `a !== =c`.
-            let after = match file.slice(Span::new(end, end.saturating_add(1))) == b"=" {
+            let after = match file.text().get(end as usize) == Some(&b'=') {
                 true => b"! ".to_vec(),
                 false => [b"!", semicolon_in_place_of_type(node).as_bytes()].concat(),
             };

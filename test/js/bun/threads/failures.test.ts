@@ -87,7 +87,13 @@ describe.concurrent.each([
       let stderr = "";
       for await (const chunk of proc.stderr) {
         stderr += Buffer.from(chunk);
-        if (warning.test(stderr)) then === "kill" ? proc.kill() : proc.stdin.end();
+        if (!warning.test(stderr)) continue;
+        if (then === "kill") {
+          proc.kill();
+          // On Windows the warning comes in pieces, so the kill can cut a later frame short.
+          break;
+        }
+        proc.stdin.end();
       }
       expect(stderr).toMatch(warning);
       return { stdout: (await proc.stdout.text()).trim(), exitCode: await proc.exited };

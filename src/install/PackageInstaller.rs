@@ -43,8 +43,6 @@ pub struct PendingLifecycleScript {
     pub(crate) list: lockfile::package::scripts::List,
     pub(crate) dependency_id: DependencyID,
     pub(crate) tree_id: lockfile::tree::Id,
-    /// `tree_id` and every tree below it.
-    pub(crate) waits_for: IdSet<tree::Id>,
     pub(crate) optional: bool,
 }
 
@@ -91,6 +89,8 @@ pub struct PackageInstaller<'a> {
     /// Number of entries across every tree's `pending_installs`. When it's zero, which is always
     /// the case if nothing had to be downloaded, `install_available_packages` returns early.
     pub(crate) pending_install_count: usize,
+    /// the tree ids a tree depends on before it can run the lifecycle scripts of it's immediate dependencies
+    pub(crate) tree_ids_to_trees_the_id_depends_on: bun_collections::DynamicBitSetList,
     pub(crate) pending_lifecycle_scripts: Vec<PendingLifecycleScript>,
     pub(crate) unfinished_scripts: UnfinishedScripts,
     pub(crate) direct_packages: IdSet<PackageID>,
@@ -876,7 +876,7 @@ impl PackageInstaller<'_> {
         let mut i: usize = self.pending_lifecycle_scripts.len();
         while i > 0 {
             i -= 1;
-            if !self.can_run_scripts(manager, &self.pending_lifecycle_scripts[i]) {
+            if !self.can_run_scripts(manager, self.pending_lifecycle_scripts[i].tree_id) {
                 continue;
             }
             let entry = self.pending_lifecycle_scripts.swap_remove(i);
@@ -1056,9 +1056,15 @@ impl PackageInstaller<'_> {
         }
     }
 
-    fn can_run_scripts(&self, manager: &PackageManager, scripts: &PendingLifecycleScript) -> bool {
+    /// Check if a tree is ready to start running lifecycle scripts
+    fn can_run_scripts(
+        &self,
+        manager: &PackageManager,
+        scripts_tree_id: lockfile::tree::Id,
+    ) -> bool {
+        let deps = (self.tree_ids_to_trees_the_id_depends_on).at(scripts_tree_id.get());
         // .monotonic is okay because this value isn't modified from any other thread.
-        scripts.waits_for.subset_of(&self.completed_trees)
+        deps.subset_of(self.completed_trees.raw())
             && LifecycleScriptSubprocess::alive_count().load(Ordering::Relaxed)
                 < manager.options.max_concurrent_lifecycle_scripts
     }
@@ -2601,7 +2607,6 @@ impl PackageInstaller<'_> {
             list: scripts_list,
             dependency_id,
             tree_id: self.node_modules.tree_id,
-            waits_for: tree::subtree(&manager.lockfile.buffers.trees, self.node_modules.tree_id),
             optional,
         });
         true

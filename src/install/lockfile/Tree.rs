@@ -319,19 +319,6 @@ impl<'a, const PATH_STYLE: IteratorPathStyle> Iterator<'a, PATH_STYLE> {
     }
 }
 
-/// `top` and every tree below it.
-pub(crate) fn subtree(trees: &IdSlice<Id, Tree>, top: Id) -> IdSet<Id> {
-    let mut set = IdSet::init_empty(trees.len()).unwrap_or_oom();
-    set.set(top);
-    // A parent tree comes before its children.
-    for (id, tree) in trees.iter_enumerated_from(top) {
-        if tree.parent().is_some_and(|parent| set.is_set(parent)) {
-            set.set(id);
-        }
-    }
-    set
-}
-
 /// Returns relative path and the depth of the tree
 pub(crate) fn relative_path_and_depth<'b, const PATH_STYLE: IteratorPathStyle>(
     trees: &IdSlice<Id, Tree>,

@@ -307,7 +307,9 @@ impl Mailbox {
         let stopped_in_listeners = !vm.script_allowed();
         // A `terminate()` that landed in a listener is spent: nothing would end a getter of the value, and the
         // parent hears nothing more.
-        let terminated = vm.worker_ref().is_some_and(|worker| worker.stopped_by_parent());
+        let terminated = vm
+            .worker_ref()
+            .is_some_and(|worker| worker.stopped_by_parent());
         let (value, cloned) = match kind {
             WorkerKind::Node if !terminated => ThrownValue::new(cx, error),
             _ => (None, Ok(())),

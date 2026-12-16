@@ -2115,7 +2115,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// A sloppy `eval("var x")` in a function between here and the declaration of `x` shadows it.
     #[inline(never)]
     fn could_be_shadowed_by_direct_eval(&self, ref_: Ref) -> bool {
-        if !self.module_scope().contains_direct_eval {
+        // Unlike in esbuild, a bundle inlines it anyway: `if (DEV) require("x")` beside `eval("require")` has to build.
+        if self.options.bundle || !self.module_scope().contains_direct_eval {
             return false;
         }
         let name = self.load_name_from_ref(ref_);

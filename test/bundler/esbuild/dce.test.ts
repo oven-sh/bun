@@ -3663,15 +3663,43 @@ describe("bundler", () => {
           try { console.log(fn()) } catch (e) { console.log(e.name) }
         }
         test(() => { switch (test.length) { case 0: const x = 0; case 1: return x } })
-        test(() => { const x = 0; return (function () { eval("var x = 1"); return x })() })
-        test(() => { const x = 0; return (function () { eval("var x = 2"); { return (() => x)() } })() })
         test(() => { const x = 0; with ({ x: 3 }) return x })
         module.exports = {}
       `,
     },
     outfile: "/out.cjs",
     format: "cjs",
-    run: ["/entry.cjs", "/out.cjs"].map(file => ({ file, stdout: "ReferenceError\n1\n2\n3" })),
+    run: ["/entry.cjs", "/out.cjs"].map(file => ({ file, stdout: "ReferenceError\n3" })),
+  });
+  itMinified("dce/ConstValueInliningShadowedByDirectEvalNoBundle", {
+    files: {
+      "/entry.cjs": /* js */ `
+        const test = fn => console.log(fn())
+        test(() => { const x = 0; return (function () { eval("var x = 1"); return x })() })
+        test(() => { const x = 0; return (function () { eval("var x = 2"); { return (() => x)() } })() })
+        module.exports = {}
+      `,
+    },
+    outfile: "/out.cjs",
+    target: "bun",
+    bundling: false,
+    run: ["/entry.cjs", "/out.cjs"].map(file => ({ file, stdout: "1\n2" })),
+  });
+  itMinified("dce/ConstValueInliningDecidesRequireBesideDirectEval", {
+    files: {
+      "/src/entry.js": /* js */ `
+        const DEV = false, PATH = "./dep.js";
+        (function () {
+          function same() { eval("require"); if (DEV) require("missing"); return require(PATH) }
+          function sibling() { if (DEV) require("missing"); return require(PATH) }
+          console.log(same(), sibling())
+        })()
+      `,
+      "/src/dep.js": `module.exports = "dep"`,
+    },
+    outfile: "/out.cjs",
+    format: "cjs",
+    run: { stdout: "dep dep" },
   });
   itTranspiledEach("dce/ConstValueInliningDirectEval", {
     files: {

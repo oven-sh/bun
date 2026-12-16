@@ -1714,6 +1714,15 @@ describe("bundler", () => {
       run: { stdout: cases.map(([name]) => `${name} 1`).join("\n") },
     });
   }
+  itBundled("cjs2esm/HiddenModuleInUnwrappedPackage", {
+    files: {
+      "/entry.js": `import * as ns from "react"; console.log(ns.a)`,
+      "/node_modules/react/package.json": `{ "name": "react", "version": "19.0.0", "main": "index.js" }`,
+      "/node_modules/react/index.js": `var module = { exports: {} }; module.exports = require("./lib.js")`,
+      "/node_modules/react/lib.js": `exports.a = 1`,
+    },
+    run: { stdout: "undefined" },
+  });
   // "var module" is the parameter of the CommonJS wrapper again, so these files need no wrapper either.
   for (const minifySyntax of [false, true]) {
     const files = {

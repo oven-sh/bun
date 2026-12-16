@@ -5073,7 +5073,7 @@ pub(crate) mod __gated_printer {
         }
 
         #[inline]
-        fn print_expr_comments_at_loc(&mut self, loc: bun_ast::Loc) {
+        pub(crate) fn print_expr_comments_at_loc(&mut self, loc: bun_ast::Loc) {
             let comments = self.options.trivia.expr_comments;
             if !comments.0.is_empty() {
                 self.print_expr_comments(comments.at(loc));

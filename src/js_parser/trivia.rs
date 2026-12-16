@@ -1,10 +1,13 @@
 //! Collects the [`Trivia`] of a file.
 
+use core::mem::replace;
+
+use bun_ast::op::Level;
 use bun_ast::trivia::{
     ExprComments, LegalComments, Trivia, comment_text_without_indent, is_legal_comment,
     is_magic_comment, source_map_url_in_comment,
 };
-use bun_ast::{Loc, Range};
+use bun_ast::{Expr, Loc, Range};
 use bun_core::strings;
 use bun_sort::SortByNumber;
 
@@ -15,6 +18,7 @@ use crate::p::P;
 pub(crate) struct TriviaBuilder {
     close_brace_locs: Vec<(Loc, Loc)>,
     import_comments: Vec<(Loc, Range)>,
+    expr_comments: Vec<(Loc, Range)>,
 }
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
@@ -39,19 +43,32 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
-    /// Saves the comments right before the current token.
-    pub(crate) fn save_import_comments_here(&mut self, import_loc: Loc) {
+    /// From last to first.
+    fn comments_before_token(&self) -> Vec<Range> {
         if !self.options.trivia.magic_comments {
-            return;
+            return Vec::new();
         }
         let mut next = self.lexer.loc();
-        for &comment in self.lexer.all_comments.iter().rev() {
-            if !self.loc_after_comment(comment).eql(next) {
-                break;
-            }
+        (self.lexer.all_comments.iter().rev().copied())
+            .take_while(|&it| self.loc_after_comment(it).eql(replace(&mut next, it.loc)))
+            .collect()
+    }
+
+    pub(crate) fn save_import_comments_here(&mut self, import_loc: Loc) {
+        for comment in self.comments_before_token() {
             self.trivia.import_comments.push((import_loc, comment));
-            next = comment.loc;
         }
+    }
+
+    #[cold]
+    pub(crate) fn parse_expr_and_save_comments(
+        &mut self,
+        level: Level,
+    ) -> crate::CrateResult<Expr> {
+        let comments = self.comments_before_token();
+        let expr = self.parse_expr(level)?;
+        (self.trivia.expr_comments).extend(comments.into_iter().map(|it| (expr.loc, it)));
+        Ok(expr)
     }
 
     fn find_magic_comments(&self) -> Vec<(Loc, Range)> {
@@ -86,6 +103,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let text = self.source.text_for_range(range);
                 let has_other_meaning = is_legal_comment(text)
                     || strings::contains(text, b"__PURE__")
+                    || strings::contains(text, b"__NO_SIDE_EFFECTS__")
                     || strings::contains(text, b"URL=");
                 (!has_other_meaning).then(|| (loc, self.comment_text(range.loc, text)))
             })
@@ -112,7 +130,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let TriviaBuilder {
             mut close_brace_locs,
             import_comments,
+            mut expr_comments,
         } = core::mem::take(&mut self.trivia);
+        expr_comments.extend(self.find_magic_comments());
         close_brace_locs.sort_by_number(|(open, _)| open.start as u32);
 
         let mut source_map_comment = None;
@@ -133,7 +153,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             close_brace_locs: self.arena.alloc_slice_copy(&close_brace_locs),
             legal_comments: self.arena.alloc_slice_copy(&legal_comments),
             import_comments: self.to_expr_comments(import_comments),
-            expr_comments: self.to_expr_comments(self.find_magic_comments()),
+            expr_comments: self.to_expr_comments(expr_comments),
         })
     }
 }

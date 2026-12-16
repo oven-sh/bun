@@ -56,6 +56,7 @@ impl<W: WriterTrait> Printer<'_, W> {
 
     fn print_jsx_expression(&mut self, open: &[u8], value: Expr) {
         self.print(open);
+        self.print_expr_comments_at_loc(value.loc);
         self.print_expr(value, Level::Comma, ExprFlag::none());
         self.print(b"}");
     }

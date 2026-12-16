@@ -684,6 +684,16 @@ describe("bundler", () => {
       });
     }
 
+    itBundled("jsx/PreserveKeepsCommentsOfExpressions", {
+      files: {
+        "/index.jsx": `use(<a b={/*@once*/ (p.b + 1) * 2} c={/*@once*/ <b>{...c}</b>} d={/* @__NO_SIDE_EFFECTS__ */ () => 1} {.../*@once*/ p.c}>{// line\np.d}</a>);`,
+      },
+      jsx: { runtime: "preserve" },
+      onAfterBundle(api) {
+        api.expectFile("/out.js").toContain(api.readFile("/index.jsx").trim());
+      },
+    });
+
     itBundled("jsx/PreserveInTsconfigStillCompiles", {
       files: { "/index.jsx": `use(<a />);`, "/tsconfig.json": `{ "compilerOptions": { "jsx": "preserve" } }` },
       external: ["react"],

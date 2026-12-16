@@ -1,5 +1,8 @@
 #include "root.h"
 
+#if ENABLE(AOT)
+#include <JavaScriptCore/AOTPropertyWalk.h>
+#endif
 #include "JavaScriptCore/PropertySlot.h"
 #include "JavaScriptCore/ExecutableInfo.h"
 #include "JavaScriptCore/WriteBarrierInlines.h"
@@ -9,6 +12,7 @@
 
 #include "BunClientData.h"
 #include "NodeVM.h"
+#include "RemovableFeatures.h"
 #include "CodeGenerationFromStrings.h"
 #include "NodeVMScript.h"
 #include "NodeVMModule.h"
@@ -62,6 +66,7 @@
 #include "JavaScriptCore/ProgramCodeBlock.h"
 #include "JavaScriptCore/GlobalObjectMethodTable.h"
 #include "NodeVMScriptFetcher.h"
+#include "BunModuleSource.h"
 #include "ZigSourceProvider.h"
 #include "wtf/FileHandle.h"
 
@@ -74,11 +79,11 @@
 namespace Bun {
 using namespace WebCore;
 
-static JSPromise* moduleLoaderImportModuleInner(NodeVMGlobalObject* globalObject, JSC::JSModuleLoader* moduleLoader, JSC::JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const JSC::SourceOrigin& sourceOrigin);
+static JSPromise* moduleLoaderImportModuleInner(NodeVMGlobalObject* globalObject, JSC::JSModuleLoader* moduleLoader, JSC::JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const JSC::SourceOrigin& sourceOrigin, JSC::ModulePhase);
 
 namespace NodeVM {
 
-static JSPromise* importModuleInner(JSGlobalObject* globalObject, JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const SourceOrigin& sourceOrigin, JSValue dynamicImportCallback, JSValue owner);
+static JSPromise* importModuleInner(JSGlobalObject* globalObject, JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const SourceOrigin& sourceOrigin, JSValue dynamicImportCallback, JSValue owner, JSC::ModulePhase);
 
 static JSValue scriptFetchParametersToImportAttributes(JSGlobalObject* globalObject, JSC::ScriptFetchParameters* params)
 {
@@ -330,7 +335,7 @@ JSC::JSFunction* constructAnonymousFunction(JSC::JSGlobalObject* globalObject, c
     return function;
 }
 
-JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const SourceOrigin& sourceOrigin)
+JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const SourceOrigin& sourceOrigin, JSC::ModulePhase phase)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -339,7 +344,7 @@ JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleName, RefP
         if (!sourceOrigin.url().isEmpty()) {
             if (auto* nodeVmGlobalObject = dynamicDowncast<NodeVMGlobalObject>(globalObject)) {
                 if (nodeVmGlobalObject->dynamicImportCallback()) {
-                    RELEASE_AND_RETURN(scope, moduleLoaderImportModuleInner(nodeVmGlobalObject, globalObject->moduleLoader(), moduleName, WTF::move(parameters), sourceOrigin));
+                    RELEASE_AND_RETURN(scope, moduleLoaderImportModuleInner(nodeVmGlobalObject, globalObject->moduleLoader(), moduleName, WTF::move(parameters), sourceOrigin, phase));
                 }
             }
         }
@@ -357,16 +362,84 @@ JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleName, RefP
     if (isUseMainContextDefaultLoaderConstant(globalObject, dynamicImportCallback)) {
         auto defer = fetcher->temporarilyUseDefaultLoader();
         Zig::GlobalObject* zigGlobalObject = defaultGlobalObject(globalObject);
-        RELEASE_AND_RETURN(scope, zigGlobalObject->moduleLoaderImportModule(zigGlobalObject, zigGlobalObject->moduleLoader(), moduleName, WTF::move(parameters), sourceOrigin, false));
+        RELEASE_AND_RETURN(scope, zigGlobalObject->moduleLoaderImportModule(zigGlobalObject, zigGlobalObject->moduleLoader(), moduleName, WTF::move(parameters), sourceOrigin, phase));
     } else if (!dynamicImportCallback || !dynamicImportCallback.isCallable()) {
         throwException(globalObject, scope, createError(globalObject, ErrorCode::ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING, "A dynamic import callback was not specified."_s));
         return nullptr;
     }
 
-    RELEASE_AND_RETURN(scope, importModuleInner(globalObject, moduleName, WTF::move(parameters), sourceOrigin, dynamicImportCallback, fetcher->owner()));
+    RELEASE_AND_RETURN(scope, importModuleInner(globalObject, moduleName, WTF::move(parameters), sourceOrigin, dynamicImportCallback, fetcher->owner(), phase));
 }
 
-static JSPromise* importModuleInner(JSGlobalObject* globalObject, JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const SourceOrigin& sourceOrigin, JSValue dynamicImportCallback, JSValue owner)
+// Whether `object` is a vm.Module, as isModule() of node:vm tells: its constructor gives it its native module as an own property.
+static bool isVMModule(JSGlobalObject* globalObject, JSObject* object)
+{
+    VM& vm = globalObject->vm();
+#if ENABLE(AOT)
+    if (AOT::PropertyWalk::isCompiledObject(object)) {
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        PropertyNameArrayBuilder keys(vm, PropertyNameMode::Symbols, PrivateSymbolMode::Exclude);
+        object->methodTable()->getOwnPropertyNames(object, globalObject, keys, DontEnumPropertiesMode::Include);
+        RETURN_IF_EXCEPTION(scope, false);
+        for (auto& key : keys) {
+            PropertySlot slot(object, PropertySlot::InternalMethodType::VMInquiry, &vm);
+            bool hasProperty = object->methodTable()->getOwnPropertySlot(object, globalObject, key, slot);
+            RETURN_IF_EXCEPTION(scope, false);
+            auto* native = hasProperty && slot.isValue() ? dynamicDowncast<NodeVMModule>(slot.getValue(globalObject, key)) : nullptr;
+            if (native && native->moduleWrapper() == object)
+                return true;
+        }
+        return false;
+    }
+#endif
+    bool found = false;
+    object->structure()->forEachProperty(vm, [&](const auto& entry) {
+        auto* native = entry.key()->isSymbol() ? dynamicDowncast<NodeVMModule>(object->getDirect(entry.offset())) : nullptr;
+        found = native && native->moduleWrapper() == object;
+        return !found;
+    });
+    return found;
+}
+
+// What importModuleDynamicallyWrap() of node:vm does with the `module` that importModuleDynamically() gives for `import.source()`: it always throws, as no vm.Module has a module source object.
+static JSC::EncodedJSValue throwModuleSourceIsNotDefined(JSGlobalObject* globalObject, JSValue module)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    JSObject* object = module.getObject();
+    bool isModule = object && isVMModule(globalObject, object);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!isModule) {
+        throwException(globalObject, scope, createError(globalObject, ErrorCode::ERR_VM_MODULE_NOT_MODULE, "Provided module is not an instance of Module"_s));
+        return {};
+    }
+
+    JSValue status = object->get(globalObject, JSC::Identifier::fromString(vm, "status"_s));
+    RETURN_IF_EXCEPTION(scope, {});
+    if (status.isString()) {
+        String statusString = status.toWTFString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (statusString == "errored"_s) {
+            JSValue error = object->get(globalObject, JSC::Identifier::fromString(vm, "error"_s));
+            RETURN_IF_EXCEPTION(scope, {});
+            throwException(globalObject, scope, error);
+            return {};
+        }
+    }
+
+    JSValue identifier = object->get(globalObject, JSC::Identifier::fromString(vm, "identifier"_s));
+    RETURN_IF_EXCEPTION(scope, {});
+    String identifierString = identifier.toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    // The identifier comes from JS.
+    MessageBuilder message;
+    message.append("Source phase import object is not defined for module '"_s, identifierString, "'"_s);
+    throwException(globalObject, scope, createError(globalObject, ErrorCode::ERR_SOURCE_PHASE_NOT_DEFINED, message));
+    return {};
+}
+
+static JSPromise* importModuleInner(JSGlobalObject* globalObject, JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const SourceOrigin& sourceOrigin, JSValue dynamicImportCallback, JSValue owner, JSC::ModulePhase phase)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -384,9 +457,8 @@ static JSPromise* importModuleInner(JSGlobalObject* globalObject, JSString* modu
         args.append(jsUndefined());
     }
     args.append(importAttributes);
-    // Node passes the import phase name as the 4th argument; JSC has no
-    // source-phase imports, so it is always the evaluation phase.
-    args.append(jsString(vm, String("evaluation"_s)));
+    // Node passes the name of the import phase as the 4th argument.
+    args.append(jsString(vm, String(importPhaseName(phase))));
 
     JSValue result = AsyncContextFrame::call(globalObject, dynamicImportCallback, jsUndefined(), args);
 
@@ -397,35 +469,50 @@ static JSPromise* importModuleInner(JSGlobalObject* globalObject, JSString* modu
         return nullptr;
     }
 
-    if (auto* promise = dynamicDowncast<JSPromise>(result)) {
-        return promise;
+    bool isSourcePhase = phase == JSC::ModulePhase::Source;
+    auto* callbackPromise = dynamicDowncast<JSPromise>(result);
+    // What the callback gives is never what `import.source()` gives, so its promise does not stand for that import.
+    if (callbackPromise && !isSourcePhase) {
+        return callbackPromise;
     }
 
-    auto* promise = JSPromise::create(vm, globalObject->promiseStructure());
+    auto* promise = callbackPromise;
+    // importModuleDynamicallyWrap() of node:vm awaits what the callback gives, so for `import.source()` a thenable stands for what it resolves to.
+    if (!promise)
+        promise = isSourcePhase ? JSPromise::resolvedPromise(globalObject, result) : JSPromise::create(vm, globalObject->promiseStructure());
 
     RETURN_IF_EXCEPTION(scope, nullptr);
 
-    auto* transformer = JSNativeStdFunction::create(vm, globalObject, 1, {}, [](JSGlobalObject* globalObject, CallFrame* callFrame) -> JSC::EncodedJSValue {
-        VM& vm = globalObject->vm();
-        auto scope = DECLARE_THROW_SCOPE(vm);
+    JSNativeStdFunction* transformer = nullptr;
+    if (isSourcePhase) {
+        transformer = JSNativeStdFunction::create(vm, globalObject, 1, {}, [](JSGlobalObject* globalObject, CallFrame* callFrame) -> JSC::EncodedJSValue {
+            return throwModuleSourceIsNotDefined(globalObject, callFrame->argument(0));
+        });
+    } else {
+        transformer = JSNativeStdFunction::create(vm, globalObject, 1, {}, [](JSGlobalObject* globalObject, CallFrame* callFrame) -> JSC::EncodedJSValue {
+            VM& vm = globalObject->vm();
+            auto scope = DECLARE_THROW_SCOPE(vm);
 
-        JSValue argument = callFrame->argument(0);
+            JSValue argument = callFrame->argument(0);
 
-        if (JSObject* object = argument.getObject()) {
-            JSValue result = object->get(globalObject, JSC::Identifier::fromString(vm, "namespace"_s));
-            RETURN_IF_EXCEPTION(scope, {});
-            if (!result.isUndefinedOrNull()) {
-                return JSValue::encode(result);
+            if (JSObject* object = argument.getObject()) {
+                JSValue result = object->get(globalObject, JSC::Identifier::fromString(vm, "namespace"_s));
+                RETURN_IF_EXCEPTION(scope, {});
+                if (!result.isUndefinedOrNull()) {
+                    return JSValue::encode(result);
+                }
             }
-        }
 
-        return JSValue::encode(argument);
-    });
+            return JSValue::encode(argument);
+        });
+    }
 
     RETURN_IF_EXCEPTION(scope, nullptr);
 
-    promise->fulfill(vm, result);
-    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (!callbackPromise && !isSourcePhase) {
+        promise->fulfill(vm, result);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+    }
 
     JSObject* thenResult = promise->then(globalObject, transformer, jsUndefined());
     RETURN_IF_EXCEPTION(scope, nullptr);
@@ -995,6 +1082,8 @@ const JSC::GlobalObjectMethodTable& NodeVMGlobalObject::globalObjectMethodTable(
         &trustedScriptStructure,
         nullptr, // requireBuiltinModule
         nullptr, // nativeBinding
+        nullptr, // moduleHost
+        &Bun::moduleLoaderModuleSource,
     };
     return table;
 }
@@ -1141,7 +1230,7 @@ void NodeVMGlobalObject::drainOwnMicrotasks()
 
     VM& vm = this->vm();
     // Same drain mode as VM::drainMicrotasks so process.nextTick interop
-    // (onEachMicrotaskTick) keeps working inside the checkpoint.
+    // (the microtask tick callback) keeps working inside the checkpoint.
     microtaskQueue().performMicrotaskCheckpoint</* useCallOnEachMicrotask */ true>(vm, [](JSGlobalObject*, JSGlobalObject*) {});
 }
 
@@ -1596,7 +1685,7 @@ bool NodeVMGlobalObject::setPrototype(JSObject* object, JSGlobalObject* globalOb
     return didSet;
 }
 
-static JSPromise* moduleLoaderImportModuleInner(NodeVMGlobalObject* globalObject, JSC::JSModuleLoader* moduleLoader, JSC::JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const JSC::SourceOrigin& sourceOrigin)
+static JSPromise* moduleLoaderImportModuleInner(NodeVMGlobalObject* globalObject, JSC::JSModuleLoader* moduleLoader, JSC::JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const JSC::SourceOrigin& sourceOrigin, JSC::ModulePhase phase)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1605,7 +1694,7 @@ static JSPromise* moduleLoaderImportModuleInner(NodeVMGlobalObject* globalObject
 
     if (sourceOrigin.fetcher() == nullptr && sourceOrigin.url().isEmpty()) {
         if (globalObject->dynamicImportCallback().isCallable()) {
-            RELEASE_AND_RETURN(scope, NodeVM::importModuleInner(globalObject, moduleName, WTF::move(parameters), sourceOrigin, globalObject->dynamicImportCallback(), JSValue {}));
+            RELEASE_AND_RETURN(scope, NodeVM::importModuleInner(globalObject, moduleName, WTF::move(parameters), sourceOrigin, globalObject->dynamicImportCallback(), JSValue {}, phase));
         }
 
         promise->reject(vm, createError(globalObject, ErrorCode::ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING, "A dynamic import callback was not specified."_s));
@@ -1626,14 +1715,13 @@ static JSPromise* moduleLoaderImportModuleInner(NodeVMGlobalObject* globalObject
     return promise;
 }
 
-JSPromise* NodeVMGlobalObject::moduleLoaderImportModule(JSGlobalObject* globalObject, JSC::JSModuleLoader* moduleLoader, JSC::JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const JSC::SourceOrigin& sourceOrigin, bool deferred)
+JSPromise* NodeVMGlobalObject::moduleLoaderImportModule(JSGlobalObject* globalObject, JSC::JSModuleLoader* moduleLoader, JSC::JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const JSC::SourceOrigin& sourceOrigin, JSC::ModulePhase phase)
 {
-    UNUSED_PARAM(deferred);
     auto* nodeVmGlobalObject = static_cast<NodeVMGlobalObject*>(globalObject);
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    JSPromise* result = NodeVM::importModule(nodeVmGlobalObject, moduleName, parameters, sourceOrigin);
+    JSPromise* result = NodeVM::importModule(nodeVmGlobalObject, moduleName, parameters, sourceOrigin, phase);
     // importModule runs the user's dynamic-import callback, which can throw
     // and leave a null result; surface that as a rejected promise instead of
     // falling through with the exception pending.
@@ -1645,7 +1733,7 @@ JSPromise* NodeVMGlobalObject::moduleLoaderImportModule(JSGlobalObject* globalOb
         return result;
     }
 
-    RELEASE_AND_RETURN(scope, moduleLoaderImportModuleInner(nodeVmGlobalObject, moduleLoader, moduleName, WTF::move(parameters), sourceOrigin));
+    RELEASE_AND_RETURN(scope, moduleLoaderImportModuleInner(nodeVmGlobalObject, moduleLoader, moduleName, WTF::move(parameters), sourceOrigin, phase));
 }
 
 void NodeVMGlobalObject::getOwnPropertyNames(JSObject* cell, JSGlobalObject* globalObject, JSC::PropertyNameArrayBuilder& propertyNames, JSC::DontEnumPropertiesMode mode)
@@ -1710,6 +1798,7 @@ JSC::JSValue createNodeVMBinding(Zig::GlobalObject* globalObject)
 
 void configureNodeVM(JSC::VM& vm, Zig::GlobalObject* globalObject)
 {
+    BUN_BEGIN_REMOVABLE_ENTRY_POINT(NodeVm, ReturnDefault, void)
     globalObject->m_nodeVMDontContextify.initLater([](const LazyProperty<JSC::JSGlobalObject, Symbol>::Initializer& init) {
         init.set(JSC::Symbol::createWithDescription(init.vm, "vm_dont_contextify"_s));
     });
@@ -1755,6 +1844,7 @@ void configureNodeVM(JSC::VM& vm, Zig::GlobalObject* globalObject)
             init.setStructure(structure);
             init.setConstructor(constructor);
         });
+    BUN_END_REMOVABLE_ENTRY_POINT
 }
 
 BaseVMOptions::BaseVMOptions(String filename)

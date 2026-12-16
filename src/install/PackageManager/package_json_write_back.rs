@@ -8,8 +8,8 @@ use crate::dependency::DependencyExt as _;
 use crate::lockfile::override_map::OverrideMap;
 use crate::lockfile::package::PackageColumns as _;
 use crate::lockfile::{Lockfile, Package};
-use crate::resolution::Tag as ResolutionTag;
-use crate::{DependencyID, Features, PackageID, PackageNameHash, invalid_package_id};
+use crate::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
+use crate::{DependencyID, Features, OptionalPackageID, PackageID, PackageNameHash};
 
 use super::add_catalog;
 use super::add_remove_with_filter::{
@@ -107,11 +107,11 @@ pub fn write_migrated(manager: &mut PackageManager) {
 pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
     if manager.subcommand != Subcommand::Add
         || manager.options.add_catalog.is_some()
-        || manager.update_requests.iter().all(|r| r.is_aliased)
+        || manager.update_requests.iter().all(|r| r.is_aliased())
     {
         return;
     }
-    let target_list = manager.options.update.prop;
+    let target_list = manager.options.update;
     let move_to_target = PackageJSONEditor::moves_to_target(manager);
     let targets: Vec<WorkspaceTarget> = manager
         .edited_package_jsons
@@ -119,39 +119,45 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
         .filter(|e| e.received_requests)
         .map(|e| e.target.clone())
         .collect();
-    let mut dropped: Vec<(PackageID, usize)> = Vec::new();
+    let mut dropped: Vec<(PackageID, DependencyID)> = Vec::new();
 
     for target in &targets {
-        let Some(written) = fetch_entry_root(manager, target).as_property(target_list) else {
+        let Some(written) = fetch_entry_root(manager, target).as_property(target_list.prop())
+        else {
             continue;
         };
         let requests = &manager.update_requests;
         let lockfile: &mut Lockfile = &mut manager.lockfile;
         let workspace_id = lockfile.get_workspace_package_id(target.name_hash);
-        let list = lockfile.packages.items_dependencies()[workspace_id as usize];
-        let range = list.off as usize..(list.off + list.len) as usize;
+        let list = lockfile.packages.items_dependencies()[workspace_id];
+        let range = list.ids();
 
         for (index, request) in requests.iter().enumerate() {
             // An entry that already had this literal took the request, so there is no second row.
-            if request.is_aliased || written.expr.as_property(request.get_name()).is_none() {
+            if request.is_aliased()
+                || written
+                    .expr
+                    .as_property(request.get_name(lockfile))
+                    .is_none()
+            {
                 continue;
             }
             let buf = lockfile.buffers.string_bytes.as_slice();
             let rows = lockfile.buffers.dependencies.as_slice();
             let Some(positional) = range.clone().find(|&i| {
                 request.matches_exactly(&rows[i], buf)
-                    && DependencyGroup::prop_for_behavior(rows[i].behavior) == target_list
+                    && DependencyGroup::for_behavior(rows[i].behavior) == target_list
             }) else {
                 continue;
             };
             let name = rows[positional].name.slice(buf);
             // It isn't resolved, or its package.json has no name, which two unrelated packages can
             // have in common.
-            if name.is_empty() || name == request.get_name() {
+            if name.is_empty() || name == request.get_name(lockfile) {
                 continue;
             }
 
-            let mut takes_spec: Vec<usize> = Vec::new();
+            let mut takes_spec: Vec<DependencyID> = Vec::new();
             let mut folded = false;
             for i in range.clone() {
                 let declared = &rows[i];
@@ -171,7 +177,8 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
                 {
                     Output::flush();
                     let shown = |request: &UpdateRequest| {
-                        bun_core::fmt::redacted(bstr::BStr::new(request.version_buf())).to_string()
+                        bun_core::fmt::redacted(bstr::BStr::new(request.version_buf(lockfile)))
+                            .to_string()
                     };
                     Output::err_generic(
                         "{} and {} both resolve to {}",
@@ -184,7 +191,7 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
                     bun_core::note!("add only one of them");
                     Global::crash();
                 }
-                let declared_list = DependencyGroup::prop_for_behavior(declared.behavior);
+                let declared_list = DependencyGroup::for_behavior(declared.behavior);
                 match PackageJSONEditor::fate_of_declared(
                     declared_list,
                     target_list,
@@ -214,12 +221,12 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
     index_sort::sort_slice_unstable_by(&mut dropped, |a, b| b.1.cmp(&a.1));
     let lockfile: &mut Lockfile = &mut manager.lockfile;
     for (workspace_id, row) in dropped {
-        let list = lockfile.packages.items_dependencies()[workspace_id as usize];
-        let range = row..(list.off + list.len) as usize;
-        lockfile.buffers.dependencies[range.clone()].rotate_left(1);
-        lockfile.buffers.resolutions[range].rotate_left(1);
-        lockfile.packages.items_dependencies_mut()[workspace_id as usize].len -= 1;
-        lockfile.packages.items_resolutions_mut()[workspace_id as usize].len -= 1;
+        let list = lockfile.packages.items_dependencies()[workspace_id];
+        let range = row.index()..(list.off + list.len) as usize;
+        lockfile.buffers.dependencies.raw_mut()[range.clone()].rotate_left(1);
+        lockfile.buffers.resolutions.raw_mut()[range].rotate_left(1);
+        lockfile.packages.items_dependencies_mut()[workspace_id].len -= 1;
+        lockfile.packages.items_resolutions_mut()[workspace_id].len -= 1;
     }
 }
 
@@ -255,9 +262,9 @@ fn edit_after_resolve_slow(manager: &mut PackageManager) -> crate::Result<Synced
     let cwd = edited.iter().position(|e| e.received_requests);
 
     let result = if let Some(mut pending) = manager.pending_filtered_write.take() {
-        let result = pending.edit_entries(manager, &mut updates);
+        pending.edit_entries(manager, &mut updates);
         manager.pending_filtered_write = Some(pending);
-        result
+        Ok(())
     } else if let Some(targets) = manager.update_target_workspaces.take() {
         let result = edit_update_targets(manager, &targets, &mut edited, exact);
         manager.update_target_workspaces = Some(targets);
@@ -295,17 +302,19 @@ fn edit_update_targets(
         let resolutions = lockfile.packages.items_resolution();
         let name_hashes = lockfile.packages.items_name_hash();
         let names = lockfile.packages.items_name();
-        for pkg_id in 0..resolutions.len() {
+        for pkg_id in resolutions.ids() {
             let res = resolutions[pkg_id];
-            let (name_hash, rel): (Option<PackageNameHash>, &[u8]) = match res.tag {
-                ResolutionTag::Root => (None, b""),
-                ResolutionTag::Workspace => (Some(name_hashes[pkg_id]), res.workspace().slice(buf)),
+            let (name_hash, rel): (Option<PackageNameHash>, &[u8]) = match res.kind() {
+                ResolutionKind::Root => (None, b""),
+                ResolutionKind::Workspace(workspace) => {
+                    (Some(name_hashes[pkg_id]), workspace.slice(buf))
+                }
                 _ => continue,
             };
             let name = names[pkg_id].slice(buf);
             if !targets
                 .iter()
-                .any(|t| t.matches(name_hash.is_none(), name_hashes[pkg_id], name))
+                .any(|t| t.matches(super::Importer::new(res.tag, name_hashes[pkg_id], name)))
             {
                 continue;
             }
@@ -340,7 +349,7 @@ fn edit_update_targets(
                 &mut ast,
                 options,
                 &|_, _| true,
-            )?;
+            );
         }
         store_entry(manager, &target, ast);
         push(edited, target, false);
@@ -374,19 +383,19 @@ fn edit_cwd(
     let mut ast = fetch_entry_root(manager, &cwd_target);
     if updates.is_empty() {
         if manager.subcommand == Subcommand::Update {
-            PackageJSONEditor::edit_update_no_args(manager, &mut ast, options)?;
+            PackageJSONEditor::edit_update_no_args(manager, &mut ast, options);
         }
         if in_root && !manager.updating_catalogs.is_empty() {
             PackageJSONEditor::edit_catalogs_after_update(manager, &ast)?;
         }
     } else {
-        let dependency_list: &'static [u8] = manager.options.update.prop;
+        let dependency_list = manager.options.update;
         let mut slice: &mut [UpdateRequest] = &mut updates[..];
-        add_catalog::edit_target(manager, &mut slice, &mut ast, dependency_list, options)?;
+        add_catalog::edit_target(manager, &mut slice, &mut ast, dependency_list, options);
     }
     let catalog_mode = manager.options.add_catalog.is_some();
     if catalog_mode && in_root {
-        add_catalog::edit_root_after_install(manager, &ast)?;
+        add_catalog::edit_root_after_install(manager, &ast);
     }
     store_entry(manager, &cwd_target, ast);
     if in_root {
@@ -400,7 +409,7 @@ fn edit_cwd(
         changed |= PackageJSONEditor::edit_catalogs_after_update(manager, &root_ast)?;
     }
     if catalog_mode {
-        add_catalog::edit_root_after_install(manager, &root_ast)?;
+        add_catalog::edit_root_after_install(manager, &root_ast);
     }
     if changed {
         store_entry(manager, &root, root_ast);
@@ -409,17 +418,16 @@ fn edit_cwd(
     Ok(())
 }
 
-/// Package id of each edited file's row in `lockfile` (`invalid_package_id` when the workspace has none).
-fn target_package_ids(lockfile: &Lockfile, edited: &[EditedPackageJson]) -> Vec<PackageID> {
+/// Package id of each edited file's row in `lockfile` (`NONE` when the workspace has none).
+fn target_package_ids(lockfile: &Lockfile, edited: &[EditedPackageJson]) -> Vec<OptionalPackageID> {
     let resolutions = lockfile.packages.items_resolution();
     let name_hashes = lockfile.packages.items_name_hash();
     let id_of = |hash: PackageNameHash| {
-        (0..resolutions.len())
+        (resolutions.ids())
             .find(|&id| resolutions[id].tag == ResolutionTag::Workspace && name_hashes[id] == hash)
-            .map_or(invalid_package_id, |id| id as PackageID)
     };
     (edited.iter())
-        .map(|e| e.target.name_hash.map_or(0, id_of))
+        .map(|e| (e.target.name_hash.map_or(Some(PackageID::ROOT), id_of)).into())
         .collect()
 }
 
@@ -480,12 +488,11 @@ fn sync_lockfile(
     }
     let mut rewritten: Vec<DependencyID> = Vec::new();
     for (i, pkg) in &parsed {
-        let target_id = target_ids[*i];
-        if target_id == invalid_package_id {
+        let Some(target_id) = target_ids[*i].get() else {
             continue;
-        }
+        };
         let is_root = edited[*i].target.name_hash.is_none();
-        let row = manager.lockfile.packages.items_dependencies()[target_id as usize];
+        let row = manager.lockfile.packages.items_dependencies()[target_id];
         let scratch_deps = pkg
             .dependencies
             .get(scratch.buffers.dependencies.as_slice());
@@ -542,14 +549,6 @@ fn sync_lockfile(
 
         let known = &mut manager.known_npm_aliases;
         let (mut builder, lf) = manager.lockfile.string_builder_split();
-        for &(_, si) in &changed {
-            scratch_deps[si].count(sbuf, &mut builder);
-        }
-        if sync_maps {
-            scratch.overrides.count(sbuf, &mut builder);
-            scratch.catalogs.count(sbuf, &mut builder);
-        }
-        builder.allocate()?;
         let rows = row.mut_(lf.dependencies.as_mut_slice());
         for &(ti, si) in &changed {
             rows[ti] = scratch_deps[si].clone_in(known, sbuf, &mut builder)?;
@@ -558,8 +557,7 @@ fn sync_lockfile(
             *lf.overrides = scratch.overrides.clone(known, sbuf, &mut builder)?;
             *lf.catalogs = scratch.catalogs.clone(known, sbuf, &mut builder)?;
         }
-        builder.clamp();
-        rewritten.extend(changed.iter().map(|&(ti, _)| row.off + ti as DependencyID));
+        rewritten.extend(changed.iter().map(|&(ti, _)| row.at(ti)));
     }
     // `steer_used_catalogs_to_latest` ran, also when the root is not edited.
     if manager.options.do_.contains(Do::UPDATE_TO_LATEST)
@@ -568,19 +566,13 @@ fn sync_lockfile(
     {
         let known = &mut manager.known_npm_aliases;
         let (mut builder, lf) = manager.lockfile.string_builder_split();
-        scratch.catalogs.count(sbuf, &mut builder);
-        builder.allocate()?;
         *lf.catalogs = scratch.catalogs.clone(known, sbuf, &mut builder)?;
-        builder.clamp();
     }
     // A `$name` of the root can name a literal that only a member declares.
     if overrides_changed && edited.iter().all(|e| e.target.name_hash.is_some()) {
         let known = &mut manager.known_npm_aliases;
         let (mut builder, lf) = manager.lockfile.string_builder_split();
-        scratch.overrides.count(sbuf, &mut builder);
-        builder.allocate()?;
         *lf.overrides = scratch.overrides.clone(known, sbuf, &mut builder)?;
-        builder.clamp();
     }
     // An override can decide a rewritten row, so the rows are bound once the overrides are synced.
     let link_workspace_packages = manager.options.link_workspace_packages;
@@ -595,7 +587,7 @@ fn unchanged_on_disk(manager: &mut PackageManager, target: &WorkspaceTarget) -> 
     let printed: &[u8] = &fetch_entry(manager, target).source.contents;
     let mut file = WorkspacePackageJSONCache::default();
     let GetResult::Entry(on_disk) = file.get_with_path(
-        &mut bun_ast::Log::init(),
+        &bun_ast::Log::init(),
         &target.package_json_path,
         GetJSONOptions {
             init_reset_store: false,
@@ -615,11 +607,11 @@ fn unchanged_on_disk(manager: &mut PackageManager, target: &WorkspaceTarget) -> 
 }
 
 /// Phase 2 (after bun.lock is saved): add `trustedDependencies` learned during the install and write every edited entry whose bytes differ from disk.
-pub(crate) fn flush(manager: &mut PackageManager) -> Result<(), crate::Error> {
+pub(crate) fn flush(manager: &mut PackageManager) {
     if manager.edited_package_jsons.is_empty()
         || !manager.options.do_.contains(Do::WRITE_PACKAGE_JSON)
     {
-        return Ok(());
+        return;
     }
     let edited = core::mem::take(&mut manager.edited_package_jsons);
     let mut trusted: Vec<Box<[u8]>> = if manager
@@ -636,7 +628,7 @@ pub(crate) fn flush(manager: &mut PackageManager) -> Result<(), crate::Error> {
     for e in &edited {
         if e.received_requests && !trusted.is_empty() {
             let mut root = fetch_entry_root(manager, &e.target);
-            PackageJSONEditor::edit_trusted_dependencies(&mut root, &mut trusted)?;
+            PackageJSONEditor::edit_trusted_dependencies(&mut root, &mut trusted);
             // The new nodes live in the AST store and their strings in `trusted`.
             store_entry(manager, &e.target, root);
         }
@@ -652,5 +644,4 @@ pub(crate) fn flush(manager: &mut PackageManager) -> Result<(), crate::Error> {
     if any_failed {
         Global::exit(1);
     }
-    Ok(())
 }

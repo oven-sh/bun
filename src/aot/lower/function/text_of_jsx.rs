@@ -9,7 +9,7 @@ use bun_sema::import_sites::{
 use bun_sema::resolve::JsxSettings;
 use rustc_hash::FxHashMap;
 
-use super::text::print_string;
+use super::text::{follows_keyword, print_string};
 
 struct Writer<'a, 's> {
     hir: &'a File<'s>,
@@ -147,7 +147,10 @@ impl Writer<'_, '_> {
             JsxCallee::Factory | JsxCallee::Import(JsxImport::CreateElement)
         );
         let in_front = self.written_in_front.get(&expression).copied();
-        let (in_front, start) = in_front.unwrap_or(("", hir[expression].pos));
+        let (in_front, start) = in_front.unwrap_or_else(|| {
+            let start = hir[expression].pos;
+            (if follows_keyword(hir, start) { " " } else { "" }, start)
+        });
         let mut head = [in_front.as_bytes(), &self.write_callee(callee), b"("].concat();
         let end_of_tag = match element.tag.some() {
             None => {
@@ -227,7 +230,7 @@ mod tests {
     use bun_sema::erasure::find_type_ranges_beside;
     use bun_sema::import_sites::AutomaticJsx;
     use bun_sema::session::Session;
-    use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+    use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
     use super::*;
 
@@ -239,7 +242,8 @@ mod tests {
             script_kind: None,
             experimental_decorators: false,
             every_file_is_a_module: false,
-            reads_jsdoc: false,
+            jsdoc: JsDocComments::Ignored,
+            accepts_legacy_octal: false,
             ignores_pure_comments: false,
         };
         let mut hir = parse_for_compile(session.arena(), &options, text.as_bytes(), &atoms);

@@ -2,10 +2,12 @@ use super::Constant;
 use super::evaluate::{Primitive, Value};
 use super::folder::Folder;
 use crate::atom::{Atom, known};
-use crate::bind::{Binding, BindingInitializer, Bound, CommonJsVariable, Decl, SymbolId};
+use crate::bind::{
+    Binding, BindingInitializer, BindingStability, Bound, CommonJsVariable, Decl, Parent, SymbolId,
+};
 use crate::hir::{
-    BinOp, Branches, Call, Chain, ExprId, ExprKind, File, FnBody, FnId, IdList, MemberKey, PropKey,
-    PropKind, StmtKind,
+    BinOp, Branches, Call, Chain, ExprId, ExprKind, File, FnBody, FnId, IdList, MemberKey,
+    NodeData, PropKey, PropKind, StmtKind,
 };
 use crate::import_sites::{
     ENCODERS, ImportSiteKind, ImportSpecifier, call_site_arguments, call_site_kind,
@@ -301,7 +303,7 @@ impl<'s> Folder<'_, 's> {
     }
 
     fn expand_path_from_own_directory(&self, call: Call, function: Atom) -> Option<Expansion> {
-        let is_join = function == known::join;
+        let function = PathFunction::of(function);
         let mut arguments = self.hir.ids(call.args);
         let first = arguments.next()?;
         if !matches!(self.expand(first), Expansion::OwnDirectory) {
@@ -319,13 +321,13 @@ impl<'s> Folder<'_, 's> {
             }
             let mut text = Vec::new();
             self.evaluator.push_text(&mut text, value);
-            path.push(&text, is_join)?;
+            path.push(&text, function)?;
         }
         if computed.is_some() && (path.leaves_folder() || arguments.next().is_some()) {
             return None;
         }
         let written = path.write(PathEnd {
-            is_join,
+            function,
             is_followed: computed.is_some(),
         });
         let written = Constant::String(self.atoms.intern(&written));
@@ -604,13 +606,29 @@ impl<'s> Folder<'_, 's> {
 }
 
 pub fn ends_in_name_with_extension(text: &[u8]) -> bool {
-    let name = text.rsplit(|&byte| byte == b'/').next().unwrap_or(text);
+    let name = strings::after_last_char(text, b'/');
     matches!(strings::last_index_of_char(name, b'.'), Some(dot) if dot != 0 && dot + 1 != name.len())
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum PathFunction {
+    Join,
+    Resolve,
+}
+
+impl PathFunction {
+    /// Every export of `path` but `resolve` is followed like `join`.
+    pub(crate) fn of(export: Atom) -> PathFunction {
+        match export == known::resolve {
+            true => PathFunction::Resolve,
+            false => PathFunction::Join,
+        }
+    }
 }
 
 #[derive(Copy, Clone)]
 pub(crate) struct PathEnd {
-    pub(crate) is_join: bool,
+    pub(crate) function: PathFunction,
     pub(crate) is_followed: bool,
 }
 
@@ -621,8 +639,10 @@ pub(crate) struct PathBelowFolder {
 }
 
 impl PathBelowFolder {
-    pub(crate) fn push(&mut self, text: &[u8], is_join: bool) -> Option<()> {
-        if !is_join && text.starts_with(b"/") || strings::contains_char(text, b'\\') {
+    pub(crate) fn push(&mut self, text: &[u8], function: PathFunction) -> Option<()> {
+        if function == PathFunction::Resolve && text.starts_with(b"/")
+            || strings::contains_char(text, b'\\')
+        {
             return None;
         }
         if !text.is_empty() {
@@ -650,7 +670,7 @@ impl PathBelowFolder {
             written.push(b'/');
             written.extend_from_slice(segment);
         }
-        if end.is_followed || end.is_join && self.ends_with_slash {
+        if end.is_followed || end.function == PathFunction::Join && self.ends_with_slash {
             written.push(b'/');
         }
         written
@@ -715,6 +735,8 @@ pub(crate) struct Passes {
     pub(crate) awaited_imports: bool,
     /// Calls that are given the module, whatever they make of it: `__toESM(require("fs"))`.
     pub(crate) wrappers: bool,
+    /// `var path; function init() { path = require("path"); }`
+    pub(crate) variables_assigned_once: bool,
 }
 
 pub(crate) fn find_members_below_module(
@@ -825,14 +847,23 @@ fn walk_to_module(
                 }
             },
             ExprKind::Ident(_) => {
-                let Some(symbol) = settled_symbol(hir, bound, e) else {
+                if passes.variables_assigned_once
+                    && let Some(value) = find_only_assigned_value(hir, bound, e)
+                    && hir.ends_before(value, e)
+                {
+                    e = value;
+                    continue;
+                }
+                let settled = settled_symbol(hir, bound, e);
+                let Some(symbol) = settled.or_else(|| find_symbol_beside_evals(passes, bound, e))
+                else {
                     break false;
                 };
                 let initializer = bound.binding_initializer(hir, symbol);
                 let goes_on = matches!(
                     initializer,
                     BindingInitializer::Expression(source)
-                    | BindingInitializer::PatternProperty { source, .. } if source < e
+                    | BindingInitializer::PatternProperty { source, .. } if hir.ends_before(source, e)
                 );
                 if goes_on && let Some(known) = known {
                     match known.0.borrow().get(&symbol) {
@@ -845,8 +876,12 @@ fn walk_to_module(
                     }
                 }
                 match initializer {
-                    BindingInitializer::Expression(source) if source < e => e = source,
-                    BindingInitializer::PatternProperty { source, path } if source < e => {
+                    BindingInitializer::Expression(source) if hir.ends_before(source, e) => {
+                        e = source
+                    }
+                    BindingInitializer::PatternProperty { source, path }
+                        if hir.ends_before(source, e) =>
+                    {
                         pending_members.extend(path.iter().rev().copied());
                         e = source;
                     }
@@ -905,6 +940,48 @@ fn walk_to_module(
         }
     }
     is_export.then_some(pending_members)
+}
+
+/// A load that a direct eval changes fails as it does without the file.
+fn find_symbol_beside_evals(passes: Passes, bound: &Bound<'_>, e: ExprId) -> Option<SymbolId> {
+    match bound.binding(e) {
+        Binding::Symbol(symbol)
+            if passes.variables_assigned_once
+                && bound.is_stable_beside_evals(symbol)
+                && bound.dynamic_lookup_scope(NodeData::Expr(e)).is_none() =>
+        {
+            Some(symbol)
+        }
+        _ => None,
+    }
+}
+
+/// The value of a variable that is declared without one and assigned once.
+fn find_only_assigned_value(hir: &File<'_>, bound: &Bound<'_>, e: ExprId) -> Option<ExprId> {
+    let Binding::Symbol(symbol) = bound.binding(e) else {
+        return None;
+    };
+    let ([Decl::Var(pattern)], [store]) = (bound.symbol(symbol).decls, bound.stores_to(symbol))
+    else {
+        return None;
+    };
+    let is_declared_alone = bound.pat_parent[pattern.idx()].initializer(hir).is_none();
+    let stability = bound.binding_stability(symbol);
+    let is_in_sight = matches!(
+        stability,
+        BindingStability::Stored | BindingStability::VisibleToEval
+    ) && bound.dynamic_lookup_scope(NodeData::Expr(e)).is_none();
+    let Parent::Expr(assignment) = bound.parent_of_expr(store.target) else {
+        return None;
+    };
+    match hir[assignment].kind {
+        ExprKind::Assign {
+            op: None,
+            target,
+            value,
+        } if target == store.target && is_declared_alone && is_in_sight => Some(value),
+        _ => None,
+    }
 }
 
 fn is_module_request(

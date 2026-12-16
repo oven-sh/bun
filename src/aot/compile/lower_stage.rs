@@ -1,9 +1,11 @@
 use super::guessed_workers::refuse_guessed_file;
 use super::runtime_reach::{
-    Application, KeptCodeInput, LoadedLibrary, ReachInput, ReachedRuntimeCode,
+    Application, KeptCodeInput, LoadedLibrary, ReachInput, ReachedRuntimeCode, UsesReached,
     find_reached_runtime_code, find_uses_of_kept_code,
 };
-use super::{BoundBuild, Build, LoadedBuild, LoadedProject};
+use super::summary::find_origin_and_package;
+use super::{BoundBuild, Build, CodeLoadedAtRunTime, LoadedBuild, LoadedProject};
+use crate::builtins::id::BuiltinId;
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{
     DiagnosticBuffer, Diagnostics, InternalError, describe_first_fold_error, syntax_errors_of,
@@ -12,16 +14,20 @@ use crate::ir::generated::FunctionRole;
 use crate::ir::{InParallel, extend_from_boxes, run_serially};
 use crate::link::{KeyContext, LinkUnit};
 use crate::load::data_modules::parse_json;
+use crate::load::installed_packages::InstalledPackages;
 use crate::load::runtime_roots::{StartOfRun, builtins_used_at_start};
 use crate::load::runtime_types;
 use crate::load::sources::{may_replace_evaluators, parsed_source};
-use crate::load::{PerProject, ProjectId, Sources};
+use crate::load::{PerProject, ProgramFile, ProjectId, Sources};
 use crate::lower::{
     FileInputs, KnownHelpersLowered, LibraryFunctions, LoweredFile, LoweringInputs,
     LoweringOptions, NamesCreatedOnExports, SaidTypes, lower_file, lower_file_that_throws,
 };
-use crate::modules::{Library, LinkedProject, ModuleGraph, ModuleKind};
-use crate::report;
+use crate::modules::{
+    ClassesPassedToMixins, ExportBinding, ImportBinding, Library, LinkedProject, ModuleGraph,
+    ModuleKind, ModuleRef,
+};
+use crate::report::{self, Links, ModuleOrigin, Outline};
 use crate::statistics::{Stage, StatisticId, instructions_of_all_threads, logs_stages};
 use bun_ast::runtime::ReactCompilerMode;
 use bun_core::current_work;
@@ -36,14 +42,20 @@ use bun_sema::hir_from_data::DataValue;
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::messages;
 use bun_sema::program::{FileId, FileRole, Files};
+use bun_sema::util::SharedSort;
 use bun_sema_driver::{
-    self as driver, BuildDiagnostic, CheckedProgram, CompileRequest, Incomplete, PartsOfVisit,
-    RoleDecision, TextLocator, decide_roles, keep_verified_roles, run_on_one_thread_while,
+    self as driver, BuildDiagnostic, CheckedProgram, CompileRequest, Incomplete, IncompleteBecause,
+    PartsOfVisit, RoleDecision, TextLocator, decide_roles, keep_verified_roles,
+    run_on_one_thread_while, run_on_threads_while,
 };
+use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
+use std::cell::OnceCell;
+use std::cmp::Reverse;
 use std::num::NonZeroUsize;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Above this, the checker's types are freed once, halfway through the files. Nine in ten of them are read by no later file.
@@ -115,6 +127,12 @@ struct ProjectToLower<'a, 'b, 's> {
     threads: NonZeroUsize,
     counts_instructions: bool,
     instructions_of_lowering: AtomicU64,
+    outlines: Option<&'a OutlinesOfFiles<'a>>,
+}
+
+struct OutlinesOfFiles<'a> {
+    packages: InstalledPackages<'a>,
+    by_file: FxHashMap<FileId, OnceLock<Option<Outline>>>,
 }
 
 impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
@@ -139,6 +157,7 @@ impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
             threads,
             counts_instructions,
             instructions_of_lowering: AtomicU64::new(0),
+            outlines: None,
         }
     }
 
@@ -198,9 +217,69 @@ impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
             ranges.lock().extend(unchecked);
         }
         let path = self.loaded.loaded.files().module(file).file_name();
-        current_work::working_on(current_work::Step::Lower, path, || {
+        let lowered = current_work::working_on(current_work::Step::Lower, path, || {
             self.lower_or_refuse(checker, file, parts)
-        })
+        });
+        self.make_outline_unless_made(file);
+        lowered
+    }
+
+    /// The trees of a file can go once its visit has ended, so the visit waits for the thread that is making the outline.
+    fn make_outline_unless_made(&self, file: FileId) {
+        let Some(OutlinesOfFiles { packages, by_file }) = self.outlines else {
+            return;
+        };
+        by_file[&file].get_or_init(|| {
+            let files = self.loaded.loaded.files();
+            let path = files.module(file).file_name();
+            current_work::working_on(current_work::Step::Lower, path, || {
+                (self.loaded.sources.is_data(file) || is_well_formed(files, file))
+                    .then(|| self.outline_of(file, packages))
+            })
+        });
+    }
+
+    /// Such a file keeps one thread busy while the others have nothing to do.
+    fn large_files_to_outline(&self) -> Vec<FileId> {
+        const BYTES_OF_LARGE_FILE: usize = 256 << 10;
+        let files = self.loaded.loaded.files();
+        let to_outline = self.outlines.map(|_| &self.decided.files_to_lower);
+        let mut large: Vec<FileId> = (to_outline.into_iter().flatten().copied())
+            .filter(|&file| files.hir(file).text.len() >= BYTES_OF_LARGE_FILE)
+            .collect();
+        large.shared_sort_unstable_by_key(|&file| Reverse(files.hir(file).text.len()));
+        large
+    }
+
+    fn outline_of(&self, file: FileId, packages: &InstalledPackages<'_>) -> Outline {
+        if self.loaded.sources.is_data(file) {
+            return Outline::of_data();
+        }
+        let project = self.keys.project;
+        let program_file = ProgramFile { project, file };
+        let (origin, _) = find_origin_and_package(self.loaded.view(), packages, program_file);
+        let (files, graph) = (self.loaded.loaded.files(), self.keys.graph);
+        let variable = |binding| match binding {
+            ImportBinding::Variable(variable) => Some(variable),
+            _ => None,
+        };
+        let is_every_export_read = graph.is_every_export_asked_for(ModuleRef::File(file));
+        let exports = graph.exports(file).iter();
+        let read_from_object = exports.filter_map(|export| match export.binding {
+            ExportBinding::Variable(variable) => {
+                (is_every_export_read || export.is_read_from_object).then_some(variable)
+            }
+            _ => None,
+        });
+        let links = Links {
+            file,
+            is_in_program: origin == ModuleOrigin::Program,
+            inner_modules: graph.inner_modules(file),
+            export_behind_import: &|symbol| variable(graph.import_binding(file, symbol)),
+            export_behind_member: &|member| variable(graph.member_binding(file, member)?),
+            exports_read_from_object: &read_from_object.collect::<Vec<_>>(),
+        };
+        Outline::of(files.hir(file), files.bound(file), &links)
     }
 
     fn lower_or_refuse(
@@ -358,7 +437,7 @@ impl Build<'_> {
         let unit_count = checked.application.lowered.len() + checked.runtime.lowered.len();
         let mut units = Vec::with_capacity(unit_count);
         checked.map(|project, checked| {
-            self.report_project(loaded, project, &decided, checked, &mut units);
+            self.report_project(loaded, bound, project, &decided, checked, &mut units);
         });
         units
     }
@@ -370,7 +449,7 @@ impl Build<'_> {
         reached: &ReachedRuntimeCode,
     ) -> LoweredApplication {
         self.clock.start(Stage::Check);
-        let runs_tests = self.options.load.runs_tests;
+        let runs_tests = self.options.load.runs_tests();
         let mut decided = loaded.projects.as_ref().map(|id, project| {
             let all_compiled_files = project.loaded.files().compiled_files();
             let left_out = &bound.projects.get(id).left_out;
@@ -398,9 +477,7 @@ impl Build<'_> {
             files_to_lower.retain(|&file| {
                 left_out.files.binary_search(&file).is_err() || graph.is_placeholder(file)
             });
-            let files = project.loaded.files();
-            let keeps_unchecked_ranges =
-                id == ProjectId::Application && files.brings_declarations();
+            let keeps_unchecked_ranges = id == ProjectId::Application;
             DecidedProject {
                 unchecked_ranges: keeps_unchecked_ranges.then(|| Guarded::new(Vec::new())),
                 first_reported_early_errors: find_first_reported_early_errors(&roles),
@@ -423,7 +500,7 @@ impl Build<'_> {
             .copied()
             .filter(|&file| !reached.is_file_reached(file));
         self.unreached_runtime_files = unreached.collect();
-        self.unreached_runtime_files.sort_unstable();
+        self.unreached_runtime_files.sort_numbers();
         files_to_lower.retain(|&file| reached.is_file_reached(file));
 
         self.clock.start(Stage::Lower);
@@ -431,7 +508,20 @@ impl Build<'_> {
             application: bound.projects.application.left_out.functions.clone(),
             runtime: reached.left_out_functions.clone(),
         };
-        let checked = self.lower_projects(loaded, bound, &decided, left_out);
+        let outlines = self.explains_causes().then(|| {
+            let host = loaded.project(ProjectId::Application).host;
+            let files = decided.application.files_to_lower.iter();
+            OutlinesOfFiles {
+                packages: InstalledPackages::new(host, &self.options.load.project_root),
+                by_file: files.map(|&file| (file, OnceLock::new())).collect(),
+            }
+        });
+        let checked = self.lower_projects(loaded, bound, &decided, left_out, outlines.as_ref());
+        for (file, outline) in outlines.into_iter().flat_map(|it| it.by_file) {
+            let project = ProjectId::Application;
+            let outline = outline.into_inner().flatten();
+            (self.outlines).extend(outline.map(|it| (ProgramFile { project, file }, it)));
+        }
         LoweredApplication { decided, checked }
     }
 
@@ -448,6 +538,7 @@ impl Build<'_> {
         let start = StartOfRun {
             keeps_code_without_names: loaded.keeps_library_code_without_names,
             stays_in_compiled_files: self.stays_in_compiled_files,
+            may_ask_module_loader: false,
         };
         let used_at_start = builtins_used_at_start(self.options.aot, start);
         let rewrites_no_text = self.options.load.react_compiler == ReactCompilerMode::Disabled;
@@ -460,7 +551,8 @@ impl Build<'_> {
                 names: loaded.builtin_names,
                 platform: self.platform,
                 replaced: &loaded.contents.replaced_builtins,
-                runs_tests: self.options.load.runs_tests,
+                runs_tests: self.options.load.runs_tests(),
+                may_let_in_nothing: loaded.is_held_only_for_loads_by_unknown_names,
             }),
             false => None,
         };
@@ -473,16 +565,18 @@ impl Build<'_> {
             names: loaded.builtin_names,
             platform: self.platform,
             used_at_start: &used_at_start,
-            holds_what_unseen_code_finds: loaded.holds_what_unseen_code_finds
-                && uses_of_kept_code.is_none(),
-            uses_of_kept_code: uses_of_kept_code.as_ref(),
-            can_load_code_at_run_time: loaded.can_load_code_at_run_time
-                && !(loaded.loads_code_by_unknown_names_alone
-                    && bound
-                        .projects
-                        .application
-                        .left_out
-                        .holds_every_load_by_unknown_name),
+            uses: match (&uses_of_kept_code, loaded.holds_what_unseen_code_finds) {
+                (Some(uses), _) => UsesReached::OfKeptCode(uses),
+                (None, true) => UsesReached::OfFilesAndUnseenCode,
+                (None, false) => UsesReached::OfFiles,
+            },
+            can_load_code_at_run_time: match loaded.code_loaded_at_run_time {
+                CodeLoadedAtRunTime::None => false,
+                CodeLoadedAtRunTime::Announced => true,
+                CodeLoadedAtRunTime::ByUnknownNamesAlone => {
+                    !(bound.projects.application.left_out).holds_every_load_by_unknown_name
+                }
+            },
         };
         let known = (loaded.known_library_regions)();
         find_reached_runtime_code(&reach_input, known, &self.parallel_runner())
@@ -494,6 +588,7 @@ impl Build<'_> {
         bound: &BoundBuild,
         decided: &PerProject<DecidedProject>,
         left_out: PerProject<FxHashSet<FunctionRef>>,
+        outlines: Option<&OutlinesOfFiles<'_>>,
     ) -> PerProject<CheckedProgram<Option<LoweredUnit>>> {
         let library = loaded.project(ProjectId::Runtime).loaded.files();
         library.let_no_more_trees_go();
@@ -512,15 +607,18 @@ impl Build<'_> {
             &decided.application.roles,
             left_out.application,
             |inputs| {
-                let of_application = ProjectToLower::new(
-                    loaded,
-                    bound,
-                    decided,
-                    application,
-                    inputs,
-                    threads,
-                    counts_instructions,
-                );
+                let of_application = ProjectToLower {
+                    outlines,
+                    ..ProjectToLower::new(
+                        loaded,
+                        bound,
+                        decided,
+                        application,
+                        inputs,
+                        threads,
+                        counts_instructions,
+                    )
+                };
                 self.with_inputs_for_reached_code(
                     loaded,
                     bound,
@@ -542,11 +640,22 @@ impl Build<'_> {
                                 let application = of_application.lower();
                                 (of_runtime.lower(), application)
                             }
-                            false => run_on_one_thread_while(
-                                self.caches,
-                                || of_runtime.lower(),
-                                || of_application.lower(),
-                            ),
+                            false => {
+                                let large_files = of_application.large_files_to_outline();
+                                run_on_threads_while(
+                                    self.caches,
+                                    self.threads.get().div_ceil(4),
+                                    large_files.len(),
+                                    &|it| of_application.make_outline_unless_made(large_files[it]),
+                                    || {
+                                        run_on_one_thread_while(
+                                            self.caches,
+                                            || of_runtime.lower(),
+                                            || of_application.lower(),
+                                        )
+                                    },
+                                )
+                            }
                         };
                         if counts_instructions && instructions_of_all_threads().is_some() {
                             bun_core::print_errorln!(
@@ -568,6 +677,7 @@ impl Build<'_> {
     fn report_project(
         &mut self,
         loaded: &LoadedBuild<'_, '_>,
+        bound: &BoundBuild,
         project: ProjectId,
         decided: &PerProject<DecidedProject>,
         checked: CheckedProgram<Option<LoweredUnit>>,
@@ -575,7 +685,9 @@ impl Build<'_> {
     ) {
         let roles = &decided.get(project).roles;
         let view = loaded.project(project).view();
-        self.report_check_diagnostics(roles.diagnostics.clone(), &roles.incomplete);
+        let host = loaded.project(project).host;
+        let packages = InstalledPackages::new(host, &self.options.load.project_root);
+        self.report_check_diagnostics(roles.diagnostics.clone(), &roles.incomplete, &packages);
         let in_parallel = self.parallel_runner();
         report::count_files(&mut self.statistics, view, roles, &in_parallel);
         if self.options.aot.dependency_type_errors != DependencyTypeErrors::NotChecked {
@@ -591,10 +703,11 @@ impl Build<'_> {
         }
         let mut found = checked.diagnostics;
         // A project that has Bun's declarations installed is held to them, as by tsc. What differs there too: a file that is a
-        // script for the project is a module for the build.
+        // script for the project is a module for the build, and a package is read by its source for a build. A warning is as
+        // the build sees it: in a run of tests each would ask anew.
         let files = loaded.project(project).loaded.files();
         let brings_declarations = files.brings_declarations();
-        let host = loaded.project(project).host;
+        let type_errors_warn = self.options.aot.type_errors_warn;
         let held_in_memory = &self.options.load.in_memory_files;
         let read_texts_of_build = || {
             let held = held_in_memory.iter();
@@ -619,10 +732,9 @@ impl Build<'_> {
         };
         let program = loaded.project(project).loaded;
         let is_own_module = |file: FileId| {
-            brings_declarations
-                && program.origin(file) == FileOrigin::ProgramSource
+            program.origin(file) == FileOrigin::ProgramSource
                 && roles.role(file) == FileRole::Checked
-                && !files.hir(file).is_script_for_project
+                && files.hir(file).script_for_project.is_none()
                 && !left_out_bodies.contains_file(file)
                 && parsed_source(files, file).is_some_and(|it| it.plugin_module.is_none())
         };
@@ -645,10 +757,18 @@ impl Build<'_> {
         self.keep_what_project_itself_reports(&mut found, &views, |it| {
             let file = it.diagnostic.file;
             brings_declarations
+                || it.effect == Effect::StopsBuild && !type_errors_warn
                 || REPEATED_NAME_CODES.contains(&it.diagnostic.code)
-                || file.is_some_and(|file| files.hir(file).is_script_for_project)
+                || file.is_some_and(|file| files.hir(file).script_for_project.is_some())
         });
-        self.report_check_diagnostics(found, &checked.incomplete);
+        let graph = &bound.projects.get(project).graph;
+        let is_named = |file| !graph.is_found_by_computed_names_alone(file);
+        let checked_by_project = OnceCell::new();
+        warn_of_type_errors_where(&mut found, |file| {
+            let find = || program.find_files_checked_by_project(host, is_named);
+            !is_named(file) && !checked_by_project.get_or_init(find)[file.idx()]
+        });
+        self.report_check_diagnostics(found, &checked.incomplete, &packages);
         self.diagnostics.add_load_messages(loaded.messages);
 
         let mut lowered_units = Vec::with_capacity(checked.lowered.len());
@@ -733,7 +853,7 @@ impl Build<'_> {
         if paths.is_empty() {
             return;
         }
-        paths.sort();
+        paths.shared_sort();
         paths.dedup();
         let has_no_extension = |path: &&Vec<u8>| bun_paths::extension(path).is_empty();
         let script_kinds: Vec<(Vec<u8>, driver::ScriptKind)> = (paths.iter())
@@ -823,7 +943,7 @@ impl Build<'_> {
                 (errors.map(place_of).collect(), unasked)
             });
         for spans in spans.values_mut() {
-            spans.sort_unstable();
+            spans.sort_numbers();
             let mut furthest = 0;
             for (_, end) in spans {
                 furthest = furthest.max(*end);
@@ -860,7 +980,7 @@ impl Build<'_> {
         let own_modules = (views.list_own_modules)();
         let mut others: Vec<Vec<u8>> = own_modules.keys().cloned().collect();
         others.retain(|path| paths.binary_search(path).is_err());
-        others.sort();
+        others.shared_sort();
         if !others.is_empty() {
             let provided = driver::host::Provided {
                 already_read: read_texts_of_build(),
@@ -893,7 +1013,7 @@ impl Build<'_> {
         }
         let candidates = reported_by_project.iter().map(|it| it.path.clone());
         let mut candidates: Vec<Vec<u8>> = candidates.collect();
-        candidates.sort();
+        candidates.shared_sort();
         candidates.dedup();
         let mut already_read = read_texts_of_build();
         already_read.extend(runtime_types::read_all());
@@ -932,6 +1052,7 @@ impl Build<'_> {
         &mut self,
         mut diagnostics: Vec<BuildDiagnostic>,
         incomplete: &[Incomplete],
+        packages: &InstalledPackages<'_>,
     ) {
         if self.options.aot.type_errors_warn {
             for reported in &mut diagnostics {
@@ -957,7 +1078,7 @@ impl Build<'_> {
                 diagnostics = own;
                 let file_count = self
                     .diagnostics
-                    .add_dependency_type_errors(&of_dependencies);
+                    .add_dependency_type_errors(&of_dependencies, packages);
                 let id = StatisticId::DependencyFilesNotVerified;
                 self.statistics.count(id, file_count as u64);
             }
@@ -974,9 +1095,11 @@ impl Build<'_> {
             reparses_function_sources: self.options.reads_back_what_it_writes(),
             removable: self.options.removable,
             minifies_identifiers: self.options.minifies_identifiers,
+            minifies_whitespace: self.options.minifies_whitespace,
             obfuscates: self.options.aot.hides_names(),
+            lists_names_in_map: self.options.aot.obfuscates,
             counts_executions: self.options.aot.counts_executions,
-            runs_tests: self.options.load.runs_tests,
+            runs_tests: self.options.load.runs_tests(),
             divides_small_files: self.options.aot.lowers_small_files_in_parts,
         }
     }
@@ -1032,7 +1155,7 @@ impl Build<'_> {
         let bound_project = bound.projects.get(project);
         let (files, sources) = (loaded_project.loaded.files(), &loaded_project.sources);
         let mut file_inputs = collect_file_inputs(files, sources);
-        let runs_tests = self.options.load.runs_tests;
+        let runs_tests = self.options.load.runs_tests();
         for demotion in &roles.demoted {
             let file = demotion.file;
             if roles.has_early_error(file)
@@ -1054,7 +1177,7 @@ impl Build<'_> {
         let erases_types = self.options.aot.erases_types && project == ProjectId::Application;
         let lowering_roles = roles_for_lowering(&roles.roles, files, erases_types);
         let may_replace_evaluators = project == ProjectId::Application
-            && may_replace_evaluators(files, loaded.can_load_code_at_run_time);
+            && may_replace_evaluators(files, loaded.can_load_code_at_run_time());
         let library = Library {
             project: LinkedProject {
                 files: loaded.project(ProjectId::Runtime).loaded.files(),
@@ -1064,6 +1187,7 @@ impl Build<'_> {
                 library: None,
                 known_helpers: None,
                 may_replace_evaluators: false,
+                classes_passed_to_mixins: None,
             },
             sources: &loaded.project(ProjectId::Runtime).sources,
         };
@@ -1078,6 +1202,14 @@ impl Build<'_> {
             },
             known_helpers: Some(&bound_project.known_helpers),
             may_replace_evaluators,
+            classes_passed_to_mixins: None,
+        };
+        let mut classes_passed_to_mixins =
+            ClassesPassedToMixins::find(&linked_project, &self.parallel_runner());
+        files.refer_to_files_beside_imports(classes_passed_to_mixins.take_files_referred_to());
+        let linked_project = LinkedProject {
+            classes_passed_to_mixins: Some(&classes_passed_to_mixins),
+            ..linked_project
         };
         let unreached_files: &[FileId] = match project {
             ProjectId::Application => &[],
@@ -1091,10 +1223,10 @@ impl Build<'_> {
         };
         let compiled = files.compiled_files().iter().copied();
         let mut files_of_dependencies: Vec<FileId> = compiled.filter(is_in_dependency).collect();
-        files_of_dependencies.sort_unstable();
+        files_of_dependencies.sort_numbers();
         let mut lowered_files = file_inputs.iter().flatten();
         let makes_registries = project == ProjectId::Application
-            && (loaded.can_load_code_at_run_time
+            && (loaded.can_load_code_at_run_time()
                 || lowered_files.any(|file| {
                     file.makes_registries()
                         || file.builtins.mentions_evaluator()
@@ -1104,7 +1236,7 @@ impl Build<'_> {
         let reads_source_paths =
             project == ProjectId::Application && reads_source_paths(files, sources, &in_parallel);
         let may_have_plugins = project == ProjectId::Application
-            && !self.options.load.runs_tests
+            && !self.options.load.runs_tests()
             && crate::load::contents::load_names::names_plugin(files);
         if reads_source_paths {
             sources.note_source_paths_at_run_time();
@@ -1152,9 +1284,12 @@ fn reads_source_paths(files: &Files<'_>, sources: &Sources, in_parallel: InParal
             return false;
         }
         let decisions = &files.analysis(file).decisions;
+        let asks_for_file_names = parsed_source(files, file).is_some_and(|it| {
+            (it.builtins.mentioned()).contains(&BuiltinId::NodeModule_resolveFilename)
+        });
         let mut names = files.bound(file).ident_bindings().iter();
         let mut sites = files.analysis(file).import_sites.iter();
-        names.any(|&(name, binding)| {
+        asks_for_file_names || names.any(|&(name, binding)| {
             matches!(
                 binding,
                 Binding::CommonJs(CommonJsVariable::Filename | CommonJsVariable::Dirname)
@@ -1203,7 +1338,7 @@ fn find_first_reported_early_errors(roles: &RoleDecision) -> Vec<(FileId, u32)> 
     let mut first: Vec<(FileId, u32)> = early
         .filter_map(|(at, it)| Some((it.diagnostic.file?, at)))
         .collect();
-    first.sort_unstable();
+    first.sort_numbers();
     first.dedup_by_key(|entry| entry.0);
     first
 }
@@ -1218,7 +1353,7 @@ fn find_files_nested_too_deeply(files: &Files<'_>, roles: &RoleDecision) -> Vec<
     let mut found: Vec<FileId> = compiled
         .filter(|&file| paths.contains(files.module(file).file_name()))
         .collect();
-    found.sort_unstable();
+    found.sort_numbers();
     found
 }
 
@@ -1277,6 +1412,20 @@ fn drop_reports_on_unloadable_modules(
     }
 }
 
+fn warn_of_type_errors_where(
+    diagnostics: &mut [BuildDiagnostic],
+    is_found: impl Fn(FileId) -> bool,
+) {
+    for reported in diagnostics {
+        if reported.effect == Effect::StopsBuild
+            && reported.diagnostic.class != DiagnosticClass::EarlyError
+            && reported.diagnostic.file.is_some_and(&is_found)
+        {
+            reported.effect = Effect::Warns;
+        }
+    }
+}
+
 fn thrown_at_load(unit: &Option<LoweredUnit>) -> Option<&[u8]> {
     unit.as_ref()?.thrown_at_load.as_deref()
 }
@@ -1315,12 +1464,12 @@ fn incomplete_record_of(files: &Files<'_>, file: FileId) -> Incomplete {
     let hir = files.hir(file);
     Incomplete {
         path: files.module(file).file_name().to_vec(),
-        is_nested_too_deeply: hir.ran_out_of_stack,
-        deepest_nesting: match hir.ran_out_of_stack {
-            true => 0,
-            false => hir.deepest_nesting(),
+        because: match hir.ran_out_of_stack {
+            true => IncompleteBecause::NestedTooDeeply { at: None },
+            false => IncompleteBecause::OutOfStack {
+                deepest_nesting: hir.deepest_nesting(),
+            },
         },
-        nested_too_deeply_at: None,
     }
 }
 

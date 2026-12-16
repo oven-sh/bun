@@ -3,9 +3,8 @@ use core::ffi::c_int;
 use crate::jsc::{self, JSGlobalObject, JSValue, JsResult};
 use bun_core::ZStr;
 use bun_core::{self, Utf8Bytes, Utf8WithString, fmt as bun_fmt, strings};
-use bun_jsc::bindgen::{JsLocal, JsScope, StringOrJsBytes};
-use bun_jsc::bun_string_jsc;
-use bun_jsc::{StringJsc as _, Utf8WithStringJsc as _};
+use bun_jsc::StringJsc as _;
+use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope, StringOrJsBytes};
 pub(crate) use bun_jsc::{ThreadIsolated, ThreadIsolatedArg};
 use bun_paths::{MAX_PATH_BYTES, NameTooLong, OSPath, Path};
 use bun_sys::{self, Fd, IoVec, IoVecMut, Mode, O};
@@ -13,7 +12,6 @@ use bun_sys::{self, Fd, IoVec, IoVecMut, Mode, O};
 use crate::node::util::validators;
 use crate::webcore::{Blob, Request, Response};
 
-pub(crate) use jsc::MarkedArrayBuffer as Buffer;
 use jsc::PinnedArrayBuffer;
 
 // `jsc.ArgumentsSlice` — cursor over CallFrame args.
@@ -33,13 +31,13 @@ pub(crate) trait FdArgExt: FdJsc {
     fn from_js_required(ctx: &JSGlobalObject, arguments: &mut ArgumentsSlice) -> JsResult<Self> {
         let fd_value = arguments.next_eat().unwrap_or(JSValue::UNDEFINED);
         Self::from_js_validated(fd_value, ctx)?.ok_or_else(|| {
-            if fd_value.is_number() {
+            if let Some(number) = fd_value.get_number() {
                 return ctx
                     .err(
                         jsc::ErrorCode::OUT_OF_RANGE,
                         format_args!(
                             "The value of \"fd\" is out of range. It must be an integer. Received {}",
-                            bun_fmt::double(fd_value.as_number())
+                            bun_fmt::double(number)
                         ),
                     )
                     .throw();
@@ -59,7 +57,7 @@ pub(crate) use bun_sys_jsc::SystemErrorJsc;
 
 /// Whether a call is serviced on the JS thread before it returns (`Sync`) or
 /// handed to the thread pool (`Async`). A few FS operations take a different
-/// path per flavor (`read_file`'s scratch buffer, recursive `readdir`), and
+/// path per flavor (the scratch buffer of a file read, recursive `readdir`), and
 /// the arguments parsed for an async call must outlive it off the JS thread:
 /// strings are copied or re-referenced thread-safely, buffers are pinned and
 /// GC-rooted until the parsed value drops ([`PinnedArrayBuffer`]).
@@ -137,7 +135,7 @@ impl BlobOrStringOrBuffer {
                         body_value.to_blob_if_possible();
 
                         if let Some(mut any_blob) = body_value.try_use_as_any_blob() {
-                            return Ok(Some(Self::Blob(Box::new(any_blob.to_blob(global)))));
+                            return Ok(Some(Self::Blob(Box::new(any_blob.to_blob()))));
                         }
 
                         return Err(global.throw_invalid_arguments(format_args!(
@@ -150,7 +148,7 @@ impl BlobOrStringOrBuffer {
                         body_value.to_blob_if_possible();
 
                         if let Some(mut any_blob) = body_value.try_use_as_any_blob() {
-                            return Ok(Some(Self::Blob(Box::new(any_blob.to_blob(global)))));
+                            return Ok(Some(Self::Blob(Box::new(any_blob.to_blob()))));
                         }
 
                         return Err(global.throw_invalid_arguments(format_args!(
@@ -182,8 +180,8 @@ pub(crate) enum StringOrBuffer<'a> {
     String(Utf8WithString),
     ThreadIsolatedString(Utf8WithString),
     Utf8(Utf8Bytes<'a>),
-    /// A JS buffer borrowed for a synchronous call, or owned result bytes not yet handed to JS.
-    Buffer(Buffer),
+    /// A JS buffer borrowed for a synchronous call.
+    Buffer(jsc::ArrayBuffer),
     /// A JS buffer parsed for an async call: pinned and GC-rooted until this drops.
     PinnedBuffer(PinnedArrayBuffer),
 }
@@ -212,24 +210,8 @@ impl<'a> StringOrBuffer<'a> {
             Self::String(str) => str.slice(),
             Self::ThreadIsolatedString(str) => str.slice(),
             Self::Utf8(str) => str.slice(),
-            Self::Buffer(str) => str.slice(),
+            Self::Buffer(buffer) => buffer.slice(),
             Self::PinnedBuffer(buffer) => buffer.slice(),
-        }
-    }
-}
-
-impl StringOrBuffer<'_> {
-    pub(crate) fn into_js(self, ctx: &JSGlobalObject) -> JsResult<JSValue> {
-        match self {
-            Self::ThreadIsolatedString(str) | Self::String(str) => str.into_js(ctx),
-            Self::Utf8(utf8) => bun_string_jsc::create_utf8_for_js(ctx, &utf8),
-            Self::Buffer(mut buffer) => {
-                if buffer.buffer.value != JSValue::ZERO {
-                    return Ok(buffer.buffer.value);
-                }
-                buffer.to_node_buffer(ctx)
-            }
-            Self::PinnedBuffer(buffer) => Ok(buffer.value),
         }
     }
 }
@@ -253,7 +235,9 @@ impl StringOrBuffer<'static> {
         flavor: Flavor,
     ) -> JsResult<Self> {
         if flavor == Flavor::Sync {
-            return Ok(Self::Buffer(Buffer::from_array_buffer(global, value)));
+            return Ok(Self::Buffer(jsc::ArrayBuffer::from_typed_array(
+                global, value,
+            )));
         }
         match PinnedArrayBuffer::root_read_only(global, value) {
             Some(buffer) => Ok(Self::PinnedBuffer(buffer)),
@@ -362,9 +346,9 @@ impl StringOrBuffer<'static> {
     ) -> JsResult<Option<Self>> {
         let parsed = Self::from_js(global, value)?;
         if let Some(Self::Buffer(buffer)) = &parsed
-            && buffer.buffer.can_change_under_borrow()
+            && buffer.can_change_under_borrow()
         {
-            return match buffer.buffer.try_copy_bytes() {
+            return match buffer.try_copy_bytes() {
                 Some(copy) => Ok(Some(Self::owned(copy))),
                 None => Err(global.throw_out_of_memory()),
             };
@@ -453,7 +437,7 @@ impl StringOrBuffer<'static> {
     ) -> Self {
         match value {
             StringOrJsBytes::Bytes(bytes) => {
-                Self::Buffer(Buffer::from_array_buffer(global, bytes.to_js()))
+                Self::Buffer(jsc::ArrayBuffer::from_typed_array(global, bytes.to_js()))
             }
             StringOrJsBytes::String(str) if encoding == Encoding::Utf8 || str.is_empty() => {
                 Self::String(str.into_utf8_with_string())
@@ -491,11 +475,15 @@ impl StringOrBuffer<'static> {
         encoding_value: JSValue,
         string_objects: StringObjects,
     ) -> JsResult<Option<Self>> {
-        let encoding: Encoding = 'brk: {
-            if !encoding_value.is_cell() {
-                break 'brk Encoding::Utf8;
-            }
-            break 'brk Encoding::from_js(encoding_value, global)?.unwrap_or(Encoding::Utf8);
+        // Bytes have no encoding, and node:net names one ("buffer") with every chunk. Anything but a string is still coerced.
+        let names_no_encoding = !encoding_value.is_cell()
+            || (encoding_value.is_string()
+                && value.is_cell()
+                && value.js_type().is_array_buffer_like());
+        let encoding = if names_no_encoding {
+            Encoding::Utf8
+        } else {
+            Encoding::from_js(encoding_value, global)?.unwrap_or(Encoding::Utf8)
         };
         Self::from_js_with_encoding_maybe_async(
             global,
@@ -685,19 +673,17 @@ impl Encoding {
         }
     }
 
-    pub fn to_js(self, global_object: &JSGlobalObject) -> JSValue {
+    pub fn to_js<'a>(self, heap: &JsHeap<'a>) -> JsLocal<'a> {
         // `Encoding` is `#[repr(u8)]` matching BufferEncodingType.h.
-        WebCore_BufferEncodingType_toJS(global_object, self)
+        JsLocal::new(heap, WebCore_BufferEncodingType_toJS(heap, self))
     }
 }
 
 // Externs stay in this crate per PORTING.md §FFI: "If your file has externs
 // and isn't already *_sys, leave them in place".
 unsafe extern "C" {
-    safe fn WebCore_BufferEncodingType_toJS(
-        global_object: &JSGlobalObject,
-        encoding: Encoding,
-    ) -> JSValue;
+    // Returns a cached string from `Bun::commonStrings`. It can allocate, but it does not throw or run JavaScript.
+    safe fn WebCore_BufferEncodingType_toJS(heap: &JsHeap<'_>, encoding: Encoding) -> JSValue;
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -869,7 +855,7 @@ impl PathLikeExt for PathLike<'_> {
         {
             let str = arg.to_bun_string(ctx)?;
             arguments.eat();
-            let path = path_like_from_string(ctx, str, arguments.will_be_async)?;
+            let path = path_like_from_string(ctx, str, arguments.will_be_async())?;
             return Valid::path_length(path, ctx, arguments).map(Some);
         }
         Self::from_js_resolved_by(ctx, arguments, RelativePaths::StartAtWorkingDirectory)
@@ -890,7 +876,7 @@ impl PathLikeExt for PathLike<'_> {
         arguments: &mut ArgumentsSlice,
         relative_paths: RelativePaths,
     ) -> JsResult<Option<PathLike<'static>>> {
-        let will_be_async = arguments.will_be_async;
+        let will_be_async = arguments.will_be_async();
         let from_string =
             |str: bun_core::String| path_like_resolved_by(ctx, str, relative_paths, will_be_async);
         let Some(arg) = arguments.next() else {
@@ -899,7 +885,7 @@ impl PathLikeExt for PathLike<'_> {
         use jsc::JSType;
         let path = match arg.js_type() {
             JSType::Uint8Array | JSType::DataView | JSType::ArrayBuffer => {
-                let mut buffer = if arguments.will_be_async {
+                let mut buffer = if arguments.will_be_async() {
                     PinnedArrayBuffer::root(ctx, arg)
                 } else {
                     PinnedArrayBuffer::pin(ctx, arg)
@@ -907,7 +893,15 @@ impl PathLikeExt for PathLike<'_> {
                 .ok_or_else(|| ctx.throw_out_of_memory())?;
                 // The path is read after this call returns. By then a later argument's getter can
                 // shrink the buffer or grow its `WebAssembly.Memory`, which frees the pages.
-                if !buffer.copy_if_freeable_while_pinned(ctx) {
+                let is_ok =
+                    if cfg!(windows) && will_be_async && buffer.slice().len() < MAX_PATH_BYTES {
+                        buffer.snapshot(ctx)
+                    } else if will_be_async {
+                        buffer.copy_if_freeable_while_pinned(ctx)
+                    } else {
+                        buffer.copy_for_call_if_freeable_while_pinned()
+                    };
+                if !is_ok {
                     return Err(ctx.throw_out_of_memory());
                 }
                 Valid::path_buffer(buffer.slice(), ctx)?;
@@ -925,10 +919,12 @@ impl PathLikeExt for PathLike<'_> {
                 from_string(str)?
             }
             _ => {
-                if let Some(domurl) = jsc::DOMURL::cast(&arg) {
-                    use jsc::dom_url::ToFileSystemPathError;
-                    let str = match domurl.file_system_path() {
+                if let Some(domurl) = jsc::webcore::DOMURL::cast(arg, ctx) {
+                    use jsc::webcore::ToFileSystemPathError;
+                    let heap = jsc::bindgen::JsHeap::from_global(ctx);
+                    let str = match domurl.file_system_path(heap) {
                         Ok(s) => s,
+                        Err(ToFileSystemPathError::Js(error)) => return Err(error),
                         Err(ToFileSystemPathError::NotFileUrl) => {
                             return Err(ctx
                                 .err(
@@ -1097,7 +1093,7 @@ impl Valid {
         Some(system_error)
     }
 
-    /// Sync bindings throw; async ones get it as `arguments.deferred_error` and a placeholder path.
+    /// Sync bindings throw; async ones get it as their `deferred_error` and a placeholder path.
     pub(crate) fn path_length(
         path: PathLike<'static>,
         ctx: &JSGlobalObject,
@@ -1107,11 +1103,11 @@ impl Valid {
             return Ok(path);
         };
         drop(path);
-        if !arguments.will_be_async {
+        let jsc::CallKind::Async { deferred_error } = &mut arguments.call else {
             return Err(ctx.throw_value(err.to_error_instance(ctx)));
-        }
-        if arguments.deferred_error.is_none() {
-            arguments.deferred_error = Some(Box::new(err));
+        };
+        if deferred_error.is_none() {
+            *deferred_error = Some(Box::new(err));
         }
         Ok(PathLike::default())
     }
@@ -1466,7 +1462,7 @@ impl FileSystemFlags {
             // `syscall/js` bridge reads arguments out of wasm memory with
             // getFloat64, so valid flags like 578 (O_RDWR|O_CREAT|O_TRUNC)
             // arrive double-boxed and must not be rejected.
-            let number = validators::validate_int32(ctx, val, "flags", None, None)?;
+            let number = validators::validate_int32(ctx, val, "flags", i32::MIN..=i32::MAX)?;
             let flags = number.max(0);
             // On Windows, numeric flags from fs.constants (e.g. O_CREAT=0x100)
             // use the platform's native MSVC/libuv values which differ from the
@@ -1474,7 +1470,9 @@ impl FileSystemFlags {
             // code that operates on bun.O flags works correctly.
             #[cfg(windows)]
             {
-                return Ok(Some(FileSystemFlags(bun_libuv_sys::O::to_bun_o(flags))));
+                return Ok(Some(FileSystemFlags(
+                    bun_sys::windows_format::open_flags::from_uv(flags),
+                )));
             }
             #[cfg(not(windows))]
             {
@@ -1515,7 +1513,7 @@ impl FileSystemFlags {
         kind: FileSystemFlagsKind,
     ) -> JsResult<FileSystemFlags> {
         // Allow only int32 or null/undefined values.
-        if !value.is_number() {
+        let Some(float) = value.get_number() else {
             if value.is_undefined_or_null() {
                 return Ok(FileSystemFlags(match kind {
                     FileSystemFlagsKind::Access => 0,   // F_OK
@@ -1528,11 +1526,10 @@ impl FileSystemFlags {
                     format_args!("mode must be int32 or null/undefined"),
                 )
                 .throw());
-        }
+        };
         const MIN: i32 = 0;
         const MAX: i32 = 7;
-        if value.is_int32() {
-            let int: i32 = value.as_int32();
+        if let Some(int) = value.get_int32() {
             if int < MIN || int > MAX {
                 return Err(global
                     .err(
@@ -1543,7 +1540,6 @@ impl FileSystemFlags {
             }
             Ok(FileSystemFlags(int))
         } else {
-            let float = value.as_number();
             if float.is_nan() || float.is_infinite() || float < MIN as f64 || float > MAX as f64 {
                 return Err(global
                     .err(
@@ -1642,7 +1638,7 @@ impl Dirent {
         global_object: &JSGlobalObject,
         cached_previous_path_jsvalue: Option<&mut *mut jsc::JSString>,
     ) -> JsResult<JSValue> {
-        use bun_libuv_sys::{
+        use bun_errno::uv::{
             UV_DIRENT_BLOCK, UV_DIRENT_CHAR, UV_DIRENT_DIR, UV_DIRENT_FIFO, UV_DIRENT_FILE,
             UV_DIRENT_LINK, UV_DIRENT_SOCKET, UV_DIRENT_UNKNOWN,
         };
@@ -1693,7 +1689,7 @@ impl PathOrBlob {
             ));
         };
         if let Some(blob) = arg.as_class_ref::<Blob>() {
-            return Ok(PathOrBlob::Blob(Box::new(blob.borrowed_view())));
+            return Ok(PathOrBlob::Blob(Box::new(blob.dupe())));
         }
         Err(ctx.throw_invalid_argument_type_value(
             b"destination",

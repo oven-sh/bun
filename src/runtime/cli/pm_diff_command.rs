@@ -1,5 +1,7 @@
 //! `bun pm diff` — show what changed between two versions of a package (or a package and a folder/tarball).
 
+use bun_sort::{SharedSort, SortByNumber};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write as _;
 
@@ -10,13 +12,14 @@ use bun_collections::VecExt as _;
 use bun_core::MutableString;
 use bun_core::fmt as bun_fmt;
 use bun_core::strings;
-use bun_core::{Global, Output, StackCheck, pretty, prettyln};
+use bun_core::{Global, LosslessFrom, Output, StackCheck, pretty, prettyln};
 use bun_http as http;
 use bun_install::dependency::{self, TagExt as _};
 use bun_install::lockfile::LoadResult;
 use bun_install::lockfile::package::PackageColumns as _;
 use bun_install::lockfile::tree;
-use bun_install::npm::{self, PackageManifest};
+use bun_install::migration::ManifestSource;
+use bun_install::npm::{self, ManifestFormat, PackageManifest};
 use bun_install::package_manager::options::Do;
 use bun_install::package_manager::workspace_manifests::WorkspaceManifests;
 use bun_install::{PackageManager, resolution};
@@ -28,6 +31,7 @@ use crate::cli::pm_diff_normalize as normalize;
 use crate::cli::pm_diff_normalize::{Otherwise, Pair};
 use crate::cli::pm_diff_semantic::Operation;
 use crate::cli::pm_diff_semantic::{self as semantic, Op};
+use crate::cli::pm_diff_unseen::{defang, defang_controls, gained_invisible};
 
 #[derive(Clone, Copy)]
 pub(crate) struct DiffFlags {
@@ -195,33 +199,37 @@ fn split_filter(arg: &[u8]) -> Option<(&[u8], &[u8])> {
 }
 
 /// A filter names a file exactly, a directory (prefix), a bare file name anywhere in the package, or a glob.
-struct Filter<'a> {
-    glob: bun_glob::Prepared<&'a [u8]>,
-    is_glob: bool,
+enum Filter<'a> {
+    Literal(&'a [u8]),
+    Glob(bun_glob::Prepared<&'a [u8]>),
 }
 
 impl<'a> Filter<'a> {
     fn new(filter: &'a [u8]) -> Filter<'a> {
         let filter = filter.strip_prefix(b"./").unwrap_or(filter);
         let filter = filter.strip_suffix(b"/").unwrap_or(filter);
-        Filter {
-            glob: bun_glob::Prepared::new(filter),
-            is_glob: strings::index_of_any(filter, b"*?[{").is_some()
-                || bun_glob::has_extglob_prefix(filter),
+        if strings::index_of_any(filter, b"*?[{").is_some() || bun_glob::has_extglob_prefix(filter)
+        {
+            Filter::Glob(bun_glob::Prepared::new(filter))
+        } else {
+            Filter::Literal(filter)
         }
     }
 
     fn matches(&self, path: &[u8]) -> bool {
-        let filter = self.glob.pattern();
+        let filter = match self {
+            Filter::Literal(filter) => filter,
+            Filter::Glob(glob) => glob.pattern(),
+        };
         if path == filter
             || (path.len() > filter.len() && path.starts_with(filter) && path[filter.len()] == b'/')
         {
             return true;
         }
-        if self.is_glob {
-            return self.glob.r#match(path).matches()
+        if let Filter::Glob(glob) = self {
+            return glob.r#match(path).matches()
                 || (!strings::contains_char(filter, b'/')
-                    && self.glob.r#match(bun_paths::basename(path)).matches());
+                    && glob.r#match(bun_paths::basename(path)).matches());
         }
         !strings::contains_char(filter, b'/') && bun_paths::basename(path) == filter
     }
@@ -315,29 +323,25 @@ fn resolve_sides(pm: &mut PackageManager, args: &[Vec<u8>], original_cwd: &[u8])
             }
             // Matches `2`, `^2`, `>=2 <4` and `latest`: what package.json would read as a version
             // or range. Other dist-tags do not match, because a word like `next` is also a package.
-            let is_bare_version = |s: &Spec| matches!(s, Spec::Registry { name, version } if version.is_empty() && (dependency::Tag::infer(name) == dependency::Tag::Npm || name == b"latest"));
-            let right = match (classify(b), &left) {
-                // `name@1 2` — a bare second version reuses the first name.
-                (r, Spec::Registry { name, .. }) if is_bare_version(&r) => {
-                    let Spec::Registry { name: bare, .. } = r else {
-                        unreachable!()
-                    };
+            let is_version = |word: &[u8]| {
+                dependency::Tag::infer(word) == dependency::Tag::Npm || word == b"latest"
+            };
+            let right = match classify(b) {
+                Spec::Registry {
+                    name: bare,
+                    version,
+                } if version.is_empty() && is_version(&bare) => {
                     Spec::Registry {
-                        name: name.clone(),
+                        name: match &left {
+                            // `name@1 2` — a bare second version reuses the first name.
+                            Spec::Registry { name, .. } => name.clone(),
+                            // `./pkg 2` — after a folder/tarball, that package's own name (filled in once unpacked).
+                            Spec::Dir(_) | Spec::Tarball(_) => Vec::new(),
+                        },
                         version: bare,
                     }
                 }
-                // `./pkg 2` — after a folder/tarball, that package's own name (filled in once unpacked).
-                (r, Spec::Dir(_) | Spec::Tarball(_)) if is_bare_version(&r) => {
-                    let Spec::Registry { name: bare, .. } = r else {
-                        unreachable!()
-                    };
-                    Spec::Registry {
-                        name: Vec::new(),
-                        version: bare,
-                    }
-                }
-                (other, _) => other,
+                other => other,
             };
             (left, right)
         }
@@ -362,13 +366,13 @@ fn package_name_in(tree: &Tree) -> Vec<u8> {
 fn package_json_name(bytes: &[u8]) -> Option<Vec<u8>> {
     let bump = Bump::new();
     let src: &[u8] = bump.alloc_slice_copy(bytes);
-    let json = bun_parsers::json::parse_utf8(
+    let json = bun_parsers::json::parse_package_json_utf8(
         &bun_ast::Source::init_path_string(b"package.json", src),
-        &mut bun_ast::Log::init(),
+        &bun_ast::Log::init(),
         &bump,
     )
     .ok()?;
-    let name = json.get_string_cloned(&bump, b"name").ok().flatten()?;
+    let name = json.get_string_cloned(&bump, b"name")?;
     is_npm_name(name).then(|| name.to_vec())
 }
 
@@ -421,25 +425,21 @@ fn root_package_name(pm: &PackageManager, original_cwd: &[u8]) -> Vec<u8> {
 /// Returns the npm package that `name` refers to in the folder the command was run in, and the
 /// version the lockfile resolved for it. `name` may be an alias of that package.
 fn installed_version(pm: &mut PackageManager, name: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    // Detach the lockfile while it loads so it and the manager are not borrowed through each other.
-    let mut lockfile = core::mem::take(&mut pm.lockfile);
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
     let log_level = pm.options.log_level;
-    let loaded = match lockfile.load_from_cwd::<true>(Some(pm), &mut log) {
-        LoadResult::Ok(_) => true,
-        LoadResult::NotFound => false,
+    let cwd = bun_core::top_level_dir();
+    let migrate = Some(ManifestSource::Cache);
+    match pm.load_lockfile_from_dir(Fd::cwd(), cwd, &log, migrate) {
+        LoadResult::Ok(_) => {}
+        LoadResult::NotFound => return None,
         // A lockfile that exists but will not load is reported as that, not as "package not installed".
         broken @ LoadResult::Err(_) => {
             let _ = log.print(Output::error_writer());
             crate::cli::package_manager_command::PackageManagerCommand::handle_load_lockfile_errors_for(
                 &broken, log_level, "",
             );
-            false
+            return None;
         }
-    };
-    pm.lockfile = lockfile;
-    if !loaded {
-        return None;
     }
     let member = pm.root_package_id.get(&pm.lockfile, pm.workspace_name_hash);
     let lockfile = &*pm.lockfile;
@@ -448,30 +448,26 @@ fn installed_version(pm: &mut PackageManager, name: &[u8]) -> Option<(Vec<u8>, V
     let resolutions = lockfile.packages.items_resolution();
     // Several copies may be installed, so search in the order `require(name)` would: first the
     // dependencies of the package the command was run in, then the root node_modules.
-    let own = lockfile.packages.items_dependencies().get(member as usize);
+    let own = lockfile.packages.items_dependencies().get(member);
     let mut folders = tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
     let hoisted = folders
-        .next(None)
+        .next()
         .map(|root| root.dependencies)
         .unwrap_or_default();
-    let by_installed_name = own
-        .map_or(0..0, |own| own.begin()..own.end())
+    let by_installed_name = (own.copied().unwrap_or_default().ids())
         .chain(hoisted.iter().copied())
-        .filter(|&dep| {
-            lockfile.buffers.dependencies[dep as usize]
-                .name
-                .slice(string_buf)
-                == name
-        })
-        .map(|dep| lockfile.buffers.resolutions[dep as usize] as usize);
+        .filter(|&dep| lockfile.buffers.dependencies[dep].name.slice(string_buf) == name)
+        .filter_map(|dep| lockfile.buffers.resolutions[dep].within(resolutions));
     // Fall back to a copy that is nested deeper, or that is only installed under an alias.
-    let by_own_name = (0..names.len()).filter(|&id| names[id].slice(string_buf) == name);
-    let found = by_installed_name.chain(by_own_name).find(|&id| {
-        resolutions
-            .get(id)
-            .is_some_and(|resolved| resolved.tag == resolution::Tag::Npm)
+    let by_own_name = names
+        .ids()
+        .filter(|&id| names[id].slice(string_buf) == name);
+    let (found, version) = by_installed_name.chain(by_own_name).find_map(|id| {
+        let resolution::Kind::Npm(npm) = resolutions.get(id)?.kind() else {
+            return None;
+        };
+        Some((id, npm.version))
     })?;
-    let version = resolutions[found].npm().version;
     Some((
         names[found].slice(string_buf).to_vec(),
         version.fmt(string_buf).to_string().into_bytes(),
@@ -539,7 +535,7 @@ fn materialize(
                 packed: Some(bytes),
             })
         }
-        Spec::Dir(path) => read_dir_tree(path, as_published.then_some(pm)),
+        Spec::Dir(path) => Ok(read_dir_tree(path, as_published.then_some(pm))),
     }
 }
 
@@ -586,7 +582,7 @@ fn read_tarball_into(bytes: &[u8], tree: &mut Tree) -> Result<(), Unreadable> {
             continue;
         }
         let perm = (entry.perm() & 0o777) as bun_sys::Mode;
-        let size = usize::try_from(entry.size().max(0)).expect("int cast");
+        let size = usize::lossless_from(entry.size().max(0).unsigned_abs());
         let rel = bun_paths::Path::from(&bun_archive::normalize_npm_entry_path(entry));
         if rel.is_empty() {
             continue;
@@ -607,10 +603,7 @@ fn read_tarball_into(bytes: &[u8], tree: &mut Tree) -> Result<(), Unreadable> {
 }
 
 /// With `as_published_by`, `workspace:` and `catalog:` versions read as `bun pm pack` publishes them.
-fn read_dir_tree(
-    root: &[u8],
-    as_published_by: Option<&mut PackageManager>,
-) -> Result<Tree, crate::Error> {
+fn read_dir_tree(root: &[u8], as_published_by: Option<&mut PackageManager>) -> Tree {
     let mut tree = Tree {
         label: root.to_vec(),
         files: BTreeMap::new(),
@@ -644,9 +637,9 @@ fn read_dir_tree(
             let manifests = as_published_by.and_then(|pm| manifests_for(pm, root, &pkg));
             let bump = Bump::new();
             let src: &[u8] = bump.alloc_slice_copy(&pkg);
-            if let Ok(json) = bun_parsers::json::parse_utf8(
+            if let Ok(json) = bun_parsers::json::parse_package_json_utf8(
                 &bun_ast::Source::init_path_string(b"package.json", src),
-                &mut bun_ast::Log::init(),
+                &bun_ast::Log::init(),
                 &bump,
             ) {
                 crate::cli::pack_command::drop_shadowed_properties(json);
@@ -671,7 +664,7 @@ fn read_dir_tree(
                     &json,
                     &bump,
                     bun_install::package_manager::LogLevel::Silent,
-                )?;
+                );
                 for path in queue.into_paths() {
                     let rel = path.as_bytes();
                     match bun_sys::File::read_from(&root_dir, rel) {
@@ -690,7 +683,7 @@ fn read_dir_tree(
                     None => pkg,
                 };
                 tree.files.insert(b"package.json".to_vec(), pkg);
-                return Ok(tree);
+                return tree;
             }
         }
     }
@@ -715,7 +708,7 @@ fn read_dir_tree(
             rel.extend_from_slice(name);
             // Some filesystems leave d_type blank: ask lstat what the entry itself is first.
             #[cfg(not(windows))]
-            let own_kind = match entry.kind {
+            let own_kind = match entry.kind() {
                 bun_sys::FileKind::Unknown => match bun_sys::lstatat(dir, entry.name.as_zstr()) {
                     Ok(st) => bun_sys::kind_from_mode(st.st_mode as bun_sys::Mode),
                     Err(err) => fail(err, &rel),
@@ -723,7 +716,7 @@ fn read_dir_tree(
                 k => k,
             };
             #[cfg(windows)]
-            let own_kind = entry.kind;
+            let own_kind = entry.kind();
             // A symlink is read through to a file; a dangling one has nothing to show and a linked folder could loop.
             #[cfg(not(windows))]
             let kind = if own_kind == bun_sys::FileKind::SymLink {
@@ -766,7 +759,7 @@ fn read_dir_tree(
             }
         }
     }
-    Ok(tree)
+    tree
 }
 
 /// Returns the manifests that `bun pm pack` in `dir` would use to resolve the `workspace:` and
@@ -823,7 +816,7 @@ fn with_published_versions(
             edits.push((at, end, published));
         }
     });
-    bun_collections::index_sort::sort_vec_unstable_by(&mut edits, |a, b| a.0.cmp(&b.0));
+    bun_collections::index_sort::sort_slice_unstable_by(&mut edits, |a, b| a.0.cmp(&b.0));
     let mut out: Vec<u8> = Vec::with_capacity(manifest.len());
     let mut copied = 0usize;
     for (at, end, published) in &edits {
@@ -858,35 +851,24 @@ fn fetch_registry_tree(
         scope,
         URL::parse(manifest_url.as_bytes()),
         true,
-        // The abbreviated packument has versions + dist, all this needs; full ones run to tens of MB.
-        Some(b"application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*"),
         Some((name, version)),
     )?;
 
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
     let manifest = match PackageManifest::parse(
         scope.manifest_cache_key(),
-        &mut log,
+        &log,
         body.list.as_slice(),
         name,
         b"",
         b"",
         0,
-        true,
+        ManifestFormat::Extended,
     ) {
-        Ok(Some(m)) => m,
-        Ok(None) => {
+        Some(m) => m,
+        None => {
             Status::clear();
             Output::err_generic(
-                "failed to parse the registry manifest for {}",
-                (BStr::new(name),),
-            );
-            Global::exit(1);
-        }
-        Err(err) => {
-            Status::clear();
-            Output::err(
-                err,
                 "failed to parse the registry manifest for {}",
                 (BStr::new(name),),
             );
@@ -943,7 +925,7 @@ fn fetch_registry_tree(
     // same entry that `found` was built from.
     let registry_entry = bun_parsers::json::parse_utf8(
         &bun_ast::Source::init_path_string(b"", body.list.as_slice()),
-        &mut bun_ast::Log::init(),
+        &bun_ast::Log::init(),
         &bump,
     )
     .ok()
@@ -953,7 +935,7 @@ fn fetch_registry_tree(
         versions.properties.slice().iter().find_map(|entry| {
             let key = entry.key.as_ref()?.as_string(&bump)?;
             let parsed = bun_semver::Version::parse(bun_semver::SlicedString::init(key, key));
-            if !parsed.valid || !parsed.version.min().eql(found.version) {
+            if !parsed.is_valid() || !parsed.version.min().eql(found.version) {
                 return None;
             }
             Some(json_text(entry.value.as_ref()?, true))
@@ -979,7 +961,7 @@ fn fetch_registry_tree(
         Some(normalized) => (normalized, true),
         None => (tarball_url.into_boxed_slice(), false),
     };
-    let tarball = registry_get(pm, scope, URL::parse(&tarball_url), normalized, None, None)?;
+    let tarball = registry_get(pm, scope, URL::parse(&tarball_url), normalized, None)?;
     if pm.options.do_.contains(Do::VERIFY_INTEGRITY) {
         let locked = pm.lockfile.npm_integrity(name, found.version);
         for expected in [Some(found.integrity()), locked].into_iter().flatten() {
@@ -1008,13 +990,15 @@ fn registry_get(
     scope: &npm::registry::Scope,
     url: URL<'_>,
     normalized: bool,
-    // `None` sends the HTTP client's default `Accept` header, as `bun install` does for a tarball.
-    accept: Option<&[u8]>,
-    for_error: Option<(&[u8], &[u8])>,
+    // `None` for a tarball, which gets the HTTP client's default `Accept` header as in `bun install`.
+    manifest_of: Option<(&[u8], &[u8])>,
 ) -> Result<MutableString, crate::Error> {
+    // The abbreviated packument has versions + dist, all this needs; full ones run to tens of MB.
+    const ACCEPT_MANIFEST: &[u8] =
+        b"application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*";
     let mut headers = http::HeaderBuilder::default();
-    if let Some(accept) = accept {
-        headers.count(b"Accept", accept);
+    if manifest_of.is_some() {
+        headers.count(b"Accept", ACCEPT_MANIFEST);
     }
     // The same rule as `bun install` decides which credentials, if any, follow the URL.
     let authorization = pm
@@ -1027,8 +1011,8 @@ fn registry_get(
         headers.count(b"npm-auth-type", b"legacy");
     }
     headers.allocate()?;
-    if let Some(accept) = accept {
-        headers.append(b"Accept", accept);
+    if manifest_of.is_some() {
+        headers.append(b"Accept", ACCEPT_MANIFEST);
     }
     // Raw-byte append: a non-UTF-8 token through Display would grow past the reserved count.
     if let Some((scheme, value)) = authorization {
@@ -1036,7 +1020,7 @@ fn registry_get(
         headers.append(b"npm-auth-type", b"legacy");
     }
 
-    let mut response_buf = MutableString::init(64 * 1024)?;
+    let mut response_buf = MutableString::init(64 * 1024);
     let display_url = url.href;
     let req = pm.registry_request(
         http::Method::GET,
@@ -1060,7 +1044,7 @@ fn registry_get(
     };
     if res.status_code() >= 400 {
         Status::clear();
-        npm::response_error::<false>(display_url, &res, for_error, &mut response_buf)?;
+        npm::response_error::<false>(display_url, &res, manifest_of, &mut response_buf)?;
     }
     Ok(response_buf)
 }
@@ -1108,6 +1092,7 @@ struct FileChange<'a> {
     became_binary: bool,
     gained_terminal_escapes: bool,
     gained_bidi_controls: bool,
+    gained_invisible: usize,
     /// `*.js.map`: regenerated on every build, never worth reading.
     sourcemap: bool,
     /// Textually different shown lines folded away as equivalent by the key.
@@ -1130,6 +1115,25 @@ impl FileChange<'_> {
         matches!(normalize::kind_for(self.path), Some(normalize::Kind::Js(_)))
     }
 
+    fn is_formatting_only(&self) -> bool {
+        self.formatting_only && self.gained_invisible == 0
+    }
+
+    /// [`Self::invisible_label`] follows.
+    fn formatting_label(&self) -> &'static str {
+        match self.gained_invisible {
+            0 => "formatting only",
+            _ => "formatting,",
+        }
+    }
+
+    fn invisible_label(&self) -> String {
+        match self.gained_invisible {
+            0 => String::new(),
+            gained => format!(" +{gained} invisible"),
+        }
+    }
+
     fn is_sourcemap(&self) -> bool {
         // Because of the colon, this prefix can only start JSON, never a JavaScript program.
         strings::ends_with(self.path, b".map")
@@ -1140,7 +1144,7 @@ impl FileChange<'_> {
     fn is_parsed(&self, flags: DiffFlags, style: Style) -> bool {
         !flags.raw
             && normalize::kind_for(self.path).is_some()
-            && (self.new.is_some() || (style.pretty && style.hunks))
+            && (self.new.is_some() || (style.is_pretty() && style.hunks))
     }
 
     /// About how long comparing and coloring the file take, in bytes that are parsed or colored. Others take far less.
@@ -1211,6 +1215,33 @@ fn is_js_like(path: &[u8]) -> bool {
     ) || path.ends_with(b".jsonc")
 }
 
+fn is_only_read(path: &[u8], text: &[u8]) -> bool {
+    #[rustfmt::skip]
+    const ENDINGS: [&[u8]; 7] =
+        [b".d.ts", b".d.mts", b".d.cts", b".md", b".markdown", b".rst", b".txt"];
+    #[rustfmt::skip]
+    const NAMES: [&[u8]; 7] =
+        [b"authors", b"changelog", b"copying", b"licence", b"license", b"notice", b"readme"];
+    let name = bun_paths::basename(path).to_ascii_lowercase();
+    (ENDINGS.iter().any(|it| name.ends_with(it)) || NAMES.contains(&&*name))
+        && name != b"cmakelists.txt"
+        && !text.starts_with(b"#!")
+}
+
+/// To a shell, make or Perl, the `\r` is part of the last word of the line.
+fn reads_crlf_as_lf(path: &[u8], text: &[u8]) -> bool {
+    #[rustfmt::skip]
+    const ALSO: &[&[u8]] = &[
+        b".bat", b".c", b".cc", b".cmd", b".cpp", b".cs", b".csv", b".flow", b".gyp", b".gypi", b".h",
+        b".hpp", b".htm", b".html", b".jsonc", b".less", b".mdx", b".ps1", b".py", b".scss", b".svelte",
+        b".svg", b".toml", b".vue", b".xml", b".yaml", b".yml",
+    ];
+    normalize::kind_for(path).is_some()
+        || is_only_read(path, text)
+        || ALSO.contains(&&*bun_paths::extension(path).to_ascii_lowercase())
+            && !text.starts_with(b"#!")
+}
+
 fn has_terminal_escapes(bytes: &[u8]) -> bool {
     strings::contains_char(bytes, 0x1b) || strings::contains(bytes, b"\xc2\x9b")
 }
@@ -1231,44 +1262,6 @@ fn has_bidi_controls(bytes: &[u8]) -> bool {
         from = i + 1;
     }
     false
-}
-
-/// Makes bytes that come from a package safe to print to a terminal. C0 and C1 control characters
-/// (except tab), bidi overrides and the two Unicode line separators become visible stand-ins.
-fn defang(text: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    let suspicious = |b: u8| ((b < 0x20) & (b != b'\t')) | (b == 0x7f) | (b == 0xc2) | (b == 0xe2);
-    // No branches, so that the compiler looks at many bytes at once.
-    if !text.iter().fold(false, |found, &b| found | suspicious(b)) {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    let mut out = Vec::with_capacity(text.len() + 16);
-    let mut i = 0;
-    while i < text.len() {
-        let b = text[i];
-        if b == 0x1b {
-            out.extend_from_slice("␛".as_bytes());
-        } else if (b < 0x20 && b != b'\t') || b == 0x7f {
-            out.push(b'^');
-            out.push(if b == 0x7f { b'?' } else { b + 0x40 });
-        } else if b == 0xc2 && text.get(i + 1).is_some_and(|c| (0x80..=0x9f).contains(c)) {
-            let _ = write!(out, "‹U+{:04X}›", u32::from(text[i + 1]));
-            i += 2;
-            continue;
-        } else if b == 0xe2
-            && i + 2 < text.len()
-            && ((text[i + 1] == 0x80 && (0xa8..=0xae).contains(&text[i + 2]))
-                || (text[i + 1] == 0x81 && (0xa6..=0xa9).contains(&text[i + 2])))
-        {
-            let cp = 0x2000 + (u32::from(text[i + 1] & 0x3f) << 6) + u32::from(text[i + 2] & 0x3f);
-            let _ = write!(out, "‹U+{cp:04X}›");
-            i += 3;
-            continue;
-        } else {
-            out.push(b);
-        }
-        i += 1;
-    }
-    std::borrow::Cow::Owned(out)
 }
 
 /// Drops a `\r` that ends a line (before `\n` or at end of file); a CR in the middle of a line stays (and is drawn).
@@ -1522,12 +1515,14 @@ fn compare_all(
         &mut parts,
     );
     let largest = parts.iter().map(|(memory, _)| memory.likely).max();
+    let mut parts_by_memory = BTreeMap::new();
+    for (at, (memory, part)) in parts.into_iter().enumerate() {
+        parts_by_memory.insert((memory.at_most, at), part);
+    }
     let shared = Guarded::new(Queue {
         running: Vec::with_capacity(workers),
         beside_largest: largest.unwrap_or(0).clamp(MIN_BESIDE, MAX_BESIDE),
-        parts: (parts.into_iter().enumerate())
-            .map(|(at, (memory, part))| ((memory.at_most, at), part))
-            .collect(),
+        parts: parts_by_memory,
     });
     let has_room = Condvar::new();
     let work = || {
@@ -1569,14 +1564,24 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
     let gained = |has: fn(&[u8]) -> bool| new.is_some_and(has) && !old.is_some_and(has);
     change.gained_terminal_escapes = !change.binary && gained(has_terminal_escapes);
     change.gained_bidi_controls = !change.binary && gained(has_bidi_controls);
+    if let (Some(new), Some(false)) = (new, new_binary) {
+        let old = old.filter(|_| old_binary == Some(false));
+        change.gained_invisible = gained_invisible(old, new);
+    }
     change.sourcemap = change.is_sourcemap();
     if change.binary || change.sourcemap {
         return;
     }
-    if style.pretty {
+    let style = Style {
+        shows_cr: !(old.iter().chain(&new)).all(|side| reads_crlf_as_lf(path, side)),
+        ..style
+    };
+    if style.is_pretty() {
         if let (Some(o), Some(n)) = (old, new) {
-            if (strings::contains_char(o, b'\r') || strings::contains_char(n, b'\r'))
-                && strip_cr(o) == strip_cr(n)
+            if (o.len().abs_diff(n.len()) == 1
+                || strings::contains_char(o, b'\r')
+                || strings::contains_char(n, b'\r'))
+                && view_bytes(o, style) == view_bytes(n, style)
             {
                 change.semantic = Semantic::LineEndingsOnly;
                 return;
@@ -1584,13 +1589,13 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         }
     }
     // Like `formatting only`, a terminal-view summary; piped output stays a complete patch.
-    if flags.ignore_space && style.pretty {
-        if let (Some(o), Some(n)) = (old, new) {
-            if collapse_whitespace(o) == collapse_whitespace(n) {
-                change.semantic = Semantic::WhitespaceOnly;
-                return;
-            }
-        }
+    let only_spacing = flags.ignore_space
+        && style.is_pretty()
+        && (old.zip(new)).is_some_and(|(o, n)| collapse_whitespace(o) == collapse_whitespace(n));
+    // To Python, YAML, make, a shell's here-document or a string, spacing is not layout.
+    if only_spacing && (flags.raw || new.is_some_and(|n| is_only_read(path, n))) {
+        change.semantic = Semantic::WhitespaceOnly;
+        return;
     }
     // Readable JS is compared on the aggressive key and shown as written; minified JS is shown re-printed,
     // so it gets the gentler display print.
@@ -1604,11 +1609,11 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         minify_syntax: flags.minify,
         dce: false,
         relayout: true,
-        source_map: style.pretty,
+        source_map: style.is_pretty() && (style.hunks || (old.is_some() && new.is_some())),
     };
     let popts = if readable_js {
         normalize::Options {
-            source_map: style.pretty && old.is_some() && new.is_some(),
+            source_map: style.is_pretty() && old.is_some() && new.is_some(),
             ..normalize::Options::KEY
         }
     } else {
@@ -1625,19 +1630,20 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                 Pair::Apart { old, new } => (old, new),
             }
         }
-        (true, false, Some(o), Some(n)) if js_family && style.pretty => {
+        (true, false, Some(o), Some(n)) if js_family && style.is_pretty() => {
             match normalize::normalize_minified_pair(path, o, n, nopts, threads) {
-                Pair::Renamed { old, new, .. } => {
+                Pair::Renamed {
+                    old, new, apart, ..
+                } => {
                     renamed = Some((old, new));
-                    let not_shown = nopts.without_source_map();
-                    threads.join(
-                        o.len().min(n.len()),
-                        || normalize::normalize(path, o, not_shown),
-                        || normalize::normalize(path, n, not_shown),
-                    )
+                    *apart
                 }
                 Pair::Apart { old, new } => (old, new),
             }
+        }
+        // The print of a removed file is only ever shown in place of minified code.
+        (true, _, Some(o), None) if !normalize::looks_minified(o) => {
+            (normalize::parse_only(path, o, popts), None)
         }
         _ => (
             old.and_then(|b| normalize::normalize(path, b, popts)),
@@ -1653,7 +1659,8 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         }
     }
     if let Some(n) = &norm_new {
-        let mut seen: BTreeSet<&Vec<u8>> = norm_old.iter().flat_map(|o| &o.imports).collect();
+        let mut seen: BTreeSet<&Vec<u8>> = BTreeSet::new();
+        seen.extend(norm_old.iter().flat_map(|o| &o.imports));
         for imp in &n.imports {
             if seen.insert(imp) {
                 change.new_imports.push(imp.clone());
@@ -1674,11 +1681,15 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
     // Equal re-prints prove the code is the same; comments and TypeScript types are not in the re-print, so
     // those are checked separately before anything is called "formatting only".
     let reprint_equal = matches!((&norm_old, &norm_new), (Some(a), Some(b)) if a.text == b.text);
+    if only_spacing && reprint_equal {
+        change.semantic = Semantic::WhitespaceOnly;
+        return;
+    }
     change.formatting_only = reprint_equal && !js_family;
     match (old, new, &norm_old, &norm_new) {
         // Patch output must apply to the real files, so only the terminal view uses the re-print.
         (Some(o), Some(n), Some(no), Some(nn))
-            if style.pretty
+            if style.is_pretty()
                 && (js_family || no.was_minified || nn.was_minified)
                 && (no.was_minified || nn.was_minified || flags.unminify) =>
         {
@@ -1758,11 +1769,11 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                 }
             }
         }
-        (Some(o), Some(n), Some(ko), Some(kn)) if style.pretty && js_family => {
+        (Some(o), Some(n), Some(ko), Some(kn)) if style.is_pretty() && js_family => {
             // Readable code: decide on the aggressive canonical form, show the author's lines.
             match (ko, kn) {
                 (ko, kn) if !ko.map.is_empty() && !kn.map.is_empty() => {
-                    let (old_v, new_v) = (view_bytes(o), view_bytes(n));
+                    let (old_v, new_v) = (view_bytes(o, style), view_bytes(n, style));
                     let (projection, unfolded) = semantic::project(&old_v, &new_v, ko, kn, threads);
                     let shown = projection
                         .ops
@@ -1788,11 +1799,11 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                 _ => unified_hunks(o, n, flags.context, style, change),
             }
         }
-        (Some(_), Some(_), Some(_), Some(_)) if style.pretty && reprint_equal => {
+        (Some(_), Some(_), Some(_), Some(_)) if style.is_pretty() && reprint_equal => {
             // JSON / CSS: no source map to project through; an identical re-print is formatting.
             change.semantic = Semantic::FormattingOnly;
         }
-        (Some(_), Some(_), Some(no), Some(nn)) if style.pretty => {
+        (Some(_), Some(_), Some(no), Some(nn)) if style.is_pretty() => {
             // JSON / CSS with a real change: the canonical prints are what is compared and shown, so a
             // reformat around one edit is one edit.
             change.semantic = Semantic::Reprinted;
@@ -1815,7 +1826,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
             (None, None) => unreachable!(),
         };
         let shown = match norm {
-            Some(norm) if style.pretty && norm.was_minified => Some(with_banner(raw, norm))
+            Some(norm) if style.is_pretty() && norm.was_minified => Some(with_banner(raw, norm))
                 .filter(|shown| normalize::stands_for(path, norm, &shown.text, nopts)),
             _ => None,
         };
@@ -1841,7 +1852,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         if n > 0 {
             style.hunk_header(&mut change.hunks, range, true);
         }
-        let unterminated = !style.pretty && !body.is_empty() && !body.ends_with(b"\n");
+        let unterminated = !style.is_pretty() && !body.is_empty() && !body.ends_with(b"\n");
         for (i, line) in Lines(body).enumerate() {
             style.line(
                 &mut change.hunks,
@@ -1874,7 +1885,7 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
         .chain(right.files.keys())
         .map(Vec::as_slice)
         .collect();
-    paths.sort_unstable();
+    paths.shared_sort();
     paths.dedup();
     for path in paths {
         let old = left.files.get(path).map(Vec::as_slice);
@@ -1893,7 +1904,7 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
         }
         changes.push(FileChange {
             path,
-            highlight: style.pretty && is_js_like(path),
+            highlight: style.is_pretty() && is_js_like(path),
             semantic: if old == new {
                 Semantic::ModeOnly
             } else {
@@ -1917,7 +1928,7 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
         print_json(left, right, &changes, flags);
         return;
     }
-    if style.pretty {
+    if style.is_pretty() {
         prettyln!("");
     }
     print_header(left, right, style);
@@ -1925,19 +1936,24 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
         prettyln!("<d>No differences ({} files)<r>", left.files.len());
         return;
     }
-    if !style.pretty || flags.name_only || flags.stat {
+    if !style.is_pretty() || flags.name_only || flags.stat {
         prettyln!("");
     }
 
-    if style.pretty && style.hunks {
+    if style.is_pretty() && style.hunks {
         print_in_colors(&changes, style, pool);
         print_summary(left, right, &changes, style);
         return;
     }
 
+    let shown_path = if style.escapes() {
+        defang
+    } else {
+        defang_controls
+    };
     let path_width = changes
         .iter()
-        .map(|c| defang(c.path).len())
+        .map(|c| shown_path(c.path).len())
         .max()
         .unwrap_or(0)
         .min(60);
@@ -1954,7 +1970,8 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
             _ => "M",
         };
         if flags.name_only {
-            Output::print(format_args!("{status} {}\n", BStr::new(&defang(c.path))));
+            let path = shown_path(c.path);
+            Output::print(format_args!("{status} {}\n", BStr::new(&path)));
             continue;
         }
         if flags.stat {
@@ -1968,41 +1985,50 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
                 }
             };
             let (bar_add, bar_del) = ("+".repeat(scale(c.added)), "-".repeat(scale(c.removed)));
-            let padded = format!("{:<width$}", BStr::new(&defang(c.path)), width = path_width);
-            let sep = if style.pretty { "│" } else { "|" };
+            let padded = format!("{:<path_width$}", BStr::new(&shown_path(c.path)));
+            let sep = if style.is_pretty() { "│" } else { "|" };
+            let invisible = c.invisible_label();
             if let Semantic::FormattingOnly
             | Semantic::WhitespaceOnly
             | Semantic::LineEndingsOnly
             | Semantic::ModeOnly = c.semantic
             {
                 let what = match c.semantic {
-                    Semantic::FormattingOnly => "formatting only".to_string(),
+                    Semantic::FormattingOnly => c.formatting_label().to_string(),
                     Semantic::WhitespaceOnly => "whitespace only".to_string(),
                     Semantic::LineEndingsOnly => "line endings only".to_string(),
                     _ => c
                         .mode_change
                         .map_or(String::new(), |(o, n)| format!("mode {o:o} → {n:o}")),
                 };
-                pretty!(" {} <d>{}<r> <d>{}<r>\n", padded, sep, what);
+                pretty!(
+                    " {} <d>{}<r> <d>{}<r><yellow>{}<r>\n",
+                    padded,
+                    sep,
+                    what,
+                    invisible
+                );
                 continue;
             }
             if c.binary || c.sourcemap {
                 pretty!(
-                    " {} <d>{}<r> <yellow>{}<r>   {} → {} bytes\n",
+                    " {} <d>{}<r> <yellow>{}<r>   {} → {} bytes<yellow>{}<r>\n",
                     padded,
                     sep,
                     if c.sourcemap { "map" } else { "bin" },
                     c.old.map_or(0, <[u8]>::len),
-                    c.new.map_or(0, <[u8]>::len)
+                    c.new.map_or(0, <[u8]>::len),
+                    invisible
                 );
             } else {
                 pretty!(
-                    " {} <d>{}<r> {:>5} <green>{}<r><red>{}<r>\n",
+                    " {} <d>{}<r> {:>5} <green>{}<r><red>{}<r><yellow>{}<r>\n",
                     padded,
                     sep,
                     c.added + c.removed,
                     bar_add,
-                    bar_del
+                    bar_del,
+                    invisible
                 );
             }
             continue;
@@ -2016,13 +2042,13 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
             b"diff --bun "
         };
         let (mut a, mut b) = (patch_name(b"a/", c.path), patch_name(b"b/", c.path));
-        if style.escape {
+        if style.escapes() {
             (a, b) = (defang(&a).into_owned(), defang(&b).into_owned());
         }
         // Output that goes to a file is written as raw bytes, not through `Display`. A Latin-1
         // context line has to come out unchanged for the patch to apply.
         let put = |part: &[u8]| {
-            if style.escape {
+            if style.escapes() {
                 print_lossy(part);
             } else {
                 Output::print_bytes(part);
@@ -2208,7 +2234,7 @@ fn print_lossy(bytes: &[u8]) {
 fn print_header(left: &Tree, right: &Tree, style: Style) {
     // `react 18.2.0 → 19.0.0` when both sides are the same package, the two labels otherwise.
     match (split_label(&left.label), split_label(&right.label)) {
-        (Some((ln, lv)), Some((rn, rv))) if style.pretty && ln == rn => prettyln!(
+        (Some((ln, lv)), Some((rn, rv))) if style.is_pretty() && ln == rn => prettyln!(
             "<b>{}<r> <red>{}<r> <d>→<r> <green>{}<r>",
             BStr::new(&defang(ln)),
             BStr::new(&defang(lv)),
@@ -2238,8 +2264,8 @@ fn print_summary(left: &Tree, right: &Tree, changes: &[FileChange<'_>], style: S
     }
     prettyln!("");
     print_header(left, right, style);
-    if style.pretty {
-        let mut line = format!(
+    if style.is_pretty() {
+        pretty!(
             "<d>{} file{}<r>  <green>+{}<r> <red>-{}<r>",
             changes.len(),
             if changes.len() == 1 { "" } else { "s" },
@@ -2247,34 +2273,33 @@ fn print_summary(left: &Tree, right: &Tree, changes: &[FileChange<'_>], style: S
             lines_removed
         );
         if files_added > 0 {
-            line.push_str(&format!("  <d>·<r>  <green>{files_added} new<r>"));
+            pretty!("  <d>·<r>  <green>{} new<r>", files_added);
         }
         if files_removed > 0 {
-            line.push_str(&format!("  <d>·<r>  <red>{files_removed} deleted<r>"));
+            pretty!("  <d>·<r>  <red>{} deleted<r>", files_removed);
         }
         let formatting_only = changes
             .iter()
-            .filter(|c| c.semantic == Semantic::FormattingOnly)
+            .filter(|c| c.semantic == Semantic::FormattingOnly && c.gained_invisible == 0)
             .count();
         if formatting_only > 0 {
-            line.push_str(&format!("  <d>·  {formatting_only} formatting only<r>"));
+            pretty!("  <d>·  {} formatting only<r>", formatting_only);
         }
         let whitespace_only = changes
             .iter()
             .filter(|c| c.semantic == Semantic::WhitespaceOnly)
             .count();
         if whitespace_only > 0 {
-            line.push_str(&format!("  <d>·  {whitespace_only} whitespace only<r>"));
+            pretty!("  <d>·  {} whitespace only<r>", whitespace_only);
         }
         let endings_only = changes
             .iter()
             .filter(|c| c.semantic == Semantic::LineEndingsOnly)
             .count();
         if endings_only > 0 {
-            line.push_str(&format!("  <d>·  {endings_only} line endings only<r>"));
+            pretty!("  <d>·  {} line endings only<r>", endings_only);
         }
-        #[allow(clippy::disallowed_methods)]
-        Output::pretty(format_args!("{line}\n"));
+        pretty!("\n");
     } else {
         prettyln!(
             "{} file{} changed, {} added, {} removed  (+{} -{} lines)",
@@ -2287,8 +2312,8 @@ fn print_summary(left: &Tree, right: &Tree, changes: &[FileChange<'_>], style: S
         );
     }
 
-    let notes = collect_notes(left, right, changes, style.pretty);
-    let mark = if style.pretty {
+    let notes = collect_notes(left, right, changes, style.is_pretty());
+    let mark = if style.is_pretty() {
         bun_core::pretty_fmt!("  <yellow>▲<r> ", true)
     } else {
         "  ! "
@@ -2370,6 +2395,27 @@ fn collect_notes(
             ));
         }
     }
+    let mut invisible: Vec<_> = changes.iter().filter(|c| c.gained_invisible > 0).collect();
+    if !invisible.is_empty() {
+        invisible.sort_by_number(|c| core::cmp::Reverse(c.gained_invisible));
+        let (shown, more) = invisible.split_at(if colors {
+            invisible.len().min(6)
+        } else {
+            invisible.len()
+        });
+        let shown: Vec<String> = (shown.iter())
+            .map(|c| format!("{} (+{})", BStr::new(c.path), c.gained_invisible))
+            .collect();
+        let mut note = note!(
+            colors,
+            "invisible characters in <b>{}<r>",
+            &[shown.join(", ")]
+        );
+        if !more.is_empty() {
+            note += &note!(colors, " <d>… and {} more<r>", &[more.len().to_string()]);
+        }
+        notes.push(note);
+    }
     notes
 }
 
@@ -2409,7 +2455,7 @@ fn print_json(left: &Tree, right: &Tree, changes: &[FileChange<'_>], flags: Diff
             status,
             c.binary,
             c.sourcemap,
-            c.formatting_only,
+            c.is_formatting_only(),
             c.added,
             c.removed,
             c.old.map_or(0, <[u8]>::len),
@@ -2418,6 +2464,9 @@ fn print_json(left: &Tree, right: &Tree, changes: &[FileChange<'_>], flags: Diff
                 ", \"modeBefore\": \"{o:o}\", \"modeAfter\": \"{n:o}\""
             )),
         );
+        if c.gained_invisible > 0 {
+            let _ = write!(out, ", \"invisibleAdded\": {}", c.gained_invisible);
+        }
         if !flags.name_only && !flags.stat && !c.binary && !c.sourcemap {
             let _ = write!(out, ", \"patch\": {}", js(&c.hunks));
         }
@@ -2446,7 +2495,7 @@ fn print_json(left: &Tree, right: &Tree, changes: &[FileChange<'_>], flags: Diff
             js(n.as_bytes())
         );
     }
-    let formatting_only = changes.iter().filter(|c| c.formatting_only).count();
+    let formatting_only = changes.iter().filter(|c| c.is_formatting_only()).count();
     let _ = write!(
         out,
         "],\n  \"totals\": {{ \"files\": {}, \"added\": {}, \"deleted\": {}, \"linesAdded\": {}, \"linesRemoved\": {}, \"formattingOnly\": {} }}\n}}\n",
@@ -2655,25 +2704,41 @@ fn install_view(json: &bun_ast::Expr, field: &[u8], bump: &Bump) -> Vec<(Vec<u8>
         }
         _ => {}
     }
-    pairs.sort_unstable();
+    pairs.shared_sort();
     pairs
 }
 
 fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors: bool) {
+    const NAME: &[u8] = b"package.json";
+    if !left.files.contains_key(NAME) && !right.files.contains_key(NAME) {
+        return;
+    }
     bun_ast::initialize_store();
     let bump = Bump::new();
     let parse = |bytes: &[u8]| {
         let src: &[u8] = bump.alloc_slice_copy(bytes);
-        bun_parsers::json::parse_utf8(
+        bun_parsers::json::parse_package_json_utf8(
             &bun_ast::Source::init_path_string(b"package.json", src),
-            &mut bun_ast::Log::init(),
+            &bun_ast::Log::init(),
             &bump,
         )
-        .ok()
     };
     let mut side = |tree: &Tree| -> Option<Manifest> {
-        let file = parse(tree.files.get(b"package.json".as_slice())?)?;
-        let entry = tree.registry_entry.as_deref().and_then(parse);
+        let file = tree.files.get(NAME).map(|file| parse(file));
+        let Some(Ok(file)) = file else {
+            let why = match file {
+                None => "is missing",
+                Some(Err(bun_parsers::Error::StackOverflow)) => "nests too deep to be read",
+                Some(_) => "could not be parsed",
+            };
+            notes.push(note!(
+                colors,
+                "<b>package.json<r> of {} {}, so scripts, dependencies and its other fields are not compared",
+                &[BStr::new(&tree.label).to_string(), why.to_string()],
+            ));
+            return None;
+        };
+        let entry = (tree.registry_entry.as_deref()).and_then(|entry| parse(entry).ok());
         let mut overridden = Vec::new();
         for field in INSTALL_FIELDS {
             let Some(entry) = &entry else { break };
@@ -2741,8 +2806,8 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
     let old_scripts = old.file.get_object(b"scripts");
     let new_scripts = new.file.get_object(b"scripts");
     for key in SCRIPT_KEYS {
-        let o = old_scripts.and_then(|s| s.get_string_cloned(&bump, key).ok().flatten());
-        let n = new_scripts.and_then(|s| s.get_string_cloned(&bump, key).ok().flatten());
+        let o = old_scripts.and_then(|s| s.get_string_cloned(&bump, key));
+        let n = new_scripts.and_then(|s| s.get_string_cloned(&bump, key));
         match (o, n) {
             (None, Some(n)) => notes.push(note!(
                 colors,
@@ -2772,7 +2837,8 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
         // Of several entries with one name the first counts, so it is inserted last.
         let mut old_versions = BTreeMap::new();
         old_versions.extend(o.iter().rev().map(|(name, ver)| (name, ver)));
-        let new_names: BTreeSet<_> = n.iter().map(|(name, _)| name).collect();
+        let mut new_names = BTreeSet::new();
+        new_names.extend(n.iter().map(|(name, _)| name));
         let mut bumps: Vec<String> = Vec::new();
         for (name, ver) in &n {
             match old_versions.get(name) {
@@ -2848,19 +2914,31 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
         b"bundledDependencies",
     ] {
         // Compare the full values. Only the text shown in a note is truncated.
+        let mut is_complete = true;
+        let mut text = |e: bun_ast::Expr| {
+            let (text, printed_all) = print_json_text(&e, true);
+            is_complete &= printed_all;
+            text
+        };
         let differ = |(o, n): &(Option<bun_ast::Expr>, Option<bun_ast::Expr>)| {
-            o.map(|e| json_text(&e, true)) != n.map(|e| json_text(&e, true))
+            o.map(&mut text) != n.map(&mut text)
         };
         // Compare the values `bun install` uses first, then the package.json files, which other
         // tools read.
-        let Some((o, n)) = [
+        let change = [
             (old.get(field), new.get(field)),
             (old.file.get(field), new.file.get(field)),
         ]
         .into_iter()
-        .find(differ) else {
-            continue;
-        };
+        .find(differ);
+        if !is_complete {
+            notes.push(note!(
+                colors,
+                "<b>{}<r> nests too deep to be compared in full",
+                &[BStr::new(field).to_string()],
+            ));
+        }
+        let Some((o, n)) = change else { continue };
         match (o, n) {
             (Some(o), Some(n)) => {
                 let (o, n) = (expr_text(&o, &bump), expr_text(&n, &bump));
@@ -2896,9 +2974,14 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
 /// Prints `e` as JSON. With `minify_whitespace`, the text does not depend on how the file that `e`
 /// was read from is formatted.
 fn json_text(e: &bun_ast::Expr, minify_whitespace: bool) -> Vec<u8> {
+    print_json_text(e, minify_whitespace).0
+}
+
+/// Also returns whether the text is complete. The printer leaves out what it has no stack for.
+fn print_json_text(e: &bun_ast::Expr, minify_whitespace: bool) -> (Vec<u8>, bool) {
     let mut printer = bun_js_printer::BufferPrinter::init(bun_js_printer::BufferWriter::init());
     let source = bun_ast::Source::init_path_string(b"package.json", b"".as_slice());
-    let _ = bun_js_printer::print_json(
+    let result = bun_js_printer::print_json(
         &mut printer,
         *e,
         &source,
@@ -2912,7 +2995,7 @@ fn json_text(e: &bun_ast::Expr, minify_whitespace: bool) -> Vec<u8> {
             minify_whitespace,
         },
     );
-    printer.ctx.get_written().to_vec()
+    (printer.ctx.get_written().to_vec(), result.is_ok())
 }
 
 /// Prints `e` on a single line, for use in a note.
@@ -3035,17 +3118,33 @@ static PALETTES: [Palette; 4] = [
 /// Plain output is a valid unified patch; a terminal gets a gutter with line numbers instead of `@@` headers.
 #[derive(Clone, Copy)]
 struct Style {
-    pretty: bool,
-    /// True when the output goes to a terminal, either in color or (with `NO_COLOR`) as a plain
-    /// patch. Bytes from a package then go through `defang`.
-    escape: bool,
+    view: View,
     /// False with `--name-only` and `--stat`, which only count the changed lines.
     hunks: bool,
+    /// The `\r` of a `\r\n` is compared and drawn.
+    shows_cr: bool,
     width: usize,
     palette: &'static Palette,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Patch,
+    /// A patch on a terminal, with `NO_COLOR`.
+    EscapedPatch,
+    Pretty,
+}
+
 impl Style {
+    fn is_pretty(self) -> bool {
+        self.view == View::Pretty
+    }
+
+    /// The output goes to a terminal, so bytes from a package go through `defang`.
+    fn escapes(self) -> bool {
+        self.view != View::Patch
+    }
+
     fn detect(flags: DiffFlags) -> Style {
         let pretty = !flags.json && Output::enable_ansi_colors_stdout();
         // `| less -R` / `| head` still render on the terminal stderr is attached to; `COLUMNS` has the last word.
@@ -3072,9 +3171,15 @@ impl Style {
             &PALETTES[0]
         };
         Style {
-            pretty,
-            escape: pretty || (!flags.json && Output::is_stdout_tty()),
+            view: if pretty {
+                View::Pretty
+            } else if !flags.json && Output::is_stdout_tty() {
+                View::EscapedPatch
+            } else {
+                View::Patch
+            },
             hunks: !flags.name_only && !flags.stat,
+            shows_cr: false,
             width,
             palette,
         }
@@ -3086,7 +3191,7 @@ impl Style {
         (old_start, old_len, new_start, new_len): (usize, usize, usize, usize),
         first: bool,
     ) {
-        if self.pretty {
+        if self.is_pretty() {
             if !first {
                 out.extend_from_slice("\x1b[2m    ⋮\x1b[0m\n".as_bytes());
             }
@@ -3116,9 +3221,9 @@ impl Style {
             Operation::Delete => b'-',
             Operation::Insert => b'+',
         };
-        if !self.pretty {
+        if !self.is_pretty() {
             out.push(sign);
-            if self.escape {
+            if self.escapes() {
                 out.extend_from_slice(&defang(text));
             } else {
                 out.extend_from_slice(text);
@@ -3127,14 +3232,19 @@ impl Style {
             return;
         }
         // Nothing from the package may drive the terminal: CR, ESC and friends become visible marks.
-        let text = text.strip_suffix(b"\r").unwrap_or(text);
-        let emph = emph.map(|(lo, hi)| {
-            (
-                defang(&text[..lo.min(text.len())]).len(),
-                defang(&text[..hi.min(text.len())]).len(),
-            )
-        });
-        let text: &[u8] = &defang(text);
+        let text = (text.strip_suffix(b"\r").filter(|_| !self.shows_cr)).unwrap_or(text);
+        // Each part on its own, so that a joiner or a selector is drawn if it is all that differs.
+        let (lo, hi) = emph.map_or((0, 0), |(lo, hi)| (lo.min(text.len()), hi.min(text.len())));
+        let parts = [&text[..lo], &text[lo..hi], &text[hi..]].map(defang);
+        let emph = emph.map(|_| (parts[0].len(), parts[0].len() + parts[1].len()));
+        let joined;
+        let text: &[u8] = match &parts {
+            [Cow::Borrowed(_), Cow::Borrowed(_), Cow::Borrowed(_)] => text,
+            _ => {
+                joined = parts.concat();
+                &joined
+            }
+        };
         // Changed lines get a tinted background so the foreground is free for syntax colours.
         let (num, accent, tint, strong) = match op {
             // Unchanged text whose meaning moved (now dead, or newly live): flagged, not tinted.
@@ -3251,8 +3361,7 @@ impl Style {
     /// `path ─────────────── +3 -1`, sized to the terminal.
     fn file_header(self, out: &mut Vec<u8>, c: &FileChange<'_>) {
         let note = match c.semantic {
-            Semantic::Text => "",
-            Semantic::FormattingOnly => "\x1b[2mformatting only\x1b[0m",
+            Semantic::Text | Semantic::FormattingOnly => "",
             Semantic::WhitespaceOnly => "\x1b[2mwhitespace only\x1b[0m",
             Semantic::LineEndingsOnly => "\x1b[2mline endings only\x1b[0m",
             Semantic::ModeOnly => "",
@@ -3261,9 +3370,14 @@ impl Style {
             Semantic::Reprinted => "\x1b[2mnormalized\x1b[0m ",
         };
         let mut badge = match (c.old, c.new, c.binary) {
+            _ if c.semantic == Semantic::FormattingOnly => format!(
+                "\x1b[2m{}\x1b[0m\x1b[33m{}\x1b[0m",
+                c.formatting_label(),
+                c.invisible_label()
+            ),
             _ if matches!(
                 c.semantic,
-                Semantic::FormattingOnly | Semantic::WhitespaceOnly | Semantic::LineEndingsOnly
+                Semantic::WhitespaceOnly | Semantic::LineEndingsOnly
             ) =>
             {
                 note.to_string()
@@ -3303,6 +3417,9 @@ impl Style {
             } else {
                 format!("{mode} {badge}")
             };
+        }
+        if c.gained_invisible > 0 && c.semantic != Semantic::FormattingOnly {
+            badge = format!("\x1b[33m+{} invisible\x1b[0m {badge}", c.gained_invisible);
         }
         if c.hidden > 0 {
             badge = format!("\x1b[2m{} folded\x1b[0m {badge}", c.hidden);
@@ -3370,15 +3487,26 @@ struct Tinted<'a> {
 
 impl core::fmt::Write for Tinted<'_> {
     fn write_str(&mut self, text: &str) -> core::fmt::Result {
-        const RESET: &[u8] = b"\x1b[0m";
+        const RESET: &[u8; 4] = b"\x1b[0m";
+        // `defang` leaves no ESC in code, and the highlighter's resets start or end what it writes.
         let mut rest = text.as_bytes();
-        while let Some(at) = strings::index_of(rest, RESET) {
-            let part;
-            (part, rest) = rest.split_at(at + RESET.len());
-            self.out.extend_from_slice(part);
+        if rest.first_chunk() == Some(RESET) {
+            self.out.extend_from_slice(RESET);
             self.out.extend_from_slice(self.bg.as_bytes());
+            rest = &rest[RESET.len()..];
         }
         self.out.extend_from_slice(rest);
+        if rest.last_chunk() == Some(RESET) {
+            self.out.extend_from_slice(self.bg.as_bytes());
+        }
+        Ok(())
+    }
+
+    fn write_char(&mut self, c: char) -> core::fmt::Result {
+        match u8::try_from(c) {
+            Ok(byte) if byte.is_ascii() => self.out.push(byte),
+            _ => (self.out).extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
         Ok(())
     }
 }
@@ -3450,8 +3578,8 @@ fn unified_hunks(
 ) {
     // The terminal view compares CRLF files as if they were LF, so a line-ending flip is not a wall of -/+.
     let (old_v, new_v);
-    let (old, new) = if style.pretty {
-        (old_v, new_v) = (view_bytes(old), view_bytes(new));
+    let (old, new) = if style.is_pretty() {
+        (old_v, new_v) = (view_bytes(old, style), view_bytes(new, style));
         (&*old_v, &*new_v)
     } else {
         (old, new)
@@ -3542,7 +3670,7 @@ fn rebase_key_onto(
         .filter(|m| m.gen_line >= shown.skipped)
         .map(|m| ((m.orig_line, m.orig_col), (m.gen_line, m.gen_col)))
         .collect();
-    at.sort_unstable();
+    at.sort_numbers();
     key.map.retain_mut(|m| {
         let original = (m.orig_line, m.orig_col);
         match at.get(at.partition_point(|it| it.0 < original)) {
@@ -3582,11 +3710,16 @@ fn origin_of(norm: &normalize::Normalized) -> Vec<(u32, u32)> {
 }
 
 /// What the terminal view compares and shows for a text file: line-ending CRs dropped.
-fn view_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+fn view_bytes(bytes: &[u8], style: Style) -> std::borrow::Cow<'_, [u8]> {
     // A missing newline at EOF is the patch's business (`\ No newline…`), not a visible -/+ pair of equal lines.
     let terminated = bytes.is_empty() || bytes.ends_with(b"\n");
-    if strings::contains_char(bytes, b'\r') || !terminated {
-        let mut v = strip_cr(bytes);
+    let drops_cr = !style.shows_cr && strings::contains_char(bytes, b'\r');
+    if drops_cr || !terminated {
+        let mut v = if drops_cr {
+            strip_cr(bytes)
+        } else {
+            bytes.to_vec()
+        };
         if !v.is_empty() && !v.ends_with(b"\n") {
             v.push(b'\n');
         }
@@ -3637,7 +3770,7 @@ fn render_ops(
                 quiet = 0;
             } else {
                 quiet += 1;
-                if quiet > 2 * context {
+                if quiet > context.saturating_mul(2) {
                     break;
                 }
             }
@@ -3697,7 +3830,7 @@ fn render_ops(
                 pos,
             );
             let idx = start + k;
-            if !style.pretty
+            if !style.is_pretty()
                 && ((Some(idx) == last_old && old_unterminated)
                     || (Some(idx) == last_new && new_unterminated))
             {

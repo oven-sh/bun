@@ -9,14 +9,14 @@ use bun_sys::{self, Fd, File, O};
 
 use crate::bun_json::Expr;
 use crate::dependency::{self};
-use crate::install::{Features, Lockfile, PackageID};
+use crate::install::{Features, PackageID};
 use crate::lockfile::Package as LockfilePackage;
 use crate::lockfile_real::StringBuilder;
-use crate::lockfile_real::package::ResolverContext;
+use crate::lockfile_real::package::{PackageKind, ResolverContext};
 use crate::npm;
 use crate::package_manager_real::PackageManager;
 use crate::package_manager_real::process_dependency_list::{ListedDependencies, OnlyDependencies};
-use crate::resolution::{ResolutionType, Tag as ResolutionTag, TaggedValue};
+use crate::resolution::{ResolutionType, TaggedValue};
 
 #[derive(Copy, Clone)]
 pub enum FolderResolution {
@@ -91,19 +91,21 @@ pub struct Entry {
     pub(crate) resolution: FolderResolution,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum FolderTag {
+    Folder,
+    Symlink,
+    Workspace,
+}
+
 struct NewResolver<'a> {
-    /// `Folder`, `Symlink` or `Workspace`
-    tag: ResolutionTag,
+    tag: FolderTag,
     folder_path: &'a [u8],
 }
 
 impl ResolverContext for NewResolver<'_> {
     fn check_bundled_dependencies(&self) -> bool {
-        matches!(self.tag, ResolutionTag::Folder | ResolutionTag::Symlink)
-    }
-
-    fn count(&mut self, builder: &mut StringBuilder<'_>, _json: &Expr) {
-        builder.count(self.folder_path);
+        matches!(self.tag, FolderTag::Folder | FolderTag::Symlink)
     }
 
     fn resolve(
@@ -113,16 +115,15 @@ impl ResolverContext for NewResolver<'_> {
     ) -> crate::Result<ResolutionType<u64>> {
         let appended = builder.append::<SemverString>(self.folder_path);
         Ok(ResolutionType::<u64>::init(match self.tag {
-            ResolutionTag::Folder => TaggedValue::Folder(appended),
-            ResolutionTag::Symlink => TaggedValue::Symlink(appended),
-            ResolutionTag::Workspace => TaggedValue::Workspace(appended),
-            _ => unreachable!(),
+            FolderTag::Folder => TaggedValue::Folder(appended),
+            FolderTag::Symlink => TaggedValue::Symlink(appended),
+            FolderTag::Workspace => TaggedValue::Workspace(appended),
         }))
     }
 
     fn fallback_name(&self) -> Option<Vec<u8>> {
         // Workspace members were registered under their package.json name by `WorkspaceMap`.
-        if self.tag == ResolutionTag::Workspace {
+        if self.tag == FolderTag::Workspace {
             return None;
         }
         Some(dependency::fallback_package_name(self.folder_path).to_vec())
@@ -175,60 +176,37 @@ fn read_package_json_from_disk(
     manager: &mut PackageManager,
     abs: &ZStr,
     version: &dependency::Version,
-    features: Features,
     resolver: &mut NewResolver<'_>,
 ) -> crate::Result<LockfilePackage> {
+    let (kind, features) = match resolver.tag {
+        FolderTag::Folder => (PackageKind::Folder, Features::FOLDER),
+        FolderTag::Symlink => (PackageKind::Other, Features::LINK),
+        FolderTag::Workspace => (PackageKind::Workspace, Features::WORKSPACE),
+    };
     let mut body = npm::Registry::BodyPool::get();
 
     let mut package: LockfilePackage = Default::default();
 
-    // Borrow splitting: `manager.lockfile`, `manager`, and `manager.log` are
-    // needed simultaneously; borrowck rejects the overlap on `&mut self`,
-    // so split via raw pointer once here. `lockfile` and `log` are disjoint
-    // fields of `PackageManager`, and `parse{,_with_json}` only reaches
-    // `manager` through the `pm` argument. Through `pm` it never derefs `log`,
-    // and it derefs `lockfile` only under `Features::workspaces`, which none
-    // of the `features` that `get_or_put` passes has.
-    //
-    // `log_mut()` reads the BACKREF `self.log: *mut Log` and returns the
-    // disjoint CLI `Log` allocation (lifetime decoupled from `&self`); call it
-    // safely *before* establishing `manager_ptr` so `log` is derived from a
-    // separate allocation and is unaffected by the `&mut *manager_ptr`
-    // reborrows below.
-    let log: &mut bun_ast::Log = manager.log_mut();
-    let manager_ptr: *mut PackageManager = manager;
+    let log = manager.log;
+    let (lockfile, root_ctx, ctx) = manager.parse_context_split();
 
-    if resolver.tag == ResolutionTag::Workspace {
+    if resolver.tag == FolderTag::Workspace {
         let _tracer =
             bun_perf::trace(bun_perf::PerfEvent::FolderResolverReadPackageJSONFromDiskWorkspace);
 
-        // SAFETY: `manager_ptr` was just derived from the live `&mut PackageManager`
-        // argument; `log` points into a separate `Log` allocation (see the
-        // borrow-splitting comment above), so this `&mut` reborrow aliases no
-        // other live reference.
-        let json = unsafe { &mut *manager_ptr }
-            .workspace_package_json_cache
+        let json = (root_ctx.json_cache)
             .get_with_path(log, abs.as_bytes(), Default::default())
             .unwrap()?;
-        // `Expr` is `Copy`; take a raw pointer to `source` so the borrow on
-        // `workspace_package_json_cache` ends before `&mut *manager_ptr` is
-        // formed for `parse_with_json`.
-        let root: Expr = json.root;
-        let source: *const bun_ast::Source = &raw const json.source;
-
-        // SAFETY: see the borrow-splitting comment above.
-        unsafe {
-            let lockfile: *mut Lockfile = &raw mut *(*manager_ptr).lockfile;
-            package.parse_with_json(
-                &mut *lockfile,
-                &mut *manager_ptr,
-                log,
-                &*source,
-                root,
-                resolver,
-                features,
-            )?;
-        }
+        package.parse_with_json(
+            lockfile,
+            ctx,
+            log,
+            &json.source,
+            json.root,
+            resolver,
+            kind,
+            features,
+        )?;
     } else {
         let _tracer =
             bun_perf::trace(bun_perf::PerfEvent::FolderResolverReadPackageJSONFromDiskFolder);
@@ -244,7 +222,7 @@ fn read_package_json_from_disk(
                 }
                 // Like in Yarn, the directory of a `link:<path>` doesn't need a package.json.
                 Err(err)
-                    if resolver.tag == ResolutionTag::Symlink
+                    if resolver.tag == FolderTag::Symlink
                         && dependency::is_link_path(resolver.folder_path)
                         && matches!(err.get_errno(), bun_sys::E::ENOENT | bun_sys::E::ENOTDIR) =>
                 {
@@ -260,18 +238,7 @@ fn read_package_json_from_disk(
             bun_ast::Source::init_path_string(abs.as_bytes(), body.list.as_slice())
         };
 
-        // SAFETY: see the borrow-splitting comment above.
-        unsafe {
-            let lockfile: *mut Lockfile = &raw mut *(*manager_ptr).lockfile;
-            package.parse(
-                &mut *lockfile,
-                &mut *manager_ptr,
-                log,
-                &source,
-                resolver,
-                features,
-            )?;
-        }
+        package.parse(lockfile, ctx, log, &source, resolver, kind, features)?;
     }
 
     if let Some(existing_id) =
@@ -281,8 +248,8 @@ fn read_package_json_from_disk(
     {
         package.meta.id = existing_id;
         crate::lockfile_real::package::Diff::keep_resolutions(manager, existing_id, &package);
-        manager.lockfile.packages.set(existing_id as usize, package);
-        return Ok(*manager.lockfile.packages.get(existing_id as usize));
+        manager.lockfile.packages.set(existing_id.index(), package);
+        return Ok(*manager.lockfile.packages.get(existing_id.index()));
     }
 
     Ok(manager.lockfile.append_package(&package)?)
@@ -302,22 +269,23 @@ pub(crate) fn listed_dependencies(
     manager: &mut PackageManager,
 ) -> Option<ListedDependencies> {
     let paths = normalize_package_json_path(GlobalOrRelative::Relative(tag), non_normalized_path)?;
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
+    let (_, root_ctx, ctx) = manager.parse_context_split();
     // `bun add` in a workspace edits the copy in this cache before it writes the file.
-    let entry = (manager.workspace_package_json_cache)
-        .get_with_path(&mut log, &paths.abs, Default::default())
+    let entry = (root_ctx.json_cache)
+        .get_with_path(&log, &paths.abs, Default::default())
         .unwrap()
         .ok()?;
-    let (source, json) = (entry.source.clone(), entry.root);
     let mut listed = ListedDependencies::default();
     // These features register no `npm:` alias, which would change how other rows are resolved.
     let parsed = listed.package.parse_with_json(
         &mut listed.lockfile,
-        manager,
-        &mut log,
-        &source,
-        json,
+        ctx,
+        &log,
+        &entry.source,
+        entry.root,
         &mut OnlyDependencies,
+        PackageKind::Folder,
         Features::FOLDER,
     );
     parsed.ok().map(|()| listed)
@@ -358,39 +326,37 @@ pub(crate) fn get_or_put(
     };
 
     let link_path;
-    let (tag, folder_path, features): (_, &[u8], _) = match global_or_relative {
-        GlobalOrRelative::Global(_) => {
-            (ResolutionTag::Symlink, non_normalized_path, Features::LINK)
-        }
+    let (tag, folder_path): (_, &[u8]) = match global_or_relative {
+        GlobalOrRelative::Global(_) => (FolderTag::Symlink, non_normalized_path),
         GlobalOrRelative::Relative(dependency::version::Tag::Symlink) => {
             link_path = dependency::link_path_for_lockfile(rel);
-            (ResolutionTag::Symlink, &*link_path, Features::LINK)
+            (FolderTag::Symlink, &*link_path)
         }
         GlobalOrRelative::Relative(dependency::version::Tag::Folder) => {
             if is_root_above_project(rel) {
                 return FolderResolution::Err(crate::Error::MissingPackageJSON);
             }
-            (ResolutionTag::Folder, rel, Features::FOLDER)
+            (FolderTag::Folder, rel)
         }
         GlobalOrRelative::Relative(dependency::version::Tag::Workspace) => {
-            (ResolutionTag::Workspace, rel, Features::WORKSPACE)
+            (FolderTag::Workspace, rel)
         }
         GlobalOrRelative::Relative(_) => unreachable!(),
     };
     let mut resolver = NewResolver { tag, folder_path };
 
-    let (stored, returned) =
-        match read_package_json_from_disk(manager, abs, version, features, &mut resolver) {
-            Ok(package) => (
-                FolderResolution::PackageId(package.meta.id),
-                FolderResolution::NewPackageId(package.meta.id),
-            ),
-            Err(crate::Error::Sys(bun_errno::SystemErrno::ENOENT)) => (
-                FolderResolution::Err(crate::Error::MissingPackageJSON),
-                FolderResolution::Err(crate::Error::MissingPackageJSON),
-            ),
-            Err(err) => (FolderResolution::Err(err), FolderResolution::Err(err)),
-        };
+    let (stored, returned) = match read_package_json_from_disk(manager, abs, version, &mut resolver)
+    {
+        Ok(package) => (
+            FolderResolution::PackageId(package.meta.id),
+            FolderResolution::NewPackageId(package.meta.id),
+        ),
+        Err(crate::Error::Sys(bun_errno::SystemErrno::ENOENT)) => (
+            FolderResolution::Err(crate::Error::MissingPackageJSON),
+            FolderResolution::Err(crate::Error::MissingPackageJSON),
+        ),
+        Err(err) => (FolderResolution::Err(err), FolderResolution::Err(err)),
+    };
     if !hash_collision {
         manager.folders.insert(
             key,

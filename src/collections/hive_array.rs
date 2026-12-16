@@ -149,18 +149,17 @@ impl<const CAPACITY: usize> HiveBitSetIter<CAPACITY> {
 /// The pointers are intended to be stable
 /// Sorta related to https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2021/p0447r15.html
 ///
-/// All slot operations take `&self` and the buffer is `UnsafeCell` — slot
-/// pointers come from `UnsafeCell::get()` and so survive `&self` reborrows of
+/// All slot operations take `&self`: each slot is an `UnsafeCell`, so its pointer survives `&self` reborrows of
 /// the pool (the `bumpalo` / `typed-arena` shape). `HiveArray` is `!Sync`.
 pub struct HiveArray<T, const CAPACITY: usize> {
-    buffer: UnsafeCell<[MaybeUninit<T>; CAPACITY]>,
+    buffer: [UnsafeCell<MaybeUninit<T>>; CAPACITY],
     pub used: HiveBitSet<CAPACITY>,
 }
 
 impl<T, const CAPACITY: usize> HiveArray<T, CAPACITY> {
     const fn init() -> Self {
         Self {
-            buffer: UnsafeCell::new([const { MaybeUninit::uninit() }; CAPACITY]),
+            buffer: [const { UnsafeCell::new(MaybeUninit::uninit()) }; CAPACITY],
             used: HiveBitSet::init_empty(),
         }
     }
@@ -186,7 +185,7 @@ impl<T, const CAPACITY: usize> HiveArray<T, CAPACITY> {
         unsafe {
             core::ptr::addr_of_mut!((*out).used).write(HiveBitSet::init_empty());
         }
-        // `buffer: UnsafeCell<[MaybeUninit<T>; CAPACITY]>` intentionally untouched.
+        // `buffer: [UnsafeCell<MaybeUninit<T>>; CAPACITY]` intentionally untouched.
     }
 
     /// Heap-allocate an empty hive without staging `Self` on the stack.
@@ -199,32 +198,19 @@ impl<T, const CAPACITY: usize> HiveArray<T, CAPACITY> {
         }
     }
 
-    /// Raw pointer to slot `index`. Carries the buffer's `UnsafeCell` tag so
+    /// Raw pointer to slot `index`. Carries the slot's `UnsafeCell` tag so
     /// it survives later `&self` reborrows. Safe to obtain; deref requires
     /// the slot to be claimed and initialized.
     #[inline]
     pub fn ptr_at(&self, index: usize) -> *mut T {
-        // `assert!`, not `debug_assert!` — `ptr.add()` past the end is UB, not
-        // a panic, in release builds. Keep this a safe `pub fn`.
-        assert!(index < CAPACITY);
-        // SAFETY: `index < CAPACITY` (asserted above); in-bounds offset.
-        unsafe {
-            self.buffer
-                .get()
-                .cast::<MaybeUninit<T>>()
-                .add(index)
-                .cast::<T>()
-        }
+        self.buffer[index].get().cast::<T>()
     }
 
     /// Reserves a slot to [`write`](HiveSlot::write). `None` if the hive is full.
     pub fn claim(&self) -> Option<HiveSlot<'_, T, CAPACITY>> {
         let index = self.used.find_first_unset()?;
         self.used.set(index);
-        // SAFETY: `index < CAPACITY` ⇒ in-bounds; `UnsafeCell::get` is non-null.
-        let slot = unsafe {
-            NonNull::new_unchecked(self.buffer.get().cast::<MaybeUninit<T>>().add(index))
-        };
+        let slot = NonNull::from_ref(&self.buffer[index]).cast::<MaybeUninit<T>>();
         asan::unpoison(slot.as_ptr().cast(), size_of::<T>());
         Some(HiveSlot {
             slot,
@@ -232,16 +218,16 @@ impl<T, const CAPACITY: usize> HiveArray<T, CAPACITY> {
         })
     }
 
-    pub fn at(&self, index: u16) -> *mut T {
-        debug_assert!((index as usize) < CAPACITY);
-        let ret = self.ptr_at(index as usize);
+    pub fn at(&self, index: usize) -> *mut T {
+        debug_assert!(index < CAPACITY);
+        let ret = self.ptr_at(index);
         asan::assert_unpoisoned(ret.cast::<u8>());
         ret
     }
 
-    fn index_of(&self, value: *const T) -> Option<u32> {
+    fn index_of(&self, value: *const T) -> Option<usize> {
         asan::assert_unpoisoned(value.cast::<u8>());
-        let start = self.buffer.get().cast::<T>();
+        let start = self.buffer.as_ptr().cast::<T>();
         // One-past-the-end pointer of `buffer`; `wrapping_add` is sound for
         // the in-allocation offset and matches `add` exactly here.
         let end = start.wrapping_add(CAPACITY);
@@ -253,7 +239,7 @@ impl<T, const CAPACITY: usize> HiveArray<T, CAPACITY> {
         let index = ((value as usize) - (start as usize)) / size_of::<T>();
         debug_assert!(index < CAPACITY);
         debug_assert!(self.ptr_at(index).cast_const() == value);
-        Some(u32::try_from(index).expect("int cast"))
+        Some(index)
     }
 
     /// Return a slot to the pool, dropping the contained `T` in place.
@@ -270,17 +256,17 @@ impl<T, const CAPACITY: usize> HiveArray<T, CAPACITY> {
             return false;
         };
 
-        debug_assert!(self.used.is_set(index as usize));
-        debug_assert!(self.ptr_at(index as usize).cast_const() == value.cast_const());
+        debug_assert!(self.used.is_set(index));
+        debug_assert!(self.ptr_at(index).cast_const() == value.cast_const());
 
         // Several `T` carry owned heap data (e.g. `NumberScope.name_counts:
-        // StringHashMap`, `NetworkTask.url_buf: Box<[u8]>`); drop the slot
+        // StringHashMap`); drop the slot
         // before recycling so the put/get cycle does not leak it.
         // SAFETY: caller contract — `value` is a fully-initialized `T` in `buffer`.
         unsafe { core::ptr::drop_in_place(value) };
         asan::poison(value.cast(), size_of::<T>());
 
-        self.used.unset(index as usize);
+        self.used.unset(index);
         true
     }
 }
@@ -296,7 +282,7 @@ impl<T, const CAPACITY: usize> Drop for HiveArray<T, CAPACITY> {
                 self.used.unset(index);
                 // SAFETY: `claim()` hands out a `HiveSlot<'_>` that borrows the pool
                 // (its Drop unsets the bit if never written). Whoever forgets the token
-                // instead (`write`, `assume_init`, `ManuallyDrop`) has written the slot. So by the
+                // instead (`write`, `ManuallyDrop`) has written the slot. So by the
                 // time `&mut self` is obtainable every `used` slot is fully initialized.
                 unsafe { core::ptr::drop_in_place(slot) };
                 asan::poison(slot.cast(), size_of::<T>());
@@ -320,8 +306,7 @@ impl<T, const CAPACITY: usize> Drop for HiveArray<T, CAPACITY> {
 ///
 /// `HiveSlot` encodes the invariant **"a `used` slot is always fully
 /// initialized"** in the type system: you cannot obtain the stable
-/// initialized `*mut T` without going through [`write`](Self::write) (or the
-/// `unsafe` [`assume_init`](Self::assume_init) escape hatch). If the token is
+/// initialized `*mut T` without going through [`write`](Self::write). If the token is
 /// dropped (early return, `?`, panic) the slot is released **without** running
 /// `T::drop` — it was never written.
 ///
@@ -334,7 +319,7 @@ pub struct HiveSlot<'h, T, const CAPACITY: usize> {
 
 impl<'h, T, const CAPACITY: usize> HiveSlot<'h, T, CAPACITY> {
     /// Stable address of the slot. Safe to capture (e.g. register as a
-    /// libuv/uws user-data pointer) **before** [`write`](Self::write), as long
+    /// uws user-data pointer) **before** [`write`](Self::write), as long
     /// as nothing dereferences it until after `write()`.
     #[inline]
     pub fn addr(&self) -> NonNull<T> {
@@ -353,19 +338,6 @@ impl<'h, T, const CAPACITY: usize> HiveSlot<'h, T, CAPACITY> {
         unsafe { p.as_ptr().write(value) };
         p
     }
-
-    /// Caller has fully initialized the slot by writing through
-    /// [`addr`](Self::addr). Consumes the token.
-    ///
-    /// # Safety
-    /// Every field of `T` must be initialized, including padding-adjacent
-    /// niches (enum discriminants, `NonNull`, `Box`, `&`). Calling this on a
-    /// partially-written slot is the exact UB this type exists to prevent.
-    #[inline]
-    pub unsafe fn assume_init(self) -> NonNull<T> {
-        let this = ManuallyDrop::new(self);
-        this.slot.cast::<T>()
-    }
 }
 
 impl<T, const CAPACITY: usize> Drop for HiveSlot<'_, T, CAPACITY> {
@@ -377,7 +349,7 @@ impl<T, const CAPACITY: usize> Drop for HiveSlot<'_, T, CAPACITY> {
                 .index_of(self.slot.as_ptr().cast::<T>())
                 .expect("HiveSlot points outside its owning hive");
             asan::poison(self.slot.as_ptr().cast(), size_of::<T>());
-            hive.used.unset(index as usize);
+            hive.used.unset(index);
         } else {
             // Heap fallback slot: reclaim the `Box<MaybeUninit<T>>` allocation.
             // `MaybeUninit<T>` has no drop glue, so this deallocates without
@@ -436,7 +408,7 @@ impl<T, const CAPACITY: usize> Fallback<T, CAPACITY> {
         // `Self`, and valid for writes of `size_of::<Self>()` bytes.
         unsafe { Self::init_in_place(boxed.as_mut_ptr()) };
         // SAFETY: `init_in_place` fully initialized `hive.used`; `hive.buffer`
-        // is `[MaybeUninit<T>; CAPACITY]`, for which uninitialized bytes are a
+        // is `[UnsafeCell<MaybeUninit<T>>; CAPACITY]`, for which uninitialized bytes are a
         // valid representation. Every field of `Self` is therefore valid.
         unsafe { boxed.assume_init() }
     }
@@ -523,16 +495,14 @@ impl<T, const CAPACITY: usize> HiveRef<T, CAPACITY> {
     /// `pool` must be valid for the entire lifetime of the returned
     /// `HiveRef` (i.e. until its `ref_count` drops to zero and it is `put`
     /// back). Callers hold the pool in a long-lived owner (e.g. `VirtualMachine`).
-    pub(crate) unsafe fn init(value: T, pool: *const Fallback<Self, CAPACITY>) -> *mut Self {
+    pub(crate) unsafe fn init(value: T, pool: *const Fallback<Self, CAPACITY>) -> NonNull<Self> {
         // SAFETY: caller contract — `pool` is dereferenceable.
         unsafe {
-            (*pool)
-                .get_init(HiveRef {
-                    ref_count: Cell::new(1),
-                    pool,
-                    value,
-                })
-                .as_ptr()
+            (*pool).get_init(HiveRef {
+                ref_count: Cell::new(1),
+                pool,
+                value,
+            })
         }
     }
 
@@ -588,9 +558,7 @@ impl<T, const CAP: usize> HiveRefHandle<T, CAP> {
     pub unsafe fn new(value: T, pool: *const Fallback<HiveRef<T, CAP>, CAP>) -> Self {
         // SAFETY: caller contract — `pool` is dereferenceable + outlives the slot.
         let ptr = unsafe { HiveRef::init(value, pool) };
-        Self {
-            ptr: NonNull::new(ptr).expect("Fallback::get_init returned null"),
-        }
+        Self { ptr }
     }
 
     /// Raw pointer for FFI/intrusive use. Does not affect the refcount.
@@ -819,6 +787,7 @@ mod tests {
                 },
                 pool_ptr,
             )
+            .as_ptr()
         };
         // SAFETY: `r` is live (ref_count == 1) until the final unref returns None.
         unsafe {
@@ -841,6 +810,7 @@ mod tests {
                 },
                 pool_ptr,
             )
+            .as_ptr()
         };
         let inline1 = unsafe {
             HiveRef::init(
@@ -850,6 +820,7 @@ mod tests {
                 },
                 pool_ptr,
             )
+            .as_ptr()
         };
         let heap = unsafe {
             HiveRef::init(
@@ -859,6 +830,7 @@ mod tests {
                 },
                 pool_ptr,
             )
+            .as_ptr()
         };
         assert!(pool.hive.index_of(inline0).is_some());
         assert!(pool.hive.index_of(inline1).is_some());

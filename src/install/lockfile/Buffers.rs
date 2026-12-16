@@ -2,11 +2,15 @@ use core::mem::size_of;
 
 use super::bun_lockb::StreamType;
 use super::{
-    DependencyIDList, DependencyList, ExternalStringBuffer, Lockfile, PackageIDList, Stream,
+    DependencyIDList, DependencyList, ExternalStringBuffer, Lockfile, ResolutionList, Stream,
     StringBuffer, Tree, tree,
 };
 use crate::package_manager_real::package_manager_options::Options as PackageManagerOptions;
-use crate::{Aligner, DependencyID, PackageID, PackageManager, dependency, invalid_package_id};
+use crate::{
+    Aligner, DependencyID, OptionalDependencyID, OptionalPackageID, PackageID, dependency,
+};
+use bun_collections::{IdSlice, IdVec};
+use bun_core::Unaligned;
 use bun_io::Write as _;
 
 #[derive(Default)]
@@ -15,7 +19,7 @@ pub struct Buffers {
     pub hoisted_dependencies: DependencyIDList,
     /// This is the underlying buffer used for the `resolutions` external slices inside of `Package`
     /// Should be the same length as `dependencies`
-    pub resolutions: PackageIDList,
+    pub resolutions: ResolutionList,
     /// This is the underlying buffer used for the `dependencies` external slices inside of `Package`
     pub dependencies: DependencyList,
     /// This is the underlying buffer used for any `Semver.ExternalString` instance in the lockfile
@@ -25,7 +29,7 @@ pub struct Buffers {
 }
 
 impl Buffers {
-    pub(crate) fn preallocate(&mut self, that: &Buffers) -> Result<(), bun_alloc::AllocError> {
+    pub(crate) fn preallocate(&mut self, that: &Buffers) {
         macro_rules! reserve {
             ($($field:ident),*) => {
                 $(self.$field.reserve(that.$field.len().saturating_sub(self.$field.len()));)*
@@ -38,7 +42,6 @@ impl Buffers {
             extern_strings,
             string_bytes
         );
-        Ok(())
     }
 }
 
@@ -113,7 +116,7 @@ fn write_array_bytes(
     bytes: &[u8],
     prefix: &'static str,
 ) -> crate::Result<()> {
-    let start_pos = stream.get_pos()?;
+    let start_pos = stream.get_pos();
     stream.write_int_le::<u64>(0xDEAD_BEEF)?;
     stream.write_int_le::<u64>(0xDEAD_BEEF)?;
 
@@ -121,15 +124,15 @@ fn write_array_bytes(
     // inert, but we emit the exact historical bytes so that re-saving an
     // unchanged lockfile is a byte no-op. Call sites pass the verbatim
     // type-name string (including its sizeof/alignof suffix) as a literal.
-    stream.write_all(prefix.as_bytes())?;
+    stream.write_all(prefix.as_bytes());
 
-    let mut real_start_pos = stream.get_pos()? as u64;
+    let mut real_start_pos = stream.get_pos() as u64;
     if !bytes.is_empty() {
         let _ = Aligner::write_with_align(sizes::ALIGN_TYPE_0, &mut *stream, real_start_pos)?;
-        real_start_pos = stream.get_pos()? as u64;
-        stream.write_all(bytes)?;
+        real_start_pos = stream.get_pos() as u64;
+        stream.write_all(bytes);
     }
-    let positioned: [u64; 2] = [real_start_pos, stream.get_pos()? as u64];
+    let positioned: [u64; 2] = [real_start_pos, stream.get_pos() as u64];
     let positioned_bytes = bun_core::bytes_of(&positioned);
     let mut written: usize = 0;
     while written < 16 {
@@ -162,20 +165,12 @@ pub(crate) fn save(
         if options.log_level.is_verbose() {
             bun_core::pretty_errorln!("Saving {} {}", buffers.trees.len(), "trees");
         }
-        // Write the explicit `Tree.External` form so the on-disk layout is
-        // independent of `repr(Rust)` field order: 20 bytes/tree, fields in
-        // the `[id|dep_id|parent|off|len]` order that `load` decodes via
-        // `Tree.toTree`.
-        let mut clone: Vec<tree::External> = Vec::with_capacity(buffers.trees.len());
-        for &item in buffers.trees.as_slice() {
-            clone.push(Tree::to_external(item));
-        }
+        let trees: Vec<tree::External> = (buffers.trees.iter_enumerated())
+            .map(|(id, tree)| tree::External::new(id, tree))
+            .collect();
         write_array(
             stream,
-            clone.as_slice(),
-            // Verbatim historical type-name string. It reports `4 alignof` even
-            // though we serialize `tree::External` (`[u8;20]`, align 1). The
-            // reader ignores this string; only the exact bytes matter.
+            trees.as_slice(),
             "\n<install.lockfile.Tree> 20 sizeof, 4 alignof\n",
         )?;
     }
@@ -192,7 +187,7 @@ pub(crate) fn save(
     save_generic_field!(
         resolutions,
         "resolutions",
-        PackageID,
+        OptionalPackageID,
         "\n<u32> 4 sizeof, 4 alignof\n"
     );
 
@@ -258,26 +253,10 @@ pub(crate) fn save(
     Ok(())
 }
 
-impl Buffers {
-    pub(crate) fn legacy_package_to_dependency_id(
-        &self,
-        package_id: PackageID,
-    ) -> crate::Result<DependencyID> {
-        match package_id {
-            0 => Ok(tree::ROOT_DEP_ID),
-            id if id == invalid_package_id => Ok(invalid_package_id),
-            _ => (self.resolutions.iter())
-                .position(|&pkg_id| pkg_id == package_id)
-                .map(|dep_id| dep_id as DependencyID)
-                .ok_or(crate::Error::LockfileIsMissingResolutionData),
-        }
-    }
-}
-
 pub(crate) fn load(
     stream: &mut Stream,
-    log: &mut bun_ast::Log,
-    pm_: Option<&PackageManager>,
+    log: &bun_ast::Log,
+    options: Option<&PackageManagerOptions>,
     packages_len: usize,
 ) -> crate::Result<Buffers> {
     let mut this = Buffers::default();
@@ -285,9 +264,9 @@ pub(crate) fn load(
 
     macro_rules! load_generic_field {
         ($field:ident, $name:literal, $elem:ty) => {{
-            this.$field = read_array::<$elem>(stream)?;
-            if let Some(pm) = pm_ {
-                if pm.options.log_level.is_verbose() {
+            this.$field = read_array::<$elem>(stream)?.into();
+            if let Some(options) = options {
+                if options.log_level.is_verbose() {
                     bun_core::pretty_errorln!("Loaded {} {}", this.$field.len(), $name);
                 }
             }
@@ -295,26 +274,21 @@ pub(crate) fn load(
     }
 
     // -- trees --
-    {
-        let tree_list: Vec<tree::External> = read_array(stream)?;
-        this.trees = tree::List::with_capacity(tree_list.len());
-        for from in &tree_list {
-            this.trees.push(Tree::to_tree(*from));
-        }
-        debug_assert_eq!(tree_list.len(), this.trees.len());
-    }
+    let mut trees: Vec<tree::External> = (read_array(stream)?.into_iter())
+        .map(Unaligned::get)
+        .collect();
 
     // -- hoisted_dependencies --
     load_generic_field!(hoisted_dependencies, "hoisted_dependencies", DependencyID);
 
     // -- resolutions --
-    load_generic_field!(resolutions, "resolutions", PackageID);
+    load_generic_field!(resolutions, "resolutions", OptionalPackageID);
 
     // -- dependencies --
     {
         external_dependency_list_ = read_array::<dependency::External>(stream)?;
-        if let Some(pm) = pm_ {
-            if pm.options.log_level.is_verbose() {
+        if let Some(options) = options {
+            if options.log_level.is_verbose() {
                 bun_core::pretty_errorln!(
                     "Loaded {} {}",
                     external_dependency_list_.len(),
@@ -345,58 +319,75 @@ pub(crate) fn load(
     }
     debug_assert!(external_dependency_list.len() == this.dependencies.len());
 
-    // Legacy tree structure stores package IDs instead of dependency IDs
-    if !this.trees.is_empty() && this.trees[0].dependency_id != tree::ROOT_DEP_ID {
-        // Each mention of a package is the next dependency that resolves to it.
-        let mut first: Vec<DependencyID> = vec![invalid_package_id; packages_len];
-        let mut next: Vec<DependencyID> = vec![invalid_package_id; this.resolutions.len()];
-        for (dependency_id, &package_id) in this.resolutions.iter().enumerate().rev() {
-            if let Some(head) = first.get_mut(package_id as usize) {
-                next[dependency_id] = *head;
-                *head = dependency_id as DependencyID;
-            }
-        }
-        let take = |heads: &mut [DependencyID], id: &mut u32| -> crate::Result<()> {
-            if *id == 0 {
-                *id = tree::ROOT_DEP_ID;
-            } else if *id != invalid_package_id {
-                let head = (heads.get_mut(*id as usize))
-                    .filter(|head| **head != invalid_package_id)
-                    .ok_or(crate::Error::LockfileIsMissingResolutionData)?;
-                *id = *head;
-                *head = next[*id as usize];
-            }
-            Ok(())
-        };
-        let mut heads = first.clone();
-        for tree in &mut this.trees {
-            take(&mut heads, &mut tree.dependency_id)?;
-        }
-        for id in &mut this.hoisted_dependencies {
-            take(&mut first, id)?;
-        }
-
-        // Those writers (before v0.5.7) also left unused slots in the list and gave the root no id.
-        let mut kept: tree::Id = 0;
-        let new_ids: Vec<tree::Id> = (this.trees.iter())
-            .map(|tree| {
-                let id = kept;
-                kept += tree::Id::from(tree.id != tree::INVALID_ID);
-                id
-            })
-            .collect();
-        this.trees.retain(|tree| tree.id != tree::INVALID_ID);
-        for tree in &mut this.trees {
-            for id in [&mut tree.id, &mut tree.parent] {
-                if *id != tree::INVALID_ID {
-                    *id = *(new_ids.get(*id as usize)).ok_or(crate::Error::InvalidLockfile)?;
-                }
-            }
-        }
-        if let Some(root) = this.trees.first_mut() {
-            root.dependency_id = tree::ROOT_DEP_ID;
-        }
+    if (trees.first()).is_some_and(|root| root.dependency_id != tree::External::ROOT_DEPENDENCY) {
+        upgrade_legacy_trees(&mut trees, &mut this, packages_len)?;
     }
+    this.trees = (trees.into_iter().enumerate())
+        .map(|(position, tree)| tree.tree_at(position))
+        .collect::<Option<_>>()
+        .ok_or(crate::Error::InvalidLockfile)?;
 
     Ok(this)
+}
+
+/// Legacy tree structure stores package IDs instead of dependency IDs
+fn upgrade_legacy_trees(
+    trees: &mut Vec<tree::External>,
+    buffers: &mut Buffers,
+    packages_len: usize,
+) -> crate::Result<()> {
+    use tree::External;
+
+    // Each mention of a package is the next dependency that resolves to it.
+    let mut first: IdVec<PackageID, OptionalDependencyID> =
+        IdVec::from_elem(OptionalDependencyID::NONE, packages_len);
+    let mut next: IdVec<DependencyID, OptionalDependencyID> =
+        IdVec::from_elem(OptionalDependencyID::NONE, buffers.resolutions.len());
+    for (dependency_id, &package_id) in buffers.resolutions.iter_enumerated().rev() {
+        if let Some(head) = first.get_mut(package_id) {
+            next[dependency_id] = core::mem::replace(head, dependency_id.into());
+        }
+    }
+    let take =
+        |heads: &mut IdSlice<PackageID, OptionalDependencyID>, number: u32| -> crate::Result<u32> {
+            if number == External::NONE {
+                return Ok(number);
+            }
+            match PackageID::new(number) {
+                PackageID::ROOT => Ok(External::ROOT_DEPENDENCY),
+                package_id => {
+                    let missing = || crate::Error::LockfileIsMissingResolutionData;
+                    let head = heads.get_mut(package_id).ok_or_else(missing)?;
+                    let id = head.get().ok_or_else(missing)?;
+                    *head = next[id];
+                    Ok(id.get())
+                }
+            }
+        };
+    let mut heads = first.clone();
+    for tree in trees.iter_mut() {
+        tree.dependency_id = take(&mut heads, tree.dependency_id)?;
+    }
+    for id in &mut buffers.hoisted_dependencies {
+        *id = DependencyID::new(take(&mut first, id.get())?);
+    }
+
+    // Those writers (before v0.5.7) also left unused slots in the list.
+    let mut kept: u32 = 0;
+    let new_ids: Vec<u32> = (trees.iter())
+        .map(|tree| {
+            let id = kept;
+            kept += u32::from(tree.id != External::NONE);
+            id
+        })
+        .collect();
+    trees.retain(|tree| tree.id != External::NONE);
+    for tree in trees {
+        for id in [&mut tree.id, &mut tree.parent] {
+            if *id != External::NONE {
+                *id = *(new_ids.get(*id as usize)).ok_or(crate::Error::InvalidLockfile)?;
+            }
+        }
+    }
+    Ok(())
 }

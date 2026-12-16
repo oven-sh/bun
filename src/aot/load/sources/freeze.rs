@@ -139,7 +139,11 @@ pub(crate) fn freeze_sources(
         modules_named_at_run_time: input.modules_named_at_run_time.to_vec(),
         web_assembly_files: all.web_assembly_files,
         entry_points_found_by_computed_names: find_entry_points_found_by_computed_names(input),
+        found_entry_point_count: input.found_entry_points.len(),
         manifest: input.manifest,
+        hides_source_paths: input.options.aot.hides_names(),
+        files_left_on_disk: Vec::new(),
+        replaces_promise: OnceLock::new(),
         holds_source_paths: Default::default(),
     };
     let linkable_files = || file_ids(file_count).filter(|&file| is_linkable(files, file));
@@ -265,7 +269,7 @@ fn freeze_file(
             canonical_path: module.path.text,
             host_loader: compiled.map_or(BY_NAME, |compiled| compiled.loader),
             is_linkable: is_linkable(files, file),
-            is_default_library: module.is_lib,
+            is_default_library: module.is_lib(),
         },
     );
     let (diagnostic_path, display_path): (Box<[u8]>, _) = match (kind, plugin_module) {
@@ -288,6 +292,7 @@ fn freeze_file(
         loader,
         byte_count: payload.map_or(0, |payload| payload.byte_count as u64),
         depends_on_more_than_source: payload.is_some_and(|it| it.depends_on_more_than_source),
+        is_second_form: context.maps.is_second_form(file, module.path.text),
         public_path,
         display_path,
         diagnostic_path,
@@ -305,13 +310,15 @@ fn find_entry_points_found_by_computed_names(input: &FreezeInput<'_, '_>) -> Vec
         .saturating_sub(input.found_entry_points.len());
     let found = entry_points[written_count..].iter();
     let found = found.zip(input.found_entry_points).filter(|(_, found)| {
-        matches!(
-            found.because,
-            FoundBecause::NamedByData
-                | FoundBecause::MayStartWorker
-                | FoundBecause::PassedForParameter
-                | FoundBecause::WrittenInArm
-        )
+        found.only_matches_pattern
+            || matches!(
+                found.because,
+                FoundBecause::NamedByData
+                    | FoundBecause::StartsProcess
+                    | FoundBecause::MayStartWorker
+                    | FoundBecause::PassedForParameter
+                    | FoundBecause::WrittenInArm
+            )
     });
     found.map(|(&file, _)| file).collect()
 }

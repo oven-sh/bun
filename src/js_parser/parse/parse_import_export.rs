@@ -8,7 +8,7 @@ use bun_ast::expr::Data as ExprData;
 use bun_ast::op::Level;
 use bun_ast::{ClauseItem, E, Expr, LocRef, Ref};
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     /// Note: The caller has already parsed the "import" keyword
     pub(crate) fn parse_import_expr(
         &mut self,
@@ -16,14 +16,21 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         level: Level,
     ) -> Result<Expr, Error> {
         let p = self;
+        let mut phase = bun_ast::ImportPhase::Evaluation;
         // Parse an "import.meta" expression
         if p.lexer.token == T::TDot {
-            p.esm_import_keyword = js_lexer::range_of_identifier(p.source, loc);
             p.lexer.next()?;
             if p.lexer.is_contextual_keyword(b"meta") {
+                p.esm_import_keyword = js_lexer::range_of_identifier(p.source, loc);
                 p.lexer.next()?;
                 p.has_import_meta = true;
                 return Ok(p.new_expr(E::ImportMeta {}, loc));
+            } else if p.lexer.is_contextual_keyword(b"defer") {
+                phase = bun_ast::ImportPhase::Defer;
+                p.lexer.next()?;
+            } else if p.lexer.is_contextual_keyword(b"source") {
+                phase = bun_ast::ImportPhase::Source;
+                p.lexer.next()?;
             } else {
                 p.lexer.expected_string(b"\"meta\"")?;
             }
@@ -42,15 +49,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let old_allow_in = p.allow_in;
         p.allow_in = true;
 
-        p.lexer.preserve_all_comments_before = true;
         p.lexer.expect(T::TOpenParen)?;
-
-        // const comments = try p.lexer.comments_to_preserve_before.toOwnedSlice();
         p.lexer.comments_to_preserve_before.clear();
 
-        p.lexer.preserve_all_comments_before = false;
-
+        p.save_import_comments_here(loc);
         let mut value = p.parse_expr(Level::Comma)?;
+        p.save_import_comments_here(loc);
 
         let mut import_options = Expr::EMPTY;
         if p.lexer.token == T::TComma {
@@ -72,7 +76,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
         p.allow_in = old_allow_in;
 
-        if SCAN_ONLY {
+        if p.scan_only {
             // Reshaped for borrowck — EString::slice takes &mut self (rope flatten),
             // so capture the slice (arena-lifetime) before re-using `value` by-value below.
             let slice_opt: Option<&'a [u8]> = if let ExprData::EString(e_string) = &mut value.data {
@@ -87,6 +91,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             if let Some(slice) = slice_opt {
                 let import_record_index =
                     p.add_import_record(bun_ast::ImportKind::Dynamic, value.loc, slice);
+                p.import_records.items_mut()[import_record_index as usize].phase = phase;
                 return Ok(p.new_expr(
                     E::Import {
                         expr: value,
@@ -99,13 +104,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
         }
 
-        // _ = comments; // TODO: leading_interior comments
-
         Ok(p.new_expr(
             E::Import {
                 expr: value,
-                // .leading_interior_comments = comments,
-                import_record_index: u32::MAX,
+                import_record_index: E::Import::no_record(phase),
                 options: import_options,
                 namespace_ref: Ref::NONE,
             },
@@ -173,8 +175,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             });
                         }
                     } else if p.lexer.token == T::TIdentifier {
-                        had_type_only_imports = true;
-
                         // "import { type as xxx } from 'mod'"
                         original_name = p.lexer.identifier;
                         name = LocRef {
@@ -201,6 +201,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                             name,
                             original_name: original_name.into(),
                         });
+                    } else {
+                        // "import { type as } from 'mod'"
+                        had_type_only_imports = true;
                     }
                 } else {
                     let is_identifier_inner = p.lexer.token == T::TIdentifier;

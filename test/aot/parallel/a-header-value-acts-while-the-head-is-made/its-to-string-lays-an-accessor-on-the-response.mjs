@@ -46,7 +46,7 @@ for (const call of ["end", "write, end"]) {
         notes = [];
         let seen = "no answer";
         try {
-          const got = await fetch("http://127.0.0.1:" + server.address().port, { signal: AbortSignal.timeout(3000) });
+          const got = await fetch("http://127.0.0.1:" + server.address().port);
           seen = `${got.status} ${got.statusText} | length ${got.headers.get("content-length")} encoding ${got.headers.get("transfer-encoding")} ${JSON.stringify(await got.text())}`;
         } catch {}
         console.log(`${row.join(" . ")}: ${seen} ${notes.join()}`);

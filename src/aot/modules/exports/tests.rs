@@ -6,7 +6,7 @@ use crate::modules::module_set::collect_modules;
 use crate::modules::order::compute_order;
 use crate::modules::requests::scan_files;
 use crate::modules::testing::{describe_module, file_named, with_graph};
-use crate::modules::{BindInput, ExportLookup, ExportStatement, ModuleFailure};
+use crate::modules::{AskingExport, BindInput, ExportLookup, ExportStatement, ModuleFailure};
 use bstr::BString;
 use bun_core::strings;
 use bun_sema::bind::SymbolId;
@@ -418,8 +418,7 @@ fn provider_summary(provider: Resolution) -> Summary {
 fn required(resolution: Resolution, (module, name): NodeKey) -> ResolvedName {
     ResolvedName {
         resolution,
-        required_name: Some(RequiredName::new(ModuleRef::File(module), name)),
-        is_compared_only_with_mocks: false,
+        requirement: Requirement::Name(RequiredName::new(ModuleRef::File(module), name)),
     }
 }
 
@@ -797,7 +796,7 @@ fn names_of_commonjs_file_resolve_at_run_time() {
         assert!(tables.names(legacy).is_empty());
         for name in [input.files.atoms.intern(b"x"), known::default] {
             let expected = ResolvedName::new(Resolution::Synthetic { module, name });
-            assert_eq!(expected.required_name, None);
+            assert_eq!(expected.required_name(), None);
             assert_eq!(tables.resolve(modules, legacy, name), expected);
             assert_eq!(tables.resolve_in(modules, module, name), expected);
         }
@@ -825,7 +824,8 @@ fn json_keys_are_static_exports() {
         assert!(!graph.has_dynamic_names(data));
         assert!(!graph.has_dynamic_names(barrel));
         for export in graph.exports(barrel) {
-            assert!(export.is_from_star_export && !export.can_be_ambiguous);
+            let can_be_ambiguous = false;
+            assert_eq!(export.origin, ExportOrigin::Star { can_be_ambiguous });
             let own_entry = graph.find_export(ModuleRef::File(data), export.name, atoms);
             assert_eq!(own_entry, ExportLookup::Found(export.binding));
             assert!(matches!(
@@ -856,7 +856,7 @@ fn name_of_uncompiled_code_is_live() {
             let resolved = tables.resolve_in(modules, module, name);
             assert_eq!(resolved.resolution, Resolution::LiveName { module, name });
             assert_eq!(
-                resolved.required_name,
+                resolved.required_name(),
                 Some(RequiredName::new(module, name))
             );
             assert!(!resolved.can_be_ambiguous());
@@ -915,14 +915,16 @@ fn named_re_export_of_uncompiled_code_is_indirect() {
         let expected = ModuleExport {
             name: y,
             binding: ExportBinding::Indirect { module, name: x },
-            is_from_star_export: false,
-            can_be_ambiguous: false,
+            origin: ExportOrigin::Own,
             is_read_from_object: true,
         };
         assert_eq!(graph.exports(barrel), [expected]);
-        let asked_by = Some(ExportStatement {
-            export_name: y,
-            specifier: input.files.atoms.intern(UNCOMPILED_MODULE.as_bytes()),
+        let asked_by = Some(AskingExport::Named {
+            statement: ExportStatement {
+                export_name: y,
+                specifier: input.files.atoms.intern(UNCOMPILED_MODULE.as_bytes()),
+            },
+            drops_if_absent: false,
         });
         let required = RequiredName {
             asked_by,
@@ -957,7 +959,7 @@ fn host_value_names_are_synthetic() {
         let name = input.files.atoms.intern(b"x");
         let resolved = tables.resolve_in(modules, module, name);
         assert_eq!(resolved.resolution, Resolution::Synthetic { module, name });
-        assert_eq!(resolved.required_name, None);
+        assert_eq!(resolved.required_name(), None);
     });
 }
 
@@ -1121,9 +1123,12 @@ fn binding_beside_provider_is_compared_at_run_time() {
         })
     };
     let joined = binding.join(of_mock, inner_key).resolve();
-    assert!(joined.is_compared_only_with_mocks);
+    assert!(matches!(joined.requirement, Requirement::NameOfMocks(_)));
     let joined = binding.join(of_mock, inner_key).join(first, outer_key);
-    assert!(!joined.resolve().is_compared_only_with_mocks);
+    assert!(!matches!(
+        joined.resolve().requirement,
+        Requirement::NameOfMocks(_)
+    ));
 }
 
 #[test]

@@ -12,6 +12,7 @@ use crate::mal_prelude::*;
 use bun_alloc::AllocError;
 use bun_ast::{ImportKind, import_record};
 use bun_collections::{ArrayHashMap, AutoBitSet, StringArrayHashMap};
+use bun_sort::SortByNumber;
 
 use crate::Graph::InputFileFlags;
 use crate::bundle_v2::BundleV2;
@@ -32,7 +33,7 @@ impl Default for RequestedExports {
 }
 
 impl RequestedExports {
-    /// `get_or_put`-shaped entry on the dense `Vec<Option<Self>>` storage.
+    /// Entry on the dense `Vec<Option<Self>>` storage.
     /// Returns `(found_existing, &mut value)`; inserts `Default` when absent.
     #[inline]
     fn entry(map: &mut Vec<Option<Self>>, idx: u32) -> (bool, &mut Self) {
@@ -169,7 +170,7 @@ fn apply_barrel_optimization_impl<'a>(
     let mut needed_records: ArrayHashMap<u32, ()> = ArrayHashMap::default();
 
     for record_idx in ast.export_star_import_records.iter() {
-        needed_records.put(*record_idx, ())?;
+        needed_records.put(*record_idx, ());
     }
 
     if let Some(partial) = requested {
@@ -177,7 +178,7 @@ fn apply_barrel_optimization_impl<'a>(
             if let Some(resolution) =
                 resolve_barrel_export(key, &ast.named_exports, &ast.named_imports)
             {
-                needed_records.put(resolution.import_record_index, ())?;
+                needed_records.put(resolution.import_record_index, ());
             }
         }
     }
@@ -198,7 +199,7 @@ fn apply_barrel_optimization_impl<'a>(
                 if let Some(resolution) =
                     resolve_barrel_export(alias, &ast.named_exports, &ast.named_imports)
                 {
-                    needed_records.put(resolution.import_record_index, ())?;
+                    needed_records.put(resolution.import_record_index, ());
                 }
             }
         }
@@ -220,7 +221,7 @@ fn apply_barrel_optimization_impl<'a>(
                 needed_paths.put(
                     ast.import_records.as_slice()[*rec_idx as usize].path.text,
                     (),
-                )?;
+                );
             }
         }
 
@@ -233,7 +234,7 @@ fn apply_barrel_optimization_impl<'a>(
                             .path
                             .text,
                     ) {
-                        needed_records.put(imp.import_record_index, ())?;
+                        needed_records.put(imp.import_record_index, ());
                     }
                 }
             }
@@ -323,7 +324,7 @@ pub(crate) fn request_every_export(this: &mut BundleV2, source_index: u32) {
 #[inline]
 fn record_target(
     rec: &bun_ast::ImportRecord,
-    map: Option<bun_ptr::BackRef<crate::PathToSourceIndexMap::PathToSourceIndexMap>>,
+    map: Option<&crate::PathToSourceIndexMap::PathToSourceIndexMap>,
 ) -> Option<u32> {
     if rec.source_index.is_valid() {
         return Some(rec.source_index.get());
@@ -360,12 +361,17 @@ fn call_reads(
     )
 }
 
+#[derive(Clone, Copy)]
+enum RequestedExport<'a> {
+    All,
+    Named(&'a [u8]),
+}
+
 /// BFS work queue item: un-defer an export from a barrel.
 // `'a` borrows arena-backed AST alias strings.
 struct BarrelWorkItem<'a> {
     barrel_source_index: u32,
-    alias: &'a [u8],
-    is_star: bool,
+    export: RequestedExport<'a>,
 }
 
 /// Resolve the records the BFS just un-deferred in one barrel (`un_deferred`,
@@ -387,26 +393,13 @@ pub(crate) fn schedule_barrel_deferred_imports(
     result_source_index: u32,
     result_ast_target: bun_ast::Target,
 ) -> Result<i32, AllocError> {
-    // `result.ast` is *moved*
-    // into `graph.ast` before this fn runs, so this fn reads the just-written
-    // `graph.ast[result_source_index]`. Phase 1/2 only read
-    // `import_records` / `named_imports` for THIS index; the BFS (Phase 3)
-    // takes fresh `&mut graph.ast` borrows after these raw reads are dead.
-    //
-    // `graph.ast` SoA columns are not reallocated for the duration of this fn
-    // (no `graph.ast.append`/`set`); `items_*_mut()` in the BFS only re-slices
-    // the existing backing. The backrefs below are dereferenced only during
-    // Phase 1/2 (queue seeding), strictly before the BFS takes any `&mut` to
-    // the same column. `BackRef` detaches the borrowck lifetime so later
-    // `&mut this.*` borrows don't conflict.
-    let file_import_records: bun_ptr::BackRef<import_record::List> =
-        bun_ptr::BackRef::new(&this.graph.ast.items_import_records()[result_source_index as usize]);
-    let file_named_imports: bun_ptr::BackRef<JSAst::NamedImports> =
-        bun_ptr::BackRef::new(&this.graph.ast.items_named_imports()[result_source_index as usize]);
-    let file_dynamic_uses: bun_ptr::BackRef<bun_ast::ast_result::DynamicImportAliases> =
-        bun_ptr::BackRef::new(
-            &this.graph.ast.items_dynamic_import_aliases()[result_source_index as usize],
-        );
+    let ast = &this.graph.ast;
+    let file_import_records = &ast.items_import_records()[result_source_index as usize];
+    if file_import_records.is_empty() {
+        return Ok(0);
+    }
+    let file_named_imports = &ast.items_named_imports()[result_source_index as usize];
+    let file_dynamic_uses = &ast.items_dynamic_import_aliases()[result_source_index as usize];
 
     // `DevServerHandle` copied out so `&mut this.*` field borrows
     // don't conflict with the `&self` accessor.
@@ -421,26 +414,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
     // on import records (the dev server uses path-based identifiers instead). But
     // barrel optimization requires source_indices to seed requested_exports and to
     // BFS un-defer records. Resolve paths → source_indices here as a fallback.
-    //
-    // Borrowck: `path_to_source_index_map` borrows
-    // `&mut this.graph`; wrap in `BackRef` so the long-lived read borrow
-    // doesn't conflict with `&mut this.requested_exports` /
-    // `&mut this.graph.ast` below. The map struct sits at a stable address in
-    // `graph.build_graphs[target]`; `resolve_barrel_records` may grow it
-    // through its own `&mut` reborrow, but no `&mut` is live when this
-    // `BackRef` is dereferenced (`record_target` re-derefs fresh each call).
-    let path_to_source_index_map: Option<
-        bun_ptr::BackRef<crate::PathToSourceIndexMap::PathToSourceIndexMap>,
-    > = if dev_handle.is_some() {
-        Some(bun_ptr::BackRef::new(
-            this.path_to_source_index_map(result_ast_target),
-        ))
-    } else {
-        None
-    };
-
-    // Read-only deref — valid through Phase 2 (see the raw-read note above).
-    let file_import_records = file_import_records.get();
+    let path_to_source_index_map = dev_handle.map(|_| &this.graph.build_graphs[result_ast_target]);
 
     // Build a set of import_record_indices that have named_imports entries,
     // so we can detect bare imports (those with no specific export bindings).
@@ -470,11 +444,10 @@ pub(crate) fn schedule_barrel_deferred_imports(
             if ir_probe.original_path == ir_probe.path.text {
                 continue;
             }
-            dedup_fallback.put(ir_probe.original_path, ir_probe.path)?;
+            dedup_fallback.put(ir_probe.original_path, ir_probe.path);
         }
     }
 
-    // Read-only deref — valid through Phase 2 (see the raw-read note above).
     for ni in file_named_imports.values() {
         if ni.import_record_index as usize >= file_import_records.len() {
             continue;
@@ -501,7 +474,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
         let target = if ir.source_index.is_valid() {
             ir.source_index.get()
         } else if let Some(map) = path_to_source_index_map {
-            match map.get().get_path(&resolved_path) {
+            match map.get_path(&resolved_path) {
                 Some(t) => t,
                 None => continue,
             }
@@ -518,7 +491,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
             match value {
                 RequestedExports::All => {}
                 RequestedExports::Partial(p) => {
-                    p.put(alias, ())?;
+                    p.put(alias, ());
                 }
             }
             // Persist the export request on DevServer so it survives across builds.
@@ -554,11 +527,11 @@ pub(crate) fn schedule_barrel_deferred_imports(
             // require() and import() expose the full module namespace: preserve
             // every export, unless the parser saw each name the result is read by.
             let (_, value) = RequestedExports::entry(&mut this.requested_exports, target);
-            match call_reads(&file_dynamic_uses, dev_handle.is_some(), idx, ir.kind) {
+            match call_reads(file_dynamic_uses, dev_handle.is_some(), idx, ir.kind) {
                 Some(names) => {
                     if let RequestedExports::Partial(p) = value {
                         for name in names {
-                            p.put(name, ())?;
+                            p.put(name, ());
                         }
                     }
                 }
@@ -574,7 +547,6 @@ pub(crate) fn schedule_barrel_deferred_imports(
     let mut seeded_partial_aliases: Vec<Box<[u8]>> = Vec::new();
     let mut queue: Vec<BarrelWorkItem> = Vec::new();
 
-    // Read-only deref — valid through Phase 2 (see the raw-read note above).
     for ni in file_named_imports.values() {
         if ni.import_record_index as usize >= file_import_records.len() {
             continue;
@@ -591,7 +563,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
         let ir_target = if ir.source_index.is_valid() {
             ir.source_index.get()
         } else if let Some(map) = path_to_source_index_map {
-            match map.get().get_path(&resolved_path) {
+            match map.get_path(&resolved_path) {
                 Some(t) => t,
                 None => continue,
             }
@@ -602,14 +574,12 @@ pub(crate) fn schedule_barrel_deferred_imports(
         if ni.alias_is_star {
             queue.push(BarrelWorkItem {
                 barrel_source_index: ir_target,
-                alias: b"",
-                is_star: true,
+                export: RequestedExport::All,
             });
         } else if let Some(alias_ptr) = ni.alias {
             queue.push(BarrelWorkItem {
                 barrel_source_index: ir_target,
-                alias: alias_ptr.slice(),
-                is_star: false,
+                export: RequestedExport::Named(alias_ptr.slice()),
             });
         }
     }
@@ -634,20 +604,18 @@ pub(crate) fn schedule_barrel_deferred_imports(
         }
         let should_add = ir.kind == ImportKind::Require || ir.kind == ImportKind::Dynamic;
         if should_add {
-            match call_reads(&file_dynamic_uses, dev_handle.is_some(), idx, ir.kind) {
+            match call_reads(file_dynamic_uses, dev_handle.is_some(), idx, ir.kind) {
                 Some(names) => {
                     for alias in names {
                         queue.push(BarrelWorkItem {
                             barrel_source_index: target,
-                            alias,
-                            is_star: false,
+                            export: RequestedExport::Named(alias),
                         });
                     }
                 }
                 None => queue.push(BarrelWorkItem {
                     barrel_source_index: target,
-                    alias: b"",
-                    is_star: true,
+                    export: RequestedExport::All,
                 }),
             }
         }
@@ -675,8 +643,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
         *value = RequestedExports::All;
         queue.push(BarrelWorkItem {
             barrel_source_index: target,
-            alias: b"",
-            is_star: true,
+            export: RequestedExport::All,
         });
     }
 
@@ -690,8 +657,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
         match existing {
             RequestedExports::All => queue.push(BarrelWorkItem {
                 barrel_source_index: this_source_index,
-                alias: b"",
-                is_star: true,
+                export: RequestedExport::All,
             }),
             RequestedExports::Partial(partial) => {
                 for key in partial.keys() {
@@ -703,8 +669,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
     for alias in &seeded_partial_aliases {
         queue.push(BarrelWorkItem {
             barrel_source_index: this_source_index,
-            alias: &alias[..],
-            is_star: false,
+            export: RequestedExport::Named(&alias[..]),
         });
     }
 
@@ -724,23 +689,14 @@ pub(crate) fn schedule_barrel_deferred_imports(
     while qi < queue.len() {
         // Copy item fields out before pushing to `queue` later (borrowck).
         let item_barrel_idx = queue[qi].barrel_source_index;
-        let item_alias = queue[qi].alias;
-        let item_is_star = queue[qi].is_star;
+        let item_export = queue[qi].export;
         let barrel_idx = item_barrel_idx;
 
         // For BFS-propagated items (not from initial queue), use
         // requested_exports for dedup and cycle detection.
         if qi >= initial_queue_len {
             let (found, value) = RequestedExports::entry(&mut this.requested_exports, barrel_idx);
-            if item_is_star {
-                // Already-All barrels were propagated once; skipping here
-                // terminates `export *` cycles.
-                if found && matches!(value, RequestedExports::All) {
-                    qi += 1;
-                    continue;
-                }
-                *value = RequestedExports::All;
-            } else {
+            if let RequestedExport::Named(alias) = item_export {
                 match value {
                     RequestedExports::All => {
                         if found {
@@ -749,13 +705,21 @@ pub(crate) fn schedule_barrel_deferred_imports(
                         }
                     }
                     RequestedExports::Partial(p) => {
-                        let alias_gop = p.get_or_put(item_alias)?;
-                        if found && alias_gop.found_existing {
+                        let had_alias = p.insert(alias, ()).is_some();
+                        if found && had_alias {
                             qi += 1;
                             continue;
                         }
                     }
                 }
+            } else {
+                // Already-All barrels were propagated once; skipping here
+                // terminates `export *` cycles.
+                if found && matches!(value, RequestedExports::All) {
+                    qi += 1;
+                    continue;
+                }
+                *value = RequestedExports::All;
             }
         }
 
@@ -769,7 +733,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
         // Re-borrow the `graph.ast` column after each mutation (borrowck).
         let barrel_ir = &mut this.graph.ast.items_import_records_mut()[barrel_idx as usize];
 
-        if item_is_star {
+        let RequestedExport::Named(alias) = item_export else {
             let mut un_deferred: Vec<u32> = Vec::new();
             for idx in 0..barrel_ir.len() {
                 if un_defer_record(barrel_ir, idx) {
@@ -786,11 +750,13 @@ pub(crate) fn schedule_barrel_deferred_imports(
             // in full, so already-parsed inner barrels un-defer too.
             struct StarPush {
                 target: u32,
+                /// `None` requests every export.
                 alias: Option<bun_ast::StoreStr>,
-                is_star: bool,
             }
             let mut pushes: Vec<StarPush> = Vec::new();
             {
+                let path_to_source_index_map =
+                    dev_handle.map(|_| &this.graph.build_graphs[result_ast_target]);
                 let irs = &this.graph.ast.items_import_records()[barrel_idx as usize];
                 let named_exports = &this.graph.ast.items_named_exports()[barrel_idx as usize];
                 let named_imports = &this.graph.ast.items_named_imports()[barrel_idx as usize];
@@ -812,13 +778,11 @@ pub(crate) fn schedule_barrel_deferred_imports(
                         pushes.push(StarPush {
                             target,
                             alias: None,
-                            is_star: true,
                         });
                     } else if imp.alias.is_some() {
                         pushes.push(StarPush {
                             target,
                             alias: imp.alias,
-                            is_star: false,
                         });
                     }
                 }
@@ -838,7 +802,6 @@ pub(crate) fn schedule_barrel_deferred_imports(
                     pushes.push(StarPush {
                         target,
                         alias: None,
-                        is_star: true,
                     });
                 }
             }
@@ -846,18 +809,16 @@ pub(crate) fn schedule_barrel_deferred_imports(
                 queue.push(BarrelWorkItem {
                     barrel_source_index: p.target,
                     // Arena-backed `StoreStr`, valid for the bundler-arena lifetime.
-                    alias: match p.alias {
-                        Some(a) => a.slice(),
-                        None => b"",
+                    export: match p.alias {
+                        Some(a) => RequestedExport::Named(a.slice()),
+                        None => RequestedExport::All,
                     },
-                    is_star: p.is_star,
                 });
             }
             qi += 1;
             continue;
-        }
+        };
 
-        let alias = item_alias;
         let resolution = resolve_barrel_export(
             alias,
             &this.graph.ast.items_named_exports()[barrel_idx as usize],
@@ -884,8 +845,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
                 if star_rec_si.is_valid() {
                     queue.push(BarrelWorkItem {
                         barrel_source_index: star_rec_si.get(),
-                        alias,
-                        is_star: false,
+                        export: RequestedExport::Named(alias),
                     });
                 }
             }
@@ -916,7 +876,7 @@ pub(crate) fn schedule_barrel_deferred_imports(
         let went_live = un_defer_record(barrel_ir, record_idx);
         if went_live {
             un_deferred.push(resolution.import_record_index);
-            un_deferred.sort_unstable();
+            un_deferred.sort_numbers();
             // Resolve now: propagation below needs the source index.
             newly_scheduled += resolve_barrel_records(this, barrel_idx, &un_deferred);
         }
@@ -936,8 +896,10 @@ pub(crate) fn schedule_barrel_deferred_imports(
             // propagate as a star import so the target barrel loads all exports.
             queue.push(BarrelWorkItem {
                 barrel_source_index: rec_si.get(),
-                alias: propagate_alias,
-                is_star: resolution.alias_is_star,
+                export: match resolution.alias_is_star {
+                    true => RequestedExport::All,
+                    false => RequestedExport::Named(propagate_alias),
+                },
             });
 
             // The record just went from deferred to live. Propagate every
@@ -956,15 +918,13 @@ pub(crate) fn schedule_barrel_deferred_imports(
                     if ni.alias_is_star {
                         queue.push(BarrelWorkItem {
                             barrel_source_index: rec_si.get(),
-                            alias: b"",
-                            is_star: true,
+                            export: RequestedExport::All,
                         });
                     } else if let Some(alias_ptr) = ni.alias {
                         // Arena-backed `StoreStr`, valid for the bundler-arena lifetime.
                         queue.push(BarrelWorkItem {
                             barrel_source_index: rec_si.get(),
-                            alias: alias_ptr.slice(),
-                            is_star: false,
+                            export: RequestedExport::Named(alias_ptr.slice()),
                         });
                     }
                 }

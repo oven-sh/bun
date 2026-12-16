@@ -2,7 +2,7 @@ use bun_sema::atom::known;
 use bun_sema::bind::{Binding, Bound, CodeUnit, CommonJsVariable, Parent, ScopeKind};
 use bun_sema::fold::{Decisions, FoldedValue};
 use bun_sema::hir::{self, BinOp, Chain, ExprId, ExprKind, StmtId, StmtKind, UnOp};
-use bun_sema::import_sites::{ImportSiteKind, WHERE_FILE_LIES};
+use bun_sema::import_sites::{ImportSiteKind, ResolvedForm, WHERE_FILE_LIES, is_escaped_in_url};
 use bun_sema::program::{CompiledModule, FileId};
 use bun_sema::util::FxHashMap;
 use smallvec::SmallVec;
@@ -11,7 +11,7 @@ use crate::builtins::id::BuiltinId;
 use crate::builtins::resolve::{
     ModuleField, ModuleObjectOwner, ModuleObjectUse, redeclares_what_wrapper_hands_in,
 };
-use crate::builtins::table::{self, Platforms, Scope};
+use crate::builtins::table::{self, Scope};
 use crate::builtins::{Mutability, Resolved, ResolvedBuiltins};
 use crate::ir::generated::CommonJsParameter;
 use crate::ir::{FunctionKey, PropertyKeyId, TypeId, ValueId, VariableId, VariableKey};
@@ -20,7 +20,7 @@ use crate::load::contents::worker_entries::{
     join_to_url_of_module, read_file_url, resolve_paths, with_forward_slashes, write_url_of_module,
     write_url_of_path,
 };
-use crate::load::module_paths::with_separators_of_host;
+use crate::load::module_paths::{PathStyle, with_separators_of_host};
 use crate::load::sources::parsed_source;
 use crate::lower::context::CreatedRequire;
 use crate::lower::member::PropertyName;
@@ -109,12 +109,19 @@ pub(in crate::lower) enum BodyForm {
     Wrapped,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Default, Debug)]
+enum SourcePathUse {
+    #[default]
+    HasNone,
+    Unnamed,
+    Named,
+}
+
 #[derive(Copy, Clone, Default, Debug)]
 pub(in crate::lower) struct CommonJsState {
     form: BodyForm,
     keeps_first_exports: bool,
-    has_source_path: bool,
-    names_source_path: bool,
+    source_path: SourcePathUse,
     is_seen_by_direct_eval: [bool; 3],
 }
 
@@ -151,14 +158,20 @@ impl FileLowering<'_, '_, '_, '_> {
                 .atom_bytes(it.path)
                 .starts_with(WHERE_FILE_LIES)
         });
-        let names_source_path = has_source_path
-            && (knows_where_files_lie
-                || bound.ident_bindings().iter().any(|&(name, binding)| {
-                    matches!(
-                        binding,
-                        Binding::CommonJs(CommonJsVariable::Filename | CommonJsVariable::Dirname)
-                    ) && !self.decisions().is_dead_expr(name)
-                }));
+        let source_path = if !has_source_path {
+            SourcePathUse::HasNone
+        } else if knows_where_files_lie
+            || bound.ident_bindings().iter().any(|&(name, binding)| {
+                matches!(
+                    binding,
+                    Binding::CommonJs(CommonJsVariable::Filename | CommonJsVariable::Dirname)
+                ) && !self.decisions().is_dead_expr(name)
+            })
+        {
+            SourcePathUse::Named
+        } else {
+            SourcePathUse::Unnamed
+        };
         if !self.is_commonjs_module() {
             let mut evals = bound.runtime.eval_scopes().iter();
             let has_direct_eval = evals.any(|&(call, _)| !self.decisions().is_dead_expr(call));
@@ -170,8 +183,7 @@ impl FileLowering<'_, '_, '_, '_> {
                     })
             });
             return CommonJsState {
-                has_source_path,
-                names_source_path,
+                source_path,
                 is_seen_by_direct_eval,
                 ..CommonJsState::default()
             };
@@ -182,9 +194,14 @@ impl FileLowering<'_, '_, '_, '_> {
             return CommonJsState {
                 form: BodyForm::Wrapped,
                 keeps_first_exports: false,
-                has_source_path,
-                names_source_path: names_source_path
-                    || (has_source_path && reads_paths_out_of_sight(bound, self.decisions())),
+                source_path: match source_path {
+                    SourcePathUse::Unnamed if reads_paths_out_of_sight(bound, self.decisions()) => {
+                        SourcePathUse::Named
+                    }
+                    SourcePathUse::HasNone | SourcePathUse::Unnamed | SourcePathUse::Named => {
+                        source_path
+                    }
+                },
                 ..CommonJsState::default()
             };
         }
@@ -198,8 +215,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 self.inputs.modules,
                 self.builtins,
             ),
-            has_source_path,
-            names_source_path,
+            source_path,
             ..CommonJsState::default()
         }
     }
@@ -383,7 +399,7 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     fn has_source_path(&self) -> bool {
-        self.modules.commonjs.has_source_path
+        self.modules.commonjs.source_path != SourcePathUse::HasNone
     }
 
     fn find_source_path_text(&self, variable: CommonJsVariable) -> Option<Vec<u8>> {
@@ -413,8 +429,8 @@ impl FileLowering<'_, '_, '_, '_> {
         let Some(text) = self.find_source_path_text_if_named(CommonJsVariable::Dirname) else {
             return spellings;
         };
-        let is_windows = self.inputs.options.platform.contains(Platforms::WINDOWS);
-        let joined = with_separators_of_host(&text, is_windows);
+        let style = PathStyle::of(self.inputs.options.platform);
+        let joined = with_separators_of_host(&text, style);
         let is_other_text = joined != text;
         spellings.push(text);
         if is_other_text {
@@ -428,10 +444,10 @@ impl FileLowering<'_, '_, '_, '_> {
         candidates: &[SpelledModule],
     ) -> Vec<(Vec<u8>, usize)> {
         let mut found: Vec<(Vec<u8>, usize)> = Vec::new();
-        if !self.has_source_path() {
+        if is_name_of_text(self.inputs.sources.public_path(self.file)) {
             return found;
         }
-        let is_windows = self.inputs.options.platform.contains(Platforms::WINDOWS);
+        let style = PathStyle::of(self.inputs.options.platform);
         let mut directories: SmallVec<[Vec<u8>; 3]> = SmallVec::new();
         directories.extend(self.find_path_text(self.file, BuiltinId::ImportMetaDir));
         directories.extend(self.find_spellings_of_source_directory());
@@ -453,7 +469,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 if names_folder && joined.last() != Some(&b'/') {
                     joined.push(b'/');
                 }
-                let joined = with_separators_of_host(&joined, is_windows);
+                let joined = with_separators_of_host(&joined, style);
                 let seen = match directories.iter().find(|it| joined.starts_with(it)) {
                     Some(cut) => {
                         let rest = with_forward_slashes(joined[cut.len()..].to_vec());
@@ -492,7 +508,7 @@ impl FileLowering<'_, '_, '_, '_> {
     pub(in crate::lower) fn find_url_and_name_joined_to_own_url(
         &self,
         spelled: &SpelledModule,
-        is_url: bool,
+        form: ResolvedForm,
     ) -> [Option<Vec<u8>>; 2] {
         let ModuleRef::File(file) = spelled.module else {
             return [None, None];
@@ -503,17 +519,54 @@ impl FileLowering<'_, '_, '_, '_> {
             true => join_to_url_of_module(sources.public_path(self.file), name),
             false => None,
         };
-        let is_windows = self.inputs.options.platform.contains(Platforms::WINDOWS);
-        [write_url_of_module(sources.public_path(file)), joined].map(|url| match is_url {
-            true => url,
-            false => Some(with_separators_of_host(&read_file_url(&url?)?, is_windows)),
+        let style = PathStyle::of(self.inputs.options.platform);
+        [write_url_of_module(sources.public_path(file)), joined].map(|url| match form {
+            ResolvedForm::Url | ResolvedForm::UrlObject => url,
+            ResolvedForm::Path => Some(with_separators_of_host(&read_file_url(&url?)?, style)),
         })
     }
 
+    /// `new URL()` escapes the segments that it is given. Those appended to its text stay as they are.
+    pub(in crate::lower) fn find_escaped_urls(
+        &self,
+        spelled: &SpelledModule,
+        form: ResolvedForm,
+    ) -> Vec<Vec<u8>> {
+        let name = self.queries.atom_bytes(spelled.spelling);
+        let mut urls = Vec::new();
+        if form == ResolvedForm::Path
+            || !matches!(spelled.module, ModuleRef::File(_))
+            || !is_relative_path(name)
+        {
+            return urls;
+        }
+        let own_path = self.inputs.sources.public_path(self.file);
+        let mut escaped = Vec::with_capacity(name.len());
+        let mut segment_has_escape = false;
+        for (index, &byte) in name.iter().enumerate() {
+            if is_escaped_in_url(byte) {
+                escaped.push(b'%');
+                escaped.extend(bun_core::fmt::hex_byte_upper(byte));
+                segment_has_escape = true;
+            } else {
+                escaped.push(byte);
+            }
+            let rest = &name[index + 1..];
+            let ends_segment = rest.first().is_none_or(|&next| next == b'/');
+            if ends_segment && std::mem::take(&mut segment_has_escape) {
+                urls.extend(join_to_url_of_module(
+                    own_path,
+                    &[&escaped[..], rest].concat(),
+                ));
+            }
+        }
+        urls
+    }
+
     fn find_source_path_text_if_named(&self, variable: CommonJsVariable) -> Option<Vec<u8>> {
-        match self.modules.commonjs.names_source_path {
-            true => self.find_source_path_text(variable),
-            false => None,
+        match self.modules.commonjs.source_path {
+            SourcePathUse::Named => self.find_source_path_text(variable),
+            SourcePathUse::HasNone | SourcePathUse::Unnamed => None,
         }
     }
 
@@ -715,7 +768,7 @@ impl SharedState {
 
 pub(in crate::lower) fn prepare(file: &mut FileLowering<'_, '_, '_, '_>) {
     file.modules.commonjs = file.compute_state();
-    if file.modules.commonjs.names_source_path {
+    if file.modules.commonjs.source_path == SourcePathUse::Named {
         file.modules.path_comparisons = file.find_path_comparisons();
     }
 }

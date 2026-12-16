@@ -14,6 +14,8 @@ pub use bun_js_printer::analyze_transpiled_module::{
     FetchParameters, ModuleInfo, ModulePhase, StringID,
 };
 
+use bun_js_printer::analyze_transpiled_module::BODY_VERSION;
+
 /// Downstream name for `FetchParameters` — mirrors how
 /// `ModuleInfoDeserialized.requested_modules_values` is consumed in
 /// `bundler_jsc::analyze_jsc::to_js_module_record`.
@@ -32,12 +34,14 @@ pub struct RecordKind(pub u8);
 
 impl RecordKind {
     /// module_name, import_name, local_name, fetch_parameters
+    /// (import_name = `STAR_SOURCE`: a source phase import)
     pub(crate) const IMPORT_INFO_SINGLE: Self = Self(0);
     /// module_name, import_name, local_name, fetch_parameters
     pub(crate) const IMPORT_INFO_SINGLE_TYPE_SCRIPT: Self = Self(1);
     /// module_name, import_name = '*', local_name, fetch_parameters
     pub(crate) const IMPORT_INFO_NAMESPACE: Self = Self(2);
     /// export_name, import_name, module_name, fetch_parameters
+    /// (import_name = `STAR_NAMESPACE` / `STAR_SOURCE`: a namespace / source export)
     pub(crate) const EXPORT_INFO_INDIRECT: Self = Self(3);
     /// export_name, local_name, padding, fetch_parameters (for local => indirect conversion)
     pub(crate) const EXPORT_INFO_LOCAL: Self = Self(4);
@@ -101,6 +105,9 @@ impl Flags {
 pub enum ModuleInfoError {
     #[error("BadModuleInfo")]
     BadModuleInfo,
+    /// Another Bun wrote the body. It is not read, and the module's source is analyzed instead.
+    #[error("OtherBodyVersion")]
+    OtherBodyVersion,
 }
 
 /// A validated view over a serialized module record: the body bytes written
@@ -131,8 +138,9 @@ pub enum ModuleInfoStrings<'a> {
 /// One name of a record, as the runtime resolves it.
 #[derive(Clone, Copy)]
 pub enum ModuleInfoString<'a> {
-    /// `is_8bit` Latin-1 bytes, else 2-byte-aligned little-endian UTF-16.
-    Chars { chars: &'a [u8], is_8bit: bool },
+    Latin1(&'a [u8]),
+    /// 2-byte-aligned little-endian.
+    Utf16(&'a [u8]),
     /// `EncoderStringTable::slotFor`.
     Slot(u32),
 }
@@ -159,18 +167,31 @@ pub struct Body<'a> {
     pub id_width: u8,
     /// `kind | fetch-kind << 3 | same-name << 6` per record.
     pub record_tags: &'a [u8],
-    /// `phase | fetch-kind << 1` per requested module.
+    /// `phase | fetch-kind << 2` per requested module; [`requested_tag`] splits one.
     pub requested_tags: &'a [u8],
     /// Requested-module ids, then record ids, at `id_width` bytes each.
     pub ids: &'a [u8],
 }
 
+/// The phase and the fetch-parameter kind (for [`IdCursor::next_fetch`]) of a requested-module tag.
+#[inline]
+pub fn requested_tag(tag: u8) -> Result<(ModulePhase, u8), ModuleInfoError> {
+    let phase = ModulePhase::from_repr(tag & 0b11).ok_or(ModuleInfoError::BadModuleInfo)?;
+    Ok((phase, tag >> 2))
+}
+
 impl<'a> Body<'a> {
     fn parse(body: &'a [u8]) -> Result<(Flags, Self), ModuleInfoError> {
         let mut r = Reader { rem: body };
-        let &[flags, id_width, 0, 0] = r.bytes(4)? else {
+        let &[flags, id_width, version, reserved] = r.bytes(4)? else {
             return Err(ModuleInfoError::BadModuleInfo);
         };
+        if version != BODY_VERSION {
+            return Err(ModuleInfoError::OtherBodyVersion);
+        }
+        if reserved != 0 {
+            return Err(ModuleInfoError::BadModuleInfo);
+        }
         width(id_width)?;
         let requested_count = r.u32()? as usize;
         let record_count = r.u32()? as usize;
@@ -191,8 +212,24 @@ impl<'a> Body<'a> {
     }
 }
 
-/// Reads ids off a [`Body`] in order, mapping the two sentinels back to
-/// `STAR_NAMESPACE` / `STAR_DEFAULT` and rejecting anything else out of range.
+#[cfg(test)]
+#[test]
+fn body_of_another_version_is_declined() {
+    // The header, then no requested modules and no records.
+    let body = |version: u8| [0, 1, version, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert!(Body::parse(&body(BODY_VERSION)).is_ok());
+    for version in [0, BODY_VERSION + 1, u8::MAX] {
+        assert!(
+            matches!(
+                Body::parse(&body(version)),
+                Err(ModuleInfoError::OtherBodyVersion)
+            ),
+            "version {version}"
+        );
+    }
+}
+
+/// Reads ids off a [`Body`] in order, mapping the sentinels back to `STAR_NAMESPACE` / `STAR_DEFAULT` / `STAR_SOURCE` and rejecting anything else out of range.
 pub struct IdCursor<'a> {
     rem: &'a [u8],
     width: usize,
@@ -210,6 +247,7 @@ impl IdCursor<'_> {
             None => Ok(StringID(v)),
             Some(0) => Ok(StringID::STAR_NAMESPACE),
             Some(1) => Ok(StringID::STAR_DEFAULT),
+            Some(2) => Ok(StringID::STAR_SOURCE),
             Some(_) => Err(ModuleInfoError::BadModuleInfo),
         }
     }
@@ -292,12 +330,18 @@ impl ModuleInfoDeserialized {
 
     /// A body inside the executable whose ids index the slot table the
     /// executable shares between all its modules (`StandaloneModuleGraph`).
-    /// Nothing is copied.
+    /// Nothing is copied. `None` for a body that another Bun wrote, and for a corrupt one.
     pub fn create_with_table(
         table: &ModuleInfoSlotTable<'static>,
         body: &'static [u8],
     ) -> Option<Box<ModuleInfoDeserialized>> {
-        let (flags, body) = Body::parse(body).ok()?;
+        let parsed = Body::parse(body);
+        // Only a body of this version has to decode.
+        debug_assert!(
+            !matches!(parsed, Err(ModuleInfoError::BadModuleInfo)),
+            "embedded module_info does not decode"
+        );
+        let (flags, body) = parsed.ok()?;
         Some(Box::new(ModuleInfoDeserialized {
             body,
             table: ModuleInfoStrings::Shared(*table),
@@ -319,7 +363,12 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
     fn u32(&mut self) -> Result<u32, ModuleInfoError> {
-        Ok(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
+        let (head, rest) = self
+            .rem
+            .split_first_chunk()
+            .ok_or(ModuleInfoError::BadModuleInfo)?;
+        self.rem = rest;
+        Ok(u32::from_le_bytes(*head))
     }
 }
 #[inline]
@@ -404,19 +453,13 @@ impl<'a> ModuleInfoStringTable<'a> {
         let (offset, end) = (offset as usize, (offset + len) as usize);
         let (&tag, rest) = self.buf[offset..end].split_first()?;
         match tag {
-            1 => Some(ModuleInfoString::Chars {
-                chars: rest,
-                is_8bit: true,
-            }),
+            1 => Some(ModuleInfoString::Latin1(rest)),
             0 => {
                 let chars = self.buf.get((offset + 2) & !1..end)?;
                 chars
                     .len()
                     .is_multiple_of(2)
-                    .then_some(ModuleInfoString::Chars {
-                        chars,
-                        is_8bit: false,
-                    })
+                    .then_some(ModuleInfoString::Utf16(chars))
             }
             _ => None,
         }
@@ -424,7 +467,7 @@ impl<'a> ModuleInfoStringTable<'a> {
 }
 
 /// The executable's module-info string table: `u32 count` then one `u32`
-/// slot per string, each resolved by `JSC__IdentifierArray__setFromSlot`
+/// slot per string, each resolved by `JSC__Identifier__setFromSlot`
 /// exactly as the bytecode cache resolves its own string slots — up to three
 /// Latin-1 characters inline (tag 1), an ordinal into the executable's
 /// bytecode string table (tag 2), or the empty string (tag 3). Built by
@@ -449,9 +492,8 @@ impl<'a> ModuleInfoSlotTable<'a> {
     }
     #[inline]
     pub fn get(&self, id: u32) -> Option<u32> {
-        let at = (id as usize).checked_mul(4)?;
-        let bytes = self.slots.get(at..at + 4)?;
-        Some(u32::from_le_bytes(bytes.try_into().unwrap()))
+        let slot = self.slots.as_chunks().0.get(id as usize)?;
+        Some(u32::from_le_bytes(*slot))
     }
 }
 
@@ -526,7 +568,7 @@ impl ModuleInfoExt for ModuleInfo {
 }
 
 // zig__renderDiff, zig__ModuleInfoDeserialized__toJSModuleRecord, and the
-// JSModuleRecord/IdentifierArray opaques: see bun_bundler_jsc::analyze_jsc
+// JSModuleRecord/Identifier handles: see bun_bundler_jsc::analyze_jsc
 
 /// C++ gives back the `Box` it took from `ResolvedSource.module_info`, never null.
 #[unsafe(no_mangle)]

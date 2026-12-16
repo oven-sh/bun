@@ -25,7 +25,6 @@ extern "C" BunString Bun__JSFunction__sourceFromParameters(JSC::EncodedJSValue e
 // A function that `bun test --aot` compiled has no executable. Its text is the whole function, as toString() gives it.
 extern "C" BunString Bun__JSFunction__compiledSource(JSC::EncodedJSValue encodedValue, bool* isTextLeftOut)
 {
-#if ENABLE(AOT)
     JSC::JSValue value = JSC::JSValue::decode(encodedValue);
     if (auto* frame = dynamicDowncast<AsyncContextFrame>(value))
         value = frame->callback.get();
@@ -55,9 +54,4 @@ extern "C" BunString Bun__JSFunction__compiledSource(JSC::EncodedJSValue encoded
         return { BunStringTag::Dead };
     }
     return Bun::toStringRef(string).leak();
-#else
-    UNUSED_PARAM(encodedValue);
-    UNUSED_PARAM(isTextLeftOut);
-    return { BunStringTag::Dead };
-#endif
 }

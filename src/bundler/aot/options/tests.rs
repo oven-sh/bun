@@ -37,15 +37,13 @@ impl Default for Case<'_> {
     }
 }
 
-fn default_options<'a>(log: &mut Log) -> BundleOptions<'a> {
+fn default_options<'a>(log: &Log) -> BundleOptions<'a> {
     Fs::FileSystem::init(None).ok().expect("file system");
     let transform = api::TransformOptions {
         target: Some(api::Target::bun),
         ..Default::default()
     };
     BundleOptions::from_api(log, transform)
-        .ok()
-        .expect("default options")
 }
 
 fn convert<R>(
@@ -79,10 +77,9 @@ fn convert<R>(
 }
 
 fn errors(log: &Log) -> Vec<String> {
-    let messages = log.msgs.iter();
-    messages
-        .map(|message| bstr::BStr::new(&message.data.text).to_string())
-        .collect()
+    let text = |message: &bun_ast::Msg| bstr::BStr::new(&message.data.text).to_string();
+    log.msgs
+        .with_taken(|messages| messages.iter().map(text).collect())
 }
 
 fn convert_code(configure: impl FnOnce(&mut BundleOptions<'_>)) -> CodeOptions {
@@ -172,12 +169,12 @@ fn default_options_convert() {
             assert!(log.msgs.is_empty());
             assert_eq!(
                 options.code.conditions,
-                byte_lists(&["bun", "node", "node-addons", "aot"])
+                byte_lists(&["bun", "node", "module-sync", "node-addons", "aot"])
             );
             assert_eq!(options.load.loaders, default_loaders());
             assert_eq!(options.load.project_root, b"/project");
             assert!(!options.load.omits_builtin_modules);
-            assert!(!options.load.runs_tests);
+            assert!(!options.load.runs_tests());
             assert_eq!(options.paths.module_prefix, b"/$bunfs/root/");
             assert_eq!(options.paths.root_directory, b"/project");
             options.debug_assert_valid();
@@ -188,7 +185,7 @@ fn default_options_convert() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn unsupported_values_report_argument() {
-    let cases: [(Configure, &str); 22] = [
+    let cases: [(Configure, &str); 24] = [
         (
             |o| o.banner = Cow::Borrowed(b"let a;"),
             "--banner with code",
@@ -209,13 +206,21 @@ fn unsupported_values_report_argument() {
         (|o| o.target = Target::ServerComponentsSsr, "this target"),
         (|o| o.bytecode = true, "--bytecode"),
         (|o| o.transform_only = true, "--no-bundle"),
+        (
+            |o| (o.metafile, o.output.abs_paths.metafile) = (true, true),
+            "--abs-paths=metafile",
+        ),
+        (
+            |o| o.output.legal_comments = Some(bun_ast::trivia::LegalComments::LinkedWithComment),
+            "--legal-comments in a separate file",
+        ),
         (|o| o.server_components = true, "--server-components"),
         (
             |o| o.allow_unresolved = AllowUnresolved::None,
             "--reject-unresolved",
         ),
         (
-            |o| o.macro_remap.put(b"a", Default::default()).expect("oom"),
+            |o| o.macro_remap.put(b"a", Default::default()),
             "the \"macros\" map of bunfig.toml",
         ),
         (
@@ -228,10 +233,7 @@ fn unsupported_values_report_argument() {
         ),
         (set_framework, "a development server"),
         (|o| o.hot_module_reloading = true, "a development server"),
-        (
-            |o| o.dev_server = core::ptr::NonNull::<()>::dangling().as_ptr(),
-            "a development server",
-        ),
+        (|o| o.has_dev_server = true, "a development server"),
         (|o| o.ignore_module_resolution_errors = true, "this command"),
         (|o| o.disable_transpilation = true, "this command"),
         (|o| o.repl_mode = true, "this command"),
@@ -344,14 +346,11 @@ fn server_code_flags_change_nothing() {
 fn custom_conditions_append_once() {
     let code = convert_code(|options| {
         options.custom_conditions = vec![Box::from(&b"custom"[..]), Box::from(&b"bun"[..])];
-        options
-            .conditions
-            .append_slice(&[b"development" as &[u8]])
-            .expect("oom");
+        options.conditions.append_slice(&[b"development" as &[u8]]);
     });
     assert_eq!(
         code.conditions,
-        byte_lists(&["bun", "node", "node-addons", "aot", "custom"])
+        byte_lists(&["bun", "node", "module-sync", "node-addons", "aot", "custom"])
     );
     assert_eq!(
         code.custom_conditions,
@@ -368,7 +367,10 @@ fn disabled_addons_remove_condition() {
             ..Default::default()
         });
     });
-    assert_eq!(code.conditions, byte_lists(&["bun", "node", "aot"]));
+    assert_eq!(
+        code.conditions,
+        byte_lists(&["bun", "node", "module-sync", "aot"])
+    );
 }
 
 #[test]
@@ -479,8 +481,8 @@ fn build_without_external_option_has_no_externals() {
 fn externals_ignore_insertion_order() {
     fn insert(options: &mut BundleOptions<'_>, names: [&[u8]; 2]) {
         for name in names {
-            options.external.node_modules.insert(name).expect("oom");
-            options.external.abs_paths.insert(name).expect("oom");
+            options.external.node_modules.insert(name);
+            options.external.abs_paths.insert(name);
             options.external.patterns.push(WildcardPattern {
                 prefix: Box::from(name),
                 suffix: Box::default(),
@@ -498,7 +500,7 @@ fn externals_ignore_insertion_order() {
 fn convert_in_memory_files(files: &[(&[u8], &[u8])]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut file_map = FileMap::default();
     for &(key, contents) in files {
-        file_map.map.put(key, Box::from(contents)).expect("oom");
+        file_map.map.put(key, Box::from(contents));
     }
     let case = Case {
         file_map: Some(&file_map),
@@ -740,7 +742,7 @@ fn builtin_modules_follow_option() {
     };
     let load = convert(case, |_| {}, |result, _| result.expect("options").load);
     assert!(load.omits_builtin_modules);
-    assert!(!load.runs_tests);
+    assert!(!load.runs_tests());
 }
 
 #[test]
@@ -751,7 +753,7 @@ fn test_runner_follows_option() {
         ..Case::default()
     };
     let load = convert(case, |_| {}, |result, _| result.expect("options").load);
-    assert!(load.runs_tests);
+    assert!(load.runs_tests());
     assert!(!load.omits_builtin_modules);
 }
 
@@ -830,7 +832,7 @@ fn first_script_starts_the_program() {
     );
     assert_eq!(
         order(&[b"a.css", b"b.html"]),
-        (None, vec!["No output files to bundle".to_string()])
+        (None, vec![NO_SCRIPT_TO_START.to_string()])
     );
 }
 
@@ -1022,7 +1024,7 @@ fn existing_file_with_pattern_syntax_is_taken_as_written() {
 #[cfg_attr(miri, ignore)]
 fn in_memory_file_with_pattern_syntax_is_taken_as_written() {
     let mut file_map = FileMap::default();
-    file_map.map.put(b"[id].ts", Box::default()).expect("oom");
+    file_map.map.put(b"[id].ts", Box::default());
     let case = Case {
         entry_points: &[b"[id].ts"],
         file_map: Some(&file_map),

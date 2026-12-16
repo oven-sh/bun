@@ -1,0 +1,21 @@
+warning: `STRICT` makes the compiler repeat 331 statements (as MIR) of 3 functions, and the places that read it number 1
+  --> $DIR/const_param_copies_code.rs:14:8
+   |
+LL | struct Reader<const STRICT: bool> {
+   |        ^^^^^^
+   |
+note: 10 of these statements are here
+  --> $DIR/const_param_copies_code.rs:32:4
+   |
+LL | fn finish<const S: bool>(reader: &mut Reader<S>, word: u32) {
+   |    ^^^^^^
+note: one of the places that read it
+  --> $DIR/const_param_copies_code.rs:20:12
+   |
+LL |         if STRICT {
+   |            ^^^^^^
+   = help: make `STRICT` a field or an argument, and measure the code that branches on it
+   = note: `#[warn(const_param_copies_code)]` on by default
+
+warning: 1 warning emitted
+

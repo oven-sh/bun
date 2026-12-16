@@ -156,7 +156,7 @@ impl<'a> Order<'a> {
         let use_each_hooks = entry.base.has_callback.get();
         let parents = open.iter().rev().map(|frame| &frame.hooks).chain([preload]);
 
-        let mut list = EntryList { buntest, first: None, last: None };
+        let mut list = EntryList { buntest, ends: None };
 
         // gather beforeEach (alternatively, this could be implemented recursively to make it less complicated)
         if use_each_hooks {
@@ -190,11 +190,12 @@ impl<'a> Order<'a> {
         }
 
         // set skip_to values
+        let (first, last) = list.ends.unzip();
         let mut failure_skip_past = Some(current);
-        for (id, sequence_entry) in buntest.sequence_entries_from(list.first) {
+        for (id, sequence_entry) in buntest.sequence_entries_from(first) {
             sequence_entry.failure_skip_past.set(if buntest.entry(sequence_entry.entry).around.is_some() {
                 // Nothing inside an aroundEach that fails before `runTest()` runs, afterEach included.
-                list.last
+                last
             } else {
                 failure_skip_past // we could consider matching skip_to in beforeAll to skip directly to the first afterAll from its own scope rather than skipping to the first afterAll from any scope
             });
@@ -206,7 +207,7 @@ impl<'a> Order<'a> {
         // add these as a single sequence
         let sequences_start = self.sequences.len();
         self.sequences.push(ExecutionSequence::init(
-            list.first,
+            first,
             Some(current),
             entry.retry_count,
             entry.repeat_count,
@@ -225,8 +226,7 @@ impl<'a> Order<'a> {
         let prev_was_concurrent = self.previous_group_was_concurrent;
         self.previous_group_was_concurrent = concurrent;
 
-        if concurrent && !self.groups.is_empty() {
-            let previous_group = self.groups.last_mut().expect("non-empty");
+        if concurrent && let Some(previous_group) = self.groups.last_mut() {
             if prev_was_concurrent {
                 // extend the previous group to include this sequence
                 if previous_group.try_extend(sequences_start, sequences_end) {
@@ -325,27 +325,28 @@ fn uint_less_than(r: &mut bun_core::rand::DefaultPrng, less_than: u64) -> u64 {
 
 struct EntryList<'a> {
     buntest: &'a BunTest,
-    first: Option<SequenceEntryId>,
-    last: Option<SequenceEntryId>,
+    /// The first and the last entry.
+    ends: Option<(SequenceEntryId, SequenceEntryId)>,
 }
 
 impl EntryList<'_> {
     fn prepend(&mut self, entry: EntryId) {
         let current = self.buntest.push_sequence_entry(entry);
-        self.buntest.sequence_entry(current).next.set(self.first);
-        self.first = Some(current);
-        if self.last.is_none() {
-            self.last = Some(current);
-        }
+        let (first, last) = self.ends.unzip();
+        self.buntest.sequence_entry(current).next.set(first);
+        self.ends = Some((current, last.unwrap_or(current)));
     }
 
     fn append(&mut self, entry: EntryId) -> SequenceEntryId {
         let current = self.buntest.push_sequence_entry(entry);
-        match self.last {
-            Some(last) => self.buntest.sequence_entry(last).next.set(Some(current)),
-            None => self.first = Some(current),
-        }
-        self.last = Some(current);
+        let first = match self.ends {
+            Some((first, last)) => {
+                self.buntest.sequence_entry(last).next.set(Some(current));
+                first
+            }
+            None => current,
+        };
+        self.ends = Some((first, current));
         current
     }
 }

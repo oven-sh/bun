@@ -1,3 +1,4 @@
+import type { DefinedSQLiteOptions } from "./options";
 import type { BaseQueryHandle, Query } from "./query";
 import type { DatabaseAdapter, OnConnected } from "./shared";
 
@@ -125,7 +126,7 @@ interface SQLiteConnectionInfo {
 }
 
 class SQLiteAdapter extends SQLDialect implements DatabaseAdapter<Database, Database, SQLiteQueryHandle> {
-  public readonly connectionInfo: Bun.SQL.__internal.DefinedSQLiteOptions;
+  public readonly connectionInfo: DefinedSQLiteOptions;
   public db: Database | null = null;
   public storedError: Error | null = null;
   public closed: boolean = false;
@@ -138,7 +139,7 @@ class SQLiteAdapter extends SQLDialect implements DatabaseAdapter<Database, Data
   private waitingBegins: OnConnected<Database>[] = [];
   private closeHandlers: Set<(err: Error) => void> = new Set();
 
-  constructor(connectionInfo: Bun.SQL.__internal.DefinedSQLiteOptions) {
+  constructor(connectionInfo: DefinedSQLiteOptions) {
     super();
     this.connectionInfo = connectionInfo;
 

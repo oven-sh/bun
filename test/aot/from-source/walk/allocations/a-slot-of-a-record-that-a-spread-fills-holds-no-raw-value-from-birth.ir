@@ -1,5 +1,5 @@
-# `{ ...flag, state: false }`: every name that the spread brings is listed, so the record gains nothing and its fields are filled at birth. The plan gave `state` a raw slot: a boolean, with no door for undefined or null.
-# The spread's copy runs during the birth and lays what the instance holds, undefined, before the literal's own false comes: the run time stopped (StoreOfOtherType). The slot stays filled at birth and has its doors.
+# `{ ...flag, state: false }`: every name that the spread brings is listed, so the record gains nothing. The plan gave `state` a raw slot: a boolean, with no door for undefined or null.
+# The spread's copy runs during the birth and lays what the instance holds, undefined, before the literal's own false comes: the run time stopped (StoreOfOtherType). The slot has its doors. Nobody sees the record before `state` is defined, so reads don't ask whether it is there, and it needs no mark of its birth.
 # -- source: main.ts
 # declare function print(value: any): void;
 # declare function pick(): boolean;
@@ -13,7 +13,7 @@
 # print(look(pick()));
 # -- end of source
 # RUN(PLAN): plan layouts
-# PLAN: "state"{{*}}type=undefined|null|boolean filled-at-birth
+# PLAN: slot 1 "state"{{*}}type=undefined|null|boolean doors=boolean
 # RUN(ANSWERS): run-in-shell globalThis.pick = () => false;
 # ANSWERS: falsestatelive
 # ANSWERS-NEXT: exited with 0

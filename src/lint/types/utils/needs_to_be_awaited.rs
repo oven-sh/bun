@@ -16,7 +16,7 @@ pub enum Awaitable {
 /// without a constraint, and a type the checker gave up on.
 pub fn needs_to_be_awaited<'a>(node: impl Locate<'a>, ty: Type<'a>) -> Awaitable {
     // An unconstrained type parameter is treated as `unknown`.
-    let Some(constraint_type) = get_constraint_info(ty).constraint_type else {
+    let Some(constraint_type) = get_constraint_info(ty).constraint_type() else {
         return Awaitable::May;
     };
     if is_type_any_type(constraint_type)

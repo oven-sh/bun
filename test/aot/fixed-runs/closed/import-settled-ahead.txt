@@ -6,6 +6,8 @@ export const name = "awaited";
 #### later.js
 export const name = "later";
 #### twice.js
+// Behind the timers of both calls. An import that settles between them lets the second call finish first.
+await new Promise(done => setTimeout(done, 0));
 export const name = "twice";
 #### settled.js
 export const name = "settled";

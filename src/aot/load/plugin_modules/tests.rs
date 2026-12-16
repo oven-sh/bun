@@ -7,6 +7,7 @@ use bun_ast::{Loc, Log};
 use bun_sema::atom::Interner;
 use bun_sema::fold::FoldOptions;
 use bun_sema::hir_from_data::DataModule;
+use bun_sema::resolve::CaseSensitivity;
 use bun_sema::session::Arena;
 use bun_sema_standalone as _;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -83,7 +84,7 @@ fn plugin_source(text: &'static [u8]) -> Loaded {
     Loaded::Source {
         contents: Cow::Borrowed(text),
         loader: Loader::Json,
-        is_from_plugin: true,
+        origin: SourceOrigin::Plugin,
     }
 }
 
@@ -140,6 +141,7 @@ fn request<'r>(specifier: &'r [u8], importer: &'r [u8]) -> CodeRequest<'r> {
         directory: b"/p",
         kind: CodeImportKind::Import,
         form: CodeImportForm::Static,
+        attributes: &[],
     }
 }
 
@@ -313,6 +315,15 @@ fn virtual_path_is_normalized() {
 }
 
 #[test]
+fn virtual_path_holds_the_path_that_the_plugin_gave() {
+    for path in ["/p/@scope/Name.vue", "./a/../b//", "a/%2f/%41", "C:\\größe"] {
+        let virtual_path = create_virtual_path(b"a/b", path.as_bytes());
+        assert_eq!(path_given_by_plugin(&virtual_path), Some(path.into()));
+    }
+    assert_eq!(path_given_by_plugin(b"/p/plugin/v/a"), None);
+}
+
+#[test]
 fn resolve_answers_without_virtual_path() {
     let provider = TestProvider {
         resolve_answer: resolve_specifier_in_namespace,
@@ -353,7 +364,7 @@ fn plugin_module_is_loaded_once() {
 
     let loaded = plugins.loaded(path).unwrap();
     assert_eq!(loaded.loader, Loader::Json);
-    assert!(loaded.is_from_plugin);
+    assert!(matches!(loaded.text, StoredText::OfPlugin(_)));
 }
 
 #[test]
@@ -369,7 +380,7 @@ fn plain_file_is_read_again() {
 
     let loaded = plugins.loaded(path).unwrap();
     assert_eq!(loaded.loader, Loader::Ts);
-    assert!(!loaded.is_from_plugin);
+    assert!(!matches!(loaded.text, StoredText::OfPlugin(_)));
 }
 
 #[test]
@@ -379,7 +390,7 @@ fn plain_file_gone_on_later_read_is_missing() {
             Ok(Loaded::Source {
                 contents: Cow::Borrowed(b"let a"),
                 loader: request.default_loader,
-                is_from_plugin: false,
+                origin: SourceOrigin::File,
             })
         },
         ..TestProvider::default()
@@ -521,7 +532,7 @@ fn in_memory_file_name_case_follows_disk() {
     let plugins = PluginModules::new(&provider, &disk, &messages, &in_memory_files);
 
     let read = plugins.read(b"/project/A.bin", Loader::File);
-    let expected = !disk.is_case_sensitive();
+    let expected = disk.case_sensitivity() == CaseSensitivity::Insensitive;
     assert_eq!(matches!(read, ModuleText::Text(_)), expected);
 }
 
@@ -566,7 +577,7 @@ fn asset_deferred_after_finished_reads_gets_code_and_loader_of_plugin() {
     let code = Loaded::Source {
         contents: Cow::Borrowed(b"export default 1;"),
         loader: Loader::Js,
-        is_from_plugin: true,
+        origin: SourceOrigin::Plugin,
     };
     *provider.deferred_answers.lock() = vec![answer_for_file(asset, Ok(code))];
     let read = plugins.read(asset, Loader::File);
@@ -584,7 +595,7 @@ fn asset_deferred_after_finished_reads_gets_code_and_loader_of_plugin() {
     );
     let loaded = plugins.loaded(asset).unwrap();
     assert_eq!(loaded.loader, Loader::Js);
-    assert!(loaded.is_from_plugin);
+    assert!(matches!(loaded.text, StoredText::OfPlugin(_)));
     assert_eq!(provider.load_count.load(Relaxed), 2);
     assert!(take_messages(&messages).is_empty());
 }

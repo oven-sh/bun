@@ -12,14 +12,12 @@ import { dirname } from "node:path";
  * Write `content` to `path` only if different (or file doesn't exist).
  * Returns whether a write happened.
  *
- * Used throughout the build system for configure-time generated files
- * (PCH wrapper, dep versions header, build.ninja itself). Preserving
+ * Configure does not call it: it says `n.file()`. Preserving
  * mtimes on unchanged content is what makes idempotent re-configure
- * actually cheap: ninja sees no changes, does nothing. Without this,
- * every configure touches everything and ninja at minimum re-stats.
+ * actually cheap: without this, every configure would rebuild everything.
  *
  * The write goes through a sibling temp file and a rename, so a reader
- * (ninja, a concurrently running edge, configure reading plan.json) never
+ * (a concurrently running edge, configure reading plan.json) never
  * sees a partial file, and creates the parent directory if needed.
  *
  * Synchronous because configure is single-threaded and the files are
@@ -38,18 +36,12 @@ export function writeIfChanged(path: string, content: string): boolean {
   return true;
 }
 
-/**
- * Create multiple directories (and their parents). Deduplicates so
- * `["a/b/c", "a/b/d"]` only stats/creates `a/b` once.
- *
- * Used at configure time to pre-create all object-file parent dirs without
- * N×mkdir syscalls for the same directory when N files share a parent.
- */
-export function mkdirAll(dirs: Iterable<string>): void {
-  const seen = new Set<string>();
-  for (const dir of dirs) {
-    if (seen.has(dir)) continue;
-    mkdirSync(dir, { recursive: true });
-    seen.add(dir);
+/** For a file that says whose it is by a pid. */
+export function isRunning(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
   }
 }

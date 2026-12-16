@@ -74,7 +74,7 @@ impl DevServer {
         // `gop` holds key/value ptrs into `path_map` and cannot stay live
         // across calls that take `&mut Assets`. Capture `index` /
         // `found_existing` and re-derive the value slot at the end instead.
-        let gop = assets.path_map.get_or_put(abs_path)?;
+        let gop = assets.path_map.get_or_put(abs_path);
         let path_index = gop.index;
         let found_existing = gop.found_existing;
         let existing_entry = if found_existing {
@@ -83,15 +83,7 @@ impl DevServer {
             None
         };
 
-        if !found_existing {
-            // Locate a stable pointer for the file path.
-            // `StringArrayHashMap` owns its keys as `Box<[u8]>`, and
-            // `get_or_put` already boxed `abs_path` on insert, so no key
-            // reassignment is needed — `insert_empty` is still called for its
-            // side effect of registering the file in the client graph.
-            let _ = graphs.client.insert_empty(abs_path, FileKind::Unknown)?;
-        } else {
-            let entry_index = existing_entry.unwrap();
+        if let Some(entry_index) = existing_entry {
             // When there is one reference to the asset, the entry can be
             // replaced in-place with the new asset.
             if assets.refs[entry_index.get_usize()] == 1 {
@@ -113,9 +105,12 @@ impl DevServer {
                 assets.refs[entry_index.get_usize()] -= 1;
                 debug_assert!(assets.refs[entry_index.get_usize()] > 0);
             }
+        } else {
+            // Registers the file in the client graph.
+            let _ = graphs.client.insert_empty(abs_path, FileKind::Unknown)?;
         }
 
-        assets.reindex_if_needed()?;
+        assets.reindex_if_needed();
         let file_index = match assets.files.entry(content_hash) {
             MapEntry::Vacant(vacant) => {
                 let file_index = vacant.index();
@@ -176,12 +171,11 @@ impl Assets {
     }
 
     /// `Assets.reindexIfNeeded`.
-    pub(crate) fn reindex_if_needed(&mut self) -> Result<(), bun_alloc::AllocError> {
+    pub(crate) fn reindex_if_needed(&mut self) {
         if self.needs_reindex {
-            self.files.re_index()?;
+            self.files.re_index();
             self.needs_reindex = false;
         }
-        Ok(())
     }
 
     /// Look up a `StaticRoute` by content hash.

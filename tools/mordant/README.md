@@ -55,6 +55,8 @@ baseline = "mordant-baseline.toml"
 MORDANT_BASELINE_WRITE=1 cargo mordant --workspace
 ```
 
+In one file, branches that change neighbouring lines conflict. If the name is that of a directory (`mkdir mordant-baseline`, `baseline = "mordant-baseline"`), it gets a small file for each lint and file. Commit the `.keep` in it, so that git keeps the directory when the last finding is fixed.
+
 The baseline holds a count, not which findings. So a file that goes over shows every finding of that lint, with the count the baseline allows: the new one is among them.
 
 Regenerate and commit it after fixing a finding. When any crate goes over the baseline, `cargo mordant` prints one closing error and exits with status 101, so a CI job fails on the run itself. It also lists those crates in `target/mordant/over-baseline.txt`, rewritten on every run that gets that far, including one where cargo compiles nothing again, and deleted when no crate is over:

@@ -265,18 +265,7 @@ pub fn simplify_unused_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) ->
 
         ExprData::EObject(e) => simplify_unused_object(ctx, expr, &e),
 
-        ExprData::EIf(e) => match (
-            simplify_unused_expr(ctx, e.yes),
-            simplify_unused_expr(ctx, e.no),
-        ) {
-            // "foo() ? 1 : 2" => "foo()"
-            (None, None) => simplify_unused_expr(ctx, e.test),
-            // "foo() ? 1 : bar()" => "foo() || bar()"
-            (None, Some(no)) => Some(join_with_or(e.test, no)),
-            // "foo() ? bar() : 2" => "foo() && bar()"
-            (Some(yes), None) => Some(join_with_and(e.test, yes)),
-            (Some(yes), Some(no)) => Some(with_branches(expr, &e, yes, no)),
-        },
+        ExprData::EIf(e) => simplify_unused_conditional(ctx, expr, e),
 
         ExprData::EUnary(e) => match (e.op, e.value.data) {
             // "typeof x" must not be transformed into if "x" since doing so could
@@ -325,6 +314,38 @@ pub fn simplify_unused_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) ->
         },
 
         _ => Some(expr),
+    }
+}
+
+fn simplify_unused_conditional<'a>(
+    ctx: &mut impl HelperContext<'a>,
+    mut expr: Expr,
+    mut e: crate::StoreRef<E::If>,
+) -> Option<Expr> {
+    // "a ? 0 : b ? 0 : c()" => "a || b || c()". esbuild joins from the right, but it has no limit on rotations.
+    let mut tests = None;
+    let mut yes = simplify_unused_expr(ctx, e.yes);
+    while let (None, ExprData::EIf(next)) = (yes, e.no.data)
+        && operands_of(e.test, OpCode::BinComma).is_none()
+    {
+        tests = Some(tests.map_or(e.test, |tests| join_with_or(tests, e.test)));
+        (expr, e) = (e.no, next);
+        yes = simplify_unused_expr(ctx, e.yes);
+    }
+
+    let last = match (yes, simplify_unused_expr(ctx, e.no)) {
+        // "foo() ? 1 : 2" => "foo()"
+        (None, None) => simplify_unused_expr(ctx, e.test),
+        // "foo() ? 1 : bar()" => "foo() || bar()"
+        (None, Some(no)) => Some(join_with_or(e.test, no)),
+        // "foo() ? bar() : 2" => "foo() && bar()"
+        (Some(yes), None) => Some(join_with_and(e.test, yes)),
+        (Some(yes), Some(no)) => Some(with_branches(expr, &e, yes, no)),
+    };
+    match (tests, last) {
+        (None, last) => last,
+        (Some(tests), None) => simplify_unused_expr(ctx, tests),
+        (Some(tests), Some(last)) => Some(join_with_or(tests, last)),
     }
 }
 

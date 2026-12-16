@@ -1080,6 +1080,12 @@ describe("bundler", () => {
       expect(code).not.toContain("!==");
     },
   });
+  itBundled("minify/LongUnusedConditionalStaysFlat", {
+    files: { "/entry.js": `${Buffer.alloc(100 * 17, "a ? 0 : a ? [] : ")}f()` },
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain(`${Buffer.alloc(200 * 5, "a || ")}f()`);
+    },
+  });
   itBundled("minify/Infinity", {
     files: {
       "/entry.js": /* js */ `

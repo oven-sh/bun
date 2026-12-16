@@ -3,6 +3,8 @@ import { bunEnv, bunExe, isLinux, libcPathForDlopen, tempDir } from "harness";
 import { chmodSync, copyFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { refusesExecuteOnlyStart } from "./execute-only-start";
+import "./hardened";
+import { without } from "./harness/capabilities";
 import { afterAll } from "./harness/default-timeout";
 import { beforeAll, describe, test } from "./supported";
 
@@ -185,6 +187,17 @@ describe.skipIf(!isLinux)("an executable", () => {
       start(mark => [bunExe(), inDirectory(name), withThreads, mark, ...rest]);
     expect(await under("without-remap.ts")).toEqual({ ...started, stdout: "500 0 true\n" });
     expect(await under("without-remap.ts", "reuses the descriptor")).toEqual({ ...started, stdout: "0 500 true\n" });
+    expect(await under("neither.ts")).toEqual({ ...started, stdout: "0 500 true\n" });
+  });
+
+  test.skipIf(!without("hardened build"))("and so does a program file", async () => {
+    const inDirectory = (name: string) => join(String(directory), name);
+    const file = inDirectory("threads.aot");
+    const build = [bunExe(), "build", "--compile", "--aot", "--no-compile-runtime", inDirectory("threads.ts")];
+    expect(await start(() => [...build, "--outfile", file])).toMatchObject({ exitCode: 0 });
+    const under = (name: string) =>
+      start(mark => [bunExe(), inDirectory(name), bunExe(), "--aot-program-file", file, mark]);
+    expect(await under("without-remap.ts")).toEqual({ ...started, stdout: "500 0 true\n" });
     expect(await under("neither.ts")).toEqual({ ...started, stdout: "0 500 true\n" });
   });
 

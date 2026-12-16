@@ -332,6 +332,9 @@ fn output_for_asset<'c>(c: &'c LinkerContext, asset: &'c OutputFile) -> Output<'
         path: &asset.dest_path,
         bytes: asset.size,
         inputs: Vec::from_iter(source_index.and_then(|i| Some((input_path(c, i)?, asset.size)))),
+        entry_point: source_index
+            .filter(|_| asset.output_kind == crate::options::OutputKind::EntryPoint)
+            .and_then(|i| input_path(c, i)),
         ..Default::default()
     }
 }

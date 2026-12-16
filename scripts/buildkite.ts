@@ -274,13 +274,13 @@ export function getReleaseBaseCommits(commit: string, repository: string, main =
       Number(git("--git-dir", clone, "rev-list", "--count", `${from}..${to}`));
     const fork = git("--git-dir", clone, "merge-base", commit, main);
     const bases = new Set([fork]);
-    try {
-      const tag = git("--git-dir", clone, "describe", "--tags", "--abbrev=0", "--match=bun-v*", commit);
+    // `--always`: with no release tag in its history, git prints the commit and does not fail. So a git that
+    // fails here has another reason, and the caller hears of it.
+    const tag = git("--git-dir", clone, "describe", "--tags", "--abbrev=0", "--match=bun-v*", "--always", commit);
+    if (tag.startsWith("bun-v")) {
       const release = git("--git-dir", clone, "rev-parse", "--verify", `${tag}^{commit}`);
       // Not in the history of `fork`: a commit of a release branch.
       if (distance(fork, release) > 0) bases.add(release);
-    } catch {
-      // No release tag in its history.
     }
     // A build of `commit` itself is not what it was cut from.
     bases.delete(commit);

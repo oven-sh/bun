@@ -489,6 +489,8 @@ describe("finding an earlier build to inherit from", () => {
           "?commit=pick-23&state=finished",
           "?branch=main&commit=pick-23",
           "?branch=release%2Fbun-v1.4.5&state=finished",
+          "?branch=release%2Fbun-v1.4.5&state=passed",
+          "?branch=release%2Fbun-v1.4.5&state=failed",
           "?commit=v1.4.4&state=finished",
         ],
         read: [130816],
@@ -554,12 +556,45 @@ describe("finding an earlier build to inherit from", () => {
       expect(found).toContain(`#143060 ${release}`);
     });
 
-    it("takes a build of the release branch it was cut from, then of the commit that one left main at", async () => {
+    it("takes the builds of the release branch it was cut from, then of the commit that one left main at", async () => {
       // 1.4.6 as the 1.4.5 tag plus picked commits: the 1.4.5 commit has builds on the branch of 1.4.5 alone.
       const shipped: Build = { number: 143060, branch: release, commit: "v1.4.5", state: "failed" };
       const from = { ...building(150000, "pick-25", ["v1.4.5", "v1.4.4"]), releaseBranch: "release/bun-v1.4.6" };
       const { found } = await walk([...before143060, shipped], from);
-      expect(found).toEqual([`#143060 ${release}`, "#130816 main", "#143039 main"]);
+      // If the build of the 1.4.5 commit has no file: the passed build of that branch, one picked commit before.
+      expect(found).toEqual([`#143060 ${release}`, `#143044 ${release}`, "#130816 main", "#143039 main"]);
+    });
+
+    it("takes a failed build of its branch when a cancelled one came after it", async () => {
+      // Failed a test and published, as the build that shipped 1.4.5. The attempt after it was cancelled before
+      // its trace-order steps. Both are nearer than the passed build and the commit the branch was cut from.
+      const builds: Build[] = [
+        ...before143060,
+        { number: 143060, branch: release, commit: "pick-24", state: "failed" },
+        { number: 143070, branch: release, commit: "pick-25", state: "canceled" },
+      ];
+      const { found } = await walk(builds, building(143080, "pick-26", ["v1.4.4"]));
+      expect(found.slice(0, 4)).toEqual([
+        `#143070 ${release}`,
+        `#143060 ${release}`,
+        `#143044 ${release}`,
+        "#130816 main",
+      ]);
+    });
+
+    it("still asks for the passed and the failed build of its branch when the first lookup gets no answer", async () => {
+      // No answer is what Buildkite gives when there is no such build, and what a request that failed looks like.
+      const { lookups } = buildkite(before143060);
+      const unanswered: BuildLookups = {
+        ...lookups,
+        redirect: async url => (url.includes("state=finished") ? null : lookups.redirect(url)),
+      };
+      const walked = candidateBuilds(building(143060, "pick-24", ["v1.4.4"]), unanswered);
+      expect((await walked.next()).value).toMatchObject({
+        number: 143044,
+        why: `the newest passed build of ${release}`,
+      });
+      await walked.return(undefined);
     });
 
     // Main cancels most of its builds for the next push, many of them before their trace-order steps.
@@ -642,6 +677,7 @@ describe("finding an earlier build to inherit from", () => {
       expect(redirected).toEqual([
         "?branch=release%2Fbun-v1.4.5&state=finished",
         "?branch=release%2Fbun-v1.4.5&state=passed",
+        "?branch=release%2Fbun-v1.4.5&state=failed",
         "?branch=main&state=passed",
       ]);
     });
@@ -765,12 +801,12 @@ async function releaseRepository(dir: string) {
   await run(["config", "uploadpack.allowFilter", "true"]);
   await run(["config", "uploadpack.allowAnySHA1InWant", "true"]);
   await run(["fast-import", "--quiet"], stream);
-  const [m2, m4, p1, p2, q1] = await Promise.all(
-    ["main~2", "main", "release/bun-v1.0.2~1", "release/bun-v1.0.2", "release/bun-v1.1.0"].map(rev =>
+  const [m1, m2, m4, p1, p2, q1] = await Promise.all(
+    ["main~3", "main~2", "main", "release/bun-v1.0.2~1", "release/bun-v1.0.2", "release/bun-v1.1.0"].map(rev =>
       run(["rev-parse", rev]),
     ),
   );
-  return { url: pathToFileURL(dir).href, m2: m2!, m4: m4!, p1: p1!, p2: p2!, q1: q1! };
+  return { url: pathToFileURL(dir).href, m1: m1!, m2: m2!, m4: m4!, p1: p1!, p2: p2!, q1: q1! };
 }
 
 describe.skipIf(!git)("the commits a release branch was cut from", () => {
@@ -785,6 +821,8 @@ describe.skipIf(!git)("the commits a release branch was cut from", () => {
     ["the commit where it left main, and not the release that main had before it", c => c.q1, c => [c.m4]],
     // Not itself, which is asked for as the commit being built.
     ["none for a commit of main with nothing picked", c => c.m4, () => []],
+    // Not a failure of git: the caller logs one of those, and this is not one.
+    ["none for a commit with no release in its history", c => c.m1, () => []],
   ])("are %s", async (_shape, of, bases) => {
     using dir = tempDir("release-bases", {});
     const commits = await releaseRepository(String(dir));

@@ -621,7 +621,35 @@ export async function* candidateBuilds(ctx: OrderFileContext, lookups: BuildLook
     // Only the builds of these branches have a trace-order step (.buildkite/ci.ts).
     const publishes = (build: BuildJson) =>
       build.branch_name === branch || releaseBranchVersion(build.branch_name) !== undefined;
-    /** The builds of one commit, on whichever branch, and then the builds of main just before main's build of it. */
+
+    const walked = new Set<string>();
+    /**
+     * The builds of a release branch that can have published. The newest that ran to its end, whichever way: a
+     * release build can fail a test and still have published. Then the newest that passed and the newest that
+     * failed, for when that one was cancelled before its trace-order steps.
+     */
+    const buildsOfBranch = async function* (name: string) {
+      if (walked.has(name)) return;
+      walked.add(name);
+      const newest = (state: string) => latestBuild(`branch=${encodeURIComponent(name)}&state=${state}`);
+      const finished = offer(await newest("finished"), `the newest finished build of ${name}`);
+      if (finished) yield finished;
+      // Asked only when the caller comes back, and whatever the answer above was: no answer is also what a
+      // request that failed looks like.
+      const earlier = [
+        { state: "passed", build: await newest("passed") },
+        { state: "failed", build: await newest("failed") },
+      ].sort((a, b) => (b.build?.number ?? 0) - (a.build?.number ?? 0));
+      for (const { state, build } of earlier) {
+        const candidate = offer(build, `the newest ${state} build of ${name}`);
+        if (candidate) yield candidate;
+      }
+    };
+
+    /**
+     * The builds of one commit, on whichever branch. Then, for a commit of main, the builds of main just before
+     * main's build of it, and for a commit of a release branch, the other builds of that branch.
+     */
     const buildsOf = async function* (commit: string, what: string) {
       const why = `a build of ${what}`;
       // `finished`: a build that failed its tests has still linked and published, and a running one has not yet.
@@ -635,7 +663,12 @@ export async function* candidateBuilds(ctx: OrderFileContext, lookups: BuildLook
         newest?.branch_name === branch
           ? newest
           : await latestBuild(`branch=${encodeURIComponent(branch)}&commit=${commit}`);
-      if (onMain?.branch_name !== branch) return;
+      if (onMain?.branch_name !== branch) {
+        // A commit that only a release branch has: the branch this one was cut from, or this one.
+        const its = newest?.branch_name;
+        if (its && releaseBranchVersion(its) !== undefined) yield* buildsOfBranch(its);
+        return;
+      }
       const ofMain = offer(onMain, why);
       if (ofMain) yield ofMain;
       // Most builds of main are cancelled for the next push before their trace-order steps ran. The builds of main
@@ -647,15 +680,8 @@ export async function* candidateBuilds(ctx: OrderFileContext, lookups: BuildLook
 
     // The same source: "Rebuild", another "New Build" of the commit, or a branch made at a commit of main.
     if (ctx.commit) yield* buildsOf(ctx.commit, "this commit");
-    // An earlier commit of the branch: the picks that came after it are all that differs. The newest build that
-    // ran to its end, whichever way: a release build can fail a test and still have published. Then the newest
-    // that passed, for when that one was cancelled before its trace-order steps.
-    for (const state of ["finished", "passed"]) {
-      const own = await latestBuild(`branch=${encodeURIComponent(releaseBranch)}&state=${state}`);
-      if (!own) break;
-      const candidate = offer(own, `the newest ${state} build of ${releaseBranch}`);
-      if (candidate) yield candidate;
-    }
+    // An earlier commit of the branch: the picks that came after it are all that differs.
+    yield* buildsOfBranch(releaseBranch);
     // What the branch was cut from. Main's build of it can be thousands of build numbers back, out of the reach
     // of the probe below, so it is asked for by commit.
     for (const base of ctx.baseCommits ?? []) {

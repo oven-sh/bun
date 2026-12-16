@@ -8,7 +8,7 @@ use core::mem::MaybeUninit;
 use bun_alloc::AllocError;
 use bun_base64::Alphabet;
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
-use bun_core::{EncodedSlice, RacyBytes, SensitiveBytes, strings};
+use bun_core::{EncodedSlice, RacyBytes, SensitiveBytes, secure_zero_uninit, strings};
 use bun_crypto::decode_base64;
 use bun_jsc::bindgen::{BufferSource, JsHeap, JsLocal, JsScope, Result};
 use bun_jsc::js_array_buffer::BorrowedBytes;
@@ -349,7 +349,7 @@ fn to_utf8(text: EncodedSlice<'_>) -> core::result::Result<SensitiveBytes, Alloc
     if text.is_16bit() {
         let text = WithUtf8Len::utf16_with_replacement(text.utf16_slice());
         utf8 = SensitiveBytes::try_with_capacity(text.utf8_len())?;
-        utf8.append_with(text.utf8_len(), |to| strings::write_utf16_as_utf8(to, text));
+        utf8.append_with(text.utf8_len(), |to| utf16_to_utf8(text, to));
     } else {
         let text = WithUtf8Len::latin1(text.slice());
         utf8 = SensitiveBytes::try_with_capacity(text.utf8_len())?;
@@ -377,33 +377,47 @@ fn utf16_to_utf8_chunks(mut text: &[u16], update: &mut dyn FnMut(&[u8])) {
     let mut buf = [MaybeUninit::uninit(); MAX_UTF8_BYTES_PER_UTF16_UNIT * CHUNK_UNITS];
     while !text.is_empty() {
         let chunk;
-        (chunk, text) = match text.split_at_checked(CHUNK_UNITS) {
-            Some(([.., last], [_, ..])) if strings::u16_is_lead(*last) => {
-                text.split_at(CHUNK_UNITS - 1)
-            }
-            Some(parts) => parts,
-            None => (text, &[][..]),
-        };
+        (chunk, text) = split_first_utf16_chunk(text);
         let mut utf8 = BorrowedBuf::from(&mut buf[..]);
-        if !utf16_chunk_to_utf8(chunk, utf8.unfilled()) {
-            ill_formed_utf16_chunk_to_utf8(chunk, utf8.unfilled());
-        }
+        let chunk = WithUtf8Len::utf16_worst_case(chunk, utf8.capacity());
+        utf16_to_utf8(chunk.unwrap(), utf8.unfilled());
         update(utf8.filled());
     }
 }
 
-/// `false`, with nothing appended, if there is an unpaired surrogate.
-fn utf16_chunk_to_utf8(chunk: &[u16], utf8: BorrowedCursor<'_, u8>) -> bool {
-    let chunk = WithUtf8Len::utf16_worst_case(chunk, utf8.capacity());
-    simdutf::convert::utf16::to::utf8::with_errors::le(chunk.unwrap(), utf8).is_successful()
+/// Never between the halves of a surrogate pair.
+fn split_first_utf16_chunk(text: &[u16]) -> (&[u16], &[u16]) {
+    match text.split_at_checked(CHUNK_UNITS) {
+        Some(([.., last], [_, ..])) if strings::u16_is_lead(*last) => {
+            text.split_at(CHUNK_UNITS - 1)
+        }
+        Some(parts) => parts,
+        None => (text, &[]),
+    }
+}
+
+/// `strings::write_utf16_as_utf8` is slower at unpaired surrogates in text that is not short.
+fn utf16_to_utf8(text: WithUtf8Len<'_, u16>, mut utf8: BorrowedCursor<'_, u8>) {
+    if !simdutf::convert::utf16::to::utf8::with_errors::le(text, utf8.reborrow()).is_successful() {
+        ill_formed_utf16_to_utf8(text.slice(), utf8);
+    }
 }
 
 #[cold]
-fn ill_formed_utf16_chunk_to_utf8(chunk: &[u16], utf8: BorrowedCursor<'_, u8>) {
+fn ill_formed_utf16_to_utf8(mut text: &[u16], mut utf8: BorrowedCursor<'_, u8>) {
     let mut buf = [MaybeUninit::uninit(); CHUNK_UNITS];
-    let mut well_formed = BorrowedBuf::from(&mut buf[..]);
-    simdutf::convert::utf16::to::well_formed_le(chunk, well_formed.unfilled());
-    utf16_chunk_to_utf8(well_formed.filled(), utf8);
+    let used = text.len().min(CHUNK_UNITS);
+    while !text.is_empty() {
+        let chunk;
+        (chunk, text) = split_first_utf16_chunk(text);
+        let mut well_formed = BorrowedBuf::from(&mut buf[..]);
+        simdutf::convert::utf16::to::well_formed_le(chunk, well_formed.unfilled());
+        let chunk = WithUtf8Len::utf16_worst_case(well_formed.filled(), utf8.capacity())
+            .unwrap_or_else(|| WithUtf8Len::utf16(well_formed.filled()));
+        simdutf::convert::utf16::to::utf8::with_errors::le(chunk, utf8.reborrow());
+    }
+    // The text can be a secret.
+    secure_zero_uninit(&mut buf[..used]);
 }
 
 pub(super) enum Bytes<'h, 'a> {

@@ -62,6 +62,8 @@ fn ui() {
             unlock-methods = ["RawLock::unlock"]
             reentrant-lock-types = ["Shared"]
             opposite-names = ["port/(starboard)"]
+            large-data-min-savings = 1000
+            compressing-macros = ["packed"]
 
             [[mordant.forbidden-reach]]
             from = "hot_path"

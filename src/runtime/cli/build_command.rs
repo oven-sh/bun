@@ -473,7 +473,6 @@ impl BuildCommand {
                 let base_public_path =
                     bun_standalone_module_graph::StandaloneModuleGraph::target_base_public_path(
                         compile_target.os,
-                        b"root/",
                     );
 
                 this_transpiler.options.public_path = base_public_path.into();
@@ -1483,14 +1482,13 @@ pub(crate) fn collect_compile_assets(
     let mut push =
         |out: &mut Vec<options::OutputFile>, asset: &[u8], dest: Vec<u8>, bytes: Vec<u8>| {
             let dest = to_embedded_name(&dest);
-            if seen.contains_key(&dest) {
+            if seen.insert(&dest, ()).is_some() {
                 return Err(format!(
                     "asset {} collides with another embedded file at {}",
                     bun_fmt::quote(asset),
                     bun_fmt::quote(&dest),
                 ));
             }
-            seen.put(&dest, ());
             out.push(options::OutputFile {
                 loader: Loader::File,
                 input_loader: Loader::File,

@@ -1,11 +1,19 @@
 //! `PathChar`: what `bun_paths` and `node:path` need from a `u8` or `u16` code unit.
 
-use bun_core::strings;
+use bun_core::{strings, w};
 
 /// A path code unit: `u8` (UTF-8/WTF-8) or `u16` (WTF-16, Windows).
 pub trait PathChar: strings::PathByte + Ord {
     /// `true` iff `Self == u16` (WTF-16).
     const IS_U16: bool;
+
+    const DOT: &'static [Self];
+    const DOT_DOT: &'static [Self];
+    const DOT_SLASH: &'static [Self];
+    const SLASH: &'static [Self];
+    const SLASH_SLASH: &'static [Self];
+    const BACKSLASH: &'static [Self];
+    const UNC: &'static [Self];
 
     // `from_u8` inherited from `PathByte`.
 
@@ -34,16 +42,17 @@ pub trait PathChar: strings::PathByte + Ord {
             _ => self,
         }
     }
-
-    /// `bun.strings.literal(T, "...")` — yields a `&'static [Self]` for an
-    /// ASCII byte literal. `u8` returns the input slice; `u16` const-widens
-    /// the **closed set** of literals actually passed by callers (see the
-    /// `match` in the `u16` impl). Zero allocation.
-    fn lit(s: &'static [u8]) -> &'static [Self];
 }
 
 impl PathChar for u8 {
     const IS_U16: bool = false;
+    const DOT: &'static [u8] = b".";
+    const DOT_DOT: &'static [u8] = b"..";
+    const DOT_SLASH: &'static [u8] = b"./";
+    const SLASH: &'static [u8] = b"/";
+    const SLASH_SLASH: &'static [u8] = b"//";
+    const BACKSLASH: &'static [u8] = b"\\";
+    const UNC: &'static [u8] = b"UNC";
     #[inline(always)]
     fn as_u32(self) -> u32 {
         self as u32
@@ -60,43 +69,19 @@ impl PathChar for u8 {
     fn to_ascii_upper(self) -> Self {
         self.to_ascii_uppercase()
     }
-    #[inline(always)]
-    fn lit(s: &'static [u8]) -> &'static [u8] {
-        s
-    }
 }
 
 impl PathChar for u16 {
     const IS_U16: bool = true;
+    const DOT: &'static [u16] = w!(".");
+    const DOT_DOT: &'static [u16] = w!("..");
+    const DOT_SLASH: &'static [u16] = w!("./");
+    const SLASH: &'static [u16] = w!("/");
+    const SLASH_SLASH: &'static [u16] = w!("//");
+    const BACKSLASH: &'static [u16] = w!("\\");
+    const UNC: &'static [u16] = w!("UNC");
     #[inline(always)]
     fn as_u32(self) -> u32 {
         self as u32
-    }
-    #[inline]
-    fn lit(s: &'static [u8]) -> &'static [u16] {
-        // Rust cannot widen an arbitrary `&'static [u8]` at
-        // const time, so dispatch on the closed set of ASCII literals actually
-        // passed through `T::lit` across the codebase. Each gets one static.
-        // Zero runtime allocation; `Box::leak` is forbidden here
-        // (PORTING.md §Forbidden).
-        macro_rules! w {
-            ($($b:literal),* $(,)?) => {{ static W: &[u16] = &[$($b as u16),*]; W }};
-        }
-        match s {
-            b"." => w!(b'.'),
-            b"/" => w!(b'/'),
-            b"\\" => w!(b'\\'),
-            b".." => w!(b'.', b'.'),
-            b"./" => w!(b'.', b'/'),
-            b"//" => w!(b'/', b'/'),
-            b"UNC" => w!(b'U', b'N', b'C'),
-            // The literal set is closed (every `T::lit` call site is one of the
-            // arms above). Reaching this arm is a porting bug — fail loudly in
-            // debug, return empty in release rather than leak.
-            _ => {
-                debug_assert!(false, "PathChar::<u16>::lit: unhandled literal {:?}", s);
-                &[]
-            }
-        }
     }
 }

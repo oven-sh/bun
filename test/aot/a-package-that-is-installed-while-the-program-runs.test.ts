@@ -34,7 +34,14 @@ function install(work: string) {
 }
 
 function start(cmd: string[], cwd: string) {
-  const proc = Bun.spawn({ cmd: [...cmd, ...names], cwd, env: bunEnv, stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+  const proc = Bun.spawn({
+    cmd: [...cmd, ...names],
+    cwd,
+    env: bunEnv,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "inherit",
+  });
   const reader = proc.stdout.getReader();
   let text = "";
   const ask = async () => {
@@ -72,21 +79,26 @@ const runtimes = {
 };
 
 describe.concurrent.each(Object.entries(runtimes))("a package that is installed while %s runs", (_, command) => {
-  test.each(["no node_modules", "other packages", "other packages above"])("beside %s", async beside => {
-    using dir = tempDir("aot-package-installed-later", files);
-    const work = join(String(dir), "work");
-    const above = beside === "other packages above";
-    if (beside !== "no node_modules") mkdirSync(join(above ? String(dir) : work, "node_modules/other"), { recursive: true });
-    const { proc, ask } = start(await command(String(dir)), work);
-    await using _ = proc;
-    expect(await ask()).toEqual(missing);
-    expect(await ask()).toEqual(missing);
-    install(work);
-    expect(await ask()).toEqual(found);
-    expect(await ask()).toEqual(found);
-    proc.stdin.end();
-    expect(await proc.exited).toBe(0);
-  }, 120_000);
+  test.each(["no node_modules", "other packages", "other packages above"])(
+    "beside %s",
+    async beside => {
+      using dir = tempDir("aot-package-installed-later", files);
+      const work = join(String(dir), "work");
+      const above = beside === "other packages above";
+      if (beside !== "no node_modules")
+        mkdirSync(join(above ? String(dir) : work, "node_modules/other"), { recursive: true });
+      const { proc, ask } = start(await command(String(dir)), work);
+      await using _ = proc;
+      expect(await ask()).toEqual(missing);
+      expect(await ask()).toEqual(missing);
+      install(work);
+      expect(await ask()).toEqual(found);
+      expect(await ask()).toEqual(found);
+      proc.stdin.end();
+      expect(await proc.exited).toBe(0);
+    },
+    120_000,
+  );
 
   test("long after a folder has last changed", async () => {
     using dir = tempDir("aot-package-installed-later", files);

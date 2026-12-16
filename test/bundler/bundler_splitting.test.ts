@@ -5028,7 +5028,11 @@ describe("bundler", () => {
 describe("an import()ed module with the exports of a CommonJS module", () => {
   for (const [name, module, read] of [
     ["only", `export * from "./c.cjs";`, "c"],
-    ["and-its-own", `export * from "./c.cjs"; export const own = "own"; export default "default";`, "c + m.own + m.default"],
+    [
+      "and-its-own",
+      `export * from "./c.cjs"; export const own = "own"; export default "default";`,
+      "c + m.own + m.default",
+    ],
     ["through-another", `export * from "./through.mjs";`, "c"],
     ["after-await", `export * from "./c.cjs"; await 0;`, "c"],
   ]) {

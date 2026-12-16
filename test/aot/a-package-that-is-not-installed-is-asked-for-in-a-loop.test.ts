@@ -53,9 +53,11 @@ test.concurrent("requiring missing packages again and again gives the same answe
 });
 
 // What was asked for is remembered, and a program may make the names from its input.
-test.skipIf(isASAN || isWindows)("requiring ever new packages takes no more and more memory", async () => {
-  using dir = tempDir("aot-package-of-any-name", {
-    "main.cjs": `
+test.skipIf(isASAN || isWindows)(
+  "requiring ever new packages takes no more and more memory",
+  async () => {
+    using dir = tempDir("aot-package-of-any-name", {
+      "main.cjs": `
       const filler = Buffer.alloc(2000, "x").toString();
       let count = 0;
       const ask = times => {
@@ -71,15 +73,21 @@ test.skipIf(isASAN || isWindows)("requiring ever new packages takes no more and 
       const before = ask(5_000);
       console.log(Math.round((ask(30_000) - before) / 1024 / 1024));
     `,
-  });
-  const cwd = String(dir);
-  const executable = join(cwd, isWindows ? "x.exe" : "x");
-  const built = await run([bunExe(), "build", "--compile", "--aot", "main.cjs", "--outfile", executable], cwd, bunEnv);
-  expect(built.exitCode).toBe(0);
-  // For a while after a folder has changed, each failure reads it again.
-  await Bun.sleep(4500);
-  const { stdout, exitCode } = await run([executable], cwd, bunEnv);
-  // It was 60 MB when all names were kept.
-  expect(Number(stdout)).toBeLessThan(30);
-  expect(exitCode).toBe(0);
-}, 120_000);
+    });
+    const cwd = String(dir);
+    const executable = join(cwd, isWindows ? "x.exe" : "x");
+    const built = await run(
+      [bunExe(), "build", "--compile", "--aot", "main.cjs", "--outfile", executable],
+      cwd,
+      bunEnv,
+    );
+    expect(built.exitCode).toBe(0);
+    // For a while after a folder has changed, each failure reads it again.
+    await Bun.sleep(4500);
+    const { stdout, exitCode } = await run([executable], cwd, bunEnv);
+    // It was 60 MB when all names were kept.
+    expect(Number(stdout)).toBeLessThan(30);
+    expect(exitCode).toBe(0);
+  },
+  120_000,
+);

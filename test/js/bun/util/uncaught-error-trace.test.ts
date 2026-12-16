@@ -347,17 +347,20 @@ report("tag", () => {
 `;
 
 for (const build of [undefined, ["--target=bun"], ["--target=bun", "--minify"]]) {
-  test.concurrent(`the stack of an error thrown by an immediately called function has the position of the call${build ? `: ${build.join(" ")}` : ""}`, async () => {
-    using dir = tempDir("called-in-place", { "main.mjs": calledInPlace });
-    const run = async (...args: string[]) => {
-      await using proc = Bun.spawn({ cmd: [bunExe(), ...args], cwd: String(dir), env: bunEnv, stderr: "inherit" });
-      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-      expect(exitCode).toBe(0);
-      return stdout;
-    };
-    if (build) await run("build", ...build, "--sourcemap=linked", "main.mjs", "--outfile=out.js");
-    expect(await run(build ? "out.js" : "main.mjs")).toBe(
-      "function 12:5\nnamed function 17:5\narrow function 23:5\nunary 30:4\nstatements behind the one that throws 36:5\ntag 41:5\n",
-    );
-  });
+  test.concurrent(
+    `the stack of an error thrown by an immediately called function has the position of the call${build ? `: ${build.join(" ")}` : ""}`,
+    async () => {
+      using dir = tempDir("called-in-place", { "main.mjs": calledInPlace });
+      const run = async (...args: string[]) => {
+        await using proc = Bun.spawn({ cmd: [bunExe(), ...args], cwd: String(dir), env: bunEnv, stderr: "inherit" });
+        const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+        expect(exitCode).toBe(0);
+        return stdout;
+      };
+      if (build) await run("build", ...build, "--sourcemap=linked", "main.mjs", "--outfile=out.js");
+      expect(await run(build ? "out.js" : "main.mjs")).toBe(
+        "function 12:5\nnamed function 17:5\narrow function 23:5\nunary 30:4\nstatements behind the one that throws 36:5\ntag 41:5\n",
+      );
+    },
+  );
 }

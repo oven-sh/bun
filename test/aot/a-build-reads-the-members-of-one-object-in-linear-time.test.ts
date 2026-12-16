@@ -59,7 +59,8 @@ const shapes: Record<string, (count: number) => string[]> = {
 const namespaces: typeof shapes = {
   "a namespace in pieces": count => piecesOfNamespace(count, "ns || (ns = {})"),
   "an exported namespace in pieces": count => piecesOfNamespace(count, "ns || (exports.ns = ns = {})"),
-  "an exported namespace in pieces, read off the exports": count => piecesOfNamespace(count, "ns = exports.ns || (exports.ns = {})"),
+  "an exported namespace in pieces, read off the exports": count =>
+    piecesOfNamespace(count, "ns = exports.ns || (exports.ns = {})"),
   "a name that each piece fills where it is empty": count => piecesOfNamespace(count, "ns = ns || {}"),
 };
 

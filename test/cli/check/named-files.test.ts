@@ -219,7 +219,10 @@ describe.concurrent("a project with rootDir, outDir or composite", () => {
 
   async function run(options: object, files: Record<string, string>, ...args: string[]) {
     using dir = tempDir("check-named-files-places", {
-      "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, types: [], ...options }, include: ["*.ts", "*.tsx"] }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { strict: true, types: [], ...options },
+        include: ["*.ts", "*.tsx"],
+      }),
       ...files,
     });
     await using proc = Bun.spawn({

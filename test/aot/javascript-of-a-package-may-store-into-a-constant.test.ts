@@ -67,7 +67,11 @@ for (const [title, files] of [
     });
     const plain = await run([bunExe(), "main.mjs"], String(dir), bunEnv);
     expect(plain.stdout.trim().split("\n").length).toBe(title === "CommonJS code" ? 20 : 28);
-    const build = await run([bunExe(), "build", "--compile", "--aot", "main.mjs", "--outfile=main"], String(dir), bunEnv);
+    const build = await run(
+      [bunExe(), "build", "--compile", "--aot", "main.mjs", "--outfile=main"],
+      String(dir),
+      bunEnv,
+    );
     expect(build.exitCode, build.stderr).toBe(0);
     const compiled = await run([`${dir}/main`], String(dir), bunEnv);
     expect(compiled.stdout).toBe(plain.stdout);

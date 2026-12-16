@@ -92,12 +92,12 @@ To read your own `package.json`, `import` it or pass `--asset package.json`.
 
 A few packages build their paths at runtime, so they need your help:
 
-| Package             | What goes wrong                                   | Fix                                                                                                         |
-| ------------------- | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `express`           | `res.render()` can't find the view engine         | `app.engine("ejs", require("ejs").__express)`, and `--asset ./views`                                        |
-| `require-directory` | Throws `ENOENT`                                   | Pass the folder's files as entry points                                                                     |
-| `pino`              | `pino.transport()` can't start its worker         | Use `pino.destination()`, or pass the files below as entry points                                           |
-| `typescript`        | Type checks say `Cannot find global type 'Array'` | `--asset ./node_modules/typescript/lib`                                                                     |
+| Package             | What goes wrong                                   | Fix                                                                                                          |
+| ------------------- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `express`           | `res.render()` can't find the view engine         | `app.engine("ejs", require("ejs").__express)`, and `--asset ./views`                                         |
+| `require-directory` | Throws `ENOENT`                                   | Pass the folder's files as entry points                                                                      |
+| `pino`              | `pino.transport()` can't start its worker         | Use `pino.destination()`, or pass the files below as entry points                                            |
+| `typescript`        | Type checks say `Cannot find global type 'Array'` | `--asset ./node_modules/typescript/lib`                                                                      |
 | `jest-worker`       | A call fails with `Call retries were exceeded`    | Pass your worker file as an entry point, and `jest-worker/build/workers/processChild.js` for child processes |
 
 ```bash terminal icon="terminal"

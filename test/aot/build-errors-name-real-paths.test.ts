@@ -50,15 +50,19 @@ test("JSX in a project without react says to install it", async () => {
   expect(exitCode).toBe(1);
 }, 120_000);
 
-test.skipIf(!isLinux)("a file whose name is spelled in the wrong case can't be read", async () => {
-  const { stderr, exitCode } = await messagesOfBuild(
-    {
-      "main.ts": `import { add } from "./Math";\nconsole.log(add(1, 2));\n`,
-      "math.ts": `export const add = (a: number, b: number) => a + b;\n`,
-    },
-    "main.ts",
-  );
-  expect(stderr).toMatch(/Cannot read file '.*\/Math\.ts'/);
-  expect(stderr).not.toContain("No matching export");
-  expect(exitCode).toBe(1);
-}, 120_000);
+test.skipIf(!isLinux)(
+  "a file whose name is spelled in the wrong case can't be read",
+  async () => {
+    const { stderr, exitCode } = await messagesOfBuild(
+      {
+        "main.ts": `import { add } from "./Math";\nconsole.log(add(1, 2));\n`,
+        "math.ts": `export const add = (a: number, b: number) => a + b;\n`,
+      },
+      "main.ts",
+    );
+    expect(stderr).toMatch(/Cannot read file '.*\/Math\.ts'/);
+    expect(stderr).not.toContain("No matching export");
+    expect(exitCode).toBe(1);
+  },
+  120_000,
+);

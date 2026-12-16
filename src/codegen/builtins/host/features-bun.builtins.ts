@@ -618,7 +618,10 @@ export default b.declarations(
       "jsFunctionLoadModuleSource",
     ),
   ),
-  extendAll(["DataFileLoaders"], ...nativeBindings("NewCppFunction", "BunModuleSource.cpp", "jsFunctionImportDeferredByName")),
+  extendAll(
+    ["DataFileLoaders"],
+    ...nativeBindings("NewCppFunction", "BunModuleSource.cpp", "jsFunctionImportDeferredByName"),
+  ),
 
   extendAll(inspectorFeatures, ...nativeBindings("NewCppFunction", "BunDebugger.cpp", "jsFunction_openNodeInspector")),
   extendAll(

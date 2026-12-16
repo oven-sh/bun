@@ -12,7 +12,9 @@ test("a file whose only CommonJS syntax is module.require() is a CommonJS module
   using dir = tempDir("aot-module-require", {
     "package.json": "{}\n",
     "b.js": `exports.x = 7;\n`,
-    ...Object.fromEntries(bodies.map(([body], index) => [`a${index}.js`, `(0, function () { console.log(typeof this); })();\n${body}\n`])),
+    ...Object.fromEntries(
+      bodies.map(([body], index) => [`a${index}.js`, `(0, function () { console.log(typeof this); })();\n${body}\n`]),
+    ),
     "main.cjs": load,
     "a.test.js": `const { test } = require("bun:test");\ntest("loads", () => {\n${load}});\n`,
   });
@@ -21,9 +23,12 @@ test("a file whose only CommonJS syntax is module.require() is a CommonJS module
   const built = await run([bunExe(), ...compileCommand, "main.cjs", "--outfile", executable], folder, bunEnv);
   expect(built.exitCode).toBe(0);
   const ran = await Promise.all(
-    [[bunExe(), "main.cjs"], [executable], [bunExe(), "test", "./a.test.js"], [bunExe(), "test", "--aot", "./a.test.js"]].map(
-      command => run(command, folder, bunEnv),
-    ),
+    [
+      [bunExe(), "main.cjs"],
+      [executable],
+      [bunExe(), "test", "./a.test.js"],
+      [bunExe(), "test", "--aot", "./a.test.js"],
+    ].map(command => run(command, folder, bunEnv)),
   );
   // An ES module is strict code, where `this` of a plain call is undefined.
   const right = { stdout: bodies.flatMap(([, output]) => ["object", output]), exitCode: 0 };

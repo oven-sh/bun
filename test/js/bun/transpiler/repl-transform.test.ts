@@ -377,11 +377,7 @@ describe("Bun.Transpiler replMode", () => {
       ["const and nested blocks", ["const f = 1; { { function f() {} } } f", "f"], [1, 1]],
       ["const and a loop", ["const f = 1; for (const it of [1]) { function f() {} } f", "f"], [1, 1]],
       ["const and try", ["const f = 1; try { function f() {} } catch {} f", "f"], [1, 1]],
-      [
-        "const, switch and await",
-        ["const f = 1; switch (1) { case 1: function f() {} } await 0; f", "f"],
-        [1, 1],
-      ],
+      ["const, switch and await", ["const f = 1; switch (1) { case 1: function f() {} } await 0; f", "f"], [1, 1]],
       ["await", [";{ function f() {} } await 0; typeof f", "typeof f"], ["function", "function"]],
       ["const and switch", ["const f = 1; switch (1) { case 1: function f() {} } f", "f"], [1, 1]],
       [

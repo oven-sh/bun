@@ -26,7 +26,7 @@ impl<'a, const TS: bool> HelperContext<'a> for P<'a, '_, TS> {
     }
 
     fn ends_script(&self, call: &bun_ast::E::Call) -> bool {
-        self.last_calls.contains(&call.close_paren_loc)
+        self.is_last_call(call)
     }
 
     fn awaits_inlining(&self, expr: Expr) -> bool {

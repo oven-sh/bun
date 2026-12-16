@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, normalizeBunSnapshot, tempDir } from "harness";
+import { bunEnv, bunExe, isDebug, normalizeBunSnapshot, tempDir } from "harness";
 import mangleCases from "./esbuild/mangle-cases";
 import { itBundled, itMinified, type BundlerTestInput } from "./expectBundled";
 
@@ -3335,6 +3335,29 @@ test("runtime transpiler does not collapse single-return arrow bodies", async ()
   expect(noArgs).toContain("return 42");
   expect(stderr).toBe("");
   expect(exitCode).toBe(0);
+});
+
+describe.concurrent("generated code", () => {
+  const repeat = (count: number, each: (i: number) => string) =>
+    Array.from({ length: count }, (_, i) => each(i)).join("");
+  async function timeOfBuild(code: string, ...flags: string[]) {
+    using dir = tempDir("generated-code", { "entry.ts": code });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--minify", ...flags, "entry.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+    });
+    expect(await proc.exited).toBe(0);
+    // Windows counts in ticks of 15.6 ms.
+    return Number(proc.resourceUsage()!.cpuTime.total) + 15_600;
+  }
+
+  test("many calls that can end a script take linear time", async () => {
+    const calls = repeat(isDebug ? 10_000 : 100_000, () => "{ f() }");
+    const [last, other] = await Promise.all([calls, calls + "f()"].map(it => timeOfBuild(it, "--minify-restructure")));
+    expect(last / other).toBeLessThan(3);
+  });
 });
 
 test("adding imported strings does not copy the sum for each of them", async () => {

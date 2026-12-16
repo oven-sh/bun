@@ -1,6 +1,6 @@
 use bun_alloc::ArenaVecExt as _;
 use bun_collections::VecExt;
-use bun_sort::SharedSort;
+use bun_sort::{SharedSort, SortByNumber};
 
 use crate::Error;
 use crate::Macro::MacroRemap;
@@ -1112,6 +1112,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         }
         if (p.options.is_entry_point || !p.options.bundle) && p.infers_pure_calls() {
             p.keep_last_calls(stmts);
+            p.last_calls.sort_numbers();
         }
 
         if p.options.features.react_compiler.is_enabled() {

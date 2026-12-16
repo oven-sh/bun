@@ -969,6 +969,22 @@ describe.concurrent("--check", () => {
     return { stdout, output: stdout + stderr, exitCode };
   }
 
+  test.each([
+    ["--runExternalCode", false],
+    ["--", true],
+  ] as const)("standalone check respects consumed project value %s", async (value, allowed) => {
+    using dir = project({ mapper, files });
+    await Bun.write(join(String(dir), value), readFileSync(join(String(dir), "tsconfig.json")));
+    const { output, exitCode } = await run(
+      dir,
+      ["check", "--no-pretty", "--project", value, ...(allowed ? ["--runExternalCode"] : [])],
+      { BUN_OPTIONS: "--runExternalCode" },
+    );
+    expect(namesOf(dir).length).toBe(allowed ? 1 : 0);
+    expect(exitCode).toBe(allowed ? 0 : 1);
+    if (!allowed) expect(output).toContain(notAllowed);
+  });
+
   // Each command, given the flags to put next to `--check`, and what follows its last argument.
   const commands: [string, (flags: string[], rest?: string[]) => string[]][] = [
     ["bun --check main.ts", (flags, rest = []) => ["--check", ...flags, "main.ts", ...rest]],

@@ -1184,6 +1184,13 @@ fn tag_table(cmd: CommandTag) -> &'static clap::ConvertedTable {
 // The parser and process.execArgv must consume the same separate optional values.
 pub(crate) const OPTIONAL_BOOLEANS: &[&[u8]] = &[b"pretty"];
 
+static COMMAND_HAS_CHECK_OPTIONS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn command_has_check_options() -> bool {
+    COMMAND_HAS_CHECK_OPTIONS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 fn parsing_options(cmd: CommandTag) -> clap::ParseOptions<'static> {
     clap::ParseOptions {
         optional_booleans: OPTIONAL_BOOLEANS,
@@ -1375,6 +1382,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     let mut diag = clap::Diagnostic::default();
     let check_table = check_table(cmd);
     let table = check_table.unwrap_or_else(|| tag_table(cmd));
+    COMMAND_HAS_CHECK_OPTIONS.store(check_table.is_some(), core::sync::atomic::Ordering::Relaxed);
     let is_build = matches!(cmd, CommandTag::BuildCommand | CommandTag::CompileCommand);
     let may_refuse_options =
         cmd == CommandTag::AutoCommand && startup_options::may_refuse_options();

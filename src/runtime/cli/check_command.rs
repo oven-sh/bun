@@ -237,9 +237,24 @@ fn parse(args: &[&ZStr]) -> Options {
     let positionals = parsed.positionals();
     let check = positionals.iter().position(|it| *it == b"check");
     let positionals = &positionals[check.map_or(0, |at| at + 1)..];
+    let option_values = clap::option_values(
+        TABLE.params(),
+        clap::ParseOptions {
+            short_aliases: bun_sema_driver::SHORT_OPTION_NAMES,
+            unknown_long_flags_are_positional: true,
+            suppress_warnings: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_or_default();
     // Everything after `--` is a path, even if it looks like a flag.
-    let after_dashes =
-        (args.iter().position(|arg| arg.as_bytes() == b"--")).map_or(0, |at| args.len() - at - 1);
+    let after_dashes = (args.iter().position(|arg| {
+        arg.as_bytes() == b"--"
+            && !option_values
+                .iter()
+                .any(|value| core::ptr::eq(arg.as_bytes(), *value))
+    }))
+    .map_or(0, |at| args.len() - at - 1);
     let (flags, paths) = positionals.split_at(positionals.len().saturating_sub(after_dashes));
     let mut command_line = bun_sema_driver::parse_command_line(flags, &working_directory());
     if let Some(rejected) = command_line.rejected.first() {
@@ -275,20 +290,7 @@ fn parse(args: &[&ZStr]) -> Options {
         false => bun_sema_driver::tristate(&command_line.compiler_options, b"pretty"),
     };
     options.runs_external_code = command_line.runs_external_code
-        && is_allowed_to_run_code_with_values(
-            args,
-            0,
-            &clap::option_values(
-                TABLE.params(),
-                clap::ParseOptions {
-                    short_aliases: bun_sema_driver::SHORT_OPTION_NAMES,
-                    unknown_long_flags_are_positional: true,
-                    suppress_warnings: true,
-                    ..Default::default()
-                },
-            )
-            .unwrap_or_default(),
-        );
+        && is_allowed_to_run_code_with_values(args, 0, &option_values);
     if options.aot {
         compile_check::check_arguments(&command_line);
     }

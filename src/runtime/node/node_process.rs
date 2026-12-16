@@ -352,8 +352,7 @@ mod _impl {
                 });
 
             if let Some(p) = prev {
-                let check_value = bun_options_types::context::try_get()
-                    .is_some_and(|ctx| ctx.runtime_options.check)
+                let check_value = crate::cli::arguments::command_has_check_options()
                     && p.strip_prefix(b"--").is_some_and(|name| {
                         crate::cli::arguments::CHECK_AUTO_PARAMS
                             .iter()

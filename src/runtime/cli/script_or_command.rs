@@ -238,7 +238,9 @@ pub(crate) fn command_that_reads_like_build() -> Tag {
     }
     let (before, after) = args.split_at(place_of_first_word(&args).unwrap_or(args.len()));
     match after.first().copied().unwrap_or_default() {
-        b"build" | b"bun" if !(has_library(after) && chooses_packages(before)) => Tag::BuildCommand,
+        b"build" | b"bun" if !(has_library(after) && chooses_packages(&before)) => {
+            Tag::BuildCommand
+        }
         b"run" => Tag::RunCommand,
         _ => Tag::AutoCommand,
     }
@@ -314,7 +316,7 @@ pub(crate) fn is_of_the_project(command: &[u8]) -> bool {
         return false;
     }
     let mut of_command = of_command.iter().take_while(|arg| **arg != b"--");
-    let is_for_scripts = |arg: &[u8]| name_of(arg) == b"--library" && chooses_packages(before);
+    let is_for_scripts = |arg: &[u8]| name_of(arg) == b"--library" && chooses_packages(&before);
     if of_command.any(|arg| asks_the_command(command, arg) && !is_for_scripts(arg)) {
         return false;
     }

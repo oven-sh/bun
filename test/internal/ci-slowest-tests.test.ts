@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { filesUnderWay, isPhaseGroupHeader, startedLine } from "../../scripts/ci-log-phase.mjs";
+import { isPhaseGroupHeader, outputOfFailedTry, startedLine } from "../../scripts/ci-log-phase.mjs";
 import { parseLog } from "../../scripts/ci-slowest-tests";
 import { entryOfProgram, parseLog as parseDurations } from "../../scripts/update-test-durations.mjs";
 
@@ -172,8 +172,8 @@ describe("phase-header boundary", () => {
 });
 
 describe("the phase of the files that build many executables", () => {
-  // runner.node.ts prints the title of such a file when the file has ended. A job that loses its
-  // agent never gets there, so a file's first try begins with a line that is no title.
+  // runner.node.ts prints the title of such a file when the file has ended. A job that stops in the middle never
+  // gets there, so a file's first try begins with a line that is no title.
   const started = (path: string) => gray(startedLine(path));
   const phase = (withStarts: boolean) =>
     [
@@ -183,10 +183,11 @@ describe("the phase of the files that build many executables", () => {
       bk(31000, `${gray("[2/6]")} test/aot/a.test.ts ${gray("(30.00s)")}`),
       ...(withStarts ? [bk(31001, started("test/aot/c.test.ts"))] : []),
       bk(41000, `\x1b[33m[3/6] test/aot/b.test.ts - code 1\x1b[0m`),
-      // What the try that failed printed. The runner ends it with a line feed.
-      bk(41001, `started a server`),
-      bk(41002, `started worker`),
-      bk(41003, `......`),
+      // What the try that failed printed, as the runner writes it: indented. A line of it that reads like a
+      // title of the phase is none.
+      bk(41001, `  bun test v1.5.0`),
+      bk(41002, `  [9/9] test/aot/printed-by-a-test.test.ts (99.00s)`),
+      bk(41003, `  ......`),
       bk(50000, `${gray("[3/6]")} test/aot/b.test.ts ${gray("[attempt #2]")}`),
       bk(56000, `${gray("[4/6]")} test/aot/c.test.ts ${gray("(25.00s)")}`),
       ...(withStarts ? [bk(56001, started("test/aot/d.test.ts"))] : []),
@@ -199,176 +200,58 @@ describe("the phase of the files that build many executables", () => {
   test("a line that says that a file has started changes no time that either parser reads", () => {
     const times = Object.fromEntries(parseLog(phase(true)));
     expect(times).toEqual(Object.fromEntries(parseLog(phase(false))));
-    expect(times).toMatchObject({
+    expect(times).toEqual({
       "test/before.test.ts": 1000,
       "test/aot/a.test.ts": 30000,
+      // The 20.00s that the title of its further try says at the end, and the 500 ms at most that the title of
+      // the same try counts for at its start.
+      "test/aot/b.test.ts": 20500,
       "test/aot/c.test.ts": 25000,
       "test/aot/d.test.ts": 24000,
       "test/after.test.ts": 100,
     });
     expect(parseDurations(phase(true))).toEqual(parseDurations(phase(false)));
+    expect(parseDurations(phase(true))).toEqual([
+      ["test/before.test.ts", 1000],
+      ["test/aot/a.test.ts", 30000],
+      ["test/aot/c.test.ts", 25000],
+      ["test/aot/b.test.ts", 20000],
+      ["test/aot/d.test.ts", 24000],
+      ["test/after.test.ts", 100],
+    ]);
   });
 
-  test("the files that were started and not ended are what a log names that stops in the middle", () => {
-    const lines = Bun.stripANSI(phase(true).replace(/\x1b_bk;t=\d+\x07/g, "")).split("\r\r\n");
-    const upTo = (last: string) => filesUnderWay(lines.slice(0, lines.findIndex(line => line.includes(last)) + 1));
-    expect(upTo("test/before.test.ts")).toEqual(["test/before.test.ts"]);
-    expect(upTo("Running 4 files")).toEqual([]);
-    expect(upTo("started test/aot/b.test.ts")).toEqual(["test/aot/a.test.ts", "test/aot/b.test.ts"]);
-    expect(upTo("started test/aot/c.test.ts")).toEqual(["test/aot/b.test.ts", "test/aot/c.test.ts"]);
-    // Between two tries of a file nothing of it runs.
-    expect(upTo("......")).toEqual(["test/aot/c.test.ts"]);
-    expect(upTo("[attempt #2]")).toEqual(["test/aot/c.test.ts", "test/aot/b.test.ts"]);
-    expect(upTo("started test/aot/d.test.ts")).toEqual(["test/aot/b.test.ts", "test/aot/d.test.ts"]);
-    // The title of a further try that passes has both marks.
-    expect(upTo("[attempt #2] (20.00s)")).toEqual(["test/aot/d.test.ts"]);
-    expect(upTo("test/after.test.ts")).toEqual(["test/after.test.ts"]);
-    expect(filesUnderWay(lines)).toEqual([]);
-    // A log of a runner that does not print the line yet names no file of the phase.
-    const before = Bun.stripANSI(phase(false).replace(/\x1b_bk;t=\d+\x07/g, "")).split("\r\r\n");
-    expect(filesUnderWay(before.slice(0, before.findIndex(line => line.includes("a.test.ts (30.00s)")) + 1))).toEqual(
-      [],
-    );
+  test("what a failed try printed is indented and ends with a line feed", () => {
+    // A title, a line of a further file and the header of a group, as a test could print them. The last line is
+    // one that was written over, and the try was ended in the middle of it.
+    const printed = "bun test v1.5.0\n\n[1/2] a.test.ts (1.00s)\r\nstarted b.test.ts\n--- End\n45%\r90%";
+    expect(outputOfFailedTry(printed).split("\n")).toEqual([
+      "  bun test v1.5.0",
+      "",
+      "  [1/2] a.test.ts (1.00s)\r",
+      "  started b.test.ts",
+      "  --- End",
+      "  45%\r  90%",
+      "",
+    ]);
+    expect([outputOfFailedTry(""), outputOfFailedTry("ended with a line feed\n")]).toEqual([
+      "",
+      "  ended with a line feed\n",
+    ]);
   });
 
-  test("the runner prints the line where a first try begins, and ends what a failed try printed with a line feed", () => {
+  test("the runner prints both where a try of such a file begins and where it has failed", () => {
     const runner = readFileSync(join(import.meta.dir, "..", "..", "scripts", "runner.node.ts"), "utf8");
-    expect(runner.replaceAll("\r\n", "\n")).toContain(
-      [
-        "        if (attempt > 1) console.log(grouptitle);",
-        '        else console.log(`${getAnsi("gray")}${startedLine(title)}${getAnsi("reset")}`);',
-        "        result = await fn(index);",
-      ].join("\n"),
-    );
-    expect(runner).toContain(
-      'if (saysDuration && isCI) process.stderr.write(stdoutPreview.replace(/[^\\n]$/, "$&\\n"));',
-    );
-  });
-
-  // A phase as runTest() of scripts/runner.node.ts prints it. As many files run at a time as the phase is wide. A
-  // file has its number from where it starts, and keeps its place while it waits for a further try.
-  function generatedPhase(seed: number) {
-    const random = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32;
-    const files = 3 + Math.floor(random() * 30);
-    const width = 2 + Math.floor(random() * 3);
-    const path = (index: number) => `test/aot/file-${index}.test.ts`;
-    const lines: string[] = [];
-    const underWayBehindEachLine: string[][] = [];
-    const underWay = new Set<string>();
-    const say = (line: string) => (lines.push(line), underWayBehindEachLine.push([...underWay]));
-    const waiting: { at: number; index: number; attempt: number; begins: boolean }[] = [];
-    let now = 0;
-    let startedFiles = 0;
-    const begin = (index: number, attempt: number) => {
-      underWay.add(path(index));
-      say(attempt === 1 ? startedLine(path(index)) : `[${index}/${files}] ${path(index)} [attempt #${attempt}]`);
-      waiting.push({ at: now + random() * 200, index, attempt, begins: false });
-    };
-    underWay.add("test/js/before.test.ts");
-    say(`--- [0/${files}] test/js/before.test.ts`);
-    underWay.clear();
-    say(`--- Running ${files} files that build many executables (${width}-wide)`);
-    while (startedFiles < Math.min(width, files)) begin(++startedFiles, 1);
-    while (waiting.length) {
-      waiting.sort((one, other) => one.at - other.at);
-      const { at, index, attempt, begins } = waiting.shift()!;
-      now = at;
-      if (begins) {
-        begin(index, attempt);
-        continue;
-      }
-      underWay.delete(path(index));
-      const failed = random() < 0.15;
-      if (failed) {
-        say(`[${index}/${files}] ${path(index)} - ${random() < 0.3 ? "timeout" : "code 1"}`);
-        for (const printed of ["bun test v1.5.0", "started a server", "[1/2] built", "--- a/index.js", "....."])
-          say(printed);
-      } else {
-        const furtherTry = attempt > 1 ? ` [attempt #${attempt}]` : "";
-        say(`[${index}/${files}] ${path(index)}${furtherTry} (${(random() * 200).toFixed(2)}s)`);
-      }
-      if (failed && attempt < 3)
-        waiting.push({ at: now + 5 + random() * 10, index, attempt: attempt + 1, begins: true });
-      else if (startedFiles < files) begin(++startedFiles, 1);
-    }
-    say(`--- End`);
-    return { lines, underWayBehindEachLine };
-  }
-
-  // 50 of them take a second with a debug build: each line is read again for every line behind it.
-  test("behind every line of 50 generated phases, the files under way are the ones that run there", () => {
-    let cuts = 0;
-    let furtherTries = 0;
-    for (let seed = 1; seed <= 50; seed++) {
-      const { lines, underWayBehindEachLine } = generatedPhase(seed);
-      furtherTries += lines.filter(line => line.endsWith("]")).length;
-      for (const [index, underWay] of underWayBehindEachLine.entries()) {
-        cuts++;
-        const named = filesUnderWay(lines.slice(0, index + 1));
-        if (named.join() !== underWay.join()) {
-          expect({ seed, line: lines[index], named }).toEqual({ seed, line: lines[index], named: underWay });
-        }
-      }
-    }
-    expect({ cuts: cuts > 1500, furtherTries: furtherTries > 50 }).toEqual({ cuts: true, furtherTries: true });
-  });
-});
-
-describe("the files under way in the other phases", () => {
-  const alone = ["--- [7/90] test/js/alone.test.ts", "bun test v1.5.0", "--- a/index.js", "[1/2] built"];
-  test.each([
-    ["a file that runs alone is under way until the next group", alone, ["test/js/alone.test.ts"]],
-    ["the label of a try that failed ends it", [...alone, "--- [7/90] test/js/alone.test.ts - code 1"], []],
-    [
-      "a further try begins it again",
-      [...alone, "--- [7/90] test/js/alone.test.ts - code 1", "--- [7/90] test/js/alone.test.ts [attempt #2]"],
-      ["test/js/alone.test.ts"],
-    ],
-    ["the next file ends it", [...alone, "--- [8/90] vendor/x/package.json"], ["vendor/x/package.json"]],
-    // The runner says that it was told to exit in a group of its own. What ran then did not end.
-    [
-      "the runner that is told to exit ends nothing",
-      [...alone, "# Received cancellation signal, interrupting", "--- Received SIGTERM, exiting..."],
-      ["test/js/alone.test.ts"],
-    ],
-    [
-      "a bucket names its files when all of them have ended",
-      [
-        ...alone,
-        "--- [8-60/90] 53 files in parallel (4×)",
-        "test/js/one.test.ts:",
-        "[8/90] test/js/one.test.ts (1.20s)",
-      ],
-      [],
-    ],
-    // A title there says that a file was handed out, and a file that passes says no more.
-    [
-      "the parallel-safe phase does not say which of its files have ended",
-      [
-        ...alone,
-        "--- Running 30 parallel-safe tests (4-wide)",
-        "[61/90] test/js/node/test/parallel/one.js",
-        "[62/90] test/js/node/test/parallel/two.js",
-        "[61/90] test/js/node/test/parallel/one.js - code 1",
-        "[61/90] test/js/node/test/parallel/one.js [attempt #2]",
-      ],
-      [],
-    ],
-    [
-      "a program compiled ahead of time is named when it is through",
-      [
-        "--- Running 217 programs compiled ahead of time (3-wide)",
-        "[1/90] test/aot/parallel/a.ts (compile 310 ms, run 12 ms)",
-      ],
-      [],
-    ],
-    [
-      "a log that stops before the first test names none",
-      ["~~~ Running agent environment hook", "$ git clean -ffxdq"],
-      [],
-    ],
-  ])("%s", (_, lines, expected) => {
-    expect(filesUnderWay(lines)).toEqual(expected);
+    const lines = runner.split(/\r?\n/).map(line => line.trim());
+    const start = 'else console.log(`${getAnsi("gray")}${startedLine(title)}${getAnsi("reset")}`);';
+    expect(lines.slice(lines.indexOf(start) - 1, lines.indexOf(start) + 2)).toEqual([
+      "if (attempt > 1) console.log(grouptitle);",
+      start,
+      "result = await fn(index);",
+    ]);
+    expect(lines.filter(line => line.includes("outputOfFailedTry("))).toEqual([
+      "if (saysDuration && isCI) process.stderr.write(outputOfFailedTry(stdoutPreview));",
+    ]);
   });
 });
 

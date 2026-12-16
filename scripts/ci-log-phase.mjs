@@ -21,9 +21,10 @@
 //     next begins (neither is a path, and neither opens a group). A further try that
 //     passes says `[N/M] <path> [attempt #K] (X.XXs)`. A file's first try begins with
 //     `started <path>`, which is no header: it opens no span, and the timing parsers pass
-//     over it. It is there for the log of a job that stops in the middle (filesUnderWay()).
-//     Each of these lines begins a line of the log: what a failed try printed is written
-//     behind its label and ends with a line feed
+//     over it. It is there for the log of a job that stops in the middle: the files that
+//     were started and not ended are the ones that ran. What a failed try printed comes
+//     behind its label, indented and with a line feed at its end: no line of it begins like
+//     one of these, and the next of these begins a line
 //   - other startGroup phases: `--- napi prebuild: ...`, `--- Disk and memory pressure`, `--- End`
 // A parser that only recognises the first shape folds the entire following
 // phase into whichever serial test happened to precede it.
@@ -47,40 +48,17 @@ export const isPhaseGroupHeader = body =>
 
 /**
  * What runner.node.ts prints when a file of the phase that builds many executables starts.
- * Until the file has ended nothing else names it, and a job that loses its agent never says
- * that it has.
+ * Until the file has ended nothing else names it, and a job that stops in the middle never
+ * says that it has.
  * @param {string} path
  */
 export const startedLine = path => `started ${path}`;
 
 /**
- * The test files that a log says were started and not ended, in the order of their start: what
- * a job was doing where its log stops in the middle, or where its runner was told to exit. It
- * knows the file that runs alone (its group is open) and the files of the phase that builds
- * many executables. The other phases do not say which of their files have ended.
- * @param {string[]} lines log lines with their APC timestamps and SGR codes removed
- * @returns {string[]}
+ * What a failed try of that phase printed, as runner.node.ts writes it behind the label of the
+ * try. It is indented: a line of a test's output could read like a title of the phase, or like
+ * the header of a group. It ends with a line feed: a try that is ended at its time limit stops
+ * in the middle of a line, and the next title has to begin one.
+ * @param {string} printed
  */
-export function filesUnderWay(lines) {
-  const underWay = new Set();
-  let building = false;
-  for (const line of lines) {
-    // The runner says so in a group of its own, and ends nothing by it.
-    if (/^--- Received \w+, exiting/.test(line)) break;
-    const header = /^(--- )?\[\d+\/\d+\] (\S+?)( \[attempt #\d+\])?( \(\d+(?:\.\d+)?s\)| - .*)?$/.exec(line);
-    const [, group, path, furtherTry, end] = header ?? [];
-    if (group || isPhaseGroupHeader(line)) {
-      // A group begins: what ran before it has ended. It is a file's own group unless it is a
-      // phase, or the label of a try that failed.
-      underWay.clear();
-      building = /^--- Running \d+ files that build/.test(line);
-      if (group && !end) underWay.add(path);
-    } else if (building) {
-      const started = /^started (\S+\.(?:[cm]?[jt]sx?|json))$/.exec(line);
-      if (started) underWay.add(started[1]);
-      else if (end) underWay.delete(path);
-      else if (furtherTry) underWay.add(path);
-    }
-  }
-  return [...underWay];
-}
+export const outputOfFailedTry = printed => printed.replace(/^(?=.)/gm, "  ").replace(/[^\n]$/, "$&\n");

@@ -82,7 +82,7 @@ import {
   type JunitFileSuite,
 } from "./buildkite.ts";
 import { costOfNewTests } from "./ci-cost-of-new-tests.ts";
-import { startedLine } from "./ci-log-phase.mjs";
+import { outputOfFailedTry, startedLine } from "./ci-log-phase.mjs";
 import { checkoutVendor } from "./vendor-checkout.ts";
 
 const isX64 = process.arch === "x64";
@@ -1295,8 +1295,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         // Don't open a group mid-phase: it would re-anchor the log viewer's
         // folding for every concurrent title printed after it.
         console.log(label);
-        // A try that was ended at its time limit stops in the middle of a line, and the next title has to begin one.
-        if (saysDuration && isCI) process.stderr.write(stdoutPreview.replace(/[^\n]$/, "$&\n"));
+        if (saysDuration && isCI) process.stderr.write(outputOfFailedTry(stdoutPreview));
       } else {
         startGroup(label, () => {
           if (!isCI) return;

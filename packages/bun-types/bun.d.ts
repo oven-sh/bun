@@ -3582,6 +3582,18 @@ declare module "bun" {
     env?: "inline" | "disable" | `${string}*`;
 
     /**
+     * Build for development (`true`) or for production (`false`), whatever `NODE_ENV` is. This chooses
+     * the value of `process.env.NODE_ENV` and the JSX runtime. It doesn't change `minify`, or the other
+     * variables that `env` inlines.
+     *
+     * Equivalent CLI flag: `--development`
+     *
+     * @default false with `compile.aot`, unless `define` sets `process.env.NODE_ENV` to `"development"`.
+     * Otherwise `NODE_ENV` chooses.
+     */
+    development?: boolean;
+
+    /**
      * Whether to enable minification.
      *
      * Use `true`/`false` to enable/disable all minification options. Alternatively,
@@ -4127,6 +4139,28 @@ declare module "bun" {
      */
     functionSource?: boolean;
     /**
+     * With `aot`: include the Bun runtime, so the output is an executable.
+     *
+     * With `false`, the output only holds the compiled program. Run it with
+     * `bun --aot-program-file <path>`, using the same build of Bun that compiled it. Without
+     * `outfile`, the file's name ends in `.aot`. It cannot be combined with `trim`,
+     * `executablePath` or `windows`.
+     *
+     * Equivalent CLI flag: `--no-compile-runtime`
+     *
+     * @example
+     * ```ts
+     * await Bun.build({
+     *   entrypoints: ["./server.ts"],
+     *   compile: { outfile: "./server.aot", aot: true, runtime: false },
+     * });
+     * ```
+     *
+     * @default true
+     * @experimental
+     */
+    runtime?: boolean;
+    /**
      * With `aot`: let a dynamic `import()`, `require()` or `new Worker()` load code that isn't in the
      * executable from disk when the program runs, such as a plugin or a config file. Bun interprets
      * that code.
@@ -4146,7 +4180,7 @@ declare module "bun" {
      *
      * Equivalent CLI flags: `--compile-autoload-dotenv`, `--no-compile-autoload-dotenv`
      *
-     * @default true
+     * @default true, or false with `aot`
      */
     autoloadDotenv?: boolean;
     /**
@@ -4154,7 +4188,7 @@ declare module "bun" {
      *
      * Equivalent CLI flags: `--compile-autoload-bunfig`, `--no-compile-autoload-bunfig`
      *
-     * @default true, or false with `trim`
+     * @default true, or false with `aot` or `trim`
      */
     autoloadBunfig?: boolean;
     /**
@@ -4185,6 +4219,8 @@ declare module "bun" {
      *
      * Requires a `target` that matches the platform and Bun version running the build. `format` has
      * no effect: each file keeps the module format it is written in.
+     *
+     * The build is for production by default. See `development`.
      *
      * With `aot`, `Bun.build` throws on a member of `compile` that it doesn't know.
      *
@@ -5412,7 +5448,8 @@ declare module "bun" {
 
   /**
    * `true` when the current process is a standalone executable produced by
-   * `bun build --compile`, `false` otherwise.
+   * `bun build --compile`, or runs a file produced by `--no-compile-runtime`.
+   * `false` otherwise.
    *
    * Unlike checking `Bun.embeddedFiles.length > 0`, reading this property does
    * not materialize embedded files as `Blob` objects.

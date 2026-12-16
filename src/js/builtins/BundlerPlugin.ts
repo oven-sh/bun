@@ -372,11 +372,11 @@ export function runSetupFunction(
     if (!values) builds.$set(buildId, (values = []));
     $putByValDirect(values, bindings.placePluginData(self, id, values.length), value);
   };
-  this.pendingRequests ??= new Map();
+  this.pendingRequests ??= [new Map(), new Map(), new Map()];
   $newCppFunction("NodeAsyncHooks.cpp", "jsSetAsyncHooksEnabled", 1)(true);
-  this.runRequest ??= (id, file, answer) => {
+  this.runRequest ??= (id, graph, file, answer) => {
     const { pendingRequests } = self;
-    pendingRequests.$set(id, file);
+    pendingRequests[graph].$set(id, file);
 
     // As AsyncLocalStorage.run(), without the time that node:async_hooks takes to load and compile.
     const prev = $getInternalField($asyncContext, 0);
@@ -396,7 +396,7 @@ export function runSetupFunction(
 
     if (!promise || $peekPromiseStatus(promise) === 1) return;
     promise.then(undefined, e => {
-      pendingRequests.$delete(id);
+      pendingRequests[graph].$delete(id);
       self.addError(id, e);
     });
   };
@@ -500,19 +500,26 @@ export function runSetupFunction(
   };
 
   /** The build resolves for the target of a request, and lasts until that is answered. */
-  function requestToResolveFor(importer: string) {
+  function requestsToResolveFor(importer: string): number[] {
+    const { pendingRequests } = self;
     let frame = $getInternalField($asyncContext, 0);
-    while (frame && (frame.storage as object) !== self.pendingRequests) frame = frame.prev;
-    const current = frame?.value as number | undefined;
-    if (current !== undefined && self.pendingRequests.$has(current)) return current;
-
-    // Called from an event listener, as for a compiler in another process.
-    let latest: number | undefined;
-    for (const [id, file] of self.pendingRequests) {
-      if (file === importer) return id;
-      latest = id;
+    while (frame && (frame.storage as object) !== pendingRequests) frame = frame.prev;
+    const current = frame?.value as number;
+    for (let graph = 0; graph < pendingRequests.length; graph++) {
+      if (pendingRequests[graph].$has(current)) return [current];
     }
-    if (latest !== undefined) return latest;
+
+    // Called from a queue or an event listener: one request of each graph that the call can be for.
+    const ids: number[] = [];
+    for (let graph = 0; graph < pendingRequests.length; graph++) {
+      for (const { 0: id, 1: file } of pendingRequests[graph]) {
+        if (importer && file !== importer) continue;
+        $arrayPush(ids, id);
+        break;
+      }
+    }
+    if (ids.length > 0) return ids;
+    if (importer) return requestsToResolveFor("");
     throw $ERR_INVALID_STATE("resolve() can only be called while an onResolve() or onLoad() callback is running");
   }
 
@@ -528,7 +535,8 @@ export function runSetupFunction(
     const kindId = $ImportKindIdToLabel.indexOf((kind === "entry-point" ? "entry-point-build" : kind) as never);
     if (kindId < 0)
       throw $ERR_INVALID_ARG_VALUE("options.kind", kind, 'must be a kind of import, such as "import-statement"');
-    let id = requestToResolveFor(importer);
+    // Throws if no callback is running.
+    requestsToResolveFor("");
 
     const messages: Required<$Node.BundlerPlugin.Messages> = { errors: [], warnings: [] };
     let resolved: $Node.BundlerPlugin.Resolved | undefined;
@@ -551,8 +559,17 @@ export function runSetupFunction(
     }
 
     if (!resolved && messages.errors.length === 0) {
-      if (!self.pendingRequests.$has(id)) id = requestToResolveFor(importer);
-      const result = $bindgen("bundler_plugin.bind.ts", "resolve")(self, id, path, resolveDir, kindId);
+      const resolveFor = $bindgen("bundler_plugin.bind.ts", "resolve");
+      const ids = requestsToResolveFor(importer);
+      let result = resolveFor(self, ids[0], path, resolveDir, kindId);
+      for (let i = 1; i < ids.length; i++) {
+        const first = result.resolved;
+        const other = resolveFor(self, ids[i], path, resolveDir, kindId).resolved;
+        if (first?.path === other?.path && first?.namespace === other?.namespace) continue;
+        const error = `resolve() cannot tell which callback it was called for, and "${path}" resolves differently for their targets. In the callback, wrap the function that calls resolve() in AsyncResource.bind() from "node:async_hooks".`;
+        result = { resolved: undefined, errors: [error], warnings: [] };
+        break;
+      }
       collectMessages(result, messages);
       resolved = result.resolved;
       if (resolved?.namespace === "(disabled)") (self.disabledPaths ??= new Set()).$add(resolved.path);
@@ -706,7 +723,7 @@ export function runOnResolvePlugins(
   };
 
   const answer = (callbacks: Promise<void>) => {
-    this.pendingRequests.$delete(internalID);
+    this.pendingRequests[graph].$delete(internalID);
     const { messages, resolved } = request;
     if (messages && (messages.errors.length > 0 || messages.warnings.length > 0)) {
       $bindgen("bundler_plugin.bind.ts", "addMessages")(this, internalID, messages);
@@ -736,7 +753,7 @@ export function runOnResolvePlugins(
     this.onResolveAsync(internalID, path, namespace, external, !sideEffects, suffix);
   };
 
-  this.runRequest(internalID, importer, () => {
+  this.runRequest(internalID, graph, importer, () => {
     const callbacks = this.runOnResolveCallbacks(request);
     if ($peekPromiseStatus(callbacks) === 1) return answer(callbacks);
     const answerLater = () => answer(callbacks);
@@ -758,10 +775,10 @@ export function runOnLoadPlugins(
 
   const generateDefer = () => this.generateDeferPromise(internalID);
   const answer = (contents: string | ArrayBufferView | null, loaderId: number | null) => {
-    this.pendingRequests.$delete(internalID);
+    this.pendingRequests[graph].$delete(internalID);
     this.onLoadAsync(internalID, contents, loaderId);
   };
-  this.runRequest(internalID, path, async () => {
+  this.runRequest(internalID, graph, path, async () => {
     var results = this.onLoad!.$get(namespace);
     if (!results) {
       answer(null, null);

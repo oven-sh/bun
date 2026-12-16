@@ -1,7 +1,7 @@
 import type { BuildConfig, BunPlugin, OnResolveCallback } from "bun";
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isWindows, tempDir } from "harness";
-import { AsyncLocalStorage } from "node:async_hooks";
+import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
 import { writeFileSync } from "node:fs";
 import path, { dirname, join, resolve } from "node:path";
 import { itBundled } from "./expectBundled";
@@ -1825,6 +1825,41 @@ describe("bundler", () => {
           { target: "bun" },
         );
         expect(resolved).toEqual({ "entry.js": "other.js", "client.js": "browser.js" });
+      });
+
+      test("does not guess between the server and the browser", async () => {
+        const files = {
+          "entry.js": `import page from "./index.html"; import "./shared.js"; console.log(page)`,
+          "index.html": `<script src="./shared.js"></script>`,
+          "shared.js": ``,
+          "node_modules/db/package.json": `{ "exports": { "browser": "./browser.js", "default": "./server.js" } }`,
+          "node_modules/db/browser.js": ``,
+          "node_modules/db/server.js": ``,
+        };
+        const jobs: (() => Promise<unknown>)[] = [];
+        const queued = Promise.withResolvers<void>();
+        const done = queued.promise.then(() => Promise.all(jobs.map(job => job())));
+        const seen: Record<string, string[]> = {};
+        const setup = (build: Bun.PluginBuilder, resolveDir: string) =>
+          build.onLoad({ filter: /shared\.js$/ }, async args => {
+            const find = async (name: string, importer?: string) => {
+              const result = await build.resolve(name, { kind, importer, resolveDir });
+              return result.errors[0]?.text ?? path.basename(result.path);
+            };
+            const bound = AsyncResource.bind(find);
+            const job = async () => {
+              const all = [find("db"), find("db", args.path), find("./shared"), bound("db")];
+              seen[(args as any).side] = await Promise.all(all);
+            };
+            if (jobs.push(job) === 2) queued.resolve();
+            await done;
+          });
+        await build(files, setup, { target: "bun" });
+        const error = expect.stringContaining("AsyncResource.bind()");
+        expect(seen).toEqual({
+          server: [error, error, "shared.js", "server.js"],
+          client: [error, error, "shared.js", "browser.js"],
+        });
       });
 
       test("runs the callbacks of a namespace in the order they were added", async () => {

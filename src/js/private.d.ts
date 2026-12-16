@@ -780,10 +780,10 @@ declare namespace $Node {
       $Bindgen.Exports["bundler_plugin.bind.ts"],
       "importAttributes" | "suffix" | "buildId" | "pluginDataIndex" | "placePluginData" | "isForDevServer"
     >;
-    /** The importer or the loaded file of each request without an answer. */
-    pendingRequests: Map<number, string>;
+    /** By graph: the importer or the loaded file of each request without an answer. */
+    pendingRequests: Map<number, string>[];
     /** Calls `answer` with `id` in the async context. The server and the browser can both have a request for `file`. */
-    runRequest(id: number, file: string, answer: () => Promise<unknown> | void): void;
+    runRequest(id: number, graph: BundlerPlugin.Graph, file: string, answer: () => Promise<unknown> | void): void;
     /** What the callbacks returned, by build. The bundler carries the index to the request that gets the value. */
     pluginData: Map<number, unknown[]> | undefined;
     loadPluginData(id: number): unknown;

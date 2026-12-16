@@ -81,8 +81,6 @@ pub(crate) fn scan_imports_and_exports(
         let entry_point_kinds = this.graph.files.items_entry_point_kind();
         let code_splitting = this.graph.code_splitting;
         let mut required_in_try: Vec<IndexInt> = Vec::new();
-        let order = &this.graph.stable_source_indices;
-        let mut last_imported = 0;
 
         // Step 1: Figure out what modules must be CommonJS
         for source_index_ in &reachable {
@@ -120,9 +118,6 @@ pub(crate) fn scan_imports_and_exports(
 
                 continue;
             }
-
-            // A file comes after its imports, except for those that close a cycle.
-            meta.flags[id].is_reached_early = last_imported >= order[id];
 
             // Named static imports contribute exactly their aliases to the
             // importee's observable-export set (see below); `* as ns` and
@@ -204,9 +199,6 @@ pub(crate) fn scan_imports_and_exports(
                     continue;
                 }
                 let other_kind = ast.exports_kind[other_file];
-                if record.kind != ImportKind::Dynamic {
-                    last_imported = last_imported.max(order[other_file]);
-                }
                 meta.flags[other_file].is_imported |= !is_external_dynamic_import(
                     code_splitting,
                     entry_point_kinds,
@@ -491,6 +483,8 @@ pub(crate) fn scan_imports_and_exports(
                 }
             }
         }
+
+        mark_wrapped_cycles(meta.flags, ast.import_records);
 
         // Step 3: Resolve "export * from" statements. This must be done after we
         // discover all modules that can have dynamic exports because export stars
@@ -1477,6 +1471,29 @@ pub(crate) fn scan_imports_and_exports(
     }
 
     Ok(())
+}
+
+/// Not in esbuild, which moves no initializer out of a wrapper, so a cycle cannot see one too early.
+fn mark_wrapped_cycles(flags: &mut [js_meta::Flags], import_records: &[ImportRecordList<'_>]) {
+    if !flags.iter().any(|it| it.wrap == WrapKind::Esm) {
+        return;
+    }
+    // A wrapped file only imports wrapped files.
+    let imports: Vec<Vec<IndexInt>> = (flags.iter().zip(import_records))
+        .map(|(flags, records)| match flags.wrap {
+            WrapKind::None => Vec::new(),
+            _ => (records.iter())
+                .filter(|it| it.source_index.is_valid() && it.kind != ImportKind::Dynamic)
+                .map(|it| it.source_index.get())
+                .collect(),
+        })
+        .collect();
+    let (component_of, _) = bun_sema::components::strongly_connected_components(&imports);
+    for ((flags, imports), component) in flags.iter_mut().zip(&imports).zip(&component_of) {
+        flags.is_on_cycle = imports
+            .iter()
+            .any(|&it| component_of[it as usize] == *component);
+    }
 }
 
 /// "using a = b;" => "using resource = a = b; var a;"

@@ -1615,6 +1615,28 @@ describe("bundler", () => {
     },
     run: { stdout: "undefined\n1" },
   });
+  itBundled("extra/VarInitializerStaysInCycleThatLazyFileEnters", {
+    files: {
+      "in.js": `import './routes'; import './a'`,
+      "routes.js": `globalThis.load = () => import('./page')`,
+      "page.js": `import './b'`,
+      "a.js": `import './b'; export var x = 1`,
+      "b.js": `import { x } from './a'; console.log(x)`,
+    },
+    run: { stdout: "undefined" },
+  });
+  itBundled("extra/VarConstantLeavesWrapperBesideCycle", {
+    files: {
+      "in.js": `import('./app')`,
+      "app.js": `import './logger'; import { at } from './ring'; console.log(at(5))`,
+      "logger.js": `import './app'`,
+      "ring.js": `var table = Array.of(1, 2); var MASK = 1; export function at(i) { return table[i & MASK] }`,
+    },
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain("var table, MASK = 1;");
+    },
+    run: { stdout: "2" },
+  });
   // Engines do not treat a variable that a closure assigns as a constant
   itBundled("extra/VarConstantLeavesWrapper", {
     files: {

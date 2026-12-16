@@ -185,7 +185,10 @@ impl<'a> Flow<'a> {
             } => Some((block, callee, &args[..], dest)),
             _ => None,
         });
-        let [(_, test, [tested], _), (block, guarded, [given], value)] = Vec::from_iter(calls)[..]
+        let [
+            (_, test, [tested], answer),
+            (block, guarded, [given], value),
+        ] = Vec::from_iter(calls)[..]
         else {
             return None;
         };
@@ -194,6 +197,7 @@ impl<'a> Flow<'a> {
                 if to.local == RETURN && matches!(&items[..], [it] if it.place() == Some(value)))
         };
         let is_wrapper = self.world.adt_path(body.locals[RETURN as usize].ty) == OPTION
+            && *self.world.ty(self.world.place_ty(body, answer)) == TyKind::Bool
             && [tested, given]
                 .map(|it| self.given(it))
                 .iter()

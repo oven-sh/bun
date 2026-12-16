@@ -1,6 +1,6 @@
 // edition:2024
 // An `unwrap` of what a test further up has established.
-#![allow(mordant_state, mordant_enums, mordant_duplication, mordant_errors)]
+#![allow(mordant_state, mordant_enums, mordant_duplication, mordant_errors, never_set)]
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;

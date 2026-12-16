@@ -602,7 +602,8 @@ impl Pass for NullMeansAbsent<'_> {
         starts.retain(|&it, _| has_number_beside(world, it));
         nulls.retain(|it, _| !starts.contains_key(it));
         unchecked.retain(|it| !starts.contains_key(&it.0));
-        spread(&mut tests, &unchecked, "handed to code that tests it here");
+        let always = Vec::from_iter(unchecked.iter().copied().filter(|it| always_runs(it.2)));
+        spread(&mut tests, &always, "handed to code that tests it here");
         let forth = Vec::from_iter(unchecked.iter().map(|&(to, from, at)| (from, to, at)));
         spread(
             &mut nulls,

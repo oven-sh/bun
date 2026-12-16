@@ -3,6 +3,23 @@ import { expect } from "bun:test";
 import { isWindows } from "harness";
 import { devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
 
+devTest("a bytes import has only a default export", {
+  framework: minimalFramework,
+  files: {
+    "a.bin": "abc",
+    "table.cjs": `module.exports = new Uint8Array(1); module.exports.named = "named";`,
+    "routes/index.ts": `
+      import * as ns from '../a.bin' with { type: "bytes" };
+      import { named } from '../table.cjs';
+      export default function(req, meta) {
+        return new Response(Object.keys(ns) + " " + ns.default[0] + " " + named);
+      }
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("default 97 named");
+  },
+});
 const liveBindingTest = devTest("live bindings with `var`", {
   framework: minimalFramework,
   files: {

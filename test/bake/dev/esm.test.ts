@@ -156,6 +156,19 @@ devTest("an export named __proto__", {
     await dev.fetch("/").equals("Value: 1");
   },
 });
+devTest("a live export named __proto__", {
+  framework: minimalFramework,
+  files: {
+    "module.ts": `let x = 1; x++; export { x as __proto__ };`,
+    "routes/index.ts": `
+      import { __proto__ as value } from '../module';
+      export default () => new Response('Value: ' + value);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("Value: 2");
+  },
+});
 devTest("export { x as y }", {
   framework: minimalFramework,
   files: {

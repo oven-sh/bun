@@ -618,7 +618,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         let star_props = core::mem::take(&mut self.export_star_props);
         let mut props = core::mem::take(&mut self.export_props);
         for prop in &mut props {
-            if let Some(key) = &prop.key {
+            if let (G::PropertyKind::Normal, Some(key)) = (prop.kind, &prop.key) {
                 prop.flags |= E::own_key_property_flags(key);
             }
         }

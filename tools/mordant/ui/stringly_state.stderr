@@ -72,10 +72,10 @@ LL |     let mut color = "green";
    |         ^^^^^^^^^
    |
 note: tested here
-  --> $DIR/stringly_state.rs:100:8
+  --> $DIR/stringly_state.rs:102:15
    |
-LL |     if color == "red" {
-   |        ^^^^^^^^^^^^^^
+LL |     } else if color == "yellow" {
+   |               ^^^^^^^^^^^^^^^^^
    = help: make it an enum
 
 warning: `level` is only ever one of "hi", "lo"
@@ -169,5 +169,57 @@ LL |     same(name, b"check")
    |     ^^^^^^^^^^^^^^^^^^^^
    = help: make it an enum
 
-warning: 13 warnings emitted
+warning: `tag` is only ever one of "a", "b", "c"
+  --> $DIR/stringly_state.rs:411:5
+   |
+LL |     tag: &'static str,
+   |     ^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:423:5
+   |
+LL |     inner(true).tag == "a" || tagged("c").0.tag == "a"
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `tag` is only ever one of "a", "b"
+  --> $DIR/stringly_state.rs:416:9
+   |
+LL |     let tag = if is_first { "a" } else { "b" };
+   |         ^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:423:5
+   |
+LL |     inner(true).tag == "a" || tagged("c").0.tag == "a"
+   |     ^^^^^^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `OWN` is only ever one of "a", "b"
+  --> $DIR/stringly_state.rs:451:8
+   |
+LL | static OWN: Racy<&str> = Racy::new("a");
+   |        ^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:455:28
+   |
+LL |     SHARED.get() == "a" || OWN.get() == "a"
+   |                            ^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `mode` is only ever one of "a", "b"
+  --> $DIR/stringly_state.rs:462:9
+   |
+LL |     let mode = if is_fixed { FIXED } else { "b" };
+   |         ^^^^
+   |
+note: tested here
+  --> $DIR/stringly_state.rs:463:5
+   |
+LL |     mode == "a"
+   |     ^^^^^^^^^^^
+   = help: make it an enum
+
+warning: 17 warnings emitted
 

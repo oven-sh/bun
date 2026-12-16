@@ -264,7 +264,7 @@ fn largest_part(
     let after = |block| body.block(block).term.successors();
     let starts = |&(block, _): &(Block, &BlockData)| {
         let before = &before[block as usize];
-        !in_loop[block as usize] && (before.len() != 1 || !is_plain[before[0] as usize])
+        !in_loop[block as usize] && !matches!(before[..], [only] if is_plain[only as usize])
     };
     let mut found = FastSet::<Block>::default();
     let parts = plain.filter(starts).filter_map(|(start, data)| {

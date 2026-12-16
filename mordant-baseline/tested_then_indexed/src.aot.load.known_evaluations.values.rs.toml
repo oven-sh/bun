@@ -1,0 +1,2 @@
+[bun_aot]
+"tested_then_indexed:src/aot/load/known_evaluations/values.rs" = 1

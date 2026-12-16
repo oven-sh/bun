@@ -278,3 +278,101 @@ fn main() {
     let _ = (<Plain as Generic>::put(1), <Plain as Generic>::put(2), put_any::<Plain>(n));
     let _ = (by_build(n), quiet(n), lent(n), overlaid(n));
 }
+
+// Flagged: tested by the exchange.
+static ENABLED: AtomicU8 = AtomicU8::new(0);
+fn enable() -> bool {
+    ENABLED.store(2, Ordering::Relaxed);
+    matches!(ENABLED.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed), Ok(_))
+}
+
+// Flagged, with the values that the cast makes.
+struct Letter(char);
+fn letters(n: u8) -> bool {
+    let byte = if n > 1 { b'a' } else { b'b' };
+    [Letter(byte as char), Letter('a'), Letter('c')].iter().any(|it| it.0 == 'a')
+}
+
+// Fine: one value.
+struct Cast {
+    by_cast: char,
+    by_from: char,
+    by_default: char,
+    by_sign: u8,
+}
+fn cast(byte: u8, signed: i32) -> bool {
+    let (by_cast, by_from, by_sign) = (byte as char, char::from(byte), signed as u8);
+    let all = [
+        Cast { by_cast, by_from, by_default: Default::default(), by_sign },
+        Cast { by_cast: 'a', by_from: 'a', by_default: '\0', by_sign: 255 },
+    ];
+    all.iter().any(|it| it.by_cast == 'a' || it.by_from == 'a' || it.by_default == 'a' || it.by_sign == 1)
+}
+
+// Fine: the cell has another holder.
+fn toggle(flag: &Cell<u8>) {
+    if flag.get() == 1 { flag.set(2) } else { flag.set(1) }
+}
+struct Toggle<'a>(&'a Cell<u8>);
+fn toggle_field(it: &Toggle<'_>) {
+    if it.0.get() == 1 { it.0.set(2) } else { it.0.set(1) }
+}
+fn toggle_capture() {
+    let flag = Cell::new(input());
+    let toggle = || {
+        let now = flag.get();
+        if now == 1 { flag.set(2) } else { flag.set(1) }
+    };
+    toggle();
+}
+
+// Fine: something else lays the type out.
+#[repr(u8)]
+enum Message {
+    Tag(u8),
+    Empty,
+}
+extern "C" {
+    fn fill(it: *mut Message);
+}
+fn filled(n: u8) -> bool {
+    let mut it = if n > 1 { Message::Tag(0) } else { Message::Tag(1) };
+    unsafe { fill(&mut it) };
+    matches!(it, Message::Tag(0))
+}
+
+// Flagged: only this code sees the layout.
+#[repr(u8)]
+enum Numbered {
+    Tag(u8) = 1,
+    Empty = 2,
+}
+fn numbered(n: u8) -> bool {
+    let it = if n > 1 { Numbered::Tag(0) } else { Numbered::Tag(1) };
+    matches!(it, Numbered::Tag(0))
+}
+
+// Flagged: a swap of two cells that hold constants, and an item that has a value for each type.
+fn swapped() -> bool {
+    let (a, b) = (Cell::new(1), Cell::new(2));
+    a.swap(&b);
+    b.get() == 1
+}
+trait Coded {
+    const CODE: u8;
+}
+impl Coded for u8 {
+    const CODE: u8 = 1;
+}
+impl Coded for u16 {
+    const CODE: u8 = 2;
+}
+fn coded(n: u8) -> bool {
+    let code = if n > 1 { u8::CODE } else { u16::CODE };
+    code == 1
+}
+
+fn more() {
+    let flag = Cell::new(input());
+    let _ = (toggle(&flag), toggle_field(&Toggle(&flag)), cast(b'a', -1));
+}

@@ -1443,6 +1443,22 @@ describe("bundler", () => {
     });
   });
 
+  itBundled("tsconfig/PathsWithExternalPackagesDefaultImport", {
+    files: {
+      "/entry.ts": `import "@/a"`,
+      "/src/a.ts": `import dual from "dual"; console.log(dual())`,
+      "/package.json": `{ "type": "module" }`,
+      "/tsconfig.json": `{ "compilerOptions": { "paths": { "@/*": ["./src/*"] } } }`,
+      "/node_modules/dual/package.json": `{ "exports": { "import": "./index.mjs", "require": "./index.cjs" } }`,
+      "/node_modules/dual/index.cjs": `exports.__esModule = true; exports.default = () => "ok"`,
+    },
+    packages: "external",
+    target: "node",
+    format: "cjs",
+    outfile: "/out.cjs",
+    run: { stdout: "ok" },
+  });
+
   describe.concurrent("tsconfig/InsideNodeModules", () => {
     const importer = `console.log(require("dep"), require("local"));`;
     const installed = {

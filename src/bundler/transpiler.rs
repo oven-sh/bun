@@ -874,6 +874,7 @@ pub(crate) fn resolver_bundle_options_subset(
 
     ropts::BundleOptions {
         target: src.target,
+        output_format: src.output_format,
         packages: match src.packages {
             options::PackagesOption::External => ropts::Packages::External,
             options::PackagesOption::Bundle => ropts::Packages::Bundle,

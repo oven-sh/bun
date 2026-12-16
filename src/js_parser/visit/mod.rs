@@ -645,6 +645,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         None
     }
 
+    fn put_default_value(&mut self, binding: Binding, default: Expr) {
+        if let BData::BIdentifier(id) = binding.data
+            && self.options.features.inlining
+            && default.can_be_const_value()
+        {
+            self.put_const_value(id.r#ref, default);
+        }
+    }
+
     pub(crate) fn visit_binding_and_expr_for_macro(&mut self, binding: Binding, expr: Expr) {
         match binding.data {
             BData::BObject(bound_object) => {
@@ -666,6 +675,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                                 property.value,
                                                 query.expr,
                                             );
+                                        }
+                                        ExprData::EUndefined(_)
+                                            if let Some(default) = property.default_value =>
+                                        {
+                                            self.put_default_value(property.value, default);
                                         }
                                         _ => {
                                             if self.options.features.inlining {
@@ -704,7 +718,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 *child_expr = self.new_expr(E::Missing {}, expr.loc);
                                 continue;
                             }
-                            self.visit_binding_and_expr_for_macro(item.binding, *child_expr);
+                            match (child_expr.data, item.default_value) {
+                                (ExprData::EUndefined(_), Some(default)) => {
+                                    self.put_default_value(item.binding, default)
+                                }
+                                _ => {
+                                    self.visit_binding_and_expr_for_macro(item.binding, *child_expr)
+                                }
+                            }
                         }
                     }
                 }

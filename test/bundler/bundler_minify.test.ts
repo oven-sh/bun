@@ -2977,6 +2977,21 @@ describe("bundler", () => {
     run: { stdout: "./dep.cjs 1" },
   });
 
+  itMinified("minify/DefaultValueOfDestructuredMacroResult", {
+    files: {
+      "/entry.js": `import { a, b } from "./lib.js"; console.log(a, b);`,
+      "/lib.js": /* js */ `
+        import { echo } from "./macro.js" with { type: "macro" };
+        export const { a = 1 } = echo({ a: undefined }), [b = 2] = echo([undefined]);
+        const { c = Date.name, off = false } = echo({ c: undefined, off: undefined });
+        if (off) require("missing");
+        console.log(echo(a), echo(b), c);
+      `,
+      "/macro.js": `export const echo = a => a;`,
+    },
+    run: { stdout: "1 2 Date\n1 2" },
+  });
+
   itMinified("minify/UnusedAssignmentToMacroResult", {
     files: {
       "/entry.js": /* js */ `

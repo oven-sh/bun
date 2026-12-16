@@ -161,17 +161,10 @@ impl<'a> Transpiler<'a> {
         unsafe { &*self.env }
     }
 
-    /// Reborrow the `DotEnv::Loader`. Returned lifetime is decoupled from
-    /// `&self` so call sites in `configure_defines` / `run_env_loader` can
-    /// hold it across disjoint `&mut self.options` / `&mut self.resolver`
-    /// borrows.
+    /// Takes `&mut self` so that `resolver` cannot read the loader while the result is live.
     #[inline]
-    pub fn env_mut(&self) -> &'a mut dot_env::Loader {
-        // SAFETY: `self.env` is non-null after `init` — set to either the
-        // caller-provided loader or the `dot_env::instance()` singleton, both of
-        // which live for at least `'a`. No other live `&mut Loader` exists at
-        // any call site (single-threaded; `resolver.env_loader` aliases as a
-        // raw `NonNull`, never as a held `&mut`).
+    pub fn env_mut(&mut self) -> &mut dot_env::Loader {
+        // SAFETY: valid as in `env`. Unchecked invariant: nothing else accesses the loader while the result is live.
         unsafe { &mut *self.env }
     }
 
@@ -216,9 +209,8 @@ impl<'a> Transpiler<'a> {
     /// The defines of [`Self::for_worker`] point into the arena of the transpiler that has loaded them.
     pub fn load_own_defines(&mut self) -> crate::Result<()> {
         self.options.defines_loaded = false;
-        let env = self.env_mut();
         self.options
-            .load_defines(self.resolver.log, self.arena, Some(env))
+            .load_defines(self.resolver.log, self.arena, self.env())
     }
 
     /// Returns the resolver's auto-install package-manager handle. Errs when
@@ -391,7 +383,7 @@ impl<'a> Transpiler<'a> {
 
         self.run_env_loader(self.options.env.disable_default_env_files)?;
 
-        let env_loader = self.env_mut();
+        let env_loader = self.env();
         let mut mode = match env_loader.is_production() {
             true => options::ForceNodeEnv::Production,
             false => options::ForceNodeEnv::Unspecified,
@@ -425,7 +417,7 @@ impl<'a> Transpiler<'a> {
         // reads `&self.env` internally so the disjoint borrow is resolved
         // inside the `&mut self` scope without `unsafe`.
         self.options
-            .load_defines(self.resolver.log, self.arena, Some(env_loader))?;
+            .load_defines(self.resolver.log, self.arena, env_loader)?;
 
         if had_explicit_node_env {
             if let Some(node_env) = self.options.define.dots.get(b"NODE_ENV".as_slice()) {
@@ -549,9 +541,6 @@ impl<'a> Transpiler<'a> {
     /// `options.env.behavior`.
     pub fn run_env_loader(&mut self, skip_default_env: bool) -> crate::Result<()> {
         use bun_options_types::schema::api::DotEnvBehavior;
-        // Derived once up front; no other live `&mut` to this `Loader` exists
-        // for the duration of this call.
-        let env: &mut dot_env::Loader = self.env_mut();
 
         match self.options.env.behavior {
             DotEnvBehavior::prefix
@@ -562,8 +551,8 @@ impl<'a> Transpiler<'a> {
                 // that inherited environment variables are always available
                 // even when a parent directory is not readable.
                 let was_production = self.options.production;
-                env.load_process();
-                let has_production_env = env.is_production();
+                self.env_mut().load_process();
+                let has_production_env = self.env().is_production();
                 if !was_production && has_production_env {
                     self.options.set_production(true);
                     // The resolver's FORWARD_DECL `BundleOptions` now exposes
@@ -609,18 +598,19 @@ impl<'a> Transpiler<'a> {
                 // `--env-file` list is bounded (CLI args), not hot-path.
                 let env_files: Vec<&[u8]> = self.options.env.files.iter().map(|f| &**f).collect();
 
-                let suffix = if self.options.is_test() || env.is_test() {
+                let suffix = if self.options.is_test() || self.env().is_test() {
                     dot_env::DotEnvFileSuffix::Test
                 } else if self.options.production {
                     dot_env::DotEnvFileSuffix::Production
                 } else {
                     dot_env::DotEnvFileSuffix::Development
                 };
-                env.load(&dir, &env_files, suffix, skip_default_env)?;
+                // SAFETY: as in `env_mut`, which cannot be called while `env_files` borrows `self.options`.
+                unsafe { &mut *self.env }.load(&dir, &env_files, suffix, skip_default_env)?;
             }
             DotEnvBehavior::disable => {
-                env.load_process();
-                if env.is_production() {
+                self.env_mut().load_process();
+                if self.env().is_production() {
                     self.options.set_production(true);
                     // See note in the `.prefix` arm.
                     self.resolver.opts.set_production(true);
@@ -629,7 +619,7 @@ impl<'a> Transpiler<'a> {
             DotEnvBehavior::_none => {}
         }
 
-        if env.get(b"BUN_DISABLE_TRANSPILER").unwrap_or(b"0") == b"1" {
+        if self.env().get(b"BUN_DISABLE_TRANSPILER").unwrap_or(b"0") == b"1" {
             self.options.disable_transpilation = true;
         }
         Ok(())

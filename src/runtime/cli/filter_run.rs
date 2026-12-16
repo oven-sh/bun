@@ -308,11 +308,7 @@ struct State<'a> {
     /// The POSIX shell that the scripts run under. `None` on Windows (see `ScriptArgv`).
     shell_bin: Option<&'static ZStr>,
     aborted: bool,
-    // Raw `*mut` — process-lifetime singleton owned
-    // by Transpiler; ProcessHandle::start mutates `env.map` (PATH swap) so a
-    // shared borrow won't do, and `&'a mut` would conflict with the Transpiler's
-    // own raw-ptr field. Reborrow `&mut *env` at use sites.
-    env: *mut bun_dotenv::Loader,
+    env: &'a mut bun_dotenv::Loader,
 }
 
 struct ElideResult<'b> {
@@ -327,9 +323,7 @@ impl<'a> State<'a> {
 
     fn start(&mut self, index: usize) {
         self.remaining_scripts += 1;
-        // SAFETY: the process-lifetime DotEnv loader; nothing else reaches it during `start`.
-        let env = unsafe { &mut *self.env };
-        if let Err(err) = self.handles[index].start(self.shell_bin, env) {
+        if let Err(err) = self.handles[index].start(self.shell_bin, self.env) {
             if self.shared.view.needs_redraw() {
                 let _ = self.redraw(false);
             }
@@ -952,7 +946,7 @@ pub(crate) fn run_scripts_with_filter(
         last_lines_written: 0,
         shell_bin,
         aborted: false,
-        env: this_transpiler.env,
+        env: this_transpiler.env_mut(),
     };
     for (i, script) in scripts.iter().enumerate() {
         map.entry_ref(&script.package_name).or_default().push(i);

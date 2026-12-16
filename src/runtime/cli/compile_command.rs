@@ -85,8 +85,7 @@ pub(crate) struct ExecutableSettings<'r> {
     pub(crate) target: &'r CompileTarget,
     pub(crate) executable_path: Option<&'r [u8]>,
     pub(crate) root_dir: Fd,
-    /// Aliases `Transpiler::env`, which is read while the build runs. Dereference it for each use.
-    pub(crate) env: *mut bun_dotenv::Loader,
+    pub(crate) env: &'r bun_dotenv::Loader,
     pub(crate) windows: &'r WindowsOptions,
     pub(crate) exec_argv: &'r [u8],
     pub(crate) flags: Flags,

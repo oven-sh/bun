@@ -306,8 +306,7 @@ fn get_temporary_directory_run(
 fn ensure_cache_directory(this: &mut PackageManager) -> sys::Maybe<&'static CacheDirectory> {
     if this.options.enable.contains(Enable::CACHE) {
         let configured = this.options.cache_directory;
-        if let Ok(CacheDir { path, .. }) =
-            fetch_cache_directory_path(this.env_mut(), Some(configured))
+        if let Ok(CacheDir { path, .. }) = fetch_cache_directory_path(this.env(), Some(configured))
             && let Ok(handle) = Dir::cwd().make_open_path(&path, Default::default())
         {
             let path = ZBox::from_vec(path);
@@ -336,7 +335,7 @@ pub fn node_can_import_from(dir: &[u8]) -> bool {
 
 /// An empty variable counts as unset, because it would resolve to the project directory.
 pub fn fetch_cache_directory_path(
-    env: &mut DotEnvLoader,
+    env: &DotEnvLoader,
     configured: Option<&[u8]>,
 ) -> sys::Maybe<CacheDir> {
     const CWD_FALLBACK: &[u8] = b"node_modules/.bun-cache";

@@ -246,7 +246,7 @@ impl PmVersionCommand {
 
         let silent = pm.options.log_level == LogLevel::Silent;
 
-        let mut run_script = |name: &[u8]| -> Result<(), crate::Error> {
+        let mut run_script = |name: &[u8], pm: &mut PackageManager| -> Result<(), crate::Error> {
             let script = scripts_obj.and_then(|scripts| scripts.get(name));
             let Some(script_command) = script.and_then(|script| script.as_string(&json_bump))
             else {
@@ -312,7 +312,7 @@ impl PmVersionCommand {
             }
         }
 
-        run_script(b"preversion")?;
+        run_script(b"preversion", pm)?;
 
         root_object.put_string(&json_bump, b"version", &new_version_str);
 
@@ -346,13 +346,13 @@ impl PmVersionCommand {
         pm.env_mut()
             .map
             .put(b"npm_package_version", &new_version_str);
-        run_script(b"version")?;
+        run_script(b"version", pm)?;
 
         if pm.options.git_tag_version {
             Self::git_commit_and_tag(&new_version_str, pm.options.message, &package_json_dir);
         }
 
-        run_script(b"postversion")?;
+        run_script(b"postversion", pm)?;
 
         Output::print(format_args!("v{}\n", BStr::new(&new_version_str)));
         Output::flush();

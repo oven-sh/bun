@@ -2026,13 +2026,14 @@ fn run_lifecycle_script(
     name: &[u8],
     abs_workspace_path: &[u8],
 ) -> Result<(), PackError> {
+    let silent = ctx.manager.options.log_level == LogLevel::Silent;
     match RunCommand::run_lifecycle_script_foreground(
         ctx.command_ctx,
         script,
         name,
         abs_workspace_path,
         ctx.manager.env_mut(),
-        ctx.manager.options.log_level == LogLevel::Silent,
+        silent,
     ) {
         Ok(()) => Ok(()),
         Err(crate::Error::MissingShell) => {

@@ -357,7 +357,7 @@ impl Options {
         name: &[u8],
         current: &Npm::registry::Scope,
         url: &[u8],
-        env: Option<&mut DotEnvLoader>,
+        env: Option<&DotEnvLoader>,
     ) -> crate::Result<Npm::registry::Scope> {
         let registry = Api::NpmRegistry::from_url(url);
         let has_userinfo = registry.has_credentials();
@@ -686,7 +686,7 @@ impl Options {
     pub(crate) fn load(
         &mut self,
         log: &bun_ast::Log,
-        env: &mut DotEnvLoader,
+        env: &DotEnvLoader,
         cli: &CommandLineArguments,
         bun_install_ref: Option<&Api::BunInstall>,
         // The `.npmrc` for runtime auto-install. Only the registries and their credentials are read
@@ -723,7 +723,7 @@ impl Options {
         if base.url.is_empty() {
             base.url = Npm::registry::DEFAULT_URL.as_bytes().into();
         }
-        self.scope = Npm::registry::Scope::from_api(b"", base, Some(&mut *env))?;
+        self.scope = Npm::registry::Scope::from_api(b"", base, Some(env))?;
         // `did_override_default_scope` is set at the end of this fn;
         // on the OOM error path the field is irrelevant (process aborts).
 
@@ -748,7 +748,7 @@ impl Options {
                     }
                     self.registries.put(
                         Npm::registry::Scope::hash(name),
-                        Npm::registry::Scope::from_api(name, registry.clone(), Some(&mut *env))?,
+                        Npm::registry::Scope::from_api(name, registry.clone(), Some(env))?,
                     );
                 }
             }
@@ -937,9 +937,8 @@ impl Options {
                     // layer.
                     let registry_ = bun_core::strings::trim(registry_, b" \t\r\n");
                     if !registry_.is_empty() {
-                        let url: Box<[u8]> = registry_.into();
                         self.scope =
-                            self.scope_for_registry_url(b"", &self.scope, &url, Some(&mut *env))?;
+                            self.scope_for_registry_url(b"", &self.scope, registry_, Some(env))?;
                         break;
                     }
                 }
@@ -947,8 +946,7 @@ impl Options {
         }
 
         if !cli.registry.is_empty() {
-            self.scope =
-                self.scope_for_registry_url(b"", &self.scope, cli.registry, Some(&mut *env))?;
+            self.scope = self.scope_for_registry_url(b"", &self.scope, cli.registry, Some(env))?;
             self.registry_from_command_line = true;
         }
 
@@ -965,7 +963,7 @@ impl Options {
             };
             self.registries.put(
                 Npm::registry::Scope::hash(name),
-                Npm::registry::Scope::from_api(name, registry, Some(&mut *env))?,
+                Npm::registry::Scope::from_api(name, registry, Some(env))?,
             );
         }
 

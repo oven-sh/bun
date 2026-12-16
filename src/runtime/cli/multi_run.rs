@@ -290,7 +290,7 @@ struct State<'a> {
     aborted: bool,
     no_exit_on_error: bool,
     sequential: bool,
-    env: *mut DotEnvLoader,
+    env: &'a mut DotEnvLoader,
 }
 
 impl<'a> State<'a> {
@@ -300,9 +300,7 @@ impl<'a> State<'a> {
 
     fn start(&mut self, index: usize) {
         self.remaining_scripts += 1;
-        // SAFETY: the process-lifetime DotEnv loader; nothing else reaches it during `start`.
-        let env = unsafe { &mut *self.env };
-        if let Err(err) = self.handles[index].start(self.shell_bin, env) {
+        if let Err(err) = self.handles[index].start(self.shell_bin, self.env) {
             bun_core::pretty_errorln!(
                 "<r><red>error<r>: Failed to start <b>{}<r>: {}",
                 bstr::BStr::new(&self.handles[index].config.label),
@@ -951,7 +949,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         aborted: false,
         no_exit_on_error: ctx.no_exit_on_error,
         sequential: ctx.sequential,
-        env: this_transpiler.env,
+        env: this_transpiler.env_mut(),
     };
 
     state.start(0);

@@ -154,7 +154,7 @@ impl UpgradeCommand {
     const DEFAULT_GITHUB_HEADERS: &'static [u8] = b"Acceptapplication/vnd.github.v3+json";
 
     pub(crate) fn get_latest_version<const SILENT: bool>(
-        env_loader: &mut DotEnv::Loader,
+        env_loader: &DotEnv::Loader,
         refresher: &mut Progress::Progress,
         use_profile: bool,
     ) -> crate::Result<Option<Version>> {
@@ -523,7 +523,7 @@ impl UpgradeCommand {
             refresher.start(b"Fetching version tags", 0);
 
             let Some(version) =
-                Self::get_latest_version::<false>(&mut env_loader, refresher, use_profile)?
+                Self::get_latest_version::<false>(&env_loader, refresher, use_profile)?
             else {
                 return Ok(0);
             };

@@ -563,8 +563,7 @@ impl BuildCommand {
             .clone_from(&ctx.bundler_options.env_prefix);
 
         if ctx.bundler_options.production {
-            // SAFETY: `env` is a process-lifetime singleton set in `Transpiler::init`.
-            unsafe { (*this_transpiler.env).map.put(b"NODE_ENV", b"production") };
+            (this_transpiler.env_mut().map).put(b"NODE_ENV", b"production");
         }
 
         this_transpiler.configure_defines()?;
@@ -578,8 +577,7 @@ impl BuildCommand {
         {
             match bun_standalone_module_graph::StandaloneModuleGraph::target_builtins(
                 &ctx.bundler_options.compile_target,
-                // SAFETY: `env` is a process-lifetime singleton.
-                unsafe { &mut *this_transpiler.env },
+                this_transpiler.env(),
                 ctx.bundler_options.compile_executable_path.as_deref(),
             ) {
                 Ok(Some(section)) => options::CompileTargetBuiltins::Target(section),
@@ -1014,11 +1012,12 @@ impl BuildCommand {
                     }
                     flags
                 };
+                // SAFETY: `env_ptr` is the process-lifetime singleton, and the build has ended.
+                let env = unsafe { &*env_ptr };
                 let trim_plan = match plan_bundle_trimming(
                     compile_target,
                     output_files,
-                    // SAFETY: `env` is a process-lifetime singleton.
-                    unsafe { &mut *env_ptr },
+                    env,
                     ctx.bundler_options.compile_executable_path.as_deref(),
                     ctx.bundler_options
                         .compile_exec_argv
@@ -1047,8 +1046,7 @@ impl BuildCommand {
                     root_dir.fd,
                     &opt_public_path,
                     outfile,
-                    // SAFETY: `env` is a process-lifetime singleton.
-                    unsafe { &mut *env_ptr },
+                    env,
                     opt_output_format,
                     &ctx.bundler_options.windows,
                     ctx.bundler_options
@@ -1585,7 +1583,7 @@ pub(crate) fn collect_compile_assets(
 pub(crate) fn plan_bundle_trimming(
     target: &bun_options_types::compile_target::CompileTarget,
     output_files: &[options::OutputFile],
-    env: &mut bun_dotenv::Loader,
+    env: &bun_dotenv::Loader,
     executable_path: Option<&[u8]>,
     exec_argv: &[u8],
     flags: bun_standalone_module_graph::StandaloneModuleGraph::Flags,

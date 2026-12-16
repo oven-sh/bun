@@ -521,8 +521,7 @@ fn finish(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) -> Result<(),
         .clone_from(&ctx.bundler_options.env_prefix);
 
     if ctx.bundler_options.production {
-        // SAFETY: `env` is a process-lifetime singleton set in `Transpiler::init`.
-        unsafe { (*this_transpiler.env).map.put(b"NODE_ENV", b"production") };
+        (this_transpiler.env_mut().map).put(b"NODE_ENV", b"production");
     }
 
     this_transpiler.configure_defines()?;
@@ -577,7 +576,7 @@ fn finish(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) -> Result<(),
     Ok(())
 }
 
-pub(super) fn request_from_context<'r, 'a>(
+pub(super) fn request_from_context<'r, 'a: 'r>(
     ctx: &'r mut ContextData,
     configuration: Configuration<'a>,
     event_loop: &'a AnyEventLoop,
@@ -593,7 +592,7 @@ pub(super) fn request_from_context<'r, 'a>(
         entry_points.map(|path| -> &'static [u8] { arena.alloc_slice_copy(&path[..]) }),
     );
     let embeds_source_maps = transpiler.options.source_map != options::SourceMapOption::None;
-    let env = transpiler.env;
+    let env = transpiler.env();
 
     CompileRequest {
         origin,

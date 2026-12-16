@@ -690,7 +690,7 @@ impl BunxCommand {
     /// checked. `configured` is the result of `user_cache_directory`.
     #[cfg(unix)]
     fn cache_dir(
-        env: &mut bun_dotenv::Loader,
+        env: &bun_dotenv::Loader,
         configured: Option<&[u8]>,
         package_fmt: &[u8],
         create: bool,
@@ -741,7 +741,7 @@ impl BunxCommand {
     /// `GetTempPath` is per user.
     #[cfg(windows)]
     fn cache_dir(
-        _env: &mut bun_dotenv::Loader,
+        _env: &bun_dotenv::Loader,
         _configured: Option<&[u8]>,
         package_fmt: &[u8],
         _create: bool,
@@ -1055,7 +1055,7 @@ impl BunxCommand {
                     bin.as_bytes(),
                     &bin,
                     top_level_dir,
-                    env_loader,
+                    this_transpiler.env(),
                     passthrough,
                     None,
                 )?;
@@ -1104,7 +1104,7 @@ impl BunxCommand {
                         bin.as_bytes(),
                         &bin,
                         top_level_dir,
-                        env_loader,
+                        this_transpiler.env(),
                         passthrough,
                         None,
                     )?;
@@ -1130,7 +1130,10 @@ impl BunxCommand {
         }
 
         let configured_cache = if cfg!(unix) {
-            bun_install::package_manager_real::user_cache_directory(env_loader, top_level_dir)
+            bun_install::package_manager_real::user_cache_directory(
+                this_transpiler.env(),
+                top_level_dir,
+            )
         } else {
             None
         };
@@ -1140,7 +1143,7 @@ impl BunxCommand {
         // `bunx hello` picks up new versions of hello.
         if look_for_existing_bin
             && let Some(bunx_cache_dir) =
-                Self::cache_dir(env_loader, configured_cache, &package_fmt, false)
+                Self::cache_dir(this_transpiler.env(), configured_cache, &package_fmt, false)
         {
             let tree = Self::tree_state(&bunx_cache_dir);
             let is_fresh = tree == Tree::Fresh;
@@ -1163,13 +1166,13 @@ impl BunxCommand {
                         BStr::new(&update_request.name),
                     );
                 }
-                Self::prepend_to_path(env_loader, &bunx_cache_dir, &path);
+                Self::prepend_to_path(this_transpiler.env_mut(), &bunx_cache_dir, &path);
                 Run::run_binary(
                     ctx,
                     bin.as_bytes(),
                     &bin,
                     top_level_dir,
-                    env_loader,
+                    this_transpiler.env(),
                     passthrough,
                     None,
                 )?;
@@ -1186,7 +1189,7 @@ impl BunxCommand {
 
         // The install cache comes first again, regardless of which root the lookups above found.
         let Some(bunx_cache_dir) =
-            Self::cache_dir(env_loader, configured_cache, &package_fmt, true)
+            Self::cache_dir(this_transpiler.env(), configured_cache, &package_fmt, true)
         else {
             Output::err_generic(
                 bun_core::pretty_str!(
@@ -1198,7 +1201,7 @@ impl BunxCommand {
             Global::exit(1);
         };
         let bunx_cache_dir: &[u8] = &bunx_cache_dir;
-        Self::prepend_to_path(env_loader, bunx_cache_dir, &path);
+        Self::prepend_to_path(this_transpiler.env_mut(), bunx_cache_dir, &path);
         let bunx_install_dir = Fd::cwd().make_open_path(bunx_cache_dir)?;
 
         // Held during the install and the bin lookups, until exec. If the lock can't be taken,
@@ -1231,7 +1234,7 @@ impl BunxCommand {
                 bin.as_bytes(),
                 bin,
                 top_level_dir,
-                env_loader,
+                this_transpiler.env(),
                 passthrough,
                 None,
             )?;
@@ -1321,6 +1324,7 @@ impl BunxCommand {
             "installing package: {}",
             bun_core::fmt::fmt_slice(&args, " "),
         );
+        let env_loader = this_transpiler.env_mut();
         env_loader
             .map
             .put(b"BUN_INTERNAL_BUNX_INSTALL", bunx_cache_dir);
@@ -1432,7 +1436,7 @@ impl BunxCommand {
                 bin.as_bytes(),
                 &bin,
                 top_level_dir,
-                env_loader,
+                this_transpiler.env(),
                 passthrough,
                 None,
             )?;

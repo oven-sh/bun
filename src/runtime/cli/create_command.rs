@@ -1392,7 +1392,7 @@ impl Example {
     pub(crate) fn fetch_all_local_and_remote(
         ctx: &Command::Context,
         mut progress: Option<&mut Progress>,
-        env_loader: &mut DotEnv::Loader,
+        env_loader: &DotEnv::Loader,
         filesystem: &fs::FileSystem,
     ) -> crate::Result<Vec<Example>> {
         let mut examples = Example::fetch_all(ctx, env_loader, progress.as_deref_mut());
@@ -1439,7 +1439,7 @@ impl Example {
     }
 
     pub(crate) fn fetch_from_github(
-        env_loader: &mut DotEnv::Loader,
+        env_loader: &DotEnv::Loader,
         name: &[u8],
         refresher: &mut Progress,
     ) -> crate::Result<MutableString> {
@@ -1571,7 +1571,7 @@ impl Example {
 
     pub(crate) fn fetch(
         ctx: &Command::Context,
-        env_loader: &mut DotEnv::Loader,
+        env_loader: &DotEnv::Loader,
         name: &[u8],
         refresher: &mut Progress,
     ) -> crate::Result<MutableString> {
@@ -1706,7 +1706,7 @@ impl Example {
 
     pub(crate) fn fetch_all(
         ctx: &Command::Context,
-        env_loader: &mut DotEnv::Loader,
+        env_loader: &DotEnv::Loader,
         progress: Option<&mut Progress>,
     ) -> Vec<Example> {
         let url = URL::parse(Self::EXAMPLES_URL);
@@ -1834,12 +1834,8 @@ impl CreateListExamplesCommand {
         progress.start(b"Fetching manifest", 0);
         progress.refresh();
 
-        let examples = Example::fetch_all_local_and_remote(
-            ctx,
-            Some(&mut progress),
-            &mut env_loader,
-            filesystem,
-        )?;
+        let examples =
+            Example::fetch_all_local_and_remote(ctx, Some(&mut progress), &env_loader, filesystem)?;
         bun_core::prettyln!(
             "Welcome to bun! Create a new project by pasting any of the following:\n",
         );

@@ -2829,7 +2829,7 @@ pub use bun_options_types::compile_target::CompileTarget;
 /// two `download*` fns below in this crate.
 pub(crate) fn download_to_path(
     target: &CompileTarget,
-    env: &mut bun_dotenv::Loader,
+    env: &bun_dotenv::Loader,
     dest_z: &ZStr,
 ) -> crate::Result<()> {
     bun_http::http_thread::init(&Default::default());
@@ -2977,7 +2977,7 @@ pub(crate) fn download_to_path(
 /// host target, otherwise the cached download of that platform's bun at this version (fetched now if missing).
 pub fn target_executable(
     target: &CompileTarget,
-    env: &mut bun_dotenv::Loader,
+    env: &bun_dotenv::Loader,
     self_exe_path: Option<&[u8]>,
 ) -> Result<bun_core::ZBox, CompileError> {
     Ok(if let Some(path) = self_exe_path {
@@ -2999,7 +2999,7 @@ pub fn target_executable(
         let version_zstr = ZStr::from_slice_with_nul(&version_str[..]);
 
         let mut needs_download: bool = true;
-        let dest_z = match target.exe_path(version_zstr, env, &mut needs_download) {
+        let dest_z = match target.exe_path(version_zstr, &mut needs_download) {
             Ok(dest) => dest,
             Err(_) => {
                 return Err(CompileError::fmt(format_args!(
@@ -3047,7 +3047,7 @@ pub fn target_executable(
 /// can read; builtin bytecode is skipped then.
 pub fn target_builtins(
     target: &CompileTarget,
-    env: &mut bun_dotenv::Loader,
+    env: &bun_dotenv::Loader,
     self_exe_path: Option<&[u8]>,
 ) -> Result<Option<std::sync::Arc<[u8]>>, CompileError> {
     use bun_exe_format::builtins::{Builtins, BuiltinsError, find_section};
@@ -3141,7 +3141,7 @@ pub fn to_executable(
     root_dir: Fd,
     module_prefix: &[u8],
     outfile: &[u8],
-    env: &mut bun_dotenv::Loader,
+    env: &bun_dotenv::Loader,
     output_format: Format,
     windows_options: &WindowsOptions,
     compile_exec_argv: &[u8],

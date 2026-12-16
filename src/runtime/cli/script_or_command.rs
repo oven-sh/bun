@@ -592,7 +592,7 @@ pub(crate) fn with_package_script<R>(
     env: &mut bun_dotenv::Loader,
     name: &[u8],
     dir: &[u8],
-    with: impl FnOnce(&mut bun_dotenv::Loader) -> R,
+    with: impl FnOnce(&bun_dotenv::Loader) -> R,
 ) -> R {
     let key = b"BUN_INTERNAL_SCRIPTS_OF_COMMANDS";
     let before = env.get(key).map(<[u8]>::to_vec);

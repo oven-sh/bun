@@ -423,7 +423,7 @@ impl PackageManagerCommand {
                         .and_then(|install| install.cache_directory),
                 };
                 let configured = cli.cache_dir.or(user_cache_dir.as_deref());
-                let cache_dir = match fetch_cache_directory_path(&mut process_env, configured) {
+                let cache_dir = match fetch_cache_directory_path(&process_env, configured) {
                     Ok(cache_dir) => cache_dir,
                     Err(err) => Self::crash_getting_cache_directory(err),
                 };

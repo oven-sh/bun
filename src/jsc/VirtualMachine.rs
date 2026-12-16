@@ -3760,7 +3760,6 @@ impl VirtualMachine {
                 _ => L::None,
             };
         }
-        // SAFETY: `transpiler.env` is set during init and live for VM lifetime.
         if let Some(verbose_fetch) = self.env_loader().get(b"BUN_CONFIG_VERBOSE_FETCH") {
             if verbose_fetch == b"true" || verbose_fetch == b"1" {
                 self.default_verbose_fetch.set(Some(1));

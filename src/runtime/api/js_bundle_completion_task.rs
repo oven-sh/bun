@@ -418,7 +418,7 @@ impl JSBundleCompletionTask {
     /// Port of `JSBundleCompletionTask.doCompilation`.
     fn do_compilation(
         config: &JSBundlerConfig,
-        env: &mut bun_dotenv::Loader,
+        env: &bun_dotenv::Loader,
         log: &bun_ast::Log,
         output_files: &mut Vec<OutputFile>,
     ) -> CompileResult {
@@ -710,12 +710,8 @@ impl JSBundleCompletionTask {
         if let Ok(build) = &mut self.result
             && self.config.compile.is_some()
         {
-            let compile_result = Self::do_compilation(
-                &self.config,
-                &mut self.env,
-                &self.log,
-                &mut build.output_files,
-            );
+            let compile_result =
+                Self::do_compilation(&self.config, &self.env, &self.log, &mut build.output_files);
             // `defer compile_result.deinit()` — `CompileResult` is a Rust enum
             // with owned `Vec<u8>` payloads; drops at end of scope.
 
@@ -1081,7 +1077,7 @@ impl JSBundleCompletionTask {
             {
                 match bun_standalone_graph::StandaloneModuleGraph::target_builtins(
                     &compile.compile_target,
-                    transpiler.env_mut(),
+                    transpiler.env(),
                     Some(&compile.executable_path.list[..]).filter(|p| !p.is_empty()),
                 ) {
                     Ok(Some(section)) => options::CompileTargetBuiltins::Target(section),

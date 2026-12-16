@@ -581,8 +581,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         let arena: &'static bun_alloc::Arena = cli_arena();
         let this_transpiler = this_transpiler.insert(Transpiler::init(arena, ctx.log, args, env)?);
         this_transpiler.options.env.behavior = api::DotEnvBehavior::LoadAll;
-        let env_loader = this_transpiler.env_mut();
-        env_loader.quiet = true;
+        this_transpiler.env_mut().quiet = true;
         this_transpiler.options.env.prefix = Box::default();
 
         this_transpiler.resolver.care_about_bin_folder = true;
@@ -630,10 +629,6 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         this_transpiler.resolver.store_fd = false;
 
         if env_is_none {
-            // Re-derive — borrowck won't let `env_loader` straddle the
-            // `&mut this_transpiler.resolver` above. Scoped to this block so it
-            // does NOT straddle `run_env_loader` below (which itself derives
-            // `env_mut()`, popping any outstanding `&mut Loader` tag).
             let env_loader = this_transpiler.env_mut();
             env_loader.load_process();
 
@@ -648,10 +643,6 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             let _ = this_transpiler.run_env_loader(true);
         }
 
-        // Re-derive after `run_env_loader` — that call creates its own
-        // `env_mut()` borrow, which under Stacked Borrows invalidates any
-        // `&mut Loader` derived before it. Take a fresh borrow here for the
-        // remaining env-var seeding.
         let env_loader = this_transpiler.env_mut();
 
         // This and `npm_package_*` describe this run, over whatever an outer `bun run` exported.
@@ -1939,7 +1930,7 @@ impl RunCommand {
         executable: &[u8],
         executable_z: &ZStr,
         cwd: &[u8],
-        env: &mut DotEnv::Loader,
+        env: &DotEnv::Loader,
         passthrough: &[Box<[u8]>],
         original_script_for_bun_run: Option<&[u8]>,
     ) -> crate::Result<::core::convert::Infallible> {
@@ -1985,7 +1976,7 @@ impl RunCommand {
         executable: &[u8],
         executable_z: &ZStr,
         cwd: &[u8],
-        env: &mut DotEnv::Loader,
+        env: &DotEnv::Loader,
         passthrough: &[Box<[u8]>],
         original_script_for_bun_run: Option<&[u8]>,
     ) -> crate::Result<::core::convert::Infallible> {
@@ -2286,7 +2277,7 @@ impl RunCommand {
             root_dir_info.abs_path,
             force_using_bun,
         )?;
-        let env_loader: &mut DotEnv::Loader = this_transpiler.env_mut();
+        let env_loader = this_transpiler.env_mut();
         env_loader.map.put(b"npm_command", b"run-script");
 
         let root_dir = root_dir_info;
@@ -2515,7 +2506,7 @@ impl RunCommand {
                 bunx.extend_from_slice(b".bunx");
 
                 let passthrough: Vec<Box<[u8]>> = ctx.passthrough.clone();
-                BunXFastPath::try_launch(ctx, &bunx, env_loader, &passthrough);
+                BunXFastPath::try_launch(ctx, &bunx, this_transpiler.env(), &passthrough);
             }
         }
 
@@ -2526,6 +2517,7 @@ impl RunCommand {
         {
             let fs = bun_resolver::fs::FileSystem::get();
             let top_level_dir = fs.top_level_dir();
+            let env_loader = this_transpiler.env();
             let path = env_loader.get(b"PATH").unwrap_or(b"");
             let mut path_for_which = path;
             if cfg.invocation == Invocation::Bare {
@@ -3180,8 +3172,7 @@ impl RunCommand {
         };
         this_transpiler.options.env.behavior = api::DotEnvBehavior::LoadAll;
         this_transpiler.options.env.prefix = Box::default();
-        // SAFETY: `Transpiler::env` is a non-null process-lifetime `*mut Loader`.
-        unsafe { (*this_transpiler.env).quiet = true };
+        this_transpiler.env_mut().quiet = true;
 
         this_transpiler.resolver.care_about_bin_folder = true;
         this_transpiler.resolver.care_about_scripts = true;
@@ -3441,7 +3432,7 @@ impl BunXFastPath {
     pub(crate) fn try_launch(
         ctx: &mut ContextData,
         path_to_use: &[u16],
-        env: &mut DotEnv::Loader,
+        env: &DotEnv::Loader,
         passthrough: &[Box<[u8]>],
     ) {
         use bun_install::windows_shim::bun_shim_impl;

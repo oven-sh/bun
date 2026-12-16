@@ -515,7 +515,7 @@ pub struct PackageManager {
     // Set once in `init()`/`init_with_runtime()` to the process-singleton
     // `DotEnv.Loader` (leaked allocation; outlives the manager). `BackRef`
     // encapsulates the liveness invariant so `env()` is a safe accessor.
-    pub env: bun_ptr::BackRef<dot_env::Loader, bun_ptr::Mut>,
+    env: bun_ptr::BackRef<dot_env::Loader, bun_ptr::Mut>,
     /// Install thread only.
     pub progress: Progress,
     pub(crate) downloads_node: Option<ProgressNodeId>,
@@ -1145,7 +1145,7 @@ impl PackageManager {
 
     // Helper: deref env (set-once BackRef to process-singleton loader)
     #[inline]
-    pub(crate) fn env(&self) -> &dot_env::Loader {
+    pub fn env(&self) -> &dot_env::Loader {
         self.env.get()
     }
     #[cfg(bun_asan)]
@@ -1154,16 +1154,9 @@ impl PackageManager {
         self.update_requests = Box::default();
     }
 
-    /// Reborrow the process-global env loader.
-    ///
-    /// Lifetime is decoupled from `&self`: the loader is a leaked allocation
-    /// outside the manager (set once in `init()`), and callers interleave env
-    /// mutation with disjoint `&mut self.X` field writes.
     #[inline]
-    pub fn env_mut<'a>(&self) -> &'a mut dot_env::Loader {
-        // SAFETY: the pointee is a process-lifetime singleton (leaked `DotEnv.Loader`)
-        // that lives outside `self`, so the unbounded `'a` is sound on one thread.
-        // `BackRef` guarantees liveness; exclusivity is the caller's contract.
+    pub fn env_mut(&mut self) -> &mut dot_env::Loader {
+        // SAFETY: the loader is never freed. Unchecked invariant: nothing else accesses it while the result is live.
         unsafe { &mut *self.env.as_ptr() }
     }
 }
@@ -1206,7 +1199,7 @@ fn configure_env_for_scripts_run(this: &mut PackageManager) {
     }
 
     {
-        if let Some(node_path) = this.env_mut().get_node_path(paths_fs) {
+        if let Some(node_path) = this.env().get_node_path(paths_fs) {
             let _ = this.env_mut().load_node_js_config(paths_fs, &node_path);
         } else {
             'brk: {

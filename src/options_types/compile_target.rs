@@ -195,7 +195,6 @@ impl CompileTarget {
     pub fn exe_path(
         &self,
         version_str: &ZStr,
-        _env: &mut bun_dotenv::Loader,
         needs_download: &mut bool,
     ) -> Result<Path, NameTooLong> {
         if self.is_default() {
@@ -213,7 +212,6 @@ impl CompileTarget {
             return Ok(Path::from(version_str));
         }
 
-        // T1 fallback ignores `_env` (full env-override chain lives in bun_install).
         let cache_dir = bun_sys::fetch_cache_directory_path();
         let top_level_dir = path::fs::FileSystem::instance().top_level_dir();
         let dest = Path::resolve(&[top_level_dir, &cache_dir, version_str]).check_len()?;

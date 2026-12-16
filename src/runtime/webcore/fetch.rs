@@ -1269,8 +1269,6 @@ fn fetch_impl(
     // Read before the S3 branch replaces `url_proxy_buffer`, which `proxy` borrows.
     let has_proxy = proxy.is_some();
     if url.is_s3() {
-        // get ENV config — `Transpiler::env_mut` is the safe accessor for the
-        // process-singleton dotenv loader (set during init).
         let env_creds = bun_removable_features::call_removable_or!(
             S3Client,
             Throw,

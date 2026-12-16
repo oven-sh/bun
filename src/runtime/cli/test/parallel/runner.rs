@@ -145,7 +145,7 @@ pub(crate) fn run_as_coordinator(
         max_worker_peak_rss_mb: 0,
         scale_up_after_ms: if let Some(d) = ctx.test_options.parallel_delay_ms {
             i64::from(d)
-        } else if let Some(s) = env.get(b"BUN_TEST_PARALLEL_SCALE_MS") {
+        } else if let Some(s) = vm.env_loader().get(b"BUN_TEST_PARALLEL_SCALE_MS") {
             bun_core::fmt::parse_int::<i64>(s, 10)
                 .unwrap_or(DEFAULT_SCALE_UP_AFTER_MS)
                 .max(0)

@@ -3343,6 +3343,7 @@ impl VirtualMachine {
             t.resolver.package_manager_log = is_main_thread.then_some(log);
             t.resolver.opts.preserve_symlinks = preserve_symlinks;
             t.resolver.prefer_module_field = false;
+            t.resolver.care_about_path_attributes = false;
             t.resolver.is_for_runtime = true;
             if bun_core::node_module_flags::RequireModule::LikeNode.is_set() {
                 t.resolver.opts.restrict_require_extensions_to_node();
@@ -5925,10 +5926,10 @@ impl VirtualMachine {
                 && resolver.custom_dir_paths.is_none()
                 && bun_paths::is_absolute(importer);
             // What an executable has looked up in itself.
-            let refusal = (resolver.esm_failure)
+            let refusal = (resolver.esm_failure.as_ref())
                 .filter(|_| jsc_vm.standalone_module_graph.is_some())
-                .and_then(|status| {
-                    Some(match status {
+                .and_then(|failure| {
+                    Some(match failure.status() {
                         Status::InvalidModuleSpecifier => "ERR_INVALID_MODULE_SPECIFIER",
                         Status::InvalidPackageConfiguration => "ERR_INVALID_PACKAGE_CONFIG",
                         Status::InvalidPackageTarget => "ERR_INVALID_PACKAGE_TARGET",

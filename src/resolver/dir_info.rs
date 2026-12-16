@@ -158,7 +158,9 @@ bitflags::bitflags! {
         const InsideNodeModules = 1 << 2;
         /// The package.json of this directory has a valid "browser" field
         const IsBrowserScope    = 1 << 3;
-        const HasUnreadablePackageJson = 1 << 4;
+        /// This directory has files that the "paths" or "baseUrl" of its installed package are for
+        const HasPackageSources = 1 << 4;
+        const HasUnreadablePackageJson = 1 << 5;
     }
 }
 impl Flags {

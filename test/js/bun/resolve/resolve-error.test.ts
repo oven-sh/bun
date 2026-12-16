@@ -33,6 +33,61 @@ describe("ResolveMessage", () => {
     expect(exitCode).toBe(1);
   });
 
+  it('of a build says why "exports" or "imports" led to no file', async () => {
+    const specifiers = [
+      ..."/dist/main.js /dist/locales/ca /locales/folder /locales/missing /require /invalid /locales/../x"
+        .split(" ")
+        .map(subpath => "pkg" + subpath),
+      "#missing",
+      "not-installed",
+    ];
+    using dir = tempDir("resolve-error-exports", {
+      "entry.js": specifiers.map(specifier => `import "${specifier}";`).join("\n"),
+      "package.json": `{ "imports": {} }`,
+      "node_modules/pkg/package.json": JSON.stringify({
+        exports: {
+          ".": "./dist/main.js",
+          "./locales/*": "./dist/locales/*",
+          "./require": { require: "./dist/main.js" },
+          "./invalid": "dist/main.js",
+        },
+      }),
+      "node_modules/pkg/dist/main.js": "",
+      "node_modules/pkg/dist/locales/ca.js": "",
+      "node_modules/pkg/dist/locales/folder/index.js": "",
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "entry.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr.match(/^(error|note): .*/gm)!.join("\n")).toMatchInlineSnapshot(`
+      "error: Could not resolve: "pkg/dist/main.js"
+      note: The path "./dist/main.js" is not exported by "node_modules/pkg/package.json"
+      note: Import from "pkg" to get the file "./dist/main.js"
+      error: Could not resolve: "pkg/dist/locales/ca"
+      note: The path "./dist/locales/ca" is not exported by "node_modules/pkg/package.json"
+      note: Import from "pkg/locales/ca.js" to get the file "./dist/locales/ca.js"
+      error: Could not resolve: "pkg/locales/folder"
+      note: Importing the directory "./dist/locales/folder" is forbidden by "node_modules/pkg/package.json"
+      note: Import from "pkg/locales/folder/index.js" to get the file "./dist/locales/folder/index.js"
+      error: Could not resolve: "pkg/locales/missing"
+      note: The module "./dist/locales/missing" that "node_modules/pkg/package.json" names was not found on the file system
+      error: Could not resolve: "pkg/require"
+      note: None of the conditions for "./require" in "node_modules/pkg/package.json" match the active conditions ("import", "browser", "module", "node-addons", "default", "development")
+      error: Could not resolve: "pkg/invalid"
+      note: The package target "dist/main.js" in "node_modules/pkg/package.json" is invalid
+      error: Could not resolve: "pkg/locales/../x"
+      note: The path "./locales/../x" is invalid for "node_modules/pkg/package.json"
+      error: Could not resolve: "#missing"
+      note: The package import "#missing" is not defined in the "imports" map of "package.json"
+      error: Could not resolve: "not-installed". Maybe you need to "bun install"?"
+    `);
+    expect(exitCode).toBe(1);
+  });
+
   it("position object does not segfault", async () => {
     try {
       await import("./file-importing-nonexistent-file.js");

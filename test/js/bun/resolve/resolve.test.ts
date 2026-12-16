@@ -482,6 +482,34 @@ describe("NODE_PATH test", () => {
     expect(exitCode).toBe(0);
     expect(stdout.toString().trim()).toBe("NODE_PATH from lib works");
   });
+
+  it.concurrent('should follow "exports"', async () => {
+    using dir = tempDir("node-path-exports", {
+      "index.cjs": `console.log(require("pkg"), require("pkg/sub"), require("pkg/main.js"));`,
+      "modules/pkg/package.json": `{ "main": "main.js", "exports": { ".": "./dist/index.js", "./sub": "./dist/sub.js" } }`,
+      "modules/pkg/main.js": `module.exports = "main";`,
+      "modules/pkg/sub.js": `module.exports = "sub";`,
+      "modules/pkg/dist/index.js": `module.exports = "dist/index";`,
+      "modules/pkg/dist/sub.js": `module.exports = "dist/sub";`,
+    });
+    expect(
+      await bunRun(["--no-install", join(String(dir), "index.cjs")], { NODE_PATH: join(String(dir), "modules") }),
+    ).toMatchObject({ stdout: "dist/index dist/sub main", stderr: "", exitCode: 0 });
+  });
+});
+
+it.concurrent.each([
+  ["#/a.js", { "#/*": "./src/*" }],
+  ["#/a", { "#/a": { browser: "./missing.js", default: "./src/a.js" } }],
+  ["#null", { "#null": [null, "./src/a.js"] }],
+  ["#invalid", { "#invalid": ["../outside.js", "./src/a.js"] }],
+])('finds %s in "imports": %j', async (specifier, imports) => {
+  using dir = tempDir("package-imports", {
+    "package.json": JSON.stringify({ imports }),
+    "index.cjs": `import("${specifier}").then(a => console.log(a.default, require("${specifier}")));`,
+    "src/a.js": `module.exports = "a";`,
+  });
+  expect(await bunRun(join(String(dir), "index.cjs"))).toMatchObject({ stdout: "a a", stderr: "", exitCode: 0 });
 });
 
 it("can resolve with source directories that do not exist", () => {

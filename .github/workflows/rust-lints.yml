@@ -22,7 +22,7 @@ on:
       - "Cargo.lock"
       - "clippy.toml"
       - "mordant.toml"
-      - "mordant-baseline.toml"
+      - "mordant-baseline/**"
       - "rust-toolchain.toml"
       - ".github/workflows/rust-lints.yml"
       - ".github/actions/rust-lint-setup/**"
@@ -181,5 +181,5 @@ jobs:
         # scripts/rust-mordant.ts names the targets (Linux, Windows and macOS
         # in one run) and installs mordant's nightly, so that the job and `bun
         # run rust:mordant` cannot drift apart. `cargo mordant` exits with 101 when
-        # any crate has more findings than mordant-baseline.toml allows, or fewer.
+        # any crate has more findings than mordant-baseline allows, or fewer.
         run: MORDANT_BIN_DIR="$BIN" bun scripts/rust-mordant.ts

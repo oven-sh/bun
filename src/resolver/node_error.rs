@@ -272,7 +272,9 @@ impl crate::Resolver<'_> {
             let message = format!("Cannot read package config {path}: {reason}.");
             return Some(NodeError::new("ERR_INVALID_PACKAGE_CONFIG", message));
         }
-        if let Some(refusal) = &self.findings.refusal {
+        if let Some(refusal) = &self.findings.refusal
+            && *refusal.request != *b"#"
+        {
             return (!refusal.is_resolver_limit_error()).then(|| refusal.to_error(importer));
         }
         let is_package = crate::is_package_path(specifier);

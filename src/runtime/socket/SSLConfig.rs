@@ -215,7 +215,8 @@ impl ParsedTls {
             .map_err(|error| throw_read_error(global, "ca", &error))?;
         result.cert = handle_file_for_field(global, "cert", &generated.cert)?;
         result.key = handle_file_for_field(global, "key", &generated.key)?;
-        result.crl = handle_file_for_field(global, "crl", &generated.crl)?;
+        result.crl = handle_file(global, &generated.crl, true)
+            .map_err(|error| throw_read_error(global, "crl", &error))?;
         result.key_file_name = path("keyFile", &generated.key_file)?;
         result.cert_file_name = path("certFile", &generated.cert_file)?;
         result.ca_file_name = path("caFile", &generated.ca_file)?;
@@ -358,8 +359,7 @@ fn handle_file_for_field(
     field: &'static str,
     file: &generated::TLSOptionsFile,
 ) -> JsResult<CStrSlice> {
-    handle_file(global, file, field == "crl")
-        .map_err(|error| throw_read_error(global, field, &error))
+    handle_file(global, file, false).map_err(|error| throw_read_error(global, field, &error))
 }
 
 fn throw_read_error(

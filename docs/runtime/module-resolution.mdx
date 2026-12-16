@@ -331,6 +331,8 @@ Bun supports import path re-mapping through TypeScript's [`compilerOptions.paths
 }
 ```
 
+Your `paths` also apply to the imports of a dependency that has no `tsconfig.json` of its own. There, an installed package goes before one of your files that only `baseUrl` or the `"*"` pattern matches.
+
 Bun also supports [Node.js-style subpath imports](https://nodejs.org/api/packages.html#subpath-imports) in `package.json`, where mapped paths must start with `#`. TypeScript and editors resolve these too, and you can use both mechanisms together.
 
 ```json package.json icon="file-json"
@@ -386,7 +388,7 @@ import ResizeWorker from "./resize.ts?worker";
 const worker = new ResizeWorker({ name: "resize" });
 ```
 
-These work in `bun run` and `bun test`. `bun build` doesn't resolve import paths that have a query string.
+These work in `bun run` and `bun test`. `bun build` reports an error for them. It ignores any other `?query` or `#hash` to find the file, and bundles one copy of the module for each. The development server has one module for each file, so it reports an error for a `#hash`.
 
 ---
 
@@ -414,9 +416,9 @@ Only a WebAssembly module has a module source. For any other module, `import sou
 
 `import defer * as ns from "./heavy.ts"` and `await import.defer("./heavy.ts")` load a module and the modules it imports. Bun runs the ES modules among them the first time you read one of the module's exports. Bun runs built-in modules and modules with top-level `await` while the import loads. The same goes for CommonJS modules that use `require`, `module` or `exports`. An error from one of those modules fails the import, not the first read.
 
-`bun build` doesn't bundle what `import source`, `import.source()` or `import.defer()` imports. If the specifier is a string, the import has to be [external](/bundler#external) and the output format has to be `esm`. `bun build` then keeps the import as written, and reports an error otherwise. If the specifier of a call is not a string at build time, `bun build` keeps the call as written in every output format.
+`bun build` doesn't bundle what `import source`, `import.source()` or `import.defer()` imports. If the specifier is a string, the import has to be [external](/bundler#external) or use the [`copy` loader](/bundler/loaders#copy), and the output format has to be `esm`. `bun build` then keeps the import, and reports an error otherwise. If the specifier of a call is not a string at build time, `bun build` keeps the call as written in every output format.
 
-`bun build` does bundle a module that `import defer * as ns` imports, as it bundles the module of a plain import. That module runs when the bundle loads.
+`bun build` does bundle a module that `import defer * as ns` imports, as it bundles the module of a plain import. That module runs when the bundle loads. `bun build` warns about this unless the import is in `node_modules`.
 
 To get the module source of a file that `bun build --compile` embeds, import the file's path and pass the path to `import.source()`:
 

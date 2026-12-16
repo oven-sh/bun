@@ -100,6 +100,11 @@ impl HTMLProcessorHandler for HTMLLoader<'_, '_> {
             return;
         }
 
+        if loader == Loader::Empty && import_record.kind != bun_ast::ImportKind::Url {
+            element.remove();
+            return;
+        }
+
         if self.linker.dev_server.is_some() {
             if !unique_key_for_additional_files.is_empty() {
                 set_attribute(element, url_attribute, unique_key_for_additional_files);
@@ -130,8 +135,8 @@ impl HTMLProcessorHandler for HTMLLoader<'_, '_> {
 
         if self.is_standalone_html() && import_record.source_index.is_valid() {
             // In standalone HTML mode, inline assets as data: URIs
-            let url_for_css =
-                parse_graph.ast.items_url_for_css()[import_record.source_index.get() as usize];
+            let url_for_css = self.linker.graph.ast.items_url_for_css()
+                [import_record.source_index.get() as usize];
             if !url_for_css.is_empty() {
                 set_attribute(element, url_attribute, url_for_css);
                 return;

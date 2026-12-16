@@ -277,6 +277,7 @@ impl Lookup {
         if !source_map.has_resolved_source_names
             && source_map.standalone_module_graph.is_none()
             && bun_paths::is_absolute(base_filename)
+            && !bun_core::strings::contains(name, b"://")
         {
             let path = path_of_source(base_filename, name);
             return Some(bun_core::String::clone_utf8(&path));
@@ -350,6 +351,7 @@ impl Lookup {
 
 /// `source` is an entry of the `sources` of the map for `generated_file`.
 fn path_of_source(generated_file: &[u8], source: &[u8]) -> bun_paths::Path {
+    let source: &[u8] = &crate::url::path_from_source(source);
     let dir = bun_paths::dirname_or_root(generated_file);
     let mut path = bun_paths::Path::resolve(&[dir, &from_portable_rooted(source)]);
     path.copy_trailing_sep_from(source);

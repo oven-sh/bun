@@ -644,6 +644,10 @@ export const familiesNotCalled: { rows: RegExp; why: string }[] = [
     why: "only internal/options and the modules that start a process hold it, and hand it to nobody",
   },
   {
+    rows: /^(native:Bindgen:bundler_plugin\.bind\.ts:|%NativeFunctions%\.Bundler_pluginBindTs)/,
+    why: "only the built-in code of bundler plugins holds it, and it takes a request of a running build",
+  },
+  {
     rows: /_test\.bind\.ts:|^%NativeFunctions%\.[A-Za-z0-9_]+_testBindTs/,
     why: "it exists for the tests of the generator of bindings, and only a build with assertions has it",
   },

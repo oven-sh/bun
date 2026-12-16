@@ -1416,7 +1416,7 @@ fn fetch_impl(
                 Some(Box::new(move |result| {
                     let _ = s3_stream.resolve(result);
                 })),
-            )?;
+            );
             return Ok(promise_value);
         }
         let sign_method = match method.known() {

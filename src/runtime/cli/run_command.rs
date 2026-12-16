@@ -381,7 +381,8 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             argv0: Some(shell_bin.into()),
             ..Default::default()
         };
-        Self::run_shell_foreground(shell, name, cwd, env, silent)
+        Self::run_shell_foreground(shell, name, cwd, env, silent);
+        Ok(())
     }
 
     fn run_shell_foreground(
@@ -390,7 +391,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         cwd: &[u8],
         env: &mut DotEnv::Loader,
         silent: bool,
-    ) -> crate::Result<()> {
+    ) {
         use crate::api::bun_process::Status as SpawnStatus;
         let is_node = cli::node_options::is_node();
 
@@ -444,7 +445,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 if is_node {
                     Global::exit(1);
                 }
-                return Ok(());
+                return;
             }
             Ok(Err(err)) => {
                 if !silent || is_node {
@@ -458,7 +459,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 if is_node || crate::permission::is_enabled() {
                     Global::exit(1);
                 }
-                return Ok(());
+                return;
             }
             Ok(Ok(result)) => result,
         };
@@ -539,13 +540,11 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 }
 
                 Output::flush();
-                return Ok(());
+                return;
             }
 
             _ => {}
         }
-
-        Ok(())
     }
 
     /// Puts a `Transpiler` in `this_transpiler`, primes its resolver/env, reads the
@@ -3218,7 +3217,8 @@ impl RunCommand {
                 verbatim_arguments: true,
                 ..Default::default()
             };
-            return Self::run_shell_foreground(shell, name, dir, env, true);
+            Self::run_shell_foreground(shell, name, dir, env, true);
+            return Ok(());
         }
         Self::run_package_script_foreground_with_shell_path(
             ctx,

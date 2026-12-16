@@ -1135,6 +1135,25 @@ describe.concurrent("Bun.plugin.clearAll()", () => {
   });
 });
 
+it.concurrent("onLoad contents without a loader are used for an extension that the bundler copies", async () => {
+  using dir = tempDir("plugin-copy-loader", {
+    "bunfig.toml": `[loader]\n".png" = "copy"\n".json" = "copy"`,
+    "a.png": "",
+    "a.json": "{}",
+    "entry.js": `
+      Bun.plugin({
+        setup(build) {
+          build.onLoad({ filter: /a\\.png$/ }, () => ({ contents: "export default 1" }));
+          build.onLoad({ filter: /a\\.json$/ }, () => ({ contents: '{ "a": 2 }' }));
+        },
+      });
+      console.log((await import("./a.png")).default, (await import("./a.json")).default.a);`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "entry.js"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1 2\n", stderr: "", exitCode: 0 });
+});
+
 it("object loader: an error thrown by a getter on the exports object rejects the require()", () => {
   const boom = new Error("boom");
   plugin({

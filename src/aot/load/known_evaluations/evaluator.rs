@@ -15,7 +15,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::strings;
 use super::values::{EnvironmentId, Global, Matcher, Object, ObjectId, ObjectKind, Value};
-use super::{CodeBeside, EvaluatingCall};
+use super::{CodeBeside, EvaluatingCall, FoundText};
 
 const ALLOWANCE: u32 = 1 << 18;
 pub(super) const TEXT_PER_SOURCE: usize = 8;
@@ -71,8 +71,8 @@ pub(super) struct Evaluator<'a, 's> {
     evals: FxHashSet<CallId>,
     calls_of_function: FxHashSet<CallId>,
     indirect_evals: FxHashSet<CallId>,
-    texts: Vec<(CallId, Vec<Rc<[u8]>>)>,
-    noted: FxHashSet<(CallId, Vec<Rc<[u8]>>)>,
+    texts: Vec<FoundText>,
+    noted: FxHashSet<FoundText>,
     text_allowance: usize,
     environments: Vec<Environment>,
     current: EnvironmentId,
@@ -245,10 +245,12 @@ impl<'a, 's> Evaluator<'a, 's> {
         self.unknown_imports.into_inner()
     }
 
-    pub(super) fn find_texts(
-        &mut self,
-        calls: &[EvaluatingCall],
-    ) -> (Vec<(CallId, Vec<Rc<[u8]>>)>, usize) {
+    pub(super) fn list_files_read(&self) -> Vec<Rc<[u8]>> {
+        let read = self.files.iter().filter(|(_, contents)| contents.is_some());
+        read.map(|(path, _)| Rc::clone(path)).collect()
+    }
+
+    pub(super) fn find_texts(&mut self, calls: &[EvaluatingCall]) -> (Vec<FoundText>, usize) {
         self.declare_module_names();
         self.declare_imported_constants();
         self.hoist(self.hir.body);

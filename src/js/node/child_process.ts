@@ -673,7 +673,7 @@ const moduleToForkInExecutable: (
   path: string,
   cwd: string | undefined,
   beBun: string,
-) => { ownModule?: string[]; needsBeBun: boolean } | undefined = $bindgen(
+) => { ownModule?: string[]; scriptOnDisk?: string; needsBeBun: boolean } | undefined = $bindgen(
   "node_util_binding.bind.ts",
   "moduleToForkInExecutable",
 );
@@ -839,13 +839,17 @@ function fork(modulePath, args: string[] | Record<string, unknown> | null = [], 
           env.BUN_BE_BUN === undefined ? "" : `${env.BUN_BE_BUN}`,
         )
       : undefined;
-  const runsThisProgram = inExecutable && (inExecutable.ownModule || !inExecutable.needsBeBun);
+  const runsThisProgram =
+    inExecutable && (inExecutable.ownModule || !(inExecutable.scriptOnDisk || inExecutable.needsBeBun));
   // An executable reads no options from its command line, so the child would run without the restrictions.
   if (runsThisProgram && requestsStricterPermissions(execArgv, env)) {
     throw $ERR_INVALID_ARG_VALUE("options.execArgv", execArgv, "cannot restrict a module of this executable");
   }
   if (inExecutable?.needsBeBun) options.env = { ...env, BUN_BE_BUN: "1" };
-  args = [...(inExecutable?.ownModule ?? [...execArgv, modulePath]), ...(args as string[])];
+  args = [
+    ...(inExecutable?.ownModule ?? [...execArgv, inExecutable?.scriptOnDisk ?? modulePath]),
+    ...(args as string[]),
+  ];
 
   if (typeof options.stdio === "string") {
     options.stdio = stdioStringToArray(options.stdio, "ipc");

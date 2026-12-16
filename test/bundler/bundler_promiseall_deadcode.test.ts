@@ -75,50 +75,49 @@ describe("bundler", () => {
       const bundled = api.readFile("out.js");
 
       expect(bundled).toMatchInlineSnapshot(`
-        "var __esm = (fn, res, err) => () => {
-          if (fn)
-            try {
-              res = fn(fn = 0);
-            } catch (e) {
-              err = [e];
-            }
+        "var __getOwnPropNames = Object.getOwnPropertyNames;
+        var __esm = (fn, res, err) => function __init() {
           if (err)
             throw err[0];
-          return res;
+          try {
+            return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+          } catch (e) {
+            throw err = [e], e;
+          }
         };
         var __promiseAll = (args) => Promise.all(args);
 
         // StoreDependencyAsync.ts
         var somePromise;
-        var init_StoreDependencyAsync = __esm(async () => {
+        var init_StoreDependencyAsync = __esm({ async "StoreDependencyAsync.ts"() {
           somePromise = await Promise.resolve("Hello World");
-        });
+        } });
 
         // StoreDependency.ts
         function StoreDependency() {
           return "A string from StoreFunc" + somePromise;
         }
-        var init_StoreDependency = __esm(async () => {
+        var init_StoreDependency = __esm({ async "StoreDependency.ts"() {
           await init_StoreDependencyAsync();
-        });
+        } });
 
         // SecondElementImport.ts
         function SecondElementImport() {
           console.log("SecondElementImport called", formValue.key);
           return formValue.key;
         }
-        var init_SecondElementImport = __esm(async () => {
+        var init_SecondElementImport = __esm({ async "SecondElementImport.ts"() {
           await init_BaseElement();
-        });
+        } });
 
         // BaseElementImport.ts
         function BaseElementImport() {
           console.log("BaseElementImport called", SecondElementImport());
           return SecondElementImport();
         }
-        var init_BaseElementImport = __esm(async () => {
+        var init_BaseElementImport = __esm({ async "BaseElementImport.ts"() {
           await init_SecondElementImport();
-        });
+        } });
 
         // BaseElement.ts
         function BaseElement() {
@@ -126,7 +125,7 @@ describe("bundler", () => {
           return BaseElementImport();
         }
         var depValue, formValue, listValue;
-        var init_BaseElement = __esm(async () => {
+        var init_BaseElement = __esm({ async "BaseElement.ts"() {
           await __promiseAll([
             init_StoreDependency(),
             init_BaseElementImport()
@@ -138,7 +137,7 @@ describe("bundler", () => {
           listValue = {
             key: depValue + "value"
           };
-        });
+        } });
 
         // AsyncEntryPoint.ts
         async function AsyncEntryPoint() {
@@ -150,7 +149,7 @@ describe("bundler", () => {
         await Promise.resolve();
         AsyncEntryPoint();
 
-        //# debugId=B9EF7E5F2ACBD11D64756E2164756E21
+        //# debugId=EE0C8AF4CB551F4C64756E2164756E21
         //# sourceMappingURL=out.js.map
         "
       `);
@@ -326,16 +325,15 @@ describe("bundler", () => {
       const bundled = api.readFile("out.js");
 
       expect(bundled).toMatchInlineSnapshot(`
-        "var __esm = (fn, res, err) => () => {
-          if (fn)
-            try {
-              res = fn(fn = 0);
-            } catch (e) {
-              err = [e];
-            }
+        "var __getOwnPropNames = Object.getOwnPropertyNames;
+        var __esm = (fn, res, err) => function __init() {
           if (err)
             throw err[0];
-          return res;
+          try {
+            return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+          } catch (e) {
+            throw err = [e], e;
+          }
         };
 
         // SecondElementImport.ts
@@ -343,18 +341,18 @@ describe("bundler", () => {
           console.log("SecondElementImport called", formValue.key);
           return formValue.key;
         }
-        var init_SecondElementImport = __esm(() => {
+        var init_SecondElementImport = __esm({ "SecondElementImport.ts"() {
           init_BaseElement();
-        });
+        } });
 
         // BaseElementImport.ts
         function BaseElementImport() {
           console.log("BaseElementImport called", SecondElementImport());
           return SecondElementImport();
         }
-        var init_BaseElementImport = __esm(() => {
+        var init_BaseElementImport = __esm({ "BaseElementImport.ts"() {
           init_SecondElementImport();
-        });
+        } });
 
         // BaseElement.ts
         function BaseElement() {
@@ -362,12 +360,12 @@ describe("bundler", () => {
           return BaseElementImport();
         }
         var formValue;
-        var init_BaseElement = __esm(() => {
+        var init_BaseElement = __esm({ "BaseElement.ts"() {
           init_BaseElementImport();
           formValue = {
             key: "static value"
           };
-        });
+        } });
 
         // AsyncEntryPoint.ts
         async function AsyncEntryPoint() {
@@ -379,7 +377,7 @@ describe("bundler", () => {
         await Promise.resolve();
         AsyncEntryPoint();
 
-        //# debugId=6678C3B13A630A4064756E2164756E21
+        //# debugId=237377D40D5EA57464756E2164756E21
         //# sourceMappingURL=out.js.map
         "
       `);

@@ -246,7 +246,7 @@ pub(crate) fn write_output_files_to_disk(
         let link = SidecarLink::new(public_path, &chunk.final_rel_path);
         // Closing a file that was truncated starts to flush it, which the next truncation can wait for.
         let _source_map_file;
-        if let Some(output_source_map) = output.finish_code(c, chunk, &mut code_result, &link)? {
+        if let Some(output_source_map) = output.finish_code(c, chunk, &mut code_result, &link) {
             let source_map_final_rel_path = strings::concat(&[&chunk.final_rel_path, b".map"]);
 
             let pieces = output.source_map_with_contents(c, &output_source_map);

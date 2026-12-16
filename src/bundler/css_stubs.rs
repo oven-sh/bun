@@ -110,7 +110,7 @@ impl BundleV2<'_> {
                     self.graph.ast.ensure_unused_capacity(count)?;
                     self.graph.input_files.ensure_unused_capacity(count)?;
                 }
-                let stub = stubs.get_or_put((other.get(), target as u8))?;
+                let stub = stubs.get_or_put((other.get(), target as u8));
                 if !stub.found_existing {
                     *stub.value_ptr = self.append_js_stub_for_css(other, target)?;
                 }

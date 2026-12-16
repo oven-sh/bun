@@ -57,12 +57,11 @@ impl ExternalModules {
 }
 impl Clone for ExternalModules {
     fn clone(&self) -> Self {
-        // `StringSet::clone` is an inherent fallible method (returns
-        // `Result<_, AllocError>`), so this can't be `#[derive(Clone)]`.
+        // `StringSet::clone` is an inherent method, so this can't be `#[derive(Clone)]`.
         Self {
             patterns: self.patterns.clone(),
-            abs_paths: self.abs_paths.clone().expect("oom"),
-            node_modules: self.node_modules.clone().expect("oom"),
+            abs_paths: self.abs_paths.clone(),
+            node_modules: self.node_modules.clone(),
             node_builtins: self.node_builtins,
         }
     }

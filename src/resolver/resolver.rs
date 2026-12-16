@@ -3603,14 +3603,14 @@ impl<'a> Resolver<'a> {
         // Since tsconfig.json is cached permanently, in our DirEntries cache
         // we must use the global allocator
         let contents = crate::cache::Fs::read_file_and_close(file, dirname_fd)?;
-        self.parse_tsconfig_contents(file, contents)
+        Ok(self.parse_tsconfig_contents(file, contents))
     }
 
     fn parse_tsconfig_contents(
         &mut self,
         file: &[u8],
         contents: Vec<u8>,
-    ) -> crate::CrateResult<Option<Box<TSConfigJSON>>> {
+    ) -> Option<Box<TSConfigJSON>> {
         // The file name needs to be persistent because it can have errors
         // and if those errors need to print the filename
         // then it will be undefined memory if we parse another tsconfig.json later
@@ -3624,10 +3624,7 @@ impl<'a> Resolver<'a> {
         let source = bun_ast::Source::init_path_string_owned(key_path, contents);
         let file_dir = source.path.source_dir();
 
-        let mut result = match TSConfigJSON::parse(self.log, &source, &mut self.caches.json)? {
-            Some(r) => r,
-            None => return Ok(None),
-        };
+        let mut result = TSConfigJSON::parse(self.log, &source, &mut self.caches.json)?;
 
         // `baseUrl` can be longer than a path buffer. Joins against it are checked, so a long one never matches.
         let in_file_dir = |path: &[u8]| -> Box<[u8]> {
@@ -3652,7 +3649,7 @@ impl<'a> Resolver<'a> {
         // NOTE: return the `Box` so the caller (`dir_info_uncached`) takes
         // ownership — intermediate configs in an extends-chain are dropped,
         // the final one is interned into the DirInfo cache.
-        Ok(Some(result))
+        Some(result)
     }
 
     /// One of them may not exist.
@@ -5601,7 +5598,7 @@ impl<'a> Resolver<'a> {
         if let Some(raw) = &self.opts.tsconfig_raw {
             let path =
                 bun_paths::Path::from_parts(&[bun_core::top_level_dir(), b"<tsconfig.json>"]);
-            let parsed = self.parse_tsconfig_contents(&path, raw.to_vec()).ok()?;
+            let parsed = self.parse_tsconfig_contents(&path, raw.to_vec());
             return self.follow_tsconfig_extends(parsed).ok().flatten();
         }
         let mut path = bun_paths::Path::from(self.opts.tsconfig_override.as_deref()?);

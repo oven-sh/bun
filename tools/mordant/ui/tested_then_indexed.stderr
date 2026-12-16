@@ -168,5 +168,18 @@ LL |     if queue.items.is_empty() {
    |        ^^^^^^^^^^^^^^^^^^^^^^
    = help: take the items out where the length is tested, as with a slice pattern
 
-warning: 13 warnings emitted
+warning: this index cannot be out of bounds, and only a test further up says so
+  --> $DIR/tested_then_indexed.rs:148:23
+   |
+LL |             each(items[2]);
+   |                       ^^^
+   |
+note: tested here
+  --> $DIR/tested_then_indexed.rs:147:12
+   |
+LL |         if len > 2 {
+   |            ^^^^^^^
+   = help: take the items out where the length is tested, as with a slice pattern
+
+warning: 14 warnings emitted
 

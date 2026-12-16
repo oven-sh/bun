@@ -1,2 +1,0 @@
-[bun_glob]
-"error_never_returned:src/glob/GlobWalker.rs" = 2

@@ -40,6 +40,20 @@ pub enum Known {
     Text(Box<[u8]>, Option<u64>),
 }
 
+fn number(world: &World, bits: u128, ty: Ty) -> Known {
+    let (sign, width) = match *world.ty(ty) {
+        TyKind::Char => return Known::Char(char::from_u32(bits as u32).unwrap_or_default()),
+        TyKind::Int(sign, 0) => (sign, world.pointer_bits),
+        TyKind::Int(sign, width) => (sign, width),
+        _ => return Known::Number(bits as i128),
+    };
+    let unused = u128::BITS - u32::from(width);
+    Known::Number(match sign {
+        Sign::Signed => (bits << unused) as i128 >> unused,
+        Sign::Unsigned => (bits << unused >> unused) as i128,
+    })
+}
+
 #[derive(Default)]
 pub struct Facts {
     pub declared: Option<(Sym, Span)>,
@@ -56,6 +70,18 @@ pub struct Facts {
     pub is_used: bool,
     from: Vec<Slot>,
     to: Vec<Slot>,
+    converts_to: Option<Ty>,
+}
+
+impl Facts {
+    fn add(&mut self, world: &World, value: Known, item: Option<Def>) {
+        let value = match (value, self.converts_to) {
+            (Known::Number(it), Some(ty)) => number(world, it as u128, ty),
+            (Known::Char(it), Some(ty)) => number(world, it.into(), ty),
+            (value, _) => value,
+        };
+        self.values.insert(value, item);
+    }
 }
 
 pub fn slots(world: &World, cells: &Patterns, columns: &Patterns) -> FastMap<Slot, Facts> {
@@ -68,8 +94,15 @@ pub fn slots(world: &World, cells: &Patterns, columns: &Patterns) -> FastMap<Slo
         let has_columns = adt(Some(ty)).is_some_and(|it| columns.contains(&it));
         open.extend(adt(world.first_arg(ty)).filter(|_| has_columns));
     }
+    let is_foreign =
+        |it: &&Func| (world.def(it.def).flags).has(DefFlags::FOREIGN | DefFlags::EXTERN_ABI);
+    let foreign = world.funcs().filter(is_foreign);
+    let foreign = FastSet::from_iter(foreign.flat_map(|it| it.inputs.iter().chain([&it.output])));
+    let is_handed_over =
+        |def| (foreign.iter()).any(|&&ty| world.mentions(ty, &|it| adt(Some(it)) == Some(def)));
     let is_laid_out = |it: &&Adt| {
         it.repr.has(Repr::C | Repr::PACKED | Repr::TRANSPARENT)
+            || it.repr.has(Repr::INT) && is_handed_over(it.def)
             || world.def(it.def).kind == DefKind::Union
     };
     let mut laid_out = Vec::from_iter(world.adts().filter(is_laid_out).map(|it| it.def));
@@ -79,11 +112,14 @@ pub fn slots(world: &World, cells: &Patterns, columns: &Patterns) -> FastMap<Slo
         for (slot, name, span) in found.declared {
             slots.entry(slot).or_default().declared = Some((name, span));
         }
+        for (slot, ty) in found.converted {
+            slots.entry(slot).or_default().converts_to = Some(ty);
+        }
         for (to, source) in found.writes {
             let facts = slots.entry(to).or_default();
             match source {
                 scan::Source::Known(value, item) => {
-                    facts.values.insert(value, item);
+                    facts.add(world, value, item);
                     facts.is_origin = true;
                 }
                 scan::Source::Open => facts.is_open = true,
@@ -104,14 +140,18 @@ pub fn slots(world: &World, cells: &Patterns, columns: &Patterns) -> FastMap<Slo
     open.extend(&laid_out);
     // Bytes do not make a pointer to a text.
     let laid_out = with_contents(world, laid_out);
+    let is_inline = |it: &Field| {
+        let ty = world.ty(types.innermost(it.ty));
+        matches!(ty, TyKind::Int(..) | TyKind::Char | TyKind::Array(..))
+    };
     for (slot, facts) in &mut slots {
-        let is_text = matches!(facts.values.keys().next(), Some(Known::Text(..)));
-        facts.is_open |= !is_text && matches!(slot, Slot::Field(it) if laid_out.contains(&it.adt));
+        facts.is_open |= matches!(*slot, Slot::Field(it)
+            if laid_out.contains(&it.adt) && world.field(it).is_some_and(is_inline));
     }
     for (&slot, facts) in &mut slots {
         declare(world, slot, facts, &open);
     }
-    spread_values(&mut slots);
+    spread_values(world, &mut slots);
     slots.values_mut().for_each(|it| it.is_used |= it.is_open);
     spread_uses(&mut slots);
     spread_tests(&mut slots);
@@ -156,6 +196,11 @@ fn declare(world: &World, slot: Slot, facts: &mut Facts, open: &FastSet<Def>) {
             if local == RETURN {
                 facts.declared = Some((info.name, info.span));
                 facts.is_used |= is_dictated;
+                let is_fixed =
+                    |it: &Func| it.body.is_some() && world.flags(it.output).has(TyFlags::FREEZE);
+                facts.is_open |= is_dictated
+                    && info.kind == DefKind::Static
+                    && !world.func(def).is_some_and(is_fixed);
             } else if world
                 .func(def)
                 .is_none_or(|it| local as usize <= it.inputs.len())
@@ -166,7 +211,7 @@ fn declare(world: &World, slot: Slot, facts: &mut Facts, open: &FastSet<Def>) {
     }
 }
 
-fn spread_values(slots: &mut FastMap<Slot, Facts>) {
+fn spread_values(world: &World, slots: &mut FastMap<Slot, Facts>) {
     let mut queue = Vec::from_iter(slots.keys().copied());
     while let Some(from) = queue.pop() {
         let facts = &slots[&from];
@@ -176,7 +221,7 @@ fn spread_values(slots: &mut FastMap<Slot, Facts>) {
                 continue;
             };
             let before = facts.values.len();
-            facts.values.extend(values.clone());
+            (values.iter()).for_each(|(it, &item)| facts.add(world, it.clone(), item));
             facts.is_open = is_open || facts.values.len() > MAX_VALUES;
             if facts.is_open || facts.values.len() > before {
                 queue.push(to);

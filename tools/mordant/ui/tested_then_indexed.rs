@@ -127,3 +127,27 @@ fn array(items: [u8; 4], text: &[u8]) -> u8 {
 }
 
 fn main() {}
+
+// Not flagged: another build changes the list before the next round tests the old length.
+fn old_length_in_loop(items: &mut Vec<u8>, each: fn(u8) -> bool) {
+    let len = items.len();
+    while each(0) {
+        if len > 2 {
+            each(items[2]);
+        }
+        #[cfg(feature = "lax")]
+        items.clear();
+    }
+}
+
+// Flagged: the next round measures again.
+fn new_length_in_loop(items: &mut Vec<u8>, each: fn(u8) -> bool) {
+    while each(0) {
+        let len = items.len();
+        if len > 2 {
+            each(items[2]);
+        }
+        #[cfg(feature = "lax")]
+        items.clear();
+    }
+}

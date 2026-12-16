@@ -197,5 +197,95 @@ LL |         debug_assert!(self.tag == Tag::FILE);
    |                       ^^^^^^^^^^^^^^^^^^^^^
    = help: call a function that returns an `Option` or an enum, and match on it
 
-warning: 11 warnings emitted
+warning: `as_count` gets what it expects, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:231:31
+   |
+LL |     if word.is_count() { Some(word.as_count()) } else { None }
+   |                               ^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:231:8
+   |
+LL |     if word.is_count() { Some(word.as_count()) } else { None }
+   |        ^^^^^^^^^^^^^^^
+note: this does both
+  --> $DIR/tested_then_asserted.rs:31:8
+   |
+LL |     fn count(self) -> Option<u64> {
+   |        ^^^^^
+   = help: call the function that tests first, and match on its result
+
+warning: `as_list` gets what it expects, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:234:25
+   |
+LL |     if word.is_list() { word.as_list() } else { 0 }
+   |                         ^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:234:8
+   |
+LL |     if word.is_list() { word.as_list() } else { 0 }
+   |        ^^^^^^^^^^^^^^
+note: this does both
+  --> $DIR/tested_then_asserted.rs:225:4
+   |
+LL | fn free_list(word: Word) -> Option<u64> {
+   |    ^^^^^^^^^
+   = help: call the function that tests first, and match on its result
+
+warning: the check in `held` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:338:20
+   |
+LL |     slot.0.get() + slot.held()
+   |                    ^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:334:9
+   |
+LL |     if !slot.is_full() {
+   |         ^^^^^^^^^^^^^^
+note: checked again here
+  --> $DIR/tested_then_asserted.rs:279:23
+   |
+LL |         debug_assert!(self.is_full());
+   |                       ^^^^^^^^^^^^^^
+   = help: call a function that returns an `Option` or an enum, and match on it
+
+warning: the check in `file` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:345:6
+   |
+LL |     *entry.file()
+   |      ^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:341:8
+   |
+LL |     if entry.tag != Tag::FILE {
+   |        ^^^^^^^^^^^^^^^^^^^^^^
+note: checked again here
+  --> $DIR/tested_then_asserted.rs:99:23
+   |
+LL |         debug_assert!(self.tag == Tag::FILE);
+   |                       ^^^^^^^^^^^^^^^^^^^^^
+   = help: call a function that returns an `Option` or an enum, and match on it
+
+warning: the check in `exit` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_asserted.rs:370:9
+   |
+LL |         exit(value, 1)
+   |         ^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_asserted.rs:369:8
+   |
+LL |     if value.kind() == Kind::Number {
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: checked again here
+  --> $DIR/tested_then_asserted.rs:365:9
+   |
+LL |     let Value::Number(it) = value else { unreachable!() };
+   |         ^^^^^^^^^^^^^^^^^
+   = help: call a function that returns an `Option` or an enum, and match on it
+
+warning: 16 warnings emitted
 

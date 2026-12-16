@@ -109,6 +109,13 @@ struct Tag {
     after: Option<Span>,
 }
 
+impl Tag {
+    fn forget(&mut self) {
+        let possible = |&it: &Known| if it == Known::NOTHING { it } else { Known::ANY };
+        self.known = self.known.iter().map(possible).collect();
+    }
+}
+
 #[derive(Clone)]
 struct State {
     now: Known,
@@ -187,7 +194,17 @@ struct Subject {
     checks: Checks,
     /// Code can change it without a `&mut` that comes from the place.
     is_shared: bool,
+    /// What is known of it depends on its fields.
+    is_whole: bool,
+    /// A loop that goes on after this offset has code that the body lacks.
+    unseen_from: Option<u32>,
     depth: u32,
+}
+
+impl Subject {
+    fn is_changed_by(&self, written: &Place) -> bool {
+        covers(written, &self.place) || self.is_whole && leads_to(&self.place, written)
+    }
 }
 
 pub struct Flow<'a> {
@@ -198,6 +215,8 @@ pub struct Flow<'a> {
     borrowed: Vec<bool>,
     /// For the reference that a `match` guard sees, the variable that the arm gets.
     guarded: FastMap<Local, Local>,
+    /// Such a variable, and the place that both are bound to.
+    bound: Vec<(Local, &'a Place)>,
     /// The conditions that are constants.
     pub conditions: Vec<Span>,
     /// The last place in the order of the blocks from which a local can still be read.
@@ -217,6 +236,10 @@ fn leads_to(from: &Place, to: &Place) -> bool {
     from.local == to.local
         && from.proj.len() <= to.proj.len()
         && from.proj.iter().zip(&to.proj).all(|it| is_same(it.0, it.1))
+}
+
+fn is_use_of(value: &Rvalue, place: &Place) -> bool {
+    matches!(value, Rvalue::Use(it) if it.place() == Some(place))
 }
 
 /// Whether a write to `written` can replace `place`.
@@ -298,11 +321,26 @@ impl<'a> Flow<'a> {
             }
         }
         let named = (0..).zip(&body.locals).filter(|it| it.1.name.is_some());
-        let declared = FastMap::from_iter(named.clone().map(|it| ((it.1.span, it.1.ty), it.0)));
-        let guarded = named.filter_map(|(local, it)| match *world.ty(it.ty) {
-            TyKind::Ref(Mutability::Not, to) => Some((local, *declared.get(&(it.span, to))?)),
-            _ => None,
-        });
+        let declared = FastMap::from_iter(named.map(|it| ((it.1.span, it.1.ty), it.0)));
+        let assigned = || {
+            (body.blocks.iter().flat_map(|it| &it.stmts)).filter_map(|it| match &it.kind {
+                StmtKind::Assign(to, value) => Some((to.as_local()?, value)),
+                _ => None,
+            })
+        };
+        let (mut guarded, mut bound) = (FastMap::default(), Vec::new());
+        for (local, value) in assigned() {
+            let it = &body.locals[local as usize];
+            if let (Rvalue::Ref(_, place), Some(_)) = (value, it.name)
+                && let TyKind::Ref(Mutability::Not, to) = *world.ty(it.ty)
+                && let Some(&twin) = declared.get(&(it.span, to))
+                && (place.as_local() == Some(twin)
+                    || assigned().any(|it| it.0 == twin && is_use_of(it.1, place)))
+            {
+                guarded.insert(local, twin);
+                bound.push((twin, place));
+            }
+        }
         let decided = body.blocks.iter().filter_map(|it| it.term.decided_by());
         let graph = Graph::new(body);
         Flow {
@@ -313,22 +351,19 @@ impl<'a> Flow<'a> {
             doomed: uses::doomed(world, body, &graph),
             graph,
             borrowed,
-            guarded: guarded.collect(),
+            guarded,
+            bound,
             conditions: decided.map(|it| it.condition).collect(),
         }
     }
 
-    /// Whether the block can run again before the test does.
-    pub fn repeats_without(&self, block: Block, test: Span) -> bool {
-        let tests = |it: Block| {
-            let data = self.body.block(it);
-            it != block && (data.span == test || data.stmts.iter().any(|it| it.span == test))
-        };
-        self.graph.reachable_after(&[block], tests)[block as usize]
-    }
-
-    /// For each use at the end of a block, the test because of which it cannot panic.
-    pub fn tests_of(&self, uses: &[(Block, Use<'_>)]) -> Vec<Option<Span>> {
+    /// For each use at the end of a block, the test because of which it cannot panic, whatever a
+    /// loop does after `unseen_from`.
+    pub fn tests_of(
+        &self,
+        uses: &[(Block, Use<'_>)],
+        unseen_from: Option<u32>,
+    ) -> Vec<Option<Span>> {
         let mut readers: FastMap<(Place, About), Vec<(usize, usize)>> = FastMap::default();
         for (n, (block, it)) in uses.iter().enumerate() {
             for (rank, subject) in self.subjects_of(*block, it).into_iter().enumerate() {
@@ -337,9 +372,11 @@ impl<'a> Flow<'a> {
         }
         let mut found: Vec<Option<(usize, Span)>> = vec![None; uses.len()];
         for ((place, about), readers) in readers {
-            let Some(subject) = self.subject(place, about, Checks::OfEveryBuild, MAX_DEPTH) else {
+            let Some(mut subject) = self.subject(place, about, Checks::OfEveryBuild, MAX_DEPTH)
+            else {
                 continue;
             };
+            subject.unseen_from = unseen_from;
             let mut before = vec![false; self.body.blocks.len()];
             let mut queue = Vec::from_iter(readers.iter().map(|it| uses[it.0].0));
             while let Some(at) = queue.pop() {
@@ -362,13 +399,17 @@ impl<'a> Flow<'a> {
     }
 
     fn subject(&self, place: Place, about: About, checks: Checks, depth: u32) -> Option<Subject> {
-        Some(Subject {
-            is_shared: self.is_shared(&place)?,
+        let mut subject = Subject {
+            is_shared: false,
+            is_whole: matches!(about, About::Answer(_)) || self.is_newtype(&place),
+            unseen_from: None,
             place,
             about,
             checks,
             depth,
-        })
+        };
+        subject.is_shared = self.is_shared(&subject)?;
+        Some(subject)
     }
 
     fn of_std(&self, callee: &Callee) -> (&'a str, &'a str) {
@@ -573,8 +614,8 @@ impl<'a> Flow<'a> {
     }
 
     /// `None` if another name for the memory can go unnoticed.
-    fn is_shared(&self, place: &Place) -> Option<bool> {
-        let (world, body) = (self.world, self.body);
+    fn is_shared(&self, subject: &Subject) -> Option<bool> {
+        let (world, body, place) = (self.world, self.body, &subject.place);
         let mut is_shared = false;
         for place in [place, &self.origins.resolve(place)] {
             for (len, proj) in place.proj.iter().enumerate() {
@@ -591,7 +632,8 @@ impl<'a> Flow<'a> {
             }
         }
         let is_it = |it: &Place| {
-            covers(&self.origins.resolve(it), place) || covers(&self.resolve(it), place)
+            subject.is_changed_by(&self.origins.resolve(it))
+                || subject.is_changed_by(&self.resolve(it))
         };
         let points_to_it = |it: &Operand| {
             matches!(
@@ -746,6 +788,14 @@ impl<'a> Flow<'a> {
                         if let Operand::Move(it) = it {
                             state.when.remove(&it.local);
                         }
+                    }
+                    let data = self.body.block(block);
+                    let mut ends = data.stmts.iter().map(|it| it.span.hi).chain([data.span.hi]);
+                    if let Some(from) = subject.unseen_from
+                        && self.graph.closes_loop(block, to)
+                        && ends.any(|it| it >= from)
+                    {
+                        state.forget(Known::ANY);
                     }
                     let next = self.graph.rank[to as usize];
                     let is_read = |it: &Local| self.read_until[*it as usize] >= next;
@@ -967,26 +1017,37 @@ impl<'a> Flow<'a> {
         })
     }
 
-    fn write(&self, subject: &Subject, state: &mut State, to: &Place, now: Known) {
+    /// Whether it can change the subject.
+    fn write(&self, subject: &Subject, state: &mut State, to: &Place, now: Known) -> bool {
         let written = self.resolve(to);
-        if self.is_subject(subject, state, to, &written) {
-            state.forget(now);
-        } else if covers(&written, &subject.place) || subject.is_shared && written.is_indirect() {
-            state.forget(Known::ANY);
+        let changes = subject.is_changed_by(&written) || subject.is_shared && written.is_indirect();
+        if changes {
+            let is_subject = self.is_subject(subject, state, to, &written);
+            state.forget(if is_subject { now } else { Known::ANY });
         }
         state.when.remove(&to.local);
         state.current.retain(|it| *it != to.local);
         state.tags.remove(&to.local);
         state.ways.retain(|it| *it != to.local);
+        changes
     }
 
     /// Whether whoever gets the operand can change the subject.
     fn gives_away(&self, subject: &Subject, operand: &Operand) -> bool {
         let ty = self.world.ty(self.world.operand_ty(self.body, operand));
-        let pointee = self.pointee(operand);
+        let changes = |it: Option<Place>| it.is_some_and(|it| subject.is_changed_by(&it));
+        let has_cells = |it| !self.world.flags(it).has(TyFlags::FREEZE);
         matches!(operand, Operand::Move(it) if covers(&self.resolve(it), &subject.place))
-            || matches!(ty, TyKind::Ref(Mutability::Mut, _))
-                && pointee.is_some_and(|it| covers(&it, &subject.place))
+            || match *ty {
+                TyKind::Ref(Mutability::Mut, _) => changes(self.pointee(operand)),
+                TyKind::Ref(_, to) if matches!(subject.about, About::Answer(_)) => {
+                    has_cells(to)
+                        && has_cells(self.world.place_ty(self.body, &subject.place))
+                        && (changes(self.pointee(operand))
+                            || changes(self.origins.pointee(operand)))
+                }
+                _ => false,
+            }
     }
 
     fn set(&self, subject: &Subject, state: &mut State, to: &Place, when: Option<When>) {
@@ -1021,7 +1082,7 @@ impl<'a> Flow<'a> {
                 continue;
             }
             if to.as_local() == Some(subject.place.local)
-                && self.guarded.values().any(|it| *it == to.local)
+                && (self.bound.iter()).any(|it| it.0 == to.local && is_use_of(value, it.1))
             {
                 continue;
             }
@@ -1031,7 +1092,7 @@ impl<'a> Flow<'a> {
             };
             let ty = self.world.place_ty(self.body, to);
             let is_either = matches!(self.world.adt_path(ty), OPTION | RESULT);
-            let when = match value {
+            let mut when = match value {
                 Rvalue::Use(it @ Operand::Const(_)) if *self.world.ty(ty) == TyKind::Bool => {
                     let is_literal = it.constant().is_some_and(|it| it.item.is_none());
                     let bits = it.bits().filter(|_| is_literal);
@@ -1083,7 +1144,7 @@ impl<'a> Flow<'a> {
                 (to.as_local()).is_some_and(|it| matches!(self.temporary(it), Origin::Value(..)));
             let escapes = match value {
                 Rvalue::Use(_) | Rvalue::Ref(..) if is_followed => false,
-                Rvalue::Ref(Mutability::Mut, it) => covers(&self.resolve(it), &subject.place),
+                Rvalue::Ref(Mutability::Mut, it) => subject.is_changed_by(&self.resolve(it)),
                 _ => (value.operands().iter()).any(|it| self.gives_away(subject, it)),
             };
             if escapes {
@@ -1111,15 +1172,19 @@ impl<'a> Flow<'a> {
                 }
                 _ => None,
             };
-            let tag = tag.and_then(|it| state.tags.get(&it).cloned());
-            self.write(subject, state, to, now);
+            let mut tag = tag.and_then(|it| state.tags.get(&it).cloned());
+            let changes = self.write(subject, state, to, now);
+            if changes {
+                when.iter_mut().for_each(|it| it.forget(state.now));
+                tag.iter_mut().for_each(Tag::forget);
+            }
             state.tags.extend(to.as_local().zip(tag));
             if is_fresh || when.is_some() {
                 self.set(subject, state, to, when.filter(|_| !escapes));
             }
             let kept = to
                 .as_local()
-                .filter(|&it| is_current && !self.borrowed[it as usize]);
+                .filter(|&it| is_current && !changes && !self.borrowed[it as usize]);
             state.current.extend(kept);
         }
     }
@@ -1262,10 +1327,16 @@ impl<'a> Flow<'a> {
         let is_followed =
             (dest.as_local()).is_some_and(|it| matches!(self.temporary(it), Origin::Call(..)));
         let is_on_the_way = is_given || is_followed && self.step(callee, args).is_some();
+        let reads_cell = matches!(
+            name,
+            ("core::cell::Cell", "get")
+                | ("core::cell::RefCell", "borrow")
+                | ("core::sync::atomic::Atomic", "load")
+        );
         let mut changes = !keeps_variant
             && !(only_reads && is_on_the_way)
             && (subject.is_shared && !only_reads
-                || args.iter().any(|it| self.gives_away(subject, it)));
+                || !reads_cell && args.iter().any(|it| self.gives_away(subject, it)));
         let mut tag = None;
         if let Some((named, place)) = &given
             && when.is_none()
@@ -1303,7 +1374,11 @@ impl<'a> Flow<'a> {
             state.forget(after);
             when.iter_mut().for_each(|it| it.forget(after));
         }
-        self.write(subject, state, dest, Known::ANY);
+        let replaces = self.write(subject, state, dest, Known::ANY);
+        if replaces {
+            when.iter_mut().for_each(|it| it.forget(Known::ANY));
+            tag.iter_mut().for_each(Tag::forget);
+        }
         let kept = dest.as_local().filter(|&it| !self.borrowed[it as usize]);
         state.tags.extend(kept.zip(tag));
         // Whatever it answers, the code has come this way.
@@ -1316,7 +1391,7 @@ impl<'a> Flow<'a> {
         {
             Some(len) => state
                 .current
-                .extend(Some(len).filter(|&it| !self.borrowed[it as usize])),
+                .extend(Some(len).filter(|&it| !replaces && !self.borrowed[it as usize])),
             None if is_fresh || when.is_some() => self.set(subject, state, dest, when),
             None => {}
         }

@@ -63,7 +63,7 @@ struct Tested {
 
 #[derive(Default)]
 pub struct TestedThenUnwrapped {
-    /// `None` if a target gets to the use without the test.
+    /// `None` if a target or a block gets to the use without the test.
     uses: BTreeMap<(Location, &'static str), Option<Tested>>,
 }
 
@@ -86,12 +86,14 @@ fn uses<'a>(
         match &data.term {
             Term::Switch { .. } if flow.doomed[block as usize].is_none() => {
                 let ways = data.term.successors();
-                let mut panics = (flow.fatal(block)).filter_map(|n| flow.doomed[ways[n] as usize]);
+                let panics = (flow.fatal(block)).filter_map(|n| flow.doomed[ways[n] as usize]);
                 let is_arm =
                     |it: &Span| matches!(world.macros(*it).last(), Some("unreachable" | "panic"));
-                if let (true, Some(at)) = (is_written, panics.find(is_arm)) {
-                    uses.push(((block, Use::Match), at, What::Arm));
-                }
+                uses.extend(
+                    panics
+                        .filter(is_arm)
+                        .map(|at| ((block, Use::Match), at, What::Arm)),
+                );
             }
             Term::Assert { .. } if is_written => {
                 uses.push(((block, Use::Index), data.span, What::Index));
@@ -104,11 +106,15 @@ fn uses<'a>(
                 } else if let Some(def) = of_workspace {
                     let is_own = owner(def).is_some_and(|it| owner(func.def) == Some(it));
                     let of = |it: &'a FastMap<_, Vec<_>>| it.get(&def).filter(|_| !is_own);
-                    for it in of(&known.guards).into_iter().flatten() {
+                    let is_this = |it: &&Demand| it.at == world.def(func.def).span;
+                    let guards = of(&known.guards).into_iter().flatten();
+                    let (this, others): (Vec<_>, Vec<_>) = guards.partition(is_this);
+                    for it in others {
                         let what = What::Guarded(name(), world.location(it.at));
                         uses.push(((block, Use::Call(it)), data.span, what));
                     }
-                    for it in of(&known.demands).into_iter().flatten() {
+                    let demands = of(&known.demands).filter(|_| this.is_empty());
+                    for it in demands.into_iter().flatten() {
                         let what = What::Call(name(), world.location(it.at));
                         uses.push(((block, Use::Call(it)), data.span, what));
                     }
@@ -160,20 +166,24 @@ impl Pass for TestedThenUnwrapped {
             let flow = Flow::new(world, body);
             let (mut asked, mut rest) = (Vec::new(), Vec::new());
             for (it, at, what) in uses(world, func, &flow, &known) {
-                rest.push((it.0, at, what));
+                rest.push((at, what));
                 asked.push(it);
             }
             let mut tested = BTreeMap::new();
-            for ((block, at, what), test) in rest.into_iter().zip(flow.tests_of(&asked)) {
-                let holds = |&test: &Span| {
-                    let end = match flow.repeats_without(block, test) {
-                        true => func.span.hi,
-                        false => at.hi,
-                    };
+            let tests = flow.tests_of(&asked, None);
+            for (((at, what), it), test) in rest.into_iter().zip(asked.chunks(1)).zip(tests) {
+                let block = it.first().map_or(0, |it| it.0);
+                let until = |test: Span, end| {
                     is_in_every_build(world, &gated, func, &flow, test.lo, at.lo, end)
-                        && (what.lint() == LINT.name || !is_asserted(world, test))
                 };
-                let known = tested.entry((at, what.lint())).or_insert(None);
+                let holds = |&test: &Span| {
+                    body.block(block).span.expn == Expn::default()
+                        && (what.lint() == LINT.name || !is_asserted(world, test))
+                        && until(test, at.hi)
+                        && (until(test, func.span.hi)
+                            || flow.tests_of(it, Some(at.hi)) == [Some(test)])
+                };
+                let known = tested.entry((at, what.lint(), block)).or_insert(None);
                 if let (None, Some(test)) = (&known, test.filter(holds)) {
                     let test = world.location(test);
                     *known = Some(Tested { what, test });
@@ -181,7 +191,7 @@ impl Pass for TestedThenUnwrapped {
             }
             Vec::from_iter(tested)
         });
-        for ((span, lint), tested) in seen.into_iter().flatten() {
+        for ((span, lint, _), tested) in seen.into_iter().flatten() {
             let holds = tested.is_some();
             let key = (world.location(span), lint);
             self.uses.entry(key).or_insert(tested).take_if(|_| !holds);
@@ -273,8 +283,9 @@ fn is_in_every_build(
     };
     let hides = |call: &MacroCall| {
         let always_tests = matches!(world.str(call.name), "matches" | "assert");
-        call.at.contains(test) && !call.at.contains(at) && !always_tests
-            || call.at.is_within(test + 1, at) && is_cut(call)
+        let varies = gated.contains(&call.name) && call.at.is_within(whole.lo, whole.hi);
+        call.at.contains(test) && (varies || !call.at.contains(at) && !always_tests)
+            || (test + 1..end).contains(&call.at.lo) && is_cut(call)
     };
     let inside = |it: &&Gated| it.at.is_within(func.span.lo, func.span.hi) && it.at.lo < end;
     !flow.conditions.iter().any(governs)

@@ -556,3 +556,216 @@ fn partly_compiled(mut id: Option<u8>) -> u8 {
     touch!(id);
     id.unwrap()
 }
+
+// Fine: another build has less or more of the macro around the use, or before the next round.
+macro_rules! guarded {
+    ($it:expr, $then:expr) => {{
+        #[cfg(not(feature = "lax"))]
+        if $it.is_none() {
+            return 0;
+        }
+        $then
+    }};
+}
+fn tested_by_macro(id: Option<u8>) -> u8 {
+    guarded!(id, id.unwrap())
+}
+macro_rules! after {
+    ($it:expr, $then:expr) => {{
+        #[cfg(feature = "lax")]
+        $it.take();
+        $then
+    }};
+}
+fn used_in_macro(mut id: Option<u8>) -> u8 {
+    if id.is_none() {
+        return 0;
+    }
+    after!(id, id.unwrap())
+}
+fn macro_in_loop(mut id: Option<u8>) {
+    if id.is_none() {
+        return;
+    }
+    while other() {
+        id.unwrap();
+        touch!(id);
+    }
+}
+fn attribute_in_loop(mut id: Option<u8>) {
+    if id.is_none() {
+        return;
+    }
+    while other() {
+        id.unwrap();
+        #[cfg(feature = "lax")]
+        id.take();
+    }
+}
+
+// Flagged: what another build has comes after the use.
+fn attribute_after(id: Option<u8>) -> u8 {
+    if id.is_none() {
+        return 0;
+    }
+    let it = id.unwrap();
+    #[cfg(feature = "lax")]
+    other();
+    it
+}
+fn macro_after(mut id: Option<u8>) -> u8 {
+    if id.is_none() {
+        return 0;
+    }
+    let it = id.unwrap();
+    touch!(id);
+    it
+}
+
+// Fine: another value leads to the arm as well.
+fn nested_pattern(shape: &Option<Shape>) -> usize {
+    if shape.is_none() {
+        return 0;
+    }
+    let Some(Shape::Text(it)) = shape else { unreachable!() };
+    it.len()
+}
+fn failed_guard(id: Option<u8>) -> u8 {
+    if id.is_none() {
+        return 0;
+    }
+    match id {
+        Some(it) if matches!(it, 1 | 2) => it,
+        _ => unreachable!(),
+    }
+}
+fn second_arm(side: Option<Side>) -> u8 {
+    if side.is_none() {
+        return 0;
+    }
+    match side {
+        Some(Side::Left) => 1,
+        Some(Side::Up) => panic!(),
+        _ => unreachable!(),
+    }
+}
+
+// Flagged: each value that leads to the arm is tested.
+fn two_fields(job: &Job) -> usize {
+    if job.name.is_none() || job.id.is_none() {
+        return 0;
+    }
+    match job {
+        Job { name: Some(name), id: Some(_), .. } => name.len(),
+        _ => unreachable!(),
+    }
+}
+
+// Fine: the result replaces what it says something about.
+#[derive(Clone, Copy)]
+enum Side {
+    Left,
+    Right,
+    Up,
+}
+impl Side {
+    fn flipped(self) -> Side {
+        match self {
+            Side::Left => Side::Right,
+            _ => Side::Left,
+        }
+    }
+    fn left(&self) -> Option<u8> {
+        match self {
+            Side::Left => Some(1),
+            _ => None,
+        }
+    }
+}
+fn flip(it: &Option<u8>) -> Option<u8> {
+    match it {
+        Some(_) => None,
+        None => Some(1),
+    }
+}
+fn replaced_by_tag(mut side: Side) -> u8 {
+    side = side.flipped();
+    if let Side::Right = side {
+        return side.left().unwrap();
+    }
+    1
+}
+fn replaced_by_answer(mut id: Option<u8>) -> u8 {
+    id = flip(&id);
+    if let None = id {
+        return id.unwrap();
+    }
+    1
+}
+
+// Fine: not the value that the guard has seen.
+fn assigned_in_arm(id: Option<Option<u8>>) -> u8 {
+    match id {
+        Some(mut id) if id.is_some() => {
+            id = None;
+            id.unwrap()
+        }
+        _ => 0,
+    }
+}
+macro_rules! shadow {
+    ($it:ident, $to:expr, $test:expr, $then:expr) => {{
+        let $it: &Option<u8> = $to;
+        let holds = matches!($test, true);
+        let $it: Option<u8> = None;
+        if holds { $then } else { 0 }
+    }};
+}
+fn shadowed(to: &Option<u8>) -> u8 {
+    shadow!(id, to, id.is_some(), id.unwrap())
+}
+
+// Fine: another build changes the list before the next round tests the old answer.
+fn old_answer_in_loop(items: &mut Vec<u8>) {
+    let is_empty = items.is_empty();
+    while other() {
+        if !is_empty {
+            items.last().unwrap();
+        }
+        #[cfg(feature = "lax")]
+        items.clear();
+    }
+}
+fn used_on_the_way_out(mut id: Option<u8>) -> u8 {
+    if id.is_none() {
+        return 0;
+    }
+    loop {
+        if other() {
+            return id.unwrap();
+        }
+        #[cfg(feature = "lax")]
+        id.take();
+    }
+}
+
+// Flagged: the next round asks again, or the loop is over.
+fn new_answer_in_loop(items: &mut Vec<u8>) {
+    while other() {
+        if !items.is_empty() {
+            items.last().unwrap();
+        }
+        #[cfg(feature = "lax")]
+        items.clear();
+    }
+}
+fn loop_before(id: Option<u8>) -> u8 {
+    if id.is_none() {
+        return 0;
+    }
+    while other() {}
+    let it = id.unwrap();
+    #[cfg(feature = "lax")]
+    other();
+    it
+}

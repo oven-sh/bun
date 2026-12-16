@@ -382,7 +382,8 @@ describe.concurrent("compile/aot/flags of bun build", () => {
             );
             expect({ how, stdout: ran.stdout, exitCode: ran.exitCode, signal: ran.signal }).toEqual({
               how,
-              stdout: prints,
+              // --aot builds for production.
+              stdout: how.length ? prints.replaceAll("mine dev:", "mine:") : prints,
               exitCode: 0,
               signal: null,
             });

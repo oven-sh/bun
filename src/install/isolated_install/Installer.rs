@@ -18,7 +18,7 @@ use bun_sys::{FdDirExt as _, FdExt as _};
 use super::file_cloner::FileCloner;
 use super::file_copier::FileCopier;
 use super::hardlinker::Hardlinker;
-use super::store::{self, Store};
+use super::store::{self, Ancestors, Store};
 use super::store::{EntryColumns as _, NodeColumns as _};
 use super::symlinker::{self, LinkForm, Symlinker};
 use crate::bin_real;
@@ -86,6 +86,9 @@ pub struct Installer<'a> {
 
     /// Main-thread only.
     pub(crate) waiters: IdVec<StoreEntryId, Waiters>,
+
+    /// Main-thread only.
+    pub(crate) ancestors: Ancestors,
 
     /// Main-thread only: see `release_members`.
     pub(crate) held_members: Option<Vec<StoreEntryId>>,
@@ -532,7 +535,7 @@ impl<'a> Installer<'a> {
             return;
         }
 
-        match self.is_task_blocked(entry_id) {
+        match self.is_task_still_blocked(entry_id) {
             None => {
                 self.set_step(entry_id, Step::SymlinkDependencyBinaries);
                 self.start_task(entry_id);
@@ -606,8 +609,19 @@ impl<'a> Installer<'a> {
         self.waiters[waiter].next = core::mem::replace(&mut self.waiters[dep].first, waiter.into());
     }
 
+    fn is_task_still_blocked(&mut self, entry_id: StoreEntryId) -> Option<StoreEntryId> {
+        let mut ancestors = core::mem::take(&mut self.ancestors);
+        let blocked_on = self.is_task_blocked(entry_id, &mut ancestors);
+        self.ancestors = ancestors;
+        blocked_on
+    }
+
     /// Returns the first unfinished non-cyclic dependency; runs on main and task threads.
-    fn is_task_blocked(&self, entry_id: StoreEntryId) -> Option<StoreEntryId> {
+    fn is_task_blocked(
+        &self,
+        entry_id: StoreEntryId,
+        ancestors: &mut Ancestors,
+    ) -> Option<StoreEntryId> {
         let entries = &self.store.entries;
         let entry_deps = entries.items_dependencies();
         let entry_steps = entries.items_step();
@@ -619,7 +633,7 @@ impl<'a> Installer<'a> {
                 if self.is_member(dep.entry_id) && !self.is_member(entry_id) {
                     continue;
                 }
-                if self.store.is_cycle(entry_id, dep.entry_id) {
+                if self.store.is_cycle(entry_id, dep.entry_id, ancestors) {
                     continue;
                 }
                 return Some(dep.entry_id);
@@ -854,7 +868,7 @@ impl<'a> Installer<'a> {
                 assert!(entry_steps[entry_id].load(Ordering::Relaxed) == Step::Blocked as u32);
             }
 
-            if let Some(blocked_on) = self.is_task_blocked(entry_id) {
+            if let Some(blocked_on) = self.is_task_still_blocked(entry_id) {
                 self.push_waiter(blocked_on, entry_id);
                 continue;
             }
@@ -1120,7 +1134,11 @@ impl Task {
                         && installer.manager().options.do_.contains(Do::RUN_SCRIPTS)
                         && (scripts.has_any() || !scripts.filled);
 
-                    if is_held || installer.is_task_blocked(entry_id).is_some() {
+                    if is_held
+                        || installer
+                            .is_task_blocked(entry_id, &mut Ancestors::default())
+                            .is_some()
+                    {
                         return Ok(Result::Blocked);
                     }
                 }

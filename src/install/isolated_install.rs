@@ -2061,6 +2061,7 @@ pub(crate) fn install_isolated_packages(
             tasks,
             tasks_in_flight: &tasks_in_flight,
             waiters: IdVec::from_elem(Default::default(), store.entries.len()),
+            ancestors: Default::default(),
             trusted_dependencies_from_update_requests,
             supported_backend: std::sync::atomic::AtomicU8::new(
                 PackageInstall::supported_method() as u8

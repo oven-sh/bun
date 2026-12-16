@@ -36,6 +36,13 @@ impl Drop for Store {
     }
 }
 
+/// What a cycle check has visited. The next one reuses the memory.
+#[derive(Default)]
+pub(crate) struct Ancestors {
+    seen: IdSet<entry::Id>,
+    queue: Vec<entry::Id>,
+}
+
 impl Store {
     pub(crate) fn pkg_id(&self, id: entry::Id) -> PackageID {
         self.nodes.items_pkg_id()[self.entries.items_node_id()[id]]
@@ -47,14 +54,23 @@ impl Store {
     }
 
     /// Whether `maybe_parent_id` is one of the parents of `id`, of their parents, and so on.
-    pub(crate) fn is_cycle(&self, mut id: entry::Id, maybe_parent_id: entry::Id) -> bool {
+    pub(crate) fn is_cycle(
+        &self,
+        mut id: entry::Id,
+        maybe_parent_id: entry::Id,
+        Ancestors { seen, queue }: &mut Ancestors,
+    ) -> bool {
         let entry_parents = self.entries.items_parents();
-        let mut seen = IdSet::init_empty(entry_parents.len()).unwrap_or_oom();
-        let mut queue = Vec::new();
+        for visited in queue.drain(..) {
+            seen.unset(visited);
+        }
         for next in 0.. {
             for &parent_id in &entry_parents[id] {
                 if parent_id == maybe_parent_id {
                     return true;
+                }
+                if seen.bit_length() == 0 {
+                    *seen = IdSet::init_empty(entry_parents.len()).unwrap_or_oom();
                 }
                 if !seen.is_set(parent_id) {
                     seen.set(parent_id);

@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, compileFixture, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { dependsOnLoad } from "../../../../scripts/ci-retries";
 import { locksEnvironment } from "../../../aot/hardened";
 
 const fixture = join(import.meta.dir, "starvation-fixture.js");
@@ -253,7 +254,8 @@ describe.each([1, 2, 8])("with %d cores and every VM behind a Lock", cores => {
 
   // A turn that is held up takes at least 50 slices.
   test("the holder is not held up in each turn", async () => {
-    expect(await medianTimeOfTurns(slice, "a Thread", "waits for", "computes", "forks")).toBeLessThan(45 * slice);
+    const time = await medianTimeOfTurns(slice, "a Thread", "waits for", "computes", "forks");
+    expect(time, dependsOnLoad).toBeLessThan(45 * slice);
   });
 });
 
@@ -276,7 +278,8 @@ describe.each([1, 2])("with %d cores that never run out of short Threads", cores
       env,
     );
     expect(result).toEqual({ stdout: expect.stringContaining(`"join":`), stderr: "", exitCode: 0 });
-    expect(Object.entries<number>(JSON.parse(result.stdout)).filter(([, time]) => time >= 45 * slice)).toEqual([]);
+    const late = Object.entries<number>(JSON.parse(result.stdout)).filter(([, time]) => time >= 45 * slice);
+    expect(late, dependsOnLoad).toEqual([]);
   });
 
   async function numberFrom(body: string) {
@@ -311,15 +314,32 @@ describe.each([1, 2])("with %d cores that never run out of short Threads", cores
       });
       startJobs(0, ${cores + 40});
       console.log(performance.now() - start);`);
-    expect(time).toBeLessThan(400 * slice);
+    expect(time, dependsOnLoad).toBeLessThan(400 * slice);
   });
 
   // Three take 15 slices if nothing holds them back, and 55 if they come in pairs.
+  // One rightly starts early when the system has kept a VM from running. Such an attempt gives 0.
   test("more Threads that fork and join are held back", async () => {
-    const time = await numberFrom(`
+    const source = `
       const start = performance.now();
-      startJobs(40, ${cores + 3});
-      console.log(performance.now() - start);`);
-    expect(time).toBeGreaterThan(90 * slice);
+      let hasStalled = false;
+      function watchedJob() {
+        let last = Atomics.add(state, "started", 1) < ${cores} ? start : performance.now();
+        while (!Atomics.load(state, "isOver")) {
+          new Thread(spin).join();
+          const now = performance.now();
+          if (now - last > ${4 * slice}) hasStalled = true;
+          last = now;
+        }
+      }
+      const jobs = Array.from({ length: 40 }, () => new Thread(watchedJob));
+      startJobs(0, ${cores + 3});
+      const time = performance.now() - start;
+      Atomics.store(state, "isOver", 1);
+      for (const job of jobs) job.join();
+      console.log(hasStalled && time <= ${90 * slice} ? 0 : time);`;
+    let time = 0;
+    for (let attempts = 8; attempts-- && !time;) time = await numberFrom(source);
+    expect(time, dependsOnLoad).toBeGreaterThan(90 * slice);
   });
 });

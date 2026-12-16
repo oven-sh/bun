@@ -171,7 +171,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// A use of `exports` that is counted and not rewritten looks like one that escapes. See `count_commonjs_use_in_dead_clause`.
     fn counts_commonjs_uses(&self) -> bool {
-        !self.is_control_flow_dead || (self.is_in_dead_clause && !self.has_es_module_syntax)
+        !self.is_control_flow_dead
+            || (self.is_in_dead_clause
+                && !self.has_es_module_syntax
+                // There an export without a declaration can set `force_esm`
+                && self.options.module_type != js_parser::options::ModuleType::Esm)
     }
 
     // EDot nodes represent a property access. This function may return an

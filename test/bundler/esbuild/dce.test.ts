@@ -1483,6 +1483,14 @@ describe("bundler", () => {
     run: { stdout: "default" },
   });
   for (const exports of ["exports", "module.exports"]) {
+    itBundled(`dce/DeadCaseKeepsCommonJSUnderTypeModule-${exports}`, {
+      files: {
+        "/entry.js": `import { a } from "./lib.js"; console.log(a)`,
+        "/lib.js": `switch (1) { case 0: ${exports}.a = 2; } ${exports}.a = 1;`,
+        "/package.json": `{ "type": "module" }`,
+      },
+      run: { stdout: "1" },
+    });
     itMinified(`dce/DeadCaseKeepsNamedExports-${exports}`, {
       files: {
         "/entry.js": `export { url } from "./config.js"`,

@@ -1,6 +1,6 @@
 import ts from "typescript";
 
-const comment = /\/\/[^\n]*|\/\*[\s\S]*?\*\//g;
+const comment = /\/\/.*|\/\*[\s\S]*?\*\//g;
 const licenceNotice = /copyright|licen[sc]e|\bMIT\b/i;
 
 /** The comments that mean something to the parser, the type checker or the compiler. */
@@ -9,16 +9,18 @@ const directives = [
   /#__/, // #__PURE__
   /bun-ignore/,
   /^\/\/\//, // /// <reference>
-  /^\/\/#/, // //# sourceURL=
+  /^\/[/*]#/, // //# sourceURL=
   /^\/[/*]!/, // //! and /*! are legal comments
 ];
 
 /** The comment as spaces, unless it is a directive. */
-const blank = (text: string) => (directives.some(it => it.test(text)) ? text : text.replace(/[^\n]/g, " "));
+const blank = (text: string) => (directives.some(it => it.test(text)) ? text : text.replace(/./g, " "));
 
 /** `text` with `rewrite` applied to the white space and comments between its tokens. */
 function rewriteGaps(file: string, text: string, rewrite: (gap: string) => string): string {
-  const source = ts.createSourceFile(file, text, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
+  const source = ts.createSourceFile(file, text, ts.ScriptTarget.ESNext, true);
+  // After a syntax error, what looks like a comment can be code.
+  if ((source as ts.SourceFile & { parseDiagnostics: unknown[] }).parseDiagnostics.length > 0) return text;
   let out = "";
   let copied = 0;
   const visit = (node: ts.Node) => {
@@ -37,7 +39,7 @@ function rewriteGaps(file: string, text: string, rewrite: (gap: string) => strin
   return out;
 }
 
-/** `text` without the comments that no build reads. Every token keeps its line and its column. Licence notices stay. */
+/** `text` without comments, but for directives and licence notices. Every token keeps its line and its column. */
 export function withoutCommentText(file: string, text: string): string {
   return rewriteGaps(file, text, gap =>
     licenceNotice.test(gap) ? gap : gap.replace(comment, blank).replace(/[ \t]+\n/g, "\n"),

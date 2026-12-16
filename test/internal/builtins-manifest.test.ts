@@ -302,11 +302,17 @@ test.each([
   ["a regular expression", "a(/\\/\\//, /[/*]x[*/]/);\n"],
   ["directives", "/// <reference path='a' />\n// @ts-ignore\na(/* @__PURE__ */ b(), /* #__PURE__ */ c());\n"],
   ["an ignore comment", "// bun-ignore TS100064\na();\n"],
-  ["marked comments", "//! x\n/*! x */\na();\n//# sourceURL=a\n"],
+  ["marked comments", "//! x\n/*! x */\na();\n//# sourceURL=a\n/*# sourceURL=b */\n"],
+  ["other line breaks", "a // x\rb /*\u2028*/ c // y\u2029d\n", "a     \rb   \u2028   c // y\u2029d\n"],
+  ["a syntax error", "a(; // x\n"],
   ["a copyright notice", "// Copyright A.\n//\n// Permission.\na();\n"],
   ["a licence notice", "// Derived from A,\n// ISC license.\na();\n// Ported from B (MIT).\nb();\n"],
 ])("withoutCommentText() on %s", (_, text, expected = text) => {
   expect(withoutCommentText("a.ts", text)).toBe(expected);
+});
+
+test("withoutCommentText() reads no type arguments in JavaScript", () => {
+  expect(withoutCommentText("a.js", "a < b > /x\\/*/.source; /**/\n")).toBe("a < b > /x\\/*/.source;\n");
 });
 
 test.each([

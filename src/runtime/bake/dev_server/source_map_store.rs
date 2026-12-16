@@ -83,11 +83,11 @@ pub(crate) struct Entry {
 
 impl Entry {
     /// `SourceMapStore.Entry.renderMappings`.
-    pub(crate) fn render_mappings(&self, kind: ChunkKind) -> crate::Result<Vec<u8>> {
+    pub(crate) fn render_mappings(&self, kind: ChunkKind) -> Vec<u8> {
         let mut j = StringJoiner::default();
         j.push_static(b"AAAA");
-        self.join_vlq(kind, &mut j, Side::Client)?;
-        Ok(j.done()?.into_vec())
+        self.join_vlq(kind, &mut j, Side::Client);
+        j.done().into_vec()
     }
 
     /// `SourceMapStore.Entry.renderJSON`.
@@ -175,9 +175,9 @@ impl Entry {
         }
         // This first mapping makes the bytes from line 0 column 0 to the next mapping
         j.push_static(br#"],"names":[],"mappings":"AAAA"#);
-        self.join_vlq(kind, &mut j, side)?;
+        self.join_vlq(kind, &mut j, side);
 
-        let json_bytes = j.done_with_end(b"\"}")?.into_vec();
+        let json_bytes = j.done_with_end(b"\"}").into_vec();
         // errdefer @compileError("last try should be the final alloc") — no further fallible ops below.
 
         Ok(json_bytes)
@@ -203,12 +203,7 @@ impl Entry {
         .map_err(|_| EncodeSourceMapPathError::OutOfMemory)
     }
 
-    fn join_vlq<'a>(
-        &'a self,
-        kind: ChunkKind,
-        j: &mut StringJoiner<'a>,
-        side: Side,
-    ) -> crate::Result<()> {
+    fn join_vlq<'a>(&'a self, kind: ChunkKind, j: &mut StringJoiner<'a>, side: Side) {
         let _ = side;
         let map_files = self.files.as_slice();
 
@@ -252,7 +247,7 @@ impl Entry {
                         prev_end_state,
                         start_state,
                         content.vlq(),
-                    )?;
+                    );
 
                     prev_end_state = SourceMapState {
                         source_index,
@@ -281,7 +276,6 @@ impl Entry {
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -391,22 +385,22 @@ impl SourceMapStore {
         &mut self,
         script_id: Key,
         ref_count: u32,
-    ) -> Result<PutOrIncrementRefCount<'_>, bun_alloc::AllocError> {
+    ) -> PutOrIncrementRefCount<'_> {
         match self.entries.entry(script_id) {
             MapEntry::Vacant(entry) => {
                 debug_assert!(ref_count > 0); // invalid state
-                Ok(PutOrIncrementRefCount::Uninitialized(entry.insert(Entry {
+                PutOrIncrementRefCount::Uninitialized(entry.insert(Entry {
                     ref_count,
                     // Caller fills these.
                     overlapping_memory_cost: 0,
                     paths: Box::default(),
                     files: Vec::new(),
-                })))
+                }))
             }
             MapEntry::Occupied(entry) => {
                 let entry = entry.into_mut();
                 entry.ref_count += ref_count;
-                Ok(PutOrIncrementRefCount::Shared(entry))
+                PutOrIncrementRefCount::Shared(entry)
             }
         }
     }
@@ -580,10 +574,7 @@ impl SourceMapStore {
         let entry = &self.entries.values()[index];
 
         let script_id_decoded = SourceId(script_id.get());
-        // bun.handleOom(expr) — Rust aborts on OOM by default; just unwrap the inner Result.
-        let vlq_bytes = entry
-            .render_mappings(script_id_decoded.kind())
-            .expect("OOM");
+        let vlq_bytes = entry.render_mappings(script_id_decoded.kind());
         // PERF: `render_mappings` returns `Vec<u8>` (global alloc); could
         // use an arena.
 

@@ -53,6 +53,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if !opts.is_name_optional() || p.lexer.token == T::TIdentifier {
             let name_loc = p.lexer.loc();
             name_text = p.lexer.identifier;
+            p.record_await_binding(name_text);
             p.lexer.expect(T::TIdentifier)?;
             // Difference
             let ref_ = p.new_symbol(js_ast::symbol::Kind::Other, name_text);
@@ -70,10 +71,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Introduce a fake block scope for function declarations inside if statements
         let has_if_scope = opts.lexical_decl == LexicalDecl::AllowFnInsideIf;
         if has_if_scope {
-            p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, loc)?;
+            p.push_scope_for_parse_pass(js_ast::scope::Kind::Block, loc);
         }
 
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, p.lexer.loc())?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, p.lexer.loc());
 
         let mut func = p.parse_fn(
             name,
@@ -133,7 +134,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 js_ast::symbol::Kind::HoistedFunction
             };
 
-            n.ref_ = p.declare_symbol(kind, n.loc, name_text)?;
+            n.ref_ = p.declare_symbol(kind, n.loc, name_text);
         }
         func.name = name;
 
@@ -180,6 +181,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Await and yield are not allowed in function arguments
         // `FnOrArrowDataParse` is `Clone`, so save/restore is a clone.
         let old_fn_or_arrow_data = p.fn_or_arrow_data_parse.clone();
+        let had_await_binding = p.has_await_binding;
 
         p.fn_or_arrow_data_parse.allow_await = if opts.allow_await == AwaitOrYield::AllowExpr {
             AwaitOrYield::ForbidAll
@@ -297,8 +299,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
 
             let parse_stmt_opts = ParseStatementOptions::default();
-            p.declare_binding(js_ast::symbol::Kind::Hoisted, &mut arg, &parse_stmt_opts)
-                .expect("unreachable");
+            p.declare_binding(js_ast::symbol::Kind::Hoisted, &mut arg, &parse_stmt_opts);
 
             let mut default_value: Option<Expr> = None;
             if !func.flags.contains(Flags::Function::HasRestArg) && p.lexer.token == T::TEquals {
@@ -345,18 +346,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // this if it wasn't already declared above because arguments are allowed to
         // be called "arguments", in which case the real "arguments" is inaccessible.
         if !p.current_scope.members.contains_key(arguments_str) {
-            func.arguments_ref = p
-                .declare_symbol(
-                    js_ast::symbol::Kind::Arguments,
-                    func.open_parens_loc,
-                    arguments_str,
-                )
-                .expect("unreachable");
+            func.arguments_ref = p.declare_symbol(
+                js_ast::symbol::Kind::Arguments,
+                func.open_parens_loc,
+                arguments_str,
+            );
             p.symbols[func.arguments_ref.inner_index() as usize].set_must_not_be_renamed(true);
         }
 
         p.lexer.expect(T::TCloseParen)?;
         p.fn_or_arrow_data_parse = old_fn_or_arrow_data;
+        p.has_await_binding = had_await_binding;
 
         p.fn_or_arrow_data_parse.has_argument_decorators = arg_has_decorators;
 
@@ -422,8 +422,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let mut name: Option<js_ast::LocRef> = None;
 
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, loc)
-            .expect("unreachable");
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionArgs, loc);
 
         // The name is optional
         if p.lexer.token == T::TIdentifier {
@@ -432,7 +431,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // Don't declare the name "arguments" since it's shadowed and inaccessible
             let name_loc = p.lexer.loc();
             let ref_ = if !text.is_empty() && text != arguments_str {
-                p.declare_symbol(js_ast::symbol::Kind::HoistedFunction, name_loc, text)?
+                p.declare_symbol(js_ast::symbol::Kind::HoistedFunction, name_loc, text)
             } else {
                 p.new_symbol(js_ast::symbol::Kind::HoistedFunction, text)
             };
@@ -487,7 +486,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let loc = p.lexer.loc();
         let mut pushed_scope_for_function_body = false;
         if p.lexer.token == T::TOpenBrace {
-            p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionBody, p.lexer.loc())?;
+            p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionBody, p.lexer.loc());
             pushed_scope_for_function_body = true;
         }
 
@@ -533,7 +532,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         for arg in args.iter_mut() {
             let opts = ParseStatementOptions::default();
-            p.declare_binding(js_ast::symbol::Kind::Hoisted, &mut arg.binding, &opts)?;
+            p.declare_binding(js_ast::symbol::Kind::Hoisted, &mut arg.binding, &opts);
         }
 
         // The ability to use "this" and "super()" is inherited by arrow functions
@@ -564,7 +563,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .arrow_expression_bodies
                 .insert(arrow_loc.start, p.lexer.loc().start);
         }
-        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionBody, arrow_loc)?;
+        p.push_scope_for_parse_pass(js_ast::scope::Kind::FunctionBody, arrow_loc);
         // `pop_scope` is called explicitly before each return below.
 
         let old_fn_or_arrow_data = p.fn_or_arrow_data_parse.clone();

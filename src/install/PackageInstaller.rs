@@ -2,7 +2,7 @@ use core::ops::DerefMut;
 use core::sync::atomic::Ordering;
 
 use crate::resolvers::folder_resolver::is_whole_file_system;
-use bun_collections::{ArrayHashMap, DynamicBitSet, StringHashMap};
+use bun_collections::{ArrayHashMap, IdSet, IdSlice, IdVec, StringHashMap};
 use bun_core::fmt::PathSep;
 use bun_core::fmt::PushFmt as _;
 use bun_core::scoped::SetForScope;
@@ -23,7 +23,7 @@ use crate::lifecycle_script_runner::{InstallCtx, LifecycleScriptSubprocess, Unfi
 // which are the same types re-exported through `crate::lockfile`.
 use crate::lockfile::Lockfile;
 use crate::lockfile_real::package::{PackageColumns, scripts::Scripts as PackageScripts};
-use crate::lockfile_real::{self as lockfile, Tree};
+use crate::lockfile_real::{self as lockfile, Tree, tree};
 use crate::network_task::ForTarballError;
 use crate::package_install::{self, PackageInstall};
 use crate::package_manager::{self, Options, PackageManager};
@@ -33,13 +33,11 @@ use crate::patch_install::{self, PatchTask};
 use crate::postinstall_optimizer::{self, PostinstallOptimizer};
 use crate::resolution;
 use crate::{
-    DependencyID, DependencyInstallContext, ExtractData, PackageID, TaskCallbackContext,
-    TruncatedPackageNameHash, invalid_package_id,
+    DependencyID, DependencyInstallContext, ExtractData, OptionalPackageID, PackageID,
+    TaskCallbackContext, TruncatedPackageNameHash,
 };
 
 bun_output::declare_scope!(PackageInstaller, hidden);
-
-type Bitset = DynamicBitSet;
 
 pub struct PendingLifecycleScript {
     pub(crate) list: lockfile::package::scripts::List,
@@ -78,16 +76,16 @@ pub struct PackageInstaller<'a> {
     pub(crate) summary: &'a mut package_install::Summary,
     pub(crate) destination_dir_subpath: Path,
     pub(crate) folder_path_buf: PathBuffer,
-    pub(crate) successfully_installed: Bitset,
+    pub(crate) successfully_installed: IdSet<PackageID>,
     /// Trees that live under a self-contained workspace: packages there are copied
     /// (real files) rather than hardlinked/cloned/symlinked from the cache, so tools
     /// that walk, prune or rewrite that node_modules cannot reach the shared cache.
-    pub(crate) copy_trees: Bitset,
+    pub(crate) copy_trees: IdSet<tree::Id>,
 
     // fields used for running lifecycle scripts when it's safe
     //
     /// set of completed tree ids
-    pub(crate) completed_trees: Bitset,
+    pub(crate) completed_trees: IdSet<tree::Id>,
     /// Number of entries across every tree's `pending_installs`. When it's zero, which is always
     /// the case if nothing had to be downloaded, `install_available_packages` returns early.
     pub(crate) pending_install_count: usize,
@@ -95,12 +93,12 @@ pub struct PackageInstaller<'a> {
     pub(crate) tree_ids_to_trees_the_id_depends_on: bun_collections::DynamicBitSetList,
     pub(crate) pending_lifecycle_scripts: Vec<PendingLifecycleScript>,
     pub(crate) unfinished_scripts: UnfinishedScripts,
-    pub(crate) direct_packages: Bitset,
+    pub(crate) direct_packages: IdSet<PackageID>,
 
     pub(crate) trusted_dependencies_from_update_requests: ArrayHashMap<PackageID, ()>,
 
     /// uses same ids as lockfile.trees
-    pub(crate) trees: Box<[TreeContext]>,
+    pub(crate) trees: IdVec<tree::Id, TreeContext>,
 
     pub(crate) seen_bin_links: StringHashMap<()>,
 }
@@ -130,7 +128,7 @@ pub struct DeferredLinks {
     /// The directories that the jobs link into.
     tree_dirs: Vec<TreeDir>,
     /// Trees that may share a directory with another tree. Only the main thread writes to those.
-    shared_trees: Bitset,
+    shared_trees: IdSet<tree::Id>,
 }
 
 pub(crate) enum DeferredEvent {
@@ -140,6 +138,7 @@ pub(crate) enum DeferredEvent {
     Install {
         tree_id: lockfile::tree::Id,
         dependency_id: DependencyID,
+        package_id: PackageID,
         needs_verify: bool,
     },
 }
@@ -160,20 +159,17 @@ impl DeferredLinks {
         let string_buf = lockfile.buffers.string_bytes.as_slice();
         let resolutions = lockfile.packages.items_resolution();
         // The package whose `node_modules` a tree is, if its folder can be a link to it.
-        let local_package = |tree: &Tree| -> Option<usize> {
-            let package_id = *lockfile
-                .buffers
-                .resolutions
-                .get(tree.dependency_id as usize)?;
-            let resolution = resolutions.get(package_id as usize)?;
-            (!resolution.tag.can_enqueue_install_task()).then_some(package_id as usize)
+        let local_package = |tree: &Tree| -> Option<PackageID> {
+            let package_id = lockfile.buffers.resolutions[tree.owner?.dependency_id];
+            let package_id = package_id.within(resolutions)?;
+            (!resolutions[package_id].tag.can_enqueue_install_task()).then_some(package_id)
         };
 
-        let mut seen = Bitset::init_empty(resolutions.len()).unwrap_or_oom();
-        let mut seen_twice = Bitset::init_empty(resolutions.len()).unwrap_or_oom();
+        let mut seen = IdSet::init_empty(resolutions.len()).unwrap_or_oom();
+        let mut seen_twice = IdSet::init_empty(resolutions.len()).unwrap_or_oom();
         // The root's is tree 0.
         if !resolutions.is_empty() {
-            seen.set(0);
+            seen.set(PackageID::ROOT);
         }
         for package_id in trees.iter().filter_map(&local_package) {
             if seen.is_set(package_id) {
@@ -183,14 +179,14 @@ impl DeferredLinks {
         }
 
         // A parent tree comes before its children.
-        let mut shared_trees = Bitset::init_empty(trees.len()).unwrap_or_oom();
-        for tree in trees {
-            if (tree.parent != lockfile::tree::INVALID_ID
-                && (shared_trees.is_set(tree.parent as usize)
-                    || may_fold(tree.folder_name(dependencies, string_buf))))
-                || local_package(tree).is_some_and(|package_id| seen_twice.is_set(package_id))
+        let mut shared_trees = IdSet::init_empty(trees.len()).unwrap_or_oom();
+        for (id, tree) in trees.iter_enumerated() {
+            if let Some(owner) = tree.owner
+                && (shared_trees.is_set(owner.parent)
+                    || may_fold(owner.folder_name(dependencies, string_buf))
+                    || local_package(tree).is_some_and(|package_id| seen_twice.is_set(package_id)))
             {
-                shared_trees.set(tree.id as usize);
+                shared_trees.set(id);
             }
         }
 
@@ -374,12 +370,12 @@ pub struct TreeContext {
     /// Trees are drained breadth first because if the current tree is completed from
     /// the remaining pending installs, then any child tree has a higher chance of
     /// being able to install it's dependencies
-    pub(crate) pending_installs: Vec<DependencyInstallContext>,
+    pub(crate) pending_installs: Vec<(DependencyInstallContext, PackageID)>,
 
     pub(crate) binaries: bin::PriorityQueue,
     /// Dependencies that have a bin and run lifecycle scripts, which may create the bin's file.
     /// A dependency is removed from the list once its bins are linked with no file missing.
-    pub(crate) bins_after_scripts: Vec<DependencyID>,
+    pub(crate) bins_after_scripts: Vec<bin::QueuedBin>,
 
     /// Number of installed dependencies. Could be successful or failure.
     pub(crate) install_count: usize,
@@ -399,46 +395,40 @@ type TreeContextId = lockfile::tree::Id;
 /// Node resolution order from `<start_tree>/<alias>/`: the child tree at
 /// `<start_tree>/<alias>/node_modules/`, then `start_tree`, then each ancestor.
 fn find_native_binlink_target_tree(
-    trees: &[Tree],
+    trees: &IdSlice<tree::Id, Tree>,
     hoisted_deps: &[DependencyID],
-    resolutions: &[PackageID],
-    deps: &[crate::Dependency],
+    resolutions: &IdSlice<DependencyID, OptionalPackageID>,
+    deps: &IdSlice<DependencyID, crate::Dependency>,
     string_buf: &[u8],
     start_tree: lockfile::tree::Id,
     alias: &[u8],
     target_pkg_id: PackageID,
 ) -> Option<lockfile::tree::Id> {
     let tree_contains = |id: lockfile::tree::Id| -> bool {
-        trees[id as usize]
+        trees[id]
             .dependencies
             .get(hoisted_deps)
             .iter()
-            .any(|&dep_id| resolutions[dep_id as usize] == target_pkg_id)
+            .any(|&dep_id| resolutions[dep_id] == target_pkg_id)
     };
 
-    for t in trees {
-        if t.parent == start_tree
-            && t.folder_name(deps, string_buf) == alias
+    // A tree comes after its parent.
+    for (id, t) in trees.iter_enumerated_from(tree::Id::from_index(start_tree.index() + 1)) {
+        if let Some(owner) = t.owner
+            && owner.parent == start_tree
+            && owner.folder_name(deps, string_buf) == alias
             && !t.is_unlinked_member(trees, hoisted_deps, deps)
         {
-            if tree_contains(t.id) {
-                return Some(t.id);
+            if tree_contains(id) {
+                return Some(id);
             }
             break;
         }
     }
 
-    let mut cur = start_tree;
-    loop {
-        if tree_contains(cur) {
-            return Some(cur);
-        }
-        let parent = trees[cur as usize].parent;
-        if parent == lockfile::tree::INVALID_ID {
-            return None;
-        }
-        cur = parent;
-    }
+    tree::ancestors(trees, Some(start_tree))
+        .map(|(id, _)| id)
+        .find(|&id| tree_contains(id))
 }
 
 pub(crate) fn abs_node_modules_path(
@@ -553,13 +543,11 @@ impl PackageInstaller<'_> {
         if self.defer_event(|| DeferredEvent::Count(tree_id)) {
             return;
         }
-        let tree = &mut self.trees[tree_id as usize];
-        let current_count = tree.install_count;
-        let max = manager.lockfile.buffers.trees.as_slice()[tree_id as usize]
+        let max = manager.lockfile.buffers.trees.as_slice()[tree_id]
             .dependencies
             .len as usize;
 
-        if current_count == usize::MAX {
+        if self.completed_trees.is_set(tree_id) {
             if cfg!(debug_assertions) {
                 Output::panic(format_args!(
                     "Installed more packages than expected for tree id: {}. Expected: {}",
@@ -570,21 +558,15 @@ impl PackageInstaller<'_> {
             return;
         }
 
-        let is_not_done = current_count + 1 < max;
-
-        self.trees[tree_id as usize].install_count = if is_not_done {
-            current_count + 1
-        } else {
-            usize::MAX
-        };
-
-        if is_not_done {
+        let tree = &mut self.trees[tree_id];
+        tree.install_count += 1;
+        if tree.install_count < max {
             return;
         }
 
-        self.completed_trees.set(tree_id as usize);
+        self.completed_trees.set(tree_id);
 
-        if self.trees[tree_id as usize].binaries.count() > 0 {
+        if self.trees[tree_id].binaries.count() > 0 {
             self.seen_bin_links.clear();
 
             self.link_tree_bins(manager, tree_id, BinPass::TreeDone);
@@ -626,8 +608,8 @@ impl PackageInstaller<'_> {
             lockfile,
             direct_packages: &self.direct_packages,
         };
-        let tree = &mut self.trees[tree_id as usize];
-        let mut deferred: Vec<DependencyID> = Vec::new();
+        let tree = &mut self.trees[tree_id];
+        let mut deferred: Vec<bin::QueuedBin> = Vec::new();
 
         // If the `.bin` path is too long, the linker reports an error for each bin.
         if let Ok(bin_dir) = Path::from_parts(&[&node_modules_path, b".bin"]).check_len()
@@ -649,14 +631,12 @@ impl PackageInstaller<'_> {
             bin::see_linked_names(&node_modules_path, &mut self.seen_bin_links);
         }
 
-        while let Some(dep_id) = tree.binaries.remove_or_null(&ctx) {
-            debug_assert!((dep_id as usize) < lockfile.buffers.dependencies.len());
-            let package_id = lockfile.buffers.resolutions.as_slice()[dep_id as usize];
-            debug_assert!(package_id != invalid_package_id);
-            let bin = pkg_bins[package_id as usize];
+        while let Some((dep_id, package_id)) = tree.binaries.remove_or_null(&ctx) {
+            debug_assert!(lockfile.buffers.dependencies.has(dep_id));
+            let bin = pkg_bins[package_id];
             debug_assert!(bin.tag != bin::Tag::None);
 
-            let alias = lockfile.buffers.dependencies.as_slice()[dep_id as usize]
+            let alias = lockfile.buffers.dependencies.as_slice()[dep_id]
                 .name
                 .slice(string_buf);
             let mut target_package_name = alias;
@@ -669,7 +649,7 @@ impl PackageInstaller<'_> {
                     break 'native_binlink_optimization;
                 }
                 // Check for native binlink optimization
-                let name_hash = pkg_name_hashes[package_id as usize];
+                let name_hash = pkg_name_hashes[package_id];
                 if let Some(optimizer) =
                     manager
                         .postinstall_optimizer
@@ -685,8 +665,7 @@ impl PackageInstaller<'_> {
                             let target_libc = manager.options.libc;
                             if let Some(replacement_pkg_id) =
                                 PostinstallOptimizer::get_native_binlink_replacement_package_id(
-                                    pkg_resolutions_lists[package_id as usize]
-                                        .get(pkg_resolutions_buffer),
+                                    pkg_resolutions_lists[package_id].get(pkg_resolutions_buffer),
                                     pkg_metas,
                                     target_cpu,
                                     target_os,
@@ -708,7 +687,7 @@ impl PackageInstaller<'_> {
 
                                 if target_tree_id != tree_id {
                                     if pass == BinPass::TreeDone
-                                        && !completed_trees.is_set(target_tree_id as usize)
+                                        && !completed_trees.is_set(target_tree_id)
                                     {
                                         // Platform package's tree isn't installed
                                         // yet: link the package's own bin now and
@@ -724,7 +703,7 @@ impl PackageInstaller<'_> {
                                 }
 
                                 target_package_name =
-                                    pkg_names[replacement_pkg_id as usize].slice(string_buf);
+                                    pkg_names[replacement_pkg_id].slice(string_buf);
                                 can_retry_without_native_binlink_optimization = true;
                             }
                         }
@@ -734,21 +713,21 @@ impl PackageInstaller<'_> {
             }
 
             if defer_this_bin {
-                deferred.push(dep_id);
+                deferred.push((dep_id, package_id));
             }
             // globally linked packages should always belong to the root
             // tree (0).
-            let global = tree_id == 0
+            let global = tree_id == tree::Id::ROOT
                 && manager.links_bins_globally(
                     package_id,
                     self.successfully_installed
-                        .is_set_allow_out_of_bound(package_id as usize, false),
+                        .is_set_allow_out_of_bound(package_id, false),
                 );
             // The other global packages keep their links in the global bin dir.
             if !global
-                && tree_id == 0
+                && tree_id == tree::Id::ROOT
                 && manager.options.global
-                && pkgs.items_dependencies()[0].contains(dep_id)
+                && pkgs.items_dependencies()[PackageID::ROOT].contains(dep_id)
             {
                 continue;
             }
@@ -791,7 +770,7 @@ impl PackageInstaller<'_> {
                 }
 
                 if !bin_linker.skipped_due_to_missing_bin {
-                    tree.bins_after_scripts.retain(|&id| id != dep_id);
+                    tree.bins_after_scripts.retain(|&(id, _)| id != dep_id);
                 }
                 if let Some(err) = bin_linker.err {
                     if global {
@@ -825,8 +804,8 @@ impl PackageInstaller<'_> {
             }
         }
 
-        for dep_id in deferred {
-            tree.binaries.add(dep_id, &ctx).unwrap_or_oom();
+        for queued in deferred {
+            tree.binaries.add(queued, &ctx);
         }
     }
 
@@ -835,13 +814,13 @@ impl PackageInstaller<'_> {
     }
 
     fn queue_bins(&mut self, lockfile: &Lockfile, dep_id: DependencyID, package_id: PackageID) {
-        if lockfile.packages.items_bin()[package_id as usize].tag != bin::Tag::None {
+        if lockfile.packages.items_bin()[package_id].tag != bin::Tag::None {
             let ctx = bin::PriorityQueueContext {
                 lockfile,
                 direct_packages: &self.direct_packages,
             };
-            let tree = &mut self.trees[self.node_modules.tree_id as usize];
-            tree.binaries.add(dep_id, &ctx).unwrap_or_oom();
+            let tree = &mut self.trees[self.node_modules.tree_id];
+            tree.binaries.add((dep_id, package_id), &ctx);
         }
     }
 
@@ -849,8 +828,7 @@ impl PackageInstaller<'_> {
         let mut depth_buf = lockfile::tree::depth_buf_uninit();
         let mut node_modules_rel_path_buf = Path::new();
 
-        let trees_len = self.trees.len();
-        for tree_id in 0..trees_len {
+        for tree_id in self.trees.ids() {
             if self.trees[tree_id].binaries.count() > 0 {
                 self.seen_bin_links.clear();
                 let (rel_path, _) = lockfile::tree::relative_path_and_depth::<
@@ -860,13 +838,13 @@ impl PackageInstaller<'_> {
                     manager.lockfile.buffers.hoisted_dependencies.as_slice(),
                     manager.lockfile.buffers.dependencies.as_slice(),
                     manager.lockfile.buffers.string_bytes.as_slice(),
-                    tree_id as u32,
+                    tree_id,
                     &mut node_modules_rel_path_buf,
                     &mut depth_buf,
                 );
 
                 self.node_modules.set_path(rel_path);
-                self.link_tree_bins(manager, tree_id as u32, pass);
+                self.link_tree_bins(manager, tree_id, pass);
             }
         }
     }
@@ -880,8 +858,8 @@ impl PackageInstaller<'_> {
         };
         let mut queued = false;
         for tree in self.trees.iter_mut() {
-            for dep_id in core::mem::take(&mut tree.bins_after_scripts) {
-                tree.binaries.add(dep_id, &ctx).unwrap_or_oom();
+            for bin in core::mem::take(&mut tree.bins_after_scripts) {
+                tree.binaries.add(bin, &ctx);
                 queued = true;
             }
         }
@@ -999,8 +977,7 @@ impl PackageInstaller<'_> {
         let mut scope = self.leave_tree();
         let this = &mut *scope;
 
-        let trees_len = this.trees.len();
-        for i in 0..trees_len {
+        for i in this.trees.ids() {
             if this.trees[i].pending_installs.is_empty() {
                 continue;
             }
@@ -1008,7 +985,7 @@ impl PackageInstaller<'_> {
                 || Self::can_install_package_for_tree(
                     &this.completed_trees,
                     manager.lockfile.buffers.trees.as_slice(),
-                    i as u32,
+                    i,
                 )
             {
                 // If installing these packages completes the tree, we don't allow it
@@ -1017,10 +994,8 @@ impl PackageInstaller<'_> {
                 // packages upon completing the current tree
                 let pending = core::mem::take(&mut this.trees[i].pending_installs);
                 this.pending_install_count -= pending.len();
-                for context in pending {
-                    let package_id = manager.lockfile.buffers.resolutions.as_slice()
-                        [context.dependency_id as usize];
-                    let name = manager.lockfile.packages.items_name()[package_id as usize];
+                for (context, package_id) in pending {
+                    let name = manager.lockfile.packages.items_name()[package_id];
                     this.node_modules.tree_id = context.tree_id;
                     this.node_modules.path = context.path;
 
@@ -1087,9 +1062,9 @@ impl PackageInstaller<'_> {
         manager: &PackageManager,
         scripts_tree_id: lockfile::tree::Id,
     ) -> bool {
-        let deps = self.tree_ids_to_trees_the_id_depends_on.at(scripts_tree_id);
+        let deps = (self.tree_ids_to_trees_the_id_depends_on).at(scripts_tree_id.get());
         // .monotonic is okay because this value isn't modified from any other thread.
-        (deps.subset_of(&self.completed_trees) || deps.eql(&self.completed_trees))
+        (deps.subset_of(self.completed_trees.raw()) || deps.eql(self.completed_trees.raw()))
             && LifecycleScriptSubprocess::alive_count().load(Ordering::Relaxed)
                 < manager.options.max_concurrent_lifecycle_scripts
     }
@@ -1097,19 +1072,12 @@ impl PackageInstaller<'_> {
     /// A tree can start installing packages when the parent has installed all its packages. If the parent
     /// isn't finished, we need to wait because it's possible a package installed in this tree will be deleted by the parent.
     fn can_install_package_for_tree(
-        completed_trees: &Bitset,
-        trees: &[Tree],
+        completed_trees: &IdSet<tree::Id>,
+        trees: &IdSlice<tree::Id, Tree>,
         package_tree_id: lockfile::tree::Id,
     ) -> bool {
-        let mut curr_tree_id = trees[package_tree_id as usize].parent;
-        while curr_tree_id != lockfile::tree::INVALID_ID {
-            if !completed_trees.is_set(curr_tree_id as usize) {
-                return false;
-            }
-            curr_tree_id = trees[curr_tree_id as usize].parent;
-        }
-
-        true
+        tree::ancestors(trees, trees[package_tree_id].parent())
+            .all(|(id, _)| completed_trees.is_set(id))
     }
 
     /// Opens the tree's `node_modules`, creating it if needed, and keeps it open for the next
@@ -1171,11 +1139,11 @@ impl PackageInstaller<'_> {
             return false;
         };
         let tree_id = self.node_modules.tree_id;
-        let resolution = &manager.lockfile.packages.items_resolution()[package_id as usize];
+        let resolution = &manager.lockfile.packages.items_resolution()[package_id];
         resolution.tag.can_enqueue_install_task()
             && (deferred.tree_dirs.len() < DeferredLinks::MAX_TREES
                 || (deferred.tree_dirs.iter()).any(|open| open.tree_id == tree_id))
-            && !deferred.shared_trees.is_set(tree_id as usize)
+            && !deferred.shared_trees.is_set(tree_id)
             && !may_fold(alias)
             // Another install is running in this project. Two installs that both link in batches
             // would keep replacing each other's packages.
@@ -1255,6 +1223,7 @@ impl PackageInstaller<'_> {
 
     pub(crate) fn take_deferred_links(
         &mut self,
+        manager: &mut PackageManager,
     ) -> Option<(package_install::LinkBatch, Vec<(usize, DeferredEvent)>)> {
         let deferred = self.deferred.as_mut()?;
         if deferred.jobs.is_empty() {
@@ -1267,6 +1236,7 @@ impl PackageInstaller<'_> {
             .mode();
         let batch = package_install::LinkBatch {
             jobs: core::mem::take(&mut deferred.jobs),
+            cache: manager.get_cache_directory(),
             staging,
             next: Default::default(),
             remaining: Default::default(),
@@ -1293,14 +1263,12 @@ impl PackageInstaller<'_> {
             if this.node_modules.path.is_empty() || this.node_modules.tree_id != job.tree_id {
                 this.enter_tree(&manager.lockfile, job.tree_id);
             }
-            let package_id =
-                manager.lockfile.buffers.resolutions.as_slice()[job.dependency_id as usize];
             this.finish_install(
                 manager,
                 job.dependency_id,
-                package_id,
+                job.package_id,
                 log_level,
-                manager.lockfile.packages.items_name()[package_id as usize],
+                manager.lockfile.packages.items_name()[job.package_id],
                 is_pending_package_install,
                 job.tree_dir,
                 job.result.into_inner().expect("linked").report(),
@@ -1321,17 +1289,16 @@ impl PackageInstaller<'_> {
                     }
                     DeferredEvent::Install {
                         dependency_id,
+                        package_id,
                         needs_verify,
                         ..
                     } => {
-                        let package_id =
-                            manager.lockfile.buffers.resolutions.as_slice()[dependency_id as usize];
                         this.install_package_with_name(
                             manager,
                             dependency_id,
                             package_id,
                             log_level,
-                            manager.lockfile.packages.items_name()[package_id as usize],
+                            manager.lockfile.packages.items_name()[package_id],
                             needs_verify,
                             is_pending_package_install,
                         );
@@ -1365,26 +1332,26 @@ impl PackageInstaller<'_> {
         tree_id: lockfile::tree::Id,
         path: &ZStr,
     ) {
-        let tree = lockfile.buffers.trees.as_slice()[tree_id as usize];
         let RootContents::Empty { workspaces_seen } = &mut self.root_contents else {
             return;
         };
-        if tree.parent == lockfile::tree::INVALID_ID {
+        let Some(owner) = lockfile.buffers.trees[tree_id].owner else {
             return;
-        }
-        let outlived = if lockfile.is_importer_tree_id(tree_id) {
+        };
+        let outlived = if lockfile.is_importer_tree_id(tree_id)
+            && let Some(workspace) = lockfile.buffers.resolutions[owner.dependency_id].get()
+        {
             // A workspace that's depended on under two names has two trees for one folder. Whatever
             // the second tree finds there was linked by this install for the first tree.
-            let workspace = lockfile.buffers.resolutions[tree.dependency_id as usize];
-            let is_first_tree = !workspaces_seen.contains(&workspace);
+            let is_first_tree = !workspace.is_in(workspaces_seen);
             if is_first_tree {
                 workspaces_seen.push(workspace);
             }
             is_first_tree && bun_sys::directory_exists_at(Fd::cwd(), path).unwrap_or(true)
         } else {
-            self.trees[tree.parent as usize].outlived_root
+            self.trees[owner.parent].outlived_root
         };
-        self.trees[tree_id as usize].outlived_root = outlived;
+        self.trees[tree_id].outlived_root = outlived;
     }
 
     /// Trees are visited in id order, so the parent's `replaced` is complete.
@@ -1393,25 +1360,25 @@ impl PackageInstaller<'_> {
         lockfile: &Lockfile,
         tree_id: lockfile::tree::Id,
     ) {
-        let tree = lockfile.buffers.trees.as_slice()[tree_id as usize];
-        if tree.parent == lockfile::tree::INVALID_ID {
+        let tree = lockfile.buffers.trees.as_slice()[tree_id];
+        let Some(owner) = tree.owner else {
             return;
-        }
-        debug_assert!(tree.parent < tree_id);
+        };
+        debug_assert!(owner.parent < tree_id);
 
-        let parent = &self.trees[tree.parent as usize];
+        let parent = &self.trees[owner.parent];
         let inside = parent.inside_replaced_folder || {
             let deps = lockfile.buffers.dependencies.as_slice();
             let string_buf = lockfile.buffers.string_bytes.as_slice();
-            let folder = tree.folder_name(deps, string_buf);
+            let folder = owner.folder_name(deps, string_buf);
             let buffers = &lockfile.buffers;
             !tree.is_unlinked_member(&buffers.trees, &buffers.hoisted_dependencies, deps)
                 && parent
                     .replaced
                     .iter()
-                    .any(|&dep_id| deps[dep_id as usize].name.slice(string_buf) == folder)
+                    .any(|&dep_id| deps[dep_id].name.slice(string_buf) == folder)
         };
-        self.trees[tree_id as usize].inside_replaced_folder = inside;
+        self.trees[tree_id].inside_replaced_folder = inside;
     }
 
     fn grow_successfully_installed(&mut self, lockfile: &Lockfile) {
@@ -1436,8 +1403,10 @@ impl PackageInstaller<'_> {
     ) {
         // TODO(dylan-conway) most likely not needed now that the package isn't appended
         self.grow_successfully_installed(&manager.lockfile);
-        let package_id = subject.package(&manager.lockfile);
-        let name = manager.lockfile.packages.items_name()[package_id as usize];
+        let Some(package_id) = subject.package(&manager.lockfile) else {
+            return;
+        };
+        let name = manager.lockfile.packages.items_name()[package_id];
 
         // If a newly computed integrity hash is available (e.g. for a GitHub
         // tarball) and the lockfile doesn't already have one, persist it so
@@ -1445,8 +1414,8 @@ impl PackageInstaller<'_> {
         // Before the callbacks below: a `file:` / URL tarball's cache entry is named after it.
         if data.integrity.tag.is_supported() {
             let pkg_metas = manager.lockfile.packages.items_meta_mut();
-            if !pkg_metas[package_id as usize].integrity.tag.is_supported() {
-                pkg_metas[package_id as usize].integrity = data.integrity;
+            if !pkg_metas[package_id].integrity.tag.is_supported() {
+                pkg_metas[package_id].integrity = data.integrity;
                 manager
                     .options
                     .enable
@@ -1472,8 +1441,11 @@ impl PackageInstaller<'_> {
                     debug_assert!(false, "expected DependencyInstallContext");
                     continue;
                 };
-                let callback_package_id =
-                    manager.lockfile.buffers.resolutions.as_slice()[context.dependency_id as usize];
+                let Some(callback_package_id) =
+                    manager.lockfile.buffers.resolutions.as_slice()[context.dependency_id].get()
+                else {
+                    continue;
+                };
                 this.node_modules.tree_id = context.tree_id;
                 // `DependencyInstallContext.path: Vec<u8>` — clone since `cb` is `&`.
                 this.node_modules.path.clone_from(&context.path);
@@ -1520,10 +1492,10 @@ impl PackageInstaller<'_> {
     ) -> usize {
         debug_assert!(resolution_tag != resolution::Tag::Root);
         debug_assert!(resolution_tag != resolution::Tag::Workspace);
-        debug_assert!(package_id != 0);
+        debug_assert!(package_id != PackageID::ROOT);
         let mut count: usize = 0;
         let (scripts, gypfile) = 'brk: {
-            let scripts = manager.lockfile.packages.items_scripts()[package_id as usize];
+            let scripts = manager.lockfile.packages.items_scripts()[package_id];
             // These may have no package.json.
             let is_folder = matches!(
                 resolution_tag,
@@ -1595,14 +1567,14 @@ impl PackageInstaller<'_> {
         // pending packages if we're already draining them.
         is_pending_package_install: bool,
     ) {
-        let resolution = &manager.lockfile.packages.items_resolution()[package_id as usize];
+        let resolution = &manager.lockfile.packages.items_resolution()[package_id];
         macro_rules! string_buf {
             () => {
                 manager.lockfile.buffers.string_bytes.as_slice()
             };
         }
 
-        let alias = manager.lockfile.buffers.dependencies.as_slice()[dependency_id as usize].name;
+        let alias = manager.lockfile.buffers.dependencies.as_slice()[dependency_id].name;
 
         // The alias is used as a path relative to `node_modules` for delete,
         // rename, and create operations. Refuse anything that could escape it.
@@ -1630,6 +1602,7 @@ impl PackageInstaller<'_> {
             self.defer_event(|| DeferredEvent::Install {
                 tree_id,
                 dependency_id,
+                package_id,
                 needs_verify,
             });
             return;
@@ -1638,7 +1611,7 @@ impl PackageInstaller<'_> {
         self.destination_dir_subpath.set(alias.slice(string_buf!()));
         let destination_dir_subpath: &ZStr = &self.destination_dir_subpath;
 
-        let pkg_name_hash = manager.lockfile.packages.items_name_hash()[package_id as usize];
+        let pkg_name_hash = manager.lockfile.packages.items_name_hash()[package_id];
 
         let mut resolution_buf = [0u8; 512];
         let mut resolution_spill = Vec::new();
@@ -1735,7 +1708,7 @@ impl PackageInstaller<'_> {
                     _ => package_manager::cached_tarball_folder_name(
                         manager,
                         buf,
-                        &manager.lockfile.packages.items_meta()[package_id as usize].integrity,
+                        &manager.lockfile.packages.items_meta()[package_id].integrity,
                         resolution,
                         patch_contents_hash,
                     ),
@@ -1864,7 +1837,7 @@ impl PackageInstaller<'_> {
             }
         }
 
-        let resolution = &manager.lockfile.packages.items_resolution()[package_id as usize];
+        let resolution = &manager.lockfile.packages.items_resolution()[package_id];
         let mut installer = PackageInstall {
             cache_dir,
             cache_dir_path: cache.map_or_else(bun_core::top_level_dir, |cache| &cache.path),
@@ -1878,7 +1851,7 @@ impl PackageInstaller<'_> {
             cache_dir_subpath,
         };
 
-        let tree = &self.trees[self.node_modules.tree_id as usize];
+        let tree = &self.trees[self.node_modules.tree_id];
         let (inside_replaced_folder, outlived_root) =
             (tree.inside_replaced_folder, tree.outlived_root);
         let verifying = needs_verify && matches!(self.root_contents, RootContents::Verify);
@@ -1887,7 +1860,7 @@ impl PackageInstaller<'_> {
             || inside_replaced_folder
             || !installer.verify(
                 resolution,
-                &manager.lockfile.packages.items_meta()[package_id as usize].integrity,
+                &manager.lockfile.packages.items_meta()[package_id].integrity,
                 manager.skips_verify(resolution.tag),
                 &self.root_node_modules_folder,
             );
@@ -1905,7 +1878,7 @@ impl PackageInstaller<'_> {
                 resolution::Tag::Symlink | resolution::Tag::Workspace | resolution::Tag::Root
             )
         {
-            self.trees[self.node_modules.tree_id as usize]
+            self.trees[self.node_modules.tree_id]
                 .replaced
                 .push(dependency_id);
         }
@@ -1999,13 +1972,16 @@ impl PackageInstaller<'_> {
                     self.node_modules.tree_id,
                 )
             {
-                self.trees[self.node_modules.tree_id as usize]
+                self.trees[self.node_modules.tree_id]
                     .pending_installs
-                    .push(DependencyInstallContext {
-                        dependency_id,
-                        tree_id: self.node_modules.tree_id,
-                        path: self.node_modules.path.clone(),
-                    });
+                    .push((
+                        DependencyInstallContext {
+                            dependency_id,
+                            tree_id: self.node_modules.tree_id,
+                            path: self.node_modules.path.clone(),
+                        },
+                        package_id,
+                    ));
                 self.pending_install_count += 1;
                 return;
             }
@@ -2160,12 +2136,12 @@ impl PackageInstaller<'_> {
                     }
 
                     let copy = (self.copy_trees)
-                        .is_set_allow_out_of_bound(self.node_modules.tree_id as usize, false)
+                        .is_set_allow_out_of_bound(self.node_modules.tree_id, false)
                         || (PackageInstall::supported_method() == package_install::Method::Symlink
                             && cache.is_some_and(|cache| {
                                 !package_manager::node_can_import_from(&cache.path)
                             }));
-                    if let Some(cache) = cache
+                    if cache.is_some()
                         && can_defer_link.unwrap_or_else(|| {
                             self.can_defer_link(
                                 manager,
@@ -2178,10 +2154,10 @@ impl PackageInstaller<'_> {
                         return self.defer_link(package_install::LinkJob {
                             tree_id: self.node_modules.tree_id,
                             dependency_id,
+                            package_id,
                             tree_dir: destination_fd,
                             #[cfg(windows)]
                             tree_path: self.node_modules.path.as_slice().into(),
-                            cache,
                             cache_dir_subpath: installer.cache_dir_subpath.to_zbox(),
                             destination_dir_subpath: bun_core::ZBox::from_bytes(
                                 alias.slice(string_buf!()),
@@ -2244,7 +2220,7 @@ impl PackageInstaller<'_> {
 
             self.queue_bins(&manager.lockfile, dependency_id, package_id);
 
-            let dep = &manager.lockfile.buffers.dependencies.as_slice()[dependency_id as usize];
+            let dep = &manager.lockfile.buffers.dependencies.as_slice()[dependency_id];
             let (trusted_name, trusted_name_hash) = resolution.trusted_name(
                 (alias, dep.name_hash as TruncatedPackageNameHash),
                 (pkg_name, pkg_name_hash as TruncatedPackageNameHash),
@@ -2291,21 +2267,21 @@ impl PackageInstaller<'_> {
         destination_fd: Fd,
         install_result: package_install::InstallResult,
     ) {
-        let resolution = &manager.lockfile.packages.items_resolution()[package_id as usize];
+        let resolution = &manager.lockfile.packages.items_resolution()[package_id];
         macro_rules! string_buf {
             () => {
                 manager.lockfile.buffers.string_bytes.as_slice()
             };
         }
-        let alias = manager.lockfile.buffers.dependencies.as_slice()[dependency_id as usize].name;
+        let alias = manager.lockfile.buffers.dependencies.as_slice()[dependency_id].name;
         #[cfg(windows)]
         let _ = destination_fd;
 
         match install_result {
             package_install::InstallResult::Success => {
-                let is_duplicate = self.successfully_installed.is_set(package_id as usize);
+                let is_duplicate = self.successfully_installed.is_set(package_id);
                 self.summary.success += (!is_duplicate) as u32;
-                self.successfully_installed.set(package_id as usize);
+                self.successfully_installed.set(package_id);
 
                 if log_level.show_progress() {
                     manager.progress.complete_one(NodeId::Install);
@@ -2336,15 +2312,14 @@ impl PackageInstaller<'_> {
                     );
                 }
 
-                let resolution = &manager.lockfile.packages.items_resolution()[package_id as usize];
+                let resolution = &manager.lockfile.packages.items_resolution()[package_id];
                 // The root and workspaces are never blocked.
                 if !is_trusted
                     && !matches!(
                         resolution.tag,
                         resolution::Tag::Root | resolution::Tag::Workspace
                     )
-                    && manager.lockfile.packages.items_meta()[package_id as usize]
-                        .has_install_script()
+                    && manager.lockfile.packages.items_meta()[package_id].has_install_script()
                 {
                     // `hasInstallScript` is a false positive when binding.gyp is not published.
                     let folder_path = self.package_path(alias.slice(string_buf!()));
@@ -2370,7 +2345,7 @@ impl PackageInstaller<'_> {
                             );
                         }
                         let dependencies = manager.lockfile.buffers.dependencies.as_slice();
-                        let name_hash = dependencies[dependency_id as usize].name_hash;
+                        let name_hash = dependencies[dependency_id].name_hash;
                         *(self.summary.packages_with_blocked_scripts)
                             .entry(name_hash as TruncatedPackageNameHash)
                             .or_default() += count;
@@ -2386,7 +2361,7 @@ impl PackageInstaller<'_> {
                             && resolution.tag != resolution::Tag::Workspace)
                 );
 
-                let name = manager.lockfile.packages.items_name()[package_id as usize];
+                let name = manager.lockfile.packages.items_name()[package_id];
                 let name = bstr::BStr::new(name.slice(string_buf!()));
                 if cause.err == crate::Error::DanglingSymlink {
                     bun_core::pretty_errorln!(
@@ -2489,12 +2464,12 @@ impl PackageInstaller<'_> {
             return;
         }
 
-        let resolution = &manager.lockfile.packages.items_resolution()[package_id as usize];
+        let resolution = &manager.lockfile.packages.items_resolution()[package_id];
         let string_buf = manager.lockfile.buffers.string_bytes.as_slice();
 
-        let dep = &manager.lockfile.buffers.dependencies.as_slice()[dependency_id as usize];
+        let dep = &manager.lockfile.buffers.dependencies.as_slice()[dependency_id];
         let (alias, alias_hash) = (dep.name, dep.name_hash);
-        let pkg_name_hash = manager.lockfile.packages.items_name_hash()[package_id as usize];
+        let pkg_name_hash = manager.lockfile.packages.items_name_hash()[package_id];
 
         let folder_path = match self.package_path(alias.slice(string_buf)) {
             Ok(folder_path) => folder_path,
@@ -2521,7 +2496,7 @@ impl PackageInstaller<'_> {
                     },
                     version_buf: string_buf,
                 },
-                manager.lockfile.packages.items_resolutions()[package_id as usize]
+                manager.lockfile.packages.items_resolutions()[package_id]
                     .get(manager.lockfile.buffers.resolutions.as_slice()),
                 manager.lockfile.packages.items_meta(),
                 manager.options.cpu,
@@ -2548,7 +2523,7 @@ impl PackageInstaller<'_> {
         ) && record_trust
         {
             let lockfile = &mut *manager.lockfile;
-            let resolution = &lockfile.packages.items_resolution()[package_id as usize];
+            let resolution = &lockfile.packages.items_resolution()[package_id];
             let (trusted_name, trusted_name_hash) = resolution.trusted_name(
                 (alias, alias_hash as TruncatedPackageNameHash),
                 (pkg_name, pkg_name_hash as TruncatedPackageNameHash),
@@ -2560,8 +2535,7 @@ impl PackageInstaller<'_> {
             lockfile
                 .trusted_dependencies
                 .get_or_insert_with(Default::default)
-                .put(trusted_name_hash, Box::<[u8]>::from(trusted_name))
-                .unwrap_or_oom();
+                .put(trusted_name_hash, Box::<[u8]>::from(trusted_name));
         }
     }
 
@@ -2576,9 +2550,8 @@ impl PackageInstaller<'_> {
         package_id: PackageID,
     ) -> bool {
         let folder_name = manager.lockfile.str(&folder_name);
-        let resolution = &manager.lockfile.packages.items_resolution()[package_id as usize];
-        let mut scripts: PackageScripts =
-            manager.lockfile.packages.items_scripts()[package_id as usize];
+        let resolution = &manager.lockfile.packages.items_resolution()[package_id];
+        let mut scripts: PackageScripts = manager.lockfile.packages.items_scripts()[package_id];
         // Only a workspace gets here without being trusted.
         let trusted = resolution.tag != resolution::Tag::Workspace
             || manager.lockfile.has_trusted_dependency(
@@ -2622,10 +2595,10 @@ impl PackageInstaller<'_> {
                 .update(|total| total + scripts_list.total as usize);
         }
         let optional = !manager.is_package_required(dependency_id, package_id);
-        if manager.lockfile.packages.items_bin()[package_id as usize].tag != bin::Tag::None {
-            self.trees[self.node_modules.tree_id as usize]
+        if manager.lockfile.packages.items_bin()[package_id].tag != bin::Tag::None {
+            self.trees[self.node_modules.tree_id]
                 .bins_after_scripts
-                .push(dependency_id);
+                .push((dependency_id, package_id));
         }
         self.unfinished_scripts
             .borrow_mut()
@@ -2645,12 +2618,19 @@ impl PackageInstaller<'_> {
         dep_id: DependencyID,
         log_level: Options::LogLevel,
     ) {
-        let package_id = manager.lockfile.buffers.resolutions.as_slice()[dep_id as usize];
-
-        let name = manager.lockfile.packages.items_name()[package_id as usize];
-
         let needs_verify = true;
         let is_pending_package_install = false;
+
+        let names = manager.lockfile.packages.items_name();
+        let Some(package_id) = manager.lockfile.buffers.resolutions[dep_id].within(names) else {
+            return self.increment_tree_install_count(
+                manager,
+                is_pending_package_install,
+                log_level,
+            );
+        };
+        let name = names[package_id];
+
         self.install_package_with_name(
             manager,
             dep_id,

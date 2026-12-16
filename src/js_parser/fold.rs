@@ -196,8 +196,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         loc: name_loc,
                                         ref_: bun_ast::Ref::NONE,
                                     },
-                                )
-                                .expect("oom");
+                                );
                             p.note_tracked_namespace_use(im.namespace_ref);
                         }
                     }
@@ -206,17 +205,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // `require("str").foo` — record the alias; the expression is left as-is.
                     if can_track_dynamic_import_member {
                         if let Some(ns) = p.require_namespace_ref(req) {
-                            p.import_items_for_namespace
-                                .get_mut(&ns)
-                                .unwrap()
-                                .put(
-                                    name,
-                                    LocRef {
-                                        loc: name_loc,
-                                        ref_: bun_ast::Ref::NONE,
-                                    },
-                                )
-                                .expect("oom");
+                            p.import_items_for_namespace.get_mut(&ns).unwrap().put(
+                                name,
+                                LocRef {
+                                    loc: name_loc,
+                                    ref_: bun_ast::Ref::NONE,
+                                },
+                            );
                         }
                     }
                 }
@@ -242,8 +237,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                             loc: name_loc,
                                             ref_: bun_ast::Ref::NONE,
                                         },
-                                    )
-                                    .expect("oom");
+                                    );
                                     p.note_tracked_namespace_use(id.ref_);
                                 }
                             }
@@ -277,8 +271,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     p.import_items_for_namespace
                                         .get_mut(&id.ref_)
                                         .unwrap()
-                                        .put(name, new_item)
-                                        .expect("unreachable");
+                                        .put(name, new_item);
                                     p.is_import_item.insert(new_ref, ());
 
                                     let symbol = &mut p.symbols[new_ref.inner_index() as usize];
@@ -494,20 +487,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     let new_ref =
                                         p.new_symbol(js_ast::symbol::Kind::Other, sym_name);
                                     VecExt::append(&mut p.module_scope_mut().generated, new_ref);
-                                    p.commonjs_named_exports
-                                        .put(
-                                            name,
-                                            CommonJSNamedExport {
-                                                loc_ref: LocRef {
-                                                    loc: name_loc,
-                                                    ref_: new_ref,
-                                                },
-                                                needs_decl: true,
-                                                assign_count: 0,
-                                                decl_value: Default::default(),
+                                    p.commonjs_named_exports.put(
+                                        name,
+                                        CommonJSNamedExport {
+                                            loc_ref: LocRef {
+                                                loc: name_loc,
+                                                ref_: new_ref,
                                             },
-                                        )
-                                        .expect("unreachable");
+                                            needs_decl: true,
+                                            assign_count: 0,
+                                            decl_value: Default::default(),
+                                        },
+                                    );
                                     if p.commonjs_named_exports_needs_conversion == u32::MAX {
                                         p.commonjs_named_exports_needs_conversion =
                                             (p.commonjs_named_exports.count() - 1) as u32;
@@ -546,7 +537,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 js_ast::ExprData::EString(str_) => {
                     if p.options.features.minify_syntax {
                         // minify "long-string".length to 11
-                        if name == b"length" {
+                        if name == b"length" && !used_as.is_assigned_or_deleted() {
                             if let Some(len) = e_string_javascript_length(&str_) {
                                 return Some(p.new_expr(E::Number::new(len as f64), loc));
                             }
@@ -570,7 +561,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             //   2) Not a method, not a computed property
                             if obj.properties.len_u32() == 1
                                 && !used_as.is_assigned_or_deleted()
-                                && used_as != UsedAs::CallTarget
+                                && !used_as.is_callee()
                             {
                                 let prop: &G::Property = &obj.properties.slice()[0];
                                 if let (Some(value), Some(key)) = (prop.value, prop.key) {
@@ -584,6 +575,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         )
                                         && name != b"__proto__"
                                         && value.can_be_inlined_from_property_access()
+                                        && !value.is_anonymous_named()
                                     {
                                         return Some(value);
                                     }
@@ -705,20 +697,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                             &mut p.module_scope_mut().generated,
                                             new_ref,
                                         );
-                                        p.commonjs_named_exports
-                                            .put(
-                                                name,
-                                                CommonJSNamedExport {
-                                                    loc_ref: LocRef {
-                                                        loc: name_loc,
-                                                        ref_: new_ref,
-                                                    },
-                                                    needs_decl: true,
-                                                    assign_count: 0,
-                                                    decl_value: Default::default(),
+                                        p.commonjs_named_exports.put(
+                                            name,
+                                            CommonJSNamedExport {
+                                                loc_ref: LocRef {
+                                                    loc: name_loc,
+                                                    ref_: new_ref,
                                                 },
-                                            )
-                                            .expect("unreachable");
+                                                needs_decl: true,
+                                                assign_count: 0,
+                                                decl_value: Default::default(),
+                                            },
+                                        );
                                         if p.commonjs_named_exports_needs_conversion == u32::MAX {
                                             p.commonjs_named_exports_needs_conversion =
                                                 (p.commonjs_named_exports.count() - 1) as u32;
@@ -887,7 +877,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         None
     }
 
-    pub(crate) fn check_if_defined_helper(&mut self, expr: Expr) -> Result<Expr, crate::Error> {
+    pub(crate) fn check_if_defined_helper(&mut self, expr: Expr) -> Expr {
         let p = self;
         let flags = if matches!(expr.data, js_ast::ExprData::EIdentifier(_)) {
             E::UnaryFlags::WAS_ORIGINALLY_TYPEOF_IDENTIFIER
@@ -903,35 +893,29 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             bun_ast::Loc::EMPTY,
         );
         let right = p.new_expr(E::EString::from_static(b"undefined"), bun_ast::Loc::EMPTY);
-        Ok(p.new_expr(
+        p.new_expr(
             E::Binary {
                 op: js_ast::OpCode::BinStrictEq,
                 left,
                 right,
             },
             bun_ast::Loc::EMPTY,
-        ))
+        )
     }
 
-    pub(crate) fn maybe_defined_helper(
-        &mut self,
-        identifier_expr: Expr,
-    ) -> Result<Expr, crate::Error> {
+    pub(crate) fn maybe_defined_helper(&mut self, identifier_expr: Expr) -> Expr {
         let p = self;
-        let test = Self::check_if_defined_helper(p, identifier_expr)?;
-        let object_ref = p
-            .find_symbol(bun_ast::Loc::EMPTY, b"Object")
-            .expect("unreachable")
-            .r#ref;
+        let test = Self::check_if_defined_helper(p, identifier_expr);
+        let object_ref = p.find_symbol(bun_ast::Loc::EMPTY, b"Object").r#ref;
         let yes = p.new_expr(E::Identifier::init(object_ref), bun_ast::Loc::EMPTY);
-        Ok(p.new_expr(
+        p.new_expr(
             E::If {
                 test,
                 yes,
                 no: identifier_expr,
             },
             bun_ast::Loc::EMPTY,
-        ))
+        )
     }
 
     pub(crate) fn maybe_comma_spread_error(&mut self, comma_after_spread: bun_ast::Loc) {

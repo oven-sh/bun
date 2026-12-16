@@ -60,7 +60,7 @@ pub(crate) fn filter<'a>(
     vm: &VirtualMachine,
     test_files: &'a mut [Interned],
     changed_since: &[u8],
-) -> core::result::Result<Result<'a>, crate::Error> {
+) -> Result<'a> {
     let top_level_dir: &[u8] = bun_resolver::fs::FileSystem::get().top_level_dir();
 
     // If this process was restarted by the --watch file watcher, it
@@ -94,24 +94,24 @@ pub(crate) fn filter<'a>(
     };
 
     if test_files.is_empty() {
-        return Ok(Result {
+        return Result {
             test_files: &mut test_files[0..0],
             changed_count: changed_files.count(),
             total_tests: 0,
             module_graph_files: Vec::new(),
-        });
+        };
     }
 
     // With a clean working tree and no --watch, nothing can be affected and
     // there is no watcher to seed, so skip the module-graph scan entirely.
     if changed_files.count() == 0 && ctx.debug.hot_reload != HotReload::Watch {
         let total = test_files.len();
-        return Ok(Result {
+        return Result {
             test_files: &mut test_files[0..0],
             changed_count: 0,
             total_tests: total,
             module_graph_files: Vec::new(),
-        });
+        };
     }
 
     // Convert the interned-path list to []const []const u8 for the bundler.
@@ -172,12 +172,12 @@ pub(crate) fn filter<'a>(
             );
             Output::flush();
             let total = test_files.len();
-            return Ok(Result {
+            return Result {
                 test_files,
                 changed_count: changed_files.count(),
                 total_tests: total,
                 module_graph_files: Vec::new(),
-            });
+            };
         }
     };
 
@@ -293,12 +293,12 @@ pub(crate) fn filter<'a>(
     // everything needed has been copied out above.
     drop(bundle);
 
-    Ok(Result {
+    Result {
         test_files: &mut test_files[0..write],
         changed_count: changed_files.count(),
         total_tests: total,
         module_graph_files: graph_files,
-    })
+    }
 }
 
 #[cfg(not(windows))]
@@ -382,7 +382,7 @@ fn consume_watch_trigger() -> Option<StringSet> {
             if !sys::exists(path) {
                 continue;
             }
-            let _ = set.insert(path); // OOM-only Result
+            set.insert(path);
         }
         // If every triggering path was a deletion, fall back to git so the
         // user at least gets the same behaviour as the initial run rather
@@ -590,7 +590,7 @@ fn append_paths(set: &mut StringSet, git_root: &[u8], stdout: &[u8]) {
         if !sys::exists_z(&abs) {
             continue;
         }
-        let _ = set.insert(&abs); // OOM-only Result
+        set.insert(&abs);
     }
 }
 

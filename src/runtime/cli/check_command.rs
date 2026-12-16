@@ -67,6 +67,14 @@ struct Options {
     code_generation_flag: Option<&'static [u8]>,
     defines: Vec<&'static [u8]>,
     trim: bool,
+    mode: Mode,
+}
+
+#[derive(Default, PartialEq)]
+enum Mode {
+    #[default]
+    Production,
+    Development,
 }
 
 fn usage_error(args: core::fmt::Arguments<'_>) -> ! {
@@ -114,6 +122,9 @@ const OTHERS: &[clap::Param<clap::Help>] = &[
     ),
     clap::param!(
         "--define <k=v>...  With --aot: substitute k with v while parsing, like <b>bun compile --define<r>"
+    ),
+    clap::param!(
+        "--development      With --aot: check a development build, like <b>bun compile --development<r>"
     ),
     clap::param!("--disallow-code-generation-from-strings <level>?"),
     clap::param!("--trim"),
@@ -163,7 +174,7 @@ fn parse(args: &[&ZStr]) -> Options {
     let parsed = match parsed {
         Ok(parsed) => parsed,
         Err(err) => {
-            let _ = diagnostic.report(Output::error_writer(), err);
+            diagnostic.report(Output::error_writer(), err);
             bun_core::note!("run 'bun check --help' for more information");
             Global::exit(1);
         }
@@ -194,6 +205,10 @@ fn parse(args: &[&ZStr]) -> Options {
         code_generation_flag: parsed.option(b"--disallow-code-generation-from-strings"),
         defines: parsed.options(b"--define").to_vec(),
         trim: parsed.flag(b"--trim"),
+        mode: match parsed.flag(b"--development") {
+            true => Mode::Development,
+            false => Mode::Production,
+        },
         ..Default::default()
     };
     if !options.aot {
@@ -346,7 +361,7 @@ fn show_progress(
         if draws && began.elapsed() >= initial_delay {
             let mut line = Vec::new();
             format::write_progress(&mut line, progress, style, tick);
-            let _ = Output::error_writer().write_all(&line);
+            Output::error_writer().write_all(&line);
             Output::flush();
             first_frame.set();
             tick += 1;
@@ -357,7 +372,7 @@ fn show_progress(
         std::thread::park_timeout(BETWEEN);
     }
     if tick > 0 {
-        let _ = Output::error_writer().write_all(format::ERASE_LINE);
+        Output::error_writer().write_all(format::ERASE_LINE);
         Output::flush();
     }
 }
@@ -612,7 +627,19 @@ impl CheckCommand {
 
     fn exec_with(ctx: &mut ContextData, options: &Options) -> ! {
         if options.aot {
-            compile_check::exec(ctx, options)
+            // Nothing else that checks types needs the compiler. With `Throw` the trim table doesn't keep it for `Bun.build({ check: true })`.
+            bun_removable_features::call_removable_or!(
+                AotCompiler,
+                Throw,
+                {
+                    usage_error(format_args!(
+                        "--aot needs the ahead-of-time compiler, which this executable doesn't include"
+                    ))
+                },
+                compile_check::exec,
+                ctx,
+                options
+            )
         }
         bun_threading::thread_pool::exit_without_any_thread();
         short_run::expect_many_threads();
@@ -729,7 +756,7 @@ pub(crate) fn check_before(
     let cwd = working_directory();
     // `--loader`, `--conditions`
     let loaders = loaders_from_transform_options(args.loaders.as_ref(), bun_ast::Target::Bun);
-    let by_extension = script_kinds_by_extension(&loaders.unwrap_or_default());
+    let by_extension = script_kinds_by_extension(&loaders);
     let Some((paths, script_kinds)) = paths_to_check(&cwd, entry_points, &by_extension) else {
         return true;
     };
@@ -1021,7 +1048,7 @@ fn pages_of(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
     let mut pages = Vec::new();
     if !bun_core::strings::contains_any(page, b"*{") {
         pages.push(page.to_vec());
-    } else if let Ok(Ok(mut walker)) =
+    } else if let Ok(mut walker) =
         // `scanSync`'s defaults: files only.
         BunGlobWalker::init_with_cwd(
             page,
@@ -1116,7 +1143,7 @@ fn check_and_report(args: &TransformOptions, paths: &Paths, provided: Provided) 
     if !report.is_ok() {
         format::write_summary(&mut out, &report, &style);
     }
-    let _ = Output::error_writer().write_all(&out);
+    Output::error_writer().write_all(&out);
     Output::flush();
     report.is_ok()
 }

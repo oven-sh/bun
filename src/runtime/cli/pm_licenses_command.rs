@@ -3,7 +3,7 @@ use std::io::Write as _;
 
 use bstr::BStr;
 use bun_ast::{Expr, Log, Source};
-use bun_collections::{DynamicBitSet, StringHashMap, index_sort};
+use bun_collections::{IdSet, IdVec, StringHashMap, index_sort};
 use bun_core::fmt::{PathSep, escape_control_chars, redacted};
 use bun_core::{FileKind, Global, Output, strings};
 use bun_install::isolated_install::store::entry::fmt_store_key;
@@ -66,7 +66,7 @@ impl PmLicensesCommand {
         positionals: &[&[u8]],
         original_cwd: &[u8],
         flags: LicensesFlags,
-    ) -> crate::Result<()> {
+    ) {
         let log_level = pm.options.log_level;
         let not_silent = log_level != LogLevel::Silent;
 
@@ -159,7 +159,7 @@ impl PmLicensesCommand {
         }
 
         let options = reachable::Options {
-            root: 0,
+            root: PackageID::ROOT,
             dev: features.dev_dependencies,
             optional: features.optional_dependencies,
             peer: features.peer_dependencies,
@@ -174,8 +174,8 @@ impl PmLicensesCommand {
             reachable::packages_from
         };
         let wanted = walk(lockfile, resolutions, &roots, skip, options);
-        let production: Option<DynamicBitSet> =
-            (!json_output && features.dev_dependencies).then(|| {
+        let production: Option<IdSet<PackageID>> = (!json_output && features.dev_dependencies)
+            .then(|| {
                 reachable::packages_from(
                     lockfile,
                     resolutions,
@@ -204,7 +204,7 @@ impl PmLicensesCommand {
         let mut missing: usize = 0;
         let mut checked: usize = 0;
 
-        for pkg_id in 0..packages.len() {
+        for pkg_id in pkg_names.ids() {
             if !wanted.is_set(pkg_id) {
                 continue;
             }
@@ -324,7 +324,6 @@ impl PmLicensesCommand {
             bun_core::note!("run 'bun install' first");
             Output::flush();
         }
-        Ok(())
     }
 }
 
@@ -343,9 +342,9 @@ fn license_order(a: &[u8], b: &[u8]) -> Ordering {
         .then_with(|| a.cmp(b))
 }
 
-fn tree_locations(lockfile: &Lockfile) -> Vec<Option<Box<[u8]>>> {
+fn tree_locations(lockfile: &Lockfile) -> IdVec<PackageID, Option<Box<[u8]>>> {
     let len = lockfile.packages.len();
-    let mut out: Vec<Option<Box<[u8]>>> = vec![None; len];
+    let mut out: IdVec<PackageID, Option<Box<[u8]>>> = IdVec::from_elem(None, len);
     let dependencies = lockfile.buffers.dependencies.as_slice();
     let resolutions = lockfile.buffers.resolutions.as_slice();
     let buf = lockfile.buffers.string_bytes.as_slice();
@@ -353,14 +352,16 @@ fn tree_locations(lockfile: &Lockfile) -> Vec<Option<Box<[u8]>>> {
     let mut it = tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
     while let Some(folder) = it.next() {
         for &dep_id in folder.dependencies {
-            let pkg_id = resolutions[dep_id as usize];
-            if (pkg_id as usize) >= len || out[pkg_id as usize].is_some() {
+            let Some(pkg_id) = resolutions[dep_id].within(&out) else {
+                continue;
+            };
+            if out[pkg_id].is_some() {
                 continue;
             }
             let relative_path = folder.relative_path.as_bytes();
-            let alias = dependencies[dep_id as usize].name.slice(buf);
+            let alias = dependencies[dep_id].name.slice(buf);
             let location = Path::from_parts(&[relative_path, alias]);
-            out[pkg_id as usize] = Some(location.as_bytes().into());
+            out[pkg_id] = Some(location.as_bytes().into());
         }
     }
 
@@ -604,7 +605,7 @@ impl DiskIndex {
             if let (Some(name), Some(version)) = (&info.name, &info.version) {
                 let key = disk_key(name, version);
                 if !out.contains_key(&key[..]) {
-                    let _ = out.put(&key, info);
+                    out.put(&key, info);
                 }
             }
         }
@@ -702,7 +703,7 @@ fn print_json(entries: &[Entry]) {
 
     if entries.is_empty() {
         out.extend_from_slice(b"{}\n");
-        let _ = Output::writer().write_all(&out);
+        Output::writer().write_all(&out);
         return;
     }
 
@@ -772,5 +773,5 @@ fn print_json(entries: &[Entry]) {
     }
     out.extend_from_slice(b"\n}\n");
 
-    let _ = Output::writer().write_all(&out);
+    Output::writer().write_all(&out);
 }

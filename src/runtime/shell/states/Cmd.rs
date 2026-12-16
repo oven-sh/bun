@@ -175,6 +175,8 @@ impl<'a> Cmd<'a> {
             }
             match interp.as_cmd(this).state {
                 CmdState::Idle => {
+                    // What `A=1 cmd` gave the command before.
+                    interp.envs[shell].cmd_local_env.clear();
                     if !n.assigns.is_empty() {
                         interp.as_cmd_mut(this).state = CmdState::ExpandingAssigns;
                         let child = Assigns::init(interp, shell, n.assigns, this, AssignCtx::Cmd);
@@ -393,12 +395,15 @@ impl<'a> Cmd<'a> {
         }
         let first_arg = trim_suffix(&args[0], b"\0");
 
-        // Fill env from export_env + cmd_local_env.
+        // Two entries for one name leave it to the program which of them it reads.
         {
-            let mut iter = env.export_env.iterator();
-            spawn_args.fill_env::<false>(&mut iter);
-            let mut iter = env.cmd_local_env.iterator();
-            spawn_args.fill_env::<false>(&mut iter);
+            let local = &env.cmd_local_env;
+            spawn_args.fill_env(
+                env.export_env
+                    .iter()
+                    .filter(|(key, _)| !local.contains(key)),
+            );
+            spawn_args.fill_env(local.iter());
         }
 
         // Resolve argv[0] via PATH (`bun_which::which`).

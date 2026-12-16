@@ -124,8 +124,7 @@ pub(crate) fn post_process_css_chunk<'r, 'a: 'r>(
     // Make sure the file ends with a newline
     j.ensure_newline_at_end();
 
-    output.intermediate_output =
-        bun_core::handle_oom(c.break_output_into_pieces(j, chunks.len() as u32));
+    output.intermediate_output = c.break_output_into_pieces(j, chunks.len() as u32);
     // TODO: meta contents
 
     output.isolated_hash = c.generate_isolated_hash(chunk, output);

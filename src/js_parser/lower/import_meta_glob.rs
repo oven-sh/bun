@@ -362,7 +362,7 @@ fn find_files(
             }
         };
 
-        let walked = BunGlobWalker::init_with_cwd(
+        let walked = match BunGlobWalker::init_with_cwd(
             glob,
             &pattern.dir,
             bun_glob::walk::Options {
@@ -373,11 +373,12 @@ fn find_files(
                 only_files: true,
             },
             (!exhaustive).then_some(is_node_modules as fn(&[u8]) -> bool),
-        )
-        .and_then(|walker| match walker {
-            Ok(mut walker) => Ok(bun_glob::walk_bun_glob(&mut walker)?.map(|()| walker)),
+        ) {
+            Ok(mut walker) => {
+                bun_glob::walk_bun_glob(&mut walker).map(|walked| walked.map(|()| walker))
+            }
             Err(err) => Ok(Err(err)),
-        });
+        };
         match walked {
             Ok(Ok(walker)) => {
                 files.extend(walker.matched_paths.keys().iter().map(|file| file.to_vec()));
@@ -1000,10 +1001,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     }
 
     fn import_meta_glob_throws(&mut self, message: &[u8], loc: Loc) -> Expr {
-        let type_error = self
-            .find_symbol(loc, b"TypeError")
-            .expect("unreachable")
-            .r#ref;
+        let type_error = self.find_symbol(loc, b"TypeError").r#ref;
         throwing_function(
             self.arena,
             type_error,
@@ -1177,7 +1175,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                     .get_mut(&import.namespace_ref)
             {
                 let ref_ = js_ast::Ref::NONE;
-                bun_core::handle_oom(observed.put(expansion.import, js_ast::LocRef { loc, ref_ }));
+                observed.put(expansion.import, js_ast::LocRef { loc, ref_ });
                 self.note_tracked_namespace_use(import.namespace_ref);
             }
             let parameter = self.new_symbol(js_ast::symbol::Kind::Other, b"m");
@@ -1221,7 +1219,6 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             default_name: None,
             items: js_ast::StoreSlice::EMPTY,
             is_single_line: true,
-            phase_defer: false,
         };
         let value = if name.is_empty() {
             import.star_name_loc = loc;

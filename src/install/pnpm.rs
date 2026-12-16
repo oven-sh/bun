@@ -26,7 +26,7 @@ use crate::package_manager_real::workspace_package_json_cache::WorkspacePackageJ
 use crate::repository::Repository;
 use crate::resolution::{self, Resolution, TaggedValue};
 use crate::yarn_berry::scalar_text;
-use crate::{DependencyID, INVALID_PACKAGE_ID, PackageID, PackageManager};
+use crate::{DependencyID, OptionalPackageID, PackageID, PackageManager};
 
 use MigratePnpmLockfileError::InvalidPnpmLockfile;
 
@@ -140,23 +140,18 @@ type StringMap = StringArrayHashMap<Box<[u8]>>;
 /// `patchedDependencies` keys, one for every package that the pnpm key patches.
 type FoundPatches = StringArrayHashMap<Vec<Box<[u8]>>>;
 
-fn collect_strings(obj: &Expr, out: &mut StringMap) -> Result<(), AllocError> {
+fn collect_strings(obj: &Expr, out: &mut StringMap) {
     for (key, value) in props(obj) {
         if let (Some(key), Some(value)) = (as_str(key), as_str(value)) {
-            out.put(key, Box::from(value))?;
+            out.put(key, Box::from(value));
         }
     }
-    Ok(())
 }
 
 /// `collect_strings` of the mapping `field` of pnpm-workspace.yaml.
-fn collect_workspace_yaml_strings(
-    log: &bun_ast::Log,
-    field: &[u8],
-    out: &mut StringMap,
-) -> Result<(), AllocError> {
+fn collect_workspace_yaml_strings(log: &bun_ast::Log, field: &[u8], out: &mut StringMap) {
     let Ok(contents) = sys::File::read_from(Fd::cwd(), b"pnpm-workspace.yaml") else {
-        return Ok(());
+        return;
     };
     let contents: &'static [u8] = js_ast::data_store_dupe_str(&contents);
     let source = bun_ast::Source::init_path_string(b"pnpm-workspace.yaml", contents);
@@ -168,7 +163,7 @@ fn collect_workspace_yaml_strings(
         bun_parsers::yaml::CyclicAliases::Reject,
     ) {
         Ok(root) => collect_strings(&root.get(field).unwrap_or_default(), out),
-        Err(_) => Ok(()),
+        Err(_) => {}
     }
 }
 
@@ -188,19 +183,16 @@ fn root_package_json<'a>(
 }
 
 /// Current pnpm records only the patch hash in the lockfile; the patch file path lives in the config.
-fn read_config_patch_paths(
-    cache: &mut WorkspacePackageJSONCache,
-    log: &bun_ast::Log,
-) -> Result<StringMap, AllocError> {
+fn read_config_patch_paths(cache: &mut WorkspacePackageJSONCache, log: &bun_ast::Log) -> StringMap {
     let mut paths = StringMap::new();
     if let Some(patched) = root_package_json(cache, log)
         .and_then(|pkg_json| pkg_json.root.get(b"pnpm"))
         .and_then(|pnpm| pnpm.get(b"patchedDependencies"))
     {
-        collect_strings(&patched, &mut paths)?;
+        collect_strings(&patched, &mut paths);
     }
-    collect_workspace_yaml_strings(log, b"patchedDependencies", &mut paths)?;
-    Ok(paths)
+    collect_workspace_yaml_strings(log, b"patchedDependencies", &mut paths);
+    paths
 }
 
 /// pnpm 11's built-in named registries; `namedRegistries` in pnpm-workspace.yaml overrides them.
@@ -209,21 +201,21 @@ const BUILTIN_NAMED_REGISTRIES: [(&[u8], &[u8]); 2] = [
     (b"npmjs", b"https://registry.npmjs.org/"),
 ];
 
-fn read_named_registries(log: &bun_ast::Log) -> Result<StringMap, AllocError> {
+fn read_named_registries(log: &bun_ast::Log) -> StringMap {
     let mut declared = StringMap::new();
-    collect_workspace_yaml_strings(log, b"namedRegistries", &mut declared)?;
+    collect_workspace_yaml_strings(log, b"namedRegistries", &mut declared);
     let mut registries = StringMap::new();
     for (name, url) in declared.iter() {
         // Stored without its credentials, because this URL is recorded in bun.lock as the base of
         // tarball URLs.
-        registries.put(name, crate::bun_schema::api::NpmRegistry::from_url(url).url)?;
+        registries.put(name, crate::bun_schema::api::NpmRegistry::from_url(url).url);
     }
     for (name, url) in BUILTIN_NAMED_REGISTRIES {
         if !registries.contains(name) {
-            registries.put(name, Box::from(url))?;
+            registries.put(name, Box::from(url));
         }
     }
-    Ok(registries)
+    registries
 }
 
 /// `work:1.0.0` -> `1.0.0` for pnpm's registry-qualified dep paths (pnpm11/deps/path parseRegistryQualifiedVersion).
@@ -263,9 +255,9 @@ fn resolution_from_package_entry(
         if ty == b"git"
             && let Some(repo) = get_str(obj, b"repo")
         {
-            let commit = string_buf.append(get_str(obj, b"commit").unwrap_or_default())?;
+            let commit = string_buf.append(get_str(obj, b"commit").unwrap_or_default());
             return Ok(Resolution::init(TaggedValue::Git(Repository {
-                repo: string_buf.append(strings::without_prefix(repo, b"git+"))?,
+                repo: string_buf.append(strings::without_prefix(repo, b"git+")),
                 committish: commit,
                 // `resolved` is the commit that gets checked out, and it names the cache folder.
                 resolved: commit,
@@ -277,13 +269,13 @@ fn resolution_from_package_entry(
             && let Some(dir) = get_str(obj, b"directory")
         {
             return Ok(Resolution::init(TaggedValue::Folder(
-                string_buf.append(&from_portable(dir))?,
+                string_buf.append(&from_portable(dir)),
             )));
         }
 
         if let Some(path) = tarball.and_then(|url| url.strip_prefix(b"file:")) {
             return Ok(Resolution::init(TaggedValue::LocalTarball(
-                string_buf.append(path)?,
+                string_buf.append(path),
             )));
         }
     }
@@ -298,7 +290,7 @@ fn resolution_from_package_entry(
             return Ok(Resolution::from_pnpm_lockfile(url, string_buf)?);
         }
         return Ok(Resolution::init(TaggedValue::RemoteTarball(
-            string_buf.append(url)?,
+            string_buf.append(url),
         )));
     }
 
@@ -306,7 +298,7 @@ fn resolution_from_package_entry(
         && Dependency::is_tarball(path)
     {
         return Ok(Resolution::init(TaggedValue::LocalTarball(
-            string_buf.append(path)?,
+            string_buf.append(path),
         )));
     }
 
@@ -523,7 +515,7 @@ pub(crate) fn migrate_pnpm_lockfile(
             version_str,
             &mut sbuf!(lockfile),
             log,
-        )?;
+        );
         if !ok {
             bail!(
                 log,
@@ -548,7 +540,7 @@ pub(crate) fn migrate_pnpm_lockfile(
         let (hash_str, path_str, config_key) = if let Some(hash_str) = as_str(value) {
             let config = match &config_patch_paths {
                 Some(config) => config,
-                None => config_patch_paths.insert(read_config_patch_paths(cache, log)?),
+                None => config_patch_paths.insert(read_config_patch_paths(cache, log)),
             };
             let found = config.get(key_str).map(|path| (path, key_str)).or_else(|| {
                 let bare = Dependency::split_name_and_maybe_version(key_str).0;
@@ -570,7 +562,7 @@ pub(crate) fn migrate_pnpm_lockfile(
             (hash_str, path_str, key_str)
         };
 
-        let path = sbuf!(lockfile).append(path_str)?;
+        let path = sbuf!(lockfile).append(path_str);
         patches.entry_ref(hash_str).or_default().push(Patch {
             path,
             config_key: Box::from(config_key),
@@ -617,7 +609,7 @@ pub(crate) fn migrate_pnpm_lockfile(
         // Nameless importers are skipped like `WorkspaceMap::process_workspace_name` skips them.
         if let Some(name) = get_str(workspace_root, b"name").filter(|name| !name.is_empty()) {
             let version = get_str(workspace_root, b"version");
-            record_workspace(lockfile, name, importer_path, version)?;
+            record_workspace(lockfile, name, importer_path, version);
         }
     }
 
@@ -636,7 +628,7 @@ pub(crate) fn migrate_pnpm_lockfile(
 
         if let Some(name) = get_str(&root_manifest, b"name") {
             root_pkg.name_hash = string_hash(name);
-            root_pkg.name = sbuf!(lockfile).append_with_hash(name, root_pkg.name_hash)?;
+            root_pkg.name = sbuf!(lockfile).append_with_hash(name, root_pkg.name_hash);
         }
 
         let importer_versions = importer_dep_res_versions
@@ -656,17 +648,17 @@ pub(crate) fn migrate_pnpm_lockfile(
             importer_versions,
         )?;
 
-        root_pkg.meta.id = 0;
+        root_pkg.meta.id = PackageID::ROOT;
         root_pkg.resolution = Resolution::init_root();
         let root_name_hash = root_pkg.name_hash;
         lockfile.packages.append(root_pkg)?;
-        lockfile.get_or_put_id(0, root_name_hash)?;
+        lockfile.get_or_put_id(PackageID::ROOT, root_name_hash);
     }
 
     let mut pkg_map: StringArrayHashMap<PackageID> = StringArrayHashMap::new();
 
     if let Some(root) = join_top_level_dir(&[b"."]) {
-        pkg_map.put(&root, 0)?;
+        pkg_map.put(&root, PackageID::ROOT);
     }
 
     for workspace_path in lockfile.workspace_paths.values().to_vec() {
@@ -683,8 +675,8 @@ pub(crate) fn migrate_pnpm_lockfile(
         let name = get_str(&workspace_root, b"name").unwrap();
         let name_hash = string_hash(name);
         let mut pkg = lockfile::Package {
-            resolution: Resolution::init(TaggedValue::Workspace(sbuf!(lockfile).append(path)?)),
-            name: sbuf!(lockfile).append_with_hash(name, name_hash)?,
+            resolution: Resolution::init(TaggedValue::Workspace(sbuf!(lockfile).append(path))),
+            name: sbuf!(lockfile).append_with_hash(name, name_hash),
             name_hash,
             ..Default::default()
         };
@@ -719,7 +711,7 @@ pub(crate) fn migrate_pnpm_lockfile(
     let workspace_pkgs_end = lockfile.packages.len();
 
     // add packages for symlink dependencies. pnpm-lock has no packages/snapshots entry for them
-    for pkg_id in 0..workspace_pkgs_end {
+    for pkg_id in PackageID::range(0..workspace_pkgs_end) {
         let workspace_path = importer_path(lockfile, pkg_id);
         let workspace_path: &[u8] = &workspace_path;
 
@@ -728,8 +720,8 @@ pub(crate) fn migrate_pnpm_lockfile(
             .ok_or(InvalidPnpmLockfile)?;
 
         let deps = lockfile.packages.items_dependencies()[pkg_id];
-        'next_dep: for dep_id in deps.begin()..deps.end() {
-            let dep = lockfile.buffers.dependencies[dep_id as usize].clone();
+        'next_dep: for dep_id in deps.ids() {
+            let dep = lockfile.buffers.dependencies[dep_id].clone();
 
             if dep.behavior.is_workspace() {
                 continue;
@@ -797,7 +789,7 @@ pub(crate) fn migrate_pnpm_lockfile(
                 name: dep.name,
                 name_hash: dep.name_hash,
                 resolution: Resolution::init_symlink(
-                    sbuf!(lockfile).append(&dependency::link_path_for_lockfile(&folder))?,
+                    sbuf!(lockfile).append(&dependency::link_path_for_lockfile(&folder)),
                 ),
                 ..Default::default()
             };
@@ -859,7 +851,7 @@ pub(crate) fn migrate_pnpm_lockfile(
                     existing_id,
                     snapshot_obj,
                     &mut snapshot_dep_paths,
-                )?
+                )
             {
                 packages_with_unbound_peers.remove(&existing_id);
             }
@@ -932,15 +924,15 @@ pub(crate) fn migrate_pnpm_lockfile(
             if let Some(workspace_pkg_id) = pkg_map
                 .get(folder_path.as_bytes())
                 .copied()
-                .filter(|id| (*id as usize) < workspace_pkgs_end)
+                .filter(|id| id.index() < workspace_pkgs_end)
             {
-                pkg_map.put(key_str, workspace_pkg_id)?;
+                pkg_map.put(key_str, workspace_pkg_id);
                 continue;
             }
         }
 
         let name_hash = string_hash(name_str);
-        let name = sbuf!(lockfile).append_with_hash(name_str, name_hash)?;
+        let name = sbuf!(lockfile).append_with_hash(name_str, name_hash);
 
         if let Some(patch) = patch_hash
             .and_then(|hash| patches.get(hash))
@@ -957,7 +949,7 @@ pub(crate) fn migrate_pnpm_lockfile(
             lockfile.patched_dependencies.put(
                 string_hash(&key),
                 crate::lockfile_real::PatchedDep::with_path(patch.path),
-            )?;
+            );
             let found = found_patches.entry_ref(&patch.config_key).or_default();
             found.push(key.into_boxed_slice());
         }
@@ -969,7 +961,7 @@ pub(crate) fn migrate_pnpm_lockfile(
                 Some(registry_name) => {
                     let named = match &named_registries {
                         Some(named) => named,
-                        None => named_registries.insert(read_named_registries(log)?),
+                        None => named_registries.insert(read_named_registries(log)),
                     };
                     let url = named.get(registry_name).map(|url| &**url);
                     let is_scope_registry = url.is_some_and(|url| {
@@ -1001,7 +993,7 @@ pub(crate) fn migrate_pnpm_lockfile(
                 .and_then(|r| get_str(r, b"tarball"))
                 .filter(|url| lockfile::bun_lock::url_is_under_registry(url, registry));
             npm.url = match recorded {
-                Some(url) => sbuf!(lockfile).append(url)?,
+                Some(url) => sbuf!(lockfile).append(url),
                 None => {
                     let url = crate::extract_tarball::build_url(
                         registry,
@@ -1009,7 +1001,7 @@ pub(crate) fn migrate_pnpm_lockfile(
                         npm.version,
                         string_bytes!(lockfile),
                     )?;
-                    sbuf!(lockfile).append(url)?
+                    sbuf!(lockfile).append(url)
                 }
             };
         }
@@ -1026,13 +1018,13 @@ pub(crate) fn migrate_pnpm_lockfile(
         }
 
         if let Some(os_expr) = package_obj.get(b"os") {
-            pkg.meta.os = npm::negatable_from_json::<npm::OperatingSystem>(&os_expr)?;
+            pkg.meta.os = npm::negatable_from_json::<npm::OperatingSystem>(&os_expr);
         }
         if let Some(cpu_expr) = package_obj.get(b"cpu") {
-            pkg.meta.arch = npm::negatable_from_json::<npm::Architecture>(&cpu_expr)?;
+            pkg.meta.arch = npm::negatable_from_json::<npm::Architecture>(&cpu_expr);
         }
         if let Some(libc_expr) = package_obj.get(b"libc") {
-            pkg.meta.libc = npm::negatable_from_json::<npm::Libc>(&libc_expr)?;
+            pkg.meta.libc = npm::negatable_from_json::<npm::Libc>(&libc_expr);
         }
 
         let has_unbound_peers = parse_append_package_dependencies(
@@ -1047,10 +1039,10 @@ pub(crate) fn migrate_pnpm_lockfile(
 
         let pkg_id = lockfile.append_package_dedupe(&mut pkg)?;
         if has_unbound_peers {
-            packages_with_unbound_peers.put(pkg_id, ())?;
+            packages_with_unbound_peers.put(pkg_id, ());
         }
 
-        pkg_map.put(key_str, pkg_id)?;
+        pkg_map.put(key_str, pkg_id);
     }
 
     let mut res_buf: Vec<u8> = Vec::new();
@@ -1059,10 +1051,10 @@ pub(crate) fn migrate_pnpm_lockfile(
     lockfile
         .buffers
         .resolutions
-        .resize(dep_len, INVALID_PACKAGE_ID);
+        .resize(dep_len, OptionalPackageID::NONE);
 
     // the root's dependencies first, then the workspaces'
-    for pkg_id in 0..workspace_pkgs_end {
+    for pkg_id in PackageID::range(0..workspace_pkgs_end) {
         let workspace_path = importer_path(lockfile, pkg_id);
         let workspace_path: &[u8] = &workspace_path;
         let importer_versions = importer_dep_res_versions
@@ -1070,9 +1062,9 @@ pub(crate) fn migrate_pnpm_lockfile(
             .ok_or(InvalidPnpmLockfile)?;
 
         let deps = lockfile.packages.items_dependencies()[pkg_id];
-        let mut unlocked_peers: Vec<usize> = Vec::new();
-        for dep_id in deps.begin()..deps.end() {
-            let dep = lockfile.buffers.dependencies[dep_id as usize].clone();
+        let mut unlocked_peers: Vec<DependencyID> = Vec::new();
+        for dep_id in deps.ids() {
+            let dep = lockfile.buffers.dependencies[dep_id].clone();
             let string_buf = string_bytes!(lockfile);
 
             // implicit workspace dependencies
@@ -1081,13 +1073,13 @@ pub(crate) fn migrate_pnpm_lockfile(
                 && let Some(path) = join_top_level_dir(&[path.slice(string_buf)])
                 && let Some(workspace_pkg_id) = pkg_map.get(path.as_bytes())
             {
-                lockfile.buffers.resolutions[dep_id as usize] = *workspace_pkg_id;
+                lockfile.buffers.resolutions[dep_id] = (*workspace_pkg_id).into();
                 continue;
             }
 
             let dep_name = dep.name.slice(string_buf);
             if let Some(peer_pkg_id) = resolve_peer_like_bun_lock(lockfile, &dep) {
-                lockfile.buffers.resolutions[dep_id as usize] = peer_pkg_id;
+                lockfile.buffers.resolutions[dep_id] = peer_pkg_id.into();
                 continue;
             }
             let Some(version_maybe_alias) = importer_versions.get(dep_name) else {
@@ -1097,11 +1089,11 @@ pub(crate) fn migrate_pnpm_lockfile(
                         && !manager.options.enable.frozen_lockfile()
                         && lockfile.packages_named(dep.name_hash).is_empty()
                     {
-                        unlocked_peers.push(dep_id as usize);
+                        unlocked_peers.push(dep_id);
                     }
                     continue;
                 }
-                if pkg_id == 0 {
+                if pkg_id == PackageID::ROOT {
                     bail!(
                         log,
                         "pnpm-lock.yaml cannot resolve root dependency '{}' - missing version in importer",
@@ -1122,7 +1114,7 @@ pub(crate) fn migrate_pnpm_lockfile(
                 .and_then(|link_path| join_top_level_dir(&[workspace_path, link_path]))
                 .and_then(|path| pkg_map.get(path.as_bytes()))
             {
-                lockfile.buffers.resolutions[dep_id as usize] = *link_pkg_id;
+                lockfile.buffers.resolutions[dep_id] = (*link_pkg_id).into();
                 continue;
             }
 
@@ -1137,28 +1129,29 @@ pub(crate) fn migrate_pnpm_lockfile(
                 ));
             };
 
-            lockfile.buffers.resolutions[dep_id as usize] = *res_pkg_id;
+            lockfile.buffers.resolutions[dep_id] = (*res_pkg_id).into();
         }
 
         // Drop these peers from the lockfile so that `bun install` resolves them, the same way it
         // resolves dependencies that were added to package.json after pnpm-lock.yaml was written.
         for &row in unlocked_peers.iter().rev() {
-            lockfile.buffers.dependencies[row..deps.end() as usize].rotate_left(1);
-            lockfile.buffers.resolutions[row..deps.end() as usize].rotate_left(1);
+            lockfile.buffers.dependencies.raw_mut()[row.index()..deps.end() as usize]
+                .rotate_left(1);
+            lockfile.buffers.resolutions.raw_mut()[row.index()..deps.end() as usize].rotate_left(1);
         }
         let len = deps.len - unlocked_peers.len() as u32;
         lockfile.packages.items_dependencies_mut()[pkg_id].len = len;
         lockfile.packages.items_resolutions_mut()[pkg_id].len = len;
     }
 
-    for pkg_id in workspace_pkgs_end..lockfile.packages.len() {
+    for pkg_id in PackageID::range(workspace_pkgs_end..lockfile.packages.len()) {
         let deps = lockfile.packages.items_dependencies()[pkg_id];
-        for dep_id in deps.begin()..deps.end() {
-            let dep = lockfile.buffers.dependencies[dep_id as usize].clone();
+        for dep_id in deps.ids() {
+            let dep = lockfile.buffers.dependencies[dep_id].clone();
             let string_buf = string_bytes!(lockfile);
             let dep_name = dep.name.slice(string_buf);
             if let Some(peer_pkg_id) = resolve_peer_like_bun_lock(lockfile, &dep) {
-                lockfile.buffers.resolutions[dep_id as usize] = peer_pkg_id;
+                lockfile.buffers.resolutions[dep_id] = peer_pkg_id.into();
                 continue;
             }
             let literal = dep.version.literal.slice(string_buf);
@@ -1176,7 +1169,7 @@ pub(crate) fn migrate_pnpm_lockfile(
                     join_top_level_dir(&[strings::without_prefix(reference, b"link:")])
                         .and_then(|path| pkg_map.get(path.as_bytes()))
                 {
-                    lockfile.buffers.resolutions[dep_id as usize] = *link_pkg_id;
+                    lockfile.buffers.resolutions[dep_id] = (*link_pkg_id).into();
                     continue;
                 }
 
@@ -1193,14 +1186,14 @@ pub(crate) fn migrate_pnpm_lockfile(
                 ));
             };
 
-            lockfile.buffers.resolutions[dep_id as usize] = *res_pkg_id;
+            lockfile.buffers.resolutions[dep_id] = (*res_pkg_id).into();
         }
     }
 
     // pnpm records `os`/`cpu` for every `packages:` entry whose manifest
     // declares them, including `file:` folders, tarballs, and git packages.
     crate::migration::clear_non_registry_platform_constraints(lockfile);
-    declare_folder_dependencies_relative_to_their_package(lockfile)?;
+    declare_folder_dependencies_relative_to_their_package(lockfile);
 
     lockfile.tag_workspace_links(manager.options.link_workspace_packages);
     lockfile.resolve(log)?;
@@ -1218,7 +1211,7 @@ pub(crate) fn migrate_pnpm_lockfile(
         false, // update_os_cpu
         false, // fill_integrity
         None,
-    )?;
+    );
 
     Ok(LoadResult::Ok(LoadResultOk {
         migrated: lockfile::Migrated::Pnpm,
@@ -1229,8 +1222,8 @@ pub(crate) fn migrate_pnpm_lockfile(
 
 /// Returns `.` for the root, or else the workspace's path. Owned, because the callers change
 /// `lockfile`.
-fn importer_path(lockfile: &Lockfile, pkg_id: usize) -> Vec<u8> {
-    if pkg_id == 0 {
+fn importer_path(lockfile: &Lockfile, pkg_id: PackageID) -> Vec<u8> {
+    if pkg_id == PackageID::ROOT {
         return b".".to_vec();
     }
     lockfile.packages.items_resolution()[pkg_id]
@@ -1247,31 +1240,31 @@ fn append_snapshot_dependency_version(
     reference: &[u8],
     references_by_name: &mut StringMap,
     dep_name: &[u8],
-) -> Result<(String, Option<ExternalString>), AllocError> {
+) -> (String, Option<ExternalString>) {
     if pnpm_reference_is_dep_path(reference) {
         if let Ok((alias_str, version_str)) = dependency::split_name_and_version(reference) {
             let registry_qualified = split_registry_qualified_version(version_str);
             if registry_qualified.is_none() && !version_str.first().is_some_and(u8::is_ascii_digit)
             {
-                references_by_name.put(dep_name, Box::from(reference))?;
-                return Ok((sbuf!(lockfile).append(version_str)?, None));
+                references_by_name.put(dep_name, Box::from(reference));
+                return (sbuf!(lockfile).append(version_str), None);
             }
-            let alias = sbuf!(lockfile).append_external(alias_str)?;
+            let alias = sbuf!(lockfile).append_external(alias_str);
             let version_str = match registry_qualified {
                 Some((_, version)) => {
-                    references_by_name.put(dep_name, Box::from(reference))?;
+                    references_by_name.put(dep_name, Box::from(reference));
                     version
                 }
                 None => version_str,
             };
             let version = [b"npm:", alias_str, b"@", version_str].concat();
-            return Ok((sbuf!(lockfile).append(&version)?, Some(alias)));
+            return (sbuf!(lockfile).append(&version), Some(alias));
         }
     } else if let Some((_, version_str)) = split_registry_qualified_version(reference) {
-        references_by_name.put(dep_name, Box::from(reference))?;
-        return Ok((sbuf!(lockfile).append(version_str)?, None));
+        references_by_name.put(dep_name, Box::from(reference));
+        return (sbuf!(lockfile).append(version_str), None);
     }
-    Ok((sbuf!(lockfile).append(reference)?, None))
+    (sbuf!(lockfile).append(reference), None)
 }
 
 struct PeerDecl {
@@ -1316,7 +1309,7 @@ fn declared_peers(
             }
             continue;
         };
-        peers.put(name_str, PeerDecl::new(range, false))?;
+        peers.put(name_str, PeerDecl::new(range, false));
     }
 
     for (key, value) in props(&meta.unwrap_or_default()) {
@@ -1331,7 +1324,7 @@ fn declared_peers(
         }
         match peers.get_mut(name_str) {
             Some(decl) => decl.optional = true,
-            None => peers.put(name_str, PeerDecl::new(b"*", true))?,
+            None => peers.put(name_str, PeerDecl::new(b"*", true)),
         }
     }
 
@@ -1339,18 +1332,16 @@ fn declared_peers(
 }
 
 /// pnpm records a folder package's `file:` dependencies relative to the lockfile instead.
-fn declare_folder_dependencies_relative_to_their_package(
-    lockfile: &mut Lockfile,
-) -> Result<(), AllocError> {
+fn declare_folder_dependencies_relative_to_their_package(lockfile: &mut Lockfile) {
     let mut literal: Vec<u8> = Vec::new();
-    for pkg_id in 0..lockfile.packages.len() {
+    for pkg_id in PackageID::range(0..lockfile.packages.len()) {
         let pkg_resolution = lockfile.packages.items_resolution()[pkg_id];
         let resolution::Kind::Folder(&pkg_dir) = pkg_resolution.kind() else {
             continue;
         };
         let rows = lockfile.packages.items_dependencies()[pkg_id];
 
-        for dep_id in rows.begin() as usize..rows.end() as usize {
+        for dep_id in rows.ids() {
             let dep = &lockfile.buffers.dependencies[dep_id];
             let dependency::Value::Folder(folder) = dep.version.value else {
                 continue;
@@ -1365,27 +1356,27 @@ fn declare_folder_dependencies_relative_to_their_package(
             .into_portable();
             literal.extend_from_slice(if relative.is_empty() { b"." } else { &relative });
 
-            let appended = sbuf!(lockfile).append(&literal)?;
+            let appended = sbuf!(lockfile).append(&literal);
             lockfile.buffers.dependencies[dep_id].version.literal = appended;
         }
     }
-    Ok(())
 }
 
 /// Appends the dependency `name@spec`. Returns false if `spec` doesn't parse.
+#[must_use]
 fn append_dependency(
     lockfile: &mut Lockfile,
     log: Option<&bun_ast::Log>,
     name_str: &[u8],
     spec: &[u8],
     behavior: Behavior,
-) -> Result<bool, AllocError> {
-    let name = sbuf!(lockfile).append_external_with_hash(name_str, string_hash(name_str))?;
-    let spec = sbuf!(lockfile).append(spec)?;
+) -> bool {
+    let name = sbuf!(lockfile).append_external_with_hash(name_str, string_hash(name_str));
+    let spec = sbuf!(lockfile).append(spec);
     let sliced = spec.sliced(string_bytes!(lockfile));
     let Some(version) = Dependency::parse(name.value, name.hash, sliced.slice, &sliced, log, None)
     else {
-        return Ok(false);
+        return false;
     };
     lockfile.buffers.dependencies.push(Dependency {
         name: name.value,
@@ -1393,7 +1384,7 @@ fn append_dependency(
         behavior,
         version,
     });
-    Ok(true)
+    true
 }
 
 /// Returns whether a declared peer has no resolution in this snapshot.
@@ -1421,8 +1412,7 @@ fn parse_append_package_dependencies(
 
         for (key, value) in props(&deps) {
             let name_str = as_str(key).ok_or(InvalidPnpmLockfile)?;
-            let name =
-                sbuf!(lockfile).append_external_with_hash(name_str, string_hash(name_str))?;
+            let name = sbuf!(lockfile).append_external_with_hash(name_str, string_hash(name_str));
             let reference = remove_suffix(as_str(value).ok_or(InvalidPnpmLockfile)?);
 
             let mut behavior = group_behavior;
@@ -1430,8 +1420,8 @@ fn parse_append_package_dependencies(
                 decl.seen = true;
                 if !reference.starts_with(b"link:") {
                     behavior = decl.behavior();
-                    references_by_name.put(name_str, Box::from(reference))?;
-                    if append_dependency(lockfile, None, name_str, decl.range, behavior)? {
+                    references_by_name.put(name_str, Box::from(reference));
+                    if append_dependency(lockfile, None, name_str, decl.range, behavior) {
                         continue;
                     }
                 }
@@ -1442,7 +1432,7 @@ fn parse_append_package_dependencies(
                 reference,
                 &mut references_by_name,
                 name_str,
-            )?;
+            );
             let version_sliced = version.sliced(string_bytes!(lockfile));
             let alias = alias.unwrap_or(name);
 
@@ -1467,17 +1457,20 @@ fn parse_append_package_dependencies(
     let mut has_unbound_peers = false;
     for (peer_name, decl) in peers.iter().filter(|(_, decl)| !decl.seen) {
         has_unbound_peers |=
-            append_dependency(lockfile, None, peer_name, decl.range, decl.behavior())?;
+            append_dependency(lockfile, None, peer_name, decl.range, decl.behavior());
     }
 
     take_appended_dependencies(lockfile, pkg, off);
 
     if references_by_name.count() > 0 {
         let bytes = lockfile.buffers.string_bytes.as_slice();
-        for (i, dep) in lockfile.buffers.dependencies[off..].iter().enumerate() {
+        for (i, dep) in lockfile.buffers.dependencies.raw()[off..]
+            .iter()
+            .enumerate()
+        {
             if let Some(reference) = references_by_name.get(dep.name.slice(bytes)) {
-                let dep_id = u32::try_from(off + i).expect("int cast");
-                snapshot_dep_paths.put(dep_id, reference.clone())?;
+                let dep_id = DependencyID::new(u32::try_from(off + i).expect("int cast"));
+                snapshot_dep_paths.put(dep_id, reference.clone());
             }
         }
     }
@@ -1486,20 +1479,21 @@ fn parse_append_package_dependencies(
 }
 
 // pnpm sorts the peer-unmet variant (no suffix) first; later variants carry the resolutions it lacks.
+#[must_use]
 fn bind_peers_from_variant(
     lockfile: &Lockfile,
     pkg_id: PackageID,
     snapshot_obj: &Expr,
     snapshot_dep_paths: &mut SnapshotDepPaths,
-) -> Result<bool, AllocError> {
-    let deps = lockfile.packages.items_dependencies()[pkg_id as usize];
+) -> bool {
+    let deps = lockfile.packages.items_dependencies()[pkg_id];
     let groups = [
         snapshot_obj.get(b"dependencies"),
         snapshot_obj.get(b"optionalDependencies"),
     ];
     let mut all_bound = true;
-    for dep_id in deps.begin()..deps.end() {
-        let dep = &lockfile.buffers.dependencies[dep_id as usize];
+    for dep_id in deps.ids() {
+        let dep = &lockfile.buffers.dependencies[dep_id];
         if !dep.behavior.is_peer() || snapshot_dep_paths.contains(&dep_id) {
             continue;
         }
@@ -1512,11 +1506,11 @@ fn bind_peers_from_variant(
             .map(remove_suffix)
             .filter(|reference| !reference.starts_with(b"link:"));
         match reference {
-            Some(reference) => snapshot_dep_paths.put(dep_id, Box::from(reference))?,
+            Some(reference) => snapshot_dep_paths.put(dep_id, Box::from(reference)),
             None => all_bound = false,
         }
     }
-    Ok(all_bound)
+    all_bound
 }
 
 const DEPENDENCY_GROUPS: [(&[u8], Behavior); 3] = [
@@ -1628,7 +1622,7 @@ fn parse_append_importer_dependencies(
             }
 
             let log = Some(log);
-            if !append_dependency(lockfile, log, name_str, specifier_str, group_behavior)? {
+            if !append_dependency(lockfile, log, name_str, specifier_str, group_behavior) {
                 return Err(InvalidPnpmLockfile);
             }
         }
@@ -1644,7 +1638,7 @@ fn parse_append_importer_dependencies(
             );
         }
         let log = Some(log);
-        if !append_dependency(lockfile, log, peer_name, decl.range, decl.behavior())? {
+        if !append_dependency(lockfile, log, peer_name, decl.range, decl.behavior()) {
             return Err(InvalidPnpmLockfile);
         }
     }
@@ -1671,7 +1665,7 @@ fn parse_append_importer_dependencies(
             let path = workspace_path.slice(string_bytes!(lockfile)).to_vec();
             let workspace_root = importer_package_json(cache, log, &path)?;
             let name = get_str(&workspace_root, b"name").ok_or(InvalidPnpmLockfile)?;
-            push_workspace_dependency(lockfile, name, &path)?;
+            push_workspace_dependency(lockfile, name, &path);
         }
     }
 
@@ -1697,14 +1691,15 @@ fn collect_only_built_dependencies(list: &Expr, out: &mut Vec<&'static [u8]>) ->
     true
 }
 
+#[must_use]
 fn add_trusted_dependencies(
     json: &mut Expr,
     bump: &bun_alloc::Arena,
     names: &[&'static [u8]],
-) -> Result<bool, AllocError> {
+) -> bool {
     let existing = json.get(b"trustedDependencies");
     if existing.is_some_and(|existing| !matches!(existing.data, ExprData::EArray(_))) {
-        return Ok(false);
+        return false;
     }
 
     let mut items = js_ast::ExprNodeList::init_capacity(names.len());
@@ -1722,11 +1717,11 @@ fn add_trusted_dependencies(
         }
     }
     if existing.is_some() && items.len_u32() == existing_len {
-        return Ok(false);
+        return false;
     }
 
-    e_object_mut(json).put(bump, b"trustedDependencies", array_expr(items))?;
-    Ok(true)
+    e_object_mut(json).put(bump, b"trustedDependencies", array_expr(items));
+    true
 }
 
 fn array_expr(items: js_ast::ExprNodeList) -> Expr {
@@ -1789,7 +1784,7 @@ fn update_package_json_after_migration(
     // root-level fields.
     if let Some(pnpm_obj) = json.get_object(b"pnpm") {
         if let Some(overrides) = pnpm_obj.get(b"overrides").filter(is_non_empty_object) {
-            if copy_into_root(&mut json, &bump, b"overrides", &overrides, None)? {
+            if copy_into_root(&mut json, &bump, b"overrides", &overrides, None) {
                 copied.push("copied pnpm.overrides to overrides");
             }
         }
@@ -1797,7 +1792,7 @@ fn update_package_json_after_migration(
             .get(b"patchedDependencies")
             .filter(is_non_empty_object)
         {
-            if copy_into_root(&mut json, &bump, b"patchedDependencies", &patched, patches)? {
+            if copy_into_root(&mut json, &bump, b"patchedDependencies", &patched, patches) {
                 copied.push("copied pnpm.patchedDependencies to patchedDependencies");
             }
         }
@@ -1805,7 +1800,7 @@ fn update_package_json_after_migration(
             .get(b"packageExtensions")
             .filter(is_non_empty_object)
         {
-            if copy_into_root(&mut json, &bump, b"packageExtensions", &extensions, None)? {
+            if copy_into_root(&mut json, &bump, b"packageExtensions", &extensions, None) {
                 copied.push("copied pnpm.packageExtensions to packageExtensions");
             }
         }
@@ -1882,7 +1877,7 @@ fn update_package_json_after_migration(
             workspace_overrides_obj = strings_of("overrides");
             workspace_patched_deps_obj = strings_of("patchedDependencies");
             if let Some(extensions) = ws_root.get_object(b"packageExtensions") {
-                workspace_extensions_obj = Some(extension_entries(contents, &bump, &extensions)?)
+                workspace_extensions_obj = Some(extension_entries(contents, &bump, &extensions))
                     .filter(is_non_empty_object);
             }
             if let Some(only_built) = ws_root.get(b"onlyBuiltDependencies") {
@@ -1895,7 +1890,7 @@ fn update_package_json_after_migration(
 
     if catalog_obj.is_none() && catalogs_obj.is_none() {
         if let Some(paths) = &workspace_paths {
-            e_object_mut(&mut json).put(&bump, b"workspaces", paths_array(paths))?;
+            e_object_mut(&mut json).put(&bump, b"workspaces", paths_array(paths));
             copied.push("copied pnpm-workspace.yaml to workspaces");
         }
     } else {
@@ -1904,38 +1899,38 @@ fn update_package_json_after_migration(
         let mut workspaces = existing.unwrap_or_else(empty_object);
         let workspaces_obj = e_object_mut(&mut workspaces);
         if let Some(paths) = workspace_paths.as_ref().filter(|paths| !paths.is_empty()) {
-            workspaces_obj.put(&bump, b"packages", paths_array(paths))?;
+            workspaces_obj.put(&bump, b"packages", paths_array(paths));
         }
         if let Some(catalog) = catalog_obj {
-            workspaces_obj.put(&bump, b"catalog", catalog)?;
+            workspaces_obj.put(&bump, b"catalog", catalog);
         }
         if let Some(catalogs) = catalogs_obj {
-            workspaces_obj.put(&bump, b"catalogs", catalogs)?;
+            workspaces_obj.put(&bump, b"catalogs", catalogs);
         }
         if existing.is_none() {
-            e_object_mut(&mut json).put(&bump, b"workspaces", workspaces)?;
+            e_object_mut(&mut json).put(&bump, b"workspaces", workspaces);
         }
         copied.push("copied pnpm-workspace.yaml to workspaces");
     }
 
     if let Some(overrides) = workspace_overrides_obj {
-        if copy_into_root(&mut json, &bump, b"overrides", &overrides, None)? {
+        if copy_into_root(&mut json, &bump, b"overrides", &overrides, None) {
             copied.push("copied pnpm-workspace.yaml overrides to overrides");
         }
     }
     if let Some(patched) = workspace_patched_deps_obj {
-        if copy_into_root(&mut json, &bump, b"patchedDependencies", &patched, patches)? {
+        if copy_into_root(&mut json, &bump, b"patchedDependencies", &patched, patches) {
             copied.push("copied pnpm-workspace.yaml patchedDependencies to patchedDependencies");
         }
     }
     if let Some(extensions) = workspace_extensions_obj {
-        if copy_into_root(&mut json, &bump, b"packageExtensions", &extensions, None)? {
+        if copy_into_root(&mut json, &bump, b"packageExtensions", &extensions, None) {
             copied.push("copied pnpm-workspace.yaml packageExtensions to packageExtensions");
         }
     }
 
     if (pnpm_only_built_deps || workspace_only_built_deps)
-        && add_trusted_dependencies(&mut json, &bump, &trusted_names)?
+        && add_trusted_dependencies(&mut json, &bump, &trusted_names)
     {
         if pnpm_only_built_deps {
             copied.push("copied pnpm.onlyBuiltDependencies to trustedDependencies");
@@ -2001,11 +1996,7 @@ fn string_entries(source: &[u8], map: &Expr, named: bool, skipped: &mut usize) -
 
 /// Like `string_entries`, but for `packageExtensions`: rule -> group -> name -> range, plus
 /// optional peers.
-fn extension_entries(
-    source: &[u8],
-    bump: &bun_alloc::Arena,
-    map: &Expr,
-) -> Result<Expr, AllocError> {
+fn extension_entries(source: &[u8], bump: &bun_alloc::Arena, map: &Expr) -> Expr {
     let mut rules = empty_object();
     for (key, value) in props(map) {
         let Some(key) = scalar_text(source, key).filter(|_| is_non_empty_object(value)) else {
@@ -2019,22 +2010,22 @@ fn extension_entries(
         ] {
             if let Some(ranges) = value.get_object(group) {
                 let ranges = string_entries(source, &ranges, false, &mut 0);
-                e_object_mut(&mut rule).put(bump, group, ranges)?;
+                e_object_mut(&mut rule).put(bump, group, ranges);
             }
         }
         let mut meta = empty_object();
         for peer in crate::yarn_berry::optional_names(source, value, b"peerDependenciesMeta") {
             let mut optional = empty_object();
             let yes = Expr::init(E::Boolean { value: true }, bun_ast::Loc::EMPTY);
-            e_object_mut(&mut optional).put(bump, b"optional", yes)?;
-            e_object_mut(&mut meta).put(bump, peer, optional)?;
+            e_object_mut(&mut optional).put(bump, b"optional", yes);
+            e_object_mut(&mut meta).put(bump, peer, optional);
         }
         if is_non_empty_object(&meta) {
-            e_object_mut(&mut rule).put(bump, b"peerDependenciesMeta", meta)?;
+            e_object_mut(&mut rule).put(bump, b"peerDependenciesMeta", meta);
         }
-        e_object_mut(&mut rules).put(bump, key, rule)?;
+        e_object_mut(&mut rules).put(bump, key, rule);
     }
-    Ok(rules)
+    rules
 }
 
 fn is_non_empty_object(expr: &Expr) -> bool {
@@ -2042,19 +2033,20 @@ fn is_non_empty_object(expr: &Expr) -> bool {
 }
 
 /// `false` if `field` is not an object. With `patches`, a bare `name` key becomes `name@version`.
+#[must_use]
 fn copy_into_root(
     json: &mut Expr,
     bump: &bun_alloc::Arena,
     field: &[u8],
     src: &Expr,
     patches: Option<&FoundPatches>,
-) -> Result<bool, AllocError> {
+) -> bool {
     let mut dest = match json.get(field) {
-        Some(dest) if !dest.is_object() => return Ok(false),
+        Some(dest) if !dest.is_object() => return false,
         Some(dest) => dest,
         None => {
             let dest = empty_object();
-            e_object_mut(json).put(bump, field, dest)?;
+            e_object_mut(json).put(bump, field, dest);
             dest
         }
     };
@@ -2063,14 +2055,14 @@ fn copy_into_root(
             continue;
         };
         let Some(found) = patches.and_then(|patches| patches.get(key)) else {
-            e_object_mut(&mut dest).put(bump, key, *value)?;
+            e_object_mut(&mut dest).put(bump, key, *value);
             continue;
         };
         for key in found {
-            e_object_mut(&mut dest).put(bump, js_ast::data_store_dupe_str(key), *value)?;
+            e_object_mut(&mut dest).put(bump, js_ast::data_store_dupe_str(key), *value);
         }
     }
-    Ok(true)
+    true
 }
 
 fn paths_array(paths: &[&[u8]]) -> Expr {

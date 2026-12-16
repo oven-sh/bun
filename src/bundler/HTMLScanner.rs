@@ -94,12 +94,7 @@ impl<'a> HTMLScanner<'a> {
 }
 
 impl<'a> HTMLScanner<'a> {
-    fn create_import_record(
-        &self,
-        written: &[u8],
-        kind: ImportKind,
-        flags: ImportRecordFlags,
-    ) -> Result<(), Error> {
+    fn create_import_record(&self, written: &[u8], kind: ImportKind, flags: ImportRecordFlags) {
         // In the path of a URL `\` is a separator.
         let end = strings::index_of_any(written, b"?#").unwrap_or(written.len());
         let (url_path, rest) = written.split_at(end);
@@ -155,6 +150,7 @@ impl<'a> HTMLScanner<'a> {
             kind,
             range: Range::NONE,
             tag: ImportRecordTag::default(),
+            phase: Default::default(),
             loader: None,
             source_index: AstIndex::default(),
             original_path: b"",
@@ -163,7 +159,6 @@ impl<'a> HTMLScanner<'a> {
 
         self.import_records
             .with_taken(|records| records.push(record));
-        Ok(())
     }
 
     fn on_write_html(&self, bytes: &[u8]) {
@@ -190,7 +185,7 @@ impl<'a> HTMLScanner<'a> {
             true => ImportRecordFlags::IS_PRELOADED_WORKER,
             false => ImportRecordFlags::default(),
         };
-        let _ = self.create_import_record(path, kind, flags);
+        self.create_import_record(path, kind, flags);
     }
 
     pub(crate) fn scan(&self, input: &[u8]) -> Result<(), Error> {

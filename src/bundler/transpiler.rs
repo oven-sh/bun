@@ -13,7 +13,8 @@ use bun_js_parser::lower::defer_requires::is_in_known_package;
 use bun_resolver::fs as Fs;
 use bun_resolver::{self as resolver, Resolver};
 
-use crate::options;
+use crate::defines::{DefineData, DefineDataExt as _};
+use crate::options::{self, RequestedNodeEnv};
 
 /// Keyed by source path hash.
 pub(crate) type ResolveResults = HashMap<u64, ()>;
@@ -377,6 +378,44 @@ impl<'a> Transpiler<'a> {
         Err(crate::Error::ResolveMessage)
     }
 
+    pub fn set_node_env(&mut self, requested: RequestedNodeEnv) {
+        self.options.env.node_env = match requested {
+            RequestedNodeEnv::Unspecified => options::ForceNodeEnv::Unspecified,
+            RequestedNodeEnv::Development => options::ForceNodeEnv::Development,
+            RequestedNodeEnv::Production => options::ForceNodeEnv::Production,
+            RequestedNodeEnv::ProductionByDefault => match self.defined_node_env() {
+                Some(it) if it.eql_comptime(b"development") => options::ForceNodeEnv::Development,
+                _ => options::ForceNodeEnv::Production,
+            },
+        };
+    }
+
+    fn defined_node_env(&self) -> Option<bun_ast::StoreRef<bun_ast::E::String>> {
+        let key = options::default_user_defines::node_env::KEY;
+        let define = self.options.transform_options.define.as_ref()?;
+        let text = &define.values[define.keys.iter().rposition(|it| &**it == key)?];
+        // `configure_defines` reports what is wrong with the text.
+        let log = bun_ast::Log::init();
+        let data = DefineData::parse(key, text, false, false, &log, self.arena).ok()?;
+        data.value.e_string()
+    }
+
+    /// For a process that has loaded no `.env` file yet: the mode also chooses those.
+    pub fn set_node_env_of_process(&mut self, requested: RequestedNodeEnv) {
+        self.set_node_env(requested);
+        if let Some(value) = self.options.env.node_env.value() {
+            let env = self.env_mut();
+            env.load_process();
+            env.map.put(b"NODE_ENV", value);
+            env.map.put(b"BUN_ENV", value);
+        }
+    }
+
+    /// Whether this is a production build, as opposed to `NODE_ENV=production` in the process.
+    pub fn builds_for_production(&self) -> bool {
+        self.options.production && self.options.env.node_env != options::ForceNodeEnv::Unspecified
+    }
+
     /// Load env files and build `options.define`. Idempotent — a no-op once
     /// `options.defines_loaded` is set.
     pub fn configure_defines(&mut self) -> crate::Result<()> {
@@ -392,9 +431,11 @@ impl<'a> Transpiler<'a> {
         self.run_env_loader(self.options.env.disable_default_env_files)?;
 
         let env_loader = self.env_mut();
-        let mut mode = match env_loader.is_production() {
-            true => options::ForceNodeEnv::Production,
-            false => options::ForceNodeEnv::Unspecified,
+        let mut mode = match self.options.env.node_env {
+            options::ForceNodeEnv::Unspecified if env_loader.is_production() => {
+                options::ForceNodeEnv::Production
+            }
+            mode => mode,
         };
 
         // `load_defines` injects a default `process.env.NODE_ENV`; sample the
@@ -429,8 +470,12 @@ impl<'a> Transpiler<'a> {
 
         if had_explicit_node_env {
             if let Some(node_env) = self.options.define.dots.get(b"NODE_ENV".as_slice()) {
-                if !node_env.is_empty() {
-                    if let Some(s) = node_env[0].data.value.e_string() {
+                let parts = [&b"process"[..], b"env", b"NODE_ENV"];
+                let mut node_env = node_env.iter();
+                if let Some(node_env) =
+                    node_env.find(|it| it.parts.iter().map(|it| &**it).eq(parts))
+                {
+                    if let Some(s) = node_env.data.value.e_string() {
                         if s.eql_comptime(b"production") {
                             mode = options::ForceNodeEnv::Production;
                         } else if s.eql_comptime(b"development") {
@@ -523,8 +568,8 @@ impl<'a> Transpiler<'a> {
                 if self.options.transform_options.jsx.is_none() {
                     self.options.jsx = jsx_pragma_from_resolver(&tsconfig.jsx);
                 }
-                self.options.emit_decorator_metadata = tsconfig.emit_decorator_metadata;
-                self.options.experimental_decorators = tsconfig.experimental_decorators;
+                self.options.emit_decorator_metadata = tsconfig.emits_decorator_metadata();
+                self.options.experimental_decorators = tsconfig.uses_experimental_decorators();
                 if let Some(v) = tsconfig.use_define_for_class_fields {
                     self.options.use_define_for_class_fields = v;
                 }
@@ -562,7 +607,7 @@ impl<'a> Transpiler<'a> {
                 // that inherited environment variables are always available
                 // even when a parent directory is not readable.
                 let was_production = self.options.production;
-                env.load_process()?;
+                env.load_process();
                 let has_production_env = env.is_production();
                 if !was_production && has_production_env {
                     self.options.set_production(true);
@@ -619,7 +664,7 @@ impl<'a> Transpiler<'a> {
                 env.load(&dir, &env_files, suffix, skip_default_env)?;
             }
             DotEnvBehavior::disable => {
-                env.load_process()?;
+                env.load_process();
                 if env.is_production() {
                     self.options.set_production(true);
                     // See note in the `.prefix` arm.
@@ -713,8 +758,8 @@ impl ParseOptions<'_, '_> {
             development: self.jsx.development,
             ..Default::default()
         });
-        self.emit_decorator_metadata = own.emit_decorator_metadata;
-        self.experimental_decorators = own.experimental_decorators;
+        self.emit_decorator_metadata = own.emits_decorator_metadata();
+        self.experimental_decorators = own.uses_experimental_decorators();
         self.use_define_for_class_fields = own.use_define_for_class_fields != Some(false);
     }
 }
@@ -871,7 +916,7 @@ pub(crate) fn resolver_bundle_options_subset(
                     B::Import(p) => R::Import(p.as_ref().into()),
                     B::Code(c) => R::Code(c.as_ref().into()),
                 };
-                m.put(k, rv).expect("oom");
+                m.put(k, rv);
             }
             ropts::Framework {
                 built_in_modules: m,
@@ -917,61 +962,14 @@ impl<'a> Transpiler<'a> {
         opts: api::TransformOptions,
         env_loader_: Option<*mut dot_env::Loader>,
     ) -> crate::Result<Transpiler<'a>> {
-        bun_ast::expr::data::Store::create();
-        bun_ast::stmt::data::Store::create();
-        // These two `create()`s are eager (not deferred to the first `parse()`)
-        // because option setup below needs the AST stores *unconditionally*:
-        // `from_api` → `defines_from_transform_options` always materialises at
-        // least `process.env.NODE_ENV` via `parse_env_json`, whose `E::String`
-        // payload lands in the thread-local Expr store (then a `StoreResetGuard`
-        // resets it — which asserts that the store exists). So there is no
-        // "transpile nothing" spawn that skips them. They are *cheap*, though:
-        // `create()` only marks the store — the first
-        // `~BLOCK_SIZE` `Block` buffer is malloc'd lazily on the first
-        // `append()` (`ast/new_store.rs`), so a store that is `create()`d but
-        // never written to here (the `Stmt` store — `load_defines` only emits
-        // `E::String` expression nodes) allocates nothing.
-        // `store_ast_alloc_heap::enter()` is NOT called here: `--define`
-        // object-literal JSON is parsed below (during option setup) and the
-        // bundler holds its `StoreRef<E::Object>` across every `reset_store()`,
-        // so its embedded `Vec<Property>` must stay on the global heap.
-        // `reset_store()`'s first call lazily `enter()`s (the side arena's
-        // `reset()` branches to `enter()` on null ARENA), so per-file ASTs
-        // *do* get the side arena from the first parsed file onward.
-
-        Fs::FileSystem::init(opts.absolute_working_dir.as_deref())?;
-
-        let env_loader: *mut dot_env::Loader = match env_loader_ {
-            Some(l) => l,
-            None => match dot_env::instance() {
-                Some(l) => l,
-                None => {
-                    // PORTING.md §Forbidden bars `Box::leak` even for
-                    // process-lifetime singletons. Transfer ownership into the
-                    // global singleton via `heap::alloc` (the AtomicPtr becomes
-                    // the owner).
-                    bun_core::heap::into_raw(Box::new(dot_env::Loader::init()))
-                }
-            },
-        };
-
-        if dot_env::instance().is_none() {
-            dot_env::set_instance(env_loader);
-        }
-
-        // hide elapsed time when loglevel is warn or error
-        // SAFETY: caller contract — `env_loader` is either caller-owned or the
-        // leak above; no other live `&mut` to it at this point.
-        unsafe {
-            (*env_loader).quiet = !log.level.get().at_least(bun_ast::Level::Info);
-        }
+        let env_loader = Self::prepare(log, opts.absolute_working_dir.as_deref(), env_loader_)?;
 
         // var pool = try arena.create(ThreadPool);
         // try pool.init(ThreadPool.InitConfig{
         //     .arena = arena,
         // });
 
-        let bundle_options = options::BundleOptions::from_api(log, opts)?;
+        let bundle_options = options::BundleOptions::from_api(log, opts);
 
         // `Resolver.opts` is the resolver-crate subset
         // (`bun_resolver::options::BundleOptions`), nominally distinct from this
@@ -998,6 +996,65 @@ impl<'a> Transpiler<'a> {
             // .thread_pool = pool,
             env: env_loader,
         })
+    }
+
+    /// The part of [`Transpiler::init`] that the rest of the process relies on: the AST stores of this thread, the
+    /// `FileSystem` and the env loader.
+    pub fn prepare(
+        log: &bun_ast::Log,
+        absolute_working_dir: Option<&[u8]>,
+        env_loader_: Option<*mut dot_env::Loader>,
+    ) -> crate::Result<*mut dot_env::Loader> {
+        bun_ast::expr::data::Store::create();
+        bun_ast::stmt::data::Store::create();
+        // These two `create()`s are eager (not deferred to the first `parse()`)
+        // because option setup below needs the AST stores *unconditionally*:
+        // `from_api` → `defines_from_transform_options` always materialises at
+        // least `process.env.NODE_ENV` via `parse_env_json`, whose `E::String`
+        // payload lands in the thread-local Expr store (then a `StoreResetGuard`
+        // resets it — which asserts that the store exists). So there is no
+        // "transpile nothing" spawn that skips them. They are *cheap*, though:
+        // `create()` only marks the store — the first
+        // `~BLOCK_SIZE` `Block` buffer is malloc'd lazily on the first
+        // `append()` (`ast/new_store.rs`), so a store that is `create()`d but
+        // never written to here (the `Stmt` store — `load_defines` only emits
+        // `E::String` expression nodes) allocates nothing.
+        // `store_ast_alloc_heap::enter()` is NOT called here: `--define`
+        // object-literal JSON is parsed below (during option setup) and the
+        // bundler holds its `StoreRef<E::Object>` across every `reset_store()`,
+        // so its embedded `Vec<Property>` must stay on the global heap.
+        // `reset_store()`'s first call lazily `enter()`s (the side arena's
+        // `reset()` branches to `enter()` on null ARENA), so per-file ASTs
+        // *do* get the side arena from the first parsed file onward.
+
+        Fs::FileSystem::init(absolute_working_dir)?;
+
+        let env_loader: *mut dot_env::Loader = match env_loader_ {
+            Some(l) => l,
+            None => match dot_env::instance() {
+                Some(l) => l,
+                None => {
+                    // PORTING.md §Forbidden bars `Box::leak` even for
+                    // process-lifetime singletons. Transfer ownership into the
+                    // global singleton via `heap::alloc` (the AtomicPtr becomes
+                    // the owner).
+                    bun_core::heap::into_raw(Box::new(dot_env::Loader::init()))
+                }
+            },
+        };
+
+        if dot_env::instance().is_none() {
+            dot_env::set_instance(env_loader);
+        }
+
+        // hide elapsed time when loglevel is warn or error
+        // SAFETY: caller contract — `env_loader` is either caller-owned or the
+        // leak above; no other live `&mut` to it at this point.
+        unsafe {
+            (*env_loader).quiet = !log.level.get().at_least(bun_ast::Level::Info);
+        }
+
+        Ok(env_loader)
     }
 
     /// `'p` is the parse's own lifetime (arena, path, virtual source), not the `Transpiler`'s.
@@ -1294,7 +1351,7 @@ impl<'a> Transpiler<'a> {
                 // the real `parse` lives on `crate::cache::JavaScript`. Both
                 // are stateless unit structs, so calling the bundler-crate one
                 // directly is equivalent.
-                let parsed = match crate::cache::JavaScript::init().parse(
+                let parsed = crate::cache::JavaScript::init().parse(
                     arena,
                     opts,
                     define,
@@ -1302,10 +1359,7 @@ impl<'a> Transpiler<'a> {
                     source,
                     &mut host,
                     this_parse.runtime_transpiler_cache,
-                ) {
-                    Ok(Some(r)) => r,
-                    Ok(None) | Err(_) => return None,
-                };
+                )?;
                 Some(match parsed {
                     js_ast::Result::Ast(value) => ParseResult {
                         ast: *value,
@@ -1558,10 +1612,7 @@ fn parse_other_loader<'a>(
                         continue;
                     }
 
-                    let visited = match duplicate_key_checker.get_or_put(name) {
-                        Ok(v) => v,
-                        Err(_) => continue,
-                    };
+                    let visited = duplicate_key_checker.get_or_put(name);
                     if visited.found_existing {
                         decls[*visited.value_ptr as usize].value =
                             Some(prop.value.expect("infallible: prop has value"));
@@ -1574,10 +1625,9 @@ fn parse_other_loader<'a>(
                     *visited.value_ptr = count as u32;
 
                     symbols[count] = bun_ast::Symbol {
-                        original_name: match bun_core::MutableString::ensure_valid_identifier(name)
-                        {
-                            Ok(boxed) => arena.alloc_slice_copy(&boxed),
-                            Err(_) => return None,
+                        original_name: {
+                            let boxed = bun_core::MutableString::ensure_valid_identifier(name);
+                            arena.alloc_slice_copy(&boxed)
                         },
                         ..Default::default()
                     };
@@ -2175,9 +2225,7 @@ impl<'a> Transpiler<'a> {
                 &mut self.resolve_results,
                 &mut self.resolve_queue,
                 result,
-            )
-            .expect("unreachable")
-            {
+            ) {
                 entry_point_i += 1;
             }
         }
@@ -2192,11 +2240,11 @@ impl<'a> Transpiler<'a> {
         let _ = self.enqueue_entry_points();
 
         if self.log().level.get().at_least(bun_ast::Level::Debug) {
-            self.resolver.debug_logs = Some(resolver::DebugLogs::init()?);
+            self.resolver.debug_logs = Some(resolver::DebugLogs::init());
         }
         self.options.transform_only = true;
 
-        self.process_resolve_queue(self.options.import_path_format)?;
+        self.process_resolve_queue(self.options.import_path_format);
 
         if bun_core::FeatureFlags::TRACING && self.log().level.get().at_least(bun_ast::Level::Info)
         {
@@ -2212,16 +2260,13 @@ impl<'a> Transpiler<'a> {
         let outbase: Box<[u8]> = self.result.outbase.clone();
         let output_files: Box<[options::OutputFile]> =
             std::mem::take(&mut self.output_files).into_boxed_slice();
-        let final_result = options::TransformResult::init(outbase, output_files, self.log())?;
+        let final_result = options::TransformResult::init(outbase, output_files, self.log());
         Ok(final_result)
     }
 
     /// `wrap_entry_point` is fixed to `false`, the only value passed by the
     /// in-tree caller.
-    fn process_resolve_queue(
-        &mut self,
-        import_path_format: options::ImportPathFormat,
-    ) -> crate::Result<()> {
+    fn process_resolve_queue(&mut self, import_path_format: options::ImportPathFormat) {
         while let Some(item) = self.resolve_queue.pop_front() {
             bun_ast::Expr::data_store_reset();
             bun_ast::Stmt::data_store_reset();
@@ -2254,7 +2299,6 @@ impl<'a> Transpiler<'a> {
             };
             self.output_files.push(output_file);
         }
-        Ok(())
     }
 
     /// Mirrors the duplicate-path error in `generateChunksInParallel`.
@@ -2267,7 +2311,7 @@ impl<'a> Transpiler<'a> {
             if file.dest_path.is_empty() {
                 continue;
             }
-            let entry = by_dest_path.get_or_put(&file.dest_path)?;
+            let entry = by_dest_path.get_or_put(&file.dest_path);
             has_duplicates |= entry.found_existing;
             entry.value_ptr.push(index);
         }

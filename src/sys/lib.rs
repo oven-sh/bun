@@ -849,7 +849,7 @@ impl AsFd for &Dir {
     }
 }
 
-// Raw Linux syscalls via rustix (linux_raw backend). Hot-path I/O on Linux
+// Raw Linux syscalls. Hot-path I/O on Linux
 // routes through here instead of glibc — see module doc. Android: same kernel,
 // same syscall ABI; `linux_syscall.rs` carries its own
 // `#![cfg(any(linux, android))]` so the gates stay in lockstep.
@@ -1640,11 +1640,11 @@ mod nocancel {
 mod posix_impl {
     use super::*;
     // Per-platform raw syscall dispatch — macOS uses `$NOCANCEL`; Linux goes
-    // through rustix's linux_raw backend (no libc trampoline);
+    // through `linux_syscall` (no libc trampoline);
     // other POSIX falls back to libc. The Linux hot paths
     // (open/openat/read/write/close/pread/pwrite/fstat) bypass these `sys_*`
     // dispatchers entirely — see the `#[cfg(target_os = "linux")]` arms on
-    // each public fn below — because rustix returns the errno in-band and we
+    // each public fn below — because the kernel returns the errno in-band and we
     // don't want to round-trip through thread-local `errno`.
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[inline]
@@ -2844,9 +2844,10 @@ mod posix_impl {
         check_p!(bun_core::ffi::access(path.into(), mode), Tag::access, path);
         Ok(())
     }
-    /// Never errors; any non-zero rc → `Ok(false)`.
-    pub fn faccessat(dir: impl AsFd, sub: &ZStr) -> Maybe<bool> {
-        Ok(exists_at(dir, sub))
+    /// Any non-zero rc → `false`.
+    #[must_use]
+    pub fn faccessat(dir: impl AsFd, sub: &ZStr) -> bool {
+        exists_at(dir, sub)
     }
     pub fn futimens(fd: Fd, atime: TimeLike, mtime: TimeLike) -> Maybe<()> {
         let ts = [atime.to_timespec(), mtime.to_timespec()];
@@ -3715,16 +3716,15 @@ mod windows_impl {
         }
         Ok(())
     }
-    pub fn faccessat(dir: impl AsFd, sub: &ZStr) -> Maybe<bool> {
+    #[must_use]
+    pub fn faccessat(dir: impl AsFd, sub: &ZStr) -> bool {
         let dir = dir.as_fd();
-        // `faccessat` NEVER errors: success → `Ok(true)`, else `Ok(false)`
-        // regardless of errno; collapse all errors to `Ok(false)`.
         match openat(dir, sub, O::RDONLY, 0) {
             Ok(fd) => {
                 let _ = close(fd);
-                Ok(true)
+                true
             }
-            Err(_) => Ok(false),
+            Err(_) => false,
         }
     }
     pub fn exists_z(path: &ZStr) -> bool {

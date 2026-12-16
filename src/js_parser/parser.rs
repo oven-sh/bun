@@ -348,7 +348,7 @@ pub mod Runtime {
             bun_collections::index_sort::sort_slice_unstable_by(&mut sorted, |a, b| a.cmp(b));
             let mut set = StringSet::new();
             for flag in sorted {
-                let _ = set.insert(flag);
+                set.insert(flag);
             }
             Some(Box::new(set))
         }
@@ -696,7 +696,7 @@ pub struct VisitArgsOpts<'a> {
 
 #[derive(Clone, Copy)]
 pub struct VisitDeclOpts {
-    pub(crate) was_anonymous_named_expr: bool,
+    pub(crate) was_function_or_class: bool,
     pub(crate) could_be_const_value: bool,
     pub(crate) could_be_macro: bool,
 }
@@ -718,6 +718,7 @@ pub struct TransposeState {
     pub(crate) loc: bun_ast::Loc,
     pub(crate) import_loader: Option<bun_ast::Loader>,
     pub(crate) import_options: Expr,
+    pub(crate) import_phase: bun_ast::ImportPhase,
 }
 
 impl Default for TransposeState {
@@ -727,6 +728,7 @@ impl Default for TransposeState {
             loc: bun_ast::Loc::EMPTY,
             import_loader: None,
             import_options: Expr::EMPTY,
+            import_phase: bun_ast::ImportPhase::Evaluation,
         }
     }
 }
@@ -1082,7 +1084,7 @@ impl StringVoidMap {
     pub(crate) fn get_or_put_contains(&mut self, key: &[u8]) -> bool {
         // StringHashMap copies keys into owned heap allocations on insert,
         // so the pooled map outliving any one source is fine.
-        let entry = self.map.get_or_put(key).expect("unreachable");
+        let entry = self.map.get_or_put(key);
         entry.found_existing
     }
 
@@ -1144,6 +1146,7 @@ pub struct FnOrArrowDataParse {
     pub(crate) allow_super_call: bool,
     pub(crate) allow_super_property: bool,
     pub(crate) is_top_level: bool,
+    pub(crate) is_field_initializer: bool,
     pub(crate) is_constructor: bool,
     pub(crate) is_typescript_declare: bool,
 
@@ -1172,6 +1175,7 @@ impl Default for FnOrArrowDataParse {
             allow_super_call: false,
             allow_super_property: false,
             is_top_level: false,
+            is_field_initializer: false,
             is_constructor: false,
             is_typescript_declare: false,
             has_argument_decorators: false,
@@ -1191,6 +1195,7 @@ impl Default for FnOrArrowDataParse {
 /// arrow expressions.
 #[derive(Clone, Copy, Default)]
 pub struct FnOrArrowDataVisit {
+    pub(crate) is_generator_or_async_fn: bool,
     pub(crate) is_inside_loop: bool,
     pub(crate) is_inside_switch: bool,
     pub(crate) is_outside_fn_or_arrow: bool,
@@ -1218,6 +1223,8 @@ pub struct FnOnlyDataVisit {
     /// or a class declaration). That means the top-level module scope "this" value
     /// has been shadowed and is now inaccessible.
     pub(crate) is_this_nested: bool,
+    pub(crate) is_this_possibly_uninitialized: bool,
+    pub(crate) is_async_generator: bool,
 }
 
 /// Due to ES6 destructuring patterns, there are many cases where it's
@@ -1665,7 +1672,7 @@ pub fn new_lazy_export_ast<'bump>(
     expr: Expr,
     source: &'bump bun_ast::Source<'bump>,
     runtime_api_call: &'static [u8],
-) -> crate::CrateResult<Option<js_ast::Ast<'bump>>> {
+) -> Option<js_ast::Ast<'bump>> {
     new_lazy_export_ast_impl(
         bump,
         define,
@@ -1687,7 +1694,7 @@ pub fn new_lazy_export_ast_impl<'bump>(
     source: &'bump bun_ast::Source<'bump>,
     runtime_api_call: &'static [u8],
     symbols: js_ast::symbol::List<'bump>,
-) -> crate::CrateResult<Option<js_ast::Ast<'bump>>> {
+) -> Option<js_ast::Ast<'bump>> {
     let temp_log = bun_ast::Log::init();
     let lexer = js_lexer::Lexer::init_without_reading(&temp_log, source, bump);
     let range = lexer.range();
@@ -1703,13 +1710,13 @@ pub fn new_lazy_export_ast_impl<'bump>(
                 log_to_copy_into.add_range_error(Some(source), range, err.name().as_bytes());
             }
             temp_log.append_to(log_to_copy_into);
-            return Ok(None);
+            return None;
         }
     };
 
     temp_log.append_to(log_to_copy_into);
     ast.has_lazy_export = true;
-    Ok(Some(*ast))
+    Some(*ast)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]

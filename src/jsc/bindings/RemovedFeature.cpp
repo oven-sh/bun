@@ -194,6 +194,15 @@ extern "C" [[noreturn]] void Bun__abortForRemovedLocaleData()
     _exit(70);
 }
 
+// Without this ICU would take the item for one that it never had, and answer something else.
+extern "C" [[noreturn]] void Bun__abortForRemovedICUData(uint16_t feature, const char* item, size_t itemLength)
+{
+    Bun::writeToStandardError("error: ICU asks for "_span);
+    Bun::writeToStandardError(std::span { item, itemLength });
+    Bun::writeToStandardError(", which isn't in this executable.\n"_span);
+    Bun__abortForRemovedFeature(feature);
+}
+
 extern "C" bool Bun__throwIfModuleIsRemoved(JSC::JSGlobalObject* globalObject, uint16_t feature, const char* specifier, size_t length, Bun::ErrorCode code)
 {
     if (!Bun::isRemoved(feature))

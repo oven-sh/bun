@@ -21,6 +21,7 @@ use super::update_package_json_and_install::{
     package_json_entry_or_crash, remove_dependencies_from_package_json,
     remove_leftover_node_modules, save_entry,
 };
+use super::update_request::VersionSource;
 use super::workspace_package_json_cache::{
     GetJSONOptions, GetResult, MapEntry, WorkspacePackageJSONCache,
 };
@@ -51,14 +52,14 @@ impl WorkspaceTarget {
         lockfile: &Lockfile,
         pkg_id: PackageID,
     ) -> Option<WorkspaceTarget> {
-        let res = lockfile.packages.items_resolution()[pkg_id as usize];
+        let res = lockfile.packages.items_resolution()[pkg_id];
         match res.kind() {
             ResolutionKind::Root => Some(WorkspaceTarget::root()),
             ResolutionKind::Workspace(workspace) => {
                 let buf = lockfile.buffers.string_bytes.as_slice();
                 Some(WorkspaceTarget {
-                    name: Box::from(lockfile.packages.items_name()[pkg_id as usize].slice(buf)),
-                    name_hash: Some(lockfile.packages.items_name_hash()[pkg_id as usize]),
+                    name: Box::from(lockfile.packages.items_name()[pkg_id].slice(buf)),
+                    name_hash: Some(lockfile.packages.items_name_hash()[pkg_id]),
                     package_json_path: crate::lockfile::join_top_level_dir(&[
                         workspace.slice(buf),
                         b"package.json",
@@ -133,7 +134,7 @@ pub(crate) fn load_workspace_members(manager: &mut PackageManager) -> WorkspaceM
 pub(crate) fn select_targets(
     manager: &mut PackageManager,
     original_cwd: &[u8],
-) -> Result<Vec<WorkspaceTarget>, Error> {
+) -> Vec<WorkspaceTarget> {
     let top_level = FileSystem::get().top_level_dir();
     let WorkspaceMembers {
         root_path,
@@ -205,7 +206,7 @@ pub(crate) fn select_targets(
     }
     workspace_selection::warn_unmatched(patterns, &unmatched_patterns);
 
-    Ok(targets)
+    targets
 }
 
 pub(crate) fn fetch_entry<'a>(
@@ -479,7 +480,7 @@ fn assign_requests(
                     Slot::Shared(name_hash) => *name_hash,
                     Slot::PerTarget(spellings) => requests
                         .iter()
-                        .find(|request| request.input == Some(spellings[i].as_slice()))
+                        .find(|request| request.source == VersionSource::Cli(&spellings[i]))
                         .unwrap_or_else(|| {
                             Output::err_generic(
                                 "\"{}\" is spelled differently relative to each selected workspace; add it to one workspace at a time",
@@ -553,7 +554,7 @@ impl PendingWrite {
             .filter(|pending| pending.received.contains(&request))
             .filter_map(|pending| {
                 let id = lockfile.get_workspace_package_id(pending.target.name_hash);
-                (pending.target.name_hash.is_none() || id != 0).then_some(id)
+                (pending.target.name_hash.is_none() || id != PackageID::ROOT).then_some(id)
             })
             .collect()
     }
@@ -563,7 +564,7 @@ impl PendingWrite {
         &mut self,
         manager: &mut PackageManager,
         updates: &mut [UpdateRequest],
-    ) -> Result<(), Error> {
+    ) {
         let dependency_list = manager.options.update;
         let exact_versions = manager.options.enable.exact_versions();
         let summary_order: Vec<PackageNameHash> = updates.iter().map(|r| r.name_hash).collect();
@@ -583,7 +584,7 @@ impl PendingWrite {
                 core::mem::replace(&mut manager.workspace_name_hash, pending.target.name_hash);
             let mut root = fetch_entry_root(manager, &pending.target);
             let mut slice: &mut [UpdateRequest] = &mut updates[..kept];
-            let result = add_catalog::edit_target(
+            add_catalog::edit_target(
                 manager,
                 &mut slice,
                 &mut root,
@@ -595,7 +596,6 @@ impl PendingWrite {
             );
             manager.workspace_name_hash = summary_workspace;
             pending.updating = core::mem::replace(&mut manager.updating_packages, outer);
-            result?;
             store_entry(manager, &pending.target, root);
         }
         restore_order(updates, &summary_order);
@@ -603,11 +603,10 @@ impl PendingWrite {
         if self.catalog_mode {
             let root_target = WorkspaceTarget::root();
             let root = fetch_entry_root(manager, &root_target);
-            if add_catalog::edit_root_after_install(manager, &root)? {
+            if add_catalog::edit_root_after_install(manager, &root) {
                 store_entry(manager, &root_target, root);
             }
         }
-        Ok(())
     }
 }
 
@@ -628,7 +627,7 @@ pub(super) fn update_filtered_workspaces_and_install(
         Global::crash();
     }
 
-    let targets = select_targets(manager, original_cwd)?;
+    let targets = select_targets(manager, original_cwd);
     if !manager.options.filter_patterns.is_empty() {
         manager.filtered_link_targets = Some(LinkTargets::from_importers(
             targets.iter().map(|target| target.name_hash),
@@ -680,7 +679,7 @@ pub(super) fn update_filtered_workspaces_and_install(
             reset_e_strings(&mut updates);
             let outer = core::mem::take(&mut manager.updating_packages);
             let mut slice: &mut [UpdateRequest] = &mut updates[..wanted_len];
-            let result = add_catalog::edit_target(
+            add_catalog::edit_target(
                 manager,
                 &mut slice,
                 &mut root,
@@ -693,7 +692,6 @@ pub(super) fn update_filtered_workspaces_and_install(
             );
             let kept = slice.len();
             let mine = core::mem::replace(&mut manager.updating_packages, outer);
-            result?;
             for (name, info) in mine.iter() {
                 manager
                     .updating_packages
@@ -743,7 +741,7 @@ pub(super) fn update_filtered_workspaces_and_install(
     }
     if catalog_mode && !updates.is_empty() {
         let root = fetch_entry_root(manager, &root_target);
-        add_catalog::edit_root_before_install(manager, &root)?;
+        add_catalog::edit_root_before_install(manager, &root);
         store_entry(manager, &root_target, root);
         package_json_write_back::record(manager, root_target.clone(), false);
     }
@@ -768,7 +766,7 @@ pub(super) fn update_filtered_workspaces_and_install(
 
     let root_package_json_path = Path::from(&root_target.package_json_path);
     install_with_manager(manager, ctx, &root_package_json_path, original_cwd)?;
-    package_json_write_back::flush(manager)?;
+    package_json_write_back::flush(manager);
     remove_leftover_node_modules(manager);
 
     Ok(())

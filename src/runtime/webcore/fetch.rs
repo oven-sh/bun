@@ -136,14 +136,7 @@ pub(crate) fn s3_credentials_from_env(
 
 #[inline(never)]
 fn s3_credentials_for_fetch(global_this: &JSGlobalObject) -> bun_s3_signing::S3Credentials {
-    s3_credentials_from_env(
-        global_this
-            .bun_vm()
-            .transpiler
-            .get()
-            .env_mut()
-            .get_s3_credentials(),
-    )
+    s3_credentials_from_env(global_this.bun_vm().env_loader().get_s3_credentials())
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -466,7 +459,7 @@ fn fetch_impl(
         }
 
         if let Some(req) = request {
-            let _ = req.ensure_url(); // bun.handleOom — aborts on OOM
+            req.ensure_url();
             break 'extract_url req.url.get().clone();
         }
 

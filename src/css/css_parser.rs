@@ -1692,7 +1692,7 @@ mod rule_parsers {
                 AtRulePrelude::FontPaletteValues(name) => {
                     let rule = css_rules::font_palette_values::FontPaletteValuesRule::parse(
                         name, input, loc,
-                    )?;
+                    );
                     this.rules.v.push(CssRule::FontPaletteValues(rule));
                     Ok(())
                 }
@@ -3044,6 +3044,7 @@ impl<'a, 'bump> Parser<'a, 'bump> {
                     len: i32::try_from(end_position - start_position).expect("int cast"),
                 },
                 tag: Default::default(),
+                phase: Default::default(),
                 loader: None,
                 source_index: Default::default(),
                 original_path: b"",

@@ -443,9 +443,7 @@ fn commonjs_with_unused_import_has_no_error() {
 
 #[test]
 fn import_statement_in_commonjs_names_evidence() {
-    let cases: [(&[Evidence], CommonJsEvidence); 5] = [
-        (&[Evidence::Module], CommonJsEvidence::MODULE),
-        (&[Evidence::Exports], CommonJsEvidence::EXPORTS),
+    let cases: [(&[Evidence], CommonJsEvidence); 3] = [
         (&[Evidence::ExportAssignment], CommonJsEvidence::MODULE),
         (&[Evidence::With], CommonJsEvidence::WITH_STATEMENT),
         (
@@ -472,6 +470,26 @@ fn import_statement_in_commonjs_names_evidence() {
         assert_eq!(summary.format, ModuleFormat::CommonJs, "{statements:?}");
         assert_eq!(summary.site_count, 1, "{statements:?}");
         assert_eq!(summary.errors, [expected], "{statements:?}");
+    }
+}
+
+#[test]
+fn import_statement_outweighs_names_of_commonjs() {
+    for evidence in [Evidence::Module, Evidence::Exports] {
+        let mut file = FileBuilder {
+            kind: FileKind::Code(ScriptKind::Js),
+            has_module_syntax: true,
+            ..Default::default()
+        };
+        let import = add_import(&mut file, known::module, false, ExprId::NONE);
+        let body = [import, add_evidence(&mut file, evidence)];
+        let summary = analyze(file, &body);
+        assert_eq!(summary.format, ModuleFormat::Esm, "{evidence:?}");
+        assert!(
+            summary.errors.is_empty(),
+            "{evidence:?}: {:?}",
+            summary.errors
+        );
     }
 }
 

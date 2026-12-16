@@ -89,6 +89,7 @@ impl ErrorReportRequest {
                 code_type: ZigStackFrameCode::NONE,
                 is_async: false,
                 remapped: false,
+                is_of_throw: false,
                 jsc_stack_frame_index: -1,
             });
         }
@@ -104,7 +105,7 @@ impl ErrorReportRequest {
         // HMR chunks use this too, but currently do not host their JS code.
         let mut parsed_source_maps: ArrayHashMap<SourceMapKey, Option<GetResult<'_>>> =
             ArrayHashMap::new();
-        bun_core::handle_oom(parsed_source_maps.ensure_total_capacity(4));
+        parsed_source_maps.ensure_total_capacity(4);
         // Note: `defer for (parsed_source_maps.values()) |*v| v.deinit()` deleted —
         // `GetResult` drops its owned `mappings` automatically.
 

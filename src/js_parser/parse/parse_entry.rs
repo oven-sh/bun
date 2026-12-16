@@ -558,8 +558,7 @@ impl<'a, 'log> Parser<'a, 'log> {
             // re-hash it one identifier reference at a time (≈ one tracked
             // symbol per 16 source bytes). `ensure_total_capacity` is a no-op
             // when the map already retains enough capacity from a prior file.
-            let _ = p
-                .parse_pass_symbol_uses
+            p.parse_pass_symbol_uses
                 .as_mut()
                 .expect("set by the caller for TS")
                 .ensure_total_capacity(p.source.contents.len() / 16);
@@ -680,7 +679,7 @@ impl<'a> JavaScriptParser<'a, '_> {
         // The buffer is already arena-backed, so this is a plain move.
         p.symbols = symbols;
 
-        p.prepare_for_visit_pass()?;
+        p.prepare_for_visit_pass();
 
         let mut final_expr = expr;
 
@@ -689,7 +688,7 @@ impl<'a> JavaScriptParser<'a, '_> {
         // instead of letting a user `Temporal` binding capture it.
         if p.options.lower_toml_datetimes {
             let mut temporal_ref: Option<js_ast::Ref> = None;
-            lower_date_time_literals(p, &mut final_expr, &mut temporal_ref)?;
+            lower_date_time_literals(p, &mut final_expr, &mut temporal_ref);
         }
 
         // Optionally call a runtime API function to transform the expression
@@ -711,7 +710,7 @@ impl<'a> JavaScriptParser<'a, '_> {
         });
         let part = js_ast::Part {
             stmts: stmts.into(),
-            symbol_uses: p.take_symbol_uses()?,
+            symbol_uses: p.take_symbol_uses(),
             ..Default::default()
         };
         let mut parts = BumpVec::with_capacity_in(2, p.arena);
@@ -787,26 +786,25 @@ fn lower_date_time_literals<'a>(
     p: &mut JavaScriptParser<'a, '_>,
     expr: &mut Expr,
     temporal_ref: &mut Option<js_ast::Ref>,
-) -> Result<(), Error> {
+) {
     let mut work: Vec<DateTimeLowerContainer> = Vec::new();
-    lower_one_date_time_literal(p, expr, temporal_ref, &mut work)?;
+    lower_one_date_time_literal(p, expr, temporal_ref, &mut work);
     while let Some(container) = work.pop() {
         match container {
             DateTimeLowerContainer::Object(mut obj) => {
                 for property in obj.properties.slice_mut() {
                     if let Some(value) = &mut property.value {
-                        lower_one_date_time_literal(p, value, temporal_ref, &mut work)?;
+                        lower_one_date_time_literal(p, value, temporal_ref, &mut work);
                     }
                 }
             }
             DateTimeLowerContainer::Array(mut arr) => {
                 for item in arr.items.slice_mut() {
-                    lower_one_date_time_literal(p, item, temporal_ref, &mut work)?;
+                    lower_one_date_time_literal(p, item, temporal_ref, &mut work);
                 }
             }
         }
     }
-    Ok(())
 }
 
 fn lower_one_date_time_literal<'a>(
@@ -814,14 +812,14 @@ fn lower_one_date_time_literal<'a>(
     expr: &mut Expr,
     temporal_ref: &mut Option<js_ast::Ref>,
     work: &mut Vec<DateTimeLowerContainer>,
-) -> Result<(), Error> {
+) {
     match expr.data {
         js_ast::ExprData::EString(str) if let Some(kind) = str.toml_datetime() => {
             let ref_ = match *temporal_ref {
                 Some(ref_) => ref_,
                 None => {
                     let ref_ =
-                        p.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"Temporal")?;
+                        p.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"Temporal");
                     *temporal_ref = Some(ref_);
                     ref_
                 }
@@ -869,7 +867,81 @@ fn lower_one_date_time_literal<'a>(
         js_ast::ExprData::EObject(obj) => work.push(DateTimeLowerContainer::Object(obj)),
         _ => {}
     }
-    Ok(())
+}
+
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+    /// Whether one of the file's own `import` statements stays. TypeScript drops one whose names are all types.
+    fn keeps_import_statement(&self, parts: &[js_ast::Part]) -> bool {
+        let mut stmts = parts.iter().flat_map(|part| part.stmts.iter());
+        stmts.any(|stmt| {
+            let js_ast::StmtData::SImport(import) = stmt.data else {
+                return false;
+            };
+            let record = &self.import_records.items()[import.import_record_index as usize];
+            let is_generated_or_dropped = record
+                .flags
+                .intersects(ImportRecordFlags::IS_INTERNAL | ImportRecordFlags::IS_UNUSED)
+                || record.range.is_empty()
+                || record.path.namespace == crate::Macro::NAMESPACE;
+            if is_generated_or_dropped {
+                return false;
+            }
+            if !self.options.features.trim_unused_imports || self.options.preserve_unused_imports_ts
+            {
+                return true;
+            }
+            let is_used = |r#ref: js_ast::Ref| {
+                let index = r#ref.inner_index() as usize;
+                match TYPESCRIPT {
+                    true => self.ts_use_counts[index] != 0,
+                    false => self.symbols[index].use_count_estimate != 0,
+                }
+            };
+            let default = import.default_name.map(|name| name.ref_);
+            let star = (!import.star_name_loc.is_empty()).then_some(import.namespace_ref);
+            let items = import.items.iter().map(|item| item.name.ref_);
+            let mut names = default.into_iter().chain(star).chain(items).peekable();
+            names.peek().is_none() || names.any(is_used)
+        })
+    }
+
+    /// Whether a statement of the file itself assigns to `module.exports` or `exports`, which an ES module doesn't have.
+    fn assigns_commonjs_exports(&self, parts: &[js_ast::Part]) -> bool {
+        let stmts = parts.iter().flat_map(|part| part.stmts.iter());
+        let mut pending: Vec<Expr> = stmts
+            .filter_map(|stmt| match stmt.data {
+                js_ast::StmtData::SExpr(statement) => Some(statement.value),
+                _ => None,
+            })
+            .collect();
+        while let Some(expr) = pending.pop() {
+            let js_ast::ExprData::EBinary(binary) = expr.data else {
+                continue;
+            };
+            if binary.op == js_ast::OpCode::BinComma {
+                pending.push(binary.left);
+            } else if binary.op.binary_assign_target() == js_ast::AssignTarget::None {
+                continue;
+            } else if self.is_in_commonjs_exports(binary.left) {
+                return true;
+            }
+            pending.push(binary.right);
+        }
+        false
+    }
+
+    fn is_in_commonjs_exports(&self, mut target: Expr) -> bool {
+        loop {
+            target = match target.data {
+                js_ast::ExprData::EDot(dot) => dot.target,
+                js_ast::ExprData::EIndex(index) => index.target,
+                js_ast::ExprData::EIdentifier(name) => {
+                    return name.ref_.eql(self.module_ref) || name.ref_.eql(self.exports_ref);
+                }
+                _ => return false,
+            };
+        }
+    }
 }
 
 impl<'a, 'log> Parser<'a, 'log> {
@@ -1008,7 +1080,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         bun_crash_handler::scoped_action!(bun_crash_handler::Action::Visit(source.path.text));
 
         let mut visit_tracer = bun_core::perf::trace("JSParser::visit");
-        p.prepare_for_visit_pass()?;
+        p.prepare_for_visit_pass();
 
         if p.options.features.react_compiler.is_enabled() {
             let rc_options = bun_react_compiler::ReactCompilerOptions {
@@ -1432,7 +1504,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                         || p.dynamic_import_escaped_records
                             .contains_key(&import_record_id)
                 };
-                let entry = bun_core::handle_oom(by_record.get_or_put(import_record_id));
+                let entry = by_record.get_or_put(import_record_id);
                 if !entry.found_existing {
                     *entry.value_ptr = PerRecord::default();
                 }
@@ -1510,17 +1582,15 @@ impl<'a, 'log> Parser<'a, 'log> {
                 rec.aliases.dedup_by(|a, b| a.slice() == b.slice());
                 let aliases = arena.alloc_slice_copy(&rec.aliases);
                 let items = arena.alloc_slice_copy(&rec.items);
-                bun_core::handle_oom(
-                    p.dynamic_import_aliases.put(
-                        import_record_id,
-                        bun_ast::ast_result::DynamicImportUse {
-                            aliases: bun_ast::StoreSlice::new(aliases),
-                            items: bun_ast::StoreSlice::new(items),
-                            needs_namespace_object: rec.needs_value
-                                || p.dynamic_import_needs_object
-                                    .contains_key(&import_record_id),
-                        },
-                    ),
+                p.dynamic_import_aliases.put(
+                    import_record_id,
+                    bun_ast::ast_result::DynamicImportUse {
+                        aliases: bun_ast::StoreSlice::new(aliases),
+                        items: bun_ast::StoreSlice::new(items),
+                        needs_namespace_object: rec.needs_value
+                            || p.dynamic_import_needs_object
+                                .contains_key(&import_record_id),
+                    },
                 );
             }
         }
@@ -1567,7 +1637,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                             default_name: None,
                             items: bun_ast::StoreSlice::EMPTY,
                             is_single_line: false,
-                            phase_defer: false,
                         },
                         ns_loc,
                     );
@@ -1930,6 +1999,18 @@ impl<'a, 'log> Parser<'a, 'log> {
         if p.is_deoptimized_commonjs() {
             exports_kind = js_ast::ExportsKind::Cjs;
         } else if p.esm_export_keyword.len > 0 || p.top_level_await_keyword.len > 0 {
+            exports_kind = js_ast::ExportsKind::Esm;
+        } else if (uses_exports_ref || uses_module_ref)
+            && p.options.features.commonjs_at_runtime
+            && !p.has_top_level_return
+            && !p.has_with_scope
+            && [&before, &parts, &imports_after_hoisted_mocks]
+                .iter()
+                .any(|parts| p.keeps_import_statement(parts))
+            && !p.assigns_commonjs_exports(&parts)
+        {
+            // An `import` statement makes the file an ES module, where `module` and `exports` are ordinary names:
+            // a file for several module systems asks for `typeof module` first.
             exports_kind = js_ast::ExportsKind::Esm;
         } else if uses_exports_ref || uses_module_ref || p.has_top_level_return || p.has_with_scope
         {
@@ -2300,13 +2381,11 @@ impl<'a, 'log> Parser<'a, 'log> {
                 }
                 let clauses = bun_ast::StoreSlice::from_bump(clauses);
 
-                let namespace_ref = p
-                    .declare_symbol(
-                        js_ast::symbol::Kind::Unbound,
-                        bun_ast::Loc::EMPTY,
-                        b"bun_test_import_namespace_for_internal_use_only",
-                    )
-                    .expect("unreachable");
+                let namespace_ref = p.declare_symbol(
+                    js_ast::symbol::Kind::Unbound,
+                    bun_ast::Loc::EMPTY,
+                    b"bun_test_import_namespace_for_internal_use_only",
+                );
                 let import_stmt = p.s(
                     S::Import {
                         namespace_ref,
@@ -2315,7 +2394,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                         default_name: None,
                         star_name_loc: bun_ast::Loc::EMPTY,
                         is_single_line: false,
-                        phase_defer: false,
                     },
                     bun_ast::Loc::EMPTY,
                 );
@@ -2490,7 +2568,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                                         alias_is_star: false,
                                         is_exported: false,
                                     },
-                                )?;
+                                );
                             }
                         }
                         js_ast::StmtData::SFunction(func) => {
@@ -2588,13 +2666,19 @@ impl<'a, 'log> Parser<'a, 'log> {
             if let Some(record) = import_record {
                 let mut notes = BumpVec::<bun_ast::Data>::new_in(p.arena);
 
+                // `require()` gives the value of the evaluation phase, which is also what a deferred namespace holds.
+                let replacement = match record.phase {
+                    bun_ast::ImportPhase::Evaluation | bun_ast::ImportPhase::Defer => "require",
+                    bun_ast::ImportPhase::Source => "import.source",
+                };
                 notes.push(bun_ast::Data {
                     text: {
                         use std::io::Write;
                         let mut v = Vec::<u8>::new();
                         let _ = write!(
                             &mut v,
-                            "Try require({}) instead",
+                            "Try {}({}) instead",
+                            replacement,
                             bun_core::fmt::QuotedFormatter {
                                 text: record.path.text
                             }

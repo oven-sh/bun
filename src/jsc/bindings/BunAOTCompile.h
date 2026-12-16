@@ -63,6 +63,7 @@ extern "C" uint32_t Bun__AOT__readStoredStrings(const uint8_t* file, size_t size
 
 // BunAOTHostBindings.cpp, generated
 extern "C" void Bun__AOT__registerHostBindings();
+extern "C" void Bun__AOT__setNamesOfHost();
 
 // BunAOTRuntime.cpp
 #if ENABLE(AOT)

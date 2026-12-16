@@ -21,8 +21,8 @@ use super::services::is_at_or_below;
 use crate::bun_fs::PathName;
 use crate::bundle_v2::FileMap;
 use crate::options::{
-    AllowUnresolved, BundleOptions, DEFAULT_WILDCARD_PATTERNS, Format, PackagesOption,
-    PathTemplate, PlaceholderField, Target, jsx,
+    AllowUnresolved, BundleOptions, DEFAULT_WILDCARD_PATTERNS, Format, NO_SCRIPT_TO_START,
+    PackagesOption, PathTemplate, PlaceholderField, Target, jsx,
 };
 
 pub(crate) struct OptionsInput<'r, 'i, 'a> {
@@ -503,7 +503,7 @@ fn start_with_first_script(
         !matches!(loader, Loader::Css | Loader::Html)
     };
     let Some(first) = entry_points.iter().position(is_script) else {
-        log.add_error_fmt(None, Loc::EMPTY, format_args!("No output files to bundle"));
+        log.add_error_fmt(None, Loc::EMPTY, format_args!("{NO_SCRIPT_TO_START}"));
         return None;
     };
     entry_points[..=first].rotate_right(1);
@@ -677,7 +677,7 @@ pub fn expand_entry_points<T: AsRef<[u8]>>(
         for file in files {
             let path = absolute_path(working_directory, &file);
             if !absolute_paths.contains(&path) {
-                bun_core::handle_oom(absolute_paths.insert(&path));
+                absolute_paths.insert(&path);
                 expanded.push(file);
             }
         }
@@ -692,7 +692,7 @@ fn is_entry_pattern(file_map: Option<&FileMap>, entry: &[u8], absolute_entry: &[
 }
 
 fn glob_matches(pattern: &[u8], working_directory: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let Ok(Ok(mut walker)) = BunGlobWalker::init_with_cwd(
+    let Ok(mut walker) = BunGlobWalker::init_with_cwd(
         pattern,
         working_directory,
         walk::Options {

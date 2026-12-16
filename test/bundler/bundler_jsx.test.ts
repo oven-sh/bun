@@ -119,6 +119,7 @@ function itBundledDevAndProd(
   itBundled(id + "Dev", {
     ...rest,
     todo: rest.todo || devTodo,
+    development: true,
     env: {
       NODE_ENV: "development",
     },
@@ -291,6 +292,7 @@ describe("bundler", () => {
     },
     external: ["react", "react/*"],
     minifyIdentifiers: true,
+    development: true,
     env: {
       NODE_ENV: "development",
     },
@@ -507,6 +509,7 @@ describe("bundler", () => {
     },
   });
   itBundled("jsx/jsxImportSource pragma works", {
+    development: true,
     files: {
       "/index.jsx": /* jsx */ `
       // @jsxImportSource hello
@@ -775,6 +778,7 @@ describe("bundler", () => {
 
     // Test automatic JSX runtime with side effects
     itBundled("jsx/sideEffectsDefaultAutomatic", {
+      development: true,
       files: {
         "/index.jsx": /* jsx */ `console.log(<a></a>); console.log(<></>);`,
         ...helpers,
@@ -811,6 +815,7 @@ describe("bundler", () => {
     });
 
     itBundled("jsx/sideEffectsTrueAutomatic", {
+      development: true,
       files: {
         "/index.jsx": /* jsx */ `console.log(<a></a>); console.log(<></>);`,
         ...helpers,
@@ -984,6 +989,7 @@ describe("bundler", () => {
 
     // Test tsconfig.json parsing for jsxSideEffects option
     itBundled("jsx/sideEffectsDefaultTsconfig", {
+      development: true,
       files: {
         "/index.jsx": /* jsx */ `console.log(<a></a>); console.log(<></>);`,
         "/tsconfig.json": /* json */ `{"compilerOptions": {}}`,
@@ -1018,6 +1024,7 @@ describe("bundler", () => {
     });
 
     itBundled("jsx/sideEffectsTrueTsconfig", {
+      development: true,
       files: {
         "/index.jsx": /* jsx */ `console.log(<a></a>); console.log(<></>);`,
         "/tsconfig.json": /* json */ `{"compilerOptions": {}}`,
@@ -1082,6 +1089,7 @@ describe("bundler", () => {
     });
 
     itBundled("jsx/sideEffectsTrueTsconfigAutomatic", {
+      development: true,
       files: {
         "/index.jsx": /* jsx */ `console.log(<a></a>); console.log(<></>);`,
         "/tsconfig.json": /* json */ `{"compilerOptions": {"jsx": "react-jsx"}}`,
@@ -1493,7 +1501,36 @@ describe("bundler", () => {
       run: { stdout: "12" },
     });
 
+    itBundled("jsx/FastRefreshRegistersFoldedConditions", {
+      files: {
+        "/index.tsx": /* js */ `
+          const globals: any = globalThis;
+          globals.$RefreshSig$ = () => (t: unknown) => t;
+          globals.$RefreshReg$ = () => {};
+          function useThing() { return 1; }
+          export const Conditional = process.env.NODE_ENV !== "production" ? () => null : () => 1;
+          export const Function = true ? function () { return null; } : null;
+          export const And = true && (() => null);
+          export const Or = false || (() => null);
+          export const Nullish = null ?? (() => null);
+          export const Hook = true ? () => useThing() : null;
+          export const lower = true ? () => null : null;
+          export const Value = true ? 1 : null;
+          console.log("ok");
+        `,
+      },
+      backend: "cli",
+      reactFastRefresh: true,
+      onAfterBundle(api) {
+        const registered = [...api.readFile("out.js").matchAll(/:(\w+)"\);/g)].map(m => m[1]);
+        expect(registered).toEqual(["Conditional", "Function", "And", "Or", "Nullish", "Hook"]);
+      },
+      run: { stdout: "ok" },
+    });
+
     for (const [value, registers] of [
+      ["true ? () => null : Plain", true],
+      ["true ? 1 : Plain", false],
       ["memo(() => null)", true],
       ["React.memo(Plain)", true],
       ["memo(forwardRef(() => null))", true],

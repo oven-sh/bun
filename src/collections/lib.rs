@@ -5,7 +5,8 @@
     adt_const_params,
     unsized_const_params,
     const_cmp,
-    const_trait_impl
+    const_trait_impl,
+    core_io_borrowed_buf
 )]
 #![allow(incomplete_features)]
 #![warn(unused_must_use)]
@@ -19,6 +20,10 @@ pub mod vec_ext;
 // Re-exported here unchanged so existing `bun_collections::BoundedArray` /
 // `bun_collections::bounded_array::*` paths keep resolving.
 pub use bun_core::bounded_array;
+pub mod id;
+#[doc(hidden)]
+pub use bun_sort as __bun_sort;
+pub use id::{Id, IdSet, IdSlice, IdVec};
 pub mod identity_context;
 pub mod linear_fifo;
 
@@ -63,11 +68,7 @@ impl<T> PriorityQueue<T> {
 }
 impl<T: Copy> PriorityQueue<T> {
     /// Push and sift-up.
-    pub fn add(
-        &mut self,
-        elem: T,
-        ctx: &impl PriorityCompare<T>,
-    ) -> Result<(), bun_alloc::AllocError> {
+    pub fn add(&mut self, elem: T, ctx: &impl PriorityCompare<T>) {
         self.items.push(elem);
         let mut child = self.items.len() - 1;
         while child > 0 {
@@ -79,7 +80,6 @@ impl<T: Copy> PriorityQueue<T> {
                 break;
             }
         }
-        Ok(())
     }
     /// Pop min, sift-down; `None` when empty.
     pub fn remove_or_null(&mut self, ctx: &impl PriorityCompare<T>) -> Option<T> {

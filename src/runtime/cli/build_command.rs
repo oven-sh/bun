@@ -562,11 +562,7 @@ impl BuildCommand {
             .prefix
             .clone_from(&ctx.bundler_options.env_prefix);
 
-        if ctx.bundler_options.production {
-            // SAFETY: `env` is a process-lifetime singleton set in `Transpiler::init`.
-            unsafe { (*this_transpiler.env).map.put(b"NODE_ENV", b"production")? };
-        }
-
+        this_transpiler.set_node_env_of_process(ctx.bundler_options.node_env);
         this_transpiler.configure_defines()?;
         this_transpiler.configure_from_tsconfig();
 
@@ -597,7 +593,7 @@ impl BuildCommand {
             this_transpiler
                 .options
                 .conditions
-                .append_slice(&[b"development" as &[u8]])?;
+                .append_slice(&[b"development" as &[u8]]);
         }
 
         // Note: `resolver.opts` is the canonical
@@ -607,7 +603,10 @@ impl BuildCommand {
         this_transpiler.resolver.env_loader = core::ptr::NonNull::new(this_transpiler.env);
 
         // Allow tsconfig.json overriding, but always set it to false if --production is passed.
-        if ctx.bundler_options.production || ctx.bundler_options.library {
+        if ctx.bundler_options.node_env == options::RequestedNodeEnv::Production
+            || this_transpiler.builds_for_production()
+            || ctx.bundler_options.library
+        {
             this_transpiler.options.jsx.development = false;
             this_transpiler.resolver.opts.jsx.development = false;
         }
@@ -720,7 +719,7 @@ impl BuildCommand {
                     if !log.msgs.is_empty() {
                         log.print(Output::error_writer())?;
                     } else {
-                        write!(Output::error_writer(), "error: {}", err.name())?;
+                        write!(Output::error_writer(), "error: {}", err.name());
                     }
 
                     Output::flush();
@@ -898,10 +897,10 @@ impl BuildCommand {
                 {
                     // if --no-bundle is passed, it won't have an output dir
                     match &output_files[0].value {
-                        options::OutputFileValue::Buffer { bytes } => writer.write_all(bytes)?,
+                        options::OutputFileValue::Buffer { bytes } => writer.write_all(bytes),
                         options::OutputFileValue::Copy => writer.write_all(
                             &bun_sys::File::read_from(Fd::cwd(), &output_files[0].src_path)?,
-                        )?,
+                        ),
                         options::OutputFileValue::Saved(_) | options::OutputFileValue::Noop => {}
                     }
                     Output::flush();
@@ -1265,10 +1264,10 @@ impl BuildCommand {
                             bun_core::pretty_fmt!("<green>", true)
                         }
                     };
-                    writer.write_all(color.as_bytes())?;
+                    writer.write_all(color.as_bytes());
                 }
 
-                writer.write_all(rel_path)?;
+                writer.write_all(rel_path);
                 if Output::enable_ansi_colors_stdout() {
                     // highlight big files
                     let warn_threshold: usize = match f.output_kind {
@@ -1279,14 +1278,14 @@ impl BuildCommand {
                         _ => usize::MAX,
                     };
                     if f.size > warn_threshold {
-                        writer.write_all(bun_core::pretty_fmt!("<yellow>", true).as_bytes())?;
+                        writer.write_all(bun_core::pretty_fmt!("<yellow>", true).as_bytes());
                     } else {
-                        writer.write_all(b"\x1b[0m")?;
+                        writer.write_all(b"\x1b[0m");
                     }
                 }
 
                 writer.splat_byte_all(b' ', padding_count)?;
-                write!(writer, "{}  ", bun_fmt::size(f.size, Default::default()))?;
+                write!(writer, "{}  ", bun_fmt::size(f.size, Default::default()));
                 writer.splat_byte_all(
                     b' ',
                     size_padding
@@ -1297,7 +1296,7 @@ impl BuildCommand {
                 )?;
 
                 if Output::enable_ansi_colors_stdout() {
-                    writer.write_all(b"\x1b[2m")?;
+                    writer.write_all(b"\x1b[2m");
                 }
                 write!(
                     writer,
@@ -1319,11 +1318,11 @@ impl BuildCommand {
                         options::OutputKind::MetafileJson => "metafile json",
                         options::OutputKind::MetafileMarkdown => "metafile markdown",
                     }
-                )?;
+                );
                 if Output::enable_ansi_colors_stdout() {
-                    writer.write_all(b"\x1b[0m")?;
+                    writer.write_all(b"\x1b[0m");
                 }
-                writer.write_all(b"\n")?;
+                writer.write_all(b"\n");
             }
 
             bun_core::prettyln!("\n");
@@ -1360,6 +1359,11 @@ pub(crate) fn compile_outfile(outfile: &[u8]) -> &[u8] {
     } else {
         outfile
     }
+}
+
+/// What the build calls a program file where it would call an executable `outfile`.
+pub(crate) fn name_of_program_file(outfile: &[u8]) -> Vec<u8> {
+    [compile_outfile(outfile), b".aot"].concat()
 }
 
 fn exit_or_watch(code: u8, watch: bool) -> ! {
@@ -1466,7 +1470,7 @@ pub(crate) fn collect_compile_assets(
         if !f.output_kind.is_file_in_standalone_mode() {
             continue;
         }
-        let _ = seen.put(bun_paths::without_leading_dot_slash(&f.dest_path), ());
+        seen.put(bun_paths::without_leading_dot_slash(&f.dest_path), ());
     }
     let mut push =
         |out: &mut Vec<options::OutputFile>, asset: &[u8], dest: Vec<u8>, bytes: Vec<u8>| {
@@ -1478,7 +1482,7 @@ pub(crate) fn collect_compile_assets(
                     bun_fmt::quote(&dest),
                 ));
             }
-            let _ = seen.put(&dest, ());
+            seen.put(&dest, ());
             out.push(options::OutputFile {
                 loader: Loader::File,
                 input_loader: Loader::File,
@@ -1527,10 +1531,7 @@ pub(crate) fn collect_compile_assets(
                 Ok(d) => bun_sys::File::from_fd(d),
                 Err(e) => return fail(e.with_path(asset)),
             };
-            let mut walker = match bun_sys::walker_skippable::walk(dir.fd(), &[], &[]) {
-                Ok(w) => w,
-                Err(_) => bun_core::out_of_memory(),
-            };
+            let mut walker = bun_sys::walker_skippable::walk(dir.fd(), &[], &[]);
             walker.resolve_unknown_entry_types = true;
             loop {
                 let entry = match walker.next() {

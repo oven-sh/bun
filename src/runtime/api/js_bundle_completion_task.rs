@@ -12,7 +12,6 @@ use bun_bundler::bundle_v2::{BuildResult, BundleV2, dispatch};
 use bun_bundler::options::{self, OutputFile, OutputKind, Side};
 use bun_bundler::output_file::Value as OutputFileValue;
 use bun_bundler::transpiler::Transpiler;
-use bun_core::env::OperatingSystem;
 use bun_event_loop::BoxedTask;
 use bun_io::JsKeepAlive;
 use bun_jsc::ConcurrentTask::ConcurrentTask;
@@ -233,8 +232,9 @@ fn executable_path(config: &JSBundlerConfig, compile: &CompileOptions) -> Box<[u
         true => paths::Path::from(outfile_slice),
         false => resolve_keeping_sep(&[top_level_dir, outdir_slice, outfile_slice]),
     };
-    if compile.compile_target.os == OperatingSystem::Windows && !joined.ends_with(b".exe") {
-        joined.extend_from_slice(b".exe");
+    let extension = (compile.output()).required_extension(compile.compile_target.os);
+    if !joined.ends_with(extension) {
+        joined.extend_from_slice(extension);
     }
     joined.as_bytes().into()
 }
@@ -864,6 +864,7 @@ impl JSBundleCompletionTask {
     ) -> bun_bundler::Result<&'a JSBundlerConfig> {
         transpiler.options.env.behavior = config.env_behavior;
         transpiler.options.env.prefix = Box::from(config.env_prefix.list.as_slice());
+        transpiler.set_node_env(config.node_env);
         // `BundleOptions.bundler_feature_flags: Option<Box<StringSet>>` owns
         // its set, so clone rather than alias `config.features`.
         transpiler.options.bundler_feature_flags = Some(Box::new(config.features.clone()?));
@@ -920,7 +921,7 @@ impl JSBundleCompletionTask {
         };
         transpiler.options.no_macros = config.no_macros;
         transpiler.options.loaders =
-            options::loaders_from_transform_options(config.loaders.as_ref(), config.target)?;
+            options::loaders_from_transform_options(config.loaders.as_ref(), config.target);
         transpiler
             .options
             .entry_naming
@@ -1103,7 +1104,7 @@ impl JSBundleCompletionTask {
             transpiler
                 .options
                 .conditions
-                .append_slice(&[b"development"])?;
+                .append_slice(&[b"development"]);
         }
         // `transpiler.env` is the dotenv loader installed by
         // `Transpiler::init`; non-null and valid for `'a`.

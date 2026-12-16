@@ -100,6 +100,61 @@ function listen(server: net.Server): Promise<number> {
   );
 }
 
+// Looks once in each turn of the event loop. A stream that is destroyed first fails the test at once.
+async function until(stream: http2.Http2Stream, holds: () => boolean) {
+  while (!holds()) {
+    assert.ok(!stream.destroyed, `the stream was destroyed before this held: ${holds}`);
+    await new Promise(setImmediate);
+  }
+}
+
+// What reads a stream from a point after it closed. A stream is `closed` as soon as the peer's END_STREAM, a reset or
+// close() closes it, and its 'close' waits for the reader.
+const lateReaders: Record<string, (stream: http2.Http2Stream) => Promise<string>> = {
+  "for await": async stream => {
+    let body = "";
+    for await (const chunk of stream) body += chunk;
+    return body;
+  },
+  "finished(), then 'data'": stream =>
+    new Promise((resolve, reject) => {
+      let body = "";
+      finished(stream, error => (error ? reject(error) : resolve(body)));
+      stream.on("data", chunk => (body += chunk)).resume();
+    }),
+  "finished() of the readable side, then 'data'": stream =>
+    new Promise((resolve, reject) => {
+      let body = "";
+      finished(stream, { writable: false }, error => (error ? reject(error) : resolve(body)));
+      stream.on("data", chunk => (body += chunk)).resume();
+    }),
+  "pipeline()": stream =>
+    new Promise((resolve, reject) => {
+      let body = "";
+      pipeline(
+        stream,
+        new Writable({
+          write(chunk, _encoding, next) {
+            body += chunk;
+            next();
+          },
+        }),
+        error => (error ? reject(error) : resolve(body)),
+      );
+    }),
+  "text()": text,
+  "Readable.toWeb()": stream => text(Readable.toWeb(stream)),
+};
+// Node.js reports a premature close for a whole body that is read late, from v24.20.0 and v26.3.0 on, until the
+// release that has https://github.com/nodejs/node/pull/67553. Its pipeline() never did.
+const skipsLateReader = (name: string) => !process.versions.bun && name !== "pipeline()";
+// Readable.toWeb() reports a premature close as the cause of an AbortError.
+const codeOfLateRead = (reading: Promise<string>) =>
+  reading.then(
+    body => `read ${JSON.stringify(body)}`,
+    error => (error.cause ?? error).code,
+  );
+
 describe("ClientHttp2Stream.close(code) event sequence after data", () => {
   async function collectEvents(port: number, code: number): Promise<string[]> {
     const events: string[] = [];
@@ -140,6 +195,43 @@ describe("ClientHttp2Stream.close(code) event sequence after data", () => {
       try {
         assert.deepStrictEqual(await collectEvents(port, code), expected);
       } finally {
+        srv.close();
+      }
+    });
+  }
+});
+
+// close() leaves the end of the readable side to the reset that it sends, or to _destroy(). Both come behind 'finish',
+// and _destroy() ends a readable that nothing has emptied without an 'end'.
+describe("ClientHttp2Stream.close(code) event sequence for a reader that is there before it", () => {
+  for (const [code, endStream, reader, expected] of [
+    [NGHTTP2_NO_ERROR, true, "data", ["data", "end", "close"]],
+    [NGHTTP2_NO_ERROR, true, "readable", ["read", "end", "close"]],
+    [NGHTTP2_CANCEL, true, "data", ["data", "end", "close"]],
+    [NGHTTP2_CANCEL, true, "readable", ["read", "close"]],
+    [NGHTTP2_NO_ERROR, false, "data", ["aborted", "data", "finish", "end", "close"]],
+    [NGHTTP2_NO_ERROR, false, "readable", ["aborted", "read", "finish", "end", "close"]],
+    [NGHTTP2_CANCEL, false, "data", ["aborted", "data", "finish", "end", "close"]],
+    [NGHTTP2_CANCEL, false, "readable", ["aborted", "read", "finish", "close"]],
+  ] as const) {
+    const title = `close(${code}) of a request whose writable side is ${endStream ? "finished" : "open"}, '${reader}' listener`;
+    test(title, async () => {
+      const srv = rawH2Server();
+      const client = http2.connect(`http://127.0.0.1:${await listen(srv)}`);
+      try {
+        const req = client.request({ ":path": "/" }, { endStream });
+        if (endStream) await once(req, "finish");
+        await once(req, "response");
+        await until(req, () => req.readableLength >= 600);
+        const events: string[] = [];
+        for (const event of ["aborted", "finish", "end", "error", "close"]) req.on(event, () => events.push(event));
+        if (reader === "data") req.on("data", () => events.push("data"));
+        else req.on("readable", () => void (req.read() !== null && events.push("read")));
+        req.close(code);
+        await once(req, "close");
+        assert.deepStrictEqual(events, expected);
+      } finally {
+        client.destroy();
         srv.close();
       }
     });
@@ -270,6 +362,18 @@ describe("RST_STREAM(NO_ERROR) on a stream whose data has not been read", () => 
         const [[chunk]] = await Promise.all([once(stream, "data"), once(stream.resume(), "close")]);
         assert.deepStrictEqual({ events, chunk: String(chunk) }, { events: [...atReset, "end", "close"], chunk: "." });
       }));
+  }
+
+  // Like Node.js up to v26, the reset ends the readable side as END_STREAM does.
+  for (const [side, prepare] of [
+    ["server", stream => (stream.respond(), once(stream.end(), "finish"))],
+    ["client", stream => once(stream.end(), "finish")],
+  ] as [Side, (stream: any) => unknown][]) {
+    for (const [name, read] of Object.entries(lateReaders)) {
+      test(`${name} reads what a ${side} got before it`, { skip: skipsLateReader(name) }, () =>
+        afterReset(side, prepare, async stream => assert.strictEqual(await read(stream), ".")),
+      );
+    }
   }
 
   for (const side of ["server", "client"] as const) {
@@ -1351,6 +1455,132 @@ describe("a request body that the peer's FIN cuts short is not taken for whole",
         assert.strictEqual(await result, "ERR_STREAM_PREMATURE_CLOSE");
       } finally {
         socket.destroy();
+        server.close();
+      }
+    });
+  }
+});
+
+describe("a whole body in the buffer of a stream that closed without an error is read without one", () => {
+  for (const [name, read] of Object.entries(lateReaders)) {
+    test(`a response: ${name}`, { skip: skipsLateReader(name) }, async () => {
+      const server = http2.createServer();
+      server.on("stream", stream => {
+        stream.resume();
+        stream.respond({ ":status": 200 });
+        stream.end("whole response");
+      });
+      const client = http2.connect(`http://127.0.0.1:${await listen(server)}`);
+      try {
+        const req = client.request({ ":method": "POST" });
+        req.end("request");
+        await once(req, "response");
+        await until(req, () => req.closed);
+        assert.deepStrictEqual(
+          { rstCode: req.rstCode, destroyed: req.destroyed, buffered: req.readableLength },
+          { rstCode: NGHTTP2_NO_ERROR, destroyed: false, buffered: "whole response".length },
+        );
+        assert.strictEqual(await read(req), "whole response");
+      } finally {
+        client.destroy();
+        server.close();
+      }
+    });
+
+    test(`a request: ${name}`, { skip: skipsLateReader(name) }, async () => {
+      const server = http2.createServer();
+      const { promise: result, resolve, reject } = Promise.withResolvers<string>();
+      server.on("stream", async stream => {
+        try {
+          stream.pause();
+          await until(stream, () => stream.readableLength >= "whole request".length);
+          stream.respond({ ":status": 200 });
+          stream.end();
+          await until(stream, () => stream.closed);
+          assert.deepStrictEqual(
+            { rstCode: stream.rstCode, destroyed: stream.destroyed, buffered: stream.readableLength },
+            { rstCode: NGHTTP2_NO_ERROR, destroyed: false, buffered: "whole request".length },
+          );
+          resolve(await read(stream));
+        } catch (error) {
+          reject(error);
+        }
+      });
+      const client = http2.connect(`http://127.0.0.1:${await listen(server)}`);
+      try {
+        client.request({ ":method": "POST" }).end("whole request").resume();
+        assert.strictEqual(await result, "whole request");
+      } finally {
+        client.destroy();
+        server.close();
+      }
+    });
+  }
+});
+
+// close() does not end the readable side of a stream that has an id: its reset does, or _destroy(). So the stream holds
+// no end when close() returns. All but pipeline() read a premature close before end-of-stream waited for a buffered
+// end as well: these hold the two together.
+describe("a response body that close(code) cuts short is not taken for whole by a reader that comes after it", () => {
+  for (const code of [NGHTTP2_NO_ERROR, NGHTTP2_CANCEL]) {
+    for (const endStream of [true, false]) {
+      for (const [name, read] of Object.entries(lateReaders)) {
+        const title = `close(${code}) of a request whose writable side is ${endStream ? "finished" : "open"}, then ${name}`;
+        // The 'finish' of the end() that close() makes resets this stream in the next tick, and that ends its readable
+        // side before pipeline() looks at what end-of-stream told it. Node.js has reset the stream by then.
+        const isTakenForWhole =
+          !!process.versions.bun && code === NGHTTP2_NO_ERROR && !endStream && name === "pipeline()";
+        test(title, { expectFailure: isTakenForWhole }, async () => {
+          const srv = rawH2Server();
+          const client = http2.connect(`http://127.0.0.1:${await listen(srv)}`);
+          try {
+            const req = client.request({ ":path": "/" }, { endStream });
+            if (endStream) await once(req, "finish");
+            await once(req, "response");
+            await until(req, () => req.readableLength >= 600);
+            req.close(code);
+            assert.strictEqual(await codeOfLateRead(read(req)), "ERR_STREAM_PREMATURE_CLOSE");
+          } finally {
+            client.destroy();
+            srv.close();
+          }
+        });
+      }
+    }
+  }
+});
+
+// The reset of close() waits for 'finish' here. Node.js resets such a request at once, and drops what it has not sent.
+describe("close() of a request whose write waits for the peer's window still ends the response for its reader", () => {
+  const readers: Record<string, (stream: http2.ClientHttp2Stream) => Promise<unknown>> = {
+    "'data' and 'end' listeners": stream =>
+      once(
+        stream.on("data", () => {}),
+        "end",
+      ),
+    "pipe()": stream => once(stream.pipe(new Writable({ write: (_chunk, _encoding, next) => next() })), "finish"),
+  };
+  for (const [name, read] of Object.entries(readers)) {
+    test(name, async () => {
+      const server = http2.createServer();
+      // Nothing reads the request, so the stream's window stays shut once the client has filled it.
+      server.on("stream", stream => {
+        stream.on("error", () => {});
+        stream.respond({ ":status": 200 });
+        stream.write("partial");
+      });
+      const client = http2.connect(`http://127.0.0.1:${await listen(server)}`);
+      try {
+        const req = client.request({ ":method": "POST" });
+        req.on("error", () => {});
+        req.write(Buffer.alloc(256 * 1024));
+        await once(req, "response");
+        const ended = read(req);
+        await until(req, () => req.writableLength > 0);
+        req.close();
+        await ended;
+      } finally {
+        client.destroy();
         server.close();
       }
     });

@@ -1652,6 +1652,16 @@ describe("bundler", () => {
       }
     });
 
+    test.each(["onStart", "onEnd"] as const)("%s waits for a promise whose then() returns nothing", async hook => {
+      class Lazy extends Promise<any> {
+        then(resolve: any): any {
+          setImmediate(() => resolve({ errors: [{ text: "late" }] }));
+        }
+      }
+      const result = await build({ "entry.js": "" }, build => build[hook](() => new Lazy(() => {})));
+      expect(result).toMatchObject({ success: false, logs: ["error late"] });
+    });
+
     test("pluginData goes from onResolve to onLoad to onResolve", async () => {
       const result = await build({ "entry.js": `import "a"; import "b"` }, build => {
         build.onResolve({ filter: /^[ab]$/ }, args => ({

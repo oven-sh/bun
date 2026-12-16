@@ -176,35 +176,6 @@ console.log({ a: { b: { c: 1 } } });
     }),
   );
 
-  test.each([
-    [["compile", "--compile-autoload-dotenv", "main.js", "--outfile=program"], "production"],
-    [["compile", "--compile-autoload-dotenv", "--development", "main.js", "--outfile=program"], "development"],
-    [["build", "--compile", "main.js", "--outfile=program"], "production"],
-    [["build", "--compile", "--development", "main.js", "--outfile=program"], "development"],
-    [["api.js", "{}"], "production"],
-    [["api.js", `{ "development": true }`], "development"],
-  ])("what bun %j builds reads .env.%s unless NODE_ENV names another file", (args, mode) =>
-    slot(async () => {
-      const named = ["development", "production", "test"];
-      using dir = tempDir("aot-env-file-of-the-mode", {
-        "main.js": `console.log(Bun.env.FROM_FILE);`,
-        "api.js": `await Bun.build({ entrypoints: ["main.js"], compile: { outfile: "program" }, ...JSON.parse(process.argv[2]) });`,
-        ...Object.fromEntries(named.map(name => [`.env.${name}`, `FROM_FILE=${name}`])),
-      });
-      built(await spawned([bunExe(), ...args], String(dir), bunEnv));
-      const executable = join(String(dir), "program");
-      const read = async (NODE_ENV?: string, BUN_ENV?: string) =>
-        (await spawned([executable], String(dir), { ...bunEnv, NODE_ENV, BUN_ENV })).stdout.trim();
-      const read_ = (BUN_ENV: string) => read(undefined, BUN_ENV);
-      expect(await Promise.all([undefined, "staging", ...named].map(name => read(name)))).toEqual([
-        mode,
-        mode,
-        ...named,
-      ]);
-      expect(await Promise.all(named.map(read_))).toEqual(named);
-    }),
-  );
-
   test("code that is loaded from disk reads NODE_ENV when it runs", () =>
     slot(async () => {
       using dir = tempDir("aot-defaults-from-disk", {

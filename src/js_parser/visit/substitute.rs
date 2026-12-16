@@ -113,10 +113,9 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             ref_,
             replacement,
             replacement_can_be_removed: self.expr_can_be_removed_if_unused(&replacement),
-            // In `bun run` too: a fold can leave "return f(", which libraries look for in `fn.toString()`.
-            folds: ((self.options.bundle || self.should_mangle())
-                && (*steps <= MAX_STEPS || is_operator(*expr)))
-                || is_return_of_operator(original),
+            // In `bun run` too: "require.main === module" only works in an ES module once it is folded.
+            folds: is_operator(*expr)
+                || ((self.options.bundle || self.should_mangle()) && *steps <= MAX_STEPS),
             resolves,
             body_start,
             steps: *steps,
@@ -126,6 +125,12 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             StmtData::SLocal(_) => self.substitute_in_named_value(expr, &mut substitution),
             _ => self.substitute_single_use_symbol_in_expr(expr, &mut substitution),
         };
+        // At the start of a function it would be a directive
+        if matches!(original.data, StmtData::SExpr(_))
+            && (expr.data.e_string()).is_some_and(|it| it.eql_comptime(b"use strict"))
+        {
+            expr.data = ExprData::EUndefined(E::Undefined {});
+        }
         *steps = substitution.steps;
         if status == SUCCESS
             && let Some(branch) = self.original_branch(original)
@@ -652,8 +657,4 @@ fn first_operand(expr: &Expr) -> Option<Expr> {
         ExprData::EIndex(e) => Some(e.target),
         _ => None,
     }
-}
-
-fn is_return_of_operator(stmt: Stmt) -> bool {
-    matches!(stmt.data, StmtData::SReturn(s) if s.value.is_some_and(is_operator))
 }

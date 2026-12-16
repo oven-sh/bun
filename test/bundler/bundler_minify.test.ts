@@ -2855,6 +2855,19 @@ describe("bundler", () => {
     run: { stdout: "called\n1,false,2,3,4,5,6,7,8,9" },
   });
 
+  itBundled("minify/SingleUseInliningRemovesDeadBranchesNoBundle", {
+    files: {
+      "/entry.js": /* js */ `
+        export function f(a) { let dev = DEV; const b = dev ? "REMOVE" : a; return [b, b]; }
+        export function g(a) { let dev = DEV; dev && a("REMOVE"); }
+      `,
+    },
+    define: { DEV: "false" },
+    bundling: false,
+    minifySyntax: true,
+    dce: true,
+  });
+
   itMinified("minify/InlinedImportPathUnderOperatorIsBundled", {
     files: {
       "/entry.js": /* js */ `

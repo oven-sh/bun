@@ -136,6 +136,18 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       console.log("abc".length, errors.join());`,
     output: "3 TypeError,TypeError,TypeError,TypeError",
   },
+  "require.main in a variable of an ES module": {
+    file: "entry.mjs",
+    code: `export function f() { const main = require.main; if (main === module) console.log("main"); } f();`,
+    output: "main",
+    runs: ["run", "--minify"],
+  },
+  "a variable that holds a directive": {
+    file: "entry.cjs",
+    code: `function f(fail) { let a = "use strict"; a || fail(); return typeof this; } console.log(f());`,
+    output: "object",
+    runs: ["run"],
+  },
   "return undefined in an async generator": {
     code: `
       const log = [];

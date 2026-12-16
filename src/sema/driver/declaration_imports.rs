@@ -1,5 +1,7 @@
 //! What the specifiers of an emitted declaration file name, and how a build that writes the file elsewhere spells them.
 
+use std::ops::Range;
+
 use bun_core::fmt::hex_lower;
 use bun_core::strings;
 use bun_sema::atom::{Atom, Interner, known};
@@ -66,11 +68,8 @@ pub struct Import {
     /// The end of the `with { .. }` after it. `end` if there is none, or only a `resolution-mode`, which stays.
     pub end_of_attributes: u32,
     pub kind: ImportKind,
-    /// The statement that holds it, if the file can do without: it names nothing. Or the [`ImportKind::Type`], if
-    /// it's `any`.
-    pub statement: Option<(u32, u32)>,
-    /// Nothing but statements like this one makes the file a module.
-    pub makes_module: bool,
+    /// The statement or the type that holds it, if the file can do without.
+    holder: Option<(Range<u32>, Replacement)>,
     /// Replaces the text from this position to the specifier.
     clause: Option<(u32, Vec<u8>)>,
     /// The lines that get a `// @ts-ignore`, because `any` can't say the same. Each can be split at this position.
@@ -89,6 +88,16 @@ pub enum ImportKind {
     Other,
     /// `/// <reference path="..." />`, which names a declaration file and not the JavaScript beside it.
     Reference,
+}
+
+/// What [`Written::Drop`] leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Replacement {
+    /// The statement names nothing.
+    Nothing,
+    /// The same, but nothing but statements like this one makes the file a module.
+    EmptyExport,
+    Any,
 }
 
 /// What an [`Import`] gets for the name `default`.
@@ -120,7 +129,7 @@ pub enum Written {
     File(Vec<u8>),
     /// `./a.json`, which leads to `a.d.json.ts`. TypeScript takes that for JSON.
     JsonFile(Vec<u8>),
-    /// Removes the `statement`. An [`Import`] without one stays as it is.
+    /// Removes what holds it. An [`Import`] that the file needs stays as it is.
     Drop,
 }
 
@@ -204,8 +213,7 @@ impl Import {
             end: start as u32 + 2,
             end_of_attributes: start as u32 + 2,
             kind,
-            statement: None,
-            makes_module: false,
+            holder: None,
             clause: None,
             ignored: Vec::new(),
             default: ImportedDefault::None,
@@ -224,7 +232,7 @@ impl Import {
     pub fn lacks_types(&self) -> bool {
         match self.target {
             Target::Described(_, Described::Untyped(_)) => true,
-            Target::Unresolved => self.statement.is_none() || self.kind == ImportKind::Type,
+            Target::Unresolved => matches!(self.holder, None | Some((_, Replacement::Any))),
             _ => false,
         }
     }
@@ -234,7 +242,7 @@ impl Import {
             start: self.start + offset,
             end: self.end + offset,
             end_of_attributes: self.end_of_attributes + offset,
-            statement: (self.statement).map(|(start, end)| (start + offset, end + offset)),
+            holder: (self.holder).map(|(it, with)| (it.start + offset..it.end + offset, with)),
             clause: self.clause.map(|(start, clause)| (start + offset, clause)),
             ignored: self.ignored.iter().map(|it| it + offset).collect(),
             ..self
@@ -467,6 +475,12 @@ fn resolve_imports_in(
             !directive.is_some_and(|it| strings::contains_char(between(it), b'\n'))
         });
         let has_to_stay = makes_module && exports_implicitly;
+        let holder = match statement.map(range) {
+            _ if has_to_stay => None,
+            Some((start, end)) if makes_module => Some((start..end, Replacement::EmptyExport)),
+            Some((start, end)) => Some((start..end, Replacement::Nothing)),
+            None => any.map(|(start, end)| (start..end, Replacement::Any)),
+        };
         let target = match target_of(checker, specifier, declared) {
             _ if keeps_its_name => Target::Package(None),
             Target::Unresolved if has_to_stay => Target::Source(
@@ -492,8 +506,7 @@ fn resolve_imports_in(
             end: end as u32,
             end_of_attributes: end_of_attributes as u32,
             kind: import_kind,
-            statement: statement.map(range).filter(|_| !has_to_stay).or(any),
-            makes_module,
+            holder,
             clause,
             ignored,
             default,
@@ -892,25 +905,30 @@ pub fn write_imports(
                 copied = rest;
             }
             Written::Drop => {
-                let Some((statement_start, statement_end)) = import.statement else {
+                let Some((holder, replacement)) = &import.holder else {
                     continue;
                 };
-                let (statement_start, statement_end) =
-                    (statement_start as usize, statement_end as usize);
-                if statement_start < copied || statement_end > text.len() {
+                let (start, end) = (holder.start as usize, holder.end as usize);
+                if start < copied || end > text.len() {
                     continue;
                 }
-                out.extend_from_slice(&text[copied..statement_start]);
-                copied = statement_end;
-                if import.kind == ImportKind::Type {
-                    // `typeof import("a")extends b`
-                    let is_glued = text.get(copied).is_some_and(u8::is_ascii_alphabetic);
-                    out.extend_from_slice(if is_glued { b"any " } else { b"any" });
-                } else if import.makes_module && !std::mem::replace(&mut has_empty_export, true) {
-                    out.extend_from_slice(b"export {};");
-                } else if out.last().is_none_or(|&byte| byte == b'\n') {
-                    // The statement had a line to itself.
-                    copied += line_ending(&text[copied..]).len();
+                out.extend_from_slice(&text[copied..start]);
+                copied = end;
+                match replacement {
+                    Replacement::Any => {
+                        // `typeof import("a")extends b`
+                        let is_glued = text.get(copied).is_some_and(u8::is_ascii_alphabetic);
+                        out.extend_from_slice(if is_glued { b"any " } else { b"any" });
+                    }
+                    Replacement::EmptyExport if !std::mem::replace(&mut has_empty_export, true) => {
+                        out.extend_from_slice(b"export {};");
+                    }
+                    Replacement::EmptyExport | Replacement::Nothing => {
+                        // The statement had a line to itself.
+                        if out.last().is_none_or(|&byte| byte == b'\n') {
+                            copied += line_ending(&text[copied..]).len();
+                        }
+                    }
                 }
             }
         }
@@ -982,10 +1000,10 @@ mod tests {
     use super::*;
     use bstr::BStr;
 
-    fn import(start: u32, end: u32, statement: Option<(u32, u32)>) -> Import {
+    fn import(start: u32, end: u32, statement: Option<Range<u32>>) -> Import {
         Import {
             end,
-            statement,
+            holder: statement.map(|it| (it, Replacement::Nothing)),
             ..Import::added(start as usize, ImportKind::Other, Target::Unresolved)
         }
     }
@@ -1022,7 +1040,7 @@ mod tests {
     fn a_dropped_statement_takes_its_line_with_it() {
         for ending in ["\n", "\r\n"] {
             let text = format!("import \"./a\";{ending}export declare const b = 1;{ending}");
-            let imports = [import(7, 12, Some((0, 13)))];
+            let imports = [import(7, 12, Some(0..13))];
             assert_eq!(
                 written(&text, &imports, |_| Written::Drop),
                 format!("export declare const b = 1;{ending}")
@@ -1034,11 +1052,10 @@ mod tests {
     #[test]
     fn a_file_stays_a_module() {
         let text = "import \"./a\";\nimport \"./b\";\ndeclare global {}\n";
-        let imports =
-            [(7, 12, (0, 13)), (21, 26, (14, 27))].map(|(start, end, statement)| Import {
-                makes_module: true,
-                ..import(start, end, Some(statement))
-            });
+        let imports = [(7, 12, 0..13), (21, 26, 14..27)].map(|(start, end, statement)| Import {
+            holder: Some((statement, Replacement::EmptyExport)),
+            ..import(start, end, None)
+        });
         assert_eq!(
             written(text, &imports, |_| Written::Drop),
             "export {};\ndeclare global {}\n"
@@ -1062,7 +1079,7 @@ mod tests {
     #[test]
     fn a_range_outside_the_text_is_left_alone() {
         let text = "export {};\n";
-        let imports = [import(40, 44, Some((40, 44)))];
+        let imports = [import(40, 44, Some(40..44))];
         assert_eq!(written(text, &imports, |_| Written::Drop), text);
         assert_eq!(
             written(text, &imports, |_| Written::File(b"./a.js".into())),

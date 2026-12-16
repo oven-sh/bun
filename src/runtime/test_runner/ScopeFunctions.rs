@@ -558,14 +558,6 @@ impl ScopeFunctions {
         }
         base.line_no = line_no;
         base.test_id_for_debugger = test_id_for_debugger;
-        // Use the file's default concurrent setting (determined once when entering the file)
-        // or the global concurrent flag from the runner
-        if bun_test.default_concurrent || bun_test.reporter.jest.concurrent {
-            // Only set to concurrent if still inheriting
-            if base.self_concurrent == SelfConcurrent::Inherit {
-                base.self_concurrent = SelfConcurrent::Yes;
-            }
-        }
 
         match self.mode {
             Mode::Describe => {

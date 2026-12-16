@@ -2391,6 +2391,103 @@ fn store_entry_names(
     (names, own_store)
 }
 
+/// `+` introduces a peer hash, and `-` the hash of an entry of the global store.
+fn strip_hash(entry: &[u8], separator: u8) -> Option<&[u8]> {
+    let (rest, [first, hash @ ..]) = entry.split_last_chunk::<17>()?;
+    (*first == separator && hash.iter().all(u8::is_ascii_hexdigit)).then_some(rest)
+}
+
+fn push_links(folder: &[u8], links: &mut Vec<Box<[u8]>>) {
+    let Ok(dir) = Dir::open(folder) else {
+        return;
+    };
+    for (name, kind) in read_entries(&dir) {
+        if kind == EntryKind::SymLink {
+            links.push(join(folder, &name));
+        } else if name.starts_with(b"@") {
+            push_links(&join(folder, &name), links);
+        }
+    }
+}
+
+fn push_links_of_store_entry(entry: &[u8], links: &mut Vec<Box<[u8]>>) {
+    let folder = join(&join(STORE_DIR, entry), b"node_modules");
+    push_links(&folder, links);
+    // A dependency with the package's own name is linked inside the package.
+    let package = join(&folder, &split_store_key(entry).0);
+    push_links(&join(&package, b"node_modules"), links);
+}
+
+/// An install with other flags can give a wanted package another peer hash. Adds such an entry to `names` if a dependent that stays links to it.
+fn keep_linked_peer_variants(
+    manager: &PackageManager,
+    selection: Option<&Selection>,
+    wanted: &IdSet<PackageID>,
+    entries: &[(Box<[u8]>, EntryKind)],
+    names: &mut Vec<Box<[u8]>>,
+) {
+    let lockfile: &Lockfile = &manager.lockfile;
+    let buf = lockfile.buffers.string_bytes.as_slice();
+    let pkg_names = lockfile.packages.items_name();
+    let pkg_res = lockfile.packages.items_resolution();
+    let mut keys: Vec<Box<[u8]>> = Vec::new();
+    for pkg_id in pkg_res.ids().filter(|&id| wanted.is_set(id)) {
+        let mut key: Vec<u8> = Vec::new();
+        key.push_fmt(format_args!(
+            "{}",
+            store_entry::fmt_store_key(pkg_names[pkg_id], &pkg_res[pkg_id], buf)
+        ));
+        keys.push(key.into());
+    }
+    sort_names(&mut keys);
+    let is_key = |key: &[u8]| contains(&keys, key);
+    let mut variants: Vec<&[u8]> = (entries.iter())
+        .map(|(name, _)| &**name)
+        .filter(|name| !contains(names, name))
+        .filter(|name| is_key(name) || strip_hash(name, b'+').is_some_and(is_key))
+        .collect();
+    if variants.is_empty() {
+        return;
+    }
+
+    let mut links: Vec<Box<[u8]>> = Vec::new();
+    for name in names.iter() {
+        push_links_of_store_entry(name, &mut links);
+    }
+    let mut linked = reachable::Linked::default();
+    for pkg_id in pkg_res.ids() {
+        let folder: Box<[u8]> = match pkg_res[pkg_id].kind() {
+            _ if pkg_id == PackageID::ROOT => ROOT_DIR.into(),
+            ResolutionKind::Workspace(path) => join(path.slice(buf), b"node_modules"),
+            _ => continue,
+        };
+        if selection.is_some_and(|sel| !sel.selected.is_set(pkg_id)) {
+            push_links(&folder, &mut links);
+        } else {
+            let aliases = direct_aliases(manager, pkg_id, &mut linked);
+            links.extend(aliases.iter().map(|alias| join(&folder, alias)));
+        }
+    }
+
+    let mut target = bun_paths::path_buffer_pool::get();
+    while let Some(link) = links.pop() {
+        if let Ok(len) = sys::readlink(&ZBox::from_bytes(&link), target.as_mut_slice())
+            && let Some(i) =
+                bun_paths::components(&target.as_slice()[..len]).find_map(|component| {
+                    let local = strip_hash(component, b'-');
+                    variants
+                        .iter()
+                        .position(|&it| it == component || Some(it) == local)
+                })
+        {
+            let variant = variants.swap_remove(i);
+            push_links_of_store_entry(variant, &mut links);
+            names.push(variant.into());
+        }
+    }
+    sort_names(names);
+}
+
 fn direct_aliases(
     manager: &PackageManager,
     pkg_id: PackageID,
@@ -2460,14 +2557,16 @@ fn plan_isolated(
     plan: &mut Plan,
 ) {
     let wanted = wanted_packages(manager, selection);
-    let (names, store) = store_entry_names(manager, &wanted);
+    let (mut names, store) = store_entry_names(manager, &wanted);
     plan.store = store;
     let manager: &PackageManager = manager;
 
     let mut removed_store: Vec<Box<[u8]>> = Vec::new();
     if let Some(store) = open_workspace_folder(STORE_DIR, &mut plan.linked_folders) {
         let store_idx = plan.push_folder(STORE_DIR, FolderKind::Store);
-        for (name, kind) in read_entries(&store) {
+        let entries = read_entries(&store);
+        keep_linked_peer_variants(manager, selection, &wanted, &entries, &mut names);
+        for (name, kind) in entries {
             if &*name == b"node_modules" {
                 continue;
             }

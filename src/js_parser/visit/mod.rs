@@ -1110,14 +1110,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && let ExprData::EPrivateIdentifier(pi) = &key.data
                 {
                     self.record_declared_symbol(pi.ref_);
-                } else if let Some(key) = property.key.as_mut() {
-                    self.visit_expr(key);
+                } else if let Some(mut key) = property.key {
+                    match &mut lowering {
+                        Some(lowering) if is_key_behind_class => {
+                            lowering.visit_key_behind_class(self, property, &mut key);
+                        }
+                        _ => self.visit_expr(&mut key),
+                    }
                     if property.flags.contains(flags::Property::IsComputed)
                         && let Some(name) = class.class_name
                         && !is_key_behind_class
                     {
-                        self.check_early_class_access(key, name.ref_, inner_class_name_ref);
+                        self.check_early_class_access(&mut key, name.ref_, inner_class_name_ref);
                     }
+                    property.key = Some(key);
                 }
 
                 if let Some(lowering) = &mut lowering {

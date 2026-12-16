@@ -10,6 +10,7 @@
 //! - What runs for an instance goes in the constructor or, with standard decorators, in the
 //!   initializer of the next field that stays a field.
 
+use core::iter::once;
 use core::mem::{replace, take};
 
 use bun_alloc::{Arena, ArenaVecExt as _};
@@ -106,6 +107,10 @@ pub(crate) struct LowerClassContext<'a, const TYPESCRIPT: bool> {
     pub(crate) inner_class_name_ref: Option<Ref>,
     super_ctor: Option<SuperCtor>,
     ctor: Option<StoreRef<E::Function>>,
+    /// The index of the constructor's scope in the scope of the class body.
+    ctor_scope: usize,
+    /// The names outside the class that what moves into the constructor uses.
+    names_used_in_ctor: Vec<&'a [u8]>,
     extends_ref: Option<Ref>,
     auto_accessor_count: u32,
     temps_place: TempsPlace,
@@ -365,6 +370,8 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             inner_class_name_ref,
             super_ctor,
             ctor,
+            ctor_scope: usize::MAX,
+            names_used_in_ctor: Vec::new(),
             extends_ref: None,
             auto_accessor_count: 0,
             temps_place: TempsPlace::Statement,
@@ -478,10 +485,36 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         p.super_ctor = self.super_ctor;
         p.visit_expr(ctor);
         self.super_ctor = p.super_ctor;
+        self.ctor_scope = (p.current_scope.next_child as usize).wrapping_sub(1);
+    }
+
+    pub(crate) fn visit_key_behind_class(
+        &mut self,
+        p: &mut P<'a, '_, TYPESCRIPT>,
+        prop: &Property,
+        key: &mut Expr,
+    ) {
+        // The field is assigned in the constructor, and evaluates its key there.
+        self.visit_moved(p, self.info.analyze_property(prop), key);
+    }
+
+    /// Visits what moves into the constructor if `analysis` says so.
+    fn visit_moved(
+        &mut self,
+        p: &mut P<'a, '_, TYPESCRIPT>,
+        analysis: PropertyAnalysis,
+        expr: &mut Expr,
+    ) {
+        if self.ctor.is_none() || p.will_use_renamer() || !analysis.may_move_initializer_into_ctor()
+        {
+            return p.visit_expr(expr);
+        }
+        let names = Self::visit_and_find_free_names(p, expr);
+        self.names_used_in_ctor.extend(names);
     }
 
     pub(crate) fn visit_initializer(
-        &self,
+        &mut self,
         p: &mut P<'a, '_, TYPESCRIPT>,
         prop: &Property,
         value: &mut Expr,
@@ -495,7 +528,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         {
             p.name_to_keep = None;
         }
-        p.visit_expr(value);
+        self.visit_moved(p, analysis, value);
     }
 
     /// Returns the names that `expr` uses and does not declare.
@@ -1330,6 +1363,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         stmts.extend(self.out.instance_members.iter().copied().map(expr_stmt));
 
         if let Some(mut ctor) = self.ctor {
+            if !stmts.is_empty() {
+                self.rename_shadowing_ctor_symbols(p);
+            }
             return self.insert_stmts_after_super_call(p, &mut ctor.func.body, stmts);
         }
 
@@ -1346,6 +1382,34 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             ..Default::default()
         };
         self.out.properties.insert(0, ctor);
+    }
+
+    /// `constructor(a) {} accessor x = a` => `constructor(a$1) { this.#x = a }`
+    ///
+    /// Only for output that no renamer sees.
+    #[optimize(size)]
+    fn rename_shadowing_ctor_symbols(&self, p: &mut P<'a, '_, TYPESCRIPT>) {
+        if self.names_used_in_ctor.is_empty() {
+            return;
+        }
+        let mut shadowing = Vec::new();
+        if let Some(Some(args)) = p.current_scope.children.get(self.ctor_scope) {
+            let body = (args.children()).filter(|it| it.kind == js_ast::scope::Kind::FunctionBody);
+            for scope in once(&**args).chain(body) {
+                // The code in a direct `eval` uses the names as written.
+                if !scope.contains_direct_eval {
+                    let members = (self.names_used_in_ctor.iter())
+                        .filter_map(|&name| Some((name, scope.members.get(name)?.ref_)));
+                    shadowing.extend(members);
+                }
+            }
+        }
+        for (name, ref_) in shadowing {
+            // A name can be in the list twice.
+            if p.load_name_from_ref(ref_) == name {
+                p.symbols[ref_.inner_index() as usize].original_name = p.temp_var_name(name);
+            }
+        }
     }
 
     /// There is no `this` until `super()` returns.

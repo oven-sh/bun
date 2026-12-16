@@ -1401,6 +1401,53 @@ describe("ES Decorators", () => {
       expect(exitCode).toBe(0);
     });
 
+    test.concurrent("an accessor's initializer does not read the constructor's variables", async () => {
+      const { stdout, stderr, exitCode } = await runDecorator(`
+        function dec(_, _c) {}
+        function outer() {}
+        globalThis.unbound = "global";
+        class Base {}
+        class Parameter {
+          constructor(outer, unbound) { this.own = [outer, unbound]; }
+          @dec accessor x = [outer, unbound];
+        }
+        class Closure {
+          constructor({ outer, unbound = () => outer }) { this.own = [{ outer }.outer, unbound()]; }
+          @dec accessor x = (() => [outer, unbound])();
+        }
+        class Body extends Base {
+          constructor(value) {
+            if (value) super();
+            else super();
+            { var outer = value; }
+            let unbound = value;
+            this.own = [outer, unbound];
+          }
+          @dec accessor x = [outer, unbound];
+        }
+        class Nested {
+          constructor(outer, unbound) {
+            this.own = new (class {
+              constructor(outer, unbound) { this.own = [outer, unbound]; }
+              @dec accessor x = [outer, unbound];
+            })("inner", "inner").x;
+          }
+          @dec accessor x = [outer, unbound];
+        }
+        for (const object of [
+          new Parameter("own", "own"),
+          new Closure({ outer: "own" }),
+          new Body("own"),
+          new Nested("own", "own"),
+        ]) {
+          console.log(object.x[0] === outer, object.x[1], ...object.own);
+        }
+      `);
+      expect(stderr).toBe("");
+      expect(stdout).toBe("true global own own\n".repeat(4));
+      expect(exitCode).toBe(0);
+    });
+
     test.concurrent("an accessor whose key is not an identifier gets a valid storage name", async () => {
       const { stdout, stderr, exitCode } = await runDecorator(`
         function dec(_, _c) {}

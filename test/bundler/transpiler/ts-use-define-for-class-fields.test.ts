@@ -81,6 +81,39 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.concurrent.each([
+    ["useDefineForClassFields: false", { useDefineForClassFields: false }, ""],
+    ["experimentalDecorators", { experimentalDecorators: true }, "@dec"],
+  ])("%s: a field does not read the constructor's variables", async (_, compilerOptions, decorator) => {
+    using dir = tempDir("udfcf-shadowed", {
+      "tsconfig.json": JSON.stringify({ compilerOptions }),
+      "index.ts": `
+        function dec(..._: any[]) {}
+        function value() { return "outer"; }
+        let key = "k";
+        key += "1";
+        class C {
+          ${decorator} field = value();
+          constructor(public value: any) {}
+        }
+        class WithKey {
+          ${decorator} [(() => key)()] = value();
+          constructor(public value: any, key: string) {
+            this[key] = value;
+          }
+        }
+        console.log(JSON.stringify([new C("own"), new WithKey("own", "k2")]));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await run(String(dir));
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual([
+      { field: "outer", value: "own" },
+      { k1: "outer", value: "own", k2: "own" },
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
   test.concurrent("false: synthesizes constructor when none is declared", async () => {
     using dir = tempDir("udfcf-synth", {
       "tsconfig.json": JSON.stringify({ compilerOptions: { useDefineForClassFields: false } }),

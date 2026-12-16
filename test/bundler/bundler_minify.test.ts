@@ -3388,6 +3388,12 @@ describe.concurrent("generated code", () => {
     expect(not - minus).toBeLessThan(isASAN ? 250e6 : 150e6);
   });
 
+  test("a nested condition is not searched for a constant at each level", async () => {
+    const code = repeat(5, () => `if (${repeat(300, () => "a && !(")}b${repeat(300, () => ")")}) f();`);
+    const [plain, restructured] = await Promise.all([timeOfBuild(code), timeOfBuild(code, "--minify-restructure")]);
+    expect(restructured / plain).toBeLessThan(8);
+  });
+
   test("many calls that can end a script take linear time", async () => {
     const calls = repeat(isDebug ? 10_000 : 100_000, () => "{ f() }");
     const [last, other] = await Promise.all([calls, calls + "f()"].map(it => timeOfBuild(it, "--minify-restructure")));

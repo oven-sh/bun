@@ -109,6 +109,12 @@ pub fn simplify_boolean_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) -
         return expr;
     }
     let constant = |expr: Expr| {
+        // These never are, and finding that out walks all of their right side
+        if let ExprData::EBinary(e) = operand_of(expr, OpCode::UnNot).unwrap_or(expr).data
+            && matches!(e.op, OpCode::BinLogicalAnd | OpCode::BinLogicalOr)
+        {
+            return None;
+        }
         to_boolean_with_side_effects(&expr.data, stack_check).and_then(Known::without_side_effects)
     };
 

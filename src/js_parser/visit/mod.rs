@@ -1347,6 +1347,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     .copied();
                                 if let Some(hoisted_ref) = hoisted_ref {
                                     Self::record_assignment(&mut p.symbols, hoisted_ref);
+                                    if !p.will_use_renamer() {
+                                        p.record_declared_symbol(hoisted_ref);
+                                    }
                                 }
 
                                 // Only a renamer can give the "let" and the "var" different names.

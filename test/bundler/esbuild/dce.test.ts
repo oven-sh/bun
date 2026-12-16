@@ -1979,6 +1979,20 @@ describe("bundler", () => {
       dce: true,
     });
   }
+  itBundled("dce/TreeShakingNoBundleKeepsFunctionInTry", {
+    files: {
+      "/entry.js": /* js */ `
+        try { function keep() { return 1 } } catch {}
+        try { function REMOVE() {} } catch {}
+        console.log(keep())
+      `,
+    },
+    outfile: "/out.cjs",
+    dce: true,
+    treeShaking: true,
+    bundling: false,
+    run: { stdout: "1" },
+  });
   itBundled("dce/TreeShakingNoBundleCJS", {
     files: {
       "/entry.js": /* js */ `

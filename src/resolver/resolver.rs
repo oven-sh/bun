@@ -6120,7 +6120,8 @@ impl<'a> Resolver<'a> {
         }
         let file = json.as_property(b"tsconfig")?;
         let file = file.expr.as_utf8_string_literal()?;
-        Some(bun_paths::Path::resolve(&[&package, file]))
+        let file = bun_sys::converted_spelling(file, bun_paths::from_portable);
+        Some(bun_paths::Path::resolve(&[&package, &file]))
     }
 
     /// `opts.tsconfig_override`, which this resolver and its workers read in place of the

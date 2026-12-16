@@ -224,9 +224,9 @@ describe.concurrent("extends", () => {
     });
   });
 
-  test("the tsconfig of a package", async () => {
+  test.each(["./options.json", ".\\options.json", "options.json"])("the tsconfig of a package: %s", async tsconfig => {
     await expectLegacy({
-      "node_modules/config/package.json": JSON.stringify({ name: "config", tsconfig: "./options.json" }),
+      "node_modules/config/package.json": JSON.stringify({ name: "config", tsconfig }),
       "node_modules/config/options.json": config(legacy),
       "node_modules/config/tsconfig.json": config({ experimentalDecorators: false }),
       "tsconfig.json": config(undefined, "config"),

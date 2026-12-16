@@ -3,6 +3,7 @@ mod bool_named_like_variant;
 mod bool_picks_one_of_two;
 mod bool_tags_result;
 mod bools;
+mod closed_sets;
 mod const_param_copies_code;
 mod derived_constant;
 mod duplicate_body;
@@ -85,9 +86,11 @@ pub const LINTS: &[Lint] = &[
     error_never_returned::LINT,
     impossible_state::FIELD_VALID_ONLY_WHEN,
     generic_body_not_generic::LINT,
+    closed_sets::NUMBER_AS_ENUM,
     option_bool_as_enum::LINT,
     impossible_state::OPTIONS_AS_ENUM,
     duplicate_body::REIMPLEMENTED_HELPER,
+    closed_sets::STRINGLY_STATE,
     tested_then_unwrapped::LINT,
 ];
 
@@ -137,6 +140,10 @@ pub(crate) fn passes<'a>(
             config,
             seen: Default::default(),
         }),
+    );
+    add(
+        closed_sets::LINTS,
+        Box::new(closed_sets::ClosedSets::new(config)),
     );
     add(
         &[error_never_returned::LINT],

@@ -808,9 +808,9 @@ fn list_workspace_lints_prints_one_name_on_each_line() {
          derived_field\nduplicate_body\n\
          enum_collapsed_to_bool\nerror_never_returned\n\
          field_valid_only_when\ngeneric_body_not_generic\n\
-         option_bool_as_enum\noptions_as_enum\n\
+         number_as_enum\noption_bool_as_enum\noptions_as_enum\n\
          reimplemented_helper\n\
-         tested_then_unwrapped\nunused_pub\n"
+         stringly_state\ntested_then_unwrapped\nunused_pub\n"
     );
     assert!(out.status.success());
 }

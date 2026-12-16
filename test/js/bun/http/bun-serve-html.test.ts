@@ -2328,6 +2328,96 @@ describe("production headers and import.meta.env", () => {
     expect(out.jsCacheControl).toBeNull();
   });
 
+  const inline = `env = "inline"`;
+  const staging = `${inline}
+    define = { "process.env.NODE_ENV" = '"staging"', "process.env.BUN_ENV" = '"staging"', "process.env.SECRET" = "undefined" }`;
+  test.concurrent.each([
+    ["undefined", "development", "production,production", ""],
+    ["undefined", "development", "production,production", inline],
+    ["undefined", "development", "production,staging", staging],
+    ["false", "development", "production,production", inline],
+    ["false", "development", "production,staging", staging],
+    ["undefined", "production", "production,production", `define = { "process.env.NODE_ENV" = '"development"' }`],
+    ["undefined", "production", "production,production", `define = { 'process.env["NODE_ENV"]' = '"development"' }`],
+    ["{ hmr: false }", "production", "development,development", ""],
+    ["{ hmr: false }", "production", "development,development", inline],
+    ["{ hmr: false }", "production", "staging,staging", staging],
+    ["true", "production", "development,development", ""],
+    ["true", "production", "development,development", inline],
+    ["true", "production", "staging,staging", staging],
+  ])("development: %s under NODE_ENV=%s bundles for %s with %j", async (development, ambient, expected, option) => {
+    using dir = tempDir("html-node-env", {
+      "bunfig.toml": `[serve.static]\n${option}\n`,
+      "index.html": `<!DOCTYPE html><script type="module" src="./app.tsx"></script>`,
+      "app.tsx": `import "conditional";
+        console.log("NODE_ENV", process.env.NODE_ENV, "BUN_ENV", process.env.BUN_ENV, process.env.SECRET, <a />);`,
+      "node_modules/react/jsx-runtime.js": `export const jsx = () => "runtime:jsx";`,
+      "node_modules/react/jsx-dev-runtime.js": `export const jsxDEV = () => "runtime:jsxDEV";`,
+      "node_modules/conditional/package.json": `{ "exports": { "development": "./development.js", "default": "./default.js" } }`,
+      "node_modules/conditional/development.js": `console.log("condition:development");`,
+      "node_modules/conditional/default.js": `console.log("condition:default");`,
+      "serve.ts": /*js*/ `
+        import index from "./index.html";
+        using server = Bun.serve({ port: 0, development: ${development}, routes: { "/": index } });
+        const html = await (await fetch(server.url)).text();
+        const js = await (await fetch(new URL(html.match(/src="([^"]+\\.js)"/)[1], server.url))).text();
+        console.log(js.match(/"NODE_ENV",\\s*"(\\w+)",\\s*"BUN_ENV",\\s*"(\\w+)"/).slice(1).join());
+        console.log(js.match(/"condition:(\\w+)"/)[1], js.match(/"runtime:(\\w+)"/)[1]);
+        console.log(js.includes("the-secret"));
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "serve.ts"],
+      env: { ...bunEnv, NODE_ENV: ambient, BUN_ENV: ambient, SECRET: "the-secret" },
+      cwd: String(dir),
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout.trim().split(/\r?\n/)).toEqual([
+      expected,
+      expected.startsWith("production") ? "default jsx" : "development jsxDEV",
+      String(option === inline),
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent.each(
+    ["undefined", "{ hmr: false }", "true"].flatMap(development => [
+      [development, "development", [], "inlined:development"],
+      [development, "production", [], "inlined:production"],
+      [development, undefined, [], "inlined:development"],
+      [development, "production", ["--no-env-file"], ""],
+      [development, "production", ["--env-file=.env.development"], "inlined:development"],
+    ]),
+  )(
+    "development: %s under NODE_ENV=%s %j has the .env files of the server",
+    async (development, ambient, flags, expected) => {
+      using dir = tempDir("html-env-files", {
+        "bunfig.toml": `[serve.static]\nenv = "ONLY_IN_*"\n`,
+        ".env.development": "ONLY_IN_DEVELOPMENT=inlined:development\n",
+        ".env.production": "ONLY_IN_PRODUCTION=inlined:production\n",
+        "index.html": `<!DOCTYPE html><script type="module" src="./app.ts"></script>`,
+        "app.ts": `console.log(process.env.ONLY_IN_DEVELOPMENT, process.env.ONLY_IN_PRODUCTION);`,
+        "serve.ts": /*js*/ `
+        import index from "./index.html";
+        using server = Bun.serve({ port: 0, development: ${development}, routes: { "/": index } });
+        const html = await (await fetch(server.url)).text();
+        const js = await (await fetch(new URL(html.match(/src="([^"]+\\.js)"/)[1], server.url))).text();
+        console.log((js.match(/inlined:\\w+/g) ?? []).join());
+      `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...flags, "serve.ts"],
+        env: { ...bunEnv, NODE_ENV: ambient, BUN_ENV: undefined },
+        cwd: String(dir),
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout.trim()).toBe(expected);
+      expect(exitCode).toBe(0);
+    },
+  );
+
   test("distinct source maps get distinct ETags", async () => {
     const serveTs = /*js*/ `
       import index from "./index.html";

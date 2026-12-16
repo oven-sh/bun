@@ -75,7 +75,7 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     }
 
     if ctx.debug.hot_reload != HotReload::None {
-        bun_core::err_generic!("Instead of using --watch, use 'bun run'");
+        bun_core::err_generic!("Instead of using --watch, use 'bun --hot run'");
         Global::crash();
     }
 

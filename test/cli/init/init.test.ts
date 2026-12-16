@@ -497,6 +497,49 @@ afterAll(() => {
     30_000,
   );
 
+  test.each(["--react", "--react=tailwind", "--react=shadcn"])(
+    "bun init %s writes a server that is in development under --hot and --watch, unless NODE_ENV is production",
+    async flag => {
+      await using temp = tempDir("bun-init-server-mode", {});
+      const run = async (NODE_ENV: string | undefined, ...args: string[]) => {
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), ...args],
+          cwd: temp,
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...initEnv, PORT: "0", NODE_ENV },
+          // --watch starts a process that crashed again.
+          timeout: 25_000,
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { NODE_ENV, args, stdout: stdout.replace(/🚀.*\n/, "").trim(), stderr, exitCode };
+      };
+      expect(await run(undefined, "init", flag)).toMatchObject({ exitCode: 0 });
+      expect(JSON.parse(fs.readFileSync(path.join(String(temp), "package.json"), "utf8")).scripts).toMatchObject({
+        dev: "bun --hot src/index.ts",
+        start: "NODE_ENV=production bun src/index.ts",
+      });
+      fs.appendFileSync(path.join(String(temp), "src/index.ts"), "export { server };\n");
+      const build = ["build", "--target=bun", "--production", "--external=*.html", "--outfile=src/built.js"];
+      expect(await run(undefined, ...build, "src/index.ts")).toMatchObject({ exitCode: 0 });
+      // --hot and --watch keep the process after an error.
+      const mode = `console.log(await import(process.argv[2]).then(it => it.server.development, String));`;
+      fs.writeFileSync(path.join(String(temp), "mode.ts"), mode + "process.exit(0);");
+
+      const rows = [
+        [undefined, ["--hot", "mode.ts", "./src/index.ts"], "true"],
+        [undefined, ["--watch", "mode.ts", "./src/index.ts"], "true"],
+        [undefined, ["mode.ts", "./src/index.ts"], "false"],
+        ["development", ["mode.ts", "./src/index.ts"], "false"],
+        ["production", ["--hot", "mode.ts", "./src/index.ts"], "false"],
+        [undefined, ["--watch", "mode.ts", "./src/built.js"], "false"],
+      ] as const;
+      expect(await Promise.all(rows.map(([NODE_ENV, args]) => run(NODE_ENV, ...args)))).toMatchObject(
+        rows.map(([NODE_ENV, args, stdout]) => ({ NODE_ENV, args, stdout, exitCode: 0 })),
+      );
+    },
+    30_000,
+  );
+
   // Every template declares `typescript: "^7"`, so the `bun install` that
   // `bun init` runs installs TypeScript 7. Typecheck and build with that
   // exact install. https://github.com/oven-sh/bun/issues/33050

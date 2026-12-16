@@ -73,7 +73,7 @@ cargo mordant --workspace --keep-going --deny-stale-baseline
 
 ## Lints
 
-There are 62, in families. Each family is a lint group, so `#![allow(mordant_naming)]` silences every naming lint. `cargo mordant --list` describes each in a line, and [`ui/`](ui) has examples.
+There are 64, in families. Each family is a lint group, so `#![allow(mordant_naming)]` silences every naming lint. `cargo mordant --list` describes each in a line, and [`ui/`](ui) has examples.
 
 | Family         | Group                 | Lints |
 | -------------- | --------------------- | ----- |
@@ -86,6 +86,7 @@ There are 62, in families. Each family is a lint group, so `#![allow(mordant_nam
 | Keys and locks | `mordant_keys_locks`  | `key_not_identity` `insert_then_unwrap` `lock_order` `lock_taken_twice` |
 | Comments       | `mordant_comments`    | `stale_safety_comment` `stale_panic_message` |
 | Unsafe         | `mordant_unsafe`      | `safe_fn_returns_shared_mut` `unsafe_send_covers_more_than_pointers` `freed_while_borrowed` |
+| Size           | `mordant_size`        | `compressible_embed` `wide_table` |
 | Unused         | `mordant_unused`      | `unused_pub` |
 | Custom         | `mordant_custom`      | `forbidden_reach` |
 

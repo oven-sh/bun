@@ -1199,6 +1199,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.mangle_class(class);
             }
 
+            // It would import helpers that nothing calls
+            if self.in_deleted_export {
+                lowering = None;
+            }
             if let Some(lowering) = &mut lowering {
                 lowering.lower_class(self, class);
             }

@@ -10,7 +10,7 @@
 
 pub use crate::tsconfig_json::options::jsx;
 pub(crate) use bun_ast::Target;
-pub use bun_options_types::bundle_enums::{Format, ModuleType};
+pub use bun_options_types::bundle_enums::ModuleType;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Packages {
@@ -216,7 +216,6 @@ pub struct Framework {
 /// for everything resolution reads.
 pub struct BundleOptions {
     pub target: Target,
-    pub output_format: Format,
     pub packages: Packages,
     pub jsx: jsx::Pragma,
     pub extension_order: ExtensionOrder,

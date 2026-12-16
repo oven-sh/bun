@@ -551,6 +551,202 @@ describe("bunshell", () => {
     expect(await $`cat < ${await new Response(stream).blob()}`.text()).toBe("hello from a stream\n");
   });
 
+  describe.each([
+    ["cat", "cat"],
+    ["an external command", `${BUN} -e "process.stdin.pipe(process.stdout)"`],
+  ])("redirect stdin of %s from a Response", (_, command) => {
+    const cat = { raw: command };
+    const thrown = (promise: Promise<unknown>) =>
+      promise.then(
+        () => undefined,
+        e => e,
+      );
+
+    test("whose body has not arrived", async () => {
+      const gate = Promise.withResolvers<void>();
+      await using server = Bun.serve({
+        port: 0,
+        fetch: () =>
+          new Response(async function* () {
+            yield "first ";
+            await gate.promise;
+            yield "second";
+          }),
+      });
+      const response = await fetch(server.url);
+      const output = $`${cat} < ${response} | cat`.env(bunEnv).text();
+      gate.resolve();
+      expect(await output).toBe("first second");
+      expect(response.bodyUsed).toBe(true);
+    });
+
+    test("larger than a pipe's buffer", async () => {
+      const body = Buffer.alloc(3 * 1024 * 1024, "0123456789abcdef");
+      await using server = Bun.serve({ port: 0, fetch: () => new Response(body) });
+      const { stdout } = await $`${cat} < ${await fetch(server.url)}`.env(bunEnv).quiet();
+      expect(stdout.equals(body)).toBe(true);
+    });
+
+    test("over a stream, only if the command runs", async () => {
+      const response = new Response(
+        new ReadableStream({
+          async pull(controller) {
+            controller.enqueue("from a ");
+            await Bun.sleep(1);
+            controller.enqueue("stream\n");
+            controller.close();
+          },
+        }),
+      );
+      expect(await $`echo start; false && ${cat} < ${response}; echo end`.env(bunEnv).nothrow().text()).toBe(
+        "start\nend\n",
+      );
+      expect(response.bodyUsed).toBe(false);
+      expect(await $`${cat} < ${response}`.env(bunEnv).text()).toBe("from a stream\n");
+    });
+
+    test("over a file", async () => {
+      using dir = tempDir("shell-response-file", { "body.txt": "from a file\n" });
+      const path = join(String(dir), "body.txt");
+      expect(await $`${cat} < ${new Response(Bun.file(path))}`.env(bunEnv).text()).toBe("from a file\n");
+    });
+
+    test("whose body failed before", async () => {
+      await using server = Bun.serve({
+        port: 0,
+        fetch: () => new Response(new ReadableStream({ pull: () => new Promise(() => {}) })),
+      });
+      const controller = new AbortController();
+      const response = await fetch(server.url, { signal: controller.signal });
+      controller.abort(new RangeError("the body failed"));
+      expect(await thrown($`${cat} < ${response}`.env(bunEnv).quiet())).toBe(controller.signal.reason);
+    });
+
+    test("whose body fails halfway", async () => {
+      const reason = new RangeError("the body failed");
+      const response = new Response(
+        new ReadableStream({
+          async pull(controller) {
+            controller.enqueue("partial");
+            await Bun.sleep(1);
+            controller.error(reason);
+          },
+        }),
+      );
+      expect(await thrown($`${cat} < ${response}`.env(bunEnv).quiet())).toBe(reason);
+    });
+
+    test("whose body was used", async () => {
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue("once");
+          controller.close();
+        },
+      });
+      for (const response of [new Response("once"), new Response(stream)]) {
+        expect(await $`${cat} < ${response}`.env(bunEnv).text()).toBe("once");
+        const error = await thrown($`${cat} < ${response}`.env(bunEnv).quiet());
+        expect(error).toMatchObject({ code: "ERR_BODY_ALREADY_USED" });
+      }
+    });
+
+    test("that another command of the pipeline fails without", async () => {
+      const cancelled = Promise.withResolvers<void>();
+      const endless = new Response(
+        new ReadableStream({ pull: () => new Promise(() => {}), cancel: () => cancelled.resolve() }),
+      );
+      const used = new Response("used");
+      await used.text();
+      const error = await thrown($`${cat} < ${endless} | ${cat} < ${used}`.env(bunEnv).quiet());
+      expect(error).toMatchObject({ code: "ERR_BODY_ALREADY_USED" });
+      await cancelled.promise;
+    });
+  });
+
+  // Elsewhere the rows above run the system's `cat`.
+  test("redirect stdin of the builtin cat from a Response", async () => {
+    using dir = tempDir("shell-builtin-cat-response", { "body.txt": "from a file\n" });
+    const script = /* js */ `
+      import { $ } from "bun";
+      const stream = fail =>
+        new Response(
+          new ReadableStream({
+            async pull(controller) {
+              controller.enqueue("from a ");
+              await Bun.sleep(1);
+              if (fail) return controller.error(new RangeError("the body failed"));
+              controller.enqueue("stream");
+              controller.close();
+            },
+          }),
+        );
+      const large = new Response(async function* () {
+        for (let i = 0; i < 32; i++) yield Buffer.alloc(64 * 1024, "x");
+      });
+      const { promise: cancelled, resolve: cancel } = Promise.withResolvers();
+      const endless = new Response(new ReadableStream({ pull: () => new Promise(() => {}), cancel }));
+      const used = new Response("used");
+      await used.text();
+      const error = promise => promise.then(() => "no error", e => e.message);
+      const results = [
+        await $\`cat < \${stream(false)}\`.text(),
+        await $\`cat < \${new Response(Bun.file("body.txt"))}\`.text(),
+        (await $\`cat < \${large}\`.quiet()).stdout.length,
+        await error($\`cat < \${stream(true)}\`.quiet()),
+        await error($\`cat < \${endless} | cat < \${used}\`.quiet()),
+      ];
+      const missing = Bun.file("missing.txt");
+      for (const body of [() => missing, () => missing.slice(1, 3), () => missing.stream()]) {
+        const { stdout, stderr, exitCode } = await $\`cat < \${new Response(body())}; echo next\`.nothrow().quiet();
+        results.push([stdout.toString(), stderr.toString(), exitCode]);
+        results.push((await $\`cat < \${new Response(body())}\`.nothrow().quiet()).exitCode);
+      }
+      await cancelled;
+      console.log(JSON.stringify(results));
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: { ...bunEnv, BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS: "1" },
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual([
+      "from a stream",
+      "from a file\n",
+      32 * 64 * 1024,
+      "the body failed",
+      "Body already used",
+      ["next\n", "bun: No such file or directory: missing.txt", 0],
+      1,
+      ["next\n", "bun: No such file or directory: missing.txt", 0],
+      1,
+      ["next\n", "bun: No such file or directory: missing.txt", 0],
+      1,
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["does not read stdin", "echo true"],
+    ["stops reading early", `${BUN} -e "process.stdin.once('data', d => (console.log(d.length > 0), process.exit()))"`],
+  ])("a Response redirected to a command that %s is cancelled", async (_, command) => {
+    const cancelled = Promise.withResolvers<void>();
+    const response = new Response(
+      new ReadableStream({
+        async pull(controller) {
+          await Bun.sleep(1);
+          controller.enqueue(Buffer.alloc(64 * 1024, "x"));
+        },
+        cancel: () => cancelled.resolve(),
+      }),
+    );
+    expect(await $`${{ raw: command }} < ${response}`.env(bunEnv).text()).toBe("true\n");
+    await cancelled.promise;
+  });
+
   // TODO This sometimes fails
   test("redirect stderr", async () => {
     const buffer = Buffer.alloc(128, 0);

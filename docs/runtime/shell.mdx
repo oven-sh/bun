@@ -176,7 +176,7 @@ You can redirect from these JavaScript objects:
 
 - `Buffer`, `Uint8Array`, `Uint16Array`, `Uint32Array`, `Int8Array`, `Int16Array`, `Int32Array`, `Float32Array`, `Float64Array`, `ArrayBuffer`, `SharedArrayBuffer` (reads from the underlying buffer)
 - `Bun.file(path)`, `Bun.file(fd)` (reads from the file)
-- `Response` (reads from the body)
+- `Response` (streams the body as it arrives. If the body fails, the command throws its error)
 
 ### Example: Redirect stdin -> file
 

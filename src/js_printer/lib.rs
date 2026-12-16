@@ -2642,7 +2642,7 @@ pub(crate) mod __gated_printer {
         }
 
         pub(crate) fn print_class(&mut self, class: &G::Class) {
-            let name_to_keep = if self.keeps_names() {
+            let mut name_to_keep = if self.keeps_names() {
                 self.class_name_to_keep(class)
             } else {
                 None
@@ -2661,11 +2661,12 @@ pub(crate) mod __gated_printer {
             self.print_newline();
             self.indent();
 
-            if let Some(name) = name_to_keep {
-                self.print_class_name_block(class, name);
-            }
-
             for item in slice_of(class.properties).iter() {
+                if let Some(name) =
+                    name_to_keep.take_if(|_| keep_names::is_static_initializer(item))
+                {
+                    self.print_class_name_block(class, name);
+                }
                 self.print_semicolon_if_needed();
                 self.print_indent();
 
@@ -2685,6 +2686,10 @@ pub(crate) mod __gated_printer {
                 } else {
                     self.print_newline();
                 }
+            }
+
+            if let Some(name) = name_to_keep {
+                self.print_class_name_block(class, name);
             }
 
             self.needs_semicolon = false;

@@ -600,6 +600,24 @@ describe("bundler", () => {
       });
     }
   }
+  itBundled("minify/KeepNamesLeavesTheFirstParametersOfAClass", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as other from "./other.js";
+        class A {}
+        class B { constructor(b) {} field }
+        class C { constructor(c) {} static method() {} field }
+        class D { constructor(d) {} field; static seen = this.name }
+        for (const it of [A, B, C, D]) console.log(it.name, /\\((.*?)\\)/.exec(it)?.[1]);
+        console.log(D.seen, Object.keys(other).length);
+      `,
+      "/other.js": `export class A {} export class B {} export class C {} export class D {}`,
+    },
+    keepNames: true,
+    minifyWhitespace: true,
+    target: "bun",
+    run: { stdout: "A undefined\nB b\nC c\nD d\nD 4" },
+  });
   itBundled("minify/KeepNamesNoBundle", {
     files: { "/entry.js": keptNames },
     bundling: false,

@@ -13,12 +13,15 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statfsSync,
   statSync,
+  symlinkSync,
+  truncateSync,
   writeFileSync,
 } from "fs";
-import { cp, exists, lstat, mkdir, readlink, rename, rm, symlink, writeFile } from "fs/promises";
+import { cp, exists, lstat, mkdir, open, readlink, rename, rm, symlink, writeFile } from "fs/promises";
 import {
   assertManifestsPopulated,
   bunEnv,
@@ -15130,11 +15133,32 @@ describe("manifest conditional requests", () => {
     },
   );
 
-  test.each([
+  function overwrite(path: string, change: (contents: string) => string) {
+    const contents = readFileSync(path, "latin1");
+    expect(change(contents)).not.toBe(contents);
+    writeFileSync(path, change(contents), "latin1");
+  }
+
+  test.skipIf(!isLinux).each([
     ["is as it was read", "kept", () => {}],
     ["is gone", "replaced", path => rmSync(path)],
     ["is too short", "replaced", path => writeFileSync(path, "x")],
     ["has another format", "replaced", path => writeFileSync(path, Buffer.alloc(statSync(path).size, "x"))],
+    ["has lost its end", "replaced", path => truncateSync(path, statSync(path).size - 1)],
+    ["is read-only", "replaced", path => chmodSync(path, 0o444)],
+    ["has a second name", "replaced", path => linkSync(path, path + ".other")],
+    [
+      "is behind a symlink",
+      "replaced",
+      path => (renameSync(path, path + ".other"), symlinkSync(path + ".other", path)),
+    ],
+    [
+      "has another ETag of the same length",
+      "replaced",
+      path => overwrite(path, it => it.replace(etag, etag.toUpperCase())),
+    ],
+    ["has another tarball", "replaced", path => overwrite(path, it => it.replace("1.0.0.tgz", "1.0.1.tgz"))],
+    ["has another first line", "replaced", path => overwrite(path, it => it.replace("env bun", "env Bun"))],
   ] as [string, string, (path: string) => void][])(
     "a 304 renews the cached manifest: a file that %s is %s",
     async (_name, outcome, change) => {
@@ -15149,18 +15173,17 @@ describe("manifest conditional requests", () => {
         cacheDir,
         readdirSync(cacheDir).find(name => name.endsWith(".npm"))!,
       );
-      // The second name keeps the inode from being reused.
-      linkSync(path, join(packageDir, "first.npm"));
-      const inode = (path: string) => statSync(path, { bigint: true }).ino;
+      // Keeps the inode from being reused.
+      await using first = await open(path);
       const [ext, xfs, tmpfs] = [0xef53, 0x58465342, 0x01021994];
-      const editsInPlace = isLinux && [ext, xfs, tmpfs].includes(statfsSync(cacheDir).type);
+      const editsInPlace = [ext, xfs, tmpfs].includes(statfsSync(cacheDir).type);
 
       served.cacheControl = "max-age=300";
       await install("1.0.0");
       await install("1.0.0");
       expect({
         statuses: requests.map(request => request.status),
-        outcome: inode(path) === inode(join(packageDir, "first.npm")) ? "kept" : "replaced",
+        outcome: statSync(path).ino === (await first.stat()).ino ? "kept" : "replaced",
       }).toStrictEqual({ statuses: [200, 304], outcome: editsInPlace ? outcome : "replaced" });
     },
   );

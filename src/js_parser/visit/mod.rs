@@ -83,6 +83,30 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         )
     }
 
+    fn store_in_hoisted_variable(&mut self, name: LocRef, hoisted_ref: Ref) -> Option<Stmt> {
+        self.record_usage(name.ref_);
+        self.record_scope_use(hoisted_ref);
+        let value = Expr::init_identifier(name.ref_, name.loc);
+        let binding = self.b(B::Identifier { r#ref: hoisted_ref }, name.loc);
+        let mut decls: ListManaged<'a, G::Decl> = ListManaged::new_in(self.arena);
+        decls.push(G::Decl {
+            binding,
+            value: Some(value),
+        });
+        let relocated = self.maybe_relocate_vars_to_top_level(&decls, RelocateVarsMode::Normal);
+        if relocated.ok {
+            return relocated.stmt;
+        }
+        Some(self.s(
+            S::Local {
+                kind: LocalKind::KVar,
+                decls: G::DeclList::from_bump_vec(decls),
+                ..Default::default()
+            },
+            name.loc,
+        ))
+    }
+
     pub(crate) fn visit_stmts_and_prepend_temp_refs(
         &mut self,
         stmts: &mut ListManaged<'a, Stmt>,
@@ -1554,6 +1578,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 ListManaged::with_capacity_in(stmts.len(), p.arena);
 
             let prev_nearest_stmt_list = p.nearest_stmt_list.replace(ListManaged::new_in(p.arena));
+            let mut places_of_functions: Vec<(usize, LocRef)> = Vec::new();
 
             let mut preprocessed_enum_i: usize = 0;
 
@@ -1596,6 +1621,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         break 'list_getter &mut visited;
                                     }
                                     hoisted_start = Some(visited.len());
+                                    places_of_functions
+                                        .extend(data.func.name.map(|name| (visited.len(), name)));
                                 } else if p
                                     .fn_or_arrow_data_visit
                                     .is_generator_or_async_fn_with_arguments
@@ -1655,29 +1682,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             .set(name.ref_);
                     } else {
                         p.hoisted_functions_in_switch.push((name.ref_, hoisted_ref));
-                        p.record_usage(name.ref_);
-                        p.record_scope_use(hoisted_ref);
-                        let value = Expr::init_identifier(name.ref_, name.loc);
-                        let binding = p.b(B::Identifier { r#ref: hoisted_ref }, name.loc);
-                        let mut decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
-                        decls.push(G::Decl {
-                            binding,
-                            value: Some(value),
-                        });
-                        let relocated =
-                            p.maybe_relocate_vars_to_top_level(&decls, RelocateVarsMode::Normal);
-                        if relocated.ok {
-                            visited.extend(relocated.stmt);
-                        } else {
-                            visited.push(p.s(
-                                S::Local {
-                                    kind: LocalKind::KVar,
-                                    decls: G::DeclList::from_bump_vec(decls),
-                                    ..Default::default()
-                                },
-                                name.loc,
-                            ));
-                        }
+                        visited.extend(p.store_in_hoisted_variable(name, hoisted_ref));
                     }
                 }
                 // Outlined functions can use variables from this scope, so they can't go at the end of the module.
@@ -1694,6 +1699,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             // Transform block-level function declarations into variable declarations
             if before.len() > 0 {
+                for &(place, name) in places_of_functions.iter().rev() {
+                    let is_assigned =
+                        p.symbols[name.ref_.inner_index() as usize].has_been_assigned_to();
+                    if !is_assigned || p.current_scope.contains_direct_eval {
+                        continue;
+                    }
+                    if let Some(&hoisted_ref) =
+                        p.hoisted_ref_for_sloppy_mode_block_fn.get(&name.ref_)
+                        && let Some(stored) = p.store_in_hoisted_variable(name, hoisted_ref)
+                    {
+                        visited.insert(place, stored);
+                    }
+                }
                 let mut let_decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
                 let mut var_decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
                 let mut non_fn_stmts: ListManaged<'a, Stmt> = ListManaged::new_in(p.arena);
@@ -1737,6 +1755,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     .hoisted_ref_for_sloppy_mode_block_fn
                                     .get(&name_ref)
                                     .copied();
+                                let is_assigned = p.symbols[name_ref.inner_index() as usize]
+                                    .has_been_assigned_to();
                                 // The variable in the block is renamed, and the function would take its new name.
                                 let is_used = p.symbols[name_ref.inner_index() as usize]
                                     .use_count_estimate
@@ -1787,7 +1807,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                             value: Some(value),
                                         });
                                     }
-                                } else if let Some(hoisted_ref) = hoisted_ref {
+                                } else if let Some(hoisted_ref) = hoisted_ref
+                                    && !is_assigned
+                                {
                                     p.record_usage(name_ref);
                                     p.record_scope_use(hoisted_ref);
                                     let value = p.new_expr(

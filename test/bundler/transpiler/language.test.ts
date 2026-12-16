@@ -250,6 +250,12 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     code: `let async; (async () => { for await (async of [7]); console.log(async); })();`,
     output: "7",
   },
+  "an assignment to import.meta.hot": {
+    file: "entry.mjs",
+    code: `import.meta.hot = console.log(1); [import.meta.hot] = [];`,
+    output: "1",
+    runs: ["run", "--format=cjs"],
+  },
   "keys that are BigInts": {
     code: `class A { 1n = "a"; static 2n = "b"; 3n() { return "c"; } } console.log(new A()[1], A[2], new A()[3]());`,
     output: "a b c",

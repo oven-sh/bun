@@ -203,7 +203,7 @@ Plugins can override or extend the behavior described in this table. See [loader
 
 <Badge>Required</Badge>
 
-An array of paths corresponding to the entrypoints of your application. Bun generates one bundle per entrypoint. A path with a `*`, like `./src/**/*.ts`, stands for the files it matches, unless an `onResolve` plugin resolves it. Only `*` and `**` are wildcards, so `[id]` is a name. With `--aot`, Bun reads a pattern as a full glob instead, so `{a,b}` and `[id]` are wildcards too. An AOT build does not pass patterns to `onResolve`.
+An array of paths corresponding to the entrypoints of your application. Bun generates one bundle per entrypoint. A path with a `*`, like `./src/**/*.ts`, stands for the files it matches, unless an `onResolve` plugin resolves it. Only `*` and `**` are wildcards, so `[id]` is a name. From the first `*` on, Bun does not follow symlinks to directories. With `--aot`, Bun reads a pattern as a full glob instead, so `{a,b}` and `[id]` are wildcards too, and it follows symlinks. An AOT build does not pass patterns to `onResolve`.
 
 <Tabs>
   <Tab title="JavaScript">

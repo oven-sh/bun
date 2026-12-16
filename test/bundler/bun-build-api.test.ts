@@ -1,6 +1,6 @@
 import assert from "assert";
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
 import {
   bunEnv,
   bunExe,
@@ -9,6 +9,7 @@ import {
   isASAN,
   isDebug,
   isLinux,
+  isRoot,
   isWindows,
   MAX_PATH_BYTES,
   substDrive,
@@ -172,6 +173,61 @@ describe("Bun.build", () => {
     using dir = tempDir("bun-build-api-glob", { [file]: `console.log("found")`, "i/a.ts": "", "i/d.ts": "" });
     const { outputs } = await Bun.build({ entrypoints: [join(String(dir), pattern)] });
     expect(await Promise.all(outputs.map(output => output.text()))).toEqual([expect.stringContaining(`"found"`)]);
+  });
+
+  async function loggedByMatches(dir: string, pattern: string) {
+    const { outputs } = await Bun.build({ entrypoints: [join(dir, pattern)], root: dir });
+    return Promise.all(outputs.map(async it => (await it.text()).match(/"(\w+)"/)![1]));
+  }
+
+  test.concurrent.each([
+    ["packages/**/index.ts", ["a", "nested"]],
+    ["packages/**/*.ts", ["a", "nested"]],
+    ["packages/**", ["a", "nested"]],
+    ["packages/*/index.ts", ["a"]],
+    ["packages/**/.hidden/*.ts", ["hidden"]],
+    ["packages/linked/**/*.ts", ["linked"]],
+  ])("the wildcards of the entry point %s do not follow a link to a directory", async (pattern, want) => {
+    using dir = tempDir("bun-build-api-glob-links", {
+      "packages/a/index.ts": `console.log("a")`,
+      "packages/a/nested/index.ts": `console.log("nested")`,
+      "packages/a/.hidden/index.ts": `console.log("hidden")`,
+      "packages/a/node_modules": {},
+      "store/dependency/index.ts": `console.log("dependency")`,
+      "store/linked/index.ts": `console.log("linked")`,
+    });
+    const at = (path: string) => join(String(dir), path);
+    symlinkSync(at("store/dependency"), at("packages/a/node_modules/dependency.ts"), "junction");
+    symlinkSync(at("store/linked"), at("packages/linked"), "junction");
+    expect(await loggedByMatches(String(dir), pattern)).toEqual(want);
+  });
+
+  // A symlink to a file needs a privilege on Windows.
+  test.skipIf(isWindows)("an entry point with ** matches a link to a file", async () => {
+    using dir = tempDir("bun-build-api-glob-file-link", { "src/a": {}, "file.ts": `console.log("file")` });
+    symlinkSync("../../file.ts", join(String(dir), "src/a/link.ts"));
+    symlinkSync("../../missing.ts", join(String(dir), "src/a/broken.ts"));
+    expect(await loggedByMatches(String(dir), "src/**/*.ts")).toEqual(["file"]);
+  });
+
+  test.skipIf(unsupported)("an entry point with ** follows a link to a directory with compile.aot", async () => {
+    using dir = tempDir("bun-build-api-glob-aot", { "src/a.js": "", "linked/b.js": `import "./missing.js";` });
+    symlinkSync(join(String(dir), "linked"), join(String(dir), "src/link"), "junction");
+    const { logs } = await buildNoThrow({
+      entrypoints: [join(String(dir), "src/**/*.js")],
+      compile: { aot: true, outfile: join(String(dir), "out") },
+    });
+    expect(logs.map(it => it.message)).toEqual([expect.stringContaining("./missing.js")]);
+  });
+
+  test.skipIf(isWindows || isRoot)("an entry point with ** skips a directory that it may not read", async () => {
+    using dir = tempDir("bun-build-api-glob-unreadable", { "api/main.ts": `console.log("api")`, "data/main.ts": "" });
+    chmodSync(join(String(dir), "data"), 0);
+    try {
+      expect(await loggedByMatches(String(dir), "**/main.ts")).toEqual(["api"]);
+    } finally {
+      chmodSync(join(String(dir), "data"), 0o755);
+    }
   });
 
   test.concurrent.each([

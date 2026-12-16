@@ -1901,6 +1901,22 @@ describe("bundler", () => {
     run: { file: "/out/both.js", stdout: "fetch" },
   });
 
+  itBundled("splitting/EvaluationOrderOfWrappedImporterOfDisabledModule", {
+    files: {
+      "/first.js": `import { send } from "./wrapped.js"; import "./polyfill.js"; import "./app.js"; send()`,
+      "/second.js": `import "./polyfill.js"; import "./app.js"; require("./wrapped.js").send()`,
+      "/other.js": `import "./polyfill.js"`,
+      "/wrapped.js": `import { request } from "./node.js"; export const send = () => request`,
+      "/polyfill.js": `globalThis.registry = "ready"`,
+      "/app.js": `console.log(registry)`,
+      "/node.js": `export let request`,
+      "/package.json": `{ "browser": { "./node.js": false } }`,
+    },
+    entryPoints: ["/first.js", "/second.js", "/other.js"],
+    splitting: true,
+    run: { file: "/out/first.js", stdout: "ready" },
+  });
+
   itBundled("splitting/EvaluationOrderOfEntryPointInSharedChunk", {
     files: {
       "/index.js": `export { x } from "./core.js"`,

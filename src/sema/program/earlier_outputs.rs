@@ -22,6 +22,7 @@ pub struct BuildFiles {
     pub inputs: Vec<Vec<u8>>,
     /// The names of the packages that have the entry points.
     pub packages: Vec<Vec<u8>>,
+    pub publishes_types: bool,
 }
 
 /// The last line of a TypeScript file that a build writes, if it declares globals. `source` is relative to the
@@ -71,10 +72,10 @@ impl Files<'_> {
         let inputs: FxHashSet<FileId> = inputs.collect();
         let of_project = declaring.iter().copied().filter(|&file| {
             let module = self.module(file);
-            !module.is_lib && !self.is_in_node_modules(module.file_name())
+            !module.is_lib() && !self.is_in_node_modules(module.file_name())
         });
         let (scripts, typed): (Vec<FileId>, Vec<FileId>) =
-            of_project.partition(|&it| self.module(it).facts.is_js);
+            of_project.partition(|&it| self.module(it).facts.kind.is_js());
         let source_of = |file: FileId| {
             (!inputs.contains(&file)).then(|| self.source_in_this_project(host, file, declaring))?
         };
@@ -141,7 +142,7 @@ impl Files<'_> {
     /// The project can be in `node_modules` itself.
     pub(crate) fn is_in_node_modules(&self, path: &[u8]) -> bool {
         let cwd = &self.options.current_directory;
-        let below_cwd = match contains_path(cwd, path, self.is_case_sensitive) {
+        let below_cwd = match contains_path(cwd, path, self.case_sensitivity) {
             true => path.get(cwd.len()..).unwrap_or(path),
             false => path,
         };
@@ -150,7 +151,7 @@ impl Files<'_> {
 
     fn is_among_outputs(&self, path: &[u8]) -> bool {
         (self.options.build_files.output_directories.iter())
-            .any(|directory| contains_path(directory, path, self.is_case_sensitive))
+            .any(|directory| contains_path(directory, path, self.case_sensitivity))
     }
 
     fn last_line(&self, file: FileId) -> &[u8] {

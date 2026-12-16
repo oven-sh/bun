@@ -1,7 +1,7 @@
 //! Plugin metadata on this side, and a plugin's rules as a config sets them up.
 
 use super::scopes::ConfiguredGlobals;
-use crate::language::{Global, LanguageOptions, SourceType};
+use crate::language::{Global, LanguageOptions, SourceType, Tool};
 use crate::linter::globals::config_globals_in_order;
 use crate::linter::{write_json, write_json_with};
 use crate::options::Json;
@@ -209,9 +209,9 @@ impl FileSettings {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let string = |text: &[u8]| Json::String(text.to_vec());
         // oxlint only puts the entries of `globals` itself there.
-        let config_globals = match language.is_oxlint {
-            true => &language.own_globals,
-            false => &language.globals,
+        let config_globals = match language.tool() {
+            Tool::Oxlint => &language.own_globals,
+            Tool::Eslint => &language.globals,
         };
         let globals = config_globals.iter().map(|(name, setting)| {
             let setting: &[u8] = match setting {
@@ -241,7 +241,7 @@ impl FileSettings {
                 },
             ),
         ];
-        if language.is_oxlint {
+        if language.is_oxlint() {
             let envs = language.envs.iter();
             let envs = envs.map(|it| (it.to_vec(), Json::Bool(true)));
             language_options.push((b"env".to_vec(), Json::Object(envs.collect())));
@@ -264,9 +264,11 @@ impl FileSettings {
                 Global::Off => b"off",
             }
         };
-        let globals = match language.is_oxlint {
-            true => ConfiguredGlobals::new(language.oxlint_plugin_globals(), std::iter::empty()),
-            false => {
+        let globals = match language.tool() {
+            Tool::Oxlint => {
+                ConfiguredGlobals::new(language.oxlint_plugin_globals(), std::iter::empty())
+            }
+            Tool::Eslint => {
                 let globals = config_globals_in_order(language)
                     .into_iter()
                     .map(|(name, setting)| (name.into_owned().into(), setting));
@@ -281,7 +283,7 @@ impl FileSettings {
             (b"settings".to_vec(), settings),
             (b"languageOptions".to_vec(), language_options),
             (b"globals".to_vec(), Json::Object(all_globals)),
-            (b"freezes".to_vec(), Json::Bool(language.is_oxlint)),
+            (b"freezes".to_vec(), Json::Bool(language.is_oxlint())),
             (
                 b"isLegacy".to_vec(),
                 Json::Bool(language.eslint_8.is_some()),

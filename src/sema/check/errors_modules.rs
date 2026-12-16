@@ -30,10 +30,19 @@
 use super::errors_aliases::AliasDeclarations;
 use super::*;
 use crate::bind::{Decl, Parent, ScopeId, ScopeKind, SymbolId};
+use crate::program::{Circularity, ExcludedMeanings};
 use crate::resolve::{ModuleKind, is_relative};
 use crate::util::SharedSort;
 use bun_collections::ArrayHashMap;
 use std::sync::Arc;
+
+/// `verbatimModuleSyntax`, by the file's `GetEmitModuleFormatOfFile`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum VerbatimModuleSyntax {
+    Off,
+    InEsm,
+    InCommonJs,
+}
 
 /// State that's constant for a whole file.
 struct Cx<'a> {
@@ -47,12 +56,7 @@ struct Cx<'a> {
     is_global_source_file: bool,
     /// `!hasParseDiagnostics`: `grammarErrorOnNode` only reports in a file that parses.
     grammar: bool,
-    /// `IsInJSFile`
-    is_js: bool,
-    /// `verbatimModuleSyntax`
-    is_verbatim: bool,
-    /// `verbatimModuleSyntax`, in a file whose `GetEmitModuleFormatOfFile` is CommonJS.
-    verbatim_commonjs: bool,
+    verbatim_module_syntax: VerbatimModuleSyntax,
     /// `getVerbatimModuleSyntaxErrorMessage`
     esm_syntax_code: u32,
     /// `node.Symbol` for the alias declarations.
@@ -62,18 +66,37 @@ struct Cx<'a> {
 /// The node whose body is the statement list being checked.
 #[derive(Copy, Clone)]
 struct StatementParent {
-    /// `isInAppropriateContext` of `checkGrammarModuleElementContext`: it's the file or a module.
-    is_appropriate_context: bool,
-    /// `NONE` for the file, or for a node that isn't a module.
-    module: ModuleId,
-    /// `IsAmbientModule`
-    is_ambient_module: bool,
-    /// `IsExternalModuleAugmentation`
-    is_augmentation: bool,
-    /// The module is declared at the top level of the file.
-    is_top_level: bool,
+    kind: StatementParentKind,
     /// `NodeFlagsAmbient`
     is_ambient: bool,
+}
+
+/// `is_top_level`: the module is declared at the top level of the file.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum StatementParentKind {
+    File,
+    /// `!isInAppropriateContext` of `checkGrammarModuleElementContext`: it's neither the file nor a module.
+    Misplaced,
+    Namespace,
+    /// `IsAmbientModule`, other than an augmentation.
+    AmbientModule {
+        module: ModuleId,
+        is_top_level: bool,
+    },
+    /// `IsExternalModuleAugmentation`
+    Augmentation {
+        module: ModuleId,
+        is_top_level: bool,
+    },
+}
+
+impl StatementParent {
+    fn is_module_block(self) -> bool {
+        !matches!(
+            self.kind,
+            StatementParentKind::File | StatementParentKind::Misplaced
+        )
+    }
 }
 
 impl Cx<'_> {
@@ -82,6 +105,26 @@ impl Cx<'_> {
         let at = self.uses.partition_point(|u| u.pos < pos);
         self.uses.get(at).copied().filter(|u| u.spec == spec)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringLiteralLike {
+    StringLiteral,
+    NoSubstitutionTemplate,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ExportAssignmentKind {
+    /// `export default e`
+    Default,
+    /// `export = e`
+    Equals,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImportOrExport {
+    Import,
+    Export,
 }
 
 impl Checker<'_, '_> {
@@ -104,7 +147,6 @@ impl Checker<'_, '_> {
             sorted = uses;
             &sorted
         };
-        let is_verbatim = self.module_options(file).verbatim_module_syntax;
         let cx = Cx {
             file,
             text: &hir.text,
@@ -112,23 +154,21 @@ impl Checker<'_, '_> {
             is_global_source_file: !module.is_module(),
             // `tryParseImportAttributes`, `parseImportType`: `assert` in place of `with` is a parse error.
             grammar: !has_parse_diagnostics(hir) && !hir.diagnostics.iter().any(|d| d.code == 2880),
-            is_js: hir.is_js,
-            is_verbatim,
-            verbatim_commonjs: is_verbatim && self.modules_emits_commonjs(file),
+            verbatim_module_syntax: match self.module_options(file).verbatim_module_syntax {
+                false => VerbatimModuleSyntax::Off,
+                true if self.modules_emits_commonjs(file) => VerbatimModuleSyntax::InCommonJs,
+                true => VerbatimModuleSyntax::InEsm,
+            },
             esm_syntax_code: self.verbatim_module_syntax_error_message(file),
             aliases: self.symbols_of_alias_declarations(file),
             uses,
         };
         let top = StatementParent {
-            is_appropriate_context: true,
-            module: ModuleId::NONE,
-            is_ambient_module: false,
-            is_augmentation: false,
-            is_top_level: false,
+            kind: StatementParentKind::File,
             is_ambient: hir.kind == FileKind::Declaration,
         };
         self.modules_statements(&cx, hir.body, top);
-        self.modules_misplaced_statements(&cx, top);
+        self.modules_misplaced_statements(&cx);
         self.modules_import_calls_and_types(&cx);
         for (&decl, &sym) in cx.aliases.iter() {
             // `checkVariableLikeDeclaration`
@@ -141,14 +181,14 @@ impl Checker<'_, '_> {
             }
             // `resolveAlias`: at `getDeclarationOfAliasSymbol`. Where `checkGrammarModuleElementContext` stops the
             // check of the declaration, something else has to resolve the alias.
-            if self.files().alias_links(sym).is_circular
+            if self.files().alias_links(sym).circularity.is_some()
                 && self.files().declaration_of_alias_symbol(sym) == Some((file, decl))
                 && (statement_of_alias_declaration(hir, decl)
                     .is_none_or(|s| is_in_appropriate_context(self.bound(file), s))
                     || self.modules_alias_is_used(&cx, sym))
                 && let Some(at) = self.span_of_alias_declaration(Sym { file, ..sym }, decl)
             {
-                if self.files().alias_links(sym).ran_out_of_stack {
+                if self.files().alias_links(sym).circularity == Some(Circularity::OutOfStack) {
                     self.ran_out_of_stack.set(true);
                 } else {
                     self.error_at(at, 2303, &[Arg::Sym(sym)]);
@@ -252,9 +292,11 @@ impl Checker<'_, '_> {
             StmtKind::ExportNamed(x) => self.modules_export_named(cx, s, x, container),
             StmtKind::ExportStar { .. } => self.modules_export_star(cx, s, container),
             StmtKind::ExportDefault(e) => {
-                self.modules_export_assignment(cx, s, e, false, container)
+                self.modules_export_assignment(cx, s, e, ExportAssignmentKind::Default, container)
             }
-            StmtKind::ExportAssign(e) => self.modules_export_assignment(cx, s, e, true, container),
+            StmtKind::ExportAssign(e) => {
+                self.modules_export_assignment(cx, s, e, ExportAssignmentKind::Equals, container)
+            }
             StmtKind::ExportAsNamespace(_) => {
                 self.modules_namespace_export_declaration(cx, s, container)
             }
@@ -275,7 +317,7 @@ impl Checker<'_, '_> {
         if !hir.stmt_modifiers(s).is_empty() {
             self.error_at(node, 1184, &[]);
         }
-        let code = if container.module.is_some() || !container.is_appropriate_context {
+        let code = if container.kind != StatementParentKind::File {
             1316
         } else if !cx.is_module {
             1314
@@ -296,11 +338,14 @@ impl Checker<'_, '_> {
         code: u32,
         class: DiagnosticClass,
     ) -> bool {
-        if !container.is_appropriate_context && cx.grammar && !cx.text.is_empty() {
+        if container.kind != StatementParentKind::Misplaced {
+            return false;
+        }
+        if cx.grammar && !cx.text.is_empty() {
             let at = (cx.file, self.hir(cx.file)[s].start, 0);
             self.error_at(at, code, &[]).class = class;
         }
-        !container.is_appropriate_context
+        true
     }
 
     /// `checkExternalModuleNameInGlobalScope` for the misplaced statement `s`, whose module specifier is `spec`.
@@ -347,30 +392,38 @@ impl Checker<'_, '_> {
         let name_pos = module.name_pos;
         let start = hir[s].start;
         let is_global = module.name == ModuleName::Global;
-        let is_ambient_module = !matches!(module.name, ModuleName::Ident(_));
         let is_ambient = container.is_ambient || module.flags.contains(Flags::AMBIENT);
         // `IsSourceFile(node.Parent)`
-        let is_at_top = container.module.is_none() && container.is_appropriate_context;
+        let is_at_top = container.kind == StatementParentKind::File;
         // `IsModuleAugmentationExternal`
-        let adds_to_another = if is_at_top {
-            hir.is_module_for(module.name)
-        } else {
-            container.is_ambient_module
-                && container.is_top_level
-                && !hir.is_module_for(hir[container.module].name)
+        let adds_to_another = match container.kind {
+            StatementParentKind::File => hir.is_module_for(module.name),
+            StatementParentKind::AmbientModule {
+                module: outer,
+                is_top_level,
+            }
+            | StatementParentKind::Augmentation {
+                module: outer,
+                is_top_level,
+            } => is_top_level && !hir.is_module_for(hir[outer].name),
+            StatementParentKind::Misplaced | StatementParentKind::Namespace => false,
         };
-        let is_augmentation = is_ambient_module && adds_to_another;
-        let inner = StatementParent {
-            is_appropriate_context: true,
-            module: m,
-            is_ambient_module,
-            is_augmentation,
-            is_top_level: is_at_top,
-            is_ambient,
+        let kind = match module.name {
+            ModuleName::Ident(_) => StatementParentKind::Namespace,
+            ModuleName::String(_) | ModuleName::Global if adds_to_another => {
+                StatementParentKind::Augmentation {
+                    module: m,
+                    is_top_level: is_at_top,
+                }
+            }
+            ModuleName::String(_) | ModuleName::Global => StatementParentKind::AmbientModule {
+                module: m,
+                is_top_level: is_at_top,
+            },
         };
-        self.modules_statements(cx, module.body, inner);
+        self.modules_statements(cx, module.body, StatementParent { kind, is_ambient });
 
-        if is_ambient_module {
+        if kind != StatementParentKind::Namespace {
             // The flag is also set on declarations nested in an exported one, so only the keyword counts.
             if module.flags.contains(Flags::EXPORT)
                 && hir
@@ -380,7 +433,9 @@ impl Checker<'_, '_> {
                 self.error_at((cx.file, start, 0), 2668, &[]);
             }
             // `TryParsePattern`
-            if !is_augmentation && let ModuleName::String(name) = module.name {
+            if let StatementParentKind::AmbientModule { .. } = kind
+                && let ModuleName::String(name) = module.name
+            {
                 match bun_core::strings::count_char(files.atoms.bytes(name), b'*') {
                     0 if module.attributes.is_some() => {
                         self.error_at((cx.file, name_pos, 0), 1550, &[]);
@@ -399,7 +454,11 @@ impl Checker<'_, '_> {
         if module.attributes.is_some() {
             self.check_import_attributes_type(cx, module.attributes);
         }
-        let context_error = if is_ambient_module { 1234 } else { 1235 };
+        let context_error = if kind == StatementParentKind::Namespace {
+            1235
+        } else {
+            1234
+        };
         let class = DiagnosticClass::TypeScriptGrammar;
         if self.check_grammar_module_element_context(cx, s, container, context_error, class) {
             return;
@@ -428,7 +487,7 @@ impl Checker<'_, '_> {
                     &[Arg::Bytes(isolated_modules_like_flag_name(files))],
                 );
             }
-            if cx.verbatim_commonjs
+            if cx.verbatim_module_syntax == VerbatimModuleSyntax::InCommonJs
                 && is_at_top
                 && module.flags.contains(Flags::EXPORT)
                 && let Some(start) = hir.find_modifier(hir.stmt_modifiers(s), Flags::EXPORT)
@@ -437,10 +496,10 @@ impl Checker<'_, '_> {
             }
         }
 
-        if !is_ambient_module {
+        if kind == StatementParentKind::Namespace {
             return;
         }
-        if is_augmentation {
+        if let StatementParentKind::Augmentation { .. } = kind {
             if module.attributes.is_some() {
                 let attributes = hir[module.attributes];
                 self.error_at((cx.file, attributes.pos, attributes.end), 1551, &[]);
@@ -514,8 +573,10 @@ impl Checker<'_, '_> {
         };
         let site = SpecifierSite {
             is_ambient: true,
-            is_for_augmentation: true,
-            is_not_validated: container.is_ambient,
+            usage: match container.is_ambient {
+                true => SpecifierUsage::AmbientAugmentation,
+                false => SpecifierUsage::Augmentation,
+            },
             ..Default::default()
         };
         self.resolve_external_module(cx.file, specifier_use, site);
@@ -540,7 +601,7 @@ impl Checker<'_, '_> {
         cx: &Cx<'_>,
         s: StmtId,
         spec: Atom,
-        is_export: bool,
+        direction: ImportOrExport,
         container: StatementParent,
     ) -> bool {
         // The specifier is missing or isn't a string literal. The parser has reported 1141.
@@ -549,22 +610,25 @@ impl Checker<'_, '_> {
         }
         let start = self.hir(cx.file)[s].start;
         let specifier_use = cx.specifier(start, spec);
-        if container.module.is_some() {
-            if !container.is_ambient_module {
-                if let Some(specifier_use) = specifier_use {
-                    self.error_at(
-                        (cx.file, specifier_use.pos, 0),
-                        if is_export { 1194 } else { 1147 },
-                        &[],
-                    );
-                }
-                return false;
+        if container.kind == StatementParentKind::Namespace {
+            if let Some(specifier_use) = specifier_use {
+                self.error_at(
+                    (cx.file, specifier_use.pos, 0),
+                    match direction {
+                        ImportOrExport::Export => 1194,
+                        ImportOrExport::Import => 1147,
+                    },
+                    &[],
+                );
             }
-            // `isTopLevelInExternalModuleAugmentation`: there the statement has already been reported as misplaced.
-            if !container.is_augmentation && is_relative(self.atoms().bytes(spec)) {
-                self.error_at((cx.file, start, self.end_of_stmt(cx.file, s)), 2439, &[]);
-                return false;
-            }
+            return false;
+        }
+        // `isTopLevelInExternalModuleAugmentation`: there the statement has already been reported as misplaced.
+        if let StatementParentKind::AmbientModule { .. } = container.kind
+            && is_relative(self.atoms().bytes(spec))
+        {
+            self.error_at((cx.file, start, self.end_of_stmt(cx.file, s)), 2439, &[]);
+            return false;
         }
         let hir = self.hir(cx.file);
         match self.modules_get_import_attributes(cx.file, hir[s].loc) {
@@ -592,7 +656,7 @@ impl Checker<'_, '_> {
             if !matches!(hir[value].kind, ExprKind::Missing)
                 && !self
                     .modules_string_literal_like(file, value)
-                    .is_some_and(|(_, is_string_literal)| is_string_literal)
+                    .is_some_and(|(_, kind)| kind == StringLiteralLike::StringLiteral)
             {
                 has_error = true;
                 let start = self.start_of(file, value);
@@ -632,32 +696,40 @@ impl Checker<'_, '_> {
             is_ambient,
             ..Default::default()
         };
-        let type_only = match hir[s].kind {
-            StmtKind::Import(_) if specifier_use.kind == SpecifierKind::SideEffect => true,
-            StmtKind::Import(x) => {
+        site.usage = match hir[s].kind {
+            StmtKind::Import(_) if specifier_use.kind == SpecifierKind::SideEffect => {
+                SpecifierUsage::Unemitted
+            }
+            StmtKind::Import(x) if hir[x].type_only => {
                 let import = &hir[x];
-                // With braces the module is requested from the declaration itself, which has no `type` keyword.
                 let has_braces = import.namespace.is_none()
                     && (!import.named.is_empty() || import.default.is_none());
-                site.is_type_only = import.type_only && !has_braces;
-                site.is_type_only_import = import.type_only;
-                import.type_only
+                match has_braces {
+                    true => SpecifierUsage::TypeOnlyNamedImports,
+                    false => SpecifierUsage::TypeOnlyImport,
+                }
             }
-            StmtKind::ExportNamed(x) => hir[x].type_only,
+            StmtKind::ExportNamed(x) if hir[x].type_only => SpecifierUsage::Unemitted,
             StmtKind::ExportStar {
-                alias, type_only, ..
-            } => {
-                site.is_type_only = type_only && alias.is_none();
-                type_only
+                alias,
+                type_only: true,
+                ..
+            } => match alias.is_none() {
+                true => SpecifierUsage::TypeOnly,
+                false => SpecifierUsage::Unemitted,
+            },
+            StmtKind::Import(_) | StmtKind::ExportNamed(_) | StmtKind::ExportStar { .. } => {
+                SpecifierUsage::Emittable
             }
             StmtKind::ImportEquals(x) => {
-                site.is_type_only = hir[x].flags.contains(Flags::TYPE_ONLY);
                 site.is_ambient |= hir[x].flags.contains(Flags::AMBIENT);
-                site.is_type_only
+                match hir[x].flags.contains(Flags::TYPE_ONLY) {
+                    true => SpecifierUsage::TypeOnly,
+                    false => SpecifierUsage::Emittable,
+                }
             }
             _ => return false,
         };
-        site.is_emittable = !type_only;
         self.resolve_external_module(file, specifier_use, site)
     }
 
@@ -670,7 +742,7 @@ impl Checker<'_, '_> {
             return;
         };
         // A leaf's HIR is freed after its task.
-        if self.task.file != Some(file) && files.module(file).is_leaf {
+        if self.task.file != Some(file) && files.module(file).is_leaf() {
             return;
         }
         let (hir, bound) = (self.hir(file), self.bound(file));
@@ -840,7 +912,7 @@ impl Checker<'_, '_> {
     /// Checks the statements that aren't directly in the file or a module declaration, where
     /// `checkGrammarModuleElementContext` rejects imports, exports and module declarations. Also 1211 for a class
     /// declaration.
-    fn modules_misplaced_statements(&mut self, cx: &Cx<'_>, top: StatementParent) {
+    fn modules_misplaced_statements(&mut self, cx: &Cx<'_>) {
         let (hir, bound) = (self.hir(cx.file), self.bound(cx.file));
         let reports_grammar_errors = cx.grammar && !cx.text.is_empty();
         for (i, statement) in hir.stmts.iter().enumerate() {
@@ -879,9 +951,8 @@ impl Checker<'_, '_> {
             }
             let s = StmtId(i as u32);
             let container = StatementParent {
-                is_appropriate_context: false,
+                kind: StatementParentKind::Misplaced,
                 is_ambient: hir.is_ambient(hir.parent(hir.node(s))),
-                ..top
             };
             self.modules_statement(cx, s, container);
         }
@@ -946,7 +1017,7 @@ impl Checker<'_, '_> {
             let declarations = files.decls_of(alias);
             let mut declarations = declarations.iter();
             declarations.any(|&(of, _)| {
-                files.module(of).is_lib && self.is_checked_no_later_than(of, cx.file)
+                files.module(of).is_lib() && self.is_checked_no_later_than(of, cx.file)
             })
         })
     }
@@ -978,20 +1049,19 @@ impl Checker<'_, '_> {
         container: StatementParent,
         is_requested: &dyn Fn(Atom) -> bool,
     ) -> bool {
-        let is_module = if container.module.is_none() {
-            cx.is_module
-        } else {
-            container.is_ambient_module && !container.is_augmentation
+        let module = match container.kind {
+            StatementParentKind::File | StatementParentKind::Misplaced if cx.is_module => {
+                self.bound(cx.file).file_symbol
+            }
+            StatementParentKind::AmbientModule { module, .. } => {
+                self.bound(cx.file).module_symbol[module.idx()]
+            }
+            StatementParentKind::File
+            | StatementParentKind::Misplaced
+            | StatementParentKind::Namespace
+            | StatementParentKind::Augmentation { .. } => return false,
         };
-        if !is_module {
-            return false;
-        }
         let files = self.files();
-        let module = if container.module.is_none() {
-            self.bound(cx.file).file_symbol
-        } else {
-            self.bound(cx.file).module_symbol[container.module.idx()]
-        };
         let module = Some(files.sym(cx.file, module));
         let until = files.rank_of_file(cx.file) as usize;
         files
@@ -1020,7 +1090,7 @@ impl Checker<'_, '_> {
     fn modules_import(&mut self, cx: &Cx<'_>, s: StmtId, i: ImportId, container: StatementParent) {
         let (hir, files) = (self.hir(cx.file), self.files());
         let (import, pos) = (hir[i], hir[s].start);
-        let context_error = if cx.is_js { 1473 } else { 1232 };
+        let context_error = if hir.is_js() { 1473 } else { 1232 };
         // An `@import` tag is a comment.
         let class = DiagnosticClass::early_error_if(
             !hir.is_in_jsdoc(pos),
@@ -1034,7 +1104,7 @@ impl Checker<'_, '_> {
             self.modules_resolve_aliases_of_import_if_used(cx, i);
             return;
         }
-        if self.modules_is_in_valid_position(cx, s, import.spec, false, container)
+        if self.modules_is_in_valid_position(cx, s, import.spec, ImportOrExport::Import, container)
             && !self.check_grammar_import_clause(cx, i)
         {
             let is_ambient = self.modules_is_ambient(cx, s, container);
@@ -1199,7 +1269,7 @@ impl Checker<'_, '_> {
     ) {
         let (hir, bound, files) = (self.hir(cx.file), self.bound(cx.file), self.files());
         let (import, decl) = (hir[i], Decl::ImportEquals(i));
-        let context_error = if cx.is_js { 1473 } else { 1232 };
+        let context_error = if hir.is_js() { 1473 } else { 1232 };
         let class = DiagnosticClass::TypeScriptGrammar;
         if self.check_grammar_module_element_context(cx, s, container, context_error, class) {
             let spec = import.target.spec();
@@ -1215,7 +1285,8 @@ impl Checker<'_, '_> {
         let is_ambient = container.is_ambient || import.flags.contains(Flags::AMBIENT);
         let names = match import.target {
             ImportEqualsTarget::Require(spec) => {
-                if self.modules_is_in_valid_position(cx, s, spec, false, container) {
+                if self.modules_is_in_valid_position(cx, s, spec, ImportOrExport::Import, container)
+                {
                     self.check_import_binding(cx, decl, import.name, is_ambient);
                     self.modules_module_is_missing(cx, s, spec, container);
                     if (ModuleKind::Es2015..=ModuleKind::EsNext)
@@ -1421,7 +1492,7 @@ impl Checker<'_, '_> {
     ) {
         let hir = self.hir(cx.file);
         let export = hir[x];
-        let context_error = if cx.is_js { 1474 } else { 1233 };
+        let context_error = if hir.is_js() { 1474 } else { 1233 };
         let class = DiagnosticClass::EarlyError;
         if self.check_grammar_module_element_context(cx, s, container, context_error, class) {
             self.check_external_module_name_in_global_scope(cx, s, export.spec, container);
@@ -1431,7 +1502,13 @@ impl Checker<'_, '_> {
             return;
         }
         if !export.has_module_specifier
-            || self.modules_is_in_valid_position(cx, s, export.spec, true, container)
+            || self.modules_is_in_valid_position(
+                cx,
+                s,
+                export.spec,
+                ImportOrExport::Export,
+                container,
+            )
         {
             let is_ambient = self.modules_is_ambient(cx, s, container);
             let is_missing = if !export.has_module_specifier {
@@ -1458,17 +1535,14 @@ impl Checker<'_, '_> {
                 }
             }
             let is_in_ambient_namespace = !export.has_module_specifier && is_ambient;
-            if container.module.is_some()
-                && !container.is_ambient_module
-                && !is_in_ambient_namespace
-            {
+            if container.kind == StatementParentKind::Namespace && !is_in_ambient_namespace {
                 let start = hir[s].start;
                 self.error_at((cx.file, start, self.end_of_stmt(cx.file, s)), 1194, &[]);
             }
         // `resolveExternalModuleNameWorker` doesn't report anything for a specifier that isn't a string.
         } else if export.spec.is_some() {
             let mut items = export.items.iter();
-            let may_be_used = container.module.is_some()
+            let may_be_used = container.is_module_block()
                 && items.any(|s| self.modules_follows_a_dot_somewhere(cx, hir[s].exported))
                 || self.modules_is_imported_by_name(cx, container, &|name| {
                     export.items.iter().any(|s| hir[s].exported == name)
@@ -1512,7 +1586,7 @@ impl Checker<'_, '_> {
             });
         if is_global {
             // In TypeScript `bun run` drops the specifier.
-            let is_early = hir.is_js && !type_only && !hir[x].type_only && !is_ambient;
+            let is_early = hir.is_js() && !type_only && !hir[x].type_only && !is_ambient;
             let reported = self.error(cx.file, location, 2661, &[Arg::Atom(name)]);
             reported.class = if is_early {
                 DiagnosticClass::EarlyError
@@ -1537,8 +1611,8 @@ impl Checker<'_, '_> {
 
     /// `checkExportDeclaration` for `export * from` and `export * as alias from`
     fn modules_export_star(&mut self, cx: &Cx<'_>, s: StmtId, container: StatementParent) {
-        let files = self.files();
-        let statement = self.hir(cx.file)[s];
+        let (hir, files) = (self.hir(cx.file), self.files());
+        let statement = hir[s];
         let pos = statement.start;
         let StmtKind::ExportStar {
             spec,
@@ -1557,7 +1631,7 @@ impl Checker<'_, '_> {
         let is_resolved_for_file = alias.is_none()
             && bound.export_stars.iter().any(is_of_file)
             && (files.export(files.file_symbol(cx.file), known::export_equals)).is_none();
-        let context_error = if cx.is_js { 1474 } else { 1233 };
+        let context_error = if hir.is_js() { 1474 } else { 1233 };
         let class = DiagnosticClass::EarlyError;
         if self.check_grammar_module_element_context(cx, s, container, context_error, class) {
             if is_resolved_for_file {
@@ -1568,7 +1642,7 @@ impl Checker<'_, '_> {
             self.modules_resolve_alias_if_used(cx, Decl::ExportStarAs(s));
             return;
         }
-        if self.modules_is_in_valid_position(cx, s, spec, true, container) {
+        if self.modules_is_in_valid_position(cx, s, spec, ImportOrExport::Export, container) {
             if !self.modules_module_is_missing(cx, s, spec, container)
                 && let Some(module) = files.module_of_export(cx.file, s)
             {
@@ -1598,7 +1672,7 @@ impl Checker<'_, '_> {
         // `resolveExternalModuleNameWorker` doesn't report anything for a specifier that isn't a string.
         } else if spec.is_some() {
             let may_be_used = is_resolved_for_file
-                || container.module.is_some()
+                || container.is_module_block()
                     && alias.is_some()
                     && self.modules_follows_a_dot_somewhere(cx, alias)
                 || self.modules_is_imported_by_name(cx, container, &|name| {
@@ -1619,21 +1693,23 @@ impl Checker<'_, '_> {
         cx: &Cx<'_>,
         s: StmtId,
         e: ExprId,
-        is_export_equals: bool,
+        kind: ExportAssignmentKind,
         container: StatementParent,
     ) {
         let (hir, bound, files) = (self.hir(cx.file), self.bound(cx.file), self.files());
         let start = hir[s].start;
-        let (context_error, class) = if is_export_equals {
-            (1231, DiagnosticClass::TypeScriptGrammar)
-        } else {
-            (1258, DiagnosticClass::EarlyError)
+        let (context_error, class) = match kind {
+            ExportAssignmentKind::Equals => (1231, DiagnosticClass::TypeScriptGrammar),
+            ExportAssignmentKind::Default => (1258, DiagnosticClass::EarlyError),
         };
         if self.check_grammar_module_element_context(cx, s, container, context_error, class) {
             return;
         }
-        if container.module.is_some() && !container.is_ambient_module {
-            let code = if is_export_equals { 1063 } else { 1319 };
+        if container.kind == StatementParentKind::Namespace {
+            let code = match kind {
+                ExportAssignmentKind::Equals => 1063,
+                ExportAssignmentKind::Default => 1319,
+            };
             self.error_at((cx.file, start, self.end_of_stmt(cx.file, s)), code, &[]);
             return;
         }
@@ -1646,7 +1722,9 @@ impl Checker<'_, '_> {
             return;
         }
         // `isIllegalExportDefaultInCJS`: nothing else is reported then.
-        if !is_export_equals && cx.verbatim_commonjs {
+        if kind == ExportAssignmentKind::Default
+            && cx.verbatim_module_syntax == VerbatimModuleSyntax::InCommonJs
+        {
             self.error_at(
                 (cx.file, start, self.end_of_stmt(cx.file, s)),
                 cx.esm_syntax_code,
@@ -1673,7 +1751,10 @@ impl Checker<'_, '_> {
         };
         let sym = files.export_symbol_of_value_symbol_if_exported(sym);
         let report = |c: &mut Self, equals: u32, default: u32| {
-            let code = if is_export_equals { equals } else { default };
+            let code = match kind {
+                ExportAssignmentKind::Equals => equals,
+                ExportAssignmentKind::Default => default,
+            };
             c.error_at(
                 (cx.file, hir[e].pos, 0),
                 code,
@@ -1687,7 +1768,7 @@ impl Checker<'_, '_> {
             .type_only_alias_declaration_ex(sym)
             .map(|type_only| type_only.file());
         let flags = files.symbol_flags(sym);
-        if cx.is_verbatim {
+        if cx.verbatim_module_syntax != VerbatimModuleSyntax::Off {
             if !flags.intersects(SymFlags::VALUE) {
                 report(self, 1282, 1284);
             } else if type_only.is_some() {
@@ -1696,7 +1777,7 @@ impl Checker<'_, '_> {
         }
         let own = files.flags(sym);
         if !own.intersects(SymFlags::VALUE) {
-            let non_local_flags = files.symbol_flags_ex(sym, false, true);
+            let non_local_flags = files.symbol_flags_ex(sym, ExcludedMeanings::Local);
             if own.contains(SymFlags::ALIAS)
                 && non_local_flags.intersects(SymFlags::TYPE)
                 && !non_local_flags.intersects(SymFlags::VALUE)
@@ -1730,8 +1811,12 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// `IsStringLiteralLike`: the text of `e`, and whether it's `IsStringLiteral`.
-    fn modules_string_literal_like(&self, file: FileId, e: ExprId) -> Option<(Atom, bool)> {
+    /// `IsStringLiteralLike`: the text of `e`, and its kind.
+    fn modules_string_literal_like(
+        &self,
+        file: FileId,
+        e: ExprId,
+    ) -> Option<(Atom, StringLiteralLike)> {
         let hir = self.hir(file);
         let text = match hir[e].kind {
             ExprKind::String(text) => text,
@@ -1742,8 +1827,8 @@ impl Checker<'_, '_> {
         };
         // Parentheses make it another kind of node. A template without substitutions may be lowered to a `String`.
         match hir.text.get(self.start_of(file, e) as usize)? {
-            b'"' | b'\'' => Some((text, true)),
-            b'`' => Some((text, false)),
+            b'"' | b'\'' => Some((text, StringLiteralLike::StringLiteral)),
+            b'`' => Some((text, StringLiteralLike::NoSubstitutionTemplate)),
             _ => None,
         }
     }
@@ -1994,7 +2079,7 @@ impl Checker<'_, '_> {
                 let params = self.type_params_of_symbol(symbol);
                 let count = hir.ids(args).count();
                 !params.is_empty()
-                    && (hir.is_js
+                    && (hir.is_js()
                         || (self.min_type_argument_count(&params)..=params.len()).contains(&count))
             });
             if !are_resolved {

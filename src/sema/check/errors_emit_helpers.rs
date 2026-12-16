@@ -106,6 +106,14 @@ struct AllAccessorDeclarations {
     set_accessor: Option<MemberId>,
 }
 
+/// Where in a function a node is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FnPart {
+    Body,
+    /// The type parameters, the parameters and the return type.
+    Head,
+}
+
 impl Checker<'_, '_> {
     pub(super) fn check_external_emit_helpers(&mut self, file: FileId) {
         // FOR SPEED: skips the walk if the file's `tslib` has every helper.
@@ -329,7 +337,7 @@ impl Checker<'_, '_> {
             let specifier = hir.id_at(args, 0);
             (!matches!(hir[specifier].kind, ExprKind::Missing)).then_some((e, specifier))
         });
-        let calls = index.of(ExprTag::Call).iter().filter(|_| hir.is_js);
+        let calls = index.of(ExprTag::Call).iter().filter(|_| hir.is_js());
         let requires = calls.filter_map(|&e| Some((e, crate::bind::require_argument(hir, e)?)));
         for (e, specifier) in imports.chain(requires) {
             if is_string_literal_like(hir, specifier) {
@@ -364,10 +372,16 @@ impl Checker<'_, '_> {
                 Parent::VarInit(d) if hir[d].flags.contains(Flags::AMBIENT) => return None,
                 // `checkObjectLiteral` checks every computed name immediately.
                 Parent::MethodKey(p) => Parent::Expr(bound.prop_owner[p.idx()]),
-                Parent::FnBody(f) => self.emit_helpers_out_of_fn(file, f, false, &mut deferred)?,
-                Parent::ParamDefault(p) | Parent::ParamDecorator(p) => {
-                    self.emit_helpers_out_of_fn(file, bound.param_fn[p.idx()], true, &mut deferred)?
+                Parent::FnBody(f) => {
+                    self.emit_helpers_out_of_fn(file, f, FnPart::Body, &mut deferred)?
                 }
+                Parent::ParamDefault(p) | Parent::ParamDecorator(p) => self
+                    .emit_helpers_out_of_fn(
+                        file,
+                        bound.param_fn[p.idx()],
+                        FnPart::Head,
+                        &mut deferred,
+                    )?,
                 Parent::MemberInit(m) | Parent::MemberKey(m) | Parent::MemberDecorator(m) => {
                     if hir[m].flags.contains(Flags::AMBIENT) {
                         return None;
@@ -417,12 +431,12 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// One step of `emit_helpers_span`: out of the function `f`, from its parameters (`is_head`) or from its body.
+    /// One step of `emit_helpers_span`: out of `part` of the function `f`.
     fn emit_helpers_out_of_fn(
         &self,
         file: FileId,
         f: FnId,
-        is_head: bool,
+        part: FnPart,
         deferred: &mut u32,
     ) -> Option<Parent> {
         if f.is_none() {
@@ -434,7 +448,7 @@ impl Checker<'_, '_> {
         }
         match self.bound(file).fns[f.idx()].owner {
             FnOwner::Expr(e) => {
-                if !is_head || matches!(func.kind, FnKind::Getter | FnKind::Setter) {
+                if part == FnPart::Body || matches!(func.kind, FnKind::Getter | FnKind::Setter) {
                     *deferred += 1;
                 }
                 Some(Parent::Expr(e))
@@ -460,8 +474,11 @@ impl Checker<'_, '_> {
         };
         // `checkSignatureDeclaration` checks the type parameters and the return type.
         let below = hir.find_ancestor(hir.node(t), |n| hir.parent(n) == source_element);
-        let is_head = matches!(hir.data(below), NodeData::Type(_) | NodeData::TypeParam(_));
-        self.emit_helpers_out_of_fn(file, f, is_head, deferred)
+        let part = match hir.data(below) {
+            NodeData::Type(_) | NodeData::TypeParam(_) => FnPart::Head,
+            _ => FnPart::Body,
+        };
+        self.emit_helpers_out_of_fn(file, f, part, deferred)
     }
 
     /// `checkSignatureDeclaration`, `checkYieldExpression`
@@ -498,7 +515,7 @@ impl Checker<'_, '_> {
             let f = FnId(i as u32);
             let mut deferred = 0;
             let Some(outer_deferrals) = self
-                .emit_helpers_out_of_fn(file, f, true, &mut deferred)
+                .emit_helpers_out_of_fn(file, f, FnPart::Head, &mut deferred)
                 .and_then(|fn_parent| self.emit_helpers_span(file, fn_parent))
             else {
                 continue;

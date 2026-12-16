@@ -4586,6 +4586,15 @@ console.log(typeof outmost.inner);
     }),
   },
   {
+    name: "returns of one generator that each hand back a value from in front",
+    counted: "returns",
+    size: 4000,
+    entry: "main.js",
+    write: size => ({
+      "main.js": `function* run(a, v) {\n  const x = a.b;\n${lines(size, index => `  if (v === ${index}) return x;`)}  yield 1;\n}\nlet sum = 0;\nfor (const value of run({ b: 1 }, process.argv.length + 5)) sum += value;\nconsole.log(sum);\n`,
+    }),
+  },
+  {
     name: "lists that each spread one written list and are read at the end",
     counted: "lists",
     size: 4000,
@@ -6235,8 +6244,8 @@ console.log(typeof outmost.inner);
   {
     name: "closures that are each handed to a function with a loop, with a store into what they capture behind each",
     counted: "closures",
-    // At a quarter of this size what the shape adds is so little that a million instructions more or less moved its growth across the bound.
-    size: 8000,
+    // Size 0 holds its most memory in another stage, 9 MB above where the straight line of the larger sizes starts: 8,000 and 16,000 read 2.10 to 2.19 times, 32,000 and 64,000 2.01 to 2.03.
+    size: 32000,
     entry: "main.js",
     write: size => ({
       "main.js": rowBehindAFunctionWithALoop(size, index => `{ let c = ${index}; const f = () => c++; pick({ k: f, next: null }, 0); c += 1; }`),
@@ -8704,6 +8713,45 @@ export {};
         `const o = { x: 0 };\n` +
         lines(size, index => `const k${index} = Symbol();\nfunction C${index}() { this.a = ${index}; }\nC${index}.prototype.set = function (value) { this[k${index}] = value; };\n${`o.x = ${index};\n`.repeat(20)}`) +
         `console.log(o.x);\n`,
+    }),
+  },
+  {
+    // Each such store compared the beginning of its name with every name of the program.
+    name: "classes that get a method under a name of which the beginning is written, among many names",
+    counted: "classes",
+    size: 500,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        `const kinds = JSON.parse('["A", "B"]');\nconst o = {};\nlet sum = 0;\n` +
+        lines(size, index => `class C${index} { own() { return ${index}; } }\nfor (const kind of kinds) C${index}.prototype["read" + kind] = function () { return this.own(); };\nsum += new C${index}().readA();\n${upTo(40, name => `o.name${index}_${name} = ${index};`).join(" ")}`) +
+        `console.log(sum, Object.keys(o).length);\n`,
+    }),
+  },
+  {
+    name: "classes that get a method under a name of which the end is written, among many names",
+    counted: "classes",
+    size: 500,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        `const kinds = JSON.parse('["a", "b"]');\nconst o = {};\nlet sum = 0;\n` +
+        lines(size, index => `class C${index} { own() { return ${index}; } }\nfor (const kind of kinds) C${index}.prototype[kind + "Sync"] = function () { return this.own(); };\nsum += new C${index}().aSync();\n${upTo(40, name => `o.name${index}_${name} = ${index};`).join(" ")}`) +
+        `console.log(sum, Object.keys(o).length);\n`,
+    }),
+  },
+  {
+    // Each call beside a class that extends a parameter was looked up by walking all the calls in front of it in its chain: 8,000 calls in chains of 1,000 took 16.4 G instructions, and those of 5 took 0.9.
+    name: "chains of calls, beside a class that extends a parameter",
+    counted: "calls in each of 60 chains",
+    size: 100,
+    entry: "main.js",
+    write: size => ({
+      "mixin.js": `export const mixin = Base => class extends Base { own() { return 1; } };\n`,
+      "main.js":
+        `import { mixin } from "./mixin.js";\nclass Base { add(value) { this.sum = (this.sum | 0) + (value === Base ? 1 : 0); return this; } }\nconst made = new (mixin(Base))();\n` +
+        lines(60, () => `made${".add(Base)".repeat(size)};`) +
+        `console.log(made.sum, made.own());\n`,
     }),
   },
 ];

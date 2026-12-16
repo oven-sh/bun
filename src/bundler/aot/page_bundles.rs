@@ -1,4 +1,3 @@
-use core::ptr::NonNull;
 use std::borrow::Cow;
 
 use bun_alloc::Arena;
@@ -64,8 +63,8 @@ fn create_page_outputs(
             &mut transpiler,
             None,
             heap,
-            Some(NonNull::from(&any_loop)),
-            Some(NonNull::from(carrier.graph.pool().worker_pool())),
+            &any_loop,
+            Some(carrier.graph.pool().worker_pool()),
             heap,
         );
         bundle.plugins = carrier.plugins;
@@ -116,13 +115,23 @@ fn create_page_transpiler<'h>(
     transpiler
 }
 
-fn create_entry_source<'h>(pages: &[&[u8]], heap: &'h Arena) -> Source<'h> {
+fn create_entry_source<'h>(
+    pages: &[&[u8]],
+    loaders: &bun_ast::LoaderHashTable,
+    heap: &'h Arena,
+) -> Source<'h> {
     let mut text: Vec<u8> = Vec::new();
     for (index, page) in pages.iter().enumerate() {
         text.extend_from_slice(format!("import page{index} from ").as_bytes());
         bun_js_printer::write_json_string::<_, { Encoding::Utf8 }>(page, &mut text)
             .expect("writing to a Vec cannot fail");
-        text.extend_from_slice(b" with { type: \"html\" };\n");
+        // Only where the program must have written it: the plugins see it.
+        if bun_resolver::fs::PathResolverExt::loader(&Path::init(page), loaders)
+            != Some(Loader::Html)
+        {
+            text.extend_from_slice(b" with { type: \"html\" }");
+        }
+        text.extend_from_slice(b";\n");
     }
     let names: Vec<String> = (0..pages.len())
         .map(|index| format!("page{index}"))
@@ -151,7 +160,7 @@ fn run<'h>(
     bundle.unique_key = generate_unique_key();
     bundle.enqueue_entry_points_normal::<&[u8]>(&[])?;
 
-    let mut source = create_entry_source(pages, heap);
+    let mut source = create_entry_source(pages, &bundle.transpiler.options.loaders, heap);
     let entry_point = bundle.enqueue_parse_task2(
         &mut source,
         Loader::Js,
@@ -171,11 +180,12 @@ fn run<'h>(
     bundle.scan_for_secondary_paths();
     bundle.disambiguate_pretty_paths();
     bundle.process_server_component_manifest_files()?;
+    bundle.generate_js_stubs_for_css()?;
     let mut linker_graph = bundle.create_linker_graph()?;
 
     let reachable_files = bundle.find_reachable_files()?;
     linker_graph.additional_output_files = bundle.process_files_to_copy(&reachable_files)?;
-    bundle.add_server_component_boundaries_as_extra_entry_points()?;
+    bundle.add_server_component_boundaries_as_extra_entry_points();
 
     let mut linker = LinkerContext::load(bundle, linker_graph, &reachable_files)?;
     let mut chunks = linker.link(bundle.transpiler.log())?;
@@ -183,7 +193,9 @@ fn run<'h>(
         return Err(crate::Error::BuildFailed);
     }
 
-    let output_files = crate::linker_context_mod::generate_chunks_in_parallel::<false>(
+    // Keeps the compile results for `list_inputs_of_pages`.
+    linker.options.metafile = lists_inputs;
+    let output_files = crate::linker_context_mod::generate_chunks_in_parallel(
         &mut linker,
         bundle.transpiler.log(),
         &mut chunks,
@@ -402,7 +414,7 @@ mod tests {
 
     fn assert_entry_imports_page(pages: &[&[u8]]) {
         with_ast_scope(|heap| {
-            let source = create_entry_source(pages, heap);
+            let source = create_entry_source(pages, &Default::default(), heap);
             assert_eq!(source.path.namespace, ENTRY_NAMESPACE);
 
             let options = bun_js_parser::ParserOptions::init(Default::default(), Loader::Js);
@@ -443,7 +455,11 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn entry_is_beside_first_page() {
         with_ast_scope(|heap| {
-            let source = create_entry_source(&[&b"/q/b.html"[..], b"/p/a.html"], heap);
+            let source = create_entry_source(
+                &[&b"/q/b.html"[..], b"/p/a.html"],
+                &Default::default(),
+                heap,
+            );
             assert_eq!(source.path.text, b"/q/page-entry.js");
         });
     }

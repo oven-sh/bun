@@ -1,3 +1,4 @@
+use super::follow::Watched;
 use super::*;
 
 /// The head of the chain, then the node of each link.
@@ -14,7 +15,9 @@ fn is_factory(name: &[u8]) -> bool {
 
 impl Emitter<'_, '_> {
     fn starts_chain(&self, member: &Node) -> bool {
-        self.is_oxfmt && member.kind == K::Dot && self.kind(member.b) == K::PrivateName
+        self.flavor == Flavor::Oxfmt
+            && member.kind == K::Dot
+            && self.kind(member.b) == K::PrivateName
     }
 
     /// Also returns true if there's another call among the links.
@@ -105,7 +108,7 @@ impl Emitter<'_, '_> {
             };
         }
         let has_name = self.kind(last.b) == K::Ident
-            && (last.kind == K::Dot || (last.kind == K::Index && !self.is_oxfmt));
+            && (last.kind == K::Dot || (last.kind == K::Index && self.flavor == Flavor::Prettier));
         has_name && (has_computed_property || is_factory(self.text_of(last.b)))
     }
 
@@ -136,7 +139,7 @@ impl Emitter<'_, '_> {
                 K::Dot => self.lookup(node),
                 K::NonNull => self.token("!"),
                 K::Index => {
-                    if self.is_oxfmt {
+                    if self.flavor == Flavor::Oxfmt {
                         self.boundary();
                     }
                     self.computed_member(member);
@@ -212,7 +215,7 @@ impl Emitter<'_, '_> {
                     .any(|&it| matches!(self.kind(it), K::Fn | K::Arrow))
         };
         let has_function_argument = members.iter().any(has_function_argument);
-        if self.flat.is_on {
+        if self.flat.is_on() {
             return self.follow_member_chain(&members, &ends, must_break, has_function_argument);
         }
         let mut formatted = SmallVec::<[Option<FormatElement>; 8]>::new();
@@ -276,7 +279,7 @@ impl Emitter<'_, '_> {
                     e.soft_line();
                     before_last = e.follow.forced_breaks;
                     first_line =
-                        e.find_first_line(NONE, true, |e| e.chain_links(members, from, to));
+                        e.find_first_line(Watched::Flat, |e| e.chain_links(members, from, to));
                 }
             });
             self.end_group();
@@ -336,9 +339,9 @@ impl Emitter<'_, '_> {
                     let text = self.text_of(id);
                     let end = strings::last_index_of_char(text, b'/').unwrap_or(0);
                     let pattern = text.get(1..end).unwrap_or_default();
-                    return match self.is_oxfmt {
-                        true => pattern.len() <= 5,
-                        false => crate::ir::width::string_width(pattern) <= 5,
+                    return match self.flavor {
+                        Flavor::Oxfmt => pattern.len() <= 5,
+                        Flavor::Prettier => crate::ir::width::string_width(pattern) <= 5,
                     };
                 }
                 K::Template => {
@@ -362,7 +365,7 @@ impl Emitter<'_, '_> {
                     });
                 }
                 K::Unary if matches!(node.op, T::Bang | T::Minus | T::Plus | T::Tilde) => {}
-                K::Update if !self.is_oxfmt || self.kind(node.a) == K::Ident => {}
+                K::Update if self.flavor == Flavor::Prettier || self.kind(node.a) == K::Ident => {}
                 K::NonNull | K::Dot => {}
                 K::Index if self.is_simple_argument(node.b, depth) => {}
                 K::New | K::Call if are_simple(id) => {}

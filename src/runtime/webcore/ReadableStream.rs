@@ -3,9 +3,7 @@ use core::ffi::c_void;
 
 use crate::webcore::jsc::SysErrorJsc as _;
 use crate::webcore::jsc::bindgen::{JsLocal, JsScope, JsWrapper};
-use crate::webcore::jsc::{
-    self as jsc, JSGlobalObject, JSValue, JsCell, JsCellRefExt as _, JsResult,
-};
+use crate::webcore::jsc::{self as jsc, JSGlobalObject, JSValue, JsResult};
 // `bun_jsc` not yet a dep; alias to local shim so `bun_jsc::Strong` etc. resolve.
 use crate::webcore::jsc as bun_jsc;
 use bun_ptr::{BackRef, RefPtr};
@@ -193,12 +191,12 @@ impl ReadableStream {
         global_this: &JSGlobalObject,
     ) -> Option<webcore::blob::Any> {
         let mut blob = match self.tag_if_unstarted()?.source().get() {
-            Source::Blob(blobby) => blobby.to_any_blob(global_this)?,
+            Source::Blob(blobby) => blobby.to_any_blob()?,
             Source::File(blobby) => {
                 let webcore::file_reader::Lazy::Blob(store) = blobby.lazy.get() else {
                     return None;
                 };
-                let blob = Blob::init_with_store(store.clone(), global_this);
+                let blob = Blob::init_with_store(store.clone());
                 // The window `from_blob_copy_ref` moved onto the reader.
                 if let Some(offset) = blobby.start_offset {
                     blob.offset.set(offset as webcore::blob::SizeType);
@@ -207,7 +205,7 @@ impl ReadableStream {
                     blob.size.set(size as webcore::blob::SizeType);
                 }
                 // it should be lazy, file shouldn't have opened yet.
-                debug_assert!(!blobby.started.get());
+                debug_assert!(blobby.flow.get() == webcore::file_reader::Flow::NotStarted);
                 webcore::blob::Any::Blob(blob)
             }
             Source::Bytes(bytes) => {
@@ -217,7 +215,7 @@ impl ReadableStream {
             }
             // Closed before anything read from it: the same store-less empty Blob `new Blob([])` gives.
             Source::JavaScript if ReadableStream__isClosedUnread(self.value, global_this) => {
-                webcore::blob::Any::Blob(Blob::init_empty(global_this))
+                webcore::blob::Any::Blob(Blob::default())
             }
             Source::JavaScript => return None,
         };
@@ -520,7 +518,7 @@ impl ReadableStream {
         bytes: impl Into<Vec<u8>>,
         recommended_chunk_size: webcore::blob::SizeType,
     ) -> JsResult<JSValue> {
-        let blob = Blob::init(bytes.into(), cx.global());
+        let blob = Blob::init(bytes.into());
         Self::from_blob_copy_ref(cx, &blob, recommended_chunk_size)
     }
 
@@ -621,8 +619,8 @@ impl ReadableStream {
                 event_loop: core::cell::Cell::new(jsc::EventLoopHandle::init(
                     cx.vm().event_loop_ptr(),
                 )),
-                buffered: bun_jsc::JsCell::new(bytes),
-                read_error: bun_jsc::JsCell::new(Some(err)),
+                buffered: Cell::new(bytes),
+                read_error: Cell::new(Some(err)),
                 // The reader never starts: a sink attached later ends with the error.
                 done: Cell::new(true),
                 ..Default::default()
@@ -812,10 +810,8 @@ pub struct NewSource<C: SourceContext> {
     pub producer: Cell<streams::SourceHandle>,
     /// Reassigned in `start()`.
     pub global_this: Cell<jsc::GlobalRef>,
-    /// Back-reference to the owning `JS{Blob,Bytes,File}InternalReadableStreamSource`
-    /// wrapper. Starts `Weak` (set in [`Self::to_readable_stream`]), is
-    /// `Strong` while a [`NativeRef`] roots it.
-    pub this_jsvalue: JsCell<jsc::JsRef>,
+    /// The `JS{Blob,Bytes,File}InternalReadableStreamSource` wrapper: weak from [`Self::wrap`], strong while a [`NativeRef`] roots it.
+    pub this_jsvalue: jsc::JsRef,
     /// The producer's native ref does not root the wrapper ([`Self::unroot_wrapper`]).
     pub wrapper_unrooted: Cell<bool>,
     pub is_closed: Cell<bool>,
@@ -835,7 +831,7 @@ jsc::impl_abort_handle_owner!(
     abort_handle,
     |this, _cause| {
         // SAFETY: trait contract — `this` is live.
-        let wrapper = unsafe { (*this).this_jsvalue.get() };
+        let wrapper = unsafe { &(*this).this_jsvalue };
         // The wrapper owns `this` and roots its peers, and nothing on the stack roots it when a context stops.
         let keep_alive = wrapper.try_get().map(jsc::EnsureStillAlive);
         // Collected and not swept yet: so are those peers, and the finalizer releases this.
@@ -855,7 +851,7 @@ impl<C: SourceContext> NewSource<C> {
             ref_count: Cell::new(1),
             producer: Cell::new(streams::SourceHandle::None),
             global_this: Cell::new(global.into()),
-            this_jsvalue: JsCell::new(jsc::JsRef::empty()),
+            this_jsvalue: jsc::JsRef::empty(),
             wrapper_unrooted: Cell::new(false),
             is_closed: Cell::new(false),
             reader_context: Cell::new(None),
@@ -956,7 +952,7 @@ impl<C: SourceContext> core::ops::Deref for NativeRef<C> {
 impl<C: SourceContext> Drop for NativeRef<C> {
     fn drop(&mut self) {
         if self.ref_count.get() == 2 {
-            self.this_jsvalue.with_mut(jsc::JsRef::downgrade);
+            self.this_jsvalue.downgrade();
         }
     }
 }
@@ -1007,8 +1003,7 @@ impl<C: SourceContext> NewSource<C> {
         }
         self.cancelled.set(true);
         C::on_cancel(self);
-        let mut p = self.producer.replace(streams::SourceHandle::None);
-        p.close(None);
+        self.producer.take().close(None);
     }
 
     fn is_reader_live(&self) -> bool {
@@ -1055,9 +1050,8 @@ impl<C: SourceContext> NewSource<C> {
     }
 
     fn upgrade_wrapper(&self) {
-        if self.this_jsvalue.get().is_not_empty() {
-            let global = &*self.global_this();
-            self.this_jsvalue.with_mut(|r| r.upgrade(global));
+        if self.this_jsvalue.is_not_empty() {
+            self.this_jsvalue.upgrade(&self.global_this());
         }
     }
 
@@ -1065,7 +1059,7 @@ impl<C: SourceContext> NewSource<C> {
     /// tells the producer if that happens.
     pub fn unroot_wrapper(&self) {
         self.wrapper_unrooted.set(true);
-        self.this_jsvalue.with_mut(jsc::JsRef::downgrade);
+        self.this_jsvalue.downgrade();
     }
 
     /// Undo [`Self::unroot_wrapper`]: a consumer that does not hold the wrapper takes the bytes.

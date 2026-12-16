@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { rmSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { BundlerTestInput, itBundled as itBundledBase } from "./expectBundled";
@@ -87,6 +88,7 @@ describe("bundler", () => {
       `,
       [`/${process.platform}-${process.arch}.js`]: "module.exports = process.versions.bun;",
     },
+    bundleWarnings: { "/entry.ts": [`Suspicious assignment to defined constant "process.versions.bun"`] },
     run: { exitCode: 0 },
   });
   itBundled("compile/HelloWorldWithProcessVersionsBunAPI", {
@@ -150,6 +152,55 @@ describe("bundler", () => {
     },
   });
 
+  itBundled("compile/CopyLoaderAndBytes", {
+    compile: true,
+    files: {
+      "/entry.ts": /* js */ `
+        import copied from "./a.json" with { type: "json" };
+        import bytes from "./b.txt" with { type: "bytes" };
+        console.log(copied.a, require("./c.json").c, bytes.toHex());
+      `,
+      "/a.json": `{ "a": 1 }`,
+      "/b.txt": "b",
+      "/c.json": `{ "c": 3 }`,
+    },
+    loader: { ".json": "copy" },
+    run: { stdout: "1 3 62" },
+  });
+  for (const bytecode of [false, true]) {
+    itBundled(`compile/CopyLoaderStaticImports${bytecode ? "+bytecode" : ""}`, {
+      compile: true,
+      format: "esm",
+      bytecode,
+      files: {
+        "/entry.ts": /* js */ `
+          import data from "./data.json";
+          import twin from "./twin/data.json";
+          import queried from "./queried.json?x";
+          console.log(data.a, twin.a, queried.a);
+        `,
+        "/data.json": `{ "a": 1 }`,
+        "/twin/data.json": `{ "a": 1 }`,
+        "/queried.json": `{ "a": 2 }`,
+      },
+      loader: { ".json": "copy" },
+      run: { stdout: "1 1 2" },
+    });
+    itBundled(`compile/CopyLoaderSourcePhaseImport${bytecode ? "+bytecode" : ""}`, {
+      compile: true,
+      format: "esm",
+      bytecode,
+      files: {
+        "/entry.ts": /* js */ `
+          import source mod from "./empty.wasm";
+          console.log(mod instanceof WebAssembly.Module, mod === (await import.source("./empty.wasm")));
+        `,
+        "/empty.wasm": Buffer.from("\0asm\x01\0\0\0"),
+      },
+      loader: { ".wasm": "copy" },
+      run: { stdout: "true true" },
+    });
+  }
   // `import defer * as ns from "..."` must not break bytecode generation.
   // The bundler inlines the deferred module into the entry chunk (documented
   // out-of-scope limitation — same as esbuild), so the defer semantics are
@@ -172,6 +223,7 @@ describe("bundler", () => {
           export const value = 42;
         `,
       },
+      bundleWarnings: { "/entry.ts": ["so this module is evaluated eagerly"] },
       run: {
         stdout: "dep evaluated\nbefore\nvalue: 42",
         env: {
@@ -181,6 +233,68 @@ describe("bundler", () => {
           expect(stderr).toContain("[Disk Cache] Cache hit for sourceCode");
         },
       },
+    });
+  }
+  // The executable embeds add.wasm as a .wasm import and subtract.wasm as a file. Both are gone from disk when it runs.
+  itBundled("compile/SourcePhaseImportOfEmbeddedWasm", {
+    compile: true,
+    files: {
+      "/entry.ts": /* js */ `
+        import file from "./add.wasm";
+        import asFile from "./subtract.wasm" with { type: "file" };
+        for (const key of [file, asFile]) {
+          const mod = await import.source(key);
+          const { add } = new WebAssembly.Instance(mod).exports;
+          console.log(typeof key, mod instanceof WebAssembly.Module, (add as Function)(2, 3), (await import(key)).default === key);
+        }
+      `,
+      // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+      "/add.wasm": Buffer.from([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x03,
+        0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20,
+        0x00, 0x20, 0x01, 0x6a, 0x0b,
+      ]),
+      // The same with i32.sub for i32.add.
+      "/subtract.wasm": Buffer.from([
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x03,
+        0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20,
+        0x00, 0x20, 0x01, 0x6b, 0x0b,
+      ]),
+    },
+    onAfterBundle(api) {
+      rmSync(api.join("add.wasm"));
+      rmSync(api.join("subtract.wasm"));
+    },
+    run: { stdout: "string true 5 true\nstring true -1 true", stderr: "" },
+  });
+  // A source phase import that stays external is linked when the executable starts: the file is beside it, not in it.
+  for (const bytecode of [false, true]) {
+    itBundled(`compile/SourcePhaseImportExternal${bytecode ? "+bytecode" : ""}`, {
+      compile: true,
+      format: "esm",
+      bytecode,
+      external: ["./add.wasm"],
+      files: {
+        "/entry.mjs": /* js */ `
+          import source mod from "./add.wasm";
+          import { again } from "./lib.mjs";
+          export { mod };
+          console.log(mod instanceof WebAssembly.Module, (await import.source("./add.wasm")) === mod, again === mod);
+        `,
+        "/lib.mjs": /* js */ `
+          import source again from "./add.wasm";
+          export { again };
+        `,
+      },
+      runtimeFiles: {
+        // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+        "/add.wasm": Buffer.from([
+          0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x03,
+          0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20,
+          0x00, 0x20, 0x01, 0x6a, 0x0b,
+        ]),
+      },
+      run: { stdout: "true true true", stderr: "", setCwd: true },
     });
   }
   // --bytecode selects cjs output. A wrapped CommonJS file that starts with "use strict"

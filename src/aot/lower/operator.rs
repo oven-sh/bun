@@ -11,26 +11,34 @@ use super::FunctionLowering;
 use super::member::PropertyName;
 use crate::ir::ValueId;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::lower) enum EqualityKind {
+    /// `===`, `!==`
+    Strict,
+    /// `==`, `!=`
+    Loose,
+}
+
 #[derive(Copy, Clone)]
 pub(in crate::lower) enum OperatorClass {
     Plain,
     Ordering,
-    Equality { is_loose: bool, is_negated: bool },
+    Equality {
+        kind: EqualityKind,
+        is_negated: bool,
+    },
     In,
     ControlFlow,
 }
 
 pub(in crate::lower) fn classify_operator(op: BinOp) -> OperatorClass {
-    let equality = |is_loose, is_negated| OperatorClass::Equality {
-        is_loose,
-        is_negated,
-    };
+    let equality = |kind, is_negated| OperatorClass::Equality { kind, is_negated };
     match op {
         BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => OperatorClass::Ordering,
-        BinOp::EqEq => equality(true, false),
-        BinOp::NotEq => equality(true, true),
-        BinOp::EqEqEq => equality(false, false),
-        BinOp::NotEqEq => equality(false, true),
+        BinOp::EqEq => equality(EqualityKind::Loose, false),
+        BinOp::NotEq => equality(EqualityKind::Loose, true),
+        BinOp::EqEqEq => equality(EqualityKind::Strict, false),
+        BinOp::NotEqEq => equality(EqualityKind::Strict, true),
         BinOp::In => OperatorClass::In,
         BinOp::And | BinOp::Or | BinOp::Nullish | BinOp::Comma => OperatorClass::ControlFlow,
         _ => OperatorClass::Plain,
@@ -109,7 +117,12 @@ pub(in crate::lower) fn lower_binary(
             }
         }
         OperatorClass::In => return lowering.lower_in(expression, left, right),
-        OperatorClass::Plain | OperatorClass::Ordering | OperatorClass::ControlFlow => {}
+        OperatorClass::Ordering => {
+            if let Some(test) = lowering.try_lower_test_value(expression) {
+                return test;
+            }
+        }
+        OperatorClass::Plain | OperatorClass::ControlFlow => {}
     }
     lowering.lower_binary_spine(expression, op, left, right)
 }

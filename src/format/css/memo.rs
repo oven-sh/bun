@@ -4,6 +4,7 @@
 //! do three quarters of a project's. The output for a single-line declaration depends on its text and little else, so
 //! it's cached, and a repeated declaration is neither parsed nor printed again.
 
+use crate::options::LineEnding;
 use std::hash::Hasher;
 
 struct Entry {
@@ -17,6 +18,7 @@ struct Entry {
 
 struct Context {
     flags: u32,
+    new_line: LineEnding,
     /// A range of `Memo::bytes`.
     at_rule: (u32, u32),
 }
@@ -56,9 +58,9 @@ impl Memo {
         (start, self.bytes.len() as u32)
     }
 
-    /// Returns an id for everything besides the text that affects how a declaration is printed: `flags` and the name of
-    /// the enclosing at-rule.
-    pub(crate) fn context(&mut self, flags: u32, at_rule: &[u8]) -> u32 {
+    /// Returns an id for everything besides the text that affects how a declaration is printed: `flags`, what a line
+    /// break in a string becomes, and the name of the enclosing at-rule.
+    pub(crate) fn context(&mut self, flags: u32, new_line: LineEnding, at_rule: &[u8]) -> u32 {
         if self.bytes.len()
             + self.entries.len() * size_of::<Entry>()
             + self.table.len() * size_of::<u32>()
@@ -69,13 +71,18 @@ impl Memo {
                 ..Memo::default()
             };
         }
-        let known = self
-            .contexts
-            .iter()
-            .position(|context| context.flags == flags && self.of(context.at_rule) == at_rule);
+        let known = self.contexts.iter().position(|context| {
+            context.flags == flags
+                && context.new_line == new_line
+                && self.of(context.at_rule) == at_rule
+        });
         let index = known.unwrap_or_else(|| {
             let at_rule = self.add(at_rule);
-            self.contexts.push(Context { flags, at_rule });
+            self.contexts.push(Context {
+                flags,
+                new_line,
+                at_rule,
+            });
             self.contexts.len() - 1
         });
         self.first_context.wrapping_add(index as u32)

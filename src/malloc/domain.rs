@@ -30,10 +30,15 @@ pub(crate) const END: usize = START + COUNT * WINDOW;
 /// Costs no memory but the arena's records, which are 1/65536 of it and not resident until they are used.
 const FIRST_ARENA: usize = 4 << 30;
 
-const ORDINARY: u8 = 1;
-const TYPED: u8 = 2;
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum HeapKind {
+    Ordinary = 1,
+    Typed = 2,
+}
 
 struct Domain {
+    /// The `HeapKind` of the first heap that entered, 0 until then.
     kind: AtomicU8,
     /// Where the next arena goes. Never goes back.
     next_address: AtomicUsize,
@@ -119,20 +124,19 @@ pub(crate) fn set_aside(size: usize) -> Option<usize> {
 
 /// Makes `heap`, which has allocated nothing yet, a heap of the domain. All heaps of a domain are typed, or none is: what
 /// an ordinary heap gives back to its arenas, any heap of the domain can take.
-pub(crate) fn enter(heap: &'static Heap, domain: usize, is_typed: bool) -> Option<()> {
+pub(crate) fn enter(heap: &'static Heap, domain: usize, kind: HeapKind) -> Option<()> {
     let it = DOMAINS.get(domain).filter(|_| domain + 1 < COUNT)?;
     if domain == 0 {
-        return (!is_typed).then_some(());
+        return (kind == HeapKind::Ordinary).then_some(());
     }
-    let kind = if is_typed { TYPED } else { ORDINARY };
-    if let Err(other) = it.kind.compare_exchange(0, kind, SeqCst, SeqCst)
-        && other != kind
+    if let Err(other) = it.kind.compare_exchange(0, kind as u8, SeqCst, SeqCst)
+        && other != kind as u8
     {
         return None;
     }
-    let typed = match is_typed {
-        true => Some(Binding::new(domain)?),
-        false => None,
+    let typed = match kind {
+        HeapKind::Typed => Some(Binding::new(domain)?),
+        HeapKind::Ordinary => None,
     };
     heap.typed.set(typed);
     heap.domain.set(domain as u8);

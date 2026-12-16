@@ -43,7 +43,7 @@ impl Rule for NoUnresolved {
         };
         for visited in self.visitor.visit(file) {
             if !is_type_only(visited.importer)
-                && !resolvers.resolve(file, visited.specifier, visited.is_require).is_found()
+                && !resolvers.resolve(file, visited.specifier, visited.module_system).is_found()
             {
                 cx.report(visited.source, UNRESOLVED).data("source", visited.specifier);
             }

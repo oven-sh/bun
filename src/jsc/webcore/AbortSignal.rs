@@ -15,13 +15,12 @@ use crate::abort_signal_timeout::ArmedTimeout;
 use crate::bindgen::{Error, JsHeap, JsLocal, JsScope, JsWrapper, Result, WeakValue, WeakWrapper};
 use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::event_target::js_AbortSignal as js;
-use crate::js_ref::JsCellRefExt as _;
 use crate::script_execution_context::AbortFollowers;
 use crate::strong::StrongCell;
 use crate::virtual_machine::VirtualMachine;
 use crate::{
-    CommonAbortReason, DOMExceptionCode, ErrorCode, JSGlobalObject, JSObject, JSValue, JsCell,
-    JsError, JsRef, JsResult, MarkedList, Stopped, Strong, WeakDomContext, WrapperGuard,
+    CommonAbortReason, DOMExceptionCode, ErrorCode, JSGlobalObject, JSObject, JSValue, JsError,
+    JsRef, JsResult, MarkedList, Stopped, Strong, WeakDomContext, WrapperGuard,
 };
 
 /// Native code can have one that has no JS object, not yet or no longer.
@@ -29,7 +28,7 @@ pub struct AbortSignal {
     this: Weak<AbortSignal>,
     context: WeakDomContext,
     /// Never strong.
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     /// The JS object, while [`must_keep_object`](Self::must_keep_object).
     kept_object: StrongCell,
     /// The thread pool reads it.
@@ -192,7 +191,7 @@ impl AbortSignal {
         AbortSignalRef(Rc::new_cyclic(|this| Self {
             this: Weak::clone(this),
             context,
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             kept_object: StrongCell::default(),
             is_aborted: AtomicBool::new(false),
             has_js_listener: Cell::new(false),

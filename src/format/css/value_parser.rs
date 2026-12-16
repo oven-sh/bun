@@ -295,9 +295,35 @@ pub(crate) enum ValueKind {
     /// A string in the `groups` of `url()`'s parentheses.
     Text,
     /// The contents of the parentheses of `selector()`.
-    Selector,
+    Selector(SelectorId),
     /// `value-unknown`
     Unknown,
+}
+
+impl ValueKind {
+    /// True if it has a `source.end`.
+    fn has_end(self) -> bool {
+        match self {
+            ValueKind::Word
+            | ValueKind::Number
+            | ValueKind::String
+            | ValueKind::Operator
+            | ValueKind::Colon
+            | ValueKind::Comma
+            | ValueKind::Comment
+            | ValueKind::Func
+            | ValueKind::Paren
+            | ValueKind::AtWord
+            | ValueKind::UnicodeRange => true,
+            ValueKind::Root
+            | ValueKind::Value
+            | ValueKind::ParenGroup
+            | ValueKind::CommaGroup
+            | ValueKind::Text
+            | ValueKind::Selector(_)
+            | ValueKind::Unknown => false,
+        }
+    }
 }
 
 /// `raws.before`
@@ -315,6 +341,16 @@ pub(crate) type Span = (u32, u32);
 /// An index into `Values::nodes`. 0 means none.
 pub(crate) type ValueId = u32;
 
+/// What a word that starts with `#` is.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum HashPrefix {
+    None,
+    /// `isHex`
+    Word,
+    /// `isHex` and `isColor`
+    Color,
+}
+
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct ValueNode {
     pub(crate) kind: ValueKind,
@@ -325,8 +361,7 @@ pub(crate) struct ValueNode {
     /// Number only.
     pub(crate) unit: Span,
     /// Word only.
-    pub(crate) is_hex: bool,
-    pub(crate) is_color: bool,
+    pub(crate) hash: HashPrefix,
     /// Comment only.
     pub(crate) inline: bool,
     pub(crate) before: Before,
@@ -336,10 +371,7 @@ pub(crate) struct ValueNode {
     pub(crate) close: ValueId,
     /// `groups`: a range of `Values::lists`.
     groups: (u32, u32),
-    pub(crate) selector: SelectorId,
     pub(crate) loc: Loc,
-    /// True if it has a `source.end`.
-    has_end: bool,
     /// Parser state: a container's children, the next sibling in its own container, and `unbalanced`.
     first_child: ValueId,
     last_child: ValueId,
@@ -357,17 +389,14 @@ impl ValueNode {
             first_byte: 0,
             value: (0, 0),
             unit: (0, 0),
-            is_hex: false,
-            is_color: false,
+            hash: HashPrefix::None,
             inline: false,
             before: Before::None,
             group: 0,
             open: 0,
             close: 0,
             groups: (0, 0),
-            selector: 0,
             loc: Loc::default(),
-            has_end: false,
             first_child: 0,
             last_child: 0,
             next_sibling: 0,
@@ -377,7 +406,7 @@ impl ValueNode {
 
     /// True if it has a `source` after `calculateLoc`.
     pub(crate) fn has_source(&self) -> bool {
-        self.loc.start_offset != NONE || self.has_end
+        self.loc.start_offset != NONE || self.kind.has_end()
     }
 
     /// True for an empty group without a position.
@@ -597,7 +626,6 @@ impl ValuesParser<'_> {
         let id = self.values.nodes.len() as ValueId;
         self.values.nodes.push(ValueNode {
             first_byte: self.values.text(value).first().copied().unwrap_or(0),
-            has_end: true,
             value,
             before: if std::mem::take(&mut self.spaces) {
                 Before::Spaces
@@ -847,14 +875,19 @@ impl ValuesParser<'_> {
                 self.values.cache.push(self.current);
                 self.new_node(ValueKind::Func, value, loc);
             } else {
-                let is_hex = value.len() > 1 && value[0] == b'#';
-                let is_color = is_hex
-                    && matches!(value.len(), 4 | 5 | 7 | 9)
-                    && value[1..].iter().all(u8::is_ascii_hexdigit);
+                let hash = match value {
+                    [b'#', digits @ ..]
+                        if matches!(digits.len(), 3 | 4 | 6 | 8)
+                            && digits.iter().all(u8::is_ascii_hexdigit) =>
+                    {
+                        HashPrefix::Color
+                    }
+                    [b'#', _, ..] => HashPrefix::Word,
+                    _ => HashPrefix::None,
+                };
                 let value = self.span(start, end);
                 let id = self.new_node(ValueKind::Word, value, loc);
-                self.node(id).is_hex = is_hex;
-                self.node(id).is_color = is_color;
+                self.node(id).hash = hash;
             }
             if index == word_len {
                 break;
@@ -1046,10 +1079,7 @@ impl Grouper<'_> {
                         .get(self.base + start..self.base + end)
                         .unwrap_or_default();
                     let selector = self.selectors.parse(text, self.stack);
-                    let mut selector = ValueNode {
-                        selector,
-                        ..ValueNode::new(ValueKind::Selector)
-                    };
+                    let mut selector = ValueNode::new(ValueKind::Selector(selector));
                     selector.loc.source_index = start as u32;
                     let selector = self.add(&selector);
                     self.values.nodes[node.group as usize].groups =
@@ -1231,7 +1261,7 @@ impl Values {
             | ValueKind::ParenGroup
             | ValueKind::CommaGroup
             | ValueKind::Text
-            | ValueKind::Selector => None,
+            | ValueKind::Selector(_) => None,
             _ => Some(self.text(node.value)),
         }
     }

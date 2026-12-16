@@ -3,9 +3,10 @@
 use super::ignore_lines::IgnoreLines;
 use super::merge::RuleSetting;
 use super::rc::strings_of;
-use super::{Config, ConfigObject, Pattern, presets};
+use super::{Config, ConfigObject, GlobalIgnores, Pattern, presets};
 use crate::context::Severity;
 use crate::js_plugin;
+use crate::language::ConfigFlavor;
 use crate::linter::registry::{Deprecated, Missing, Registry, parse_rule_id};
 use crate::linter::resolved::{find_formatting_rule, find_js_rule, needs_resolver};
 use crate::linter::write_json;
@@ -39,21 +40,11 @@ impl ConfigError {
 pub type LoadLocatedPlugin<'l> =
     dyn FnMut(&Json, &[u8]) -> Result<Arc<js_plugin::Plugin>, Vec<u8>> + 'l;
 
-/// The settings that depend on the kind of config file. See the [`Config`] fields with the same names.
-#[derive(Copy, Clone)]
-pub(super) struct Semantics {
-    pub(super) keeps_options: bool,
-    pub(super) accepts_all_plugins: bool,
-    pub(super) is_legacy: bool,
-}
-
 /// State collected while the objects are read.
 pub(super) struct Reader<'r> {
     pub(super) registry: &'r Registry,
     pub(super) base_path: Vec<u8>,
-    pub(super) prefers_typescript_rules: bool,
-    /// [`ResolvedConfig::has_every_rule`](crate::linter::ResolvedConfig)
-    pub(super) has_every_rule: bool,
+    pub(super) flavor: ConfigFlavor,
     pub(super) objects: Vec<ConfigObject>,
     pub(super) notes: Vec<Vec<u8>>,
     /// [`Config::advice`]
@@ -428,21 +419,21 @@ impl Reader<'_> {
 
     /// The built-in rule that replaces `id`. If there is none, the plugin that the config has for it is loaded.
     pub(super) fn native_rule(&self, id: &[u8]) -> Option<&'static RuleEntry> {
-        if self.has_every_rule {
+        if self.flavor == ConfigFlavor::BuiltIn {
             return self.registry.find_by_any_name(id);
         }
         let prefix = parse_rule_id(id).0;
         let is_foreign = self.foreign_prefixes.iter().any(|it| **it == *prefix);
         (self
             .registry
-            .find_preferring(id, self.prefers_typescript_rules))
+            .find_preferring(id, self.flavor == ConfigFlavor::Oxlint))
         .filter(|it| !is_foreign && !(self.has_unknown_resolver && needs_resolver(it.meta)))
     }
 
     /// [`find_formatting_rule`]. oxlint has no such rules.
     pub(super) fn formatting_rule(&self, id: &[u8]) -> Option<&'static Deprecated> {
         find_formatting_rule(self.registry, id, &self.foreign_prefixes, &self.js_plugins)
-            .filter(|_| !self.prefers_typescript_rules)
+            .filter(|_| self.flavor != ConfigFlavor::Oxlint)
     }
 
     /// Reads an object's rules.
@@ -465,7 +456,7 @@ impl Reader<'_> {
             if !is_about_layout && let Some(found) = find_js_rule(&self.js_plugins, id) {
                 // This also applies to a rule that's off, as in oxlint. ESLint doesn't look at such a rule.
                 let Some(rule) = found else {
-                    if !self.prefers_typescript_rules && setting.severity == Severity::Off {
+                    if self.flavor != ConfigFlavor::Oxlint && setting.severity == Severity::Off {
                         continue;
                     }
                     return Err(ConfigError::new(&[
@@ -479,7 +470,7 @@ impl Reader<'_> {
                 // oxlint checks every entry's options before it lints, even if the entry is off or in an override that
                 // matches no file. ESLint only checks them for the files where the rule is on. oxlint doesn't check an
                 // entry without options, even if the schema asks for some.
-                if self.prefers_typescript_rules
+                if self.flavor == ConfigFlavor::Oxlint
                     && !setting.options.is_empty()
                     && let Err(lines) = crate::linter::schema::validate_js(rule, &setting.options)
                 {
@@ -505,11 +496,11 @@ impl Reader<'_> {
                 continue;
             }
             let is_foreign = self.foreign_prefixes.iter().any(|it| **it == *prefix);
-            setting.builtin_plugin = match self.prefers_typescript_rules {
+            setting.builtin_plugin = match self.flavor {
                 _ if is_foreign => None,
-                _ if self.has_every_rule => self.native_rule(id).map(|it| it.meta.plugin),
-                true => Plugin::from_oxlint_prefix(prefix),
-                false => Plugin::from_prefix(prefix),
+                ConfigFlavor::BuiltIn => self.native_rule(id).map(|it| it.meta.plugin),
+                ConfigFlavor::Oxlint => Plugin::from_oxlint_prefix(prefix),
+                ConfigFlavor::Eslint | ConfigFlavor::EslintRc => Plugin::from_prefix(prefix),
             };
             if !matches!(prefix, b"eslint" | b"typescript" | b"typescript-eslint") {
                 setting.plugin = parse_rule_id(id).0.into();
@@ -532,7 +523,7 @@ impl Reader<'_> {
                     if setting.severity != Severity::Off && is_new {
                         self.unknown_rules.push(id.into());
                     }
-                    if setting.severity == Severity::Off && self.prefers_typescript_rules {
+                    if setting.severity == Severity::Off && self.flavor == ConfigFlavor::Oxlint {
                         self.note_unknown_disabled_rule(id);
                     }
                 }
@@ -647,19 +638,18 @@ impl Reader<'_> {
         }
         if let Some(ignores) = json.get(b"ignores").and_then(Json::as_array) {
             object.ignores = Some(self.patterns(json, "ignores", ignores)?);
-            object.is_global_ignores = entries
-                .iter()
-                .filter(|it| !META_KEYS.contains(&&it.0[..]))
-                .count()
-                == 1;
+            let keys = entries.iter().filter(|it| !META_KEYS.contains(&&it.0[..]));
+            object.global_ignores = (keys.count() == 1).then_some(GlobalIgnores { lines: None });
         }
         if let Some(lines) = json.get(b"$ignorePatterns") {
-            object.ignore_lines = Some(IgnoreLines::of_eslint_8(&strings_of(Some(lines))));
-            object.is_global_ignores = true;
+            object.global_ignores = Some(GlobalIgnores {
+                lines: Some(IgnoreLines::of_eslint_8(&strings_of(Some(lines)))),
+            });
         }
         if let Some(lines) = json.get(b"$gitignoreLines") {
-            object.ignore_lines = Some(IgnoreLines::of_bunfig(&strings_of(Some(lines))));
-            object.is_global_ignores = true;
+            object.global_ignores = Some(GlobalIgnores {
+                lines: Some(IgnoreLines::of_bunfig(&strings_of(Some(lines)))),
+            });
         }
         if let Some(message) = validate_object(entries).or_else(|| uncloneable_option(json)) {
             object.error = Some([&config_name(json)[..], &message].concat());
@@ -898,7 +888,14 @@ impl Config {
         base_path: &[u8],
         json: &Json,
     ) -> Result<Config, ConfigError> {
-        Self::from_flat(registry, base_path, json, None, Vec::new(), false)
+        Self::from_flat(
+            registry,
+            base_path,
+            json,
+            None,
+            Vec::new(),
+            ConfigFlavor::Eslint,
+        )
     }
 
     /// Like [`Config::from_flat_json`], with support for plugins that aren't built in. Next to `plugins`, an object has
@@ -911,7 +908,14 @@ impl Config {
         load_plugin: &mut LoadLocatedPlugin<'_>,
         named: Vec<NamedPlugin>,
     ) -> Result<Config, ConfigError> {
-        Self::from_flat(registry, base_path, json, Some(load_plugin), named, false)
+        Self::from_flat(
+            registry,
+            base_path,
+            json,
+            Some(load_plugin),
+            named,
+            ConfigFlavor::Eslint,
+        )
     }
 
     /// Builds the config for projects with no ESLint or oxlint config. `json` has the shape of a flat config, but doesn't
@@ -922,7 +926,14 @@ impl Config {
         json: &Json,
         named: Vec<NamedPlugin>,
     ) -> Result<Config, ConfigError> {
-        Self::from_flat(registry, base_path, json, None, named, true)
+        Self::from_flat(
+            registry,
+            base_path,
+            json,
+            None,
+            named,
+            ConfigFlavor::BuiltIn,
+        )
     }
 
     fn from_flat(
@@ -931,13 +942,12 @@ impl Config {
         json: &Json,
         load_plugin: Option<&mut LoadLocatedPlugin<'_>>,
         named: Vec<NamedPlugin>,
-        has_every_rule: bool,
+        flavor: ConfigFlavor,
     ) -> Result<Config, ConfigError> {
         let mut reader = Reader {
             registry,
             base_path: paths::absolute(base_path),
-            prefers_typescript_rules: false,
-            has_every_rule,
+            flavor,
             objects: Vec::new(),
             notes: Vec::new(),
             advice: Vec::new(),
@@ -970,11 +980,7 @@ impl Config {
         if let Some(load) = load_plugin {
             reader.load_js_plugins(load)?;
         }
-        Ok(reader.finish(Semantics {
-            keeps_options: true,
-            accepts_all_plugins: false,
-            is_legacy: false,
-        }))
+        Ok(reader.finish())
     }
 }
 
@@ -1094,21 +1100,17 @@ impl Reader<'_> {
         Ok(())
     }
 
-    pub(super) fn finish(self, semantics: Semantics) -> Config {
+    pub(super) fn finish(self) -> Config {
         Config {
             base_path: self.base_path,
             heads: super::Heads::new(&self.objects),
             objects: self.objects,
-            keeps_options: semantics.keeps_options,
-            accepts_all_plugins: semantics.accepts_all_plugins,
-            is_legacy: semantics.is_legacy,
+            flavor: self.flavor,
             eslint_major: 10,
             without_modules: false,
             infers_globals: crate::language::InferGlobals::No,
             lints_all_named_files: false,
             dot_patterns: None,
-            prefers_typescript_rules: self.prefers_typescript_rules,
-            has_every_rule: self.has_every_rule,
             oxlintrc_options: Vec::new(),
             oxlint_print_config: Vec::new(),
             notes: self.notes,

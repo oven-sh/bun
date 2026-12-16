@@ -21,6 +21,7 @@ import {
   tmpdirSync,
 } from "harness";
 import { join, sep } from "path";
+import { TestRegistry } from "registry";
 import { createTestBuilder, sortedShellOutput } from "./util";
 const TestBuilder = createTestBuilder(import.meta.path);
 
@@ -1304,9 +1305,51 @@ booga"
       procEnv = JSON.parse(str2);
       expect(procEnv).toEqual({
         ...bunEnv,
-        BAZ: "1",
         FOO: "bar",
         BUN_TEST_VAR: "1",
+      });
+    });
+
+    test("a variable of one command takes the place of the exported one, for that command alone", async () => {
+      // Every entry that the child got, also the second for one name.
+      const entries = `${BUN} -e ${$.escape(`
+        const { readFileSync } = require("fs");
+        const entries = process.platform === "linux"
+          ? readFileSync("/proc/self/environ", "utf8").split("\\0")
+          : Object.entries(process.env).map(entry => entry.join("="));
+        console.log(JSON.stringify(entries.filter(entry => /^(SET|UNSET)=/.test(entry)).sort()));
+      `)}`;
+      const cmd = { raw: entries };
+      const { stdout, stderr, exitCode } =
+        await $`SET=new UNSET=new ${cmd}; ${cmd}; SET=newer ${cmd}; (UNSET=new ${cmd}; ${cmd}); UNSET=$(UNSET=inner ${cmd}) true; ${cmd}`
+          .env({ ...bunEnv, SET: "old" })
+          .quiet()
+          .nothrow();
+      expect({ stdout: stdout.toString().trim().split("\n"), stderr: stderr.toString(), exitCode }).toEqual({
+        stdout: [
+          `["SET=new","UNSET=new"]`,
+          `["SET=old"]`,
+          `["SET=newer"]`,
+          `["SET=old","UNSET=new"]`,
+          `["SET=old"]`,
+          `["SET=old"]`,
+        ],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test("export NAME takes the value that its own command gives to NAME", async () => {
+      const print = { raw: `${BUN} -p 'process.env.VAR'` };
+      const { stdout, stderr, exitCode } =
+        await $`VAR=1 export VAR; ${print}; echo $VAR; VAR=2 export VAR; ${print}; VAR=3 export VAR=4; ${print}`
+          .env(bunEnv)
+          .quiet()
+          .nothrow();
+      expect({ stdout: stdout.toString(), stderr: stderr.toString(), exitCode }).toEqual({
+        stdout: "1\n1\n2\n4\n",
+        stderr: "",
+        exitCode: 0,
       });
     });
 
@@ -3000,27 +3043,30 @@ if [[ "123abc" == *?(a)bc ]]; then echo ok 43; else echo bad 43; fi
 });
 
 describe("subshell", () => {
-  const sharppkgjson = /* json */ `{
-    "name": "sharp-test",
+  const registry = new TestRegistry().start();
+  afterAll(() => registry.stop());
+
+  const pkgjson = /* json */ `{
+    "name": "install-test",
     "module": "index.ts",
     "type": "module",
     "dependencies": {
-      "sharp": "0.33.3"
+      "no-deps": "1.0.0"
     }
   }`;
 
   TestBuilder.command /* sh */ `
-  mkdir sharp-test
-  cd sharp-test
-  echo ${sharppkgjson} > package.json
+  mkdir install-test
+  cd install-test
+  echo ${pkgjson} > package.json
   ${BUN} i
   `
     .ensureTempDir()
-    .stdout(out => expect(out).toInclude("+ sharp@0.33.3"))
+    .stdout(out => expect(out).toInclude("+ no-deps@1.0.0"))
     .stderr(() => {})
     .exitCode(0)
-    .env(bunEnv)
-    .runAsTest("sharp");
+    .env({ ...bunEnv, BUN_CONFIG_REGISTRY: registry.url })
+    .runAsTest("install");
 
   TestBuilder.command /* sh */ `( ( ( ( echo HI! ) ) ) )`.stdout("HI!\n").runAsTest("multiple levels");
   TestBuilder.command /* sh */ `(

@@ -56,7 +56,7 @@ impl Rule for MaxLines {
         }
         // oxlint subtracts the comment lines from the non-blank lines, so a blank line inside a comment is subtracted
         // twice. It reports at the last byte of the file.
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             let lines = match self.skip_blank_lines {
                 true => (1..=count).filter(|line| !strings::is_all_js_whitespace(file.line_text(*line))).count(),
                 false => count as usize,

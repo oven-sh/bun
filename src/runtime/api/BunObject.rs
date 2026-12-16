@@ -66,7 +66,7 @@ use bun_jsc::{
 use crate::cli::open::Editor;
 use crate::node::node_zlib_binding::{OutputScratch, QUICK_OUTPUT_LEN, SpareCodecMemory};
 use bun_core::{EncodedSlice, String as BunString, StringView, strings};
-use bun_jsc::virtual_machine::{ResolveMode, VirtualMachine};
+use bun_jsc::virtual_machine::{ErrorOrigin, ResolveMode, VirtualMachine};
 use bun_paths::MAX_PATH_BYTES;
 use bun_shell_parser::braces as Braces;
 use bun_sys::{self as sys, Fd};
@@ -185,7 +185,7 @@ pub(crate) fn shell_escape<'a>(
     }
 
     let mut outbuf: Vec<u8> = Vec::new();
-    if !bun_shell_parser::escape_bun_str::<true>(input, &mut outbuf)? {
+    if !bun_shell_parser::escape_bun_str::<true>(input, &mut outbuf) {
         return Err(heap.error(format_args!(
             "String has invalid utf-16: {}",
             bstr::BStr::new(input.byte_slice()),
@@ -521,7 +521,7 @@ fn enable_ansi_colors(_global_this: &JSGlobalObject, _: &JSObject) -> JSValue {
 pub(crate) fn get_main(global_this: &JSGlobalObject) -> JSValue {
     let vm = global_this.bun_vm();
     // If JS has set it to a custom value, use that one
-    if let Some(overridden_main) = vm.overridden_main.get().get() {
+    if let Some(overridden_main) = vm.overridden_main.get() {
         return overridden_main;
     }
     // No entry module (`bun bake`): an empty string, as `Bun.main` is always a string.
@@ -597,7 +597,10 @@ pub(crate) fn get_main(global_this: &JSGlobalObject) -> JSValue {
 
 // HOST_EXPORT(BunObject_setter_main, jsc)
 pub(crate) fn set_main(global_this: &JSGlobalObject, new_value: JSValue) -> bool {
-    (global_this.bun_vm().overridden_main).with_mut(|main| main.set(global_this, new_value));
+    global_this
+        .bun_vm()
+        .overridden_main
+        .set(global_this, new_value);
     true
 }
 
@@ -630,7 +633,7 @@ pub(crate) fn open_in_editor<'a>(
 
     EDITOR_CONTEXT.with(|cell| {
         let edit = &mut *cell.borrow_mut();
-        let env = vm.transpiler.get().env_mut();
+        let env = vm.env_loader();
         let mut editor_choice: Option<Editor> = None;
 
         if let Some(name) = editor_name {
@@ -909,6 +912,31 @@ pub(crate) fn bun_resolve_sync_with_paths(
         return JSValue::ZERO;
     };
 
+    if bun_removable_features::is_removed(bun_removable_features::Feature::FileResolution) {
+        let removed = bun_removable_features::Feature::FileResolution;
+        let _ = crate::removed_feature::throw_for_removed_feature(global, removed);
+        return JSValue::ZERO;
+    }
+    bun_removable_features::call_removable!(
+        FileResolution,
+        Abort,
+        resolve_with_paths,
+        global,
+        &specifier_str,
+        &source_str,
+        paths,
+        ResolveMode::from_ffi_bools(is_esm, is_user_require_resolve).loading_nothing_if_esm(),
+    )
+}
+
+#[inline(never)]
+fn resolve_with_paths(
+    global: &JSGlobalObject,
+    specifier: &BunString,
+    source: &BunString,
+    paths: &[BunString],
+    mode: ResolveMode,
+) -> JSValue {
     let transpiler = &global.bun_vm().transpiler;
     debug_assert!(transpiler.get().resolver.custom_dir_paths.is_none());
     // SAFETY: `paths` borrows C++-owned BunStrings valid for the duration of
@@ -920,13 +948,7 @@ pub(crate) fn bun_resolve_sync_with_paths(
     }
 
     jsc::to_js_host_call(global, || {
-        do_resolve_with_args::<true>(
-            global,
-            &specifier_str,
-            &source_str,
-            ResolveMode::from_ffi_bools(is_esm, is_user_require_resolve).loading_nothing_if_esm(),
-        )?
-        .into_js(global)
+        do_resolve_with_args::<true>(global, specifier, source, mode)?.into_js(global)
     })
 }
 
@@ -1007,8 +1029,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
     // (= the runtime-side discriminant) so a HotMap entry produced by `serve`
     // is round-trippable through `serve` again on hot-reload.
     use crate::server::{AnyServer, AnyServerTag};
-    use bun_jsc::JsCellRefExt as _;
-    use bun_jsc::rare_data::HotMapEntry;
+    use bun_jsc::rare_data::{HotKey, HotMapEntry};
 
     if config.allow_hot {
         if let Some(hot) = vm.hot_map() {
@@ -1016,7 +1037,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
                 config.id = config.compute_id().into();
             }
 
-            if let Some(entry) = hot.get_entry(&config.id) {
+            if let Some(entry) = hot.get_entry(&HotKey::Server(config.id.clone())) {
                 macro_rules! reload {
                     ($T:ty) => {{
                         // SAFETY: tag was matched; ptr was inserted as `*mut $T` below.
@@ -1028,7 +1049,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
                         server.context.set(context.id());
                         // SAFETY: heap-allocated; leaves its context in `stop_listening` / `drop`.
                         unsafe { bun_jsc::AbortHandle::arm_owner(entry.ptr.cast::<$T>(), context) };
-                        return Ok(server.js_value.try_get().unwrap_or(JSValue::UNDEFINED));
+                        return Ok(server.js_value.get_or_undefined());
                     }};
                 }
                 match entry.tag {
@@ -1108,7 +1129,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
             if server_ref.config.get().allow_hot {
                 if let Some(hot) = vm.hot_map() {
                     hot.insert_raw(
-                        &server_ref.config.get().id,
+                        HotKey::Server(server_ref.config.get().id.clone()),
                         HotMapEntry {
                             tag: $tag as u8,
                             ptr: server.as_ptr().cast::<()>(),
@@ -1275,19 +1296,16 @@ fn create_s3_default_client(global_this: &JSGlobalObject) -> JsResult<JSValue> {
     // types are in scope and store the cached value through the public
     // `RareData.s3_default_client: Strong` field.
     use crate::webcore::s3_client::S3Client;
-    use bun_jsc::StrongOptional;
     let vm = global_this.bun_vm();
     let rare = vm.rare_data();
-    if let Some(v) = rare.s3_default_client.get().get() {
+    if let Some(v) = rare.s3_default_client.get() {
         return Ok(v);
     }
     // NOTE (layering): `bun_dotenv::Loader::get_s3_credentials` returns the
     // T2 POD mirror; lift it into the refcounted `bun_s3_signing::S3Credentials`
     // here at the high-tier call site (dotenv ≤T2 may not name s3_signing T5).
-    // SAFETY: `transpiler.env` is the VM's dotenv loader, which outlives the call.
-    let env_creds = crate::webcore::fetch::s3_credentials_from_env(unsafe {
-        (*vm.transpiler.get().env).get_s3_credentials()
-    });
+    let env_creds =
+        crate::webcore::fetch::s3_credentials_from_env(vm.env_loader().get_s3_credentials());
     let aws_options = match crate::webcore::s3::credentials_jsc::get_credentials_with_options(
         &env_creds,
         Default::default(),
@@ -1311,8 +1329,7 @@ fn create_s3_default_client(global_this: &JSGlobalObject) -> JsResult<JSValue> {
     };
     let js_client = <S3Client as bun_jsc::JsClass>::to_js(client, global_this);
     js_client.ensure_still_alive();
-    rare.s3_default_client
-        .set(StrongOptional::create(js_client, global_this));
+    rare.s3_default_client.set(global_this, js_client);
     Ok(js_client)
 }
 
@@ -1388,7 +1405,7 @@ fn get_embedded_files(global_this: &JSGlobalObject, _: &JSObject) -> JsResult<JS
         let file: &GraphFile = &unsorted_files[*index as usize];
         // `file_blob` keeps the embedded path (minus the `/$bunfs/root/` prefix)
         // as the blob name, preserving any subdirectory from the asset template.
-        let blob = crate::api::standalone_graph_jsc::file_blob(file, global_this);
+        let blob = crate::api::standalone_graph_jsc::file_blob(file);
         array.put_index(global_this, i as u32, blob.into_js(global_this))?;
     }
 
@@ -1400,37 +1417,16 @@ fn get_embedded_files(global_this: &JSGlobalObject, _: &JSObject) -> JsResult<JS
 // This is aliased to Bun.env
 pub(crate) mod environment_variables {
     use super::*;
+    use bun_core::ffi::FfiSlice;
 
     #[unsafe(no_mangle)]
-    extern "C" fn Bun__getEnvCount(
-        global_object: &JSGlobalObject,
-        ptr: &mut core::mem::MaybeUninit<*const Box<[u8]>>,
-    ) -> usize {
-        let bun_vm = global_object.bun_vm();
-        let env = bun_vm.env_loader();
-        let keys: &[Box<[u8]>] = env.map.map.keys();
-        // C++ declares this out-param as `void**` and only ever round-trips it
-        // back into `Bun__getEnvKey` below; the element layout is opaque to it.
-        // The backing Vec lives for the VM lifetime and is not reallocated
-        // between this call and `Bun__getEnvKey`.
-        ptr.write(keys.as_ptr());
-        keys.len()
+    extern "C" fn Bun__getEnvCount(global_object: &JSGlobalObject) -> usize {
+        global_object.bun_vm().env_loader().map.map.count()
     }
 
-    /// # Safety
-    /// `ptr` must be the value written by `Bun__getEnvCount` and `i` must be
-    /// less than the count it returned; the backing storage must not have been
-    /// reallocated in between.
     #[unsafe(no_mangle)]
-    unsafe extern "C" fn Bun__getEnvKey(
-        ptr: *const Box<[u8]>,
-        i: usize,
-        data_ptr: &mut core::mem::MaybeUninit<*const u8>,
-    ) -> usize {
-        // SAFETY: ptr was returned from Bun__getEnvCount; i < count.
-        let item: &[u8] = unsafe { &**ptr.add(i) };
-        data_ptr.write(item.as_ptr());
-        item.len()
+    extern "C" fn Bun__getEnvKeyAt(global_object: &JSGlobalObject, i: usize) -> FfiSlice<'_> {
+        FfiSlice::new(&global_object.bun_vm().env_loader().map.map.keys()[i])
     }
 
     #[unsafe(no_mangle)]
@@ -1491,7 +1487,8 @@ pub(crate) mod environment_variables {
         // bytes stay alive; if not, they're freed now.
         *slot.ptr = None;
 
-        let env_map = &mut vm.transpiler.get().env_mut().map;
+        // SAFETY: until this returns, nothing reaches the loader but through `env_map`.
+        let env_map = unsafe { &mut vm.transpiler.env_mut().map };
 
         // `delete process.env.X`
         if value.tag() == bun_core::Tag::Dead {
@@ -1504,7 +1501,7 @@ pub(crate) mod environment_variables {
             // process.env.X reads back as "" (Node.js semantics) instead
             // of undefined. isNoProxy treats empty strings the same as
             // absent — no bypass.
-            bun_core::handle_oom(env_map.put(slot.key, b""));
+            env_map.put(slot.key, b"");
             return;
         }
 
@@ -1515,7 +1512,7 @@ pub(crate) mod environment_variables {
         // NOTE: `Map::put` boxes its own copy — the Arc wrapper now
         // only backs `proxy_env_storage` for worker `cloneFrom`; ordering is
         // kept for spec parity.
-        bun_core::handle_oom(env_map.put(slot.key, &stored.bytes));
+        env_map.put(slot.key, &stored.bytes);
     }
 
     fn get_env_value<'a>(
@@ -1533,7 +1530,7 @@ pub(crate) mod environment_variables {
 #[unsafe(no_mangle)]
 extern "C" fn Bun__reportError(global_object: &JSGlobalObject, err: JSValue) {
     let vm = jsc::virtual_machine::VirtualMachine::get();
-    let _ = vm.uncaught_exception(global_object, err, false);
+    let _ = vm.uncaught_exception(global_object, err, ErrorOrigin::UncaughtException);
 }
 
 #[allow(non_snake_case)]
@@ -1594,7 +1591,7 @@ pub(crate) mod JSZlib {
         data: &[u8],
         options: &ZlibCompressionOptions<'a>,
     ) -> BufferResult<'a> {
-        gzip_or_deflate_sync(heap, data, options, true)
+        gzip_or_deflate_sync(heap, data, options, deflate::Container::Gzip)
     }
 
     pub(crate) fn inflate_sync<'a>(
@@ -1602,7 +1599,7 @@ pub(crate) mod JSZlib {
         data: &[u8],
         options: &ZlibDecompressionOptions<'a>,
     ) -> BufferResult<'a> {
-        gunzip_or_inflate_sync(heap, data, options, false)
+        gunzip_or_inflate_sync(heap, data, options, inflate::Container::Raw)
     }
 
     pub(crate) fn deflate_sync<'a>(
@@ -1610,7 +1607,7 @@ pub(crate) mod JSZlib {
         data: &[u8],
         options: &ZlibCompressionOptions<'a>,
     ) -> BufferResult<'a> {
-        gzip_or_deflate_sync(heap, data, options, false)
+        gzip_or_deflate_sync(heap, data, options, deflate::Container::Raw)
     }
 
     pub(crate) fn gunzip_sync<'a>(
@@ -1618,25 +1615,28 @@ pub(crate) mod JSZlib {
         data: &[u8],
         options: &ZlibDecompressionOptions<'a>,
     ) -> BufferResult<'a> {
-        gunzip_or_inflate_sync(heap, data, options, true)
+        gunzip_or_inflate_sync(heap, data, options, inflate::Container::Gzip)
     }
 
     fn gunzip_or_inflate_sync<'a>(
         heap: &JsHeap<'a>,
         compressed: &[u8],
         options: &ZlibDecompressionOptions<'a>,
-        is_gzip: bool,
+        container: inflate::Container,
     ) -> BufferResult<'a> {
         let window_bits = match Library::from_option(heap, options.library)? {
             Library::Zlib => options.window_bits,
             Library::Libdeflate => None,
         };
-        let window_bits = window_bits.map_or(if is_gzip { 31 } else { -15 }, |bits| bits as i32);
 
         let mut out = OutputScratch::for_decoder(compressed);
         let max_output = ArrayBuffer::MAX_SIZE;
-        let status = inflate::reserve_for(compressed, is_gzip, &mut out.0, max_output)
-            .and_then(|()| Inflater::from_zlib_window_bits(window_bits))
+        let ends_with_size = container == inflate::Container::Gzip;
+        let status = inflate::reserve_for(compressed, ends_with_size, &mut out.0, max_output)
+            .and_then(|()| match window_bits {
+                Some(bits) => Inflater::from_zlib_window_bits(bits as i32),
+                None => Ok(Inflater::new(container)),
+            })
             .and_then(|mut inflater| {
                 let mut rest = compressed;
                 loop {
@@ -1663,14 +1663,9 @@ pub(crate) mod JSZlib {
         heap: &JsHeap<'a>,
         data: &[u8],
         options: &ZlibCompressionOptions<'a>,
-        is_gzip: bool,
+        container: deflate::Container,
     ) -> BufferResult<'a> {
         let level = options.level.map_or(6, |level| level as i32);
-        let container = if is_gzip {
-            deflate::Container::Gzip
-        } else {
-            deflate::Container::Raw
-        };
 
         match Library::from_option(heap, options.library)? {
             Library::Zlib => {
@@ -1831,11 +1826,16 @@ pub(crate) mod JSZstd {
 
     // --- Async versions ---
 
+    #[derive(Copy, Clone)]
+    pub(crate) enum ZstdOp {
+        Compress { level: i32 },
+        Decompress,
+    }
+
     /// `Bun.zstdCompress` / `Bun.zstdDecompress` off the JS thread.
     pub(crate) struct ZstdJob {
         pub buffer: PinnedBytes,
-        pub is_compress: bool,
-        pub level: i32,
+        pub op: ZstdOp,
         pub result: Option<Result<Box<[u8]>, Failure>>,
     }
 
@@ -1843,17 +1843,19 @@ pub(crate) mod JSZstd {
         /// It takes less than getting to another thread and back.
         fn is_short(&self) -> bool {
             self.buffer.len() <= 4096
-                && match self.is_compress {
-                    true => self.level <= 4,
-                    false => bun_zstd::declared_len(&self.buffer)
+                && match self.op {
+                    ZstdOp::Compress { level } => level <= 4,
+                    ZstdOp::Decompress => bun_zstd::declared_len(&self.buffer)
                         .is_some_and(|len| len <= QUICK_OUTPUT_LEN as u64),
                 }
         }
 
         fn work(&mut self, spare: &mut SpareCodecMemory) {
-            self.result.get_or_insert_with(|| match self.is_compress {
-                true => compress_to_box(&mut spare.zstd_encoder, &self.buffer, self.level),
-                false => decompress_to_box(&mut spare.zstd_decoder, &self.buffer),
+            self.result.get_or_insert_with(|| match self.op {
+                ZstdOp::Compress { level } => {
+                    compress_to_box(&mut spare.zstd_encoder, &self.buffer, level)
+                }
+                ZstdOp::Decompress => decompress_to_box(&mut spare.zstd_decoder, &self.buffer),
             });
         }
     }
@@ -1890,18 +1892,12 @@ pub(crate) mod JSZstd {
         }
     }
 
-    fn schedule<'a>(
-        cx: &mut JsScope<'a>,
-        buffer: PinnedBytes,
-        is_compress: bool,
-        level: i32,
-    ) -> JSValue {
+    fn schedule<'a>(cx: &mut JsScope<'a>, buffer: PinnedBytes, op: ZstdOp) -> JSValue {
         let promise = jsc::JSPromiseStrong::init(cx.global());
         let promise_value = promise.value();
         let mut job = ZstdJob {
             buffer,
-            is_compress,
-            level,
+            op,
             result: None,
         };
         if job.is_short() {
@@ -1919,11 +1915,11 @@ pub(crate) mod JSZstd {
         options: &ZstdCompressionOptions,
     ) -> bindgen::Result<'a, JSValue> {
         let level = level_of(&cx.heap, options)?;
-        Ok(schedule(cx, data, true, level))
+        Ok(schedule(cx, data, ZstdOp::Compress { level }))
     }
 
     pub(crate) fn decompress(cx: &mut JsScope<'_>, data: PinnedBytes) -> JSValue {
-        schedule(cx, data, false, 0)
+        schedule(cx, data, ZstdOp::Decompress)
     }
 }
 
@@ -1965,13 +1961,11 @@ mod stdio_stores {
         feature.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let store = slot.with(|cell| {
             let mut s = cell.borrow_mut();
-            if s.is_none() {
-                *s = Some(build_store(fd_number, is_atty));
-            }
             // store.ref() — extra +1 for the new Blob.
-            s.as_ref().unwrap().clone()
+            s.get_or_insert_with(|| build_store(fd_number, is_atty))
+                .clone()
         });
-        Blob::init_with_store(store, global_this).into_js(global_this)
+        Blob::init_with_store(store).into_js(global_this)
     }
 
     pub(super) fn stdin(global_this: &JSGlobalObject) -> JSValue {

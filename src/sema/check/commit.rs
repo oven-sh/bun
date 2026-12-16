@@ -123,7 +123,7 @@
 //! - Variances don't wait for a commit either, unless a query closed a cycle through their measurement, or the task only
 //!   commits between files. See `Claims`.
 
-use super::task::{Task, tables_of, tables_written_immediately};
+use super::task::{Precedence, Task, tables_of, tables_written_immediately};
 use super::{Checker, Program, Query, Spare};
 use crate::hir::ExprId;
 use crate::local::{Log, node_word};
@@ -766,11 +766,18 @@ struct Claims {
 /// A symbol without an entry isn't claimed, and no claim on it has ended without a result.
 #[derive(Default)]
 struct Claim {
-    is_taken: bool,
+    state: ClaimState,
     /// How many claims have ended without a result.
     failures: u8,
+}
+
+#[derive(Copy, Clone, Default)]
+enum ClaimState {
+    #[default]
+    Free,
+    Taken,
     /// No thread claims it again or waits for it. Every thread measures for itself.
-    is_given_up: bool,
+    GivenUp,
 }
 
 /// The evaluations in progress that other tasks wait for instead of doing the same: of types that tasks ask for about files
@@ -972,12 +979,12 @@ impl<'s> Program<'s> {
             if let Some(variances) = shared {
                 return VarianceClaim::Known(variances);
             }
-            match table.get(&sym) {
-                Some(claim) if claim.is_given_up => return VarianceClaim::Unclaimed,
-                Some(claim) if claim.is_taken => {}
-                _ if !may_claim => return VarianceClaim::Unclaimed,
-                _ => {
-                    table.entry(sym).or_default().is_taken = true;
+            match table.get(&sym).map(|claim| claim.state) {
+                Some(ClaimState::GivenUp) => return VarianceClaim::Unclaimed,
+                Some(ClaimState::Taken) => {}
+                Some(ClaimState::Free) | None if !may_claim => return VarianceClaim::Unclaimed,
+                Some(ClaimState::Free) | None => {
+                    table.entry(sym).or_default().state = ClaimState::Taken;
                     return VarianceClaim::Mine;
                 }
             }
@@ -1029,10 +1036,12 @@ impl<'s> Program<'s> {
             }
             Some((sym, Some(reason))) => {
                 let claim = table.entry(sym).or_default();
-                claim.is_taken = false;
                 claim.failures = claim.failures.saturating_add(1);
                 // Give one more thread a chance.
-                claim.is_given_up = claim.failures >= 2 || reason == NotShared::Diagnostic;
+                claim.state = match claim.failures >= 2 || reason == NotShared::Diagnostic {
+                    true => ClaimState::GivenUp,
+                    false => ClaimState::Free,
+                };
             }
         }
         drop(table);
@@ -1139,6 +1148,15 @@ impl<'s> Program<'s> {
     }
 }
 
+/// Where a task is when it commits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommitPoint {
+    /// Between two statements of the file that is being checked.
+    WithinFile,
+    /// No file is being checked.
+    BetweenFiles,
+}
+
 impl<'s> Checker<'_, 's> {
     /// Call right after `begin_task`. Makes the task commit while it runs and see other tasks' commits. `is_alone`
     /// means no other task runs, as in the last round.
@@ -1199,7 +1217,7 @@ impl<'s> Checker<'_, 's> {
         let component = files.components.of_file.get(file.idx());
         let component = component.and_then(|&at| files.components.all.get(at as usize));
         let rank = files.rank_of_file(file);
-        let is_closed = files.module(file).is_closed;
+        let is_closed = files.module(file).is_closed();
         let near = component.map_or(&[][..], |component| component.files);
         let is_near = |other: u32| near.iter().any(|&it| files.rank_of_file(it) == other);
         let may_reach = |other: u32| other < rank && (!is_closed || is_near(other));
@@ -1231,7 +1249,7 @@ impl<'s> Checker<'_, 's> {
                 || !self.reports_semantic_errors(it)
         };
         let rank = files.rank_of_file(file);
-        files.module(file).is_closed
+        files.module(file).is_closed()
             && component.is_some_and(|component| {
                 let up_to_file = component.files.iter();
                 let mut up_to_file = up_to_file.take_while(|&&it| files.rank_of_file(it) <= rank);
@@ -1292,8 +1310,7 @@ impl<'s> Checker<'_, 's> {
             && !self.task.commits_only_between_files()
         {
             cold_path();
-            let is_between_files = false;
-            self.commit(is_between_files);
+            self.commit(CommitPoint::WithinFile);
         } else if let Some(view) = self.task.view() {
             view.forget();
         }
@@ -1495,7 +1512,7 @@ impl<'s> Checker<'_, 's> {
         for &entry in &cycles.0 {
             let has_tree = |file: FileId| {
                 let files = self.files();
-                !files.module(file).is_leaf
+                !files.module(file).is_leaf()
                     || files.bound(file).symbols.len() > 0
                     || !files.hir(file).stmts.is_empty()
             };
@@ -1555,12 +1572,12 @@ impl<'s> Checker<'_, 's> {
         }
     }
 
-    /// Call before `check_file`. See `Task::set_first_in_order`.
-    pub fn set_first_in_order(&self, is_first: bool, is_first_in_component: bool) {
-        (self.task).set_first_in_order(is_first, is_first_in_component);
+    /// Call before `check_file`.
+    pub fn set_precedence(&self, precedence: Precedence) {
+        self.task.set_precedence(precedence);
     }
 
-    /// Call after `set_first_in_order`. See `Task::decides_variances`.
+    /// Call after `set_precedence`. See `Task::decides_variances`.
     pub fn set_first_in_round(&self, is_first: bool) {
         self.task.set_first_in_round(is_first);
     }
@@ -1579,10 +1596,9 @@ impl<'s> Checker<'_, 's> {
         }
         // The last round's task commits once, when it ends. See `is_commit_due`. It's never discarded.
         let commits_later = self.task.is_trusted() && !is_last && !self.task.was_discarded();
-        let is_kept = commits_later || self.commit(true);
-        // Before the file counts as checked: the task that is first after it reads them.
+        let is_kept = commits_later || self.commit(CommitPoint::BetweenFiles);
+        // Before the file counts as checked: the task that is first after it reads it.
         if is_kept && !commits_later {
-            (self.p).note_clones_created(self.clones_created.get_mut());
             self.publish_exporting_modules();
         }
         self.end_evaluations();
@@ -1596,15 +1612,13 @@ impl<'s> Checker<'_, 's> {
     }
 
     /// See the top of this file. Nothing may be in progress in the task.
-    /// `is_between_files` means no file is being checked.
     /// Returns true if the task continues, that is, if it isn't discarded.
-    fn commit(&mut self, is_between_files: bool) -> bool {
+    fn commit(&mut self, point: CommitPoint) -> bool {
         let p = self.p;
         if let Some(view) = self.task.view() {
             p.commits.note_entries_found(view);
         }
-        let Some([immediate_diagnostics, mut reported]) =
-            self.take_diagnostics_for_commit(is_between_files)
+        let Some([immediate_diagnostics, mut reported]) = self.take_diagnostics_for_commit(point)
         else {
             if let Some(view) = self.task.view() {
                 view.forget();
@@ -1643,11 +1657,11 @@ impl<'s> Checker<'_, 's> {
                 members: self.task.take_cycle_members(),
             }
         });
-        self.withhold_until_the_file_ends(&mut log, is_between_files);
+        self.withhold_until_the_file_ends(&mut log, point);
         if self.hides_from_earlier_files {
             // A library file refers to no module.
             let modules = &p.files.modules;
-            let is_lib = |file: u32| modules.get(file as usize).is_some_and(|it| it.is_lib);
+            let is_lib = |file: u32| modules.get(file as usize).is_some_and(|it| it.is_lib());
             let files = log.node_keys.iter().map(|key| key[1]);
             let files = files.filter(|&file| !is_lib(file)).map(FileId);
             self.files_with_errors.extend(files);
@@ -1683,8 +1697,8 @@ impl<'s> Checker<'_, 's> {
         if !self.unions_awaited.is_empty() {
             p.note_unions_awaited(&mut self.unions_awaited);
         }
-        if !self.cycles_met.is_empty() {
-            p.cycles_met.lock().append(&mut self.cycles_met);
+        if !self.encounters.is_empty() {
+            p.encounters.lock().append(&mut self.encounters);
         }
         if !self.imports_referenced_in_later_files.is_empty() {
             let mut referenced = p.imports_referenced_before.lock();
@@ -1729,9 +1743,9 @@ impl<'s> Checker<'_, 's> {
     /// file. If the task is discarded before that, another task rechecks the file and has to evaluate the same things
     /// again. Evaluating an expression also leaves notes for the later passes over the file, like
     /// `unresolved_identifiers`, and a task that hits a cached entry doesn't leave them.
-    fn withhold_until_the_file_ends(&mut self, log: &mut Log, is_between_files: bool) {
+    fn withhold_until_the_file_ends(&mut self, log: &mut Log, point: CommitPoint) {
         let withheld = &mut self.withheld_until_the_file_ends;
-        if is_between_files {
+        if point == CommitPoint::BetweenFiles {
             log.node_keys.append(withheld);
             self.task.uncommitted_files.clear();
             return;
@@ -1753,7 +1767,6 @@ impl<'s> Checker<'_, 's> {
     /// Ends a task that `see_commits` was called for, after its last `commit_after_file`, on its own thread.
     pub fn end_task_after_commits(&mut self) {
         self.end_evaluations();
-        self.aot_answers.outlives_task = !self.task.was_discarded() && self.task.own.is_empty();
         self.task.end(self.p)
     }
 }
@@ -1771,13 +1784,26 @@ impl Checker<'_, '_> {
     ///
     /// Returns false if the task can commit no more, and has to end.
     pub fn infer_ahead(&mut self, sym: Sym) -> bool {
-        use crate::bind::Decl;
+        use crate::bind::{Decl, PatParent};
+        use crate::hir::ExprKind;
         self.instantiation_count = 0;
         match *self.files().symbol(sym).decls {
             [Decl::Fn(func)] => _ = self.return_type_of_fn(sym.file, func),
             [Decl::Class(_)] => _ = self.base_types(sym),
             [Decl::Alias(_)] => _ = self.declared_type(sym),
-            [Decl::Var(_), ..] | [_, Decl::Var(_)] => _ = self.type_of_symbol(sym),
+            [Decl::Var(pat), ..] | [_, Decl::Var(pat)] => {
+                self.type_of_symbol(sym);
+                // The type of `const f = () => ..` leaves the return type for later, and that's where the work is.
+                let hir = self.hir(sym.file);
+                if let PatParent::Var(it) = self.bound(sym.file).pat_parent[pat.idx()]
+                    && hir[it].ty.is_none()
+                    && hir[it].init.is_some()
+                    && let ExprKind::Fn(func) = hir[hir[it].init].kind
+                    && hir[func].ret.is_none()
+                {
+                    self.return_type_of_fn(sym.file, func);
+                }
+            }
             _ => {}
         }
         if self.ran_out_of_stack()
@@ -1938,7 +1964,7 @@ impl<'p, 's> Checker<'p, 's> {
         spare.signature_links.clear();
         spare.widened_types.clear();
         spare.apparent_types_of_intersections.clear();
-        spare.aot_answers.end_task();
+        spare.aot_answers.clear();
         spare
     }
 
@@ -1969,7 +1995,7 @@ impl CyclesEntered {
         let is_reached = files.reached_from(visited.to_vec());
         self.0.retain(|entry| {
             let file = entry.file_that_names_it();
-            file.is_some_and(|file| is_reached[file.idx()] || !files.module(file).is_closed)
+            file.is_some_and(|file| is_reached[file.idx()] || !files.module(file).is_closed())
         });
     }
 }

@@ -26,6 +26,23 @@ struct SvgTextEdges {
     end: bool,
 }
 
+/// The part of an SVG that a node is in.
+#[derive(Copy, Clone)]
+enum SvgScope {
+    None,
+    Text(SvgTextEdges),
+    ForeignObject,
+}
+
+impl SvgScope {
+    fn text_edges(self) -> Option<SvgTextEdges> {
+        match self {
+            SvgScope::Text(edges) => Some(edges),
+            SvgScope::None | SvgScope::ForeignObject => None,
+        }
+    }
+}
+
 /// Returns false if the tree is nested too deeply.
 pub(crate) fn preprocess<'a>(tree: &mut Tree<'a>, options: &Options<'_>) -> bool {
     let root = tree.root;
@@ -36,7 +53,7 @@ pub(crate) fn preprocess<'a>(tree: &mut Tree<'a>, options: &Options<'_>) -> bool
         stack_check: crate::stack::check_for_tree(),
         is_nested_too_deeply: false,
     };
-    preprocessor.visit(root, false, None);
+    preprocessor.visit(root, SvgScope::None);
     !preprocessor.is_nested_too_deeply
 }
 
@@ -67,12 +84,7 @@ fn moved_by(text: &[u8], start: u32, mut units: u32) -> u32 {
 }
 
 impl<'a> Preprocessor<'_, 'a, '_> {
-    fn visit(
-        &mut self,
-        id: Id,
-        is_in_svg_foreign_object: bool,
-        svg_text_edges: Option<SvgTextEdges>,
-    ) {
+    fn visit(&mut self, id: Id, scope: SvgScope) {
         if !self.stack_check.is_safe_to_recurse() {
             self.is_nested_too_deeply = true;
             return;
@@ -89,7 +101,7 @@ impl<'a> Preprocessor<'_, 'a, '_> {
         while let Some(child) = next {
             next = self.tree.next(child);
             let is_in_svg_foreign_object =
-                is_in_svg_foreign_object || self.is_svg_foreign_object(child);
+                matches!(scope, SvgScope::ForeignObject) || self.is_svg_foreign_object(child);
             self.tree[child].css_display =
                 self.tree
                     .css_display(child, is_in_svg_foreign_object, self.options);
@@ -103,7 +115,7 @@ impl<'a> Preprocessor<'_, 'a, '_> {
             }
         }
         if has_children_property {
-            self.add_is_space_sensitive(id, svg_text_edges);
+            self.add_is_space_sensitive(id, scope.text_edges());
         }
         let mut next = self.tree.first_child(id);
         while let Some(child) = next {
@@ -112,13 +124,14 @@ impl<'a> Preprocessor<'_, 'a, '_> {
                 self.tree[child].kind,
                 Kind::Text | Kind::Comment | Kind::DocType
             ) {
-                let is_in_svg_foreign_object =
-                    is_in_svg_foreign_object || self.is_svg_foreign_object(child);
-                let svg_text_edges = match is_in_svg_foreign_object {
-                    true => None,
-                    false => self.svg_text_edges(child, svg_text_edges),
+                let scope = match scope {
+                    SvgScope::ForeignObject => scope,
+                    _ if self.is_svg_foreign_object(child) => SvgScope::ForeignObject,
+                    SvgScope::None | SvgScope::Text(_) => self
+                        .svg_text_edges(child, scope.text_edges())
+                        .map_or(SvgScope::None, SvgScope::Text),
                 };
-                self.visit(child, is_in_svg_foreign_object, svg_text_edges);
+                self.visit(child, scope);
             }
         }
         if has_children_property {

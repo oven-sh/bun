@@ -879,7 +879,7 @@ impl<'e> Host<'e> {
             | (u32::from(has_bom) << 1)
             | (u32::from(is_espree) << 2)
             | (u32::from(settings.sources.is_some()) << 3)
-            | (u32::from(file.language().is_oxlint) << 4)
+            | (u32::from(file.language().is_oxlint()) << 4)
             | (source_type_for_oxlint(file) << 5)
             | (u32::from(ast::shortens_nodes(file)) << 8)
             | (u32::from(types.is_some()) << 9)
@@ -1078,7 +1078,7 @@ impl<'e> Host<'e> {
 /// How oxlint treats the file: 0 for a module, 1 for a script, 2 for CommonJS, plus 4 if it can't have JSX. 0 with any
 /// other config.
 fn source_type_for_oxlint<'a>(file: &'a File<'a>) -> u32 {
-    if !file.language().is_oxlint {
+    if !file.language().is_oxlint() {
         return 0;
     }
     let source_type = match crate::utils::oxlint::source_type(file) {

@@ -51,7 +51,6 @@
 
 use core::ops::Range;
 
-use bun_alloc::AllocError;
 use bun_core::StringBuilder;
 use bun_core::strings;
 use bun_url::PercentEncoding;
@@ -181,7 +180,7 @@ impl HostedGitInfo {
             sb.count(c);
         }
 
-        sb.allocate().map_err(|_| HostedGitInfoError::OutOfMemory)?;
+        sb.allocate();
 
         // Decode user, project, committish while copying
         let user_part = match user {
@@ -209,18 +208,17 @@ impl HostedGitInfo {
     /// Initialize a HostedGitInfo from an extracted structure.
     /// Takes ownership of the extracted structure.
     fn move_from_extracted(
-        extracted: &mut ExtractResult,
+        extracted: ExtractResult,
         host_provider: HostProvider,
         default_representation: Representation,
     ) -> Self {
-        let moved = extracted.move_out();
         Self {
-            committish: extracted.committish.clone(),
-            project: extracted.project.clone(),
-            user: extracted.user.clone(),
+            committish: extracted.committish,
+            project: extracted.project,
+            user: extracted.user,
             host_provider,
             default_representation,
-            _memory_buffer: moved,
+            _memory_buffer: extracted._owned_buffer,
         }
     }
 
@@ -233,7 +231,7 @@ impl HostedGitInfo {
         //  - It aliases `git_url`, in which case it must not be freed.
         //  - It actually points to a new allocation, in which case it must be freed.
         // Modeled as a Cow-like local; Drop handles the owned case.
-        let git_url_owned: Option<Box<[u8]>>;
+        let git_url_owned: Box<[u8]>;
         let mut git_url_mut: &[u8] = git_url;
 
         if is_github_shorthand(git_url) {
@@ -243,13 +241,9 @@ impl HostedGitInfo {
             //
             // TODO(markovejnovic): Perhaps we can avoid this allocation...
             // This one seems quite easy to get rid of.
-            let concatenated = strings::concat(&[b"github:", git_url]);
-            git_url_owned = Some(concatenated);
-            git_url_mut = git_url_owned.as_deref().unwrap();
-        } else {
-            git_url_owned = None;
+            git_url_owned = strings::concat(&[b"github:", git_url]);
+            git_url_mut = &git_url_owned;
         }
-        let _ = &git_url_owned;
 
         let Ok(parsed) = parse_url(git_url_mut) else {
             return Ok(None);
@@ -267,11 +261,11 @@ impl HostedGitInfo {
 
         let is_shortcut = matches!(parsed.proto, UrlProtocol::WellFormed(p) if p.is_shortcut());
         if !is_shortcut {
-            let Some(mut extracted) = host_provider.extract(&parsed.url)? else {
+            let Some(extracted) = host_provider.extract(&parsed.url)? else {
                 return Ok(None);
             };
             return Ok(Some(HostedGitInfo::move_from_extracted(
-                &mut extracted,
+                extracted,
                 host_provider,
                 parsed.proto.default_representation(),
             )));
@@ -358,7 +352,7 @@ pub fn parse_url(npa_str: &[u8]) -> Result<ParsedUrl<'_>, ParseUrlError> {
 
     // Now that may fail, if the URL is not nicely formatted. In that case, we try to correct the
     // URL and parse it.
-    let corrected = correct_url(&proto_pair)?;
+    let corrected = correct_url(&proto_pair);
     let corrected_url = corrected.to_url();
     if let Some(url) = corrected_url {
         return Ok(ParsedUrl {
@@ -692,22 +686,15 @@ impl<'a> UrlProtocolPair<'a> {
 ///
 /// This mirrors the `correctProtocol` function in `hosted-git-info/parse-url.js`.
 fn normalize_protocol(npa_str: &[u8]) -> UrlProtocolPair<'_> {
-    let mut first_colon_idx: i32 = -1;
-    if let Some(idx) = strings::index_of_char(npa_str, b':') {
-        first_colon_idx = i32::try_from(idx).expect("int cast");
-    }
+    let first_colon_idx = strings::index_of_char_usize(npa_str, b':');
+    let after_colon_idx = first_colon_idx.map_or(0, |idx| idx + 1);
 
-    // The cast here is safe -- first_colon_idx is guaranteed to be [-1, infty)
-    let proto_slice = &npa_str[0..usize::try_from(first_colon_idx + 1).expect("int cast")];
+    let proto_slice = &npa_str[0..after_colon_idx];
 
     if let Some(url_protocol) = WellDefinedProtocol::from_string_with_colon(proto_slice) {
         // We need to slice off the protocol from the string. Note there are two very annoying
         // cases -- one where the protocol string is foo://bar and one where it is foo:bar.
-        let post_colon = strings::substring(
-            npa_str,
-            Some(usize::try_from(first_colon_idx + 1).expect("int cast")),
-            None,
-        );
+        let post_colon = strings::substring(npa_str, Some(after_colon_idx), None);
 
         return UrlProtocolPair {
             url: UrlProtocolPairUrl::Unmanaged(if post_colon.starts_with(b"//") {
@@ -720,12 +707,12 @@ fn normalize_protocol(npa_str: &[u8]) -> UrlProtocolPair<'_> {
     }
 
     // Now we search for the @ character to see if we have a user@host:path GIT+SSH style URL.
-    let first_at_idx = strings::index_of_char(npa_str, b'@');
+    let first_at_idx = strings::index_of_char_usize(npa_str, b'@');
     if let Some(at_idx) = first_at_idx {
         // We have an @ in the string
-        if first_colon_idx != -1 {
+        if let Some(colon_idx) = first_colon_idx {
             // We have a : in the string.
-            if i32::try_from(at_idx).expect("int cast") > first_colon_idx {
+            if at_idx > colon_idx {
                 // The @ is after the :, so we have something like user:pass@host which is a valid
                 // URL. and should be promoted to git_plus_ssh. It's guaranteed that the issue is
                 // not that we have proto://user@host:path because we would've caught that above.
@@ -778,7 +765,7 @@ fn normalize_protocol(npa_str: &[u8]) -> UrlProtocolPair<'_> {
     // it.
     let maybe_dup_slash_idx = strings::index_of(npa_str, b"//");
     if let Some(dup_slash_idx) = maybe_dup_slash_idx {
-        if i32::try_from(dup_slash_idx).expect("int cast") == first_colon_idx + 1 {
+        if dup_slash_idx == after_colon_idx {
             return UrlProtocolPair {
                 url: UrlProtocolPairUrl::Unmanaged(strings::substring(
                     npa_str,
@@ -792,16 +779,14 @@ fn normalize_protocol(npa_str: &[u8]) -> UrlProtocolPair<'_> {
 
     // Well, otherwise we have to split the original URL into two pieces,
     // right at the colon.
-    if first_colon_idx != -1 {
+    if first_colon_idx.is_some() {
         return UrlProtocolPair {
             url: UrlProtocolPairUrl::Unmanaged(strings::substring(
                 npa_str,
-                Some(usize::try_from(first_colon_idx + 1).expect("int cast")),
+                Some(after_colon_idx),
                 None,
             )),
-            protocol: UrlProtocol::Custom(
-                &npa_str[0..usize::try_from(first_colon_idx + 1).expect("int cast")],
-            ),
+            protocol: UrlProtocol::Custom(proto_slice),
         };
     }
 
@@ -815,44 +800,31 @@ fn normalize_protocol(npa_str: &[u8]) -> UrlProtocolPair<'_> {
 /// Attempt to correct an scp-style URL into a proper URL, parsable with jsc.URL.
 ///
 /// This function assumes that the input is an scp-style URL.
-pub(crate) fn correct_url<'a>(
-    url_proto_pair: &UrlProtocolPair<'a>,
-) -> Result<UrlProtocolPair<'a>, AllocError> {
-    let at_idx: isize = if let Some(idx) =
-        strings::last_index_before_char(url_proto_pair.url_slice(), b'@', b'#')
-    {
-        isize::try_from(idx).expect("int cast")
-    } else {
-        -1
-    };
+pub(crate) fn correct_url<'a>(url_proto_pair: &UrlProtocolPair<'a>) -> UrlProtocolPair<'a> {
+    let at_idx = strings::last_index_before_char(url_proto_pair.url_slice(), b'@', b'#');
+    let col_idx = strings::last_index_before_char(url_proto_pair.url_slice(), b':', b'#');
 
-    let col_idx: isize = if let Some(idx) =
-        strings::last_index_before_char(url_proto_pair.url_slice(), b':', b'#')
+    if let Some(colon) = col_idx
+        && col_idx > at_idx
     {
-        isize::try_from(idx).expect("int cast")
-    } else {
-        -1
-    };
-
-    if col_idx > at_idx {
         let mut duped: Box<[u8]> = Box::from(url_proto_pair.url_slice());
-        duped[usize::try_from(col_idx).expect("int cast")] = b'/';
+        duped[colon] = b'/';
 
-        return Ok(UrlProtocolPair {
+        return UrlProtocolPair {
             url: UrlProtocolPairUrl::Managed(duped),
             protocol: UrlProtocol::WellFormed(WellDefinedProtocol::GitPlusSsh),
-        });
+        };
     }
 
-    let protocol = if col_idx == -1 && matches!(url_proto_pair.protocol, UrlProtocol::Unknown) {
+    let protocol = if col_idx.is_none() && matches!(url_proto_pair.protocol, UrlProtocol::Unknown) {
         UrlProtocol::WellFormed(WellDefinedProtocol::GitPlusSsh)
     } else {
         url_proto_pair.protocol
     };
-    Ok(UrlProtocolPair {
+    UrlProtocolPair {
         url: url_proto_pair.url.clone(),
         protocol,
-    })
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -976,24 +948,7 @@ pub(crate) struct ExtractResult {
     pub(crate) user: Option<Range<usize>>,
     pub(crate) project: Range<usize>,
     pub(crate) committish: Option<Range<usize>>,
-    _owned_buffer: Option<Box<[u8]>>,
-}
-
-impl ExtractResult {
-    /// Return the buffer which owns this Result and the allocator responsible for
-    /// freeing it.
-    ///
-    /// Same semantics as C++ STL. Safe-to-deinit Result after this, not safe to
-    /// use it.
-    fn move_out(&mut self) -> Box<[u8]> {
-        let Some(buffer) = self._owned_buffer.take() else {
-            panic!(
-                "Cannot move an empty Result. This is a bug in Bun. Please \
-                 report this issue on GitHub."
-            );
-        };
-        buffer
-    }
+    _owned_buffer: Box<[u8]>,
 }
 
 /// Encapsulates all the various foramtters that different hosts may have. Usually this has
@@ -1022,7 +977,7 @@ pub(crate) mod formatters {
                 sb.count(c);
             }
 
-            sb.allocate()?;
+            sb.allocate();
 
             let user_slice = match user {
                 Some(u) => Some(HostedGitInfo::decode_and_append(&mut sb, u)?),
@@ -1038,7 +993,7 @@ pub(crate) mod formatters {
                 user: user_slice,
                 project: project_slice,
                 committish: committish_slice,
-                _owned_buffer: Some(sb.move_to_slice()),
+                _owned_buffer: sb.move_to_slice(),
             })
         }
 
@@ -1182,7 +1137,7 @@ pub(crate) mod formatters {
                 sb.count(committish);
             }
 
-            sb.allocate()?;
+            sb.allocate();
 
             let user_slice = HostedGitInfo::decode_and_append(&mut sb, user_part)?;
             let project_slice = HostedGitInfo::decode_and_append(&mut sb, project)?;
@@ -1199,7 +1154,7 @@ pub(crate) mod formatters {
                 user: Some(user_slice),
                 project: project_slice,
                 committish: committish_slice,
-                _owned_buffer: Some(sb.move_to_slice()),
+                _owned_buffer: sb.move_to_slice(),
             }))
         }
 

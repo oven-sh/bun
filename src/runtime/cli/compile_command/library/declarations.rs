@@ -7,6 +7,7 @@ use bun_core::strings;
 use bun_options_types::Format;
 use bun_paths::Path;
 use bun_sema::check::ExportKind;
+use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::written_by_build;
 use bun_sema::resolve::{
     get_declaration_file_extension, is_declaration_file_name, is_javascript, is_relative,
@@ -14,12 +15,11 @@ use bun_sema::resolve::{
 };
 use bun_sema::util::SharedSort;
 use bun_sema_driver::declaration_imports::{
-    Declarations, Described, Import, ImportedDefault, Target, Written, write_imports,
+    Declarations, Described, Import, ImportSyntax, ImportedDefault, Target, Written, write_imports,
 };
 use bun_sema_driver::host::package_around;
 
 use super::package_files::find_own_names;
-use super::typed_files::is_typed_file;
 use crate::cli::check_command::{DeclarationFile, Origin};
 
 const DECLARATION_EXTENSIONS: [(&[u8], &[u8]); 8] = [
@@ -32,15 +32,12 @@ const DECLARATION_EXTENSIONS: [(&[u8], &[u8]); 8] = [
     (b".mjs", b".d.mts"),
     (b".cjs", b".d.cts"),
 ];
-const JAVASCRIPT_EXTENSIONS: [(&[u8], &[u8]); 3] = [
+const JAVASCRIPT_EXTENSIONS: [(&[u8], &[u8]); 4] = [
     (b".d.ts", b".js"),
+    (b".d.ts", b".jsx"),
     (b".d.mts", b".mjs"),
     (b".d.cts", b".cjs"),
 ];
-
-pub(crate) fn is_declaration_file(file: &OutputFile) -> bool {
-    file.output_kind == OutputKind::Asset && file.loader == Loader::Ts && !is_typed_file(file)
-}
 
 /// Why a declaration file is written. Of two that have the same path, the one with the earlier reason keeps it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -104,7 +101,9 @@ pub(crate) fn add_declaration_files(
             Origin::Described(Described::Ambient(_) | Described::Untyped) => {
                 bun_paths::basename(&file.source).to_vec()
             }
-            Origin::Described(Described::Globals(_)) => {
+            Origin::Described(it)
+                if matches!(it, Described::Globals(_)) || file.source.ends_with(b"*.ts") =>
+            {
                 let star = strings::last_index_of_char(&file.source, b'*').unwrap_or_default();
                 path_inside(root_directory, &[&file.source[..star], b".ts"].concat())
             }
@@ -131,7 +130,15 @@ pub(crate) fn add_declaration_files(
         .collect();
     let added = placed.iter().map(|Placed { path, file, reason }| {
         let Declarations { text, imports, .. } = &file.declarations;
-        let mut text = write_imports(text, imports, &|it| written_import(it, path, &paths));
+        let module_format = if path.ends_with(b".d.cts")
+            || format == Some(Format::Cjs) && !path.ends_with(b".d.mts")
+        {
+            ModuleFormat::CommonJs
+        } else {
+            ModuleFormat::Esm
+        };
+        let write = |it: &Import| written_import(it, path, &paths);
+        let mut text = write_imports(text, imports, module_format, &write);
         let is_beside_bundle = bundles_a_script && *reason == Reason::EntryPoint;
         let is_marked = file.declarations.declares_globals || is_beside_bundle;
         if let Some(outdir) = outdir.filter(|_| is_marked) {
@@ -174,7 +181,10 @@ fn place_beside_bundles(
             .as_ref()
             .map(|it| find_missing(&it.file, bundle, format));
         let missing = missing.unwrap_or_default();
-        if let Some(first) = missing.first() {
+        // Nobody declared that `a-b` of a value is an export.
+        let is_declared =
+            |it: &&mut Placed| !matches!(it.file.origin, Origin::Described(Described::Json(_)));
+        if let Some(first) = missing.first().filter(|_| types.iter().all(is_declared)) {
             let (output, first) = (quote(&output), quote(first));
             let more = match missing.len() - 1 {
                 0 => String::new(),
@@ -185,7 +195,7 @@ fn place_beside_bundles(
             let note = format_args!(
                 "The entry point is CommonJS, so the bundle only has a default export. Use the \"cjs\" output format to keep the names"
             );
-            match bundle.exports.is_commonjs {
+            match bundle.exports.is_commonjs && bundle.input_loader.is_javascript_like() {
                 true => log.add_range_warning_fmt_with_note(
                     None,
                     Range::NONE,
@@ -243,6 +253,7 @@ fn place_beside_bundles(
 /// The values that `types` export and `bundle` doesn't.
 fn find_missing(types: &DeclarationFile, bundle: &OutputFile, format: Format) -> Vec<Vec<u8>> {
     let exports = &bundle.exports;
+    let names: BTreeSet<&[u8]> = exports.names.iter().map(|it| &**it).collect();
     let is_missing = |(name, kind): &&(Vec<u8>, ExportKind)| match kind {
         ExportKind::Type | ExportKind::ValueAsType | ExportKind::ConstEnum => false,
         _ if format == Format::Iife || format == Format::Cjs && exports.is_commonjs => false,
@@ -250,7 +261,7 @@ fn find_missing(types: &DeclarationFile, bundle: &OutputFile, format: Format) ->
         _ if format == Format::Cjs && name == b"module.exports" => true,
         ExportKind::ValueOfPackage if exports.has_more_names => false,
         _ if format == Format::Cjs && exports.has_more_names => false,
-        _ => !exports.names.iter().any(|it| **it == **name),
+        _ => !names.contains(&name[..]),
     };
     (types
         .exports
@@ -329,6 +340,7 @@ fn forward(
         text.add_import(b"export * from ", &file.source, b";\n");
     }
     let (mut values, mut only_types) = (Vec::new(), Vec::new());
+    let missing: BTreeSet<&Vec<u8>> = missing.iter().collect();
     for (name, kind) in &file.exports {
         match (missing.contains(name), kind) {
             _ if name == b"default" && !default.is_empty() => {}
@@ -383,7 +395,10 @@ fn keep_own_names(placed: &mut [Placed], names: &[Vec<u8>], root_directory: &[u8
         .collect();
     for Placed { file, .. } in placed {
         let Declarations { text, imports, .. } = &mut file.declarations;
-        for import in imports.iter_mut().filter(|it| !it.is_reference) {
+        for import in imports
+            .iter_mut()
+            .filter(|it| it.syntax == ImportSyntax::ModuleSpecifier)
+        {
             let specifier = &text[import.start as usize + 1..import.end as usize - 1];
             let Some(source) = import.source().filter(|it| earlier.contains(*it)) else {
                 continue;
@@ -547,9 +562,9 @@ fn written_import(import: &Import, from: &[u8], paths: &BTreeMap<&[u8], &[u8]>) 
         true => relative.as_bytes().to_vec(),
         false => [b"./", relative.as_bytes()].concat(),
     };
-    Written::Specifier(match import.is_reference {
-        true => relative,
-        false => declared_path(relative),
+    Written::Specifier(match import.syntax {
+        ImportSyntax::ReferencePath => relative,
+        ImportSyntax::ModuleSpecifier => declared_path(relative),
     })
 }
 
@@ -598,7 +613,7 @@ fn declaration_output_file(path: Vec<u8>, text: Vec<u8>) -> OutputFile {
     OutputFile {
         loader: Loader::Ts,
         input_loader: Loader::Ts,
-        output_kind: OutputKind::Asset,
+        output_kind: OutputKind::Declaration,
         dest_path: path.into_boxed_slice(),
         size: text.len(),
         size_without_sourcemap: text.len(),

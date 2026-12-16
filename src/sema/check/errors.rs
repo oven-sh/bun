@@ -124,9 +124,22 @@ impl Program<'_> {
         self.files_reporting_once.lock().drain().collect()
     }
 
-    /// The file and a hash of each circularity error that a committed task has met, even if it isn't reported. In no order.
-    pub fn take_cycles_met(&self) -> Vec<(FileId, u64)> {
-        std::mem::take(&mut *self.cycles_met.lock())
+    /// For each of `variances_of_cycles`: its file, and hashes of its name and of its variances. In no order.
+    pub fn take_variances_of_cycles(&self) -> Vec<(FileId, [u64; 2])> {
+        let all = std::mem::take(&mut *self.variances_of_cycles.lock());
+        let serial = self.serial_variances.lock();
+        let hashes = |(sym, name): (Sym, u64)| {
+            Some((sym.file, [name, crate::util::fx_hash(serial.get(&sym)?)]))
+        };
+        all.into_iter().filter_map(hashes).collect()
+    }
+
+    /// Those of the tasks that have committed. Sorted, and distinct.
+    pub fn take_encounters(&self) -> Vec<Encounter> {
+        let mut all = std::mem::take(&mut *self.encounters.lock());
+        all.shared_sort_unstable();
+        all.dedup();
+        all
     }
 
     /// Call when a task commits. The first file in program order that got to a name decides.
@@ -154,27 +167,11 @@ impl Program<'_> {
         }
     }
 
-    /// Call before the first task. `orders`: every file is checked in full, in the order of `Files::rank_of_file`, by
-    /// this program alone. Then its tasks order the clones of a type parameter as tsgo creates them, see
-    /// `Checker::place_created`. Otherwise by what they are, which needs no file to be checked.
+    /// Call before the first task. `orders`: every file is checked in full. Then its messages order the clones of a type
+    /// parameter as tsgo does, see `Checker::members_as_met`.
     pub fn order_clones_as_created(&self, orders: bool) {
         let ordering = std::sync::atomic::Ordering::Relaxed;
         self.orders_clones_as_created.store(orders, ordering);
-    }
-
-    /// Adds the places that a task has noted for cloned type parameters, with the commit that follows a file.
-    pub(super) fn note_clones_created(&self, clones: &mut FxHashMap<TypeId, (PlaceInCheck, bool)>) {
-        if clones.is_empty() {
-            return;
-        }
-        let mut created = self.clones_created.lock();
-        for (clone, (place, _)) in clones.drain() {
-            // Only the task that created it has a task-local one.
-            if !clone.is_local() {
-                let first = created.entry(clone).or_insert(place);
-                *first = place.min(*first);
-            }
-        }
     }
 
     /// Retracts what the check of a file reported for imports that the check of an earlier file has marked as referenced, and
@@ -266,7 +263,7 @@ impl Program<'_> {
                     ..Reported::external(file, d)
                 }));
                 // `filterAndSortDiagnostics`: generated code that nobody wrote isn't reported as unused.
-                if let Some(span_map) = &mapped.span_map {
+                if let Some(span_map) = mapped.transform.span_map() {
                     out.retain(|d| {
                         d.is_external
                             || !reports_unnecessary(d.code)
@@ -428,9 +425,9 @@ impl Checker<'_, '_> {
     /// Begins a visit of `file` that only calls `infer_ahead`, while another task checks that file.
     pub fn begin_ahead_of(&mut self, file: FileId) {
         self.begin_stack_of_file();
-        self.begin_visit(file);
         self.is_ahead = true;
-        self.set_first_in_order(false, false);
+        self.begin_visit(file);
+        self.set_precedence(Precedence::Behind);
         self.set_first_in_round(false);
         self.wait_for_evaluations(true);
     }
@@ -443,7 +440,7 @@ impl Checker<'_, '_> {
         self.has_ordered_member_types = false;
         if let Some(previous) = self.task.file
             && previous != file
-            && self.files().module(previous).is_leaf
+            && self.files().module(previous).is_leaf()
         {
             self.forget_nodes_of_leaf(previous);
         }
@@ -452,9 +449,15 @@ impl Checker<'_, '_> {
         }
         self.recent_symbol_types.begin_visit();
         self.task
-            .begin_file(file, !self.files().module(file).is_leaf);
+            .begin_file(file, !self.files().module(file).is_leaf());
         self.note_visited_trees(file);
-        if self.keeps_bodies_private && !self.files().module(file).is_leaf {
+        let is_leaf = self.files().module(file).is_leaf();
+        let is_private =
+            !self.is_ahead && !self.is_asked_in_any_order() && self.files().exposes_nothing(file);
+        self.visited_file_without_exports = is_private.then_some(file);
+        self.task.own.notes_every_creation = is_private && !is_leaf;
+        // `is_created_after_in_file` can't order a bound type and a published one.
+        if self.keeps_bodies_private && !is_leaf && !is_private {
             let trees = self.module_trees(file);
             self.task.own.add_private_bodies(file, trees);
         }
@@ -463,24 +466,27 @@ impl Checker<'_, '_> {
         self.forget_unwound();
         self.side_effect_free.get_mut().clear();
         self.task.work_trap.set(WORK_TRAP_DISARMED);
-        self.limits_in_earlier_files += self.limits + self.instantiation_limit_hits;
+        self.limits_in_earlier_files += self.limits;
         self.limits = 0;
         // tsgo never resets it. Once a module body gets 2563, each of its checkers stops reporting anything that needs
         // a reference's type in all later files.
         self.flow_analysis_disabled.clear();
         self.outermost_comparison = None;
         self.checked_type_references.0 = None;
-        self.instantiation_limit_hits = 0;
-        self.skipped_instantiations.clear();
-        self.instantiations_up_to_a_limit.clear();
-        self.mapped_constraints_up_to_a_limit.clear();
+        // What tsgo has stored at a limit stays, so a later file doesn't get to that limit again.
+        if self.instantiation_limit_hits == 0 {
+            self.skipped_instantiations.clear();
+        }
+        (self.instantiations_up_to_a_limit).retain(|_, &mut (under, ..)| under == 0);
+        (self.mapped_constraints_up_to_a_limit).retain(|_, &mut (under, ..)| under == 0);
+        // These point into `provisional_shapes`.
         self.members_up_to_a_limit.clear();
-        self.property_types_up_to_a_limit.clear();
         self.relations_cut_short.clear();
         self.variances_cut_short.clear();
         self.generic_mapped_types_cut_short.clear();
         self.deferred_diagnostics.clear();
         self.signatures_resolved_by_walk = 0;
+        self.clones_created.clear();
         self.function_types_resolved_by_walk.clear();
         self.node_check_flags.clear();
         self.never_checked.borrow_mut().clear();
@@ -525,7 +531,7 @@ impl Checker<'_, '_> {
         if let Some(mapped) = self.files().module(file).content_mapped {
             let external = mapped.diagnostics.iter();
             let external = external.map(|d| Reported::external(file, d));
-            let failure = mapped.error.iter();
+            let failure = mapped.transform.error().into_iter();
             let failure = failure.map(|problem| Reported::at_start_of_file(file, problem));
             self.reported.extend(external.chain(failure));
         }
@@ -1021,16 +1027,15 @@ impl Checker<'_, '_> {
                     mode: ResolutionMode::None,
                 };
                 let site = SpecifierSite {
-                    is_emittable: true,
+                    usage: SpecifierUsage::Emittable,
                     is_ambient,
                     import_call_options: hir.ids(args).nth(1),
-                    ..Default::default()
                 };
                 self.resolve_external_module(file, specifier_use, site);
             }
         }
         // `checkCallExpression`: the same for `require(path)` in JavaScript.
-        if hir.is_js && reports_computed_specifiers {
+        if hir.is_js() && reports_computed_specifiers {
             for &call in index.of(ExprTag::Call) {
                 let is_computed = crate::bind::require_argument(hir, call).is_some_and(is_computed);
                 if is_computed
@@ -1046,7 +1051,7 @@ impl Checker<'_, '_> {
         // `checkAliasSymbol` for the names that `const a = require("m")` declares, and
         // `resolveExternalModuleTypeByLiteral` for every other `require("m")`. JavaScript only. Both report at the
         // string.
-        if hir.is_js {
+        if hir.is_js() {
             let bound = self.bound(file);
             let is_identifier = |pat: PatId| matches!(hir[pat].kind, PatKind::Ident(_));
             for &call in index.of(ExprTag::Call) {
@@ -1228,7 +1233,7 @@ impl Checker<'_, '_> {
         // A leaf's HIR is freed after its task.
         if files.options.no_check
             || matches!(decl, Decl::ImportDefault(_))
-            || self.task.file != Some(file) && files.module(file).is_leaf
+            || self.task.file != Some(file) && files.module(file).is_leaf()
             || self.aliases_without_module_member.contains(&alias)
         {
             return None;
@@ -1464,7 +1469,7 @@ impl Checker<'_, '_> {
             2305
         } else if self.module_options(from).module >= crate::resolve::ModuleKind::Es2015 {
             2595
-        } else if self.hir(from).is_js {
+        } else if self.hir(from).is_js() {
             2597
         } else {
             2616
@@ -1906,8 +1911,12 @@ impl Checker<'_, '_> {
             self.note_error_in(file);
             // `checkWithStatement` doesn't check the body, so that file's `check_file` only evaluates `e` if it's told.
             if hir.is_in_with(hir[e].pos) {
+                self.note_effect_on_errors_of(file);
+                self.note_encounter((file, hir[e].pos, hir[e].end), 0);
                 (self.p.deferred_nodes).insert(&self.task, (file, e), (), Stored::new());
             }
+        } else if self.serialization_level >= MAX_SERIALIZATION_LEVEL {
+            self.note_encounter((file, hir[e].pos, hir[e].end), 0);
         }
         self.unresolved_identifiers.push((file, e, name));
         // Inside two messages, the errors of the aliases would be discarded.
@@ -2190,7 +2199,7 @@ impl Checker<'_, '_> {
                 let importer = files.module(other);
                 let may_resolve = match other == file {
                     true => !is_only_alias(),
-                    false => !importer.is_leaf,
+                    false => !importer.is_leaf(),
                 };
                 may_resolve
                     && (importer.imports.iter()).any(|(&(spec, mode), &target)| {
@@ -2302,7 +2311,7 @@ impl Checker<'_, '_> {
     /// The classes whose types `checkAndReportErrorForMissingPrefix` gets for the identifier `e`.
     fn classes_around_this(&self, file: FileId, e: ExprId) -> Vec<Sym> {
         let hir = self.hir(file);
-        let mut at = hir.get_this_container(hir.node(e), false, false);
+        let mut at = hir.get_this_container(hir.node(e));
         let mut classes = Vec::new();
         while hir.parent(at).is_some() {
             at = hir.parent(at);
@@ -2427,7 +2436,7 @@ impl Checker<'_, '_> {
     #[cold]
     fn reports_identifier_of_later_file(&self, visited: FileId, file: FileId, e: ExprId) -> bool {
         let hir = self.hir(file);
-        hir.is_js
+        hir.is_js()
             && self.is_checked_no_later_than(visited, file)
             && self.unchecked_jsdoc_types(file).contain(hir[e].pos)
             && !self.was_discarded_by_earlier_file((file, hir[e].pos))
@@ -2477,7 +2486,7 @@ impl Checker<'_, '_> {
         if hir.is_in_type_query(location) {
             return false;
         }
-        let container = hir.get_this_container(location, false, false);
+        let container = hir.get_this_container(location);
         let mut is_in_class = false;
         let mut at = container;
         while hir.parent(at).is_some() {
@@ -2977,7 +2986,7 @@ impl Checker<'_, '_> {
         {
             return false;
         }
-        let container = hir.get_this_container(location, false, false);
+        let container = hir.get_this_container(location);
         let mut at = container;
         while hir.parent(at).is_some() {
             if let Some(class) = hir.class_of(hir.parent(at)).some() {
@@ -3484,7 +3493,7 @@ fn sort_key_of_first_declaration(files: &Files, sym: Sym) -> Option<(bool, u32, 
     let (file, decl) = files.decls_of(sym).first().copied()?;
     let pos = files.start_of_declaration(file, decl);
     Some((
-        !files.module(file).is_lib,
+        !files.module(file).is_lib(),
         files.index_in_program(file),
         pos,
     ))

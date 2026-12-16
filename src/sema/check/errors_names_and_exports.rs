@@ -9,6 +9,7 @@ use super::enclosing_declaration::Enclosing;
 use super::errors::{SpellingSuggestion, get_spelling_suggestion_for_name, is_close};
 use super::*;
 use crate::bind::{PatParent, ScopeId, SymbolId};
+use crate::program::TransientKind;
 
 impl Checker<'_, '_> {
     pub(super) fn check_names_and_exports(&mut self, file: FileId) {
@@ -106,7 +107,9 @@ impl Checker<'_, '_> {
                 }
                 // The target of a circular alias is `unknownSymbol`, which has no exports.
                 let links = files.alias_links(resolved);
-                let target = links.immediate_target.filter(|_| !links.is_circular)?;
+                let target = links
+                    .immediate_target
+                    .filter(|_| links.circularity.is_none())?;
                 let target = files.resolve_alias_as(
                     files.canonical(target),
                     SymFlags::VALUE | SymFlags::TYPE | SymFlags::NAMESPACE,
@@ -264,7 +267,7 @@ impl Checker<'_, '_> {
     pub(super) fn type_only_declaration_related(&self, sym: Sym, name: Vec<u8>) -> Vec<Reported> {
         let type_only = self.files().type_only_alias_declaration_ex(sym);
         type_only.map_or_else(Vec::new, |type_only| {
-            self.aliases_type_only_related(type_only, type_only.is_export(), name)
+            self.aliases_type_only_related(type_only, type_only.kind(), name)
         })
     }
 
@@ -325,13 +328,13 @@ impl Checker<'_, '_> {
             {
                 continue;
             }
-            let is_export = type_only.is_export();
+            let kind = type_only.kind();
             let at = self.span_of_token(file, hir[e].pos);
             self.aliases_error_about_type_only(
                 at,
-                if is_export { 1362 } else { 1361 },
+                kind.code_of_use_as_value(),
                 &[Arg::Atom(symbol.name)],
-                Some((type_only, is_export)),
+                Some((type_only, kind)),
                 symbol.name,
             );
         }
@@ -400,7 +403,7 @@ pub(super) fn fully_qualified_name(
     containing_location: Option<Enclosing>,
 ) -> Vec<u8> {
     // `combineValueAndTypeSymbols`: `result.Parent` is that of the value symbol, if it has one.
-    if let Some((alias, true)) = c.files().alias_of_transient_symbol(sym)
+    if let Some((alias, TransientKind::Combined)) = c.files().alias_of_transient_symbol(sym)
         && let Some((object, name)) = c.symbol_from_variable(alias)
         && let (qualified, true) = fully_qualified_name_of_property(c, object, name)
     {

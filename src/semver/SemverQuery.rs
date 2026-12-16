@@ -1,6 +1,5 @@
 use core::fmt;
 
-use bun_alloc::AllocError;
 use bun_collections::IntegerBitSet;
 use bun_core::strings;
 
@@ -475,8 +474,8 @@ impl Token {
     pub(crate) fn to_range(self, parsed: &version::ParseResult<u64>, floor: Tag) -> Range {
         let version = &parsed.version;
         // Only read for `Wildcard::Major`, which is valid only when it is a written `x`, `X` or `*`.
-        let wildcard_is_written = parsed.valid;
-        match self.tag {
+        let wildcard_is_written = parsed.is_valid();
+        let op = match self.tag {
             // Allows changes that do not modify the left-most non-zero element in the [major, minor, patch] tuple
             TokenTag::Caret => {
                 // https://github.com/npm/node-semver/blob/3a8a4309ae986c1967b3073ba88c9e69433d44cb/classes/range.js#L302-L353
@@ -565,17 +564,13 @@ impl Token {
                     ..Default::default()
                 };
             }
-            _ => {}
-        }
-
-        // node-semver's `replaceXRange`
-        let op = match self.tag {
             TokenTag::Gt => RangeOp::Gt,
             TokenTag::Gte => RangeOp::Gte,
             TokenTag::Lt => RangeOp::Lt,
             TokenTag::Lte => RangeOp::Lte,
-            _ => unreachable!(),
         };
+
+        // node-semver's `replaceXRange`
         let (major, minor) = (version.major.unwrap_or(0), version.minor.unwrap_or(0));
         let first_of_partial = |tag: Tag| Comparator {
             op,
@@ -634,17 +629,24 @@ impl Range {
     }
 }
 
-pub fn parse(input: &[u8], sliced: SlicedString) -> Result<Group, AllocError> {
+pub fn parse(input: &[u8], sliced: SlicedString) -> Group {
     parse_with(input, sliced, Tag::default())
 }
 
 /// Like `parse`, but with node-semver's `includePrerelease`, for `satisfies_including_prerelease`.
 /// `1.x` starts at `1.0.0-0`, and `>1` at `2.0.0-0`.
-pub fn parse_including_prerelease(input: &[u8], sliced: SlicedString) -> Result<Group, AllocError> {
+pub fn parse_including_prerelease(input: &[u8], sliced: SlicedString) -> Group {
     parse_with(input, sliced, Tag::ZERO_PRE)
 }
 
-fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, AllocError> {
+/// How a range is joined to the ones in front of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Connective {
+    And,
+    Or,
+}
+
+fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Group {
     let mut i: usize = 0;
     let mut list = Group::default();
     let mut tail = &mut list.head;
@@ -654,7 +656,7 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
     let mut token = Token::default();
 
     let mut skip_round;
-    let mut is_or = false;
+    let mut connective = Connective::And;
     // Only spaces lie between the cursor and the last comparator, and that comparator is valid.
     let mut after_comparator = false;
 
@@ -722,7 +724,7 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
                 while i < input.len() && input[i] == b' ' {
                     i += 1;
                 }
-                is_or = true;
+                connective = Connective::Or;
                 token.tag = TokenTag::None;
                 skip_round = true;
             }
@@ -758,10 +760,10 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
         if !skip_round {
             let parse_result = Version::parse(sliced.sub(&input[i..]));
             // node-semver rejects the whole range for a number it cannot hold.
-            if parse_result.overflow {
-                return Ok(Group::null_set());
+            if parse_result.validity == version::Validity::Overflow {
+                return Group::null_set();
             }
-            if !parse_result.valid {
+            if !parse_result.is_valid() {
                 list.flags.set(Flags::SKIPPED);
             }
             let version = parse_result.version.min();
@@ -814,18 +816,18 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
             }
             i += (!hyphenate) as usize;
 
-            let valid = parse_result.valid && !hyphenate;
+            let valid = parse_result.is_valid() && !hyphenate;
             // Malformed text ("=>16.0.0", "1.2.3.4") starts an alternative so that it cannot narrow the range.
             if no_operator && !(after_comparator && valid) {
-                is_or = true;
+                connective = Connective::Or;
             }
 
             let range: Range = if hyphenate {
                 let second_parsed = Version::parse(sliced.sub(&input[i..]));
-                if second_parsed.overflow {
-                    return Ok(Group::null_set());
+                if second_parsed.validity == version::Validity::Overflow {
+                    return Group::null_set();
                 }
-                if !second_parsed.valid {
+                if !second_parsed.is_valid() {
                     list.flags.set(Flags::SKIPPED);
                 }
                 let second_version = second_parsed.version.min();
@@ -883,9 +885,9 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
             };
 
             let first = &mut tail.head.range;
-            if !first.has_left() && !(is_or && appended) {
+            if !first.has_left() && !(connective == Connective::Or && appended) {
                 *first = range;
-            } else if is_or {
+            } else if connective == Connective::Or {
                 let head = Query { range, next: None };
                 tail = tail.next.insert(Box::new(List { head, next: None }));
                 next_query = &mut tail.head.next;
@@ -895,13 +897,13 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
                 next_query = &mut next_query.insert(query).next;
             }
 
-            is_or = false;
+            connective = Connective::And;
             token.wildcard = Wildcard::None;
             after_comparator = valid && input.get(rollback) == Some(&b' ');
         }
     }
 
-    Ok(list)
+    list
 }
 
 #[cfg(test)]
@@ -943,7 +945,7 @@ mod tests {
         ];
         for (text, expected) in cases {
             let bytes = text.as_bytes();
-            let group = parse(bytes, SlicedString::init(bytes, bytes)).unwrap();
+            let group = parse(bytes, SlicedString::init(bytes, bytes));
             assert_eq!(group.has_skipped(), expected, "{text:?}");
         }
     }

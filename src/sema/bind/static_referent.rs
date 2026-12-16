@@ -8,6 +8,8 @@ use crate::hir::{CallId, ExprId, File, FnId};
 use crate::program::{FileId, Sym};
 use smallvec::SmallVec;
 
+pub use stored_by_calls::collect_exports_stored_by_calls;
+
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum ReferentCertainty {
     Expected,
@@ -83,8 +85,7 @@ pub(super) struct MemberAssignment {
 pub struct MemberStores {
     pub(super) assignments: Vec<MemberAssignment>,
     pub(super) copies: Vec<(SymbolId, CallId)>,
-    pub(super) holds_long_literals: bool,
-    pub(super) values_in_long_literals: Vec<(u64, Option<ExprId>)>,
+    pub(super) values_in_long_literals: Option<Vec<(u64, Option<ExprId>)>>,
 }
 
 pub trait ReferentContext<'s> {
@@ -120,6 +121,11 @@ pub trait ReferentContext<'s> {
     /// What the body stores as its exports, or under `name` of them.
     fn inner_export(&self, _file: FileId, _body: FnId, _name: Option<Atom>) -> Option<ExprId> {
         None
+    }
+
+    /// The variable begins with the exports of a module whose body is a function of the file: that module's `this`.
+    fn begins_with_inner_exports(&self, _file: FileId, _variable: SymbolId) -> bool {
+        false
     }
 
     /// What a helper of module interop takes: `interopRequireDefault(require("./x"))`.

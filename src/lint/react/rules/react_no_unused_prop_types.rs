@@ -1,6 +1,6 @@
 use crate::util_ast::get_property_name_node;
 use crate::util_components::Components;
-use crate::util_components_list::{Children, Component, DeclaredPropType, PropTypeKind};
+use crate::util_components_list::{Component, DeclaredPropType, PropTypeKind};
 use crate::util_prop_types::declared;
 use crate::util_prop_types_declaration::UNDEFINED;
 use crate::util_used_prop_types::used;
@@ -117,11 +117,11 @@ impl NoUnusedPropTypes {
             return;
         };
         let used_prop_types = component.used_prop_types.as_deref().unwrap_or_default();
-        let used_names: FxHashSet<(&[u8], bool)> = used_prop_types.iter().map(|it| (it.name, it.is_number)).collect();
+        let used_names: FxHashSet<(&[u8], bool)> = used_prop_types.iter().map(|it| (it.name, it.is_number())).collect();
         let mut pending = Vec::new();
         push_all(&mut pending, &mut declared_prop_types.iter().map(|(_, prop)| prop));
         while let Some(prop) = pending.pop() {
-            let is_shape = matches!(prop.kind, Some(PropTypeKind::Shape | PropTypeKind::Exact));
+            let is_shape = matches!(prop.kind, PropTypeKind::Shape(_) | PropTypeKind::Exact(_));
             if (is_shape && self.skip_shape_props) || prop.node.is_some_and(is_annotated_with_never) {
                 continue;
             }
@@ -145,10 +145,12 @@ impl NoUnusedPropTypes {
                 cx.report(key.unwrap_or_else(|| node.span()), UNUSED_PROP_TYPE)
                     .data("name", prop.full_name.clone().unwrap_or(Cow::Borrowed(UNDEFINED)));
             }
-            match &prop.children {
-                Children::None => {}
-                Children::Named(children) => push_all(&mut pending, &mut children.iter().map(|(_, prop)| prop)),
-                Children::Union(children) => push_all(&mut pending, &mut children.iter()),
+            match &prop.kind {
+                PropTypeKind::Any => {}
+                PropTypeKind::Shape(children) | PropTypeKind::Exact(children) | PropTypeKind::Object(children) => {
+                    push_all(&mut pending, &mut children.iter().map(|(_, prop)| prop));
+                }
+                PropTypeKind::Union(children) => push_all(&mut pending, &mut children.iter()),
             }
         }
     }

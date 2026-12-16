@@ -1,0 +1,2 @@
+[bun_install]
+"tested_then_asserted:src/install/extract_tarball.rs" = 1

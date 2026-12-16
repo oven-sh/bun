@@ -86,7 +86,7 @@ impl TreeWriter<'_, '_> {
                 return Ok(self.write_member_of_global(known::globalThis, b"Object", range));
             }
             ExprData::ECall(call) => {
-                let base = self.write_chain_base(&call.target, call.optional_chain)?;
+                let base = self.write_callee(&call.target, call.kind, call.optional_chain)?;
                 let close = (call.close_paren_loc, call.can_be_unwrapped_if_unused);
                 let shape = match call.was_jsx_element {
                     true => NodeShape::Other,
@@ -351,7 +351,7 @@ impl TreeWriter<'_, '_> {
 
     fn write_template(&mut self, template: &E::Template, loc: Loc) -> Written<ExprId> {
         let tag = match &template.tag {
-            Some(tag) => Some(self.write_chain_base(&tag.expr, None)?.0),
+            Some(tag) => Some(self.write_callee(&tag.expr, tag.kind, None)?.0),
             None => None,
         };
         let is_raw = matches!(&template.tag, Some(tag) if self.is_call_of_raw_template(&tag.expr));
@@ -559,20 +559,34 @@ impl TreeWriter<'_, '_> {
             ExprKind::Call(call) => self.file[call].chain,
             _ => Chain::No,
         };
-        let is_base_in_chain = match base_chain {
-            Chain::Start | Chain::Continue => true,
-            Chain::No => false,
-        };
-        let chain = match (link, is_base_in_chain) {
+        let chain = match (link, base_chain) {
             (Some(OptionalChain::Start), _) => Chain::Start,
-            (Some(OptionalChain::Continuation), true) => Chain::Continue,
-            (Some(OptionalChain::Continuation), false) | (None, false) => Chain::No,
-            (None, true) => {
+            (Some(OptionalChain::Continuation), Chain::Start | Chain::Continue) => Chain::Continue,
+            (Some(OptionalChain::Continuation) | None, Chain::No) => Chain::No,
+            (None, Chain::Start | Chain::Continue) => {
                 self.parenthesize(written);
                 Chain::No
             }
         };
         Ok((written, chain))
+    }
+
+    fn write_callee(
+        &mut self,
+        callee: &Expr,
+        kind: E::CallKind,
+        link: Option<OptionalChain>,
+    ) -> Written<(ExprId, Chain)> {
+        let (right, chain) = self.write_chain_base(callee, link)?;
+        if !kind.drops_this_of(callee) {
+            return Ok((right, chain));
+        }
+        let range = (self.file[right].pos, self.file[right].end);
+        let left = self.write_number_literal(0.0, (range.0, range.0));
+        let op = BinOp::Comma;
+        let value = self.add_expression_at(ExprKind::Binary { op, left, right }, range);
+        self.parenthesize(value);
+        Ok((value, chain))
     }
 
     fn write_dot(&mut self, dot: &E::Dot, loc: Loc) -> Written<ExprId> {
@@ -697,7 +711,7 @@ impl TreeWriter<'_, '_> {
         first_expression: usize,
         position: u32,
     ) -> ParamId {
-        if self.file.is_js || !matches!(kind, FnKind::Decl | FnKind::Expr) {
+        if self.file.is_js() || !matches!(kind, FnKind::Decl | FnKind::Expr) {
             return ParamId::NONE;
         }
         let mut written = self.file.exprs[first_expression..].iter();
@@ -751,8 +765,7 @@ impl TreeWriter<'_, '_> {
             anchor: start,
             start,
             text_start: start,
-            is_strict: self.function.is_strict,
-            is_strict_by_syntax: self.function.is_strict_by_syntax,
+            strictness: self.function.strictness,
         });
         let body_start = self.range_of(body.loc).0;
         self.file.body_starts.push((id, body_start));
@@ -880,7 +893,7 @@ fn operator_of(code: OpCode) -> Operator {
 }
 
 fn string_text(text: &E::EString) -> Cow<'_, [u8]> {
-    if text.is_utf16 {
+    if text.is_utf16() {
         return Cow::Owned(wtf16_to_wtf8(text.slice16()));
     }
     let bytes = match text.next {

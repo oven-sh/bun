@@ -588,11 +588,8 @@ impl PEFile {
         // 3. A template that is itself a compiled executable gives up its payload
         self.remove_bun_section()?;
 
-        // Check for overflow before adding 8
-        if data_to_embed.len() > (u32::MAX - 8) as usize {
-            return Err(Error::Overflow);
-        }
-        let payload_len = u32::try_from(data_to_embed.len() + 8).expect("int cast"); // 8 for LE length prefix
+        // 8 for LE length prefix
+        let payload_len = u32::try_from(data_to_embed.len() + 8).map_err(|_| Error::Overflow)?;
 
         // 4. Choose the sections and make room for their headers
         let mut payload_sections = vec![PayloadSection::whole(payload_len, code.is_some())];
@@ -738,6 +735,16 @@ impl PEFile {
     pub fn len(&self) -> usize {
         self.data.len()
     }
+}
+
+/// For a template that is cut before it gets another payload. A cut ends the table of functions behind its last row. Where that is
+/// the row of the payload and begins a page, the table is a page short of the next section once the row is out.
+pub fn remove_payload(pe: &mut Vec<u8>) -> Result<(), Error> {
+    let layout = PEFile::layout_of(pe)?;
+    let mut file = PEFile::from_layout(core::mem::take(pe), layout);
+    let result = (file.strip_authenticode()).and_then(|()| file.remove_bun_section());
+    *pe = file.data;
+    result
 }
 
 // External C interface declarations - these are implemented in C++ bindings

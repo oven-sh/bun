@@ -52,16 +52,7 @@ test.concurrent.each(
 test.concurrent.each(statements)("a build: %s", async (_, statement) => {
   using dir = tempDir("build-ambient-modules-in-later-entry-points", files(60, statement));
   const { stdout, stderr, exitCode } = await run(
-    [
-      bunExe(),
-      "build",
-      "--no-install",
-      "--compile",
-      "--aot",
-      "./first.ts",
-      "./second.ts",
-      `--outfile=${join(String(dir), "out")}`,
-    ],
+    [bunExe(), "build", "--compile", "--aot", "./first.ts", "./second.ts", `--outfile=${join(String(dir), "out")}`],
     String(dir),
     { ...bunEnv, NO_COLOR: "1" },
   );

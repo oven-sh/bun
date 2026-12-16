@@ -28,9 +28,6 @@
 #[path = "CPUFeatures.rs"]
 pub mod cpu_features;
 
-#[path = "handle_oom.rs"]
-pub mod handle_oom;
-
 pub mod error;
 pub use error::{Error, Result};
 
@@ -41,8 +38,12 @@ mod compiled_frames;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod fault_registers;
+#[cfg(unix)]
+mod program_file;
 mod stopped_builds;
 pub use compiled_frames::{DecodedReport, ShortBuildId, keep_own_segments, report_compiled_frames};
+#[cfg(unix)]
+pub use program_file::watch_program_file;
 pub use stopped_builds::{BuildDescribers, DescribeBuild, report_stopped_builds};
 
 /// Link-time target for `bun_alloc::out_of_memory()` — declared
@@ -231,15 +232,13 @@ pub mod debug {
         fn lookup_module_dl(&mut self, address: usize) -> Result<&mut Module, Error> {
             let m =
                 bun_sys::elf::find_loaded_module(address).ok_or(crate::Error::MissingDebugInfo)?;
-            if !self.address_map.contains_key(&m.base_address) {
-                let obj_di = Box::new(Module {
+            Ok(self.address_map.entry(m.base_address).or_insert_with(|| {
+                Box::new(Module {
                     base_address: m.base_address,
                     // SAFETY: an object with a frame on the stack is loaded.
                     name: unsafe { m.name() }.into(),
-                });
-                self.address_map.insert(m.base_address, obj_di);
-            }
-            Ok(self.address_map.get_mut(&m.base_address).unwrap())
+                })
+            }))
         }
 
         #[cfg(target_vendor = "apple")]
@@ -252,22 +251,20 @@ pub mod debug {
                 return Err(crate::Error::MissingDebugInfo);
             }
             let base_address = info.dli_fbase as usize;
-            if !self.address_map.contains_key(&base_address) {
+            Ok(self.address_map.entry(base_address).or_insert_with(|| {
                 let name = match info.dli_fname {
                     None => Box::default(),
                     Some(name) => name.to_cstr().to_bytes().to_vec().into_boxed_slice(),
                 };
-                self.address_map
-                    .insert(base_address, Box::new(Module { base_address, name }));
-            }
-            Ok(self.address_map.get_mut(&base_address).unwrap())
+                Box::new(Module { base_address, name })
+            }))
         }
     }
 
     impl Module {
         /// Port of `Module.getSymbolAtAddress`.
         #[cfg(windows)]
-        pub fn get_symbol_at_address(&mut self, address: usize) -> Result<SymbolInfo, Error> {
+        pub fn get_symbol_at_address(&mut self, address: usize) -> SymbolInfo {
             // Windows symbol resolution via the loaded PE's PDB
             // (`dbghelp.dll` `SymFromAddr`) is not implemented yet, so
             // every Windows backtrace currently prints bare addresses even
@@ -276,15 +273,15 @@ pub mod debug {
             // address line, but the dbghelp lookup must be implemented
             // before Windows crash reports are usable.
             let _ = (address, self.base_address);
-            Ok(SymbolInfo {
+            SymbolInfo {
                 name: b"???".to_vec().into_boxed_slice(),
                 compile_unit_name: bun_paths::basename(&self.name).to_vec().into_boxed_slice(),
                 source_location: None,
-            })
+            }
         }
         /// Port of `Module.getSymbolAtAddress`.
         #[cfg(not(windows))]
-        pub fn get_symbol_at_address(&mut self, address: usize) -> Result<SymbolInfo, Error> {
+        pub fn get_symbol_at_address(&mut self, address: usize) -> SymbolInfo {
             let _ = self.base_address;
             let mut info = DlInfo::default();
             // SAFETY: the names are copied before this returns. Nothing stops another thread's dlclose meanwhile.
@@ -292,24 +289,24 @@ pub mod debug {
             let Some(name) = info.dli_sname.filter(|_| rc != 0) else {
                 // Return a default-initialized `Symbol` (name "???") here
                 // rather than erroring, so the caller still prints the address line.
-                return Ok(SymbolInfo {
+                return SymbolInfo {
                     name: b"???".to_vec().into_boxed_slice(),
                     compile_unit_name: bun_paths::basename(&self.name).to_vec().into_boxed_slice(),
                     source_location: None,
-                });
+                };
             };
             let name = name.to_cstr().to_bytes().to_vec().into_boxed_slice();
             let file = info
                 .dli_fname
                 .map_or(&*self.name, |file| file.to_cstr().to_bytes());
             let compile_unit_name = bun_paths::basename(file).to_vec().into_boxed_slice();
-            Ok(SymbolInfo {
+            SymbolInfo {
                 name,
                 compile_unit_name,
                 // DWARF line-table lookup is not ported; dladdr does not provide
                 // file:line. `print_line_info` handles `None` by printing `???:?:?`.
                 source_location: None,
-            })
+            }
         }
     }
 
@@ -764,9 +761,9 @@ mod draft {
         }
     }
 
-    /// Too little memory or stack for a build is an error of the build: a message and exit code 1.
+    /// For a stop that is no bug of Bun: a message and exit code 1.
     #[cold]
-    fn end_build_out_of(lacked: &[u8], place: &crate::stopped_builds::PlaceInBuild) -> ! {
+    fn end_with_error(message: &[&[u8]]) -> ! {
         // Held until the process ends: of the threads that stop together, the first one speaks.
         let _speaker = PANIC_MUTEX.lock();
         Output::flush();
@@ -777,10 +774,10 @@ mod draft {
         } else {
             b"error".as_slice()
         });
-        let _ = writer.write_all(b": Out of ");
-        let _ = writer.write_all(lacked);
-        let _ = writer.write_all(b" while compiling\n");
-        let _ = writer.write_all(place.lines());
+        let _ = writer.write_all(b": ");
+        for part in message {
+            let _ = writer.write_all(part);
+        }
         #[cfg(windows)]
         bun_sys::windows::kernel32::ExitProcess(1);
         #[cfg(not(windows))]
@@ -804,12 +801,21 @@ mod draft {
                 if matches!(reason, CrashReason::OutOfMemory)
                     && let Some(place) = crate::stopped_builds::place_of_this_thread()
                 {
-                    end_build_out_of(b"memory", &place);
+                    end_with_error(&[b"Out of memory while compiling\n", place.lines()]);
                 }
                 if has_run_out_of_stack(&reason, &seed)
                     && let Some(place) = crate::stopped_builds::place_of_this_thread()
                 {
-                    end_build_out_of(b"stack", &place);
+                    end_with_error(&[b"Out of stack while compiling\n", place.lines()]);
+                }
+                #[cfg(unix)]
+                if let Some(path) = crate::program_file::path_if_written_over() {
+                    end_with_error(&[
+                        b"\"",
+                        path,
+                        b"\" was written over while the program ran from it\n",
+                        b"note: replace a program file with mv, which leaves a running program alone\n",
+                    ]);
                 }
                 let _ = PANICKING.fetch_add(1, Ordering::SeqCst);
                 let addresses_in_trace: [usize; 20];
@@ -1224,7 +1230,7 @@ mod draft {
 
                     bun_removable_features::removable_body!(HotReload, Abort, {
                         IS_RELOADING_PROCESS.store(true, Ordering::Relaxed);
-                        bun_core::reload_process(false, true);
+                        bun_core::reload_process(false, bun_core::OnReloadFailure::Return);
                     });
                 }
             }
@@ -1687,7 +1693,7 @@ mod draft {
     }
 
     #[cfg(unix)]
-    fn update_posix_segfault_handler(mut act: Option<&mut libc::sigaction>) -> crate::Result<()> {
+    fn update_posix_segfault_handler(mut act: Option<&mut libc::sigaction>) {
         if let Some(act_) = act.as_deref_mut() {
             // SAFETY: single global; only mutated during signal-handler setup
             if !DID_REGISTER_SIGALTSTACK.load(Ordering::Relaxed) {
@@ -1716,7 +1722,6 @@ mod draft {
                 libc::sigaction(signal, act_ptr, core::ptr::null_mut());
             }
         }
-        Ok(())
     }
 
     // Windows VEH handle storage lives at T0 (`bun_core::WINDOWS_SEGFAULT_HANDLE`,
@@ -1735,7 +1740,7 @@ mod draft {
         act.sa_sigaction = handle_segfault_posix as *const () as usize;
         act.sa_flags = libc::SA_SIGINFO | libc::SA_RESTART | libc::SA_RESETHAND;
         sigemptyset(&mut act.sa_mask);
-        let _ = update_posix_segfault_handler(Some(&mut act));
+        update_posix_segfault_handler(Some(&mut act));
     }
 
     /// For a process whose threads may crash at the same moment, as the threads of a build do that meet the same broken
@@ -1746,7 +1751,7 @@ mod draft {
         if Environment::ENABLE_ASAN || !bun_core::CRASH_HANDLER_INSTALLED.load(Ordering::Relaxed) {
             return;
         }
-        let _ = update_posix_segfault_handler(Some(&mut repeated_crash_action()));
+        update_posix_segfault_handler(Some(&mut repeated_crash_action()));
     }
 
     #[cfg(unix)]
@@ -2106,8 +2111,7 @@ mod draft {
             let mut act: libc::sigaction = bun_core::ffi::zeroed();
             act.sa_sigaction = libc::SIG_DFL;
             sigemptyset(&mut act.sa_mask);
-            // To avoid a double-panic, do nothing if an error happens here.
-            let _ = update_posix_segfault_handler(Some(&mut act));
+            update_posix_segfault_handler(Some(&mut act));
         }
     }
 
@@ -2292,7 +2296,7 @@ mod draft {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe extern "C" {
         /// Returns a static NUL-terminated string.
-        safe fn gnu_get_libc_version() -> *const c_char;
+        safe fn gnu_get_libc_version() -> bun_core::CStrRef<'static>;
     }
 
     // Only populated after JSC::VM::tryCreate. C++ writes this as a plain
@@ -2334,13 +2338,7 @@ mod draft {
                 let platform = bun_analytics::GenerateHeader::generate_platform::for_os();
                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
                 {
-                    let version = gnu_get_libc_version();
-                    let version_bytes: &[u8] = if version.is_null() {
-                        b""
-                    } else {
-                        // SAFETY: non-null branch — gnu_get_libc_version returned a valid C string.
-                        unsafe { bun_core::ffi::cstr(version) }.to_bytes()
-                    };
+                    let version_bytes = gnu_get_libc_version().to_cstr().to_bytes();
                     let kernel_version =
                         bun_analytics::GenerateHeader::generate_platform::kernel_version();
                     if platform.os == bun_analytics::OperatingSystem::Wsl {
@@ -3395,13 +3393,7 @@ mod draft {
             Err(e) => return Err(e),
         };
 
-        let symbol_info = match module.get_symbol_at_address(address) {
-            Ok(s) => s,
-            Err(crate::Error::MissingDebugInfo) => {
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        };
+        let symbol_info = module.get_symbol_at_address(address);
 
         Ok(Some(SourceAtAddress {
             source_location: symbol_info.source_location,
@@ -3427,17 +3419,12 @@ mod draft {
         let base_path: &[u8] = &base_path;
         {
             if let Some(sl) = source_location {
-                if sl.file_name.starts_with(base_path) {
+                if let Some(rest) = sl.file_name.strip_prefix(base_path) {
                     tty_config.set_color(out_stream, Color::Dim)?;
                     out_stream.write_all(base_path)?;
                     tty_config.set_color(out_stream, Color::Reset)?;
                     tty_config.set_color(out_stream, Color::Bold)?;
-                    write!(
-                        out_stream,
-                        "{}",
-                        bstr::BStr::new(&sl.file_name[base_path.len()..])
-                    )
-                    .map_err(fmt_err)?;
+                    write!(out_stream, "{}", bstr::BStr::new(rest)).map_err(fmt_err)?;
                 } else {
                     tty_config.set_color(out_stream, Color::Bold)?;
                     write!(out_stream, "{}", bstr::BStr::new(&sl.file_name)).map_err(fmt_err)?;
@@ -3663,32 +3650,27 @@ mod draft {
         panic_impl(msg.slice(), None);
     }
 
-    /// # Safety
-    /// `message_ptr` must be valid for reads of `message_len` bytes.
     #[unsafe(no_mangle)]
-    unsafe extern "C" fn Bun__crashHandler(message_ptr: *const u8, message_len: usize) -> ! {
-        // SAFETY: caller passes a valid (ptr, len) byte slice
-        let msg = unsafe { core::slice::from_raw_parts(message_ptr, message_len) };
+    extern "C" fn Bun__crashHandler(message: bun_core::ffi::FfiSlice<'_>) -> ! {
         crash_handler(
-            CrashReason::Panic(msg),
+            CrashReason::Panic(message.as_slice()),
             TraceSeed::BeginAddr(debug::return_address()),
         );
     }
 
     /// Sets the thread's action to `Dlopen(path)`. `CrashHandler__endDlOpenAction` restores the previous action.
     /// # Safety
-    /// `path` must be a valid NUL-terminated C string that outlives the returned guard.
+    /// The guard must be dropped, not leaked.
     #[unsafe(no_mangle)]
     unsafe extern "C" fn CrashHandler__beginDlOpenAction(
-        path: *const c_char,
-    ) -> Box<ActionGuard<'static>> {
-        // SAFETY: path is a valid NUL-terminated C string that outlives the guard (caller contract)
-        let s: &'static [u8] = unsafe { bun_core::ffi::cstr(path) }.to_bytes();
+        path: bun_core::CStrRef<'_>,
+    ) -> Box<ActionGuard<'_>> {
+        let action = Action::Dlopen(path.to_cstr().to_bytes());
         // SAFETY: `CrashHandler__endDlOpenAction` drops it (caller contract)
-        Box::new(unsafe { ActionGuard::new(Action::Dlopen(s)) })
+        Box::new(unsafe { ActionGuard::new(action) })
     }
 
     /// On the thread that called `CrashHandler__beginDlOpenAction`.
     #[unsafe(no_mangle)]
-    extern "C" fn CrashHandler__endDlOpenAction(_: Box<ActionGuard<'static>>) {}
+    extern "C" fn CrashHandler__endDlOpenAction(_: Box<ActionGuard<'_>>) {}
 } // end mod draft

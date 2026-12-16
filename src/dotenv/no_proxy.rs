@@ -33,9 +33,10 @@ fn split_port(entry: &[u8]) -> (&[u8], Option<&[u8]>) {
         }
         return (entry, None);
     }
-    if strings::count_char(entry, b':') == 1 {
-        let colon = strings::index_of_char_usize(entry, b':').unwrap();
-        return (&entry[..colon], Some(&entry[colon + 1..]));
+    if let Some((host, port)) = strings::split_once_char(entry, b':')
+        && !strings::contains_char(port, b':')
+    {
+        return (host, Some(port));
     }
     (entry, None)
 }

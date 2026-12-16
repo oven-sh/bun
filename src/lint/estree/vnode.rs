@@ -194,6 +194,15 @@ impl<'a> Leaf<'a> {
 
 // ───────────────────────────── from handles ─────────────────────────────
 
+/// The node type that `A.B.C` becomes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DottedName {
+    /// `TSQualifiedName`
+    Qualified,
+    /// `MemberExpression`
+    Member,
+}
+
 impl<'a> VNode<'a> {
     #[inline]
     pub(super) fn new(base: impl Into<Node<'a>>, part: Part) -> VNode<'a> {
@@ -456,15 +465,15 @@ impl<'a> VNode<'a> {
     pub(super) fn from_entity_name(
         owner: impl Into<Node<'a>>,
         len: usize,
-        is_member: bool,
+        form: DottedName,
     ) -> Option<VNode<'a>> {
         let last = len.checked_sub(1)? as u32;
         Some(VNode::new(
             owner,
-            match (last, is_member) {
+            match (last, form) {
                 (0, _) => Part::NamePart(0),
-                (_, true) => Part::MemberName(last),
-                (_, false) => Part::Qualified(last),
+                (_, DottedName::Member) => Part::MemberName(last),
+                (_, DottedName::Qualified) => Part::Qualified(last),
             },
         ))
     }

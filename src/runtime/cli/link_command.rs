@@ -6,7 +6,8 @@ use bun_sys::{Dir, Fd, FdDirExt};
 
 use bun_install::Features;
 use bun_install::bin_real as bin;
-use bun_install::lockfile_real::{Lockfile, package::Package};
+use bun_install::lockfile_real::Lockfile;
+use bun_install::lockfile_real::package::{Package, PackageKind};
 use bun_install::package_manager_real::{
     self as pm, CommandLineArguments, PackageManager, Subcommand, attempt_to_create_package_json,
     options::LogLevel, package_manager_options, setup_global_dir,
@@ -86,10 +87,11 @@ pub(crate) fn load_package_for_link(
     let log = manager.log;
     package.parse::<()>(
         &mut lockfile,
-        manager,
+        manager.parse_context(),
         log,
         &package_json_source,
         &mut (),
+        PackageKind::Folder,
         Features::FOLDER,
     )?;
     let name = lockfile.str(&package.name);

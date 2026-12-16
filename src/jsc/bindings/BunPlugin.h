@@ -183,6 +183,7 @@ public:
         WTF::HashMap<String, JSC::Strong<JSC::JSObject>> exportsOfFilesPatchedForImporters = {};
         // The ones of them that the hook mocked again in the same test file.
         WTF::HashMap<String, unsigned> filesMockedAgainByHook = {};
+        WTF::HashSet<String> packagesMockedByEarlierTestFiles = {};
 
         struct Matches {
             JSC::JSString* path { nullptr };
@@ -221,6 +222,7 @@ public:
             wereModulesReset = false;
             exportsOfFilesPatchedForImporters.clear();
             filesMockedAgainByHook.clear();
+            packagesMockedByEarlierTestFiles.clear();
 #if ENABLE(AOT)
             pendingCompiledMocks.clear();
             compiledMocksOverPatches.clear();

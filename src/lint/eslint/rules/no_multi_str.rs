@@ -27,7 +27,7 @@ fn is_in_jsx(e: Expr) -> bool {
 fn report_span(string: Span, file: &File) -> Span {
     let text = file.slice(string);
     let is_linebreak = |at: &usize| matches!(text.get(*at..), Some([b'\n' | b'\r', ..] | [0xE2, 0x80, 0xA8 | 0xA9, ..]));
-    match (1..text.len()).find(is_linebreak).filter(|_| file.language().is_oxlint) {
+    match (1..text.len()).find(is_linebreak).filter(|_| file.language().is_oxlint()) {
         Some(at) => Span::new(string.start + at as u32 - 1, string.start + at as u32),
         None => string,
     }

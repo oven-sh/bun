@@ -6,9 +6,10 @@
 //! found in the source text next to a node.
 
 use super::related::FileSpan;
-use super::spans::line_break_len;
+use super::spans::is_line_break_at;
 use super::*;
 use crate::bind::{FnOwner, MemberOwner};
+use crate::check::spans::LanguageVariant;
 use crate::resolve::{ModuleKind, ScriptTarget};
 use crate::util::number_repeated;
 use smallvec::SmallVec;
@@ -118,13 +119,18 @@ impl Checker<'_, '_> {
         file: FileId,
         s: StmtId,
     ) -> bool {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Jump {
+            Break,
+            Continue,
+        }
         let hir = self.hir(file);
         if hir.rare_syntax & rare::ODD_JUMP == 0 {
             return false;
         }
-        let (target_label, is_break) = match hir[s].kind {
-            StmtKind::Break(label) => (label, true),
-            StmtKind::Continue(label) => (label, false),
+        let (target_label, jump) = match hir[s].kind {
+            StmtKind::Break(label) => (label, Jump::Break),
+            StmtKind::Continue(label) => (label, Jump::Continue),
             _ => return false,
         };
         let mut current = hir.node(s);
@@ -141,22 +147,24 @@ impl Checker<'_, '_> {
                         && label == target_label
                     {
                         // `continue` can only target labels that are on iteration statements.
-                        return !is_break
+                        return jump == Jump::Continue
                             && !is_iteration_statement(hir, body, true)
                             && self.early_grammar_error_on_node(file, s, 1115, &[]);
                     }
                 }
-                Kind::SwitchStatement if is_break && target_label.is_none() => return false,
+                Kind::SwitchStatement if jump == Jump::Break && target_label.is_none() => {
+                    return false;
+                }
                 _ if target_label.is_none() && kind.is_iteration_statement() => return false,
                 _ => {}
             }
             current = hir.parent(current);
         }
-        let code = match (target_label.is_some(), is_break) {
-            (true, true) => 1116,
-            (true, false) => 1115,
-            (false, true) => 1105,
-            (false, false) => 1104,
+        let code = match (target_label.is_some(), jump) {
+            (true, Jump::Break) => 1116,
+            (true, Jump::Continue) => 1115,
+            (false, Jump::Break) => 1105,
+            (false, Jump::Continue) => 1104,
         };
         self.early_grammar_error_on_node(file, s, code, &[])
     }
@@ -316,7 +324,7 @@ impl Checker<'_, '_> {
         if last_byte_of_token_before(text, blanks).is_some() && text.first() != Some(&b'#') {
             return false;
         }
-        (skip_trivia_back(text, arrow)..arrow).any(|at| line_break_len(text, at) != 0)
+        (skip_trivia_back(text, arrow)..arrow).any(|at| is_line_break_at(text, at))
             && self.early_grammar_error_at((file, f.anchor, f.anchor + 2), 1200, &[])
     }
 
@@ -949,7 +957,7 @@ impl Checker<'_, '_> {
             && container.is_some()
         {
             let container = self.files().sym(file, container);
-            self.report_conflicts_of_late_bound_members(file, container, false);
+            self.report_conflicts_of_late_bound_members(file, container, ClassSide::Instance);
         }
         let mut has_proto_setter = false;
         let mut seen = crate::util::FxHashMap::<Atom, u8>::default();
@@ -1103,7 +1111,7 @@ fn is_invalid_dynamic_name(hir: &File, key: PropKey, name: u32) -> bool {
         // `["a" as T]`, `["a"!]` and `[0 satisfies T]` are stored as the literal, which isn't the
         // whole name.
         PropKey::Name(_) => {
-            let after = skip_trivia(text, token_end(text, literal, false));
+            let after = skip_trivia(text, token_end(text, literal, LanguageVariant::Standard));
             if matches!(text.get(literal), Some(b'"' | b'\'' | b'`')) {
                 return text.get(after) != Some(&b']');
             }
@@ -1159,7 +1167,7 @@ fn asterisk_token(hir: &File, f: &Func) -> Option<u32> {
 fn end_of_name(text: &[u8], start: usize) -> Option<usize> {
     match *text.get(start)? {
         b'[' => end_of_brackets(text, start),
-        _ => Some(token_end(text, start, false)),
+        _ => Some(token_end(text, start, LanguageVariant::Standard)),
     }
 }
 

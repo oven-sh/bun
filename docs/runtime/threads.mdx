@@ -784,6 +784,8 @@ Such a timer, or one that the listener starts from `setImmediate()`, can fire if
 
 A thread that is ending can cancel the timers of an async `Bun.build()` plugin of another thread on the same native thread, and that build then hangs. Run such builds on the main thread.
 
+`beforeExit` can fire more than once if a thread has ended and its unref'd child process exits at that moment.
+
 `console` messages from different threads don't interleave. While a thread waits for the reader of its output, other threads keep running, though they can slow down. All threads share the counters, timers and groups of `console`.
 
 `process.send()` serializes the message at once, and the main thread's event loop sends it and calls the callback. Only the main thread can pass a handle.

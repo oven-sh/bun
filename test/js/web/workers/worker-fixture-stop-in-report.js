@@ -9,7 +9,7 @@ let hooked = false;
 function ran(what) {
   if (hooked) fs.appendFileSync(process.env.RAN, what + "\n");
 }
-function hook() {
+function hook(event) {
   if (hooked) return ran("the hook, again");
   hooked = true;
   if (does === "process.exit()") {
@@ -20,6 +20,8 @@ function hook() {
     for (;;) {}
   } else if (does === "throws") {
     throw new Error("the hook throws");
+  } else if (does === "changes the error") {
+    event.error.code = "E_CHANGED";
   }
 }
 
@@ -107,7 +109,7 @@ const values = {
   "stack accessor of an Error": () => accessor(new Error("x"), "stack"),
   "code accessor of an Error": () => accessor(new Error("x"), "code"),
   // After the hook, these two never return. Only a stop that still holds ends them.
-  "getter, then a getter that never returns": () => ({
+  "getter, then an endless getter": () => ({
     k: getter,
     later: {
       get $$typeof() {
@@ -115,7 +117,7 @@ const values = {
       },
     },
   }),
-  "plain getter that never returns": () => ({
+  "endless plain getter": () => ({
     get x() {
       if (hooked) for (;;) {}
       return 1;
@@ -161,7 +163,7 @@ const raises = {
       () => {},
     );
   },
-  // Here the hook is the worker's own 'error' listener. The clone of the value comes after it.
+  // Here the hook is the worker's own 'error' listener. The parent's copy of the value is made before it runs.
   "own 'error' listener": () => {
     addEventListener("error", hook);
     throw value;

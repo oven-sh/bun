@@ -41,4 +41,13 @@ function report(row, index) {
   return promise;
 }
 
-Promise.all(rows.map(report)).then(results => console.log(JSON.stringify(results)));
+const results = rows.map(() => "the worker did not close");
+// A worker that does not close must not keep this process: it prints what it has and ends itself.
+const deadline = setTimeout(() => {
+  console.log(JSON.stringify(results));
+  process.kill(process.pid, "SIGKILL");
+}, 20_000);
+Promise.all(rows.map((row, index) => report(row, index).then(result => (results[index] = result)))).then(() => {
+  clearTimeout(deadline);
+  console.log(JSON.stringify(results));
+});

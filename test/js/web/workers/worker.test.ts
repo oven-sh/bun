@@ -735,8 +735,10 @@ describe("web worker", () => {
       const reported: Result = { errorEvents: 1, code: 1, ran: [] };
       const printsOn: Result = { errorEvents: 1, code: 1, ran: ["the read of an inspect hook", "a getter"] };
       const exitsInListener: Result = { errorEvents: 1, code: 3, ran: [] };
-      // The parent of a node:worker_threads worker gets the clone of the value.
-      const sendsClone: Result = { ...exitsInListener, errorName: "TypeError", errorCode: "E_VALUE" };
+      // The parent of a node:worker_threads worker gets the clone of the value, as it was raised.
+      const clone = { errorName: "TypeError", errorCode: "E_VALUE" };
+      const exitsWithClone: Result = { ...exitsInListener, ...clone };
+      const reportedClone: Result = { ...reported, ...clone };
 
       const name = (row: Row) => row.slice(0, 4).join(", ");
       async function hostOf(rows: Row[]) {
@@ -751,14 +753,11 @@ describe("web worker", () => {
         // What a host that failed left on stdout, when it is not the results.
         let results: unknown = stdout;
         try {
-          const parsed: Result[] = JSON.parse(stdout);
-          // Of what the host saw, a row holds the fields that it names.
-          results = Object.fromEntries(
-            rows.map((row, i) => [
-              name(row),
-              Object.fromEntries(Object.keys(row[4]).map(key => [key, parsed[i][key]])),
-            ]),
-          );
+          const parsed: (Result | string)[] = JSON.parse(stdout);
+          // Of what the host saw, a row holds the fields that it names. The host says so where a worker did not close.
+          const held = (row: Row, seen: Result | string) =>
+            typeof seen === "string" ? seen : Object.fromEntries(Object.keys(row[4]).map(key => [key, seen[key]]));
+          results = Object.fromEntries(rows.map((row, i) => [name(row), held(row, parsed[i])]));
         } catch {}
         // A Bun.serve() handler's error is printed there, so stderr counts only when the host failed.
         return { results, exitCode, signalCode: proc.signalCode, stderr: exitCode === 0 ? "" : stderr };
@@ -797,9 +796,11 @@ describe("web worker", () => {
           ["node:worker_threads", "terminate()", "inspect hook of an uncloneable value", "timer", terminated],
           ["node:worker_threads", "throws", "plain getter", "entry point", reported],
           ["node:worker_threads", "throws", "code accessor of an Error", "entry point", reported],
-          // The worker's own 'error' listener exits: the report that it interrupts still goes out.
+          // The worker's own 'error' listener. The report is complete before it runs: its exit does not take
+          // the clone away, and what it changes on the error does not reach the parent.
           ["web", "process.exit()", "TypeError with a code", "own 'error' listener", exitsInListener],
-          ["node:worker_threads", "process.exit()", "TypeError with a code", "own 'error' listener", sendsClone],
+          ["node:worker_threads", "process.exit()", "TypeError with a code", "own 'error' listener", exitsWithClone],
+          ["node:worker_threads", "changes the error", "TypeError with a code", "own 'error' listener", reportedClone],
         ];
         expect(await hostOf(rows)).toEqual(expected(rows));
       });
@@ -807,8 +808,10 @@ describe("web worker", () => {
       // After the stop, the next script of the value never returns. A worker that still enters it never closes.
       test("ends a report whose next getter never returns", async () => {
         const rows: Row[] = [
-          ["web", "process.exit()", "getter, then a getter that never returns", "entry point", exits],
-          ["node:worker_threads", "terminate()", "plain getter that never returns", "own 'error' listener", terminated],
+          ["web", "process.exit()", "getter, then an endless getter", "entry point", exits],
+          // The worker's own 'error' listener stops it. Nothing of the value is read after that.
+          ["node:worker_threads", "terminate()", "endless plain getter", "own 'error' listener", terminated],
+          ["node:worker_threads", "process.exit()", "endless plain getter", "own 'error' listener", exitsInListener],
         ];
         expect(await hostOf(rows)).toEqual(expected(rows));
       });

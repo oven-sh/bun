@@ -28,6 +28,15 @@ for (let backend of ["api", "cli"] as const) {
         },
       });
 
+    if (backend === "cli")
+      itBundled("env/inline a name with a dot", {
+        env: { "PUBLIC_api.url": "a" },
+        backend,
+        dotenv: "PUBLIC_*",
+        files: { "/a.js": `console.log(process.env.PUBLIC_api.url);` },
+        run: { stdout: "a" },
+      });
+
     // A variable from the process environment (not a .env file) is inlined at build time. It has to be one this
     // process started with (the api backend builds in-process), spelled as the environment spells it (on Windows the
     // inlined name is case-sensitive even though process.env is not: `Path`, not `PATH`).

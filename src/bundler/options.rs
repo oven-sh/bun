@@ -824,7 +824,9 @@ pub(crate) fn defines_from_transform_options(
             flags: DefineFlags::ONLY_MATCHES_PLAIN_DOT,
             ..defines::string_constant(value, bump)
         };
-        define.insert(&[b"process", b"env", name], data);
+        let mut parts: Vec<&[u8]> = vec![b"process", b"env"];
+        parts.extend(strings::split(name, b"."));
+        define.insert(&parts, data);
     }
     for key in drop.iter().filter(|key| !key.is_empty()) {
         let flags = DefineFlags::METHOD_CALLS_MUST_BE_REPLACED_WITH_UNDEFINED;

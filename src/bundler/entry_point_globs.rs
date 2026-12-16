@@ -54,7 +54,7 @@ pub(crate) fn is_entry_pattern(
 }
 
 pub(crate) fn glob_matches(pattern: &[u8], working_directory: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let Ok(mut walker) = BunGlobWalker::init_with_cwd(
+    let mut walker = BunGlobWalker::init_with_cwd(
         pattern,
         working_directory,
         walk::Options {
@@ -63,9 +63,7 @@ pub(crate) fn glob_matches(pattern: &[u8], working_directory: &[u8]) -> Option<V
             ..Default::default()
         },
         None,
-    ) else {
-        return None;
-    };
+    );
     let mut iterator = walk::Iterator::new(&mut walker);
     if !matches!(iterator.init(), Ok(Ok(()))) {
         return None;

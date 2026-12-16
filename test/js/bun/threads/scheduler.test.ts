@@ -164,6 +164,25 @@ function testCases(command: () => string[], takesAnyOption = true) {
 
   // With assertions, its 5000 Threads can take longer than the default timeout beside the other cases.
   test.serial.each([slowBesideOthers])("kept apart: %s", passesWith(keptApart));
+  // The monitor has to get a core in time, so these run alone and have three tries. With this time slice no Thread is overdue.
+  test.serial
+    .if(isLinux && takesAnyOption)
+    .each([
+      "the last of a crowd get no carriers of their own",
+      "the last of a crowd are kept apart after a second",
+      "the last of a crowd that has shared nothing are kept apart",
+    ])("%s", async name => {
+    const env = {
+      ...keptApart,
+      BUN_JSC_jsThreadCarriers: "1",
+      BUN_JSC_jsThreadTimeSlice: "60000000",
+      BUN_JSC_useJSThreadMigration: "0",
+    };
+    let result;
+    for (let tries = 0; tries < 3 && (!result || result.stderr.includes("AssertionError")); tries++)
+      result = await run([...command(), name], env);
+    expect(result).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+  });
 }
 
 describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads", fixture]));

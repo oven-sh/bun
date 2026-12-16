@@ -24,6 +24,27 @@ function barrier(count) {
   };
 }
 
+// For one carrier, and 16 Threads kept apart. The first 30 of 40 end before the others start, which then wait for each other.
+function carriersOfLastOfCrowd({ firstWait, delay }) {
+  const state = { areMade: false, tickets: 0, ended: 0 };
+  const [meetFirst, meetLast] = [barrier(30), barrier(10)];
+  const spin = ms => {
+    for (const end = performance.now() + ms; performance.now() < end;);
+  };
+  const run = () => {
+    while (!Atomics.load(state, "areMade"));
+    const ticket = Atomics.add(state, "tickets", 1);
+    if (ticket >= 30) return (meetLast(), kernelThread());
+    // Nothing tells when the monitor has counted the Threads.
+    if (ticket === 0 || ticket === 29) spin(30);
+    if (firstWait) meetFirst();
+    if (Atomics.add(state, "ended", 1) === 29) spin(delay);
+  };
+  const threads = many(40, run);
+  Atomics.store(state, "areMade", true);
+  return new Set(joinAll(threads).filter(Boolean)).size;
+}
+
 const waysToGiveWay = [
   () => Bun.sleepSync(1),
   () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1),
@@ -912,6 +933,18 @@ const cases = {
     });
     for (let round = 0; round < 2; Atomics.store(state, "answered", ++round)) Atomics.wait(state, "asked", round);
     asker.join();
+  },
+
+  "the last of a crowd get no carriers of their own"() {
+    assert.strictEqual(carriersOfLastOfCrowd({ firstWait: true, delay: 30 }), 1);
+  },
+
+  "the last of a crowd are kept apart after a second"() {
+    assert.strictEqual(carriersOfLastOfCrowd({ firstWait: true, delay: 1100 }), 10);
+  },
+
+  "the last of a crowd that has shared nothing are kept apart"() {
+    assert.strictEqual(carriersOfLastOfCrowd({ firstWait: false, delay: 30 }), 10);
   },
 
   "native threads keep their affinity"() {

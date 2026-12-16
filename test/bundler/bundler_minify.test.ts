@@ -1358,6 +1358,36 @@ describe("bundler", () => {
     },
     run: { stdout: "[null,null] [1,null,null]" },
   });
+  // These are only recognized when they are the callee itself. Other functions get the array as `this`.
+  itBundled("minify/CallOfArrayItemResolvedAtBuildTime", {
+    files: {
+      "/entry.js": /* js */ `
+        import { macro } from "./macro.ts" with { type: "macro" };
+        import { feature } from "bun:bundle";
+        import { getThis } from "./this.js";
+        console.log([require][0]("./a.cjs"));
+        console.log([require]?.[0]("./b.cjs"));
+        console.log([[require]][0][0]?.("./c.cjs"));
+        console.log(typeof [require.resolve][0]("./a.cjs"));
+        console.log([macro][0]("argument"));
+        console.log([feature][0]("ON") ? "on" : "off");
+        console.log(Array.isArray([getThis][0]()));
+      `,
+      "/a.cjs": `module.exports = "a";`,
+      "/b.cjs": `module.exports = "b";`,
+      "/c.cjs": `module.exports = "c";`,
+      "/this.js": `export function getThis() { return this; }`,
+      "/macro.ts": `export function macro(value) { return "macro " + value; }`,
+    },
+    features: ["ON"],
+    minifySyntax: true,
+    target: "bun",
+    onAfterBundle(api) {
+      api.expectFile("/out.js").not.toContain("require][0]");
+      api.expectFile("/out.js").toContain('"macro argument"');
+    },
+    run: { stdout: "a\nb\nc\nstring\nmacro argument\non\ntrue" },
+  });
   itBundled("minify/InlineArraySpread", {
     files: {
       "/entry.js": /* js */ `

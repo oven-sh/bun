@@ -873,7 +873,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // `[x][0] = v`, `delete [x][0]` and `[x][0]()` use the temporary.
         if p.options.features.minify_syntax
             && !used_as.is_assigned_or_deleted()
-            && !used_as.is_callee()
+            && (!used_as.is_callee()
+                || used_as == UsedAs::CallTarget && p.is_item_resolved_when_called(&target, &index))
         {
             if let Some(number) = index.data.as_e_number() {
                 if number.value() >= 0.0
@@ -2150,6 +2151,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 *e = minified;
                 return;
             }
+        }
+    }
+
+    /// Whether "[x][0]()" calls something that `e_call` only recognizes as "x()". None of
+    /// these read `this`, so it does not matter that "x()" no longer passes the array.
+    fn is_item_resolved_when_called(&self, array: &Expr, index: &Expr) -> bool {
+        let (Some(array), Some(index)) = (array.data.as_e_array(), index.data.as_e_number()) else {
+            return false;
+        };
+        match array.items.get(index.value() as usize).map(|it| it.data) {
+            Some(Data::ERequireCallTarget | Data::ERequireResolveCallTarget) => true,
+            Some(Data::EImportIdentifier(id)) => self.macro_.refs.contains_key(&id.ref_),
+            // "feature" from "bun:bundle"
+            Some(Data::EIdentifier(id)) => id.ref_.eql(self.bundler_feature_flag_ref),
+            _ => false,
         }
     }
 

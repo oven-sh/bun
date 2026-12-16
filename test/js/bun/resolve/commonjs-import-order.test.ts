@@ -141,6 +141,25 @@ test.concurrent.each(["cjs", "mjs", "[cm]js"])("a plugin loads the files: %s", a
   expect(result).toEqual({ stdout: "a b c d e", stderr: "", exitCode: 0 });
 });
 
+test.concurrent("a plugin imports a module while a file is asked for", async () => {
+  const files = {
+    "plugin.js": `
+      Bun.plugin({
+        name: "imports",
+        setup(build) {
+          build.onLoad({ filter: /a\\.cjs$/ }, () => void import("./other.mjs"));
+        },
+      });
+    `,
+    "main.mjs": `import "./a.cjs"; import "./b.cjs";`,
+    "other.mjs": `export {};`,
+    "a.cjs": says("a") + long,
+    "b.cjs": says("b"),
+  };
+  const result = await run(["--preload", "./plugin.js", "main.mjs"], files);
+  expect(result).toEqual({ stdout: "a b", stderr: "", exitCode: 0 });
+});
+
 test.concurrent("the test files of a run with --isolate", async () => {
   const testFile = `import "./main.mjs"; import { test } from "bun:test"; test("runs", () => {});`;
   const files = {

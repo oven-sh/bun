@@ -179,8 +179,8 @@ pub struct RuntimeTranspilerStore {
     pub jobs_completed: Cell<u64>,
     /// JS thread only.
     import_order: RefCell<ImportOrder>,
-    /// The module with the `import` statement that the next job is for.
-    importer: RefCell<Option<String>>,
+    /// For each fetch that has begun, the module with the `import` statement that its job is for. A plugin may begin another one.
+    importers: RefCell<Vec<Option<String>>>,
 }
 
 pub type Queue = UnboundedQueue<Unique<TranspilerJob>>;
@@ -195,8 +195,14 @@ impl Default for RuntimeTranspilerStore {
             jobs_scheduled: Cell::new(0),
             jobs_completed: Cell::new(0),
             import_order: RefCell::default(),
-            importer: RefCell::default(),
+            importers: RefCell::default(),
         }
+    }
+}
+
+impl RuntimeTranspilerStore {
+    fn take_importer(&self) -> Option<String> {
+        self.importers.borrow_mut().last_mut()?.take()
     }
 }
 
@@ -337,7 +343,7 @@ impl RuntimeTranspilerStore {
         // The job reads it on another thread, which must not be the one to make it.
         let _ = vm.transpiler.get();
 
-        let importer = self.importer.take();
+        let importer = self.take_importer();
         let import = module_loader.is_empty().then(|| {
             let mut import_order = self.import_order.borrow_mut();
             import_order.add(input_specifier.clone(), importer)
@@ -517,10 +523,16 @@ unsafe extern "C" {
     );
 }
 
-/// ZigGlobalObject.cpp. The module with the `import` statement that the loader is about to fetch a module for. `None`: it has fetched it.
+/// ZigGlobalObject.cpp. The loader is about to fetch a module, for an `import` statement in `importer` if there is one.
 #[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__setImporter(vm: &VirtualMachine, importer: Option<&String>) {
-    vm.transpiler_store.importer.replace(importer.cloned());
+pub(crate) extern "C" fn Bun__willFetch(vm: &VirtualMachine, importer: Option<&String>) {
+    (vm.transpiler_store.importers.borrow_mut()).push(importer.cloned());
+}
+
+/// ZigGlobalObject.cpp. The fetch that began last is over, or goes on without the loader.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__didFetch(vm: &VirtualMachine) {
+    vm.transpiler_store.importers.borrow_mut().pop();
 }
 
 /// ZigGlobalObject.cpp. An `import` statement in `importer` asks for the module `key`, which may be on its way already.
@@ -533,7 +545,7 @@ pub(crate) extern "C" fn Bun__willImport(vm: &VirtualMachine, key: &String, impo
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn Bun__didFetchImport(vm: &VirtualMachine, key: &String) {
     let store = &vm.transpiler_store;
-    let Some(importer) = store.importer.take() else {
+    let Some(importer) = store.take_importer() else {
         return;
     };
     if (store.import_order.borrow_mut()).add_fetched(key.clone(), importer) {
@@ -548,7 +560,7 @@ pub(crate) extern "C" fn Bun__waitsForOtherImports(vm: &VirtualMachine, key: &St
     if vm.runs_macros() {
         return false;
     }
-    let Some(importer) = store.importer.take() else {
+    let Some(importer) = store.take_importer() else {
         return false;
     };
     (store.import_order.borrow_mut()).add_file(key.clone(), importer)

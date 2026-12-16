@@ -106,6 +106,7 @@ describe.concurrent.each(Object.entries(runtimes))("a package that is installed 
     const { proc, ask } = start(await command(String(dir)), work);
     await using _ = proc;
     expect(await ask()).toEqual(missing);
+    // For a while after a folder has changed, each failure reads it again.
     await Bun.sleep(4500);
     expect(await ask()).toEqual(missing);
     expect(await ask()).toEqual(missing);

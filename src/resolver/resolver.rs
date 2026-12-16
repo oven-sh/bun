@@ -2499,7 +2499,7 @@ impl<'a> Resolver<'a> {
             Some(_) => {}
         }
         let is_installed_in = |folder: &&[u8]| {
-            let package = bun_core::ZBox::from_vec([*folder, b"/node_modules/", name].concat());
+            let package = bun_paths::Path::from_parts(&[*folder, b"node_modules", name]);
             bun_paths::basename(folder) != b"node_modules"
                 && bun_sys::directory_exists_at(FD::cwd(), &package).unwrap_or(false)
         };

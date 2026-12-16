@@ -3975,7 +3975,8 @@ extern "C" bool Bun__standaloneModuleHasModuleInfo(const Latin1Character*, size_
 extern "C" bool Bun__hasStandaloneModuleGraph();
 extern "C" int ModuleLoader__builtinAliasIndex(const Latin1Character*, size_t);
 extern "C" bool Bun__hasPlugins(Zig::GlobalObject*);
-extern "C" void Bun__setImporter(void* bunVM, const BunString* importer);
+extern "C" void Bun__willFetch(void* bunVM, const BunString* importer);
+extern "C" void Bun__didFetch(void* bunVM);
 extern "C" void Bun__didFetchImport(void* bunVM, const BunString* key);
 extern "C" void Bun__willImport(void* bunVM, const BunString* key, const BunString* importer);
 JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject,
@@ -4388,8 +4389,7 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     // JSC registers what an import statement asks for before it fetches it, and not what import() asks for.
     auto* bunVM = static_cast<Zig::GlobalObject*>(globalObject)->bunVM();
     auto importer = Bun::toString(referrer);
-    if (isFirstFetch)
-        Bun__setImporter(bunVM, &importer);
+    Bun__willFetch(bunVM, isFirstFetch ? &importer : nullptr);
     JSValue result = Bun::fetchESMSourceCodeAsync(
         static_cast<Zig::GlobalObject*>(globalObject),
         graph,
@@ -4404,8 +4404,8 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
         auto type = code ? code->sourceCode().provider()->sourceType() : JSC::SourceProviderSourceType::Synthetic;
         if (type == JSC::SourceProviderSourceType::Module || type == JSC::SourceProviderSourceType::BunTranspiledModule)
             Bun__didFetchImport(bunVM, &moduleKeyBun);
-        Bun__setImporter(bunVM, nullptr);
     }
+    Bun__didFetch(bunVM);
 
     if (scope.exception()) [[unlikely]]
         return didThrow();

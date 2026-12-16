@@ -712,7 +712,7 @@ fn embed_files_for_addons(files: &Files<'_>, provider: &dyn SourceProvider) {
         if files.entry_points().contains(&addon)
             && let Some(package) = provider.find_package_folder(module)
         {
-            let manifest = [&package[..], b"/package.json"].concat();
+            let manifest = bun_paths::Path::from_parts(&[&package[..], b"package.json"]);
             provider.embed_file_implicitly(entry, module, &manifest);
         }
     }

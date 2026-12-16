@@ -48,6 +48,8 @@ pub struct World {
     exports: FastMap<Sym, Def>,
     members: FastSet<Sym>,
     syntax: FastMap<Sym, Arc<Syntax>>,
+    /// With the file, if it is the only one that sees the import.
+    chosen_items: Vec<(Sym, Option<Sym>)>,
     units: Vec<Loaded>,
     pub(crate) by_segment: OnceLock<Vec<(u64, Def)>>,
     calls: OnceLock<Calls>,
@@ -188,6 +190,10 @@ impl World {
         each!(|it: Syntax| {
             let is_optional =
                 it.is_optional || self.syntax(it.file).is_some_and(|it| it.is_optional);
+            let chosen = it.chosen_items.iter();
+            (self.chosen_items).extend(
+                chosen.map(|&(path, is_exported)| (path, (!is_exported).then_some(it.file))),
+            );
             (self.syntax).insert(it.file, Arc::new(Syntax { is_optional, ..it }))
         });
         self.units.push(Loaded {
@@ -370,6 +376,15 @@ impl World {
                     GatedCode::Tokens if times(it) > 1 => true,
                     _ => syntax.gated.iter().any(is_elsewhere),
                 })
+        })
+    }
+
+    /// Whether a feature or a profile can make the code in the file mean another item.
+    pub fn is_chosen(&self, path: &str, file: Sym) -> bool {
+        self.chosen_items.iter().any(|&(item, only_in)| {
+            let rest = path.strip_prefix(self.str(item));
+            only_in.is_none_or(|it| it == file)
+                && rest.is_some_and(|it| it.is_empty() || it.starts_with("::"))
         })
     }
 

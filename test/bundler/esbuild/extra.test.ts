@@ -487,6 +487,21 @@ describe("bundler", () => {
       run: { stdout: "1 3" },
     });
   }
+  for (const name of ["fromExternal", "local"]) {
+    itBundled(`extra/ExportStarFromExternalKeepsImportOrder/${name}`, {
+      files: {
+        "in.js": `import { ${name} } from './re-export'; console.log(${name})`,
+        "re-export.js": `import 'first'; export * from 'second'; import 'third'; export let local = 4`,
+      },
+      runtimeFiles: {
+        "/node_modules/first/index.js": `console.log(1); export {}`,
+        "/node_modules/second/index.js": `console.log(2); export let fromExternal = 4`,
+        "/node_modules/third/index.js": `console.log(3); export {}`,
+      },
+      external: ["first", "second", "third"],
+      run: { stdout: "1\n2\n3\n4" },
+    });
+  }
   itBundled("extra/ExportStarFromBun", {
     files: {
       "in.js": `import { version } from './re-export'; console.log(version === Bun.version)`,

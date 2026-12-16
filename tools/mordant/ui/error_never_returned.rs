@@ -451,3 +451,96 @@ impl Counter {
 fn last(n: u8) {
     let _ = (partly_compiled(n), partly_compiled_below(n), inspect(n));
 }
+
+// Flagged: a target compiles each call of the macro that has a function of its name.
+macro_rules! sized {
+    ($it:ident) => {
+        impl $it {
+            fn size(&self) -> Res<u8> {
+                fails(1)
+            }
+        }
+    };
+}
+struct Small;
+struct Large;
+sized!(Small);
+impl Large {
+    fn size(&self) -> Res<u8> {
+        Ok(1)
+    }
+}
+
+// Fine: the macro writes its twin.
+macro_rules! strict {
+    () => {
+        pub fn weigh() -> Res<u8> {
+            Err(Bad)
+        }
+    };
+}
+#[cfg(feature = "strict")]
+strict!();
+#[cfg(not(feature = "strict"))]
+fn weigh() -> Res<u8> {
+    Ok(1)
+}
+mod near {
+    pub fn fetch() -> super::Res<u8> {
+        Ok(1)
+    }
+}
+macro_rules! far {
+    () => {
+        pub fn fetch() -> super::Res<u8> {
+            Err(super::Bad)
+        }
+    };
+}
+#[cfg(target_os = "none")]
+mod far {
+    far!();
+}
+#[cfg(target_os = "none")]
+use far::fetch;
+#[cfg(not(target_os = "none"))]
+use near::fetch;
+
+// Fine: a setting chooses what the path, the type or the glob stands for.
+mod easy {
+    pub fn by_path() -> super::Res<u8> {
+        Ok(1)
+    }
+    pub fn by_export() -> super::Res<u8> {
+        Ok(1)
+    }
+    pub struct Quick;
+    impl Quick {
+        pub fn run(&self) -> super::Res<u8> {
+            Ok(1)
+        }
+    }
+    pub mod all {
+        pub fn by_glob() -> crate::Res<u8> {
+            Ok(1)
+        }
+    }
+    // Flagged.
+    pub fn beside() -> super::Res<u8> {
+        Ok(1)
+    }
+}
+#[cfg(not(feature = "strict"))]
+use easy::all::*;
+#[cfg(not(feature = "strict"))]
+use easy::{Quick as Backend, by_export as exported, by_path};
+#[cfg(feature = "strict")]
+use hard::all::*;
+#[cfg(feature = "strict")]
+use hard::{Backend, by_path, exported};
+use self::exported as renamed;
+
+fn chosen(backend: &Backend) {
+    let _ = (Small.size(), Large.size(), weigh(), fetch());
+    let _ = (self::by_path(), renamed(), backend.run(), by_glob(), easy::beside());
+}

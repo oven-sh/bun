@@ -12,7 +12,8 @@ use bun_collections::VecExt;
 use bun_ast as js_ast;
 use bun_ast::flags;
 use bun_ast::stmt::Data as StmtData;
-use bun_ast::{B, Binding, E, Expr, ExprNodeList, G, S, Stmt};
+use bun_ast::symbol::follow_symbols;
+use bun_ast::{B, Binding, E, Expr, ExprNodeList, G, Ref, S, Stmt};
 
 use crate::p::P;
 
@@ -23,19 +24,13 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     /// - Wraps code with await in async IIFE with variable hoisting
     ///
     /// `directives` is the prologue of the line. The transform puts it back in front of the
-    /// statements. Returns `false` when it left `parts` as they were and did not place it.
-    #[must_use]
+    /// statements.
     pub(crate) fn apply_repl_transforms<'bump>(
         &mut self,
         parts: &mut BumpVec<'bump, js_ast::Part>,
         bump: &'bump Bump,
         directives: &[Stmt],
-    ) -> bool {
-        // Skip transform if there's a top-level return (indicates module pattern)
-        if self.has_top_level_return {
-            return false;
-        }
-
+    ) {
         // Collect all statements
         let mut total_stmts_count: usize = directives.len();
         for part in parts.iter() {
@@ -43,7 +38,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         }
 
         if total_stmts_count == 0 {
-            return true;
+            return;
         }
 
         // Collect all statements into a single array
@@ -69,7 +64,116 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
 
         // Apply transform with is_async based on presence of top-level await
         self.repl_transform_with_hoisting(parts, all_stmts, bump, has_top_level_await);
-        true
+    }
+
+    /// The line becomes the body of a function, and its variables are declared around that. A function declared in a block
+    /// would be a variable of the body, even where the line has a `let` of that name.
+    pub(crate) fn is_in_block_of_repl(&self) -> bool {
+        let stops_hoisting = |scope: &&js_ast::Scope<'_>| scope.kind_stops_hoisting();
+        self.options.repl_mode
+            && !self.is_strict_mode()
+            && !self.is_in_module_scope()
+            && self
+                .open_scopes()
+                .map(|scope| &**scope)
+                .filter(stops_hoisting)
+                .count()
+                == 1
+    }
+
+    /// `{ const value = test; { let f; switch (value) { case 0: function f() {} } } }`. The `let` keeps `f` from becoming a
+    /// variable of the function around it.
+    pub(crate) fn keep_functions_in_switch(
+        &mut self,
+        switch: &mut S::Switch,
+        stmts: &'a [Stmt],
+        functions: &[js_ast::LocRef],
+        loc: bun_ast::Loc,
+    ) -> Stmt {
+        let arena = self.arena;
+        let test_loc = switch.test.loc;
+        let value = self.generate_temp_var(b"__switchValue");
+        self.record_usage(value);
+        let read = self.new_expr(
+            E::Identifier {
+                ref_: value,
+                ..Default::default()
+            },
+            test_loc,
+        );
+        let test = core::mem::replace(&mut switch.test, read);
+        let declare = |p: &mut Self, kind: S::Kind, name: Ref, value: Option<Expr>| {
+            let binding = Binding::alloc(arena, B::Identifier { r#ref: name }, loc);
+            let mut decls = BumpVec::new_in(arena);
+            decls.push(G::Decl { binding, value });
+            let local = S::Local {
+                kind,
+                decls: G::DeclList::from_bump_vec(decls),
+                ..Default::default()
+            };
+            p.s(local, loc)
+        };
+        let block = |p: &mut Self, stmts: BumpVec<'a, Stmt>| {
+            let block = S::Block {
+                stmts: bun_ast::StoreSlice::new_mut(stmts.into_bump_slice_mut()),
+                ..Default::default()
+            };
+            p.s(block, loc)
+        };
+        let mut inner = BumpVec::with_capacity_in(functions.len() + stmts.len(), arena);
+        let mut declared: Vec<&[u8]> = Vec::new();
+        for function in functions {
+            let name = self.load_name_from_ref(function.ref_);
+            if !declared.contains(&name) {
+                declared.push(name);
+                inner.push(declare(self, S::Kind::KLet, function.ref_, None));
+            }
+        }
+        inner.extend_from_slice(stmts);
+        let mut outer = BumpVec::with_capacity_in(2, arena);
+        outer.push(declare(self, S::Kind::KConst, value, Some(test)));
+        outer.push(block(self, inner));
+        block(self, outer)
+    }
+
+    /// `this.name = name`, if the function is also a variable of the line: no `let`, `const` or class has that name.
+    pub(crate) fn store_block_function_of_repl(&mut self, name: js_ast::LocRef) -> Option<Stmt> {
+        let ref_ = *self.hoisted_ref_for_sloppy_mode_block_fn.get(&name.ref_)?;
+        self.block_functions_of_repl
+            .push(js_ast::LocRef { ref_, ..name });
+        self.record_usage(name.ref_);
+        let target = self.new_expr(E::This {}, name.loc);
+        let left = self.new_expr(
+            E::Dot {
+                target,
+                name: self.load_name_from_ref(name.ref_).into(),
+                name_loc: name.loc,
+                ..Default::default()
+            },
+            name.loc,
+        );
+        let right = self.new_expr(
+            E::Identifier {
+                ref_: name.ref_,
+                ..Default::default()
+            },
+            name.loc,
+        );
+        let value = self.new_expr(
+            E::Binary {
+                op: js_ast::OpCode::BinAssign,
+                left,
+                right,
+            },
+            name.loc,
+        );
+        Some(self.s(
+            S::SExpr {
+                value,
+                ..Default::default()
+            },
+            name.loc,
+        ))
     }
 
     /// Transform code with hoisting and IIFE wrapper
@@ -88,6 +192,9 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         // Lists for hoisted declarations and inner statements
         let mut hoisted_stmts = BumpVec::<Stmt>::with_capacity_in(all_stmts.len(), bump);
         let mut inner_stmts = BumpVec::<Stmt>::with_capacity_in(all_stmts.len(), bump);
+
+        let block_functions = core::mem::take(&mut self.block_functions_of_repl);
+        let mut functions_first = BumpVec::<Stmt>::new_in(bump);
 
         // Process each statement - hoist all declarations for REPL persistence
         for stmt in all_stmts.iter() {
@@ -135,7 +242,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                         }
                     }
                 }
-                StmtData::SFunction(func) => {
+                StmtData::SFunction(mut func) => {
                     // For function declarations:
                     // Hoist as: var funcName;
                     // Inner: this.funcName = funcName; function funcName() {}
@@ -156,6 +263,38 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                             },
                             stmt.loc,
                         ));
+
+                        // A function of that name in a block replaces this one, so both are in the hoisted variable:
+                        // funcName = function () {}
+                        let follow = |found: Ref| follow_symbols(self.symbols.as_slice(), found);
+                        let mut in_blocks = block_functions.iter();
+                        if in_blocks.any(|it| follow(it.ref_) == follow(name_ref)) {
+                            func.func.name = None;
+                            let right = self.new_expr(E::Function { func: func.func }, stmt.loc);
+                            let left = self.new_expr(
+                                E::Identifier {
+                                    ref_: name_ref,
+                                    ..Default::default()
+                                },
+                                name_loc.loc,
+                            );
+                            let value = self.new_expr(
+                                E::Binary {
+                                    op: js_ast::OpCode::BinAssign,
+                                    left,
+                                    right,
+                                },
+                                stmt.loc,
+                            );
+                            functions_first.push(self.s(
+                                S::SExpr {
+                                    value,
+                                    ..Default::default()
+                                },
+                                stmt.loc,
+                            ));
+                            continue;
+                        }
 
                         // Add this.funcName = funcName assignment
                         let this_expr = self.new_expr(E::This {}, stmt.loc);
@@ -254,6 +393,11 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                     let record =
                         &self.import_records.items()[import_data.import_record_index as usize];
                     let (path_str, phase) = (record.path.text, record.phase);
+                    let options = record.loader.map_or(Expr::EMPTY, |loader| {
+                        use crate::lower::import_meta_glob::object_of;
+                        let name = E::String::init(loader.type_attribute().as_bytes());
+                        object_of(b"with", object_of(b"type", Expr::init(name, stmt.loc)))
+                    });
                     let str_expr = self.new_expr(
                         E::String {
                             data: path_str.into(),
@@ -264,7 +408,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                     let import_expr = self.new_expr(
                         E::Import {
                             expr: str_expr,
-                            options: Expr::EMPTY,
+                            options,
                             import_record_index: E::Import::no_record(phase),
                             namespace_ref: bun_ast::Ref::NONE,
                         },
@@ -469,6 +613,19 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                     inner_stmts.push(*stmt);
                 }
             }
+        }
+
+        functions_first.extend_from_slice(&inner_stmts);
+        let mut inner_stmts = functions_first;
+
+        for name in block_functions {
+            let binding = Binding::alloc(bump, B::Identifier { r#ref: name.ref_ }, name.loc);
+            let hoisted = S::Local {
+                kind: S::Kind::KVar,
+                decls: repl_one_decl(bump, binding),
+                ..Default::default()
+            };
+            hoisted_stmts.push(self.s(hoisted, name.loc));
         }
 
         // Wrap the last expression in return { value: expr }

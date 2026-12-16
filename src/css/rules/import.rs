@@ -134,7 +134,7 @@ impl<'bump> ImportConditions<'bump> {
 /// A [@import](https://drafts.csswg.org/css-cascade/#at-import) rule.
 pub struct ImportRule<'bump> {
     /// The url to import.
-    pub(crate) url: &'bump [u8],
+    pub url: &'bump [u8],
 
     /// The layer, `supports()` condition and media query.
     pub conditions: ImportConditions<'bump>,
@@ -165,9 +165,6 @@ impl<'bump> ImportRule<'bump> {
     }
 
     pub fn to_css(&self, dest: &mut Printer) -> Result<(), PrintErr> {
-        // #[cfg(feature = "sourcemap")]
-        // dest.add_mapping(self.loc);
-
         rule_to_css(self.url, Some(&self.conditions), dest)
     }
 }

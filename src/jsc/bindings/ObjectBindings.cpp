@@ -272,6 +272,10 @@ extern "C" EncodedJSValue JSC__JSObject__prototype(JSObject* object, JSGlobalObj
 
 extern "C" EncodedJSValue JSC__JSObject__iteratorMethod(JSObject* object, JSGlobalObject* globalObject)
 {
+#if ENABLE(AOT)
+    if (AOT::PropertyWalk::isCompiledObject(object) && AOT::PropertyWalk::isKnownNotToBeIterable(object))
+        return {};
+#endif
     JSValue method = iteratorMethod(globalObject, object);
     return method.isUndefined() ? EncodedJSValue {} : JSValue::encode(method);
 }

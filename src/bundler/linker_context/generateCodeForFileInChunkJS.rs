@@ -15,7 +15,6 @@ use crate::{Chunk, Index, LinkerContext, Part, PartRange, WrapKind};
 
 use bun_ast::StoreRef;
 use bun_ast::{B, Binding, E, Expr, G, ImportRecord, Loc, Ref, S, Stmt};
-use bun_js_parser::lexer as js_lexer;
 
 use super::convert_stmts_for_chunk::convert_stmts_for_chunk;
 use super::convert_stmts_for_chunk_for_dev_server::convert_stmts_for_chunk_for_dev_server;
@@ -400,8 +399,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                         }
                         _ => continue,
                     };
-                    if name == b"default" || name == b"__esModule" || !js_lexer::is_identifier(name)
-                    {
+                    if name == b"default" || name == b"__esModule" {
                         continue;
                     }
 
@@ -414,11 +412,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                         if parts_live.is_set(part_idx) {
                             let value_loc =
                                 prop.value.as_ref().expect("infallible: prop has value").loc;
-                            *prop = G::Property {
-                                key: prop.key,
-                                value: Some(Expr::init_identifier(export_ref, value_loc)),
-                                ..Default::default()
-                            };
+                            prop.value = Some(Expr::init_identifier(export_ref, value_loc));
                         }
                     }
                 }
@@ -527,7 +521,6 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     }
                 }
 
-                // TODO: variants of the runtime functions
                 let body_stmts = bun_ast::StoreSlice::new_mut(stmts.all_stmts.as_mut_slice());
                 // The wrapper must be a regular function, not an arrow, so that a
                 // top-level `arguments` reference in the CommonJS body binds to the
@@ -550,7 +543,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     E::Call {
                         target: Expr::init(
                             E::Identifier {
-                                ref_: c.cjs_runtime_ref,
+                                ref_: c.cjs_runtime_ref_for(source_index),
                                 ..Default::default()
                             },
                             bun_ast::Loc::EMPTY,
@@ -680,8 +673,11 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                                 for decl in local.decls.slice() {
                                     if let Some(initializer) = decl.value {
                                         // Keep in sync with `needs_wrapper_ref` in the parser.
+                                        // Code in front of a "var" can read, assign or declare it.
                                         if initializer.can_be_moved()
-                                            && matches!(decl.binding.data, B::B::BIdentifier(_))
+                                            && let B::B::BIdentifier(id) = decl.binding.data
+                                            && ((end == 0 && value.is_empty())
+                                                || !c.graph.symbol(id.r#ref).is_hoisted())
                                         {
                                             // ie `const main = class { static main() {} }` => `var main = class { static main() {} }`
                                             hoist.decls.push(G::Decl {
@@ -888,10 +884,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     let out_stmts: &mut [Stmt] = out_stmts.slice_mut();
 
     if out_stmts.is_empty() {
-        return PrintResult::Result(PrintResultSuccess {
-            code: Box::new([]),
-            source_map: None,
-        });
+        return PrintResult::Result(PrintResultSuccess::default());
     }
 
     c.print_code_for_file_in_chunk_js(

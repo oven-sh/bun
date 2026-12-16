@@ -53,13 +53,30 @@ fn ui() {
             some-still-unchecked-enabled = true
             copied-code-min-statements = 100
             debug-only-code = ["trace", "check_owner"]
+            pure-functions = ["digit_sum"]
             thread-affine-types = ["JsHandle"]
+            cell-types = ["Racy"]
             freed-while-borrowed-releases = ["Pool::release"]
+            fields-left-out-on-purpose = ["Page::scratch"]
             lock-guard-types = ["Held"]
             lock-methods = ["RawLock::lock"]
             unlock-methods = ["RawLock::unlock"]
             reentrant-lock-types = ["Shared"]
             opposite-names = ["port/(starboard)"]
+            large-data-min-savings = 1000
+            compressing-macros = ["packed"]
+            encoders = ["Wire::put"]
+            decoders = ["Wire::take"]
+
+            [[mordant.full-resets]]
+            by = ["Table::turn_over*"]
+            of = ["Table"]
+            holding = ["Seat"]
+
+            [[mordant.full-resets]]
+            by = ["SideTable::turn_over"]
+            of = ["SideTable"]
+            holding = ["Chair"]
 
             [[mordant.forbidden-reach]]
             from = "hot_path"

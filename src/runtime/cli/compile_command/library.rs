@@ -227,6 +227,7 @@ pub(crate) fn configure_library(ctx: &mut ContextData) {
         let outdir: &[u8] = if outdir.is_empty() { b"." } else { &outdir };
         ctx.bundler_options.outdir = outdir.into();
     }
+    ctx.args.entry_points = bun_bundler::entry_point_globs::expand(&ctx.args.entry_points, None);
     if ctx.args.entry_points.is_empty() {
         let found = find_default_entry_points(working_directory, &ctx.bundler_options.outdir);
         ctx.args.entry_points = found.unwrap_or_else(|error| error.exit());

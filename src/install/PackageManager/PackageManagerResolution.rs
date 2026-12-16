@@ -17,7 +17,7 @@ use super::options::LogLevel;
 
 impl PackageManager {
     pub(crate) fn format_later_version_in_cache(
-        &mut self,
+        &self,
         package_name: &[u8],
         name_hash: PackageNameHash,
         resolution: &Resolution,

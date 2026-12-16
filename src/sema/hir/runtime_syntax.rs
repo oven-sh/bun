@@ -284,8 +284,9 @@ pub fn has_runtime_member(hir: &File, member: MemberId) -> bool {
     let is_declaration_only = node.flags.intersects(Flags::AMBIENT | Flags::ABSTRACT);
     match node.kind {
         MemberKind::Property => {
-            let is_public_field =
-                !node.flags.contains(Flags::ACCESSOR) && !matches!(node.key, PropKey::Private(_));
+            let is_field = !node.flags.contains(Flags::ACCESSOR)
+                || (hir.legacy_decorators && !node.flags.contains(Flags::AMBIENT));
+            let is_public_field = is_field && !matches!(node.key, PropKey::Private(_));
             !is_declaration_only || (is_public_field && has_decorator(hir, node.modifiers))
         }
         MemberKind::StaticBlock => !is_declaration_only,
@@ -358,6 +359,10 @@ pub fn is_marked_as_commonjs(mark: &[u8]) -> bool {
         rest = word.get(passed..).unwrap_or_default();
     }
     false
+}
+
+pub fn may_name_lexical_binding(name: Atom) -> bool {
+    name != known::let_
 }
 
 pub fn is_moved_to_file_start(hir: &File, statement: StmtId) -> bool {

@@ -1,0 +1,2 @@
+[bun_ast]
+"bound_checked_only_in_debug:src/ast/nodes.rs" = 2

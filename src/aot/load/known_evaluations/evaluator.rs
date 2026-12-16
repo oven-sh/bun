@@ -15,7 +15,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::strings;
 use super::values::{EnvironmentId, Global, Matcher, Object, ObjectId, ObjectKind, Value};
-use super::{CodeBeside, EvaluatingCall};
+use super::{CodeBeside, EvaluatingCall, FoundText};
 
 const ALLOWANCE: u32 = 1 << 18;
 pub(super) const TEXT_PER_SOURCE: usize = 8;
@@ -65,12 +65,14 @@ pub(super) struct Evaluator<'a, 's> {
     beside: &'a CodeBeside<'a>,
     first_call: CallId,
     files: FxHashMap<Rc<[u8]>, Option<Rc<[u8]>>>,
+    /// What `require.resolve()` is given whole.
+    whole_paths: FxHashSet<Rc<[u8]>>,
     appended: u32,
     evals: FxHashSet<CallId>,
     calls_of_function: FxHashSet<CallId>,
     indirect_evals: FxHashSet<CallId>,
-    texts: Vec<(CallId, Vec<Rc<[u8]>>)>,
-    noted: FxHashSet<(CallId, Vec<Rc<[u8]>>)>,
+    texts: Vec<FoundText>,
+    noted: FxHashSet<FoundText>,
     text_allowance: usize,
     environments: Vec<Environment>,
     current: EnvironmentId,
@@ -114,6 +116,7 @@ impl<'a, 's> Evaluator<'a, 's> {
             beside,
             first_call,
             files: FxHashMap::default(),
+            whole_paths: FxHashSet::default(),
             appended,
             evals: calls_of(EvaluatingKind::DirectEval),
             calls_of_function: calls_of(EvaluatingKind::Function),
@@ -242,10 +245,12 @@ impl<'a, 's> Evaluator<'a, 's> {
         self.unknown_imports.into_inner()
     }
 
-    pub(super) fn find_texts(
-        &mut self,
-        calls: &[EvaluatingCall],
-    ) -> (Vec<(CallId, Vec<Rc<[u8]>>)>, usize) {
+    pub(super) fn list_files_read(&self) -> Vec<Rc<[u8]>> {
+        let read = self.files.iter().filter(|(_, contents)| contents.is_some());
+        read.map(|(path, _)| Rc::clone(path)).collect()
+    }
+
+    pub(super) fn find_texts(&mut self, calls: &[EvaluatingCall]) -> (Vec<FoundText>, usize) {
         self.declare_module_names();
         self.declare_imported_constants();
         self.hoist(self.hir.body);
@@ -818,6 +823,10 @@ impl<'a, 's> Evaluator<'a, 's> {
                 [Value::String(specifier)] if is_relative(specifier) => {
                     self.join_path(&parent_directory(self.beside.path).into(), specifier)
                 }
+                [Value::String(path)] if path.starts_with(b"/") => {
+                    self.whole_paths.insert(Rc::clone(path));
+                    Value::Path(Rc::clone(path))
+                }
                 _ => Value::Unknown,
             },
             Value::Global(Global::ReadFileSync) => self.read_file(args),
@@ -876,7 +885,10 @@ impl<'a, 's> Evaluator<'a, 's> {
         let contents = match self.files.get(path) {
             Some(contents) => contents.clone(),
             None => {
-                let contents = (self.beside.read_file)(path);
+                let contents = match self.whole_paths.contains(path) {
+                    true => (self.beside.read_file_at_whole_path)(path),
+                    false => (self.beside.read_file)(path),
+                };
                 let contents = contents.filter(|it| std::str::from_utf8(it).is_ok());
                 let contents: Option<Rc<[u8]>> = contents.map(Rc::from);
                 let length = contents.as_ref().map_or(0, |it| it.len());
@@ -1589,7 +1601,9 @@ impl<'a, 's> Evaluator<'a, 's> {
             Value::Global(Global::ImportMeta) => match key {
                 b"url" | b"filename" | b"path" => Value::Path(self.beside.path.into()),
                 b"dirname" | b"dir" => Value::Path(parent_directory(self.beside.path).into()),
-                _ => Value::Unknown,
+                _ => Global::ImportMeta
+                    .property(key)
+                    .map_or(Value::Unknown, Value::Global),
             },
             Value::Global(global) => {
                 let added = self.properties_of_globals.get(&(*global, key.into()));

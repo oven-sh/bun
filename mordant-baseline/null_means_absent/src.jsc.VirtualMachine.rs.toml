@@ -1,0 +1,2 @@
+[bun_jsc]
+"null_means_absent:src/jsc/VirtualMachine.rs" = 3

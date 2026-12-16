@@ -4,9 +4,10 @@
 use core::mem::MaybeUninit;
 
 use bun_core::ZStr;
-use rustix::fs::{AtFlags, FileType, ResolveFlags, Statx, StatxFlags};
 
-use crate::{Fd, File, O, linux_syscall};
+use crate::linux_syscall::{self, ResolveFlags};
+use crate::posix_impl::linux_statx::{STATX_SIZE, STATX_TYPE, statx};
+use crate::{Fd, File, O, StatFS};
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct Mount(u64, u32, u32);
@@ -20,14 +21,14 @@ pub fn find_in_cache(path: &ZStr) -> Option<File> {
 
 /// Does not ask the file system either.
 pub fn mount_and_size_if_regular(fd: Fd) -> Option<(Mount, u64)> {
-    // rustix leaves this bit out.
+    const AT_STATX_DONT_SYNC: i32 = 0x4000;
     const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
     if linux_syscall::is_android_kernel() {
         return None;
     }
-    let flags = (AtFlags::EMPTY_PATH | AtFlags::STATX_DONT_SYNC).bits();
-    let mask = (StatxFlags::TYPE | StatxFlags::SIZE).bits() | STATX_MNT_ID_UNIQUE;
-    let mut status = MaybeUninit::<Statx>::zeroed();
+    let flags = libc::AT_EMPTY_PATH | AT_STATX_DONT_SYNC;
+    let mask = STATX_TYPE | STATX_SIZE | STATX_MNT_ID_UNIQUE;
+    let mut status = MaybeUninit::<statx>::zeroed();
     // SAFETY: a C string, and the kernel's struct, which only has integers.
     let status = unsafe {
         if libc::syscall(
@@ -48,8 +49,7 @@ pub fn mount_and_size_if_regular(fd: Fd) -> Option<(Mount, u64)> {
         status.stx_dev_major,
         status.stx_dev_minor,
     );
-    (FileType::from_raw_mode(status.stx_mode.into()) == FileType::RegularFile)
-        .then_some((mount, status.stx_size))
+    (u32::from(status.stx_mode) & libc::S_IFMT == libc::S_IFREG).then_some((mount, status.stx_size))
 }
 
 /// This one asks. The answer holds for the whole [`Mount`].
@@ -61,8 +61,10 @@ pub fn is_on_local_file_system(fd: Fd) -> bool {
     const TMPFS: u32 = 0x0102_1994;
     const XFS: u32 = 0x5846_5342;
     const ZFS: u32 = 0x2fc1_2fc1;
-    rustix::fs::fstatfs(fd.as_borrowed_fd())
-        .is_ok_and(|it| [BTRFS, EXT, F2FS, OVERLAY, TMPFS, XFS, ZFS].contains(&(it.f_type as u32)))
+    let mut status: StatFS = bun_core::ffi::zeroed();
+    // SAFETY: on 64-bit Linux, libc's struct is the kernel's.
+    let result = unsafe { libc::syscall(libc::SYS_fstatfs, fd.native(), &raw mut status) };
+    result == 0 && [BTRFS, EXT, F2FS, OVERLAY, TMPFS, XFS, ZFS].contains(&(status.f_type as u32))
 }
 
 /// The same file, whatever has its name by now. Fails instead of waiting for the holder of a lease.

@@ -87,8 +87,8 @@ pub struct Define {
     pub drop_debugger: bool,
     /// Only a build has any, so `user_hash` leaves them out.
     pub drop_labels: Box<[Box<[u8]>]>,
-    /// What `--loader` maps to data or code. See `Loader::is_ignored_by_re_export_of`.
-    pub parsed_extensions: Vec<Box<[u8]>>,
+    /// What `--loader` maps extensions to, for `add_re_export_import_record`.
+    pub loaders: Vec<(Box<[u8]>, bun_ast::Loader)>,
     /// `hash_user_inputs` of this table's inputs, for the runtime transpiler cache key.
     pub user_hash: Option<u64>,
 }

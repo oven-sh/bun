@@ -11,11 +11,26 @@ use crate::source_map::css_source_map_chunk;
 use crate::thread_pool::Worker;
 use crate::{Chunk, CompileResult, LinkerContext};
 
+/// There is one for each rule of each chunk, all at the same time.
 pub(crate) struct PrintedRule {
     /// In the top-level rules of the file.
-    pub(crate) index: usize,
-    pub(crate) text: Range<usize>,
-    pub(crate) hash: u64,
+    pub(crate) index: u32,
+    text: Range<u32>,
+    pub(crate) hash: u32,
+}
+
+impl PrintedRule {
+    pub(crate) fn new(index: usize, text: Range<usize>) -> Option<Self> {
+        Some(PrintedRule {
+            index: index.try_into().ok()?,
+            text: text.start.try_into().ok()?..text.end.try_into().ok()?,
+            hash: 0,
+        })
+    }
+
+    pub(crate) fn text(&self) -> Range<usize> {
+        self.text.start as usize..self.text.end as usize
+    }
 }
 
 pub struct PrintedCss {
@@ -32,7 +47,7 @@ pub(crate) struct RemovableRules {
 
 /// Leaves only the rules that a later one repeats in each `RemovableRules`.
 fn find_duplicates(order: &[CssImportOrder], results: &mut [CompileResult]) {
-    let mut unconditional: HashMap<u64, &[u8]> = HashMap::default();
+    let mut unconditional: HashMap<u32, &[u8]> = HashMap::default();
     for (entry, result) in order.iter().zip(results).rev() {
         let CompileResult::Css {
             result:
@@ -53,7 +68,7 @@ fn find_duplicates(order: &[CssImportOrder], results: &mut [CompileResult]) {
         };
         later.reserve(removable.rules.len());
         for rule in core::mem::take(&mut removable.rules).into_iter().rev() {
-            if let Some(text) = code.get(rule.text.clone())
+            if let Some(text) = code.get(rule.text())
                 && later.insert(rule.hash, text) == Some(text)
             {
                 removable.rules.push(rule);
@@ -70,7 +85,7 @@ impl RemovableRules {
         }
         let mut bytes = core::mem::take(code).into_vec();
         let (mut len, mut start) = (0, 0);
-        let texts = self.rules.iter().map(|rule| rule.text.clone());
+        let texts = self.rules.iter().map(PrintedRule::text);
         for text in texts.chain(Some(bytes.len()..bytes.len())) {
             bytes.copy_within(start..text.start, len);
             len += text.start - start;
@@ -83,13 +98,13 @@ impl RemovableRules {
         self.mappings.retain_mut(|mapping| {
             let offset = mapping.generated_offset;
             while let [rule, rest @ ..] = rules
-                && rule.text.end <= offset
+                && rule.text().end <= offset
             {
                 removed += rule.text.len();
                 rules = rest;
             }
             mapping.generated_offset -= removed;
-            rules.first().is_none_or(|rule| offset < rule.text.start)
+            rules.first().is_none_or(|rule| offset < rule.text().start)
         });
     }
 }

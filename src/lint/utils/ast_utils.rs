@@ -689,6 +689,16 @@ pub fn is_literal(e: Expr<'_>) -> bool {
     )
 }
 
+/// `1.5m`, behind any number of `-`.
+pub fn is_decimal_literal(mut e: Expr<'_>) -> bool {
+    while e.unary_op() == Some(UnOp::Minus)
+        && let Some(operand) = e.operand()
+    {
+        e = operand;
+    }
+    e.tag() == ExprTag::Decimal
+}
+
 /// `node.type === "MemberExpression"`: an `ExprKind::Dot` or an `ExprKind::Index`, but not the `a.b` in `<a.b />`,
 /// which is a `JSXMemberExpression`, or in the type `typeof a.b`, which is a `TSQualifiedName`.
 pub fn is_member_expression(e: Expr<'_>) -> bool {

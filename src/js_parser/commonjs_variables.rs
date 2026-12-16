@@ -1,7 +1,8 @@
 //! What `exports` and `module` refer to in a file.
 
+use bun_ast::b::B as BData;
 use bun_ast::symbol::Kind;
-use bun_ast::{Expr, ExprData, OpCode, Range, Ref};
+use bun_ast::{Expr, ExprData, OpCode, Range, Ref, Stmt, StmtData};
 use bun_core::strings;
 
 use crate::p::P;
@@ -22,10 +23,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && (strings::contains(self.source.contents(), b"exports")
                 || strings::contains(self.source.contents(), b"module"));
 
-        // After "var exports = {}" or "var module = {}", "exports" is not "module.exports"
-        if self.is_redeclared(b"exports", self.exports_ref)
-            || self.is_redeclared(b"module", self.module_ref)
-        {
+        // After "var exports = {}", "exports" is not "module.exports". See `is_module_hidden` for "module".
+        if self.is_redeclared(b"exports", self.exports_ref) {
             self.deoptimize_common_js_named_exports();
         }
     }
@@ -34,6 +33,32 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn is_redeclared(&self, name: &[u8], ref_: Ref) -> bool {
         let member = self.module_scope().members.get(name);
         member.is_some_and(|member| member.ref_.eql(ref_) && !member.loc.is_empty())
+    }
+
+    /// "var module" keeps the value of the CommonJS wrapper's parameter, and "var module = {}" hides it.
+    /// `stmts` are those of the file, before the visit pass.
+    pub(crate) fn scan_for_hidden_module(&mut self, stmts: &[Stmt]) {
+        if !self.is_redeclared(b"module", self.module_ref) {
+            return;
+        }
+        let mut keeps_value = false;
+        let mut may_hide = self
+            .symbols
+            .iter()
+            .any(|symbol| symbol.link.get().eql(self.module_ref));
+        for stmt in stmts {
+            let StmtData::SLocal(local) = stmt.data else {
+                continue;
+            };
+            for decl in local.decls.iter() {
+                match decl.binding.data {
+                    BData::BIdentifier(id) if !id.r#ref.eql(self.module_ref) => {}
+                    BData::BIdentifier(_) if decl.value.is_none() => keeps_value = true,
+                    _ => may_hide = true,
+                }
+            }
+        }
+        self.is_module_hidden = may_hide || !keeps_value;
     }
 
     /// Removing a dead clause must not turn a CommonJS file into an ES module.

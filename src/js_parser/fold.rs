@@ -344,6 +344,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             p.ignore_usage(p.module_ref);
                             return Some(p.value_for_require(name_loc));
                         } else if !p.commonjs_named_exports_deoptimized && name == b"exports" {
+                            if p.is_module_hidden {
+                                p.deoptimize_common_js_named_exports();
+                                return None;
+                            }
+
                             if used_as.is_assigned() {
                                 p.commonjs_module_exports_assigned_deoptimized = true;
                             }
@@ -452,7 +457,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         } else if p.options.bundle
                             && matches!(name, b"id" | b"filename" | b"path")
                             && !used_as.is_assigned()
-                            && !p.is_redeclared(b"module", p.module_ref)
+                            && !p.is_module_hidden
                         {
                             // inline module.id, module.filename and module.path
                             p.ignore_usage(p.module_ref);

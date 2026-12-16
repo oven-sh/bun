@@ -1104,6 +1104,7 @@ impl<'a, 'log> Parser<'a, 'log> {
 
         let mut visit_tracer = bun_core::perf::trace("JSParser::visit");
         p.prepare_for_visit_pass();
+        p.scan_for_hidden_module(stmts);
         for directive in directives {
             p.check_for_legacy_octal_escape(directive.loc);
         }

@@ -6671,7 +6671,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// Says that the use of `ref_` that was just recorded is in a type annotation.
     pub(crate) fn note_metadata_use(&mut self, ref_: Ref) {
-        if self.is_import_item.contains(ref_) {
+        // Other output imports by name: the namespace object of a barrel file takes quadratic time to make.
+        if self.options.bundle && self.is_import_item.contains(ref_) {
             let count = self.metadata_use_counts.get(&ref_).map_or(1, |it| it + 1);
             self.metadata_use_counts.insert(ref_, count);
         }

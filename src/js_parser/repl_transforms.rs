@@ -99,8 +99,8 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     }
 
     /// `{ const value = test; { let f; switch (value) { case 0: function f() {} } } }`. The `let` keeps `f` from becoming a
-    /// variable of the function that the line runs in.
-    pub(crate) fn keep_functions_in_switch_of_repl(
+    /// variable of the function around it.
+    pub(crate) fn keep_functions_in_switch(
         &mut self,
         switch: &mut S::Switch,
         stmts: &'a [Stmt],
@@ -109,7 +109,12 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     ) -> Stmt {
         let arena = self.arena;
         let test_loc = switch.test.loc;
-        let value = self.new_symbol(js_ast::symbol::Kind::Other, b"__switchValue");
+        let value = if self.will_use_renamer() {
+            self.generate_temp_ref(Some(b"switchValue"))
+        } else {
+            self.new_symbol(js_ast::symbol::Kind::Other, b"__switchValue")
+        };
+        self.record_usage(value);
         let read = self.new_expr(
             E::Identifier {
                 ref_: value,

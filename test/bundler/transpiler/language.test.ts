@@ -51,6 +51,24 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       export = f;`,
     output: "1 1",
   },
+  "a function in a switch of a file with `export =`": {
+    file: "entry.cts",
+    code: `
+      function f() { return 1; }
+      function inCase(x) { switch (x) { case 0: function f() { return 2; } } return f(); }
+      function fromCase(x) { switch (x) { case 0: function f() { return 3; } case 1: return f(); } }
+      function inValue() { switch (f()) { case 1: return f(); case 2: function f() { return 4; } } }
+      function nested(x) {
+        label: switch (x) {
+          case 1: switch (f()) { case 5: function f() { return 5; } case 1: break label; }
+          default: return "wrong";
+        }
+        return f();
+      }
+      console.log(inCase(0), inCase(1), fromCase(0), fromCase(1), inValue(), nested(1));
+      export = f;`,
+    output: "1 1 3 3 4 1",
+  },
   "a function in a block of a file with `import x = require()`": {
     file: "entry.cts",
     code: `

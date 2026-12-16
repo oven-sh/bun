@@ -472,7 +472,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// statement it is visiting.
     pub(crate) react_compiler_outlined_from_nested: Vec<Stmt>,
     pub(crate) block_functions_of_repl: Vec<LocRef>,
-    pub(crate) functions_in_switch_of_repl: Vec<LocRef>,
+    pub(crate) functions_kept_in_switch: Vec<LocRef>,
 
     /// only applicable when `.options.features.server_components` is
     /// configured to wrap exports. populated before visit pass starts.
@@ -9381,7 +9381,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             react_compiler_may_replace_body: false,
             react_compiler_outlined_from_nested: Vec::new(),
             block_functions_of_repl: Vec::new(),
-            functions_in_switch_of_repl: Vec::new(),
+            functions_kept_in_switch: Vec::new(),
             server_components_wrap_ref: Ref::NONE,
             jest: Jest::default(),
             imported_mock_apis: Default::default(),

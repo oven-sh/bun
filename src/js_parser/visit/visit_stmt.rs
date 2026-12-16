@@ -2062,7 +2062,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn s_switch(p: &mut Self, stmts: &mut StmtList<'a>, stmt: &mut Stmt, data: &mut S::Switch) {
         p.visit_expr(&mut data.test);
         let first_stmt = stmts.len();
-        let functions_around = core::mem::take(&mut p.functions_in_switch_of_repl);
+        let functions_around = core::mem::take(&mut p.functions_kept_in_switch);
         let mut lowered_using = false;
         {
             p.push_scope_for_visit_pass(js_ast::scope::Kind::Block, data.body_loc);
@@ -2104,11 +2104,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if !lowered_using {
             stmts.push(*stmt);
         }
-        let functions = core::mem::replace(&mut p.functions_in_switch_of_repl, functions_around);
+        let functions = core::mem::replace(&mut p.functions_kept_in_switch, functions_around);
         if !functions.is_empty() {
             let inner = p.arena.alloc_slice_copy(&stmts[first_stmt..]);
             stmts.truncate(first_stmt);
-            stmts.push(p.keep_functions_in_switch_of_repl(data, inner, &functions, stmt.loc));
+            stmts.push(p.keep_functions_in_switch(data, inner, &functions, stmt.loc));
         }
     }
 

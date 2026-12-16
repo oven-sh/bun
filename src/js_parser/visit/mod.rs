@@ -1567,10 +1567,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     visited.truncate(start);
                 }
                 if let Some(name) = function_in_switch
-                    && p.is_in_block_of_repl()
+                    && (p.is_in_block_of_repl()
+                        || (p.has_typescript_commonjs_syntax && !p.is_strict_mode()))
                 {
-                    p.functions_in_switch_of_repl.push(name);
-                    if p.is_variable_of_repl(name.ref_) {
+                    p.functions_kept_in_switch.push(name);
+                    if p.is_in_block_of_repl() && p.is_variable_of_repl(name.ref_) {
                         let stored = p.store_block_function_of_repl(name);
                         visited.push(stored);
                     }

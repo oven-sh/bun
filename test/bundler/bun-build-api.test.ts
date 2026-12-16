@@ -2648,6 +2648,37 @@ test.skipIf(!isDebug && !isASAN)(
   120_000,
 );
 
+// The path is too long for Windows.
+test.skipIf(isWindows)(
+  "Bun.build with preserveSymlinks does not leak a path for each import",
+  async () => {
+    const folder = Array(MAX_PATH_BYTES / 256 - 1)
+      .fill(Buffer.alloc(250, "a"))
+      .join("/");
+    const imports = 1000;
+    using dir = tempDir("preserve-symlinks-leak", {
+      [folder]: {},
+      "lib/tsconfig.json": `{ "compilerOptions": { "paths": { "@/*": ["./*"] } } }`,
+      "lib/a.js": "",
+      "lib/index.js": Array(imports).fill(`import "@/a.js";`).join(""),
+    });
+    const link = join(String(dir), folder, "link");
+    symlinkSync(join(String(dir), "lib"), link);
+    const buildsToLeak80MiB = Math.ceil((80 * 1024 * 1024) / (imports * link.length));
+    const code = `
+    async function build(count) {
+      while (count--) await Bun.build({ entrypoints: [${JSON.stringify(join(link, "index.js"))}], preserveSymlinks: true });
+      Bun.gc(true);
+      return process.memoryUsage.rss();
+    }
+    const before = await build(5);
+    console.log(JSON.stringify({ deltaMiB: ((await build(${buildsToLeak80MiB})) - before) / 1024 / 1024 }));
+  `;
+    await expectRssDeltaBelow(["-e", code], { release: 40, debug: 50 });
+  },
+  120_000,
+);
+
 test("Bun.build does not leak its options when define is invalid", async () => {
   const code = `
     const banner = Buffer.alloc(8 * 1024 * 1024, "/").toString();

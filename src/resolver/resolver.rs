@@ -807,15 +807,15 @@ impl<'a> Resolver<'a> {
 
     /// A relative import from `dir` finds the same file through the link, and the two have to be one module.
     #[optimize(size)]
-    fn keep_behind_preserved_link(&self, dir: DirInfoRef, found: &mut MatchResult) {
+    fn keep_behind_preserved_link(&mut self, dir: DirInfoRef, found: &mut MatchResult) {
         if !self.opts.preserve_symlinks_in_results {
             return;
         }
         for path in found.path_pair.iter_mut() {
             if let Some(linked) = path_through_link(dir, path.text)
-                && let Ok(text) = Fs::FilenameStore::instance().append_slice(&linked)
+                && let Some(file) = self.load_as_file(&linked, self.extension_order)
             {
-                *path = Fs::Path::init(text);
+                *path = Fs::Path::init(file.path);
             }
         }
     }

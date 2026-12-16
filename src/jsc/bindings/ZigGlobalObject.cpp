@@ -1387,6 +1387,8 @@ JSC::EncodedJSValue Bun::loadESModuleSync(Zig::GlobalObject* globalObject, JSVal
         RETURN_IF_EXCEPTION(scope, {});
         if (module->status() < JSC::CyclicModuleRecord::Status::Evaluating)
             return throwVMTypeError(globalObject, scope, makeString("Module \""_s, keyString, "\" was reset while require() was loading it"_s));
+        if (module->status() == JSC::CyclicModuleRecord::Status::EvaluatingAsync && !JSC::isCyclicAcrossThreads(vm, module->cycleRoot()))
+            return JSValue::encode(throwException(globalObject, scope, Bun::createAsyncModuleRequiredError(globalObject, keyString)));
     }
     if (auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(record)) {
         if (JSValue err = cyclic->evaluationError()) {

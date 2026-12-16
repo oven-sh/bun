@@ -647,15 +647,24 @@ In a compiled program, a thread's `require()` of a file whose cycle is still loa
 
 ### Module mocks under `bun test --aot`
 
-If any file of the run can mock a module, pass `--useJSThreads`. Without it, `new Thread()` can throw a `TypeError` that asks for the flag. Using `vi` or `jest` as a value, as in `globalThis.jest = jest`, counts as mocking. Mock functions, `spyOn()` and `resetModules()` don't.
+If a run uses both threads and module mocks, pass `--useJSThreads` and `--isolate`:
 
 ```bash terminal icon="terminal"
-bun test --aot --useJSThreads
+bun test --aot --useJSThreads --isolate
 ```
 
-With that flag, compiled files [don't run again](/compiler/debugging#module-mocks) when a mock that they import starts or ends. Their imports follow the mock, but they keep the values that their top-level code computed, also in later test files. Bun lists those files at the end of the run.
+Within a test file, call `vi.resetModules()` when you change a mock whose importers have already loaded, and then import them again. You can instead run the tests that use `Thread` with a separate command, or drop `--aot`.
 
-To run them again, use `--isolate` between test files and `vi.resetModules()` within one, or run the tests that use `Thread` with a separate command.
+Without `--useJSThreads`, `new Thread()` can throw a `TypeError` if any file of the run can mock a module. Using `vi` or `jest` as a value, as in `globalThis.jest = jest`, counts as mocking. Mock functions, `spyOn()` and `resetModules()` don't.
+
+With `--useJSThreads`, compiled files [don't run again](/compiler/debugging#module-mocks) when a mock starts or ends. Without `--isolate`, that carries over to later test files, and the run can still pass:
+
+- An ES module's imports follow the mock, but it keeps the values that its top-level code computed.
+- A CommonJS file keeps what `require()` gave it. It can go on using a mock that has ended, or use the real module while that is mocked.
+- A module that threw under a mock stays failed.
+- A shared helper that calls `vi.mock()` runs only for the first test file, so later files don't get its hooks, such as `beforeEach()`.
+
+The first three also happen within one test file unless you reset the modules. Bun lists affected files at the end of the run, but leaves out the importers of a mock that has no file behind it.
 
 Don't change a mock or reset the modules while another thread is loading a module that imports the mocked one. That module can read `undefined` from the mock, or its load can fail.
 

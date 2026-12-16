@@ -811,7 +811,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let name = self.symbols[bind.r#ref.inner_index() as usize].original_name;
                 self.validate_declared_symbol_name(binding.loc, name);
                 if let Some(dup) = duplicate_arg_check {
-                    if dup.get_or_put_contains(name) {
+                    if dup.get_or_put_contains(name) && !self.options.module_graph_scan {
                         self.log().add_range_error_fmt(
                             Some(self.source),
                             js_lexer::range_of_identifier(self.source, binding.loc),

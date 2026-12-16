@@ -2557,8 +2557,17 @@ pub mod formatter {
             }
         }
 
-        /// [`Self::write_json_string_utf16`] for a value, whose length is counted: a wide character counts one more.
-        pub(crate) fn write_string_value_utf16(&mut self, units: &[u16]) {
+        /// Writes a string value with quotes. The caller has counted its length, where a wide character counts one more.
+        pub(crate) fn write_string_value(&mut self, str: &BunString) {
+            if !str.is_utf16() {
+                return JSPrinter::write_json_string(
+                    str.latin1(),
+                    self.ctx,
+                    JSPrinter::Encoding::Latin1,
+                )
+                .expect("unreachable");
+            }
+            let units = str.utf16();
             // Above the limit the line breaks with or without this count.
             if *self.estimated_line_length <= MAX_ESTIMATED_LINE_LENGTH {
                 self.add_for_new_line(strings::visible::width::wide_units_utf16(units));
@@ -3397,16 +3406,7 @@ pub mod formatter {
                     writer.write_all(pfmt!("<r><green>", true).as_bytes());
                 }
 
-                if str.is_utf16() {
-                    writer.write_string_value_utf16(str.utf16());
-                } else {
-                    JSPrinter::write_json_string(
-                        str.latin1(),
-                        writer.ctx,
-                        JSPrinter::Encoding::Latin1,
-                    )
-                    .expect("unreachable");
-                }
+                writer.write_string_value(&str);
 
                 if C {
                     writer.write_all(pfmt!("<r>", true).as_bytes());
@@ -3423,16 +3423,7 @@ pub mod formatter {
                 }
                 writer.print(format_args!("[String: "));
 
-                if str.is_utf16() {
-                    writer.write_string_value_utf16(str.utf16());
-                } else {
-                    JSPrinter::write_json_string(
-                        str.latin1(),
-                        writer.ctx,
-                        JSPrinter::Encoding::Latin1,
-                    )
-                    .expect("unreachable");
-                }
+                writer.write_string_value(&str);
 
                 writer.print(format_args!("]"));
                 if C {

@@ -1757,10 +1757,11 @@ pub fn parameters_if_essence<'a>(mime_type: &'a [u8], essence: &[u8]) -> Option<
             .is_some_and(|(type_, subtype)| is_token(type_) && is_token(subtype))
     );
     let mime_type = strings::trim_left(mime_type, HTTP_WHITESPACE);
-    if !strings::starts_with_case_insensitive_ascii(mime_type, essence) {
+    let (start, rest) = mime_type.split_at_checked(essence.len())?;
+    if !start.eq_ignore_ascii_case(essence) {
         return None;
     }
-    let rest = strings::trim_left(&mime_type[essence.len()..], HTTP_WHITESPACE);
+    let rest = strings::trim_left(rest, HTTP_WHITESPACE);
     matches!(rest.first(), None | Some(b';')).then_some(rest)
 }
 

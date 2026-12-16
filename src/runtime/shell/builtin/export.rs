@@ -8,8 +8,7 @@ use bun_shell_parser::is_valid_var_name;
 pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &[Arg]) -> Yield {
     let mut operands = args;
     if let Some((first, rest)) = args.split_first()
-        && first.len() > 1
-        && first[0] == b'-'
+        && matches!(first[..], [b'-', _, ..])
     {
         // `-p` without names prints what is exported, as no argument does.
         if !matches!(&first[..], b"--" | b"-p") {

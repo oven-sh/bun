@@ -481,10 +481,10 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode acorn/dist/acorn.mjs": {
-          "js": "15fad72b13f9baa3550837a6d705e468d4d7012c309cf5d8872646749d1710a0",
+          "js": "b2f4f79f111709ad69273585341b56aea68c254c3f125b96273ba225446e363e",
           "jsc": {
-            "bytes": 236672,
-            "sha256": "042b55b03d987892544d1afde87a1e3a71a5384ff7a803f56a4225758f62bc1d",
+            "bytes": 236216,
+            "sha256": "15f4d344ba002649c283de90f13da9ae29af963795e46002fe59db1f54c35c7f",
           },
         },
         "bun build --bytecode all.js": {
@@ -509,24 +509,24 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode happy-dom/lib/index.js": {
-          "js": "66c1ab903e313eb570359000ce0f25e9b55f5dc1a82d7ecb86d1cc9e50b1a11f",
+          "js": "56218203fced687dad223ccc6ff0e0fcb61443f67d275192112bc2e8b8a815aa",
           "jsc": {
-            "bytes": 2208624,
-            "sha256": "7953a057fda64bb59fe329bffbff696bce79d866fd24e0c8af2c0dfdbc1bc275",
+            "bytes": 2208104,
+            "sha256": "e5a6d5e7011bf66c1d416a42038291df5950d133a55a4d7119bc66489b11eb4f",
           },
         },
         "bun build --bytecode immutable/dist/immutable.es.js": {
-          "js": "d74847c90910dcab1f13df7fba021b6b4db9afaab6609f174cb2383297bebc56",
+          "js": "c569e7268d977222d0ed9c379749dc1fd86a058c738def01b0c8d2517aced510",
           "jsc": {
-            "bytes": 239072,
-            "sha256": "56879d94f42baa651ef1ae6ab0f2d85d9a60df37e175f440bb10115ba497f29b",
+            "bytes": 238600,
+            "sha256": "3a81af7ff84169c4c154bf51f53b253556859e2ae3035f459a9d8b3a47bc9a1d",
           },
         },
         "bun build --bytecode libraries.js": {
-          "js": "f3ea19d1a2a338ee3e35e59da1d724f1b53e17c27be88cf86f36fd9714aae29c",
+          "js": "538f1fe3dc96c8f6c567e1c456472862755663b8b0e31788fc38c0599fc118a2",
           "jsc": {
-            "bytes": 21339328,
-            "sha256": "af97a9f747aa3f0e6addf42684570ff5e527568c4ceae7c75d0c45b59819c4cc",
+            "bytes": 21338856,
+            "sha256": "ada2bff202e7c2940567243655536dba9c110721a11c510eb47616f2847ebb6c",
           },
         },
         "bun build --bytecode lodash/lodash.js": {

@@ -2377,12 +2377,14 @@ impl<'a> LinkerContext<'_, 'a> {
         }
 
         // Different CSS files can minify to the same text, and each chunk needs a path of its own.
+        // `bun build --app` writes equal ones once.
         let mut chunks_with_hash: HashMap<u64, u32> = HashMap::default();
         for &own in &own {
             *chunks_with_hash.entry(own).or_default() += 1;
         }
         for (chunk, own) in chunks.iter().zip(&mut own) {
-            if matches!(chunk.content, crate::chunk::Content::Css(_))
+            if self.framework.is_none()
+                && matches!(chunk.content, crate::chunk::Content::Css(_))
                 && chunks_with_hash.get(own) > Some(&1)
             {
                 let entry_point = self.get_source(chunk.entry_point.source_index());

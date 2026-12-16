@@ -957,7 +957,7 @@ pub mod pattern {
                     }
                     Value::Dynamic(dynamic) => {
                         // `[x]` takes one segment that is not empty, as `([^/]+?)` does in Next.js.
-                        if path_.is_empty() || path_[0] == b'/' {
+                        if matches!(path_.first(), None | Some(b'/')) {
                             params.clear();
                             return false;
                         }

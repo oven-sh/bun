@@ -2909,12 +2909,12 @@ fn write_file_with_empty_source_to_destination(
     match &destination_store.data {
         store::Data::File(file) => {
             // Writing zero bytes to a caller-supplied fd is a no-op; don't truncate it.
-            if matches!(file.pathlike, PathOrFileDescriptor::Fd(_)) {
+            let PathOrFileDescriptor::Path(path) = &file.pathlike else {
                 return Ok(JSPromise::resolved_promise_value(
                     cx.global(),
                     JSValue::js_number(0.0),
                 ));
-            }
+            };
             // TODO: make this async
             let mut node_fs = node::fs::NodeFS::default();
             let mut result = node_fs.truncate(
@@ -2943,11 +2943,10 @@ fn write_file_with_empty_source_to_destination(
                                 if options.mkdirp_if_not_exists == Some(false) {
                                     break 'err;
                                 }
-                                let dirpath: &[u8] =
-                                    match bun_paths::dirname(file.pathlike.path().slice()) {
-                                        Some(d) => d,
-                                        None => break 'err,
-                                    };
+                                let dirpath: &[u8] = match bun_paths::dirname(path.slice()) {
+                                    Some(d) => d,
+                                    None => break 'err,
+                                };
                                 let mkdir_result =
                                     node_fs.mkdir_recursive(&node::fs::args::Mkdir {
                                         path: PathLike::borrowed(dirpath),
@@ -2960,12 +2959,11 @@ fn write_file_with_empty_source_to_destination(
                                     break 'err;
                                 }
 
-                                // SAFETY: we check if `file.pathlike` is an fd above, returning if it is.
                                 let mut buf = bun_paths::Path::new();
                                 let mode: bun_sys::Mode =
                                     options.mode.unwrap_or(node::fs::DEFAULT_PERMISSION);
                                 match bun_sys::File::open(
-                                    file.pathlike.path().slice_z(&mut buf),
+                                    path.slice_z(&mut buf),
                                     bun_sys::O::CREAT | bun_sys::O::TRUNC,
                                     mode,
                                 ) {

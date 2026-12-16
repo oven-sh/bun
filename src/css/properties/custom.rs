@@ -280,7 +280,9 @@ impl<'bump> TokenList<'bump> {
 
         // What is left is a blank that can be the descendant combinator of a selector.
         let starts_compound = |items: &[Item]| match items.first() {
-            Some(Item::Token(Token::Delim(_))) => matches!(delim(&items[0]), Some('.' | '*' | '&')),
+            Some(item @ Item::Token(Token::Delim(_))) => {
+                matches!(delim(item), Some('.' | '*' | '&'))
+            }
             Some(Item::Token(token)) => matches!(
                 token,
                 Token::Ident(_) | Token::UnrestrictedHash(_) | Token::OpenSquare | Token::Colon
@@ -310,9 +312,8 @@ impl<'bump> TokenList<'bump> {
                 is_operand(before)
                     || match &after[1..] {
                         [blank, after @ ..] if blank.is_whitespace() => {
-                            !after.is_empty()
-                                && !starts_compound(after)
-                                && delim(&after[0]).is_none()
+                            !starts_compound(after)
+                                && after.first().is_some_and(|item| delim(item).is_none())
                         }
                         _ => false,
                     }

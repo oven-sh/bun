@@ -243,6 +243,8 @@ Reading an inherited property takes several steps: look in the object, get its p
 
 A plain flag doesn't publish other writes. After `result = 42; state.done = true`, another thread can see `state.done` and still read the old `result`. Such code often works on x64 and then fails on ARM64. Set the flag with `Atomics.store()` and read it with `Atomics.load()`, or use a `Lock` or `join()`.
 
+Don't minify the syntax of code that shares variables between threads. The minifier can reorder reads of variables, and can move a read across a call marked `/* @__PURE__ */` even if that call synchronizes. This applies to `bun build` and `bun compile --no-aot` with `--minify`, `--minify-syntax`, `--minify-restructure` or `--production`, to the `minify` option of `Bun.build()` and `Bun.Transpiler`, and to a `Bun.Transpiler` with `target: "bun"`. `--minify-whitespace`, `--minify-identifiers` and ahead-of-time `bun compile --minify` are safe.
+
 Most npm packages assume one thread. Hold a `Lock` while you use one that keeps state.
 
 ### Atomics

@@ -112,7 +112,8 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         let mut substitution = Substitution {
             ref_,
             replacement,
-            replacement_can_be_removed: self.expr_can_be_removed_if_unused(&replacement),
+            replacement_can_be_removed: !self.options.features.keeps_read_order
+                && self.expr_can_be_removed_if_unused(&replacement),
             // In `bun run` too: a fold can leave "return f(", which libraries look for in `fn.toString()`.
             folds: ((self.options.bundle || self.should_mangle())
                 && (*steps <= MAX_STEPS || is_operator(*expr)))

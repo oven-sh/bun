@@ -1292,6 +1292,8 @@ impl<'a> Transpiler<'a> {
                 opts.features.defers_requires =
                     opts.features.lists_loads && is_in_known_package(source.path.text);
 
+                opts.features.keeps_read_order =
+                    this_parse.allow_commonjs && bun_core::js_threads::enabled();
                 opts.features.inlining = self.options.inlining;
                 if self.options.tree_shaking_override == options::TreeShaking::Always {
                     opts.tree_shaking = true;

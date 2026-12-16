@@ -6184,16 +6184,23 @@ pub mod bv2_impl {
                                     }
                                     if let Some(dev) = self.dev_server {
                                         // Tell DevServer about the resolution failure.
-                                        dev.track_resolution_failure(
-                                            source.path.text,
-                                            &_resolver::path_of_specifier(
-                                                import_record.path.text,
-                                                import_record.kind,
-                                            ),
-                                            ctx.target.bake_graph(), // use the source file target not the altered one
-                                            loader,
-                                        )
-                                        .expect("oom");
+                                        let written = import_record.path.text;
+                                        let without_suffix =
+                                            crate::resolve_import::split_suffix(written)
+                                                .map(|(path, _)| path);
+                                        for specifier in without_suffix.into_iter().chain([written])
+                                        {
+                                            dev.track_resolution_failure(
+                                                source.path.text,
+                                                &_resolver::path_of_specifier(
+                                                    specifier,
+                                                    import_record.kind,
+                                                ),
+                                                ctx.target.bake_graph(), // use the source file target not the altered one
+                                                loader,
+                                            )
+                                            .expect("oom");
+                                        }
                                     }
                                 }
                             }

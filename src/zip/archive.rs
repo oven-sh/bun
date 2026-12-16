@@ -16,7 +16,7 @@ use crate::format::{
 use crate::header::{EntryKind, Header};
 use crate::source::{AnySource, read_at, with_any};
 use crate::time::Modified;
-use crate::{Error, Problem, Source, append, size_limit, text};
+use crate::{Decode, Encryption, Error, Problem, Source, append, size_limit, text};
 
 /// What became of the header that is in front of the data.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,6 +33,8 @@ enum Local {
         name_lens: [u16; 2],
         has_one_type: bool,
         hides_contents: bool,
+        has_one_aes_field: bool,
+        time_high_byte: u8,
     },
     /// The entry can be listed, and that is all.
     Refused(Problem),
@@ -92,10 +94,33 @@ impl Place {
     }
 }
 
+#[derive(Default)]
+struct DecodedNames {
+    text: Vec<u8>,
+    /// With the `header_at` of each, in order.
+    ends: Vec<(usize, usize)>,
+}
+
+impl DecodedNames {
+    fn header<'a>(&'a self, place: &Place, directory: &'a [u8]) -> Result<Header<'a>, Problem> {
+        let found = (self.ends).binary_search_by_key(&place.header_at, |it| it.0);
+        let decoded_name = found.ok().and_then(|at| {
+            let (before, rest) = self.ends.split_at(at);
+            let start = before.last().map_or(0, |it| it.1);
+            self.text.get(start..rest.first()?.1)
+        });
+        Ok(Header {
+            decoded_name,
+            ..place.header(directory)?
+        })
+    }
+}
+
 pub struct Archive {
     directory: Vec<u8>,
     directory_offset: u64,
     local_extras: Vec<u8>,
+    decoded: DecodedNames,
     comment: Vec<u8>,
     places: Vec<Place>,
     is_embedded: bool,
@@ -159,6 +184,7 @@ impl Archive {
             directory,
             directory_offset: start,
             local_extras: Vec::new(),
+            decoded: DecodedNames::default(),
             comment,
             places,
             // A script that sends it can add a line to both ends. Other archives have more in front of a file.
@@ -174,6 +200,24 @@ impl Archive {
             let tail = Tail::read(source, &mut buffer)?;
             end::find(source, &tail, Standing::Preferred)?.check_for_writing()
         })
+    }
+
+    /// For the names that the archive does not have in Unicode. Once, and before [`locate`](Self::locate).
+    #[optimize(size)]
+    pub fn decode_names(&mut self, decode: Decode<'_>) -> Result<(), Error> {
+        let DecodedNames { text, ends } = &mut self.decoded;
+        for place in &self.places {
+            let header = place.header(&self.directory)?;
+            if header.lacks_encoding_of(header.name)
+                && header.unicode_path().is_none()
+                && !extra::marks_as_utf8(header.extra, header.name)
+            {
+                decode(header.name, text).map_err(|it| of_entry(it, &header))?;
+                ends.try_reserve(1).map_err(Problem::from)?;
+                ends.push((place.header_at, text.len()));
+            }
+        }
+        Ok(())
     }
 
     /// Reads the local headers of the entries whose index is `wanted`.
@@ -218,7 +262,7 @@ impl Archive {
             let window = read_at(source, start, (end - start) as usize, &mut buffer)?;
             for place in rest.split_off_mut(..count).unwrap_or_default() {
                 let bytes = window.split_at((place.local_offset - start) as usize).1;
-                let header = place.header(&self.directory)?;
+                let header = self.decoded.header(place, &self.directory)?;
                 place.local = read_local(source, bytes, place, &header, &mut self.local_extras)?;
             }
         }
@@ -287,7 +331,7 @@ impl Archive {
             _ => Default::default(),
         };
         Some(Entry {
-            header: place.header(&self.directory).ok()?,
+            header: self.decoded.header(place, &self.directory).ok()?,
             local_extra,
             local_names,
             place,
@@ -332,6 +376,7 @@ impl Archive {
     pub fn memory_cost(&self) -> usize {
         (self.directory.capacity() + self.local_extras.capacity() + self.comment.capacity())
             + self.places.capacity() * size_of::<Place>()
+            + (self.decoded.text.capacity() + size_of_val(&*self.decoded.ends))
     }
 }
 
@@ -449,7 +494,7 @@ fn read_directory(
     directory: &[u8],
     end: &End<'_>,
 ) -> Result<(Vec<Place>, bool), Error> {
-    let (mut places, mut disks) = (Vec::new(), 0);
+    let (mut places, mut disks, mut leads_to_start) = (Vec::new(), 0, None);
     let least = end.count.least(directory.len() as u64);
     places
         .try_reserve_exact(least as usize)
@@ -462,7 +507,7 @@ fn read_directory(
                 u16::take(&mut rest).is_some_and(|len| usize::from(len) == rest.len())
             })
     };
-    while !rest.is_empty() && !is_signature(rest) {
+    while !rest.is_empty() && (places.is_empty() || !is_signature(rest)) {
         let header_at = directory.len() - rest.len();
         let header = Header::take(&mut rest)?;
         let record = &header.record;
@@ -487,12 +532,21 @@ fn read_directory(
             if leads_elsewhere(source, &other, &place, record.method, end.shift)? {
                 return Err(of_entry(Problem::AmbiguousZip64Extra, &header));
             }
+            if [other.values.local_offset, other.other_offset].contains(&Some(0)) {
+                leads_to_start = Some(header);
+            }
         }
         places.try_reserve(1).map_err(Problem::from)?;
         places.push(place);
     }
     if !end.count.matches(places.len()) {
         return Err(Problem::WrongCount.into());
+    }
+    if let Some(header) = leads_to_start
+        && places.iter().all(|place| place.local_offset != end.shift)
+        && end::has(source, end.shift, LocalRecord::SIGNATURE)?
+    {
+        return Err(of_entry(Problem::AmbiguousZip64Extra, &header));
     }
     Ok((places, disks != 0))
 }
@@ -587,14 +641,14 @@ fn read_local(
     let (name, extra) = variable.split_at(record.name_len.into());
     let data_offset = place.local_offset + len as u64;
     let room = place.bound - data_offset;
-    let compared = compare(&record, extra, place, &header.record, room)
+    let compared = compare(&record, extra, place, header, room)
         .and_then(|crc32| Ok((crc32, other_names(record.flags, name, extra, header)?)));
     let (crc32, names) = match compared {
         Ok(compared) => compared,
         Err(problem @ Problem::Alloc(_)) => return Err(problem.into()),
         Err(problem) => return Ok(Local::Refused(problem)),
     };
-    if ends_with_stream(&record) && place.compressed_size == 0 {
+    if record.method != method::STORE && place.compressed_size == 0 {
         /// No stream starts like that. A descriptor need not have its signature.
         const NO_STREAM: [&[u8; 4]; 4] = [
             Descriptor::SIGNATURE,
@@ -602,12 +656,13 @@ fn read_local(
             CentralRecord::SIGNATURE,
             &[0; 4],
         ];
-        let mut buffer = Vec::new();
-        let next = match bytes.get(len..len + 4) {
+        let (mut buffer, next_len) = (Vec::new(), EMPTY_STREAM_LEN as usize);
+        let next = match bytes.get(len..len + next_len) {
             Some(next) => next,
-            None => read_at(source, data_offset, 4, &mut buffer)?,
+            None => read_at(source, data_offset, next_len, &mut buffer)?,
         };
-        if !NO_STREAM.iter().any(|it| *it == next) {
+        let is_left_over = !ends_with_stream(&record) && inflates_to_nothing(next);
+        if !is_left_over && !NO_STREAM.iter().any(|it| next.starts_with(*it)) {
             return Ok(Local::Refused(Problem::SizesDisagree));
         }
     }
@@ -633,9 +688,7 @@ fn read_local(
     let has_lost_target = header.is_symlink(place.size)
         && header.link_target().is_none()
         && extra::link_targets(kept).next() != extra::link_targets(extra).next();
-    let may_be_file = hides_contents
-        && header.kind(place.size) == EntryKind::Directory
-        && !header.name.ends_with(b"/");
+    let may_be_file = hides_contents && header.is_file_to_some(place.size);
     (names.iter().try_for_each(|it| append(extras, it)))?;
     Ok(Local::Found {
         flags: record.flags,
@@ -646,6 +699,9 @@ fn read_local(
         name_lens: names.map(|it| it.len() as u16),
         has_one_type: header.has_one_type(extra, place.size) && !has_lost_target && !may_be_file,
         hides_contents,
+        time_high_byte: (record.time >> 8) as u8,
+        has_one_aes_field: header.method() != method::AES
+            || extra::has_one_aes_field(header.extra, extra),
     })
 }
 
@@ -705,9 +761,10 @@ fn compare(
     local: &LocalRecord,
     extra: &[u8],
     place: &Place,
-    central: &CentralRecord,
+    header: &Header<'_>,
     room: u64,
 ) -> Result<u32, Problem> {
+    let central = &header.record;
     // .NET, SharpCompress and DotNetZip decide to store an empty file when a part of it is written.
     let is_empty = place.size == 0
         && place.compressed_size <= EMPTY_STREAM_LEN
@@ -728,17 +785,32 @@ fn compare(
         return Err(Problem::PatchData);
     }
 
+    let unencrypted = &LocalRecord {
+        method: match extra::aes(header.extra) {
+            Some((_, method)) if local.method == method::AES => method,
+            _ => local.method,
+        },
+        ..*local
+    };
     // A writer that cannot go back fills in what it expects.
-    let are_guesses = ends_with_stream(local) || is_empty || is_unfinished;
+    let are_guesses = ends_with_stream(unencrypted) || is_empty || is_unfinished;
     let room = if is_unfinished { 0 } else { room };
     let wanted = Wanted {
         size: local.size == SEE_ZIP64_32,
         compressed_size: local.compressed_size == SEE_ZIP64_32,
         ..Wanted::default()
     };
+    // Nothing else tells where a stored file ends.
+    let needs_len = wanted.compressed_size
+        && (unencrypted.method, local.flags & flag::DESCRIPTOR) == (method::STORE, 0)
+        && !header.name.ends_with(b"/");
     // Python adds a field to those of the central header that it copies.
     for zip64 in extra::each_zip64(extra, wanted) {
-        compare_sizes(local, &zip64?, place, central, room, are_guesses)?;
+        let zip64 = zip64?;
+        if needs_len && matches!(zip64.values.compressed_size, None | Some(u64::MAX)) {
+            return Err(Problem::SizesDisagree);
+        }
+        compare_sizes(local, &zip64, place, central, room, are_guesses)?;
     }
     match (local.crc32, central.crc32) {
         _ if local.flags & flag::DESCRIPTOR != 0 || is_unfinished => Ok(central.crc32),
@@ -766,16 +838,21 @@ fn other_names<'a>(
         return Err(Problem::AmbiguousName);
     }
     let other = if is_same { b"" } else { name };
-    // All fields have the same path. Not everybody checks it against the name in the same header.
-    let mut paths = [name, header.name].map(|name| extra::unicode_paths(extra, name));
-    match paths.iter_mut().flatten().next() {
+    // Not everybody checks a field against the name in the same header.
+    let mut paths = [(extra, name), (extra, header.name), (header.extra, name)]
+        .map(|(extra, name)| extra::unicode_paths(extra, name));
+    let mut paths = paths.iter_mut().flatten();
+    let path = paths.next();
+    if paths.any(|it| Some(it) != path) {
+        return Err(Problem::NamesDisagree);
+    }
+    match path {
         Some(path) if *path != *header.name()? => {
             // fastjar drops the field. Python before 3.12 changes the name, and leaves it.
-            match extra::unicode_paths(extra, name).next().is_some()
-                && extra::unicode_paths(header.extra, name).all(|it| it == path)
+            match ([extra, header.extra].iter())
+                .any(|it| extra::unicode_paths(it, name).next().is_some())
                 && header.unicode_path().is_none()
-                && (name.iter()).any(|it| matches!(it, b'?' | b'#' | b'%' | 0x80..=0xff))
-                && text::may_stand_for(name, path)
+                && is_fallback(name, path)
             {
                 true => Ok([other, path]),
                 false => Err(Problem::NamesDisagree),
@@ -805,8 +882,13 @@ fn is_another_spelling(flags: u16, local: &[u8], extra: &[u8], header: &Header<'
     let paths = [extra, header.extra].map(|extra| extra::unicode_paths(extra, local));
     ascii_of(local).eq(ascii_of(header.name))
         || local == name
-        || (paths.into_iter().flatten().any(|path| path == name)
-            && text::may_stand_for(local, name))
+        || (paths.into_iter().flatten().any(|path| path == name) && is_fallback(local, name))
+}
+
+/// It shows where the code page differs from that of `path`, or lacks a character.
+fn is_fallback(stored: &[u8], path: &[u8]) -> bool {
+    (stored.iter()).any(|it| matches!(it, b'?' | b'#' | b'%' | 0x80..=0xff))
+        && text::may_stand_for(stored, path)
 }
 
 #[derive(Clone, Copy)]
@@ -847,6 +929,11 @@ impl<'a> Entry<'a> {
         self.local_names
     }
 
+    /// Like [`Header::lacks_encoding_of`], for the first of [`local_names`](Self::local_names)
+    pub fn lacks_local_encoding(&self) -> bool {
+        text::lacks_encoding(self.local_names[0], self.local_flags().unwrap_or_default())
+    }
+
     pub fn kind(&self) -> EntryKind {
         self.header.kind(self.place.size)
     }
@@ -854,6 +941,11 @@ impl<'a> Entry<'a> {
     /// Some extract such contents, and some do not see them.
     pub fn has_contents_without_file(&self) -> bool {
         (self.header).has_contents_without_file(self.size(), self.compressed_size())
+    }
+
+    /// Whether some make a file of what is a directory or a symlink.
+    pub fn is_file_to_some(&self) -> bool {
+        self.header.is_file_to_some(self.size())
     }
 
     /// For a symlink without contents.
@@ -882,10 +974,13 @@ impl<'a> Entry<'a> {
 
     /// Whether there is nothing to lose by leaving it out. Once it has been [located](Archive::locate).
     pub fn is_empty_file(&self) -> bool {
+        let is_empty = |it: Contents| {
+            let most = it.encryption.map_or(EMPTY_STREAM_LEN, |_| 0);
+            it.size == 0 && it.compressed_size <= most && it.crc32 == 0 && it.check().is_ok()
+        };
         (self.kind() == EntryKind::File && self.has_one_type())
-            && (self.size() == 0 && self.compressed_size() <= EMPTY_STREAM_LEN)
             && !self.hides_contents()
-            && (self.contents()).is_ok_and(|it| it.crc32 == 0 && it.check().is_ok())
+            && self.contents_to_decrypt().is_ok_and(is_empty)
     }
 
     /// Whether only the contents can tell how much the size has lost by being cut to 32 bits.
@@ -916,9 +1011,55 @@ impl<'a> Entry<'a> {
                 size_step: 0,
                 compressed_size: self.place.compressed_size,
                 offset: data_offset,
+                encryption: None,
             }),
             Local::Refused(problem) => Err(problem),
             Local::Unread | Local::Repeated => Err(Problem::InvalidLocalHeader),
         }
+    }
+
+    /// The same, as they are inside of the encryption
+    #[optimize(size)]
+    pub fn contents_to_decrypt(&self) -> Result<Contents, Problem> {
+        let contents = self.contents()?;
+        let time_high_byte = match (contents.flags & flag::ANY_ENCRYPTION, self.place.local) {
+            (0, _) => return Ok(contents),
+            (
+                flag::ENCRYPTED,
+                Local::Found {
+                    has_one_aes_field: false,
+                    ..
+                },
+            ) => {
+                return Err(Problem::EncryptionDisagrees);
+            }
+            (flag::ENCRYPTED, Local::Found { time_high_byte, .. }) => time_high_byte,
+            _ => return Err(Problem::UnknownEncryption),
+        };
+        let (encryption, method) = match contents.method {
+            method::AES => extra::aes(self.header.extra).ok_or(Problem::UnknownEncryption)?,
+            method => {
+                // The time is for entries with a descriptor, which libzip drops from those that it copies.
+                let check = [(contents.crc32 >> 24) as u8, time_high_byte];
+                (Encryption::Traditional { check }, method)
+            }
+        };
+        let unflagged = Contents {
+            method,
+            flags: contents.flags & !flag::ENCRYPTED,
+            ..contents
+        };
+        // zip.js writes nothing at all for an empty file that it stores.
+        if contents.compressed_size == 0 {
+            return Ok(unflagged);
+        }
+        let (header_len, code_len) = (encryption.header_len() as u64, encryption.code_len() as u64);
+        let compressed_size = (contents.compressed_size).checked_sub(header_len + code_len);
+        Ok(Contents {
+            compressed_size: compressed_size.ok_or(Problem::IncompleteStream)?,
+            offset: contents.offset + header_len,
+            encryption: Some(encryption),
+            ..unflagged
+        })
     }
 }

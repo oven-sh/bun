@@ -11,6 +11,7 @@ import { join } from "node:path";
 import type { Duplex } from "node:stream";
 import { duplexPair } from "node:stream";
 import { connect as tlsConnect } from "node:tls";
+import { reservedPort } from "../../../_util/reserved-port";
 import { untilRefused } from "../../../_util/until-refused";
 
 // Node's net.Server#close callback (and the 'close' event) only fires once
@@ -595,7 +596,7 @@ test.each([
   ],
 ])("%s on a listening server throws ERR_SERVER_ALREADY_LISTEN and changes nothing", async (_name, listenAgain) => {
   const server = createServer((req, res) => res.end("ok"));
-  server.listen(0, "127.0.0.1");
+  server.listen(await reservedPort(), "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
   try {
@@ -1782,7 +1783,7 @@ describe("bun --hot reuses the native server for the next http.Server", () => {
       import { connect } from "node:net";
       ${connections}
 
-      const first = serve("first", { connectionsCheckingInterval: 5, headersTimeout: 50 });
+      const first = serve("first", { connectionsCheckingInterval: 5 });
       await once(first.listen(0, "127.0.0.1"), "listening");
       const client = open(first.address().port);
       client.socket.write(get("/slow"));
@@ -1796,6 +1797,7 @@ describe("bun --hot reuses the native server for the next http.Server", () => {
       client.socket.write(get("/"));
       result.nextRequest = (await received(client, "second")) && "second";
       // The first server still sweeps its connection, so an unfinished request head times out.
+      first.headersTimeout = 50;
       client.socket.write("GET /partial HTTP/1.1\\r\\nHost: localhost\\r\\n");
       result.timeout = (await received(client, "HTTP/1.1 408")) && "408";
       if (!client.closed) await once(client.socket, "close");
@@ -1822,6 +1824,10 @@ describe("bun --hot reuses the native server for the next http.Server", () => {
       const first = serve("first");
       await once(first.listen(0, "127.0.0.1"), "listening");
       const { port } = first.address();
+      // The end that closes first stays in TIME_WAIT, which keeps the port from other servers.
+      const client = open(port);
+      client.socket.write("GET / HTTP/1.0\\r\\n\\r\\n");
+      await once(client.socket, "close");
       const second = serve("second", { connectionsCheckingInterval: 5 });
       await once(second.listen(0, "127.0.0.1"), "listening");
 

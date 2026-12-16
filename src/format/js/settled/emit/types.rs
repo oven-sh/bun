@@ -1,3 +1,4 @@
+use super::follow::After;
 use super::*;
 
 impl Emitter<'_, '_> {
@@ -173,17 +174,17 @@ impl Emitter<'_, '_> {
         let is_one_of_several_elements = parent.kind == K::Tuple && parent.len > 1;
         let should_indent = match parent.kind {
             K::Tuple | K::TypeArgs => false,
-            K::Conditional => self.is_oxfmt || (parent.c != id && parent.d != id),
+            K::Conditional => self.flavor == Flavor::Oxfmt || (parent.c != id && parent.d != id),
             _ => !is_indented_by_parent,
         };
         let printed = |e: &mut Self| {
-            e.group_if(!e.is_oxfmt, |e| {
-                match should_indent && e.is_oxfmt {
+            e.group_if(e.flavor == Flavor::Prettier, |e| {
+                match should_indent && e.flavor == Flavor::Oxfmt {
                     true => e.if_breaks(None, |e| {
                         e.line();
                         e.token("| ");
                     }),
-                    false => e.token_if_breaks("| "),
+                    false => e.token_if_breaks_before("| ", After::Anything),
                 }
                 e.union_members(id);
             });
@@ -191,7 +192,7 @@ impl Emitter<'_, '_> {
         let content = |e: &mut Self| {
             if needs_parentheses {
                 e.indent(|e| {
-                    if !e.is_oxfmt {
+                    if e.flavor == Flavor::Prettier {
                         e.soft_line();
                     }
                     printed(e);
@@ -211,7 +212,7 @@ impl Emitter<'_, '_> {
                 printed(e);
             }
         };
-        if self.is_oxfmt {
+        if self.flavor == Flavor::Oxfmt {
             let is_indented = should_indent && !needs_parentheses;
             self.group(|e| e.indent_if(is_indented, |e| e.group(content)));
         } else if needs_parentheses || is_one_of_several_elements {
@@ -293,7 +294,7 @@ impl Emitter<'_, '_> {
             e.token_if(node.has(flag::OUT), "-");
             e.token_if(node.has(flag::OPTIONAL), "?");
             e.type_annotation(node.d);
-            if e.has_semicolons {
+            if e.semicolons.is_always() {
                 e.token_if_breaks(";");
             }
         });
@@ -326,11 +327,11 @@ impl Emitter<'_, '_> {
                 false => e.line(),
             },
             |e, member| e.shortcut(member, |e| e.type_member(member)),
-            |e, _, is_last| match (e.has_semicolons, is_last) {
-                (true, false) => e.token(";"),
-                (true, true) => e.token_if_breaks(";"),
-                (false, false) => e.token_if_fits(";"),
-                (false, true) => {}
+            |e, _, is_last| match (e.semicolons, is_last) {
+                (Semicolons::Always, false) => e.token(";"),
+                (Semicolons::Always, true) => e.token_if_breaks(";"),
+                (Semicolons::AsNeeded, false) => e.token_if_fits(";"),
+                (Semicolons::AsNeeded, true) => {}
             },
         );
     }

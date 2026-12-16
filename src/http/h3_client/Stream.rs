@@ -13,6 +13,14 @@ use super::ClientSession;
 use crate::h3_client as h3;
 use crate::{Headers, InFlightRequest};
 
+#[derive(Clone, Copy)]
+pub(crate) enum RequestBody {
+    // BACKREF: borrows the request body owned by `client`; not freed here.
+    // `RawSlice` carries the outlives-holder invariant.
+    Bytes(bun_ptr::RawSlice<u8>),
+    Stream,
+}
+
 pub struct Stream {
     // BACKREF: owned by `session.pending`; session outlives every Stream it holds.
     pub(crate) session: bun_ptr::BackRef<ClientSession, bun_ptr::Mut>,
@@ -24,12 +32,9 @@ pub struct Stream {
     pub(crate) body_buffer: Vec<u8>,
     pub(crate) status_code: u16,
 
-    // BACKREF: borrows the request body owned by `client`; not freed here.
-    // `RawSlice` carries the outlives-holder invariant.
-    pub(crate) pending_body: bun_ptr::RawSlice<u8>,
+    pub(crate) request_body: RequestBody,
     pub(crate) headers_sent: bool,
     pub(crate) request_body_done: bool,
-    pub(crate) is_streaming_body: bool,
     pub(crate) headers_delivered: bool,
     /// The origin did not process the request. It ended the stream with
     /// H3_REQUEST_REJECTED, or the stream is above the id in its GOAWAY.
@@ -45,10 +50,9 @@ impl Stream {
             decoded_headers: Headers::default(),
             body_buffer: Vec::new(),
             status_code: 0,
-            pending_body: bun_ptr::RawSlice::EMPTY,
+            request_body: RequestBody::Bytes(bun_ptr::RawSlice::EMPTY),
             headers_sent: false,
             request_body_done: false,
-            is_streaming_body: false,
             headers_delivered: false,
             peer_rejected: false,
         }

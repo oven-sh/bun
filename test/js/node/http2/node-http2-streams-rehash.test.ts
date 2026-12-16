@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tls as tlsCert } from "harness";
+import { once } from "node:events";
+import http2 from "node:http2";
+import net from "node:net";
 import path from "node:path";
 
 // The spawned fixtures finish in well under a second in release but take
@@ -212,6 +215,56 @@ test(
   },
   10_000 * ASAN_MULTIPLIER,
 );
+
+// Opening this many streams takes minutes in an unoptimized build.
+test.skipIf(isDebug || isASAN)("the CPU time of a request does not follow the number of open streams", async () => {
+  const [HEADERS, SETTINGS, PING] = [1, 4, 6];
+  let answers = true;
+  await using server = net.createServer({ noDelay: true }, socket => {
+    socket.on("error", () => {}).write(Buffer.from([0, 0, 0, SETTINGS, 0, 0, 0, 0, 0]));
+    let unread = Buffer.alloc(0);
+    let at = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".length;
+    socket.on("data", chunk => {
+      unread = Buffer.concat([unread, chunk]);
+      for (let end; at + 9 <= unread.length && (end = at + 9 + unread.readUIntBE(at, 3)) <= unread.length; at = end) {
+        const [type, id, payload] = [unread[at + 3], unread.subarray(at + 5, at + 9), unread.subarray(at + 9, end)];
+        if (type === PING) socket.write(Buffer.from([0, 0, 8, PING, 1, ...id, ...payload]));
+        // ":status: 204", END_STREAM | END_HEADERS
+        if (type === HEADERS && answers) socket.write(Buffer.from([0, 0, 1, HEADERS, 5, ...id, 0x89]));
+      }
+      if (at <= unread.length) [unread, at] = [unread.subarray(at), 0];
+    });
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const { port } = server.address() as net.AddressInfo;
+  const session = http2.connect(`http://127.0.0.1:${port}`, { maxSessionMemory: 1000 });
+  async function cpuTimeOfRequest() {
+    const times: number[] = [];
+    for (let run = 0; run < 3; run++) {
+      const before = process.cpuUsage();
+      let [requests, spent] = [0, 0];
+      // Windows reports CPU time in 15.6 ms ticks.
+      while (spent < 100_000) {
+        for (let i = 0; i < 100; i++, requests++) await once(session.request().resume(), "close");
+        const { user, system } = process.cpuUsage(before);
+        spent = user + system;
+      }
+      times.push(spent / requests);
+    }
+    return Math.min(...times);
+  }
+  try {
+    await once(session, "remoteSettings");
+    const alone = await cpuTimeOfRequest();
+    answers = false;
+    for (let i = 0; i < 40_000; i++) session.request().on("error", () => {});
+    await new Promise(pong => session.ping(pong));
+    answers = true;
+    expect((await cpuTimeOfRequest()) / alone).toBeLessThan(3);
+  } finally {
+    session.destroy();
+  }
+});
 
 test("http2 client write callback that opens new streams during flushQueue does not UAF", async () => {
   await using proc = Bun.spawn({

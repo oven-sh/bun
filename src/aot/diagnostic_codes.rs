@@ -59,7 +59,7 @@ diagnostic_codes! {
         IgnoreCommentSilencesNothing = 100073, Warning, "This ignore comment has no effect: {0}";
         DataFilesFoundByPattern = 100088, Note, "This path isn't a constant, so the executable embeds every file that it may name. These files aren't code: {0}";
         UnembeddedFileRead = 100098, Warning, "This reads \"{0}\", but the executable has no file at that path. Embed it with --asset {0}";
-        EmbeddedFileUnreachable = 100087, Warning, "This reads \"{0}\", which is in the executable, but this path doesn't reach it: a path built from import.meta can go up at most one folder above the executable's root. Build the path from __dirname instead";
+        EmbeddedFileUnreachable = 100087, Warning, "This reads \"{0}\", which is in the executable, but this path doesn't reach it: a path built from import.meta, or from __dirname with --obfuscate, can go up at most one folder above the executable's root. Pass a higher --root";
 
 
     }
@@ -74,6 +74,7 @@ diagnostic_codes! {
         CommonJsBecauseModule = 100112, Note, "This file is CommonJS because '{0}' was used";
         CommonJsBecauseExports = 100108, Note, "This file is CommonJS because '{0}' was used";
         CommonJsBecauseWith = 100110, Note, "This file is CommonJS because a \"with\" statement is used";
+        CommonJsBecauseReturn = 100115, Note, "This file is CommonJS because top-level return was used";
         TryRequireInstead = 100111, Note, "Try require({0}) instead";
         MacroInExportStar = 100113, Error, "An \"export * from\" statement cannot import a macro";
         MacroInExportFrom = 100114, Error, "An \"export {...} from\" statement cannot import a macro";
@@ -99,10 +100,8 @@ diagnostic_codes! {
         WorkerFileFoundByName = 100167, Note, "The executable includes \"{0}\", which is named here, because a Worker may start from it";
         WorkerFilesFoundByName = 100168, Note, "The build can't tell which file each Worker starts from, so the executable includes these files that the program names: {0}";
         WorkerFileIsRefused = 100169, Warning, "\"{0}\" is compiled only because a Worker may start from it, and it can't be compiled: {1}. A Worker that loads it fails";
-        PackageJsonEmbeddedImplicitly = 100170, Note, "The executable embeds \"{0}\" because this reads a path that isn't known at build time";
-        NearerPackageJsonEmbedded = 100171, Note, "The executable embeds \"{0}\" because a search for the nearest package.json would otherwise find \"{1}\"";
-        NamedPathNotEmbedded = 100172, Warning, "This passes \"{0}\" on to other code, but once the executable is moved, there is nothing at that path. Embed it with --asset {0}, or ship it next to the executable and find it through process.execPath";
-        PathNeededOnDisk = 100173, Warning, "This looks for \"{0}\" on disk, and once the executable is moved, there is nothing there. Ship it next to the executable and find it through process.execPath";
+        NamedPathNotEmbedded = 100172, Warning, "This passes \"{0}\" on to other code, but once the program is moved, there is nothing at that path. Embed it with --asset {0}, or ship it {1}";
+        PathNeededOnDisk = 100173, Warning, "This looks for \"{0}\" on disk, and once the program is moved, there is nothing there. Ship it {1}";
         SearchMissesPackageJson = 100174, Warning, "This passes \"{0}\" on to other code, and the executable doesn't contain the nearest package.json above that path. Once the executable is moved, a search from there finds a different package.json, or none";
         FolderListedInPart = 100175, Warning, "This passes \"{0}\" on to code that may list its contents, but the executable contains only some of its files. Once the executable is moved, the listing is shorter. Embed the folder with --asset {0}";
         NamedFilesEmbedded = 100176, Note, "The executable embeds the files that this path refers to: {0}";
@@ -121,6 +120,7 @@ diagnostic_codes! {
         InvalidRuntimeSource = 100305, Error, "Internal compiler error: Bun's built-in source code could not be compiled: {0}. This is a bug in Bun";
         InvalidRegExp = 100307, Error, "{0}";
         DependencyHasTypeErrors = 100308, Warning, "The package \"{0}\" has {1} in its compiled TypeScript. They don't stop your build. To list them, run bun check --aot --all";
+        ImportPhaseNotSupported = 100309, Error, "--aot does not support {0} yet";
         LibraryFileHasTopLevelCode = 100501, Error, "A library file can only declare functions and types";
         InvalidRegExpFlags = 100515, Error, "Invalid flags \"{0}\" in regular expression";
     }

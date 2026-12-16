@@ -3,7 +3,10 @@ import { dlopen } from "bun:ffi";
 import { describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, gcTick, isDebug, isLinux, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { spawn as nodeSpawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
+import type { Readable } from "node:stream";
+import { buffer } from "node:stream/consumers";
 import path from "path";
 
 // The receiver rejects a JSON line that's longer than the UTF-8 encoding of a max-length string can be.
@@ -120,8 +123,8 @@ describe.each(["advanced", "json"])("ipc mode %s", mode => {
       stdio: ["inherit", "inherit", "inherit", "ignore"],
       serialization: mode,
       ipc: message => resolve(message),
+      onDisconnect: () => reject(new Error("disconnected before message")),
     });
-    child.exited.then(code => reject(new Error(`exited ${code} before message`)));
     expect(await promise).toBe("hello");
   });
 
@@ -331,6 +334,49 @@ describe("ipc mode advanced", () => {
     expect(stdout.trim()).toBe("PARENT_OK");
     expect(stderr).not.toContain("UNEXPECTED_IPC_MESSAGE");
     expect(exitCode).toBe(0);
+  });
+
+  // As Bun 1.4.4 writes them: type, length, and what serialize() gives.
+  const frames = [
+    "02 0f000000 0e00000002010000806107ffffffff",
+    "04 41000000 0e0000000102000000000000001602000000000000000002000000000000001502000000000000000102010000000101000000000000001302ffffffffffffffff",
+    "02 0a000000 0e0000001001000080e9",
+  ]
+    .join("")
+    .replaceAll(" ", "");
+
+  it.concurrent.skipIf(isWindows)("writes the frames that other versions read", async () => {
+    const script = `[{ a: 1 }, Buffer.from([1, 2]), "é"].forEach(it => process.send(it)); process.disconnect();`;
+    const child = nodeSpawn(bunExe(), ["-e", script], {
+      stdio: ["ignore", "inherit", "inherit", "pipe"],
+      env: { ...bunEnv, NODE_CHANNEL_FD: "3", NODE_CHANNEL_SERIALIZATION_MODE: "advanced" },
+    });
+    const [written] = await Promise.all([buffer(child.stdio[3] as Readable), once(child, "exit")]);
+    expect(written.toString("hex")).toBe("0102000000" + frames);
+  });
+
+  it.concurrent.skipIf(isWindows)("reads the frames that other versions write", async () => {
+    const { stdout } = await runReceiver("advanced", `write(Buffer.from("${frames}", "hex"));`, 3);
+    expect(stdout.filter(line => line.startsWith("MESSAGE"))).toEqual([
+      'MESSAGE {"a":1}',
+      'MESSAGE {"type":"Buffer","data":[1,2]}',
+      "MESSAGE string of 1",
+    ]);
+  });
+
+  it.concurrent.skipIf(isWindows)("rejects what send() does not write", async () => {
+    const { stdout, stderr } = await runReceiver(
+      "advanced",
+      `
+      const body = require("bun:jsc").serialize(new Blob(["a"]), { binaryType: "nodebuffer" });
+      const head = Buffer.alloc(5, 2);
+      head.writeUInt32LE(body.length, 1);
+      write(Buffer.concat([head, body]));
+      `,
+      1,
+    );
+    expect(stdout.filter(line => line.startsWith("MESSAGE"))).toEqual([]);
+    expect(stderr).toContain("Unable to deserialize data.");
   });
 
   it.skipIf(isWindows)("rejects a Buffer envelope whose buffer list holds a non-Uint8Array view", async () => {
@@ -1290,13 +1336,14 @@ describe.concurrent("the send queue", () => {
       const result = await runPair(
         `
         child = spawnChild({
-          cmd: ["sh", "-c", "sleep 60 & echo $! > holder"],
+          cmd: ["sh", "-c", "sleep 60 & echo $! > holder; until [ -e sent ]; do sleep 0.01; done"],
           stdio: ["ignore", "ignore", "ignore"],
           onExit: () => void (exited = true),
           onDisconnect: () => console.log("disconnect"),
         });
         const big = Buffer.alloc(1 << 20, "a").toString();
         for (let i = 0; i < 6; i++) child.send(big, () => {});
+        fs.writeFileSync("sent", "");
         process.on("exit", () => process.kill(Number(fs.readFileSync("holder", "utf8"))));
       `,
         "",

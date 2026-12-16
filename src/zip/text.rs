@@ -4,18 +4,16 @@ use std::borrow::Cow;
 
 use bun_core::strings;
 
-use crate::Problem;
+use crate::format::flag;
+use crate::{CodePage, Problem};
 
-/// From 0x80 on. https://www.unicode.org/Public/MAPPINGS/VENDORS/MICSFT/PC/CP437.TXT
-static CP437: [char; 128] = [
-    'Ç', 'ü', 'é', 'â', 'ä', 'à', 'å', 'ç', 'ê', 'ë', 'è', 'ï', 'î', 'ì', 'Ä', 'Å', 'É', 'æ', 'Æ',
-    'ô', 'ö', 'ò', 'û', 'ù', 'ÿ', 'Ö', 'Ü', '¢', '£', '¥', '₧', 'ƒ', 'á', 'í', 'ó', 'ú', 'ñ', 'Ñ',
-    'ª', 'º', '¿', '⌐', '¬', '½', '¼', '¡', '«', '»', '░', '▒', '▓', '│', '┤', '╡', '╢', '╖', '╕',
-    '╣', '║', '╗', '╝', '╜', '╛', '┐', '└', '┴', '┬', '├', '─', '┼', '╞', '╟', '╚', '╔', '╩', '╦',
-    '╠', '═', '╬', '╧', '╨', '╤', '╥', '╙', '╘', '╒', '╓', '╫', '╪', '┘', '┌', '█', '▄', '▌', '▐',
-    '▀', 'α', 'ß', 'Γ', 'π', 'Σ', 'σ', 'µ', 'τ', 'Φ', 'Θ', 'Ω', 'δ', '∞', 'φ', 'ε', '∩', '≡', '±',
-    '≥', '≤', '⌠', '⌡', '÷', '≈', '°', '∙', '·', '√', 'ⁿ', '²', '■', '\u{a0}',
-];
+/// Appends a name as UTF-8, for who knows better than the format. [`Problem::OtherEncoding`] if it makes no sense.
+pub type Decode<'a> = &'a dyn Fn(&[u8], &mut Vec<u8>) -> Result<(), Problem>;
+
+/// Whether a name with these `flags` is one for a [`Decode`], even if it could be UTF-8: short ones in GBK often can.
+pub(crate) fn lacks_encoding(name: &[u8], flags: u16) -> bool {
+    !name.is_ascii() && (flags & flag::UTF8 == 0 || !strings::is_valid_utf8(name))
+}
 
 /// No byte becomes more than so many, in either conversion.
 const GROWTH: usize = 3;
@@ -35,16 +33,12 @@ fn unless_utf8(bytes: &[u8], convert: fn(&[u8], &mut Vec<u8>)) -> Result<Cow<'_,
     Ok(Cow::Owned(out))
 }
 
-fn from_cp437(byte: u8) -> char {
-    let high = byte.checked_sub(0x80).map(usize::from);
-    let character = high.and_then(|index| CP437.get(index)).copied();
-    character.unwrap_or(byte as char)
-}
-
 /// As UTF-8. What a header says about it is not needed if it is UTF-8, and not true if it is not.
 pub fn decode(bytes: &[u8]) -> Result<Cow<'_, [u8]>, Problem> {
     unless_utf8(bytes, |bytes, out| {
-        bytes.iter().for_each(|&byte| push(out, from_cp437(byte)));
+        bytes
+            .iter()
+            .for_each(|&byte| push(out, CodePage::USUAL.character(byte)));
     })
 }
 
@@ -135,7 +129,7 @@ pub fn decode_name(name: &[u8]) -> Result<Cow<'_, [u8]>, Problem> {
                 true => out.extend_from_slice(part),
                 false => part.iter().for_each(|&byte| match byte {
                     b'\\' => push(out, '＼'),
-                    byte => push(out, from_cp437(byte)),
+                    byte => push(out, CodePage::USUAL.character(byte)),
                 }),
             }
             out.extend(slash);

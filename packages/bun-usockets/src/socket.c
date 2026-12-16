@@ -26,6 +26,10 @@
 #include <fcntl.h>
 #include <poll.h>
 #endif
+#ifdef __linux__
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#endif
 
 int us_socket_local_port(struct us_socket_t *s) {
     struct bsd_addr_t addr;
@@ -361,6 +365,18 @@ struct us_socket_t *us_socket_close_now(struct us_socket_t *s) {
     return us_socket_close(s, LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN, NULL);
 }
 
+struct us_socket_t *us_socket_close_fin_then_reset(struct us_socket_t *s) {
+#ifdef __linux__
+    if (!us_socket_is_closed(s) && !s->ssl_spilled && !us_internal_has_unsent_bytes(s)) {
+        /* Where a sandbox refuses the option, the FIN is worth the TIME_WAIT. */
+        int no_fin_wait2 = -1;
+        setsockopt(us_poll_fd(&s->p), IPPROTO_TCP, TCP_LINGER2, &no_fin_wait2, sizeof(no_fin_wait2));
+        return us_socket_close(s, LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN, NULL);
+    }
+#endif
+    return us_socket_close(s, LIBUS_SOCKET_CLOSE_CODE_CONNECTION_RESET, NULL);
+}
+
 #ifndef WIN32
 void us_socket_read_now(struct us_socket_t *s) {
     if (us_socket_is_closed(s)) {
@@ -384,7 +400,7 @@ struct us_socket_t *us_socket_close_lingering(struct us_socket_t *s) {
     us_socket_timeout(s, LIBUS_LINGER_SECONDS);
     s->group->loop->data.num_lingering += !s->lingering;
     s->lingering = 1;
-    /* The graceful TLS close waits for the peer's close_notify in the same way. */
+    /* The graceful TLS close sends the FIN behind its close_notify, and waits in the same way. */
     if (s->ssl) {
         return us_socket_close(s, LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN, NULL);
     }

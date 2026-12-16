@@ -312,7 +312,7 @@ impl JSValkeyClient {
         if let Varargs::KeyThenSkipNullish(name) | Varargs::KeyThenTrimNullish(name) = command.args
             && values.first().is_none_or(|key| key.is_undefined_or_null())
         {
-            return Err(global.throw_missing_arguments_value(&[name]));
+            return Err(global.throw_missing_argument(name));
         }
         if let Varargs::KeyThenTrimNullish(_) = command.args {
             values = trim_nullish_end(values);
@@ -654,7 +654,7 @@ impl JSValkeyClient {
                 seconds_value,
             ));
         }
-        if seconds_value.is_number() && seconds_value.as_number().is_nan() {
+        if seconds_value.get_number().is_some_and(f64::is_nan) {
             return Err(global.throw_invalid_property_type_value(
                 b"seconds",
                 b"integer",
@@ -779,16 +779,12 @@ impl JSValkeyClient {
         let object_iter;
         let mut args: Vec<Utf8Bytes<'_>> = Vec::new();
 
-        if second_arg.is_object()
+        if let Some(obj) = second_arg.get_object()
             && !second_arg.is_array()
             && !second_arg.js_type().is_array_buffer_like()
             && !second_arg.is::<Blob>()
         {
             // Pattern 1: Object/Record - hset(key, {field: value, ...})
-            let Some(obj) = second_arg.get_object() else {
-                return Err(global.throw_invalid_argument_type(command, "fields", "object"));
-            };
-
             object_iter = JSPropertyIterator::init(
                 global,
                 obj,

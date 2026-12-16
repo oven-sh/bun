@@ -2,11 +2,10 @@ use crate::BundledAst as JSAst;
 use bun_alloc::Arena as ThreadLocalArena;
 use bun_alloc::{AstAlloc, AstVec};
 use bun_ast::server_component_boundary;
-use bun_collections::MultiArrayList;
+use bun_collections::{ArrayHashMap, MultiArrayList};
 use enum_map::EnumMap;
 
 use crate::DeferredBatchTask::DeferredBatch;
-use crate::IndexStringMap::IndexStringMap;
 use crate::PathToSourceIndexMap::PathToSourceIndexMap;
 use crate::options;
 use crate::{AdditionalFile, BundleV2, ThreadPool};
@@ -27,11 +26,13 @@ pub struct Graph<'a> {
     /// Mapping user-specified entry points to their Source Index
     pub entry_points: Vec<Index>,
     /// Maps entry point source indices to their original specifiers (for virtual entries resolved by plugins)
-    pub(crate) entry_point_original_names: IndexStringMap,
+    pub(crate) entry_point_original_names: ArrayHashMap<IndexInt, &'a [u8]>,
+    pub(crate) declared_exports: Vec<options::DeclaredExports>,
     /// Every source index has an associated InputFile
     pub input_files: MultiArrayList<InputFile<'a>>,
     /// Every source index has an associated Ast
     /// When a parse is in progress / queued, it is `Ast.empty`
+    /// Can be empty once linking starts (`take_linker_graph`): read `LinkerGraph::ast` from then on.
     // `JSAst<'a>` borrows from the arena behind `self.heap`; `'a` ties the AST
     // entries to that arena's lifetime (sibling-field relationship).
     pub ast: MultiArrayList<JSAst<'a>>,
@@ -134,6 +135,8 @@ pub struct InputFile<'a> {
     pub flags: InputFileFlags,
     /// The loader part of this module's `PathToSourceIndexMap` key. See `ModuleMap`.
     pub key_loader: Option<options::Loader>,
+    /// Set if this is the JavaScript stub of a CSS file. See `generate_js_stubs_for_css`.
+    pub css_source_index: Option<Index>,
 }
 
 impl Default for InputFile<'_> {
@@ -148,6 +151,7 @@ impl Default for InputFile<'_> {
             content_hash_for_additional_file: 0,
             flags: InputFileFlags::default(),
             key_loader: None,
+            css_source_index: None,
         }
     }
 }
@@ -166,16 +170,21 @@ bun_collections::multi_array_columns! {
         content_hash_for_additional_file: u64,
         flags: InputFileFlags,
         key_loader: Option<options::Loader>,
+        css_source_index: Option<Index>,
     }
 }
 
 bitflags::bitflags! {
     #[derive(Default, Clone, Copy, PartialEq, Eq)]
     pub struct InputFileFlags: u8 {
+        /// An `onLoad` callback read `args.with`, which is that of whichever import came first.
+        const DEPENDS_ON_ATTRIBUTES = 1 << 0;
         /// Set when a barrel-eligible file has `export * from` this file.
         const IS_EXPORT_STAR_TARGET = 1 << 1;
         /// `source.contents` is what an `onLoad` plugin returned, not what is in the file.
         const IS_LOADED_BY_PLUGIN = 1 << 2;
+        /// Every import of it is like `import "./a.css"`.
+        const IS_UNREAD_CSS_STUB = 1 << 3;
     }
 }
 
@@ -186,7 +195,8 @@ impl<'a> Graph<'a> {
             pool: Box::new(pool),
             heap,
             entry_points: Vec::new(),
-            entry_point_original_names: IndexStringMap::default(),
+            entry_point_original_names: ArrayHashMap::default(),
+            declared_exports: Vec::new(),
             input_files: MultiArrayList::default(),
             ast: MultiArrayList::default(),
             pending_items: 0,
@@ -211,6 +221,23 @@ impl<'a> Graph<'a> {
     #[inline]
     pub(crate) fn pool(&self) -> &ThreadPool {
         &self.pool
+    }
+
+    /// Rules own many small allocations. One thread takes longer to free them than the pool to print them.
+    #[optimize(size)]
+    pub(crate) fn drop_css_rules(&mut self) {
+        const CSS_RULES_PER_TASK: usize = 2048;
+        let mut tasks = Vec::new();
+        for sheet in self.css_asts.0.iter_mut().flatten() {
+            tasks.extend(sheet.rules.v.chunks_mut(CSS_RULES_PER_TASK));
+        }
+        if tasks.iter().map(|rules| rules.len()).sum::<usize>() > CSS_RULES_PER_TASK {
+            self.pool.worker_pool().each_ptr(
+                (),
+                |(), rules, _| rules.fill_with(|| bun_css::css_parser::BundlerCssRule::Ignored),
+                &mut tasks,
+            );
+        }
     }
 
     #[inline]

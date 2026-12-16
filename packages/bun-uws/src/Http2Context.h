@@ -182,6 +182,7 @@ struct Http2Response {
     Http2Response *writeStatus(std::string_view status) {
         if (data.state & Http2ResponseData::HTTP_STATUS_CALLED) return this;
         data.state |= Http2ResponseData::HTTP_STATUS_CALLED;
+        data.statusWithoutBody = isStatusWithoutBody(status);
         std::string_view code = status.size() >= 3 ? status.substr(0, 3) : std::string_view{"200"};
         data.appendHeader(":status", 7, code.data(), (unsigned) code.size());
         return this;
@@ -202,7 +203,10 @@ struct Http2Response {
     /* As content-length it declares the length of the body. */
     Http2Response *writeHeader(std::string_view key, uint64_t value) {
         writeStatus("200");
-        if (key.size() == 14 && asciiIEquals(key, "content-length")) data.state |= Http2ResponseData::HTTP_WROTE_CONTENT_LENGTH_HEADER;
+        if (key.size() == 14 && asciiIEquals(key, "content-length")) {
+            data.state |= Http2ResponseData::HTTP_WROTE_CONTENT_LENGTH_HEADER;
+            if (data.statusWithoutBody) return this;
+        }
         char buf[utils::U64_MAX_DIGITS];
         auto r = std::to_chars(buf, buf + sizeof(buf), value);
         data.appendHeader(key.data(), (unsigned) key.size(), buf, (unsigned) (r.ptr - buf));
@@ -365,7 +369,6 @@ public:
     /* An open stream has a timeout of its own, so idleTimeoutS depends on which streams are open. */
     bool customTimeouts = false;
     IdleTimeout idleTimer;
-    int drainDepth = 0;
 
     Http2Connection(us_socket_t *socket, Http2Context *context) : s(socket), ctx(context) {}
 
@@ -968,7 +971,7 @@ inline void Http2Connection::recomputeIdleTimeout() {
 }
 
 inline void Http2Connection::borrowSharedOut() {
-    if (out != &ownOut || ownOut.length() != 0 || ctx->sharedOutHolder || closed) return;
+    if (ownOut.length() != 0 || ctx->sharedOutHolder || closed) return;
     ctx->sharedOutHolder = this;
     out = &ctx->sharedOut;
 }
@@ -1039,18 +1042,15 @@ inline void Http2Connection::drainWritable() {
      * Each stream gets at most one slice per pass and the ones that didn't
      * finish re-queue at the back, so a large download can't starve small
      * responses queued behind it. */
-    std::vector<Http2Response *> nested, nestedAgain;
-    std::vector<Http2Response *> &snapshot = drainDepth++ ? nested : draining;
-    snapshot.clear();
-    snapshot.swap(writable);
-    for (Http2Response *stream : snapshot) stream->wantsWrite = false;
+    draining.clear();
+    draining.swap(writable);
+    for (Http2Response *stream : draining) stream->wantsWrite = false;
     size_t i = 0;
-    size_t prevSlice = drainSlice;
-    drainSlice = std::max<size_t>(peerMaxFrameSize, (http2::SOCKET_BACKPRESSURE_HIGH_WATER - std::min<size_t>(out->length(), http2::SOCKET_BACKPRESSURE_HIGH_WATER)) / std::max<size_t>(snapshot.size(), 1));
-    for (; i < snapshot.size(); i++) {
-        if (closed) { drainSlice = prevSlice; drainDepth--; return; }
+    drainSlice = std::max<size_t>(peerMaxFrameSize, (http2::SOCKET_BACKPRESSURE_HIGH_WATER - std::min<size_t>(out->length(), http2::SOCKET_BACKPRESSURE_HIGH_WATER)) / std::max<size_t>(draining.size(), 1));
+    for (; i < draining.size(); i++) {
+        if (closed) { drainSlice = 0; return; }
         if (out->length() >= http2::SOCKET_BACKPRESSURE_HIGH_WATER || connSendWindow <= 0) break;
-        Http2Response *stream = snapshot[i];
+        Http2Response *stream = draining[i];
         if (stream->dead || stream->wantsWrite) continue;
         if (stream->sendWindow <= 0) { markWantsWrite(stream); continue; }
         if (!stream->drain()) markWantsWrite(stream);
@@ -1058,17 +1058,15 @@ inline void Http2Connection::drainWritable() {
     }
     /* Rotate: whatever re-queued itself during this pass (had its slice and
      * wants more) goes behind the streams that didn't get a turn at all. */
-    if (i < snapshot.size()) {
-        std::vector<Http2Response *> &again = drainDepth > 1 ? nestedAgain : drainedAgain;
-        again.clear();
-        again.swap(writable);
-        for (; i < snapshot.size(); i++) markWantsWrite(snapshot[i]);
-        for (Http2Response *stream : again) { stream->wantsWrite = false; if (!stream->dead) markWantsWrite(stream); }
-        again.clear();
+    if (i < draining.size()) {
+        drainedAgain.clear();
+        drainedAgain.swap(writable);
+        for (; i < draining.size(); i++) markWantsWrite(draining[i]);
+        for (Http2Response *stream : drainedAgain) { stream->wantsWrite = false; if (!stream->dead) markWantsWrite(stream); }
+        drainedAgain.clear();
     }
-    snapshot.clear();
-    drainSlice = prevSlice;
-    drainDepth--;
+    draining.clear();
+    drainSlice = 0;
 }
 
 inline void Http2Connection::retireStream(Http2Response *stream, bool abortNow) {
@@ -1146,6 +1144,9 @@ inline void Http2Connection::onData(const char *data, size_t length) {
 }
 
 inline bool Http2Connection::parse(const char *data, size_t length) {
+    /* While a TLS close waits for unsent records, the socket still delivers reads and is neither closed nor shut down. */
+    if (us_socket_ssl_close_waits_for_spill(s)) return false;
+
     if (prefaceOffset < http2::CLIENT_PREFACE_LEN) {
         size_t n = std::min<size_t>(http2::CLIENT_PREFACE_LEN - prefaceOffset, length);
         if (memcmp(data, http2::CLIENT_PREFACE + prefaceOffset, n) != 0) return connectionError(http2::ERR_PROTOCOL_ERROR);
@@ -1526,7 +1527,7 @@ inline bool Http2Connection::handleHeaderBlock(uint32_t streamId, uint8_t flags,
 inline void Http2Response::writeMark() {
     if (data.state & Http2ResponseData::HTTP_WROTE_DATE_HEADER) return;
     LoopData *ld = (LoopData *) us_loop_ext(us_socket_group_loop(us_socket_group(conn->s)));
-    writeHeader("date", std::string_view{ld->date, 29});
+    writeHeader("date", ld->dateHeader());
 }
 
 inline Http2Response *Http2Response::writeContinue() {

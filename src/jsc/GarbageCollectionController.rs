@@ -5,7 +5,6 @@ use core::ffi::c_int;
 
 use bun_core::{Timespec, TimespecMockMode, env_var};
 use bun_event_loop::EventLoopTimer::{EventLoopTimer, State as TimerState, Tag as TimerTag};
-use bun_uws as uws;
 
 use crate::virtual_machine::VirtualMachine;
 
@@ -24,11 +23,6 @@ pub struct GarbageCollectionController {
     idle_gc_at_ms: Cell<[u32; 3]>,
     idle_quiet_ms: Cell<u32>,
 }
-
-bun_event_loop::impl_timer_owner!(
-    GarbageCollectionController;
-    from_gc_repeating_timer_ptr => gc_repeating_timer,
-);
 
 impl Default for GarbageCollectionController {
     fn default() -> Self {
@@ -65,10 +59,7 @@ impl GarbageCollectionController {
         }
     }
 
-    pub(crate) fn init(&self, vm: &VirtualMachine) {
-        let actual = uws::Loop::get();
-        actual.internal_loop_data.jsc_vm.set(vm.jsc_vm.get().cast());
-
+    pub(crate) fn init(&self) {
         self.gc_timer_interval.set(
             env_var::BUN_GC_TIMER_INTERVAL::get()
                 .filter(|&v| v > 0)

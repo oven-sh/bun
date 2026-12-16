@@ -647,8 +647,7 @@ describe("bundler", () => {
   }
 
   // The minifier substitutes a single-use `const x = cond ? (await import()).a() : b`
-  // into its use and re-visits it; the re-visit must not mint a second,
-  // untracked record for the same import().
+  // into its use. That must not mint a second, untracked record for the same import().
   itBundled("dynamic_import_dce/MinifyRevisitDoesNotDuplicateRecord", {
     files: {
       "/entry.ts": /* ts */ `
@@ -1511,7 +1510,7 @@ describe("bundler", () => {
     files: {
       "/entry.ts": /* ts */ `
         export function tool() {
-          const { [String("c")]: c, ...rest } = require("./b.ts");
+          const { [String(["c"])]: c, ...rest } = require("./b.ts");
           return c + JSON.stringify(Object.keys(rest).sort());
         }
         console.log(tool());
@@ -3833,7 +3832,7 @@ describe("bundler", () => {
     },
     stdout: "before\nt start\nt end\ngot u late\nthen late",
     output(out) {
-      expect(out).toContain("await init_t().then(() => ({}))");
+      expect(out).toContain("await (init_t() || Promise.resolve().then(init_t)).then(() => ({}))");
     },
   });
 
@@ -3915,12 +3914,12 @@ describe("bundler", () => {
         export { hoisted as renamed };
         export function fn() { return "fn"; }
         take();
-        export var init = String("late");
+        export var init = String(["late"]);
         var redeclared = String(2);
         for (var forOf of ["of"]) {}
         for (var forIn in { in: 1 }) {}
-        var later = String("late");
-        var hoisted = String("late");
+        var later = String(["late"]);
+        var hoisted = String(["late"]);
         take();
         console.log(read());
         export const d = "DROPPED";
@@ -3968,7 +3967,7 @@ describe("bundler", () => {
       `,
       "/b.js": /* js */ `
         import { w } from "./c.js";
-        export var v = String("V") + w();
+        export var v = String(["V"]) + w();
         export const d = "DROPPED";
       `,
       "/c.js": /* js */ `
@@ -3993,7 +3992,7 @@ describe("bundler", () => {
       `,
       "/b.js": /* js */ `
         import { read } from "./a.js";
-        export var v = String("V");
+        export var v = String(["V"]);
         console.log(read());
         export const d = "DROPPED";
       `,
@@ -4026,7 +4025,7 @@ describe("bundler", () => {
         export { v } from "./c.js";
         export const d = "DROPPED";
       `,
-      "/c.js": `export var v = String("C");`,
+      "/c.js": `export var v = String(["C"]);`,
       "/d.js": /* js */ `
         import { take } from "./a.js";
         take();
@@ -4047,7 +4046,7 @@ describe("bundler", () => {
           get = () => v;
         }
         take();
-        export var v = String("V");
+        export var v = String(["V"]);
         console.log(get());
         export const d = "DROPPED";
       `,
@@ -4452,7 +4451,7 @@ describe("bundler", () => {
       "/b.js": /* js */ `
         import { fire } from "./registry.js";
         fire();
-        export var v = String("V");
+        export var v = String(["V"]);
         export const d = "DROPPED";
       `,
     },
@@ -4472,7 +4471,7 @@ describe("bundler", () => {
       "/b.js": /* js */ `
         import { early, late } from "./a.js";
         early();
-        export let v = String("V");
+        export let v = String(["V"]);
         export const d = "DROPPED";
         console.log(late());
       `,
@@ -4507,10 +4506,10 @@ describe("bundler", () => {
       "/b.js": /* js */ `
         import { fire } from "./registry.js";
         fire();
-        export var a = String("a");
-        export let b = String("b");
-        export const c = String("c");
-        export class d { static x = String("d") }
+        export var a = String(["a"]);
+        export let b = String(["b"]);
+        export const c = String(["c"]);
+        export class d { static x = String(["d"]) }
         export function f() {}
         export const dropped = "DROPPED";
       `,
@@ -4573,7 +4572,7 @@ describe("bundler", () => {
       "/b.js": /* js */ `
         import { fire } from "./registry.js";
         fire();
-        export var v = String("V");
+        export var v = String(["V"]);
         export const d = "DROPPED";
       `,
     },
@@ -4857,4 +4856,173 @@ describe("bundler", () => {
     stdout: "a",
     expected: `import("./x-`,
   });
+
+  // ── Reads that are easy to miss ───────────────────────────────────────
+  // `--aot` has an analysis of its own. test/aot/transpiler-parity-cases.ts
+  // runs this file against it.
+
+  function itReads(name: string, files: Record<string, string>, stdout: string) {
+    itBundled(`dynamic_import_dce/Reads${name}`, {
+      files: {
+        ...files,
+        "/x.ts": /* ts */ `
+          export const a = "a";
+          export function b() { return "b"; }
+          export function ofThis<T>(this: any) { return this.a; }
+        `,
+      },
+      target: "bun",
+      run: { stdout },
+    });
+  }
+
+  itReads(
+    "FunctionExportedByNamespace",
+    {
+      "/entry.ts": /* ts */ `
+        namespace N { export function load() { return import("./x"); } }
+        namespace N { export const a = load().then(ns => ns.a); }
+        console.log(await N.a, (await N.load()).b());
+        export {};
+      `,
+    },
+    "a b",
+  );
+
+  itReads(
+    "ParameterProperty",
+    {
+      "/entry.ts": /* ts */ `
+        import * as x from "./x";
+        class Base {}
+        class Derived extends Base {
+          constructor(public ns?: typeof x, readonly loading?: Promise<typeof x>) {
+            ns ??= x;
+            loading ??= import("./x");
+            super();
+          }
+        }
+        const made = new Derived();
+        console.log((await made.loading)!.a, made.ns!.b());
+      `,
+    },
+    "a b",
+  );
+
+  itReads(
+    "PatternOfVarThatWasNeverAssigned",
+    {
+      "/entry.js": /* js */ `
+        async function read(loads) {
+          if (loads) { var ns = await import("./joins.js"); }
+          const { joined } = ns;
+          return joined();
+        }
+        console.log(await read(false).catch(error => error.name), await read(true));
+      `,
+      "/joins.js": /* js */ `
+        import { posix } from "node:path";
+        export function joined() { return posix.join("a", "b"); }
+      `,
+    },
+    "TypeError a/b",
+  );
+
+  for (const [how, replace] of Object.entries({
+    Member: `globalThis.Promise = Other`,
+    Name: `Promise = Other`,
+    Alias: `const root = globalThis; root["Promise"] = Other`,
+    Parameter: `(root => { root.Promise = Other; })(globalThis)`,
+    DefineProperty: `Object.defineProperty(globalThis, "Promise", { value: Other })`,
+    Assign: `Object.assign(globalThis, { Promise: Other })`,
+  })) {
+    itReads(
+      `AllOfPromiseReplacedBy${how}`,
+      {
+        "/entry.js": /* js */ `
+          class Other extends Promise { static all() { return [{ a: "other" }]; } }
+          ${replace};
+          const [{ a }] = await Promise.all([import("./x")]);
+          console.log(a);
+        `,
+      },
+      "other",
+    );
+  }
+
+  itReads(
+    "ThisOfInstantiationExpression",
+    {
+      "/entry.ts": /* ts */ `
+        let ns;
+        ns = await import("./x");
+        console.log((ns.ofThis<number>)());
+        export {};
+      `,
+    },
+    "a",
+  );
+
+  itReads(
+    "ResultOfCallbackOfAnotherThen",
+    {
+      "/entry.js": /* js */ `
+        let ns;
+        const thenable = { then(callback) { console.log(callback().b()); } };
+        for (const isOwn of [false, true]) await (isOwn ? thenable : import("./x")).then(loaded => (ns ??= loaded));
+      `,
+    },
+    "b",
+  );
+
+  itReads(
+    "VarThatInitializesCatchParameter",
+    {
+      "/entry.js": /* js */ `
+        try { throw 0; } catch (common) { var common = require("./common.cjs"); console.log(common.c); }
+        try { throw 0; } catch (ns) { var ns = require("./x"); console.log(ns.a); }
+      `,
+      "/common.cjs": `exports.c = "c";`,
+    },
+    "c\na",
+  );
+
+  itReads(
+    "StoreThroughVarThatInitializesCatchParameter",
+    {
+      "/entry.js": /* js */ `
+        try { throw 0; } catch (common) { var common = require("./common.cjs"); common.c = "stored"; }
+        console.log(require("./common.cjs").read());
+      `,
+      "/common.cjs": `exports.c = "c"; exports.read = () => exports.c;`,
+    },
+    "stored",
+  );
+
+  for (const [how, specifier] of Object.entries({
+    Name: `"./y.js"`,
+    Choice: `process.argv.length > 99 ? "./x.ts" : "./y.js"`,
+  })) {
+    itReads(
+      `TypeChosenAtRunTimeBeside${how}`,
+      {
+        "/entry.js": /* js */ `
+          import { c } from "./y.js" with { type: "js" };
+          const type = process.argv[99] ?? "js";
+          console.log(c, (await import(${specifier}, { with: { type } })).d);
+        `,
+        "/y.js": `export const c = "c"; export const d = "d";`,
+      },
+      "c d",
+    );
+  }
+
+  itReads(
+    "ChoiceWithEmptyOptions",
+    {
+      "/entry.js": `console.log((await import(process.argv.length > 99 ? "./y.js" : "./x.ts", {})).a);`,
+      "/y.js": `export const a = "y";`,
+    },
+    "a",
+  );
 });

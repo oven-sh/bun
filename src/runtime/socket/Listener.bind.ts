@@ -1,7 +1,7 @@
 import * as b from "../../codegen/bindgen-lib.ts";
 import * as table from "../../codegen/builtins/lib.ts";
 import { SecureContext } from "../api/bun/SecureContext.bind.ts";
-import { DebugHTTPSServer, HTTPSServer } from "../server/server.bind.ts";
+import { HTTPSServer } from "../server/server.bind.ts";
 
 export default b.module({ rustPath: "crate::socket::listener" });
 
@@ -37,7 +37,6 @@ export const listen = b.fn({ ...fromOptions, returns: Listener, rustPath: "crate
 export const TLSListener = b.union({
   listener: Listener,
   https: HTTPSServer,
-  debugHttps: DebugHTTPSServer,
   ignored: b.any,
 });
 export const addServerName = b.fn({

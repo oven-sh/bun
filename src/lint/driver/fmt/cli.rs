@@ -3,6 +3,8 @@
 
 use crate::args::{Argument, Group, Param, error};
 pub use crate::args::{Help, UsageError};
+use crate::bunfig::BunfigOrigin;
+use crate::fmt::config::Flavor;
 use crate::{fs, paths};
 use bun_clap as clap;
 use bun_core::strings;
@@ -322,10 +324,8 @@ pub struct Options {
     pub bunfig_ignore_pattern_count: usize,
     /// The bunfig that was read, or would have been, relative to the working directory.
     pub bunfig: Vec<u8>,
-    /// True if it has a `[fmt]` section, which was read.
-    pub has_bunfig_section: bool,
-    /// True if it was passed with `bun --config=<path>`.
-    pub is_bunfig_from_flag: bool,
+    /// `Some` if it has a `[fmt]` section, which was read.
+    pub bunfig_section: Option<BunfigOrigin>,
     /// `--staged`, `--changed`
     pub only: Option<crate::git::Only>,
     pub with_node_modules: bool,
@@ -334,8 +334,8 @@ pub struct Options {
     pub ignore_unknown: bool,
     /// Files that Prettier or oxfmt would format but this formatter can't aren't an error.
     pub allow_unsupported: bool,
-    /// `Some(true)` for `--flavor oxfmt`, `Some(false)` for `--flavor prettier`.
-    pub is_like_oxfmt: Option<bool>,
+    /// `--flavor`
+    pub(crate) flavor: Option<Flavor>,
     /// Add `[fmt]` to bunfig.toml.
     pub init: bool,
     /// Report what a run would do with this config, without formatting.
@@ -387,14 +387,13 @@ impl Default for Options {
             ignore_pattern: Vec::new(),
             bunfig_ignore_pattern_count: 0,
             bunfig: b"bunfig.toml".to_vec(),
-            has_bunfig_section: false,
-            is_bunfig_from_flag: false,
+            bunfig_section: None,
             only: None,
             with_node_modules: false,
             error_on_unmatched_pattern: true,
             ignore_unknown: false,
             allow_unsupported: false,
-            is_like_oxfmt: None,
+            flavor: None,
             init: false,
             doctor: false,
             as_json: false,
@@ -495,9 +494,9 @@ impl Options {
                 return error(&[b"--format takes json, not \"", text, b"\""]);
             }
             b"flavor" => {
-                self.is_like_oxfmt = match text {
-                    b"oxfmt" => Some(true),
-                    b"prettier" => Some(false),
+                self.flavor = match text {
+                    b"oxfmt" => Some(Flavor::Oxfmt),
+                    b"prettier" => Some(Flavor::Prettier),
                     _ => {
                         return error(&[
                             b"Invalid --flavor value. Expected \"oxfmt\" or \"prettier\", but received \"",
@@ -596,12 +595,12 @@ impl Options {
     }
 
     /// The tool's own error message if it rejects this combination of mode flags.
-    pub(crate) fn mode_conflict_error(&self, is_oxfmt: bool) -> Option<Vec<u8>> {
+    pub(crate) fn mode_conflict_error(&self, flavor: Flavor) -> Option<Vec<u8>> {
         let debug_check_conflict = || {
             (self.write && self.debug_check)
                 .then(|| b"Cannot use --write and --debug-check together.".to_vec())
         };
-        if !is_oxfmt {
+        if flavor == Flavor::Prettier {
             return (self.check && self.list_different)
                 .then(|| b"Cannot use --check and --list-different together.".to_vec())
                 .or_else(debug_check_conflict);
@@ -634,16 +633,15 @@ impl Options {
     }
 
     /// `self` has the options parsed from the bunfig at `path`, which is relative to the working directory. Paths in it
-    /// are relative to [`Options::bunfig_base_directory`]. `is_named` becomes [`Options::is_bunfig_from_flag`].
-    pub fn from_bunfig_at(mut self, path: &[u8], is_named: bool) -> Options {
+    /// are relative to [`Options::bunfig_base_directory`].
+    pub fn from_bunfig_at(mut self, path: &[u8], origin: BunfigOrigin) -> Options {
         self.bunfig = paths::from_native(path);
-        self.has_bunfig_section = true;
-        self.is_bunfig_from_flag = is_named;
+        self.bunfig_section = Some(origin);
         self.config_is_from_bunfig = self.config.is_some();
         self.bunfig_ignore_path_count = self.ignore_path.as_ref().map_or(0, Vec::len);
         self.bunfig_ignore_pattern_count = self.ignore_pattern.len();
         let directory = paths::dirname(&self.bunfig).to_vec();
-        if directory != b"." && !is_named {
+        if directory != b"." && origin == BunfigOrigin::Lookup {
             let files = self.ignore_path.iter_mut().flatten();
             for it in self.config.iter_mut().chain(files) {
                 let portable = paths::from_native(it);
@@ -668,16 +666,18 @@ impl Options {
 
     /// The bunfig.toml in a parent of the working directory, if its `[fmt]` section was read.
     pub(crate) fn bunfig_above(&self) -> Option<&[u8]> {
-        let is_above = paths::dirname(&self.bunfig) != b"." && !self.is_bunfig_from_flag;
-        (is_above && self.has_bunfig_section).then_some(&self.bunfig)
+        let is_above = paths::dirname(&self.bunfig) != b".";
+        (is_above && self.bunfig_section == Some(BunfigOrigin::Lookup)).then_some(&self.bunfig)
     }
 
     /// The directory that paths and patterns in bunfig.toml are relative to, which is the file's directory. A file
     /// passed with `--config` can live anywhere, so then it's the working directory.
     pub(crate) fn bunfig_base_directory(&self, cwd: &[u8]) -> Vec<u8> {
-        match self.is_bunfig_from_flag {
-            true => cwd.to_vec(),
-            false => paths::dirname(&paths::resolve(cwd, &self.bunfig)).to_vec(),
+        match self.bunfig_section {
+            Some(BunfigOrigin::Flag) => cwd.to_vec(),
+            Some(BunfigOrigin::Lookup) | None => {
+                paths::dirname(&paths::resolve(cwd, &self.bunfig)).to_vec()
+            }
         }
     }
 

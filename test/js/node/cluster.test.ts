@@ -13,6 +13,7 @@ import {
   tls as tlsCerts,
 } from "harness";
 import net from "node:net";
+import { reservedPort } from "../../_util/reserved-port";
 
 test.concurrent("cloneable and transferable equals", async () => {
   const dir = tempDirWithFiles("bun-test", {
@@ -711,10 +712,17 @@ const disconnected = new Promise(function poll(resolve) {
   if (require("node:fs").existsSync("disconnected")) resolve();
   else if (Date.now() < deadline) setImmediate(poll, resolve);
 });`;
+// The end of the channel and the end of the process reach a busy primary in either order, in Node too.
+const exitBehindDisconnect = `
+process.on("exit", () => {
+  if (process.connected) return;
+  const deadline = Date.now() + 120_000;
+  while (!process.getBuiltinModule("node:fs").existsSync("disconnected") && Date.now() < deadline);
+});`;
 
 describe.concurrent("worker.disconnect() right after fork()", () => {
   test("lets the worker say that it is online and send", async () => {
-    const job = { "job.js": `require("node:cluster"); process.send("ready");` };
+    const job = { "job.js": `${exitBehindDisconnect} require("node:cluster"); process.send("ready");` };
     expect(await runWorker(`worker.disconnect();`, job)).toEqual({
       stdout: ["online, ready, disconnect, exit 0"],
       stderr: "",
@@ -724,7 +732,10 @@ describe.concurrent("worker.disconnect() right after fork()", () => {
 
   test.each(["job.js", "job.mjs"])("delivers what was sent before it, to %s without node:cluster too", async name => {
     const send = `worker.send(Buffer.alloc(2 << 20, "x").toString()); worker.disconnect();`;
-    const job = { [name]: `process.on("message", message => console.log(message.length)); process.send("ready");` };
+    const job = {
+      [name]: `${exitBehindDisconnect}
+      process.on("message", message => console.log(message.length)); process.send("ready");`,
+    };
     expect(await runWorker(send, job)).toEqual({
       stdout: [String(2 << 20), "ready, disconnect, exit 0"],
       stderr: "",
@@ -826,16 +837,18 @@ test.concurrent.each([
     worker.send({ cmd: "NODE_example" }, ${handle}, () => server.close());
   });`;
   const job = {
-    "job.js": `
-    setTimeout(() => process.exit(1), 120_000);
+    "job.js": `${exitBehindDisconnect}
+    const timeout = setTimeout(() => process.exit(1), 120_000);
     process.on("internalMessage", (message, handle) => {
       if (message.cmd !== "NODE_example") return;
       console.log(String(handle?.constructor.name));
-      process.exit(0);
+      clearTimeout(timeout);
+      handle?.close();
+      process.disconnect();
     });`,
   };
   const result = await runWorker(send, job);
-  // node:net loads node:cluster. On Windows its 'online' still waits behind the ack when the worker exits.
+  // node:net loads node:cluster. On Windows its 'online' can still wait behind the ack when the worker leaves.
   result.stdout = result.stdout.map(line => line.replace("online, ", ""));
   expect(result).toEqual({ stdout: [received, "disconnect, exit 0"], stderr: "", exitCode: 0 });
 });
@@ -1544,12 +1557,15 @@ test.skipIf(isWindows)("dgram worker releases a shared fd it failed to adopt", a
     "main.ts": `
 const cluster = require("node:cluster");
 const dgram = require("node:dgram");
+const { once } = require("node:events");
 const fs = require("node:fs");
 
 if (cluster.isPrimary) {
+  const parentClosed = once(process.stdin.resume(), "end");
   const worker = cluster.fork();
-  worker.on("message", m => {
+  worker.on("message", async m => {
     console.log("worker error code:", m.code);
+    await parentClosed;
     // The port is free once both processes have closed their copy.
     const probe = dgram.createSocket("udp4");
     probe.on("listening", () => { console.log("probe: listening"); probe.close(finish); });
@@ -1581,10 +1597,11 @@ if (cluster.isPrimary) {
     env: { ...bunEnv, PORT: String(udp.port) },
     cwd: String(dir),
     // Becomes fd 3 in the primary.
-    stdio: ["ignore", "pipe", "pipe", (udp as typeof udp & { fd: number }).fd],
+    stdio: ["pipe", "pipe", "pipe", (udp as typeof udp & { fd: number }).fd],
   });
   // Close this process's copy, which would otherwise keep the port bound.
   udp.close();
+  await proc.stdin.end();
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout: stdout.trim(), stderr }).toEqual({
     stdout: "worker error code: ENOTSOCK\nprobe: listening",
@@ -1686,7 +1703,8 @@ if (cluster.isPrimary) {
     await new Promise(resolve => server.close(resolve));
     console.log("a file opened before the primary's close() is a file:", fs.fstatSync(file).isFile());
     console.log("client after the primary's close():", await get(port));
-    worker.kill();
+    // One that disconnected ends by itself, and LeakSanitizer complains if it is killed on the way.
+    if (worker.isConnected()) worker.kill();
   });
 } else {
   const server = http.createServer((req, res) => res.end("worker"));
@@ -2144,21 +2162,16 @@ const net = require("node:net");
 if (cluster.isPrimary) {
   // One shared round-robin handle on a pre-picked port. "die" registers first, so the first connection
   // is handed to it; it exits on that newconn and the primary must hand the unacked connection to "live".
-  const pick = net.createServer();
-  pick.listen(0, "127.0.0.1", () => {
-    const port = pick.address().port;
-    pick.close(() => {
-      const die = cluster.fork({ ROLE: "die", PORT: port });
-      die.once("listening", () => {
-        const live = cluster.fork({ ROLE: "live", PORT: port });
-        let served = false;
-        live.on("message", m => { served = true; console.log(m); live.send("close"); });
-        live.once("listening", () => {
-          const client = net.connect(port, "127.0.0.1", () => client.write("hi"));
-          client.on("error", () => {});
-          client.on("close", () => { if (!served) { console.log("connection dropped"); live.send("close"); } });
-        });
-      });
+  const port = ${await reservedPort()};
+  const die = cluster.fork({ ROLE: "die", PORT: port });
+  die.once("listening", () => {
+    const live = cluster.fork({ ROLE: "live", PORT: port });
+    let served = false;
+    live.on("message", m => { served = true; console.log(m); live.send("close"); });
+    live.once("listening", () => {
+      const client = net.connect(port, "127.0.0.1", () => client.write("hi"));
+      client.on("error", () => {});
+      client.on("close", () => { if (!served) { console.log("connection dropped"); live.send("close"); } });
     });
   });
 } else if (process.env.ROLE === "die") {
@@ -2510,6 +2523,14 @@ test
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "listening false\nexit 0\n", stderr: "", exitCode: 0 });
   });
 
+// What reservedPort() does, for the port that a server got.
+const keepPort = `
+  function keepPort(server, then) {
+    server.once("connection", socket => socket.destroy());
+    require("node:net").connect(server.address().port, "127.0.0.1").on("error", () => {}).resume().once("close", then);
+  }
+`;
+
 test.concurrent.each(["http", "net"])(
   "an http worker listens on the port that its %s server got for port 0 and closed",
   async first => {
@@ -2526,7 +2547,10 @@ test.concurrent.each(["http", "net"])(
             worker.once("message", message => (console.log(message), worker.disconnect()));
           });
         } else {
-          const probe = require("node:${first}").createServer().listen(0, "127.0.0.1", () => process.send("ready"));
+          ${keepPort}
+          const probe = require("node:${first}").createServer().listen(0, "127.0.0.1", () => {
+            keepPort(probe, () => process.send("ready"));
+          });
           process.once("message", () => {
             const { port } = probe.address();
             probe.close(() => {
@@ -2567,8 +2591,9 @@ test.concurrent.each(["port", "0"])(
           else console.log("listening", told), worker.disconnect();
         });
       } else {
+        ${keepPort}
         const probe = require("node:net").createServer().listen(0, "127.0.0.1", () => {
-          setImmediate(() => {
+          keepPort(probe, () => {
             process.send("begin");
             const { port } = probe.address();
             probe.close();
@@ -2674,7 +2699,8 @@ test.skipIf(isWindows).concurrent.each([
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "exit 0\n", stderr: "", exitCode: 0 });
 });
 
-test.skipIf(!isIPv6()).concurrent.each([
+// Not concurrent: the server of another test can have the same port on IPv4.
+test.skipIf(!isIPv6()).serial.each([
   ["the primary binds for it", {}],
   ["it binds for itself", { exclusive: true }],
 ])("an http worker's listen({ ipv6Only: true }) takes no IPv4 connection when %s", async (_, extra) => {
@@ -2761,7 +2787,7 @@ const queuedHandleSides = [
       first.process.disconnect();
       setImmediate(unblock);
     `,
-    worker: `process.send("blocked", block);`,
+    worker: `process.send("blocked", () => block());`,
   },
   {
     side: "worker",
@@ -2769,14 +2795,17 @@ const queuedHandleSides = [
       first.send("start");
       block();
       const reply = request();
+      await accepted;
+      unblock("handed over");
     `,
     worker: `
       const other = net.createServer().listen({ port: 0, host: "127.0.0.1", exclusive: true }, async () => {
         await fill(process);
         process.send("handle", other);
         process.disconnect();
-        process.on("exit", unblock);
-        setImmediate(unblock);
+        process.on("exit", () => unblock());
+        // Until then the primary of node cannot read the handle, whose answer ends the wait of the close.
+        setImmediate(() => (unblock(), block("handed over")));
       });
     `,
   },
@@ -2796,10 +2825,10 @@ test.concurrent.skipIf(isWindows).each(
       import { once } from "node:events";
       import fs from "node:fs";
       import net from "node:net";
-      const unblock = () => fs.writeFileSync("go", "");
-      const block = () => {
+      const unblock = (file = "go") => fs.writeFileSync(file, "");
+      const block = (file = "go") => {
         const deadline = Date.now() + 120_000;
-        while (!fs.existsSync("go") && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+        while (!fs.existsSync(file) && Date.now() < deadline) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
       };
       // For a peer that is blocked.
       const fill = async channel => {
@@ -2862,4 +2891,44 @@ test.concurrent.skipIf(isWindows).each(
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: `reply ${by}\naccepted by ${by}\n`, stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a worker that is gone can be collected", async () => {
+  using dir = tempDir("cluster-worker-collected", {
+    "index.mjs": `
+      import { ChildProcess } from "node:child_process";
+      import cluster from "node:cluster";
+      import { once } from "node:events";
+
+      if (cluster.isPrimary) {
+        const kHandle = Object.getOwnPropertySymbols(ChildProcess.prototype).find(it => it.description === "kHandle");
+        const refs = [];
+        await Promise.all(
+          Array.from({ length: 6 }, () => {
+            const worker = cluster.fork();
+            refs.push(new WeakRef(worker), new WeakRef(worker.process), new WeakRef(worker.process[kHandle]));
+            return Promise.all([once(worker, "exit"), once(worker, "disconnect")]);
+          }),
+        );
+        let alive = refs.length;
+        for (let i = 0; i < 20 && alive > 0; i++) {
+          await new Promise(resolve => setImmediate(resolve));
+          Bun.gc(true);
+          alive = refs.filter(ref => ref.deref()).length;
+        }
+        console.log(alive);
+      } else {
+        process.exit(0);
+      }
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "index.mjs"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
 });

@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use super::connection::Role;
 use bun_collections::HashMap;
 use bun_http_types::h2::flow_control::{RecvWindow, SendWindow};
 use bun_http_types::h2::frame::ErrorCode;
@@ -69,17 +70,24 @@ impl PendingFrame {
     }
 }
 
+/// The endpoint whose id space the stream is in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenedBy {
+    Peer,
+    /// A client's request or a server's push.
+    Us,
+}
+
 /// Both halves of a stream. Fields are cells, because JS run by a callback or a write can reach the same stream again.
 pub(crate) struct Stream {
     pub id: u32,
-    /// We opened it: a client's request or a server's push.
-    pub is_local: bool,
+    pub opened_by: OpenedBy,
     /// Only the table changes it, because it counts the open streams.
     state: Cell<State>,
     /// An RST_STREAM closed the stream. `Peer` once the peer has sent one, even after ours.
     pub reset: Cell<Option<ResetBy>>,
     /// The JS `Http2Stream`.
-    pub js_context: JsCell<StrongOptional>,
+    pub js_context: StrongOptional,
     /// JS destroyed its `Http2Stream`, or only waits for someone to read it.
     released: Cell<bool>,
     /// The handler that tells JS about the close has run, or is running for a close that JS asked for.
@@ -121,17 +129,17 @@ pub(crate) struct Stream {
 impl Stream {
     pub(crate) fn new(
         id: u32,
-        is_local: bool,
+        opened_by: OpenedBy,
         state: State,
         initial_send: u32,
         initial_recv: u32,
     ) -> Self {
         Stream {
             id,
-            is_local,
+            opened_by,
             state: Cell::new(state),
             reset: Cell::new(None),
-            js_context: JsCell::new(StrongOptional::empty()),
+            js_context: StrongOptional::empty(),
             released: Cell::new(false),
             close_delivered: Cell::new(false),
             closed_in_read: Cell::new(0),
@@ -172,7 +180,7 @@ impl Stream {
 
     /// Closed, and JS has no `Http2Stream` for it any more.
     fn is_forgettable(&self) -> bool {
-        self.is_closed() && (self.released.get() || !self.js_context.get().has())
+        self.is_closed() && (self.released.get() || !self.js_context.has())
     }
 
     #[inline]
@@ -193,21 +201,20 @@ impl Stream {
     pub(crate) fn context(&self) -> JSValue {
         self.js_context
             .get()
-            .get()
             .unwrap_or_else(|| JSValue::js_number(self.id as f64))
     }
 
     pub(crate) fn set_context(&self, value: JSValue, global: &JSGlobalObject) {
-        self.js_context.set(StrongOptional::create(value, global));
+        self.js_context.set(global, value);
     }
 
     /// The stream error that answers an inbound DATA frame, if the stream has to refuse it.
-    pub(crate) fn data_refusal(&self, is_server: bool) -> Option<ErrorCode> {
+    pub(crate) fn data_refusal(&self, role: Role) -> Option<ErrorCode> {
         if !self.inbound_state().can_receive() {
             return Some(ErrorCode::STREAM_CLOSED);
         }
         // RFC 9113 §8.1: a response starts with HEADERS. nghttp2 ends the session here, fetch() resets the stream.
-        if !is_server && !self.recv_final_headers.get() {
+        if role == Role::Client && !self.recv_final_headers.get() {
             return Some(ErrorCode::PROTOCOL_ERROR);
         }
         None
@@ -256,8 +263,8 @@ pub(crate) struct StreamTable {
     /// The reads that are being parsed, one inside the other. Nothing is forgotten meanwhile.
     read_depth: Cell<u32>,
     read_count: Cell<u32>,
-    /// `end_read` has entries to forget.
-    has_forgettable: Cell<bool>,
+    /// The entries for `end_read` to forget.
+    forgettable: JsCell<Vec<u32>>,
     /// The `Http2Stream`s that closed with unread data. Weak, because their reader may never come.
     unread: JsCell<Vec<Weak<()>>>,
 }
@@ -297,10 +304,9 @@ impl StreamTable {
     }
 
     fn open_count(&self, stream: &Stream) -> &Cell<u32> {
-        if stream.is_local {
-            &self.open_local
-        } else {
-            &self.open_peer
+        match stream.opened_by {
+            OpenedBy::Us => &self.open_local,
+            OpenedBy::Peer => &self.open_peer,
         }
     }
 
@@ -350,7 +356,7 @@ impl StreamTable {
 
     /// Remembers the `Http2Stream` of `stream` past its release, for as long as something else keeps it alive.
     pub(crate) fn remember_unread(&self, stream: &Stream, global: &JSGlobalObject) {
-        let Some(context) = stream.js_context.get().get() else {
+        let Some(context) = stream.js_context.get() else {
             return;
         };
         let weak = Weak::create_passive(context, global);
@@ -376,7 +382,7 @@ impl StreamTable {
             return;
         }
         if self.is_reading() {
-            self.has_forgettable.set(true);
+            self.forgettable.with_mut(|ids| ids.push(stream.id));
         } else {
             self.map.with_mut(|map| map.remove(&stream.id));
         }
@@ -396,9 +402,14 @@ impl StreamTable {
 
     pub(crate) fn end_read(&self) {
         self.read_depth.set(self.read_depth.get() - 1);
-        if !self.is_reading() && self.has_forgettable.replace(false) {
-            self.map
-                .with_mut(|map| map.retain(|_, stream| !stream.is_forgettable()));
+        if !self.is_reading() {
+            self.forgettable.with_mut(|ids| {
+                for id in ids.drain(..) {
+                    if self.get(id).is_some_and(|stream| stream.is_forgettable()) {
+                        self.map.with_mut(|map| map.remove(&id));
+                    }
+                }
+            });
         }
     }
 
@@ -410,7 +421,7 @@ impl StreamTable {
         self.open_local.set(0);
         self.open_peer.set(0);
         self.open_request_bytes.set(0);
-        self.has_forgettable.set(false);
+        drop(self.forgettable.take());
     }
 
     /// Every entry, for a loop that runs JS. A stream added meanwhile isn't visited.

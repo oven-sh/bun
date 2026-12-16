@@ -1,6 +1,7 @@
 //! Build failures: collecting, indexing and sending them to clients.
 
 use super::*;
+use bun_core::fmt::PushFmt as _;
 
 impl DevServer {
     pub(super) fn encode_serialized_failures(
@@ -8,7 +9,7 @@ impl DevServer {
         failures: &[SerializedFailure],
         buf: &mut Vec<u8>,
         inspector_agent: Option<BunFrontendDevServerAgent<'_>>,
-    ) -> Result<(), AllocError> {
+    ) {
         let mut all_failures_len: usize = 0;
         for fail in failures {
             all_failures_len += fail.data.len();
@@ -38,7 +39,6 @@ impl DevServer {
                 BunString::clone_latin1(failures_encoded),
             );
         }
-        Ok(())
     }
 
     pub(super) fn send_serialized_failures(
@@ -46,12 +46,11 @@ impl DevServer {
         resp: AnyResponse,
         failures: &[SerializedFailure],
         inspector_agent: Option<BunFrontendDevServerAgent<'_>>,
-    ) -> crate::Result<()> {
+    ) {
         let mut buf: Vec<u8> = Vec::with_capacity(2048);
 
         let page_title = "Build Failed";
-        write!(
-            buf,
+        buf.push_fmt(format_args!(
             concat!(
                 "<!doctype html>\n",
                 "<html lang=\"en\">\n",
@@ -66,10 +65,9 @@ impl DevServer {
                 "<script>let error=Uint8Array.from(atob(\"",
             ),
             page_title
-        )
-        .unwrap();
+        ));
 
-        self.encode_serialized_failures(failures, &mut buf, inspector_agent)?;
+        self.encode_serialized_failures(failures, &mut buf, inspector_agent);
 
         let pre = const_format::concatcp!(
             "\"),c=>c.charCodeAt(0));let config={bun:\"",
@@ -92,7 +90,6 @@ impl DevServer {
                 ..Default::default()
             },
         );
-        Ok(())
     }
 }
 
@@ -162,7 +159,7 @@ impl DevServer {
             let route_bundle::Data::Html(html) = &route_bundle.data else {
                 continue;
             };
-            if html.bundled_html_text.is_some() {
+            if html.bundled_html.is_some() {
                 continue;
             }
             let file_index = html.bundled_file;
@@ -244,13 +241,13 @@ impl DevServer {
                         &mut gts,
                         incremental_graph::TraceDependencyGoal::NoStop,
                         index,
-                    )?,
+                    ),
                     serialized_failure::Owner::Client(index) => self.graphs.trace_dependencies(
                         index,
                         &mut gts,
                         incremental_graph::TraceDependencyGoal::NoStop,
                         index,
-                    )?,
+                    ),
                 }
             }
 
@@ -346,10 +343,10 @@ impl DevServer {
             // Special-case files being deleted: the importers report them.
             match graph {
                 bake::Graph::Server | bake::Graph::Ssr => {
-                    self.graphs.server.on_file_deleted(abs_path, bv2)?
+                    self.graphs.server.on_file_deleted(abs_path, bv2)
                 }
                 bake::Graph::Client => {
-                    self.graphs.client.on_file_deleted(abs_path, bv2)?;
+                    self.graphs.client.on_file_deleted(abs_path, bv2);
                     // The html file of a route has no importer.
                     if let Some(file) = self
                         .graphs
@@ -396,7 +393,7 @@ impl DevServer {
         &mut self,
         abs_path: &[u8],
         graph: bake::Graph,
-    ) -> crate::Result<&mut Log> {
+    ) -> crate::Result<&Log> {
         debug_assert!(self.current_bundle.is_some());
 
         let _g = self.graph_safety_lock.guard();
@@ -416,13 +413,10 @@ impl DevServer {
             .current_bundle
             .as_mut()
             .expect("infallible: bundle active");
-        let gop = current_bundle
+        Ok(current_bundle
             .resolution_failure_entries
-            .get_or_put(owner)?;
-        if !gop.found_existing {
-            *gop.value_ptr = Log::init();
-        }
-        Ok(gop.value_ptr)
+            .entry(owner)
+            .or_insert_with(Log::init))
     }
 
     fn mark_all_route_children_failed(&mut self, route_index: router::RouteIndex) {

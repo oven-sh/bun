@@ -2,8 +2,7 @@
 
 use bun_zlib::{Deflater, Inflater, deflate, inflate};
 
-/// What was negotiated (RFC 7692 §7.1). `PerMessageDeflateParams` in WebSocketDeflate.h.
-#[repr(C)]
+/// What was negotiated (RFC 7692 §7.1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Params {
     pub server_max_window_bits: u8,

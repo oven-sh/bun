@@ -12,6 +12,7 @@ import {
   tls,
 } from "harness";
 import path from "path";
+import { reservedPort } from "../../../_util/reserved-port";
 
 describe.concurrent("Server", () => {
   test("should not use 100% CPU when websocket is idle", async () => {
@@ -735,7 +736,7 @@ test("should be able to await server.stop()", async () => {
   const ready = Promise.withResolvers();
   const received = Promise.withResolvers();
   using server = Bun.serve({
-    port: 0,
+    port: await reservedPort(),
     // Avoid waiting for DNS resolution in fetch()
     hostname: "127.0.0.1",
     async fetch(req) {
@@ -1720,7 +1721,7 @@ test("should be able to await server.stop(true) with keep alive", async () => {
   const ready = Promise.withResolvers();
   const received = Promise.withResolvers();
   using server = Bun.serve({
-    port: 0,
+    port: await reservedPort(),
     // Avoid waiting for DNS resolution in fetch()
     hostname: "127.0.0.1",
     async fetch(req) {

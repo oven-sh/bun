@@ -82,12 +82,15 @@ public:
     }
 
     /* Called only once per request */
-    void writeMark() {
+    ALWAYS_INLINE void writeMark() {
         if (getHttpResponseData()->state & HttpResponseData<SSL>::HTTP_WROTE_DATE_HEADER) {
             return;
         }
         /* Date is always written */
-        writeHeaderLine("Date", std::string_view(((LoopData *) us_loop_ext(us_socket_group_loop(us_socket_group((us_socket_t *) this))))->date, 29));
+        const std::string_view date = ((LoopData *) us_loop_ext(us_socket_group_loop(us_socket_group((us_socket_t *) this))))->dateHeader();
+        if (!Super::writeAllToCorkBuffer(std::string_view("Date: ", 6), date, std::string_view("\r\n", 2))) [[unlikely]] {
+            writeHeaderLine("Date", date);
+        }
         getHttpResponseData()->state |= HttpResponseData<SSL>::HTTP_WROTE_DATE_HEADER;
     }
 
@@ -579,7 +582,7 @@ public:
 
     /* The socket must be corked, with the 101 already written. The caller adopts it in place: onData tells the upgrade by the kind of its socket. */
     void destroyForUpgrade() {
-        static_assert(sizeof(UpgradedSocketData) + 128 <= sizeof(HttpResponseData<SSL>));
+        static_assert(sizeof(UpgradedSocketData) + 144 <= sizeof(HttpResponseData<SSL>));
         BackPressure backpressure = leaveHttp().backpressure;
         new (us_socket_ext((us_socket_t *) this)) UpgradedSocketData{{std::move(backpressure)}, nullptr, nullptr};
     }
@@ -638,12 +641,6 @@ public:
     HttpResponse *writeRawInformational(std::string_view data) {
         Super::write(data.data(), data.length());
         return this;
-    }
-
-    /* RFC 9110 8.6: a 1xx or 204 has no body and MUST NOT carry Content-Length. A 304 MAY carry one, so its caller decides. */
-    static bool isStatusWithoutBody(std::string_view status) {
-        return status.length() >= 3 && (status.length() == 3 || status[3] == ' ')
-            && (status[0] == '1' || (status[0] == '2' && status[1] == '0' && status[2] == '4'));
     }
 
     /* Write the HTTP status */
@@ -778,12 +775,6 @@ public:
      * Starts a timeout in some cases. Returns [ok, hasResponded] */
     std::pair<bool, bool> tryEnd(std::string_view data, uintmax_t totalSize = 0, bool closeConnection = false) {
         bool ok = internalEnd(data, totalSize, true, closeConnection);
-        /* internalEnd's close gate may have closed the socket (destructing the
-         * ext hasResponded() reads); that only happens once the response has
-         * completed, so report responded without touching it. */
-        if (us_socket_is_closed((us_socket_t *) this)) {
-            return {ok, true};
-        }
         return {ok, hasResponded()};
     }
 
@@ -929,7 +920,7 @@ public:
 
             /* If we're no longer in a cork slot, either: (a) the handler wrote
              * large data that triggered an internal uncork, (b) our empty slot
-             * was stolen by another request during an await, or (c) we were
+             * was taken by a write to another socket, or (c) we were
              * upgraded to a WebSocket (upgrade() uncorked it). In all cases
              * our data (if any) was already flushed; nothing to do. After an
              * upgrade HttpResponseData is already destructed, so don't read it. */

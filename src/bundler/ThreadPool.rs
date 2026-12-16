@@ -64,11 +64,6 @@ enum WorkerPool {
     Lent(BackRef<ThreadPoolLib::ThreadPool>),
 }
 
-// SAFETY: `ThreadPool` is shared across worker threads; the only mutated
-// field (`workers_assignments`) is guarded by its `bun_threading::Guarded`, and
-// the pointer fields are set during init, before the pool is shared with
-// worker threads, and only read thereafter.
-unsafe impl Send for ThreadPool {}
 // SAFETY: `&ThreadPool` is read concurrently from worker-pool threads via
 // `get_worker(&self)`; the only field mutated under `&self` is
 // `workers_assignments` (through its `bun_threading::Guarded` lock), and the
@@ -81,9 +76,9 @@ impl ThreadPool {
     /// resolve without a separate module path.
     pub type Worker = Worker;
 
-    pub(crate) fn init(worker_pool: Option<NonNull<ThreadPoolLib::ThreadPool>>) -> ThreadPool {
+    pub(crate) fn init(worker_pool: Option<&ThreadPoolLib::ThreadPool>) -> ThreadPool {
         let worker_pool = match worker_pool {
-            Some(lent) => WorkerPool::Lent(BackRef::from(lent)),
+            Some(lent) => WorkerPool::Lent(BackRef::new(lent)),
             None => {
                 let cpu_count = bun_core::get_thread_count();
                 bun_core::scoped_log!(ThreadPool, "{} workers", cpu_count);
@@ -186,8 +181,7 @@ impl ThreadPool {
         );
     }
 
-    // returns `&'static mut` — the `Worker` lives until `ThreadPool::drop`; detaching from `&self` lets
-    // callers re-borrow `ThreadPool` while holding the worker.
+    // The `Worker` lives until `ThreadPool::drop`.
     // Takes `&self` (not `&mut`) because this is called concurrently from
     // worker-pool threads via `Worker::get`; mutation goes through the
     // `bun_threading::Guarded` on `workers_assignments`.
@@ -200,34 +194,26 @@ impl ThreadPool {
     // call would mean ~100 K contended acquisitions on a 19 K-module build —
     // ~97 % of the build's futex traffic per perf.
     #[inline]
-    fn get_worker(&self, ctx: &BundleV2<'_>) -> &'static mut Worker {
+    fn get_worker(&self, ctx: &BundleV2<'_>) -> NonNull<Worker> {
         let (generation, worker) = TLS_WORKER.get();
         if generation == self.generation {
-            // SAFETY: cached by `get_worker_slow` on this thread; the Worker is
-            // heap-pinned (boxed in the slow path) and live while
-            // `self.generation` is, and a new pool at the same address has a fresh
-            // generation, so a stale TLS entry never matches here.
-            return unsafe { &mut *worker };
+            return worker;
         }
         self.get_worker_slow(ctx)
     }
 
     #[cold]
-    fn get_worker_slow(&self, ctx: &BundleV2<'_>) -> &'static mut Worker {
+    fn get_worker_slow(&self, ctx: &BundleV2<'_>) -> NonNull<Worker> {
         let id = bun_threading::current_thread_id();
-        let assigned = (self.workers_assignments.lock().get(&id)).map(AliasableBox::as_ptr);
+        let assigned = (self.workers_assignments.lock().get(&id)).map(AliasableBox::as_non_null);
         let worker = assigned.unwrap_or_else(|| {
             let worker = Worker::new(ctx);
-            let ptr = worker.as_ptr();
-            bun_core::handle_oom(self.workers_assignments.lock().put(id, worker));
+            let ptr = worker.as_non_null();
+            self.workers_assignments.lock().put(id, worker);
             ptr
         });
         TLS_WORKER.set((self.generation, worker));
-        // SAFETY: no other thread looks up `id`. Dropping the `BundleV2` takes every entry, so it
-        // must not happen while a task has its worker. It waits for the source map tasks itself.
-        // Its callers `wait_for_parse` first, except when `enqueue_entry_points_*` returns an
-        // error, which only a failed allocation makes it do.
-        unsafe { &mut *worker }
+        worker
     }
 }
 
@@ -255,8 +241,8 @@ impl Drop for ThreadPool {
 /// [`ThreadPool::generation`] (not the pool pointer — `Bun.build()` reuse makes
 /// pointer identity ABA). `0` never matches a live pool.
 #[thread_local]
-static TLS_WORKER: core::cell::Cell<(u64, *mut Worker)> =
-    core::cell::Cell::new((0, core::ptr::null_mut()));
+static TLS_WORKER: core::cell::Cell<(u64, NonNull<Worker>)> =
+    core::cell::Cell::new((0, NonNull::dangling()));
 
 static POOL_GENERATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
@@ -281,7 +267,7 @@ pub struct Worker {
 
     pub(crate) temporary_arena: bun_alloc::Arena,
     pub(crate) stmt_list: StmtList,
-    ast_memory_store: bun_ast::ASTMemoryAllocator,
+    ast_memory_store: bun_ast::ASTMemoryAllocator<'static>,
 
     /// `ThreadPoolLib.Thread.current` — `None` when called off a pool thread.
     /// `ParentRef` (not raw `*mut`) because the pool-owned `Thread` strictly
@@ -305,24 +291,29 @@ impl Worker {
 }
 
 /// This thread's [`Worker`], whose AST store is the active one until the drop.
-pub(crate) struct WorkerGuard(&'static mut Worker);
+pub(crate) struct WorkerGuard(NonNull<Worker>);
 
 impl Deref for WorkerGuard {
     type Target = Worker;
     fn deref(&self) -> &Worker {
-        self.0
+        // SAFETY: see `deref_mut`.
+        unsafe { self.0.as_ref() }
     }
 }
 
 impl DerefMut for WorkerGuard {
     fn deref_mut(&mut self) -> &mut Worker {
-        self.0
+        // SAFETY: no other thread looks this worker up, and a task passes its borrow down instead of
+        // asking again. Dropping the `BundleV2` takes every worker, so it must not happen during a
+        // task. It waits for the source map tasks itself. Its callers `wait_for_parse` first, except
+        // when `enqueue_entry_points_*` returns an error, which only a failed allocation makes it do.
+        unsafe { self.0.as_mut() }
     }
 }
 
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
-        self.0.ast_memory_store.pop();
+        self.ast_memory_store.pop();
     }
 }
 
@@ -340,25 +331,21 @@ impl Worker {
         unsafe { bun_core::heap::destroy(bun_core::from_field_ptr!(Worker, drop_task, task)) };
     }
 
-    // holds `&'static mut` (detached) — the `Worker` is
-    // heap-pinned (boxed in `new`) and outlives any `ctx`
-    // borrow. Tying it to `ctx`'s lifetime would
-    // forbid the `worker` ↔ `ctx` re-borrows in `ParseTask::run_*`.
+    // Tying the guard to `ctx`'s lifetime would forbid the `worker` ↔ `ctx` re-borrows in `ParseTask::run_*`.
     pub(crate) fn get(ctx: &BundleV2<'_>) -> WorkerGuard {
-        let worker = ctx.graph.pool().get_worker(ctx);
-
+        let mut worker = WorkerGuard(ctx.graph.pool().get_worker(ctx));
         worker.ast_memory_store.push();
-
-        WorkerGuard(worker)
+        worker
     }
 
     fn new(ctx: &BundleV2<'_>) -> AliasableBox<Worker> {
         WORKER_LIVE_COUNT.fetch_add(1, Ordering::SeqCst);
         Output::Source::configure_thread();
         let heap = AliasableBox::new(ThreadLocalArena::new());
-        // SAFETY: `heap` is the last field to drop.
+        // SAFETY: `heap` is the last field to drop, so it outlives the fields that borrow the
+        // arena and the log allocated in it. A `Worker` is used by one thread at a time.
         let arena: &'static ThreadLocalArena = unsafe { &*heap.as_ptr() };
-        let log: *mut bun_ast::Log = arena.alloc(bun_ast::Log::init());
+        let log = arena.alloc(bun_ast::Log::init());
         // `'static` stands for the bundle's lifetime, here and in the transpilers made from `ctx`.
         let ctx = bun_ptr::BackRef::from(NonNull::from(ctx).cast::<BundleV2<'static>>());
 
@@ -383,16 +370,27 @@ impl Worker {
     }
 
     pub(crate) fn transpiler_for_target(&mut self, target: Target) -> &mut Transpiler<'static> {
+        self.transpiler_and_main_resolver(target).0
+    }
+
+    /// The resolver is `None` if `target` selects `self.transpiler`, which owns it.
+    pub(crate) fn transpiler_and_main_resolver(
+        &mut self,
+        target: Target,
+    ) -> (
+        &mut Transpiler<'static>,
+        Option<&mut bun_resolver::Resolver<'static>>,
+    ) {
         if target == Target::Browser && self.transpiler.options.target != target {
-            let (arena, log) = (self.arena(), self.transpiler.log);
+            let (arena, log) = (self.arena(), self.transpiler.log());
             let other = self.other_transpiler.get_or_insert_with(|| {
                 let client = self.ctx.client_transpiler_ref().unwrap();
                 Box::new(Transpiler::for_worker(client, arena, log))
             });
             debug_assert!(other.options.target == target);
-            return other;
+            return (other, Some(&mut self.transpiler.resolver));
         }
 
-        &mut self.transpiler
+        (&mut self.transpiler, None)
     }
 }

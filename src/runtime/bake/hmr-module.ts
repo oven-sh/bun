@@ -8,13 +8,19 @@
 // This was done to make incremental updates as isolated as possible.
 import {
   __callDispose,
+  __decorateElement,
+  __decoratorMetadata,
+  __decoratorStart,
   __EARLY_RETURN_SENTINEL,
   __legacyDecorateClassTS,
   __legacyDecorateParamTS,
   __legacyMetadataTS,
   __MEMO_CACHE_SENTINEL,
   __name,
+  __privateAdd,
+  __privateGet,
   __rawTemplate,
+  __runInitializers,
   __using,
 } from "../../runtime.bun";
 // This import is different based on client vs server side.
@@ -103,6 +109,8 @@ export class HMRModule {
   /** For ESM, this is the converted CJS exports.
    *  For CJS, this is the `module` object. */
   cjs: CJSModule | any | null;
+  /** Set by a file with the `binary` loader. Its indices are not exports. */
+  declare bytes?: Uint8Array;
   /** When a module fails to load, trying to load it again
    *  should throw the same error */
   failure: unknown = null;
@@ -553,7 +561,7 @@ function parseEsmDependencies<T extends GenericModuleLoader<any>>(
 }
 
 function getEsmExports(m: HMRModule) {
-  return m.esm ? m.exports : (m.exports ??= toESM(m.cjs.exports));
+  return m.esm ? m.exports : (m.exports ??= toESM(m));
 }
 
 type HotAcceptFunction = (esmExports?: any | void) => void;
@@ -879,6 +887,7 @@ class AsyncImportError extends Error {
 
 /** See `runtime.js`'s `__toCommonJS`. This omits the cache. */
 function toCommonJS(from: any) {
+  if (from && Object.prototype.hasOwnProperty.call(from, "module.exports")) return from["module.exports"];
   var desc,
     entry = Object.defineProperty({}, "__esModule", { value: true });
   if ((from && typeof from === "object") || typeof from === "function")
@@ -893,9 +902,9 @@ function toCommonJS(from: any) {
   return entry;
 }
 
-function toESM(mod: any) {
+function toESM({ cjs: { exports: mod }, bytes }: HMRModule) {
   const to = Object.defineProperty(Object.create(null), "default", { value: mod, enumerable: true });
-  if ((mod && typeof mod === "object") || typeof mod === "function")
+  if ((mod && typeof mod === "object" && mod !== bytes) || typeof mod === "function")
     for (let key of Object.getOwnPropertyNames(mod))
       if (!Object.prototype.hasOwnProperty.call(to, key))
         Object.defineProperty(to, key, {
@@ -969,6 +978,12 @@ registerSynthetic("bun:wrap", {
   __legacyDecorateClassTS,
   __legacyDecorateParamTS,
   __legacyMetadataTS,
+  __decoratorStart,
+  __decorateElement,
+  __decoratorMetadata,
+  __runInitializers,
+  __privateAdd,
+  __privateGet,
   __using,
   __callDispose,
   __rawTemplate,

@@ -4,9 +4,15 @@ use bun_lint_oxlint::ast_util::get_inner_expression;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Never,
+    Always,
+}
+
 /// Require or disallow "Yoda" conditions.
 pub struct Yoda {
-    is_always: bool,
+    mode: Mode,
     except_range: bool,
     only_equality: bool,
 }
@@ -226,9 +232,9 @@ fn flipped_text<'a>(
                 && file.last_token(left).is_some_and(|last| !ast_utils::can_tokens_be_adjacent(last, after))
         })
     };
-    let (needs_space_before, needs_space_after) = match file.language().is_oxlint {
-        true => oxlint_needs_spaces(file.text(), whole, left_side, right_side),
-        false => (needs_space_before(), needs_space_after()),
+    let (needs_space_before, needs_space_after) = match file.language().tool() {
+        Tool::Oxlint => oxlint_needs_spaces(file.text(), whole, left_side, right_side),
+        Tool::Eslint => (needs_space_before(), needs_space_after()),
     };
     let space = |is_needed: bool| -> &'static [u8] { if is_needed { b" " } else { b"" } };
     Some(
@@ -262,7 +268,7 @@ impl Rule for Yoda {
     fn new(options: &Options) -> Self {
         let object = options.object(1);
         Yoda {
-            is_always: options.str(0) == Some("always"),
+            mode: if options.str(0) == Some("always") { Mode::Always } else { Mode::Never },
             except_range: object.bool_or("exceptRange", false),
             only_equality: object.bool_or("onlyEquality", false),
         }
@@ -278,12 +284,12 @@ impl Rule for Yoda {
         if self.only_equality && !matches!(op, BinOp::EqEq | BinOp::EqEqEq) {
             return;
         }
-        let (expected_literal, expected_non_literal) = match self.is_always {
-            true => (left, right),
-            false => (right, left),
+        let (expected_literal, expected_non_literal) = match self.mode {
+            Mode::Always => (left, right),
+            Mode::Never => (right, left),
         };
         // oxlint looks through type-only wrappers: `"a" as T`.
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let is_literal_like = |it: Expr<'a>| is_literal_like(if is_oxlint { get_inner_expression(it) } else { it });
         if !is_literal_like(expected_non_literal)
             || is_literal_like(expected_literal)
@@ -293,7 +299,7 @@ impl Rule for Yoda {
         }
         cx.report(e, EXPECTED)
             .data("operator", bin_op_text(op))
-            .data("expectedSide", if self.is_always { "left" } else { "right" })
+            .data("expectedSide", if self.mode == Mode::Always { "left" } else { "right" })
             .fix(|fixer| {
                 let text = flipped_text(fixer.file(), e, left, right, flipped)?;
                 Some(fixer.replace(e, text))

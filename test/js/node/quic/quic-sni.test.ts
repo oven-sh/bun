@@ -102,7 +102,7 @@ test("an identity with several cert/key pairs installs a matching pair", async (
     alpn: ["quic-test"],
   });
   try {
-    // BoringSSL's legacy API keeps one credential per SSL_CTX: the last pair.
+    // One identity per key type: the last pair.
     expect(await servedCommonName(server.address, "anything.example")).toBe("agent2");
   } finally {
     await server.close();
@@ -112,6 +112,8 @@ test("an identity with several cert/key pairs installs a matching pair", async (
 // The client destroys itself as soon as it has 1-RTT keys. The listener reads its Finished and
 // CONNECTION_CLOSE together, so lsquic frees the connection before the session reports the handshake.
 test("session.certificate returns the servername's identity after lsquic frees the connection", async () => {
+  // The answer fits one datagram. A client that reads it in two closes in a Handshake packet, which ends the handshake.
+  const small = { keys: [createPrivateKey(readKey("ec-key.pem"))], certs: [readKey("ec-cert.pem")] };
   const reported = Promise.withResolvers<unknown>();
   await using server = await listen(
     session => {
@@ -127,7 +129,7 @@ test("session.certificate returns the servername's identity after lsquic frees t
           peerMaxIdleTimeout: (session as any).remoteTransportParams?.maxIdleTimeout,
         });
     },
-    { sni: { "*": identity1, "agent2.example": identity2 }, alpn: ["quic-test"] },
+    { sni: { "*": identity1, "agent2.example": small }, alpn: ["quic-test"] },
   );
 
   const client = await connect(server.address!, {
@@ -605,11 +607,13 @@ test("a server that verifies clients trusts the default CA list and doesn't anno
   });
 });
 
-// https://github.com/oven-sh/bun/issues/32234
-test("a client verifies an Ed25519 server certificate", async () => {
-  const fixtures = join(import.meta.dir, "..", "tls", "fixtures");
-  const cert = readFileSync(join(fixtures, "ed25519-cert.pem"));
-  const key = createPrivateKey(readFileSync(join(fixtures, "ed25519-key.pem")));
+test.each([
+  // https://github.com/oven-sh/bun/issues/32234
+  ["Ed25519", "tls/fixtures/ed25519-cert.pem", "tls/fixtures/ed25519-key.pem"],
+  ["ML-DSA-87", "tls/fixtures/ml-dsa-87-cert.pem", "test/fixtures/keys/ml_dsa_87_private_seed_only.pem"],
+])("a client verifies an %s server certificate", async (_name, certFile, keyFile) => {
+  const cert = readFileSync(join(import.meta.dir, "..", certFile));
+  const key = createPrivateKey(readFileSync(join(import.meta.dir, "..", keyFile)));
   await using server = await listen(ignoreErrors, {
     sni: { "*": { keys: [key], certs: [cert] } },
     alpn: ["quic-test"],
@@ -620,6 +624,32 @@ test("a client verifies an Ed25519 server certificate", async () => {
   } finally {
     await session.close();
   }
+});
+
+test("session.certificate is the one that was served, of several", async () => {
+  const read = (name: string) => readFileSync(join(import.meta.dir, "..", name));
+  const reported = Promise.withResolvers<string | undefined>();
+  await using server = await listen(
+    session => {
+      ignoreErrors(session);
+      session.closed.then(() => reported.reject(new Error("closed before the handshake")), reported.reject);
+      session.onhandshake = () => reported.resolve((session.certificate as X509Certificate | undefined)?.subject);
+    },
+    {
+      sni: {
+        "*": {
+          keys: [createPrivateKey(read("test/fixtures/keys/ml_dsa_65_private_seed_only.pem")), key1],
+          certs: [read("tls/fixtures/ml-dsa-65-cert.pem"), cert1],
+        },
+      },
+      alpn: ["quic-test"],
+    },
+  );
+  const served = await servedCommonName(server.address!, "localhost");
+  expect({ served, reported: await reported.promise }).toEqual({
+    served: "ml-dsa-65-localhost",
+    reported: "CN=ml-dsa-65-localhost",
+  });
 });
 
 test("connect() refuses a servername with a NUL byte", async () => {
@@ -716,4 +746,45 @@ test.each([
     session.destroy();
     server.destroy();
   }
+});
+
+test("an HTTP/3 sessionTicket resumes", async () => {
+  await using server = await listen(
+    session => {
+      ignoreErrors(session);
+      session.closed.catch(() => {});
+    },
+    {
+      sni: { "*": ipSanIdentity },
+      onstream: (stream: any) => stream.closed.catch(() => {}),
+      onheaders(this: any, headers: Record<string, string>) {
+        this.sendHeaders({ ":status": "200", "x-path": headers[":path"] }, { terminal: true });
+      },
+    } as SessionOptions,
+  );
+  const rejectOnClose = (sessionOrStream: { closed: Promise<unknown> }, reject: (error: unknown) => void) =>
+    sessionOrStream.closed.then(() => reject(new Error("closed early")), reject);
+
+  const ticket = Promise.withResolvers<NodeJS.ArrayBufferView>();
+  await using issuer = await connect(server.address!, {
+    ...trusted,
+    onsessionticket: ticket.resolve,
+  } as SessionOptions);
+  rejectOnClose(issuer, ticket.reject);
+  const [sessionTicket] = await Promise.all([ticket.promise, issuer.opened]);
+
+  await using session = await connect(server.address!, { ...trusted, sessionTicket });
+  const response = Promise.withResolvers<NodeJS.Dict<string | string[]>>();
+  const request = await session.createBidirectionalStream({
+    headers: { ":method": "GET", ":path": "/early", ":scheme": "https", ":authority": "localhost" },
+    onheaders: headers => response.resolve({ ...headers }),
+  });
+  rejectOnClose(session, response.reject);
+  rejectOnClose(request, response.reject);
+  const [{ protocol, earlyDataAccepted }, responseHeaders] = await Promise.all([session.opened, response.promise]);
+  expect({ protocol, earlyDataAccepted, responseHeaders }).toEqual({
+    protocol: "h3",
+    earlyDataAccepted: true,
+    responseHeaders: { ":status": "200", "x-path": "/early" },
+  });
 });

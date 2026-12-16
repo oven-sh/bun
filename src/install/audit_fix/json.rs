@@ -51,7 +51,7 @@ pub(super) fn write(plan: &FixPlan, outcome: Option<&FixOutcome>, dry_run: bool)
             out,
             ",\"downgrade\":{},\"latestFixes\":{},\"blockers\":[",
             blocked.needs_is_downgrade,
-            blocked.blockers.iter().any(|blocker| blocker.latest_fixes)
+            blocked.latest_fixes()
         );
         for (j, blocker) in blocked.blockers.iter().enumerate() {
             comma(&mut out, j);
@@ -143,7 +143,7 @@ pub(super) fn write(plan: &FixPlan, outcome: Option<&FixOutcome>, dry_run: bool)
     }
     out.extend_from_slice(b"]}\n");
 
-    let _ = Output::writer().write_all(&out);
+    Output::writer().write_all(&out);
     Output::flush();
 }
 

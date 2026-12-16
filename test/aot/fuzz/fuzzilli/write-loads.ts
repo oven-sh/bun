@@ -8,7 +8,7 @@
 //   bun write-loads.ts --test-projects <folder> [--deeds 3] [--in-company] [--only <part of a name>]    one project for each row of deeds: every main file and every file beside it as a test file in a folder of its own
 //
 // A deed can change how the whole build is made (a walk over require.cache, a loader of the program's own): in a project all worlds do the same deeds, so none hides or causes the fault of another.
-// Bun keeps a loader that a test file stores in Module._extensions for the next test files, also under --isolate: a world takes back what it did to the loader.
+// Bun keeps a loader that a test file stores in Module._extensions for the next test files, except under --isolate: a world takes back what it did to the loader.
 //
 // No world prints a path, a stack or the text of a function, and none makes the order in which sibling files run its observer.
 import { mkdirSync, writeFileSync } from "node:fs";

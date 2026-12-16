@@ -17,7 +17,6 @@
 
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::marker::PhantomData;
 use core::ptr::NonNull;
 
 pub use bun_jsc::{
@@ -169,12 +168,11 @@ pub struct SqlRuntimeHooks {
     pub ssl_config_from_js: fn(&JSGlobalObject, JSValue) -> Option<Box<bun_http::SSLConfig>>,
 }
 
-unsafe extern "Rust" {
-    /// The single `&'static` instance, defined `#[no_mangle]` in
+bun_core::declare_linked! {
+    /// The single `&'static` instance, defined in
     /// `bun_runtime::hw_exports::sql_hooks`. Link-time resolved — no
-    /// `AtomicPtr`, no init-order hazard. Immutable POD vtable, so reading it
-    /// has no preconditions beyond the link succeeding → `safe static`.
-    safe static __BUN_SQL_RUNTIME_HOOKS: SqlRuntimeHooks;
+    /// `AtomicPtr`, no init-order hazard.
+    static __BUN_SQL_RUNTIME_HOOKS: SqlRuntimeHooks;
 }
 
 #[inline]
@@ -191,18 +189,28 @@ fn hooks() -> &'static SqlRuntimeHooks {
 #[repr(C)]
 #[derive(Default)]
 pub struct RareData {
-    pub mysql_context: JsCell<crate::mysql::MySQLContext>,
-    pub postgresql_context: JsCell<crate::postgres::PostgresSQLContext>,
-    _not_send: PhantomData<*mut ()>,
+    pub mysql_context: crate::mysql::MySQLContext,
+    pub postgresql_context: crate::postgres::PostgresSQLContext,
 }
 
 impl RareData {
     /// The functions that the `bun:sql` of a realm handed over are functions of that realm, and
     /// keep it alive. The next realm that loads `bun:sql` hands over its own.
     pub fn forget_callbacks(&self) {
-        self.mysql_context.with_mut(|c| *c = Default::default());
-        self.postgresql_context
-            .with_mut(|c| *c = Default::default());
+        let crate::mysql::MySQLContext {
+            on_query_resolve_fn,
+            on_query_reject_fn,
+        } = &self.mysql_context;
+        on_query_resolve_fn.clear();
+        on_query_reject_fn.clear();
+        let crate::postgres::PostgresSQLContext {
+            on_query_resolve_fn,
+            on_query_reject_fn,
+            array_literal_fn,
+        } = &self.postgresql_context;
+        on_query_resolve_fn.clear();
+        on_query_reject_fn.clear();
+        array_literal_fn.clear();
     }
 }
 

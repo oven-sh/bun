@@ -53,6 +53,7 @@ const {
   kForeignListener,
   kHandleClosed,
   kPreHandshakeWrite,
+  kPsk,
   kReadStop,
   kSecureConnectDone,
   kSNIError,
@@ -181,6 +182,7 @@ interface InternalSocketHandler<Data> extends SocketHandler<Data> {
     servername: string | undefined,
     protocolsWire: Uint8Array,
   ): string | false | undefined;
+  pskCallback?(socket: Socket<Data>, peerName: string | null): object | undefined;
   serverName?(
     server: ServerInstance | TLSSocketInstance,
     servername: string,
@@ -291,6 +293,7 @@ const upgradeTLSDeferred = $bindgen("socket_body.bind.ts", "upgradeTLSDeferred")
 const checkServerIdentityInHandshake = $bindgen("socket_body.bind.ts", "checkServerIdentityInHandshake");
 // destroy() in the handshake callback: drops the handshake flight that the native layer holds.
 const releaseHeldFlight = $bindgen("socket_body.bind.ts", "releaseHeldFlight");
+const usePsk = $bindgen("socket_body.bind.ts", "usePsk");
 const isNamedPipeSocket = $bindgen("socket_body.bind.ts", "isNamedPipeSocket");
 const httpConnectionOf = $bindgen("node_http_binding.bind.ts", "httpConnectionOf");
 const getBytesRead = $bindgen("socket_body.bind.ts", "getBytesRead");
@@ -349,6 +352,8 @@ const kALPNError = Symbol("kALPNError");
 const kPerfHooksNetConnectContext = Symbol("kPerfHooksNetConnectContext");
 const khandshakeTimer = Symbol("khandshakeTimer");
 const kerrorEmitted = Symbol("kerrorEmitted");
+// Node's _tlsOptions.server. `server` doesn't tell: node:http sets it on every socket it's given.
+const kTLSServer = Symbol("kTLSServer");
 const kUserUnrefed = Symbol("kUserUnrefed");
 // Set when readStop() dropped the handle's hold on the loop, so the read paths
 // only restore a hold they actually removed - re-refing a handle that never
@@ -630,6 +635,14 @@ function writeAfterFIN(chunk, encoding, cb) {
   this.destroy(err);
 
   return false;
+}
+// For `open`, whose throw goes to `error`.
+function startPsk(self, socket) {
+  const identityHint = self[kPsk]?.identityHint;
+  if (identityHint === undefined) return;
+  if (!require("internal/tls").isValidPskIdentityHint(identityHint) || !usePsk(socket, identityHint)) {
+    throw $ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED();
+  }
 }
 // The built-in name check also runs natively inside the handshake: a refusal there keeps the client certificate off the wire.
 function startNameCheckInHandshake(self, socket) {
@@ -1008,8 +1021,8 @@ const SocketHandlers = {
     const self = socket.data;
     const isHeard = self.emit("keylog", line) !== false || tlsKeylogPath !== undefined;
     if (tlsKeylogPath !== undefined) appendTlsKeylog(tlsKeylogPath, line);
-    const server = self.server;
-    return (server && server.emit?.("keylog", line, self) !== false) || isHeard ? undefined : null;
+    const server = self[kTLSServer];
+    return (server && server.emit("keylog", line, self) !== false) || isHeard ? undefined : null;
   },
   alpnCallback(socket: Socket<TLSSocketInstance>, servername, protocolsWire) {
     // Returns false when this server has no ALPNCallback (the native side
@@ -1046,6 +1059,17 @@ const SocketHandlers = {
       return undefined;
     }
     return result;
+  },
+  // What it throws goes to `error`.
+  pskCallback(socket: Socket<TLSSocketInstance>, peerName) {
+    const self = socket.data;
+    const psk = self[kPsk];
+    // No handle: upgradeTLS() is feeding `initialData`, so the peer answered a flight it hasn't seen, and the socket can't tell its addresses yet.
+    if (self.destroyed || !psk || !self._handle) return;
+    if (self.isServer) self.servername = socket.getServername();
+    const answer = require("internal/tls").askPskCallback(self, psk.callback, peerName);
+    // The close of a transport comes later. A client's can be that of an earlier connection.
+    return self.destroyed || (self.isServer && self[kupgraded]?.destroyed) ? undefined : answer;
   },
   serverName(server, servername, socketHandle, socket = socketHandle?.data) {
     // Returns what the SNICallback selects for this handshake:
@@ -1112,6 +1136,7 @@ const SocketHandlers = {
     const session = self[bunTLSConnectOptions]?.session;
     // On the native socket: an fd upgrade assigns `_handle` after `open`.
     if (session) socket.setSession(typeof session === "string" ? Buffer.from(session, "latin1") : session);
+    startPsk(self, socket);
     startNameCheckInHandshake(self, socket);
     const req = socket[kConnectReq];
     socket[kConnectReq] = undefined;
@@ -1141,9 +1166,8 @@ const SocketHandlers = {
     const self = socket.data;
     if (isOfEarlierConnection(self, socket)) return;
     if (!self.isServer) return onClientHandshake(self, socket, success, verifyError);
-    // `server` is null for a standalone `new tls.TLSSocket(socket, { isServer: true })`
-    // (no listening server owns it) — guard every server.emit / server option read.
-    const server = self.server;
+    // There is none for a standalone `new tls.TLSSocket(socket, { isServer: true })`.
+    const server = self[kTLSServer];
     if (self[khandshakeTimer]) {
       clearTimeout(self[khandshakeTimer]);
       self[khandshakeTimer] = undefined;
@@ -1279,7 +1303,9 @@ const SocketHandlers = {
     if (!self || self._hadError || isOfEarlierConnection(self, socket)) return;
     self._hadError = true;
     if (typeof self[bunTlsSymbol] !== "function") {
-      self.destroy(error);
+      // A named pipe reports a refused write from inside write(). Writable fails the stream for one a tick later.
+      if ((error as NodeJS.ErrnoException)?.syscall === "write") process.nextTick(destroyNT, self, error);
+      else self.destroy(error);
       return;
     }
     const tlsError = establishedTLSError(self, error);
@@ -1295,7 +1321,8 @@ const SocketHandlers = {
       // Ignore server's authorization errors
       self.destroy();
     } else if (tlsError && !self[kWriteReq]) {
-      self._emitTLSError(error);
+      // The handle outlives destroy() while records wait for the kernel, and goes on reading.
+      if (!self.destroyed) self._emitTLSError(error);
     } else if (self.isServer) {
       // Node leaves the socket alive. Destroy it, and pass the error on only if something listens for 'error'.
       self.emit("_tlsError", error);
@@ -1323,7 +1350,7 @@ function applyRejectUnauthorized(self, tls, rejectUnauthorized) {
 function onSocketTLSError(err) {
   if (!this._controlReleased && !this[kerrorEmitted]) {
     this[kerrorEmitted] = true;
-    this.server?.emit("tlsClientError", err, this);
+    this[kTLSServer].emit("tlsClientError", err, this);
   }
 }
 
@@ -1336,7 +1363,7 @@ function onSocketTLSClose(hadError) {
   if (hadError) return;
   if (!this._controlReleased && !this[kerrorEmitted]) {
     this[kerrorEmitted] = true;
-    this.server?.emit("tlsClientError", new ConnResetException("socket hang up"), this);
+    this[kTLSServer].emit("tlsClientError", new ConnResetException("socket hang up"), this);
   }
 }
 
@@ -1350,6 +1377,7 @@ function onHandshakeDeadline(socket) {
 
 // 'close' listener: `this` is the socket.
 function initAcceptedTLSSocket(server, socket) {
+  socket[kTLSServer] = server;
   socket[kerrorEmitted] = false;
   socket.on("_tlsError", onSocketTLSError);
   socket.on("error", onSocketTLSError);
@@ -1390,6 +1418,8 @@ function onconnection(err, clientHandle) {
     allowHalfOpen: self.allowHalfOpen,
     highWaterMark: self.highWaterMark,
     secureContext: SClass === Socket ? undefined : self._sharedCreds,
+    // Own, so that the constructor finds none on Object.prototype. The listener's is set below.
+    pskCallback: undefined,
   }) as SocketInstance;
   _socket.isServer = true;
   // Use the server's normalized fields so the per-socket flag agrees with the
@@ -1454,6 +1484,7 @@ function onconnection(err, clientHandle) {
   if (isTLS) {
     initAcceptedTLSSocket(self, _socket);
     _socket[kAcceptedTLS] = self;
+    _socket[kPsk] = options[kPsk];
   } else if (pauseOnConnect) pauseOnCreate(_socket, clientHandle);
   else _socket.read(0);
 
@@ -1465,6 +1496,7 @@ function onconnection(err, clientHandle) {
     reportError(e);
   }
   if (serverSocketChannel.hasSubscribers) serverSocketChannel.publish({ socket: _socket });
+  startPsk(_socket, clientHandle);
 }
 
 // Native code asks JS from inside every handshake for each of these members a table has, so a listener gets only what its server uses.
@@ -2024,6 +2056,8 @@ Socket.prototype.connect = function connect(...args) {
     var tls: TLSConnectOptions | undefined = undefined;
     if (isTLS) {
       if (checkServerIdentity !== undefined) validateFunction(checkServerIdentity, "options.checkServerIdentity");
+      if (this.isServer) this[kPsk] = undefined;
+      this.isServer = false;
       // Client always request Cert
       this._requestCert = true;
       tls = clientTLSOptions(this, { rejectUnauthorized, checkServerIdentity, session }, host);
@@ -2668,6 +2702,8 @@ Socket.prototype._write = function _write(chunk, encoding, callback) {
   const status = socket.$write(chunk, encoding);
   if (status === false) {
     this[kWriteReq] = { writeHandle: socket, writeCallback: callback, writeFrame: AsyncContextFrame.current() };
+    // Like in Node, a write that waits for the handshake puts the timeout off once.
+    if (this.secureConnecting) this[kLastBytesSent] = -1;
     // A pending write holds the loop even on a handle whose FIN/pause/unref() dropped
     // its hold (libuv: the uv_write_t is active); unrefAfterDrain lets go again.
     if (this[kUserUnrefed] ? waitsForKernel(this) : this[kended] || this[kPausedUnref]) socket.ref?.();
@@ -3342,8 +3378,13 @@ Object.defineProperty(Server.prototype, "listening", {
 
 // node:http's listener is uWS's. Returns the handler table for the handles it accepts and their first `data`, where open() looks for the listener.
 // The two functions get (server, socket) ahead of 'connection' and of 'secureConnection'.
-Server.prototype[kForeignListener] = function (SocketClass, onAccepted, onSecure) {
-  this[bunSocketServerOptions] = { [kSocketClass]: SocketClass, [kOnAccepted]: onAccepted, [kOnSecure]: onSecure };
+Server.prototype[kForeignListener] = function (SocketClass, onAccepted, onSecure, psk) {
+  this[bunSocketServerOptions] = {
+    [kSocketClass]: SocketClass,
+    [kOnAccepted]: onAccepted,
+    [kOnSecure]: onSecure,
+    [kPsk]: psk,
+  };
   return [serverHandlersFor(this), { _handle: { [owner_symbol]: this, onconnection } }];
 };
 
@@ -3584,6 +3625,7 @@ function listenWithOptions(server, options, backlog, onListen) {
       [tls, TLSSocketClass] = bunTLS.$call(server, hostname);
       serverOptions.servername = tls.serverName;
       serverOptions[kSocketClass] = TLSSocketClass;
+      serverOptions[kPsk] = tls[kPsk];
       contexts = tls.contexts;
     } else {
       serverOptions[kSocketClass] = Socket;

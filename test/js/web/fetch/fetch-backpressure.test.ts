@@ -1,8 +1,21 @@
 // Receive-side backpressure: a stalled `res.body.getReader()` must stop the
 // HTTP thread from buffering the entire response in memory.
 import { S3Client } from "bun";
+import { dlopen } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, forEachLine, isASAN, isDebug, isWindows, tempDir, tls, withoutAsanQuarantine } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  forEachLine,
+  isASAN,
+  isDebug,
+  isMacOS,
+  isWindows,
+  libcPathForDlopen,
+  tempDir,
+  tls,
+  withoutAsanQuarantine,
+} from "harness";
 import { once } from "node:events";
 import { statSync } from "node:fs";
 import { stat } from "node:fs/promises";
@@ -168,6 +181,7 @@ async function serve(kind: Kind, count = COUNT): Promise<Server> {
     const p = progress(CHUNK * count);
     const srv = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       http1: false,
@@ -731,6 +745,7 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
     const headers = { "content-encoding": "gzip" };
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       http1: false,
@@ -745,6 +760,7 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
     const { add, block, api } = progress(Infinity);
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       http1: false,
@@ -995,6 +1011,7 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
     test.skipIf(isWindows)("over HTTP/3", async () => {
       await using server = Bun.serve({
         port: 0,
+        hostname: "127.0.0.1",
         tls,
         http3: true,
         http1: false,
@@ -1508,6 +1525,7 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       test.skipIf(isWindows)("over HTTP/3", async () => {
         await using server = Bun.serve({
           port: 0,
+          hostname: "127.0.0.1",
           tls,
           http3: true,
           http1: false,
@@ -1644,6 +1662,7 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       const late: ReadableStreamDefaultController[] = [];
       const server = Bun.serve({
         port: 0,
+        hostname: "127.0.0.1",
         tls,
         http3: true,
         http1: false,
@@ -2177,6 +2196,7 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       if (protocol === "http3") {
         const server = Bun.serve({
           port: 0,
+          hostname: "127.0.0.1",
           tls,
           http3: true,
           http1: false,
@@ -2338,6 +2358,7 @@ describe.concurrent("fetch() gives the request slot of an unread body to the nex
   test.skipIf(isWindows)("over HTTP/3", async () => {
     using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       http1: false,
@@ -2535,6 +2556,26 @@ describe.concurrent("fetch() receive backpressure — streaming consumer shapes"
     ]);
   });
 
+  // macOS answers a reset that overtakes a delayed ACK with a challenge, and drops the second reset as a duplicate. The
+  // client then hears of it from its keepalive probe, a minute later.
+  async function untilAcknowledged(socket: import("bun").Socket, written: () => number) {
+    if (!isMacOS) return;
+    const [IPPROTO_TCP, TCP_CONNECTION_INFO] = [6, 0x106];
+    const libc = dlopen(libcPathForDlopen(), {
+      getsockopt: { args: ["i32", "i32", "i32", "ptr", "ptr"], returns: "i32" },
+    });
+    const info = Buffer.alloc(112);
+    // What a paused client has no room for stays unacknowledged.
+    for (const deadline = Date.now() + 2000; Date.now() < deadline; await Bun.sleep(1)) {
+      const size = new Uint32Array([info.length]);
+      expect(libc.symbols.getsockopt((socket as any).fd, IPPROTO_TCP, TCP_CONNECTION_INFO, info, size)).toBe(0);
+      // tcpi_txbytes - tcpi_txretransmitbytes, tcpi_snd_sbbytes
+      const transmitted = Number(info.readBigUInt64LE(64) - info.readBigUInt64LE(72));
+      if (transmitted <= written() - info.readUInt32LE(32)) break;
+    }
+    libc.close();
+  }
+
   // The peer dying while the transport is receive-paused is only observable
   // once the read poll is re-armed: the resume after the first pull must
   // surface it instead of silently dropping a socket that already has an
@@ -2547,6 +2588,7 @@ describe.concurrent("fetch() receive backpressure — streaming consumer shapes"
       // Declares far more than it will send and writes until the kernel stops taking it, which,
       // with an untouched body, is once the client holds the high-water mark and has paused.
       const declared = 1 << 30;
+      const head = `HTTP/1.1 200 OK\r\nContent-Length: ${declared}\r\n\r\n`;
       const blocked = Promise.withResolvers<import("bun").Socket>();
       let sent = 0;
       const push = (s: import("bun").Socket) => {
@@ -2560,16 +2602,20 @@ describe.concurrent("fetch() receive backpressure — streaming consumer shapes"
         port: 0,
         hostname: "127.0.0.1",
         socket: {
-          open(s) {
-            s.write(`HTTP/1.1 200 OK\r\nContent-Length: ${declared}\r\n\r\n`);
+          // Not in open(): with the request unread, end() is a reset too.
+          data(s) {
+            s.write(head);
             push(s);
           },
-          drain: push,
-          data() {},
+          drain(s) {
+            if (sent) push(s);
+          },
         },
       });
       const res = await fetch(`http://127.0.0.1:${listener.port}/`);
-      kill(await blocked.promise);
+      const peer = await blocked.promise;
+      await untilAcknowledged(peer, () => head.length + sent);
+      kill(peer);
       const reader = res.body!.getReader();
       let total = 0;
       let foreign = 0;
@@ -2975,9 +3021,10 @@ describe.concurrent("S3 receive backpressure", () => {
     await (async () => {
       const r = bucket.s3.file("k").stream().getReader();
       await r.read();
+      // Collected earlier, by a test beside this one, it would end the download before that settles.
+      await bucket.settled();
       r.releaseLock();
     })();
-    await bucket.settled();
     await collectUntil(bucket.closed);
     expect(bucket.sent()).toBeLessThan(BODY);
   });

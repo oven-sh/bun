@@ -2,6 +2,7 @@
 //! tree.
 
 use super::ast::{Call, Kind, NodeId, Text, Tree};
+use crate::range::Edge;
 use crate::tailwind::{Ends, Tailwind};
 use crate::text;
 
@@ -19,14 +20,13 @@ struct Context {
     touches: [bool; 2],
 }
 
-/// True if `id` is a text or a string that starts, or with `is_start: false` ends, with whitespace.
-fn has_whitespace_at(tree: &Tree, source: &[u8], id: NodeId, is_start: bool) -> bool {
+/// True if `id` is a text or a string that has whitespace at `edge`.
+fn has_whitespace_at(tree: &Tree, source: &[u8], id: NodeId, edge: Edge) -> bool {
     let (Kind::Text { chars: text } | Kind::String { value: text }) = tree.kind(id) else {
         return false;
     };
     let text = tree.text(source, text);
-    let end = if is_start { text.first() } else { text.last() };
-    end.is_some_and(u8::is_ascii_whitespace)
+    edge.byte_of(text).is_some_and(u8::is_ascii_whitespace)
 }
 
 /// Returns `touches` for `nodes[index]`. `nodes` are the consecutive parts of a container whose own `touches` is
@@ -40,8 +40,12 @@ fn touches_of(
 ) -> [bool; 2] {
     let before = index.checked_sub(1).and_then(|it| nodes.get(it));
     [
-        before.map_or(outer[0], |it| !has_whitespace_at(tree, source, *it, false)),
-        (nodes.get(index + 1)).map_or(outer[1], |it| !has_whitespace_at(tree, source, *it, true)),
+        before.map_or(outer[0], |it| {
+            !has_whitespace_at(tree, source, *it, Edge::End)
+        }),
+        (nodes.get(index + 1)).map_or(outer[1], |it| {
+            !has_whitespace_at(tree, source, *it, Edge::Start)
+        }),
     ]
 }
 

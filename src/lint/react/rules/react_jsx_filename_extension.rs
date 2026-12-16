@@ -44,7 +44,7 @@ impl Rule for JsxFilenameExtension {
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<bool> {
         let path = file.path();
-        let has_ext_allowed = if file.language().is_oxlint {
+        let has_ext_allowed = if file.language().is_oxlint() {
             // oxlint compares the part after the last dot, and accepts an extension with or without its dot.
             let ext = file_extension(path).unwrap_or_default();
             self.extensions.iter().any(|it| without_dot(it) == ext)
@@ -69,7 +69,7 @@ impl Rule for JsxFilenameExtension {
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
-        let (file, is_oxlint) = (cx.file(), cx.language().is_oxlint);
+        let (file, is_oxlint) = (cx.file(), cx.language().is_oxlint());
         // oxlint's extension has no dot.
         let ext = if is_oxlint { file_extension(file.path()).unwrap_or_default() } else { extname(file.path()) };
         if cx.state {

@@ -2,9 +2,8 @@
 //! request handler throws. The page embeds the captured errors as JSON and is
 //! rendered in the browser by `packages/bun-error`.
 
-use std::io::Write as _;
-
-use bun_ast::{Kind, Location, Log, Metadata, Msg};
+use bun_ast::{Kind, Location, Metadata, Msg};
+use bun_core::fmt::PushFmt as _;
 use bun_core::fmt::{JSONFormatterUTF8Options, format_json_string_utf8, substitute_named};
 use bun_core::strings;
 use bun_jsc::exception_list::{JsException, StackTrace};
@@ -17,7 +16,7 @@ pub(crate) struct DevErrorPage<'a> {
     pub cwd: &'a [u8],
     pub exceptions: &'a [JsException],
     /// Build/resolve errors logged while handling the request.
-    pub log: Option<&'a Log>,
+    pub msgs: &'a [Msg],
 }
 
 impl DevErrorPage<'_> {
@@ -56,12 +55,10 @@ impl DevErrorPage<'_> {
             write_string(w, &exception.name);
             w.extend_from_slice(b",\"message\":");
             write_string(w, &exception.message);
-            write!(
-                w,
+            w.push_fmt(format_args!(
                 ",\"runtime_type\":{},\"code\":{}",
                 exception.runtime_type.0, exception.code.0
-            )
-            .unwrap();
+            ));
             if !exception.stack.frames.is_empty() {
                 w.extend_from_slice(b",\"stack\":");
                 write_stack_trace(w, &exception.stack);
@@ -71,21 +68,15 @@ impl DevErrorPage<'_> {
 
         // `Log.errors` / `Log.warnings` don't count messages added via
         // `add_msg`, which is how build/resolve errors reach this log.
-        let msgs: &[Msg] = match self.log {
-            Some(log) => &log.msgs,
-            None => &[],
-        };
         let (mut errors, mut warnings) = (0u32, 0u32);
-        for msg in msgs {
+        for msg in self.msgs {
             errors += (msg.kind == Kind::Err) as u32;
             warnings += (msg.kind == Kind::Warn) as u32;
         }
-        write!(
-            w,
+        w.push_fmt(format_args!(
             "],\"build\":{{\"errors\":{errors},\"warnings\":{warnings},\"msgs\":["
-        )
-        .unwrap();
-        for (i, msg) in msgs.iter().enumerate() {
+        ));
+        for (i, msg) in self.msgs.iter().enumerate() {
             if i > 0 {
                 w.push(b',');
             }
@@ -105,21 +96,22 @@ fn write_stack_trace(w: &mut Vec<u8>, stack: &StackTrace) {
         write_string(w, &frame.function_name);
         w.extend_from_slice(b",\"file\":");
         write_string(w, &frame.file);
-        write!(
-            w,
+        w.push_fmt(format_args!(
             ",\"scope\":{},\"position\":{{\"line\":{},\"column\":{}}}}}",
             frame.code_type.0,
             one_based_or_missing(frame.position.line),
             one_based_or_missing(frame.position.column),
-        )
-        .unwrap();
+        ));
     }
     w.extend_from_slice(b"],\"source_lines\":[");
     for (i, source_line) in stack.source_lines.iter().enumerate() {
         if i > 0 {
             w.push(b',');
         }
-        write!(w, "{{\"line\":{},\"text\":", source_line.line + 1).unwrap();
+        w.push_fmt(format_args!(
+            "{{\"line\":{},\"text\":",
+            source_line.line + 1
+        ));
         write_source_line(w, &source_line.text);
         w.push(b'}');
     }
@@ -142,7 +134,7 @@ fn write_message(w: &mut Vec<u8>, msg: &Msg) {
         Kind::Note => 3,
         Kind::Debug | Kind::Verbose => 5,
     };
-    write!(w, "{{\"level\":{level},\"data\":").unwrap();
+    w.push_fmt(format_args!("{{\"level\":{level},\"data\":"));
     write_message_data(w, &msg.data.text, msg.data.location.as_ref());
     w.extend_from_slice(b",\"notes\":[");
     for (i, note) in msg.notes.iter().enumerate() {
@@ -159,7 +151,7 @@ fn write_message(w: &mut Vec<u8>, msg: &Msg) {
         Metadata::Build | Metadata::TypeScript { .. } => b"",
     };
     write_string(w, specifier);
-    write!(w, ",\"build\":{}}}}}", specifier.is_empty()).unwrap();
+    w.push_fmt(format_args!(",\"build\":{}}}}}", specifier.is_empty()));
 }
 
 fn write_message_data(w: &mut Vec<u8>, text: &[u8], location: Option<&Location>) {
@@ -172,12 +164,10 @@ fn write_message_data(w: &mut Vec<u8>, text: &[u8], location: Option<&Location>)
         write_string(w, &location.namespace);
         w.extend_from_slice(b",\"line_text\":");
         write_source_line(w, location.line_text.as_deref().unwrap_or(b""));
-        write!(
-            w,
+        w.push_fmt(format_args!(
             ",\"line\":{},\"column\":{},\"offset\":{}}}",
             location.line, location.column, location.offset
-        )
-        .unwrap();
+        ));
     }
     w.push(b'}');
 }
@@ -197,12 +187,10 @@ fn write_source_line(w: &mut Vec<u8>, text: &[u8]) {
 }
 
 fn write_string(w: &mut Vec<u8>, bytes: &[u8]) {
-    write!(
-        w,
+    w.push_fmt(format_args!(
         "{}",
         format_json_string_utf8(bytes, JSONFormatterUTF8Options::default())
-    )
-    .unwrap();
+    ));
 }
 
 /// The JSON is embedded in a `<script>` element, so `</script` and `<!--`

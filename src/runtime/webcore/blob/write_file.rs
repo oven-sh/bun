@@ -1,6 +1,3 @@
-use core::ffi::c_void;
-use core::ptr::NonNull;
-
 #[cfg(not(windows))]
 use bun_io::fd_wait::{Interest, JobFd};
 #[cfg(not(windows))]
@@ -75,7 +72,7 @@ impl FdOp for WriteFile {
 
         // Only what the store knows by now: fstat() is expensive, and a path is opened with O_NONBLOCK.
         self.could_block =
-            pathlike.is_fd() && file.seekable.is_some() && !sys::is_regular_file(file.mode);
+            pathlike.is_fd() && file.seekable().is_some() && !sys::is_regular_file(file.mode());
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if !self.could_block && self.range.len() > 1024 {
@@ -171,28 +168,14 @@ pub(crate) struct WriteFileWaitFromLockedValueTask {
     /// The context of the script that asked for the write.
     pub(crate) context: bun_jsc::ContextId,
     /// JSC_BORROW: process-lifetime global; `BackRef` so the deref is safe and
-    /// (being `Copy`) detaches from `&self` for use across `&mut self` and
-    /// past `heap::take(this)`.
+    /// (being `Copy`) detaches from `&self` for use across `&mut self`.
     pub global_this: bun_ptr::BackRef<JSGlobalObject>,
     pub(crate) promise: jsc::JSPromiseStrong,
     pub(crate) mkdirp_if_not_exists: bool,
 }
 
 impl WriteFileWaitFromLockedValueTask {
-    pub(crate) fn then_wrap(this: NonNull<c_void>, value: &mut body::Value) {
-        // SAFETY: `this` is the Box-allocated task registered as `locked.task` below;
-        // ownership is reclaimed here (the `Locked` arm re-leaks it).
-        let this = unsafe {
-            bun_core::heap::take(this.cast::<WriteFileWaitFromLockedValueTask>().as_ptr())
-        };
-        let _ = Self::then(this, value);
-        // TODO: properly propagate exception upwards
-    }
-
-    pub(crate) fn then(
-        mut this: Box<WriteFileWaitFromLockedValueTask>,
-        value: &mut body::Value,
-    ) -> jsc::JsResult<()> {
+    pub(crate) fn then(mut this: Box<Self>, value: &mut body::Value) -> jsc::JsResult<()> {
         let global_ref = this.global_this;
         let global_this = global_ref.get();
         let context = global_this.bun_vm().context_of(this.context);
@@ -251,9 +234,7 @@ impl WriteFileWaitFromLockedValueTask {
                 }
             }
             body::Value::Locked(locked) => {
-                // Re-registering for a future callback — `this` stays alive.
-                locked.on_receive_value = Some(Self::then_wrap);
-                locked.task = Some(bun_core::heap::into_raw_nn(this).cast::<c_void>());
+                locked.set_on_receive_value(body::OnReceiveValue::WriteFile(this, Self::then));
             }
         }
         Ok(())

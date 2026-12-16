@@ -1,0 +1,2 @@
+[bun_io]
+"null_means_absent:src/io/posix_event_loop.rs" = 3

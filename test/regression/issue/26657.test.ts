@@ -1,7 +1,12 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { readFileSync } from "fs";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "path";
+import { TestRegistry } from "registry";
+
+const registry = new TestRegistry().start();
+afterAll(() => registry.stop());
+const env = { ...bunEnv, BUN_CONFIG_REGISTRY: registry.url };
 
 describe("bun update -i select all with 'A' key", () => {
   // Issue #26657: When pressing 'A' to select all packages in interactive update,
@@ -15,8 +20,8 @@ describe("bun update -i select all with 'A' key", () => {
         name: "test-project",
         version: "1.0.0",
         dependencies: {
-          // Use a very old version that definitely has updates available
-          "is-even": "0.1.0",
+          // 2.0.0 is the latest
+          "no-deps": "1.0.0",
         },
       }),
     });
@@ -25,7 +30,7 @@ describe("bun update -i select all with 'A' key", () => {
     await using installProc = Bun.spawn({
       cmd: [bunExe(), "install"],
       cwd: String(dir),
-      env: bunEnv,
+      env,
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -45,13 +50,13 @@ describe("bun update -i select all with 'A' key", () => {
 
     // Verify initial installation
     const initialPackageJson = JSON.parse(readFileSync(join(String(dir), "package.json"), "utf8"));
-    expect(initialPackageJson.dependencies["is-even"]).toBe("0.1.0");
+    expect(initialPackageJson.dependencies["no-deps"]).toBe("1.0.0");
 
     // Now run update --interactive and press 'A' to select all, then Enter to confirm
     await using updateProc = Bun.spawn({
       cmd: [bunExe(), "update", "--interactive"],
       cwd: String(dir),
-      env: bunEnv,
+      env,
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -84,20 +89,20 @@ describe("bun update -i select all with 'A' key", () => {
 
       // Check that package.json was updated
       const updatedPackageJson = JSON.parse(readFileSync(join(String(dir), "package.json"), "utf8"));
-      const updatedVersion = updatedPackageJson.dependencies["is-even"];
+      const updatedVersion = updatedPackageJson.dependencies["no-deps"];
 
-      // The version should have changed from "0.1.0"
-      expect(updatedVersion).not.toBe("0.1.0");
+      // The version should have changed from "1.0.0"
+      expect(updatedVersion).not.toBe("1.0.0");
 
       // Verify node_modules was actually updated
       const installedPkgJson = JSON.parse(
-        readFileSync(join(String(dir), "node_modules", "is-even", "package.json"), "utf8"),
+        readFileSync(join(String(dir), "node_modules", "no-deps", "package.json"), "utf8"),
       );
       const installedVersion = installedPkgJson.version;
 
       // The installed version should NOT be the old version
-      expect(installedVersion).not.toBe("0.1.0");
-      expect(Bun.semver.satisfies(installedVersion, ">0.1.0")).toBe(true);
+      expect(installedVersion).not.toBe("1.0.0");
+      expect(Bun.semver.satisfies(installedVersion, ">1.0.0")).toBe(true);
     } catch (err) {
       // Ensure cleanup on failure
       updateProc.stdin.end();
@@ -116,7 +121,7 @@ describe("bun update -i select all with 'A' key", () => {
         dependencies: {
           // Use a version constraint that limits updates
           // The point is to have packages where current == update_version but current != latest
-          "is-even": "^1.0.0",
+          "no-deps": "^1.0.0",
         },
       }),
     });
@@ -125,7 +130,7 @@ describe("bun update -i select all with 'A' key", () => {
     await using installProc = Bun.spawn({
       cmd: [bunExe(), "install"],
       cwd: String(dir),
-      env: bunEnv,
+      env,
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -143,17 +148,15 @@ describe("bun update -i select all with 'A' key", () => {
     }
     expect(installExitCode).toBe(0);
 
-    // Get the installed version
-    const installedPkgJson = JSON.parse(
-      readFileSync(join(String(dir), "node_modules", "is-even", "package.json"), "utf8"),
-    );
-    const currentVersion = installedPkgJson.version;
+    const installed = () =>
+      JSON.parse(readFileSync(join(String(dir), "node_modules", "no-deps", "package.json"), "utf8")).version;
+    expect(installed()).toBe("1.1.0");
 
     // Now run update --interactive with 'A' to select all
     await using updateProc = Bun.spawn({
       cmd: [bunExe(), "update", "--interactive"],
       cwd: String(dir),
-      env: bunEnv,
+      env,
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -170,20 +173,9 @@ describe("bun update -i select all with 'A' key", () => {
         updateProc.exited,
       ]);
 
-      // If there were packages shown in the list, they should have been processed
-      // The key assertion: we should NOT see "Selected X packages" followed by "No packages selected"
-      const selectedMatch = stdout.match(/Selected (\d+) package/);
-      if (selectedMatch) {
-        const selectedCount = parseInt(selectedMatch[1], 10);
-        if (selectedCount > 0) {
-          // If packages were selected, they should have been processed (check before exitCode)
-          expect(stdout).not.toContain("No packages selected for update");
-          expect(stderr).not.toContain("No packages selected for update");
-        }
-      }
-
-      // The command should succeed without "No packages selected for update" error
-      // (unless there are genuinely no outdated packages, which is a valid state)
+      expect(stdout).toContain("Selected 1 package to update");
+      expect(stdout + stderr).not.toContain("No packages selected for update");
+      expect(installed()).toBe("2.0.0");
       expect(exitCode).toBe(0);
     } catch (err) {
       updateProc.stdin.end();

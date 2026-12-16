@@ -22,6 +22,7 @@ import net from "node:net";
 import { DatabaseSync } from "node:sqlite";
 import tls from "node:tls";
 import { getSystemErrorName, promisify } from "node:util";
+import { reservedPort } from "../../../_util/reserved-port";
 import {
   createConnectProxy,
   ignoreAmbientNoProxy,
@@ -1104,6 +1105,47 @@ describe.concurrent("module.*", () => {
     ]);
   });
 
+  test("import.source() and import.defer()", async () => {
+    using dir = tempDir("dc-import-phases", {
+      // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+      "add.wasm": Buffer.from("AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=", "base64"),
+      "dep.mjs": `globalThis.depRan = true;`,
+    });
+    expect(
+      await run(
+        `
+          ${trace("module.import", "[message.url, Object.prototype.toString.call(message.result)]")}
+          let traced;
+          dc.subscribe("tracing:module.import:asyncEnd", message => (traced = message.result));
+          import.source("./add.wasm")
+            .then(mod => console.log("resolved", mod === traced))
+            .then(() => import.source("./dep.mjs"))
+            .catch(error => console.log("rejected", error.code, globalThis.depRan))
+            .then(() => import.defer("./dep.mjs"))
+            .then(ns => console.log("resolved", ns === traced, globalThis.depRan));
+        `,
+        { cwd: String(dir) },
+      ).then(lines => lines.map(line => line.trimEnd())),
+    ).toEqual([
+      "start add.wasm [object Undefined]",
+      "end add.wasm [object Undefined]",
+      "asyncStart add.wasm [object WebAssembly.Module]",
+      "asyncEnd add.wasm [object WebAssembly.Module]",
+      "resolved true",
+      "start dep.mjs [object Undefined]",
+      "end dep.mjs [object Undefined]",
+      "error dep.mjs [object Undefined] ERR_SOURCE_PHASE_NOT_DEFINED",
+      "asyncStart dep.mjs [object Undefined] ERR_SOURCE_PHASE_NOT_DEFINED",
+      "asyncEnd dep.mjs [object Undefined] ERR_SOURCE_PHASE_NOT_DEFINED",
+      "rejected ERR_SOURCE_PHASE_NOT_DEFINED undefined",
+      "start dep.mjs [object Undefined]",
+      "end dep.mjs [object Undefined]",
+      "asyncStart dep.mjs [object Deferred Module]",
+      "asyncEnd dep.mjs [object Deferred Module]",
+      "resolved true undefined",
+    ]);
+  });
+
   test("an import() that fails is as unhandled as without a subscriber", async () => {
     expect(
       await run(`
@@ -1245,7 +1287,7 @@ describe.each<[string, () => net.Server]>([
 });
 
 describe.concurrent.each(["net", "http"])("net.server.listen of %s in a worker of a cluster", name => {
-  /** What the worker prints. The primary holds the port `taken`, and has just let go of the port `free`. */
+  /** What the worker prints. The primary holds the port `taken`, and nobody has the port `free`. */
   async function inWorker(script: string) {
     using dir = tempDir("listen-channels-in-worker", {
       "cluster.js": `
@@ -1254,10 +1296,8 @@ describe.concurrent.each(["net", "http"])("net.server.listen of %s in a worker o
         if (cluster.isPrimary) {
           const net = require("node:net");
           const taken = net.createServer().listen(0, "127.0.0.1", () => {
-            const free = net.createServer().listen(0, "127.0.0.1", () => {
-              const ports = { taken: taken.address().port, free: free.address().port };
-              free.close(() => cluster.fork(ports).on("exit", code => (taken.close(), (process.exitCode = code))));
-            });
+            const ports = { taken: taken.address().port, free: ${await reservedPort()} };
+            cluster.fork(ports).on("exit", code => (taken.close(), (process.exitCode = code)));
           });
         } else {
           const [taken, free] = [+process.env.taken, +process.env.free];

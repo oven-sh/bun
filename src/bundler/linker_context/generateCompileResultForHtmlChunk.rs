@@ -1,13 +1,15 @@
 use crate::mal_prelude::*;
+use core::cell::Cell;
 
 use bstr::BStr;
 
 use bun_ast::{ImportKind, ImportRecord, ImportRecordFlags};
 use bun_core::strings;
+use bun_ptr::VecCellExt as _;
 use lol_html::HandlerResult;
 use lol_html::html_content::{ContentType, Element, EndTag};
 
-use crate::HTMLScanner::{HTMLProcessor, HTMLProcessorHandler};
+use crate::HTMLScanner::{HTMLProcessor, HTMLProcessorHandler, UrlAttribute};
 use crate::linker_context_mod::{LinkerContext, debug};
 use crate::options::Loader;
 use crate::{Chunk, CompileResult};
@@ -15,30 +17,28 @@ use crate::{Chunk, CompileResult};
 struct HTMLLoader<'r, 'a> {
     linker: &'r LinkerContext<'r, 'a>,
     import_records: &'r [ImportRecord<'a>],
-    current_import_record_index: u32,
+    current_import_record_index: Cell<u32>,
     /// This task's HTML chunk, an element of `chunks`.
     chunk: &'r Chunk<'a>,
     chunks: &'r [Chunk<'a>],
-    compile_to_standalone_html: bool,
-    output: Vec<u8>,
+    output: Cell<Vec<u8>>,
     end_tag_indices: EndTagIndices,
-    added_head_tags: bool,
-    added_body_script: bool,
+    added_head_tags: Cell<bool>,
+    added_body_script: Cell<bool>,
 }
 
 #[derive(Default)]
 struct EndTagIndices {
-    head: Option<u32>,
-    body: Option<u32>,
-    html: Option<u32>,
+    head: Cell<Option<u32>>,
+    body: Cell<Option<u32>>,
+    html: Cell<Option<u32>>,
 }
 
-/// `Element::set_attribute` takes `&str`, so non-UTF-8 `name`/`value` bytes
-/// fail the same way an invalid attribute name does.
-fn set_attribute(element: &mut Element<'_, '_>, name: &[u8], value: &[u8]) {
-    let ok = match (core::str::from_utf8(name), core::str::from_utf8(value)) {
-        (Ok(name), Ok(value)) => element.set_attribute(name, value).is_ok(),
-        _ => false,
+/// `Element::set_attribute` takes `&str`, so non-UTF-8 `value` bytes fail.
+fn set_attribute(element: &mut Element<'_, '_>, name: UrlAttribute, value: &[u8]) {
+    let ok = match core::str::from_utf8(value) {
+        Ok(value) => element.set_attribute(name.into(), value).is_ok(),
+        Err(_) => false,
     };
     if !ok {
         panic!("unexpected error from Element.setAttribute");
@@ -46,11 +46,11 @@ fn set_attribute(element: &mut Element<'_, '_>, name: &[u8], value: &[u8]) {
 }
 
 impl HTMLProcessorHandler for HTMLLoader<'_, '_> {
-    fn on_write_html(&mut self, bytes: &[u8]) {
+    fn on_write_html(&self, bytes: &[u8]) {
         self.output.extend_from_slice(bytes);
     }
 
-    fn on_html_parse_error(&mut self, err: &[u8]) {
+    fn on_html_parse_error(&self, err: &[u8]) {
         bun_core::Output::panic(format_args!(
             "Parsing HTML during replacement phase errored, which should never happen since the first pass succeeded: {}",
             BStr::new(err)
@@ -58,23 +58,21 @@ impl HTMLProcessorHandler for HTMLLoader<'_, '_> {
     }
 
     fn on_tag(
-        &mut self,
+        &self,
         element: &mut Element<'_, '_>,
         _path: &[u8],
-        url_attribute: &[u8],
+        url_attribute: UrlAttribute,
         _kind: ImportKind,
     ) {
-        if self.current_import_record_index as usize >= self.import_records.len() {
+        let index = self.current_import_record_index.get();
+        let Some(import_record) = self.import_records.get(index as usize) else {
             bun_core::Output::panic(format_args!(
                 "Assertion failure in HTMLLoader.onTag: current_import_record_index ({}) >= import_records.len ({})",
-                self.current_import_record_index,
+                index,
                 self.import_records.len()
             ));
-        }
-
-        let import_record: &ImportRecord =
-            &self.import_records[self.current_import_record_index as usize];
-        self.current_import_record_index += 1;
+        };
+        self.current_import_record_index.set(index + 1);
 
         let parse_graph = self.linker.parse_graph();
         let unique_key_for_additional_files: &[u8] = if import_record.source_index.is_valid() {
@@ -98,6 +96,11 @@ impl HTMLProcessorHandler for HTMLLoader<'_, '_> {
                 "Leaving external import: {}",
                 BStr::new(import_record.path.text)
             );
+            return;
+        }
+
+        if loader == Loader::Empty && import_record.kind != bun_ast::ImportKind::Url {
+            element.remove();
             return;
         }
 
@@ -129,10 +132,10 @@ impl HTMLProcessorHandler for HTMLLoader<'_, '_> {
             return;
         }
 
-        if self.compile_to_standalone_html && import_record.source_index.is_valid() {
+        if self.is_standalone_html() && import_record.source_index.is_valid() {
             // In standalone HTML mode, inline assets as data: URIs
-            let url_for_css =
-                parse_graph.ast.items_url_for_css()[import_record.source_index.get() as usize];
+            let url_for_css = self.linker.graph.ast.items_url_for_css()
+                [import_record.source_index.get() as usize];
             if !url_for_css.is_empty() {
                 set_attribute(element, url_attribute, url_for_css);
                 return;
@@ -146,50 +149,55 @@ impl HTMLProcessorHandler for HTMLLoader<'_, '_> {
         }
     }
 
-    fn on_head_tag(&mut self, element: &mut Element<'_, '_>) -> bool {
+    fn on_head_tag(&self, element: &mut Element<'_, '_>) -> bool {
         self.register_end_tag_handler(element, Self::end_head_tag_handler)
     }
 
-    fn on_html_tag(&mut self, element: &mut Element<'_, '_>) -> bool {
+    fn on_html_tag(&self, element: &mut Element<'_, '_>) -> bool {
         self.register_end_tag_handler(element, Self::end_html_tag_handler)
     }
 
-    fn on_body_tag(&mut self, element: &mut Element<'_, '_>) -> bool {
+    fn on_body_tag(&self, element: &mut Element<'_, '_>) -> bool {
         self.register_end_tag_handler(element, Self::end_body_tag_handler)
     }
 }
 
-/// An `HTMLLoader` end-tag callback. It receives the loader as an erased
-/// `*mut ()` so the closure boxed into `Element::end_tag_handlers` captures
-/// only `'static` data — `HTMLLoader` itself is not `'static`.
-type EndTagHandlerFn = fn(*mut (), &mut EndTag<'_>) -> HandlerResult;
+type EndTagHandlerFn = fn(&HTMLLoader<'_, '_>, &mut EndTag<'_>) -> HandlerResult;
 
 impl HTMLLoader<'_, '_> {
+    fn is_standalone_html(&self) -> bool {
+        self.linker.options.compile_mode.is_standalone_html()
+    }
+
+    fn output_offset(&self) -> u32 {
+        u32::try_from(self.output.len()).expect("int cast")
+    }
+
     /// Arranges for `handler(self, end_tag)` to run when `element`'s end tag
     /// is reached. Returns `true` (stop the rewriter) if `element` cannot
     /// have an end tag.
     fn register_end_tag_handler(
-        &mut self,
+        &self,
         element: &mut Element<'_, '_>,
         handler: EndTagHandlerFn,
     ) -> bool {
         let Some(handlers) = element.end_tag_handlers() else {
             return true;
         };
-        // `self` points at the `HTMLLoader` that `HTMLProcessor::run` holds
-        // for the whole rewriting pass, so the erased pointer is still live
-        // when lol-html invokes `handler` at the end tag.
-        let opaque_this = std::ptr::from_mut::<Self>(self).cast::<()>();
-        handlers.push(Box::new(move |end| handler(opaque_this, end)));
+        // Erased because `Element::end_tag_handlers` takes `'static` closures.
+        let this = std::ptr::from_ref(self).cast::<HTMLLoader<'static, 'static>>();
+        handlers.push(Box::new(move |end| {
+            // SAFETY: `HTMLProcessor::run` borrows the loader for as long as its rewriter lives.
+            handler(unsafe { &*this }, end)
+        }));
         false
     }
 
     /// This is called for head, body, and html; whichever ends up coming first.
-    fn add_head_tags(&mut self, end_tag: &mut EndTag<'_>) {
-        if self.added_head_tags {
+    fn add_head_tags(&self, end_tag: &mut EndTag<'_>) {
+        if self.added_head_tags.replace(true) {
             return;
         }
-        self.added_head_tags = true;
 
         let tags = self.get_head_tags();
         for tag in &tags {
@@ -198,11 +206,10 @@ impl HTMLLoader<'_, '_> {
     }
 
     /// Insert inline script before </body> so DOM elements are available.
-    fn add_body_tags(&mut self, end_tag: &mut EndTag<'_>) {
-        if self.added_body_script {
+    fn add_body_tags(&self, end_tag: &mut EndTag<'_>) {
+        if self.added_body_script.replace(true) {
             return;
         }
-        self.added_body_script = true;
 
         if let Some(script) = self.standalone_body_script() {
             end_tag.before(&script, ContentType::Html);
@@ -221,7 +228,7 @@ impl HTMLLoader<'_, '_> {
 
     fn get_head_tags(&self) -> Vec<String> {
         let mut array: Vec<String> = Vec::with_capacity(2);
-        if self.compile_to_standalone_html {
+        if self.is_standalone_html() {
             // In standalone HTML mode, only put CSS in <head>; JS goes before </body>
             if let Some(css_chunk) = self.chunk.get_css_chunk_for_html(self.chunks) {
                 array.push(format!(
@@ -261,38 +268,32 @@ impl HTMLLoader<'_, '_> {
         array
     }
 
-    fn end_head_tag_handler(opaque_this: *mut (), end: &mut EndTag<'_>) -> HandlerResult {
-        // SAFETY: `opaque_this` is the erased `&mut HTMLLoader` from `register_end_tag_handler`.
-        let this: &mut Self = unsafe { &mut *opaque_this.cast::<Self>() };
+    fn end_head_tag_handler(this: &HTMLLoader<'_, '_>, end: &mut EndTag<'_>) -> HandlerResult {
         if this.linker.dev_server.is_none() {
             this.add_head_tags(end);
         } else {
-            this.end_tag_indices.head = Some(u32::try_from(this.output.len()).expect("int cast"));
+            this.end_tag_indices.head.set(Some(this.output_offset()));
         }
         Ok(())
     }
 
-    fn end_body_tag_handler(opaque_this: *mut (), end: &mut EndTag<'_>) -> HandlerResult {
-        // SAFETY: `opaque_this` is the erased `&mut HTMLLoader` from `register_end_tag_handler`.
-        let this: &mut Self = unsafe { &mut *opaque_this.cast::<Self>() };
+    fn end_body_tag_handler(this: &HTMLLoader<'_, '_>, end: &mut EndTag<'_>) -> HandlerResult {
         if this.linker.dev_server.is_none() {
-            if this.compile_to_standalone_html {
+            if this.is_standalone_html() {
                 // In standalone mode, insert JS before </body> so DOM is available
                 this.add_body_tags(end);
             } else {
                 this.add_head_tags(end);
             }
         } else {
-            this.end_tag_indices.body = Some(u32::try_from(this.output.len()).expect("int cast"));
+            this.end_tag_indices.body.set(Some(this.output_offset()));
         }
         Ok(())
     }
 
-    fn end_html_tag_handler(opaque_this: *mut (), end: &mut EndTag<'_>) -> HandlerResult {
-        // SAFETY: `opaque_this` is the erased `&mut HTMLLoader` from `register_end_tag_handler`.
-        let this: &mut Self = unsafe { &mut *opaque_this.cast::<Self>() };
+    fn end_html_tag_handler(this: &HTMLLoader<'_, '_>, end: &mut EndTag<'_>) -> HandlerResult {
         if this.linker.dev_server.is_none() {
-            if this.compile_to_standalone_html {
+            if this.is_standalone_html() {
                 // Fallback: if no </body> was found, insert both CSS and JS before </html>
                 this.add_head_tags(end);
                 this.add_body_tags(end);
@@ -300,7 +301,7 @@ impl HTMLLoader<'_, '_> {
                 this.add_head_tags(end);
             }
         } else {
-            this.end_tag_indices.html = Some(u32::try_from(this.output.len()).expect("int cast"));
+            this.end_tag_indices.html.set(Some(this.output_offset()));
         }
         Ok(())
     }
@@ -341,7 +342,6 @@ pub(crate) fn generate_compile_result_for_html_chunk<'a>(
     // `CompileResult::Html`, so it lives as long as whoever holds the
     // `CompileResult` — no arena-lifetime distinction needed.
 
-    let compile_to_standalone_html = c.options.compile_mode.is_standalone_html();
     let has_dev_server = c.dev_server.is_some();
     let contents: &[u8] = &sources[source_index as usize].contents;
     let records = import_records[source_index as usize].as_slice();
@@ -349,21 +349,16 @@ pub(crate) fn generate_compile_result_for_html_chunk<'a>(
     let mut html_loader = HTMLLoader {
         linker: c,
         import_records: records,
-        current_import_record_index: 0,
-        compile_to_standalone_html,
+        current_import_record_index: Cell::new(0),
         chunk,
         chunks,
-        output: Vec::new(),
-        end_tag_indices: EndTagIndices {
-            html: None,
-            body: None,
-            head: None,
-        },
-        added_head_tags: false,
-        added_body_script: false,
+        output: Cell::default(),
+        end_tag_indices: EndTagIndices::default(),
+        added_head_tags: Cell::new(false),
+        added_body_script: Cell::new(false),
     };
 
-    HTMLProcessor::<HTMLLoader, true>::run(&mut html_loader, contents)
+    HTMLProcessor::<HTMLLoader, true>::run(&html_loader, contents)
         .unwrap_or_else(|_| panic!("unexpected error from HTMLProcessor.run"));
 
     // There are some cases where invalid HTML will make it so </head> is
@@ -374,38 +369,36 @@ pub(crate) fn generate_compile_result_for_html_chunk<'a>(
     // See https://github.com/oven-sh/bun/issues/17554
     let script_injection_offset: u32 = if has_dev_server {
         'brk: {
-            if let Some(head) = html_loader.end_tag_indices.head {
+            if let Some(head) = html_loader.end_tag_indices.head.get() {
                 break 'brk head;
             }
-            if let Some(head) = strings::index_of(&html_loader.output, b"</head>") {
+            if let Some(head) = strings::index_of(html_loader.output.get_mut(), b"</head>") {
                 break 'brk u32::try_from(head).expect("int cast");
             }
-            if let Some(body) = html_loader.end_tag_indices.body {
+            if let Some(body) = html_loader.end_tag_indices.body.get() {
                 break 'brk body;
             }
-            if let Some(html) = html_loader.end_tag_indices.html {
+            if let Some(html) = html_loader.end_tag_indices.html.get() {
                 break 'brk html;
             }
-            u32::try_from(html_loader.output.len()).expect("int cast") // inject at end of file.
+            html_loader.output_offset() // inject at end of file.
         }
     } else {
         'brk: {
-            if !html_loader.added_head_tags || !html_loader.added_body_script {
+            if !html_loader.added_head_tags.get() || !html_loader.added_body_script.get() {
                 // Cold path: the document is missing all of the head, body, and html elements.
-                if !html_loader.added_head_tags {
+                if !html_loader.added_head_tags.get() {
                     let tags = html_loader.get_head_tags();
                     for tag in &tags {
                         html_loader.output.extend_from_slice(tag.as_bytes());
                     }
-                    html_loader.added_head_tags = true;
                 }
-                if !html_loader.added_body_script {
-                    if html_loader.compile_to_standalone_html {
+                if !html_loader.added_body_script.get() {
+                    if html_loader.is_standalone_html() {
                         if let Some(script) = html_loader.standalone_body_script() {
                             html_loader.output.extend_from_slice(script.as_bytes());
                         }
                     }
-                    html_loader.added_body_script = true;
                 }
             }
             // value is ignored
@@ -414,7 +407,7 @@ pub(crate) fn generate_compile_result_for_html_chunk<'a>(
     };
 
     CompileResult::Html {
-        code: html_loader.output.into_boxed_slice(),
+        code: html_loader.output.into_inner().into_boxed_slice(),
         source_index,
         script_injection_offset,
     }

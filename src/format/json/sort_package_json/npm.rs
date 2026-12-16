@@ -19,7 +19,7 @@ use super::{
     AS_IS, Context, Document, Member, Over, Plugin, Properties, SORTED, sort_by, sort_keys,
 };
 use bun_collections::index_sort::{apply_permutation_in_place, identity};
-use bun_core::{handle_oom, strings};
+use bun_core::strings;
 use bun_semver::range::Op;
 use bun_semver::{SlicedString, Version, query};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -353,7 +353,7 @@ impl Lowest {
     fn parse(text: Vec<u8>) -> Option<Lowest> {
         let parsed = Version::parse_utf8(&text);
         let version = parsed.version.min();
-        parsed.valid.then_some(Lowest { text, version })
+        parsed.is_valid().then_some(Lowest { text, version })
     }
 
     fn order(&self, other: &Lowest) -> Ordering {
@@ -365,7 +365,7 @@ impl Lowest {
 fn min_version(range: &[u8]) -> Option<Lowest> {
     let words = strings::split_any(range, b" \t\n\r\x0B\x0C").filter(|it| !it.is_empty());
     let raw = words.collect::<Vec<_>>().join(&b" "[..]);
-    let group = handle_oom(query::parse(&raw, SlicedString::init(&raw, &raw)));
+    let group = query::parse(&raw, SlicedString::init(&raw, &raw));
     if group.has_skipped() {
         return None;
     }
@@ -423,12 +423,15 @@ fn min_version(range: &[u8]) -> Option<Lowest> {
 /// such keys, it always reports the first argument as smaller. V8's sort always passes the later element first, so they
 /// end up reversed.
 pub(super) fn sort_by_version(members: &mut [Member<'_>]) {
+    enum Range {
+        Missing,
+        Valid(Lowest),
+        Invalid,
+    }
     /// `parseNameAndVersionRange`, with the lowest version of the range.
     struct Selector<'k> {
         name: &'k [u8],
-        /// 0: no range. 1: a valid range. 2: an invalid one.
-        rank: u8,
-        lowest: Option<Lowest>,
+        range: Range,
         /// The index of the first member that has this key.
         first_index: usize,
     }
@@ -440,11 +443,9 @@ pub(super) fn sort_by_version(members: &mut [Member<'_>]) {
             None | Some(0) => (key, &b""[..]),
             Some(at) => (&key[..at], &key[at + 1..end]),
         };
-        let lowest = (!range.is_empty()).then(|| min_version(range)).flatten();
-        let rank = match (range.is_empty(), &lowest) {
-            (true, _) => 0,
-            (false, Some(_)) => 1,
-            (false, None) => 2,
+        let range = match range.is_empty() {
+            true => Range::Missing,
+            false => min_version(range).map_or(Range::Invalid, Range::Valid),
         };
         let previous = index.checked_sub(1).and_then(|it| members.get(it));
         let first_index = match (previous, selectors.last()) {
@@ -453,8 +454,7 @@ pub(super) fn sort_by_version(members: &mut [Member<'_>]) {
         };
         selectors.push(Selector {
             name,
-            rank,
-            lowest,
+            range,
             first_index,
         });
     }
@@ -463,14 +463,14 @@ pub(super) fn sort_by_version(members: &mut [Member<'_>]) {
         let (Some(a), Some(b)) = (selectors.get(a as usize), selectors.get(b as usize)) else {
             return Ordering::Equal;
         };
-        let by_version = || match (&a.lowest, &b.lowest) {
-            (Some(a), Some(b)) => a.order(b),
-            _ if a.rank == 0 => b.first_index.cmp(&a.first_index),
-            _ => Ordering::Equal,
+        let by_range = || match (&a.range, &b.range) {
+            (Range::Missing, Range::Missing) => b.first_index.cmp(&a.first_index),
+            (Range::Valid(a), Range::Valid(b)) => a.order(b),
+            (Range::Invalid, Range::Invalid) => Ordering::Equal,
+            (Range::Missing, _) | (_, Range::Invalid) => Ordering::Less,
+            (Range::Invalid, _) | (_, Range::Missing) => Ordering::Greater,
         };
-        strings::locale_compare(a.name, b.name)
-            .then(a.rank.cmp(&b.rank))
-            .then_with(by_version)
+        strings::locale_compare(a.name, b.name).then_with(by_range)
     });
     drop(selectors);
     apply_permutation_in_place(members, &mut order);

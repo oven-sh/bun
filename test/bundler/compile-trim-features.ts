@@ -64,7 +64,7 @@ const table: TrimTable | undefined = readTableOfThisBun();
 export const canTrim: boolean = table !== undefined;
 
 /** What a build with --trim says. */
-export function probeTrim(): { stderr: string; exitCode: number } {
+export function probeTrim(): { stderr: string; exitCode: number | null } {
   using probe = tempDir("compile-trim-probe", { "hello.ts": 'console.log("hello world");' });
   const probed = Bun.spawnSync({
     cmd: [bunExe(), "build", "--compile", "--trim", "hello.ts", "--outfile", "hello"],
@@ -190,6 +190,13 @@ function nameOf(index: number): FeatureName {
 export function featuresThatKeep(address: number, removed: readonly FeatureName[]): FeatureName[] | undefined {
   const range = table?.ranges.find(({ start, end }) => start <= address && address < end);
   return range && table!.sets[range.set]!.map(nameOf).filter(name => !removed.includes(name));
+}
+
+// How many bytes of this Bun leave with `removed` while every other feature stays.
+export function bytesThatLeaveWith(removed: readonly FeatureName[]): number {
+  return (table?.ranges ?? [])
+    .filter(({ set }) => table!.sets[set]!.every(index => removed.includes(nameOf(index))))
+    .reduce((sum, { start, end }) => sum + end - start, 0);
 }
 
 // Where the bytes that go with `feature` are in this Bun, given the features that were removed from an executable.

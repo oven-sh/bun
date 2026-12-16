@@ -46,6 +46,7 @@ import { join } from "node:path";
 import { Duplex, duplexPair } from "node:stream";
 import { createServer as createTLSServer, connect as tlsConnect, TLSSocket } from "node:tls";
 import { getSystemErrorMap } from "node:util";
+import { reservedPort } from "../../../_util/reserved-port";
 
 const socket_domain = tmpdirSync();
 
@@ -703,11 +704,7 @@ describe("net.Socket write", () => {
 });
 
 it("should handle connection error", async () => {
-  // Bind a port and release it so connecting to it is refused.
-  const probe = createServer();
-  await once(probe.listen(0, "127.0.0.1"), "listening");
-  const { port } = probe.address() as import("node:net").AddressInfo;
-  await new Promise(resolve => probe.close(resolve));
+  const port = await reservedPort();
 
   const { promise: closed, resolve, reject } = Promise.withResolvers<void>();
   const events: unknown[] = [];
@@ -1343,13 +1340,8 @@ describe("net.connect({ localPort }) with multiple lookup addresses #30697", () 
 
       // Non-zero localPort is required to enter the branch that used to
       // crash, and the local bind is actually applied during connect, so it
-      // must be a free unprivileged port: grab an ephemeral one and release it.
-      const { promise: probing, resolve: onProbe, reject: onProbeError } = Promise.withResolvers<number>();
-      const probe = createServer();
-      probe.once("error", onProbeError);
-      probe.listen(0, "127.0.0.1", () => onProbe((probe.address() as { port: number }).port));
-      const localPort = await probing;
-      await new Promise(resolve => probe.close(resolve));
+      // must be a free unprivileged port.
+      const localPort = await reservedPort();
 
       const { promise: connected, resolve: onConnect, reject: onError } = Promise.withResolvers<void>();
       const client = new Socket();
@@ -2590,30 +2582,26 @@ it.concurrent.skipIf(isWindows)(
         Bun.gc(true);
       }
 
-      // Count live mimalloc pages across the size bins of small blocks. Each leaked
-      // TCPSocket struct is ~300-400 bytes; 8k of them fill ~25 pages
-      // (release). Unlike RSS this is the allocator's own bookkeeping, so
-      // it's independent of OS page reclamation.
+      // Live mimalloc pages by size of block. Unlike RSS this is the allocator's own
+      // bookkeeping, so it's independent of OS page reclamation.
       // JSC takes the 16 KB blocks of its heap from mimalloc too. They come and go
       // about 20 pages at a time, in any round, so they don't count.
-      function pageCount() {
-        return heapStats().mimalloc.page_bins.reduce((a, b) => (b.block_size < 16384 ? a + b.current : a), 0);
+      function pageCounts() {
+        return heapStats().mimalloc.page_bins.map(bin => (bin.block_size < 16384 ? bin.current : 0));
       }
 
       // Warm up with the SAME workload as the measured run: on builds where
       // JSC shares mimalloc, its heap keeps growing until the first full-size
       // batch, so equal batches make the delta isolate the per-run leak.
       await run(${iterations});
-      const before = pageCount();
+      const before = pageCounts();
       await run(${iterations});
-      const after = pageCount();
-      console.log(JSON.stringify({ before, after, delta: after - before }));
+      console.log(JSON.stringify(pageCounts().map((after, bin) => after - before[bin])));
     `;
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", script],
       env: {
         ...bunEnv,
-        BUN_GARBAGE_COLLECTOR_LEVEL: "0",
         ...(isASAN && {
           BUN_DESTRUCT_VM_ON_EXIT: "1",
           ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=1"].filter(Boolean).join(":"),
@@ -2626,9 +2614,8 @@ it.concurrent.skipIf(isWindows)(
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     // LeakSanitizer reports to stderr.
     expect(stderr).toBe("");
-    const { before, after, delta } = JSON.parse(stdout.trim().split("\n").pop()!);
-    // Without the balancing deref: +31 to +39 pages (release, x64). With it: -3 to +7.
-    expect(delta, `mimalloc page count: ${before} -> ${after}`).toBeLessThan(20);
+    // The leaked structs are of one size: 31 pages (release, x64). A thread that starts adds a page to many sizes, 4 at most.
+    expect(Math.max(...JSON.parse(stdout))).toBeLessThan(12);
     expect(exitCode).toBe(0);
   },
   60_000,
@@ -4051,19 +4038,15 @@ describe("writes under cork()", () => {
 // sequential/test-net-localport.js order-dependent in CI. Windows is skipped
 // because libuv intentionally does not set SO_REUSEADDR there.
 it.skipIf(isWindows)("connect({ localPort }) succeeds when the local port has TIME_WAIT sockets", async () => {
-  // Reserve a port and release it so nothing else is listening on it.
-  const probe = createServer();
-  await new Promise<void>((resolve, reject) => {
-    probe.on("error", reject);
-    probe.listen(0, "127.0.0.1", resolve);
-  });
-  const localPort = (probe.address() as import("node:net").AddressInfo).port;
-  await new Promise<void>(r => probe.close(() => r()));
+  // First, so that it does not get the port of a client below: that pair of ports is in TIME_WAIT itself.
+  const target = createServer(c => c.end());
+  try {
+    await once(target.listen(0, "127.0.0.1"), "listening");
+    const targetPort = (target.address() as import("node:net").AddressInfo).port;
 
-  // Leave a few server-side TIME_WAIT sockets on localPort: the server sends
-  // and then active-closes each connection, which is what puts its local end
-  // (localPort) into TIME_WAIT.
-  {
+    // Leave a few server-side TIME_WAIT sockets on localPort: the server sends
+    // and then active-closes each connection, which is what puts its local end
+    // (localPort) into TIME_WAIT.
     const { promise: drained, resolve: onDrained } = Promise.withResolvers<void>();
     let accepted = 0;
     let closed = 0;
@@ -4074,28 +4057,18 @@ it.skipIf(isWindows)("connect({ localPort }) succeeds when the local port has TI
         if (++closed === 4) onDrained();
       });
     });
-    await new Promise<void>((resolve, reject) => {
-      waitServer.on("error", reject);
-      waitServer.listen(localPort, "127.0.0.1", resolve);
-    });
+    await once(waitServer.listen(0, "127.0.0.1"), "listening");
+    const localPort = (waitServer.address() as import("node:net").AddressInfo).port;
     for (let i = 0; i < 4; i++) {
       const c = connect(localPort, "127.0.0.1");
       c.on("error", () => {});
       c.resume();
     }
     await drained;
-  }
 
-  // Now bind an outgoing connection's local port to localPort. Without
-  // SO_REUSEADDR the kernel rejects this with EADDRINUSE while the TIME_WAIT
-  // entries exist.
-  const target = createServer(c => c.end());
-  try {
-    await new Promise<void>((resolve, reject) => {
-      target.on("error", reject);
-      target.listen(0, "127.0.0.1", resolve);
-    });
-    const targetPort = (target.address() as import("node:net").AddressInfo).port;
+    // Now bind an outgoing connection's local port to localPort. Without
+    // SO_REUSEADDR the kernel rejects this with EADDRINUSE while the TIME_WAIT
+    // entries exist.
     const { promise, resolve, reject } = Promise.withResolvers<Socket>();
     const c = connect({ host: "127.0.0.1", port: targetPort, localPort });
     c.on("connect", () => resolve(c));
@@ -5401,6 +5374,47 @@ it("runs a queued write's callback and the 'drain' after it in the async context
   expect(seen).toEqual(["drain write", "callback write"]);
 });
 
+// Windows reports the socket as writable first, so the retry of the write is what meets the reset.
+it.concurrent.skipIf(!isLinux && !isWindows).each([false, true])(
+  "a peer reset behind its FIN, with a write in flight and no 'error' listener, closes the socket quietly (allowHalfOpen: %p)",
+  async allowHalfOpen => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const net = require("node:net");
+        const events = [];
+        process.on("uncaughtException", err => events.push("uncaught " + err.message));
+        const server = net.createServer({ allowHalfOpen: ${allowHalfOpen} }, socket => {
+          socket.on("end", () => (events.push("end"), client.resetAndDestroy()));
+          socket.on("close", () => {
+            console.log(events.join(", "));
+            process.exit(0);
+          });
+          const chunk = Buffer.alloc(1 << 20);
+          const pump = () => {
+            while (socket.write(chunk)) {}
+          };
+          socket.on("drain", pump).resume();
+          pump();
+          client.end();
+        });
+        let client;
+        server.listen(0, "127.0.0.1", () => {
+          client = net.connect({ port: server.address().port, host: "127.0.0.1", allowHalfOpen: true }).pause();
+        });
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "end\n", stderr: "", exitCode: 0 });
+  },
+);
+
 it.each(["accepted", "client"] as const)(
   "closes a half-open %s socket with no 'error' listener when the peer resets",
   async side => {
@@ -5855,6 +5869,23 @@ describe.concurrent.skipIf(!isWindows)("named pipes", () => {
     expect(() => range(16).forEach(() => fds.push(fs.openSync(pipe.name, "r+")))).not.toThrow();
   });
 
+  it.each<[string, (socket: Socket, log: (err?: NodeJS.ErrnoException) => void) => void, string[]]>([
+    ["write() and destroy()", socket => (socket.write("x"), void socket.destroy()), []],
+    ["end(chunk, callback)", (socket, log) => void socket.end("x", log), ["EPIPE", "EPIPE"]],
+  ])("%s in the tick in which the peer closed", async (_, act, expected) => {
+    const accepted = Promise.withResolvers<Socket>();
+    using pipe = await startPipeServer(accepted.resolve);
+    const fd = fs.openSync(pipe.name, "r+");
+    const socket = await accepted.promise;
+    const codes: unknown[] = [];
+    const log = (err?: NodeJS.ErrnoException) => void codes.push(err?.code);
+    const closed = new Promise(resolve => socket.on("error", log).on("close", resolve));
+    fs.closeSync(fd);
+    act(socket, log);
+    await closed;
+    expect(codes).toEqual(expected);
+  });
+
   it("accepts connection bursts from several processes", async () => {
     using pipe = await startPipeServer(echo);
     const burstScript = `
@@ -6182,7 +6213,7 @@ describe.concurrent.skipIf(!isWindows)("named pipes", () => {
       const script = `
         const timeout = Number(process.env.BUN_DEBUG_TEST_PIPE_CONNECT_TIMEOUT_MS);
         const occupy = path => (createPipe(PIPE_ACCESS_DUPLEX, 0, path), require("fs").openSync(path, "r+"));
-        const report = async (label, failed, start = performance.now()) => {
+        const report = async (label, start, failed) => {
           await failed;
           console.log(label, performance.now() - start >= timeout);
         };
@@ -6191,12 +6222,13 @@ describe.concurrent.skipIf(!isWindows)("named pipes", () => {
         // The start times are the input, so each step has to let time pass.
         const earlyFailed = once(net.connect(name), "error");
         await Bun.sleep(timeout / 5);
-        const early = report("early, since an instance was free", earlyFailed);
+        const early = report("early, since an instance was free", performance.now(), earlyFailed);
         occupy(name);
         await Bun.sleep(timeout / 5);
-        const late = report("late", once(net.connect(name), "error"));
+        const late = report("late", performance.now(), once(net.connect(name), "error"));
         await Bun.sleep(timeout / 5);
-        await Promise.all([early, late, report("other pipe", once(net.connect(name + "-other"), "error"))]);
+        const other = report("other pipe", performance.now(), once(net.connect(name + "-other"), "error"));
+        await Promise.all([early, late, other]);
       `;
       const env = { ...bunEnv, BUN_DEBUG_TEST_PIPE_CONNECT_TIMEOUT_MS: "1000" };
       expect(await runWithEnv(env, prelude + script, pipeName())).toEqual(

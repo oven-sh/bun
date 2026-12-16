@@ -1085,6 +1085,26 @@ describe.skipIf(skip)("node:tls close_notify / shutdown under faults", () => {
     }
   });
 
+  test("a destroyed socket emits no 'error' for a record that it can't decrypt", async () => {
+    const accepted = Promise.withResolvers<net.Socket>();
+    await using front = net.createServer(raw => {
+      new tls.TLSSocket(raw, { isServer: true, ...certs })
+        .on("error", () => {})
+        .on("secure", () => accepted.resolve(raw));
+    });
+    await once(front.listen(0, "127.0.0.1"), "listening");
+    const client = connect({ port: (front.address() as AddressInfo).port });
+    const [raw] = await Promise.all([accepted.promise, once(client, "secureConnect")]);
+    const { events, closed } = observe(client);
+    fault.set({ syscall: "send", action: "errno", errno: "EAGAIN", repeat: -1, fd: fdOf(client) });
+    client.write("held", () => {});
+    client.destroy();
+    await closed;
+    raw.write(Buffer.concat([Buffer.from([0x17, 3, 3, 0, 32]), Buffer.alloc(32, 7)]));
+    await new Promise(gone => raw.on("error", () => {}).on("close", gone));
+    expect(events).toEqual(["close(hadError=false)"]);
+  });
+
   test("client.end() under 1-byte sends still delivers close_notify and peer sees clean 'end'", async () => {
     let serverSide!: ReturnType<typeof observe>;
     using p = await connectedTLSPair(s => (serverSide = observe(s)));

@@ -18,6 +18,9 @@ bun_collections.workspace = true
 bun_core.workspace = true
 bun_wyhash.workspace = true
 
+[dev-dependencies]
+bun_alloc.workspace = true
+
 [[test]]
 name = "client"
 path = "tests/client/main.rs"

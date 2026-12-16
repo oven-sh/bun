@@ -937,18 +937,29 @@ const net = require('node:net');
 const child = fork('child.js');
 const server = net.createServer(sock => {
   child.send('sock', sock);
-  child.once('message', m => { console.log(JSON.stringify(m)); sock.destroy(); server.close(); child.disconnect(); });
+  child.once('message', m => {
+    sock.destroy();
+    if (m === 'another') return connect();
+    console.log(JSON.stringify(m)); server.close(); child.disconnect();
+  });
 });
-server.listen(0, '127.0.0.1', () => {
+function connect() {
   const client = net.connect(server.address().port, '127.0.0.1');
   client.on('data', d => { client.end(); });
   client.on('error', () => {});
-});
+}
+server.listen(0, '127.0.0.1', connect);
 `,
       "child.js": `
 require('node:fs').closeSync(0); // the next descriptor this process receives is fd 0
+let deadline;
 process.on('message', (m, sock) => {
   const fd = sock && sock._handle && sock._handle.fd;
+  // Unless another thread had a file open there just then.
+  if (fd > 0 && Date.now() < (deadline ??= Date.now() + 3000)) {
+    sock.destroy();
+    return process.send('another');
+  }
   sock.end('hi', () => process.send({ message: m, receivedFd: fd, writable: true }));
 });
 `,
@@ -1372,8 +1383,10 @@ const server = require('node:' + module_).createServer().listen('s.sock', () => 
     socket.on('error', err => console.log('error:', err.code));
     socket.on('close', () => {
       console.log('close');
+      // Not process.exit(): in Node it joins the threads of V8, and one that waits for a collection never ends.
       child.kill();
-      process.exit(0);
+      peer.destroy();
+      server.close();
     });
     socket.write(Buffer.alloc(8 * 1024 * 1024), err => console.log('in flight:', err?.code ?? 'ok'));
     socket.write('x', err => console.log('queued:', err?.code ?? 'ok'));

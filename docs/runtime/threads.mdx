@@ -563,6 +563,7 @@ Loading has these other limits. To avoid them, load the modules before you start
 - `import defer` and `import.defer()` don't wait for a module with a top-level `await` that another thread is starting, whether it's the deferred module or one of its dependencies. Reading an export can then throw `Unable to synchronously evaluate deferred module`, and the import succeeds even if that module fails later. Use `import()` instead, or await `import.defer()` before you start the threads.
 - The first use of a deferred namespace throws the same `TypeError`, without any top-level `await`, while another thread is evaluating a module that it reaches through a further `import defer`.
 - One thread evaluates a whole import cycle, and other threads that import a module of it wait. That includes a cycle that an `import defer` closes through a module with a top-level `await`, and one between compiled modules and code from disk. If code in the cycle blocks until another thread has run a different part of it, the program can hang without an error.
+- That wait has a gap. If several threads enter a cycle that an `import defer` closes through a module with a top-level `await`, and its modules run from source or from disk, a deferred namespace can be read before its module has run. A `var` export is then silently `undefined`, and a `const` export throws a `ReferenceError`. To avoid this, `await import()` a module of the cycle before you start the threads.
 - Suppose `a.js` defers `b.js`, and `b.js` imports `a.js`. If the top-level code of `a.js` blocks on a thread that uses the deferred namespace while a third thread is evaluating `b.js`, then `b.js` can run before `a.js` has finished. As in a circular import, it can see exports of `a.js` as `undefined` without an error.
 - An `import()`, `import.defer()` or `import.source()` in a `vm.Script` continues on the thread that settles the promise from `importModuleDynamically`. Using a `vm.Module` of another thread there throws a `ConcurrentAccessError`, and `import.source()` rejects with one.
 - A plugin's `onLoad` callback can run more than once for a module that several loads ask for at once.
@@ -670,6 +671,8 @@ With `--useJSThreads`, compiled files [don't run again](/compiler/debugging#modu
 - A shared helper that calls `vi.mock()` runs only for the first test file, so later files don't get its hooks, such as `beforeEach()`.
 
 The first three also happen within one test file unless you reset the modules. Bun lists affected files at the end of the run, but leaves out the importers of a mock that has no file behind it.
+
+The last can also happen without `--useJSThreads`, if the helper mocks a module that has no file and that only `import()` reaches. Naming `Thread` anywhere in the run can be enough to cause it. `--isolate` avoids it.
 
 With `--useJSThreads` and `--rerun-each`, the runs of a compiled test file share its imports. If a module loads again, a function left over from an earlier run reads the new module.
 

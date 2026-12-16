@@ -2059,10 +2059,9 @@ mod __css_validation {
                         Frame::Enter(idx, r#ref) => (idx, r#ref),
                     };
 
-                    if self.visited.contains(&r#ref) {
+                    if self.visited.insert(r#ref, ()).is_some() {
                         continue;
                     }
-                    self.visited.put(r#ref, ());
 
                     let ast = self.css_ast(idx);
                     let mark = self.stack.len();

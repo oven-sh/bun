@@ -430,7 +430,7 @@ impl<'a> CallReader<'a, '_> {
             let (before, added) = self.names.split_at(first);
             let may_exist = |added: &StoredName| {
                 let mut before = before.iter();
-                before.any(|stored| stored.name().is_none() || stored.name() == added.name())
+                before.any(|stored| stored.name().is_none_or(|name| Some(name) == added.name()))
             };
             if added.iter().any(may_exist) {
                 return None;

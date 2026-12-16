@@ -211,9 +211,7 @@ fn read_named_registries(log: &bun_ast::Log) -> StringMap {
         registries.put(name, crate::bun_schema::api::NpmRegistry::from_url(url).url);
     }
     for (name, url) in BUILTIN_NAMED_REGISTRIES {
-        if !registries.contains(name) {
-            registries.put(name, Box::from(url));
-        }
+        registries.entry_ref(name).or_insert_with(|| Box::from(url));
     }
     registries
 }

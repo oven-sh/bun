@@ -61,6 +61,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
+use std::collections::hash_map::Entry;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -3817,14 +3818,14 @@ impl Graph<'_> {
         self.tasks.insert(key(&config), (config, Some(root)));
         while let Some(config) = queued.pop() {
             let path = key(&config);
-            if self.tasks.contains_key(&path) {
+            let Entry::Vacant(task) = self.tasks.entry(path) else {
                 continue;
-            }
+            };
             let resolved = ahead.remove(&config).flatten();
             if let Some(project) = &resolved {
                 queued.extend(referenced(project));
             }
-            self.tasks.insert(path, (config, resolved));
+            task.insert((config, resolved));
         }
     }
 

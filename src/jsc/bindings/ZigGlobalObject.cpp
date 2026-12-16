@@ -1264,6 +1264,8 @@ static EncodedJSValue loadESModuleDirectly(Zig::GlobalObject* globalObject, JSC:
     RETURN_IF_EXCEPTION(scope, {});
     if (!record)
         return JSValue::encode(throwException(globalObject, scope, Bun::createAsyncModuleRequiredError(globalObject, key.string())));
+    if (Bun::isRecordOfCompiledModule(record)) [[unlikely]]
+        RELEASE_AND_RETURN(scope, JSValue::encode(record->moduleNamespaceObject(globalObject)));
     RELEASE_AND_RETURN(scope, JSValue::encode(record->getModuleNamespace(globalObject, false)));
 }
 

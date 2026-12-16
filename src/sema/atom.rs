@@ -42,6 +42,11 @@ impl Atom {
     pub fn is_some(self) -> bool {
         self != Atom::NONE
     }
+    /// `None` for `NONE`.
+    #[inline]
+    pub fn some(self) -> Option<Atom> {
+        self.is_some().then_some(self)
+    }
 }
 
 impl std::fmt::Debug for Atom {
@@ -315,6 +320,7 @@ known_atoms! {
     constructor = "constructor",
     prototype = "prototype",
     length = "length",
+    name = "name",
     then = "then",
     next = "next",
     value = "value",

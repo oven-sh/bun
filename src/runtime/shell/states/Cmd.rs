@@ -14,6 +14,7 @@ use crate::shell::io::{IO, OutKind as IoOutKind};
 use crate::shell::states::assigns::{AssignCtx, Assigns};
 use crate::shell::states::base::Base;
 use crate::shell::states::expansion::Expansion;
+use crate::shell::stdin_pipe::StdinPipe;
 use crate::shell::subproc::{ShellIO, ShellSubprocess, SpawnArgs, Spawned, StdioKind};
 use crate::shell::util::{OutKind, Stdio};
 use crate::shell::yield_::Yield;
@@ -26,6 +27,8 @@ pub(crate) struct Cmd<'a> {
     /// Declared before `io`: a running child is killed before its pipes are closed.
     pub(crate) exec: Exec,
     pub(crate) io: IO,
+    /// `Some` while a body is piped into stdin.
+    pub(crate) stdin_pipe: Option<StdinPipe>,
     pub(crate) state: CmdState,
     pub args: Vec<Vec<u8>>,
     pub(crate) redirection_file: Vec<u8>,
@@ -134,6 +137,7 @@ impl<'a> Cmd<'a> {
             base: Base::new(parent, shell),
             node,
             io,
+            stdin_pipe: None,
             state: CmdState::Idle,
             args: Vec::new(),
             redirection_file: Vec::new(),
@@ -171,6 +175,8 @@ impl<'a> Cmd<'a> {
             }
             match interp.as_cmd(this).state {
                 CmdState::Idle => {
+                    // What `A=1 cmd` gave the command before.
+                    interp.envs[shell].cmd_local_env.clear();
                     if !n.assigns.is_empty() {
                         interp.as_cmd_mut(this).state = CmdState::ExpandingAssigns;
                         let child = Assigns::init(interp, shell, n.assigns, this, AssignCtx::Cmd);
@@ -214,6 +220,9 @@ impl<'a> Cmd<'a> {
                 }
                 CmdState::WaitingWriteErr => return Yield::suspended(),
                 CmdState::Done => {
+                    if let Some(pipe) = interp.as_cmd_mut(this).stdin_pipe.take() {
+                        return Yield::FinishStdinPipe(this, pipe);
+                    }
                     let exit = interp.as_cmd(this).exit_code.unwrap_or(0);
                     let parent = interp.as_cmd(this).base.parent;
                     return interp.child_done(parent, this, exit);
@@ -386,12 +395,15 @@ impl<'a> Cmd<'a> {
         }
         let first_arg = trim_suffix(&args[0], b"\0");
 
-        // Fill env from export_env + cmd_local_env.
+        // Two entries for one name leave it to the program which of them it reads.
         {
-            let mut iter = env.export_env.iterator();
-            spawn_args.fill_env::<false>(&mut iter);
-            let mut iter = env.cmd_local_env.iterator();
-            spawn_args.fill_env::<false>(&mut iter);
+            let local = &env.cmd_local_env;
+            spawn_args.fill_env(
+                env.export_env
+                    .iter()
+                    .filter(|(key, _)| !local.contains(key)),
+            );
+            spawn_args.fill_env(local.iter());
         }
 
         // Resolve argv[0] via PATH (`bun_which::which`).
@@ -465,10 +477,18 @@ impl<'a> Cmd<'a> {
         }) {
             return y;
         }
-        if let Some(redirect) = js_redirect
-            && Self::init_subproc_js_redirect(interp, redirect, &mut spawn_args).is_err()
-        {
-            return Yield::Failed(this);
+        // The command's end of the pipe, open until it has its own copy.
+        let mut _stdin = None;
+        if let Some(redirect) = js_redirect {
+            match Self::init_subproc_js_redirect(interp, redirect, &mut spawn_args) {
+                Ok(None) => {}
+                Ok(Some((pipe, stdin))) => {
+                    spawn_args.stdio[STDIN_NO] = Stdio::Fd(stdin.fd());
+                    _stdin = Some(stdin);
+                    interp.with_mut(|interp| interp.as_cmd_mut(this).stdin_pipe = Some(pipe));
+                }
+                Err(_) => return Yield::Failed(this),
+            }
         }
 
         let buffered_closed = BufferedIoClosed::from_stdio(&spawn_args.stdio);
@@ -484,6 +504,11 @@ impl<'a> Cmd<'a> {
             Err(e) => {
                 drop((shellio, redirection_fd));
                 drop(arena);
+                if let Some(pipe) =
+                    interp.with_mut(|interp| interp.as_cmd_mut(this).stdin_pipe.take())
+                {
+                    pipe.cancel();
+                }
                 return interp.with_mut(|interp| {
                     Builtin::cmd_write_failing_error(interp, this, format_args!("{}\n", e))
                 });
@@ -609,7 +634,7 @@ impl<'a> Cmd<'a> {
         interp: &ShellInterpreter,
         (flags, val): JsRedirect,
         spawn_args: &mut SpawnArgs<'_>,
-    ) -> crate::jsc::JsResult<()> {
+    ) -> crate::jsc::JsResult<Option<(StdinPipe, bun_sys::File)>> {
         let stdio = &mut spawn_args.stdio;
         let (global, jsval) = interp.global_and_jsobj(val.idx)?;
 
@@ -661,6 +686,10 @@ impl<'a> Cmd<'a> {
         } else if let Some(req) = jsval.as_class_ref::<crate::webcore::Response>() {
             req.get_body_value().to_blob_if_possible();
             if flags.stdin() {
+                let body = req.get_body_value();
+                if let Some(piped) = StdinPipe::open(interp, global, body, false)? {
+                    return Ok(Some(piped));
+                }
                 let b = req.get_body_value().use_as_any_blob();
                 stdio[STDIN_NO].extract_blob(global, b, STDIN_NO as i32)?;
             }
@@ -678,7 +707,7 @@ impl<'a> Cmd<'a> {
                 jsval.fmt_string(global)
             )));
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Called by `Builtin::done` / subprocess exit handler.

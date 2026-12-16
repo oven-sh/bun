@@ -88,6 +88,7 @@ describe("bundler", () => {
       `,
       [`/${process.platform}-${process.arch}.js`]: "module.exports = process.versions.bun;",
     },
+    bundleWarnings: { "/entry.ts": [`Suspicious assignment to defined constant "process.versions.bun"`] },
     run: { exitCode: 0 },
   });
   itBundled("compile/HelloWorldWithProcessVersionsBunAPI", {
@@ -151,6 +152,67 @@ describe("bundler", () => {
     },
   });
 
+  itBundled("compile/ExternalReExportAsJSON+bytecode", {
+    compile: true,
+    format: "esm",
+    bytecode: true,
+    external: ["pkg"],
+    files: {
+      "/entry.ts": `import { config } from "./barrel"; console.log(config.a);`,
+      "/barrel.ts": `export { default as config } from "pkg/a.jsonc" with { type: "json" };`,
+    },
+    runtimeFiles: { "/node_modules/pkg/a.jsonc": `{ /* comment */ "a": 1 }` },
+    run: { stdout: "1", setCwd: true },
+  });
+  itBundled("compile/CopyLoaderAndBytes", {
+    compile: true,
+    files: {
+      "/entry.ts": /* js */ `
+        import copied from "./a.json" with { type: "json" };
+        import bytes from "./b.txt" with { type: "bytes" };
+        console.log(copied.a, require("./c.json").c, bytes.toHex());
+      `,
+      "/a.json": `{ "a": 1 }`,
+      "/b.txt": "b",
+      "/c.json": `{ "c": 3 }`,
+    },
+    loader: { ".json": "copy" },
+    run: { stdout: "1 3 62" },
+  });
+  for (const bytecode of [false, true]) {
+    itBundled(`compile/CopyLoaderStaticImports${bytecode ? "+bytecode" : ""}`, {
+      compile: true,
+      format: "esm",
+      bytecode,
+      files: {
+        "/entry.ts": /* js */ `
+          import data from "./data.json";
+          import twin from "./twin/data.json";
+          import queried from "./queried.json?x";
+          console.log(data.a, twin.a, queried.a);
+        `,
+        "/data.json": `{ "a": 1 }`,
+        "/twin/data.json": `{ "a": 1 }`,
+        "/queried.json": `{ "a": 2 }`,
+      },
+      loader: { ".json": "copy" },
+      run: { stdout: "1 1 2" },
+    });
+    itBundled(`compile/CopyLoaderSourcePhaseImport${bytecode ? "+bytecode" : ""}`, {
+      compile: true,
+      format: "esm",
+      bytecode,
+      files: {
+        "/entry.ts": /* js */ `
+          import source mod from "./empty.wasm";
+          console.log(mod instanceof WebAssembly.Module, mod === (await import.source("./empty.wasm")));
+        `,
+        "/empty.wasm": Buffer.from("\0asm\x01\0\0\0"),
+      },
+      loader: { ".wasm": "copy" },
+      run: { stdout: "true true" },
+    });
+  }
   // `import defer * as ns from "..."` must not break bytecode generation.
   // The bundler inlines the deferred module into the entry chunk (documented
   // out-of-scope limitation — same as esbuild), so the defer semantics are
@@ -173,6 +235,7 @@ describe("bundler", () => {
           export const value = 42;
         `,
       },
+      bundleWarnings: { "/entry.ts": ["so this module is evaluated eagerly"] },
       run: {
         stdout: "dep evaluated\nbefore\nvalue: 42",
         env: {

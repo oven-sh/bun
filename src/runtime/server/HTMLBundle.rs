@@ -407,7 +407,9 @@ impl Route {
             // `StringMap` exposes only put/insert (no bulk re-index);
             // profile if hot.
             for (k, v) in define.keys.iter().zip(define.values.iter()) {
-                config.define.put(k, v);
+                if is_development || !bun_bundler::defines::is_node_env_key(k) {
+                    config.define.put(k, v);
+                }
             }
         }
 
@@ -415,6 +417,7 @@ impl Route {
             config
                 .define
                 .put(b"process.env.NODE_ENV", b"\"production\"");
+            config.force_node_env = bundler_options::ForceNodeEnv::Production;
             config.jsx.development = false;
         } else {
             config.force_node_env = bundler_options::ForceNodeEnv::Development;
@@ -428,7 +431,14 @@ impl Route {
             started_at_ns: bun_core::util::Timespec::now_allow_mocked_time().ns(),
         };
         // The build is the server's: it continues the script that made the server.
-        JSBundleCompletionTask::schedule(config, &global, server.context_id(), owner, None);
+        JSBundleCompletionTask::schedule(
+            config,
+            bun_ast::Log::init(),
+            &global,
+            server.context_id(),
+            owner,
+            None,
+        );
     }
 
     pub(crate) fn on_plugins_rejected(&self) {

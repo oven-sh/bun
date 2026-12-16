@@ -17,6 +17,7 @@ use super::*;
 use crate::check::services::SignatureKind;
 use crate::util::{FxHashSet, FxHasher, Window, Windowed};
 use smallvec::SmallVec;
+use std::collections::hash_map::Entry;
 use std::hash::Hasher;
 use std::ops::{BitAnd, BitAndAssign};
 
@@ -3593,11 +3594,11 @@ impl<'p, 's> Checker<'p, 's> {
         let claimed = has_claim.then_some((sym, reason));
         let not_registered = self.p.share_variances(measured, may_share, claimed);
         for (sym, variances) in not_registered {
-            if self.order_dependent.contains_key(&sym) {
+            let Entry::Vacant(entry) = self.order_dependent.entry(sym) else {
                 continue;
-            }
+            };
             let at = self.task.order_dependent_variances.len() as u32;
-            self.order_dependent.insert(sym, at);
+            entry.insert(at);
             self.task.order_dependent_variances.push(OrderDependent {
                 sym,
                 variances,

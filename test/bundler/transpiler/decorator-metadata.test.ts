@@ -1,5 +1,15 @@
 import "reflect-metadata";
 
+namespace Merged {
+  export class First {}
+}
+namespace Merged {
+  function d1(...args: unknown[]) {}
+  export class Second {
+    @d1 declare first: First;
+  }
+}
+
 describe("decorator metadata", () => {
   test("type serialization", () => {
     function d1() {}
@@ -425,6 +435,22 @@ describe("decorator metadata", () => {
     expect(Reflect.getMetadata("design:type", A.prototype, "prop3")).toBe(Symbol);
     expect(Reflect.getMetadata("design:paramtypes", A.prototype, "prop3")).toBeUndefined();
     expect(Reflect.getMetadata("design:returntype", A.prototype, "prop3")).toBeUndefined();
+  });
+
+  test("accessors and declared fields", () => {
+    function d1(...args: unknown[]) {}
+    class A {
+      @d1 accessor a: string = "";
+      @d1 declare b: number;
+      @d1 declare c: Date;
+      // Reading `Later` here would throw.
+      @d1 declare d: Later;
+    }
+    class Later {}
+
+    const types = ["a", "b", "c", "d"].map(key => Reflect.getMetadata("design:type", A.prototype, key));
+    expect(types).toEqual([String, Number, Date, undefined]);
+    expect(Reflect.getMetadata("design:type", Merged.Second.prototype, "first")).toBeUndefined();
   });
 
   test("class with only constructor argument decorators", () => {

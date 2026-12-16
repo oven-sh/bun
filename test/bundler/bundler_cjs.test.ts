@@ -1777,6 +1777,21 @@ describe("bundler", () => {
       run: { file: "/names.mjs", runtime: "node", stdout: sameExportNames("fromExt", "fromExt2") },
     });
   }
+  itBundled("cjs/NodeReadsExportNamesWithLineLimit", {
+    files: {
+      "/entry.mjs": `export * from "ext"; export const first = 1, second = 2;`,
+    },
+    runtimeFiles: externalStarFiles,
+    external: ["ext"],
+    outfile: "/out.cjs",
+    format: "cjs",
+    target: "node",
+    lineLimit: 32,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.cjs")).toEndWith(`{ first: null,\nsecond: null,\n...require("ext") });\n`);
+    },
+    run: { file: "/names.mjs", runtime: "node", stdout: sameExportNames("first", "fromExt", "second") },
+  });
   // The specifier is a JSON string too.
   itBundled("cjs/ExportNamesStatementQuotesSpecifier", {
     files: {

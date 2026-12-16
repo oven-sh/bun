@@ -280,31 +280,37 @@ extern "C" fn Bun__getDefaultLoader(
     use bun_ast::Loader;
     use bun_options_types::schema::api;
     let filename = str.to_utf8();
-    let loader =
-        match type_attribute.and_then(|attribute| Loader::from_string(&attribute.to_utf8())) {
-            Some(
-                Loader::File
-                | Loader::Wasm
-                | Loader::Napi
-                | Loader::Base64
-                | Loader::Dataurl
-                | Loader::Bunsh
-                | Loader::Sqlite
-                | Loader::SqliteEmbedded
-                | Loader::Html,
-            ) => return api::Loader::_none,
-            Some(loader) => loader,
-            None => {
-                let ext = bun_resolver::fs::PathName::init(filename.slice()).ext;
-                let loaded_as = (global.bun_vm().transpiler)
-                    .with_loaders(|loaders| loaders.get(ext).copied())
-                    .unwrap_or(Loader::File);
-                match loaded_as {
-                    Loader::File | Loader::Bunsh => Loader::Js,
-                    loader => loader,
-                }
+    let loader = match type_attribute
+        .and_then(|attribute| Loader::from_type_attribute(&attribute.to_utf8()))
+    {
+        Some(
+            Loader::File
+            | Loader::Wasm
+            | Loader::Napi
+            | Loader::Base64
+            | Loader::Dataurl
+            | Loader::Bunsh
+            | Loader::Sqlite
+            | Loader::SqliteEmbedded
+            | Loader::Html,
+        ) => return api::Loader::_none,
+        Some(loader) => loader,
+        None => {
+            let ext = bun_resolver::fs::PathName::init(filename.slice()).ext;
+            let loaded_as = (global.bun_vm().transpiler)
+                .with_loaders(|loaders| loaders.get(ext).copied())
+                .unwrap_or(Loader::File);
+            let loader = match loaded_as {
+                // As in `loader_for_path`, only the bundler copies a file.
+                Loader::Copy => Loader::from_string(ext).unwrap_or(Loader::File),
+                loader => loader,
+            };
+            match loader {
+                Loader::File | Loader::Bunsh => Loader::Js,
+                loader => loader,
             }
-        };
+        }
+    };
     match loader {
         // `to_api` would turn it into `json`.
         Loader::Jsonc => api::Loader::jsonc,

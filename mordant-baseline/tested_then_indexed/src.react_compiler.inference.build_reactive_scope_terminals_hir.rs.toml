@@ -1,0 +1,2 @@
+[bun_react_compiler]
+"tested_then_indexed:src/react_compiler/inference/build_reactive_scope_terminals_hir.rs" = 1

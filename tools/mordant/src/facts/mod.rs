@@ -4,6 +4,7 @@
 mod body;
 mod consts;
 mod items;
+mod syntax;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -129,10 +130,12 @@ fn record(cx: &LateContext<'_>) -> Vec<u8> {
             break;
         }
     }
+    recorder.syntax_of_modules();
     let levels = recorder.levels(cx);
     recorder.unit.into_bytes(&Header {
         krate: tcx.crate_name(LOCAL_CRATE).to_string(),
         target: tcx.sess.opts.target_triple.tuple().to_string(),
+        pointer_bits: tcx.sess.target.pointer_width as u8,
         section: crate::baseline::section_name(cx),
         is_test: tcx.sess.is_test_crate(),
         levels,

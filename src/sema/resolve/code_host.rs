@@ -1,12 +1,12 @@
 use super::{
-    CodeFailure, CodeImportForm, CodeImportKind, CodeRequest, ComputedCodeRequest, ExternalKind,
-    Host, ParseOptions, SiteResolution, TranspileSettings, find_file_plainly,
+    CodeFailure, CodeImportForm, CodeImportKind, CodeRequest, CodeResolution, ComputedCodeRequest,
+    ExternalKind, Host, ParseOptions, SiteResolution, TranspileSettings, find_file_plainly,
 };
 use crate::atom::Interner;
 use crate::bind::Bound;
 use crate::file_analysis::FileAnalysis;
 use crate::fold::Decisions;
-use crate::hir::{CallId, ExprId, File};
+use crate::hir::{CallId, ExprId, File, ImportPhase};
 use crate::hir_from_data::HostValue;
 use crate::json::Json;
 use crate::module_format::{DeclaredModuleType, ModuleFormat};
@@ -30,6 +30,9 @@ pub trait CodeHost: Host {
     fn resolve_code(&self, _request: &CodeRequest<'_>) -> HostResolution {
         HostResolution::Unclaimed
     }
+
+    /// An import that has attributes led to `path`.
+    fn note_import_attributes(&self, _path: &[u8], _attributes: Vec<(Vec<u8>, Vec<u8>)>) {}
 
     /// `resolve_code()` is about to be asked each of `imports`, which the file `importer` has.
     fn prepare_to_resolve<'n>(
@@ -100,6 +103,11 @@ pub trait CodeHost: Host {
     }
 
     fn create_module_from_data_url(&self, _url: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// The module that a plain import loads in the place of an import with a phase.
+    fn create_module_of_phase(&self, _request: &PhaseRequest<'_>) -> Option<Vec<u8>> {
         None
     }
 
@@ -174,6 +182,15 @@ pub trait CodeHost: Host {
 
     fn loads_as_code(&self, _path: &[u8], _loader: HostLoader) -> bool {
         true
+    }
+
+    /// `add_re_export_import_record` of the parser.
+    fn is_ignored_by_re_export(&self, _type_attribute: &[u8], _specifier: &[u8]) -> bool {
+        false
+    }
+
+    fn is_implied_by_extension(&self, _path: &[u8], _loader: HostLoader) -> bool {
+        false
     }
 
     fn read_code(&self, path: &[u8]) -> CodeRead {
@@ -303,6 +320,17 @@ pub trait CodeHost: Host {
         _atoms: &Interner<'s>,
     ) -> Vec<CallId> {
         Vec::new()
+    }
+
+    /// Writes the values of `--define` that do not start at a global into a tree. Asked until nothing changes.
+    fn write_defined_paths<'s>(
+        &self,
+        _arena: &'s Arena,
+        _atoms: &Interner<'s>,
+        _request: &mut TransformRequest<'_, 's>,
+        _defined_this: &[ExprId],
+    ) -> TreeChange {
+        TreeChange::Unchanged
     }
 
     /// Makes constants of the variables of the top of a file that are assigned where they are declared alone.
@@ -488,6 +516,15 @@ pub struct FinishedFile<'a, 's> {
     pub analysis: &'a FileAnalysis<'s>,
     pub atoms: &'a Interner<'s>,
     pub resolutions: &'a [SiteResolution<'a>],
+}
+
+pub struct PhaseRequest<'a> {
+    pub phase: ImportPhase,
+    pub importer: &'a [u8],
+    pub specifier: &'a [u8],
+    pub target: CodeResolution<'a>,
+    pub type_attribute: Option<&'a [u8]>,
+    pub embed_attribute: Option<&'a [u8]>,
 }
 
 pub struct ParsedFile<'a, 's> {

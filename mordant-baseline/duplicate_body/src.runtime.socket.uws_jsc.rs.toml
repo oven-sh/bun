@@ -1,0 +1,2 @@
+[bun_runtime]
+"duplicate_body:src/runtime/socket/uws_jsc.rs" = 1

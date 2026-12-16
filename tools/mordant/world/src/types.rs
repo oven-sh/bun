@@ -138,6 +138,29 @@ impl World {
         open.chain(punned).collect()
     }
 
+    /// The types of which the body makes a value, or a pointer to one, out of other bytes.
+    pub fn made_from_bytes(&self, body: &Body) -> Vec<Def> {
+        let mut made = Vec::new();
+        for block in &body.blocks {
+            for stmt in &block.stmts {
+                if let StmtKind::Assign(_, Rvalue::Cast(Cast::Transmute | Cast::PtrToPtr, from, to)) =
+                    &stmt.kind
+                    && self.operand_ty(body, from) != *to
+                {
+                    made.push(*to);
+                }
+            }
+            if let Term::Call { callee, dest, .. } = &block.term {
+                let name = callee.named().map_or("", |it| self.name(it));
+                if name.contains("zeroed") || matches!(name, "cast" | "transmute_copy") {
+                    made.push(self.place_ty(body, dest));
+                }
+            }
+        }
+        let tys = made.into_iter().flat_map(|it| [Some(it), self.pointee(it)]);
+        tys.filter_map(|it| Some(self.as_adt(it?)?.0)).collect()
+    }
+
     /// `krate::Type::field`, the way [`Patterns`](crate::Patterns) name a field.
     pub fn field_path(&self, id: FieldId) -> String {
         let name = self.field(id).map_or("", |it| self.str(it.name));

@@ -9,8 +9,6 @@ pub enum Error {
     #[error("MacroFailed")]
     MacroFailed,
     #[error(transparent)]
-    Alloc(#[from] bun_alloc::AllocError),
-    #[error(transparent)]
     Core(#[from] bun_core::Error),
     #[error(transparent)]
     Jsc(#[from] bun_jsc::CrateError),
@@ -30,7 +28,6 @@ impl Error {
             Self::MacroNotFound => "MacroNotFound",
             Self::MacroLoadError => "MacroLoadError",
             Self::MacroFailed => "MacroFailed",
-            Self::Alloc(_) => "OutOfMemory",
             Self::Core(e) => e.name(),
             Self::Jsc(e) => e.name(),
             Self::Bundler(e) => e.name(),

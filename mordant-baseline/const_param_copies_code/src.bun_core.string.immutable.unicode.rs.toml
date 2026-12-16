@@ -1,0 +1,2 @@
+[bun_core]
+"const_param_copies_code:src/bun_core/string/immutable/unicode.rs" = 1

@@ -1,12 +1,10 @@
-use bun_collections::array_hash_map::{self, ArrayHashContext, ArrayHashMap, Iter};
+use bun_collections::array_hash_map::{self, ArrayHashContext, ArrayHashMap};
 
 use crate::shell::EnvStr;
 
 pub(crate) struct EnvMap<'a> {
     map: EnvMapInner<'a>,
 }
-
-pub(crate) type Iterator<'m, 'a> = Iter<'m, EnvStr<'a>, EnvStr<'a>>;
 
 // Named `EnvMapInner` to avoid rustc confusing it with the unrelated mmap
 // `sys::c::MapType` / `sys::posix::MapType` in diagnostic suggestions.
@@ -75,8 +73,12 @@ impl<'a> EnvMap<'a> {
         self.map.put(key, val);
     }
 
-    pub(crate) fn iterator(&mut self) -> Iterator<'_, 'a> {
-        self.map.iterator()
+    pub(crate) fn contains(&self, key: &EnvStr<'a>) -> bool {
+        self.map.contains(key)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
     }
 
     pub(crate) fn iter(&self) -> impl core::iter::Iterator<Item = (&EnvStr<'a>, &EnvStr<'a>)> {
@@ -93,7 +95,7 @@ impl<'a> EnvMap<'a> {
 
     pub(crate) fn clone(&self) -> Self {
         EnvMap {
-            map: self.map.clone().expect("OOM"),
+            map: self.map.clone(),
         }
     }
 }

@@ -2295,6 +2295,7 @@ impl<'a> Resolver<'a> {
                 let found = res.path_pair.primary;
                 if res.package_json.is_some()
                     && !found.is_disabled
+                    && !res.is_remapped
                     && let Some(remapped) = self.remap_file(found.text, kind, global_cache)
                 {
                     res = remapped;
@@ -2989,6 +2990,8 @@ impl<'a> Resolver<'a> {
                     let status =
                         this.load_remapped(abs_path, remapped, kind, query.global_cache, out);
                     if status.is_success() {
+                        out.is_remapped |=
+                            matches!(remapped, Remapped::To { path, .. } if !is_package_path(path));
                         return Some(status);
                     }
                 }

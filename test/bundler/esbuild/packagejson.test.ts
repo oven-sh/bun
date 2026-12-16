@@ -774,6 +774,7 @@ describe("bundler", () => {
     ["SubpathToPackage", "../entry", "pkg/lib/a", { browser: { "./lib/a": "dep" } }, "dep/index"],
     ["SubpathToMissingPackage", "../entry", "pkg/lib/a", { browser: { "./lib/a": "missing" } }, "pkg/lib/a"],
     ["SubpathToItself", "../entry", "pkg/lib/a", { browser: { "./lib/a.js": "pkg/lib/a" } }, "pkg/lib/a"],
+    ["SubpathOnlyOnce", "../entry", "pkg/lib/a", { browser: { "lib/a.js": "./shim", "shim.js": false } }, "pkg/shim"],
     ["SubpathDisabled", "../entry", "pkg/lib/a", { browser: { "./lib/a.js": false } }, ""],
     ["AfterExports", "../entry", "pkg", { exports: "./lib/a.js", browser: { "./lib/a.js": "./shim" } }, "pkg/shim"],
     ["AfterExportsDisabled", "../entry", "pkg", { exports: "./lib/a.js", browser: { "./lib/a.js": false } }, ""],

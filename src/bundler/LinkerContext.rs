@@ -1460,6 +1460,9 @@ impl<'a> LinkerContext<'_, 'a> {
         hasher.write(&output.source_map.prefix);
         hasher.write(&output.source_map.mappings);
         hasher.write(&output.source_map.suffix);
+        for &source_index in &output.source_map.omitted_contents {
+            hasher.write(&self.get_source(source_index).contents);
+        }
 
         if !output.external_legal_comments.is_empty() {
             hasher.write(&output.external_legal_comments);

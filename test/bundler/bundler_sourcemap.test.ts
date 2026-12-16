@@ -215,6 +215,23 @@ test.concurrent.each([undefined, "out"])("the map of a stylesheet is the last ou
   expect(outputs[1].sourcemap).toBe(outputs[4]);
 });
 
+test.concurrent.each(["linked", "inline"] as const)("the hash of a stylesheet covers its %s map", async sourcemap => {
+  const names = [];
+  for (const comment of ["one", "two", "one"]) {
+    using dir = tempDir("sourcemap", { "a.css": `a { top: 0 } /* ${comment} */` });
+    const { outputs } = await Bun.build({
+      entrypoints: [join(String(dir), "a.css")],
+      outdir: join(String(dir), "out"),
+      naming: "[hash].[ext]",
+      minify: true,
+      sourcemap,
+    });
+    names.push(basename(outputs[0].path));
+  }
+  expect(names[1]).not.toBe(names[0]);
+  expect(names[2]).toBe(names[0]);
+});
+
 test.concurrent("sourcesContent has every character, at any offset", async () => {
   const characters = [...Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)), "é", " ", "😀"];
   const lines = characters.flatMap(it => Array.from({ length: 10 }, (_, i) => `${it.padStart(i)} "${it}\\`));

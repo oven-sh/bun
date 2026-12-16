@@ -128,12 +128,12 @@ pub(crate) fn post_process_css_chunk<'r, 'a: 'r>(
     output.intermediate_output = c.break_output_into_pieces(j, chunks.len() as u32);
     // TODO: meta contents
 
-    output.isolated_hash = c.generate_isolated_hash(chunk, output);
-
     if chunk.content.sourcemap(&c.options) != options::SourceMapOption::None {
         output.source_map =
             c.generate_source_map_for_chunk(chunk, output, &compile_results_for_source_map)?;
     }
+
+    output.isolated_hash = c.generate_isolated_hash(chunk, output);
 
     Ok(())
 }

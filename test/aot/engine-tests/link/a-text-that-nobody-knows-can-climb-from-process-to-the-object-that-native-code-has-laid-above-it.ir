@@ -3,6 +3,7 @@
 #   function Bell() { this.rung = 0; }  Bell.prototype.on = function () { return 1; };  Bell.prototype._eventsCount = 0;  makeProcessInheritFrom(Bell.prototype);
 #   (0, eval)(Bun.argv.length);
 # LIBRARY: own
+# DIAGNOSTIC: EvaluatedTextNotConstant
 # RUN: link functions layouts mechanisms=all
 # CHECK-NOT: function f3 unreached
 # CHECK: layout L0 {{*}}changes=[IsFrozen, GainsProperty, LosesProperty, ChangesPrototype, GetsAccessor]

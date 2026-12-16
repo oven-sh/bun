@@ -1,5 +1,6 @@
 # new Function(globalThis.text)(); Bun.build({ entrypoints: true, target: "bun-linux-x64" });
 # The control: such a target asks for an executable.
+# DIAGNOSTIC: EvaluatedTextNotConstant
 # RUN: features
 # CHECK: feature JIT by BunBuild named at f0
 layout L0 fields=[{key="compile" declared={type=anything}}, {key="entrypoints" declared={type=anything}}, {key="minify" declared={type=anything}}, {key="plugins" declared={type=anything}}, {key="target" declared={type=anything}}]

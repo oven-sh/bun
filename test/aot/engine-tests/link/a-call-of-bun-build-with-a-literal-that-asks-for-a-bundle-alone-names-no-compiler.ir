@@ -1,5 +1,6 @@
 # new Function(globalThis.text)(); Bun.build({ entrypoints: true, minify: true });
 # The layout has a field `compile`, and the literal does not write it. Text that is evaluated may call Bun.build with any options: it names nothing.
+# DIAGNOSTIC: EvaluatedTextNotConstant
 # RUN: features
 # CHECK: feature JIT by BunBuild unnamed
 # CHECK: feature Interpreter by BunBuild named at f0

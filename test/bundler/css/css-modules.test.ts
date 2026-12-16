@@ -85,6 +85,21 @@ describe("css", () => {
     },
   });
 
+  itBundled("css-module/SharedWithChunkNamingWithoutHash", {
+    files: {
+      "/a.js": `import x from "./x/s.module.css"; console.log(...Object.keys(x));`,
+      "/b.js": `import x from "./x/s.module.css"; import y from "./y/s.module.css"; console.log(...Object.keys({ ...x, ...y }));`,
+      "/c.js": `import y from "./y/s.module.css"; console.log(...Object.keys(y));`,
+      "/x/s.module.css": `.x { top: 0 }`,
+      "/y/s.module.css": `.y { top: 0 }`,
+    },
+    entryPoints: ["/a.js", "/b.js", "/c.js"],
+    splitting: true,
+    chunkNaming: "[name].[ext]",
+    outdir: "/out",
+    run: { file: "/out/b.js", stdout: "x y" },
+  });
+
   itBundled("css-module/BundleTwoFilesWithCodeSplitting", {
     files: {
       "/foo-entry.js": `

@@ -2227,7 +2227,9 @@ impl<'s> Checker<'_, 's> {
                     self.resolved_signature(file, e);
                 }
                 // `getCandidateForOverloadFailure` begins with `checkNodeDeferred(node)`.
-                if (self.p.call_diagnostics)
+                if !self.iife_resolving.is_empty() && self.iife_resolving.contains(&(file, e)) {
+                    // `getResolvedSignature` returns `anySignature` here: nothing checks the arguments.
+                } else if (self.p.call_diagnostics)
                     .get_ref(&self.task, &(file, e))
                     .is_some()
                     || self.is_checking_in_flow_loop

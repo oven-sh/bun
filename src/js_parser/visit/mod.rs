@@ -37,6 +37,26 @@ use bun_collections::HashMap;
 type ListManaged<'bump, T> = BumpVec<'bump, T>;
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+    /// `{ function arguments$1() {} arguments = arguments$1; }`. Under its own name, the function
+    /// in the block of a generator or an async function would replace the arguments object before
+    /// the block runs.
+    fn store_function_named_arguments(&mut self, name: LocRef) -> Stmt {
+        let renamed = self.temp_var_name(b"arguments");
+        self.symbols[name.ref_.inner_index() as usize].original_name = renamed;
+        let arguments = self.new_symbol(SymbolKind::Unbound, b"arguments");
+        let left = Expr::init_identifier(arguments, name.loc);
+        let right = Expr::init_identifier(name.ref_, name.loc);
+        let op = OpCode::BinAssign;
+        let value = self.new_expr(E::Binary { op, left, right }, name.loc);
+        self.s(
+            S::SExpr {
+                value,
+                ..Default::default()
+            },
+            name.loc,
+        )
+    }
+
     pub(crate) fn visit_stmts_and_prepend_temp_refs(
         &mut self,
         stmts: &mut ListManaged<'a, Stmt>,
@@ -1513,6 +1533,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             'stmt_loop: for stmt in stmts.iter_mut() {
                 let mut hoisted_start = None;
                 let mut function_in_switch: Option<LocRef> = None;
+                let mut function_named_arguments: Option<LocRef> = None;
                 let list: &mut ListManaged<'a, Stmt> = 'list_getter: {
                     match stmt.data {
                         StmtData::SExportEquals(_) => {
@@ -1528,23 +1549,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // Annex B of the JavaScript standard.
                             let symbol =
                                 &p.symbols[data.func.name.unwrap().ref_.inner_index() as usize];
-                            // As a variable of a generator or an async function it would replace
-                            // the arguments object before the block runs.
-                            let hides_arguments = p.fn_or_arrow_data_visit.is_generator_or_async_fn
-                                && symbol.original_name == b"arguments";
                             if !p.current_scope.kind_stops_hoisting()
                                 && symbol.kind == SymbolKind::HoistedFunction
-                                && (p.is_strict_mode()
-                                    || hides_arguments
+                            {
+                                if p.is_strict_mode()
                                     || p.has_typescript_commonjs_syntax
                                     || p.will_use_renamer()
-                                    || p.is_in_block_of_repl())
-                            {
-                                if kind == StmtsKind::SwitchStmt && !hides_arguments {
-                                    function_in_switch = data.func.name;
-                                    break 'list_getter &mut visited;
+                                    || p.is_in_block_of_repl()
+                                {
+                                    if kind == StmtsKind::SwitchStmt {
+                                        function_in_switch = data.func.name;
+                                        break 'list_getter &mut visited;
+                                    }
+                                    hoisted_start = Some(visited.len());
+                                } else if p.fn_or_arrow_data_visit.is_generator_or_async_fn
+                                    && !p.current_scope.contains_direct_eval
+                                    && symbol.original_name == b"arguments"
+                                {
+                                    function_named_arguments = data.func.name;
                                 }
-                                hoisted_start = Some(visited.len());
                             }
                         }
                         StmtData::SEnum(_) => {
@@ -1565,6 +1588,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 {
                     before.extend_from_slice(&visited[start..]);
                     visited.truncate(start);
+                }
+                if let Some(name) = function_named_arguments {
+                    let stored = p.store_function_named_arguments(name);
+                    visited.push(stored);
                 }
                 if let Some(name) = function_in_switch
                     && (p.is_in_block_of_repl()

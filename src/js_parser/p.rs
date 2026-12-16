@@ -3437,6 +3437,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             continue;
                         }
 
+                        // The function may get a name of its own, which the arguments object must not get.
+                        if name == b"arguments" && !self.will_use_renamer() {
+                            continue;
+                        }
+
                         // In sloppy mode, block level functions behave like "let" except with
                         // an assignment to "var", sort of. This code:
                         //

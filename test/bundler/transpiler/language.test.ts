@@ -81,15 +81,15 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
   "a function named arguments in a block": {
     file: "entry.cjs",
     code: `
-      function* a() { yield arguments.length; { function arguments() {} } }
-      async function b() { const n = arguments.length; if (n) function arguments() {} return n; }
-      async function* c() { yield arguments.length; switch (0) { case 1: function arguments() {} } }
-      const o = { *d() { yield arguments.length; { function arguments() {} } } };
+      function* a() { yield arguments.length; { function arguments() {} } yield typeof arguments; }
+      async function b() { const n = arguments.length; if (n) function arguments() {} return n + typeof arguments; }
+      async function* c(x) { yield arguments.length; switch (x) { case 0: function arguments() {} case 1: yield typeof arguments; } yield typeof arguments; }
+      const o = { *d() { yield arguments.length; { yield arguments(); function arguments() { return 3; } } yield arguments(); } };
       function e() { const n = arguments.length; { function arguments() {} } return n + typeof arguments; }
       (async () => {
-        console.log(a(1, 2).next().value, await b(1, 2), (await c(1, 2).next()).value, o.d(1, 2).next().value, e(1, 2));
+        console.log(...a(1, 2), await b(1, 2), ...(await Array.fromAsync(c(0, 2))), ...(await Array.fromAsync(c(1, 2))), ...o.d(1, 2), e(1, 2));
       })();`,
-    output: "2 2 2 2 2function",
+    output: "2 function 2function 2 function function 2 function object 2 3 3 2function",
     runs: ["run"],
   },
   "a function that gets no name": {

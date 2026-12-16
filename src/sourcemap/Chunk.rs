@@ -664,6 +664,19 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
         }
     }
 
+    /// Repeats the last mapping without its name, if it has one and is on this line.
+    pub fn end_name(&mut self, output: &[u8]) {
+        self.update_generated_line_and_column(output);
+        if self.names.names.is_some()
+            && self.names.last_name_end == self.source_map.ctx.data.list.len()
+        {
+            self.append_mapping_without_remapping(SourceMapState {
+                generated_column: self.generated_column,
+                ..self.prev_state
+            });
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn generate_line_offsets(&mut self) {

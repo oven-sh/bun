@@ -5358,6 +5358,18 @@ pub(crate) mod __gated_printer {
             }
         }
 
+        /// Node.js names a stack frame after the mapping that covers the start of its method.
+        /// esbuild maps a modifier to `property.Loc`, which `G::Property` does not have.
+        #[inline]
+        fn end_name_before_modifier(&mut self, item: &G::Property) {
+            if self.generate_source_map
+                && self.maps_every_token()
+                && item.flags.contains(js_ast::flags::Property::IsMethod)
+            {
+                self.source_map_builder.end_name(self.writer.slice());
+            }
+        }
+
         pub(crate) fn print_property(&mut self, item_in: &G::Property) {
             let mut item = *item_in;
             if self.dialect != Dialect::Json {
@@ -5388,11 +5400,13 @@ pub(crate) mod __gated_printer {
                 match item.kind {
                     G::PropertyKind::Get => {
                         self.print_space_before_identifier();
+                        self.end_name_before_modifier(&item);
                         self.print(b"get");
                         self.print_space();
                     }
                     G::PropertyKind::Set => {
                         self.print_space_before_identifier();
+                        self.end_name_before_modifier(&item);
                         self.print(b"set");
                         self.print_space();
                     }
@@ -5409,9 +5423,11 @@ pub(crate) mod __gated_printer {
                         if item.flags.contains(js_ast::flags::Property::IsMethod) {
                             if func.func.flags.contains(G::FnFlags::IsAsync) {
                                 self.print_space_before_identifier();
+                                self.end_name_before_modifier(&item);
                                 self.print(b"async");
                             }
                             if func.func.flags.contains(G::FnFlags::IsGenerator) {
+                                self.end_name_before_modifier(&item);
                                 self.print(b"*");
                             }
                             if func.func.flags.contains(G::FnFlags::IsAsync) {
@@ -5444,6 +5460,7 @@ pub(crate) mod __gated_printer {
             if self.dialect != Dialect::Json
                 && item.flags.contains(js_ast::flags::Property::IsComputed)
             {
+                self.end_name_before_modifier(&item);
                 self.print(b"[");
                 self.print_expr(key, Level::Comma, ExprFlag::none());
                 self.print(b"]");

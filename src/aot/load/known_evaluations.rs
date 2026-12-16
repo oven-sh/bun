@@ -66,7 +66,9 @@ fn find_sources_of_texts<'s>(
     let mut sources: Vec<(Rc<[u8]>, FxHashSet<&FoundText>)> = Vec::new();
     for source in read {
         let left = find_without(FxHashSet::from_iter([Rc::clone(source)]));
-        let texts = found.keys().filter(|text| times(&left, text) < found[*text]);
+        let texts = found
+            .keys()
+            .filter(|text| times(&left, text) < found[*text]);
         sources.push((Rc::clone(source), texts.collect()));
     }
     // A program that keeps what it made under its text makes it out of whichever file comes first.

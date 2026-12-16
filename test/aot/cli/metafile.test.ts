@@ -392,13 +392,26 @@ console.log(build(text("${folder}/dir/a.txt"))(1), build(${JSON.stringify(text)}
             printed: "2 2",
           },
           "a-file-and-a-constant": { source: constant, listed: ["dir/a.txt"], printed: "2 2" },
-          "a-folder-above-a-link": { source: makes(`${folder}/dir/link/../a.txt`), listed: ["dir/a.txt"], printed: "2" },
+          "a-folder-above-a-link": {
+            source: makes(`${folder}/dir/link/../a.txt`),
+            listed: ["dir/a.txt"],
+            printed: "2",
+          },
           "a-link-to-a-file": { source: makes(`${folder}/dir/linked.txt`), listed: ["other/linked.txt"], printed: "2" },
         };
         for (const [name, { source, listed, printed }] of Object.entries(cases)) {
           await Bun.write(join(folder, name + ".mjs"), source);
           built(
-            await bun(folder, "build", "--compile", "--aot", `--metafile=${name}.json`, name + ".mjs", "--outfile", name),
+            await bun(
+              folder,
+              "build",
+              "--compile",
+              "--aot",
+              `--metafile=${name}.json`,
+              name + ".mjs",
+              "--outfile",
+              name,
+            ),
           );
           const inputs = Object.keys(read(join(folder, name + ".json")).inputs).sort();
           const ran = await spawned([executable(folder, name)], folder, env);

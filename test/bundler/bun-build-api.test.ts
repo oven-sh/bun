@@ -3755,9 +3755,11 @@ test.concurrent("require.resolve() of a bundled file does not depend on which fi
   expect(exitCode).toBe(0);
 });
 
-test.concurrent("require.resolve() of an entry point gives its output, or its source where that is not found", async () => {
-  using dir = tempDir("build-require-resolve-entry-point", {
-    "src/index.ts": `
+test.concurrent(
+  "require.resolve() of an entry point gives its output, or its source where that is not found",
+  async () => {
+    using dir = tempDir("build-require-resolve-entry-point", {
+      "src/index.ts": `
       console.log(JSON.stringify({
         sourceExtension: require.resolve("./worker.ts"),
         noExtension: require.resolve("./worker"),
@@ -3765,25 +3767,26 @@ test.concurrent("require.resolve() of an entry point gives its output, or its so
         fromAnotherFolder: require("./lib/helper.js"),
       }));
     `,
-    "src/worker.ts": `console.log("worker");`,
-    "src/lib/helper.js": `module.exports = require.resolve("../index.js");`,
-  });
-  const root = String(dir);
-  const { outputs } = await Bun.build({
-    entrypoints: [join(root, "src", "index.ts"), join(root, "src", "worker.ts")],
-    outdir: join(root, "out"),
-    target: "bun",
-  });
-  expect(outputs).toHaveLength(2);
+      "src/worker.ts": `console.log("worker");`,
+      "src/lib/helper.js": `module.exports = require.resolve("../index.js");`,
+    });
+    const root = String(dir);
+    const { outputs } = await Bun.build({
+      entrypoints: [join(root, "src", "index.ts"), join(root, "src", "worker.ts")],
+      outdir: join(root, "out"),
+      target: "bun",
+    });
+    expect(outputs).toHaveLength(2);
 
-  await using proc = Bun.spawn({ cmd: [bunExe(), outputs[0].path], env: bunEnv, stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stderr).toBe("");
-  expect(JSON.parse(stdout)).toEqual({
-    sourceExtension: join(root, "src", "worker.ts"),
-    noExtension: join(root, "out", "worker.js"),
-    outputExtension: join(root, "out", "worker.js"),
-    fromAnotherFolder: join(root, "src", "index.ts"),
-  });
-  expect(exitCode).toBe(0);
-});
+    await using proc = Bun.spawn({ cmd: [bunExe(), outputs[0].path], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual({
+      sourceExtension: join(root, "src", "worker.ts"),
+      noExtension: join(root, "out", "worker.js"),
+      outputExtension: join(root, "out", "worker.js"),
+      fromAnotherFolder: join(root, "src", "index.ts"),
+    });
+    expect(exitCode).toBe(0);
+  },
+);

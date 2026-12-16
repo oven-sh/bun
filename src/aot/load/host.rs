@@ -1189,7 +1189,9 @@ impl LoadHost<'_> {
         let sources_of_texts = RefCell::new(Vec::new());
         let note_source_of_text = |file: &[u8]| {
             let file = self.disk.realpath(file);
-            sources_of_texts.borrow_mut().push(to_native(&file).to_vec());
+            sources_of_texts
+                .borrow_mut()
+                .push(to_native(&file).to_vec());
         };
         // A coverage report has no lines for what a string holds.
         let change = match source.kind == SourceKind::Program

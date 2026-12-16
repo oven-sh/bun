@@ -91,7 +91,14 @@ impl<'a> Flow<'a> {
         for (block, _) in self.body.each_block().filter(|it| matters[it.0 as usize]) {
             self.asked_in(block, &mut candidates);
         }
-        let returns = || (self.body.each_block()).filter(|it| matches!(it.1.term, Term::Return));
+        let ends = |is_end: &dyn Fn(&Term) -> bool| {
+            let blocks = self.body.each_block().filter(|it| is_end(&it.1.term));
+            Vec::from_iter(blocks.filter(|it| self.doomed[it.0 as usize].is_none()))
+        };
+        let mut exits = ends(&|it| matches!(it, Term::Return));
+        if exits.is_empty() {
+            exits = ends(&|it| matches!(it, Term::Call { to: None, .. }));
+        }
         let mut demands = Vec::new();
         for (place, about) in candidates.into_iter().take(MAX_PLACES) {
             let root = self.target_of(place.local);
@@ -123,7 +130,9 @@ impl<'a> Flow<'a> {
                 (fails != Known::ANY && fails != Known::NOTHING).then_some((block, fails))
             });
             let failing = Vec::from_iter(failing);
-            let is_on_every_way = |it: Block| returns().all(|to| self.graph.dominates(it, to.0));
+            let is_on_every_way = |it: Block| {
+                !exits.is_empty() && exits.iter().all(|to| self.graph.dominates(it, to.0))
+            };
             let is_demand =
                 failing.len() == checks.len() || failing.iter().any(|it| is_on_every_way(it.0));
             let fails = failing.iter().fold(Known::NOTHING, |all, it| all.or(it.1));

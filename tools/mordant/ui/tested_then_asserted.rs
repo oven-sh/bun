@@ -214,3 +214,159 @@ fn more_than_one_left(value: &Value) -> usize {
 }
 
 fn main() {}
+
+// Not flagged: this is the function that does both.
+impl Word {
+    fn as_list(self) -> u64 {
+        debug_assert!(self.is_list());
+        self.0 >> 2
+    }
+}
+fn free_list(word: Word) -> Option<u64> {
+    if word.is_list() { Some(word.as_list()) } else { None }
+}
+
+// Flagged: another function does both.
+fn free_count(word: Word) -> Option<u64> {
+    if word.is_count() { Some(word.as_count()) } else { None }
+}
+fn beside_free_list(word: Word) -> u64 {
+    if word.is_list() { word.as_list() } else { 0 }
+}
+
+// Not flagged: a part of the value changes.
+fn part_written(mut word: Word) -> bool {
+    if !word.is_flag() {
+        return false;
+    }
+    word.0 = 0;
+    word.as_flag()
+}
+fn part_lent(mut word: Word, change: fn(&mut u64)) -> bool {
+    if !word.is_flag() {
+        return false;
+    }
+    change(&mut word.0);
+    word.as_flag()
+}
+fn part_borrowed(mut word: Word) -> bool {
+    if !word.is_flag() {
+        return false;
+    }
+    let bits = &mut word.0;
+    *bits = 0;
+    word.as_flag()
+}
+fn number_written(entry: &mut Entry) -> u64 {
+    if entry.tag != Tag::FILE {
+        return 0;
+    }
+    entry.tag.0 = 2;
+    *entry.file()
+}
+struct Slot(std::cell::Cell<u8>, u8);
+impl Slot {
+    fn is_full(&self) -> bool {
+        self.0.get() & 1 == 1
+    }
+    fn full(&self) -> Option<u8> {
+        if !self.is_full() {
+            return None;
+        }
+        Some(self.1)
+    }
+    fn held(&self) -> u8 {
+        debug_assert!(self.is_full());
+        self.1
+    }
+}
+impl Word {
+    fn clear(&mut self) {
+        self.0 = 0;
+    }
+}
+fn cell_written(slot: &Slot) -> u8 {
+    if !slot.is_full() {
+        return 0;
+    }
+    slot.0.set(0);
+    slot.held()
+}
+fn cell_lent(slot: &Slot, change: fn(&Slot)) -> u8 {
+    let cell = &slot.0;
+    if slot.is_full() {
+        cell.set(0);
+        return slot.held();
+    }
+    if !slot.is_full() {
+        return 0;
+    }
+    change(slot);
+    slot.held()
+}
+fn written_by_method(mut word: Word) -> bool {
+    if !word.is_flag() {
+        return false;
+    }
+    word.clear();
+    word.as_flag()
+}
+fn part_pointed_to(mut word: Word) -> bool {
+    let bits = &raw mut word.0;
+    if !word.is_flag() {
+        return false;
+    }
+    unsafe { bits.write(0) };
+    word.as_flag()
+}
+fn assigned_in_arm(word: Option<Word>) -> bool {
+    match word {
+        Some(mut word) if word.is_flag() => {
+            word = Word(0);
+            word.as_flag()
+        }
+        _ => false,
+    }
+}
+
+// Flagged: the cell is only read, or another field changes.
+fn cell_read(slot: &Slot) -> u8 {
+    if !slot.is_full() {
+        return 0;
+    }
+    other();
+    slot.0.get() + slot.held()
+}
+fn other_written(entry: &mut Entry) -> u64 {
+    if entry.tag != Tag::FILE {
+        return 0;
+    }
+    entry.bits = 2;
+    *entry.file()
+}
+
+// Not flagged: one way out has no check.
+fn crash(value: &Value, code: u8) -> ! {
+    assert!(code > 0);
+    if code > 1 {
+        let Value::Number(_) = value else { unreachable!() };
+    }
+    std::process::abort()
+}
+fn crashes(value: &Value) {
+    if value.kind() == Kind::Number {
+        crash(value, 1)
+    }
+}
+
+// Flagged: each way out has it.
+fn exit(value: &Value, code: u8) -> ! {
+    assert!(code > 0);
+    let Value::Number(it) = value else { unreachable!() };
+    std::process::exit((it + code).into())
+}
+fn exits(value: &Value) {
+    if value.kind() == Kind::Number {
+        exit(value, 1)
+    }
+}

@@ -256,5 +256,31 @@ LL |         self.leaf().unwrap_or(0)
    |         ^^^^^^^^^^^
    = help: return the value itself
 
-warning: 19 warnings emitted
+warning: `size` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:469:8
+   |
+LL |     fn size(&self) -> Res<u8> {
+   |        ^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:544:28
+   |
+LL |     let _ = (Small.size(), Large.size(), weigh(), fetch());
+   |                            ^^^^^^^^^^^^
+   = help: return the value itself
+
+warning: `beside` never returns `Err`, and its caller still handles one
+  --> $DIR/error_never_returned.rs:529:12
+   |
+LL |     pub fn beside() -> super::Res<u8> {
+   |            ^^^^^^
+   |
+note: called here
+  --> $DIR/error_never_returned.rs:545:68
+   |
+LL |     let _ = (self::by_path(), renamed(), backend.run(), by_glob(), easy::beside());
+   |                                                                    ^^^^^^^^^^^^^^
+   = help: return the value itself
+
+warning: 21 warnings emitted
 

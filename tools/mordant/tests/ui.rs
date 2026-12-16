@@ -55,6 +55,7 @@ fn ui() {
             debug-only-code = ["trace", "check_owner"]
             pure-functions = ["digit_sum"]
             thread-affine-types = ["JsHandle"]
+            cell-types = ["Racy"]
             freed-while-borrowed-releases = ["Pool::release"]
             lock-guard-types = ["Held"]
             lock-methods = ["RawLock::lock"]

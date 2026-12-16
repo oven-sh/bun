@@ -376,8 +376,9 @@ impl Pass for ErrorNeverReturned {
             let caller = world.root(*caller);
             for &(callee, span) in calls {
                 let path = callee.map_or("", |it| world.path(it));
-                let is_dictated =
-                    !is_written(world, span) || world.def(caller).flags.has(DefFlags::INCLUDED);
+                let is_dictated = !is_written(world, span)
+                    || world.def(caller).flags.has(DefFlags::INCLUDED)
+                    || world.is_chosen(path, span.file);
                 if !is_dictated {
                     let path = paths.entry(callee).or_insert_with(|| path.into());
                     sites
@@ -513,6 +514,16 @@ impl ErrorNeverReturned {
         let is_compiled = |it: Span| compiled.starts.range(it.lo..it.hi).next().is_some();
         let inside = |it: Span| it.is_within(whole.lo, whole.hi);
         let mut namesakes = syntax.namesakes.iter().filter(|it| it.contains(&name.lo));
+        let is_declared = |at: u32| self.names[&name.file].contains(&at);
+        // What a macro declares is where the macro is called.
+        let is_seen = |&at: &u32| match syntax.macros.iter().find(|it| it.body.contains(at)) {
+            Some(by) => {
+                !(syntax.gated.iter()).any(|it| it.at.contains(at) || it.at.contains(name.lo))
+                    && (syntax.macro_calls.iter())
+                        .all(|it| it.name != by.name || is_declared(it.at.lo))
+            }
+            None => is_declared(at),
+        };
         compiled.constants.values().all(|it| it.len() > 1)
             && (syntax.gated.iter().filter(|it| inside(it.at))).all(|it| match it.what {
                 GatedCode::Import => true,
@@ -520,6 +531,6 @@ impl ErrorNeverReturned {
                 GatedCode::Module | GatedCode::Other => is_compiled(it.at),
             })
             && (syntax.macro_calls.iter()).all(|it| !inside(it.at) || is_compiled(it.at))
-            && namesakes.all(|it| it.iter().all(|it| self.names[&name.file].contains(it)))
+            && namesakes.all(|it| it.iter().all(is_seen))
     }
 }

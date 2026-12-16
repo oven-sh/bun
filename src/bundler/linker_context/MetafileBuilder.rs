@@ -371,6 +371,7 @@ pub(crate) fn generate(c: &LinkerContext, chunks: &[Chunk]) -> crate::Result<Box
         let i = source_index.get() as usize;
         if i < sources.len()
             && (c.graph.files_live.is_set(i)
+                || sources[i].path.namespace == crate::resolve_import::DISABLED_NAMESPACE
                 || (assets_are_outputs(c) && asset_of(c, i as u32).is_some()))
         {
             seen_sources.set(i);

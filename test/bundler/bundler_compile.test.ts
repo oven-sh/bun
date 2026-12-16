@@ -397,6 +397,18 @@ describe("bundler", () => {
       stdout: "99 99",
     },
     {
+      // Bun looks for a server in the default export once the entry point has been evaluated.
+      name: "AwaitOfWrappedEntryPoint",
+      files: {
+        "/entry.ts": `
+          globalThis.load = () => import("./entry.ts");
+          await new Promise(setImmediate);
+          export default { get fetch() { console.log("evaluated"); process.exit(0); } };
+        `,
+      },
+      stdout: "evaluated",
+    },
+    {
       // Multiple dynamic imports: several separate modules in the graph,
       // each with its own bytecode + ModuleInfo.
       name: "MultipleDynamicImports",

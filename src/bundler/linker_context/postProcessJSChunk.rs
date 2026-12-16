@@ -454,6 +454,11 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
         let tla_keywords = c.graph.ast.items_top_level_await_keyword();
         let wraps = c.graph.meta.items_flags();
         let is_async = |file: IndexInt| wraps[file as usize].is_async_or_has_async_dependency;
+        // The tail of an async wrapped entry point is "await init_entry()"
+        let entry_point = chunk.entry_point.source_index();
+        mi.flags.has_tla |= chunk.is_entry_point()
+            && wraps[entry_point as usize].wrap == crate::WrapKind::Esm
+            && is_async(entry_point);
         for &file in &chunk.content.javascript().files_in_chunk_order {
             let idx = file as usize;
             if idx >= tla_keywords.len() {

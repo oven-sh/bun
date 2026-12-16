@@ -146,7 +146,7 @@ pub struct TSConfigJSON {
     /// More info: https://github.com/microsoft/TypeScript/issues/31869
     pub(crate) base_url_for_paths: Box<[u8]>,
 
-    pub(crate) extends: Box<[u8]>,
+    pub(crate) extends: Vec<Box<[u8]>>,
     /// The verbatim values of "compilerOptions.paths". The keys are patterns to
     /// match and the values are arrays of fallback paths to search. Each key and
     /// each fallback path can optionally have a single "*" wildcard character.
@@ -180,7 +180,7 @@ impl Default for TSConfigJSON {
             abs_path: Box::default(),
             base_url: Box::default(),
             base_url_for_paths: Box::default(),
-            extends: Box::default(),
+            extends: Vec::new(),
             paths: PathsMap::default(),
             jsx: options::jsx::Pragma::default(),
             jsx_flags: JsxFieldSet::empty(),
@@ -286,6 +286,33 @@ impl TSConfigJSON {
         }
 
         longest_match
+    }
+
+    pub(crate) fn overridden_by(mut self: Box<Self>, mut config: Box<Self>) -> Box<Self> {
+        if let Some(value) = config.emit_decorator_metadata {
+            self.emit_decorator_metadata = Some(value);
+        }
+        if let Some(value) = config.experimental_decorators {
+            self.experimental_decorators = Some(value);
+        }
+        if let Some(value) = config.use_define_for_class_fields {
+            self.use_define_for_class_fields = Some(value);
+        }
+        if !config.base_url.is_empty() {
+            self.base_url = core::mem::take(&mut config.base_url);
+        }
+        self.jsx = config.merge_jsx(core::mem::take(&mut self.jsx));
+        self.jsx_flags.insert_all(config.jsx_flags);
+        if let Some(value) = config.preserve_imports_not_used_as_values {
+            self.preserve_imports_not_used_as_values = Some(value);
+        }
+        if !config.base_url_for_paths.is_empty() {
+            self.paths = core::mem::take(&mut config.paths);
+            self.base_url_for_paths = core::mem::take(&mut config.base_url_for_paths);
+        }
+        // `destroy` logs what tsconfig-extends-leak.test.ts counts.
+        Self::destroy(config);
+        self
     }
 
     pub fn merge_jsx(&self, current: options::jsx::Pragma) -> options::jsx::Pragma {
@@ -421,9 +448,15 @@ impl TSConfigJSON {
         }
 
         if let Some(extends_value) = extends_value {
-            if !source.path.is_node_module() {
-                if let Some(str) = extends_value.as_str() {
-                    result.extends = converted_spelling(str, from_portable_rooted).into();
+            let extended = match extends_value.as_array() {
+                Some(array) => array.items(),
+                None => core::slice::from_ref(extends_value),
+            };
+            for value in extended {
+                if let Some(str) = value.as_str() {
+                    result
+                        .extends
+                        .push(converted_spelling(str, from_portable_rooted).into());
                 }
             }
         }

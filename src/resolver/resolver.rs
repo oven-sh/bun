@@ -133,7 +133,7 @@ use std::borrow::Cow;
 use crate::fs as Fs;
 use crate::fs::FilenameStoreAppender;
 use crate::node_fallbacks as NodeFallbackModules;
-use crate::package_json::{BrowserMap, ESModule, PackageJSON};
+use crate::package_json::{BrowserMap, ESModule, ExportsMap, Package, PackageJSON, Status};
 use crate::tsconfig_json::TSConfigJSON;
 
 pub use crate::data_url::DataURL;
@@ -5896,82 +5896,149 @@ impl<'a> Resolver<'a> {
                 None
             }
         };
-        if let Some(mut current) = parsed_tsconfig {
-            // With `current`, a chain of up to 64 configs.
-            let mut parent_configs: BoundedArray<Box<TSConfigJSON>, 63> = BoundedArray::default();
-            while !current.extends.is_empty() {
-                let extended = resolve_keeping_sep(&[&current.abs_path, b"..", &current.extends]);
-                let parent_config_maybe = match self.parse_tsconfig(&extended, FD::INVALID) {
-                    Ok(v) => v,
-                    Err(err) => {
-                        let _ = self.log.add_debug_fmt(
-                            None,
-                            bun_ast::Loc::EMPTY,
-                            format_args!(
-                                "{} loading tsconfig.json extends {}",
-                                bstr::BStr::new(err.name()),
-                                bun_core::fmt::quote(&extended)
-                            ),
-                        );
-                        break;
-                    }
-                };
-                if let Some(parent_config) = parent_config_maybe {
-                    parent_configs.append(core::mem::replace(&mut current, parent_config))?;
-                } else {
+        Ok(parsed_tsconfig.map(|config| {
+            let path = bun_paths::fs::Path::init(tsconfigpath);
+            if path.is_node_module() {
+                return config;
+            }
+            self.inherit_tsconfigs(config, &mut Vec::new())
+        }))
+    }
+
+    fn inherit_tsconfigs(
+        &mut self,
+        mut config: Box<TSConfigJSON>,
+        inheriting: &mut Vec<Box<[u8]>>,
+    ) -> Box<TSConfigJSON> {
+        let extends = core::mem::take(&mut config.extends);
+        if extends.is_empty() {
+            return config;
+        }
+        inheriting.push(config.abs_path.clone());
+        let mut base: Option<Box<TSConfigJSON>> = None;
+        for specifier in &extends {
+            let Some(extended) = self.load_extended_tsconfig(&config.abs_path, specifier) else {
+                self.log.add_warning_fmt(
+                    None,
+                    bun_ast::Loc::EMPTY,
+                    format_args!(
+                        "Cannot find {}, which {} extends",
+                        bun_core::fmt::quote(specifier),
+                        bun_core::fmt::quote(&config.abs_path)
+                    ),
+                );
+                continue;
+            };
+            if inheriting.contains(&extended.abs_path) {
+                TSConfigJSON::destroy(extended);
+                continue;
+            }
+            let extended = self.inherit_tsconfigs(extended, inheriting);
+            base = Some(match base {
+                Some(base) => base.overridden_by(extended),
+                None => extended,
+            });
+        }
+        inheriting.pop();
+        match base {
+            Some(base) => base.overridden_by(config),
+            None => config,
+        }
+    }
+
+    fn load_extended_tsconfig(
+        &mut self,
+        extended_by: &[u8],
+        specifier: &[u8],
+    ) -> Option<Box<TSConfigJSON>> {
+        if is_package_path(specifier) {
+            let mut dir = bun_paths::Path::resolve(&[extended_by, b".."]);
+            loop {
+                let node_modules = bun_paths::Path::resolve(&[&dir, b"node_modules"]);
+                if let Some(path) = self.tsconfig_named_by_package(&node_modules, specifier)
+                    && let Some(extended) = self.parse_extended_tsconfig(&path)
+                {
+                    return Some(extended);
+                }
+                let path = bun_paths::Path::resolve(&[&node_modules, specifier]);
+                if let Some(extended) = self.parse_extended_tsconfig(&path) {
+                    return Some(extended);
+                }
+                let parent = bun_paths::Path::resolve(&[&dir, b".."]);
+                if parent.as_bytes() == dir.as_bytes() {
                     break;
                 }
+                dir = parent;
             }
-
-            let mut merged_config = current;
-            // starting from the base config (end of the list)
-            // successively apply the inheritable attributes to the next config
-            while let Some(mut parent_config) = parent_configs.pop() {
-                let mc = &mut *merged_config;
-                if let Some(v) = parent_config.emit_decorator_metadata {
-                    mc.emit_decorator_metadata = Some(v);
-                }
-                if let Some(v) = parent_config.experimental_decorators {
-                    mc.experimental_decorators = Some(v);
-                }
-                if let Some(v) = parent_config.use_define_for_class_fields {
-                    mc.use_define_for_class_fields = Some(v);
-                }
-                if !parent_config.base_url.is_empty() {
-                    mc.base_url = core::mem::take(&mut parent_config.base_url);
-                }
-                mc.jsx = parent_config.merge_jsx(mc.jsx.clone());
-                mc.jsx_flags.insert_all(parent_config.jsx_flags);
-
-                if let Some(value) = parent_config.preserve_imports_not_used_as_values {
-                    mc.preserve_imports_not_used_as_values = Some(value);
-                }
-
-                // TypeScript replaces paths across extends (child overrides parent
-                // entirely), so when a more-specific config defines paths, replace
-                // rather than merge. base_url_for_paths is set whenever the paths
-                // key is present in the JSON (even if empty), so it discriminates
-                // "not defined" from "defined as {}" — the latter clears inherited
-                // paths per TypeScript semantics.
-                if !parent_config.base_url_for_paths.is_empty() {
-                    // The previous merged_config.paths is being replaced;
-                    // dropping the map frees the values automatically, so the
-                    // PathsMap from the deeper config doesn't leak.
-                    mc.paths = core::mem::take(&mut parent_config.paths);
-                    mc.base_url_for_paths = core::mem::take(&mut parent_config.base_url_for_paths);
-                } else {
-                    // paths were not moved to merged_config, so they're still owned
-                    // by parent_config. base_url_for_paths.len == 0 implies the map
-                    // is empty (it's only set when the `paths` key is present in the
-                    // JSON), so this is a no-op but documents the ownership.
-                    // (Drop handles parent_config.paths.)
-                }
-                // `destroy` logs what tsconfig-extends-leak.test.ts counts.
-                TSConfigJSON::destroy(parent_config);
-            }
-            return Ok(Some(merged_config));
         }
-        Ok(None)
+        let path = bun_paths::Path::resolve(&[extended_by, b"..", specifier]);
+        self.parse_extended_tsconfig(&path)
+    }
+
+    /// The file that the `"exports"` or `"tsconfig"` of a package's `package.json` names.
+    fn tsconfig_named_by_package(
+        &mut self,
+        node_modules: &[u8],
+        specifier: &[u8],
+    ) -> Option<bun_paths::Path> {
+        let name = Package::parse_name(specifier)?;
+        let subpath = [b".", &specifier[name.len()..]].concat();
+        let package = bun_paths::Path::resolve(&[node_modules, name]);
+        let path = bun_paths::Path::resolve(&[&package, b"package.json"]);
+        let contents = crate::cache::Fs::read_file_and_close(&path, FD::INVALID).ok()?;
+        let key_path = self.fs().dirname_store.append_slice(&path).ok()?;
+        let source = bun_ast::Source::init_path_string_owned(key_path, contents);
+        let log = self.log;
+        let parsed = self.caches.json.parse_package_json(log, &source)?;
+        let json = parsed.root;
+        if let Some(exports) = json
+            .as_property(b"exports")
+            .and_then(|it| ExportsMap::parse(&source, log, it.expr))
+        {
+            let mut resolution = ESModule {
+                conditions: &self.opts.conditions.require,
+                debug_logs: None,
+                stack_check: StackCheck::init(),
+            };
+            let resolution = resolution.resolve(b"/", &subpath, &exports.root);
+            if let Status::Exact | Status::ExactEndsWithStar | Status::Inexact = resolution.status
+                && let Some(file) = resolution.path.strip_prefix(b"/")
+            {
+                return Some(bun_paths::Path::resolve(&[&package, file]));
+            }
+        }
+        if subpath != b"." {
+            return None;
+        }
+        let file = json.as_property(b"tsconfig")?;
+        let file = file.expr.as_utf8_string_literal()?;
+        Some(bun_paths::Path::resolve(&[&package, file]))
+    }
+
+    fn parse_extended_tsconfig(&mut self, path: &[u8]) -> Option<Box<TSConfigJSON>> {
+        let suffixes: &[&[u8]] = match path.ends_with(b".json") {
+            true => &[b""],
+            false => &[b"", b".json", b"/tsconfig.json"],
+        };
+        for suffix in suffixes {
+            let path = [path, suffix].concat();
+            match self.parse_tsconfig(&path, FD::INVALID) {
+                Ok(Some(extended)) => return Some(extended),
+                Ok(None) => {}
+                Err(err) => {
+                    let _ = self.log.add_debug_fmt(
+                        None,
+                        bun_ast::Loc::EMPTY,
+                        format_args!(
+                            "{} loading tsconfig.json extends {}",
+                            bstr::BStr::new(err.name()),
+                            bun_core::fmt::quote(&path)
+                        ),
+                    );
+                }
+            }
+        }
+        None
     }
 
     /// `opts.tsconfig_override`, which this resolver and its workers read in place of the

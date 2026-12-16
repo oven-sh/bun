@@ -2975,7 +2975,7 @@ test.concurrent("an import that starts with ..\\ finds the file in the parent di
 
 test.concurrent.skipIf(isWindows).each([
   [{ compilerOptions: { baseUrl: "./src/", paths: { "@": [""] } } }, "index"],
-  [{ extends: "./base.json/", compilerOptions: { baseUrl: "./fallback" } }, "fallback"],
+  [{ extends: "./base.json/", compilerOptions: { baseUrl: "./fallback" } }, "extended"],
 ])("tsconfig.json %j", async (tsconfig, expected) => {
   using dir = tempDir("resolve-tsconfig-spelling", {
     "tsconfig.json": JSON.stringify(tsconfig),

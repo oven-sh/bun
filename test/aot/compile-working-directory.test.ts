@@ -26,7 +26,7 @@ async function run(cmd: string[], cwd: string) {
   return { stdout, stderr, exitCode };
 }
 
-test.concurrent.skipIf(isSkipped).each([
+test.concurrent.skipIf(isWindows || isASAN).each([
   ["new Bun.Transpiler()", "transpiler", ["--aot"], `new Bun.Transpiler({ loader: "js" }).transformSync("1");`],
   ["a data: import", "data-url", ["--aot"], `const url = "data:text/javascript,export default 1"; await import(url);`],
   ["an import of a file", "file", ["--no-compile-autoload-dotenv"], `await import(process.argv[2]!);`],

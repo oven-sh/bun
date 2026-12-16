@@ -170,6 +170,11 @@ function testCases(command: () => string[], takesAnyOption = true) {
 
 describe("bun --useJSThreads", () => testCases(() => [bunExe(), "--useJSThreads", fixture]));
 
+test.concurrent("a Thread runs the immediate of a close listener although tasks come while it ends", async () => {
+  const cmd = [bunExe(), "--useJSThreads", join(import.meta.dir, "scheduler-ending-fixture.js")];
+  expect(await run(cmd, oneCarrier)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
+});
+
 test.concurrent("a stray QUIC packet does not make a Thread handle the events of another", async () => {
   const cmd = [bunExe(), "--no-warnings", "--useJSThreads", join(import.meta.dir, "scheduler-quic-fixture.js")];
   expect(await run(cmd, oneCarrier)).toEqual({ stdout: "closed while blocked: false\n", stderr: "", exitCode: 0 });

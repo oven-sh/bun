@@ -894,11 +894,11 @@ pub(crate) fn excuse_error_if_ending(error: JSValue) {
     }
 }
 
-/// False if a task has come whose sender did not see that.
+/// False if a task has come, even if its sender resumes the VM: it can have cut `close_what_is_left` short.
 fn try_become_idle(vm: &VirtualMachine) -> bool {
     vm.is_idle_js_thread.store(true, Ordering::Release);
     fence(Ordering::SeqCst);
-    !(vm.event_loop().has_concurrent_tasks() && vm.is_idle_js_thread.swap(false, Ordering::AcqRel))
+    !vm.event_loop().has_concurrent_tasks()
 }
 
 /// A task has been posted to `vm`. If its thread has ended, nothing is running its event loop.

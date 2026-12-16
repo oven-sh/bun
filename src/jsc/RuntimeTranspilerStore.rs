@@ -247,7 +247,7 @@ impl RuntimeTranspilerStore {
             if fulfilled.is_err_and(|err| report_error_or_terminate(global, err).is_err())
                 || (jobs.len() > 0 && drain().is_err())
             {
-                return jobs.for_each(|job| self.queue.push(job));
+                return jobs.for_each(|job| _ = self.queue.push(job));
             }
         }
         // immediately after this is called, the microtasks will be drained again.

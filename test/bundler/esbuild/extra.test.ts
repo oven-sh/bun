@@ -1688,12 +1688,14 @@ describe("bundler", () => {
       "in.js": `console.log(JSON.stringify(require('./foo').seen))`,
       "foo.js": `
         export var seen = []
+        seen.push(read); var read = 1
+        seen.push(get()); var indirect = 1; function get() { return indirect }
         for (var key in 'a'); var key = 1; seen.push(key)
         assigned = 0; var assigned = 2; seen.push(assigned)
         var twice = 3; seen.push(twice); var twice = 4; seen.push(twice)
       `,
     },
-    run: { stdout: "[1,2,3,4]" },
+    run: { stdout: "[null,null,1,2,3,4]" },
   });
   // Engines do not treat a variable that a closure assigns as a constant
   itBundled("extra/VarConstantLeavesWrapper", {

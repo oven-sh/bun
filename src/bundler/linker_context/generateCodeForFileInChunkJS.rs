@@ -18,6 +18,7 @@ use bun_ast::{B, Binding, E, Expr, G, ImportRecord, Loc, Ref, S, Stmt};
 
 use super::convert_stmts_for_chunk::convert_stmts_for_chunk;
 use super::convert_stmts_for_chunk_for_dev_server::convert_stmts_for_chunk_for_dev_server;
+use super::find_all_imported_parts_in_js_order::LoadEffect;
 
 /// `require_foo();`, `init_foo();` or `await init_foo();` for a `wrapped_script`. Nothing else on its page calls it.
 fn call_of_wrapped_script(c: &LinkerContext, script: &ImportRecord) -> Option<Stmt> {
@@ -651,13 +652,16 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
 
                 let mut inner_stmts = bun_ast::StoreSlice::new_mut(stmts.all_stmts.as_mut_slice());
 
-                // Code in front of such a "var" can assign or declare it.
-                let is_written_again = |ref_| {
+                // Code in front of such a "var" can read, assign or declare it.
+                let used_early = core::cell::LazyCell::new(|| parts_used_early(c, source_index));
+                let is_used_early = |ref_| {
                     let ref_ = c.graph.symbols.follow(ref_);
                     let symbol = c.graph.symbol(ref_);
                     symbol.is_hoisted()
-                        && (symbol.has_been_assigned_to()
-                            || (c.top_level_symbols_to_parts(source_index as u32, ref_)).len() > 1)
+                        && match *c.top_level_symbols_to_parts(source_index as u32, ref_) {
+                            [part] => symbol.has_been_assigned_to() || used_early[part as usize],
+                            _ => true,
+                        }
                 };
 
                 // Hoist all top-level "var" and "function" declarations out of the closure
@@ -685,7 +689,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                                         if initializer.can_be_moved()
                                             && let B::B::BIdentifier(id) = decl.binding.data
                                             && ((end == 0 && value.is_empty())
-                                                || !is_written_again(id.r#ref))
+                                                || !is_used_early(id.r#ref))
                                         {
                                             // ie `const main = class { static main() {} }` => `var main = class { static main() {} }`
                                             hoist.decls.push(G::Decl {
@@ -909,6 +913,29 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
         source_ref,
         module_info,
     )
+}
+
+/// For each part, whether the code that runs up to it uses it, directly or through other parts.
+fn parts_used_early(c: &LinkerContext, id: usize) -> Vec<bool> {
+    let parts = &c.graph.ast.items_parts()[id];
+    let (mut used, mut pending) = (vec![false; parts.len()], Vec::new());
+    let used_early = parts.iter().enumerate().map(|(index, part)| {
+        if index != bun_ast::NAMESPACE_EXPORT_PART_INDEX as usize
+            && c.graph.parts_live[id].is_set(index)
+            && LoadEffect::of(part) == LoadEffect::Evaluates
+        {
+            pending.push(index);
+        }
+        while let Some(next) = pending.pop() {
+            if !core::mem::replace(&mut used[next], true) {
+                let dependencies = parts[next].dependencies.iter();
+                let in_file = dependencies.filter(|it| it.source_index.get() as usize == id);
+                pending.extend(in_file.map(|it| it.part_index as usize));
+            }
+        }
+        used[index]
+    });
+    used_early.collect()
 }
 
 fn merge_adjacent_local_stmts(stmts: &mut Vec<Stmt>, _arena: &Bump) {

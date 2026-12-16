@@ -694,7 +694,7 @@ extern "C" EncodedJSValue Bun__locateFatalException(JSGlobalObject* lexicalGloba
     return JSValue::encode(array);
 }
 
-static JSFunction* createCheckSyntax(JSGlobalObject* globalObject)
+JSFunction* createCheckSyntax(JSGlobalObject* globalObject)
 {
     return JSFunction::create(getVM(globalObject), globalObject, 3, "checkSyntax"_s, jsFunctionCheckSyntax, ImplementationVisibility::Private);
 }

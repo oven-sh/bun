@@ -246,6 +246,14 @@ NEVER_INLINE void willRequireESModule(Zig::GlobalObject* globalObject, JSModuleL
     args.append(jsString(vm, key.string()));
     args.append(jsString(vm, moduleFilename(requirer)));
     args.append(jsBoolean(Bun__Node__TraceRequireModule == 2));
+    bool mayNeedToBeCommonJS = requireModuleMode() == RequireModule::Disabled ? key.string().endsWith(".js"_s) : requireModuleMode() == RequireModule::LikeNode && key.string().endsWith(".cjs"_s);
+    if (Bun__pretendsToBeNode && mayNeedToBeCommonJS && loadsTextFromDisk(globalObject)) {
+        MarkedArgumentBuffer checkArgs;
+        checkArgs.append(args.at(0));
+        checkArgs.append(createCheckSyntax(globalObject));
+        callHelper(globalObject, "throwIfInvalidCommonJS"_s, checkArgs);
+        RETURN_IF_EXCEPTION(scope, );
+    }
     if (requireModuleMode() == RequireModule::Disabled)
         RELEASE_AND_RETURN(scope, callHelper(globalObject, "throwRequireESMIfJavaScript"_s, args));
     if (Bun__Node__TraceRequireModule) {

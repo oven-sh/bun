@@ -4161,6 +4161,11 @@ fn parse_flags_for_uncompiled_code(args: &clap::Args<clap::Help>, cwd: &[u8]) {
     Bun__Node__Jitless.store(args.flag(b"--jitless"), Relaxed);
     FROZEN_INTRINSICS.store(args.flag(b"--frozen-intrinsics"), Relaxed);
     ENTRY_URL.store(args.flag(b"--entry-url"), Relaxed);
+    if bun_core::node_module_flags::pretends_to_be_node() {
+        use crate::cli::node_options::{Flag, process_flag};
+        let is_on = process_flag("--global-search-paths") == Flag::On;
+        bun_core::node_module_flags::GLOBAL_SEARCH_PATHS.store(is_on, Relaxed);
+    }
     if let Some(input_type) = args.option(b"--input-type") {
         use bun_core::node_module_flags::{InputLanguage, InputSystem};
         let (system, language) = match input_type {

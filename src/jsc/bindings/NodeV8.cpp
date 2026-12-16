@@ -1,6 +1,7 @@
 // Native support for the parts of `node:v8` that need to observe the
 // JavaScriptCore heap directly.
 #include "root.h"
+#include "headers.h"
 
 #include "BunClientData.h"
 #include "BunHeapSampler.h"

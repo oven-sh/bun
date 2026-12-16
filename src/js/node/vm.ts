@@ -202,7 +202,13 @@ function runInNewContext(code: string, context?: object | symbol, options?: stri
     options = { filename: options };
   }
   if (context !== DONT_CONTEXTIFY) {
+    const isNew = context === undefined || !isContext(context);
     context = createContext(context, getContextOptions(options));
+    // Script#runInNewContext() would make a second realm for it.
+    if (isNew) {
+      options = { ...options };
+      return createScript(code, options).runInContext(context, options);
+    }
   }
   options = { ...options };
   return createScript(code, options).runInNewContext(context, options);

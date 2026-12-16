@@ -128,12 +128,12 @@ function internalBinding(name: string) {
       if (cachedUvBinding === undefined) {
         const errmap: Map<number, [string, string]> = require("node:util").getSystemErrorMap();
         cachedUvBinding = {
-          ...process.binding("uv"),
           getErrorMessage: function getErrorMessage(n: number) {
             const entry = errmap.get(n);
             return entry !== undefined ? entry[1] : `Unknown system error ${n}`;
           },
         };
+        Object.defineProperties(cachedUvBinding, Object.getOwnPropertyDescriptors(process.binding("uv")));
       }
       return cachedUvBinding;
     }

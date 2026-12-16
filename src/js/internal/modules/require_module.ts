@@ -3,6 +3,21 @@ const { basename, dirname, isAbsolute, join, resolve, sep, toNamespacedPath } = 
 const { pathToFileURL } = Bun;
 const defaults = () => require("internal/modules/defaults");
 
+/** Throws the SyntaxError that the file has as a CommonJS module. */
+function throwIfInvalidCommonJS(filename: string, checker: unknown) {
+  if (filename.endsWith(".js") && defaults().getPackageType(filename) === "module") return;
+  let source: string;
+  try {
+    source = require("node:fs").readFileSync(filename, "utf8");
+  } catch {
+    // The module is not on disk.
+    return;
+  }
+  const syntax = require("internal/main/syntax");
+  syntax.setChecker(checker);
+  syntax.checkCommonJSSyntax(source, filename);
+}
+
 function throwRequireESMIfJavaScript(filename: string, parentPath: string) {
   const { compilesAsCommonJS, isJavaScriptLike, packageScope } = defaults();
   if (!isAbsolute(filename) || !isJavaScriptLike(filename)) return;
@@ -221,6 +236,7 @@ function load(requireFrom: Function, request: string, parent) {
 
 export default {
   load,
+  throwIfInvalidCommonJS,
   throwAsyncModule,
   throwIfInESMPackage,
   throwRequireESMIfJavaScript,

@@ -473,6 +473,8 @@ pub struct Resolver<'a> {
 
     /// The importer is a file that the executable loaded from disk, so files on disk take precedence over compiled ones.
     pub resolves_for_code_from_disk: bool,
+    /// During `Module._findPath()`, whose caller lists the folders.
+    pub skips_global_folders: bool,
 
     /// Folders of packages that such importers requested by name: second instances of compiled packages.
     packages_of_code_from_disk: Vec<Box<[u8]>>,
@@ -551,6 +553,7 @@ impl<'a> Resolver<'a> {
             // never carried across worker init.
             custom_dir_paths: None,
             resolves_for_code_from_disk: false,
+            skips_global_folders: false,
             packages_of_code_from_disk: Vec::new(),
             esm_failure: None,
             findings: Default::default(),
@@ -752,6 +755,7 @@ impl<'a> Resolver<'a> {
             ignores_preserve_symlinks_main: false,
             custom_dir_paths: None,
             resolves_for_code_from_disk: false,
+            skips_global_folders: false,
             packages_of_code_from_disk: Vec::new(),
             esm_failure: None,
             findings: Default::default(),
@@ -2635,6 +2639,51 @@ impl<'a> Resolver<'a> {
                     status => status,
                 };
                 if let Some(status) = status {
+                    return status;
+                }
+            }
+        }
+
+        if bun_core::node_module_flags::GLOBAL_SEARCH_PATHS
+            .load(core::sync::atomic::Ordering::Relaxed)
+            && this.is_for_runtime
+            && !this.skips_global_folders
+            && matches!(
+                kind,
+                ast::ImportKind::Require | ast::ImportKind::RequireResolve
+            )
+        {
+            // Looked for once, unlike in Node.js: they rarely exist, and every failed require() gets here.
+            static GLOBAL_FOLDERS: std::sync::LazyLock<Vec<Vec<u8>>> =
+                std::sync::LazyLock::new(|| {
+                    let home = bun_core::env_var::HOME
+                        .get()
+                        .filter(|_| bun_core::env_var::node_trusts_environment());
+                    let exe = bun_core::self_exe_path()
+                        .ok()
+                        .and_then(|it| bun_paths::dirname(it.as_bytes()));
+                    let lib = if cfg!(windows) {
+                        "lib/node"
+                    } else {
+                        "../lib/node"
+                    };
+                    [
+                        (home, ".node_modules"),
+                        (home, ".node_libraries"),
+                        (exe, lib),
+                    ]
+                    .into_iter()
+                    .filter_map(|(base, folder)| {
+                        let base = base.filter(|it| bun_paths::is_absolute(it))?;
+                        let path: bun_paths::Path =
+                            bun_paths::Path::resolve(&[base, folder.as_bytes()]);
+                        Some(path.to_vec())
+                    })
+                    .filter(|path| bun_sys::exists(path))
+                    .collect()
+                });
+            for folder in GLOBAL_FOLDERS.iter() {
+                if let Some(status) = this.try_to_resolve_package([folder, b""], &query, out) {
                     return status;
                 }
             }

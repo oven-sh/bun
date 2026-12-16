@@ -2034,6 +2034,8 @@ static JSObject* generateCommonJSModuleExports(JSC::JSGlobalObject* lexicalGloba
 
     if (entry) {
         if (auto* moduleObject = dynamicDowncast<JSCommonJSModule>(entry)) {
+            bool scansText = Bun__pretendsToBeNode && requireModuleMode() == RequireModule::LikeNode && !vm.hasCompiledCode();
+            SourceCode loaded = scansText ? moduleObject->sourceCode : SourceCode();
             if (!moduleObject->hasEvaluated) {
                 if (JSObject* hook = globalObject->diagnosticsHook(DiagnosticsHook::ModuleRequire); hook && !moduleObject->sourceCode.isNull()) [[unlikely]] {
                     MarkedArgumentBuffer arguments;
@@ -2084,6 +2086,10 @@ static JSObject* generateCommonJSModuleExports(JSC::JSGlobalObject* lexicalGloba
             RETURN_IF_EXCEPTION(scope, nullptr);
             populateESMExports(globalObject, exports, exportNames, exportValues, moduleObject->ignoreESModuleAnnotation, mayBeLazy);
             RETURN_IF_EXCEPTION(scope, nullptr);
+            if (scansText) [[unlikely]] {
+                addStaticExportNames(globalObject, moduleKey.string(), loaded, exports, exportNames, exportValues);
+                RETURN_IF_EXCEPTION(scope, nullptr);
+            }
             for (size_t i = 0; i < exportValues.size(); ++i) {
                 if (!exportValues.at(i)) [[unlikely]]
                     return exports.getObject();

@@ -1316,6 +1316,11 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         JSValue error = promise->result();
         Bun::evictModulesThatHaveLoaded(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
+        if (Bun__pretendsToBeNode && error.inherits<ErrorInstance>()) [[unlikely]] {
+            // If nothing catches it, the source line to print is in the module, and not this require().
+            scope.throwException(globalObject, JSC::Exception::create(vm, error, JSC::Exception::StackCaptureAction::DoNotCaptureStack));
+            return {};
+        }
         scope.throwException(globalObject, error);
         return {};
     }

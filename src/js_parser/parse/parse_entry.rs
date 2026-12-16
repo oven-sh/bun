@@ -1,6 +1,6 @@
 use bun_alloc::ArenaVecExt as _;
 use bun_collections::VecExt;
-use bun_core::node_module_flags::pretends_to_be_node;
+use bun_core::node_module_flags::{RequireModule, pretends_to_be_node};
 use bun_sort::SharedSort;
 
 use crate::Error;
@@ -309,6 +309,15 @@ impl Options<'_, '_> {
         }
 
         self.features.hash_for_runtime_transpiler(hasher);
+    }
+
+    /// Elsewhere a `.mjs` file that uses `module` or `exports` runs as CommonJS.
+    pub fn is_always_esm(&self, path: &[u8]) -> bool {
+        pretends_to_be_node()
+            && RequireModule::LikeNode.is_set()
+            && self.features.commonjs_at_runtime
+            && self.module_type == options::ModuleType::Esm
+            && path.ends_with(b".mjs")
     }
 
     pub fn apply_ts_config(&mut self, config: bun_options_types::tsconfig::TSConfig) {
@@ -2086,6 +2095,8 @@ impl<'a, 'log> Parser<'a, 'log> {
         if p.is_deoptimized_commonjs() {
             exports_kind = js_ast::ExportsKind::Cjs;
         } else if p.esm_export_keyword.len > 0 || p.top_level_await_keyword.len > 0 {
+            exports_kind = js_ast::ExportsKind::Esm;
+        } else if p.options.is_always_esm(p.source.path.text) {
             exports_kind = js_ast::ExportsKind::Esm;
         } else if (uses_exports_ref || uses_module_ref)
             && p.options.features.commonjs_at_runtime

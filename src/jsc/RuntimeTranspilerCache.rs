@@ -927,6 +927,9 @@ impl bun_js_parser::TranspilerCache for RuntimeTranspilerCache {
 
         let mut features_hasher = Wyhash::init(SEED);
         parser_options.hash_for_runtime_transpiler(&mut features_hasher, used_jsx);
+        if parser_options.is_always_esm(source.path.text) {
+            features_hasher.update(b"mjs");
+        }
         let features_hash = features_hasher.final_();
         parser_options.hash_test_features_for_runtime_transpiler(&mut features_hasher);
         let test_features_hash = features_hasher.final_();

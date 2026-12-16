@@ -68,6 +68,12 @@ WTF::URL prepareVMDefaultLoaderImport(Zig::GlobalObject*, const WTF::URL& referr
 void didRequireInCycle(Zig::GlobalObject*, JSCommonJSModule*);
 void didLoadModuleInCycle(Zig::GlobalObject*, JSCommonJSModule*);
 
+// Adds the names that only the text of a CommonJS module has.
+void addStaticExportNames(Zig::GlobalObject*, WTF::String path, const JSC::SourceCode& loaded, JSC::JSValue exports, WTF::Vector<JSC::Identifier, 4>& names, JSC::MarkedArgumentBuffer& values);
+
+// False if a hook or a plugin may supply the text of a module.
+bool loadsTextFromDisk(Zig::GlobalObject*);
+
 void throwIfUnknownDataURLFormat(Zig::GlobalObject*, const WTF::String& url);
 
 // Undefined leaves the request to the resolver.

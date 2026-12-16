@@ -2274,3 +2274,124 @@ describe.concurrent("errors and flags of Node's loader", () => {
     expect(await run(files, "--no-warnings", "own.cjs")).toEqual({ stdout: "DEP0040", stderr: "", exitCode: 0 });
   });
 });
+
+test.concurrent("as node, --require-module finds export names in code, and not in comments or literals", async () => {
+  using dir = tempDir("static-exports", {
+    "a.cjs": [
+      "// exports.line = 1",
+      "/* exports.block = 1 */ 'exports.string = 1'; /[/`] exports.regexp = 1/;",
+      "() => { `exports.template = ${exports.a = 1} exports.tail = 1`; other.exports.member = 1; exports.compared == 1; };",
+      "() => { module.exports['b c'] = 4 / 2; module.exports = require('./b.cjs'); };",
+    ].join("\n"),
+    "b.cjs": "exports.d = 1; module.exports = require('./a.cjs'); // exports['",
+    "main.mjs": `import * as a from "./a.cjs"; console.log(Object.keys(a).join());`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--require-module", "main.mjs"],
+    argv0: "node",
+    cwd: String(dir),
+    env: bunEnv,
+  });
+  expect(await proc.stdout.text()).toBe("a,b c,d,default,module.exports\n");
+  expect(await proc.exited).toBe(0);
+});
+
+describe.concurrent("CommonJS as node", () => {
+  const strict = ["--require-module"];
+  const late = "globalThis.f = () => { exports.late = 1 };";
+  const names = (id = "./a.cjs") =>
+    `import("${id}").then(m => Object.keys(m).filter(k => k !== "module.exports").join())`;
+  const large = `(globalThis.seen ??= []).push(typeof this); //${Buffer.alloc(60_000, "x")}`;
+  const home = { ".node_modules/foo.js": "module.exports = 'home'" };
+  for (const [name, flags, files, expression, expected] of [
+    [
+      "this in .mjs",
+      strict,
+      { "a.mjs": "globalThis.seen = String(this)" },
+      `import("./a.mjs").then(() => seen)`,
+      "undefined",
+    ],
+    [
+      "cache of .mjs and .js",
+      strict,
+      {
+        "node_modules/p/package.json": `{"type":"module"}`,
+        "node_modules/p/x.mjs": large,
+        "node_modules/p/x.js": large,
+      },
+      `import("p/x.js").then(() => import("p/x.mjs")).then(() => seen[1])`,
+      "undefined",
+    ],
+    ["global folders", [], home, `require("foo")`, "home"],
+    ["--no-global-search-paths", ["--no-global-search-paths"], home, `require("foo")`, "MODULE_NOT_FOUND"],
+    ["_findPath", [], home, `require("module")._findPath("foo", module.paths)`, "false"],
+    [
+      "import statement",
+      ["--no-require-module"],
+      { "a.js": "import fs from 'fs'; fs.x;" },
+      `require("./a.js")`,
+      "Cannot use import statement outside a module",
+    ],
+    [
+      "hashbang",
+      strict,
+      { "a.cjs": "#!/bin/node\nthrow new Error('own')" },
+      `import("./a.cjs").catch(() => require("./a.cjs"))`,
+      "own",
+    ],
+    [
+      "load hook",
+      strict,
+      { "a.cjs": "exports.old = 1" },
+      `require("module").registerHooks({ load: () => ({ format: "commonjs", shortCircuit: true, source: "${late}" }) }), ${names()}`,
+      "default,late",
+    ],
+    ["query", strict, { "a.cjs": late }, names("./a.cjs?v=1"), "default,late"],
+    ["--permission", [...strict, "--permission", "--allow-fs-read=*"], { "a.cjs": late }, names(), "default,late"],
+    [
+      "accessor",
+      strict,
+      {
+        "a.cjs": "let v; Object.defineProperty(exports, 'n', { get() { return v }, set(x) { v = x } }); exports.n = 3",
+      },
+      `import("./a.cjs").then(m => m.n)`,
+      "3",
+    ],
+    [
+      "division or regexp",
+      strict,
+      {
+        "a.cjs": `let i = 0; i++ / 2; // exports.old = 1\ni.in / 2; // exports.old = 1\nif (i) /[/*]/.test(''); void /[/*]/; ${late}`,
+      },
+      names(),
+      "default,late",
+    ],
+    [
+      "computed require",
+      strict,
+      { "a.cjs": "module.exports = require('./d/' + 'x')", "d/x.js": "", "d/index.js": late },
+      names(),
+      "default",
+    ],
+  ]) {
+    test(name, async () => {
+      using dir = tempDir("commonjs-as-node", {
+        ...files,
+        "main.cjs": `(async () => (${expression}))().catch(e => e.code ?? e.message).then(console.log)`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "--no-warnings", ...flags, "main.cjs"],
+        argv0: "node",
+        cwd: String(dir),
+        env: {
+          ...bunEnv,
+          HOME: String(dir),
+          USERPROFILE: String(dir),
+          BUN_RUNTIME_TRANSPILER_CACHE_PATH: path.join(String(dir), "cache"),
+        },
+      });
+      expect(await proc.stdout.text()).toBe(expected + "\n");
+      expect(await proc.exited).toBe(0);
+    });
+  }
+});

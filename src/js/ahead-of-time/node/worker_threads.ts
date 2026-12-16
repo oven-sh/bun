@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 0015c16a1fbec48c43337ae2d85d7da34e1bb5434c40537144342f96a3bc484b.
+// Written against that file with the SHA-256 6d899583d6b2a78b67a16e9e437f8b5350b8c67995c8f19210f59a57eedf5e41.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {

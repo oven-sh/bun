@@ -124,6 +124,8 @@ describe("bundler", () => {
         const { log } = console, key = JSON.parse('"log"');
         console.queues = { log: [] };
         log(typeof console[key].toString(), console.queues[key].push(1), typeof console[Symbol.asyncIterator]().next);
+        console[Symbol["asyncIterator"]]().next;
+        (Symbol => console[Symbol.asyncIterator](REMOVE))({ asyncIterator: key });
         log(console[key].call(console, REMOVE), console[key].apply(console, REMOVE), console[key].bind(console)());
       `,
     },

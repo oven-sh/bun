@@ -9,3 +9,5 @@ const bound = [console.log.bind(console), console[method]["bind"](console, log("
 log(bound.map(it => [it(6), it.name, it.length]).join(" "), keys.bind(7), typeof console.log.bind, console.log.name);
 tools["kept"](8), tools.kept.bind(null)(9);
 log(typeof console[method].toString(), typeof console[Symbol.asyncIterator]());
+log(typeof console[Symbol["asyncIterator"]](), console[method].call.call(log, console, 10));
+(Symbol => console[Symbol.asyncIterator](11))({ asyncIterator: method });

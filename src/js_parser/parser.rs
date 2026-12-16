@@ -879,8 +879,6 @@ impl DroppedCalls {
     #[inline]
     pub(crate) fn of_computed_property(self, key: &Expr) -> Self {
         match (self, key.data) {
-            // "console[Symbol.asyncIterator]()" reads stdin
-            (Self::All, js_ast::ExprData::EDot(key)) if key.name == b"asyncIterator" => Self::None,
             // A name that is not ASCII
             (Self::All, js_ast::ExprData::EString(_)) => self,
             (Self::All, _) => Self::Own,

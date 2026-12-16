@@ -718,6 +718,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         out.dropped_calls = match name {
             _ if is_dropped => DroppedCalls::All,
             Some(name) => out.dropped_calls.of_property(name),
+            // "console[Symbol.asyncIterator]()" reads stdin. That key is a known global.
+            None if out.dropped_calls == DroppedCalls::All
+                && (p.find_dot_define(e_.index, b"asyncIterator", UsedAs::Value)).is_some() =>
+            {
+                DroppedCalls::None
+            }
             None => out.dropped_calls.of_computed_property(&e_.index),
         };
         let link = &mut *e_;

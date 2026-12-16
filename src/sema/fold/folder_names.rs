@@ -627,18 +627,32 @@ impl<'s> Folder<'_, 's> {
 
     /// `console[a]` in `console[a]()` or `console[a].call()`. `console[Symbol.asyncIterator]()` reads stdin.
     fn is_dropped_computed_member(&self, e: ExprId) -> bool {
-        let name_of = |member| match self.hir.member_key(member) {
-            Some((_, MemberKey::Name(name))) => self.atoms.bytes(name),
-            _ => b"",
-        };
         if let ExprKind::Index { index, .. } = self.hir[e].kind
-            && name_of(self.hir.skip_type_assertions(index)) == b"asyncIterator"
+            && self.well_known_symbol(index) == Some(known::sym_async_iterator)
         {
             return false;
         }
-        let method = (self.parent_expr(self.find_outermost_cast(e)))
-            .filter(|&parent| matches!(name_of(parent), b"call" | b"apply" | b"bind"));
-        self.is_called(method.unwrap_or(e))
+        let mut callee = e;
+        while let Some(parent) = self.parent_expr(self.find_outermost_cast(callee))
+            && let Some((_, MemberKey::Name(known::call | known::apply | known::bind))) =
+                self.hir.member_key(parent)
+        {
+            callee = parent;
+        }
+        self.is_called(callee)
+    }
+
+    /// The key that `e` stands for, if it is a member of the global `Symbol`.
+    fn well_known_symbol(&self, e: ExprId) -> Option<Atom> {
+        let (object, MemberKey::Name(name)) =
+            self.hir.member_key(self.hir.skip_type_assertions(e))?
+        else {
+            return None;
+        };
+        let object = self.hir.skip_type_assertions(object);
+        (matches!(self.hir[object].kind, ExprKind::Ident(known::Symbol))
+            && self.bound.binding(object) == Binding::Free)
+            .then(|| self.atoms.symbol_name(self.atoms.bytes(name)))
     }
 
     fn is_called(&self, e: ExprId) -> bool {

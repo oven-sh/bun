@@ -399,9 +399,10 @@ fn source_from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Source> {
         // independently).
         let view = blob.shared_view();
         let store = blob.store.get();
+        // An empty Blob may have no store.
         let in_memory = store
             .as_ref()
-            .is_some_and(|store| matches!(store.data, blob_store::Data::Bytes(_)));
+            .is_none_or(|store| matches!(store.data, blob_store::Data::Bytes(_)));
         if in_memory || !view.is_empty() {
             return Ok(Source::Owned(view.to_vec()));
         }
@@ -410,9 +411,7 @@ fn source_from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Source> {
         // through ITS OWN `.bytes()` at terminal time, so we inherit whatever
         // that store type does (file → ReadFile, S3 → fetch, etc.) without
         // knowing about it here.
-        if store.is_some() {
-            return Ok(Source::Blob(Strong::create(value, global)));
-        }
+        return Ok(Source::Blob(Strong::create(value, global)));
     }
     Err(global.throw_invalid_arguments(format_args!(
         "Image() input must be a path string, data: URL, ArrayBuffer, TypedArray or Blob",

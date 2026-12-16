@@ -283,6 +283,15 @@ describe("Bun.Image", () => {
       [() => new Bun.Image(Buffer.from("not an image")), "ERR_IMAGE_UNKNOWN_FORMAT"],
       [() => new Bun.Image(cornersPng.subarray(0, 40)), "ERR_IMAGE_DECODE_FAILED"],
       [() => new Bun.Image(cornersPng, { maxPixels: 1 }), "ERR_IMAGE_TOO_MANY_PIXELS"],
+      [
+        () => {
+          const buffer = new Uint8Array(cornersPng).buffer;
+          const image = new Bun.Image(buffer);
+          structuredClone(buffer, { transfer: [buffer] });
+          return image;
+        },
+        "ERR_INVALID_STATE",
+      ],
     ] as const) {
       let thrown;
       try {
@@ -358,11 +367,12 @@ describe("Bun.Image", () => {
       for (const k of proxyKeys) process.env[k] = savedProxyEnv[k] ?? "";
     }
 
-    // A zero-length slice of an in-memory Blob still has a store but no bytes.
-    const empty = new Blob([cornersPng]).slice(0, 0);
-    await expect(new Bun.Image(empty).metadata()).rejects.toThrow(/unrecognised format/);
-    await expect(empty.image().png().bytes()).rejects.toThrow(/unrecognised format/);
-    expect(() => new Response(empty.image())).toThrow(/unrecognised format/);
+    // The slice has a store, but no bytes. The other one has no store.
+    for (const empty of [new Blob([cornersPng]).slice(0, 0), new Blob([])]) {
+      await expect(new Bun.Image(empty).metadata()).rejects.toThrow(/unrecognised format/);
+      await expect(empty.image().png().bytes()).rejects.toThrow(/unrecognised format/);
+      expect(() => new Response(empty.image())).toThrow(/unrecognised format/);
+    }
   });
 
   test("metadata() reads PNG dimensions", async () => {

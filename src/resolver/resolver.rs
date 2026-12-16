@@ -131,7 +131,7 @@ use bun_sys::Fd as FD;
 use bun_threading::Mutex;
 use std::borrow::Cow;
 
-use crate::browser_map::{BrowserPathKind, Remapped};
+use crate::browser_map::{BrowserPathKind, Remapped, path_as_spelled_in_scope};
 use crate::esm_failure::EsmFailure;
 use crate::fs as Fs;
 use crate::fs::FilenameStoreAppender;
@@ -2291,12 +2291,19 @@ impl<'a> Resolver<'a> {
 
         match status {
             MatchStatus::Success => {
-                // Like webpack and unlike esbuild, remap the file that "exports" or "imports" led to too.
+                // Like webpack and unlike esbuild, remap the file that "exports", "imports" or "baseUrl" led to too.
                 let found = res.path_pair.primary;
-                if res.package_json.is_some()
+                if self.care_about_browser_field
                     && !found.is_disabled
                     && !res.is_remapped
-                    && let Some(remapped) = self.remap_file(found.text, kind, global_cache)
+                    && let Some(path) = match (res.package_json, remapped) {
+                        (Some(_), _) => Some(found.text),
+                        (None, None) => {
+                            path_as_spelled_in_scope(source_dir_info, &as_path, found.text)
+                        }
+                        (None, Some(_)) => None,
+                    }
+                    && let Some(remapped) = self.remap_file(path, kind, global_cache)
                 {
                     res = remapped;
                 }

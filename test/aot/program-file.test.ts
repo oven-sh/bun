@@ -214,6 +214,15 @@ process.send("script:" + process.env.BUN_BE_BUN + ":" + nested.stdout.toString()
     );
   });
 
+  test("refuses to fork one of its modules with --permission", async () => {
+    const options = JSON.stringify({ execArgv: ["--permission"] });
+    expect(await bun(["--aot-program-file", "app.aot", "fork", "./forked.ts", options])).toMatchObject({
+      stdout: "",
+      stderr: expect.stringContaining("cannot restrict a module of this executable"),
+      exitCode: 1,
+    });
+  });
+
   test("forks a script on disk, which can start a program file", async () => {
     const result = await spawned([bunExe(), "--aot-program-file", "app.aot", "fork", "./script.js", "{}"], folder, env);
     expect(result).toEqual(ran("script:undefined:forked:again,child 0 0\n"));

@@ -79,7 +79,7 @@ fn as_relative_specifier(path: &[u8]) -> Cow<'_, [u8]> {
 pub(crate) fn module_to_fork_in_executable(
     path: &[u8],
     cwd: Option<&[u8]>,
-    has_be_bun: bool,
+    be_bun: &[u8],
 ) -> Option<ForkInExecutable> {
     const FILE_AS_BUN: ForkInExecutable = ForkInExecutable {
         own_module: None,
@@ -91,7 +91,7 @@ pub(crate) fn module_to_fork_in_executable(
     let is_bun = bun_core::env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false);
     if program_file.is_none() {
         // With BUN_BE_BUN=1 an executable is `bun`, which takes the path of a file.
-        if has_be_bun {
+        if bun_core::env_var::string_is_truthy(be_bun) {
             return None;
         }
         if is_bun {
@@ -162,7 +162,10 @@ pub(crate) fn module_to_fork_in_executable(
     // `__filename` of a bundle is the path that the file had at the build, and the file may still lie there:
     // `fork(__filename)` starts the program again.
     if graph.compiled_program.is_none() && bun_paths::is_absolute(path) {
-        return None;
+        return Some(ForkInExecutable {
+            own_module: None,
+            needs_be_bun: false,
+        });
     }
     Some(FILE_AS_BUN)
 }

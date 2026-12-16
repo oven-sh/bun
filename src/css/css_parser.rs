@@ -1960,9 +1960,32 @@ mod rule_parsers {
             this: &mut Self,
             input: &mut Parser<'_, 'bump>,
         ) -> CssResult<'bump, Self::Prelude> {
+            let start = input.state();
+            input.input.has_scope_switch = false;
+            let mut selector_parser = selector_parser::SelectorParser {
+                is_nesting_allowed: true,
+                options: this.options,
+            };
+            let selectors = if this.is_in_style_rule || this.is_in_scope_rule {
+                SelectorList::parse_relative(
+                    &mut selector_parser,
+                    input,
+                    selector_parser::ParseErrorRecovery::DiscardList,
+                    this.nesting_requirement(),
+                )
+            } else {
+                SelectorList::parse(
+                    &mut selector_parser,
+                    input,
+                    selector_parser::ParseErrorRecovery::DiscardList,
+                    selector_parser::NestingRequirement::None,
+                )
+            };
+
             let mut is_block_global = input.flags.contains(ParserOpts::GLOBAL_SCOPE);
-            if input.flags.css_modules() {
-                let (start, flags) = (input.state(), input.flags);
+            if input.input.has_scope_switch {
+                let (end, flags) = (input.state(), input.flags);
+                input.reset(&start);
                 let (mut has_switch, mut has_selector) = (false, false);
                 loop {
                     input.skip_whitespace();
@@ -1986,30 +2009,11 @@ mod rule_parsers {
                         is_block_global,
                     });
                 }
-                input.reset(&start);
+                input.reset(&end);
             }
 
-            let mut selector_parser = selector_parser::SelectorParser {
-                is_nesting_allowed: true,
-                options: this.options,
-            };
-            let selectors = if this.is_in_style_rule || this.is_in_scope_rule {
-                SelectorList::parse_relative(
-                    &mut selector_parser,
-                    input,
-                    selector_parser::ParseErrorRecovery::DiscardList,
-                    this.nesting_requirement(),
-                )
-            } else {
-                SelectorList::parse(
-                    &mut selector_parser,
-                    input,
-                    selector_parser::ParseErrorRecovery::DiscardList,
-                    selector_parser::NestingRequirement::None,
-                )
-            }?;
             Ok(StyleRulePrelude {
-                selectors: Some(selectors),
+                selectors: Some(selectors?),
                 is_block_global,
             })
         }
@@ -3844,6 +3848,8 @@ pub struct ParserInput<'bump> {
     /// instead of re-scanning (and re-recursing through) the truncated
     /// suffix once per backtracking alternative per nesting level.
     unclosed_block_at_eof: Option<UnclosedBlockAtEof>,
+    /// The selector of this rule has a bare `:global` or `:local`.
+    pub(crate) has_scope_switch: bool,
     math_fn_parse_failures: u64,
     /// Monotonic count of raw token-list parse failures
     /// (`TokenList::parse_into`). A token-list parse is context-free: it
@@ -3880,6 +3886,7 @@ impl<'bump> ParserInput<'bump> {
             stack_check: StackCheck::init(),
             out_of_stack: false,
             unclosed_block_at_eof: None,
+            has_scope_switch: false,
             math_fn_parse_failures: 0,
             token_list_parse_failures: 0,
             may_revert_rule: false,

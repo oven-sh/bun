@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { commandsIn, envWithoutFalseLeak, helpers } from "./compiled-modules";
 

@@ -121,7 +121,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.create_element_args(loc, tag, element),
             )
         } else if let Some(spread_loc) = spread_before_key(&element.properties) {
-            if !core::mem::replace(&mut self.has_classic_runtime_warned, true) {
+            if self.warns_about_weird_code()
+                && !core::mem::replace(&mut self.has_classic_runtime_warned, true)
+            {
                 self.log().add_warning(
                     Some(self.source),
                     spread_loc,

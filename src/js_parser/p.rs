@@ -7387,6 +7387,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return None;
         };
 
+        if !self.is_control_flow_dead {
+            self.import_records.items_mut()[import_record_index].flags |=
+                bun_ast::ImportRecordFlags::IS_HOT_ACCEPTED;
+        }
+
         Some(js_ast::ExprData::ESpecial(
             E::Special::ResolvedSpecifierString(
                 u32::try_from(import_record_index).expect("int cast"),

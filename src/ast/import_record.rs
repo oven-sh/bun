@@ -142,6 +142,9 @@ bitflags::bitflags! {
         const WRAP_WITH_TO_ESM = 1 << 12;
         const WRAP_WITH_TO_COMMONJS = 1 << 13;
 
+        /// `attributes` came after `assert` and not after `with`.
+        const WAS_ORIGINALLY_ASSERT = 1 << 14;
+
         /// The linker pointed `path` at another output chunk (a split
         /// `import()` / `require()`): `text` is its path, `pretty` its id; `source_index` is cleared.
         const IMPORTS_CHUNK = 1 << 15;
@@ -191,8 +194,8 @@ bitflags::bitflags! {
         /// `Source`, the source is the default export of the module that it now imports.
         const IMPORTS_BUNDLED_SOURCE = 1 << 27;
 
-        /// `attributes` came after `assert` and not after `with`.
-        const WAS_ORIGINALLY_ASSERT = 1 << 28;
+        /// Dev server: the file passes this specifier to `import.meta.hot.accept`.
+        const IS_HOT_ACCEPTED = 1 << 28;
     }
 }
 

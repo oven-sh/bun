@@ -1,0 +1,2 @@
+[bun_bundler]
+"error_never_returned:src/bundler/linker_context/postProcessHTMLChunk.rs" = 1

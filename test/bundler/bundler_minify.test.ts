@@ -167,6 +167,37 @@ describe("minified syntax", () => {
     }
   });
 
+  test.each([
+    ["a[#] ? ", "1", " : 0"],
+    ["a[#] ? ", "log(a.length)", " : 0"],
+    ["a[#] ? ", "a[#]", " : b"],
+    ["a[#] && (", "a.length", ")"],
+    ["a[#] || (", "a.length", ")"],
+    ["a[#] ?? (", "a.length", ")"],
+  ])("a long nest of `%s%s%s` gets few parentheses", (open, inner, close) => {
+    const length = 400;
+    const opens = Array.from({ length }, (_, i) => open.replace("#", String(i))).join("");
+    const nest = opens + inner.replace("#", "0") + Buffer.alloc(close.length * length, close);
+    const before = `function f(log, a, b) { return ${nest} }`;
+    const after = minify(before);
+    let depth = 0;
+    let deepest = 0;
+    for (const [token] of after.matchAll(/[()]/g)) {
+      depth += token === "(" ? 1 : -1;
+      deepest = Math.max(deepest, depth);
+    }
+    expect(deepest).toBeLessThan(10);
+
+    const filled = (count: number, value: unknown) => Array.from({ length: count }, () => value);
+    for (const a of [filled(0, 1), filled(200, 1), filled(length, 1), filled(length, 0), filled(length, null)]) {
+      const run = (code: string) => {
+        const logged: unknown[] = [];
+        return [new Function(`${code}; return f`)()((value: unknown) => logged.push(value), a, 2), logged];
+      };
+      expect(run(after)).toEqual(run(before));
+    }
+  });
+
   test("branches with long tests do not become one expression", () => {
     const branch = `if (${Array(100).fill("a()").join("||")}) return 1;`;
     const code = minify(`function f(a) { ${Array(20).fill(branch).join("")} a() }`);

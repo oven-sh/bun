@@ -913,7 +913,6 @@ const bundlerOptionNames = [
   "reactCompilerParseTestPragmas",
   "reactFastRefresh",
   "remove",
-  "restructure",
   "root",
   "runtime",
   "sideEffects",

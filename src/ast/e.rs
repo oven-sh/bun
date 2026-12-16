@@ -237,14 +237,6 @@ pub struct Call {
     /// Used when printing to generate the source prop on the fly
     pub was_jsx_element: bool,
 }
-impl Call {
-    pub fn single_non_spread_arg(&self) -> Option<Expr> {
-        match *self.args {
-            [arg] if !matches!(arg.data, crate::ExprData::ESpread(_)) => Some(arg),
-            _ => None,
-        }
-    }
-}
 impl Default for Call {
     fn default() -> Self {
         Self {

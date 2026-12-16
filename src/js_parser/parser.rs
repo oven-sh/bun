@@ -211,8 +211,6 @@ pub mod Runtime {
 
         /// Also on for `bun run`, so by itself it must leave code recognizable.
         pub minify_syntax: bool,
-        /// Rewrites branches, loops and calls. Opt-in, because some libraries read `fn.toString()`. Needs `minify_syntax`.
-        pub minify_restructure: bool,
         /// `--library` and `--dts`: the output has to type check once the types of its sources are put back.
         pub is_library: bool,
         pub minify_identifiers: bool,
@@ -313,7 +311,6 @@ pub mod Runtime {
                 no_macros: false,
                 commonjs_named_exports: true,
                 minify_syntax: false,
-                minify_restructure: false,
                 is_library: false,
                 minify_identifiers: false,
                 minify_keep_names: false,
@@ -1108,8 +1105,6 @@ pub struct FnOrArrowDataVisit {
     pub(crate) has_await_or_yield: bool,
     pub(crate) is_inside_switch: bool,
     pub(crate) is_async_generator: bool,
-    /// Since the start of the innermost "try" statement.
-    pub(crate) has_return: bool,
     pub(crate) is_outside_fn_or_arrow: bool,
 
     /// This is used to silence unresolvable imports due to "require" calls inside

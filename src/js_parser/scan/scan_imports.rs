@@ -150,12 +150,6 @@ impl<'a> ImportScanner<'a> {
                 js_ast::StmtData::SImport(mut import_ptr) => {
                     let st: &mut S::Import = &mut *import_ptr;
 
-                    // Minifying JavaScript drops the unused names and keeps the statement.
-                    let minifies_names = !is_typescript_enabled
-                        && p.options.bundle
-                        && p.should_mangle()
-                        && !p.module_scope().contains_direct_eval;
-
                     let import_record_index = st.import_record_index;
                     let record = &mut p.import_records.items_mut()[import_record_index as usize];
                     if record.path.namespace == crate::Macro::NAMESPACE {
@@ -168,8 +162,7 @@ impl<'a> ImportScanner<'a> {
                     let mut did_remove_star_loc = false;
                     // Without its binding, `import defer` or `import source` would evaluate the module. So the binding goes only with the statement, when only deleted exports used it.
                     let has_phase = record.phase != js_ast::ImportPhase::Evaluation;
-                    let keep_unused_imports =
-                        !(p.options.features.trim_unused_imports || minifies_names);
+                    let keep_unused_imports = !p.options.features.trim_unused_imports;
                     // Without trimming (JavaScript), exports deleted on request
                     // (`replace_exports`) still take the imports that only they used: a binding
                     // goes when its only uses were in them. An import that nothing used stays, for

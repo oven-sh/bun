@@ -252,7 +252,7 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
     #[inline]
     pub(crate) fn print_pattern_default(&mut self, print: impl FnOnce(&mut Self)) {
         let keep_names = self.options.keep_names;
-        self.options.keep_names &= self.options.minify_restructure || !self.is_in_function;
+        self.options.keep_names &= !self.is_in_function;
         print(self);
         self.options.keep_names = keep_names;
     }
@@ -366,7 +366,6 @@ impl<'a, W: WriterTrait> Printer<'a, W> {
 
         // Libraries end the parameters of a method at the last ")" of its first line.
         if self.options.minify_whitespace
-            && !self.options.minify_restructure
             && let Some(body) =
                 (self.method_body_start).and_then(|it| self.writer.slice().get(it..))
             && !bun_core::strings::contains_char(body, b')')

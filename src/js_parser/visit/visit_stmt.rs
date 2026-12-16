@@ -1,5 +1,4 @@
 #![warn(unused_must_use)]
-use super::mangle_stmts::CaseLiveness;
 use crate::lexer as js_lexer;
 use crate::p::{P, ReactRefreshExportKind};
 use crate::parser::Runtime::ReplaceableExport;
@@ -921,9 +920,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     stmt.loc,
                 ));
             } else {
-                if p.inlines_after_linking() {
-                    p.mark_empty_or_identity_function(&data.func);
-                }
                 stmts.push(*stmt);
             }
         } else if mark_as_dead {
@@ -1124,16 +1120,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return;
         }
 
-        // "let a = undefined;" => "let a;"
-        if p.should_mangle() && data.kind == S::Kind::KLet {
-            for decl in data.decls.slice_mut() {
-                if matches!(decl.binding.data, js_ast::binding::Data::BIdentifier(_)) {
-                    decl.value
-                        .take_if(|value| matches!(value.data, js_ast::ExprData::EUndefined(_)));
-                }
-            }
-        }
-
         // Optimization: Avoid unnecessary "using" machinery by changing ones
         // initialized to "null" or "undefined" into a normal variable. Note that
         // "await using" still needs the "await", so we can't do it for those.
@@ -1320,20 +1306,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 ));
             }
             return;
-        }
-
-        if p.should_mangle() {
-            // "x: break x" => ""
-            if let StmtData::SBreak(child) = data.stmt.data
-                && child.label.is_some_and(|label| label.ref_ == ref_)
-            {
-                return;
-            }
-
-            if p.symbols[ref_.inner_index() as usize].use_count_estimate == 0 {
-                p.append_if_or_label_body_preserving_scope(stmts, data.stmt);
-                return;
-            }
         }
 
         stmts.push(*stmt);
@@ -1549,7 +1521,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         if let Some(val) = data.value.as_mut() {
-            p.fn_or_arrow_data_visit.has_return = true;
             val.any_in_tail_position(&mut |last| {
                 if let js_ast::ExprData::ENew(mut new) = last.data {
                     new.is_in_tail_position = true;
@@ -1657,21 +1628,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             data.test = p.new_expr(E::Boolean { value }, data.test.loc);
         }
 
-        // "while (a) {}" => "for (;a;) {}"
         // TypeScript does not treat `while (!0)` as an infinite loop.
         let features = &p.options.features;
-        if p.should_mangle()
-            || (constant == Some(true) && features.minify_syntax && features.is_library)
-        {
-            let mut for_loop = S::For {
+        if constant == Some(true) && features.minify_syntax && features.is_library {
+            let for_loop = S::For {
                 init: None,
-                test: (constant != Some(true)).then_some(data.test),
+                test: None,
                 update: None,
                 body: data.body,
             };
-            if p.should_mangle() {
-                p.mangle_for(&mut for_loop);
-            }
             stmts.push(p.s(for_loop, stmt.loc));
             return;
         }
@@ -1688,9 +1653,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     fn s_if(p: &mut Self, stmts: &mut StmtList<'a>, stmt: &mut Stmt, data: &mut S::If) {
-        let negated = |expr| js_ast::simplify::operand_of(expr, js_ast::OpCode::UnNot);
-        let written = negated(data.test).and_then(negated).unwrap_or(data.test);
-
         let prev_in_branch = p.in_branch_condition;
         p.in_branch_condition = true;
         p.visit_expr(&mut data.test);
@@ -1699,9 +1661,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if p.options.features.minify_syntax {
             data.test = SideEffects::simplify_boolean(p, data.test);
-        }
-        if p.should_mangle() {
-            p.save_original_branch(stmt.loc, written, data.test, data.yes.loc);
         }
 
         let effects = SideEffects::to_boolean(p, &data.test.data);
@@ -1744,11 +1703,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
             }
-        }
-
-        if p.should_mangle() {
-            p.mangle_if(stmts, stmt.loc, data.test, data.yes, data.no);
-            return;
         }
 
         if p.should_remove_dead_statements() {
@@ -1815,10 +1769,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         p.pop_scope();
-
-        if p.should_mangle() {
-            p.mangle_for(data);
-        }
 
         stmts.push(*stmt);
     }
@@ -1966,7 +1916,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     fn s_try(p: &mut Self, stmts: &mut StmtList<'a>, stmt: &mut Stmt, data: &mut S::Try) {
-        let old_has_return = core::mem::take(&mut p.fn_or_arrow_data_visit.has_return);
         p.push_scope_for_visit_pass(js_ast::scope::Kind::Block, stmt.loc);
         {
             let mut _stmts = stmts_to_list(p.arena, data.body);
@@ -1997,19 +1946,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 catch.body = list_to_stmts(_stmts);
             }
 
-            // "try { x() } catch (y) {}" => "try { x() } catch {}"
-            if p.should_mangle()
-                && !p.current_scope.contains_direct_eval
-                && let Some(js_ast::binding::Data::BIdentifier(id)) =
-                    catch.binding.map(|binding| binding.data)
-            {
-                // In "catch (y) { var y = 1 }" the two are linked, and the binding takes the assignment
-                let symbol = &p.symbols[id.r#ref.inner_index() as usize];
-                if symbol.use_count_estimate == 0 && !symbol.has_link() {
-                    catch.binding = None;
-                }
-            }
-
             p.pop_scope();
             (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
         }
@@ -2024,14 +1960,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.pop_scope();
         }
 
-        let has_return = p.fn_or_arrow_data_visit.has_return;
-        p.fn_or_arrow_data_visit.has_return |= old_has_return;
-        if !(p.should_mangle()
-            && p.should_find_dead_clauses()
-            && p.mangle_try(stmts, data, has_return))
-        {
-            stmts.push(*stmt);
-        }
+        stmts.push(*stmt);
     }
 
     #[inline(never)]
@@ -2051,11 +1980,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     fn s_switch(p: &mut Self, stmts: &mut StmtList<'a>, stmt: &mut Stmt, data: &mut S::Switch) {
-        let written = data.test;
         p.visit_expr(&mut data.test);
-        if p.should_mangle() {
-            p.save_original_branch(stmt.loc, written, data.test, data.body_loc);
-        }
         let first_stmt = stmts.len();
         let functions_around = core::mem::take(&mut p.functions_kept_in_switch);
         let mut lowered_using = false;
@@ -2065,7 +1990,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.fn_or_arrow_data_visit.is_inside_switch = true;
 
             // Which cases are dead depends on all of the values, so those come first
-            let mut liveness = Vec::new();
+            let mut dead_cases = Vec::new();
             if data.test.unwrap_inlined().is_primitive_literal() && p.should_find_dead_clauses() {
                 for value in data
                     .cases
@@ -2076,15 +2001,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     p.visit_expr(value);
                 }
                 p.current_scope.next_child = 0;
-                liveness = p.analyze_switch_cases_for_liveness(data);
+                dead_cases = p.find_dead_cases(data);
             }
 
             let was_dead = (p.is_control_flow_dead, p.is_in_dead_clause);
             let mut constants = Vec::new();
             let cases = data.cases.slice_mut();
             for i in 0..cases.len() {
-                if let Some(&liveness) = liveness.get(i) {
-                    if liveness == CaseLiveness::Dead {
+                if let Some(&is_dead) = dead_cases.get(i) {
+                    if is_dead {
                         p.enter_dead_clause();
                     }
                 } else if let Some(val) = cases[i].value.as_mut() {
@@ -2114,7 +2039,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if p.options.features.minify_syntax && p.options.features.dead_code_elimination {
                 for case in cases.iter_mut() {
                     if p.may_mangle_stmts(&case.body) {
-                        let body = p.mangle_stmts(case.body.slice_mut(), StmtsKind::SwitchStmt);
+                        let body = p.mangle_stmts(case.body.slice_mut());
                         case.body = list_to_stmts(body);
                     }
                 }
@@ -2140,8 +2065,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // TODO: duplicate case checker
 
         let functions = core::mem::replace(&mut p.functions_kept_in_switch, functions_around);
-        let may_replace = p.should_mangle() && functions.is_empty();
-        if !lowered_using && !(may_replace && p.minify_switch_stmt(stmts, stmt.loc, data)) {
+        if !lowered_using {
             stmts.push(*stmt);
         }
         if !functions.is_empty() {

@@ -519,7 +519,6 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             tla_check: Default::default(),
             commonjs_named_exports: Default::default(),
             redirect_import_record_index: u32::MAX,
-            const_values: Default::default(),
             ts_enums: Default::default(),
         })
     }

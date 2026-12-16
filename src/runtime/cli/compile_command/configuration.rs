@@ -386,7 +386,6 @@ fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>
     this_transpiler.options.code_splitting = ctx.bundler_options.code_splitting;
     this_transpiler.options.split_require = ctx.bundler_options.split_require;
     this_transpiler.options.minify_syntax = ctx.bundler_options.minify_syntax;
-    this_transpiler.options.minify_restructure = ctx.bundler_options.minify_restructure;
     this_transpiler.options.minify_whitespace = ctx.bundler_options.minify_whitespace;
     this_transpiler.options.minify_identifiers = ctx.bundler_options.minify_identifiers;
     this_transpiler.options.keep_names = ctx.bundler_options.keep_names;

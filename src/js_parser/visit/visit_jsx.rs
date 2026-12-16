@@ -172,14 +172,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.instantiate_define_parts(loc, parts, UsedAs::Value)
     }
 
-    fn jsx_props(&mut self, loc: Loc, mut properties: G::PropertyList) -> Expr {
-        if self.should_mangle()
-            && properties
-                .iter()
-                .any(|property| property.kind == G::PropertyKind::Spread)
-        {
-            properties = bun_ast::simplify::mangle_object_spread(&properties);
-        }
+    fn jsx_props(&mut self, loc: Loc, properties: G::PropertyList) -> Expr {
         self.new_expr(
             E::Object {
                 properties,

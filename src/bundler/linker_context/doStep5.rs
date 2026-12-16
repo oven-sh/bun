@@ -200,28 +200,7 @@ impl LinkerContext<'_, '_> {
         let tlsp_overlay = &c.graph.meta.items_top_level_symbol_to_parts_overlay()[id as usize];
         let tlsp_ast = &c.graph.ast.items_top_level_symbols_to_parts()[id as usize];
 
-        // No longer uses, but they still decide which files run (step 6).
-        let mut inlined_imports: Vec<Ref> = Vec::new();
-
         let our_imports_to_bind: &RefImportData = &imports_to_bind[id as usize];
-        let imported = || {
-            our_imports_to_bind
-                .values()
-                .iter()
-                .map(|it| &it.data.import_ref)
-        };
-        let imports_constants = !c.graph.const_values.is_empty()
-            && imported().any(|it| c.graph.const_values.contains(it));
-        let is_inlined = |&ref_: &Ref| {
-            c.graph.symbols.get_const(ref_).is_some_and(|it| {
-                it.kind == bun_ast::symbol::Kind::TsEnum
-                    || it.is_empty_function()
-                    || it.is_identity_function()
-            })
-        };
-        meta_flags.needs_late_fold =
-            imports_constants || (c.options.minify_restructure && imported().any(is_inlined));
-
         for (part_index, part) in parts.as_mut_slice().iter_mut().enumerate() {
             // Now that all files have been parsed, determine which property
             // accesses off of imported symbols are inlined enum values and
@@ -284,54 +263,13 @@ impl LinkerContext<'_, '_> {
                 }
             }
 
-            // Also determine which function calls will be inlined, and so should not count as uses
-            let bound_to = |ref_| our_imports_to_bind.get(&ref_).map(|it| it.data.import_ref);
-            inlined_imports.clear();
-            for call in part.symbol_call_uses.slice() {
-                let callee_ref = bound_to(call.ref_).unwrap_or(call.ref_);
-                if let Some(callee) = c.graph.symbols.get_const(callee_ref)
-                    && (callee.is_empty_function()
-                        || (callee.is_identity_function() && call.is_single_non_spread_arg))
-                    && (c.graph.symbols.get_const(call.ref_)).is_some_and(|it| !it.calls_are_kept())
-                    && let Some(use_) = symbol_uses.get_ptr_mut(&call.ref_)
-                {
-                    meta_flags.needs_late_fold = true;
-                    use_.subtract(u32::from(!call.callee_may_move));
-                    if use_.count_estimate() == 0 {
-                        let _ = symbol_uses.swap_remove(&call.ref_);
-                        inlined_imports.extend((callee_ref != call.ref_).then_some(call.ref_));
-                    }
-                }
-            }
-
-            // Rare path: an import is an inlined const value
-            if imports_constants {
-                symbol_uses.retain(|&ref_, _| {
-                    let is_inlined = (c.graph.symbols.get_const(ref_))
-                        .is_some_and(|it| it.can_inline_imported_const())
-                        && bound_to(ref_).is_some_and(|it| c.graph.const_values.contains(&it));
-                    inlined_imports.extend(is_inlined.then_some(ref_));
-                    !is_inlined
-                });
-            }
-
-            // Which chunks a chunk loads, and in what order, follows from the symbols that it imports.
-            // A direct "eval" reads them by name.
-            if c.graph.code_splitting
-                || c.graph.ast.items_module_scope()[id as usize].contains_direct_eval
-            {
-                for ref_ in inlined_imports.drain(..) {
-                    symbol_uses.put(ref_, SymbolUse::unscoped(1));
-                }
-            }
-
             // Now that we know this, we can determine cross-part dependencies
             // PERF: iterate the keys slice directly (the index-based
             // form re-loaded `keys.len()` and bounds-checked each access).
             let part_index_u32 = part_index as u32;
             let dependencies = &mut part.dependencies;
             debug_assert!((part.symbol_uses.values().iter()).all(|it| it.count_estimate() > 0));
-            for &ref_ in part.symbol_uses.keys().iter().chain(&inlined_imports) {
+            for &ref_ in part.symbol_uses.keys() {
                 // Inlined `c.top_level_symbols_to_parts(id, ref_)` against the
                 // hoisted per-file maps so the column pointer math (and the
                 // `&LinkerContext` deref) is out of the inner loop.

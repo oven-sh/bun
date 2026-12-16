@@ -868,8 +868,6 @@ To granularly enable certain minifications:
   </Tab>
 </Tabs>
 
-`restructure: true` (`--minify-restructure`) also rewrites branches, loops and calls. It changes what `fn.toString()` returns, so `minify: true` does not enable it. See [Restructuring](/bundler/minifier#restructuring).
-
 ### external
 
 A list of import paths to consider external. Defaults to `[]`.
@@ -2085,7 +2083,6 @@ interface BuildConfig {
         whitespace?: boolean;
         syntax?: boolean;
         identifiers?: boolean;
-        restructure?: boolean;
       };
   /**
    * Ignore dead code elimination/tree-shaking annotations such as @__PURE__ and package.json

@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test";
-import { type BundlerTestInput, dedent, itBundled, itMinified } from "../expectBundled";
+import { type BundlerTestInput, dedent, itBundled } from "../expectBundled";
 
 // Tests ported from:
 // https://github.com/evanw/esbuild/blob/main/internal/bundler_tests/bundler_dce_test.go
@@ -1468,7 +1468,7 @@ describe("bundler", () => {
     dce: true,
     minifySyntax: true,
   });
-  itMinified("dce/FileWithOnlyDeadExportsIsCommonJS", {
+  itBundled("dce/FileWithOnlyDeadExportsIsCommonJS", {
     files: {
       "/entry.js": /* js */ `
         import a, { open } from "./case"
@@ -1486,10 +1486,11 @@ describe("bundler", () => {
       "/require.js": `switch (PLATFORM) { case "win32": require("./missing") }`,
     },
     define: { PLATFORM: '"linux"' },
+    minifySyntax: true,
     onAfterBundle: api => api.expectFile("/out.js").not.toContain("require_entry"),
     run: { stdout: `[{},"undefined",{},{},{},{}]` },
   });
-  itMinified("dce/MinifiedNullCheckIsRemoved", {
+  itBundled("dce/MinifiedNullCheckIsRemoved", {
     files: {
       "/entry.js": /* js */ `
         let a = console.log()
@@ -1497,6 +1498,7 @@ describe("bundler", () => {
         let REMOVE_2 = a !== null && a !== undefined ? [a] : "REMOVE"
       `,
     },
+    minifySyntax: true,
     dce: true,
   });
   for (const minifySyntax of [false, true]) {
@@ -1559,11 +1561,11 @@ describe("bundler", () => {
         `,
       },
       minifySyntax,
-      minifyRestructure: minifySyntax,
       run: { stdout: "123456789" },
     });
   }
   itBundled("dce/RemoveTrailingReturn", {
+    todo: true, // a trailing return is kept
     files: {
       "/entry.js": /* js */ `
         function foo() {
@@ -1596,7 +1598,7 @@ describe("bundler", () => {
         ]
       `,
     },
-    minifyRestructure: true,
+    minifySyntax: true,
     dce: true,
     onAfterBundle(api) {
       const code = api.readFile("/out.js");
@@ -2236,6 +2238,7 @@ describe("bundler", () => {
     dce: true,
   });
   itBundled("dce/RemoveUnusedImports", {
+    todo: true, // unused import names are kept in JavaScript
     files: {
       "/entry.js": /* js */ `
         import REMOVE1 from 'a'
@@ -2243,7 +2246,7 @@ describe("bundler", () => {
         import {REMOVE3} from 'c'
       `,
     },
-    minifyRestructure: true,
+    minifySyntax: true,
     dce: true,
     external: ["a", "b", "c"],
     onAfterBundle(api) {
@@ -2408,7 +2411,6 @@ describe("bundler", () => {
       entryPoints: ["/arrow.js", "/pure.js", "/followed.ts"],
       outdir: "/out",
       minifySyntax,
-      minifyRestructure: minifySyntax,
       dce: true,
       runtimeFiles: {
         "/test.js": /* js */ `
@@ -2437,7 +2439,6 @@ describe("bundler", () => {
       entryPoints: scripts.map(([name]) => name),
       outdir: "/out",
       minifySyntax,
-      minifyRestructure: minifySyntax,
       dce: true,
       runtimeFiles: {
         "/test.js": /* js */ `
@@ -2734,6 +2735,7 @@ describe("bundler", () => {
     dceKeepMarkerCount: 14,
   });
   itBundled("dce/InlineIdentityFunctionCalls", {
+    todo: true, // calls of empty and identity functions are not inlined
     files: {
       "/identity.js": /* js */ `
         function DROP(x) { return x }
@@ -2881,43 +2883,13 @@ describe("bundler", () => {
       "/not-identity-return.js",
     ],
     dce: true,
-    minifyRestructure: true,
+    minifySyntax: true,
     dceKeepMarkerCount: {
       "/out/identity-first.js": 4,
     },
   });
-  for (const [name, declaration, reactCompiler] of [
-    ["Require", `const { devLog } = require("./log.js");`, false],
-    ["DynamicImport", `const { devLog } = await import("./log.js");`, false],
-    ["ReactCompilerImport", `import { devLog } from "./log.js";`, true],
-    ["ReactCompilerLocal", `function devLog() {}`, true],
-  ] as const) {
-    itBundled(`dce/InlineEmptyFunctionCallOf${name}`, {
-      files: {
-        "/entry.jsx": `${declaration} devLog("REMOVE"); console.log("done");`,
-        "/log.js": `export function devLog() {}`,
-      },
-      reactCompiler,
-      minifyRestructure: true,
-      dce: true,
-      run: { stdout: "done" },
-    });
-  }
-  itBundled("dce/InlineEmptyFunctionCallWithDeepArgument", {
-    files: {
-      "/entry.js": /* js */ `
-        function REMOVE() {}
-        let n = 0;
-        const deep = REMOVE(n++, ${Array(150).fill("n++").join(" + ")}, n *= 2);
-        const spread = REMOVE(${Array(150).fill("n++").join(" + ")}, ...(function* () { n *= 2 })());
-        console.log(deep, spread, n);
-      `,
-    },
-    minifyRestructure: true,
-    dce: true,
-    run: { stdout: "undefined undefined 904" },
-  });
   itBundled("dce/InlineEmptyFunctionCalls", {
+    todo: true, // calls of empty and identity functions are not inlined
     files: {
       "/empty.js": /* js */ `
         function DROP() {}
@@ -3033,13 +3005,14 @@ describe("bundler", () => {
       "/reassign-array.js",
       "/reassign-object.js",
     ],
-    minifyRestructure: true,
+    minifySyntax: true,
     dce: true,
     dceKeepMarkerCount: {
       "/out/empty-first.js": 4,
     },
   });
   itBundled("dce/InlineFunctionCallBehaviorChanges", {
+    todo: true, // calls of empty and identity functions are not inlined
     files: {
       // At the time of writing, using a template string here triggered a bug in bun's transpiler
       // making it impossible to run the test.
@@ -3101,7 +3074,7 @@ describe("bundler", () => {
         "  delete id_REMOVE((foo(), bar())),\n" +
         "]",
     },
-    minifyRestructure: true,
+    minifySyntax: true,
     dce: true,
   });
   for (const minifySyntax of [false, true]) {
@@ -3117,212 +3090,12 @@ describe("bundler", () => {
         `,
       },
       minifySyntax,
-      minifyRestructure: minifySyntax,
       target: "bun",
       run: { stdout: "call\niife\nargument\nread" },
     });
   }
-  itBundled("dce/InlineFunctionCallKeepsDeadZone", {
-    files: {
-      "/entry.js": /* js */ `
-        function empty_REMOVE() {}
-        function id_REMOVE(x) { return x }
-        {
-          for (const read of [() => { empty_REMOVE(a) }, () => { id_REMOVE(b) }, () => { empty_REMOVE([C]) }])
-            try { read() } catch (e) { console.log(e.name) }
-          let a = []
-          const b = []
-          class C {}
-        }
-      `,
-    },
-    target: "bun",
-    minifyRestructure: true,
-    dce: true,
-    run: { stdout: "ReferenceError\nReferenceError\nReferenceError" },
-  });
-  itBundled("dce/InlineFunctionCallKeepsSemantics", {
-    files: {
-      "/entry.js": /* js */ `
-        import { id_REMOVE as id, empty_REMOVE as empty, live, setLive } from "./lib.js"
-        import { evaluated } from "./eval.js"
-        const o = { x: 1, isThis() { return this === o } }, none = o.none
-        const attempt = fn => { try { return fn() } catch (e) { return e.name } }
-        console.log(id(o.isThis)(), (empty(), o.isThis)\`\`, delete id(o.x), empty([delete id(o.x)]), o.x)
-        console.log(attempt(() => typeof id(missing)), attempt(() => id(none?.x).y), id(eval)("typeof attempt"))
-        console.log(id(none || null) ?? 1, id(-o.x) ** 2, (() => id({ o }))().o.x, new (id(attempt(() => Set)))().size)
-        for (const _ of [0]) empty()
-
-        function withDefault(a = console.log("default")) {}
-        function redeclared() {
-          function f() {}
-          var f = () => console.log("var")
-          f()
-        }
-        setLive(() => console.log("live"))
-        withDefault(), redeclared(), evaluated(), live()
-      `,
-      "/eval.js": /* js */ `
-        export function evaluated() {
-          function f() {}
-          eval("f = () => console.log('eval')")
-          f()
-        }
-      `,
-      "/lib.js": /* js */ `
-        export function id_REMOVE(x) { return x }
-        export function empty_REMOVE() {}
-        export function live() {}
-        export function setLive(fn) { live = fn }
-      `,
-    },
-    minifyRestructure: true,
-    dce: true,
-    run: {
-      stdout: "false false true undefined 1\nReferenceError TypeError undefined\n1 1 1 0\ndefault\nvar\neval\nlive",
-    },
-  });
-  for (const [kind, lib, read] of [
-    ["Const", `export const a = 3, b = 6, s = "foo", t = "bar"`, "lib."],
-    ["Enum", `export enum E { a = 3, b = 6, s = "foo", t = "bar" }`, "lib.E."],
-  ]) {
-    const cases = {
-      "[+#b, -#b, ~#b, !#b]": "[6,-6,-7,!1]",
-      "[#a + #b, #a - #b, #a * #b, #b << 1, #a | #b]": "[9,-3,18,12,7]",
-      "[#a < #b, #a == #b, #s !== #t]": "[!0,!1,!0]",
-      "[#a && x, #a || x, #a ?? x, #s == 'bar' ? x : y]": "[x,3,3,y]",
-      "[#s + #t, `${#a}${#s}`, `${x}${#s}`]": '["foobar","3foo",`${x}foo`]',
-      "{ [#a]: x[#s], [#s]: x?.[#t] }": "{3:x.foo,foo:x?.bar}",
-    };
-    itBundled(`dce/CrossModuleConstantFolding${kind}Operators`, {
-      files: {
-        "/entry.ts": [`import * as lib from "./lib"`, ...Object.keys(cases).map(it => `f(${it})`), "if (!#a) g()"]
-          .join("\n")
-          .replaceAll("#", read),
-        "/lib.ts": lib,
-      },
-      minifyRestructure: true,
-      minifyWhitespace: true,
-      onAfterBundle: api =>
-        api.expectFile("/out.js").toBe(
-          Object.values(cases)
-            .map(it => `f(${it});`)
-            .join("") + "\n",
-        ),
-    });
-  }
-  itBundled("dce/CrossModuleInliningKeepsAUsedFileWithSideEffectsFalse", {
-    files: {
-      "/entry.js": /* js */ `
-        import { init } from "pkg/empty.js"
-        import define from "pkg/identity.js"
-        import { loaded } from "pkg/const.js"
-        import { one_REMOVE, id_REMOVE } from "pkg/pure.js"
-        init()
-        console.log(define(loaded), id_REMOVE(one_REMOVE))
-      `,
-      "/node_modules/pkg/package.json": `{ "sideEffects": ["./polyfill.js"] }`,
-      "/node_modules/pkg/empty.js": `console.log("empty"); export function init() {}`,
-      "/node_modules/pkg/identity.js": `import "./polyfill.js"; export default function (x) { return x }`,
-      "/node_modules/pkg/polyfill.js": `console.log("polyfill")`,
-      "/node_modules/pkg/const.js": `export const loaded = true; console.log("const")`,
-      "/node_modules/pkg/pure.js": `export const one_REMOVE = 1; export function id_REMOVE(x) { return x }`,
-    },
-    minifyRestructure: true,
-    dce: true,
-    run: { stdout: "empty\npolyfill\nconst\ntrue 1" },
-  });
-  for (const [name, entry, splitting] of [
-    ["Import", `import "./app.js"`, false],
-    ["Require", `require("./app.js")`, false],
-    ["Splitting", `await import("./app.js")`, true],
-  ] as const) {
-    itBundled(`dce/CrossModuleInliningKeepsTheFilesOnTheWay${name}`, {
-      files: {
-        "/entry.js": entry,
-        "/app.js": /* js */ `
-          import { id_REMOVE } from "pkg/barrel.js"
-          import { one_REMOVE } from "pkg/star.js"
-          import * as ns from "pkg/imports.js"
-          ns.empty_REMOVE()
-          console.log(id_REMOVE(one_REMOVE))
-        `,
-        "/node_modules/pkg/package.json": `{ "sideEffects": ["./setup*.js"] }`,
-        "/node_modules/pkg/barrel.js": `import "./setup1.js"; export { id_REMOVE } from "./id.js"`,
-        "/node_modules/pkg/id.js": `export function id_REMOVE(x) { return x }`,
-        "/node_modules/pkg/star.js": `export * from "./setup2.js"`,
-        "/node_modules/pkg/imports.js": `import { x } from "./setup3.js"; export function empty_REMOVE() {}`,
-        "/node_modules/pkg/setup1.js": `console.log("setup1")`,
-        "/node_modules/pkg/setup2.js": `export const one_REMOVE = 1; console.log("setup2")`,
-        "/node_modules/pkg/setup3.js": `export let x; console.log("setup3")`,
-      },
-      minifyRestructure: true,
-      splitting,
-      outdir: "/out",
-      dce: !splitting,
-      run: { file: "/out/entry.js", stdout: "setup1\nsetup2\nsetup3\n1" },
-    });
-  }
-  itMinified("dce/CrossModuleInliningLoadsTheSharedChunk", {
-    files: {
-      "/a.js": `import { init } from "pkg"; init()`,
-      "/b.js": `import { init } from "pkg"; init()`,
-      "/node_modules/pkg/package.json": `{ "sideEffects": false }`,
-      "/node_modules/pkg/index.js": `console.log("pkg"); export function init() {}`,
-    },
-    entryPoints: ["/a.js", "/b.js"],
-    splitting: true,
-    run: { file: "/out/a.js", stdout: "pkg" },
-  });
-  itBundled("dce/CrossModuleInliningWithSplitting", {
-    files: {
-      "/a.js": /* js */ `
-        import { one, long, id } from "./barrel.js"
-        const ns = await import("./b.js"), { one: loaded } = await import("./lib.js")
-        console.log(JSON.stringify([{ one }, one.toFixed(1), long, [one].map(id), ns, loaded]))
-      `,
-      "/b.js": `import { one, id } from "./lib.js"; export { one }; export default id(one) + one`,
-      "/barrel.js": `export * from "./lib.js"`,
-      "/lib.js": `export const one = 1, long = "long"; export function id(x) { return x }`,
-    },
-    entryPoints: ["/a.js", "/b.js"],
-    splitting: true,
-    minifyRestructure: true,
-    onAfterBundle: api => api.expectFile("/out/b.js").toContain("= 2;"),
-    run: { file: "/out/a.js", stdout: `[{"one":1},"1.0","long",[1],{"default":2,"one":1},1]` },
-  });
-  itMinified("dce/CrossModuleInliningKeepsHashConstructorComputed", {
-    files: {
-      "/entry.js": /* js */ `
-        import { HASH } from "./lib"
-        console.log(...Object.keys(new class { [HASH + "constructor"] }))
-      `,
-      "/lib.js": `export const HASH = "#"`,
-    },
-    run: { stdout: "#constructor" },
-  });
-  itMinified("dce/CrossModuleInliningDoesNotNameAFunction", {
-    files: {
-      "/entry.js": /* js */ `
-        import { ON, identity } from "./lib"
-        const all = { a: identity(class {}), b: ON ? () => {} : null, c: ON && function () {} }
-        console.log(JSON.stringify(Object.values(all).map(it => it.name)))
-      `,
-      "/lib.js": `export const ON = true; export function identity(a) { return a }`,
-    },
-    run: { stdout: `["","",""]` },
-  });
-  itMinified("dce/CrossModuleInliningKeepsWhatDirectEvalReads", {
-    files: {
-      "/entry.js": /* js */ `
-        import { ONE, identity } from "./lib"
-        console.log(identity(ONE), eval("identity(ONE)"))
-      `,
-      "/lib.js": `export const ONE = 1; export function identity(a) { return a }`,
-    },
-    run: { stdout: "1 1" },
-  });
   itBundled("dce/InlineFunctionCallForInitDecl", {
+    todo: true, // calls of empty and identity functions are not inlined
     files: {
       "/entry.js": /* js */ `
         function empty_REMOVE() {}
@@ -3332,7 +3105,7 @@ describe("bundler", () => {
         for (var z = id_REMOVE(123); false; ) ;
       `,
     },
-    minifyRestructure: true,
+    minifySyntax: true,
     dce: true,
   });
   // The harness takes one entry point with `bundling: false`.
@@ -3493,6 +3266,7 @@ describe("bundler", () => {
     keepMarkerCounts: { "/top-level.js": 5, "/namespace-export.ts": 1, "/disabled-tdz.js": 2 },
   });
   itBundled("dce/ConstValueInliningBundle", {
+    todo: true, // constants are not inlined across files
     files: {
       "/exported-entry.js": /* js */ `
         const x_REMOVE = 1
@@ -3609,7 +3383,7 @@ describe("bundler", () => {
       "/non-circular-export-entry.js",
     ],
     format: "esm",
-    minifyRestructure: true,
+    minifySyntax: true,
     dce: true,
     dceKeepMarkerCount: {
       "/out/re-exported-entry.js": 2,
@@ -3635,7 +3409,7 @@ describe("bundler", () => {
       "/const-assign.js": [`Cannot assign to "x" because it is a constant`],
     },
   });
-  itMinified("dce/ConstValueInliningInFirstCase", {
+  itBundled("dce/ConstValueInliningInFirstCase", {
     files: {
       "/entry.js": /* js */ `
         import { upper } from "./macro.js" with { type: "macro" }
@@ -3653,10 +3427,11 @@ describe("bundler", () => {
     },
     outfile: "/out/entry.js",
     backend: "cli",
+    minifySyntax: true,
     dce: true,
     run: ["/entry.js", "/out/entry.js"].map(file => ({ file, partialStdout: "A b 1\n1" })),
   });
-  itMinified("dce/ConstValueInliningRespectsScoping", {
+  itBundled("dce/ConstValueInliningRespectsScoping", {
     files: {
       "/entry.cjs": /* js */ `
         function test(fn) {
@@ -3671,6 +3446,7 @@ describe("bundler", () => {
     },
     outfile: "/out.cjs",
     format: "cjs",
+    minifySyntax: true,
     run: ["/entry.cjs", "/out.cjs"].map(file => ({ file, stdout: "ReferenceError\n1\n2\n3" })),
   });
   itTranspiledEach("dce/ConstValueInliningDirectEval", {
@@ -3993,26 +3769,22 @@ describe("bundler", () => {
       onAfterBundle: api => api.expectFile("/out.js").toContain(`f("kept")`),
     });
   }
-  for (const bundling of [true, false]) {
-    itBundled(`dce/NoSideEffectsCommentOnReassignedFunction${bundling ? "" : "NoBundle"}`, {
-      files: {
-        "/entry.js": /* js */ `
-          /* @__NO_SIDE_EFFECTS__ */ function f() {}
-          /* @__NO_SIDE_EFFECTS__ */ function other() { console.log("REMOVE"); }
-          other();
-          replace();
-          f(1);
-          /* @__PURE__ */ f("REMOVE");
-          function replace() { [f] = [console.log]; }
-          console.log(2);
-        `,
-      },
-      bundling,
-      minifySyntax: true,
-      minifyRestructure: !bundling,
-      run: { stdout: "1\n2" },
-    });
-  }
+  itBundled("dce/NoSideEffectsCommentOnReassignedFunction", {
+    files: {
+      "/entry.js": /* js */ `
+        /* @__NO_SIDE_EFFECTS__ */ function f() {}
+        /* @__NO_SIDE_EFFECTS__ */ function other() { console.log("REMOVE"); }
+        other();
+        replace();
+        f(1);
+        /* @__PURE__ */ f("REMOVE");
+        function replace() { [f] = [console.log]; }
+        console.log(2);
+      `,
+    },
+    minifySyntax: true,
+    run: { stdout: "1\n2" },
+  });
   itBundled("dce/NoSideEffectsComment", {
     files: {
       "/entry.ts": /* ts */ `
@@ -4037,7 +3809,7 @@ describe("bundler", () => {
       );
     },
   });
-  itMinified("dce/PureCallsWithSpread", {
+  itBundled("dce/PureCallsWithSpread", {
     files: {
       // this changes to "[...args]"
       "/entry.js": /* js */ `
@@ -4045,6 +3817,7 @@ describe("bundler", () => {
         /* @__PURE__ */ new REMOVE(...args);
       `,
     },
+    minifySyntax: true,
     dce: true,
     onAfterBundle(api) {
       const code = api.readFile("/out.js");
@@ -4065,6 +3838,7 @@ describe("bundler", () => {
     run: { stdout: "a\nb\nc\nd\ne\nf" },
   });
   itBundled("dce/TopLevelFunctionInliningWithSpread", {
+    todo: true, // calls of empty and identity functions are not inlined
     files: {
       "/entry.js": /* js */ `
         function empty1_remove() {}
@@ -4114,7 +3888,7 @@ describe("bundler", () => {
     },
     dce: true,
     entryPoints: ["/entry.js", "/entry-outer.js"],
-    minifyRestructure: true,
+    minifySyntax: true,
 
     runtimeFiles: {
       "/test.js": /* js */ `

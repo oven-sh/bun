@@ -154,8 +154,6 @@ pub mod js_meta {
         pub(crate) is_imported: bool,
         /// A `require()` in a `try` block loads this file, directly or through other files.
         pub(crate) is_required_in_try: bool,
-        /// It has a call, a constant or an enum for the printer's `late_fold` to inline.
-        pub(crate) needs_late_fold: bool,
         pub(crate) wrap: WrapKind,
     }
     pub use crate::WrapKind as Wrap;
@@ -254,8 +252,6 @@ pub struct LinkerGraph<'a> {
 
     pub(crate) is_scb_bitset: BitSet,
 
-    /// This is for cross-module inlining of detected inlinable constants
-    pub(crate) const_values: bun_ast::ConstValuesMap,
     /// This is for cross-module inlining of TypeScript enum constants
     pub(crate) ts_enums: bun_ast::ast_result::TsEnumsMap,
     pub(crate) import_member_bindings: bun_ast::ast_result::ImportMemberBindings,
@@ -309,7 +305,6 @@ impl<'a> LinkerGraph<'a> {
             reachable_files: Vec::new(),
             stable_source_indices: Vec::new(),
             is_scb_bitset: BitSet::default(),
-            const_values: bun_ast::ConstValuesMap::default(),
             ts_enums: bun_ast::ast_result::TsEnumsMap::default(),
             import_member_bindings: bun_ast::ast_result::ImportMemberBindings::default(),
             additional_output_files: Vec::new(),
@@ -814,12 +809,6 @@ impl<'a> LinkerGraph<'a> {
                 symbols.push(dest);
             }
             self.symbols = symbol::Map::init_list(symbols);
-        }
-
-        for const_values in self.ast.items_const_values() {
-            for (&ref_, &value) in const_values.keys().iter().zip(const_values.values()) {
-                self.const_values.put(ref_, value);
-            }
         }
 
         {

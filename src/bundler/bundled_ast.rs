@@ -78,7 +78,6 @@ pub struct BundledAst<'arena> {
     /// on the server.
     pub(crate) target: bun_ast::Target,
 
-    pub(crate) const_values: bun_ast::ast_result::ConstValuesMap,
     pub(crate) ts_enums: bun_ast::ast_result::TsEnumsMap,
 
     pub(crate) flags: Flags,
@@ -115,7 +114,6 @@ bun_collections::multi_array_columns! {
         commonjs_named_exports: CommonJSNamedExports,
         redirect_import_record_index: u32,
         target: bun_ast::Target,
-        const_values: bun_ast::ast_result::ConstValuesMap,
         ts_enums: bun_ast::ast_result::TsEnumsMap,
         flags: Flags,
     }
@@ -175,7 +173,6 @@ impl<'arena> BundledAst<'arena> {
             commonjs_named_exports: CommonJSNamedExports::default(),
             redirect_import_record_index: u32::MAX,
             target: bun_ast::Target::Browser,
-            const_values: bun_ast::ast_result::ConstValuesMap::default(),
             ts_enums: bun_ast::ast_result::TsEnumsMap::default(),
             flags: Flags::empty(),
         }
@@ -250,7 +247,6 @@ impl<'arena> BundledAst<'arena> {
 
             target: ast.target,
 
-            const_values: ast.const_values,
             ts_enums: ast.ts_enums,
 
             flags,

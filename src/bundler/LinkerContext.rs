@@ -886,8 +886,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     pub(crate) fn generate_js_renamer(&self, chunk: &Chunk, output: &mut ChunkOutput<'_, 'a>) {
         let _worker = crate::thread_pool::Worker::get(self.bundle);
         if let crate::chunk::Content::Javascript(_) = chunk.content {
-            output.renamer =
-                rename_symbols_in_chunk(self, chunk, output).expect("TODO: handle error");
+            output.renamer = rename_symbols_in_chunk(self, chunk, output);
         }
     }
 

@@ -1,2 +1,0 @@
-[bun_runtime]
-"error_never_returned:src/runtime/webcore/s3/client.rs" = 2

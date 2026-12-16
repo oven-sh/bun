@@ -8,9 +8,7 @@ pub(crate) fn post_process_html_chunk<'r, 'a: 'r>(
     chunks: &[Chunk],
     chunk: &Chunk<'a>,
     output: &mut ChunkOutput<'r, '_>,
-) -> Result<(), crate::Error> {
-    // The body has no fallible sites; the Result signature matches the other
-    // `post_process_*_chunk` callees dispatched from `generate_chunk`.
+) {
     // This is where we split output into pieces
     // E0509: StringJoiner has Drop, so FRU `..Default::default()` is illegal — assign field instead.
     let mut j = StringJoiner::default();
@@ -28,6 +26,4 @@ pub(crate) fn post_process_html_chunk<'r, 'a: 'r>(
     output.intermediate_output = c.break_output_into_pieces(j, chunks.len() as u32);
 
     output.isolated_hash = c.generate_isolated_hash(chunk, output);
-
-    Ok(())
 }

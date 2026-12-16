@@ -57,8 +57,7 @@ pub(crate) fn is_entry_pattern(
 pub(crate) fn glob_matches(pattern: &[u8], working_directory: &[u8]) -> Option<Vec<Vec<u8>>> {
     // `only_files` would leave out the links that are not followed.
     let options = walk::Options::default();
-    let mut walker =
-        BunGlobWalker::init_with_cwd(pattern, working_directory, options, None).ok()?;
+    let mut walker = BunGlobWalker::init_with_cwd(pattern, working_directory, options, None);
     walker.follow_matched_symlinks();
     let mut iterator = walk::Iterator::new(&mut walker);
     if !matches!(iterator.init(), Ok(Ok(()))) {

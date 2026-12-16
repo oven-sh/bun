@@ -1,2 +1,0 @@
-[bun_lint_react_compiler]
-"error_never_returned:src/lint/react_compiler/convert.rs" = 1

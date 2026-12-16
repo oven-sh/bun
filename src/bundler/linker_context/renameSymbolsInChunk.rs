@@ -23,7 +23,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
     c: &LinkerContext<'_, 'a>,
     chunk: &Chunk,
     output: &mut ChunkOutput,
-) -> Result<ChunkRenamer<'a>, crate::Error> {
+) -> ChunkRenamer<'a> {
     let _trace = bun_core::perf::trace("Bundler.renameSymbolsInChunk");
 
     let Content::Javascript(js) = &chunk.content else {
@@ -204,7 +204,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
             );
         }
         top_level_symbols_all.extend_from_slice(&top_level_symbols);
-        minify_renamer.allocate_top_level_symbol_slots(symbols, &top_level_symbols_all)?;
+        minify_renamer.allocate_top_level_symbol_slots(symbols, &top_level_symbols_all);
         if c.options.keep_names && c.options.output_format != Format::InternalBakeDev {
             let mut files = (files_in_order.iter())
                 .filter(|&&index| index != bun_ast::Index::RUNTIME.get())
@@ -219,7 +219,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
         if !c.graph.code_splitting {
             minify_renamer.finish();
         }
-        return Ok(ChunkRenamer::Minify(minify_renamer));
+        return ChunkRenamer::Minify(minify_renamer);
     }
 
     let mut r = NumberRenamer::init(symbols, &reserved_names, files_in_order, c.renamer_rows);
@@ -372,7 +372,7 @@ pub(crate) fn rename_symbols_in_chunk<'a>(
     }
 
     output.nested_scopes_to_rename = nested_scopes;
-    Ok(ChunkRenamer::Number(r))
+    ChunkRenamer::Number(r)
 }
 
 bun_core::declare_scope!(ChunkRenamer, hidden);

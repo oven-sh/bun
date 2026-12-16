@@ -2788,6 +2788,45 @@ describe("bundler", () => {
     run: { stdout: "Named fourth fifth false" },
   });
 
+  describe("exports that are declared after a top-level throw stay", () => {
+    const sources = {
+      "if and else": "if (globalThis.missing) throw 'no'; else throw 'thrown'; let x; export { x }",
+      "let": "throw 'thrown'; let x = 1; export { x }",
+      "destructuring": "throw 'thrown'; export const { x } = { x: 1 }",
+      "class": "throw 'thrown'; class x {} export { x }",
+      "after using": "using f = null; globalThis.missing?.(); throw 'thrown'; class x {} export { x }",
+    };
+    const modes = [{ syntax: true }, { syntax: true, restructure: true }];
+
+    test.each(
+      Object.entries(sources).flatMap(([name, source]) => modes.map(minify => [name, minify, source] as const)),
+    )("%s, %j", async (_, minify, source) => {
+      using dir = tempDir("export-after-throw", {
+        "entry.js": source,
+        "import-bundled.mjs": "import { x } from './bundled.mjs'; x;",
+        "import-transpiled.mjs": "import { x } from './transpiled.mjs'; x;",
+      });
+      const { outputs } = await Bun.build({ entrypoints: [`${dir}/entry.js`], minify });
+      await Bun.write(`${dir}/bundled.mjs`, outputs[0]);
+      const transpiler = new Bun.Transpiler({ target: "browser", minify } as any);
+      await Bun.write(`${dir}/transpiled.mjs`, transpiler.transformSync(source));
+
+      // A missing export is a SyntaxError before any of the file runs
+      const errorOf = (file: string) => import(`${dir}/${file}`).then(() => "nothing", String);
+      expect([await errorOf("import-bundled.mjs"), await errorOf("import-transpiled.mjs")]).toEqual([
+        "thrown",
+        "thrown",
+      ]);
+    });
+  });
+
+  test("declarations after a throw in a function are removed", () => {
+    const transpiler = new Bun.Transpiler({ minify: { syntax: true, whitespace: true } } as any);
+    expect(transpiler.transformSync("export function f() { throw 0; let a = 1; class b {} }")).toBe(
+      "export function f(){throw 0}",
+    );
+  });
+
   // Some libraries read `fn.toString()`.
   describe.concurrent("functions are only restructured on request", () => {
     const functions = [

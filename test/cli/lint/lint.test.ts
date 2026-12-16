@@ -4806,6 +4806,10 @@ maybe(() => { return f; });
             ["const y1 = (g<string>) as unknown as G + a", "const y1 = (g<string>) + a"],
             ["const y2 = a + g<string> as string - c", "const y2 = (a + g<string>) - c"],
             ["const y3 = g<string> as G * c", "const y3 = g<string> * c"],
+            ["const y4 = g<string> as G==g", "const y4 = (g<string>)==g"],
+            ["const y5 = a as (string)\nb + c as number * 2", "const y5 = a\n;(b + c) * 2"],
+            // One of the two fixes adds the `;`.
+            ["const y6 = a as string\n[a].length + c as number * 2", "const y6 = a;\n([a].length + c) * 2"],
           ];
           const file = (at: 0 | 1) =>
             [
@@ -4827,26 +4831,52 @@ maybe(() => { return f; });
 
       test.each([
         {
-          rule: `"typescript/non-nullable-type-assertion-style" = "error"`,
-          flag: "--fix",
+          rule: "typescript/non-nullable-type-assertion-style",
+          flag: "--fix-suggestions",
           before: "const x = n as string",
           after: "const x = n!;",
         },
         {
-          rule: `"typescript/consistent-type-assertions" = ["error", { assertionStyle = "as", objectLiteralTypeAssertions = "never" }]`,
+          rule: "typescript/non-nullable-type-assertion-style",
+          flag: "--fix-suggestions",
+          before: 'const x = n as string==="";',
+          after: 'const x = n! ==="";',
+        },
+        {
+          rule: "jest/prefer-jest-mocked",
+          flag: "--fix",
+          before: "const x = f as jest.Mock",
+          after: "const x = jest.mocked(f);",
+        },
+        {
+          rule: "typescript/consistent-type-assertions",
+          options: { assertionStyle: "as", objectLiteralTypeAssertions: "never" },
           flag: "--fix-suggestions",
           before: "const x = { p: 1 } as { p: number }",
           after: "const x: { p: number } = { p: 1 };",
         },
-      ])("`$after` in place of `$before` keeps the next line apart", async ({ rule, flag, before, after }) => {
-        const file = (line: string) => `declare const n: string | undefined\n${line}\n[0].toString()\nexport {}\n`;
-        const texts = {
-          "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
-          "bunfig.toml": `[lint.rules]\n${rule}\n`,
-          "a.ts": file(before),
+      ])("`$after` in place of `$before` keeps the next line apart", async ({ rule, options, flag, before, after }) => {
+        const file = (line: string) =>
+          `declare const n: string | undefined, f: () => void\n${line}\n[0].toString()\nexport {}\n`;
+        const severity = options ? ["error", options] : "error";
+        const configs = {
+          "bunfig.toml": `[lint.rules]\n"${rule}" = ${options ? `["error", { assertionStyle = "as", objectLiteralTypeAssertions = "never" }]` : '"error"'}\n`,
+          ".oxlintrc.json": JSON.stringify({
+            plugins: ["typescript", "jest"],
+            categories: { correctness: "off" },
+            rules: { [rule]: severity },
+          }),
         };
-        const result = await lint(texts, ["--type-aware", flag, "a.ts"], { reads: ["a.ts"] });
-        expect(result.files["a.ts"]).toBe(file(after));
+        for (const [name, config] of Object.entries(configs)) {
+          const texts = {
+            "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
+            [name]: config,
+            "a.ts": file(before),
+          };
+          const flags = name === "bunfig.toml" ? ["--fix", flag] : [flag];
+          const result = await lint(texts, ["--type-aware", ...flags, "a.ts"], { reads: ["a.ts"] });
+          expect({ name, text: result.files["a.ts"] }).toEqual({ name, text: file(after) });
+        }
       });
 
       // Recorded from oxlint 1.87.0 with tsgolint.

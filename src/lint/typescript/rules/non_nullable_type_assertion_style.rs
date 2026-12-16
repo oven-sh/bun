@@ -70,28 +70,26 @@ impl Rule for NonNullableTypeAssertionStyle {
             return;
         }
         cx.report(node, PREFER_NON_NULL_ASSERTION).fix(|fixer| {
-            let semicolon = semicolon_in_place_of_type(node).as_bytes();
+            let file = fixer.file();
+            let outer = expr.outer_span();
+            let end = node.span().end.max(outer.end);
+            // `a as B===c` must not become `a!===c`, which parses as `a !== =c`.
+            let after = match file.slice(Span::new(end, end.saturating_add(1))) == b"=" {
+                true => b"! ".to_vec(),
+                false => [b"!", semicolon_in_place_of_type(node).as_bytes()].concat(),
+            };
             let precedence = get_operator_precedence(ts_syntax_kind(expr), SyntaxKind::Unknown, false);
             // tsgolint 7.0 keeps the parentheses of `(a) as B` and the `<B>` of `<B>a`, because it only changes what
             // follows the operand.
-            if fixer.file().language().is_oxlint() {
-                let file = fixer.file();
-                let outer = expr.outer_span();
-                let end = node.span().end.max(outer.end);
-                // `a as B===c` must not become `a!===c`, which parses as `a !== =c`.
-                let next = end;
-                let after = match file.slice(Span::new(next, next.saturating_add(1))) == b"=" {
-                    true => b"! ".to_vec(),
-                    false => [b"!", semicolon].concat(),
-                };
+            if file.language().is_oxlint() {
                 if expr.is_parenthesized() || precedence > OperatorPrecedence::Unary {
                     return fixer.replace(Span::new(outer.end, end), after);
                 }
                 return fixer.replace(Span::new(outer.start, end), [&b"("[..], file.slice(outer), b")", &after].concat());
             }
             let text = match precedence > OperatorPrecedence::Unary {
-                true => [expr.text(), b"!", semicolon].concat(),
-                false => [&b"("[..], expr.text(), b")!", semicolon].concat(),
+                true => [expr.text(), &after].concat(),
+                false => [&b"("[..], expr.text(), b")", &after].concat(),
             };
             fixer.replace(node, text)
         });

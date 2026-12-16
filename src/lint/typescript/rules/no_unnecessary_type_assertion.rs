@@ -1043,18 +1043,25 @@ fn operand_needs_parentheses(node: Expr, mut operand: Expr) -> bool {
 
 /// `f<A> as T + b` would be `(f < A) > +b` without the assertion `node`.
 fn would_compare_type_arguments(node: Expr, operand: Expr) -> bool {
-    use BinOp::{Add, Ge, Gt, Lt, Shr, Sub, UShr};
+    use BinOp::{Add, EqEq, EqEqEq, Ge, Gt, Lt, Shr, Sub, UShr};
     let Node::Expr(parent) = node.parent() else {
         return false;
     };
-    let is_before_operator = matches!(
-        parent.kind(),
-        ExprKind::Binary { op: Add | Sub | Lt | Gt | Ge | Shr | UShr, left, .. } if left == node
-    );
-    is_before_operator
+    let ExprKind::Binary { op, left, .. } = parent.kind() else {
+        return false;
+    };
+    let file = node.file();
+    let is_before_operator = match op {
+        Add | Sub | Lt | Gt | Ge | Shr | UShr => true,
+        // `>==` is read as `>=` and `=`.
+        EqEq | EqEqEq => file.token_after(node).is_some_and(|it| it.start() == node.span().end),
+        _ => false,
+    };
+    left == node
+        && is_before_operator
         && !node.is_parenthesized()
         && operand.tag() != ExprTag::Jsx
-        && (node.file().last_token(operand)).is_some_and(|it| it.text().ends_with(b">"))
+        && file.last_token(operand).is_some_and(|it| it.text().ends_with(b">"))
 }
 
 /// [`get_precedence`], with one for `a!` and `f<T>` too.
@@ -1129,13 +1136,21 @@ fn opening_parenthesis(node: Expr) -> &'static str {
     }
 }
 
-/// True if the token before `node` ends an `a as T`, whose fix can be applied together with the one of `node`.
+/// True if the token before `node` ends an `a as T`, whose fix can be applied together with the one of `node` and doesn't
+/// add a `;` itself.
 fn follows_assertion(node: Expr) -> bool {
     let file = node.file();
     file.token_before(node).is_some_and(|before| {
-        (get_node_by_range_index(file, before.start()).ancestors())
-            .take_while(|it| it.span().end == before.end())
-            .any(|it| matches!(it, Node::Expr(e) if matches!(e.tag(), ExprTag::As | ExprTag::AsConst)))
+        let at = get_node_by_range_index(file, before.start());
+        // The type in `a as (T)` ends before the `)`.
+        std::iter::once(at)
+            .chain(at.ancestors())
+            .take_while(|it| it.span().end <= before.end())
+            .any(|it| {
+                matches!(it, Node::Expr(e) if matches!(e.tag(), ExprTag::As | ExprTag::AsConst)
+                    && e.span().end == before.end()
+                    && semicolon_in_place_of_type(e).is_empty())
+            })
     })
 }
 

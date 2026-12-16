@@ -627,6 +627,20 @@ console.log(greet("world"));`,
       return stdout;
     }
 
+    test("the sources of an inline map do not depend on the directory for chunks", async () => {
+      using dir = tempDir("compile-browser-sourcemap-sources", fixture);
+      const { outputs } = await Bun.build({
+        entrypoints: [`${dir}/index.html`],
+        outdir: `${dir}/dist`,
+        compile: true,
+        target: "browser",
+        sourcemap: "inline",
+        naming: { chunk: "assets/js/[name]-[hash].[ext]" },
+      });
+      const [, map] = (await outputs[0].text()).match(/sourceMappingURL=data:application\/json;base64,(\S+)/)!;
+      expect(JSON.parse(atob(map)).sources).toEqual(["../index.ts"]);
+    });
+
     test("CLI --sourcemap=linked writes a .map file and links it from the inline script", async () => {
       using dir = tempDir("compile-browser-sourcemap-linked", fixture);
       const outdir = `${dir}/dist`;

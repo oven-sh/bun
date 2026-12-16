@@ -942,6 +942,9 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         output: &ChunkOutput,
         results: &CompileResultsForSourceMap<'_>,
     ) -> Result<SourceMapPieces, BunError> {
+        let has_map_file = chunk.content.sourcemap(&self.options).has_external_files();
+        let is_in_html = self.options.compile_mode.is_standalone_html();
+
         // An output that is not written anywhere has `sources` relative to the working directory.
         let mut chunk_abs_dir = Path::from(&self.resolver.opts.output_dir);
         if let Some(dir) = self.destination_dir(core::slice::from_ref(chunk)) {
@@ -951,15 +954,15 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             template.placeholder.hash = Some(template.content_hash(output.isolated_hash));
             let mut rel_path = Vec::new();
             let _ = template.print(&mut rel_path, true);
-            chunk_abs_dir.push(bun_paths::dirname_or_root(&rel_path));
+            if has_map_file || !is_in_html {
+                chunk_abs_dir.push(bun_paths::dirname_or_root(&rel_path));
+            }
         }
 
         results.generate_source_map(
             &|source_index| self.data_for_source_map(source_index),
             SourceMapOptions {
-                omit_contents: self.writes_to_disk()
-                    && !self.options.compile_mode.is_standalone_html()
-                    && chunk.content.sourcemap(&self.options).has_external_files(),
+                omit_contents: self.writes_to_disk() && !is_in_html && has_map_file,
                 chunk_abs_dir: &chunk_abs_dir,
                 sources_are_urls: self.options.full_source_maps,
                 debug_id: output.debug_id(chunk),

@@ -5822,7 +5822,7 @@ pub mod serializer {
         writer: &mut W,
     ) -> bun_io::Result<()> {
         let mut chunk_start: usize = 0;
-        for (i, &b) in value.iter().enumerate() {
+        for (i, b) in bytes_that_may_be_escaped(value) {
             let hex = match b {
                 0..=b' ' | 0x7F => true,
                 b'(' | b')' | b'"' | b'\'' | b'\\' => false,
@@ -5879,8 +5879,26 @@ pub mod serializer {
 
     /// Whether `slash` is in a `</style`, which would end the `<style>` element that the output is put in.
     fn is_in_closing_style_tag(text: &[u8], slash: usize) -> bool {
-        (slash.checked_sub(1).and_then(|start| text.get(start..)))
-            .is_some_and(|tag| strings::starts_with_case_insensitive_ascii(tag, b"</style"))
+        slash >= 1
+            && text.get(slash - 1) == Some(&b'<')
+            && (text.get(slash + 1..slash + 6)).is_some_and(|it| it.eq_ignore_ascii_case(b"style"))
+    }
+
+    /// In a URL or a string, with their indices. A data URL can be large.
+    fn bytes_that_may_be_escaped(text: &[u8]) -> impl Iterator<Item = (usize, u8)> {
+        static MAY_BE_ESCAPED: [bool; 256] = {
+            let mut table = [false; 256];
+            let mut byte = 0u8;
+            while byte.is_ascii() {
+                table[byte as usize] = matches!(
+                    byte,
+                    0..=b' ' | 0x7F | b'(' | b')' | b'"' | b'\'' | b'\\' | b'/'
+                );
+                byte += 1;
+            }
+            table
+        };
+        (text.iter().copied().enumerate()).filter(|&(_, byte)| MAY_BE_ESCAPED[byte as usize])
     }
 
     pub(crate) fn hex_escape<W: WriteAll + ?Sized>(
@@ -5919,7 +5937,7 @@ pub mod serializer {
 
         pub(crate) fn write_str(&mut self, str: &[u8]) -> bun_io::Result<()> {
             let mut chunk_start: usize = 0;
-            for (i, &b) in str.iter().enumerate() {
+            for (i, b) in bytes_that_may_be_escaped(str) {
                 let escaped: Option<&[u8]> = match b {
                     b'"' => Some(b"\\\""),
                     b'\\' => Some(b"\\\\"),

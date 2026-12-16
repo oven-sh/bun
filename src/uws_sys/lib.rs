@@ -44,68 +44,31 @@ pub type SslCtx = bun_boringssl_sys::SSL_CTX;
 /// `verifyError`/`authorizationError` paths read naturally; the C struct's
 /// first member is `int error` and the layout is identical.
 #[repr(C)]
-#[derive(Clone, Copy)]
-pub struct us_bun_verify_error_t {
+#[derive(Clone, Copy, Default)]
+pub struct us_bun_verify_error_t<'a> {
     pub error_no: core::ffi::c_int,
-    pub code: *const core::ffi::c_char,
-    pub reason: *const core::ffi::c_char,
+    pub code: Option<bun_core::CStrRef<'static>>,
+    /// An `EPROTO` reason is a stack buffer of the reporter.
+    pub reason: Option<bun_core::CStrRef<'a>>,
 }
-impl us_bun_verify_error_t {
+impl<'a> us_bun_verify_error_t<'a> {
     /// `X509_V_ERR_HOSTNAME_MISMATCH`, from the in-handshake server identity check (`ERR_TLS_CERT_ALTNAME_INVALID`).
     pub const HOSTNAME_MISMATCH: core::ffi::c_int = 62;
     /// `error` of openssl.cpp's `us_ssl_peer_disconnected_error`. Not an X509 code.
     pub const PEER_DISCONNECTED: core::ffi::c_int = -46;
-}
 
-impl Default for us_bun_verify_error_t {
-    fn default() -> Self {
-        Self {
-            error_no: 0,
-            code: core::ptr::null(),
-            reason: core::ptr::null(),
-        }
-    }
-}
-impl us_bun_verify_error_t {
-    /// Borrow the BoringSSL verify-error `code` as a `CStr`, or `None` if null.
-    ///
-    /// uSockets populates `code` from BoringSSL's static error-string
-    /// table (`X509_verify_cert_error_string` and friends), so the pointee is
-    /// `'static` in practice; the borrow is conservatively tied to `&self` so
-    /// the accessor is sound even if a future caller heap-allocates the struct.
-    #[inline]
-    pub fn code(&self) -> Option<&core::ffi::CStr> {
-        if self.code.is_null() {
-            return None;
-        }
-        // SAFETY: uSockets guarantees a non-null `code` is a valid
-        // NUL-terminated C string that outlives this struct (it points into
-        // BoringSSL's static error table). Lifetime narrowed to `&self`.
-        Some(unsafe { core::ffi::CStr::from_ptr(self.code) })
-    }
-
-    /// Borrow the BoringSSL verify-error `reason` as a `CStr`, or `None` if null.
-    /// An `EPROTO` reason is a stack buffer of the reporter: copy it before the handshake callback returns.
-    #[inline]
-    pub fn reason(&self) -> Option<&core::ffi::CStr> {
-        if self.reason.is_null() {
-            return None;
-        }
-        // SAFETY: a non-null `reason` is a valid NUL-terminated C string for the duration of the report.
-        Some(unsafe { core::ffi::CStr::from_ptr(self.reason) })
-    }
-
-    /// `code` as a byte slice (no NUL), or `b""` if null. Convenience for the
+    /// `code` as a byte slice (no NUL), or `b""` if `None`. Convenience for the
     /// dominant `BunString::clone_utf8(..)` / `EncodedSlice::utf8(..)` shape.
     #[inline]
-    pub fn code_bytes(&self) -> &[u8] {
-        self.code().map_or(b"", core::ffi::CStr::to_bytes)
+    pub fn code_bytes(&self) -> &'static [u8] {
+        self.code.map_or(b"", |code| code.to_cstr().to_bytes())
     }
 
-    /// `reason` as a byte slice (no NUL), or `b""` if null.
+    /// `reason` as a byte slice (no NUL), or `b""` if `None`.
     #[inline]
-    pub fn reason_bytes(&self) -> &[u8] {
-        self.reason().map_or(b"", core::ffi::CStr::to_bytes)
+    pub fn reason_bytes(&self) -> &'a [u8] {
+        self.reason
+            .map_or(b"", |reason| reason.to_cstr().to_bytes())
     }
 }
 
@@ -176,9 +139,13 @@ pub mod ssl {
         /// 1 when the verify step of this handshake asked the owner for the server's name.
         pub safe fn us_ssl_identity_checked(ssl: &SSL) -> c_int;
         /// The X509 verdict on the peer's chain, as it stands now.
-        pub safe fn us_ssl_socket_verify_error_from_ssl(ssl: &SSL) -> us_bun_verify_error_t;
-        pub fn us_ssl_protocol_error(reason: *const c_char) -> us_bun_verify_error_t;
-        pub safe fn us_ssl_peer_disconnected_error() -> us_bun_verify_error_t;
+        pub safe fn us_ssl_socket_verify_error_from_ssl(
+            ssl: &SSL,
+        ) -> us_bun_verify_error_t<'static>;
+        pub safe fn us_ssl_protocol_error(
+            reason: bun_core::CStrRef<'_>,
+        ) -> us_bun_verify_error_t<'_>;
+        pub safe fn us_ssl_peer_disconnected_error() -> us_bun_verify_error_t<'static>;
         /// Formats why the last `SSL_*` call failed into `reason[..length]`, NUL-terminated. 0 when nothing is queued.
         pub fn us_ssl_take_error_reason(reason: *mut c_char, length: usize) -> c_int;
         /// Answers `SSL_ERROR_WANT_RENEGOTIATE` within the context's budget. 0 if refused.

@@ -1381,6 +1381,13 @@ JSC::EncodedJSValue Bun::loadESModuleSync(Zig::GlobalObject* globalObject, JSVal
     // require(esm) cycle semantics. evaluationError() still surfaces a real
     // throw from the module body.
     auto* record = entry->record();
+    // After vi.resetModules() on the main thread, the entry can be that of a later load.
+    if (auto* module = JSC::threadsEnabled() && vm.isThreadVM() ? dynamicDowncast<JSC::JSModuleRecord>(record) : nullptr) [[unlikely]] {
+        JSC::waitForEvaluationByOtherThreads(globalObject, module);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (module->status() < JSC::CyclicModuleRecord::Status::Evaluating)
+            return throwVMTypeError(globalObject, scope, makeString("Module \""_s, keyString, "\" was reset while require() was loading it"_s));
+    }
     if (auto* cyclic = dynamicDowncast<JSC::CyclicModuleRecord>(record)) {
         if (JSValue err = cyclic->evaluationError()) {
             scope.throwException(globalObject, err);

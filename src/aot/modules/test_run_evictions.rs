@@ -534,7 +534,8 @@ pub(super) fn find_reloadable_files(
 ) -> Vec<bool> {
     let files = input.files;
     let mut is_reloadable = vec![false; files.modules.len()];
-    if !input.runner_starts_entry_points {
+    // The engine releases and links instances with no regard for the loads of other threads.
+    if !input.runner_starts_entry_points || input.may_use_threads {
         return is_reloadable;
     }
     let is_program = |file: &&FileId| input.sources.kind(**file) == SourceKind::Program;

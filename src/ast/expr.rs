@@ -1792,8 +1792,7 @@ impl Data {
                     body_loc: el.body_loc,
                     close_brace_loc: el.close_brace_loc,
                     properties,
-                    has_decorators: el.has_decorators,
-                    should_lower_standard_decorators: el.should_lower_standard_decorators,
+                    decorators: el.decorators,
                     has_auto_accessor: el.has_auto_accessor,
                 });
                 Ok(Data::EClass(StoreRef::from_bump(item)))

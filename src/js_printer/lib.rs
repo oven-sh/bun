@@ -5355,7 +5355,7 @@ pub(crate) mod __gated_printer {
                 }
 
                 // Handle key syntax compression for cross-module constant inlining
-                if self.folds_late()
+                if self.options.minify_syntax
                     && item.flags.contains(js_ast::flags::Property::IsComputed)
                     && let Some(key) = item.key.and_then(|key| self.late_fold_key(key))
                 {
@@ -6166,19 +6166,12 @@ pub(crate) mod __gated_printer {
                     self.print_import_attributes(import_record);
                     self.print_semicolon_after_statement();
 
-                    if self.module_info.is_some() {
-                        // reshaped for borrowck — re-borrow module_info per item so
-                        // `name_for_symbol` (which borrows `self`) can run between uses.
-                        let (irp_id, fetch_parameters) = {
-                            let mi = self.module_info().expect("infallible: module_info enabled");
-                            let id = mi.str(import_record.path.text);
-                            let fetch_parameters = mi.fetch_parameters(import_record);
-                            mi.request_module(id, fetch_parameters);
-                            (id, fetch_parameters)
-                        };
+                    if let Some(mi) = &mut self.module_info {
+                        let irp_id = mi.str(import_record.path.text);
+                        let fetch_parameters = mi.fetch_parameters(import_record);
+                        mi.request_module(irp_id, fetch_parameters);
                         for item in slice_of(s.items).iter() {
-                            let name = self.name_for_symbol(item.name.ref_);
-                            let mi = self.module_info().expect("infallible: module_info enabled");
+                            let name = self.renamer.name_for_symbol(item.name.ref_);
                             let alias_id = mi.str(item.alias.slice());
                             let name_id = mi.str(name);
                             mi.add_export_info_indirect(
@@ -6620,21 +6613,13 @@ pub(crate) mod __gated_printer {
                     self.print_import_attributes(record);
                     self.print_semicolon_after_statement();
 
-                    if self.module_info.is_some() {
-                        // reshaped for borrowck — `module_info()` borrows `&mut self`,
-                        // so we re-borrow it between `name_for_symbol` calls instead of holding
-                        // a single long-lived `mi` across the whole block. `irp_id` is Copy.
-                        let (irp_id, fetch_parameters) = {
-                            let mi = self.module_info().expect("infallible: module_info enabled");
-                            let irp_id = mi.str(record.path.text);
-                            let fetch_parameters = mi.fetch_parameters(record);
-                            mi.request_module_with_phase(irp_id, fetch_parameters, record.phase);
-                            (irp_id, fetch_parameters)
-                        };
+                    if let Some(mi) = &mut self.module_info {
+                        let irp_id = mi.str(record.path.text);
+                        let fetch_parameters = mi.fetch_parameters(record);
+                        mi.request_module_with_phase(irp_id, fetch_parameters, record.phase);
 
                         if let Some(name) = &s.default_name {
-                            let local_name = self.name_for_symbol(name.ref_);
-                            let mi = self.module_info().expect("infallible: module_info enabled");
+                            let local_name = self.renamer.name_for_symbol(name.ref_);
                             let local_name_id = mi.str(local_name);
                             if record.phase == ImportPhase::Source {
                                 // `import source x from "mod"` binds the module source, not the default export.
@@ -6652,8 +6637,7 @@ pub(crate) mod __gated_printer {
                         }
 
                         for item in slice_of(s.items).iter() {
-                            let local_name = self.name_for_symbol(item.name.ref_);
-                            let mi = self.module_info().expect("infallible: module_info enabled");
+                            let local_name = self.renamer.name_for_symbol(item.name.ref_);
                             let local_name_id = mi.str(local_name);
                             let alias_id = mi.str(item.alias.slice());
                             mi.add_import_info_single(
@@ -6666,8 +6650,7 @@ pub(crate) mod __gated_printer {
                         }
 
                         if has_star {
-                            let local_name = self.name_for_symbol(s.namespace_ref);
-                            let mi = self.module_info().expect("infallible: module_info enabled");
+                            let local_name = self.renamer.name_for_symbol(s.namespace_ref);
                             let local_name_id = mi.str(local_name);
                             if record.phase == ImportPhase::Defer {
                                 mi.add_import_info_namespace_defer(
@@ -8013,7 +7996,7 @@ pub fn print_ast<'a>(
 
         top_level_symbols.sort_by_number(rename::StableSymbolCount::order);
 
-        minify_renamer.allocate_top_level_symbol_slots(&symbols, &top_level_symbols)?;
+        minify_renamer.allocate_top_level_symbol_slots(&symbols, &top_level_symbols);
         if opts.keep_names {
             minify_renamer.keep_names(&symbols, &mut core::iter::once(module_scope));
         }

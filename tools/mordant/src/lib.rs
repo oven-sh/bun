@@ -13,6 +13,7 @@ extern crate rustc_lint;
 extern crate rustc_metadata;
 extern crate rustc_middle;
 extern crate rustc_mir_dataflow;
+extern crate rustc_parse;
 extern crate rustc_session;
 extern crate rustc_span;
 extern crate rustc_structures;
@@ -66,7 +67,6 @@ mod stale_panic_message;
 mod stale_safety_comment;
 mod stringified_error;
 mod stringly_error;
-mod stringly_state;
 mod tuple_wants_struct;
 mod unchecked_construction;
 mod unchecked_input_len;
@@ -228,6 +228,8 @@ pub fn register_lints(sess: &rustc_session::Session, s: &mut rustc_lint::LintSto
     }
 }
 
+use unused_pub::records;
+
 /// The variable that selects baseline write mode.
 pub use baseline_file::WRITE_ENV as BASELINE_WRITE_ENV;
 
@@ -241,7 +243,7 @@ pub fn baseline_path() -> Option<std::path::PathBuf> {
     let (_, path) = baseline::locate(&name)?;
     // A file that is not there would make cargo rebuild the crate on every
     // run. Its first write sets the variable, which reruns the lints anyway.
-    path.is_file().then_some(path)
+    path.exists().then_some(path)
 }
 
 /// Every lint this pack registers, whatever the configuration: a disabled
@@ -313,10 +315,9 @@ fn register(
         sentinel_integer::SentinelInteger, stale_across_reentry::StaleAcrossReentry,
         stale_panic_message::StalePanicMessage, stale_safety_comment::StaleSafetyComment,
         stringified_error::StringifiedError, stringly_error::StringlyError,
-        stringly_state::StringlyState, tuple_wants_struct::TupleWantsStruct,
-        unchecked_construction::UncheckedConstruction, unchecked_input_len::UncheckedInputLen,
-        unit_mismatch::UnitMismatch, unread_error_variant::UnreadErrorVariant,
-        wildcard_over_own_enum::WildcardOverOwnEnum,
+        tuple_wants_struct::TupleWantsStruct, unchecked_construction::UncheckedConstruction,
+        unchecked_input_len::UncheckedInputLen, unit_mismatch::UnitMismatch,
+        unread_error_variant::UnreadErrorVariant, wildcard_over_own_enum::WildcardOverOwnEnum,
     };
     let disabled: &'static [String] = resolve_disabled(&config.disabled).leak();
     let mut r = Registrar {
@@ -361,7 +362,6 @@ fn register(
         true,
         bound_checked_only_in_debug::BoundCheckedOnlyInDebug::default,
     );
-    r.add(true, StringlyState::default);
     r.add(config.parallel_params_enabled, move || {
         ParallelParams::new(config)
     });

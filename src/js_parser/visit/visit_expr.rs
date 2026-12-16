@@ -884,11 +884,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if let Some(str_) = target.data.as_e_string() {
                         if !str_.is_utf16() {
                             let literal = str_.data;
-                            let num: usize = index
-                                .data
-                                .e_number()
-                                .expect("infallible: variant checked")
-                                .to_usize();
+                            let num: usize = number.to_usize();
                             debug_assert!(strings::is_all_ascii(&literal));
                             if num < literal.len() {
                                 *e = p.new_expr(
@@ -2396,7 +2392,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut e_ = expr.data.e_class().expect("infallible: variant checked");
 
         let name_to_keep = p.name_to_keep.take();
-        let is_decorated = e_.should_lower_standard_decorators;
+        let is_decorated = e_.decorators == G::ClassDecorators::StandardToLower;
         if let Some(lowering) =
             p.visit_class(expr.loc, &mut e_, Ref::NONE, Form::Expression, name_to_keep)
         {

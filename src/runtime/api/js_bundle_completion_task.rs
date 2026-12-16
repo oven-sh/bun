@@ -197,7 +197,7 @@ impl JSBundleCompletionTask {
             config,
             context,
             // Copy on the JS thread because only the JS thread writes to the VM's loader.
-            env: bun_core::handle_oom(vm.env_loader().clone_loaded()),
+            env: vm.env_loader().clone_loaded(),
             cli_args: Arc::clone(vm.transpiler.get().options.cli_args()),
             log,
             result: Err(bun_bundler::Error::BuildFailed),
@@ -512,7 +512,7 @@ impl JSBundleCompletionTask {
         }
 
         // Use the target-specific base path for compile mode, not the user-configured public_path
-        let module_prefix = target_base_public_path(compile_options.compile_target.os, b"root/");
+        let module_prefix = target_base_public_path(compile_options.compile_target.os);
 
         let mut flags = StandaloneFlags::default();
         if !compile_options.autoload_dotenv {
@@ -894,7 +894,7 @@ impl JSBundleCompletionTask {
         transpiler.set_node_env(config.node_env);
         // `BundleOptions.bundler_feature_flags: Option<Box<StringSet>>` owns
         // its set, so clone rather than alias `config.features`.
-        transpiler.options.bundler_feature_flags = Some(Box::new(config.features.clone()?));
+        transpiler.options.bundler_feature_flags = Some(Box::new(config.features.clone()));
         if config.force_node_env != options::ForceNodeEnv::Unspecified {
             transpiler.options.force_node_env = config.force_node_env;
         }
@@ -940,8 +940,7 @@ impl JSBundleCompletionTask {
         // For compile mode, set the public_path to the target-specific base path
         // This ensures embedded resources like yoga.wasm are correctly found
         if let Some(compile_opts) = &config.compile {
-            let base_public_path =
-                target_base_public_path(compile_opts.compile_target.os, b"root/");
+            let base_public_path = target_base_public_path(compile_opts.compile_target.os);
             transpiler.options.public_path = Box::from(base_public_path);
         } else {
             transpiler.options.public_path = Box::from(config.public_path.list.as_slice());
@@ -1011,7 +1010,7 @@ impl JSBundleCompletionTask {
                 TypedFiles::Written { drops_source_maps }
             };
             *declarations = Some(DeclarationOutputs {
-                loaders: bun_core::UnwrapOrOom::unwrap_or_oom(transpiler.options.loaders.clone()),
+                loaders: transpiler.options.loaders.clone(),
                 typed_files,
             });
         }

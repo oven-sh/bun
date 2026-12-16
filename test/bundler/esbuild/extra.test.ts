@@ -487,6 +487,21 @@ describe("bundler", () => {
       run: { stdout: "1 3" },
     });
   }
+  for (const name of ["fromExternal", "local"]) {
+    itBundled(`extra/ExportStarFromExternalKeepsImportOrder/${name}`, {
+      files: {
+        "in.js": `import { ${name} } from './re-export'; console.log(${name})`,
+        "re-export.js": `import 'first'; export * from 'second'; import 'third'; export let local = 4`,
+      },
+      runtimeFiles: {
+        "/node_modules/first/index.js": `console.log(1); export {}`,
+        "/node_modules/second/index.js": `console.log(2); export let fromExternal = 4`,
+        "/node_modules/third/index.js": `console.log(3); export {}`,
+      },
+      external: ["first", "second", "third"],
+      run: { stdout: "1\n2\n3\n4" },
+    });
+  }
   itBundled("extra/ExportStarFromBun", {
     files: {
       "in.js": `import { version } from './re-export'; console.log(version === Bun.version)`,
@@ -767,6 +782,7 @@ describe("bundler", () => {
   // Check for file names of wrapped modules in non-minified stack traces (for profiling)
   // Context: https://github.com/evanw/esbuild/pull/1236
   itBundled("extra/UnminifiedNamedModuleFunctions1", {
+    todo: true, // The stack has no file name: see extra/WrappersTakeBareFunctions
     files: {
       "entry.js": `
         try {
@@ -821,6 +837,19 @@ describe("bundler", () => {
       run: { stdout },
     });
   }
+  // esbuild passes `{ "a.js"() {} }`. About 1,500 such objects make V8 stop sharing the shapes of other literals.
+  itBundled("extra/WrappersTakeBareFunctions", {
+    files: {
+      "entry.js": `console.log(require('./a'), require('./b').b)`,
+      "a.js": `module.exports = 1`,
+      "b.js": `export let b = typeof arguments`,
+    },
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain("__commonJS(function(");
+      api.expectFile("/out.js").toContain("__esm(() =>");
+    },
+    run: { stdout: "1 undefined" },
+  });
   itBundled("extra/MinifyWhitespaceLeavesNoPaths", {
     minifyWhitespace: true,
     files: {
@@ -834,6 +863,7 @@ describe("bundler", () => {
     run: { stdout: "1 2" },
   });
   itBundled("extra/UnminifiedNamedModuleFunctions3", {
+    todo: true, // The stack has no file name: see extra/WrappersTakeBareFunctions
     files: {
       "entry.js": `
         try {

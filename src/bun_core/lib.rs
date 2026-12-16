@@ -31,7 +31,7 @@ pub mod thread_id;
 pub mod tty;
 pub mod unfinished_file;
 pub mod util;
-pub use atomic_cell::{Atom, AtomicCell, ThreadCell};
+pub use atomic_cell::{Atom, AtomicCell, AtomicTriState, ThreadCell, TriState};
 pub use c_str_list::{CStrList, CStrRef, CStringList};
 
 /// Shared state-machine tag for the streaming (de)compressors in

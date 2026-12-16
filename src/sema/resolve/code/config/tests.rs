@@ -250,16 +250,16 @@ fn extends_merges_settings_by_option() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn last_file_before_missing_base_decides_experimental_decorators() {
+fn nearest_file_decides_experimental_decorators() {
     let cases: [(&[Option<bool>], bool); 9] = [
         (&[Some(true)], true),
         (&[None], false),
-        (&[Some(true), None], false),
-        (&[Some(true), Some(false)], false),
+        (&[Some(true), None], true),
+        (&[Some(true), Some(false)], true),
         (&[None, Some(true)], true),
-        (&[Some(false), Some(true)], true),
-        (&[Some(true), Some(true), None], false),
-        (&[None, Some(true), Some(false)], false),
+        (&[Some(false), Some(true)], false),
+        (&[Some(true), Some(true), None], true),
+        (&[None, Some(true), Some(false)], true),
         (&[None, None, Some(true)], true),
     ];
     for (written, expected) in cases {
@@ -271,13 +271,13 @@ fn last_file_before_missing_base_decides_experimental_decorators() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn any_extended_file_sets_decorator_metadata() {
+fn nearest_file_decides_decorator_metadata() {
     let cases: [(&[Option<bool>], bool); 8] = [
         (&[Some(true)], true),
         (&[None], false),
         (&[Some(true), None], true),
         (&[Some(true), Some(false)], true),
-        (&[Some(false), Some(true)], true),
+        (&[Some(false), Some(true)], false),
         (&[None, Some(true), None], true),
         (&[None, None, Some(true)], true),
         (&[Some(false), None, Some(false)], false),

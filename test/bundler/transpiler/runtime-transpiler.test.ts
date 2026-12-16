@@ -25,15 +25,6 @@ test("a function keeps the name of the place it is written in", () => {
   expect(values.map(get => get().name)).toEqual(["property", "property", ""]);
 });
 
-// Some libraries read `fn.toString()`.
-test("a function that is used once is printed where it is used", () => {
-  function outer(a: number) {
-    const inner = () => a;
-    return [inner].length;
-  }
-  expect(String(outer)).toContain("return [() => a].length");
-});
-
 test("a declaration in a switch case is there for the next case", () => {
   function fallThrough(key: number, seen: unknown[]) {
     switch (key) {

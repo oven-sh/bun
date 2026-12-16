@@ -1335,7 +1335,7 @@ await Bun.build({
 
 A local function or class keeps its identifier where that takes little space. Bun sets each other name with `Object.defineProperty` or `Reflect.defineProperty`, which runs each time the function or class is created. Minified output typically grows by 3% to 13%. The text of a function never refers to a naming helper outside of it, so you can still send `fn.toString()` to a worker or a page.
 
-Bun sets no names in a file where `with` or a direct `eval` could give `Object` or `Reflect` another meaning. Without `--minify-restructure`, it sets none inside a destructuring pattern in a function, so a default value there loses a name that is one character long or clashes with another. A function in a variable whose only use starts a `return` can lose its name too, and so can a class without methods at the start of a method. In a bundle with `fastify-plugin`, which parses stack traces, it does not restore the name `plugin`.
+Bun sets no names in a file where `with` or a direct `eval` could give `Object` or `Reflect` another meaning. Without `--minify-restructure`, it sets none inside a destructuring pattern in a function, so a default value there loses a name that is one character long or clashes with another. A class without methods at the start of a method can lose its name too. In a bundle with `fastify-plugin`, which parses stack traces, it does not restore the name `plugin`.
 
 ## Combined Example
 

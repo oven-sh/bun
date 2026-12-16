@@ -289,7 +289,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         let status = self.substitute_single_use_symbol_in_expr(value, sub);
         if status == SUCCESS {
             let is_replaced = self.is_use_of(&before, sub.ref_);
-            Self::keep_unnamed(if is_replaced { sub.replacement } else { before }, value);
+            self.keep_unnamed(if is_replaced { sub.replacement } else { before }, value);
         }
         status
     }
@@ -643,7 +643,7 @@ fn merged_call_arg(stmt: Stmt, expr: Expr) -> Option<Expr> {
     (call.args.first().copied()).filter(|arg| before_target.contains(&arg.loc.start))
 }
 
-pub(super) fn first_operand(expr: &Expr) -> Option<Expr> {
+fn first_operand(expr: &Expr) -> Option<Expr> {
     match expr.data {
         ExprData::EIf(e) => Some(e.test),
         ExprData::EBinary(e) => Some(e.left),

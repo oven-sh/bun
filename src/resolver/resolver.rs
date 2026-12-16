@@ -5532,16 +5532,15 @@ impl<'a> Resolver<'a> {
                 }
             }
 
-            let has_unread_base = current.has_extends;
             let mut merged_config = current;
             // starting from the base config (end of the list)
             // successively apply the inheritable attributes to the next config
             while let Some(mut parent_config) = parent_configs.pop() {
                 let mc = &mut *merged_config;
-                mc.emit_decorator_metadata =
-                    mc.emit_decorator_metadata || parent_config.emit_decorator_metadata;
-                // An unread base may have "emitDecoratorMetadata", and without that, experimental decorators silently skip injection.
-                if !has_unread_base && let Some(v) = parent_config.experimental_decorators {
+                if let Some(v) = parent_config.emit_decorator_metadata {
+                    mc.emit_decorator_metadata = Some(v);
+                }
+                if let Some(v) = parent_config.experimental_decorators {
                     mc.experimental_decorators = Some(v);
                 }
                 if let Some(v) = parent_config.use_define_for_class_fields {

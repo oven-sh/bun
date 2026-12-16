@@ -1097,6 +1097,7 @@ impl Default for FnOrArrowDataParse {
 /// arrow expressions.
 #[derive(Clone, Copy, Default)]
 pub struct FnOrArrowDataVisit {
+    pub(crate) is_generator_or_async_fn: bool,
     pub(crate) is_inside_loop: bool,
     pub(crate) is_in_loop_head: bool,
     /// Since the start of the last loop head.

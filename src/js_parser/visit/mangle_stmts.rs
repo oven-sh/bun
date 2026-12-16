@@ -1,7 +1,6 @@
 //! Minifies statements that have been visited.
 
 use super::ListManaged;
-use super::substitute::first_operand;
 use crate::p::P;
 use crate::parser::{StmtsKind, statement_cares_about_scope};
 use crate::scan::scan_side_effects::SideEffects;
@@ -266,10 +265,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let must_stay = match last.value {
             // Inlined, the class would lose its name.
             Some(value) if value.data.e_class().is_some_and(|it| it.has_auto_accessor) => true,
+            // Only a bundle may take away the name that a function or a class gets from its variable.
             Some(value) => {
-                self.options.features.minify_keep_names
+                (!self.options.bundle || self.options.features.minify_keep_names)
                     && value.is_anonymous_named()
-                    && !(self.may_lose_name_for_text() && starts_returned_value(stmt, id, value))
             }
             None => !self.should_mangle(),
         };
@@ -855,23 +854,6 @@ fn case_body_without_break(case: &Case) -> Option<&[Stmt]> {
         )
     });
     can_be_inlined.then_some(stmts)
-}
-
-/// Whether inlining `function` for `ref_` can leave a "(" in the first word of a return. See `may_lose_name_for_text`.
-fn starts_returned_value(stmt: Stmt, ref_: bun_ast::Ref, function: Expr) -> bool {
-    let StmtData::SReturn(s) = stmt.data else {
-        return false;
-    };
-    let first_part = |expr: &Expr| match expr.data {
-        ExprData::EArray(array) => array.items.first().copied(),
-        _ => first_operand(expr),
-    };
-    core::iter::successors(s.value, first_part)
-        .skip(usize::from(!matches!(
-            function.data,
-            ExprData::EFunction(_)
-        )))
-        .any(|it| it.data.e_identifier().is_some_and(|id| id.ref_.eql(ref_)))
 }
 
 /// Putting an operand in front of "a && b && c" copies all of it.

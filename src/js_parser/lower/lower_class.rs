@@ -1699,6 +1699,12 @@ fn number(value: usize, loc: Loc) -> Expr {
     Expr::init(E::Number::new(value as f64), loc)
 }
 
+/// `{ name: value }.name`
+pub(crate) fn with_name(arena: &Arena, name: &[u8], value: Expr) -> Expr {
+    let key = string(arena, name, value.loc);
+    member(object(&[(key, value)], value.loc), key)
+}
+
 fn string(arena: &Arena, text: &[u8], loc: Loc) -> Expr {
     Expr::init(E::EString::init_re_encode_utf8(text, arena), loc)
 }

@@ -263,6 +263,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
 
     pub(crate) hoisted_ref_for_sloppy_mode_block_fn: RefRefMap,
 
+    /// `export =` or `import x = require()`. TypeScript compiles such a file to CommonJS in strict mode.
+    pub(crate) has_typescript_commonjs_syntax: bool,
+
     // Used for forcing CommonJS
     pub(crate) has_with_scope: bool,
 
@@ -436,6 +439,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// Functions the compiler outlined from a function that isn't at the top level. `visit_stmts` puts them after the
     /// statement it is visiting.
     pub(crate) react_compiler_outlined_from_nested: Vec<Stmt>,
+    pub(crate) block_functions_of_repl: Vec<LocRef>,
+    pub(crate) functions_kept_in_switch: Vec<LocRef>,
 
     /// only applicable when `.options.features.server_components` is
     /// configured to wrap exports. populated before visit pass starts.
@@ -498,6 +503,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) last_calls: Vec<bun_ast::Loc>,
     pub(crate) derived_constructor: Option<bun_ast::Loc>,
     pub(crate) has_await_binding: bool,
+    pub(crate) unused_expression_names: HashMap<usize, js_ast::LocRef>,
     pub(crate) loop_body: js_ast::StmtData,
     /// See `can_skip_evaluating`.
     classes_may_throw: bool,
@@ -2908,9 +2914,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             Some((js_ast::scope::Kind::FunctionArgs, Some(member))) => {
                 self.symbols[member].kind != Kind::Hoisted
             }
-            Some(_) => true,
-            // The REPL runs each input in a function, where the `var` would hide an earlier input's.
-            None => !self.options.repl_mode,
+            _ => true,
         }
     }
 
@@ -2978,6 +2982,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if self.symbols[symbol_idx].kind == js_ast::symbol::Kind::HoistedFunction {
                         // Block-level function declarations behave like "let" in strict mode
                         if scope_strict_mode != js_ast::StrictModeKind::SloppyMode
+                            || self.has_typescript_commonjs_syntax
                             || !self.can_hoist_block_level_fn(name, outer)
                         {
                             continue;
@@ -5199,8 +5204,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// Call after visiting a value in a place that names an anonymous function. One that folding uncovered gets no name.
     #[inline]
-    pub(crate) fn keep_unnamed(written: Expr, visited: &mut Expr) {
-        if !written.is_function_or_class() && visited.is_anonymous_named() {
+    pub(crate) fn keep_unnamed(&mut self, written: Expr, visited: &mut Expr) {
+        if !written.is_function_or_class()
+            && visited.is_anonymous_named()
+            && !self.restore_unused_name(visited)
+        {
             let zero = Expr {
                 loc: visited.loc,
                 data: prefill::data::ZERO,
@@ -5214,7 +5222,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.propagate_name_of_binding(binding, value);
         self.visit_expr(value);
         if let js_ast::binding::Data::BIdentifier(_) = binding.data {
-            Self::keep_unnamed(written, value);
+            self.keep_unnamed(written, value);
         }
     }
 
@@ -5223,7 +5231,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.propagate_name_of_target(target, value);
         self.visit_expr(value);
         if let js_ast::ExprData::EIdentifier(_) = target.data {
-            Self::keep_unnamed(written, value);
+            self.keep_unnamed(written, value);
         }
     }
 
@@ -5274,6 +5282,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             js_ast::ExprData::EPrivateIdentifier(id) => Some(p.load_name_from_ref(id.ref_)),
             _ => Some(b""),
         });
+    }
+
+    fn restore_unused_name(&mut self, expr: &Expr) -> bool {
+        let address = match expr.data {
+            js_ast::ExprData::EFunction(func) => func.as_ptr().addr(),
+            js_ast::ExprData::EClass(class) => class.as_ptr().addr(),
+            _ => return false,
+        };
+        let Some(name) = self.unused_expression_names.get(&address).copied() else {
+            return false;
+        };
+        if !self.options.features.minify_identifiers {
+            match expr.data {
+                js_ast::ExprData::EFunction(mut func) => func.func.name = Some(name),
+                js_ast::ExprData::EClass(mut class) => class.class_name = Some(name),
+                _ => {}
+            }
+        }
+        true
     }
 
     pub(crate) fn value_for_this(&mut self, loc: bun_ast::Loc) -> Option<Expr> {
@@ -6056,13 +6083,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let features = &self.options.features;
         features.minify_restructure
             || (features.minify_syntax && self.options.bundle && !features.is_library)
-    }
-
-    /// Libraries read `fn.toString()`, so a fold that can start a `return` goes before the name of a function.
-    pub(crate) fn may_lose_name_for_text(&self) -> bool {
-        let features = &self.options.features;
-        !self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
-            && !(features.minify_keep_names && features.minify_restructure)
     }
 
     pub(crate) fn should_remove_dead_statements(&self) -> bool {
@@ -7343,6 +7363,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         loop {
             match value.data {
                 js_ast::ExprData::EArrow(_) | js_ast::ExprData::EFunction(_) => return true,
+                js_ast::ExprData::EBinary(binary) if binary.op == js_ast::op::Code::BinComma => {
+                    value = binary.right;
+                }
                 js_ast::ExprData::EIdentifier(js_ast::E::Identifier { ref_, .. })
                 | js_ast::ExprData::EImportIdentifier(js_ast::E::ImportIdentifier {
                     ref_, ..
@@ -8447,6 +8470,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
 
             derived_constructor: None,
             has_await_binding: false,
+            unused_expression_names: HashMap::default(),
             stmt_expr_value: null_expr_data(),
             last_expr_stmt: 0..0,
             last_calls: Vec::new(),
@@ -8513,6 +8537,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             has_classic_runtime_warned: false,
             macro_call_count: 0,
             hoisted_ref_for_sloppy_mode_block_fn: Default::default(),
+            has_typescript_commonjs_syntax: false,
             has_with_scope: false,
             has_top_level_function_merged_with_var: false,
             is_file_considered_to_have_esm_exports: false,
@@ -8555,6 +8580,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             react_compiler_result: None,
             react_compiler_may_replace_body: false,
             react_compiler_outlined_from_nested: Vec::new(),
+            block_functions_of_repl: Vec::new(),
+            functions_kept_in_switch: Vec::new(),
             server_components_wrap_ref: Ref::NONE,
             jest: Jest::default(),
             imported_mock_apis: Default::default(),

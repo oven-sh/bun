@@ -1415,6 +1415,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     p.lexer.next()?;
                     let value = p.parse_expr(Level::Lowest)?;
                     p.lexer.expect_or_insert_semicolon()?;
+                    p.has_typescript_commonjs_syntax |= !opts.is_typescript_declare;
                     return Ok(p.s(S::ExportEquals { value }, loc));
                 }
                 p.lexer.unexpected()?;
@@ -1970,6 +1971,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 opts.lexical_decl = LexicalDecl::AllowAll;
                 opts.is_typescript_declare = true;
+                let had_await_binding = p.has_await_binding;
 
                 // "@decorator declare class Foo {}"
                 // "@decorator declare abstract class Foo {}"
@@ -1988,6 +1990,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // The decorators belong to this statement, not to the statements in its body.
                     opts.ts_decorators = None;
                     let _ = p.parse_stmts_up_to(T::TCloseBrace, opts)?;
+                    p.has_await_binding = had_await_binding;
                     p.lexer.next()?;
                     // The statements inside are dropped, so discard any scopes they recorded.
                     p.discard_scopes_up_to(scope_index);
@@ -1998,6 +2001,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let after_declare_range = p.lexer.range();
                 let scope_index = p.current_scope.children.len();
                 let stmt = p.parse_stmt(opts)?;
+                p.has_await_binding = had_await_binding;
                 // Anything unexpected is a syntax error ("declare foo", "declare type \n Foo").
                 // esbuild rewinds its lexer here; we point at the range captured above instead.
                 if !matches!(

@@ -450,7 +450,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .filter(|_| !p.options.features.minify_identifiers);
                 let written = *expr;
                 p.visit_expr(expr);
-                Self::keep_unnamed(written, expr);
+                p.keep_unnamed(written, expr);
                 match expr.data {
                     js_ast::ExprData::EFunction(mut func) if func.func.name.is_none() => {
                         func.func.name = expr_name;
@@ -497,6 +497,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && match expr.data {
                         js_ast::ExprData::EArrow(_) => true,
                         js_ast::ExprData::ECall(_) => p.makes_react_component(*expr),
+                        js_ast::ExprData::EBinary(binary) => {
+                            binary.op == js_ast::op::Code::BinComma
+                                && matches!(binary.right.data, js_ast::ExprData::EArrow(_))
+                        }
                         _ => false,
                     };
                 if should_emit_temp_var {
@@ -2052,6 +2056,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if p.should_mangle() {
             p.save_original_branch(stmt.loc, written, data.test, data.body_loc);
         }
+        let first_stmt = stmts.len();
+        let functions_around = core::mem::take(&mut p.functions_kept_in_switch);
         let mut lowered_using = false;
         {
             p.push_scope_for_visit_pass(js_ast::scope::Kind::Block, data.body_loc);
@@ -2133,8 +2139,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         // TODO: duplicate case checker
 
-        if !lowered_using && !(p.should_mangle() && p.minify_switch_stmt(stmts, stmt.loc, data)) {
+        let functions = core::mem::replace(&mut p.functions_kept_in_switch, functions_around);
+        let may_replace = p.should_mangle() && functions.is_empty();
+        if !lowered_using && !(may_replace && p.minify_switch_stmt(stmts, stmt.loc, data)) {
             stmts.push(*stmt);
+        }
+        if !functions.is_empty() {
+            let inner = p.arena.alloc_slice_copy(&stmts[first_stmt..]);
+            stmts.truncate(first_stmt);
+            stmts.push(p.keep_functions_in_switch(data, inner, &functions, stmt.loc));
         }
     }
 

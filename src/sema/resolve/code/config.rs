@@ -215,12 +215,11 @@ impl JsxFields {
 #[derive(Default)]
 struct ParsedConfig {
     extends: Option<Vec<u8>>,
-    has_extends: bool,
     base_url: Option<Vec<u8>>,
     paths: Option<Paths>,
     paths_directory: Vec<u8>,
     jsx: JsxFields,
-    emits_decorator_metadata: bool,
+    emits_decorator_metadata: Option<bool>,
     experimental_decorators: Option<bool>,
     use_define_for_class_fields: Option<bool>,
     has_compiler_options: bool,
@@ -232,11 +231,9 @@ impl ParsedConfig {
         let extends = string_entry(json, b"extends")
             .filter(|text| !text.is_empty() && !is_in_node_modules(config_dir))
             .map(|text| join(config_dir, text));
-        let has_extends = get_first(json, b"extends").is_some();
         let Some(options) = get_first(json, b"compilerOptions") else {
             return ParsedConfig {
                 extends,
-                has_extends,
                 ..ParsedConfig::default()
             };
         };
@@ -249,12 +246,11 @@ impl ParsedConfig {
         let paths = get_first(options, b"paths").and_then(Json::as_object);
         ParsedConfig {
             extends,
-            has_extends,
             paths: paths.map(|entries| parse_paths(entries, config_dir, has_base_url)),
             paths_directory: base_url.clone().unwrap_or_else(|| config_dir.to_vec()),
             base_url,
             jsx: JsxFields::parse(options),
-            emits_decorator_metadata: bool_entry(options, b"emitDecoratorMetadata") == Some(true),
+            emits_decorator_metadata: bool_entry(options, b"emitDecoratorMetadata"),
             experimental_decorators: bool_entry(options, b"experimentalDecorators"),
             use_define_for_class_fields: bool_entry(options, b"useDefineForClassFields"),
             has_compiler_options: true,
@@ -263,15 +259,18 @@ impl ParsedConfig {
 
     fn inherit(&mut self, parent: ParsedConfig) {
         self.extends = parent.extends;
-        self.has_extends = parent.has_extends;
         self.base_url = self.base_url.take().or(parent.base_url);
         if self.paths.is_none() {
             self.paths = parent.paths;
             self.paths_directory = parent.paths_directory;
         }
         self.jsx.inherit(parent.jsx);
-        self.emits_decorator_metadata |= parent.emits_decorator_metadata;
-        self.experimental_decorators = parent.experimental_decorators;
+        self.emits_decorator_metadata = self
+            .emits_decorator_metadata
+            .or(parent.emits_decorator_metadata);
+        self.experimental_decorators = self
+            .experimental_decorators
+            .or(parent.experimental_decorators);
         let use_define = parent.use_define_for_class_fields;
         self.use_define_for_class_fields = self.use_define_for_class_fields.or(use_define);
     }
@@ -374,7 +373,7 @@ impl<'h> Resolver<'h> {
                 ..stated.jsx.apply_to(&JsxSettings::default())
             },
             experimental_decorators: stated.experimental_decorators == Some(true),
-            emits_decorator_metadata: stated.emits_decorator_metadata,
+            emits_decorator_metadata: stated.emits_decorator_metadata == Some(true),
             use_define_for_class_fields: stated.use_define_for_class_fields,
             bun_run_assigns_class_fields: self.bun_run_assigns_class_fields(),
         });
@@ -441,19 +440,13 @@ impl<'h> Resolver<'h> {
 
     fn load_merged(&self, path: &[u8]) -> Option<ParsedConfig> {
         let mut merged = self.read_config(path)?;
-        let mut nearest_decorators = merged.experimental_decorators;
         let mut config_count = 1;
         while let Some(parent) = merged.extends.take().and_then(|it| self.read_config(&it)) {
             if config_count == MAX_EXTENDED_CONFIGS {
                 return None;
             }
             config_count += 1;
-            nearest_decorators = nearest_decorators.or(parent.experimental_decorators);
             merged.inherit(parent);
-        }
-        // See `has_unread_base` of `bun_resolver`.
-        if !merged.has_extends {
-            merged.experimental_decorators = nearest_decorators;
         }
         Some(merged)
     }
@@ -473,7 +466,7 @@ impl<'h> Resolver<'h> {
                 ..config.jsx.apply_to(&self.code_options().jsx)
             },
             experimental_decorators: config.experimental_decorators == Some(true),
-            emits_decorator_metadata: config.emits_decorator_metadata,
+            emits_decorator_metadata: config.emits_decorator_metadata == Some(true),
             use_define_for_class_fields: config.use_define_for_class_fields,
             bun_run_assigns_class_fields: self.bun_run_assigns_class_fields(),
         })

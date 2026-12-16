@@ -2396,7 +2396,7 @@ describe("bundler", () => {
       },
       bundling: false,
       outfile: "/out.cjs",
-      run: [{ stdout: "2 2" }, { file: "/entry.ts", stdout: "2 2" }],
+      run: [{ stdout: "1 1" }, { file: "/entry.ts", stdout: "1 1" }],
     });
     itBundled("edgecase/BlockLevelFunctions/ModuleInSloppyOutput", {
       files: {

@@ -148,8 +148,6 @@ pub struct TSConfigJSON {
     pub(crate) base_url_for_paths: Box<[u8]>,
 
     pub(crate) extends: Box<[u8]>,
-    /// Also if it is an array or inside node_modules, where `extends` is empty.
-    pub(crate) has_extends: bool,
     /// The verbatim values of "compilerOptions.paths". The keys are patterns to
     /// match and the values are arrays of fallback paths to search. Each key and
     /// each fallback path can optionally have a single "*" wildcard character.
@@ -164,7 +162,7 @@ pub struct TSConfigJSON {
 
     pub(crate) preserve_imports_not_used_as_values: Option<bool>,
 
-    pub emit_decorator_metadata: bool,
+    pub emit_decorator_metadata: Option<bool>,
     pub experimental_decorators: Option<bool>,
     /// `None` = unset (keeps native [[Define]] class-field semantics).
     pub use_define_for_class_fields: Option<bool>,
@@ -184,12 +182,11 @@ impl Default for TSConfigJSON {
             base_url: Box::default(),
             base_url_for_paths: Box::default(),
             extends: Box::default(),
-            has_extends: false,
             paths: PathsMap::default(),
             jsx: options::jsx::Pragma::default(),
             jsx_flags: JsxFieldSet::empty(),
             preserve_imports_not_used_as_values: Some(false),
-            emit_decorator_metadata: false,
+            emit_decorator_metadata: None,
             experimental_decorators: None,
             use_define_for_class_fields: None,
             has_compiler_options: false,
@@ -295,7 +292,7 @@ impl TSConfigJSON {
 
     pub fn settings(&self) -> TSConfig {
         TSConfig {
-            emit_decorator_metadata: Some(self.emit_decorator_metadata),
+            emit_decorator_metadata: Some(self.emit_decorator_metadata == Some(true)),
             experimental_decorators: self.experimental_decorators,
             use_define_for_class_fields: self.use_define_for_class_fields,
         }
@@ -314,6 +311,7 @@ impl TSConfigJSON {
 
         if self.jsx_flags.contains(JsxField::ImportSource) {
             out.import_source = self.jsx.import_source.clone();
+            out.package_name.clone_from(&self.jsx.package_name);
         }
 
         if self.jsx_flags.contains(JsxField::Runtime) {
@@ -433,7 +431,6 @@ impl TSConfigJSON {
         }
 
         if let Some(extends_value) = extends_value {
-            result.has_extends = true;
             if !source.path.is_node_module() {
                 if let Some(str) = extends_value.as_str() {
                     result.extends = converted_spelling(str, from_portable_rooted).into();
@@ -507,7 +504,7 @@ impl TSConfigJSON {
 
             // Parse "emitDecoratorMetadata"
             if let Some(&bun_ast::E::JsonValue::Boolean(val)) = emit_decorator_metadata_v {
-                result.emit_decorator_metadata = val;
+                result.emit_decorator_metadata = Some(val);
             }
 
             // Parse "experimentalDecorators"

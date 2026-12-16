@@ -760,7 +760,6 @@ describe("bundler", () => {
         console.log([
           a => { let b; ({ b = () => {} } = a); },
           a => { let b; ({ key: b = () => {} } = a); },
-          a => { const b = () => {}; return [b]; },
           { method(a) { a.b = class B {}; } }.method,
         ].map(String).filter(text => text.includes("defineProperty")));
         console.log({ afterCall(a) { a(); return class B {}; } }.afterCall(Date).name);
@@ -772,6 +771,18 @@ describe("bundler", () => {
     minifyWhitespace: true,
     minifyIdentifiers: true,
     run: { stdout: "[]\nB" },
+  });
+  itBundled("minify/KeepNamesOfBlockFunctionBesideEval", {
+    files: {
+      "/entry.cjs": /* js */ `
+        function g() { if (Date) { function f() {} } return f.name }
+        function other(code) { return eval(code) }
+        console.log(g(), other("1"));
+      `,
+    },
+    format: "cjs",
+    keepNames: true,
+    run: { stdout: "f 1" },
   });
   itBundled("minify/KeepNamesAddsNoSpaceAfterAFunction", {
     files: { "/entry.js": String.raw`console.log(/=> \S+\(/.test((a, b) => { return (b = () => a)(); }))` },
@@ -2665,8 +2676,6 @@ describe("bundler", () => {
           function (a) { return (0, a.b)\`c()\`; },
           function (a) { return (0, cjs)(a); },
           function (a) { let dev = false; return dev ? a : a.b(); },
-          function (a) { const b = class {}; return !b ? a : a.b(); },
-          function (a) { const b = function () {}; return b; },
           function (a) { return (0, () => a)().b(); },
         ].map(String).filter(text => !/return \\S+\\(/.test(text)));
         console.log(String(function ({ a = (0, String.raw)\`\`, b }) {}).split(")")[0].endsWith("b }"));
@@ -2711,7 +2720,7 @@ describe("bundler", () => {
           ({a})=>{switch(OFF&&a(),pure(a),1){case 2:return a()}}
           ({a=function(){}})=>id(a)
           ({a})=>(a.b=1,a())
-          ({a})=>function(){}
+          ({a})=>{let b=function(){};return b}
         `,
       },
     });

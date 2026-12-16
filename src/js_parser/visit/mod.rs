@@ -37,6 +37,26 @@ use crate::scan::scan_side_effects::SideEffects;
 type ListManaged<'bump, T> = BumpVec<'bump, T>;
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+    /// `{ function arguments$1() {} arguments = arguments$1; }`. Under its own name, the function
+    /// in the block of a generator or an async function would replace the arguments object before
+    /// the block runs.
+    fn store_function_named_arguments(&mut self, name: js_ast::LocRef) -> Stmt {
+        let renamed = self.temp_var_name(b"arguments");
+        self.symbols[name.ref_.inner_index() as usize].original_name = renamed;
+        let arguments = self.new_symbol(SymbolKind::Unbound, b"arguments");
+        let left = Expr::init_identifier(arguments, name.loc);
+        let right = Expr::init_identifier(name.ref_, name.loc);
+        let op = js_ast::OpCode::BinAssign;
+        let value = self.new_expr(E::Binary { op, left, right }, name.loc);
+        self.s(
+            S::SExpr {
+                value,
+                ..Default::default()
+            },
+            name.loc,
+        )
+    }
+
     pub(crate) fn visit_stmts_and_prepend_temp_refs(
         &mut self,
         stmts: &mut ListManaged<'a, Stmt>,
@@ -80,6 +100,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let old_fn_or_arrow_data = self.fn_or_arrow_data_visit;
         let old_fn_only_data = core::mem::take(&mut self.fn_only_data_visit);
         self.fn_or_arrow_data_visit = FnOrArrowDataVisit {
+            is_generator_or_async_fn: func.flags.contains(flags::Function::IsAsync)
+                || func.flags.contains(flags::Function::IsGenerator),
             is_async_generator: func.flags.contains(flags::Function::IsAsync)
                 && func.flags.contains(flags::Function::IsGenerator),
             ..Default::default()
@@ -333,7 +355,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.react_compiler_candidate_name = None;
                 self.react_compiler_in_react_hoc = false;
                 if let BData::BIdentifier(_) = decl.binding.data {
-                    Self::keep_unnamed(written, &mut val);
+                    self.keep_unnamed(written, &mut val);
                 }
                 decl.value = Some(val);
 
@@ -1143,7 +1165,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         Some(lowering) => lowering.visit_initializer(self, property, &mut value),
                         None => self.visit_expr(&mut value),
                     }
-                    Self::keep_unnamed(written, &mut value);
+                    self.keep_unnamed(written, &mut value);
                     property.initializer = Some(value);
                     self.field_init_class_bodies.pop();
                 }
@@ -1278,6 +1300,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             'stmt_loop: for stmt in stmts.iter_mut() {
                 let mut hoisted_start = None;
+                let mut function_in_switch = None;
+                let mut function_named_arguments = None;
                 let list: &mut ListManaged<'a, Stmt> = 'list_getter: {
                     match stmt.data {
                         StmtData::SExportEquals(_) => {
@@ -1296,6 +1320,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 && p.symbols[name.ref_.inner_index() as usize].kind
                                     == SymbolKind::HoistedFunction
                             {
+                                // Of several with one name, only the last is in the map.
+                                let name = js_ast::LocRef {
+                                    ref_: js_ast::symbol::follow_symbols(
+                                        p.symbols.as_slice(),
+                                        name.ref_,
+                                    ),
+                                    ..name
+                                };
                                 let hoisted_ref = p
                                     .hoisted_ref_for_sloppy_mode_block_fn
                                     .get(&name.ref_)
@@ -1306,10 +1338,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                                 // Only a renamer can give the "let" and the "var" different names.
                                 // Without one the function stays as it is, and the engine hoists it.
-                                if (kind != StmtsKind::SwitchStmt || p.is_control_flow_dead)
-                                    && (p.will_use_renamer() || hoisted_ref.is_none())
+                                if p.will_use_renamer()
+                                    || hoisted_ref.is_none()
+                                    || p.is_in_block_of_repl()
                                 {
-                                    hoisted_start = Some(visited.len());
+                                    if kind == StmtsKind::SwitchStmt && !p.is_control_flow_dead {
+                                        function_in_switch = Some(name);
+                                    } else {
+                                        hoisted_start = Some(visited.len());
+                                    }
+                                } else if p.fn_or_arrow_data_visit.is_generator_or_async_fn
+                                    && !p.current_scope.contains_direct_eval
+                                    && hoisted_ref
+                                        .is_some_and(|it| p.load_name_from_ref(it) == ARGUMENTS_STR)
+                                {
+                                    function_named_arguments = Some(name);
                                 }
                             }
                         }
@@ -1331,6 +1374,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 {
                     before.extend_from_slice(&visited[start..]);
                     visited.truncate(start);
+                }
+                if let Some(name) = function_named_arguments {
+                    visited.push(p.store_function_named_arguments(name));
+                }
+                if let Some(name) = function_in_switch
+                    && ((p.is_in_block_of_repl() && !p.will_use_renamer())
+                        || (p.has_typescript_commonjs_syntax && !p.is_strict_mode()))
+                {
+                    p.functions_kept_in_switch.push(name);
+                    visited.extend(p.store_block_function_of_repl(name));
                 }
                 // Outlined functions can use variables from this scope, so they can't go at the end of the module.
                 if p.react_compiler_outlined_from_nested.len() > outlined_around {
@@ -1363,16 +1416,31 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // means neither identifier can be renamed to something else. So in that
                             // case we give up and do not preserve the semantics of the original code.
                             let name = data.func.name.unwrap();
-                            var_decls.extend(p.hoisted_decl_for_block_level_fn(name));
+                            let written_name = p.load_name_from_ref(name.ref_);
+                            if p.will_use_renamer() || p.current_scope.contains_direct_eval {
+                                var_decls.extend(p.hoisted_decl_for_block_level_fn(name));
+                            } else {
+                                non_fn_stmts.extend(p.store_block_function_of_repl(name));
+                            }
                             if p.current_scope.contains_direct_eval {
                                 non_fn_stmts.push(stmt);
                                 continue;
                             }
 
                             data.func.name = None;
+                            let mut value = p.new_expr(E::Function { func: data.func }, stmt.loc);
+                            // The "var" takes the name, and the printer cannot restore it next to "with" or "eval".
+                            if p.options.features.minify_keep_names
+                                && !p.options.features.minify_identifiers
+                                && p.hoisted_ref_for_sloppy_mode_block_fn
+                                    .get(&name.ref_)
+                                    .is_some()
+                            {
+                                value = lower_class::with_name(p.arena, written_name, value);
+                            }
                             let_decls.push(G::Decl {
                                 binding: p.b(B::Identifier { r#ref: name.ref_ }, name.loc),
-                                value: Some(p.new_expr(E::Function { func: data.func }, stmt.loc)),
+                                value: Some(value),
                             });
                         }
                         _ => {

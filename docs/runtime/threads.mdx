@@ -659,7 +659,7 @@ bun test --aot --useJSThreads --isolate
 
 Within a test file, call `vi.resetModules()` when you change a mock whose importers have already loaded, and then import them again. You can instead run the tests that use `Thread` with a separate command, or drop `--aot`.
 
-Without `--useJSThreads`, `new Thread()` can throw a `TypeError` if any file of the run can mock a module. Any use of `vi`, `jest` or `mock` that the compiler can't follow counts, such as `globalThis.jest = jest`, `export * from "bun:test"`, `[fn].map(mock)` or `jest.isolateModules?.()`. Calling `mock()`, `vi.fn()` or `spyOn()` doesn't. `resetModules()` and deleting from `require.cache` can count under `--rerun-each`.
+Without `--useJSThreads`, `new Thread()` can throw a `TypeError` if any file of the run can mock a module. Any use of `vi`, `jest` or `mock` that the compiler can't follow counts, such as `globalThis.jest = jest`, `export * from "bun:test"`, `[fn].map(mock)` or `jest.isolateModules?.()`. Calling `mock()`, `vi.fn()` or `spyOn()` doesn't. Under `--rerun-each`, `resetModules()` and any use of `require.cache` can count too.
 
 With `--useJSThreads`, compiled files [don't run again](/compiler/debugging#module-mocks) when a mock starts or ends. Without `--isolate`, that carries over to later test files, and the run can still pass:
 
@@ -670,7 +670,9 @@ With `--useJSThreads`, compiled files [don't run again](/compiler/debugging#modu
 
 The first three also happen within one test file unless you reset the modules. Bun lists affected files at the end of the run, but leaves out the importers of a mock that has no file behind it.
 
-Don't change a mock or reset the modules while another thread is loading a module that imports the mocked one. That module can read `undefined` from the mock, or its load can fail. In a run that has a module mock, calling `resetModules()` while other threads load modules can also hang or crash the run. Join those threads first.
+With `--useJSThreads` and `--rerun-each`, the runs of a compiled test file share its imports. If a module loads again, a function left over from an earlier run reads the new module.
+
+Don't change a mock or reset the modules while another thread is loading a module that imports the mocked one. That module can read `undefined` from the mock, or its load can fail. Even without a mock, calling `resetModules()` while other threads load modules can hang the run, and with one it can crash. Join those threads first.
 
 ### Async module mocks
 

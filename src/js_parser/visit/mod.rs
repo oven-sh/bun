@@ -2,41 +2,61 @@
 //! AST visitor pass: visits statements, expressions, bindings, function bodies,
 //! classes, and declarations. This is the second pass after parsing.
 
+mod mangle_expr;
+mod mangle_stmts;
+pub(crate) mod substitute;
 pub mod visit_binary;
+mod visit_define;
 pub(crate) mod visit_expr;
+mod visit_jsx;
 pub(crate) mod visit_stmt;
 
 use crate::lexer as js_lexer;
+use crate::lower::lower_class::{self, LowerClassContext};
 use crate::p::{LowerUsingDeclarationsContext, P};
 use crate::parser::{
-    FnOnlyDataVisit, FnOrArrowDataVisit, Form, HookCalls, ImportItemForNamespaceMap,
+    ARGUMENTS_STR, FnOnlyDataVisit, FnOrArrowDataVisit, Form, HookCalls, ImportItemForNamespaceMap,
     PrependTempRefsOpts, Ref, RelocateVarsMode, StmtsKind, StrictModeFeature, StringVoidMap,
     UsedAs, VisitArgsOpts, VisitDeclOpts, is_eval_or_arguments,
 };
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast as js_ast;
 use bun_ast::G::{Decl, PropertyKind};
-use bun_ast::OpCode;
 use bun_ast::b::B as BData;
 use bun_ast::flags;
 use bun_ast::s::Kind as LocalKind;
 use bun_ast::scope::{Kind as ScopeKind, Member as ScopeMember};
 use bun_ast::symbol::Kind as SymbolKind;
-use bun_ast::{
-    B, Binding, BindingNodeIndex, E, Expr, ExprData, ExprNodeList, G, LocRef, S, Stmt, StmtData,
-    Symbol,
-};
+use bun_ast::{B, Binding, BindingNodeIndex, E, Expr, ExprData, G, S, Stmt, StmtData};
 use bun_collections::VecExt;
 // `parser::SideEffects` is a stub enum without the assoc fns; the real
 // `should_keep_stmt_in_dead_control_flow` lives on `ast::side_effects::SideEffects`.
 use crate::scan::scan_side_effects::SideEffects;
-use bun_ast::StrictModeKind;
-use bun_collections::HashMap;
 
 // In the AST crate, ListManaged is arena-backed.
 type ListManaged<'bump, T> = BumpVec<'bump, T>;
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+    /// `{ function arguments$1() {} arguments = arguments$1; }`. Under its own name, the function
+    /// in the block of a generator or an async function would replace the arguments object before
+    /// the block runs.
+    fn store_function_named_arguments(&mut self, name: js_ast::LocRef) -> Stmt {
+        let renamed = self.temp_var_name(b"arguments");
+        self.symbols[name.ref_.inner_index() as usize].original_name = renamed;
+        let arguments = self.new_symbol(SymbolKind::Unbound, b"arguments");
+        let left = Expr::init_identifier(arguments, name.loc);
+        let right = Expr::init_identifier(name.ref_, name.loc);
+        let op = js_ast::OpCode::BinAssign;
+        let value = self.new_expr(E::Binary { op, left, right }, name.loc);
+        self.s(
+            S::SExpr {
+                value,
+                ..Default::default()
+            },
+            name.loc,
+        )
+    }
+
     pub(crate) fn visit_stmts_and_prepend_temp_refs(
         &mut self,
         stmts: &mut ListManaged<'a, Stmt>,
@@ -46,9 +66,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             !self.scan_only,
             "only_scan_imports_and_do_not_visit must not run this."
         );
-
-        // p.temp_refs_to_declare.deinit(p.arena); + reset to empty
-        self.temp_refs_to_declare = BumpVec::new_in(self.arena);
 
         self.visit_stmts(stmts, opts.kind);
     }
@@ -83,31 +100,24 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let old_fn_or_arrow_data = self.fn_or_arrow_data_visit;
         let old_fn_only_data = core::mem::take(&mut self.fn_only_data_visit);
         self.fn_or_arrow_data_visit = FnOrArrowDataVisit {
+            is_generator_or_async_fn: func.flags.contains(flags::Function::IsAsync)
+                || func.flags.contains(flags::Function::IsGenerator),
+            is_async_generator: func.flags.contains(flags::Function::IsAsync)
+                && func.flags.contains(flags::Function::IsGenerator),
             ..Default::default()
         };
         self.fn_only_data_visit = FnOnlyDataVisit {
             is_this_nested: true,
+            is_this_possibly_uninitialized: self.derived_constructor.take()
+                == Some(open_parens_loc),
             ..Default::default()
         };
-
-        self.fn_only_data_visit.is_this_possibly_uninitialized =
-            self.derived_constructor.take() == Some(open_parens_loc);
-        self.fn_only_data_visit.is_async_generator = func.flags.contains(flags::Function::IsAsync)
-            && func.flags.contains(flags::Function::IsGenerator);
 
         let entered = self.while_loading.enter_function(open_parens_loc);
 
         if let Some(name) = func.name {
             if let Some(name_ref) = name.ref_.to_nullable() {
                 self.record_declared_symbol_in(name_ref, form == Form::Expression);
-                let symbol_name = self.load_name_from_ref(name_ref);
-                if is_eval_or_arguments(symbol_name) {
-                    self.mark_strict_mode_feature(
-                        StrictModeFeature::EvalOrArguments,
-                        js_lexer::range_of_identifier(self.source, name.loc),
-                        symbol_name,
-                    );
-                }
             }
         }
 
@@ -125,6 +135,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         );
 
         self.push_scope_for_visit_pass(ScopeKind::FunctionArgs, open_parens_loc);
+        if let Some(name) = func.name
+            && name.ref_.is_valid()
+        {
+            self.validate_declared_symbol_name(name.loc, self.load_name_from_ref(name.ref_));
+        }
         let args: &mut [G::Arg] = func.args.slice_mut();
         self.visit_args(
             args,
@@ -133,8 +148,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 body: body_stmts,
                 is_unique_formal_parameters: func
                     .flags
-                    .contains(flags::Function::IsUniqueFormalParameters)
-                    || self.is_strict_mode_output_format(),
+                    .contains(flags::Function::IsUniqueFormalParameters),
             },
         );
 
@@ -204,6 +218,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         func
     }
 
+    /// A bundle can be strict where its input is not. Only the last parameter of a name can be read.
+    fn rename_duplicate_args(&mut self, args: &[G::Arg]) {
+        for arg in args {
+            if let BData::BIdentifier(mut id) = arg.binding.data
+                && let symbol = &self.symbols[id.r#ref.inner_index() as usize]
+                && symbol.has_link()
+                && let name = symbol.original_name
+                && (self.current_scope.members.get(name)).is_some_and(|last| last.ref_ != id.r#ref)
+            {
+                id.r#ref = self.generate_temp_ref(Some(name));
+            }
+        }
+    }
+
     pub(crate) fn visit_args(&mut self, args: &mut [G::Arg], opts: &VisitArgsOpts) {
         let strict_loc = fn_body_contains_use_strict(opts.body);
         let has_simple_args = Self::is_simple_parameter_list(args, opts.has_rest_arg);
@@ -235,16 +263,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             || self.is_strict_mode()
         {
             duplicate_args_check = Some(StringVoidMap::get());
+        } else if self.options.bundle {
+            self.rename_duplicate_args(args);
         }
 
         for arg in args.iter_mut() {
-            self.visit_ts_decorators(arg.ts_decorators);
-
             // reborrow per-iter.
             let dup: Option<&mut StringVoidMap> = duplicate_args_check.as_deref_mut();
             self.visit_binding(arg.binding, dup);
             if let Some(default) = arg.default.as_mut() {
-                self.visit_expr(default);
+                self.visit_value_of_binding(arg.binding, default);
             }
         }
     }
@@ -274,9 +302,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.visit_binding(decl.binding, None);
 
             if let Some(mut val) = decl.value {
-                let was_anonymous_named_expr = val.is_anonymous_named();
-                let was_function_or_class = val.is_function_or_class();
-
                 let prev_require_to_convert_count = self.imports_to_convert_from_require.len();
                 let prev_macro_call_count = self.macro_call_count;
                 let orig_dead = self.is_control_flow_dead;
@@ -304,24 +329,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     !self.scan_only,
                     "only_scan_imports_and_do_not_visit must not run this."
                 );
-                // Propagate name from binding to anonymous decorated class expressions
-                let prev_decorator_class_name = self.decorator_class_name;
-                if was_anonymous_named_expr {
-                    if let ExprData::EClass(e_class) = &val.data {
-                        if e_class.should_lower_standard_decorators {
-                            if let BData::BIdentifier(id) = decl.binding.data {
-                                let id = id.get();
-                                self.decorator_class_name = Some(self.load_name_from_ref(id.r#ref));
-                            }
-                        }
-                    }
-                }
+                let written = val;
+                self.propagate_name_of_binding(decl.binding, &val);
                 if self.react_compiler.is_some()
                     && let BData::BIdentifier(id) = decl.binding.data
                     && let Some(in_hoc) = self.react_compiler_candidate_expr(&val)
                 {
                     self.react_compiler_candidate_name = Some(id.r#ref);
                     self.react_compiler_in_react_hoc = in_hoc;
+                }
+                // If "let a = Number(macro())" were folded, `visit_decl` would take "a" for a constant.
+                let restructure = self.options.features.minify_restructure;
+                if restructure && !was_const && !self.macro_.refs.is_empty() {
+                    self.options.features.minify_restructure = false;
                 }
                 self.visit_expr_as(
                     &mut val,
@@ -331,10 +351,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         UsedAs::Initializer
                     },
                 );
+                self.options.features.minify_restructure = restructure;
                 self.react_compiler_candidate_name = None;
                 self.react_compiler_in_react_hoc = false;
+                if let BData::BIdentifier(_) = decl.binding.data {
+                    self.keep_unnamed(written, &mut val);
+                }
                 decl.value = Some(val);
-                self.decorator_class_name = prev_decorator_class_name;
 
                 // When hooks are immediately assigned to something, we need to hash the binding.
                 if let HookCalls::Seen(hook) = &mut self.react_refresh.hook_calls
@@ -544,7 +567,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.visit_decl(
                     decl,
                     VisitDeclOpts {
-                        was_function_or_class,
                         could_be_const_value: was_const && !is_after,
                         could_be_macro: if Self::ALLOW_MACROS {
                             prev_macro_call_count != self.macro_call_count
@@ -565,7 +587,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         self.visit_decl(
                             decl,
                             VisitDeclOpts {
-                                was_function_or_class: true,
                                 could_be_const_value: was_const && !is_after,
                                 could_be_macro: false,
                             },
@@ -581,6 +602,51 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         j
+    }
+
+    /// The result of a macro is inlined for a "let" too. An assignment that comes later is an error.
+    fn put_const_value(&mut self, ref_: Ref, value: Expr) {
+        let symbol = &self.symbols[ref_.inner_index() as usize];
+        if symbol.kind == SymbolKind::Constant || !symbol.has_been_assigned_to() {
+            self.const_values.put(ref_, value);
+        } else {
+            self.assigned_macro_results.push((ref_, value));
+        }
+        self.may_have_const_value.insert(ref_);
+    }
+
+    /// A macro runs before any assignment does.
+    #[cold]
+    pub(crate) fn visit_macro_args(&mut self, args: &mut [Expr]) {
+        let results = core::mem::take(&mut self.assigned_macro_results);
+        for &(ref_, value) in &results {
+            self.const_values.put(ref_, value);
+        }
+        for arg in args {
+            self.visit_expr(arg);
+        }
+        for (ref_, _) in &results {
+            self.const_values.fetch_swap_remove(ref_);
+        }
+        self.assigned_macro_results = results;
+    }
+
+    /// For the target of an assignment whose reads are inlined.
+    #[cold]
+    pub(crate) fn assign_to_const_value(&mut self, ref_: Ref, loc: bun_ast::Loc) -> Option<Expr> {
+        if self.symbols[ref_.inner_index() as usize].kind == SymbolKind::Constant
+            || self.macro_call_count == 0
+            || self.is_control_flow_dead
+        {
+            return None;
+        }
+        // Tree shaking may yet remove the assignment
+        if self.options.bundle && !self.options.features.hot_module_reloading {
+            let data = ExprData::ESpecial(E::Special::InlinedMacroResult);
+            return Some(Expr { data, loc });
+        }
+        crate::log_assignment_to_macro_result(self.log(), self.source, loc);
+        None
     }
 
     pub(crate) fn visit_binding_and_expr_for_macro(&mut self, binding: Binding, expr: Expr) {
@@ -609,7 +675,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                             if self.options.features.inlining {
                                                 if let BData::BIdentifier(id) = property.value.data
                                                 {
-                                                    self.const_values.put(id.r#ref, query.expr);
+                                                    self.put_const_value(id.r#ref, query.expr);
                                                 }
                                             }
                                         }
@@ -649,7 +715,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             BData::BIdentifier(id) => {
                 if self.options.features.inlining {
-                    self.const_values.put(id.r#ref, expr);
+                    self.put_const_value(id.r#ref, expr);
                 }
             }
             BData::BMissing(_) => {}
@@ -658,29 +724,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     pub(crate) fn visit_decl(&mut self, decl: &mut G::Decl, opts: VisitDeclOpts) {
         let VisitDeclOpts {
-            was_function_or_class,
             could_be_const_value,
             could_be_macro,
         } = opts;
-        // Optionally preserve the name
         match decl.binding.data {
             BData::BIdentifier(id) => {
                 let id_ref = id.r#ref;
                 if could_be_const_value || (Self::ALLOW_MACROS && could_be_macro) {
                     if let Some(val) = decl.value {
                         if val.can_be_const_value() {
-                            self.const_values.put(id_ref, val);
+                            self.put_const_value(id_ref, val);
                         }
                     }
                 } else {
                     self.current_scope.is_after_const_local_prefix = true;
                 }
-                let original_name = self.symbols[id_ref.inner_index() as usize].original_name;
-                decl.value = Some(self.maybe_keep_expr_symbol_name(
-                    decl.value.unwrap(),
-                    original_name,
-                    was_function_or_class,
-                ));
             }
             BData::BObject(_) | BData::BArray(_) => {
                 if Self::ALLOW_MACROS {
@@ -705,16 +763,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.visit_expr_as(&mut st.value, used_as);
             }
             StmtData::SLocal(mut st) => {
+                self.visit_await_of_using(&mut st, stmt.loc);
                 for dec in st.decls.slice_mut() {
                     self.visit_binding(dec.binding, None);
                     if let Some(val) = dec.value.as_mut() {
-                        let was_function_or_class = val.is_function_or_class();
-                        self.visit_expr(val);
-                        if let BData::BIdentifier(id) = dec.binding.data {
-                            let name = self.symbols[id.r#ref.inner_index() as usize].original_name;
-                            *val =
-                                self.maybe_keep_expr_symbol_name(*val, name, was_function_or_class);
-                        }
+                        self.visit_value_of_binding(dec.binding, val);
                     }
                 }
                 st.kind = self.select_local_kind(st.kind);
@@ -725,6 +778,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         stmt
+    }
+
+    #[inline]
+    fn validate_declared_symbol_name(&mut self, loc: bun_ast::Loc, name: &[u8]) {
+        if is_eval_or_arguments(name) {
+            self.mark_strict_mode_feature(
+                StrictModeFeature::EvalOrArguments,
+                js_lexer::range_of_identifier(self.source, loc),
+                name,
+            );
+        }
     }
 
     pub(crate) fn visit_binding(
@@ -753,13 +817,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     self.record_scope_use(bind.r#ref);
                 }
                 let name = self.symbols[bind.r#ref.inner_index() as usize].original_name;
-                if is_eval_or_arguments(name) {
-                    self.mark_strict_mode_feature(
-                        StrictModeFeature::EvalOrArguments,
-                        js_lexer::range_of_identifier(self.source, binding.loc),
-                        name,
-                    );
-                }
+                self.validate_declared_symbol_name(binding.loc, name);
                 if let Some(dup) = duplicate_arg_check {
                     if dup.get_or_put_contains(name) {
                         self.log().add_range_error_fmt(
@@ -777,34 +835,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // Arena-owned B::Array valid for 'a; exclusive during visit pass.
                 for item in bind.items_mut() {
                     self.visit_binding(item.binding, duplicate_arg_check.as_deref_mut());
-                    if let Some(default_value) = &mut item.default_value {
-                        let was_anonymous_named_expr = default_value.is_anonymous_named();
-                        let was_function_or_class = default_value.is_function_or_class();
-                        let prev_decorator_class_name2 = self.decorator_class_name;
-                        if was_anonymous_named_expr {
-                            if let ExprData::EClass(e_class) = &default_value.data {
-                                if e_class.should_lower_standard_decorators {
-                                    if let BData::BIdentifier(id) = item.binding.data {
-                                        let id = id.get();
-                                        self.decorator_class_name =
-                                            Some(self.load_name_from_ref(id.r#ref));
-                                    }
-                                }
-                            }
-                        }
-                        self.visit_expr(default_value);
-                        self.decorator_class_name = prev_decorator_class_name2;
-
-                        if let BData::BIdentifier(bind_) = item.binding.data {
-                            let bind_ = bind_.get();
-                            let name =
-                                self.symbols[bind_.r#ref.inner_index() as usize].original_name;
-                            *default_value = self.maybe_keep_expr_symbol_name(
-                                *default_value,
-                                name,
-                                was_function_or_class,
-                            );
-                        }
+                    if let Some(value) = &mut item.default_value {
+                        self.visit_value_of_binding(item.binding, value);
                     }
                 }
             }
@@ -816,38 +848,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
 
                     self.visit_binding(property.value, duplicate_arg_check.as_deref_mut());
-                    if let Some(default_value) = &mut property.default_value {
-                        let was_anonymous_named_expr = default_value.is_anonymous_named();
-                        let was_function_or_class = default_value.is_function_or_class();
-                        let prev_decorator_class_name3 = self.decorator_class_name;
-                        if was_anonymous_named_expr {
-                            if let ExprData::EClass(e_class) = &default_value.data {
-                                if e_class.should_lower_standard_decorators {
-                                    if let BData::BIdentifier(id) = property.value.data {
-                                        let id = id.get();
-                                        self.decorator_class_name =
-                                            Some(self.load_name_from_ref(id.r#ref));
-                                    }
-                                }
-                            }
-                        }
-                        self.visit_expr(default_value);
-                        self.decorator_class_name = prev_decorator_class_name3;
-
-                        if let BData::BIdentifier(bind_) = property.value.data {
-                            let bind_ = bind_.get();
-                            let name =
-                                self.symbols[bind_.r#ref.inner_index() as usize].original_name;
-                            *default_value = self.maybe_keep_expr_symbol_name(
-                                *default_value,
-                                name,
-                                was_function_or_class,
-                            );
-                        }
+                    if let Some(value) = &mut property.default_value {
+                        self.visit_value_of_binding(property.value, value);
                     }
                 }
             }
         }
+    }
+
+    #[inline]
+    pub(crate) fn visit_loop_head<T>(&mut self, visit: impl FnOnce(&mut Self) -> T) {
+        self.fn_or_arrow_data_visit.is_in_loop_head = true;
+        self.fn_or_arrow_data_visit.has_await_or_yield = false;
+        visit(self);
+        self.fn_or_arrow_data_visit.is_in_loop_head = false;
     }
 
     pub(crate) fn visit_loop_body(&mut self, stmt: Stmt) -> Stmt {
@@ -881,6 +895,72 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         new_stmt
+    }
+
+    /// Also write the function to the hoisted sibling symbol if applicable
+    fn hoisted_decl_for_block_level_fn(&mut self, name: js_ast::LocRef) -> Option<G::Decl> {
+        let hoisted_ref = *self.hoisted_ref_for_sloppy_mode_block_fn.get(&name.ref_)?;
+        if self.current_scope.contains_direct_eval {
+            // Merge the two identifiers back into a single one
+            self.symbols[hoisted_ref.inner_index() as usize]
+                .link
+                .set(name.ref_);
+            return None;
+        }
+        // The renamer does not know that the "var" has taken this name
+        let symbol = &mut self.symbols[name.ref_.inner_index() as usize];
+        if symbol.original_name == ARGUMENTS_STR {
+            symbol.original_name = b"_arguments";
+        }
+        self.record_declared_symbol(hoisted_ref);
+        self.record_scope_use(hoisted_ref);
+        self.record_usage(name.ref_);
+        Some(G::Decl {
+            binding: self.b(B::Identifier { r#ref: hoisted_ref }, name.loc),
+            value: Some(Expr::init_identifier(name.ref_, name.loc)),
+        })
+    }
+
+    fn hoisted_decls_to_stmt(&mut self, decls: &[G::Decl]) -> Option<Stmt> {
+        let loc = decls.first()?.binding.loc;
+        let relocated = self.maybe_relocate_vars_to_top_level(decls, RelocateVarsMode::Normal);
+        if relocated.ok {
+            return relocated.stmt;
+        }
+        Some(self.s(
+            S::Local {
+                kind: LocalKind::KVar,
+                decls: G::DeclList::from_slice(decls),
+                ..Default::default()
+            },
+            loc,
+        ))
+    }
+
+    /// A function in a `switch` stays a declaration, because a later case would jump over a `let`.
+    pub(crate) fn hoist_functions_in_cases(&mut self, cases: &mut [js_ast::Case]) {
+        if !self.will_use_renamer() {
+            return;
+        }
+        for case in cases {
+            let is_function = |stmt: &Stmt| matches!(stmt.data, StmtData::SFunction(_));
+            if !case.body.iter().any(is_function) {
+                continue;
+            }
+            let mut body = BumpVec::new_in(self.arena);
+            for &stmt in case.body.slice() {
+                body.push(stmt);
+                if let StmtData::SFunction(function) = stmt.data
+                    && let Some(name) = function.func.name
+                {
+                    // It needs a name that is free in the whole function, in case the output is sloppy
+                    self.declare_temp_var(name.ref_);
+                    let decl = self.hoisted_decl_for_block_level_fn(name);
+                    body.extend(self.hoisted_decls_to_stmt(decl.as_slice()));
+                }
+            }
+            case.body = bun_ast::StoreSlice::from_bump(body);
+        }
     }
 
     pub(crate) fn visit_single_stmt(&mut self, stmt: Stmt, kind: StmtsKind) -> Stmt {
@@ -920,13 +1000,24 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         class: &mut G::Class,
         default_name_ref: Ref,
         form: Form,
-    ) -> Ref {
+        name_from_context: Option<&'a [u8]>,
+    ) -> Option<Box<LowerClassContext<'a, TYPESCRIPT>>> {
         debug_assert!(
             !self.scan_only,
             "only_scan_imports_and_do_not_visit must not run this."
         );
 
         self.visit_ts_decorators(class.ts_decorators);
+
+        let mut lowering = LowerClassContext::new(
+            self,
+            class,
+            name_scope_loc,
+            default_name_ref,
+            form,
+            name_from_context,
+        );
+        let inner_class_name_ref = lowering.as_ref().and_then(|it| it.inner_class_name_ref);
 
         if let Some(name) = class.class_name {
             self.record_declared_symbol_in(name.ref_, form == Form::Expression);
@@ -935,8 +1026,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.push_scope_for_visit_pass(ScopeKind::ClassName, name_scope_loc);
         let old_enclosing_class_keyword = self.enclosing_class_keyword;
         self.enclosing_class_keyword = class.class_keyword;
-        self.current_scope
-            .recursive_set_strict_mode(StrictModeKind::ImplicitStrictModeClass);
+        if let Some(name) = class.class_name {
+            self.validate_declared_symbol_name(name.loc, self.load_name_from_ref(name.ref_));
+        }
 
         // Insert a shadowing name that spans the whole class, which matches
         // JavaScript's semantics. The class body (and extends clause) "captures" the
@@ -946,45 +1038,27 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Use "const" for this symbol to match JavaScript run-time semantics. You
         // are not allowed to assign to this symbol (it throws a TypeError).
         //
-        // With lowered class decorators the body reads the class through
-        // `inner_class_ref`, which the lowering sets to what the decorators
-        // return (the spec initializes the inner binding with that class).
-        let mut shadow_ref = if let Some(name) = class.class_name {
-            let name_ref = name.ref_;
-            let original_name = self.symbols[name_ref.inner_index() as usize].original_name;
-            let body_ref = if class.should_lower_standard_decorators
-                && !class.ts_decorators.is_empty()
-            {
-                let inner_ref = self.generate_temp_var(self.bump_name3(b"_", original_name, b""));
-                class.inner_class_ref = inner_ref;
-                self.decorated_class_names.push((inner_ref, name_ref));
+        // With standard class decorators the body reads the class through
+        // `inner_class_name_ref`, which is set to what the decorators return.
+        if let Some(name) = class.class_name {
+            if let Some(inner_ref) = inner_class_name_ref {
+                self.decorated_class_names.push((inner_ref, name.ref_));
                 // The name of a class expression is declared nowhere else:
                 // the renamer still has to number it around its neighbors.
                 if form == Form::Expression {
-                    VecExt::append(&mut self.current_scope.generated, name_ref);
+                    VecExt::append(&mut self.current_scope.generated, name.ref_);
                 }
-                inner_ref
-            } else {
-                name_ref
-            };
+            }
+            let original_name = self.load_name_from_ref(name.ref_);
             self.current_scope.members.put(
                 original_name,
                 ScopeMember {
-                    ref_: body_ref,
+                    ref_: inner_class_name_ref.unwrap_or(name.ref_),
                     loc: name.loc,
                 },
             );
-            name_ref
-        } else {
-            let name_str: &'a [u8] = if default_name_ref.is_empty() {
-                b"_this"
-            } else {
-                b"_default"
-            };
-            self.new_symbol(SymbolKind::Constant, name_str)
-        };
-
-        self.record_declared_symbol(shadow_ref);
+            self.record_declared_symbol(name.ref_);
+        }
 
         if let Some(extends) = class.extends.as_mut() {
             self.visit_expr(extends);
@@ -993,7 +1067,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         {
             self.push_scope_for_visit_pass(ScopeKind::ClassBody, class.body_loc);
 
-            let mut constructor_function: Option<bun_ast::StoreRef<E::Function>> = None;
             let properties: &mut [G::Property] = class.properties.slice_mut();
             for property in properties.iter_mut() {
                 if property.kind == PropertyKind::ClassStaticBlock {
@@ -1024,32 +1097,32 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     continue;
                 }
-                self.visit_ts_decorators(property.ts_decorators);
-                let is_private = if let Some(key) = property.key {
-                    matches!(key.data, ExprData::EPrivateIdentifier(_))
-                } else {
-                    false
-                };
+                if let Some(lowering) = &mut lowering {
+                    lowering.visit_decorators(self, property.ts_decorators);
+                }
+
+                let is_key_behind_class =
+                    (lowering.as_ref()).is_some_and(|it| it.evaluates_key_behind_class(property));
 
                 // Special-case EPrivateIdentifier to allow it here
 
-                if is_private {
-                    let priv_ref = match property.key.expect("infallible: prop has key").data {
-                        ExprData::EPrivateIdentifier(pi) => pi.ref_,
-                        _ => unreachable!(),
-                    };
-                    self.record_declared_symbol(priv_ref);
+                if let Some(key) = &property.key
+                    && let ExprData::EPrivateIdentifier(pi) = &key.data
+                {
+                    self.record_declared_symbol(pi.ref_);
                 } else if let Some(key) = property.key.as_mut() {
-                    // Lowering may move a field's computed key into the
-                    // constructor along with its initializer.
-                    let is_field = !property.flags.contains(flags::Property::IsMethod);
-                    if is_field {
-                        let class_body = self.current_scope.visit_span[0];
-                        self.field_init_class_bodies.push(class_body);
-                    }
                     self.visit_expr(key);
-                    if is_field {
-                        self.field_init_class_bodies.pop();
+                    if property.flags.contains(flags::Property::IsComputed)
+                        && let Some(name) = class.class_name
+                        && !is_key_behind_class
+                    {
+                        self.check_early_class_access(key, name.ref_, inner_class_name_ref);
+                    }
+                }
+
+                if let Some(lowering) = &mut lowering {
+                    for arg in lower_class::args_of(property).iter() {
+                        lowering.visit_decorators(self, arg.ts_decorators);
                     }
                 }
 
@@ -1060,113 +1133,33 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let old_is_this_captured = self.fn_only_data_visit.is_this_nested;
                 self.fn_only_data_visit.is_this_nested = true;
 
-                // We need to explicitly assign the name to the property initializer if it
-                // will be transformed such that it is no longer an inline initializer.
-
-                let mut constructor_function_: Option<bun_ast::StoreRef<E::Function>> = None;
-
-                let mut name_to_keep: Option<&'a [u8]> = None;
-                if is_private {
-                    // (no-op)
-                } else if !property.flags.contains(flags::Property::IsMethod)
-                    && !property.flags.contains(flags::Property::IsComputed)
-                {
-                    if let Some(key) = property.key {
-                        if let ExprData::EString(e_str) = key.data {
-                            name_to_keep = Some(e_str.string(self.arena));
-                        }
-                    }
-                } else if property.flags.contains(flags::Property::IsMethod) {
-                    if Self::IS_TYPESCRIPT_ENABLED
-                        && !property.flags.contains(flags::Property::IsStatic)
-                        && !property.flags.contains(flags::Property::IsComputed)
+                let is_constructor = lower_class::is_constructor(property);
+                if let Some(value) = &mut property.value {
+                    if is_constructor
+                        && class.extends.is_some()
+                        && let ExprData::EFunction(constructor) = value.data
                     {
-                        if let (Some(value), Some(key)) = (property.value, property.key) {
-                            if let (ExprData::EFunction(e_func), ExprData::EString(e_str)) =
-                                (value.data, key.data)
-                            {
-                                if e_str.eql_comptime(b"constructor") {
-                                    // `StoreRef` points into property.value's arena slot,
-                                    // so it can be re-read after visit_expr overwrites the
-                                    // value below.
-                                    constructor_function_ = Some(e_func);
-                                    constructor_function = constructor_function_;
-                                }
-                            }
-                        }
+                        self.derived_constructor = Some(constructor.func.open_parens_loc);
                     }
+                    let old_super_ctor = self.super_ctor.take();
+                    match &mut lowering {
+                        Some(lowering) if is_constructor => lowering.visit_constructor(self, value),
+                        _ => self.visit_expr(value),
+                    }
+                    self.super_ctor = old_super_ctor;
                 }
 
-                if class.extends.is_some()
-                    && property.flags.contains(flags::Property::IsMethod)
-                    && !property.flags.contains(flags::Property::IsStatic)
-                    && !property.flags.contains(flags::Property::IsComputed)
-                    && let (Some(value), Some(key)) = (property.value, property.key)
-                    && let (ExprData::EFunction(e_func), ExprData::EString(e_str)) =
-                        (value.data, key.data)
-                    && e_str.eql_comptime(b"constructor")
-                {
-                    self.derived_constructor = Some(e_func.func.open_parens_loc);
-                }
-
-                if let Some(val) = property.value {
-                    if let Some(name) = name_to_keep {
-                        let was_function_or_class = val.is_function_or_class();
-                        let prev_dcn = self.decorator_class_name;
-                        if let ExprData::EClass(e_class) = &val.data {
-                            if e_class.class_name.is_none()
-                                && e_class.should_lower_standard_decorators
-                            {
-                                self.decorator_class_name = Some(name);
-                            }
-                        }
-                        let mut visited = val;
-                        self.visit_expr(&mut visited);
-                        property.value = Some(self.maybe_keep_expr_symbol_name(
-                            visited,
-                            name,
-                            was_function_or_class,
-                        ));
-                        self.decorator_class_name = prev_dcn;
-                    } else {
-                        self.visit_expr(property.value.as_mut().unwrap());
-                    }
-
-                    if Self::IS_TYPESCRIPT_ENABLED {
-                        if constructor_function_.is_some() {
-                            if let Some(value) = property.value {
-                                if let ExprData::EFunction(e_func) = value.data {
-                                    constructor_function = Some(e_func);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if let Some(val) = property.initializer {
+                if let Some(mut value) = property.initializer {
                     let class_body = self.current_scope.visit_span[0];
                     self.field_init_class_bodies.push(class_body);
-                    if let Some(name) = name_to_keep {
-                        let was_function_or_class = val.is_function_or_class();
-                        let prev_dcn2 = self.decorator_class_name;
-                        if let ExprData::EClass(e_class) = &val.data {
-                            if e_class.class_name.is_none()
-                                && e_class.should_lower_standard_decorators
-                            {
-                                self.decorator_class_name = Some(name);
-                            }
-                        }
-                        let mut visited = val;
-                        self.visit_expr(&mut visited);
-                        property.initializer = Some(self.maybe_keep_expr_symbol_name(
-                            visited,
-                            name,
-                            was_function_or_class,
-                        ));
-                        self.decorator_class_name = prev_dcn2;
-                    } else {
-                        self.visit_expr(property.initializer.as_mut().unwrap());
+                    let written = value;
+                    self.propagate_name_of_key(property.key, &value);
+                    match &mut lowering {
+                        Some(lowering) => lowering.visit_initializer(self, property, &mut value),
+                        None => self.visit_expr(&mut value),
                     }
+                    self.keep_unnamed(written, &mut value);
+                    property.initializer = Some(value);
                     self.field_init_class_bodies.pop();
                 }
 
@@ -1175,242 +1168,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.fn_only_data_visit.is_this_nested = old_is_this_captured;
             }
 
-            if Self::IS_TYPESCRIPT_ENABLED {
-                // Standard decorator lowering wraps field initializers where they are.
-                let use_define = self.options.use_define_for_class_fields
-                    || class.should_lower_standard_decorators;
+            if self.should_mangle() {
+                self.mangle_class(class);
+            }
 
-                let (func_args, param_props): (bun_ast::StoreSlice<G::Arg>, usize) =
-                    match constructor_function {
-                        Some(cf) => {
-                            let args = cf.func.args;
-                            let n = args
-                                .iter()
-                                .filter(|a| {
-                                    a.is_typescript_ctor_field
-                                        && matches!(a.binding.data, BData::BIdentifier(_))
-                                })
-                                .count();
-                            (args, n)
-                        }
-                        None => (bun_ast::StoreSlice::EMPTY, 0),
-                    };
-
-                // useDefineForClassFields: false => instance field -> `this.x = init` in ctor.
-                let is_instance_field = |p: &G::Property| {
-                    p.kind == PropertyKind::Normal
-                        && !p.flags.contains(flags::Property::IsMethod)
-                        && !p.flags.contains(flags::Property::IsStatic)
-                        && p.value.is_none()
-                        && p.key.is_some()
-                };
-                // A `[K]` / `[K] = init` field can't be lowered without hoisting the key.
-                let lower_fields = !use_define
-                    && !class.properties.slice().iter().any(|p| {
-                        is_instance_field(p)
-                            && p.flags.contains(flags::Property::IsComputed)
-                            && !matches!(
-                                p.key.map(|k| k.data),
-                                Some(ExprData::EString(_) | ExprData::ENumber(_))
-                            )
-                    });
-                class.assigns_fields_in_constructor = lower_fields;
-
-                let fields_to_lower = if lower_fields {
-                    class
-                        .properties
-                        .slice()
-                        .iter()
-                        .filter(|p| is_instance_field(p))
-                        .count()
-                } else {
-                    0
-                };
-
-                if param_props > 0 || fields_to_lower > 0 {
-                    let mut injected = BumpVec::<Stmt>::with_capacity_in(
-                        param_props + fields_to_lower,
-                        self.arena,
-                    );
-                    let mut class_body = BumpVec::<G::Property>::with_capacity_in(
-                        class.properties.len() + param_props,
-                        self.arena,
-                    );
-
-                    for arg in func_args.iter() {
-                        let BData::BIdentifier(id) = arg.binding.data else {
-                            continue;
-                        };
-                        if !arg.is_typescript_ctor_field {
-                            continue;
-                        }
-                        let (id_ref, bind_loc) = (id.r#ref, arg.binding.loc);
-                        let name = self.symbols[id_ref.inner_index() as usize].original_name;
-                        let arg_ident = self.new_expr(E::Identifier::init(id_ref), bind_loc);
-                        let this_target = self.new_expr(E::This {}, bind_loc);
-                        let dot = self.new_expr(
-                            E::Dot {
-                                target: this_target,
-                                name: name.into(),
-                                name_loc: bind_loc,
-                                ..Default::default()
-                            },
-                            bind_loc,
-                        );
-                        injected.push(Stmt::assign(dot, arg_ident));
-
-                        if use_define {
-                            // New symbol so renaming can't desync the field from the arg.
-                            let field_symbol_ref =
-                                self.declare_symbol(SymbolKind::Other, bind_loc, name);
-                            self.symbols[field_symbol_ref.inner_index() as usize]
-                                .set_must_not_be_renamed(true);
-                            let field_ident =
-                                self.new_expr(E::Identifier::init(field_symbol_ref), bind_loc);
-                            class_body.push(G::Property {
-                                key: Some(field_ident),
-                                ..Default::default()
-                            });
-                        }
-                    }
-
-                    for slot in class.properties.slice_mut().iter_mut() {
-                        let prop = core::mem::take(slot);
-                        if !lower_fields || !is_instance_field(&prop) {
-                            class_body.push(prop);
-                            continue;
-                        }
-                        let key = prop.key.expect("infallible: lowerable field has key");
-                        let is_private = matches!(key.data, ExprData::EPrivateIdentifier(_));
-                        if let Some(init) = prop.initializer {
-                            let this_target = self.new_expr(E::This {}, key.loc);
-                            let target = match &key.data {
-                                ExprData::EString(s)
-                                    if s.is_utf8()
-                                        && !prop.flags.contains(flags::Property::IsComputed) =>
-                                {
-                                    self.new_expr(
-                                        E::Dot {
-                                            target: this_target,
-                                            name: s.data,
-                                            name_loc: key.loc,
-                                            ..Default::default()
-                                        },
-                                        key.loc,
-                                    )
-                                }
-                                _ => self.new_expr(
-                                    E::Index {
-                                        target: this_target,
-                                        index: key,
-                                        optional_chain: None,
-                                        is_import_property_use: false,
-                                    },
-                                    key.loc,
-                                ),
-                            };
-                            injected.push(Stmt::assign(target, init));
-                        }
-                        // Keep `#x;` for brand; keep decorated props for `lower_class`.
-                        if is_private || !prop.ts_decorators.is_empty() {
-                            class_body.push(G::Property {
-                                initializer: None,
-                                ..prop
-                            });
-                        }
-                    }
-
-                    if let Some(mut cf) = constructor_function {
-                        let old_body: &[Stmt] = cf.func.body.stmts.slice();
-                        // Without a `super()` call, the assignments go after the directive prologue.
-                        let prologue_len = leading_directive_count(old_body);
-                        let super_end = if class.extends.is_some() {
-                            old_body
-                                .iter()
-                                .position(|s| {
-                                    matches!(&s.data, StmtData::SExpr(se)
-                                        if matches!(&se.value.data, ExprData::ECall(c)
-                                            if matches!(c.target.data, ExprData::ESuper(_))))
-                                })
-                                .map_or(prologue_len, |i| i + 1)
-                        } else {
-                            prologue_len
-                        };
-                        let mut stmts = BumpVec::<Stmt>::with_capacity_in(
-                            old_body.len() + injected.len(),
-                            self.arena,
-                        );
-                        stmts.extend_from_slice(&old_body[..super_end]);
-                        stmts.extend_from_slice(&injected);
-                        stmts.extend_from_slice(&old_body[super_end..]);
-                        cf.func.body.stmts = bun_ast::StoreSlice::from_bump(stmts);
-                    } else {
-                        let loc = class.body_loc;
-                        let mut ctor_stmts = BumpVec::<Stmt>::with_capacity_in(
-                            injected.len() + usize::from(class.extends.is_some()),
-                            self.arena,
-                        );
-                        if class.extends.is_some() {
-                            let target = self.new_expr(E::Super {}, loc);
-                            let arguments_ref =
-                                self.new_symbol(SymbolKind::Unbound, crate::parser::ARGUMENTS_STR);
-                            VecExt::append(&mut self.current_scope.generated, arguments_ref);
-                            let spread_inner =
-                                self.new_expr(E::Identifier::init(arguments_ref), loc);
-                            let spread = self.new_expr(
-                                E::Spread {
-                                    value: spread_inner,
-                                },
-                                loc,
-                            );
-                            let args = ExprNodeList::init_one(spread);
-                            let call = self.new_expr(
-                                E::Call {
-                                    target,
-                                    args,
-                                    ..Default::default()
-                                },
-                                loc,
-                            );
-                            ctor_stmts.push(self.s(
-                                S::SExpr {
-                                    value: call,
-                                    ..Default::default()
-                                },
-                                loc,
-                            ));
-                        }
-                        ctor_stmts.extend_from_slice(&injected);
-                        let key_expr = self.new_expr(E::EString::from_static(b"constructor"), loc);
-                        let value_expr = self.new_expr(
-                            E::Function {
-                                func: G::Fn {
-                                    name: None,
-                                    open_parens_loc: bun_ast::Loc::EMPTY,
-                                    args: bun_ast::StoreSlice::EMPTY,
-                                    body: G::FnBody {
-                                        loc,
-                                        stmts: bun_ast::StoreSlice::from_bump(ctor_stmts),
-                                    },
-                                    flags: flags::FUNCTION_NONE,
-                                    ..Default::default()
-                                },
-                            },
-                            loc,
-                        );
-                        class_body.insert(
-                            0,
-                            G::Property {
-                                flags: flags::Property::IsMethod.into(),
-                                key: Some(key_expr),
-                                value: Some(value_expr),
-                                ..Default::default()
-                            },
-                        );
-                    }
-
-                    class.properties = bun_ast::StoreSlice::from_bump(class_body);
-                }
+            if let Some(lowering) = &mut lowering {
+                lowering.lower_class(self, class);
             }
 
             if !self.span_uses.is_empty() {
@@ -1424,26 +1187,46 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.enclosing_class_keyword = old_enclosing_class_keyword;
         }
 
-        if self.symbols[shadow_ref.inner_index() as usize].use_count_estimate == 0 {
-            // If there was originally no class name but something inside needed one
-            // (e.g. there was a static property initializer that referenced "this"),
-            // store our generated name so the class expression ends up with a name.
-            shadow_ref = Ref::NONE;
-        } else if class.class_name.is_none() {
-            class.class_name = Some(LocRef {
-                ref_: shadow_ref,
-                loc: name_scope_loc,
-            });
-            self.record_declared_symbol(shadow_ref);
-        }
-
         // class name scope
         self.pop_scope();
-        if class.inner_class_ref.is_symbol() {
+        if inner_class_name_ref.is_some() {
             self.decorated_class_names.pop();
         }
 
-        shadow_ref
+        lowering
+    }
+
+    /// "class Foo { [Foo.key] }" reads the name before it is initialized.
+    fn check_early_class_access(&mut self, key: &mut Expr, name_ref: Ref, inner_ref: Option<Ref>) {
+        let mut root = key;
+        while matches!(root.data, ExprData::EDot(_)) {
+            let ExprData::EDot(dot) = &mut root.data else {
+                return;
+            };
+            root = &mut dot.target;
+        }
+        let ExprData::EIdentifier(id) = &mut root.data else {
+            return;
+        };
+        if id.ref_ != inner_ref.unwrap_or(name_ref) {
+            return;
+        }
+
+        // The inner name of a decorated class is a "var", which would not throw.
+        self.ignore_usage(id.ref_);
+        self.record_usage(name_ref);
+        id.ref_ = name_ref;
+
+        if self.warns_about_weird_code() {
+            self.log().add_range_warning_fmt(
+                Some(self.source),
+                js_lexer::range_of_identifier(self.source, root.loc),
+                format_args!(
+                    "Accessing class \"{}\" before initialization will throw",
+                    bstr::BStr::new(self.load_name_from_ref(name_ref))
+                ),
+            );
+        }
     }
 
     // Try separating the list for appending, so that it's not a pointer.
@@ -1510,7 +1293,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             'stmt_loop: for stmt in stmts.iter_mut() {
                 let mut hoisted_start = None;
-                let mut function_in_switch: Option<LocRef> = None;
+                let mut function_in_switch = None;
+                let mut function_named_arguments = None;
                 let list: &mut ListManaged<'a, Stmt> = 'list_getter: {
                     match stmt.data {
                         StmtData::SExportEquals(_) => {
@@ -1525,16 +1309,44 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // or async functions, since this is a backwards-compatibility hack from
                             // Annex B of the JavaScript standard.
                             if !p.current_scope.kind_stops_hoisting()
-                                && p.symbols[data.func.name.unwrap().ref_.inner_index() as usize]
-                                    .kind
+                                && let Some(name) = data.func.name
+                                && p.symbols[name.ref_.inner_index() as usize].kind
                                     == SymbolKind::HoistedFunction
-                                && (p.is_strict_mode() || p.will_use_renamer())
                             {
-                                if kind == StmtsKind::SwitchStmt {
-                                    function_in_switch = data.func.name;
-                                    break 'list_getter &mut visited;
+                                // Of several with one name, only the last is in the map.
+                                let name = js_ast::LocRef {
+                                    ref_: js_ast::symbol::follow_symbols(
+                                        p.symbols.as_slice(),
+                                        name.ref_,
+                                    ),
+                                    ..name
+                                };
+                                let hoisted_ref = p
+                                    .hoisted_ref_for_sloppy_mode_block_fn
+                                    .get(&name.ref_)
+                                    .copied();
+                                if let Some(hoisted_ref) = hoisted_ref {
+                                    Self::record_assignment(&mut p.symbols, hoisted_ref);
                                 }
-                                hoisted_start = Some(visited.len());
+
+                                // Only a renamer can give the "let" and the "var" different names.
+                                // Without one the function stays as it is, and the engine hoists it.
+                                if p.will_use_renamer()
+                                    || hoisted_ref.is_none()
+                                    || p.is_in_block_of_repl()
+                                {
+                                    if kind == StmtsKind::SwitchStmt && !p.is_control_flow_dead {
+                                        function_in_switch = Some(name);
+                                    } else {
+                                        hoisted_start = Some(visited.len());
+                                    }
+                                } else if p.fn_or_arrow_data_visit.is_generator_or_async_fn
+                                    && !p.current_scope.contains_direct_eval
+                                    && hoisted_ref
+                                        .is_some_and(|it| p.load_name_from_ref(it) == ARGUMENTS_STR)
+                                {
+                                    function_named_arguments = Some(name);
+                                }
                             }
                         }
                         StmtData::SEnum(_) => {
@@ -1556,39 +1368,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     before.extend_from_slice(&visited[start..]);
                     visited.truncate(start);
                 }
+                if let Some(name) = function_named_arguments {
+                    visited.push(p.store_function_named_arguments(name));
+                }
                 if let Some(name) = function_in_switch
-                    && let Some(&hoisted_ref) =
-                        p.hoisted_ref_for_sloppy_mode_block_fn.get(&name.ref_)
+                    && ((p.is_in_block_of_repl() && !p.will_use_renamer())
+                        || (p.has_typescript_commonjs_syntax && !p.is_strict_mode()))
                 {
-                    if p.current_scope.contains_direct_eval {
-                        p.symbols[hoisted_ref.inner_index() as usize]
-                            .link
-                            .set(name.ref_);
-                    } else {
-                        p.record_usage(name.ref_);
-                        p.record_scope_use(hoisted_ref);
-                        let value = Expr::init_identifier(name.ref_, name.loc);
-                        let binding = p.b(B::Identifier { r#ref: hoisted_ref }, name.loc);
-                        let mut decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
-                        decls.push(G::Decl {
-                            binding,
-                            value: Some(value),
-                        });
-                        let relocated =
-                            p.maybe_relocate_vars_to_top_level(&decls, RelocateVarsMode::Normal);
-                        if relocated.ok {
-                            visited.extend(relocated.stmt);
-                        } else {
-                            visited.push(p.s(
-                                S::Local {
-                                    kind: LocalKind::KVar,
-                                    decls: G::DeclList::from_bump_vec(decls),
-                                    ..Default::default()
-                                },
-                                name.loc,
-                            ));
-                        }
-                    }
+                    p.functions_kept_in_switch.push(name);
+                    visited.extend(p.store_block_function_of_repl(name));
                 }
                 // Outlined functions can use variables from this scope, so they can't go at the end of the module.
                 if p.react_compiler_outlined_from_nested.len() > outlined_around {
@@ -1607,7 +1395,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let mut let_decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
                 let mut var_decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
                 let mut non_fn_stmts: ListManaged<'a, Stmt> = ListManaged::new_in(p.arena);
-                let mut fn_stmts: HashMap<Ref, u32> = HashMap::default();
 
                 for stmt in before.iter().copied() {
                     match stmt.data {
@@ -1622,55 +1409,32 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // means neither identifier can be renamed to something else. So in that
                             // case we give up and do not preserve the semantics of the original code.
                             let name = data.func.name.unwrap();
-                            let name_ref = name.ref_;
+                            let written_name = p.load_name_from_ref(name.ref_);
+                            if p.will_use_renamer() || p.current_scope.contains_direct_eval {
+                                var_decls.extend(p.hoisted_decl_for_block_level_fn(name));
+                            } else {
+                                non_fn_stmts.extend(p.store_block_function_of_repl(name));
+                            }
                             if p.current_scope.contains_direct_eval {
-                                if let Some(hoisted_ref) =
-                                    p.hoisted_ref_for_sloppy_mode_block_fn.get(&name_ref)
-                                {
-                                    // Merge the two identifiers back into a single one
-                                    p.symbols[hoisted_ref.inner_index() as usize]
-                                        .link
-                                        .set(name_ref);
-                                }
                                 non_fn_stmts.push(stmt);
                                 continue;
                             }
 
-                            let gpe = fn_stmts.get_or_put(name_ref).expect("oom");
-                            let mut index = *gpe.value_ptr;
-                            if !gpe.found_existing {
-                                index = u32::try_from(let_decls.len()).expect("int cast");
-                                *gpe.value_ptr = index;
-                                let_decls.push(G::Decl {
-                                    binding: p.b(B::Identifier { r#ref: name_ref }, name.loc),
-                                    value: None,
-                                });
-
-                                // Also write the function to the hoisted sibling symbol if applicable
-                                if let Some(&hoisted_ref) =
-                                    p.hoisted_ref_for_sloppy_mode_block_fn.get(&name_ref)
-                                {
-                                    p.record_usage(name_ref);
-                                    p.record_scope_use(hoisted_ref);
-                                    let value = p.new_expr(
-                                        E::Identifier {
-                                            ref_: name_ref,
-                                            ..Default::default()
-                                        },
-                                        name.loc,
-                                    );
-                                    var_decls.push(G::Decl {
-                                        binding: p
-                                            .b(B::Identifier { r#ref: hoisted_ref }, name.loc),
-                                        value: Some(value),
-                                    });
-                                }
-                            }
-
-                            // The last function statement for a given symbol wins
                             data.func.name = None;
-                            let_decls[index as usize].value =
-                                Some(p.new_expr(E::Function { func: data.func }, stmt.loc));
+                            let mut value = p.new_expr(E::Function { func: data.func }, stmt.loc);
+                            // The "var" takes the name, and the printer cannot restore it next to "with" or "eval".
+                            if p.options.features.minify_keep_names
+                                && !p.options.features.minify_identifiers
+                                && p.hoisted_ref_for_sloppy_mode_block_fn
+                                    .get(&name.ref_)
+                                    .is_some()
+                            {
+                                value = lower_class::with_name(p.arena, written_name, value);
+                            }
+                            let_decls.push(G::Decl {
+                                binding: p.b(B::Identifier { r#ref: name.ref_ }, name.loc),
+                                value: Some(value),
+                            });
                         }
                         _ => {
                             non_fn_stmts.push(stmt);
@@ -1698,26 +1462,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     ));
                 }
 
-                if var_decls.len() > 0 {
-                    let relocated =
-                        p.maybe_relocate_vars_to_top_level(&var_decls, RelocateVarsMode::Normal);
-                    if relocated.ok {
-                        if let Some(new) = relocated.stmt {
-                            before.push(new);
-                        }
-                    } else {
-                        let decls = G::DeclList::from_bump_vec(var_decls);
-                        let loc = decls.at(0).value.unwrap().loc;
-                        before.push(p.s(
-                            S::Local {
-                                kind: LocalKind::KVar,
-                                decls,
-                                ..Default::default()
-                            },
-                            loc,
-                        ));
-                    }
-                }
+                before.extend(p.hoisted_decls_to_stmt(&var_decls));
 
                 before.extend_from_slice(&non_fn_stmts);
 
@@ -1755,9 +1500,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // filler value.
             stmts.clear();
             stmts.reserve(visited_count + before.len() + after.len());
-            stmts.extend_from_slice(&before);
-            stmts.extend_from_slice(&visited[..visited_count]);
-            stmts.extend_from_slice(&after);
+            for list in [&before[..], &visited[..visited_count], &after[..]] {
+                if !list.is_empty() {
+                    stmts.extend_from_slice(list);
+                }
+            }
 
             p.is_control_flow_dead = old_is_control_flow_dead;
         }
@@ -1842,6 +1589,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return;
         }
 
+        // The cases of a "switch" share one scope, so `s_switch` does this once it has seen every use.
+        if kind != StmtsKind::SwitchStmt && p.may_mangle_stmts(stmts) {
+            *stmts = p.mangle_stmts(stmts, kind);
+        }
+    }
+
+    fn remove_inlined_constants(&mut self, stmts: &mut [Stmt]) {
+        let p = self;
         if !p.is_in_module_scope() && !p.current_scope.contains_direct_eval {
             // Remove inlined constants now that we know whether any of these statements
             // contained a direct eval() or not. This can't be done earlier when we
@@ -1849,8 +1604,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // Inlined constants are not removed if they are in a top-level scope or
             // if they are exported (which could be in a nested TypeScript namespace).
             if p.const_values.count() > 0 {
-                let items: &mut [Stmt] = stmts.as_mut_slice();
-                for stmt in items.iter_mut() {
+                for stmt in stmts {
                     match stmt.data {
                         StmtData::SEmpty(_)
                         | StmtData::SComment(_)
@@ -1904,300 +1658,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
             }
         }
-
-        let mut is_control_flow_dead = false;
-
-        let mut output: ListManaged<'a, Stmt> = ListManaged::with_capacity_in(stmts.len(), p.arena);
-
-        let dead_code_elimination = p.options.features.dead_code_elimination;
-        for stmt in stmts.iter().copied() {
-            if is_control_flow_dead
-                && dead_code_elimination
-                && !SideEffects::should_keep_stmt_in_dead_control_flow(stmt, p.arena)
-            {
-                // Strip unnecessary statements if the control flow is dead here
-                continue;
-            }
-
-            // Inline single-use variable declarations where possible:
-            //
-            //   // Before
-            //   let x = fn();
-            //   return x.y();
-            //
-            //   // After
-            //   return fn().y();
-            //
-            // The declaration must not be exported. We can't just check for the
-            // "export" keyword because something might do "export {id};" later on.
-            // Instead we just ignore all top-level declarations for now. That means
-            // this optimization currently only applies in nested scopes.
-            //
-            // Ignore declarations if the scope is shadowed by a direct "eval" call.
-            // The eval'd code may indirectly reference this symbol and the actual
-            // use count may be greater than 1.
-            if !p.is_in_module_scope()
-                && !p.current_scope.contains_direct_eval
-                && !p.options.features.is_library
-            {
-                // Keep inlining variables until a failure or until there are none left.
-                // That handles cases like this:
-                //
-                //   // Before
-                //   let x = fn();
-                //   let y = x.prop;
-                //   return y;
-                //
-                //   // After
-                //   return fn().prop;
-                //
-                'inner: while output.len() > 0 {
-                    // Ignore "var" declarations since those have function-level scope and
-                    // we may not have visited all of their uses yet by this point. We
-                    // should have visited all the uses of "let" and "const" declarations
-                    // by now since they are scoped to this block which we just finished
-                    // visiting.
-                    let prev_idx = output.len() - 1;
-                    // borrowck: read the `StoreRef` (Copy) first, then re-borrow
-                    // `output` only when truncating.
-                    let StmtData::SLocal(mut local) = output[prev_idx].data else {
-                        break;
-                    };
-                    // "using" / "await using" declarations have disposal
-                    // side-effects on scope exit, so they must not be
-                    // removed by inlining their initializer into the use.
-                    if local.decls.len_u32() == 0
-                        || local.kind == LocalKind::KVar
-                        || local.kind.is_using()
-                        || local.is_export
-                    {
-                        break;
-                    }
-
-                    // The variable must be initialized, since we will be substituting
-                    // the value into the usage.
-                    let last_idx = (local.decls.len_u32() - 1) as usize;
-                    let last: &mut Decl = &mut local.decls.slice_mut()[last_idx];
-                    let Some(replacement) = last.value else { break };
-
-                    // The binding must be an identifier that is only used once.
-                    // Ignore destructuring bindings since that's not the simple case.
-                    // Destructuring bindings could potentially execute side-effecting
-                    // code which would invalidate reordering.
-                    let BData::BIdentifier(ident_ptr) = last.binding.data else {
-                        break;
-                    };
-                    let id = ident_ptr.r#ref;
-
-                    let symbol: &Symbol = &p.symbols[id.inner_index() as usize];
-
-                    // Try to substitute the identifier with the initializer. This will
-                    // fail if something with side effects is in between the declaration
-                    // and the usage.
-                    if symbol.use_count_estimate == 1
-                        && p.substitute_single_use_symbol_in_stmt(stmt, id, replacement)
-                    {
-                        // `const ns = await import(x); return ns` — the single use just
-                        // moved into `replacement`; unless it was an accounted-for read
-                        // (`f(ns.a)`), the namespace escapes there.
-                        if p.dynamic_import_namespace_locals.contains_key(&id)
-                            && p.namespace_tracked_uses.get(&id).copied().unwrap_or(0) == 0
-                        {
-                            // Read as "more uses than accounted for" when finalizing.
-                            p.namespace_tracked_uses.insert(id, u32::MAX);
-                        }
-                        match local.decls.len_u32() {
-                            1 => {
-                                local.decls.clear();
-                                let new_len = output.len() - 1;
-                                output.truncate(new_len);
-                                continue 'inner;
-                            }
-                            _ => {
-                                let n = local.decls.len() - 1;
-                                local.decls.truncate(n);
-                                continue 'inner;
-                            }
-                        }
-                    }
-                    break;
-                }
-            }
-
-            // don't merge super calls to ensure they are called before "this" is accessed
-            if stmt.is_super_call() {
-                output.push(stmt);
-                continue;
-            }
-
-            // The following calls to `joinWithComma` are only enabled during bundling. We do this
-            // to avoid changing line numbers too much for source maps
-
-            match stmt.data {
-                StmtData::SEmpty(_) => continue,
-
-                StmtData::SLocal(local) => {
-                    // Merge adjacent local statements
-                    if output.len() > 0 {
-                        let prev_idx = output.len() - 1;
-                        let prev_stmt = &mut output[prev_idx];
-                        if let StmtData::SLocal(mut prev_local) = prev_stmt.data {
-                            if local.can_merge_with(&prev_local) {
-                                prev_local.decls.extend_from_slice(local.decls.slice());
-                                continue;
-                            }
-                        }
-                    }
-                }
-
-                StmtData::SExpr(s_expr) => {
-                    // Merge adjacent expression statements
-                    if output.len() > 0 {
-                        let prev_idx = output.len() - 1;
-                        let prev_stmt = &mut output[prev_idx];
-                        if let StmtData::SExpr(mut prev_expr) = prev_stmt.data {
-                            if !prev_stmt.is_super_call()
-                                && p.options.runtime_merge_adjacent_expression_statements()
-                            {
-                                prev_expr.does_not_affect_tree_shaking = prev_expr
-                                    .does_not_affect_tree_shaking
-                                    && s_expr.does_not_affect_tree_shaking;
-                                prev_expr.value =
-                                    Expr::join_with_comma(prev_expr.value, s_expr.value);
-                                continue;
-                            }
-                        } else if let StmtData::SLocal(prev_local) = prev_stmt.data {
-                            //
-                            // Input:
-                            //      var f;
-                            //      f = 123;
-                            // Output:
-                            //      var f = 123;
-                            //
-                            // This doesn't handle every case. Only the very simple one.
-                            if let ExprData::EBinary(bin_assign) = s_expr.value.data {
-                                if prev_local.decls.len_u32() == 1
-                                    && bin_assign.op == OpCode::BinAssign
-                                    // we can only do this with var because var is hoisted
-                                    // the statement we are merging into may use the statement before its defined.
-                                    && prev_local.kind == LocalKind::KVar
-                                {
-                                    if let ExprData::EIdentifier(left_id) = bin_assign.left.data {
-                                        // `prev_local` is a `StoreRef` (Copy) so
-                                        // re-slicing here writes through to the arena slot.
-                                        let mut prev_local = prev_local;
-                                        let decl = &mut prev_local.decls.slice_mut()[0];
-                                        if let BData::BIdentifier(bid_ptr) = decl.binding.data {
-                                            let bid_ref = bid_ptr.r#ref;
-                                            if bid_ref.eql(left_id.ref_)
-                                                // If the value was assigned, we shouldn't merge it incase it was used in the current statement
-                                                // https://github.com/oven-sh/bun/issues/2948
-                                                // We don't have a more granular way to check symbol usage so this is the best we can do
-                                                && decl.value.is_none()
-                                            {
-                                                decl.value = Some(bin_assign.right);
-                                                p.ignore_usage(left_id.ref_);
-                                                continue;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                StmtData::SSwitch(mut s_switch) => {
-                    // Absorb a previous expression statement
-                    if output.len() > 0 && p.options.runtime_merge_adjacent_expression_statements()
-                    {
-                        let prev_idx = output.len() - 1;
-                        let prev_stmt = output[prev_idx];
-                        if let StmtData::SExpr(prev_expr) = prev_stmt.data {
-                            if !prev_stmt.is_super_call() {
-                                s_switch.test =
-                                    Expr::join_with_comma(prev_expr.value, s_switch.test);
-                                output.truncate(prev_idx);
-                            }
-                        }
-                    }
-                }
-                StmtData::SIf(mut s_if) => {
-                    // Absorb a previous expression statement
-                    if output.len() > 0 && p.options.runtime_merge_adjacent_expression_statements()
-                    {
-                        let prev_idx = output.len() - 1;
-                        let prev_stmt = output[prev_idx];
-                        if let StmtData::SExpr(prev_expr) = prev_stmt.data {
-                            if !prev_stmt.is_super_call() {
-                                s_if.test = Expr::join_with_comma(prev_expr.value, s_if.test);
-                                output.truncate(prev_idx);
-                            }
-                        }
-                    }
-
-                    // TODO: optimize jump
-                }
-
-                StmtData::SReturn(mut ret) => {
-                    // Merge return statements with the previous expression statement
-                    if output.len() > 0
-                        && ret.value.is_some()
-                        && p.options.runtime_merge_adjacent_expression_statements()
-                    {
-                        let prev_idx = output.len() - 1;
-                        let prev_stmt = output[prev_idx];
-                        if let StmtData::SExpr(prev_expr) = prev_stmt.data {
-                            if !prev_stmt.is_super_call() {
-                                ret.value = Some(Expr::join_with_comma(
-                                    prev_expr.value,
-                                    ret.value.unwrap(),
-                                ));
-                                output[prev_idx] = stmt;
-                                continue;
-                            }
-                        }
-                    }
-
-                    is_control_flow_dead = true;
-                }
-
-                StmtData::SBreak(_) | StmtData::SContinue(_) => {
-                    is_control_flow_dead = true;
-                }
-
-                StmtData::SThrow(s_throw) => {
-                    // Merge throw statements with the previous expression statement
-                    if output.len() > 0 && p.options.runtime_merge_adjacent_expression_statements()
-                    {
-                        let prev_idx = output.len() - 1;
-                        let prev_stmt = output[prev_idx];
-                        if let StmtData::SExpr(prev_expr) = prev_stmt.data {
-                            if !prev_stmt.is_super_call() {
-                                output[prev_idx] = p.s(
-                                    S::Throw {
-                                        value: Expr::join_with_comma(
-                                            prev_expr.value,
-                                            s_throw.value,
-                                        ),
-                                    },
-                                    stmt.loc,
-                                );
-                                continue;
-                            }
-                        }
-                    }
-
-                    is_control_flow_dead = true;
-                }
-
-                _ => {}
-            }
-
-            output.push(stmt);
-        }
-
-        // stmts.deinit(); — Drop handles freeing the old buffer (BumpVec is arena-backed).
-        *stmts = output;
     }
 
     pub(crate) fn index_of_enum_scope_at(&self, loc: bun_ast::Loc) -> u32 {

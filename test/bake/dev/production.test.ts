@@ -398,6 +398,29 @@ export default function () {
     expect(exitCode).toBe(1);
   });
 
+  test.concurrent("a style sheet links to no source map, because none is written", async () => {
+    const router = { root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" };
+    const app = { framework: { fileSystemRouterTypes: [router] }, bundlerOptions: { server: { sourcemap: "linked" } } };
+    using dir = tempDir("bake-production-css-map", {
+      "app.ts": `export default ${JSON.stringify({ app })};`,
+      "server.ts": `export const render = () => {}, prerender = () => ({ files: { "/index.html": "" } });`,
+      "routes/index.ts": `import "../a.css"; export default () => {};`,
+      "a.css": `a { top: 0 }`,
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--app", "./app.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(exitCode, stderr).toBe(0);
+    const [css] = new Bun.Glob("dist/**/*.css").scanSync({ cwd: String(dir), absolute: true });
+    expect(await Bun.file(css).text()).not.toContain("sourceMappingURL");
+  });
+
   test.concurrent.each([
     ["resolves", `build.onLoad({ filter: /index\\.ts$/ }, () => { throw new Error("from the plugin"); });`],
     ["rejects", `throw new Error("from the plugin");`],
@@ -422,9 +445,91 @@ export default function () {
     expect(exitCode).toBe(1);
   });
 
+  test.concurrent("source phase imports run on both sides, and only the file of the client is public", async () => {
+    const router = {
+      root: "routes",
+      style: "nextjs-pages",
+      serverEntryPoint: "./server.ts",
+      clientEntryPoint: "./client.ts",
+    };
+    using dir = tempDir("bake-production-source-phase", {
+      "client.ts": `import source empty from "./empty.wasm"; console.log(empty instanceof WebAssembly.Module);`,
+      "empty.wasm": "\0asm\x01\0\0\0",
+      "app.ts": `export default { app: { framework: ${JSON.stringify({ fileSystemRouterTypes: [router] })} } };`,
+      "server.ts": `export const prerender = async meta => ({ files: { "/index.html": await meta.pageModule.default() } });`,
+      "routes/index.ts": `
+        import source add from "../add.wasm";
+        export default async () =>
+          [new WebAssembly.Instance(add).exports.add(3, 4), add === (await import.source("../add.wasm"))].join();
+      `,
+      // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+      "add.wasm": Buffer.from("AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=", "base64"),
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--app", "./app.ts", "--outdir", "./dist"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "inherit",
+    });
+    const exitCode = await proc.exited;
+    const dist = path.join(String(dir), "dist");
+    expect(await Bun.file(path.join(dist, "index.html")).text()).toBe("7,true");
+    const outputs = (pattern: string) => [...new Bun.Glob(pattern).scanSync({ cwd: dist, absolute: true })];
+    expect(outputs("**/*.wasm").map(file => Bun.file(file).size)).toEqual([8]);
+    expect(await Bun.$`${bunExe()} ${outputs("**/*.js")}`.env(bunEnv).text()).toBe("true\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("functions are not restructured", async () => {
+    const fileSystemRouterTypes = [{ root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" }];
+    using dir = tempDir("bake-production-function-text", {
+      "app.ts": `export default { app: { framework: ${JSON.stringify({ fileSystemRouterTypes })} } };`,
+      "server.ts": `export const prerender = meta => ({ files: { "/index.html": meta.pageModule.default } });`,
+      "routes/index.ts": `export default String(() => { if (first) second(); });`,
+    });
+
+    const { stderr, exitCode } = await Bun.$`${bunExe()} build --app ./app.ts`
+      .env(bunEnv)
+      .cwd(String(dir))
+      .quiet()
+      .nothrow();
+    expect({ stderr: String(stderr), exitCode }).toMatchObject({ exitCode: 0 });
+    expect(await Bun.file(path.join(String(dir), "dist/index.html")).text()).toBe("()=>{if(first)second()}");
+  });
+
   // A production build has no client references without a separate SSR graph.
   // The build used to abort instead of reporting the file: in the parser when it
   // wraps an exported value, and in the linker when it has nothing to wrap.
+  test.concurrent('each query makes a "use client" module of its own', async () => {
+    const framework = {
+      fileSystemRouterTypes: [{ root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" }],
+      serverComponents: { ...minimalFramework.serverComponents!, separateSSRGraph: true },
+    };
+    using dir = tempDir("bake-production-use-client-query", {
+      "app.ts": `export default { app: { framework: ${JSON.stringify(framework)} } };`,
+      "server.ts": `export const prerender = meta => ({ files: { "/index.html": meta.pageModule.default() } });`,
+      "routes/index.ts": `
+        import { Button as a } from "../Button.ts?a";
+        import { Button as b } from "../Button.ts?b";
+        export default () => new Set([a.file, b.file]).size + " " + a.uid;
+      `,
+      "Button.ts": `"use client";\nexport function Button() {}`,
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--app", "./app.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+    expect(await Bun.file(path.join(String(dir), "dist/index.html")).text()).toBe("2 Button");
+  });
+
   test.concurrent.each([
     ["an exported function", `export function Button() {}`],
     ["an export clause", `function Button() {}\nexport { Button };`],
@@ -562,6 +667,32 @@ export default function () {
       .env(bunEnv)
       .throws(false);
     expect(stdout.toString()).toBe("done\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test("builds for production under NODE_ENV=development", async () => {
+    using dir = tempDir("bake-production-node-env", {
+      "server.ts": `
+        export function render() {}
+        export const prerender = meta => ({ files: { "index.html": meta.pageModule.default() } });
+      `,
+      "routes/index.tsx": `export default () => process.env.NODE_ENV + " " + <a />;`,
+      "node_modules/react/jsx-runtime.js": `export const jsx = () => "jsx";`,
+      "node_modules/react/jsx-dev-runtime.js": `export const jsxDEV = () => "jsxDEV";`,
+      "app.ts": `
+        const fsr = { root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" };
+        export default { app: { framework: { fileSystemRouterTypes: [fsr] } } };
+      `,
+    });
+
+    const { exitCode, stderr } = await Bun.$`${bunExe()} build --app ./app.ts`
+      .cwd(String(dir))
+      .env({ ...bunEnv, NODE_ENV: "development" })
+      .throws(false);
+    const html = await Bun.file(path.join(String(dir), "dist", "index.html"))
+      .text()
+      .catch(() => stderr.toString());
+    expect(html).toBe("production jsx");
     expect(exitCode).toBe(0);
   });
 

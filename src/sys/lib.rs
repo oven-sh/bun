@@ -849,7 +849,7 @@ impl AsFd for &Dir {
     }
 }
 
-// Raw Linux syscalls via rustix (linux_raw backend). Hot-path I/O on Linux
+// Raw Linux syscalls. Hot-path I/O on Linux
 // routes through here instead of glibc — see module doc. Android: same kernel,
 // same syscall ABI; `linux_syscall.rs` carries its own
 // `#![cfg(any(linux, android))]` so the gates stay in lockstep.
@@ -1640,11 +1640,11 @@ mod nocancel {
 mod posix_impl {
     use super::*;
     // Per-platform raw syscall dispatch — macOS uses `$NOCANCEL`; Linux goes
-    // through rustix's linux_raw backend (no libc trampoline);
+    // through `linux_syscall` (no libc trampoline);
     // other POSIX falls back to libc. The Linux hot paths
     // (open/openat/read/write/close/pread/pwrite/fstat) bypass these `sys_*`
     // dispatchers entirely — see the `#[cfg(target_os = "linux")]` arms on
-    // each public fn below — because rustix returns the errno in-band and we
+    // each public fn below — because the kernel returns the errno in-band and we
     // don't want to round-trip through thread-local `errno`.
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[inline]
@@ -4420,6 +4420,7 @@ pub mod c {
 // `target_os` values.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod linux {
+    use bun_core::{AtomicTriState, TriState};
     use core::ffi::c_int;
     use core::sync::atomic::AtomicU32;
     pub use libc::epoll_event;
@@ -4676,14 +4677,14 @@ pub mod linux {
 
     /// `bun.linux.RWFFlagSupport` — runtime probe for `RWF_NOWAIT` (kernel ≥ 4.14).
     pub struct RWFFlagSupport;
-    static RWF_STATE: core::sync::atomic::AtomicI8 = core::sync::atomic::AtomicI8::new(0);
+    static RWF_STATE: AtomicTriState = AtomicTriState::unknown();
     impl RWFFlagSupport {
-        /// 0 = unknown, 1 = yes, -1 = no. On first call (unknown), checks for
+        /// On first call (unknown), checks for
         /// the buggy 5.9/5.10 kernels and the env-flag override before resolving.
         #[inline]
         pub fn is_maybe_supported() -> bool {
             match RWF_STATE.load(core::sync::atomic::Ordering::Relaxed) {
-                0 => {
+                TriState::Unknown => {
                     // Kernels 5.9/5.10 have a buggy
                     // RWF_NOWAIT (returns EAGAIN spuriously); disable on those.
                     let v = bun_core::linux_kernel_version();
@@ -4693,16 +4694,20 @@ pub mod linux {
                         "BUN_FEATURE_FLAG_DISABLE_RWF_NONBLOCK"
                     ))
                     .is_some();
-                    let r = if buggy || env_off { -1 } else { 1 };
+                    let r = if buggy || env_off {
+                        TriState::No
+                    } else {
+                        TriState::Yes
+                    };
                     RWF_STATE.store(r, core::sync::atomic::Ordering::Relaxed);
-                    r > 0
+                    r == TriState::Yes
                 }
-                s => s > 0,
+                s => s == TriState::Yes,
             }
         }
         #[inline]
         pub(crate) fn disable() {
-            RWF_STATE.store(-1, core::sync::atomic::Ordering::Relaxed);
+            RWF_STATE.store(TriState::No, core::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -6283,9 +6288,8 @@ pub fn kevent_wait(
 /// Cached probe of `/proc/version` for "freebsd"
 /// (linprocfs hardcodes "des@freebsd.org"). Under FreeBSD's Linuxulator
 /// `/proc/self/fd/*` doesn't readlink, but `/dev/fd/*` does.
-/// 0=unknown, 1=linux, 2=freebsd.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-static LINUX_KERNEL_CACHED: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static LINUX_KERNEL_IS_FREEBSD: bun_core::AtomicTriState = bun_core::AtomicTriState::unknown();
 
 /// Non-probing
 /// fast-path check. Returns `true` only when a previous probe already proved
@@ -6293,33 +6297,34 @@ static LINUX_KERNEL_CACHED: core::sync::atomic::AtomicU8 = core::sync::atomic::A
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[inline]
 fn linux_kernel_cached_is_freebsd() -> bool {
-    LINUX_KERNEL_CACHED.load(core::sync::atomic::Ordering::Acquire) == 2
+    LINUX_KERNEL_IS_FREEBSD.load(core::sync::atomic::Ordering::Acquire) == bun_core::TriState::Yes
 }
 
 /// Probing variant: reads `/proc/version`
 /// once (memoized) and returns whether this is FreeBSD's Linuxulator.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn linux_kernel_is_freebsd() -> bool {
+    use bun_core::TriState;
     use core::sync::atomic::Ordering;
-    let v = LINUX_KERNEL_CACHED.load(Ordering::Acquire);
-    if v != 0 {
-        return v == 2;
+    let v = LINUX_KERNEL_IS_FREEBSD.load(Ordering::Acquire);
+    if v != TriState::Unknown {
+        return v == TriState::Yes;
     }
-    let detected: u8 = 'detect: {
+    let detected = 'detect: {
         let z = bun_core::zstr!("/proc/version");
         let Ok(file) = open(z, O::RDONLY | O::NOCTTY, 0).map(CloseOnDrop::new) else {
-            break 'detect 1;
+            break 'detect TriState::No;
         };
         let mut buf = [0u8; 512];
         let n = file.read(&mut buf).unwrap_or(0);
         if bun_core::strings::contains_case_insensitive_ascii(&buf[..n], b"freebsd") {
-            2
+            TriState::Yes
         } else {
-            1
+            TriState::No
         }
     };
-    LINUX_KERNEL_CACHED.store(detected, Ordering::Release);
-    detected == 2
+    LINUX_KERNEL_IS_FREEBSD.store(detected, Ordering::Release);
+    detected == TriState::Yes
 }
 
 /// `<prefix><fd number>`, NUL-terminated in `buf`.

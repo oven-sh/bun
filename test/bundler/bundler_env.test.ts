@@ -53,6 +53,14 @@ for (let backend of ["api", "cli"] as const) {
         stdout: systemValue + "\n",
       },
     });
+    itBundled("env/inline keeps a define in development", {
+      backend,
+      development: true,
+      dotenv: "inline",
+      define: { [`process.env.${systemKey}`]: '"defined"' },
+      files: { "/a.js": `console.log(process.env.${systemKey});` },
+      run: { stdout: "defined" },
+    });
 
     // Test disable mode - no env vars are inlined
     itBundled("env/disable", {
@@ -126,6 +134,36 @@ for (let backend of ["api", "cli"] as const) {
       });
   });
 }
+
+for (const mode of ["production", "development"]) {
+  for (const dotenv of ["inline", "APP_*"] as const) {
+    itBundled(`env/--${mode} --env=${dotenv.replace("*", "")} keeps a define`, {
+      backend: "cli",
+      [mode]: true,
+      dotenv,
+      env: { APP_A: "secret", APP_B: "secret", APP_C: "inlined" },
+      define: { "process.env.APP_A": "undefined", 'process.env["APP_B"]': '"defined"' },
+      files: { "/a.js": `console.log(process.env.APP_A, process.env.APP_B, process.env.APP_C);` },
+      run: { env: { APP_C: "at run time" }, stdout: "undefined defined inlined" },
+    });
+  }
+  itBundled(`env/--${mode} wins over NODE_ENV`, {
+    backend: "cli",
+    [mode]: true,
+    env: { NODE_ENV: "staging" },
+    files: { "/a.js": `console.log(process.env.NODE_ENV);` },
+    run: { stdout: mode },
+  });
+}
+
+itBundled("env/--production --no-bundle keeps jsx under a development define", {
+  backend: "cli",
+  production: true,
+  bundling: false,
+  define: { "process.env.NODE_ENV": '"development"' },
+  files: { "/a.jsx": `console.log(<a />);` },
+  onAfterBundle: api => api.expectFile("/out.js").toContain("react/jsx-runtime"),
+});
 
 // Assigning to a proxy variable in process.env updates the native env map and frees the old value.
 test("Bun.build inlines the env values from when it was called", async () => {

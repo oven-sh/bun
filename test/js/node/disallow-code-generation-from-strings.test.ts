@@ -672,7 +672,7 @@ describe.concurrent("=strict runs static code only", () => {
           const entry = write("uses-macro.ts", 'import { macro } from "./macro.ts" with { type: "macro" }; export default macro();');
           return (await Bun.build({ entrypoints: [entry], throw: false })).logs.map(log => log.message);
         },
-        devServer: () => Bun.serve({ port: 0, app: { root: dir, framework: {
+        devServer: () => Bun.serve({ port: 0, development: true, app: { root: dir, framework: {
           fileSystemRouterTypes: [{ root: "pages", style: "nextjs-pages", serverEntryPoint: dir + "/framework-server.ts", clientEntryPoint: dir + "/framework-client.ts" }],
           reactFastRefresh: false,
         } } }),

@@ -38,8 +38,12 @@ mod compiled_frames;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod fault_registers;
+#[cfg(unix)]
+mod program_file;
 mod stopped_builds;
 pub use compiled_frames::{DecodedReport, ShortBuildId, keep_own_segments, report_compiled_frames};
+#[cfg(unix)]
+pub use program_file::watch_program_file;
 pub use stopped_builds::{BuildDescribers, DescribeBuild, report_stopped_builds};
 
 /// Link-time target for `bun_alloc::out_of_memory()` — declared
@@ -757,9 +761,9 @@ mod draft {
         }
     }
 
-    /// Too little memory or stack for a build is an error of the build: a message and exit code 1.
+    /// For a stop that is no bug of Bun: a message and exit code 1.
     #[cold]
-    fn end_build_out_of(lacked: &[u8], place: &crate::stopped_builds::PlaceInBuild) -> ! {
+    fn end_with_error(message: &[&[u8]]) -> ! {
         // Held until the process ends: of the threads that stop together, the first one speaks.
         let _speaker = PANIC_MUTEX.lock();
         Output::flush();
@@ -770,10 +774,10 @@ mod draft {
         } else {
             b"error".as_slice()
         });
-        let _ = writer.write_all(b": Out of ");
-        let _ = writer.write_all(lacked);
-        let _ = writer.write_all(b" while compiling\n");
-        let _ = writer.write_all(place.lines());
+        let _ = writer.write_all(b": ");
+        for part in message {
+            let _ = writer.write_all(part);
+        }
         #[cfg(windows)]
         bun_sys::windows::kernel32::ExitProcess(1);
         #[cfg(not(windows))]
@@ -797,12 +801,21 @@ mod draft {
                 if matches!(reason, CrashReason::OutOfMemory)
                     && let Some(place) = crate::stopped_builds::place_of_this_thread()
                 {
-                    end_build_out_of(b"memory", &place);
+                    end_with_error(&[b"Out of memory while compiling\n", place.lines()]);
                 }
                 if has_run_out_of_stack(&reason, &seed)
                     && let Some(place) = crate::stopped_builds::place_of_this_thread()
                 {
-                    end_build_out_of(b"stack", &place);
+                    end_with_error(&[b"Out of stack while compiling\n", place.lines()]);
+                }
+                #[cfg(unix)]
+                if let Some(path) = crate::program_file::path_if_written_over() {
+                    end_with_error(&[
+                        b"\"",
+                        path,
+                        b"\" was written over while the program ran from it\n",
+                        b"note: replace a program file with mv, which leaves a running program alone\n",
+                    ]);
                 }
                 let _ = PANICKING.fetch_add(1, Ordering::SeqCst);
                 let addresses_in_trace: [usize; 20];
@@ -2283,7 +2296,7 @@ mod draft {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe extern "C" {
         /// Returns a static NUL-terminated string.
-        safe fn gnu_get_libc_version() -> *const c_char;
+        safe fn gnu_get_libc_version() -> bun_core::CStrRef<'static>;
     }
 
     // Only populated after JSC::VM::tryCreate. C++ writes this as a plain
@@ -2325,13 +2338,7 @@ mod draft {
                 let platform = bun_analytics::GenerateHeader::generate_platform::for_os();
                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
                 {
-                    let version = gnu_get_libc_version();
-                    let version_bytes: &[u8] = if version.is_null() {
-                        b""
-                    } else {
-                        // SAFETY: non-null branch — gnu_get_libc_version returned a valid C string.
-                        unsafe { bun_core::ffi::cstr(version) }.to_bytes()
-                    };
+                    let version_bytes = gnu_get_libc_version().to_cstr().to_bytes();
                     let kernel_version =
                         bun_analytics::GenerateHeader::generate_platform::kernel_version();
                     if platform.os == bun_analytics::OperatingSystem::Wsl {
@@ -3643,32 +3650,27 @@ mod draft {
         panic_impl(msg.slice(), None);
     }
 
-    /// # Safety
-    /// `message_ptr` must be valid for reads of `message_len` bytes.
     #[unsafe(no_mangle)]
-    unsafe extern "C" fn Bun__crashHandler(message_ptr: *const u8, message_len: usize) -> ! {
-        // SAFETY: caller passes a valid (ptr, len) byte slice
-        let msg = unsafe { core::slice::from_raw_parts(message_ptr, message_len) };
+    extern "C" fn Bun__crashHandler(message: bun_core::ffi::FfiSlice<'_>) -> ! {
         crash_handler(
-            CrashReason::Panic(msg),
+            CrashReason::Panic(message.as_slice()),
             TraceSeed::BeginAddr(debug::return_address()),
         );
     }
 
     /// Sets the thread's action to `Dlopen(path)`. `CrashHandler__endDlOpenAction` restores the previous action.
     /// # Safety
-    /// `path` must be a valid NUL-terminated C string that outlives the returned guard.
+    /// The guard must be dropped, not leaked.
     #[unsafe(no_mangle)]
     unsafe extern "C" fn CrashHandler__beginDlOpenAction(
-        path: *const c_char,
-    ) -> Box<ActionGuard<'static>> {
-        // SAFETY: path is a valid NUL-terminated C string that outlives the guard (caller contract)
-        let s: &'static [u8] = unsafe { bun_core::ffi::cstr(path) }.to_bytes();
+        path: bun_core::CStrRef<'_>,
+    ) -> Box<ActionGuard<'_>> {
+        let action = Action::Dlopen(path.to_cstr().to_bytes());
         // SAFETY: `CrashHandler__endDlOpenAction` drops it (caller contract)
-        Box::new(unsafe { ActionGuard::new(Action::Dlopen(s)) })
+        Box::new(unsafe { ActionGuard::new(action) })
     }
 
     /// On the thread that called `CrashHandler__beginDlOpenAction`.
     #[unsafe(no_mangle)]
-    extern "C" fn CrashHandler__endDlOpenAction(_: Box<ActionGuard<'static>>) {}
+    extern "C" fn CrashHandler__endDlOpenAction(_: Box<ActionGuard<'_>>) {}
 } // end mod draft

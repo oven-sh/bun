@@ -928,11 +928,6 @@ fn cp1252_to_codepoint_bytes_assume_not_ascii16(char: u32) -> u16 {
     CP1252_TO_UTF16_CONVERSION_TABLE[(char as u8) as usize]
 }
 
-// `copy_utf16_into_utf8` (the non-generic wrapper) lives canonically in
-// `crate::strings_impl`; re-exported at `crate::string::immutable`. The
-// `_impl<const ALLOW_TRUNCATED>` variant below is what hot paths
-// (encoding.rs, Sink.rs, websocket_client.rs) call directly.
-
 /// Q: What does the `allow_truncated_utf8_sequence` parameter do?
 /// A: If the output buffer can't fit everything, this function will write
 ///    incomplete utf-8 byte sequences if `allow_truncated_utf8_sequence` is

@@ -1,0 +1,16 @@
+warning: `wraps` never fails with `High::Empty`, but can with `High::Low`, which holds another `Empty`
+  --> $DIR/variant_never_arrives.rs:58:29
+   |
+LL |         Err(High::Empty) => 0,
+   |                             ^
+   |
+note: the function that was called
+  --> $DIR/variant_never_arrives.rs:24:4
+   |
+LL | fn wraps(n: u32) -> Result<u32, High> {
+   |    ^^^^^
+   = help: match the inner variant, or delete the arm
+   = note: `#[warn(variant_never_arrives)]` on by default
+
+warning: 1 warning emitted
+

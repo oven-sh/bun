@@ -1,0 +1,458 @@
+warning: this `get` computes again what `contains_key` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:209:33
+   |
+LL |     if map.contains_key(key) { *map.get(key).unwrap() } else { 0 }
+   |                                 ^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:209:8
+   |
+LL |     if map.contains_key(key) { *map.get(key).unwrap() } else { 0 }
+   |        ^^^^^^^^^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+   = note: `#[warn(found_then_looked_up)]` on by default
+
+warning: this `index` computes again what `contains_key` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:216:8
+   |
+LL |     map[&key]
+   |        ^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:212:9
+   |
+LL |     if !map.contains_key(&key) {
+   |         ^^^^^^^^^^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `get_mut` computes again what `contains_key` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:220:10
+   |
+LL |         *map.get_mut(&key).unwrap() += 1;
+   |          ^^^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:219:8
+   |
+LL |     if map.contains_key(&key) && other() {
+   |        ^^^^^^^^^^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `remove` computes again what `contains` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:226:9
+   |
+LL |         set.remove(&key);
+   |         ^^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:224:17
+   |
+LL |     let found = set.contains(&key);
+   |                 ^^^^^^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `index` computes again what `contains_key` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:232:19
+   |
+LL |         return map["a"] + pairs[&(a, 1)];
+   |                   ^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:231:8
+   |
+LL |     if map.contains_key("a") && pairs.contains_key(&(a, 1)) {
+   |        ^^^^^^^^^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `index` computes again what `contains_key` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:232:32
+   |
+LL |         return map["a"] + pairs[&(a, 1)];
+   |                                ^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:231:33
+   |
+LL |     if map.contains_key("a") && pairs.contains_key(&(a, 1)) {
+   |                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `index` computes again what `contains_key` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:238:51
+   |
+LL |         Some(key) if map.contains_key(&key) => map[&key],
+   |                                                   ^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:238:22
+   |
+LL |         Some(key) if map.contains_key(&key) => map[&key],
+   |                      ^^^^^^^^^^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `index` computes again what `contains_key` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:248:14
+   |
+LL |     app.names[&id].len()
+   |              ^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:243:9
+   |
+LL |     if !app.names.contains_key(&id) {
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `position` computes again what `contains` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:253:32
+   |
+LL |     if items.contains(&item) { items.iter().position(|it| *it == item).unwrap() } else { 0 }
+   |                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:253:8
+   |
+LL |     if items.contains(&item) { items.iter().position(|it| *it == item).unwrap() } else { 0 }
+   |        ^^^^^^^^^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `find` computes again what `any` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:256:45
+   |
+LL |     if items.iter().any(|it| it.0 == key) { items.iter().find(|it| it.0 == key).unwrap().1 } else { 0 }
+   |                                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:256:8
+   |
+LL |     if items.iter().any(|it| it.0 == key) { items.iter().find(|it| it.0 == key).unwrap().1 } else { 0 }
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `split_once` computes again what `contains` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:259:34
+   |
+LL |     if line.contains('=') { Some(line.split_once('=')?.0) } else { None }
+   |                                  ^^^^^^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:259:8
+   |
+LL |     if line.contains('=') { Some(line.split_once('=')?.0) } else { None }
+   |        ^^^^^^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `read` computes again what `lacks` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:267:18
+   |
+LL |     let first = *table.read(key).unwrap();
+   |                  ^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:264:8
+   |
+LL |     if table.lacks(key) {
+   |        ^^^^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `row_mut` computes again what `knows` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:269:10
+   |
+LL |         *table.row_mut(key).unwrap() = 1;
+   |          ^^^^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:268:8
+   |
+LL |     if table.knows(key) && other() {
+   |        ^^^^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `pull` computes again what `contains` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:271:38
+   |
+LL |     if table.contains(key) { first + table.pull(key).unwrap() } else { first }
+   |                                      ^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:271:8
+   |
+LL |     if table.contains(key) { first + table.pull(key).unwrap() } else { first }
+   |        ^^^^^^^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `later` computes again what `contains` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:274:30
+   |
+LL |     if table.contains(&1) { *table.later(&1).unwrap() } else { 0 }
+   |                              ^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:274:8
+   |
+LL |     if table.contains(&1) { *table.later(&1).unwrap() } else { 0 }
+   |        ^^^^^^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `name` computes again what `has` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:277:22
+   |
+LL |     if app.has(id) { app.name(id).unwrap().len() } else { 0 }
+   |                      ^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:277:8
+   |
+LL |     if app.has(id) { app.name(id).unwrap().len() } else { 0 }
+   |        ^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `parse` computes again what `is_valid` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:280:25
+   |
+LL |     if is_valid(text) { parse(text).unwrap_or(0) } else { 1 }
+   |                         ^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:280:8
+   |
+LL |     if is_valid(text) { parse(text).unwrap_or(0) } else { 1 }
+   |        ^^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `parse` computes again what `parse` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:285:28
+   |
+LL |     parse(text).is_ok() && parse(text) != Ok(1) && items.get(at).is_some() && items.get(at) != Some(&1)
+   |                            ^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:285:5
+   |
+LL |     parse(text).is_ok() && parse(text) != Ok(1) && items.get(at).is_some() && items.get(at) != Some(&1)
+   |     ^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `get` computes again what `get` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:285:79
+   |
+LL |     parse(text).is_ok() && parse(text) != Ok(1) && items.get(at).is_some() && items.get(at) != Some(&1)
+   |                                                                               ^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:285:52
+   |
+LL |     parse(text).is_ok() && parse(text) != Ok(1) && items.get(at).is_some() && items.get(at) != Some(&1)
+   |                                                    ^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `parse` computes again what `parse` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:288:51
+   |
+LL |     if matches!(parse(text), Err(_)) { 0 } else { parse(text).unwrap() }
+   |                                                   ^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:288:17
+   |
+LL |     if matches!(parse(text), Err(_)) { 0 } else { parse(text).unwrap() }
+   |                 ^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `parent` computes again what `parent` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:291:36
+   |
+LL |     if parent(ids, at).is_some() { parent(ids, at).0 } else { 0 }
+   |                                    ^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:291:8
+   |
+LL |     if parent(ids, at).is_some() { parent(ids, at).0 } else { 0 }
+   |        ^^^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `get` computes again what `get` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:294:44
+   |
+LL |     items.get(at).is_some() && Some(&1) == items.get(at)
+   |                                            ^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:294:5
+   |
+LL |     items.get(at).is_some() && Some(&1) == items.get(at)
+   |     ^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `below` computes again what `below` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:297:55
+   |
+LL |     app.below(id).is_some() && id.count_ones() > 1 && app.below(id) != Some(1)
+   |                                                       ^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:297:5
+   |
+LL |     app.below(id).is_some() && id.count_ones() > 1 && app.below(id) != Some(1)
+   |     ^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `checksum` computes again what `checksum` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:300:35
+   |
+LL |     checksum(number).is_some() && checksum(number) != Some(1)
+   |                                   ^^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:300:5
+   |
+LL |     checksum(number).is_some() && checksum(number) != Some(1)
+   |     ^^^^^^^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `insert` searches again for the key that `contains` has just missed
+  --> $DIR/found_then_looked_up.rs:307:9
+   |
+LL |         seen.insert(id);
+   |         ^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:305:9
+   |
+LL |     if !seen.contains(&id) {
+   |         ^^^^^^^^^^^^^^^^^^
+   = help: search once, with the entry for the key or the result of `insert`
+
+warning: this `insert` searches again for the key that `contains_key` has just missed
+  --> $DIR/found_then_looked_up.rs:315:9
+   |
+LL |         map.insert(key, 1);
+   |         ^^^^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:312:12
+   |
+LL |         if map.contains_key(&key) || other() {
+   |            ^^^^^^^^^^^^^^^^^^^^^^
+   = help: search once, with the entry for the key or the result of `insert`
+
+warning: this `put` searches again for the key that `contains` has just missed
+  --> $DIR/found_then_looked_up.rs:320:9
+   |
+LL |         table.put(1, 2);
+   |         ^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:319:9
+   |
+LL |     if !table.contains(&1) && other() {
+   |         ^^^^^^^^^^^^^^^^^^
+   = help: search once, with the entry for the key or the result of `insert`
+
+warning: this `put` searches again for the key that `contains` has just missed
+  --> $DIR/found_then_looked_up.rs:323:9
+   |
+LL |         ledger.put(1, 2);
+   |         ^^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:322:9
+   |
+LL |     if !ledger.contains(1) {
+   |         ^^^^^^^^^^^^^^^^^^
+   = help: search once, with the entry for the key or the result of `insert`
+
+warning: this `insert` searches again for the key that `contains` has just missed
+  --> $DIR/found_then_looked_up.rs:326:9
+   |
+LL |         shelf.insert(1, 2);
+   |         ^^^^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:325:9
+   |
+LL |     if !shelf.contains(1) {
+   |         ^^^^^^^^^^^^^^^^^
+   = help: search once, with the entry for the key or the result of `insert`
+
+warning: this `insert` searches again for the key that `contains` has just missed
+  --> $DIR/found_then_looked_up.rs:329:9
+   |
+LL |         marks.insert(1);
+   |         ^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:328:9
+   |
+LL |     if !marks.contains(1) {
+   |         ^^^^^^^^^^^^^^^^^
+   = help: search once, with the entry for the key or the result of `insert`
+
+warning: this `insert` searches again for the key that `contains_key` has just missed
+  --> $DIR/found_then_looked_up.rs:335:9
+   |
+LL |         map.insert(1, 2);
+   |         ^^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:334:9
+   |
+LL |     if !map.contains_key(&1) {
+   |         ^^^^^^^^^^^^^^^^^^^^
+   = help: search once, with the entry for the key or the result of `insert`
+
+warning: this `insert` searches again for the key that `has` has just missed
+  --> $DIR/found_then_looked_up.rs:740:9
+   |
+LL |         it.insert(&1, 1);
+   |         ^^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:739:9
+   |
+LL |     if !it.has(&1) {
+   |         ^^^^^^^^^^
+   = help: search once, with the entry for the key or the result of `insert`
+
+warning: this `clear_if_found` computes again what `has` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:744:19
+   |
+LL |     it.has(&1) && it.clear_if_found(&1)
+   |                   ^^^^^^^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:744:5
+   |
+LL |     it.has(&1) && it.clear_if_found(&1)
+   |     ^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `pull_if_found` computes again what `has` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:747:21
+   |
+LL |     if it.has(&1) { it.pull_if_found(&1).unwrap() } else { 0 }
+   |                     ^^^^^^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:747:8
+   |
+LL |     if it.has(&1) { it.pull_if_found(&1).unwrap() } else { 0 }
+   |        ^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `pull_by_closure` computes again what `has` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:750:21
+   |
+LL |     if it.has(&1) { it.pull_by_closure(&1).unwrap() } else { 0 }
+   |                     ^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:750:8
+   |
+LL |     if it.has(&1) { it.pull_by_closure(&1).unwrap() } else { 0 }
+   |        ^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: 35 warnings emitted
+

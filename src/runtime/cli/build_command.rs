@@ -1468,14 +1468,13 @@ pub(crate) fn collect_compile_assets(
     let mut push =
         |out: &mut Vec<options::OutputFile>, asset: &[u8], dest: Vec<u8>, bytes: Vec<u8>| {
             let dest = to_embedded_name(&dest);
-            if seen.contains_key(&dest) {
+            if seen.insert(&dest, ()).is_some() {
                 return Err(format!(
                     "asset {} collides with another embedded file at {}",
                     bun_fmt::quote(asset),
                     bun_fmt::quote(&dest),
                 ));
             }
-            seen.put(&dest, ());
             out.push(options::OutputFile {
                 loader: Loader::File,
                 input_loader: Loader::File,

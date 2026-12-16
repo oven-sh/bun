@@ -1,2 +1,2 @@
 [bun_js_parser]
-"tested_then_unwrapped:src/js_parser/visit/visit_expr.rs" = 2
+"tested_then_unwrapped:src/js_parser/visit/visit_expr.rs" = 1

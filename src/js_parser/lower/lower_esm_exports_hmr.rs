@@ -114,15 +114,10 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 // When React Fast Refresh needs to tag the default export, the statement
                 // cannot be moved, since a local reference is required.
                 if p.options.features.react_fast_refresh
-                    && matches!(st.value, js_ast::StmtOrExpr::Stmt(s) if matches!(s.data, js_ast::StmtData::SFunction(_)))
+                    && let js_ast::StmtOrExpr::Stmt(s) = &st.value
+                    && let js_ast::StmtData::SFunction(f) = s.data
                 {
                     'fast_refresh_edge_case: {
-                        let js_ast::StmtOrExpr::Stmt(s) = &st.value else {
-                            unreachable!()
-                        };
-                        let js_ast::StmtData::SFunction(f) = s.data else {
-                            unreachable!()
-                        };
                         let Some(symbol) = f.func.name else {
                             break 'fast_refresh_edge_case;
                         };

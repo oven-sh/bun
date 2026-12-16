@@ -1898,6 +1898,11 @@ impl Ordinal {
         debug_assert!(int >= 0);
         Self(int)
     }
+    /// `None` if `int` is negative.
+    #[inline]
+    pub const fn try_from_zero_based(int: core::ffi::c_int) -> Option<Self> {
+        if int >= 0 { Some(Self(int)) } else { None }
+    }
     /// `None` if `int` is zero or negative.
     #[inline]
     pub const fn try_from_one_based(int: core::ffi::c_int) -> Option<Self> {

@@ -234,7 +234,6 @@ void us_internal_sweep_clock_advance(struct us_loop_t *loop, unsigned int ms, in
 /* CLOCK_MONOTONIC in ns. The clock every deadline on the loop is measured
  * against, so anything comparing against one must read it and not another. */
 uint64_t us_internal_monotonic_ns(void);
-long long us_internal_sweep_timeout_ns(struct us_loop_t *loop);
 /* `now` is the monotonic ns at which the poll of this turn returned, or 0 if the loop had no deadline then. */
 void us_internal_sweep_if_due(struct us_loop_t *loop, long long now);
 /* Wake the loop no later than `ns` to start a staggered connect attempt. */

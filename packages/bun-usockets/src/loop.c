@@ -83,9 +83,9 @@ void us_internal_restart_sweep_timer(struct us_loop_t *loop) {
 /* A loop that did not poll has not read what its sockets were sent: a blocking handler, a breakpoint, a stopped process.
  * The timeouts that passed meanwhile would fire before it reads that. So of the time since the loop last polled the
  * sweep's clock counts one period, as for a sweep that runs late, and every later period begins later by the rest. */
-static inline void us_internal_sweep_discount_hold(struct us_internal_loop_data_t *data, long long now) {
+static __attribute__((noinline, cold)) void us_internal_sweep_discount_hold(struct us_internal_loop_data_t *data, long long now) {
     const long long rest = now - data->sweep_hold_ns - LIBUS_TIMEOUT_GRANULARITY_NS;
-    if (LIKELY(rest <= 0) || !data->sweep_hold_ns) {
+    if (rest <= 0 || !data->sweep_hold_ns) {
         return;
     }
     data->sweep_hold_ns += rest;
@@ -282,7 +282,7 @@ static void us_internal_accept_retry_if_due(struct us_loop_t *loop) {
 #endif
 
 /* The soonest of the sweep, staggered-connect, accept-retry and scratch deadlines, or -1. */
-static long long us_internal_next_tick_ns(struct us_loop_t *loop) {
+static inline __attribute__((always_inline)) long long us_internal_next_tick_ns(struct us_loop_t *loop) {
     long long next = loop->data.sweep_next_tick_ns;
     long long connect = loop->data.connect_next_tick_ns;
     if (connect >= 0 && (next < 0 || connect < next)) next = connect;
@@ -293,7 +293,7 @@ static long long us_internal_next_tick_ns(struct us_loop_t *loop) {
     return next;
 }
 
-long long us_internal_sweep_timeout_ns(struct us_loop_t *loop) {
+static inline __attribute__((always_inline)) long long us_internal_sweep_timeout_ns(struct us_loop_t *loop) {
     long long next = us_internal_next_tick_ns(loop);
     if (next < 0) {
         return -1;
@@ -305,9 +305,9 @@ long long us_internal_sweep_timeout_ns(struct us_loop_t *loop) {
         us_internal_sweep_discount_hold(&loop->data, now);
         next = us_internal_next_tick_ns(loop);
     }
-    long long diff = next - now;
+    const long long diff = next - now;
     /* A socket timeout may be years away, and kevent() rejects a wait of more than 1e8 seconds. */
-    if (diff > LIBUS_MAX_POLL_WAIT_NS) return LIBUS_MAX_POLL_WAIT_NS;
+    if (UNLIKELY(diff > LIBUS_MAX_POLL_WAIT_NS)) return LIBUS_MAX_POLL_WAIT_NS;
     return diff > 0 ? diff : 0;
 }
 
@@ -746,7 +746,7 @@ void us_internal_loop_post(struct us_loop_t *loop) {
 }
 
 /* Bound `timeout` (NULL == forever) by the loop's own pending work: parked TLS handshakes, and the sweep and staggered-connect deadlines. */
-static const struct timespec *us_internal_clamp_timeout(struct us_loop_t *loop, const struct timespec *timeout, struct timespec *storage) {
+static inline __attribute__((always_inline)) const struct timespec *us_internal_clamp_timeout(struct us_loop_t *loop, const struct timespec *timeout, struct timespec *storage) {
     /* Only a loop iteration releases a parked socket (us_internal_handle_low_priority_sockets). */
     if (loop->data.low_prio_head) {
         storage->tv_sec = 0;
@@ -766,6 +766,11 @@ static const struct timespec *us_internal_clamp_timeout(struct us_loop_t *loop, 
     storage->tv_sec = (time_t) sweep_sec;
     storage->tv_nsec = (long) sweep_nsec;
     return storage;
+}
+
+/* Out of line, so that us_loop_run_bun_tick() has one copy of the clamp, inline. */
+static __attribute__((noinline, cold)) const struct timespec *us_internal_clamp_timeout_again(struct us_loop_t *loop, const struct timespec *timeout, struct timespec *storage) {
+    return us_internal_clamp_timeout(loop, timeout, storage);
 }
 
 extern void Bun__JSC_onBeforeWait(void * _Nonnull jsc_vm, int * _Nonnull released_heap_access);
@@ -791,7 +796,6 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
     }
 
     struct timespec sweep_ts;
-    const long long sweep_deadline = loop->data.sweep_next_tick_ns;
     timeout = us_internal_clamp_timeout(loop, timeout, &sweep_ts);
 
     const unsigned int had_wakeups = __atomic_exchange_n(&loop->pending_wakeups, 0, __ATOMIC_ACQUIRE);
@@ -801,10 +805,11 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
      * if it had none to share. */
     int released_heap_access = 0;
     if (will_idle_inside_event_loop && loop->data.jsc_vm) {
+        const long long sweep_deadline = loop->data.sweep_next_tick_ns;
         Bun__JSC_onBeforeWait(loop->data.jsc_vm, &released_heap_access);
         /* That runs finalizers, and one of them set a socket's timeout. */
         if (UNLIKELY(loop->data.sweep_next_tick_ns != sweep_deadline)) {
-            timeout = us_internal_clamp_timeout(loop, timeout, &sweep_ts);
+            timeout = us_internal_clamp_timeout_again(loop, timeout, &sweep_ts);
         }
     }
 
@@ -833,10 +838,16 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
 
     /* The one reading of the turn for the loop's deadlines, before the dispatch: a deadline that passes in a handler is
      * for the next turn, after the poll has reported what the sockets were sent meanwhile. */
-    const long long poll_return_ns = us_internal_next_tick_ns(loop) >= 0 ? (long long) us_internal_monotonic_ns() : 0;
-    /* A poll that returns after the sweep's deadline did not sleep since then. */
-    const long long sweep_due_ns = loop->data.sweep_next_tick_ns;
-    loop->data.sweep_hold_ns = sweep_due_ns >= loop->data.sweep_base_ns && sweep_due_ns < poll_return_ns ? sweep_due_ns : poll_return_ns;
+    long long poll_return_ns = 0, hold_ns = 0;
+    if (us_internal_next_tick_ns(loop) >= 0) {
+        poll_return_ns = hold_ns = (long long) us_internal_monotonic_ns();
+        /* A poll that returns after the sweep's deadline did not sleep since then. */
+        const long long sweep_due_ns = loop->data.sweep_next_tick_ns;
+        if (UNLIKELY(sweep_due_ns < hold_ns) && sweep_due_ns >= loop->data.sweep_base_ns) {
+            hold_ns = sweep_due_ns;
+        }
+    }
+    loop->data.sweep_hold_ns = hold_ns;
 
     /* Before anything can allocate again. */
     if (handed_off)

@@ -100,7 +100,7 @@ export class Kept {
 }
 
 #[test]
-fn an_accessor_field_is_a_getter_and_a_setter() {
+fn an_accessor_field_is_a_getter_a_setter_and_work_for_a_made_constructor() {
     let places = describe(
         "export class Kept {
   accessor read = 1;
@@ -116,6 +116,8 @@ fn an_accessor_field_is_a_getter_and_a_setter() {
             "f 23 24 0 23",
             "o 31 32 23",
             "o 0 13 23",
+            "f 18 19 0 18",
+            "o 0 13 18",
         ]
     );
 }
@@ -165,7 +167,6 @@ export class Hidden {
             "f 97 106 0 101",
             "o 82 89 72",
             "s 76 79 3",
-            "o 51 64 97",
             "f 71 72 0 71",
             "o 51 64 71",
         ]

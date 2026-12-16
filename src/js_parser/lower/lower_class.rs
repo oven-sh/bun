@@ -2,8 +2,8 @@
 //! experimental decorators), standard decorators and `accessor`.
 //!
 //! This follows esbuild's `js_parser_lower_class.go`, with one difference. Every target of Bun
-//! has class fields, static blocks and `#private` names, so a member never leaves the class body
-//! and there is no `this`, `super` or `#private` name to rewrite:
+//! has class fields, static blocks and `#private` names, so a member never leaves the class body,
+//! there is no `this` or `super` to rewrite, and only a decorated `#private` name is lowered:
 //!
 //! - What runs for the class goes in a `static {}` block at the place of its member. Only a
 //!   static field with an experimental decorator is assigned behind the class.
@@ -22,7 +22,7 @@ use bun_collections::VecExt;
 
 use crate::lexer as js_lexer;
 use crate::p::P;
-use crate::parser::{ARGUMENTS_STR, Form, Ref};
+use crate::parser::{ARGUMENTS_STR, Form, Ref, UsedAs};
 use crate::visit::leading_directive_count;
 
 type BumpVec<'a, T> = bun_alloc::ArenaVec<'a, T>;
@@ -38,6 +38,8 @@ enum Decorators {
 #[derive(Clone, Copy)]
 struct ClassLoweringInfo {
     decorators: Decorators,
+    /// Standard decorators, or an `accessor` without `experimentalDecorators`.
+    has_standard_syntax: bool,
     use_define_for_class_fields: bool,
     /// Before the keys are visited, which can turn one into a literal.
     has_computed_instance_field: bool,
@@ -95,6 +97,29 @@ pub(crate) struct SuperCtor {
     call_count: u32,
 }
 
+/// A `#private` name with a standard decorator.
+#[derive(Clone, Copy)]
+pub(crate) struct LoweredPrivate {
+    /// A `WeakMap` of the values, or a `WeakSet` of the objects that have the function.
+    member_ref: Ref,
+    access: PrivateAccess,
+    /// A use such as `a.#x++` or `a?.#x` stays as written, and goes through `get #x` and `set #x`.
+    has_native_use: bool,
+}
+
+#[derive(Clone, Copy)]
+enum PrivateAccess {
+    Field,
+    AutoAccessor {
+        descriptor: Ref,
+    },
+    Method(Ref),
+    GetSet {
+        getter: Option<Ref>,
+        setter: Option<Ref>,
+    },
+}
+
 pub(crate) struct LowerClassContext<'a, const TYPESCRIPT: bool> {
     info: ClassLoweringInfo,
     class_loc: Loc,
@@ -108,6 +133,8 @@ pub(crate) struct LowerClassContext<'a, const TYPESCRIPT: bool> {
     ctor: Option<StoreRef<E::Function>>,
     extends_ref: Option<Ref>,
     auto_accessor_count: u32,
+    /// The `LoweredPrivate::member_ref` of each.
+    lowered_privates: Vec<(Ref, PropertyAnalysis)>,
     temps_place: TempsPlace,
 
     out: GeneratedCode<'a>,
@@ -267,6 +294,27 @@ impl ClassLoweringInfo {
             should_omit_field_initializer,
         }
     }
+
+    fn may_add_to_ctor(self, prop: &Property) -> bool {
+        let analysis = self.analyze_property(prop);
+        analysis.side == ClassSide::Instance
+            && ((analysis.must_lower_field && !analysis.should_omit_field_initializer)
+                || (analysis.kind == ElementKind::AutoAccessor && self.has_standard_syntax)
+                || analysis.decorators == Decorators::Standard
+                || has_parameter_fields(prop))
+    }
+}
+
+impl PrivateAccess {
+    /// Holds the function of the member that is a `kind`.
+    fn function_of(self, kind: ElementKind) -> Option<Ref> {
+        match (self, kind) {
+            (Self::Method(method), ElementKind::Method) => Some(method),
+            (Self::GetSet { getter, .. }, ElementKind::Getter) => getter,
+            (Self::GetSet { setter, .. }, ElementKind::Setter) => setter,
+            _ => None,
+        }
+    }
 }
 
 impl PropertyAnalysis {
@@ -276,14 +324,6 @@ impl PropertyAnalysis {
 
     fn is_moved_field(self) -> bool {
         self.kind == ElementKind::Field && self.must_lower_field
-    }
-
-    fn may_move_initializer_into_ctor(self) -> bool {
-        self.side == ClassSide::Instance
-            && !self.should_omit_field_initializer
-            && (self.must_lower_field
-                || (self.kind == ElementKind::AutoAccessor
-                    && self.decorators == Decorators::Standard))
     }
 
     /// The specification applies decorators in this order: static non-fields, instance
@@ -344,13 +384,10 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             .and_then(function_of);
         let shim_super_ctor_calls = class.extends.is_some()
             && ctor.is_some()
-            && class.properties.iter().any(|prop| {
-                let analysis = info.analyze_property(prop);
-                has_parameter_fields(prop)
-                    || analysis.may_move_initializer_into_ctor()
-                    || (analysis.decorators == Decorators::Standard
-                        && analysis.side == ClassSide::Instance)
-            });
+            && class
+                .properties
+                .iter()
+                .any(|prop| info.may_add_to_ctor(prop));
         let super_ctor = ctor.filter(|_| shim_super_ctor_calls).map(|ctor| {
             let name = p.temp_var_name(b"__super");
             SuperCtor {
@@ -360,7 +397,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             }
         });
 
-        Some(Box::new(Self {
+        let mut context = Box::new(Self {
             info,
             class_loc,
             form,
@@ -371,12 +408,82 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             ctor,
             extends_ref: None,
             auto_accessor_count: 0,
+            lowered_privates: Vec::new(),
             temps_place: TempsPlace::Statement,
             out: GeneratedCode::new(arena),
             decorated_class_ref: None,
             decorator_context_ref: Ref::NONE,
             next_initializer_index: [0; 4],
-        }))
+        });
+        if info.decorators == Decorators::Standard {
+            context.declare_lowered_privates(p, class);
+        }
+        Some(context)
+    }
+
+    /// Before the class is visited, since a use can come before its member.
+    #[optimize(size)]
+    fn declare_lowered_privates(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, class: &G::Class) {
+        let arena = p.arena;
+        for prop in class
+            .properties
+            .iter()
+            .filter(|prop| !prop.ts_decorators.is_empty())
+        {
+            let analysis = self.info.analyze_property(prop);
+            let (Some(private), Some(key)) = (analysis.private, prop.key) else {
+                continue;
+            };
+            if p.lowered_privates.contains_key(&private) {
+                continue;
+            }
+
+            let is_pair = matches!(
+                p.symbols[private.inner_index() as usize].kind,
+                SymbolKind::PrivateGetSetPair | SymbolKind::PrivateStaticGetSetPair
+            );
+            let hint = Self::property_name_hint(p, key);
+            let mut temp =
+                |suffix: &[u8]| self.generate_temp_ref(p, concat(arena, &[b"_", hint, suffix]));
+            let member_ref = temp(b"");
+            let access = match analysis.kind {
+                ElementKind::Field => PrivateAccess::Field,
+                ElementKind::AutoAccessor => PrivateAccess::AutoAccessor {
+                    descriptor: temp(b"_acc"),
+                },
+                kind @ (ElementKind::Getter | ElementKind::Setter) => PrivateAccess::GetSet {
+                    getter: (is_pair || kind == ElementKind::Getter).then(|| temp(b"_get")),
+                    setter: (is_pair || kind == ElementKind::Setter).then(|| temp(b"_set")),
+                },
+                _ => PrivateAccess::Method(temp(b"_fn")),
+            };
+            let lowered = LoweredPrivate {
+                member_ref,
+                access,
+                has_native_use: false,
+            };
+            p.lowered_privates.insert(private, lowered);
+            self.lowered_privates.push((member_ref, analysis));
+        }
+    }
+
+    /// `_x = new WeakMap`, or `_m = new WeakSet` and `__privateAdd(this, _m)`
+    #[optimize(size)]
+    fn initialize_lowered_privates(&mut self, p: &mut P<'a, '_, TYPESCRIPT>) {
+        let loc = self.class_loc;
+        for &(member_ref, analysis) in &self.lowered_privates {
+            let member = Self::use_ref(p, member_ref, loc);
+            let has_value = analysis.is_field_or_accessor();
+            let value = Self::new_global(p, if has_value { b"WeakMap" } else { b"WeakSet" }, loc);
+            self.out.static_prologue.push(Expr::assign(member, value));
+            if !has_value {
+                let add = Self::call_runtime(p, loc, b"__privateAdd", &[this(loc), member]);
+                match analysis.side {
+                    ClassSide::Instance => self.out.instance_members.push(add),
+                    ClassSide::Static => self.out.static_prologue.push(add),
+                }
+            }
+        }
     }
 
     fn compute_class_lowering_info(
@@ -384,11 +491,11 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         class: &G::Class,
         form: Form,
     ) -> Option<ClassLoweringInfo> {
-        // Unlike in tsc, standard decorators and their `accessor` define fields: assigning throws over an inherited read-only property.
-        let use_define_for_class_fields = !TYPESCRIPT
-            || p.options.use_define_for_class_fields
-            || class.decorators == G::ClassDecorators::StandardToLower
+        let has_standard_syntax = class.decorators == G::ClassDecorators::StandardToLower
             || (class.has_auto_accessor && p.options.features.standard_decorators);
+        // Unlike in tsc, standard decorators and their `accessor` define fields: assigning throws over an inherited read-only property.
+        let use_define_for_class_fields =
+            !TYPESCRIPT || p.options.use_define_for_class_fields || has_standard_syntax;
         let needs_lowering = class.decorators != G::ClassDecorators::None
             || class.has_auto_accessor
             || (!use_define_for_class_fields && class.properties.iter().any(is_instance_field))
@@ -410,6 +517,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
         Some(ClassLoweringInfo {
             decorators,
+            has_standard_syntax,
             use_define_for_class_fields,
             has_computed_instance_field: has_computed_instance_field(class),
         })
@@ -575,6 +683,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             self.hoist_computed_properties(p, &mut elements);
         }
         let static_prologue_index = self.out.properties.len();
+        self.initialize_lowered_privates(p);
 
         if call_instance_method_extra_initializers {
             let run = self.run_extra_initializers(p, INSTANCE_METHOD_EXTRA_INITIALIZERS, this(loc));
@@ -709,7 +818,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             let needs_value_of_key = analysis.decorators == Decorators::Standard
                 || analysis.kind == ElementKind::AutoAccessor
                 // `keep_field` may have to name the function.
-                || (self.info.decorators == Decorators::Standard
+                || (self.info.has_standard_syntax
                     && analysis.side == ClassSide::Instance
                     && prop.initializer.is_some_and(|init| init.is_anonymous_named()));
 
@@ -801,13 +910,37 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
                 self.lower_experimental_decorators(p, class, element);
             }
 
+            let lowered = analysis
+                .private
+                .and_then(|it| p.lowered_privates.get(&it).copied());
+            if let Some(lowered) = lowered
+                && (lowered.has_native_use || p.current_scope.contains_direct_eval)
+            {
+                self.forward_native_uses(p, &unmapped(prop), analysis.kind, lowered);
+            }
+
             match (element.decorators_ref, analysis.kind) {
-                (Some(ref_), _) => self.lower_decorated_element(p, prop, analysis, key, ref_),
+                (Some(ref_), _) => {
+                    self.lower_decorated_element(p, prop, analysis, key, ref_, lowered)
+                }
+                (None, ElementKind::AutoAccessor) if self.info.has_standard_syntax => {
+                    self.lower_auto_accessor(p, &prop, analysis, key)
+                }
                 (None, ElementKind::AutoAccessor) => {
                     self.rewrite_auto_accessor_to_get_set(p, class, &prop, analysis, key)
                 }
                 (None, ElementKind::Field) => self.lower_field(p, class, prop, analysis, key),
-                (None, _) => self.out.properties.push(prop),
+                // The other half of a getter and a setter may be decorated.
+                (None, kind) => match lowered.and_then(|it| it.access.function_of(kind)) {
+                    Some(fn_ref) => {
+                        let function = self.lower_private_method(p, &prop, analysis, key);
+                        let target = Self::use_ref(p, fn_ref, self.class_loc);
+                        self.out
+                            .static_prologue
+                            .push(Expr::assign(target, function));
+                    }
+                    None => self.out.properties.push(prop),
+                },
             }
         }
     }
@@ -847,7 +980,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     ) {
         prop.kind = PropertyKind::Normal;
         // A field with an experimental decorator waits: its setter may use any other field.
-        if self.info.decorators == Decorators::Standard
+        if self.info.has_standard_syntax
             && analysis.side == ClassSide::Instance
             && !self.out.instance_members.is_empty()
         {
@@ -911,6 +1044,49 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             }
             _ => b"_",
         }
+    }
+
+    /// Unlike in esbuild, the value is in a `WeakMap`. A `#private` field takes an object off the fast
+    /// path of `JSON.stringify`, `toMatchObject` compares it, and its initializer has no stack frame.
+    #[optimize(size)]
+    fn lower_auto_accessor(
+        &mut self,
+        p: &mut P<'a, '_, TYPESCRIPT>,
+        prop: &Property,
+        analysis: PropertyAnalysis,
+        key: Expr,
+    ) {
+        let loc = self.class_loc;
+        let storage = self.push_getter_of_weak_map(p, prop, key);
+        let like = Property {
+            key: Some(key),
+            ..*prop
+        };
+        self.push_setter(p, &like, loc, |p, value| {
+            Self::call_runtime(p, loc, b"__privateSet", &[this(loc), storage, value])
+        });
+        let value =
+            Self::keep_function_name(p, prop.initializer.unwrap_or_else(|| undefined(loc)), key);
+        let add = Self::call_runtime(p, loc, b"__privateAdd", &[this(loc), storage, value]);
+        self.append_member(p.arena, analysis, add);
+    }
+
+    /// `get x() { return __privateGet(this, _x) }`. Returns `_x`.
+    fn push_getter_of_weak_map(
+        &mut self,
+        p: &mut P<'a, '_, TYPESCRIPT>,
+        prop: &Property,
+        key: Expr,
+    ) -> Expr {
+        let loc = self.class_loc;
+        let name = concat(p.arena, &[b"_", Self::property_name_hint(p, key)]);
+        let weak_map = Self::new_global(p, b"WeakMap", loc);
+        let (storage_ref, assign) = self.capture(p, name, weak_map);
+        self.out.static_prologue.push(assign);
+        let storage = Self::use_ref(p, storage_ref, loc);
+        let get = Self::call_runtime(p, loc, b"__privateGet", &[this(loc), storage]);
+        self.push_getter(p, prop, get);
+        storage
     }
 
     /// `accessor x = 1` => `#x = 1; get x() { return this.#x } set x(_val) { this.#x = _val }`
@@ -1088,11 +1264,13 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         analysis: PropertyAnalysis,
         key: Expr,
         decorators_ref: Ref,
+        lowered: Option<LoweredPrivate>,
     ) {
         let (arena, loc) = (p.arena, self.class_loc);
         let order = analysis.decorator_order();
-        let hint = Self::property_name_hint(p, key);
         let name = Self::name_of_key(p, key);
+        let target = lowered.map_or_else(|| this(loc), |it| Self::use_ref(p, it.member_ref, loc));
+        let access = lowered.map(|it| it.access);
 
         let context_ref = self.decorator_context_ref;
         let decorate_element = |p: &mut P<'a, '_, TYPESCRIPT>, rest: &[Expr]| {
@@ -1106,16 +1284,14 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         };
 
         if !analysis.is_field_or_accessor() {
-            let element = match analysis.private {
+            let element = match access.and_then(|it| it.function_of(analysis.kind)) {
                 None => {
                     self.out.properties.push(prop);
-                    decorate_element(p, &[this(loc)])
+                    decorate_element(p, &[target])
                 }
-                Some(private) => {
-                    let fn_ref = self.generate_temp_ref(p, concat(arena, &[b"_", hint, b"_fn"]));
-                    let function = self.lower_private_method(p, &prop, analysis, hint, fn_ref);
-                    let access = Self::private_access(p, private, analysis);
-                    let element = decorate_element(p, &[access, function]);
+                Some(fn_ref) => {
+                    let function = self.lower_private_method(p, &prop, analysis, key);
+                    let element = decorate_element(p, &[target, function]);
                     Expr::assign(Self::use_ref(p, fn_ref, loc), element)
                 }
             };
@@ -1131,65 +1307,57 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         args.extend((prop.initializer).map(|value| Self::keep_function_name(p, value, key)));
         let value = Self::call_runtime(p, loc, b"__runInitializers", &args);
 
-        let element = if analysis.kind == ElementKind::Field {
-            prop.initializer = Some(value);
-            self.keep_field(p, prop, analysis, key);
-            let target = match analysis.private {
-                None => this(loc),
-                Some(private) => Self::private_access(p, private, analysis),
-            };
-            decorate_element(p, &[target])
-        } else {
-            // `__decorateElement` makes the getter and the setter, from a `WeakMap`.
-            let weak_map = Self::new_weak_map(p, loc);
-            let (storage_ref, assign) = self.capture(p, concat(arena, &[b"_", hint]), weak_map);
-            self.out.static_prologue.push(assign);
-            let storage = Self::use_ref(p, storage_ref, loc);
-
-            let element = if analysis.private.is_none() {
-                // This one evaluates the key and keeps the place of the property.
-                let get = Self::call_runtime(p, loc, b"__privateGet", &[this(loc), storage]);
-                self.push_getter(p, &prop, get);
-                decorate_element(p, &[this(loc), storage])
-            } else {
-                let element = decorate_element(p, &[storage, storage]);
-                let (ref_, assign) =
-                    self.capture(p, concat(arena, &[b"_", hint, b"_acc"]), element);
-                let (prop, loc) = (unmapped(prop), UNMAPPED);
-                let descriptor = Self::use_ref(p, ref_, loc);
-                self.push_getter(p, &prop, call_on_this(dot(descriptor, b"get", loc), None));
-                self.push_setter(p, &prop, loc, |_, value| {
-                    call_on_this(dot(descriptor, b"set", loc), Some(value))
-                });
-                assign
-            };
-
+        let (element, storage) = match (access, analysis.kind) {
+            (None, ElementKind::Field) => (decorate_element(p, &[target]), None),
+            // `__decorateElement` makes the getter and the setter. This one evaluates the key and keeps its place.
+            (None, _) => {
+                let storage = self.push_getter_of_weak_map(p, &prop, key);
+                (decorate_element(p, &[target, storage]), Some(storage))
+            }
+            (Some(PrivateAccess::AutoAccessor { descriptor }), _) => {
+                let element = decorate_element(p, &[target, target]);
+                (
+                    Expr::assign(Self::use_ref(p, descriptor, loc), element),
+                    Some(target),
+                )
+            }
+            (Some(_), _) => (decorate_element(p, &[target]), Some(target)),
+        };
+        if let Some(storage) = storage {
             let add = Self::call_runtime(p, loc, b"__privateAdd", &[this(loc), storage, value]);
             self.append_member(arena, analysis, add);
-            element
-        };
+        } else {
+            prop.initializer = Some(value);
+            self.keep_field(p, prop, analysis, key);
+        }
         self.out.decorator_elements[order].push(element);
 
         let run = self.run_extra_initializers(p, index + 1, this(loc));
         self.append_member(arena, analysis, run);
     }
 
-    /// A `#private` method cannot be replaced, so the name becomes an accessor for `fn_ref`.
-    /// Returns the function as written, which is defined as a public method to keep its `super`:
+    /// Returns the function as written. To keep its `super`, it is defined as a public method first:
     ///
     ///   static { _m = this.prototype["@#m"]; delete this.prototype["@#m"] }
     ///   "@#m"() {}
-    ///   get #m() { return _m_fn }
     #[optimize(size)]
     fn lower_private_method(
         &mut self,
         p: &mut P<'a, '_, TYPESCRIPT>,
         prop: &Property,
         analysis: PropertyAnalysis,
-        hint: &[u8],
-        fn_ref: Ref,
+        key: Expr,
     ) -> Expr {
+        if let Some(value) = prop.value
+            && let ExprData::EFunction(function) = value.data
+            && !function.func.flags.contains(Flags::Function::ContainsSuper)
+            && !p.current_scope.contains_direct_eval
+        {
+            return value;
+        }
+
         let (arena, loc) = (p.arena, self.class_loc);
+        let hint = Self::property_name_hint(p, key);
         let prefix: &[u8] = match analysis.kind {
             ElementKind::Getter => b"@get #",
             ElementKind::Setter => b"@set #",
@@ -1199,7 +1367,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         let name = concat(arena, &[prefix, hint]);
         self.out.properties.push(Property {
             kind: PropertyKind::Normal,
-            key: prop.key.map(|key| string(arena, name, key.loc)),
+            key: Some(string(arena, name, key.loc)),
             ..*prop
         });
         let method = || match analysis.side {
@@ -1211,48 +1379,28 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         let (method_ref, assign) = self.capture(p, concat(arena, &[b"_", hint]), method());
         self.out.static_prologue.push(assign);
         self.out.static_prologue.push(delete(method()));
-
-        let (prop, function) = (&unmapped(*prop), Self::use_ref(p, fn_ref, UNMAPPED));
-        match analysis.kind {
-            ElementKind::Getter => self.push_getter(p, prop, call_on_this(function, None)),
-            ElementKind::Setter => self.push_setter(p, prop, UNMAPPED, |_, value| {
-                call_on_this(function, Some(value))
-            }),
-            _ => self.push_getter(p, prop, function),
-        }
         Self::use_ref(p, method_ref, loc)
     }
 
-    /// `__decorateElement` reaches a `#private` member through the methods of a `WeakMap`:
-    /// `{ has: _obj => #x in _obj, get: _obj => _obj.#x, set: (_obj, _val) => _obj.#x = _val }`
+    /// `get #x() { return __privateGet(this, _x) } set #x(_val) { __privateSet(this, _x, _val) }`
+    /// esbuild rewrites each kind of use instead (`lowerPrivateSetUnOp`, ...), since its targets may lack `#private` names.
     #[optimize(size)]
-    fn private_access(
+    fn forward_native_uses(
+        &mut self,
         p: &mut P<'a, '_, TYPESCRIPT>,
-        private: Ref,
-        analysis: PropertyAnalysis,
-    ) -> Expr {
-        let (arena, loc) = (p.arena, UNMAPPED);
-        let object_ref = Self::generate_arg(p, b"_obj");
-        let (name, target) = (
-            Self::use_private(p, private, loc),
-            Self::use_ref(p, object_ref, loc),
-        );
-
-        let has = E::Binary {
-            op: js_ast::OpCode::BinIn,
-            left: name,
-            right: target,
-        };
-        let has = Self::arrow(p, &[object_ref], Expr::init(has, loc), loc);
-        if analysis.kind != ElementKind::Field {
-            return access_object(arena, &[has], loc);
+        prop: &Property,
+        kind: ElementKind,
+        private: LoweredPrivate,
+    ) {
+        if kind != ElementKind::Setter {
+            let value = p.lower_private_get(this(UNMAPPED), UNMAPPED, private);
+            self.push_getter(p, prop, value);
         }
-
-        let get = Self::arrow(p, &[object_ref], member(target, name), loc);
-        let value_ref = Self::generate_arg(p, b"_val");
-        let set = Expr::assign(member(target, name), Self::use_ref(p, value_ref, loc));
-        let set = Self::arrow(p, &[object_ref, value_ref], set, loc);
-        access_object(arena, &[has, get, set], loc)
+        if !matches!(kind, ElementKind::Getter | ElementKind::Method) {
+            self.push_setter(p, prop, UNMAPPED, |p, value| {
+                p.lower_private_set(this(UNMAPPED), UNMAPPED, private, value)
+            });
+        }
     }
 
     fn run_extra_initializers(
@@ -1525,8 +1673,8 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         p.call_runtime(loc, name, ExprNodeList::from_arena_slice(args))
     }
 
-    fn new_weak_map(p: &mut P<'a, '_, TYPESCRIPT>, loc: Loc) -> Expr {
-        let target = Expr::init_identifier(p.find_symbol(loc, b"WeakMap").r#ref, loc);
+    fn new_global(p: &mut P<'a, '_, TYPESCRIPT>, name: &'static [u8], loc: Loc) -> Expr {
+        let target = Expr::init_identifier(p.find_symbol(loc, name).r#ref, loc);
         let new = E::New {
             target,
             close_parens_loc: loc,
@@ -1584,6 +1732,124 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             let ref_ = super_ctor.ref_;
             self.record_usage(ref_);
             *target = Expr::init_identifier(ref_, target.loc);
+        }
+    }
+
+    fn use_temp(&mut self, ref_: Ref, loc: Loc) -> Expr {
+        LowerClassContext::use_ref(self, ref_, loc)
+    }
+
+    /// `#x in a` => `__privateIn(_x, a)`
+    #[cold]
+    pub(crate) fn lower_private_brand_check(
+        &mut self,
+        target: Expr,
+        loc: Loc,
+        private: LoweredPrivate,
+    ) -> Expr {
+        let args = [self.use_temp(private.member_ref, loc), target];
+        LowerClassContext::call_runtime(self, loc, b"__privateIn", &args)
+    }
+
+    /// `a.#x` => `__privateGet(a, _x)`
+    fn lower_private_get(&mut self, target: Expr, loc: Loc, private: LoweredPrivate) -> Expr {
+        let mut helper: &[u8] = b"__privateGet";
+        let mut args = vec![target, self.use_temp(private.member_ref, loc)];
+        args.extend(match private.access {
+            PrivateAccess::Field => None,
+            PrivateAccess::AutoAccessor { descriptor } => {
+                Some(dot(self.use_temp(descriptor, loc), b"get", loc))
+            }
+            PrivateAccess::GetSet { getter, .. } => getter.map(|it| self.use_temp(it, loc)),
+            PrivateAccess::Method(method) => {
+                helper = b"__privateMethod";
+                Some(self.use_temp(method, loc))
+            }
+        });
+        LowerClassContext::call_runtime(self, loc, helper, &args)
+    }
+
+    /// `a.#x = 1` => `__privateSet(a, _x, 1)`
+    fn lower_private_set(
+        &mut self,
+        target: Expr,
+        loc: Loc,
+        private: LoweredPrivate,
+        value: Expr,
+    ) -> Expr {
+        let mut args = vec![target, self.use_temp(private.member_ref, loc), value];
+        args.extend(match private.access {
+            PrivateAccess::Field | PrivateAccess::Method(_) => None,
+            PrivateAccess::AutoAccessor { descriptor } => {
+                Some(dot(self.use_temp(descriptor, loc), b"set", loc))
+            }
+            PrivateAccess::GetSet { setter, .. } => setter.map(|it| self.use_temp(it, loc)),
+        });
+        LowerClassContext::call_runtime(self, loc, b"__privateSet", &args)
+    }
+
+    /// The `a` and the `#x` of `a.#x`, which is not visited yet, if the name is lowered.
+    fn extract_private_index(&self, expr: Expr) -> Option<(Expr, LoweredPrivate)> {
+        let index = expr
+            .data
+            .e_index()
+            .filter(|it| it.optional_chain.is_none())?;
+        let ExprData::EPrivateIdentifier(private) = index.index.data else {
+            return None;
+        };
+        let name = self.load_name_from_ref(private.ref_);
+        let member = self
+            .open_scopes()
+            .find_map(|scope| scope.members.get(name))?;
+        Some((index.target, *self.lowered_privates.get(&member.ref_)?))
+    }
+
+    /// For the visited `a.#x`.
+    #[cold]
+    pub(crate) fn maybe_lower_private_index(
+        &mut self,
+        index: &E::Index,
+        loc: Loc,
+        ref_: Ref,
+        used_as: UsedAs,
+    ) -> Option<Expr> {
+        let private = self.lowered_privates.get_mut(&ref_)?;
+        if index.optional_chain.is_some() || used_as.is_assigned() || used_as.is_callee() {
+            private.has_native_use = true;
+            return None;
+        }
+        let private = *private;
+        Some(self.lower_private_get(index.target, loc, private))
+    }
+
+    /// Visits `a.#x = 1` if it lowers it.
+    #[cold]
+    pub(crate) fn maybe_lower_private_assign(
+        &mut self,
+        assign: &mut E::Binary,
+        loc: Loc,
+    ) -> Option<Expr> {
+        let (mut target, private) = self.extract_private_index(assign.left)?;
+        // Visiting `a.#x` warns that this throws.
+        if let PrivateAccess::Method(_) | PrivateAccess::GetSet { setter: None, .. } =
+            private.access
+        {
+            return None;
+        }
+        self.visit_expr(&mut target);
+        self.visit_expr(&mut assign.right);
+        Some(self.lower_private_set(target, loc, private, assign.right))
+    }
+
+    /// `a.#x(b)` => `a.#x.call(a, b)`, before it is visited.
+    #[cold]
+    pub(crate) fn maybe_lower_private_call(&mut self, call: &mut E::Call) {
+        if let Some((target, _)) = self.extract_private_index(call.target)
+            && matches!(target.data, ExprData::EThis(_) | ExprData::EIdentifier(_))
+            && call.optional_chain.is_none()
+        {
+            call.target = dot(call.target, b"call", call.target.loc);
+            call.args.insert(0, target);
         }
     }
 }
@@ -1728,13 +1994,6 @@ fn array(items: &[Expr], loc: Loc) -> Expr {
     Expr::init(array, loc)
 }
 
-fn access_object(arena: &Arena, methods: &[Expr], loc: Loc) -> Expr {
-    let entries: Vec<_> = ([b"has", b"get", b"set"].into_iter().zip(methods))
-        .map(|(name, &method)| (string(arena, name, loc), method))
-        .collect();
-    object(&entries, loc)
-}
-
 fn object(entries: &[(Expr, Expr)], loc: Loc) -> Expr {
     let mut object = E::Object {
         is_single_line: true,
@@ -1798,16 +2057,6 @@ fn call(target: Expr, args: &[Expr], loc: Loc) -> Expr {
         ..Default::default()
     };
     Expr::init(call, loc)
-}
-
-/// `function.call(this, value)`
-fn call_on_this(function: Expr, value: Option<Expr>) -> Expr {
-    let loc = function.loc;
-    let target = dot(function, b"call", loc);
-    match value {
-        Some(value) => call(target, &[this(loc), value], loc),
-        None => call(target, &[this(loc)], loc),
-    }
 }
 
 /// `super(...args);`

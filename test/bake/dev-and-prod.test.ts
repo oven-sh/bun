@@ -145,11 +145,13 @@ devTest("standard decorators runtime import", {
       const double = () => ({ init: value => value * 2 });
       class A { @double accessor a = 1; }
       console.log("a = " + new A().a);
+      class B { accessor b; @(() => {}) #m() { return #m in this; } run() { return (this.b = this.#m()); } }
+      console.log("b = " + new B().run());
     `,
   },
   async test(dev) {
     await using c = await dev.client("/");
-    await c.expectMessage("a = 2");
+    await c.expectMessage("a = 2", "b = true");
   },
 });
 devTest("using runtime import", {

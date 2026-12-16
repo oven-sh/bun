@@ -126,6 +126,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.pop_scope();
         let mut func = func;
         func.flags.insert(flags::Function::IsUniqueFormalParameters);
+        if p.last_super_loc.start > loc.start {
+            func.flags.insert(flags::Function::ContainsSuper);
+        }
         let args = func.args.slice();
         let value = p.new_expr(E::Function { func }, loc);
 

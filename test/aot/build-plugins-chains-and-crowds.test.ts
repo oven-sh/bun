@@ -65,6 +65,19 @@ build.onLoad({ filter: /b\\.ts$/ }, (args: any) => { tell("second onLoad", args)
     ],
     prints: "main\n",
   },
+  "onResolve is asked about all imports with attributes before it has to answer one": {
+    files: {
+      "main.ts": `import a from "./a.json" with { type: "json" }; import b from "./b.json" with { type: "json" }; console.log(a + b);`,
+      "a.json": `"a"`,
+      "b.json": `"b"`,
+    },
+    plugins: [
+      `const second = Promise.withResolvers<undefined>();
+build.onResolve({ filter: /^\\.\\/a\\.json$/ }, () => second.promise);
+build.onResolve({ filter: /^\\.\\/b\\.json$/ }, () => second.resolve(undefined));`,
+    ],
+    prints: "ab\n",
+  },
   "two hundred files through onResolve and onLoad": {
     files: {
       "main.ts":

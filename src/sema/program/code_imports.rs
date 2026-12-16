@@ -8,7 +8,7 @@ use crate::import_sites::{
     is_name_written_out, is_site_of_handed_url,
 };
 use crate::resolve::{
-    CodeFailure, CodeFile, CodeImportForm, CodeImportKind, CodeRequest, CodeResolution,
+    CodeFailure, CodeFile, CodeImport, CodeImportForm, CodeImportKind, CodeRequest, CodeResolution,
     ComputedCandidate, ComputedCodeRequest, ComputedResolution, ComputedUnknown, ExternalKind,
     FinishedFile, HostPayload, HostResolution, LoaderRequest, SiteOfComputedLoad, SiteResolution,
     join, may_load_computed,
@@ -38,9 +38,12 @@ pub(super) fn resolve_code_imports<'s, 'r>(
             && !context.host.is_name_for_transpiler_alone(name)
             && analyzed.analysis.path_to_resolve_from(index).is_none();
         let kind = CodeImportKind::from_site(site.kind);
-        // `resolve_site()` asks with the attributes, which is another question.
-        (is_resolved_from_file && site.attributes.is_none())
-            .then(|| (name, kind, CodeImportForm::from_site(site.kind)))
+        is_resolved_from_file.then(|| CodeImport {
+            specifier: name,
+            kind,
+            form: CodeImportForm::from_site(site.kind),
+            attributes: written_attributes(hir, site, atoms).unwrap_or_default(),
+        })
     });
     context.host.prepare_to_resolve(key.path, &mut names);
     for (index, site) in sites.iter().enumerate() {
@@ -421,8 +424,7 @@ fn resolve_site<'r>(
     if is_macro_import(hir, site) {
         return SiteResolution::Constant(CodeResolution::Erased);
     }
-    let attributes =
-        written_attributes(hir, site, |atom| atoms.bytes(atom).to_vec()).unwrap_or_default();
+    let attributes = written_attributes(hir, site, atoms).unwrap_or_default();
     let resolution = match is_unknown(specifier) {
         true => CodeResolution::NotFound(CodeFailure::ModuleNotFound),
         false => resolver.resolve_code(&CodeRequest {
@@ -739,8 +741,9 @@ fn type_attribute(hir: &hir::File<'_>, site: &ImportSite) -> Option<Atom> {
 fn written_attributes(
     hir: &hir::File<'_>,
     site: &ImportSite,
-    text: impl Fn(Atom) -> Vec<u8>,
+    atoms: &Interner<'_>,
 ) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+    let text = |atom| atoms.bytes(atom).to_vec();
     let is_import = CodeImportKind::from_site(site.kind) == CodeImportKind::Import;
     let ExprKind::Object(props) = hir[site.attributes.some().filter(|_| is_import)?].kind else {
         return None;

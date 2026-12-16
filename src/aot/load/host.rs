@@ -20,10 +20,10 @@ use bun_sema::hir_from_data::{DataValue, FOLDER_OF_DATABASE, HostValue};
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::{HostLoader, HostModuleId};
 use bun_sema::resolve::{
-    CaseSensitivity, CodeHost, CodeImportForm, CodeImportKind, CodeParseRequest, CodeRead,
-    CodeRequest, ComputedCodeRequest, EarlyTransformRequest, ExternalKind, FileSearch, FileStamp,
-    FinishedFile, FoundCode, Host, HostPayload, HostResolution, LoaderRequest, MacroRequest,
-    ModuleDetection, ParsedCode, ScriptKind, TransformRequest, TreeChange,
+    CaseSensitivity, CodeHost, CodeImport, CodeImportForm, CodeImportKind, CodeParseRequest,
+    CodeRead, CodeRequest, ComputedCodeRequest, EarlyTransformRequest, ExternalKind, FileSearch,
+    FileStamp, FinishedFile, FoundCode, Host, HostPayload, HostResolution, LoaderRequest,
+    MacroRequest, ModuleDetection, ParsedCode, ScriptKind, TransformRequest, TreeChange,
     is_declaration_file_name, join, parent_directory, to_path, to_path_in,
 };
 use bun_sema::session::{Arena, Session};
@@ -1355,18 +1355,19 @@ impl CodeHost for LoadHost<'_> {
     fn prepare_to_resolve<'n>(
         &self,
         importer: &'n [u8],
-        imports: &mut dyn Iterator<Item = (&'n [u8], CodeImportKind, CodeImportForm)>,
+        imports: &mut dyn Iterator<Item = CodeImport<'n>>,
     ) {
         if !self.input.provider.has_resolve_plugins() {
             return;
         }
-        let requests = imports.map(|(specifier, kind, form)| CodeRequest {
-            specifier,
+        let imports: Vec<CodeImport<'_>> = imports.collect();
+        let requests = imports.iter().map(|import| CodeRequest {
+            specifier: import.specifier,
             importer,
             directory: b"",
-            kind,
-            form,
-            attributes: &[],
+            kind: import.kind,
+            form: import.form,
+            attributes: &import.attributes,
         });
         // As `resolve_code()` asks them.
         let is_asked_of_plugins = |request: &CodeRequest<'_>| {

@@ -1,6 +1,6 @@
 use super::{
-    CodeFailure, CodeImportForm, CodeImportKind, CodeRequest, ComputedCodeRequest, ExternalKind,
-    Host, ParseOptions, SiteResolution, TranspileSettings, find_file_plainly,
+    CodeFailure, CodeImport, CodeImportKind, CodeRequest, ComputedCodeRequest, ExternalKind, Host,
+    ParseOptions, SiteResolution, TranspileSettings, find_file_plainly,
 };
 use crate::atom::Interner;
 use crate::bind::Bound;
@@ -38,7 +38,7 @@ pub trait CodeHost: Host {
     fn prepare_to_resolve<'n>(
         &self,
         _importer: &'n [u8],
-        _imports: &mut dyn Iterator<Item = (&'n [u8], CodeImportKind, CodeImportForm)>,
+        _imports: &mut dyn Iterator<Item = CodeImport<'n>>,
     ) {
     }
 

@@ -1,12 +1,13 @@
 use super::{
-    CodeFailure, CodeImport, CodeImportKind, CodeRequest, ComputedCodeRequest, ExternalKind, Host,
-    ParseOptions, SiteResolution, TranspileSettings, find_file_plainly,
+    CodeFailure, CodeImport, CodeImportForm, CodeImportKind, CodeRequest, CodeResolution,
+    ComputedCodeRequest, ExternalKind, Host, ParseOptions, SiteResolution, TranspileSettings,
+    find_file_plainly,
 };
 use crate::atom::Interner;
 use crate::bind::Bound;
 use crate::file_analysis::FileAnalysis;
 use crate::fold::Decisions;
-use crate::hir::{CallId, ExprId, File};
+use crate::hir::{CallId, ExprId, File, ImportPhase};
 use crate::hir_from_data::HostValue;
 use crate::json::Json;
 use crate::module_format::{DeclaredModuleType, ModuleFormat};
@@ -103,6 +104,11 @@ pub trait CodeHost: Host {
     }
 
     fn create_module_from_data_url(&self, _url: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+
+    /// The module that a plain import loads in the place of an import with a phase.
+    fn create_module_of_phase(&self, _request: &PhaseRequest<'_>) -> Option<Vec<u8>> {
         None
     }
 
@@ -511,6 +517,15 @@ pub struct FinishedFile<'a, 's> {
     pub analysis: &'a FileAnalysis<'s>,
     pub atoms: &'a Interner<'s>,
     pub resolutions: &'a [SiteResolution<'a>],
+}
+
+pub struct PhaseRequest<'a> {
+    pub phase: ImportPhase,
+    pub importer: &'a [u8],
+    pub specifier: &'a [u8],
+    pub target: CodeResolution<'a>,
+    pub type_attribute: Option<&'a [u8]>,
+    pub embed_attribute: Option<&'a [u8]>,
 }
 
 pub struct ParsedFile<'a, 's> {

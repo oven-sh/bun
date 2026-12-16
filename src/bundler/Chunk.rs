@@ -504,14 +504,23 @@ impl ChunkOutput<'_, '_> {
                 let use_outdir_relative_path = from_chunk_dir.is_empty()
                     || reference_path_style == ReferencePathStyle::OutdirRelative
                     || !import_prefix.is_empty();
-                let reference_to = |file_path: &[u8]| {
+                let reference_to = |file_path: &[u8], query: Query| {
                     let file_path: &[u8] = &chunk.as_referenced(file_path);
+                    if query.kind() == QueryKind::ModuleSource {
+                        return bundle.reference_to_copy(
+                            linker_graph.ast.items_target()[query.index() as usize],
+                            import_prefix,
+                            from_chunk_dir,
+                            file_path,
+                        );
+                    }
                     let path = if use_outdir_relative_path {
                         Path::from(file_path)
                     } else {
                         Path::relative(from_chunk_dir, file_path)
                     };
-                    chunk.escape_reference(path.into_portable(), linker_graph)
+                    let path = chunk.escape_reference(path.into_portable(), linker_graph);
+                    (import_prefix, path)
                 };
 
                 let urls_for_css: &[&[u8]] = if standalone_chunk_contents.is_some() {
@@ -529,6 +538,7 @@ impl ChunkOutput<'_, '_> {
                         }
                         QueryKind::Chunk
                         | QueryKind::Asset
+                        | QueryKind::ModuleSource
                         | QueryKind::Scb
                         | QueryKind::HtmlImport => {
                             let index = piece.query.index() as usize;
@@ -557,7 +567,7 @@ impl ChunkOutput<'_, '_> {
                             }
 
                             let file_path: &[u8] = match piece.query.kind() {
-                                QueryKind::Asset => {
+                                QueryKind::Asset | QueryKind::ModuleSource => {
                                     let Some(file) = additional_files[index].slice().last() else {
                                         Output::panic(format_args!(
                                             "Internal error: missing asset file"
@@ -587,9 +597,8 @@ impl ChunkOutput<'_, '_> {
                                 QueryKind::None | QueryKind::ChunkId => unreachable!(),
                             };
 
-                            let reference = reference_to(file_path);
-                            let cheap_normalizer =
-                                cheap_prefix_normalizer(import_prefix, &reference);
+                            let (prefix, reference) = reference_to(file_path, piece.query);
+                            let cheap_normalizer = cheap_prefix_normalizer(prefix, &reference);
                             count += cheap_normalizer[0].len() + cheap_normalizer[1].len();
                         }
                         QueryKind::None => {}
@@ -628,6 +637,7 @@ impl ChunkOutput<'_, '_> {
                         }
                         QueryKind::Asset
                         | QueryKind::Chunk
+                        | QueryKind::ModuleSource
                         | QueryKind::Scb
                         | QueryKind::HtmlImport => {
                             let index = piece.query.index() as usize;
@@ -675,7 +685,7 @@ impl ChunkOutput<'_, '_> {
                             }
 
                             let file_path: &[u8] = match piece.query.kind() {
-                                QueryKind::Asset => 'brk: {
+                                QueryKind::Asset | QueryKind::ModuleSource => 'brk: {
                                     let files = &additional_files[index];
                                     debug_assert!(files.len() > 0);
 
@@ -735,9 +745,8 @@ impl ChunkOutput<'_, '_> {
                                 _ => unreachable!(),
                             };
 
-                            let reference = reference_to(file_path);
-                            let cheap_normalizer =
-                                cheap_prefix_normalizer(import_prefix, &reference);
+                            let (prefix, reference) = reference_to(file_path, piece.query);
+                            let cheap_normalizer = cheap_prefix_normalizer(prefix, &reference);
 
                             if !cheap_normalizer[0].is_empty() {
                                 total_buf.extend_from_slice(cheap_normalizer[0]);
@@ -850,6 +859,8 @@ pub enum QueryKind {
     HtmlImport = 4,
     /// Given a chunk index, print the chunk's content hash as `[hash]` prints it
     ChunkId = 5,
+    /// Given the source index of a WebAssembly file, print what the chunk imports or fetches its copy by
+    ModuleSource = 6,
 }
 
 impl QueryKind {
@@ -863,6 +874,7 @@ impl QueryKind {
             QueryKind::Scb => b'S',
             QueryKind::HtmlImport => b'H',
             QueryKind::ChunkId => b'I',
+            QueryKind::ModuleSource => b'M',
             QueryKind::None => unreachable!(),
         }
     }
@@ -876,6 +888,7 @@ impl QueryKind {
             b'S' => Some(QueryKind::Scb),
             b'H' => Some(QueryKind::HtmlImport),
             b'I' => Some(QueryKind::ChunkId),
+            b'M' => Some(QueryKind::ModuleSource),
             _ => None,
         }
     }

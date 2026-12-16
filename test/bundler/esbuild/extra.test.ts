@@ -502,6 +502,15 @@ describe("bundler", () => {
       run: { stdout: "1\n2\n3\n4" },
     });
   }
+  itBundled("extra/ExportStarFromExternalBun", {
+    files: {
+      "in.js": `import { version } from './re-export'; console.log(version === Bun.version)`,
+      "re-export.js": `export * from 'bun'`,
+    },
+    target: "node",
+    external: ["bun"],
+    run: { stdout: "true" },
+  });
   itBundled("extra/ExportStarFromBun", {
     files: {
       "in.js": `import { version } from './re-export'; console.log(version === Bun.version)`,

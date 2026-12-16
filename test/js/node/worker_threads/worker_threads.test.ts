@@ -1338,6 +1338,7 @@ test("a listener on parentPort takes over from the global scope of a node worker
 });
 
 test.concurrent.each([
+  // No signal tells that a message arrived that nobody listens to yet.
   ["after a top-level await", `await Bun.sleep(50); parentPort.on("message", data => parentPort.postMessage(data));`],
   ["in a timer", `setTimeout(() => parentPort.on("message", data => parentPort.postMessage(data)), 50);`],
 ])("messages wait for a listener that a node worker adds to parentPort %s", async (_, code) => {

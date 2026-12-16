@@ -5031,6 +5031,8 @@ impl<'a> Resolver<'a> {
                     }
 
                     out.package_json = out.package_json.or(package_json);
+                    this.findings.package_with_legacy_main =
+                        package_json.filter(|_| key == b"main");
                     return MatchStatus::Success;
                 }
             }
@@ -5042,6 +5044,7 @@ impl<'a> Resolver<'a> {
             .is_success()
         {
             out.package_json = out.package_json.or(package_json);
+            this.findings.package_with_legacy_main = package_json;
             if kind.is_common_js() {
                 this.findings.package_with_invalid_main =
                     package_json.filter(|it| !it.main().is_empty());

@@ -1,5 +1,5 @@
 // What NodeRequireModule.cpp throws and warns about.
-const { basename, isAbsolute, join, sep, toNamespacedPath } = require("node:path");
+const { basename, dirname, isAbsolute, join, resolve, sep, toNamespacedPath } = require("node:path");
 const { pathToFileURL } = Bun;
 const defaults = () => require("internal/modules/defaults");
 
@@ -114,6 +114,72 @@ function prepareVMDefaultLoaderImport(referrer: string) {
   return referrer || pathToFileURL(join(require("internal/options").importBaseDirectory(), "[import]")).href;
 }
 
+/** The nearest package.json, or null if it is unreadable. */
+function readPackageScope(folder: string): any {
+  for (; basename(folder) !== "node_modules"; folder = dirname(folder)) {
+    try {
+      return JSON.parse(require("node:fs").readFileSync(join(folder, "package.json"), "utf8").trimStart());
+    } catch (error: any) {
+      if (error.code !== "ENOENT") return null;
+    }
+    if (dirname(folder) === folder) return;
+  }
+}
+
+// emitLegacyIndexDeprecation() of https://github.com/nodejs/node/blob/v26.12.1/lib/internal/modules/esm/resolve.js
+const packagesWithGuessedMain = new Set<string>();
+function warnAboutGuessedMain(pjsonPath: string, main: string, path: string, importer: string) {
+  const folder = dirname(pjsonPath) + sep;
+  if (packagesWithGuessedMain.$has(folder) || resolve(folder, main) === path) return;
+  packagesWithGuessedMain.$add(folder);
+  if (readPackageScope(dirname(path))?.type !== "module") return;
+  const file = path.startsWith(folder) ? path.slice(folder.length) : basename(path);
+  process.emitWarning(
+    main
+      ? `Package ${folder} has a "main" field set to "${main}", excluding the full filename and extension to the resolved file at "${file}", imported from ${importer}.\n Automatic extension resolution of the "main" field is deprecated for ES modules.`
+      : `No "main" or "exports" field defined in the package.json for ${folder} resolving the main entry point "${file}", imported from ${importer}.\nDefault "index" lookups for the main are deprecated for ES modules.`,
+    "DeprecationWarning",
+    "DEP0151",
+  );
+}
+
+// moduleResolve() of the same file, for the requests that name no module on disk.
+function resolveImportMeta(specifier: string, base: string, parent: any): string | undefined {
+  if (parent !== undefined) {
+    if (!require("internal/options").getOptionValue("--experimental-import-meta-resolve") || parent?.paths) return;
+    if (typeof parent !== "string" && !(parent instanceof URL)) {
+      throw $ERR_INVALID_ARG_TYPE("parentURL", ["string", "URL"], parent);
+    }
+    base = `${parent}`;
+  }
+  if (isAbsolute(base) || isAbsolute(specifier) || require("node:module").isBuiltin(specifier)) return;
+  const isRelative = specifier.startsWith("./") || specifier.startsWith("../");
+  const url = URL.parse(specifier, isRelative ? base : undefined);
+  if (url) return url.href;
+  if (base.startsWith("data:")) {
+    throw $ERR_UNSUPPORTED_RESOLVE_REQUEST(
+      `Failed to resolve module specifier "${specifier}" from "${base}": Invalid relative URL or base scheme is not hierarchical.`,
+    );
+  }
+  // Throws for a parent that is no file.
+  if (parent !== undefined) require("node:url").fileURLToPath(base);
+  if (!specifier.endsWith("/") || specifier[0] === "#" || !base.startsWith("file:")) return;
+
+  if (require("internal/options").getOptionValue("--experimental-package-map")) return;
+  const name = specifier.split("/", specifier[0] === "@" ? 2 : 1).join("/");
+  if (name[0] === "." || name.endsWith("/") || specifier.includes("%") || specifier.includes("\\")) return;
+  const folder = Bun.fileURLToPath(new URL(".", base));
+  const self = readPackageScope(folder);
+  if (self?.name === name && self.exports != null) return;
+  for (const modules of require("node:module")._nodeModulePaths(folder)) {
+    if (!require("node:fs").existsSync(join(modules, name))) continue;
+    const pjson = readPackageScope(join(modules, name));
+    if (pjson === null || pjson?.exports != null) return;
+    const pjsonPath = join(modules, name, "package.json");
+    return new URL(`.${specifier.slice(name.length)}`, pathToFileURL(pjsonPath)).href;
+  }
+}
+
 const packagesWithInvalidMain = new Set<string>();
 function warnAboutInvalidMain(pjsonPath: string, main: string) {
   if (packagesWithInvalidMain.$has(pjsonPath)) return;
@@ -160,6 +226,8 @@ export default {
   throwRequireESMIfJavaScript,
   trace,
   warnAboutInvalidMain,
+  warnAboutGuessedMain,
+  resolveImportMeta,
   warnAboutModuleParent,
   prepareVMDefaultLoaderImport,
 };

@@ -4,6 +4,7 @@
 
 #include "ImportMetaObject.h"
 #include "NodeCommandLine.h"
+#include "NodeRequireModule.h"
 #include "ModuleHooks.h"
 #include "ZigGlobalObject.h"
 #include "ExtendedDOMClientIsoSubspaces.h"
@@ -578,6 +579,13 @@ JSC_DEFINE_HOST_FUNCTION(functionImportMeta__resolve,
         JSValue resolved = Bun::resolveImportMetaWithHooks(globalObject, specifier, parentURL);
         RETURN_IF_EXCEPTION(scope, {});
         if (resolved)
+            return JSValue::encode(resolved);
+    }
+
+    if (auto* importMeta = Bun__pretendsToBeNode ? dynamicDowncast<ImportMetaObject>(thisValue) : nullptr; importMeta && globalObject->onResolvePlugins.isEmpty() && !globalObject->onLoadPlugins.hasVirtualModules()) [[unlikely]] {
+        JSValue resolved = Bun::resolveImportMetaAsNode(globalObject, specifier, importMeta->url, callFrame->argument(1));
+        RETURN_IF_EXCEPTION(scope, {});
+        if (resolved.isString())
             return JSValue::encode(resolved);
     }
 

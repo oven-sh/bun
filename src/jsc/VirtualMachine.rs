@@ -4406,6 +4406,31 @@ fn normalize_specifier_for_resolution<'a>(
     }
 }
 
+/// `./a b.js?#c` for `./a%20b.js#c`: a module key has its fragment in its query.
+#[cold]
+fn decode_relative_url(specifier: &[u8]) -> Option<Vec<u8>> {
+    use bun_core::strings;
+    if !specifier.starts_with(b"./") && !specifier.starts_with(b"../") {
+        return None;
+    }
+    let end = strings::index_of_any(specifier, b"?#").unwrap_or(specifier.len());
+    let (path, suffix) = specifier.split_at(end);
+    let mut decoded = bun_url::PercentEncoding::decode_alloc(path)
+        .ok()?
+        .into_vec();
+    if strings::index_of_any(&decoded, b"\\?\0").is_some()
+        || strings::count_char(&decoded, b'/') != strings::count_char(path, b'/')
+        || !strings::is_valid_utf8(&decoded)
+    {
+        return None;
+    }
+    if suffix.starts_with(b"#") {
+        decoded.push(b'?');
+    }
+    decoded.extend_from_slice(suffix);
+    (decoded != specifier).then_some(decoded)
+}
+
 /// `C:\a` for `\\?\C:\a`, whose `?` starts no query.
 #[cfg(windows)]
 #[cold]
@@ -5828,6 +5853,7 @@ impl VirtualMachine {
         global_cache: Option<bun_resolver::GlobalCache>,
         is_a_file_path: bool,
     ) -> JsResult<Result<bun_core::String, JSValue>> {
+        let decoded;
         let mut result = ResolveFunctionResult::default();
         let jsc_vm = global.bun_vm();
         let global_cache =
@@ -5856,11 +5882,37 @@ impl VirtualMachine {
             is_a_file_path,
             global_cache,
         );
+        // Node only tries the URL. The literal name goes first here, so that `./a%20b.js` still finds a file of that name.
+        if resolve_result.is_err()
+            && mode.is_esm()
+            && pretends_to_be_node()
+            && let Some(path) = decode_relative_url(specifier)
+        {
+            decoded = path;
+            let _discarded = jsc_vm.log.set_for_scope(bun_ast::Log::default());
+            resolve_result = jsc_vm
+                ._resolve(
+                    &mut result,
+                    &decoded,
+                    normalize_source(source),
+                    ModuleSystem::Esm,
+                    is_a_file_path,
+                    global_cache,
+                )
+                .ok()
+                // No guessed extension or index file: `./C#/missing.js` is not `./C.js`.
+                .filter(|_| {
+                    let path = normalize_specifier_for_resolution(&decoded, &mut &b""[..]);
+                    bun_paths::basename(result.path) == bun_paths::basename(path)
+                })
+                .map_or(resolve_result, Ok);
+        }
         if mode == ResolveMode::Esm {
             (jsc_vm.transpiler).with_mut(|t| t.resolver.resolves_for_code_from_disk = false);
         }
         let findings = &jsc_vm.transpiler.get().resolver.findings;
         let package_with_invalid_main = findings.package_with_invalid_main;
+        let package_with_legacy_main = findings.package_with_legacy_main;
         if let Some(folder) = findings.folder_with_unreadable_package_json {
             resolve_result = Err(crate::CrateError::ModuleNotFound);
             // The next attempt reads the file again.
@@ -5999,6 +6051,31 @@ impl VirtualMachine {
                     global,
                     &raw const package_json_path,
                     &raw const main,
+                )
+            }?;
+        } else if let Some(package) = package_with_legacy_main
+            && mode == ResolveMode::Esm
+            && pretends_to_be_node()
+            && package.module_type == bun_bundler::options::ModuleType::Esm
+            && bun_resolver::is_package_path(specifier)
+            && result.path.ends_with(b".js")
+            && !package.main().ends_with(b".js")
+        {
+            drop(log);
+            let [package_json_path, main, importer] = [
+                package.source.path.text,
+                package.main(),
+                normalize_source(source),
+            ]
+            .map(bun_core::String::clone_utf8);
+            // SAFETY: the strings outlive the call.
+            unsafe {
+                crate::cpp::Bun__warnAboutGuessedMain(
+                    global,
+                    &raw const package_json_path,
+                    &raw const main,
+                    &raw const path,
+                    &raw const importer,
                 )
             }?;
         }

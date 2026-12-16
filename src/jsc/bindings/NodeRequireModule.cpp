@@ -321,6 +321,41 @@ extern "C" [[ZIG_EXPORT(check_slow)]] void Bun__warnAboutInvalidMain(JSC::JSGlob
     callHelper(defaultGlobalObject(lexicalGlobalObject), "warnAboutInvalidMain"_s, args);
 }
 
+extern "C" [[ZIG_EXPORT(check_slow)]] void Bun__warnAboutGuessedMain(JSC::JSGlobalObject* lexicalGlobalObject, const BunString* packageJSONPath, const BunString* main, const BunString* path, const BunString* importer)
+{
+    auto& vm = lexicalGlobalObject->vm();
+    if (vm.hasCompiledCode())
+        return;
+    MarkedArgumentBuffer args;
+    for (auto* string : { packageJSONPath, main, path, importer })
+        args.append(jsString(vm, string->toWTFString()));
+    callHelper(defaultGlobalObject(lexicalGlobalObject), "warnAboutGuessedMain"_s, args);
+}
+
+void throwIfUnknownDataURLFormat(Zig::GlobalObject* globalObject, const String& url)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    String mime = url.left(std::min(url.find(','), url.find(';'))).substring(5).trim(isASCIIWhitespace<char16_t>);
+    // More than Node.js knows: Bun also runs TypeScript and JSX.
+    for (auto suffix : { "script"_s, "/jsx"_s, "/tsx"_s, "/json"_s, "/wasm"_s }) {
+        if (mime.endsWithIgnoringASCIICase(suffix))
+            return;
+    }
+    throwError(globalObject, scope, ErrorCode::ERR_UNKNOWN_MODULE_FORMAT, makeString("Unknown module format: "_s, mime.contains('/') ? mime : String("null"_s), " for URL "_s, url));
+}
+
+JSValue resolveImportMetaAsNode(Zig::GlobalObject* globalObject, const String& specifier, const String& url, JSValue parent)
+{
+    auto& vm = globalObject->vm();
+    if (vm.hasCompiledCode() || (parent.isUndefined() && !url.startsWith("data:"_s) && !specifier.contains("://"_s) && !specifier.endsWith('/')))
+        return jsUndefined();
+    MarkedArgumentBuffer args;
+    args.append(jsString(vm, specifier));
+    args.append(jsString(vm, url));
+    args.append(parent);
+    return callInternalModuleExport(globalObject, InternalModuleRegistry::InternalModulesRequireModule, "resolveImportMeta"_s, args);
+}
+
 JSValue loadWithRelativeResolveCache(Zig::GlobalObject* globalObject, JSValue require, JSValue request, JSValue parent)
 {
     MarkedArgumentBuffer args;

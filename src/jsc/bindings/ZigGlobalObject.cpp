@@ -4659,6 +4659,11 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     }
 
     if (Bun__pretendsToBeNode && !loadHooksResult && typeAttributeString.isEmpty()) [[unlikely]] {
+        if (!runsScript && moduleKey.startsWith("data:"_s)) {
+            Bun::throwIfUnknownDataURLFormat(static_cast<Zig::GlobalObject*>(globalObject), moduleKey);
+            if (scope.exception()) [[unlikely]]
+                return didThrow();
+        }
         loadHooksResult = Bun::wrapWasmModule(static_cast<Zig::GlobalObject*>(globalObject), moduleKeyJS);
         if (scope.exception()) [[unlikely]]
             return didThrow();

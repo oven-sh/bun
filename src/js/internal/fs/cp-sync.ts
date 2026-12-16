@@ -477,6 +477,13 @@ function mkDirAndCopy(srcMode: number, src: string, dest: string, opts: CpOption
 function copyDir(src: string, dest: string, opts: CpOptions) {
   for (const dirent of readdirSync(src, { withFileTypes: true })) {
     const { name } = dirent;
+    // Without a filter, Node walks the tree natively and passes over these (CpSyncCopyDir in src/node_file.cc).
+    if (
+      !opts.filter &&
+      (dirent.isSocket() || dirent.isFIFO()) &&
+      $bindgen("node_options_binding.bind.ts", "startedAsNode")()
+    )
+      continue;
     const srcItem = join(src, name);
     const destItem = join(dest, name);
     const { destStat, skipped } = checkPathsSync(srcItem, destItem, opts);

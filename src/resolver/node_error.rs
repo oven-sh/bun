@@ -39,6 +39,8 @@ pub struct Findings {
     pub folder_with_unreadable_package_json: Option<&'static [u8]>,
     /// `require()` got the index file of this package.
     pub package_with_invalid_main: Option<&'static PackageJSON>,
+    /// The entry point of this package came from its "main" or its index file.
+    pub package_with_legacy_main: Option<&'static PackageJSON>,
 }
 
 /// "exports" or "imports" led to no file.

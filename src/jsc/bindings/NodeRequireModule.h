@@ -68,6 +68,11 @@ WTF::URL prepareVMDefaultLoaderImport(Zig::GlobalObject*, const WTF::URL& referr
 void didRequireInCycle(Zig::GlobalObject*, JSCommonJSModule*);
 void didLoadModuleInCycle(Zig::GlobalObject*, JSCommonJSModule*);
 
+void throwIfUnknownDataURLFormat(Zig::GlobalObject*, const WTF::String& url);
+
+// Undefined leaves the request to the resolver.
+JSC::JSValue resolveImportMetaAsNode(Zig::GlobalObject*, const WTF::String& specifier, const WTF::String& url, JSC::JSValue parent);
+
 // --pending-deprecation
 void emitModuleParentDeprecationWarning(Zig::GlobalObject*);
 

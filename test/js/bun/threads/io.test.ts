@@ -100,19 +100,22 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
     }),
   )("%s", expectResult);
 
-  test.each([
-    [{}, true],
-    [{ NODE_ENV: "production" }, false],
-    [{ BUN_ENV: "production" }, false],
-  ])("a thread's server has the mode of the main thread with %j", async (variables, development) => {
-    const options = { env: { ...env, NODE_ENV: undefined, BUN_ENV: undefined, ...variables } };
-    expect(await run("development mode", options)).toEqual(success([development, development]));
+  const envWithoutMode = { ...env, NODE_ENV: undefined, BUN_ENV: undefined };
+
+  test("a thread's server is in production by default", async () => {
+    expect(await run("development mode", { env: envWithoutMode })).toEqual(success([false, false]));
   });
 
   if (mode === "interpreted") {
-    test("a thread's server has the mode that --define sets", async () => {
-      const cmd = [bunExe(), '--define=process.env.NODE_ENV="production"', ...command.slice(1), "development mode"];
-      expect(await run("development mode", { cmd })).toEqual(success([false, false]));
+    test.each([
+      [{}, [], true],
+      [{ NODE_ENV: "production" }, [], false],
+      [{ BUN_ENV: "production" }, [], false],
+      [{}, ['--define=process.env.NODE_ENV="production"'], false],
+    ])("under --hot a thread's server has the mode of the main thread with %j %j", async (variables, flags, it) => {
+      const cmd = [bunExe(), "--hot", ...flags, ...command.slice(1), "development mode"];
+      const options = { cmd, env: { ...envWithoutMode, ...variables } };
+      expect(await run("development mode", options)).toEqual(success([it, it]));
     });
   }
 

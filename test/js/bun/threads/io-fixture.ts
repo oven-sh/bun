@@ -519,6 +519,8 @@ const scenarios: Record<string, () => unknown> = {
       using server = serve(() => new Response());
       return server.development;
     };
+    // Under --hot the process would stay.
+    setImmediate(() => process.exit());
     return [isInDevelopment(), new Thread(isInDevelopment).join()];
   },
 

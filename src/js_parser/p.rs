@@ -269,6 +269,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     // Used for forcing CommonJS
     pub(crate) has_with_scope: bool,
 
+    /// A function declaration is the statement of an `if` or of a label, which strict code rejects.
+    pub(crate) has_sloppy_only_syntax: bool,
+
     /// A module-scope `var` has the name of a top-level function, which module code rejects.
     pub(crate) has_top_level_function_merged_with_var: bool,
 
@@ -8577,6 +8580,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             hoisted_ref_for_sloppy_mode_block_fn: Default::default(),
             has_typescript_commonjs_syntax: false,
             has_with_scope: false,
+            has_sloppy_only_syntax: false,
             has_top_level_function_merged_with_var: false,
             is_file_considered_to_have_esm_exports: false,
             has_called_runtime: false,

@@ -42,6 +42,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if opts.is_typescript_declare || is_generator || is_async {
                     p.forbid_lexical_decl(loc);
                 }
+                p.has_sloppy_only_syntax = true;
             }
             _ => {}
         }

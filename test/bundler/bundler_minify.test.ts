@@ -136,6 +136,37 @@ describe("minified syntax", () => {
     expect(Math.max(...code.split(/[;:]/).map(run => run.split(/\?|\|\|/).length))).toBeLessThan(140);
   });
 
+  test.each([
+    ["if (a === #) {} else ", "log(a)"],
+    ["if (a === #) {} else ", "return 1"],
+    ["if (a === #) {} else if (a === -#) return #; else ", "return 1"],
+    ["if (!(a !== #)) {} else ", "return 1"],
+    ["if (!a[#]) return #; else ", "return 1"],
+    ["if (!a[#]) throw #; else ", "throw 1"],
+    ["if (!a[#]) for (;;) return #; else ", "return 1"],
+  ])("a long chain of `%s` before `%s` does not nest deeply", (link, last) => {
+    // An unoptimized build runs out of stack in the parser at about 800
+    const length = 600 / link.match(/\bif\b/g)!.length;
+    const chain = Array.from({ length }, (_, i) => link.replaceAll("#", String(i + 1))).join("");
+    const before = `function f(log, a) { ${chain} ${last} }`;
+    const after = minify(before);
+    // "else if" and "a ? 1 : b ? 2 : 3" do not add a level, but "a ? b ? 3 : 2 : 1" does
+    expect(after.replaceAll("else if", "").match(/\bif\b|\?a/g)!.length).toBeLessThan(300);
+
+    const ones = (length: number) => Array.from({ length }, () => 1);
+    for (const a of [1, 200, length, -200, -length, 2000, ones(0), ones(200), ones(length), ones(length + 1)]) {
+      const run = (code: string) => {
+        const logged: unknown[] = [];
+        try {
+          return [new Function(`${code}; return f`)()((value: unknown) => logged.push(value), a), logged];
+        } catch (thrown) {
+          return [String(thrown)];
+        }
+      };
+      expect(run(after)).toEqual(run(before));
+    }
+  });
+
   test("branches with long tests do not become one expression", () => {
     const branch = `if (${Array(100).fill("a()").join("||")}) return 1;`;
     const code = minify(`function f(a) { ${Array(20).fill(branch).join("")} a() }`);

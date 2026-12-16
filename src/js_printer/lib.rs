@@ -2985,8 +2985,19 @@ pub(crate) mod __gated_printer {
                         return;
                     } else if record.kind == ImportKind::Require || record.kind == ImportKind::Stmt
                     {
+                        // `Bun` has no "default". `import * as` alone stays `Bun` itself, as in ESM output.
+                        let needs_default = record.flags.contains(
+                            ImportRecordFlags::WRAP_WITH_TO_ESM
+                                | ImportRecordFlags::CONTAINS_DEFAULT_ALIAS,
+                        );
                         self.print_space_before_identifier();
-                        self.print(b"globalThis.Bun");
+                        if needs_default {
+                            self.print_symbol(self.options.to_esm_ref);
+                            self.print(b"(globalThis.Bun");
+                            self.print_to_esm_suffix();
+                        } else {
+                            self.print(b"globalThis.Bun");
+                        }
                         if wrap {
                             self.print(b")");
                         }

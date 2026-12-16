@@ -17,6 +17,28 @@ const nestedFunctions = /* js */ `
 `;
 
 describe("bundler", () => {
+  for (const [name, options] of [
+    ["cjs", { format: "cjs" }],
+    ["iife", { format: "iife" }],
+    ["bytecode", { format: "cjs", bytecode: true, outdir: "/out" }],
+    ["minified", { format: "cjs", minifyIdentifiers: true, minifySyntax: true, minifyWhitespace: true }],
+  ] as const) {
+    itBundled(`bun/default-import-of-bun-${name}`, {
+      ...options,
+      target: "bun",
+      files: {
+        "/entry.ts": /* js */ `
+          import plain, { Glob } from "bun";
+          import { default as aliased } from "bun";
+          import * as star from "bun";
+          import reexported from "./reexport.mjs";
+          console.log(plain === Bun, Glob === Bun.Glob, aliased === Bun, star === Bun, reexported === Bun);
+        `,
+        "/reexport.mjs": `export { default } from "bun";`,
+      },
+      run: { stdout: "true true true true true" },
+    });
+  }
   for (const backend of ["cli", "api"] as const) {
     itBundled(`bun/bytecode-depth-${backend}`, {
       backend,

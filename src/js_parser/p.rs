@@ -6735,13 +6735,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             bun_ast::ts::Metadata::MDot(refs) => refs.first().copied(),
             _ => None,
         };
-        root.is_some_and(|ref_| {
-            let name = self.load_name_from_ref(ref_);
-            let mut namespaces = self.open_scopes().filter_map(|it| it.ts_namespace.as_ref());
-            (self.symbol_in_scope(name))
-                .is_some_and(|symbol| symbol.kind != js_ast::symbol::Kind::Unbound)
-                || namespaces.any(|it| it.exported_members.contains(name))
-        })
+        root.is_some_and(|ref_| self.is_name_bound(self.load_name_from_ref(ref_)))
+    }
+
+    pub(crate) fn is_name_bound(&self, name: &[u8]) -> bool {
+        let mut namespaces = self.open_scopes().filter_map(|it| it.ts_namespace.as_ref());
+        (self.symbol_in_scope(name))
+            .is_some_and(|symbol| symbol.kind != js_ast::symbol::Kind::Unbound)
+            || namespaces.any(|it| it.exported_members.contains(name))
     }
 
     /// Unlike `find_symbol`, this has no side effects.

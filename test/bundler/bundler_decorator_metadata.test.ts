@@ -1240,6 +1240,21 @@ describe("bundler", () => {
     },
   });
 
+  itBundled("decorator_metadata/DeclaredFieldBesideTypeNamedReflect", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import { Reflect } from "./types";
+        globalThis.Reflect.metadata = (key, type) => () => console.log(type.name);
+        function d1() {}
+        class A {}
+        class B extends A { @d1 declare a: string | number }
+      `,
+      "/types.ts": `export interface Reflect {}`,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+    },
+    run: { stdout: "Object" },
+  });
+
   itBundled("decorator_metadata/ImportIdentifiers", {
     files: {
       "/entry.ts": /* ts */ `

@@ -1012,7 +1012,16 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             ),
         };
         if p.options.features.emit_decorator_metadata {
-            let may_narrow = prop.kind == PropertyKind::Declare && class.extends.is_some();
+            // Looking up the inherited type evaluates the key again and needs the global `Reflect`.
+            let may_narrow = prop.kind == PropertyKind::Declare
+                && class.extends.is_some()
+                && (!prop.flags.contains(Flags::Property::IsComputed)
+                    || key.is_primitive_literal()
+                    || matches!(
+                        key.data,
+                        ExprData::EIdentifier(_) | ExprData::EImportIdentifier(_)
+                    ))
+                && !p.is_name_bound(b"Reflect");
             p.emit_decorator_metadata_for_prop(
                 prop,
                 may_narrow.then_some((target, key)),

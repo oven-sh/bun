@@ -492,6 +492,7 @@ describe("decorator metadata", () => {
     class A {
       @d1 any: number;
       @d1 literal: Empty;
+      @d1 named: Empty;
       @d1 [key]: number;
       @d1 static size: number;
     }
@@ -499,6 +500,7 @@ describe("decorator metadata", () => {
       @d1 declare any: any;
       @d1 declare object: object;
       @d1 declare literal: { a: 1 };
+      @d1 declare named: Object;
       @d1 declare options: Options;
       @d1 declare record: Record<string, unknown> | null;
       @d1 declare union: string | number;
@@ -509,9 +511,32 @@ describe("decorator metadata", () => {
     }
 
     const typeOf = (key: string | symbol) => Reflect.getOwnMetadata("design:type", B.prototype, key);
-    const keys = ["any", "object", "literal", "options", "record", "union", "dotted", "size"];
+    const keys = ["any", "object", "literal", "named", "options", "record", "union", "dotted", "size"];
     expect(keys.map(typeOf)).toEqual(keys.map(() => Object));
     expect([typeOf(key), Reflect.getOwnMetadata("design:type", B, "size")]).toEqual([Number, Number]);
+  });
+
+  test("the computed key of a declared field runs once", () => {
+    function d1(...args: unknown[]) {}
+    interface Options {}
+    let count = 0;
+    const key = () => "key" + ++count;
+    class A {}
+    class B extends A {
+      @d1 declare [key()]: Options;
+    }
+    expect([count, Reflect.getMetadata("design:type", B.prototype, "key1")]).toEqual([1, Object]);
+  });
+
+  test("a declared field does not read a local named Reflect", () => {
+    function d1(...args: unknown[]) {}
+    interface Options {}
+    class A {}
+    class B extends A {
+      @d1 declare options: Options;
+    }
+    class Reflect {}
+    expect(globalThis.Reflect.getMetadata("design:type", B.prototype, "options")).toBe(Object);
   });
 
   test("class with only constructor argument decorators", () => {

@@ -449,7 +449,7 @@ To build an IIFE bundle, set `format` to `"iife"`. Bun wraps the bundle in an im
 
 ### `jsx`
 
-Configures how JSX is compiled. The JSX settings of a file's `tsconfig.json` take precedence over `"automatic"`, `"classic"`, `factory`, `fragment` and `importSource`.
+Configures how JSX is compiled. An option that you set here [takes precedence](/runtime/jsx#configuration) over the same option in your project's `tsconfig.json`. In esbuild, `tsconfig.json` takes precedence.
 
 **Classic runtime example** (uses `factory` and `fragment`):
 

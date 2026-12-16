@@ -194,7 +194,7 @@ pub(crate) mod js_bundler {
                 jsx: api::Jsx {
                     factory: Box::default(),
                     fragment: Box::default(),
-                    runtime: api::JsxRuntime::Automatic,
+                    runtime: api::JsxRuntime::_none,
                     import_source: Box::default(),
                     development: true, // Default to development mode like old Pragma
                     ..Default::default()
@@ -1305,6 +1305,7 @@ pub(crate) mod js_bundler {
                         this.jsx.runtime = jsx_runtime_to_api(runtime.runtime);
                         if let Some(dev) = runtime.development {
                             this.jsx.development = dev;
+                            this.jsx.development_origin = api::JsxOrigin::Stated;
                         }
                     } else if slice.slice().eq_ignore_ascii_case(b"preserve") {
                         this.jsx_preserve = true;
@@ -1334,6 +1335,7 @@ pub(crate) mod js_bundler {
 
                 if let Some(dev) = jsx_value.get_boolean_loose(global_this, "development")? {
                     this.jsx.development = dev;
+                    this.jsx.development_origin = api::JsxOrigin::Stated;
                 }
 
                 if let Some(val) = jsx_value.get_boolean_loose(global_this, "sideEffects")? {

@@ -561,6 +561,7 @@ impl<'a> Transpiler<'a> {
         // Most of the time, this will already be cached
         let top_level_dir = Fs::FileSystem::get().top_level_dir();
         if let Ok(Some(root_dir)) = self.resolver.read_dir_info(top_level_dir) {
+            self.note_stated_jsx(root_dir);
             if let Some(tsconfig) = self.resolver.tsconfig_json(root_dir) {
                 // If we don't explicitly pass JSX, try to get it from the root tsconfig
                 if self.options.transform_options.jsx.is_none() {
@@ -571,6 +572,21 @@ impl<'a> Transpiler<'a> {
                 }
                 self.options.ts_config = tsconfig.settings();
             }
+        }
+    }
+
+    /// After [`Self::configure_from_tsconfig`], for a transpiler that was not made from the options of the process.
+    pub fn inherit_stated_jsx(&mut self, stated: &bun_options_types::schema::api::Jsx) {
+        self.options.jsx.set_stated(stated.clone());
+        let top_level_dir = Fs::FileSystem::get().top_level_dir();
+        if let Ok(Some(root_dir)) = self.resolver.read_dir_info(top_level_dir) {
+            self.resolver.note_stated_jsx(stated, root_dir);
+        }
+    }
+
+    fn note_stated_jsx(&mut self, working_directory: &bun_resolver::DirInfo) {
+        if let Some(stated) = &self.options.transform_options.jsx {
+            self.resolver.note_stated_jsx(stated, working_directory);
         }
     }
 
@@ -642,8 +658,12 @@ impl<'a> Transpiler<'a> {
                         _ => return Ok(()),
                     };
 
+                    self.note_stated_jsx(dir_info);
                     if let Some(tsconfig) = self.resolver.tsconfig_json(dir_info) {
-                        merge_tsconfig_jsx_into(&tsconfig, &mut self.options.jsx);
+                        self.options.jsx = tsconfig.merge_jsx_under(
+                            &self.resolver.stated_jsx,
+                            core::mem::take(&mut self.options.jsx),
+                        );
                     }
 
                     // Copy the listing's basenames out under the `entries` lock,

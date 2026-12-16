@@ -445,13 +445,21 @@ pub mod api {
         Classic = 2,
     }
 
-    /// JSX transform configuration (factory, fragment, runtime, …).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub enum JsxOrigin {
+        #[default]
+        Default,
+        Stated,
+    }
+
+    /// What bunfig.toml, the `--jsx-*` flags or `Bun.build({ jsx })` state. An empty name and `JsxRuntime::_none` are not stated.
     #[derive(Clone, Debug, Default)]
     pub struct Jsx {
         pub factory: Box<[u8]>,
         pub runtime: JsxRuntime,
         pub fragment: Box<[u8]>,
         pub development: bool,
+        pub development_origin: JsxOrigin,
         pub import_source: Box<[u8]>,
         pub side_effects: bool,
     }

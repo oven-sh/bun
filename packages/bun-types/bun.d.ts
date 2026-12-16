@@ -3945,7 +3945,8 @@ declare module "bun" {
     tsconfigRaw?: string | TSConfig;
 
     /**
-     * JSX configuration options
+     * JSX configuration options. An option set here takes precedence over the
+     * same option in the project's `tsconfig.json`.
      */
     jsx?: {
       /**

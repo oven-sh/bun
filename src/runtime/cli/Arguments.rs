@@ -2068,16 +2068,14 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         || jsx_import_source.is_some()
         || jsx_runtime.is_some()
     {
-        let prev = opts.jsx.take().unwrap_or_else(|| api::Jsx {
-            runtime: api::JsxRuntime::Automatic,
-            ..Default::default()
-        });
+        let prev = opts.jsx.take().unwrap_or_default();
         opts.jsx = Some(api::Jsx {
             factory: jsx_factory.map_or(prev.factory, Box::from),
             fragment: jsx_fragment.map_or(prev.fragment, Box::from),
             import_source: jsx_import_source.map_or(prev.import_source, Box::from),
             runtime: jsx_runtime.map_or(prev.runtime, resolve_jsx_runtime),
-            development: false,
+            development: prev.development && prev.development_origin == api::JsxOrigin::Stated,
+            development_origin: prev.development_origin,
             side_effects: opts.jsx_side_effects,
         });
     }

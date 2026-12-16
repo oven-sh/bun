@@ -108,6 +108,9 @@ impl Framework {
         out.sync_resolver_opts();
 
         out.configure_from_tsconfig();
+        if let Some(jsx) = &cli_args.jsx {
+            out.inherit_stated_jsx(jsx);
+        }
         out.configure_defines()?;
 
         add_import_meta_defines(

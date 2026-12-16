@@ -413,6 +413,13 @@ impl Route {
             }
         }
 
+        if let Some(jsx) = &args.jsx {
+            config.jsx = bun_options_types::schema::api::Jsx {
+                side_effects: config.jsx.side_effects,
+                ..jsx.clone()
+            };
+        }
+
         if !is_development {
             config
                 .define

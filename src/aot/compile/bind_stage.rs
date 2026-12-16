@@ -32,7 +32,7 @@ use crate::modules::{
 };
 use crate::statistics::{Stage, StepClock};
 use bun_ast::{Loader, Log};
-use bun_options_types::aot_options::ExplainSet;
+use bun_options_types::aot_options::{AotOptions, CompiledOutput, ExplainSet};
 use bun_paths::is_absolute;
 use bun_sema::atom::Atom;
 use bun_sema::bind::{
@@ -711,6 +711,18 @@ fn names_paths(analysis: &FileAnalysis<'_>) -> bool {
         || !analysis.kept_paths.is_empty()
 }
 
+/// How `Code::NamedPathNotEmbedded` and `Code::PathNeededOnDisk` go on behind "ship it".
+fn way_to_ship_file(output: CompiledOutput) -> &'static [u8] {
+    match output {
+        CompiledOutput::WithRuntime => {
+            b"next to the executable and find it through process.execPath"
+        }
+        CompiledOutput::ProgramFile => {
+            b"with the program file and pass its path in an argument or an environment variable"
+        }
+    }
+}
+
 fn warn_about_unembedded_reads(
     diagnostics: &mut Diagnostics,
     view: ProgramView<'_, '_>,
@@ -718,9 +730,11 @@ fn warn_about_unembedded_reads(
     left_out: &LeftOutCode,
     project_root: &[u8],
     provider: &dyn SourceProvider,
-    lists_files: bool,
+    options: &AotOptions,
     in_parallel: InParallel<'_>,
 ) {
+    let lists_files = options.explain.contains(ExplainSet::TEXT);
+    let way_to_ship = way_to_ship_file(options.output);
     let (files, sources) = (view.files(), view.sources);
     let is_kept = |file: FileId| left_out.files.binary_search(&file).is_err();
     let path_of = |file: FileId| to_native(files.module(file).file_name());
@@ -919,7 +933,7 @@ fn warn_about_unembedded_reads(
                 b"" => b".",
                 name => name,
             };
-            let warning = Diagnostic::new(code, Some(span), &[name]);
+            let warning = Diagnostic::new(code, Some(span), &[name, way_to_ship]);
             diagnostics.add(Some(view), warning);
         }
         for &(operand, prefix, suffix) in analysis.module_relative_patterns {
@@ -957,6 +971,7 @@ fn warn_about_unembedded_reads(
         provider,
         &files_that_name_paths,
         &folders_entered,
+        way_to_ship,
     );
     if lists_files {
         named_files.describe(diagnostics, view, project_root, provider, noted);
@@ -975,6 +990,7 @@ fn warn_about_kept_paths(
     provider: &dyn SourceProvider,
     files_that_name_paths: &[FileId],
     folders_entered: &[Vec<u8>],
+    way_to_ship: &[u8],
 ) {
     let files = view.files();
     let mut kept: Vec<(FileId, ExprId, Vec<u8>)> = Vec::new();
@@ -1019,7 +1035,8 @@ fn warn_about_kept_paths(
         }
         let span = Span::of_node(files.hir(file), file, NodeData::Expr(operand));
         let name = compute_display_path(project_root, to_native(&path));
-        let warning = Diagnostic::new(Code::NamedPathNotEmbedded, Some(span), &[&name]);
+        let arguments = [&name[..], way_to_ship];
+        let warning = Diagnostic::new(Code::NamedPathNotEmbedded, Some(span), &arguments);
         diagnostics.add(Some(view), warning);
     }
 }
@@ -1980,7 +1997,7 @@ impl Build<'_> {
                             &left_out,
                             &self.options.load.project_root,
                             self.provider,
-                            self.options.aot.explain.contains(ExplainSet::TEXT),
+                            self.options.aot,
                             &in_parallel,
                         );
                     }

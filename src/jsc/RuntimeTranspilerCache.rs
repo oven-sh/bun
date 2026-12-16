@@ -97,8 +97,9 @@ bun_core::declare_scope!(cache, visible);
 /// Version 56: The React Compiler folds numbers as JavaScript computes them.
 /// Version 57: ModuleInfo has two bits for the phase of a requested module, and a sentinel name for `import source`.
 /// Version 58: Sloppy code is printed for what it means, and functions keep their names.
-/// Version 59: An entry has the places of the counters of `--coverage`. Inlined values and `;` are mapped to where they are.
-const EXPECTED_VERSION: u32 = 59;
+/// Version 59: A variable that gives a function or a class its name stays.
+/// Version 60: An entry has the places of the counters of `--coverage`. Inlined values and `;` are mapped to where they are.
+const EXPECTED_VERSION: u32 = 60;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

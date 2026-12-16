@@ -2667,6 +2667,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && !name.ref_.is_empty()
             && p.symbols[name.ref_.inner_index() as usize].use_count_estimate == 0
         {
+            p.unused_expression_names.insert(e_.as_ptr().addr(), name);
             e_.func.name = None;
         }
 
@@ -2744,6 +2745,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && !name.ref_.is_empty()
             && p.symbols[name.ref_.inner_index() as usize].use_count_estimate == 0
         {
+            p.unused_expression_names.insert(e_.as_ptr().addr(), name);
             e_.class_name = None;
         }
     }

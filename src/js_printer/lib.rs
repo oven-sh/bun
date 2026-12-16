@@ -3245,15 +3245,18 @@ pub(crate) mod __gated_printer {
                                 .take_while(|&&byte| byte == b'\\')
                                 .count();
                             if backslashes % 2 == 1 {
-                                ascii = &ascii[..ascii.len() - 1];
                                 is_line_continuation = matches!(cursor.c, 0x2028 | 0x2029);
+                                if !is_line_continuation {
+                                    ascii = &ascii[..ascii.len() - 1];
+                                }
                             }
                             self.print(ascii);
                             is_ascii = false;
                         }
 
                         match cursor.c as u32 {
-                            _ if is_line_continuation => {}
+                            // It still separates what stands before it from what stands after it: `$\<U+2028>{` is not `${`.
+                            _ if is_line_continuation => self.print(b"\n"),
                             c @ 0..=0xFFFF => self.print(&bmp_escape(c)[..]),
                             _ => {
                                 self.print(b"\\u{");
@@ -4738,7 +4741,17 @@ pub(crate) mod __gated_printer {
                         }
                         _ => {
                             if is_ascii {
-                                self.print(&e.value[ascii_start..(cursor.i as usize)]);
+                                let mut ascii = &e.value[ascii_start..(cursor.i as usize)];
+                                let backslashes = ascii
+                                    .iter()
+                                    .rev()
+                                    .take_while(|&&byte| byte == b'\\')
+                                    .count();
+                                // An escaped character that isn't ASCII stands for itself, as its `\u` escape does.
+                                if backslashes % 2 == 1 {
+                                    ascii = &ascii[..ascii.len() - 1];
+                                }
+                                self.print(ascii);
                                 is_ascii = false;
                             }
 

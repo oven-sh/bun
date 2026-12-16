@@ -4,6 +4,7 @@ use core::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use bun_core::CodeGenerationFromStrings;
+use bun_core::env::OperatingSystem;
 
 use crate::trim::{Feature, TrimRequest};
 
@@ -12,6 +13,26 @@ pub enum HeapSize {
     #[default]
     Standard,
     Huge,
+}
+
+/// What the build writes to its output file.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub enum CompiledOutput {
+    /// The program and Bun, in one executable.
+    #[default]
+    WithRuntime,
+    /// `--no-compile-runtime`: the program without Bun. `bun --aot-program-file` runs it.
+    ProgramFile,
+}
+
+impl CompiledOutput {
+    /// What the build adds to any name that doesn't end with it.
+    pub fn required_extension(self, os: OperatingSystem) -> &'static [u8] {
+        match (self, os) {
+            (CompiledOutput::WithRuntime, OperatingSystem::Windows) => b".exe",
+            _ => b"",
+        }
+    }
 }
 
 bitflags::bitflags! {
@@ -57,6 +78,7 @@ impl fmt::Debug for Preload {
 
 #[derive(Clone, Debug)]
 pub struct AotOptions {
+    pub output: CompiledOutput,
     pub heap: HeapSize,
     pub embeds_function_source: bool,
     pub explain: ExplainSet,
@@ -168,6 +190,7 @@ impl AotOptions {
 impl Default for AotOptions {
     fn default() -> AotOptions {
         AotOptions {
+            output: CompiledOutput::WithRuntime,
             heap: HeapSize::Standard,
             embeds_function_source: true,
             explain: ExplainSet::empty(),
@@ -236,6 +259,7 @@ mod tests {
     #[test]
     fn default_is_plain_compile() {
         let AotOptions {
+            output,
             heap,
             embeds_function_source,
             explain,
@@ -289,6 +313,7 @@ mod tests {
             preloads,
         } = replaced_by_tests;
         assert_eq!(platform, None);
+        assert_eq!(output, CompiledOutput::WithRuntime);
         assert_eq!(heap, HeapSize::Standard);
         assert_eq!(heap, HeapSize::default());
         assert!(embeds_function_source);

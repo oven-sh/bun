@@ -298,6 +298,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
 
     pub(crate) hoisted_ref_for_sloppy_mode_block_fn: RefRefMap,
 
+    /// `export =` or `import x = require()`. TypeScript compiles such a file to CommonJS in strict mode.
+    pub(crate) has_typescript_commonjs_syntax: bool,
+
     // Used for forcing CommonJS
     pub(crate) has_with_scope: bool,
 
@@ -474,6 +477,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// Functions the compiler outlined from a function that isn't at the top level. `visit_stmts` puts them after the
     /// statement it is visiting.
     pub(crate) react_compiler_outlined_from_nested: Vec<Stmt>,
+    pub(crate) block_functions_of_repl: Vec<LocRef>,
+    pub(crate) functions_kept_in_switch: Vec<LocRef>,
 
     /// only applicable when `.options.features.server_components` is
     /// configured to wrap exports. populated before visit pass starts.
@@ -528,6 +533,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) called_binary: Option<js_ast::StoreRef<E::Binary>>,
     pub(crate) derived_constructor: Option<bun_ast::Loc>,
     pub(crate) has_await_binding: bool,
+    pub(crate) unused_expression_names: HashMap<usize, js_ast::LocRef>,
     pub(crate) loop_body: js_ast::StmtData,
     pub(crate) is_control_flow_dead: bool,
     /// Visiting an export that `replace_exports` deletes. Its uses are not counted (the code is
@@ -3437,7 +3443,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     if self.symbols[symbol_idx].kind == js_ast::symbol::Kind::HoistedFunction {
                         // Block-level function declarations behave like "let" in strict mode
-                        if scope_strict_mode != js_ast::StrictModeKind::SloppyMode {
+                        if scope_strict_mode != js_ast::StrictModeKind::SloppyMode
+                            || self.has_typescript_commonjs_syntax
+                        {
+                            continue;
+                        }
+
+                        // The function may get a name of its own, which the arguments object must not get.
+                        if name == b"arguments" && !self.will_use_renamer() {
                             continue;
                         }
 
@@ -5716,7 +5729,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> Expr {
         if was_function_or_class {
             self.keep_expr_symbol_name(expr, original_name)
-        } else if expr.is_anonymous_named() {
+        } else if expr.is_anonymous_named() && !self.restore_unused_name(&expr) {
             Expr {
                 loc: expr.loc,
                 data: prefill::data::ZERO,
@@ -5725,6 +5738,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         } else {
             expr
         }
+    }
+
+    fn restore_unused_name(&mut self, expr: &Expr) -> bool {
+        let address = match expr.data {
+            js_ast::ExprData::EFunction(func) => func.as_ptr().addr(),
+            js_ast::ExprData::EClass(class) => class.as_ptr().addr(),
+            _ => return false,
+        };
+        let Some(name) = self.unused_expression_names.get(&address).copied() else {
+            return false;
+        };
+        if !self.options.features.minify_identifiers {
+            match expr.data {
+                js_ast::ExprData::EFunction(mut func) => func.func.name = Some(name),
+                js_ast::ExprData::EClass(mut class) => class.class_name = Some(name),
+                _ => {}
+            }
+        }
+        true
     }
 
     pub(crate) fn value_for_this(&mut self, loc: bun_ast::Loc) -> Option<Expr> {
@@ -8182,6 +8214,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         loop {
             match value.data {
                 js_ast::ExprData::EArrow(_) | js_ast::ExprData::EFunction(_) => return true,
+                js_ast::ExprData::EBinary(binary) if binary.op == js_ast::op::Code::BinComma => {
+                    value = binary.right;
+                }
                 js_ast::ExprData::EIdentifier(js_ast::E::Identifier { ref_, .. })
                 | js_ast::ExprData::EImportIdentifier(js_ast::E::ImportIdentifier {
                     ref_, ..
@@ -9269,6 +9304,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             called_binary: None,
             derived_constructor: None,
             has_await_binding: false,
+            unused_expression_names: HashMap::default(),
             stmt_expr_value: null_expr_data(),
             loop_body: null_stmt_data(),
             define,
@@ -9330,6 +9366,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             macro_call_count: 0,
             macro_result_loc: bun_ast::Loc::EMPTY,
             hoisted_ref_for_sloppy_mode_block_fn: Default::default(),
+            has_typescript_commonjs_syntax: false,
             has_with_scope: false,
             has_top_level_function_merged_with_var: false,
             is_file_considered_to_have_esm_exports: false,
@@ -9373,6 +9410,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             react_compiler_result: None,
             react_compiler_may_replace_body: false,
             react_compiler_outlined_from_nested: Vec::new(),
+            block_functions_of_repl: Vec::new(),
+            functions_kept_in_switch: Vec::new(),
             server_components_wrap_ref: Ref::NONE,
             jest: Jest::default(),
             imported_mock_apis: Default::default(),

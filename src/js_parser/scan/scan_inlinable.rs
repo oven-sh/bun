@@ -39,7 +39,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     }
 
     /// Without imports, no other file can read a constant before it is initialized.
-    pub(crate) fn exported_const_values(&self) -> Result<ConstValuesMap, bun_alloc::AllocError> {
+    pub(crate) fn exported_const_values(&self) -> ConstValuesMap {
         let mut exported = ConstValuesMap::default();
         if !self.inlines_after_linking()
             || self.const_values.is_empty()
@@ -50,7 +50,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                         .intersects(ImportRecordFlags::IS_UNUSED | ImportRecordFlags::IS_INTERNAL)
             })
         {
-            return Ok(exported);
+            return exported;
         }
 
         for export in self.named_exports.values() {
@@ -62,7 +62,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 exported.put(export.ref_, value.unwrap_inlined());
             }
         }
-        Ok(exported)
+        exported
     }
 
     pub(crate) fn mark_empty_or_identity_function(&mut self, func: &G::Fn) {

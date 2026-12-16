@@ -403,18 +403,15 @@ impl<K, V, C: HashContext<K>> HashMap<K, V, C> {
     /// Single-probe insert-or-lookup. Uninit values cannot be exposed through
     /// a `&mut V`, so `V: Default` and on miss the slot is default-initialised
     /// — callers overwrite `*value_ptr` when `!found_existing`.
-    pub fn get_or_put(
-        &mut self,
-        key: K,
-    ) -> Result<crate::hash_map::GetOrPutResult<'_, V>, bun_alloc::AllocError>
+    pub fn get_or_put(&mut self, key: K) -> crate::hash_map::GetOrPutResult<'_, V>
     where
         V: Default,
     {
         let entry = self.entry(key);
-        Ok(crate::hash_map::GetOrPutResult {
+        crate::hash_map::GetOrPutResult {
             found_existing: matches!(entry, MapEntry::Occupied(_)),
             value_ptr: entry.or_default(),
-        })
+        }
     }
 
     /// std `insert` — returns the previous value if any.

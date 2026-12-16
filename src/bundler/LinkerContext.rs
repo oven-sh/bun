@@ -844,10 +844,6 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             if self.module_preload() {
                 self.mark_preload_entries(&mut worklist)?;
             }
-
-            if self.options.output_format != Format::InternalBakeDev {
-                crate::linker_context::call_skipped_wrappers::call_skipped_wrappers(self)?;
-            }
         }
 
         {

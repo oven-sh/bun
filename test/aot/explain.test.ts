@@ -2036,7 +2036,8 @@ console.log(sum(process.argv[2]));
         const built = await check(packageCreatesCodeFromStrings);
         expect(built.lines.map(line => line.trim())).toEqual([row]);
 
-        const { lines, causes } = await explain(packageCreatesCodeFromStrings);
+        // The row follows the closing lines, which \`explain\` holds to what the entries say.
+        const { lines, causes } = await check(packageCreatesCodeFromStrings, ...textAndJSON);
         const created = causes.filter(cause => sectionOf(cause) === "code-from-strings");
         expect([...new Set(created.map(placeOf))].sort()).toEqual([
           "node_modules/maker/index.js:5:31",
@@ -2050,7 +2051,7 @@ console.log(sum(process.argv[2]));
           );
         }
         // The text has room for few entries of packages, so it keeps the row.
-        expect(lines.map(line => line.trim())).toContain(row);
+        expect(lines.at(-1)!.trim()).toBe(row);
 
         // Where the executable refuses to evaluate a string, nothing is interpreted.
         const refusing = await check(

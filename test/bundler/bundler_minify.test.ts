@@ -2994,6 +2994,31 @@ describe("bundler", () => {
     run: { stdout: "1" },
   });
 
+  itMinified("minify/InlinedMacroResultIsReducedToItsMember", {
+    files: {
+      "/entry.js": /* js */ `
+        import { load } from "./macro.js" with { type: "macro" };
+        const config = load();
+        console.log([
+          () => { let keys = config.keys; return "key=" + keys.public; },
+          () => { let all = config; return all.keys.beta ? "REMOVE" : "stable"; },
+          () => { let name = "public"; return "" + config.keys[name]; },
+          () => { let i = 1; return 1 + load().list[i].n; },
+          () => { let keys = config.keys; let text = String(keys.public); return text + "!"; },
+          () => { let keys = config.keys; return "" + keys.names?.[0]; },
+        ].map(f => f()).join());
+      `,
+      "/macro.js": /* js */ `
+        export const load = () => ({
+          keys: { public: "a", other: "REMOVE", beta: false, names: ["b", "REMOVE"] },
+          list: ["REMOVE", { n: 1, other: "REMOVE" }],
+        });
+      `,
+    },
+    dce: true,
+    run: { stdout: "key=a,stable,a,2,a!,b" },
+  });
+
   itMinified("minify/VariableComputedFromMacroCanBeAssigned", {
     files: {
       "/entry.js": /* js */ `

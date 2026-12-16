@@ -291,6 +291,12 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
 
         let status = self.substitute_in_operands(expr, sub);
         if status == SUCCESS
+            && self.macro_call_count > 0
+            && let Some(value) = self.member_of_macro_result(*expr)
+        {
+            *expr = value;
+        }
+        if status == SUCCESS
             && sub.resolves
             && let Some(resolved) = self.resolve_after_substitution(*expr, used_as)
         {
@@ -303,6 +309,30 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             *expr = folded;
         }
         status
+    }
+
+    /// Keeps the rest of the result out of the output.
+    #[cold]
+    fn member_of_macro_result(&mut self, expr: Expr) -> Option<Expr> {
+        let (target, name) = match expr.data {
+            ExprData::EIndex(e)
+                if e.target
+                    .data
+                    .e_array()
+                    .is_some_and(|it| it.was_originally_macro) =>
+            {
+                return self.fold_index_of_literal(expr.loc, &e);
+            }
+            _ if is_optional_chain(expr) => return None,
+            ExprData::EDot(e) => (e.target, e.name.slice()),
+            ExprData::EIndex(e) => (e.target, e.index.data.e_string()?.slice(self.arena)),
+            _ => return None,
+        };
+        target
+            .data
+            .e_object()
+            .filter(|it| it.was_originally_macro)?;
+        target.get(name)
     }
 
     /// See `keep_unnamed`.

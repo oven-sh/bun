@@ -66,6 +66,28 @@ unsafe fn system_call(number: libc::c_long, [a, b, c, d]: [usize; 4]) -> isize {
     result
 }
 
+/// Not a [`system_call`]: PRoot (Termux) leaves the number and the arguments of one with a path changed.
+#[cfg(all(target_os = "linux", not(miri)))]
+unsafe fn open_directly(path: *const c_char, flags: c_int, mode: usize) -> c_int {
+    let result: isize;
+    let (dir, flags) = (libc::AT_FDCWD as isize, flags as usize);
+    // SAFETY: the caller's path is a C string.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!(
+            "syscall", inlateout("rax") libc::SYS_openat as isize => result, inlateout("rdi") dir => _,
+            inlateout("rsi") path => _, inlateout("rdx") flags => _, inlateout("r10") mode => _, lateout("r8") _,
+            lateout("r9") _, lateout("rcx") _, lateout("r11") _, options(nostack),
+        );
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!(
+            "svc 0", inlateout("x8") libc::SYS_openat => _, inlateout("x0") dir => result, inlateout("x1") path => _,
+            inlateout("x2") flags => _, inlateout("x3") mode => _, lateout("x4") _, lateout("x5") _, options(nostack),
+        );
+    }
+    result as c_int
+}
+
 #[cfg(target_env = "gnu")]
 unsafe extern "C" {
     pub(crate) safe fn _IO_list_lock();
@@ -828,15 +850,7 @@ impl File {
         // SAFETY: the path is a C string.
         let fd = unsafe {
             cfg_select! {
-                all(target_os = "linux", not(miri)) => system_call(
-                    libc::SYS_openat,
-                    [
-                        libc::AT_FDCWD as usize,
-                        path.expose_provenance(),
-                        flags as usize,
-                        0o600,
-                    ],
-                ) as c_int,
+                all(target_os = "linux", not(miri)) => open_directly(path, flags, 0o600),
                 _ => libc::open(path, flags, 0o600),
             }
         };

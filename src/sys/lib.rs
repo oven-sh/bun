@@ -849,7 +849,7 @@ impl AsFd for &Dir {
     }
 }
 
-// Raw Linux syscalls via rustix (linux_raw backend). Hot-path I/O on Linux
+// Raw Linux syscalls. Hot-path I/O on Linux
 // routes through here instead of glibc — see module doc. Android: same kernel,
 // same syscall ABI; `linux_syscall.rs` carries its own
 // `#![cfg(any(linux, android))]` so the gates stay in lockstep.
@@ -1642,11 +1642,11 @@ mod nocancel {
 mod posix_impl {
     use super::*;
     // Per-platform raw syscall dispatch — macOS uses `$NOCANCEL`; Linux goes
-    // through rustix's linux_raw backend (no libc trampoline);
+    // through `linux_syscall` (no libc trampoline);
     // other POSIX falls back to libc. The Linux hot paths
     // (open/openat/read/write/close/pread/pwrite/fstat) bypass these `sys_*`
     // dispatchers entirely — see the `#[cfg(target_os = "linux")]` arms on
-    // each public fn below — because rustix returns the errno in-band and we
+    // each public fn below — because the kernel returns the errno in-band and we
     // don't want to round-trip through thread-local `errno`.
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     #[inline]
@@ -2040,10 +2040,10 @@ mod posix_impl {
     // kernel ABI (struct layout, `STATX_*` bits) is identical across libcs.
     // ──────────────────────────────────────────────────────────────────────
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    mod linux_statx {
+    pub(crate) mod linux_statx {
         // glibc: libc 0.2.x exposes the full surface directly.
         #[cfg(all(target_os = "linux", not(target_env = "musl")))]
-        pub(super) use libc::{
+        pub(crate) use libc::{
             STATX_ATIME, STATX_BLOCKS, STATX_BTIME, STATX_CTIME, STATX_GID, STATX_INO, STATX_MODE,
             STATX_MTIME, STATX_NLINK, STATX_SIZE, STATX_TYPE, STATX_UID, statx,
         };
@@ -2080,7 +2080,7 @@ mod posix_impl {
             }
 
             // `struct statx` from `<linux/stat.h>` — fixed 256-byte layout the
-            // kernel writes. Only the fields `statx_impl` reads are named; the
+            // kernel writes. Only the fields this crate reads are named; the
             // rest is reserved padding.
             #[repr(C)]
             #[derive(Copy, Clone)]
@@ -2105,7 +2105,8 @@ mod posix_impl {
                 pub stx_rdev_minor: u32,
                 pub stx_dev_major: u32,
                 pub stx_dev_minor: u32,
-                __pad1: [u64; 14],
+                pub stx_mnt_id: u64,
+                __pad1: [u64; 13],
             }
             const _: () = assert!(core::mem::size_of::<statx>() == 256);
 
@@ -2129,7 +2130,7 @@ mod posix_impl {
             }
         }
         #[cfg(any(target_env = "musl", target_os = "android"))]
-        pub(super) use raw::*;
+        pub(crate) use raw::*;
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use linux_statx as lx;

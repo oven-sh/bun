@@ -36,6 +36,7 @@ const fixtures = {
     "fields leave their slots while JSON is written",
     "a replacer changes the fields that come later",
     "JSON of nested lists and records",
+    "nested lists are reversed while JSON is written",
     "nested lists and records change while JSON is written",
     "threads parse and write JSON",
   ],

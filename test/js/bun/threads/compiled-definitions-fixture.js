@@ -197,6 +197,18 @@ const cases = {
     Thread.restrict(object);
     new Stamp(toValue(object));
     const key = { toString: () => "0" };
+    const [nameOfField, nameOfOther, nameOfNothing] = ["first", "extra", "none"].map(text => ({
+      toString: () => text,
+    }));
+    const ask = name => [name in object, Object.hasOwn(object, name), Reflect.has(object, name)].join();
+    const valuesOf = text => text.replace(/\w+/g, name => object[name]);
+    for (let n = 0; n < 50; n++) {
+      same(
+        [nameOfField, nameOfOther, nameOfNothing].map(ask).join(),
+        "true,true,true,true,true,true,false,false,false",
+      );
+      same(valuesOf("first extra"), "0 0");
+    }
     new Thread(() => {
       for (const use of [
         () => object.lazy,
@@ -205,6 +217,15 @@ const cases = {
         () => toValue(object),
         () => object[key],
         () => key in object,
+        () => nameOfField in object,
+        () => nameOfOther in object,
+        () => nameOfNothing in object,
+        () => Object.hasOwn(object, nameOfField),
+        () => Object.hasOwn(object, nameOfOther),
+        () => Reflect.has(object, nameOfField),
+        () => Reflect.has(object, nameOfOther),
+        () => valuesOf("extra"),
+        () => valuesOf("first"),
         () => object[hidden("0")],
         () => (object[hidden("0")] = 1),
         () => Object.getOwnPropertyDescriptors(object),
@@ -213,6 +234,45 @@ const cases = {
       }
     }).join();
     same(JSON.stringify(object), `{"0":0,"first":0,"lazy":3,"extra":0}`);
+  },
+  restrictedObjectOfEngine() {
+    // No literal has these names, so that the objects are the engine's own.
+    const text = hidden('{"stored":1,"kept":2}');
+    const objects = {
+      parsed: JSON.parse(text),
+      cloned: structuredClone(JSON.parse(text)),
+      withoutPrototype: Object.assign(Object.create(null), JSON.parse(text)),
+    };
+    const key = hidden("stored");
+    const changes = {
+      byName: (object, value) => (object.stored = value),
+      byKey: (object, value) => (object[key] = value),
+      byAssign: (object, value) => Object.assign(object, { stored: value }),
+      byReflect: (object, value) => Reflect.set(object, "stored", value),
+      byDefinition: (object, value) => Object.defineProperty(object, "stored", { value }),
+      byAddition: (object, value) => (object.added = value),
+      byDelete: object => delete object.kept,
+    };
+    for (const object of Object.values(objects)) Thread.restrict(object);
+    const missed = new Thread(() => {
+      const missed = [];
+      for (const [nameOfObject, object] of Object.entries(objects)) {
+        for (const [nameOfChange, change] of Object.entries(changes)) {
+          const errors = new Set();
+          for (let n = 0; n < 50; n++) errors.add(nameOfError(() => change(object, n)));
+          if ([...errors].join() !== "ConcurrentAccessError") missed.push(`${nameOfObject} ${nameOfChange}`);
+        }
+      }
+      return missed.join();
+    }).join();
+    same(missed, "");
+    for (const object of Object.values(objects)) {
+      same(JSON.stringify(object), `{"stored":1,"kept":2}`);
+      for (const change of Object.values(changes)) {
+        for (let n = 0; n < 50; n++) change(object, n);
+      }
+      same(JSON.stringify(object), `{"stored":49,"added":49}`);
+    }
   },
 };
 

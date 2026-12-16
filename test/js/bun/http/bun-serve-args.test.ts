@@ -464,7 +464,7 @@ describe("Bun.serve development options", () => {
     [[], {}, plainError],
     [[], { NODE_ENV: "development" }, plainError],
     [[], { BUN_ENV: "development" }, plainError],
-    [[], { SET_BY_SCRIPT: "development" }, plainError],
+    [[], { SET_BY_SCRIPT: "NODE_ENV=development" }, plainError],
     [["--env-file=development.env"], {}, plainError],
     [['--define=process.env.NODE_ENV="development"'], {}, plainError],
     [["test"], {}, plainError],
@@ -474,19 +474,32 @@ describe("Bun.serve development options", () => {
     [["--hot"], { NODE_ENV: "production" }, plainError],
     [["--hot"], { NODE_ENV: "production", BUN_ENV: "development" }, plainError],
     [["--watch"], { BUN_ENV: "production" }, plainError],
-    [["--watch"], { SET_BY_SCRIPT: "production" }, plainError],
+    [["--watch"], { SET_BY_SCRIPT: "NODE_ENV=production" }, plainError],
+    [["--watch"], { SET_BY_SCRIPT: "BUN_ENV=production" }, plainError],
+    [["--watch"], { SET_BY_SCRIPT: "NODE_ENV=production&NODE_ENV=development" }, errorPage],
+    [["--watch"], { SET_BY_SCRIPT: "BUN_ENV=production&BUN_ENV=" }, errorPage],
+    [["--watch"], { SET_BY_SCRIPT: "NODE_ENV=development&NODE_ENV=production" }, plainError],
+    [["--hot"], { NODE_ENV: "production", BUN_ENV: "development", SET_BY_SCRIPT: "NODE_ENV=development" }, plainError],
+    [["--hot"], { BUN_ENV: "production", SET_BY_SCRIPT: "BUN_ENV=development" }, plainError],
     [["--hot", "--env-file=production.env"], {}, plainError],
     [["--hot"], { OPTION: "false" }, plainError],
     [[], { OPTION: "true" }, errorPage],
     [[], { OPTION: "true", NODE_ENV: "production" }, errorPage],
   ])("the mode of a server under bun %j with %j", async (flags, env, expected) => {
     using dir = tempDir("serve-default-mode", {
-      "server.test.js": `if (process.env.SET_BY_SCRIPT) process.env.NODE_ENV = process.env.SET_BY_SCRIPT;
+      "server.test.js": `try {
+        for (const [name, value] of new URLSearchParams(process.env.SET_BY_SCRIPT)) {
+          value ? (process.env[name] = value) : delete process.env[name];
+          Bun.serve({ port: 0, fetch() {} }).stop();
+        }
         const options = process.env.OPTION ? { development: process.env.OPTION === "true" } : {};
         using server = Bun.serve({ port: 0, ...options, fetch() { throw new Error("private"); } });
         const text = await (await fetch(server.url)).text();
         const mode = server.development ? "development" : "production";
-        console.log(mode + ", " + (text.includes("private") ? "the error page" : text));`,
+        console.log(mode + ", " + (text.includes("private") ? "the error page" : text));
+      } catch (error) {
+        console.log("failed, " + error);
+      }`,
       "development.env": "NODE_ENV=development\n",
       "production.env": "NODE_ENV=production\n",
     });
@@ -499,7 +512,7 @@ describe("Bun.serve development options", () => {
     });
     let printed: string | undefined;
     for await (const line of forEachLine(proc.stdout))
-      if ((printed = /(development|production), .*/.exec(line)?.[0])) break;
+      if ((printed = /(development|production|failed), .*/.exec(line)?.[0])) break;
     expect(printed).toBe(expected);
   });
 

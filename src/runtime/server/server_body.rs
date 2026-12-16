@@ -848,7 +848,7 @@ impl UpgradeOptions {
     }
 }
 
-/// Set once the development-mode idle timeout warning was printed, by any server of the process.
+/// Set once the idle timeout warning was printed, by any server of the process.
 static IDLE_TIMEOUT_WARNED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 

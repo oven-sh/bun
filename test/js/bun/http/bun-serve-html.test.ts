@@ -212,7 +212,7 @@ console.log("How...dashing?");
           "let count = 0;\\n      const button = document.getElementById('counter');\\n      button.addEventListener('click', () => {\\n        count++;\\n        button.textContent = \`Click me: \${count}\`;\\n      });",
           "import './script.js';\\n      // Additional dashboard-specific code could go here\\n      console.log(\\"How...dashing?\\")"
         ],
-        "mappings": ";AACM,IAAI,QAAQ;AACZ,IAAM,SAAS,SAAS,eAAe,SAAS;AAChD,OAAO,iBAAiB,SAAS,MAAM;AAAA,EACrC;AAAA,EACA,OAAO,cAAc,aAAa;AAAA,CACnC;;;ACHD,QAAQ,IAAI,gBAAgB;",
+        "mappings": ";AACM,IAAI,QAAQ;AACZ,IAAM,SAAS,SAAS,eAAe,SAAS;AAChD,OAAO,iBAAiB,SAAS,MAAM;AAAA,EACrC;AAAA,EACA,OAAO,cAAc,aAAa;AACpC,CAAC;;;ACHD,QAAQ,IAAI,gBAAgB;",
         "debugId": "<debug-id>",
         "names": []
       }"
@@ -234,7 +234,7 @@ console.log("How...dashing?");
   {
     const css = await (await fetch(cssSrc!)).text();
     /* the order of the properties may change because we made add more handlers to DeclarationHandler which changes the order in which they are flushed, but semantically it should be the same */
-    expect(css).toMatchInlineSnapshot(`
+    expect(css.replace(/chunk-\w+/, "chunk-HASH")).toMatchInlineSnapshot(`
 "/* styles.css */
 .container {
   text-align: center;
@@ -257,6 +257,7 @@ button:hover {
   color: #fff;
   background: #000;
 }
+/*# sourceMappingURL=/chunk-HASH.css.map */
 "
 `);
   }
@@ -348,8 +349,10 @@ export default p;
     const cssResponse = await fetch(`http://${hostname}:${port}/chunk-${hash}.css`);
     expect(cssResponse.status).toBe(200);
     const css = await cssResponse.text();
+    const map = await (await fetch(`${cssResponse.url}.map`)).json();
+    expect(map.sources).toEqual(["styles.css"]);
     // the base64 encoding of "LMAO OOGA BOOGA"
-    expect(css).toMatchInlineSnapshot(`
+    expect(css.replace(/chunk-\w+/, "chunk-HASH")).toMatchInlineSnapshot(`
 "/* styles.css */
 .text-file-content {
   content: url("data:text/plain;base64,TE1BTyBPT0dBIEJPT0dB");
@@ -357,6 +360,7 @@ export default p;
   white-space: pre;
   font-family: monospace;
 }
+/*# sourceMappingURL=/chunk-HASH.css.map */
 "
 `);
   });
@@ -2324,23 +2328,29 @@ describe("production headers and import.meta.env", () => {
     expect(out.jsCacheControl).toBeNull();
   });
 
-  const staging = `define = { "process.env.NODE_ENV" = '"staging"', "process.env.BUN_ENV" = '"staging"' }`;
+  const inline = `env = "inline"`;
+  const staging = `${inline}
+    define = { "process.env.NODE_ENV" = '"staging"', "process.env.BUN_ENV" = '"staging"', "process.env.SECRET" = "undefined" }`;
   test.concurrent.each([
-    ["undefined", "development", "production", ""],
-    ["undefined", "development", "production", `env = "inline"`],
-    ["undefined", "development", "staging", staging],
-    ["{ hmr: false }", "production", "development", ""],
-    ["{ hmr: false }", "production", "development", `env = "inline"`],
-    ["{ hmr: false }", "production", "staging", staging],
-    ["true", "production", "development", ""],
-    ["true", "production", "development", `env = "inline"`],
-    ["true", "production", "staging", staging],
+    ["undefined", "development", "production,production", ""],
+    ["undefined", "development", "production,production", inline],
+    ["undefined", "development", "production,staging", staging],
+    ["false", "development", "production,production", inline],
+    ["false", "development", "production,staging", staging],
+    ["undefined", "production", "production,production", `define = { "process.env.NODE_ENV" = '"development"' }`],
+    ["undefined", "production", "production,production", `define = { 'process.env["NODE_ENV"]' = '"development"' }`],
+    ["{ hmr: false }", "production", "development,development", ""],
+    ["{ hmr: false }", "production", "development,development", inline],
+    ["{ hmr: false }", "production", "staging,staging", staging],
+    ["true", "production", "development,development", ""],
+    ["true", "production", "development,development", inline],
+    ["true", "production", "staging,staging", staging],
   ])("development: %s under NODE_ENV=%s bundles for %s with %j", async (development, ambient, expected, option) => {
     using dir = tempDir("html-node-env", {
       "bunfig.toml": `[serve.static]\n${option}\n`,
       "index.html": `<!DOCTYPE html><script type="module" src="./app.tsx"></script>`,
       "app.tsx": `import "conditional";
-        console.log("NODE_ENV", process.env.NODE_ENV, "BUN_ENV", process.env.BUN_ENV, <a />);`,
+        console.log("NODE_ENV", process.env.NODE_ENV, "BUN_ENV", process.env.BUN_ENV, process.env.SECRET, <a />);`,
       "node_modules/react/jsx-runtime.js": `export const jsx = () => "runtime:jsx";`,
       "node_modules/react/jsx-dev-runtime.js": `export const jsxDEV = () => "runtime:jsxDEV";`,
       "node_modules/conditional/package.json": `{ "exports": { "development": "./development.js", "default": "./default.js" } }`,
@@ -2353,18 +2363,20 @@ describe("production headers and import.meta.env", () => {
         const js = await (await fetch(new URL(html.match(/src="([^"]+\\.js)"/)[1], server.url))).text();
         console.log(js.match(/"NODE_ENV",\\s*"(\\w+)",\\s*"BUN_ENV",\\s*"(\\w+)"/).slice(1).join());
         console.log(js.match(/"condition:(\\w+)"/)[1], js.match(/"runtime:(\\w+)"/)[1]);
+        console.log(js.includes("the-secret"));
       `,
     });
     await using proc = Bun.spawn({
       cmd: [bunExe(), "serve.ts"],
-      env: { ...bunEnv, NODE_ENV: ambient, BUN_ENV: ambient },
+      env: { ...bunEnv, NODE_ENV: ambient, BUN_ENV: ambient, SECRET: "the-secret" },
       cwd: String(dir),
       stderr: "inherit",
     });
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
     expect(stdout.trim().split(/\r?\n/)).toEqual([
-      `${expected},${expected}`,
-      development === "undefined" ? "default jsx" : "development jsxDEV",
+      expected,
+      expected.startsWith("production") ? "default jsx" : "development jsxDEV",
+      String(option === inline),
     ]);
     expect(exitCode).toBe(0);
   });
@@ -2396,7 +2408,7 @@ describe("production headers and import.meta.env", () => {
       });
       await using proc = Bun.spawn({
         cmd: [bunExe(), ...flags, "serve.ts"],
-        env: { ...bunEnv, NODE_ENV: ambient },
+        env: { ...bunEnv, NODE_ENV: ambient, BUN_ENV: undefined },
         cwd: String(dir),
         stderr: "inherit",
       });

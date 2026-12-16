@@ -1324,6 +1324,45 @@ test("imports a data: URL", async () => {
   expect(exitCode).toBe(0);
 });
 
+test("decorators on #private members add no functions that a test has to call", async () => {
+  using dir = tempDir("cov-private-decorators", {
+    "lib.js": `const keep = () => {};
+export class Box {
+  @keep #field = 1;
+  @keep accessor #accessor = 2;
+  @keep static #shared = 3;
+  @keep #method() {
+    return this.#field + this.#accessor;
+  }
+  @keep get #getter() {
+    return Box.#shared;
+  }
+  @keep set #setter(value) {}
+  constructor() {
+    this.#setter = this.#method() + this.#getter;
+  }
+}
+`,
+    "uncalled.js": `const keep = () => {};
+export class Box {
+  @keep static #method() {}
+}
+`,
+    "lib.test.js": `import { Box } from "./lib.js"; import "./uncalled.js"; test("box", () => void new Box());`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--coverage"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toMatch(/ lib\.js +\| +100\.00 \| +100\.00 \|/);
+  expect(stderr).toMatch(/ uncalled\.js +\| +50\.00 \|/);
+  expect(exitCode).toBe(0);
+});
+
 test("reports an uncalled function on the last line of a // @bun file without a final newline", async () => {
   using dir = tempDir("cov-no-final-newline", {
     "prebuilt.js": "// @bun\nexport function first() {\n  return 1;\n}\nexport const second = () => 2;",

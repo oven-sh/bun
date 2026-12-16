@@ -980,4 +980,29 @@ console.log(page.index, page.files.length > 0);
       });
     }
   }
+
+  itBundled("html-import/copy-loader", {
+    outdir: "out/",
+    files: {
+      "/server.js": `
+        import page from "./index.html";
+        import "./server-only.json";
+        const copies = page.files.filter(file => file.loader === "copy");
+        console.log(copies.map(file => file.input + " " + file.headers["content-type"]).sort().join("\\n"));
+      `,
+      "/index.html": `<script type="module" src="./client.js"></script>`,
+      "/client.js": `
+        import source mod from "./empty.wasm";
+        import data from "./data.json" with { type: "json" };
+        console.log(mod, data);
+      `,
+      "/empty.wasm": Buffer.from("\0asm\x01\0\0\0"),
+      "/data.json": `1`,
+      "/server-only.json": `2`,
+    },
+    entryPoints: ["/server.js"],
+    target: "bun",
+    loader: { ".wasm": "copy", ".json": "copy" },
+    run: { stdout: "data.json application/json;charset=utf-8\nempty.wasm application/wasm" },
+  });
 });

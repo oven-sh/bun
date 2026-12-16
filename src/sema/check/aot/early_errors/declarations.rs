@@ -85,6 +85,10 @@ impl Checker<'_, '_> {
             Decl::Var(pat) | Decl::Require(pat) => hir[pat].pos != hir[pat].end,
             _ => true,
         };
+        let is_property = |symbol| {
+            let container = bound.symbol(symbol).parent;
+            container.is_some() && container != bound.file_symbol
+        };
         for store in bound.runtime.stores() {
             let ExprKind::Ident(name) = hir[store.target].kind else {
                 continue;
@@ -96,6 +100,7 @@ impl Checker<'_, '_> {
                 BindingKind::Const if !bound.symbol(store.symbol).decls.iter().any(is_in_text) => {
                     continue;
                 }
+                BindingKind::Const if !is_bundled && !is_property(store.symbol) => continue,
                 BindingKind::Const => 2588,
                 BindingKind::Import if !is_bundled => continue,
                 BindingKind::Import => 2632,

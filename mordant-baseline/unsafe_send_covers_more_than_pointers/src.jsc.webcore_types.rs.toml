@@ -1,0 +1,2 @@
+[bun_jsc]
+"unsafe_send_covers_more_than_pointers:src/jsc/webcore_types.rs" = 2

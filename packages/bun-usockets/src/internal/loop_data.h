@@ -65,6 +65,9 @@ struct us_internal_loop_data_t {
      * is that moment on the sweep's clock. Of the time since, in which the loop did not poll, the sweep's clock counts one
      * period at most (us_internal_sweep_discount_hold()), and a sweep counts no period that began after it. */
     long long sweep_hold_ns;
+    /* Monotonic ns when the loop last chose the wait of its poll for a deadline, on the sweep's clock like sweep_hold_ns.
+     * A sweep runs only if its deadline had passed by then, so the poll before it did not wait for that deadline. */
+    long long sweep_asked_ns;
     /* The time that all listeners have spent in their accept loops. */
     uint64_t accept_batches_ns;
     struct us_internal_async *wakeup_async;

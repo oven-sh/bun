@@ -33,6 +33,7 @@ pub struct InternalLoopData {
     sweep_base_ns: Cell<i64>,
     sweep_wake_period: Cell<u32>,
     sweep_hold_ns: Cell<i64>,
+    sweep_asked_ns: Cell<i64>,
     accept_batches_ns: Cell<u64>,
     wakeup_async: Cell<*mut us_internal_async>,
     head: Cell<*mut SocketGroup>,

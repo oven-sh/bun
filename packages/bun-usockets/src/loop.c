@@ -89,6 +89,7 @@ static __attribute__((noinline, cold)) void us_internal_sweep_discount_hold(stru
         return;
     }
     data->sweep_hold_ns += rest;
+    data->sweep_asked_ns += rest;
     data->sweep_base_ns += rest;
     /* From both clocks again, the coarse one first as in us_internal_restart_sweep_timer(): `rest` is on the monotonic
      * clock, and added to a reading of the coarse one it would carry the difference of their rates over the held time. */
@@ -141,6 +142,7 @@ void us_internal_sweep_clock_advance(struct us_loop_t *loop, unsigned int ms, in
     data->sweep_base_ns -= ns;
     if (held) {
         data->sweep_hold_ns = (data->sweep_hold_ns ? data->sweep_hold_ns : (long long) us_internal_monotonic_ns()) - ns;
+        data->sweep_asked_ns -= ns;
     }
     if (data->sweep_wake_period != LIBUS_NO_TIMEOUT) {
         us_internal_set_sweep_deadline(data);
@@ -302,8 +304,7 @@ static inline __attribute__((always_inline)) long long us_internal_next_tick_ns(
     return next;
 }
 
-/* `sweep_is_due` is set if the sweep's deadline has passed, so that the poll with this wait does not wait. */
-static inline __attribute__((always_inline)) long long us_internal_sweep_timeout_ns(struct us_loop_t *loop, int *sweep_is_due) {
+static inline __attribute__((always_inline)) long long us_internal_sweep_timeout_ns(struct us_loop_t *loop) {
     long long next = us_internal_next_tick_ns(loop);
     if (next < 0) {
         return -1;
@@ -315,15 +316,14 @@ static inline __attribute__((always_inline)) long long us_internal_sweep_timeout
         us_internal_sweep_discount_hold(&loop->data, now);
         next = us_internal_next_tick_ns(loop);
     }
-    const long long sweep = loop->data.sweep_next_tick_ns;
-    *sweep_is_due = sweep >= 0 && now >= sweep;
+    loop->data.sweep_asked_ns = now;
     const long long diff = next - now;
     /* A socket timeout may be years away, and kevent() rejects a wait of more than 1e8 seconds. */
     if (UNLIKELY(diff > LIBUS_MAX_POLL_WAIT_NS)) return LIBUS_MAX_POLL_WAIT_NS;
     return diff > 0 ? diff : 0;
 }
 
-void us_internal_sweep_if_due(struct us_loop_t *loop, long long now, int sweep_was_due) {
+void us_internal_sweep_if_due(struct us_loop_t *loop, long long now) {
 #ifdef LIBUS_USE_EPOLL
     if (UNLIKELY(loop->data.accept_retry_ns)) {
         us_internal_accept_retry_if_due(loop);
@@ -339,10 +339,11 @@ void us_internal_sweep_if_due(struct us_loop_t *loop, long long now, int sweep_w
     if (loop->data.connect_next_tick_ns >= 0 && now >= loop->data.connect_next_tick_ns) {
         us_internal_connect_sweep(loop);
     }
-    /* A sweep follows a poll that did not wait. A deadline that passes while the poll waits, or in a handler, is for the
-     * next turn: its poll begins after the deadline, so it reports what the sockets were sent before that. The poll that
-     * waited may not: a process that is stopped in it gets no events when it continues, or those from before. */
-    if (!sweep_was_due || loop->data.sweep_next_tick_ns < 0) {
+    /* A sweep follows a poll that did not wait: one that the loop began after the deadline. A deadline that passes while
+     * the poll waits, or in a handler, is for the next turn, whose poll reports what the sockets were sent before the
+     * deadline. The poll that waited may not: a process that is stopped in it gets no events when it continues, or those
+     * from before. */
+    if (loop->data.sweep_next_tick_ns < 0 || loop->data.sweep_asked_ns < loop->data.sweep_next_tick_ns) {
         return;
     }
     /* When the poll of this turn returned, on the sweep's clock. The sweep is for the periods that had begun by then, and
@@ -767,10 +768,10 @@ void us_internal_loop_post(struct us_loop_t *loop) {
 }
 
 /* Bound `timeout` (NULL == forever) by the loop's own pending work: parked TLS handshakes, and the sweep and staggered-connect deadlines. */
-static inline __attribute__((always_inline)) const struct timespec *us_internal_clamp_timeout(struct us_loop_t *loop, const struct timespec *timeout, struct timespec *storage, int *sweep_is_due) {
+static inline __attribute__((always_inline)) const struct timespec *us_internal_clamp_timeout(struct us_loop_t *loop, const struct timespec *timeout, struct timespec *storage) {
     /* First, on every path: it takes the time that the handlers held the loop off the sweep's clock, and the return of
      * the poll begins that time again. */
-    long long ns = us_internal_sweep_timeout_ns(loop, sweep_is_due);
+    long long ns = us_internal_sweep_timeout_ns(loop);
     /* Only a loop iteration releases a parked socket (us_internal_handle_low_priority_sockets). */
     if (loop->data.low_prio_head) {
         storage->tv_sec = 0;
@@ -792,8 +793,8 @@ static inline __attribute__((always_inline)) const struct timespec *us_internal_
 }
 
 /* Out of line, so that us_loop_run_bun_tick() has one copy of the clamp, inline. */
-static __attribute__((noinline, cold)) const struct timespec *us_internal_clamp_timeout_again(struct us_loop_t *loop, const struct timespec *timeout, struct timespec *storage, int *sweep_is_due) {
-    return us_internal_clamp_timeout(loop, timeout, storage, sweep_is_due);
+static __attribute__((noinline, cold)) const struct timespec *us_internal_clamp_timeout_again(struct us_loop_t *loop, const struct timespec *timeout, struct timespec *storage) {
+    return us_internal_clamp_timeout(loop, timeout, storage);
 }
 
 extern void Bun__JSC_onBeforeWait(void * _Nonnull jsc_vm, int * _Nonnull released_heap_access);
@@ -819,8 +820,7 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
     }
 
     struct timespec sweep_ts;
-    int sweep_is_due = 0;
-    timeout = us_internal_clamp_timeout(loop, timeout, &sweep_ts, &sweep_is_due);
+    timeout = us_internal_clamp_timeout(loop, timeout, &sweep_ts);
 
     const unsigned int had_wakeups = __atomic_exchange_n(&loop->pending_wakeups, 0, __ATOMIC_ACQUIRE);
     int will_idle_inside_event_loop = had_wakeups == 0 && (!timeout || (timeout->tv_nsec != 0 || timeout->tv_sec != 0));
@@ -833,7 +833,7 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
         Bun__JSC_onBeforeWait(loop->data.jsc_vm, &released_heap_access);
         /* That runs finalizers, and one of them set a socket's timeout. */
         if (UNLIKELY(loop->data.sweep_next_tick_ns != sweep_deadline)) {
-            timeout = us_internal_clamp_timeout_again(loop, timeout, &sweep_ts, &sweep_is_due);
+            timeout = us_internal_clamp_timeout_again(loop, timeout, &sweep_ts);
         }
     }
 
@@ -873,7 +873,7 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
         Bun__JSC_acquireHeapAccessAfterWait(loop->data.jsc_vm);
 
     us_internal_loop_dispatch(loop);
-    us_internal_sweep_if_due(loop, poll_return_ns, sweep_is_due);
+    us_internal_sweep_if_due(loop, poll_return_ns);
 
     /* Emit post callback */
     us_internal_loop_post(loop);

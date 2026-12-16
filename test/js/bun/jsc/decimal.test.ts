@@ -832,11 +832,12 @@ describe.concurrent("literals, in the front ends", () => {
 
   test.each([
     [".oxlintrc.json", `{ "rules": { "no-implicit-coercion": "error" } }`],
-    ["eslint.config.js", `export default [{ rules: { "no-implicit-coercion": "error" } }];`],
+    ["eslint.config.js", `export default [{ files: ["*.ts"], rules: { "no-implicit-coercion": "error" } }];`],
   ])("bun lint takes the signs of one for no coercion, with %s", async (name, configuration) => {
-    using dir = tempDir("decimal-literal", { [name]: configuration, "a.js": "f(- -1m);\nf(- - -1m);\nf(- -a);\n" });
-    const { stdout } = await spawn([bunExe(), "lint", "--format=unix", "a.js"], String(dir), literals);
-    expect(stdout.match(/a\.js:\d/g)).toEqual(["a.js:3"]);
+    const source = "f(- -1m);\nf(- - -1m);\nf(- -(1m as any));\nf(- -a);\n";
+    using dir = tempDir("decimal-literal", { [name]: configuration, "a.ts": source });
+    const { stdout } = await spawn([bunExe(), "lint", "--format=unix", "a.ts"], String(dir), literals);
+    expect(stdout.match(/a\.ts:\d/g)).toEqual(["a.ts:4"]);
   });
 
   test("bun check", async () => {

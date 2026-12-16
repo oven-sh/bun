@@ -229,7 +229,7 @@ impl NoImplicitCoercion {
             UnOp::Minus if self.checks_double_minus => {
                 if let Some(inner) = operand_of(operand, UnOp::Minus)
                     && !is_numeric(inner)
-                    && !ast_utils::is_decimal_literal(inner)
+                    && !ast_utils::is_decimal_literal(e)
                 {
                     report(e, &call_of("Number", inner), Remedy::Suggestion, cx);
                 }

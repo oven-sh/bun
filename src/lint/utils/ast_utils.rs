@@ -694,7 +694,7 @@ pub fn is_decimal_literal(mut e: Expr<'_>) -> bool {
     while e.unary_op() == Some(UnOp::Minus)
         && let Some(operand) = e.operand()
     {
-        e = operand;
+        e = operand.skip_type_wrappers();
     }
     e.tag() == ExprTag::Decimal
 }

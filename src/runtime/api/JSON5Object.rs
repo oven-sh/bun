@@ -103,7 +103,7 @@ pub(super) enum Space {
 }
 
 impl Space {
-    #[inline]
+    #[inline(always)]
     pub(super) fn init(global: &JSGlobalObject, space_value: JSValue) -> JsResult<Space> {
         let space = space_value.unwrap_boxed_primitive(global)?;
         if let Some(num_f) = space.get_number() {

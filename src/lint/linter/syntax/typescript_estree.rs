@@ -200,7 +200,7 @@ impl<'a> Checks<'a> {
         &mut self,
         owner: (Kind, ParentKind, Span),
         modifiers: &[hir::Modifier],
-        decorated: &dyn Fn(&Self) -> Decorated,
+        decorated: impl FnOnce(&Self) -> Decorated,
     ) {
         self.check_modifiers_with(owner, modifiers, decorated, None);
     }
@@ -211,7 +211,7 @@ impl<'a> Checks<'a> {
         &mut self,
         (kind, parent_kind, node): (Kind, ParentKind, Span),
         modifiers: &[hir::Modifier],
-        decorated: &dyn Fn(&Self) -> Decorated,
+        decorated: impl FnOnce(&Self) -> Decorated,
         other: Option<(Flags, &str)>,
     ) {
         let on = |text: &str, modifier: Flags| {
@@ -386,7 +386,7 @@ impl<'a> Checks<'a> {
                 self.check_modifiers_with(
                     owner,
                     modifiers,
-                    &|_| Decorated::Invalidly,
+                    |_| Decorated::Invalidly,
                     using.map(|it| (Flags::AMBIENT, it)),
                 );
             }
@@ -662,9 +662,7 @@ impl<'a> Checks<'a> {
                 ),
                 ClassOwner::Expr(_) => (Kind::ClassExpression, ParentKind::Other),
             };
-            self.check_modifiers((kind, parent_kind, node), modifiers, &|_| {
-                Decorated::Validly
-            });
+            self.check_modifiers((kind, parent_kind, node), modifiers, |_| Decorated::Validly);
             let is_default_export =
                 has_keyword(modifiers, Flags::EXPORT) && has_keyword(modifiers, Flags::DEFAULT);
             if kind == Kind::ClassDeclaration && raw.name.is_none() && !is_default_export {
@@ -778,7 +776,7 @@ impl<'a> Checks<'a> {
             self.check_modifiers(
                 (kind, parent_kind, node),
                 self.modifiers(raw.modifiers),
-                &|checks| match kind {
+                |checks| match kind {
                     Kind::PropertyDeclaration => {
                         let is_declaration = class.is_some_and(|it| {
                             matches!(
@@ -926,7 +924,7 @@ impl<'a> Checks<'a> {
             self.check_modifiers_with(
                 owner,
                 modifiers,
-                &decorated,
+                decorated,
                 as_property.map(|it| (property_modifiers, it)),
             );
         }
@@ -956,7 +954,7 @@ impl<'a> Checks<'a> {
             self.check_modifiers(
                 (Kind::TypeParameter, parent_kind, node),
                 self.modifiers(raw.modifiers),
-                &|_| Decorated::Invalidly,
+                |_| Decorated::Invalidly,
             );
         }
     }
@@ -1042,7 +1040,7 @@ impl<'a> Checks<'a> {
             self.check_modifiers(
                 (kind, ParentKind::ObjectLiteral, prop.span()),
                 self.modifiers(list),
-                &|_| Decorated::Invalidly,
+                |_| Decorated::Invalidly,
             );
         }
         for (i, raw) in hir.props.iter().enumerate() {

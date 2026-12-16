@@ -48,6 +48,7 @@ pub fn is_listed<T: Copy + Eq + std::hash::Hash>(
 }
 
 /// The value of `key` in `list`, which is sorted by key.
+#[inline]
 pub fn find_by_key<K: Copy + Ord, V: Copy>(list: &[(K, V)], key: K) -> Option<V> {
     let index = list.binary_search_by_key(&key, |entry| entry.0).ok()?;
     Some(list[index].1)

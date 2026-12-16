@@ -1592,10 +1592,9 @@ impl StandaloneModuleGraph {
             let mut rest: &[u8] = key;
             while let Some(sep) = strings::last_index_of_char(rest, b'/') {
                 rest = &rest[..sep as usize];
-                if rest.len() < BASE_PUBLIC_PATH.len() || dirs.contains_key(rest) {
+                if rest.len() < BASE_PUBLIC_PATH.len() || dirs.insert(rest, ()).is_some() {
                     break;
                 }
-                dirs.put(rest, ());
             }
         }
         if let Some(program) = &compiled_program {

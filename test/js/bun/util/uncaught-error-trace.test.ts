@@ -117,6 +117,48 @@ test("made by a helper", () => {
   expect(exitCode).toBe(1);
 });
 
+test.concurrent("a test that throws where its error was made, or further up, lists the frames once", async () => {
+  using dir = tempDir("uncaught-trace-listed", {
+    "listed.test.ts": `import { test } from "bun:test";
+import assert from "node:assert";
+interface Config {
+  name: string;
+}
+function check(config: Config) {
+  assert.strictEqual(config.name, "b");
+}
+test("assertion", () => {
+  check({ name: "a" });
+});
+function parse(config: Config) {
+  throw new Error(config.name);
+}
+function load() {
+  try {
+    parse({ name: "c" });
+  } catch (error) {
+    void (error as Error).stack;
+    throw error;
+  }
+}
+test("thrown again", () => {
+  load();
+});
+test("made by the test", () => {
+  const error = new Error("made");
+  void error.stack;
+  (function thrower() {
+    throw error;
+  })();
+});`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "test"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  const lines = [...stderr.matchAll(/(thrown from:)|listed\.test\.ts:(\d+):\d+/g)].map(it => it[1] ?? Number(it[2]));
+  expect(lines).toEqual([7, 10, 13, 17, 24, 27, "thrown from:", 30, 31]);
+  expect(exitCode).toBe(1);
+});
+
 test.concurrent("an error made in a helper names the helper", async () => {
   const { frames } = await traceOf(
     `function make() { return new TypeError("x"); }\nfunction thrower() {\n  throw make();\n}\nsetTimeout(thrower, 1);`,

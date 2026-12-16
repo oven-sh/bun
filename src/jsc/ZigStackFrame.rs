@@ -47,6 +47,28 @@ impl ZigStackFrame<'_> {
             || url.starts_with_ascii(b"[source:"))
     }
 
+    /// Whether the stack that an error was `made` with shows where it was `thrown`: the code of `node:assert` left its own
+    /// frames out of that stack, or the error was caught and thrown again further up.
+    pub(crate) fn lists_throw(made: &[Self], thrown: &[Self]) -> bool {
+        let is_same = |a: &Self, b: &Self, is_top: bool| {
+            a.source_url.eql(&b.source_url)
+                && a.function_name.eql(&b.function_name)
+                && (is_top
+                    || (a.position.line == b.position.line
+                        && a.position.column == b.position.column))
+        };
+        let made: Vec<&Self> = made.iter().filter(|it| it.has_source()).collect();
+        let thrown: Vec<&Self> = thrown.iter().filter(|it| it.has_source()).collect();
+        let is_shown = |thrown: &[&Self], made: &[&Self], any_position_of_top: bool| {
+            !made.is_empty()
+                && made.len() <= thrown.len()
+                && (made.iter().zip(thrown).enumerate())
+                    .all(|(i, (a, b))| is_same(a, b, any_position_of_top && i == 0))
+        };
+        (0..thrown.len()).any(|i| is_shown(&thrown[i..], &made, false))
+            || (1..made.len()).any(|i| is_shown(&thrown, &made[i..], true))
+    }
+
     pub(crate) fn snapshot(&self, root_path: &[u8]) -> exception_list::StackFrame {
         let mut file = Vec::<u8>::new();
         if !self.source_url.is_empty() {

@@ -5598,9 +5598,12 @@ impl VirtualMachine {
             return Ok(());
         }
         let dir = VirtualMachine::get().top_level_dir();
+        let made = (stack.iter().position(|it| it.is_of_throw)).unwrap_or(stack.len());
+        let (made, thrown) = stack.split_at(made);
+        let is_throw_listed = crate::ZigStackFrame::lists_throw(made, thrown);
         let mut has_frame_of_throw = false;
 
-        for frame in stack {
+        for frame in if is_throw_listed { made } else { stack } {
             let file_slice = frame.source_url.to_utf8();
             let func_slice = frame.function_name.to_utf8();
             let file = file_slice.slice();

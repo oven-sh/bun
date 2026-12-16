@@ -494,6 +494,21 @@ describe("legal comments", () => {
     },
   });
 
+  itBundled("a file that only forwards a require() keeps its comment", {
+    files: {
+      "/entry.js": `import db from "./db.js"; import { b } from "./outer.js"; console.log(db.a, b);`,
+      "/db.js": `/*! db */ module.exports = require("./db.json");`,
+      "/db.json": `{ "a": 1 }`,
+      "/outer.js": `/*! outer */ module.exports = require("./inner.js");`,
+      "/inner.js": `/*! inner */ module.exports = require("./impl.js");`,
+      "/impl.js": `exports.b = 2; exports.unused = "REMOVE";`,
+    },
+    legalComments: "eof",
+    dce: true,
+    run: { stdout: "1 2" },
+    onAfterBundle: api => api.expectFile("/out.js").toEndWith("/*! db */\n/*! inner */\n/*! outer */\n"),
+  });
+
   itBundled("the comment of a package cannot end the list", {
     files: {
       "/entry.js": `import "pkg";`,

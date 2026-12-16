@@ -814,8 +814,34 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
         newline_before_comment = true;
     }
 
+    // Unlike in esbuild, a file that only forwards a `require()` is in no chunk. Its comments go with its target.
+    let mut forwarding_files = Vec::new();
+    if c.options.legal_comments.is_extracted() {
+        let redirects = c.graph.ast.items_redirect_import_record_index();
+        let records = c.graph.ast.items_import_records();
+        let target_of = |&index: &u32| {
+            let record = *redirects
+                .get(index as usize)
+                .filter(|&&it| it != u32::MAX)?;
+            Some(
+                records[index as usize].as_slice()[record as usize]
+                    .source_index
+                    .get(),
+            )
+        };
+        forwarding_files.extend((0..redirects.len() as u32).filter(|index| {
+            (core::iter::successors(target_of(index), target_of).take(redirects.len()))
+                .any(|target| chunk.files_with_parts_in_chunk.contains(&target))
+        }));
+        bun_collections::index_sort::sort_indices(&mut forwarding_files, &mut |a, b| {
+            (sources[a as usize].path.text).cmp(sources[b as usize].path.text)
+        });
+    }
+
     let mut legal_comment_list = LegalCommentList::default();
-    for &source_index in &chunk.content.javascript().files_in_chunk_order {
+    for &source_index in
+        (chunk.content.javascript().files_in_chunk_order.iter()).chain(&forwarding_files)
+    {
         let comments = c.graph.ast.items_trivia()[source_index as usize].legal_comments;
         legal_comment_list.add(
             &sources[source_index as usize].path,

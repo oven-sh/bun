@@ -113,10 +113,6 @@ impl PendingReadFileCompletion {
     }
 }
 
-// SAFETY: it holds JS-thread state (promise, Blob); it is only ever completed or cancelled on
-// the JS thread, as a Job's `Js` side.
-unsafe impl bun_jsc::job::JsAffine for PendingReadFileCompletion {}
-
 pub(crate) type ReadFileResult = Result<Box<[u8]>, Box<SystemError>>;
 
 // ──────────────────────────────────────────────────────────────────────────

@@ -57,8 +57,7 @@ impl BuildCommand {
             ..Default::default()
         });
         let log = ctx.log;
-        let user_requested_browser_target =
-            ctx.args.target.is_some() && ctx.args.target.unwrap() == api::Target::Browser;
+        let user_requested_browser_target = ctx.args.target == Some(api::Target::Browser);
         if ctx.bundler_options.compile || ctx.bundler_options.bytecode {
             // set this early so that externals are set up correctly and define is right
             ctx.args.target = Some(api::Target::Bun);
@@ -123,9 +122,12 @@ impl BuildCommand {
         // so use the shared CLI arena instead of allocating a fresh one.
         let arena: &'static bun_alloc::Arena = crate::cli::cli_arena();
         // In the arena: `exec` diverges, so it is never dropped.
-        let this_transpiler: &mut transpiler::Transpiler<'static> = arena.alloc(
-            transpiler::Transpiler::init(arena, log, ctx.args.clone(), None)?,
-        );
+        let this_transpiler = arena.alloc(transpiler::Transpiler::init(
+            arena,
+            log,
+            ctx.args.clone(),
+            None,
+        )?);
         bun_core::asan::register_root_region(
             std::ptr::from_ref::<transpiler::Transpiler>(this_transpiler).cast(),
             core::mem::size_of::<transpiler::Transpiler>(),
@@ -560,11 +562,7 @@ impl BuildCommand {
             .prefix
             .clone_from(&ctx.bundler_options.env_prefix);
 
-        if ctx.bundler_options.production {
-            // SAFETY: `env` is a process-lifetime singleton set in `Transpiler::init`.
-            unsafe { (*this_transpiler.env).map.put(b"NODE_ENV", b"production")? };
-        }
-
+        this_transpiler.set_node_env_of_process(ctx.bundler_options.node_env);
         this_transpiler.configure_defines()?;
         this_transpiler.configure_from_tsconfig();
 
@@ -595,7 +593,7 @@ impl BuildCommand {
             this_transpiler
                 .options
                 .conditions
-                .append_slice(&[b"development" as &[u8]])?;
+                .append_slice(&[b"development" as &[u8]]);
         }
 
         // Note: `resolver.opts` is the canonical
@@ -605,7 +603,10 @@ impl BuildCommand {
         this_transpiler.resolver.env_loader = core::ptr::NonNull::new(this_transpiler.env);
 
         // Allow tsconfig.json overriding, but always set it to false if --production is passed.
-        if ctx.bundler_options.production || ctx.bundler_options.library {
+        if ctx.bundler_options.node_env == options::RequestedNodeEnv::Production
+            || this_transpiler.builds_for_production()
+            || ctx.bundler_options.library
+        {
             this_transpiler.options.jsx.development = false;
             this_transpiler.resolver.opts.jsx.development = false;
         }
@@ -640,7 +641,7 @@ impl BuildCommand {
         let mut input_code_length: u64 = 0;
 
         // Note: `BundleV2::generate_from_cli` takes `&'a mut Transpiler<'a>`,
-        // which (with `'a = 'static` from the leaked arena) borrows
+        // which borrows
         // `this_transpiler` for the rest of its life. Snapshot every options
         // field read after that point so the borrow checker is satisfied.
         let opt_output_dir: Box<[u8]> = this_transpiler.options.output_dir.clone();
@@ -690,8 +691,7 @@ impl BuildCommand {
             }
 
             // Stack-owned Mini event loop so its tasks/concurrent_tasks queues
-            // drop at scope exit; the arena bulk-free skips Drop. Outlives the
-            // BACKREF passed to `generate_from_cli`.
+            // drop at scope exit; the arena bulk-free skips Drop.
             let event_loop = bun_event_loop::AnyEventLoop::init();
 
             if ctx.debug.hot_reload == HotReload::Watch {
@@ -708,7 +708,7 @@ impl BuildCommand {
             let build_result = match BundleV2::generate_from_cli(
                 this_transpiler,
                 arena,
-                Some(core::ptr::NonNull::from(&event_loop)),
+                &event_loop,
                 &mut reachable_file_count,
                 &mut minify_duration,
                 &mut input_code_length,
@@ -719,7 +719,7 @@ impl BuildCommand {
                     if !log.msgs.is_empty() {
                         log.print(Output::error_writer())?;
                     } else {
-                        write!(Output::error_writer(), "error: {}", err.name())?;
+                        write!(Output::error_writer(), "error: {}", err.name());
                     }
 
                     Output::flush();
@@ -877,7 +877,10 @@ impl BuildCommand {
                 // https://github.com/oven-sh/bun/issues/8697
                 ctx.bundler_options.compile
                     || (output_files.len() == 1
-                        && matches!(output_files[0].value, options::OutputFileValue::Buffer { .. }));
+                        && matches!(
+                            output_files[0].value,
+                            options::OutputFileValue::Buffer { .. } | options::OutputFileValue::Copy
+                        ));
 
             if output_dir.is_empty() && !outfile.is_empty() && will_be_one_file {
                 output_dir = bun_paths::dirname(outfile).unwrap_or(b".");
@@ -893,8 +896,12 @@ impl BuildCommand {
                     && ctx.bundler_options.outdir.is_empty()
                 {
                     // if --no-bundle is passed, it won't have an output dir
-                    if let options::OutputFileValue::Buffer { bytes } = &output_files[0].value {
-                        writer.write_all(bytes)?;
+                    match &output_files[0].value {
+                        options::OutputFileValue::Buffer { bytes } => writer.write_all(bytes),
+                        options::OutputFileValue::Copy => writer.write_all(
+                            &bun_sys::File::read_from(Fd::cwd(), &output_files[0].src_path)?,
+                        ),
+                        options::OutputFileValue::Saved(_) | options::OutputFileValue::Noop => {}
                     }
                     Output::flush();
                     break 'dump;
@@ -1206,6 +1213,13 @@ impl BuildCommand {
                 )));
             }
 
+            if let Err(err) =
+                bun_bundler::output_file::buffer_overwritten_sources(output_files, root_dir.fd)
+            {
+                Output::err(err, "failed to read an entry point", ());
+                exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
+            }
+
             for f in output_files.iter() {
                 use bun_io::Write as _;
 
@@ -1250,10 +1264,10 @@ impl BuildCommand {
                             bun_core::pretty_fmt!("<green>", true)
                         }
                     };
-                    writer.write_all(color.as_bytes())?;
+                    writer.write_all(color.as_bytes());
                 }
 
-                writer.write_all(rel_path)?;
+                writer.write_all(rel_path);
                 if Output::enable_ansi_colors_stdout() {
                     // highlight big files
                     let warn_threshold: usize = match f.output_kind {
@@ -1264,14 +1278,14 @@ impl BuildCommand {
                         _ => usize::MAX,
                     };
                     if f.size > warn_threshold {
-                        writer.write_all(bun_core::pretty_fmt!("<yellow>", true).as_bytes())?;
+                        writer.write_all(bun_core::pretty_fmt!("<yellow>", true).as_bytes());
                     } else {
-                        writer.write_all(b"\x1b[0m")?;
+                        writer.write_all(b"\x1b[0m");
                     }
                 }
 
                 writer.splat_byte_all(b' ', padding_count)?;
-                write!(writer, "{}  ", bun_fmt::size(f.size, Default::default()))?;
+                write!(writer, "{}  ", bun_fmt::size(f.size, Default::default()));
                 writer.splat_byte_all(
                     b' ',
                     size_padding
@@ -1282,7 +1296,7 @@ impl BuildCommand {
                 )?;
 
                 if Output::enable_ansi_colors_stdout() {
-                    writer.write_all(b"\x1b[2m")?;
+                    writer.write_all(b"\x1b[2m");
                 }
                 write!(
                     writer,
@@ -1304,11 +1318,11 @@ impl BuildCommand {
                         options::OutputKind::MetafileJson => "metafile json",
                         options::OutputKind::MetafileMarkdown => "metafile markdown",
                     }
-                )?;
+                );
                 if Output::enable_ansi_colors_stdout() {
-                    writer.write_all(b"\x1b[0m")?;
+                    writer.write_all(b"\x1b[0m");
                 }
-                writer.write_all(b"\n")?;
+                writer.write_all(b"\n");
             }
 
             bun_core::prettyln!("\n");
@@ -1345,6 +1359,11 @@ pub(crate) fn compile_outfile(outfile: &[u8]) -> &[u8] {
     } else {
         outfile
     }
+}
+
+/// What the build calls a program file where it would call an executable `outfile`.
+pub(crate) fn name_of_program_file(outfile: &[u8]) -> Vec<u8> {
+    [compile_outfile(outfile), b".aot"].concat()
 }
 
 fn exit_or_watch(code: u8, watch: bool) -> ! {
@@ -1393,21 +1412,19 @@ fn print_summary(
         // this isn't an exact size
         // we may inject sourcemaps or comments or import paths
         let delta: i64 = ((input_code_length as i128) - (output_size as i128)) as i64;
-        if delta > 1024 {
+        if let Ok(removed) = usize::try_from(delta)
+            && removed > 1024
+        {
             bun_core::prettyln!(
                 "  <green>minify<r>  -{} <d>(estimate)<r>",
-                bun_fmt::size(
-                    usize::try_from(delta).expect("int cast"),
-                    Default::default()
-                )
+                bun_fmt::size(removed, Default::default())
             );
-        } else if -delta > 1024 {
+        } else if let Ok(added) = usize::try_from(-delta)
+            && added > 1024
+        {
             bun_core::prettyln!(
                 "  <b>minify<r>   +{} <d>(estimate)<r>",
-                bun_fmt::size(
-                    usize::try_from(-delta).expect("int cast"),
-                    Default::default()
-                )
+                bun_fmt::size(added, Default::default())
             );
         } else {
             bun_core::prettyln!("  <b>minify<r>");
@@ -1453,7 +1470,7 @@ pub(crate) fn collect_compile_assets(
         if !f.output_kind.is_file_in_standalone_mode() {
             continue;
         }
-        let _ = seen.put(bun_paths::without_leading_dot_slash(&f.dest_path), ());
+        seen.put(bun_paths::without_leading_dot_slash(&f.dest_path), ());
     }
     let mut push =
         |out: &mut Vec<options::OutputFile>, asset: &[u8], dest: Vec<u8>, bytes: Vec<u8>| {
@@ -1465,7 +1482,7 @@ pub(crate) fn collect_compile_assets(
                     bun_fmt::quote(&dest),
                 ));
             }
-            let _ = seen.put(&dest, ());
+            seen.put(&dest, ());
             out.push(options::OutputFile {
                 loader: Loader::File,
                 input_loader: Loader::File,
@@ -1514,10 +1531,7 @@ pub(crate) fn collect_compile_assets(
                 Ok(d) => bun_sys::File::from_fd(d),
                 Err(e) => return fail(e.with_path(asset)),
             };
-            let mut walker = match bun_sys::walker_skippable::walk(dir.fd(), &[], &[]) {
-                Ok(w) => w,
-                Err(_) => bun_core::out_of_memory(),
-            };
+            let mut walker = bun_sys::walker_skippable::walk(dir.fd(), &[], &[]);
             walker.resolve_unknown_entry_types = true;
             loop {
                 let entry = match walker.next() {

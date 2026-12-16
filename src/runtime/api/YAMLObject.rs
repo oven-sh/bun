@@ -2,6 +2,8 @@ use bun_collections::VecExt;
 use core::ffi::c_void;
 
 use bun_ast::{Expr, expr::Data as ExprData};
+use bun_collections::string_hash_map::EntryRef;
+use bun_collections::zig_hash_map::MapEntry;
 use bun_collections::{HashMap, StringHashMap};
 use bun_core::StackCheck;
 use bun_core::String as BunString;
@@ -113,19 +115,6 @@ pub(crate) struct AnchorAlias {
     name: AnchorAliasName,
 }
 
-impl Default for AnchorAlias {
-    fn default() -> Self {
-        // Exists only because `HashMap::get_or_put` requires `V: Default` to
-        // fill the freshly-inserted slot; the value is immediately overwritten
-        // by the caller (see `find_anchors_and_aliases`).
-        AnchorAlias {
-            anchored: false,
-            used: false,
-            name: AnchorAliasName::Root,
-        }
-    }
-}
-
 impl AnchorAlias {
     fn init(origin: ValueOrigin<'_>) -> AnchorAlias {
         AnchorAlias {
@@ -205,7 +194,7 @@ impl<'a> Stringifier<'a> {
         let mut prop_names: StringHashMap<usize> = StringHashMap::default();
         // always rename anchors named "root" to avoid collision with
         // root anchor/alias
-        prop_names.put(b"root", 0)?;
+        prop_names.put(b"root", 0);
 
         Ok(Stringifier {
             stack_check: StackCheck::init(),
@@ -256,18 +245,19 @@ impl<'a> Stringifier<'a> {
 
         debug_assert!(unwrapped.is_object());
 
-        let object_entry = self.known_collections.get_or_put(unwrapped)?;
-        if object_entry.found_existing {
+        let object_entry = self.known_collections.entry(unwrapped);
+        if let MapEntry::Occupied(known) = object_entry {
+            let known = known.into_mut();
             // this will become an alias. increment counters here because
             // now the anchor/alias is confirmed used.
 
-            if object_entry.value_ptr.used {
+            if known.used {
                 return Ok(());
             }
 
-            object_entry.value_ptr.used = true;
+            known.used = true;
 
-            match &mut object_entry.value_ptr.name {
+            match &mut known.name {
                 AnchorAliasName::Root => {
                     // only one possible
                 }
@@ -283,20 +273,19 @@ impl<'a> Stringifier<'a> {
                     } else {
                         b"value"
                     };
-                    let name_entry = self.prop_names.get_or_put(key)?;
-                    if name_entry.found_existing {
-                        *name_entry.value_ptr += 1;
-                    } else {
-                        *name_entry.value_ptr = 0;
-                    }
-
-                    *counter = *name_entry.value_ptr;
+                    *counter = match self.prop_names.entry_ref(key) {
+                        EntryRef::Occupied(uses) => {
+                            *uses += 1;
+                            *uses
+                        }
+                        EntryRef::Vacant(uses) => *uses.insert(0),
+                    };
                 }
             }
             return Ok(());
         }
 
-        *object_entry.value_ptr = AnchorAlias::init(origin);
+        object_entry.insert(AnchorAlias::init(origin));
         self.known_collection_roots.append(unwrapped);
 
         if unwrapped.is_array() {
@@ -374,8 +363,8 @@ impl<'a> Stringifier<'a> {
                 self.builder.append_latin1(b".nan");
             } else if num == 0.0 && num.is_sign_negative() {
                 self.builder.append_latin1(b"-0");
-            } else if num == 0.0 && num.is_sign_positive() {
-                self.builder.append_latin1(b"+0");
+            } else if num == 0.0 {
+                self.builder.append_latin1(b"0");
             } else {
                 self.builder.append_double(num);
             }
@@ -1202,7 +1191,7 @@ impl<'a> ParserCtx<'a> {
                     JSValue::create_empty_array(self.global, e_array.items.len_u32() as usize)?;
 
                 args.append(arr);
-                self.seen_objects.put(key, arr)?;
+                self.seen_objects.put(key, arr);
 
                 for (_i, item) in e_array.slice().iter().enumerate() {
                     let i: u32 = u32::try_from(_i).expect("int cast");
@@ -1224,7 +1213,7 @@ impl<'a> ParserCtx<'a> {
                 );
 
                 args.append(obj);
-                self.seen_objects.put(key, obj)?;
+                self.seen_objects.put(key, obj);
 
                 // Those after the first that waits wait too, to be defined in the order they are written in.
                 let mut is_pending = false;

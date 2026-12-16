@@ -575,7 +575,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         };
         let copy = copies[index];
         let value = self.get_binding(Binding::Symbol(copy.block_symbol), name);
-        scope::set_binding(self, Binding::Symbol(copy.var_symbol), name, value);
+        let target = match copy.arguments_of {
+            Some(owner) => Binding::Arguments(owner),
+            None => Binding::Symbol(copy.var_symbol),
+        };
+        scope::set_binding(self, target, name, value);
     }
 
     pub(super) fn lower_class_statement(&mut self, statement: StmtId, class: ClassId) {

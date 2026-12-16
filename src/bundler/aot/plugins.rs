@@ -40,6 +40,7 @@ struct WaiterState {
 enum Answer {
     Load(LoadValue),
     Resolve(ResolveValue),
+    ResolveBatch(Vec<ResolveValue>),
     Drained,
 }
 
@@ -128,6 +129,33 @@ impl PluginWaiter {
     }
 }
 
+struct BatchAnswers {
+    values: Vec<ResolveValue>,
+    unanswered: usize,
+}
+
+/// Requests whose thread is woken once, by the last answer.
+pub struct ResolveBatch {
+    answers: Guarded<BatchAnswers>,
+    waiter: NonNull<PluginWaiter>,
+}
+
+impl ResolveBatch {
+    pub(crate) fn answer(&self, place: usize, value: ResolveValue) {
+        let mut answers = self.answers.lock();
+        answers.values[place] = value;
+        answers.unanswered -= 1;
+        if answers.unanswered > 0 {
+            return;
+        }
+        let values = core::mem::take(&mut answers.values);
+        drop(answers);
+        let waiter = self.waiter;
+        // SAFETY: the pool owns the waiter. Once that has the answer, the batch may be freed.
+        unsafe { waiter.as_ref() }.answer(Answer::ResolveBatch(values));
+    }
+}
+
 #[derive(Default)]
 struct WaiterPool {
     #[expect(
@@ -181,8 +209,6 @@ struct PendingDeferredLoad {
 struct SharedPlugins(NonNull<Plugin>);
 
 // SAFETY: the plugins never change, and the one method called on them locks each filter itself.
-unsafe impl Send for SharedPlugins {}
-// SAFETY: as `Send`.
 unsafe impl Sync for SharedPlugins {}
 
 struct Carrier(NonNull<BundleV2<'static>>);
@@ -236,23 +262,7 @@ impl PluginRequests {
 
         let told_path = self.told_path(request.importer);
         // SAFETY: this thread waits below for the answer, after which nothing reads the record.
-        let (source_file, specifier) = unsafe {
-            (
-                detach_lifetime(&told_path),
-                detach_lifetime(request.specifier),
-            )
-        };
-        let record = MiniImportRecord {
-            kind: request.kind,
-            source_file,
-            namespace: FILE_NAMESPACE,
-            specifier,
-            importer_source_index: u32::MAX,
-            import_record_index: 0,
-            range: Range::NONE,
-            original_target: Target::Bun,
-            loader: None,
-        };
+        let record = unsafe { create_record(request, &told_path) };
         let waiter = self.waiters.lock().acquire();
         self.with_bundle(|bundle| {
             let mut resolve = Box::new(Resolve::init(bundle, record));
@@ -265,10 +275,59 @@ impl PluginRequests {
 
         match answer {
             Answer::Resolve(value) => resolution_from_value(value, log),
-            Answer::Load(_) | Answer::Drained => {
+            Answer::Load(_) | Answer::ResolveBatch(_) | Answer::Drained => {
                 unreachable!("a resolve request gets a resolve answer")
             }
         }
+    }
+
+    pub(crate) fn resolve_all(
+        &self,
+        requests: &[ResolveRequest<'_>],
+    ) -> Vec<(Result<Resolution, Failed>, Log)> {
+        let places = 0..requests.len();
+        let asked: Vec<usize> = places
+            .filter(|&it| self.has_resolve_plugin(requests[it].specifier))
+            .collect();
+        let mut resolutions: Vec<(Result<Resolution, Failed>, Log)> = (requests.iter())
+            .map(|_| (Ok(Resolution::NotHandled), Log::init()))
+            .collect();
+        if asked.is_empty() {
+            return resolutions;
+        }
+        let waiter = self.waiters.lock().acquire();
+        let batch = ResolveBatch {
+            answers: Guarded::new(BatchAnswers {
+                values: asked.iter().map(|_| ResolveValue::Pending).collect(),
+                unanswered: asked.len(),
+            }),
+            waiter,
+        };
+        let told_paths: Vec<Cow<'_, [u8]>> = (asked.iter())
+            .map(|&it| self.told_path(requests[it].importer))
+            .collect();
+        self.with_bundle(|bundle| {
+            for (place, (&it, told_path)) in asked.iter().zip(&told_paths).enumerate() {
+                let request = &requests[it];
+                // SAFETY: this thread waits below for the answers, after which nothing reads the records.
+                let record = unsafe { create_record(request, told_path) };
+                let mut resolve = Box::new(Resolve::init(bundle, record));
+                resolve.owner = ResolveOwner::Batch(NonNull::from(&batch), place);
+                resolve.dispatch(bundle);
+            }
+        });
+        // SAFETY: the pool owns every waiter until `self` drops.
+        let answer = self.wait_for_answer(unsafe { waiter.as_ref() });
+        self.waiters.lock().release(waiter);
+
+        let Answer::ResolveBatch(values) = answer else {
+            unreachable!("a batch gets the answers of a batch");
+        };
+        for (it, value) in asked.into_iter().zip(values) {
+            let (resolution, log) = &mut resolutions[it];
+            *resolution = resolution_from_value(value, log);
+        }
+        resolutions
     }
 
     // The filters are matched one thread at a time.
@@ -413,7 +472,7 @@ impl PluginRequests {
         });
         match self.drain_waiter.wait_for_answer() {
             Answer::Drained => {}
-            Answer::Load(_) | Answer::Resolve(_) => {
+            Answer::Load(_) | Answer::Resolve(_) | Answer::ResolveBatch(_) => {
                 unreachable!("the drain waiter belongs to no request")
             }
         }
@@ -437,10 +496,38 @@ impl PluginRequests {
     }
 }
 
+/// # Safety
+/// The request is answered before `request` and `told_path` go.
+unsafe fn create_record(
+    request: &ResolveRequest<'_>,
+    told_path: &[u8],
+) -> MiniImportRecord<'static> {
+    // SAFETY: by the caller.
+    let (source_file, specifier) = unsafe {
+        (
+            detach_lifetime(told_path),
+            detach_lifetime(request.specifier),
+        )
+    };
+    MiniImportRecord {
+        kind: request.kind,
+        source_file,
+        namespace: FILE_NAMESPACE,
+        specifier,
+        importer_source_index: u32::MAX,
+        import_record_index: 0,
+        range: Range::NONE,
+        original_target: Target::Bun,
+        loader: None,
+    }
+}
+
 fn load_value(answer: Answer) -> LoadValue {
     match answer {
         Answer::Load(value) => value,
-        Answer::Resolve(_) | Answer::Drained => unreachable!("a load request gets a load answer"),
+        Answer::Resolve(_) | Answer::ResolveBatch(_) | Answer::Drained => {
+            unreachable!("a load request gets a load answer")
+        }
     }
 }
 

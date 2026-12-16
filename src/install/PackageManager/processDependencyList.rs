@@ -9,7 +9,7 @@ use bun_semver::{ExternalString, String as SemverString};
 use crate::bun_json::Expr;
 use crate::dependency::{TagExt as _, VersionTag};
 use crate::lockfile_real::package::{Diff, Package, PackageColumns, PackageKind, ResolverContext};
-use crate::lockfile_real::{DependencySlice, Lockfile, PackageIDSlice, QueuedRows, StringBuilder};
+use crate::lockfile_real::{DependencySlice, Lockfile, QueuedRows, ResolutionSlice, StringBuilder};
 use crate::package_manager_real::options::LogLevel;
 use crate::package_manager_real::{ArrivedPackage, PackageManager, RemoteTurn, enqueue, run_tasks};
 use crate::package_manager_task as Task;
@@ -18,8 +18,8 @@ use crate::resolution::{
     Kind as ResolutionKind, ResolutionType, Tag as ResolutionTag, TaggedValue,
 };
 use crate::{
-    Dependency, DependencyID, ExtractData, ExtractDataJson, Features, INVALID_PACKAGE_ID,
-    PackageID, Resolution, TaskCallbackContext, dependency,
+    Dependency, DependencyID, ExtractData, ExtractDataJson, Features, OptionalPackageID, PackageID,
+    Resolution, TaskCallbackContext, dependency,
 };
 
 /// The dependencies of a package.json, parsed into a separate lockfile. `LookAhead` reads it to
@@ -147,18 +147,12 @@ fn read_contained_package_json(package_dir: &[u8], folder: &[u8]) -> bun_sys::Ma
 
 impl PackageManager {
     /// Appends `package` and queues its dependencies, or reuses one of its name and resolution.
-    fn append_extracted_package(
-        &mut self,
-        mut package: Package,
-        data: &ExtractData,
-        package_id: &mut PackageID,
-    ) -> Package {
+    fn append_extracted_package(&mut self, mut package: Package, data: &ExtractData) -> Package {
         if let Some(existing_id) =
             self.lockfile
                 .get_package_id(package.name_hash, None, &package.resolution)
         {
-            *package_id = existing_id;
-            let mut existing = *self.lockfile.packages.get(existing_id as usize);
+            let mut existing = *self.lockfile.packages.get(existing_id.index());
             let from_lockfile = existing_id < self.lockfile.loaded_package_count;
             let moved = match existing.resolution.tag {
                 // A nested git ref can move, so `bun update` resolves the dependencies again.
@@ -197,7 +191,7 @@ impl PackageManager {
             if data.integrity.tag.is_supported() {
                 existing.meta.integrity = data.integrity;
             }
-            self.lockfile.packages.set(existing_id as usize, existing);
+            self.lockfile.packages.set(existing_id.index(), existing);
             package = existing;
         } else {
             // The lockfile pins the content that the server sent.
@@ -205,7 +199,6 @@ impl PackageManager {
                 package.meta.integrity = data.integrity;
             }
             package = self.lockfile.append_package(&package).unwrap_or_oom();
-            *package_id = package.meta.id;
         }
 
         bun_core::handle_oom(
@@ -264,10 +257,10 @@ impl PackageManager {
         let package_dir = bun_paths::dirname(package_json_path).unwrap_or_default();
 
         // The added rows are visited too, because a folder can depend on the folder next to it.
-        let mut next = off;
-        while next < self.lockfile.buffers.dependencies.len() {
+        let mut next = package.dependencies.at(0);
+        while self.lockfile.buffers.dependencies.has(next) {
             let row = self.lockfile.buffers.dependencies[next].clone();
-            next += 1;
+            next = DependencyID::from_index(next.index() + 1);
             let buf = self.lockfile.buffers.string_bytes.as_slice();
             let dependency::Value::Folder(folder) = &row.version.value else {
                 continue;
@@ -312,14 +305,14 @@ impl PackageManager {
             for declared in parse(self, &source)? {
                 // Each name is only added once. The package's own dependency wins, then the one of
                 // the folder that was read first.
-                if (self.lockfile.buffers.dependencies[off..].iter())
+                if (self.lockfile.buffers.dependencies.raw()[off..].iter())
                     .any(|row| row.name_hash == declared.name_hash)
                 {
                     continue;
                 }
                 let adopted = match &declared.version.value {
                     &dependency::Value::Folder(path) => {
-                        self.rebase_contained_folder(declared, path, &folder)?
+                        self.rebase_contained_folder(declared, path, &folder)
                     }
                     dependency::Value::Npm(_)
                     | dependency::Value::DistTag(_)
@@ -334,7 +327,10 @@ impl PackageManager {
                     _ => continue,
                 };
                 self.lockfile.buffers.dependencies.push(adopted);
-                self.lockfile.buffers.resolutions.push(INVALID_PACKAGE_ID);
+                self.lockfile
+                    .buffers
+                    .resolutions
+                    .push(OptionalPackageID::NONE);
             }
         }
 
@@ -342,11 +338,11 @@ impl PackageManager {
         if len != own_len {
             let buffers = &mut self.lockfile.buffers;
             let buf = buffers.string_bytes.as_slice();
-            index_sort::sort_slice_by(&mut buffers.dependencies[off..], |a, b| {
+            index_sort::sort_slice_by(&mut buffers.dependencies.raw_mut()[off..], |a, b| {
                 Dependency::cmp(buf, a, b)
             });
             package.dependencies = DependencySlice::new(off as u32, len as u32);
-            package.resolutions = PackageIDSlice::new(off as u32, len as u32);
+            package.resolutions = ResolutionSlice::new(off as u32, len as u32);
         }
         Ok(())
     }
@@ -358,19 +354,19 @@ impl PackageManager {
         row: Dependency,
         folder: SemverString,
         base: &[u8],
-    ) -> Result<Dependency, bun_alloc::AllocError> {
+    ) -> Dependency {
         let folder = folder.slice(self.lockfile.buffers.string_bytes.as_slice());
         let folder: &[u8] = &bun_paths::from_portable(folder);
         // An absolute path is left as it is, and the resolver rejects it.
         if bun_paths::is_absolute(folder) {
-            return Ok(row);
+            return row;
         }
         let joined = Path::join(&[base, folder]).into_portable();
         let literal = match bun_paths::without_trailing_sep(&joined) {
             b"." => b"file:".to_vec(),
             joined => [b"file:", joined].concat(),
         };
-        let literal = self.lockfile.string_buf().append(&literal)?;
+        let literal = self.lockfile.string_buf().append(&literal);
         let sliced = literal.sliced(self.lockfile.buffers.string_bytes.as_slice());
         let version = dependency::parse_with_tag(
             row.name,
@@ -382,13 +378,12 @@ impl PackageManager {
             None,
         )
         .unwrap_or_default();
-        Ok(Dependency { version, ..row })
+        Dependency { version, ..row }
     }
 
     /// Returns true if we need to drain dependencies
     pub(crate) fn process_extracted_tarball_package(
         &mut self,
-        package_id: &mut PackageID,
         resolution: &Resolution,
         data: &ExtractData,
         log_level: LogLevel,
@@ -446,7 +441,7 @@ impl PackageManager {
                     pkg
                 };
 
-                Some(self.append_extracted_package(package, data, package_id))
+                Some(self.append_extracted_package(package, data))
             }
             ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
                 let json = data.json.as_ref().unwrap();
@@ -469,7 +464,7 @@ impl PackageManager {
                     self.crash();
                 }
 
-                Some(self.append_extracted_package(package, data, package_id))
+                Some(self.append_extracted_package(package, data))
             }
             _ => None,
         }
@@ -583,26 +578,22 @@ impl PackageManager {
             return false;
         };
 
-        let mut package_id = INVALID_PACKAGE_ID;
         let log_level = self.options.log_level;
-        let Some(package) = self.process_extracted_tarball_package(
-            &mut package_id,
-            &arrived.resolution,
-            &arrived.data,
-            log_level,
-        ) else {
+        let Some(package) =
+            self.process_extracted_tarball_package(&arrived.resolution, &arrived.data, log_level)
+        else {
             return true;
         };
         let install_peer = self.look_ahead.in_peer_pass;
         if let Err(err) =
             run_tasks::resolve_waiters_of_appended_package(self, task_id, &package, install_peer)
         {
-            let dependency = self.lockfile.buffers.dependencies[row as usize].clone();
+            let dependency = self.lockfile.buffers.dependencies[row].clone();
             enqueue::add_dependency_error(self, &dependency, err);
         }
         // A git checkout is not a tarball that the linker would otherwise extract again.
         if arrived.resolution.tag != ResolutionTag::Git {
-            self.set_preinstall_state(package_id, crate::PreinstallState::Done);
+            self.set_preinstall_state(package.meta.id, crate::PreinstallState::Done);
         }
         true
     }
@@ -621,8 +612,8 @@ impl PackageManager {
                     enqueue::AskedBy::PackageJson
                 };
                 // Cloned out of the buffer, which the enqueue can grow.
-                let dependency = self.lockfile.buffers.dependencies[dependency_id as usize].clone();
-                let resolution = self.lockfile.buffers.resolutions[dependency_id as usize];
+                let dependency = self.lockfile.buffers.dependencies[dependency_id].clone();
+                let resolution = self.lockfile.buffers.resolutions[dependency_id].get();
 
                 let row = enqueue::bind_row(
                     self,
@@ -635,7 +626,7 @@ impl PackageManager {
                 // An import of the runtime has put itself on the list of the task it waits for.
                 if row != enqueue::Row::Done && asked_by == enqueue::AskedBy::PackageJson {
                     (self.lockfile.scratch.dependency_list_queue).push(QueuedRows {
-                        rows: DependencySlice::new(dependency_id, 1),
+                        rows: DependencySlice::new(dependency_id.get(), 1),
                         install_peer,
                         from_command: false,
                     })?;
@@ -682,7 +673,7 @@ impl PackageManager {
         self.look_ahead.deferred_peers_seen = 0;
         for i in self.peer_batch_order(&mut batch) {
             (self.lockfile.scratch.dependency_list_queue).push(QueuedRows {
-                rows: DependencySlice::new(batch[i as usize], 1),
+                rows: DependencySlice::new(batch[i as usize].get(), 1),
                 install_peer: true,
                 from_command: true,
             })?;
@@ -696,14 +687,14 @@ impl PackageManager {
         if batch.len() < 2 {
             return order;
         }
-        index_sort::sort_indices_unstable(batch, &mut |a, b| a.cmp(&b));
+        index_sort::sort_ids_unstable(batch, |a, b| a.cmp(&b));
 
         let lockfile = &*self.lockfile;
-        let mut owners: Vec<PackageID> = vec![INVALID_PACKAGE_ID; batch.len()];
-        for (owner, slice) in lockfile.packages.items_dependencies().iter().enumerate() {
-            let first = batch.partition_point(|&id| id < slice.begin());
-            let end = first + batch[first..].partition_point(|&id| id < slice.end());
-            owners[first..end].fill(owner as PackageID);
+        let mut owners = vec![OptionalPackageID::NONE; batch.len()];
+        for (owner, slice) in lockfile.packages.items_dependencies().iter_enumerated() {
+            let first = batch.partition_point(|&id| id.get() < slice.begin());
+            let end = first + batch[first..].partition_point(|&id| id.get() < slice.end());
+            owners[first..end].fill(owner.into());
         }
 
         let buf = lockfile.buffers.string_bytes.as_slice();
@@ -712,26 +703,28 @@ impl PackageManager {
         let dependencies = lockfile.buffers.dependencies.as_slice();
         // The project's own ranges are resolved first. A package's peer then uses what they
         // resolved to.
-        let rank = |owner: usize| match resolutions[owner].tag {
+        let rank = |owner: PackageID| match resolutions[owner].tag {
             ResolutionTag::Root => 0u8,
             ResolutionTag::Workspace => 1,
             _ => 2,
         };
         index_sort::sort_indices_unstable(&mut order, &mut |a, b| {
             let (a, b) = (a as usize, b as usize);
-            let by_owner = match (owners[a] as usize, owners[b] as usize) {
+            let by_owner = match (owners[a], owners[b]) {
                 (x, y) if x == y => Ordering::Equal,
-                (x, y) if x >= names.len() || y >= names.len() => x.cmp(&y),
-                (x, y) => rank(x)
-                    .cmp(&rank(y))
-                    .then_with(|| strings::order(names[x].slice(buf), names[y].slice(buf)))
-                    .then_with(|| resolutions[x].order(&resolutions[y], buf, buf)),
+                (x, y) => match (x.within(names), y.within(names)) {
+                    (Some(x), Some(y)) => rank(x)
+                        .cmp(&rank(y))
+                        .then_with(|| strings::order(names[x].slice(buf), names[y].slice(buf)))
+                        .then_with(|| resolutions[x].order(&resolutions[y], buf, buf)),
+                    _ => x.cmp(&y),
+                },
             };
             by_owner
                 .then_with(|| {
                     strings::order(
-                        dependencies[batch[a] as usize].name.slice(buf),
-                        dependencies[batch[b] as usize].name.slice(buf),
+                        dependencies[batch[a]].name.slice(buf),
+                        dependencies[batch[b]].name.slice(buf),
                     )
                 })
                 .then(batch[a].cmp(&batch[b]))

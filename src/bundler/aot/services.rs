@@ -42,8 +42,6 @@ pub(crate) struct BuildContext {
 // starts, and the fields read through this pointer do not change until `compile` returns.
 // `plugins.rs` alone makes a `&mut BundleV2` from it, under its lock.
 // Only `work_beside_engine` accesses the transpiler's log.
-unsafe impl Send for BuildContext {}
-// SAFETY: as for `Send`.
 unsafe impl Sync for BuildContext {}
 
 impl BuildContext {
@@ -215,14 +213,7 @@ pub(crate) fn with_test_context<R>(
         Transpiler::init(&arena, &log, transform_options, None).expect("default options are valid"),
     );
     configure(&mut transpiler.options);
-    let mut bundle = BundleV2::init(
-        transpiler,
-        None,
-        &arena,
-        Some(NonNull::from(&event_loop)),
-        None,
-        &arena,
-    );
+    let mut bundle = BundleV2::init(transpiler, None, &arena, &event_loop, None, &arena);
     let context = BuildContext {
         bundle: NonNull::from(&mut *bundle).cast(),
         module_prefix: Box::from(&b"/$bunfs/root/"[..]),
@@ -679,6 +670,10 @@ impl SourceProvider for BundlerServices {
                 let root = pair(&wanted.root_directory, &self.context.module_prefix);
                 names.further = resolver.find_further_package_names(&files, root);
             }
+            if !wanted.runs_in_place {
+                let folders = resolver.find_main_files_of_folders(&files);
+                names.further.extend(folders);
+            }
         });
         *self.names_of_packages.lock() = names;
     }
@@ -706,6 +701,16 @@ impl SourceProvider for BundlerServices {
         match &self.plugins {
             Some(plugins) => plugins.resolve(request, log),
             None => Ok(Resolution::NotHandled),
+        }
+    }
+
+    fn resolve_all(
+        &self,
+        requests: &[ResolveRequest<'_>],
+    ) -> Vec<(Result<Resolution, Failed>, Log)> {
+        match &self.plugins {
+            Some(plugins) => plugins.resolve_all(requests),
+            None => WithoutServices.resolve_all(requests),
         }
     }
 

@@ -891,6 +891,7 @@ pub mod kernel32 {
         pub Type: u32,
     }
     pub const MEM_COMMIT: u32 = 0x1000;
+    pub const MEM_RESERVE: u32 = 0x2000;
 
     pub const PAGE_NOACCESS: u32 = 0x01;
     pub const PAGE_READONLY: u32 = 0x02;
@@ -911,6 +912,18 @@ pub mod kernel32 {
         pub safe fn GetLastError() -> DWORD;
         /// No preconditions; writes the thread-local Win32 error slot.
         pub safe fn SetLastError(dwErrCode: DWORD);
+        pub fn VirtualAlloc(
+            lpAddress: LPVOID,
+            dwSize: usize,
+            flAllocationType: DWORD,
+            flProtect: DWORD,
+        ) -> LPVOID;
+        #[cfg(target_arch = "x86_64")]
+        pub fn RtlAddFunctionTable(
+            FunctionTable: *mut RUNTIME_FUNCTION,
+            EntryCount: DWORD,
+            BaseAddress: u64,
+        ) -> BOOLEAN;
         pub fn VirtualQuery(
             lpAddress: LPCVOID,
             lpBuffer: *mut MEMORY_BASIC_INFORMATION,

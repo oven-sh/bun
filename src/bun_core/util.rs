@@ -632,6 +632,11 @@ type FdBacking = i32;
 #[cfg(windows)]
 type FdBacking = u64;
 
+#[cfg(not(windows))]
+pub type AtomicFd = core::sync::atomic::AtomicI32;
+#[cfg(windows)]
+pub type AtomicFd = core::sync::atomic::AtomicU64;
+
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Fd(pub FdBacking);
@@ -697,31 +702,6 @@ impl Fd {
             DecodeWindows::Windows(handle) => handle,
             DecodeWindows::Crt(file_number) => fd::_get_osfhandle(file_number),
         }
-    }
-    /// Borrow this `Fd` as a [`std::os::fd::BorrowedFd`] for handing to APIs
-    /// (e.g. `rustix`) that speak the std I/O-safety types.
-    ///
-    /// The returned borrow is tied to `&self`'s lifetime. `Fd` is a plain
-    /// `Copy` integer wrapper, so this does *not* by itself prevent the
-    /// underlying descriptor from being closed elsewhere — it encodes the
-    /// same "caller keeps the fd open for the duration of the call" contract
-    /// every `bun_sys` syscall wrapper already relies on when accepting `Fd`
-    /// by value.
-    #[cfg(unix)]
-    #[inline]
-    pub fn as_borrowed_fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        let raw = self.native();
-        // `BorrowedFd`'s niche is `-1`; constructing one with that value is
-        // immediate UB regardless of later use. `Fd::INVALID` (i32::MIN) and
-        // `Fd::cwd()` (AT_FDCWD, -100) are both ≠ -1, so the only way to hit
-        // this is a caller explicitly wrapping a raw `-1`.
-        assert!(raw != -1, "Fd::as_borrowed_fd on raw fd -1");
-        // SAFETY: `raw != -1` (asserted above, satisfying `BorrowedFd`'s
-        // niche). The "remains open for the borrow's lifetime" invariant is
-        // the `Fd` type's contract — every API taking `Fd` requires the
-        // caller to keep the descriptor open for the call, and the returned
-        // borrow cannot outlive `&self`.
-        unsafe { std::os::fd::BorrowedFd::borrow_raw(raw) }
     }
     /// The inverse of `from_crt`. Panics on a Windows `HANDLE`; convert it with `make_crt_owned()` first.
     #[cfg(not(windows))]
@@ -1246,14 +1226,14 @@ pub mod io {
     }
 
     impl Writer {
-        pub fn write_all(&self, bytes: &[u8]) -> crate::CrateResult<()> {
+        pub fn write_all(&self, bytes: &[u8]) {
             let mut spare = &self.buf[self.pos.get()..];
             if bytes.len() > spare.len() {
-                self.flush()?;
+                self.flush();
                 // Large writes bypass the buffer so the next small write still coalesces.
                 if bytes.len() >= self.buf.len() {
                     let _ = crate::__bun_sys_write_all_to_stdio(self.fd.get(), bytes);
-                    return Ok(());
+                    return;
                 }
                 spare = &self.buf;
             }
@@ -1261,9 +1241,8 @@ pub mod io {
                 slot.set(byte);
             }
             self.pos.set(self.pos.get() + bytes.len());
-            Ok(())
         }
-        pub fn flush(&self) -> crate::CrateResult<()> {
+        pub fn flush(&self) {
             let pos = self.pos.get();
             if pos > 0 {
                 // SAFETY: `write_all` keeps `pos` within `buf`. `Self` is not `Sync` and the callee
@@ -1273,23 +1252,22 @@ pub mod io {
                 let _ = crate::__bun_sys_write_all_to_stdio(self.fd.get(), buffered);
                 self.pos.set(0);
             }
-            Ok(())
         }
         /// Alias for `print` so `write!(w, ...)` works.
         #[inline]
-        pub fn write_fmt(&self, args: core::fmt::Arguments<'_>) -> crate::CrateResult<()> {
+        pub fn write_fmt(&self, args: core::fmt::Arguments<'_>) {
             self.print(args)
         }
         #[inline]
-        pub fn print(&self, args: core::fmt::Arguments<'_>) -> crate::CrateResult<()> {
+        pub fn print(&self, args: core::fmt::Arguments<'_>) {
             let _ = fmt::Write::write_fmt(&mut &*self, args);
-            Ok(())
         }
     }
 
     impl fmt::Write for &Writer {
         fn write_str(&mut self, s: &str) -> fmt::Result {
-            Writer::write_all(self, s.as_bytes()).map_err(|_| fmt::Error)
+            Writer::write_all(self, s.as_bytes());
+            Ok(())
         }
     }
 
@@ -1470,11 +1448,13 @@ pub mod io {
     impl Write for &Writer {
         #[inline]
         fn write_all(&mut self, buf: &[u8]) -> crate::CrateResult<()> {
-            Writer::write_all(self, buf)
+            Writer::write_all(self, buf);
+            Ok(())
         }
         #[inline]
         fn flush(&mut self) -> crate::CrateResult<()> {
-            Writer::flush(self)
+            Writer::flush(self);
+            Ok(())
         }
     }
 
@@ -1918,10 +1898,10 @@ impl Ordinal {
         debug_assert!(int >= 0);
         Self(int)
     }
+    /// `None` if `int` is zero or negative.
     #[inline]
-    pub const fn from_one_based(int: core::ffi::c_int) -> Self {
-        debug_assert!(int > 0);
-        Self(int - 1)
+    pub const fn try_from_one_based(int: core::ffi::c_int) -> Option<Self> {
+        if int > 0 { Some(Self(int - 1)) } else { None }
     }
     #[inline]
     pub const fn zero_based(self) -> core::ffi::c_int {

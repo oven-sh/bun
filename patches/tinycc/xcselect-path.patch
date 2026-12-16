@@ -1,0 +1,14 @@
+Use the absolute path of the system libxcselect. The file is not on disk: dyld
+serves that path from the shared cache.
+
+--- a/tccmacho.c
++++ b/tccmacho.c
+@@ -2340,7 +2340,7 @@
+ {
+     if (!xcode_select_loaded)  {
+         xcode_select_sdkroot = NULL;
+-        void* xcs = dlopen("libxcselect.dylib", RTLD_GLOBAL | RTLD_LAZY);
++        void* xcs = dlopen("/usr/lib/libxcselect.dylib", RTLD_GLOBAL | RTLD_LAZY);
+         int (*f)(unsigned int, char**) = dlsym(xcs, "xcselect_host_sdk_path");
+         if (f) f(1, &xcode_select_sdkroot);
+         xcode_select_loaded = 1;

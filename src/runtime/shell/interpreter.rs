@@ -29,7 +29,7 @@ use bun_collections::VecExt;
 use bun_event_loop::AnyTaskWithExtraContext::{AnyTaskWithExtraContext, MiniTask};
 use bun_event_loop::BoxedTask;
 use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
-use bun_jsc::{HasJsRef as _, JsCell, JsCellRefExt as _, JsRef};
+use bun_jsc::{HasJsRef as _, JsRef};
 use bun_ptr::{AliasableBox, RefPtr};
 use core::cell::{Cell, RefCell};
 use core::fmt;
@@ -357,11 +357,8 @@ pub(crate) struct ShellInterpreter {
     /// Set by `finish`.
     exit_code: Cell<Option<ExitCode>>,
     /// The JS wrapper. Strong from `run_from_js` until `finish` has settled the promise.
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     pub(crate) estimated_size_for_gc: usize,
-    /// The loader's case-insensitive lookup of `PATH`; `fill_env` compares case-sensitively. Mini event loop only.
-    #[cfg(windows)]
-    inherited_path: Cell<Option<&'static [u8]>>,
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -536,10 +533,8 @@ impl ShellInterpreter {
             quiet: false,
             started: Cell::new(false),
             exit_code: Cell::new(None),
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             estimated_size_for_gc: 0,
-            #[cfg(windows)]
-            inherited_path: Cell::new(None),
         };
 
         // ── optional cwd override ───────────────────────────────────────────
@@ -647,9 +642,6 @@ impl Interpreter<'_> {
             Ok(i) => Box::new(i),
             Err(e) => e.throw_mini(),
         };
-
-        #[cfg(windows)]
-        interp.inherited_path.set(env_loader.get(b"PATH"));
 
         // ── run ────────────────────────────────────────────────────────────
         if let Err(e) = interp.run() {
@@ -1026,11 +1018,6 @@ impl ShellInterpreter {
             .expect("set until drop_interp"))
     }
 
-    #[cfg(windows)]
-    pub(crate) fn inherited_path(&self) -> Option<&[u8]> {
-        self.inherited_path.get()
-    }
-
     pub(crate) fn resume(&self, f: impl FnOnce(&mut Interpreter<'_>) -> Yield) {
         self.with_mut(f).run(self);
     }
@@ -1188,8 +1175,8 @@ impl ShellInterpreter {
         self.exit_code.set(Some(exit_code));
         if let Some(global_this) = self.global_this_ref() {
             // Roots the wrapper until the promise is settled.
-            let this_value = self.this_value.replace(JsRef::empty());
-            if let Some(this_jsvalue) = this_value.try_get() {
+            let gc_root = self.this_value.take_root();
+            if let Some(this_jsvalue) = gc_root.get() {
                 let (failed, [stdout, stderr]) =
                     self.with_mut(|interp| (interp.failed, interp.take_buffered_output()));
                 if failed {
@@ -1332,7 +1319,7 @@ impl ShellInterpreter {
             let shellerr = ShellErr::new_sys(&e);
             return Err(throw_shell_err(shellerr, self.event_loop, global_this));
         }
-        self.this_value.with_mut(|r| r.upgrade(global_this));
+        self.this_value.upgrade(global_this);
         let vm = global_this.bun_vm();
         self.context.set(
             vm.as_graph_context(vm.context_of_caller())
@@ -1661,7 +1648,7 @@ impl<'a> ShellExecEnv<'a> {
     ) {
         match assign_ctx {
             AssignCtx::Cmd => self.cmd_local_env.insert(label, value),
-            AssignCtx::Shell if self.export_env.get(label.slice()).is_some() => {
+            AssignCtx::Shell if self.export_env.is_assigned_by(&label) => {
                 self.export_env.insert(label, value)
             }
             AssignCtx::Shell => self.shell_env.insert(label, value),
@@ -1674,7 +1661,7 @@ impl<'a> ShellExecEnv<'a> {
         let unexported = self.shell_env.remove(&label);
         match value.or(unexported) {
             Some(value) => self.export_env.insert(label, value),
-            None if self.export_env.get(label.slice()).is_some() => {}
+            None if self.export_env.contains(&label) => {}
             None => self.export_env.insert(label, EnvStr::Slice(b"")),
         }
     }

@@ -49,12 +49,12 @@ impl JsonCache {
             &bun_ast::Log,
             &bun_alloc::Arena,
         ) -> Result<bun_ast::Expr, bun_parsers::Error>,
-    ) -> Result<Option<bun_ast::Expr>, crate::Error> {
+    ) -> Option<bun_ast::Expr> {
         let temp_log = bun_ast::Log::init();
         let bump = self.bump.get_or_insert_with(bun_alloc::Arena::new);
         let result = func(source, &temp_log, bump).ok();
         temp_log.append_to(log);
-        Ok(result)
+        result
     }
 
     #[inline]
@@ -66,11 +66,11 @@ impl JsonCache {
             &bun_ast::Source,
             &bun_ast::Log,
         ) -> Result<json_parser::ParsedJson, bun_parsers::Error>,
-    ) -> Result<Option<json_parser::ParsedJson>, crate::Error> {
+    ) -> Option<json_parser::ParsedJson> {
         let temp_log = bun_ast::Log::init();
         let result = func(source, &temp_log).ok();
         temp_log.append_to(log);
-        Ok(result)
+        result
     }
 
     /// Parses tsconfig.json/jsconfig.json source as JSONC into the immutable row AST.
@@ -79,7 +79,7 @@ impl JsonCache {
         &mut self,
         log: &bun_ast::Log,
         source: &bun_ast::Source,
-    ) -> Result<Option<json_parser::ParsedJson>, crate::Error> {
+    ) -> Option<json_parser::ParsedJson> {
         self.parse_rows(log, source, json_parser::ParsedJson::parse_jsonc)
     }
 
@@ -89,7 +89,7 @@ impl JsonCache {
         &mut self,
         log: &bun_ast::Log,
         source: &bun_ast::Source,
-    ) -> Result<Option<json_parser::ParsedJson>, crate::Error> {
+    ) -> Option<json_parser::ParsedJson> {
         self.parse_rows(log, source, json_parser::ParsedJson::parse_package_json)
     }
 
@@ -101,7 +101,7 @@ impl JsonCache {
         log: &bun_ast::Log,
         source: &bun_ast::Source,
         mode: JsonMode,
-    ) -> Result<Option<bun_ast::Expr>, crate::Error> {
+    ) -> Option<bun_ast::Expr> {
         // tsconfig.* and jsconfig.* files are JSON files, but they are not valid JSON files.
         // They are JSON files with comments and trailing commas.
         // Sometimes tooling expects this to work.
@@ -316,10 +316,7 @@ impl TSConfigJSON {
     // "${configDir}" with "./" and then convert it to an absolute path sometimes.
     // We convert it to an absolute path during module resolution, so we shouldn't need to do that here.
     // https://github.com/microsoft/TypeScript/blob/ef802b1e4ddaf8d6e61d6005614dd796520448f8/src/compiler/commandLineParser.ts#L3243-L3245
-    fn str_replacing_templates(
-        input: Box<[u8]>,
-        source: &bun_ast::Source,
-    ) -> Result<Box<[u8]>, bun_alloc::AllocError> {
+    fn str_replacing_templates(input: Box<[u8]>, source: &bun_ast::Source) -> Box<[u8]> {
         const TEMPLATE: &[u8] = b"${configDir}";
         let mut remaining: &[u8] = &input;
         let mut string_builder = bun_core::StringBuilder {
@@ -338,11 +335,11 @@ impl TSConfigJSON {
 
         // If we didn't find any template variables, return the original string without allocating.
         if remaining.len() == input.len() {
-            return Ok(input);
+            return input;
         }
 
         string_builder.count_z(remaining);
-        string_builder.allocate()?;
+        string_builder.allocate();
 
         remaining = &input;
         while let Some(index) = strings::index_of(remaining, TEMPLATE) {
@@ -356,7 +353,7 @@ impl TSConfigJSON {
 
         let len = string_builder.len - 1;
         let written = string_builder.allocated_slice();
-        Ok(Box::from(&written[..len]))
+        Box::from(&written[..len])
     }
 
     #[inline(never)]
@@ -375,7 +372,7 @@ impl TSConfigJSON {
         // emulation of what the TypeScript compiler does (e.g. string escape
         // behavior may also be different).
 
-        let parsed = match json_cache.parse_tsconfig(log, source).ok().flatten() {
+        let parsed = match json_cache.parse_tsconfig(log, source) {
             Some(p) => p,
             None => return Ok(None),
         };
@@ -479,11 +476,7 @@ impl TSConfigJSON {
             if let Some(base_url_prop) = base_url_v {
                 if let Some(base_url) = base_url_prop.as_str() {
                     let base_url = converted_spelling(base_url, from_portable_rooted);
-                    result.base_url =
-                        match Self::str_replacing_templates(Box::from(base_url), source) {
-                            Ok(v) => v,
-                            Err(_) => return Ok(None),
-                        };
+                    result.base_url = Self::str_replacing_templates(Box::from(base_url), source);
                     has_base_url = true;
                 }
             }
@@ -673,13 +666,10 @@ impl TSConfigJSON {
                                             let item_loc = this_item_loc;
                                             let str_ =
                                                 converted_spelling(str_, from_portable_rooted);
-                                            let str = match Self::str_replacing_templates(
+                                            let str = Self::str_replacing_templates(
                                                 Box::from(str_),
                                                 source,
-                                            ) {
-                                                Ok(v) => v,
-                                                Err(_) => return Ok(None),
-                                            };
+                                            );
                                             // errdefer allocator.free(str) — handled by Drop.
                                             if Self::is_valid_tsconfig_path_pattern(
                                                 &str, log, source, item_loc,
@@ -699,7 +689,7 @@ impl TSConfigJSON {
                                         // (the extends-merge in the resolver) pass the stored slice
                                         // to the allocator, which requires the original length.
                                         values.shrink_to_fit();
-                                        let _ = result.paths.put(Box::from(key), values);
+                                        result.paths.put(Box::from(key), values);
                                     }
                                     // else: Every entry was invalid; nothing to store. `values` drops here.
                                 }

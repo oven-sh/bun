@@ -1,10 +1,7 @@
 use super::bindings::{
     AccessedModule, AnswerMember, CopiedExports, Holder, ImportBinding, ShownNames,
 };
-use super::imports::{
-    FileBinder, NamedMember, PendingBinding, SpiedNames, find_names_spied_on,
-    may_be_stored_on_object,
-};
+use super::imports::{FileBinder, NamedMember, PendingBinding, SpiedNames, find_names_spied_on};
 use super::interop::{ImportPhase, ModuleKind};
 use super::order::{PlannedSite, SiteKey, SitePosition};
 use super::plan::{KnownMarker, Member, ModuleRef, View};
@@ -14,16 +11,25 @@ use crate::ir::generated::ModuleRequestKind;
 use crate::known_helpers::{Helper, KnownFunction, KnownReference, Shape as HelperShape};
 use crate::load::sources::parsed_source;
 use bun_sema::atom::{Atom, known};
-use bun_sema::bind::{Binding, BindingInitializer, Bound, Decl, InitialState, Parent, SymbolId};
+use bun_sema::bind::{Binding, Bound, Decl, InitialState, Parent, SymbolId};
 use bun_sema::fold::{Constant, Decision, FoldedValue};
 use bun_sema::hir::{
-    self, BinOp, Branches, Chain, ExprId, ExprKind, Flags, FnBody, FnId, MemberKey, NodeData,
-    PatId, PatKind, PropKey, PropKind, StmtKind, UnOp, VarDeclId, VarKind,
+    self, BinOp, Branches, Chain, ExprId, ExprKind, MemberKey, NodeData, PatId, PatKind, PropKey,
+    PropKind, StmtKind, UnOp, VarDeclId, VarKind,
 };
-use bun_sema::program::{FileId, Sym};
+use bun_sema::program::Sym;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 
 type GettersOfHelpers = FxHashMap<(SymbolId, Atom), (u32, Option<SymbolId>)>;
+
+#[derive(Default)]
+struct NamespacesOfHelpers {
+    getters: GettersOfHelpers,
+    /// The calls that fill objects whose getters may be defined again.
+    redefinable: FxHashMap<SymbolId, ExprId>,
+    /// In the order of their keys.
+    names: FxHashMap<SymbolId, Vec<(Atom, Option<SymbolId>)>>,
+}
 
 #[derive(Copy, Clone)]
 struct Root {
@@ -73,12 +79,6 @@ impl StandsFor {
     }
 }
 
-struct FunctionCalled {
-    file: FileId,
-    function: FnId,
-    library: Option<ModuleRef>,
-}
-
 impl FileBinder<'_, '_> {
     pub(super) fn bind_namespace_members(&mut self) {
         let mut roots = self.collect_imported_roots();
@@ -106,6 +106,9 @@ impl FileBinder<'_, '_> {
             .accessed
             .shared_sort_unstable_by_key(|&(member, _)| member);
         imports
+            .namespaces_spread
+            .shared_sort_unstable_by_key(|it| it.0);
+        imports
             .fixed_members
             .shared_sort_unstable_by_key(|&(member, _)| member);
     }
@@ -113,16 +116,26 @@ impl FileBinder<'_, '_> {
     fn bind_members_of_export_helpers(&mut self) {
         let (hir, bound, context) = (self.hir, self.bound, self.context);
         if !hir.enums.is_empty()
-            || !context.known_helpers.has_functions(self.file)
+            || !context.known_helpers.may_call_helpers(self.file)
             || context.modules.may_be_reevaluated(self.file)
         {
             return;
         }
         let statements: Vec<hir::StmtId> = hir.ids(hir.body).collect();
-        let mut getters = GettersOfHelpers::default();
+        let mut namespaces = NamespacesOfHelpers::default();
         for (&first, &second) in statements.iter().zip(statements.iter().skip(1)) {
-            self.find_getters_of_export_helper(first, second, &mut getters);
+            self.find_getters_of_export_helper(first, second, &mut namespaces);
         }
+        let spreads = match namespaces.redefinable.is_empty() {
+            true => FxHashSet::default(),
+            false => self.find_names_spread_into_literals(),
+        };
+        let NamespacesOfHelpers {
+            mut getters,
+            redefinable,
+            names: names_in_order,
+        } = namespaces;
+        self.leave_objects_handed_out(&mut getters, &redefinable, &spreads);
         if getters.is_empty() {
             return;
         }
@@ -165,13 +178,54 @@ impl FileBinder<'_, '_> {
                 self.imports.fixed_members.push((member, fixed));
             }
         }
+        let is_index = |name: Atom| {
+            let text = context.files.atoms.bytes(name);
+            text.first().is_some_and(u8::is_ascii_digit)
+        };
+        for spread in spreads {
+            let Binding::Symbol(target) = bound.binding(spread) else {
+                continue;
+            };
+            let Some(names) = names_in_order.get(&target) else {
+                continue;
+            };
+            let is_read = bound.is_evaluated_ident(spread)
+                && !self.analysis.decisions.is_dead_expr(spread)
+                && bound.dynamic_lookup_scope(NodeData::Expr(spread)).is_none();
+            let stands_for_variables = !names.is_empty()
+                && names.iter().all(|&(name, _)| {
+                    let getter = getters.get(&(target, name));
+                    getter.is_some_and(|getter| getter.0 <= hir[spread].pos && getter.1.is_some())
+                        && !names_spied_on.contains(&name)
+                        && !is_index(name)
+                });
+            if is_read && redefinable.contains_key(&target) && stands_for_variables {
+                let read = names.iter().filter_map(|&(name, read)| Some((name, read?)));
+                let read = (spread, read.collect());
+                self.imports.namespaces_spread.push(read);
+            }
+        }
+    }
+
+    fn find_names_spread_into_literals(&self) -> FxHashSet<ExprId> {
+        let hir = self.hir;
+        let literals = hir.exprs.iter().filter_map(|it| match it.kind {
+            ExprKind::Object(properties) => Some(properties),
+            _ => None,
+        });
+        let properties = literals.flat_map(|it| it.iter()).map(|it| hir[it]);
+        properties
+            .filter(|property| property.kind == PropKind::Spread)
+            .map(|property| hir.skip_type_assertions(property.value))
+            .filter(|&spread| matches!(hir[spread].kind, ExprKind::Ident(_)))
+            .collect()
     }
 
     fn find_getters_of_export_helper(
         &self,
         declared: hir::StmtId,
         called: hir::StmtId,
-        getters: &mut GettersOfHelpers,
+        namespaces: &mut NamespacesOfHelpers,
     ) -> Option<()> {
         let (hir, bound, context) = (self.hir, self.bound, self.context);
         let decisions = &self.analysis.decisions;
@@ -212,12 +266,17 @@ impl FileBinder<'_, '_> {
         if call.chain != Chain::No || call.args.len() != 2 {
             return None;
         }
-        let known =
-            (context.known_helpers).certain_callee(context.files, self.file, call.callee)?;
+        let helpers = context.known_helpers;
+        let known = helpers.known_callee_in_any_file(context.files, self.file, call.callee)?;
+        let may_be_redefined = match known.shape {
+            HelperShape::ExportDefinesGetters => false,
+            HelperShape::ExportDefinesGettersAndBoundSetters => true,
+            _ => return None,
+        };
         let object = hir.skip_type_assertions(hir.id_at::<ExprId>(call.args, 0));
         let fills_target = matches!(hir[object].kind, ExprKind::Ident(_))
             && bound.binding(object) == Binding::Symbol(target);
-        if known.shape != HelperShape::ExportDefinesGetters || !fills_target {
+        if !fills_target {
             return None;
         }
         let literal = hir.skip_type_assertions(hir.id_at::<ExprId>(call.args, 1));
@@ -232,17 +291,78 @@ impl FileBinder<'_, '_> {
                 return None;
             };
             let value = hir[hir.skip_type_assertions(property.value)].kind;
-            if !is_value || !matches!(value, ExprKind::Fn(_)) || hir::is_proto_setter(&property) {
+            let ExprKind::Fn(getter) = value else {
+                return None;
+            };
+            let sees_object = may_be_redefined && hir[getter].kind != hir::FnKind::Arrow;
+            if !is_value || sees_object || hir::is_proto_setter(&property) {
                 return None;
             }
             found.push((name, self.find_binding_returned_by_arrow(property.value)));
         }
-        for (name, returned) in found {
+        let getters = &mut namespaces.getters;
+        for &(name, returned) in &found {
             if getters.insert((target, name), (end, returned)).is_some() {
                 getters.insert((target, name), (end, None));
             }
         }
+        if may_be_redefined {
+            namespaces.redefinable.insert(target, object);
+        }
+        namespaces.names.insert(target, found);
         Some(())
+    }
+
+    /// Getters that may be defined again stay as they are while nothing but reads of names gets hold of their object.
+    fn leave_objects_handed_out(
+        &self,
+        getters: &mut GettersOfHelpers,
+        redefinable: &FxHashMap<SymbolId, ExprId>,
+        spreads: &FxHashSet<ExprId>,
+    ) {
+        if redefinable.is_empty() {
+            return;
+        }
+        let (hir, bound) = (self.hir, self.bound);
+        let exported = redefinable.keys().copied();
+        let mut handed_out: FxHashSet<SymbolId> = exported
+            .filter(|&object| self.is_exported(object))
+            .collect();
+        for binding in self.analysis.bindings_read_without_expression(hir, bound) {
+            if let Binding::Symbol(object) = binding {
+                handed_out.insert(object);
+            }
+        }
+        for mention in (0..hir.exprs.len() as u32).map(ExprId) {
+            let Binding::Symbol(object) = bound.binding(mention) else {
+                continue;
+            };
+            let Some(&filled) = redefinable.get(&object) else {
+                continue;
+            };
+            if mention == filled
+                || !bound.is_evaluated_ident(mention)
+                || self.analysis.decisions.is_dead_expr(mention)
+                || bound.is_in_type_query(mention)
+            {
+                continue;
+            }
+            let is_resolved_at_run_time = bound
+                .dynamic_lookup_scope(NodeData::Expr(mention))
+                .is_some();
+            let member = enclosing_member(hir, bound, mention);
+            let is_only_read = spreads.contains(&mention)
+                || member.is_some_and(|(member, _)| {
+                    is_outside_optional_chain(hir, member)
+                        && !is_assignment_target(hir, bound, member)
+                        && !is_deleted(hir, bound, member)
+                        && !is_callee(hir, bound, member)
+                });
+            if is_resolved_at_run_time || !is_only_read {
+                handed_out.insert(object);
+            }
+        }
+        getters.retain(|(object, _), _| !handed_out.contains(object));
     }
 
     fn find_binding_returned_by_arrow(&self, getter: ExprId) -> Option<SymbolId> {
@@ -276,8 +396,6 @@ impl FileBinder<'_, '_> {
     }
 
     fn settle_copies(&mut self, holders: &mut [Holder]) {
-        let mut called_through = core::mem::take(&mut self.imports.copies_called_through);
-        called_through.shared_sort_unstable();
         let members = &mut self.imports.answer_members;
         members.shared_sort_unstable_by_key(|&(member, _)| member);
         let read_whole = members.iter().filter(|it| it.1.name.is_none());
@@ -295,7 +413,6 @@ impl FileBinder<'_, '_> {
             let Some(copy) = &mut holder.copy else {
                 continue;
             };
-            copy.is_called_through = called_through.binary_search(&holder.symbol).is_ok();
             if copy.passes_marked_answer_on || read_whole.binary_search(&holder.symbol).is_ok() {
                 holder.is_needed_as_value = true;
                 let (View::Namespace(module) | View::Exports(module)) = holder.view;
@@ -501,8 +618,7 @@ impl FileBinder<'_, '_> {
         if (self.context.is_required_by_star)(self.file, call) {
             return self.imports.unread_sites.push((call, false));
         }
-        if let Some((symbol, library)) = self.find_holder_of_marked_module(call, answer) {
-            self.imports.libraries_relied_on.extend(library);
+        if let Some(symbol) = self.find_holder_of_marked_module(call, answer) {
             self.imports.unread_sites.push((call, false));
             return add_holder(roots, holders, symbol, call, view, None);
         }
@@ -577,7 +693,7 @@ impl FileBinder<'_, '_> {
         &self,
         required: ExprId,
         answer: StandsFor,
-    ) -> Option<(SymbolId, Option<ModuleRef>)> {
+    ) -> Option<SymbolId> {
         let (hir, bound, context) = (self.hir, self.bound, self.context);
         let operand = find_outermost_type_assertion(hir, bound, required);
         let written = parent_expression(bound, operand)?;
@@ -593,92 +709,19 @@ impl FileBinder<'_, '_> {
             return None;
         }
         let helpers = context.known_helpers;
-        let known = helpers.callee_returning_marked_value(context.files, self.file, call.callee);
-        let is_known = known.is_some_and(|known| {
-            matches!(
-                known.shape.helper(),
-                Helper::ImportStar | Helper::ImportDefault
-            )
-        });
-        let library = match is_known {
-            true => None,
-            false => {
-                let called = self.find_function_called(call.callee)?;
-                let files = context.files;
-                let (hir, bound) = (files.hir(called.file), files.bound(called.file));
-                if !returns_marked_argument(hir, bound, called.function) {
-                    return None;
-                }
-                called.library
-            }
-        };
+        let known = helpers.callee_returning_marked_value(context.files, self.file, call.callee)?;
+        if !matches!(
+            known.shape.helper(),
+            Helper::ImportStar | Helper::ImportDefault
+        ) {
+            return None;
+        }
         let Parent::VarInit(declaration) =
             bound.parent_of_expr(find_outermost_type_assertion(hir, bound, written))
         else {
             return None;
         };
-        Some((self.find_holder_declared_by(declaration)?, library))
-    }
-
-    /// `help(...)` of a function of the file, and `library.help(...)` of one that a CommonJS file exports.
-    fn find_function_called(&self, callee: ExprId) -> Option<FunctionCalled> {
-        let (hir, bound, context) = (self.hir, self.bound, self.context);
-        let mut callee = hir.skip_type_assertions(callee);
-        if let ExprKind::Binary {
-            op: BinOp::Comma,
-            left,
-            right,
-        } = hir[callee].kind
-            && matches!(hir[left].kind, ExprKind::Number(_))
-        {
-            callee = hir.skip_type_assertions(right);
-        }
-        let initializer_of = |name: ExprId| {
-            let Binding::Symbol(symbol) = bound.binding(name) else {
-                return None;
-            };
-            let is_fixed = matches!(hir[name].kind, ExprKind::Ident(_))
-                && bound.dynamic_lookup_scope(NodeData::Expr(name)).is_none()
-                && bound.is_stable_binding(symbol)
-                && !bound.is_visible_to_eval(symbol);
-            is_fixed.then(|| bound.binding_initializer(hir, symbol))
-        };
-        let Some((library, MemberKey::Name(name))) = hir.member_key(callee) else {
-            return match initializer_of(callee)? {
-                BindingInitializer::Function(function) => Some(FunctionCalled {
-                    file: self.file,
-                    function,
-                    library: None,
-                }),
-                _ => None,
-            };
-        };
-        let BindingInitializer::Expression(loaded) =
-            initializer_of(hir.skip_type_assertions(library))?
-        else {
-            return None;
-        };
-        let key = SiteKey::Call(hir.skip_type_assertions(loaded));
-        let mut sites = context.sites.of(self.file).iter();
-        let site = sites.find(|site| site.key == key)?;
-        let target = site.target;
-        let may_answer_another_object = context.evicted.is_stored_in_cache(target)
-            || (context.order.is_code_of_program(target) && context.evicted.contains(target));
-        let is_loaded_first =
-            site.evaluates && site.is_proven && site.position == SitePosition::InOrder;
-        if !is_loaded_first
-            || may_answer_another_object
-            || context.libraries_used_whole.contains(&target)
-            || may_be_stored_on_object(context, name)
-        {
-            return None;
-        }
-        let (file, function) = (context.find_function_exported)(target, name)?;
-        Some(FunctionCalled {
-            file,
-            function,
-            library: Some(target),
-        })
+        self.find_holder_declared_by(declaration)
     }
 
     fn bind_copy(
@@ -933,7 +976,8 @@ impl FileBinder<'_, '_> {
         };
         let is_called = is_callee(hir, bound, member);
         if name == known::default {
-            if kind == CopyKind::Star || is_called {
+            let gets_this = is_called && !self.context.tables.commonjs.exports_ignore_this(module);
+            if kind == CopyKind::Star || gets_this {
                 return None;
             }
             let whole = AnswerMember { holder, name: None };
@@ -953,7 +997,7 @@ impl FileBinder<'_, '_> {
         };
         self.imports.answer_members.push((member, named));
         if is_called {
-            self.imports.copies_called_through.push(holder);
+            (self.imports.copies_called_through).push((holder, module, name));
         }
         Some(kind == CopyKind::Star || matches!(module, ModuleRef::Runtime(_)))
     }
@@ -1104,7 +1148,7 @@ impl FileBinder<'_, '_> {
                     && let Binding::Symbol(holder) =
                         bound.binding(hir.skip_type_assertions(reference))
                 {
-                    self.imports.copies_called_through.push(holder);
+                    (self.imports.copies_called_through).push((holder, module, name));
                 }
             }
             StandsFor::ImportedNamespace(_)
@@ -1255,59 +1299,6 @@ fn add_holder(
         is_needed_as_value: false,
         copy,
     });
-}
-
-/// Whether the first that `function` does is to answer an argument that has `__esModule`.
-fn returns_marked_argument(hir: &hir::File<'_>, bound: &Bound<'_>, function: FnId) -> bool {
-    let function = hir[function];
-    let Some(parameter) = function.params.iter().next().map(|it| hir[it]) else {
-        return false;
-    };
-    if function.flags.intersects(Flags::ASYNC | Flags::GENERATOR)
-        || parameter.flags.contains(Flags::REST)
-        || parameter.default.is_some()
-        || !matches!(hir[parameter.pat].kind, PatKind::Ident(_))
-    {
-        return false;
-    }
-    let argument = Binding::Symbol(bound.declared_symbol(Decl::Param(parameter.pat)));
-    let is_argument = |expression: ExprId| {
-        matches!(hir[expression].kind, ExprKind::Ident(_)) && bound.binding(expression) == argument
-    };
-    let asks_for_marker = |test: ExprId| {
-        let ExprKind::Binary {
-            op: BinOp::And,
-            left,
-            right,
-        } = hir[test].kind
-        else {
-            return false;
-        };
-        is_argument(left)
-            && matches!(hir.member_key(right), Some((object, MemberKey::Name(known::__esModule))) if is_argument(object))
-    };
-    let chooses_argument = |answer: ExprId| {
-        matches!(hir[answer].kind, ExprKind::Cond { test, branches }
-            if asks_for_marker(test) && is_argument(hir.branches(branches).yes))
-    };
-    let statements = match function.body {
-        FnBody::None => return false,
-        FnBody::Expr(answer) => return chooses_argument(answer),
-        FnBody::Block(statements) => statements,
-    };
-    let mut statements = hir.ids(statements).map(|statement| hir[statement].kind);
-    match statements.find(|kind| !matches!(kind, StmtKind::Directive { .. })) {
-        Some(StmtKind::Return(answer)) => answer.is_some() && chooses_argument(answer),
-        Some(StmtKind::If { test, yes, .. }) => {
-            let first = match hir[yes].kind {
-                StmtKind::Block(inner) => hir.ids(inner).next().map(|inner| hir[inner].kind),
-                kind => Some(kind),
-            };
-            asks_for_marker(test)
-                && matches!(first, Some(StmtKind::Return(answer)) if answer.is_some() && is_argument(answer))
-        }
-        _ => false,
-    }
 }
 
 pub(super) fn imported_module(binding: PendingBinding) -> Option<StandsFor> {

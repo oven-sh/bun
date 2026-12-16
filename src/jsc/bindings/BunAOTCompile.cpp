@@ -99,8 +99,8 @@ extern "C" size_t Bun__AOT__applyOptionWord(Wire::CompileOptions* options, BunAO
     return utf8.length();
 }
 
-extern "C" void Bun__encoding__encodeLatin1(const uint8_t* input, size_t length, uint8_t encoding, void* sink, void (*append)(void* sink, const uint8_t* bytes, size_t size));
-extern "C" void Bun__encoding__encodeUTF16(const char16_t* input, size_t length, uint8_t encoding, void* sink, void (*append)(void* sink, const uint8_t* bytes, size_t size));
+extern "C" void Bun__encoding__encodeLatin1(const uint8_t* input, size_t length, uint8_t encoding, void* sink, void (*append)(void* sink, BunAOTBytes bytes));
+extern "C" void Bun__encoding__encodeUTF16(const char16_t* input, size_t length, uint8_t encoding, void* sink, void (*append)(void* sink, BunAOTBytes bytes));
 
 static bool encodeForBuffer(WTF::StringView string, WTF::StringView encodingName, void* sink, JSC::AOT::HostStringEncoders::AppendBytes append)
 {
@@ -115,9 +115,9 @@ static bool encodeForBuffer(WTF::StringView string, WTF::StringView encodingName
         void* sink;
         JSC::AOT::HostStringEncoders::AppendBytes append;
     } target { sink, append };
-    auto appendToTarget = [](void* target, const uint8_t* bytes, size_t size) {
+    auto appendToTarget = [](void* target, BunAOTBytes bytes) {
         auto* to = static_cast<Target*>(target);
-        to->append(to->sink, std::span { bytes, size });
+        to->append(to->sink, bytes.span());
     };
     if (string.is8Bit())
         Bun__encoding__encodeLatin1(byteCast<uint8_t>(string.span8().data()), string.length(), static_cast<uint8_t>(encoding), &target, appendToTarget);
@@ -129,6 +129,7 @@ static void ensureHostBindings()
 {
     static std::once_flag onceFlag;
     std::call_once(onceFlag, [] {
+        Bun__AOT__setNamesOfHost();
         if (!JSC::AOT::BuiltinBindings::hasHost())
             Bun__AOT__registerHostBindings();
     });

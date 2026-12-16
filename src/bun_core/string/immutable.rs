@@ -505,9 +505,9 @@ pub fn index_equal_any(in_: &[&[u8]], target: &[u8]) -> Option<usize> {
     None
 }
 
-pub fn repeating_alloc(count: usize, char: u8) -> Result<Box<[u8]>, AllocError> {
+pub fn repeating_alloc(count: usize, char: u8) -> Box<[u8]> {
     // allocator param dropped (global mimalloc).
-    Ok(vec![char; count].into_boxed_slice())
+    vec![char; count].into_boxed_slice()
 }
 
 pub fn index_of_char_neg(self_: &[u8], char: u8) -> i32 {
@@ -731,14 +731,6 @@ impl<'a> Iterator for RSplitIterator<'a> {
         };
         Some(&self.buffer[start..end])
     }
-}
-
-pub fn cat(first: &[u8], second: &[u8]) -> Result<Box<[u8]>, AllocError> {
-    // allocator param dropped (global mimalloc).
-    let mut out = Vec::with_capacity(first.len() + second.len());
-    out.extend_from_slice(first);
-    out.extend_from_slice(second);
-    Ok(out.into_boxed_slice())
 }
 
 // 31 character string or a slice
@@ -1326,7 +1318,7 @@ pub enum DecodeHexError {
 
 /// Source character types accepted by the hex decoder: `u8` (Latin-1) and
 /// `u16` (UTF-16). The associated function routes full pairs through the
-/// matching Highway kernel while `decode_hex_to_bytes_truncate` keeps the generic
+/// matching Highway kernel while `decode_hex_to_bytes_truncate_buf` keeps the generic
 /// scalar path for short inputs.
 ///
 /// A UTF-16 code unit is classified by its low byte, which is what Node's
@@ -1337,10 +1329,10 @@ pub trait HexChar: Copy {
     /// The byte the decoder classifies and looks up in `HEX_TABLE`.
     fn hex_byte(self) -> u8;
 
-    /// Decode up to `min(src.len() / 2, dst.len())` hex pairs with SIMD,
+    /// Decode up to `min(src.len() / 2, dst.capacity())` hex pairs with SIMD,
     /// stopping at the first pair containing a non-hex character.
     /// Returns the number of bytes written.
-    fn decode_hex_highway(src: &[Self], dst: &mut [u8]) -> usize;
+    fn decode_hex_highway(src: &[Self], dst: BorrowedCursor<'_, u8>) -> usize;
 }
 
 impl HexChar for u8 {
@@ -1350,7 +1342,7 @@ impl HexChar for u8 {
     }
 
     #[inline(always)]
-    fn decode_hex_highway(src: &[Self], dst: &mut [u8]) -> usize {
+    fn decode_hex_highway(src: &[Self], dst: BorrowedCursor<'_, u8>) -> usize {
         highway::decode_hex(src, dst)
     }
 }
@@ -1362,7 +1354,7 @@ impl HexChar for u16 {
     }
 
     #[inline(always)]
-    fn decode_hex_highway(src: &[Self], dst: &mut [u8]) -> usize {
+    fn decode_hex_highway(src: &[Self], dst: BorrowedCursor<'_, u8>) -> usize {
         highway::decode_hex_u16(src, dst)
     }
 }
@@ -1384,30 +1376,31 @@ pub fn decode_hex_to_bytes_truncate<Char: HexChar>(
     destination: &mut [u8],
     source: &[Char],
 ) -> usize {
+    decode_hex_to_bytes_truncate_buf(BorrowedBuf::from(destination).unfilled(), source)
+}
+
+/// Stops at the first invalid pair. Returns how many bytes it has appended.
+pub fn decode_hex_to_bytes_truncate_buf<Char: HexChar>(
+    mut destination: BorrowedCursor<'_, u8>,
+    source: &[Char],
+) -> usize {
     // Short inputs stay scalar; the dynamically-dispatched FFI call isn't worth
     // it for a handful of pairs.
     const HIGHWAY_MIN_PAIRS: usize = 16;
-    let pairs = destination.len().min(source.len() / 2);
+    let pairs = destination.capacity().min(source.len() / 2);
     if pairs >= HIGHWAY_MIN_PAIRS {
-        return Char::decode_hex_highway(&source[..pairs * 2], &mut destination[..pairs]);
+        return Char::decode_hex_highway(source, destination);
     }
 
-    let dest_len = destination.len();
-    let mut remain = &mut destination[..];
-    let mut input = source;
-
-    while !remain.is_empty() && input.len() > 1 {
-        let a = HEX_TABLE[input[0].hex_byte() as usize];
-        let b = HEX_TABLE[input[1].hex_byte() as usize];
-        if a == INVALID_CHAR || b == INVALID_CHAR {
-            break;
+    for (written, &[hi, lo]) in (0..pairs).zip(source.as_chunks().0) {
+        let hi = HEX_TABLE[hi.hex_byte() as usize];
+        let lo = HEX_TABLE[lo.hex_byte() as usize];
+        if hi == INVALID_CHAR || lo == INVALID_CHAR {
+            return written;
         }
-        remain[0] = (a << 4) | b;
-        remain = &mut remain[1..];
-        input = &input[2..];
+        destination.append(&[(hi << 4) | lo]);
     }
-
-    dest_len - remain.len()
+    pairs
 }
 
 pub fn encode_bytes_to_hex(destination: &mut [u8], source: &[u8]) -> usize {
@@ -1763,9 +1756,9 @@ pub fn has_prefix_with_word_boundary(input: &[u8], prefix: &'static [u8]) -> boo
         let next = &input[prefix.len()..];
         let bytes: [u8; 4] = [
             next[0],
-            if next.len() > 1 { next[1] } else { 0 },
-            if next.len() > 2 { next[2] } else { 0 },
-            if next.len() > 3 { next[3] } else { 0 },
+            next.get(1).copied().unwrap_or(0),
+            next.get(2).copied().unwrap_or(0),
+            next.get(3).copied().unwrap_or(0),
         ];
 
         let cp = decode_wtf8_rune_t::<i32>(bytes, wtf8_byte_sequence_length(next[0]), -1);

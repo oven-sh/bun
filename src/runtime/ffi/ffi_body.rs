@@ -21,6 +21,7 @@ use bun_jsc::{
 };
 #[cfg(target_os = "macos")]
 use bun_paths as path;
+use bun_ptr::VecCellExt as _;
 use bun_resolver::fs as Fs;
 
 use crate::generated_bindgen::ffi::js_FFI as js;
@@ -203,7 +204,7 @@ pub(crate) struct FFI {
     /// Leaked like `dylib`.
     pub functions: ManuallyDrop<Cell<StringArrayHashMap<Function>>>,
     /// Leaked like `functions`, which call into it.
-    pub shared_state: ManuallyDrop<Cell<Option<TCC::OwnedState>>>,
+    pub shared_code: ManuallyDrop<Cell<Option<TCC::CompiledCode>>>,
 }
 
 impl Default for FFI {
@@ -211,7 +212,7 @@ impl Default for FFI {
         Self {
             dylib: ManuallyDrop::new(Cell::new(None)),
             functions: ManuallyDrop::new(Cell::new(StringArrayHashMap::default())),
-            shared_state: ManuallyDrop::new(Cell::new(None)),
+            shared_code: ManuallyDrop::new(Cell::new(None)),
         }
     }
 }
@@ -228,7 +229,7 @@ struct CompileC {
     define: Vec<[ZBox; 2]>,
     /// Flags to replace the default flags
     flags: ZBox,
-    deferred_errors: Vec<Box<[u8]>>,
+    deferred_errors: TCC::ErrorMessages,
 }
 
 impl Default for CompileC {
@@ -242,7 +243,7 @@ impl Default for CompileC {
             symbols: SymbolsMap::default(),
             define: Vec::new(),
             flags: ZBox::from_bytes(b""),
-            deferred_errors: Vec::new(),
+            deferred_errors: TCC::ErrorMessages::default(),
         }
     }
 }
@@ -460,51 +461,12 @@ static CACHED_DEFAULT_SYSTEM_LIBRARY_DIR: OnceLock<bun_core::ZBox> = OnceLock::n
 static CACHED_DEFAULT_SYSTEM_INCLUDE_DIR_ONCE: std::sync::Once = std::sync::Once::new();
 
 impl CompileC {
-    /// # Safety
-    /// `this_` is the `ConfigErr::ctx` pointer round-tripped through TinyCC; it
-    /// must be null or point to a live `CompileC`. `message` is a NUL-terminated
-    /// C string when non-null. Signature matches `ConfigErr::handler` exactly so
-    /// it can be passed without an ABI-coercing cast.
-    pub(crate) unsafe extern "C" fn handle_compilation_error(
-        this_: *mut CompileC,
-        message: *const c_char,
-    ) {
-        if this_.is_null() {
-            return;
-        }
-        let mut msg: &[u8] = if message.is_null() {
-            b""
-        } else {
-            // SAFETY: TCC guarantees `message` is a valid NUL-terminated string when non-null.
-            unsafe { bun_core::ffi::cstr(message) }.to_bytes()
-        };
-        if msg.is_empty() {
-            return;
-        }
-
-        let mut offset: usize = 0;
-        // the message we get from TCC sometimes has garbage in it
-        // i think because we're doing in-memory compilation
-        while offset < msg.len() {
-            if msg[offset] > 0x20 && msg[offset] < 0x7f {
-                break;
-            }
-            offset += 1;
-        }
-        msg = &msg[offset..];
-
-        // SAFETY: TinyCC threads our own `&mut CompileC` back as `ctx`; the
-        // caller is suspended in the TCC call, so this access is exclusive.
-        unsafe { (*this_).deferred_errors.push(Box::<[u8]>::from(msg)) };
-    }
-
     #[inline]
     fn has_deferred_errors(&self) -> bool {
         !self.deferred_errors.is_empty()
     }
 
     /// Returns DeferredError if any errors from tinycc were registered
-    /// via `handle_compilation_error`
     #[inline]
     fn error_check(&self) -> Result<(), DeferredError> {
         if !self.deferred_errors.is_empty() {
@@ -621,8 +583,7 @@ impl CompileC {
     pub(crate) fn compile(
         &mut self,
         global_this: &JSGlobalObject,
-    ) -> crate::Result<TCC::OwnedState> {
-        let ctx = std::ptr::from_mut::<CompileC>(self);
+    ) -> crate::Result<TCC::CompiledCode> {
         let tcc_options_owned: ZBox;
         let compile_options: &ZStr = if !self.flags.is_empty() {
             &self.flags
@@ -636,14 +597,11 @@ impl CompileC {
         };
 
         // TODO: correctly handle invalid user-provided options
-        let state = match TCC::OwnedState::init::<CompileC, true>(&TCC::Config {
+        let config = TCC::Config {
             options: Some(compile_options),
             output_type: TCC::OutputFormat::Memory,
-            err: TCC::ConfigErr {
-                ctx: Some(ctx),
-                handler: Self::handle_compilation_error,
-            },
-        }) {
+        };
+        let state = match TCC::CompilationContext::init::<true>(&config, &self.deferred_errors) {
             Ok(s) => s,
             Err(TCC::Error::Alloc(bun_alloc::AllocError)) => {
                 return Err(crate::Error::Alloc(bun_alloc::AllocError));
@@ -849,9 +807,9 @@ impl CompileC {
         // TinyCC now manages relocation memory internally
         if dangerously_run_without_jit_protections(|| state.relocate()).is_err() {
             if !self.has_deferred_errors() {
-                self.deferred_errors.push(Box::<[u8]>::from(
+                self.deferred_errors.set(vec![Box::<[u8]>::from(
                     &b"tcc_relocate returned a negative value"[..],
-                ));
+                )]);
             }
             return Err(crate::Error::DeferredErrors);
         }
@@ -880,7 +838,7 @@ impl CompileC {
         self.error_check()
             .map_err(|_| crate::Error::DeferredErrors)?;
 
-        Ok(state)
+        Ok(state.into_compiled_code())
     }
 }
 
@@ -1152,7 +1110,7 @@ impl FFI {
         }
 
         // Now we compile the code with tinycc.
-        let tcc_state = match compile_c.compile(global_this) {
+        let shared_code = match compile_c.compile(global_this) {
             Ok(s) => s,
             Err(err) => match err {
                 crate::Error::DeferredErrors => {
@@ -1169,7 +1127,7 @@ impl FFI {
                         BStr::new(file_for_err)
                     );
 
-                    for deferred_error in compile_c.deferred_errors.iter() {
+                    for deferred_error in compile_c.deferred_errors.get_mut().iter() {
                         let _ = writeln!(&mut combined, "{}", BStr::new(deferred_error));
                     }
 
@@ -1193,43 +1151,38 @@ impl FFI {
             // immutable borrow of `function.base_name` doesn't overlap.
             let function_name = function.base_name.clone();
 
-            if let Err(err) = function.compile(napi_env) {
-                let ret = global_this.to_invalid_arguments(format_args!(
-                    "{} when translating symbol \"{}\"",
-                    err.name(),
-                    BStr::new(function_name.as_bytes())
-                ));
-                return Err(global_this.throw_value(ret));
-            }
-            match &function.step {
-                Step::Failed { msg, .. } => {
-                    let res = EncodedSlice::utf8(msg).to_error_instance(global_this);
+            let function_pointer = match function.compile(napi_env) {
+                Ok(Ok(function_pointer)) => function_pointer,
+                Ok(Err(msg)) => {
+                    let res = EncodedSlice::utf8(&msg).to_error_instance(global_this);
                     return Err(global_this.throw_value(res));
                 }
-                Step::Pending => {
-                    return Err(global_this
-                        .throw(format_args!("Failed to compile: TinyCC produced no output")));
+                Err(err) => {
+                    let ret = global_this.to_invalid_arguments(format_args!(
+                        "{} when translating symbol \"{}\"",
+                        err.name(),
+                        BStr::new(function_name.as_bytes())
+                    ));
+                    return Err(global_this.throw_value(ret));
                 }
-                Step::Compiled(compiled) => {
-                    let symbol_name = EncodedSlice::utf8(function_name.as_bytes());
-                    let cb = new_runtime_function(
-                        global_this,
-                        &symbol_name,
-                        u32::try_from(function.arg_types.len()).expect("int cast"),
-                        compiled.ptr.cast_const(),
-                        true,
-                        function.symbol_from_dynamic_library,
-                    );
-                    // `cb` is rooted by the `symbolsValue` cached own-property set below.
-                    obj.put(global_this, symbol_name, cb);
-                    functions.put_index(global_this, i, cb)?;
-                }
-            }
+            };
+            let symbol_name = EncodedSlice::utf8(function_name.as_bytes());
+            let cb = new_runtime_function(
+                global_this,
+                &symbol_name,
+                u32::try_from(function.arg_types.len()).expect("int cast"),
+                function_pointer.as_ptr().cast_const(),
+                true,
+                function.symbol_from_dynamic_library,
+            );
+            // `cb` is rooted by the `symbolsValue` cached own-property set below.
+            obj.put(global_this, symbol_name, cb);
+            functions.put_index(global_this, i, cb)?;
         }
 
         let lib = FFI {
             dylib: ManuallyDrop::new(Cell::new(None)),
-            shared_state: ManuallyDrop::new(Cell::new(Some(tcc_state))),
+            shared_code: ManuallyDrop::new(Cell::new(Some(shared_code))),
             functions: ManuallyDrop::new(Cell::new(core::mem::take(&mut compile_c.symbols.map))),
         };
 
@@ -1318,18 +1271,19 @@ impl FFI {
         let mut functions = self.functions.take();
         if is_running {
             // The running call returns into the compiled code, so leak it.
-            let states = functions.values_mut().iter_mut();
-            states
-                .filter_map(|function| function.state.take())
-                .for_each(TCC::OwnedState::leak);
+            functions
+                .values_mut()
+                .iter_mut()
+                .filter_map(|function| function.compiled_code.take())
+                .for_each(TCC::CompiledCode::leak);
         }
         self.dylib.set(None);
         // C code with a `napi_env` can register callbacks into itself that are never unregistered, so leak it.
         let has_napi_env = functions.values().iter().any(Function::needs_napi_env);
-        if let Some(state) = self.shared_state.take()
+        if let Some(code) = self.shared_code.take()
             && (is_running || has_napi_env)
         {
-            state.leak();
+            code.leak();
         }
     }
 
@@ -1911,11 +1865,10 @@ pub(super) fn generate_symbols(
 pub(crate) struct Function {
     pub symbol_from_dynamic_library: Option<*mut c_void>,
     pub base_name: ZBox,
-    pub state: Option<TCC::OwnedState>,
+    pub compiled_code: Option<TCC::CompiledCode>,
 
     pub return_type: ABIType,
     pub arg_types: Vec<ABIType>,
-    pub step: Step,
     pub threadsafe: bool,
     // allocator field dropped — global mimalloc
 }
@@ -1925,10 +1878,9 @@ impl Default for Function {
         Self {
             symbol_from_dynamic_library: None,
             base_name: ZBox::default(),
-            state: None,
+            compiled_code: None,
             return_type: ABIType::Void,
             arg_types: Vec::new(),
-            step: Step::Pending,
             threadsafe: false,
         }
     }
@@ -1944,50 +1896,15 @@ impl Function {
         self.return_type == ABIType::NapiValue
     }
 
-    fn fail(&mut self, msg: &'static [u8]) {
-        if !matches!(self.step, Step::Failed { .. }) {
-            self.step = Step::Failed {
-                msg: Box::<[u8]>::from(msg),
-            };
-        }
-    }
-
     pub(crate) fn ffi_header() -> &'static [u8] {
         bun_core::runtime_embed_file!(Src, "runtime/ffi/FFI.h").as_bytes()
     }
 
-    /// # Safety
-    /// `ctx` is the `ConfigErr::ctx` pointer round-tripped through TinyCC and
-    /// must point to a live `Function`. `message` is a NUL-terminated C string.
-    /// Signature matches `ConfigErr::handler` exactly so it can be passed
-    /// without an ABI-coercing cast.
-    pub(crate) unsafe extern "C" fn handle_tcc_error(ctx: *mut Function, message: *const c_char) {
-        debug_assert!(!ctx.is_null());
-        // SAFETY: TCC passes a valid NUL-terminated string
-        let mut msg: &[u8] = unsafe { bun_core::ffi::cstr(message) }.to_bytes();
-        if !msg.is_empty() {
-            let mut offset: usize = 0;
-            // the message we get from TCC sometimes has garbage in it
-            // i think because we're doing in-memory compilation
-            while offset < msg.len() {
-                if msg[offset] > 0x20 && msg[offset] < 0x7f {
-                    break;
-                }
-                offset += 1;
-            }
-            msg = &msg[offset..];
-        }
-
-        // SAFETY: TinyCC threads our own `&mut Function` back as `ctx`; the
-        // caller is suspended in the TCC call, so this access is exclusive.
-        unsafe {
-            (*ctx).step = Step::Failed {
-                msg: Box::<[u8]>::from(msg),
-            };
-        }
-    }
-
-    pub(crate) fn compile(&mut self, napi_env: Option<NonNull<c_void>>) -> crate::Result<()> {
+    /// The address of the generated wrapper, or why TinyCC refused it.
+    pub(crate) fn compile(
+        &mut self,
+        napi_env: Option<NonNull<c_void>>,
+    ) -> crate::Result<Result<NonNull<c_void>, Box<[u8]>>> {
         let mut source_code: Vec<u8> = Vec::new();
         self.print_source_code(&mut source_code)?;
 
@@ -1997,14 +1914,18 @@ impl Function {
         } else {
             zstr!("-std=c11 -nostdlib -Wl,--export-all-symbols")
         };
-        let state = match TCC::OwnedState::init::<Function, false>(&TCC::Config {
+        let config = TCC::Config {
             options: Some(tcc_options),
             output_type: TCC::OutputFormat::Memory,
-            err: TCC::ConfigErr {
-                ctx: Some(std::ptr::from_mut::<Function>(self)),
-                handler: Self::handle_tcc_error,
-            },
-        }) {
+        };
+        let messages = TCC::ErrorMessages::default();
+        let fail = |fallback: &[u8]| {
+            Ok(Err(messages
+                .take()
+                .pop()
+                .unwrap_or_else(|| fallback.into())))
+        };
+        let state = match TCC::CompilationContext::init::<false>(&config, &messages) {
             Ok(s) => s,
             Err(_) => return Err(crate::Error::TCCMissing),
         };
@@ -2015,8 +1936,7 @@ impl Function {
                 .add_symbol(zstr!("Bun__thisFFIModuleNapiEnv"), env.as_ptr())
                 .is_err()
             {
-                self.fail(b"Failed to add NAPI env symbol");
-                return Ok(());
+                return fail(b"Failed to add NAPI env symbol");
             }
         }
 
@@ -2026,8 +1946,7 @@ impl Function {
             .compile_string(ZStr::from_slice_with_nul(&source_code[..]))
             .is_err()
         {
-            self.fail(b"Failed to compile source code");
-            return Ok(());
+            return fail(b"Failed to compile source code");
         }
 
         CompilerRT::inject(&state);
@@ -2037,27 +1956,20 @@ impl Function {
             .add_symbol(&self.base_name, self.symbol_from_dynamic_library.unwrap())
             .is_err()
         {
-            debug_assert!(matches!(self.step, Step::Failed { .. }));
-            return Ok(());
+            return fail(b"Failed to compile: TinyCC produced no output");
         }
 
         // TinyCC now manages relocation memory internally
         if dangerously_run_without_jit_protections(|| state.relocate()).is_err() {
-            self.fail(b"tcc_relocate returned a negative value");
-            return Ok(());
+            return fail(b"tcc_relocate returned a negative value");
         }
 
         let Some(symbol) = state.get_symbol(zstr!("JSFunctionCall")) else {
-            self.fail(b"missing generated symbol in source code");
-            return Ok(());
+            return fail(b"missing generated symbol in source code");
         };
 
-        self.step = Step::Compiled(Compiled {
-            ptr: symbol.as_ptr(),
-            ..Default::default()
-        });
-        self.state = Some(state);
-        Ok(())
+        self.compiled_code = Some(state.into_compiled_code());
+        Ok(Ok(symbol))
     }
 
     pub(crate) fn print_source_code(&self, writer: &mut impl std::io::Write) -> crate::Result<()> {
@@ -2263,26 +2175,6 @@ impl Function {
             }
         }
         false
-    }
-}
-
-// ─── Step ───────────────────────────────────────────────────────────────────
-
-pub(crate) enum Step {
-    Pending,
-    Compiled(Compiled),
-    Failed { msg: Box<[u8]> },
-}
-
-pub(crate) struct Compiled {
-    pub ptr: *mut c_void,
-}
-
-impl Default for Compiled {
-    fn default() -> Self {
-        Self {
-            ptr: core::ptr::null_mut(),
-        }
     }
 }
 

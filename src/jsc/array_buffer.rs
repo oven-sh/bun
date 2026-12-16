@@ -1,6 +1,8 @@
 use core::ffi::c_void;
 use core::ptr;
 
+use bun_core::ExternalShared;
+
 use crate::{
     ComptimeStringMapExt as _, JSGlobalObject, JSType, JSValue, JsResult, ProtectedJSValue,
 };
@@ -107,6 +109,11 @@ unsafe extern "C" {
         ptr: *const c_void,
         len: usize,
     ) -> JSValue;
+    safe fn JSC__ArrayBuffer__createUndetachable(
+        global: &JSGlobalObject,
+        len: usize,
+    ) -> Option<ExternalShared<JSCArrayBuffer>>;
+    safe fn JSC__ArrayBuffer__toJS(self_: &JSCArrayBuffer, global: &JSGlobalObject) -> JSValue;
     fn JSC__ArrayBuffer__asBunArrayBuffer(self_: &JSCArrayBuffer, out: *mut ArrayBuffer);
     // safe: `JSCArrayBuffer` is an `opaque_handle!` ZST handle (`!Freeze` via
     // `UnsafeCell`); `&` is ABI-identical to a non-null `*mut` and the C++
@@ -647,9 +654,6 @@ impl Drop for PinnedArrayBuffer {
     }
 }
 
-// SAFETY: a pin and GC protection on a heap cell; constructed and dropped on the JS thread.
-unsafe impl crate::job::JsAffine for PinnedArrayBuffer {}
-
 // ──────────────────────────────────────────────────────────────────────────
 // BinaryType
 // ──────────────────────────────────────────────────────────────────────────
@@ -893,6 +897,18 @@ unsafe impl bun_ptr::ExternalSharedDescriptor for JSCArrayBuffer {
 }
 
 impl JSCArrayBuffer {
+    /// Creates a zeroed buffer that cannot be detached, resized or shared: its bytes are valid while a ref exists.
+    pub fn create_undetachable(
+        global: &JSGlobalObject,
+        len: usize,
+    ) -> JsResult<ExternalShared<Self>> {
+        crate::call_null_is_throw(global, || JSC__ArrayBuffer__createUndetachable(global, len))
+    }
+
+    pub fn to_js(&self, global: &JSGlobalObject) -> JSValue {
+        JSC__ArrayBuffer__toJS(self, global)
+    }
+
     pub fn as_array_buffer(&self) -> ArrayBuffer {
         let mut out = core::mem::MaybeUninit::<ArrayBuffer>::uninit();
         // SAFETY: C++ fully initializes `out`.

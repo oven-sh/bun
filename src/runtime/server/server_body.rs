@@ -73,7 +73,7 @@ pub(super) use super::server_web_socket::ServerWebSocket;
 pub(super) use super::static_route::StaticRoute;
 
 /// Answer a request that arrived after the finalizer set the wrapper's
-/// `JsRef` to `Finalized` (idle keep-alive sockets aren't counted in
+/// `JsRef` to finalized (idle keep-alive sockets aren't counted in
 /// `pending_requests`, so `self` can outlive the wrapper between the
 /// finalizer and the next-tick `schedule_deinit`). 503 instead of
 /// dispatching into a dead handler shadow. One helper so every dispatch
@@ -155,7 +155,7 @@ pub(crate) mod BunInfo {
 
     /// `_transpiler` is an unused witness; expressions allocate from the
     /// global expr `Store` used by `Expr::init`.
-    pub(crate) fn generate<B>(_transpiler: B) -> Result<Expr, crate::Error> {
+    pub(crate) fn generate<B>(_transpiler: B) -> Expr {
         let info = BunInfo {
             bun_version: Global::package_json_version.as_bytes(),
             platform: generate_platform::for_os(),
@@ -183,14 +183,14 @@ pub(crate) mod BunInfo {
             prop(b"bun_version", str_expr(info.bun_version)),
             prop(b"platform", platform_expr),
         ]);
-        Ok(Expr::init(
+        Expr::init(
             E::Object {
                 properties: root_props,
                 is_single_line: false,
                 ..E::Object::default()
             },
             Loc::EMPTY,
-        ))
+        )
     }
 }
 
@@ -712,11 +712,11 @@ impl ServePlugins {
         let loaded = self.loaded.get_or_init(|| plugin).as_non_null();
 
         for route in html_bundle_routes {
-            bun_core::handle_oom(html_bundle::Route::on_plugins_resolved(route, Some(loaded)));
+            html_bundle::Route::on_plugins_resolved(route, Some(loaded));
         }
         if let Some(server) = dev_server {
             if let Some(dev) = server.dev_server_mut() {
-                bun_core::handle_oom(dev.on_plugins_resolved(loaded));
+                dev.on_plugins_resolved(loaded);
             }
         }
     }
@@ -737,11 +737,11 @@ impl ServePlugins {
         drop(promise); // Drop on JscStrong releases the slot.
 
         for route in html_bundle_routes {
-            bun_core::handle_oom(route.on_plugins_rejected());
+            route.on_plugins_rejected();
         }
         if let Some(server) = dev_server {
             if let Some(dev) = server.dev_server_mut() {
-                bun_core::handle_oom(dev.on_plugins_rejected());
+                dev.on_plugins_rejected();
             }
         }
 
@@ -859,13 +859,13 @@ fn idle_timeout_warning_user_data() -> *mut c_void {
 
 #[inline(never)] // Once, not once for each kind of server.
 fn copy_url_and_headers_of_mux_request(request_object: &Request, req: &uws::H3::Request) {
-    request_object.set_fetch_headers(Some(HeadersRef::create_from_request(req)));
+    request_object.get_or_copy_headers(req);
     let prefix: Option<Vec<u8>> = req
         .header(b"host")
         .filter(|host| Request::is_valid_host_header(host))
         .map(|host| [request_object.get_protocol(), host].concat());
     let path = req.url();
-    if !path.is_empty() && path[0] == b'/' {
+    if path.first() == Some(&b'/') {
         if let Some(mut s) = prefix {
             s.extend_from_slice(path);
             // Same WHATWG pass as `Request::ensure_url` for HTTP/1.
@@ -1308,12 +1308,10 @@ impl<const SSL: bool> NewServer<SSL> {
             // See https://github.com/oven-sh/bun/issues/1339
             upgrader.upgrade_context.set(UpgradeState::Upgraded);
             let signal = upgrader.signal.take();
-            let detached = upgrader.resp.take();
+            let base_ref = upgrader.resp.detach();
 
             // Snapshot the lazy url before detaching (mirrors to_async_without_abort_handler).
-            if request.ensure_url().is_err() {
-                request.url.set(BunString::EMPTY);
-            }
+            request.ensure_url();
 
             request.request_context.set(AnyRequestContext::NULL);
             upgrader.request_weakref.set(request::WeakRef::EMPTY);
@@ -1337,7 +1335,7 @@ impl<const SSL: bool> NewServer<SSL> {
             // on_abort nor an end path can reclaim a parked handler promise's
             // claim later. Reclaim it here.
             upgrader.reclaim_promise_cell();
-            drop(detached);
+            drop(base_ref);
 
             // SAFETY: `upgrade_ctx` is the context that `set_routes` registered for this request's route. `ws` is
             // rooted by `init` until `on_close` returns, then by the stack frame of any event that `Close` is nested
@@ -1873,12 +1871,7 @@ impl<const SSL: bool> NewServer<SSL> {
         if self.is_closed() {
             return JSPromise::resolved_promise(global, JSValue::UNDEFINED).to_js();
         }
-        if self.all_closed_promise.get().has_value() {
-            return self.all_closed_promise.get().value();
-        }
-        self.all_closed_promise
-            .set(jsc::JSPromiseStrong::init(global));
-        self.all_closed_promise.get().value()
+        self.all_closed_promise.value_or_init(global)
     }
 
     /// Route handler for the HTTP/2 and HTTP/3 apps (`R` = `uws::H2::Response`
@@ -1968,7 +1961,7 @@ impl<const SSL: bool> NewServer<SSL> {
         let transpiler = VirtualMachine::VirtualMachine::get().transpiler.get();
         let _ = bun_js_printer::print_json(
             &mut writer,
-            BunInfo::generate(transpiler).expect("unreachable"),
+            BunInfo::generate(transpiler),
             &source,
             bun_js_printer::PrintJsonOptions {
                 mangled_props: None,
@@ -2074,7 +2067,7 @@ impl<const SSL: bool> NewServer<SSL> {
         self.development.is_development()
             && !self.config.get().has_idle_timeout
             && !IDLE_TIMEOUT_WARNED.load(core::sync::atomic::Ordering::Relaxed)
-            && !self.vm().transpiler.get().options.cli_args().silent
+            && !self.vm().transpiler.cli_args().silent
     }
 
     /// Makes the `RequestContext` and the `Request` of a request that JavaScript answers. `None`: it was answered here.
@@ -2140,11 +2133,10 @@ impl<const SSL: bool> NewServer<SSL> {
             .deprecated_report_extra_memory(core::mem::size_of::<ServerRequestContext<SSL, MUX>>());
 
         let global = self.global_this();
-        let is_transfer_encoding = request_body_length.is_some() && req.has_transfer_encoding();
         // HTTP/2 and HTTP/3 frame the body by END_STREAM or QUIC FIN, not Content-Length.
         let has_body = request_body_length.is_some_and(|len| {
             len > 0
-                || is_transfer_encoding
+                || req.has_transfer_encoding()
                 || (MUX && req.content_length().is_none() && !resp.request_body_ended())
         });
         let body_hive = crate::webcore::body::hive_alloc(if has_body {
@@ -2182,7 +2174,6 @@ impl<const SSL: bool> NewServer<SSL> {
 
         if let Some(req_len) = request_body_length {
             ctx.request_body_content_len.set(req_len);
-            ctx.flags.set_is_transfer_encoding(is_transfer_encoding);
             if has_body {
                 ctx.flags.set_is_waiting_for_request_body(true);
                 // uSockets does not buffer, so the handler is registered before JavaScript runs.

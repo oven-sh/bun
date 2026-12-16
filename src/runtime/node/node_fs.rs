@@ -3,7 +3,7 @@
 // The top-level functions assume the arguments are already validated
 
 use bun_core::strings;
-use core::ffi::{c_char, c_int, c_uint};
+use core::ffi::{c_int, c_uint};
 #[cfg(not(windows))]
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -487,7 +487,7 @@ pub(crate) fn open_embedded_shell_operand(
     flags: i32,
     error: sys::Error,
 ) -> Maybe<FD> {
-    if error.get_errno() != E::ENOENT || flags & (sys::O::WRONLY | sys::O::RDWR) != 0 {
+    if !is_missing_error(&error) || flags & (sys::O::WRONLY | sys::O::RDWR) != 0 {
         return Err(error);
     }
     open_embedded_path(flags, &resolve_shell_operand(cwd, operand)).unwrap_or(Err(error))
@@ -531,7 +531,11 @@ pub(crate) fn is_held_by_executable(path: &[u8]) -> bool {
 /// What the executable holds lies on the file system that holds the executable.
 fn path_for_statfs<'a>(args: &'a args::StatFS<'_>, buf: &'a mut Path) -> &'a ZStr {
     let path = &args.path;
-    match bun_core::self_exe_path() {
+    let holder = match bun_resolver::compiled_program::FILE_IN_PLACE_OF_EXECUTABLE.get() {
+        Some(file) => Ok(file.path.as_zstr()),
+        None => bun_core::self_exe_path(),
+    };
+    match holder {
         Ok(executable)
             if is_in_executable(path.slice()) || is_source_path_in_executable(path.slice()) =>
         {
@@ -557,6 +561,42 @@ fn lies_below_embedded_file(path: &[u8]) -> bool {
     (bun_paths::ancestors(path).skip(1)).any(|parent| graph.contains_file(parent))
 }
 
+/// Whether the disk has failed because it does not have the path. It can also have a file at the path of the folder that the executable was built in.
+fn is_missing_error(err: &sys::Error) -> bool {
+    matches!(err.get_errno(), E::ENOENT | E::ENOTDIR)
+}
+
+/// Whether the disk has a file at the path of a folder around `path` that the executable was built in or holds.
+fn is_below_replaced_folder(path: &[u8]) -> bool {
+    let Some(graph) = graph_after_disk(path) else {
+        return false;
+    };
+    let mut around = bun_paths::ancestors(bun_paths::without_trailing_sep(path)).skip(1);
+    let Some(on_disk) = around.find(|it| !it.is_empty() && sys::exists(it)) else {
+        return false;
+    };
+    let folder = bun_core::ZBox::from_vec(on_disk.to_vec());
+    if matches!(sys::directory_exists_at(FD::cwd(), &folder), Ok(true)) {
+        return false;
+    }
+    let program = graph.compiled_program.as_ref();
+    let root = program.and_then(|program| program.root_on_build_machine());
+    let below = root.and_then(|root| root.strip_prefix(on_disk));
+    below.is_some_and(|below| below.is_empty() || below[0] == b'/') || graph.find_dir(on_disk)
+}
+
+/// Below a file that the disk has at the path of a folder of the executable, what neither has is not there: ENOENT.
+pub(crate) fn report_as_missing(err: &mut sys::Error, path: &[u8]) {
+    if cfg!(not(windows))
+        && err.get_errno() == E::ENOTDIR
+        && embedded_file_of_compiled_program(path).is_none()
+        && !(err.syscall == sys::Tag::scandir && is_file_of_compiled_program(path))
+        && is_below_replaced_folder(path)
+    {
+        err.errno = E::ENOENT as _;
+    }
+}
+
 /// An error names each path as the caller wrote it, and nothing lies below a file: ENOTDIR, which Windows reports as ENOENT.
 pub(crate) fn error_for_caller(
     paths: [Option<&PathLike<'_>>; 2],
@@ -570,6 +610,9 @@ pub(crate) fn error_for_caller(
         && (lies_below_embedded_file(&err.path) || lies_below_embedded_file(&err.dest))
     {
         err.errno = E::ENOTDIR as _;
+    } else if err.get_errno() == E::ENOTDIR && err.syscall != sys::Tag::mkdir {
+        let path = err.path.clone();
+        report_as_missing(&mut err, &path);
     }
     for path in paths.into_iter().flatten() {
         let PathLike::Joined(path) = path else {
@@ -620,8 +663,9 @@ fn graph_may_answer_for(path: &[u8]) -> bool {
 
 /// The disk has failed `stat` or `lstat` with `err`; `path` is what the system call was given.
 #[allow(clippy::needless_pass_by_value)] // handed on as the answer
-fn stat_failure(err: sys::Error, path: &[u8], args: &args::Stat) -> Maybe<StatOrNotFound> {
+fn stat_failure(mut err: sys::Error, path: &[u8], args: &args::Stat) -> Maybe<StatOrNotFound> {
     let written = args.path.slice();
+    report_as_missing(&mut err, path);
     if graph_may_answer_for(path) || (written != path && graph_may_answer_for(written)) {
         if let Some(result) = graph_after_disk(path).and_then(|graph| graph.stat(path)) {
             return Ok(stats_of(&result, args.stats_kind));
@@ -698,6 +742,11 @@ fn read_file_in_graph(
 
 fn embedded_file_of_compiled_program(path: &[u8]) -> Option<&'static bun_standalone_graph::File> {
     compiled_program_graph()?.find_data(path)
+}
+
+fn is_file_of_compiled_program(path: &[u8]) -> bool {
+    compiled_program_graph()
+        .is_some_and(|graph| graph.find_data(path).is_some() || graph.is_source_file(path))
 }
 
 fn is_embedded_in_compiled_program(path: &[u8]) -> bool {
@@ -1411,7 +1460,6 @@ mod _async_tasks {
     }
 
     /// How an async fs operation reports its result: a promise, or the `node:fs` callback, called from the completion.
-    #[derive(bun_jsc::JsAffine)]
     pub(crate) enum FsCompletion {
         Promise(JSPromiseStrong),
         Callback(bun_jsc::Strong),
@@ -1524,7 +1572,6 @@ mod _async_tasks {
     }
 
     /// The JS-thread half of an async fs operation.
-    #[derive(bun_jsc::JsAffine)]
     pub(crate) struct AsyncFSJs {
         pub(crate) completion: FsCompletion,
         pub(crate) tracker: AsyncTaskTracker,
@@ -2304,13 +2351,10 @@ mod _async_tasks {
         pub task: WorkPoolTask,
     }
 
-    bun_threading::owned_task!(ReaddirSubtask, task);
+    bun_threading::intrusive_work_task!(ReaddirSubtask, task);
 
-    impl ReaddirSubtask {
-        // `owned_task!` requires `fn run_owned(self: Box<Self>)`; clippy::boxed_local
-        // is a false positive on this macro contract.
-        #[allow(clippy::boxed_local)]
-        fn run_owned(self: Box<Self>) {
+    impl OwnedTask for ReaddirSubtask {
+        fn run(self: Box<Self>) {
             let scan = self.readdir_task;
             scan.perform_work(Some(&self.basename));
             // No `&self` here: another thread can free `scan` after this. `AcqRel` publishes every subtask's results to the last.
@@ -4514,10 +4558,7 @@ impl NodeFS {
                 {
                     return result;
                 }
-                if err.get_errno() == E::ENOENT
-                    && (mode & sys::posix::W_OK) == 0
-                    && is_source_path(p)
-                {
+                if is_missing_error(&err) && (mode & sys::posix::W_OK) == 0 && is_source_path(p) {
                     return Ok(Null);
                 }
                 Err(err.with_path(p))
@@ -4732,7 +4773,7 @@ impl NodeFS {
         let copied = match self.copy_file_inner(args) {
             Ok(_) => Ok(()),
             Err(err)
-                if err.get_errno() == E::ENOENT
+                if is_missing_error(&err)
                     && embedded_file_of_compiled_program(args.src.slice()).is_some() =>
             {
                 Self::copy_embedded_file(&args.src, &args.dest, args.mode.shouldnt_overwrite())
@@ -5548,7 +5589,7 @@ impl NodeFS {
             named.slice_z(&mut self.sync_error_buf)
         };
         match sys::open(path, args.flags.as_int(), args.mode) {
-            Err(err) if err.get_errno() == E::ENOENT && compiled_program_graph().is_some() => {
+            Err(err) if is_missing_error(&err) && compiled_program_graph().is_some() => {
                 open_embedded_path(args.flags.as_int(), path.as_bytes())
                     .unwrap_or_else(|| Err(err.with_path(args.path.slice())))
             }
@@ -5797,7 +5838,10 @@ impl NodeFS {
         match maybe {
             Err(err) => Err(sys::Error {
                 syscall: sys::Tag::scandir,
-                errno: err.errno,
+                errno: match err.get_errno() {
+                    E::ENOENT if is_file_of_compiled_program(args.path.slice()) => E::ENOTDIR as _,
+                    _ => err.errno,
+                },
                 path: args.path.slice().into(),
                 ..Default::default()
             }),
@@ -6792,7 +6836,7 @@ impl NodeFS {
             };
 
             let is_only_in_the_executable = |err: &sys::Error| {
-                err.get_errno() == E::ENOENT
+                is_missing_error(err)
                     && (is_source_path(path.as_bytes())
                         || is_embedded_in_compiled_program(path.as_bytes()))
             };
@@ -7199,8 +7243,7 @@ impl NodeFS {
 
     /// The disk has failed with `err`. Copies the file that the program finds in the executable at `args.src`.
     fn copy_embedded_source(err: sys::Error, args: &args::Cp) -> Maybe<ret::Cp> {
-        if err.get_errno() != E::ENOENT
-            || embedded_file_of_compiled_program(args.src.slice()).is_none()
+        if !is_missing_error(&err) || embedded_file_of_compiled_program(args.src.slice()).is_none()
         {
             return Err(err);
         }
@@ -8315,17 +8358,13 @@ fn map_rm_errno_narrow(e: E) -> E {
     }
 }
 
-/// # Safety
-/// `path` must point to a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Bun__mkdirp(
+pub(crate) extern "C" fn Bun__mkdirp(
     global_this: &JSGlobalObject,
-    path: *const c_char,
+    path: bun_core::CStrRef<'_>,
 ) -> bool {
-    // SAFETY: caller passes a NUL-terminated C string
-    let path_bytes = unsafe { bun_core::ffi::cstr(path) }.to_bytes();
     let args = args::Mkdir {
-        path: PathLike::borrowed(path_bytes),
+        path: PathLike::borrowed(path.to_cstr().to_bytes()),
         recursive: true,
         ..Default::default()
     };

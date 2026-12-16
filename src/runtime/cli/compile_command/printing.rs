@@ -3,19 +3,21 @@ use core::time::Duration;
 use bstr::BStr;
 use bun_aot::report;
 use bun_aot::report::build_rows::{
-    BuildRows, ExecutableSize, format_executable_size, write_build_rows,
+    BuildRows, ExecutableSize, format_executable_size, write_build_rows, write_note_row,
 };
 use bun_aot::report::message::LineFormat;
 use bun_core::{Global, Output, strings};
+use bun_options_types::aot_options::CompiledOutput;
 use bun_options_types::compile_target::CompileTarget;
 use bun_standalone_graph::StandaloneModuleGraph::ExecutableDetails;
 
 use super::{CompileFailure, CompileOutcome, RequestOrigin};
+use crate::cli::run_compiled::command_that_runs_program_file;
 
 pub(crate) fn print_log(log: &bun_ast::Log) {
     let mut text = String::new();
     let _ = log.print(&mut text);
-    let _ = Output::error_writer().write_all(text.as_bytes());
+    Output::error_writer().write_all(text.as_bytes());
 }
 
 /// A report names a file of the program as the lines around it do: from the working directory.
@@ -38,7 +40,7 @@ pub(crate) fn print_report_messages(mut messages: Vec<report::ReportMessage>) {
     }
     let mut text = Vec::new();
     report::write_messages(&messages, Output::enable_ansi_colors_stderr(), &mut text);
-    let _ = Output::error_writer().write_all(&text);
+    Output::error_writer().write_all(&text);
 }
 
 pub(crate) fn print_error_and_notes(message: &[u8]) {
@@ -100,6 +102,7 @@ pub(super) fn print_outcome(
     log: &bun_ast::Log,
     outcome: CompileOutcome,
     outfile: &[u8],
+    output: CompiledOutput,
     finished: i128,
 ) -> ! {
     print_log(log);
@@ -128,7 +131,12 @@ pub(super) fn print_outcome(
         Output::enable_ansi_colors_stdout(),
         &mut rows,
     );
-    let _ = Output::writer().write_all(&rows);
+    if output == CompiledOutput::ProgramFile && executable.is_some() {
+        let command = command_that_runs_program_file(outfile);
+        let has_colors = Output::enable_ansi_colors_stdout();
+        write_note_row("run with", &[command], has_colors, &mut rows);
+    }
+    Output::writer().write_all(&rows);
     Output::flush();
 
     let mut json_reports = Vec::new();
@@ -137,7 +145,7 @@ pub(super) fn print_outcome(
         LineFormat::Json,
         &mut json_reports,
     );
-    let _ = Output::writer().write_all(&json_reports);
+    Output::writer().write_all(&json_reports);
     Output::flush();
 
     let mut lines = Vec::new();
@@ -149,7 +157,7 @@ pub(super) fn print_outcome(
         lines.push(b'\n');
     }
     lines.extend_from_slice(&outcome.summary);
-    let _ = Output::error_writer().write_all(&lines);
+    Output::error_writer().write_all(&lines);
     Output::flush();
     Global::exit(0);
 }

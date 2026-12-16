@@ -434,10 +434,9 @@ impl JSValkeyClient {
         let protocol_utf8 = protocol_str.to_utf8();
         // Remove the trailing ':' from protocol (e.g., "redis:" -> "redis")
         let p = protocol_utf8.slice();
-        let protocol_slice = if !p.is_empty() && p[p.len() - 1] == b':' {
-            &p[..p.len() - 1]
-        } else {
-            p
+        let protocol_slice = match p {
+            [rest @ .., b':'] => rest,
+            _ => p,
         };
 
         let uri: valkey::Protocol = if !protocol_slice.is_empty() {
@@ -1273,13 +1272,13 @@ impl<const SSL: bool> SocketHandler<SSL> {
             ssl_error.error_no,
             bstr::BStr::new(
                 ssl_error
-                    .reason()
-                    .map_or(b"no reason" as &[u8], |c| c.to_bytes())
+                    .reason
+                    .map_or(b"no reason" as &[u8], |reason| reason.to_cstr().to_bytes())
             ),
             bstr::BStr::new(
                 ssl_error
-                    .code()
-                    .map_or(b"no code" as &[u8], |c| c.to_bytes())
+                    .code
+                    .map_or(b"no code" as &[u8], |code| code.to_cstr().to_bytes())
             ),
         );
         let this = &hold.client;

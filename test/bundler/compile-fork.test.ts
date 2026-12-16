@@ -3,7 +3,7 @@ import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir, testsAtOnce } from
 import { rm } from "node:fs/promises";
 import { availableParallelism } from "os";
 import { join } from "path";
-import { isHardened } from "../aot/hardened";
+import { isHardened, locksEnvironment } from "../aot/hardened";
 import { unsupported } from "../aot/harness/compiler";
 import { canTrim } from "./compile-trim-features";
 
@@ -365,7 +365,10 @@ test.concurrent.each([
 import { once } from "node:events";
 for (const [script, cwd] of [
   ["scripts/build", "js"],
+  ["scripts/build.js", "js"],
+  ["scripts/build/", "js"],
   ["./build", "js/scripts"],
+  ["build", "js/scripts"],
   ["scripts/build", "ts"],
   ["scripts/build.js", "ts"],
   ["scripts/build", "other"],
@@ -391,8 +394,8 @@ for (const [script, cwd] of [
     const cmd = isProgramFile ? [bunExe(), "--aot-program-file", executable] : [executable];
     await using proc = Bun.spawn({ cmd, cwd: String(dir), env: bunEnv, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    const started =
-      flags.length > 0 && !isProgramFile ? Array(5).fill("embedded") : ["js", "js", "ts", "ts", "embedded"];
+    const canRunScript = isProgramFile || (flags.length === 0 && !locksEnvironment);
+    const started = canRunScript ? ["js", "js", "js", "js", "js", "ts", "ts", "embedded"] : Array(8).fill("embedded");
     expect({ stdout, stderr, exitCode }).toEqual({
       stdout: started.map(name => `${name}\nexit 0\n`).join(""),
       stderr: "",

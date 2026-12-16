@@ -457,24 +457,24 @@ describe("bytecode cache portability", () => {
           "sha256": "2a5d62fb4ca9d107e3a5bb2abe6a73f3c859a6f1a91c6c3d77653cb8c2053361",
         },
         "bun build --bytecode --minify all.js": {
-          "js": "164012a29efadaed8150a75b8b746739441372531f09b328017959d266afac7e",
+          "js": "6ca7cc8219ea9be530f205aefd0e350f0ce474be375a80772fb34835886bf3e6",
           "jsc": {
-            "bytes": 1725392,
-            "sha256": "0f20ad6047ecdff16998305053dea5ee55a5fbbb72ac10bdb294521560c4ddf6",
+            "bytes": 1725440,
+            "sha256": "4ed2d6ae65e9503a544254c367ea98b4bff9f97e38d8ec7d136075f241a4f979",
           },
         },
         "bun build --bytecode --minify features.js": {
           "js": "54215b4dab8fa07ac92e10166af03ed082cd3f74c1e53325973b30455af1b8da",
           "jsc": {
             "bytes": 41320,
-            "sha256": "943a2c5822291286a4a9a0fb5bdb695501f1f8f95e9d67c36f79820fba9fd76f",
+            "sha256": "2e460926344b39efa01ace83e28e042af0215bfa9f6c5df919326d32801ccee8",
           },
         },
         "bun build --bytecode --minify records.js": {
           "js": "6a54da95a1cfb9cad179d3e19c9ed5f41844e5f08d6332f949d8e79640d5fa07",
           "jsc": {
-            "bytes": 78144,
-            "sha256": "3eaa70f7d2971547cc60947e724f7409965e3c8576bfe4e85b28be90395c3e8d",
+            "bytes": 78120,
+            "sha256": "07991de3c499f216178ce9f8047ab5c403fb5f8f6fd346a0822922ef6d47dfcb",
           },
         },
         "bun build --bytecode acorn/dist/acorn.mjs": {
@@ -485,7 +485,7 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode all.js": {
-          "js": "8e7863f279b9263b6e23839af9e64be08834744fc04679a09bd3794c5e705cb7",
+          "js": "44875199bd551ecb529d43b708b2cb60c18a950516b9a19373c62990b6ae9924",
           "jsc": {
             "bytes": 1871160,
             "sha256": "1cb4455b187bf5d6f3455d0adce1502f14206a2d455c8800b196eda2d8e65145",
@@ -506,7 +506,7 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode happy-dom/lib/index.js": {
-          "js": "66c1ab903e313eb570359000ce0f25e9b55f5dc1a82d7ecb86d1cc9e50b1a11f",
+          "js": "d3f83d98ba111988d9f2b4137cfd46341ef2e13569dccfca26cea5b6562816bf",
           "jsc": {
             "bytes": 2208696,
             "sha256": "b45b52424e0e72d0be753ccbc3f288be7c74a1a1392b258173d6ff83ebf334d4",
@@ -520,7 +520,7 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode libraries.js": {
-          "js": "f3ea19d1a2a338ee3e35e59da1d724f1b53e17c27be88cf86f36fd9714aae29c",
+          "js": "d6e238e42013bbc4acec59fa2a6089aa1d4e22c835657cdaf9c79f2dc7ceee4d",
           "jsc": {
             "bytes": 21340416,
             "sha256": "851bda6f5fa61ca71965d81c76b753d5540da41d267db1fbe39abf02b5fe5567",
@@ -534,10 +534,10 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode react-dom/cjs/react-dom.development.js": {
-          "js": "73cfa05c912b36c9b20b04ca23fa12fccd4c52639dbd91d91e30d76ee7ec0d93",
+          "js": "17b4df4e96cb4ebb2f393bedd0561c79b2cb50b4c855a7d26dd5d6346c894718",
           "jsc": {
-            "bytes": 827832,
-            "sha256": "d2ad14dcec22aeacdce43720afc783a77f1f7738a164f98c999e1e51116b438c",
+            "bytes": 827080,
+            "sha256": "07412f0ec1b87b58148252751e8a93e3c719d9a112ad3b3dce171346d9a28748",
           },
         },
         "bun build --bytecode records.js": {
@@ -562,7 +562,7 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode undici/index.js": {
-          "js": "bdc0fef90837a2d585d5d5ee59e0d4d83c251e5729a8734cce20e684b20ce46a",
+          "js": "88f7d141b479025e4d4293690d2fc35ecba980ddd82140851c3bfffef5a6f159",
           "jsc": {
             "bytes": 855696,
             "sha256": "17e31c995587b5b2c352e41873b612257c6be9550ad9049316671b2507ccd210",

@@ -678,6 +678,18 @@ describe.concurrent("output files", () => {
     });
   });
 
+  test('a "#" in the name of the project is not the suffix of a URL', async () => {
+    using dir = tempDir("output-files", {
+      "site/index.js": "invalid syntax",
+      "site#2/index.html": `<script src="/a.js?v=1"></script>`,
+      "site#2/a.js": "f()",
+    });
+    expect(await build(join(String(dir), "site#2"), "index.html --outdir=out")).toMatchObject({
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test("a copied entry point without an extension keeps its name", async () => {
     using dir = tempDir("output-files", { LICENSE: "MIT" });
     expect(await build(String(dir), "./LICENSE --loader=:copy --outdir=out")).toEqual({

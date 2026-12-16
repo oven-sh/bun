@@ -1609,6 +1609,30 @@ export async function generateOrderFile(options: GenerateOptions): Promise<Gener
   });
 }
 
+/**
+ * Says on the Buildkite build that the order file was written without the
+ * `skipped` groups: the step that writes it is green either way, and nobody
+ * reads its log. An annotation that cannot be posted is a warning in that log,
+ * and nothing else: the file is written.
+ */
+export function annotateSkipped(skipped: string[], run: typeof runCommand = runCommand): void {
+  const text =
+    `The symbol order file for ${process.platform} ${process.arch} was written without the ` +
+    `${skipped.join(" and the ")} workloads, which failed: what only they enter is not sorted to the front ` +
+    `of .text in the builds that inherit it. The trace-order step's log has the reason.`;
+  const context = `orderfile-${process.platform}-${process.arch}`;
+  let failure: string;
+  try {
+    // A command that ran and failed (no token, the agent's API down) does not throw: it says so in its status.
+    const r = run(["buildkite-agent", "annotate", "--style", "warning", "--context", context], { input: text });
+    if (r.status === 0) return;
+    failure = `buildkite-agent annotate exited ${r.status ?? r.signal}\n${r.stderr}`.trim();
+  } catch (error) {
+    failure = (error as Error).message;
+  }
+  console.warn(`warning: could not annotate the build: ${failure}\n${text}`);
+}
+
 /** The value of `--name=value` in `argv`, if it is there. */
 export function flagValue(argv: string[], name: string): string | undefined {
   return argv.find(flag => flag.startsWith(`--${name}=`))?.slice(name.length + 3);
@@ -1634,28 +1658,7 @@ if (import.meta.main) {
     };
     const { count, outPath, skipped } = await generateOrderFile(options);
     console.log(`wrote ${outPath} (${count} functions)`);
-    if (skipped.length && process.env.BUILDKITE === "true") {
-      // The step that runs this is green either way, and nobody reads its log: say it on the build.
-      const text =
-        `The symbol order file for ${process.platform} ${process.arch} was written without the ` +
-        `${skipped.join(" and the ")} workloads, which failed: what only they enter is not sorted to the front ` +
-        `of .text in the builds that inherit it. The trace-order step's log has the reason.`;
-      try {
-        runCommand(
-          [
-            "buildkite-agent",
-            "annotate",
-            "--style",
-            "warning",
-            "--context",
-            `orderfile-${process.platform}-${process.arch}`,
-          ],
-          { input: text },
-        );
-      } catch {
-        // No agent to tell: the warning is in the log.
-      }
-    }
+    if (skipped.length && process.env.BUILDKITE === "true") annotateSkipped(skipped);
   } catch (error) {
     console.error(`error: ${(error as Error).message}`);
     process.exit(1);

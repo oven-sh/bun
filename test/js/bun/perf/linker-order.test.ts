@@ -21,6 +21,7 @@ import {
 } from "../../../../scripts/build/flags.ts";
 import { slash } from "../../../../scripts/build/shell.ts";
 import {
+  annotateSkipped,
   armedShortfall,
   demangleRust,
   generateOrderFile,
@@ -2088,6 +2089,46 @@ describe("an optional workload group", () => {
       expect(failed).toBeUndefined();
       expect(warn.mock.calls).toEqual([
         [expect.stringMatching(/without the aot workloads.*\n.*bun build --compile --aot \(hello\) failed/)],
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("is said on the build when it was skipped, and in the log when the build cannot be told", () => {
+    type Run = NonNullable<Parameters<typeof annotateSkipped>[1]>;
+    const ran = (status: number, stderr = "") =>
+      ({ status, signal: null, stderr: Buffer.from(stderr) }) as ReturnType<Run>;
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const posted: { cmd: string[]; input?: string }[] = [];
+      annotateSkipped(["aot", "aot app"], (cmd, options) => {
+        posted.push({ cmd, input: options?.input });
+        return ran(0);
+      });
+      expect(posted).toEqual([
+        {
+          cmd: ["buildkite-agent", "annotate", "--style", "warning", "--context", expect.stringMatching(/^orderfile-/)],
+          input: expect.stringContaining("written without the aot and the aot app workloads"),
+        },
+      ]);
+      expect(warn).not.toHaveBeenCalled();
+
+      // The agent ran and refused: no token, or its API is down.
+      annotateSkipped(["aot"], () => ran(1, "fatal: Failed to annotate build: POST 401 Unauthorized\n"));
+      // It is not there at all.
+      annotateSkipped(["aot"], () => {
+        throw new Error("buildkite-agent: spawnSync buildkite-agent ENOENT");
+      });
+      expect(warn.mock.calls.map(([message]) => String(message).split("\n").slice(0, 2))).toEqual([
+        [
+          "warning: could not annotate the build: buildkite-agent annotate exited 1",
+          "fatal: Failed to annotate build: POST 401 Unauthorized",
+        ],
+        [
+          "warning: could not annotate the build: buildkite-agent: spawnSync buildkite-agent ENOENT",
+          expect.stringContaining("written without the aot workloads"),
+        ],
       ]);
     } finally {
       warn.mockRestore();

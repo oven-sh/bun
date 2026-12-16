@@ -3,7 +3,10 @@ title: Threads
 description: Run a function on another core, with the same globals, modules and objects
 ---
 
-<Warning>Threads are experimental.</Warning>
+<Warning>
+  Threads are experimental. We're still finding [bugs](#limits) that can crash a program with threads or give it a wrong
+  result with no error. They've had the most testing on Linux x64.
+</Warning>
 
 `new Thread(fn)` calls `fn` on another core. Unlike a [`Worker`](/runtime/workers), a thread shares everything with the code that started it: the variables that `fn` closes over, `globalThis`, your imports and every object. Nothing is copied, and there is no global lock.
 
@@ -116,7 +119,7 @@ fill(passed);
 
 Local arrays can still be slower. `push()` and `pop()` on one took 1.4 to 1.5 times as long in a program with an external package, and in a program that imported a CommonJS package and started its thread from a listener.
 
-For types, add this line to one file of your project:
+For types, install `@types/bun` and add this line to one file of your project:
 
 ```ts
 /// <reference types="bun-types/threads" />
@@ -188,6 +191,8 @@ for (const thread of threads) await thread.asyncJoin();
 
 If `fn` is async, `join()` returns its promise and doesn't throw. If that promise has rejected and you don't `await` or handle it, it's an unhandled rejection of the thread that called `join()`. Without a listener, it ends the process or the `Worker` when that thread returns to its event loop.
 
+If nobody joins the thread, a handler that you add to that promise after it has rejected can be too late, even in the next microtask, and the process exits with code 1. Catch the error inside `fn`.
+
 ### Exiting
 
 A thread ends the process when it calls `process.exit()`, or when one of its callbacks throws and nothing handles the error. Inside a `Worker` it ends only that `Worker`, and under `--hot`, `--watch` and `bun test` the process outlives the error. The exiting thread runs every `"exit"` listener.
@@ -220,7 +225,7 @@ function work() {
   for (;;) {
     const i = Atomics.add(next, "i", 1);
     if (i >= items.length) return;
-    results[i] = transform(items[i]);
+    results[i] = transform(items[i]!);
   }
 }
 
@@ -261,7 +266,7 @@ lock.hold(() => {
 });
 ```
 
-`hold()` blocks until the lock is free, and releases it when the function returns or throws. Taking a lock that you already hold throws.
+`hold()` blocks until the lock is free, and releases it when the function returns or throws. Taking a lock that you already hold throws. An async function returns at its first `await`, so the rest of it runs without the lock. Use `asyncHold()` for one.
 
 `asyncHold(fn)` waits without blocking. If `fn` returns a promise, the lock is held until it settles. Without `fn`, it resolves to a function that releases the lock. While it has the lock, `hold()` on the same thread throws.
 
@@ -270,7 +275,7 @@ lock.hold(() => {
 ```ts
 const lock = new Lock();
 const notEmpty = new Condition();
-const queue = [];
+const queue: string[] = [];
 
 const consumer = new Thread(() =>
   lock.hold(() => {
@@ -388,6 +393,8 @@ const scratch = new ThreadLocal<Uint8Array>();
 const buffer = (scratch.value ??= new Uint8Array(1024));
 ```
 
+Don't keep a request's data in a `ThreadLocal`. After an `await`, your code can [continue on another thread](#promises) and read that thread's value. Use `AsyncLocalStorage`.
+
 After `Thread.restrict(object)`, any other thread that uses the object gets a `ConcurrentAccessError`. That covers what a `Proxy` would see: properties, the prototype, and so calls of its methods. It doesn't cover the objects that it refers to, or code that reaches its private fields or internal state directly, such as `Map.prototype.get.call(map)`. Nor does it cover the few native functions that add a property directly, such as `StringDecoder.call(object)`. The restriction is permanent, and makes the object slower to use. Restrict a prototype before anything inherits from it, or every array in the program can get slower. Callbacks that Bun runs for a thread after it has ended, such as a stream's `pull()`, count as that thread.
 
 Restrict an object before you share it. A read that another thread has already started can still finish without an error, and can return a value that you stored after `Thread.restrict()` returned.
@@ -439,7 +446,11 @@ When a thread rejects a promise that another thread created, the report of an un
 
 This pool hands each result back with `Atomics.waitAsync()`, so the caller continues on its own thread. Its workers block between jobs, so the jobs must be synchronous, and their [timers](#unrefd-timers) don't fire while the pool is open. Don't settle the caller's promise inside a job: its handlers don't run while the worker blocks, so a rejection can go unreported.
 
+`AsyncLocalStorage.bind()` gives each job its caller's store. Without it, if one request creates the pool, the jobs of every later request see that request's store.
+
 ```ts pool.ts icon="/icons/typescript.svg"
+import { AsyncLocalStorage } from "node:async_hooks";
+
 class Pool {
   #lock = new Lock();
   #changed = new Condition();
@@ -475,7 +486,7 @@ class Pool {
     };
     this.#lock.hold(() => {
       if (this.#closed) throw new Error("The pool is closed");
-      this.#jobs.push(job);
+      this.#jobs.push(AsyncLocalStorage.bind(job));
       this.#changed.notify();
     });
     await Atomics.waitAsync(result, "done", false).value;
@@ -502,6 +513,10 @@ pool.close();
 Any thread can `import()` and `require()`. A module is evaluated once, and other threads wait for it, unless it's [inside a bundle](#modules-inside-a-bundle). A thread that the module started, or that the module is blocked on, doesn't wait: it sees the exports so far, as a circular import does.
 
 Only the main thread can create a `Bun.ModuleGraph` or resolve a package through [auto-install](/runtime/auto-install). On a thread, a package that isn't in `node_modules` isn't found, even if the main thread has already imported it. Run `bun install` first.
+
+`bun compile` doesn't follow a `require` that you pass to a thread as an argument, so the file is missing when the program runs. Call `require()` by its name inside the thread's function.
+
+A thread that imports a module whose top-level `await` never settles doesn't end. `bun test` can then hang instead of reporting that the file never finished loading.
 
 Set a module's exports before it starts a thread that imports it back.
 
@@ -534,6 +549,7 @@ In a compiled program, `import()` changes on every thread once the first `Thread
 Loading has these other limits. To avoid them, load the modules before you start the threads.
 
 - In a compiled program, if a CommonJS file joins a thread that imports it back, a pending import of the file can succeed before the file ends, and so miss an error that it throws later.
+- Threads that enter an import cycle with a top-level `await` at the same time can hang without an error.
 - If an unfinished `require()` cycle starts a thread that imports one of its members, other threads can import that member without waiting for the rest.
 - In a compiled program, deleting a package from `require.cache` while an import of it is pending can reject that import with `is not loaded`.
 - If a thread deletes a CommonJS file from `require.cache` while the main thread is importing it, and a `require()` of an ES module imports it too, both can get a module without exports. A named import then throws a `SyntaxError`. The module stays empty until you delete it again.
@@ -602,6 +618,7 @@ A CommonJS file that calls `require()` on an ES module that imports it forms a c
 - If the main thread loads any part of the cycle, later importers of a CommonJS file in it can silently get only the exports that it had when the cycle came back to it, and an error that it throws after that can be lost. This also happens without threads, and on any thread in the test runs described below.
 - If several threads load the cycle at once, one can silently get a member before the rest has finished, or miss its error. A load can also throw `require() async module` or a `ReferenceError`.
 - If a thread imports a CommonJS file in the cycle while the main thread is loading it, two `import()` calls for that file can give different namespace objects. To avoid this, remove the cycle, or let the main thread finish loading it before you start the threads.
+- If an import of a package fails inside such a cycle, a second import can succeed without the error.
 - A compiled CommonJS file has one set of exports for all of its importers. One that imported it inside the cycle can see them change when the file ends. If the file throws, loading such an importer later can fail with that error, or run the file again.
 
 Under `bun test --aot`, threads share the loading of these cycles if any file of the run, including a dependency:
@@ -686,7 +703,7 @@ for (let i = 0; i < 4; i++) {
 }
 ```
 
-`Bun.serve()` servers take turns at new TCP connections, so even a few long-lived ones are spread over all the threads.
+`Bun.serve()` servers take turns at new TCP connections, so even a few long-lived ones are spread over all the threads. A connection that goes to a busy or blocked thread waits for it, even if another thread is idle.
 
 When you run from source, only the thread that first imported an HTML file can pass it to `Bun.serve()`. Any other gets a `ConcurrentAccessError`. In a compiled program every thread can serve it.
 
@@ -709,7 +726,7 @@ await new Thread(async () => {
   using keepAlive = setInterval(() => {}, 60_000);
   const { body } = await fetch(url);
   // The main thread settles the promise that save() returns.
-  await body.pipeTo(new WritableStream({ write: chunk => save(chunk) }));
+  await body!.pipeTo(new WritableStream({ write: chunk => save(chunk) }));
 }).asyncJoin();
 ```
 
@@ -864,14 +881,17 @@ While the main thread has fake timers, other threads see the fake `Date`. Their 
 
 ## Limits
 
+- **Compiler bugs.** If the compiler wrongly decides that threads don't share an object, the executable can lose writes to it or crash. If a compiled program fails and `bun --useJSThreads` runs it correctly, [report it](https://github.com/oven-sh/bun/issues). `--aot-harden=proof-checks` can also abort a correct program, when nested loops read an array while another thread stores a new type of value in it.
 - **Sandboxes on Linux.** An executable with threads calls `mremap()` when it starts. A seccomp filter that kills the process on that call ends the program. Allow `mremap`, or make it fail with an error and allow `memfd_create`, `ftruncate` and `fstat`. Threads also call `membarrier`, and their synchronous `node:fs` functions can call `openat2`, `statx` and `fstatfs`. Allow those four, or make them fail with an error.
-- **WebAssembly instances.** Use an instance only on the thread that created it. Another thread that calls it can get a `ConcurrentAccessError`, even while it holds a `Lock`. That includes an instance that a package creates when you import it, as `long` does. Share the `WebAssembly.Module`, and instantiate it on each thread.
+- **WebAssembly instances.** Use an instance only on the thread that created it. Another thread that calls it can get a `ConcurrentAccessError`, even while it holds a `Lock`. That includes an instance that a package creates when you import it, as `long` does. Share the `WebAssembly.Module`, and instantiate it on each thread. A call that is waiting in a `WebAssembly.Suspending` import resumes on its own thread, so that thread hangs if it blocks for the result. `await` it instead.
 - **Stalled pipes.** These operations can hold up the threads that share their native thread, garbage collection, and any thread that has to pause the others. The program hangs if the other end of the pipe waits for one of those threads.
   - Printing an uncaught error while a write to `stderr` blocks. Threads on other native threads go on, so their output can land inside the error, and their exit can cut it off.
   - On Linux, opening, reading or closing a pipe on which a `splice()` call is blocked.
 - **FIFOs for a child process.** A child that is still waiting to open a FIFO keeps every descriptor of your process open, including those that another thread closes meanwhile. While threads share a native thread, each child that is given a FIFO takes one more.
 - **Descriptors while a child starts.** On Linux, a child that one thread is starting briefly holds the descriptors that other threads close. Running a file that you have just written can then fail with `ETXTBSY`, and listening on an address that you have just closed can fail too. Retry the call.
 - **Scheduling.** With more than 512 threads at once, or under `ulimit -v` or `ulimit -d`, threads take turns on each native thread. One long native call, such as a regular expression match or `JSON.parse()`, then holds up the others on it. The number is lower when memory, file descriptors or native threads are scarce, and zero once Bun has run out of one of them. Threads that came to share a native thread can keep sharing it after the others have ended. Native threads stay until the process exits. With any number of threads, an operation that pauses every thread waits for such a call. While every core is busy, a thread that wakes up can wait about 2 ms for each busy thread ahead of it on its native thread.
+- **Work that isn't interrupted.** An endless chain of promise callbacks that are all built-in functions keeps its native thread, so the threads that share it never run. Garbage collection and other pauses wait for a run of promises that have no callbacks, for built-in `FinalizationRegistry` callbacks and for a deep recursion to return.
+- **Running out of memory.** A server that writes a lot of shared data can peak at 3 to 4 times its live data. 1,000 threads that each passed 20 MB to a promise callback peaked at 18 GB. On Linux, a process that is close to `vm.max_map_count` can abort during garbage collection. Limit how many threads run at once.
 - **Memory of native threads.** Each native thread keeps the buffers and caches of the APIs that its threads have used, even when it is idle. In a program that uses many APIs on short-lived threads, that can slowly grow to 5 MB or more for each. To keep it low, limit how many threads run at once.
 - **CPU affinity on Linux.** To move one of its native threads to a free core, Bun briefly narrows the affinity of that native thread and then restores it. It doesn't do this under a seccomp filter.
 - **Priority on Linux.** On a thread, `os.setPriority()` without a process ID changes the priority of its native thread. Unrelated threads that run there later get that priority, and so do their child processes. Set the priority on the main thread before you start any thread.
@@ -879,7 +899,7 @@ While the main thread has fake timers, other threads see the fake `Date`. Their 
 - **File descriptors.** Each thread that uses a socket, a pipe or a child process holds up to two more descriptors for its event loop, and one that waits in `Bun.spawnSync()` holds a few. Many at once can fail with `EMFILE`, so limit how many run together or raise `ulimit -n`. A pipe, a writer or a child process that outlives its thread keeps those two open. Each native thread also keeps up to two, and Bun keeps up to a sixteenth of the limit open for later threads.
 - **Unflushed writers.** A `Bun.file().writer()` with buffered data keeps the data and its file descriptor until its thread returns to the event loop. On a thread that only blocks, such as a worker of a pool, call `end()`.
 - **Many writers for one pipe.** On Linux, about 500 threads at once can have a writer open for the same pipe or socket, as with `Bun.stdout.writer()`. More can fail with `EINVAL`. A writer counts until it has ended or been garbage collected, even after its thread has ended. To print from that many threads, use `console.log()` or `process.stdout.write()`.
-- **Test isolation.** At the end of a file, `bun test --isolate` doesn't kill an unref'd child process of a thread that has already ended. Kill it before the thread ends. Work that such a thread left unfinished, like an `HTMLRewriter` transform, can be dropped or can reject during a later file and fail it. Await its result before the file ends. `--isolate=modules` doesn't end a file's threads: they keep running with their timers and callbacks, and an error that one throws fails a later file. Join them before the file ends.
+- **Test isolation.** At the end of a file, `bun test --isolate` doesn't kill an unref'd child process of a thread that has already ended. Kill it before the thread ends. Work that such a thread left unfinished, like an `HTMLRewriter` transform, can be dropped or can reject during a later file and fail it. Await its result before the file ends. `--isolate=modules` doesn't end a file's threads: they keep running with their timers and callbacks, and an error that one throws fails a later file. Join them before the file ends. Each thread that `--isolate` has to end also keeps some memory until the run is over.
 - **A full heap.** In a compiled executable all threads share one limit of 32 GB for objects, which `--aot-huge-heap` removes. Their uncollected garbage counts towards it. A thread that reaches the limit usually gets a `RangeError`. One call that creates many objects, such as `Array.from(map)`, can end the process instead.
 - **Debugging.** The debugger pauses only the main thread.
   - Start with `--inspect`. If you call `inspector.open()` instead and the debugger attaches after the first thread has started, it ignores breakpoints and `debugger` statements in functions that ran before that call.

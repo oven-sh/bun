@@ -326,9 +326,12 @@ impl ReferencePass<'_, '_> {
         }
         let first_appended = appended.partition_point(|entry| entry.0 < at);
         for &(_, symbol) in appended[first_appended..].iter().take_while(|e| e.0 == at) {
-            if is_appended_visible(from) && seen.insert(bound.symbols[symbol.idx()].name) {
+            let name = bound.symbols[symbol.idx()].name;
+            if is_appended_visible(from) && seen.insert(name) {
                 let own = bound.own_binding_of_decorated_class(symbol);
-                self.list_eval_binding(Binding::Symbol(own.unwrap_or(symbol)));
+                let symbol = own.unwrap_or(symbol);
+                let binding = self.lookup.appended_binding(scope.kind, from, name, symbol);
+                self.list_eval_binding(binding);
             }
         }
     }
@@ -354,7 +357,9 @@ impl ReferencePass<'_, '_> {
                 }
                 let first_appended = appended.partition_point(|entry| entry.0 < at);
                 for &(_, symbol) in appended[first_appended..].iter().take_while(|e| e.0 == at) {
-                    self.list_eval_binding(Binding::Symbol(symbol));
+                    let (from, name) = (ScopeKind::Block, bound.symbols[symbol.idx()].name);
+                    let binding = self.lookup.appended_binding(scope.kind, from, name, symbol);
+                    self.list_eval_binding(binding);
                 }
                 self.has_direct_eval.push(constructor);
             }

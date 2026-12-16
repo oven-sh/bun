@@ -60,6 +60,100 @@ devTest("resolve() finds a new file", {
     await dev.fetch("/").equals("new");
   },
 });
+devTest("a file that is saved with its importer gets the new pluginData", {
+  framework: minimalFramework,
+  pluginFile: `
+    const path = require('node:path').join(import.meta.dir, 'file.ts');
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          build.onResolve({ filter: /^alias-/ }, args => ({ path, pluginData: args.path }));
+          build.onLoad({ filter: /file\\.ts$/ }, args => ({ contents: args.pluginData, loader: 'text' }));
+        },
+      }
+    ];
+  `,
+  files: {
+    "file.ts": `0`,
+    "routes/index.ts": `
+      import value from 'alias-old';
+      export default () => new Response(value);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("alias-old");
+    {
+      await using _ = await dev.batchChanges();
+      await dev.patch("routes/index.ts", { find: "alias-old", replace: "alias-new" });
+      await dev.write("file.ts", "1");
+    }
+    await dev.write("file.ts", "2");
+    await dev.fetch("/").equals("alias-new");
+  },
+});
+devTest('both loads of a "use client" module get its attributes and pluginData', {
+  framework: minimalFramework,
+  pluginFile: `
+    globalThis.loads = [];
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          build.onResolve({ filter: /^virtual$/ }, () => ({ path: 'a.js', namespace: 'v', pluginData: 'data' }));
+          build.onLoad({ filter: /./, namespace: 'v' }, args => {
+            loads.push([args.side, args.with.size, args.pluginData].join());
+            return { contents: '"use client"; export const a = 1' };
+          });
+        },
+      }
+    ];
+  `,
+  files: {
+    "routes/index.ts": `
+      import 'virtual' with { size: '32' };
+      export default () => Response.json(loads);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals(["server,32,data", "client,32,data"]);
+  },
+});
+devTest("pluginData does not outlast its bundle", {
+  framework: minimalFramework,
+  pluginFile: `
+    globalThis.returned = [];
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          build.onLoad({ filter: /file\\.ts$/ }, async args => {
+            const text = (await Bun.file(args.path).text()).trim();
+            return { contents: 'export { default } from "virtual-' + text + '"', pluginData: text === '0' ? 'first' : undefined };
+          });
+          build.onResolve({ filter: /^virtual-/ }, args => {
+            const pluginData = { text: args.path + ' ' + args.pluginData };
+            returned.push(new WeakRef(pluginData));
+            return { path: args.path, namespace: 'v', pluginData };
+          });
+          build.onLoad({ filter: /./, namespace: 'v' }, args => ({ contents: args.pluginData.text, loader: 'text' }));
+        },
+      }
+    ];
+  `,
+  files: {
+    "file.ts": `0`,
+    "routes/index.ts": `
+      import value from '../file';
+      export default () => (Bun.gc(true), Response.json([value, returned.filter(it => it.deref()).length <= 2]));
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals(["virtual-0 first", true]);
+    for (const text of "1234") await dev.write("file.ts", text);
+    await dev.fetch("/").equals(["virtual-4 undefined", true]);
+  },
+});
 devTest("resolve(), import attributes and messages", {
   framework: minimalFramework,
   pluginFile: `

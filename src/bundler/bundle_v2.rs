@@ -97,6 +97,12 @@ pub struct BundleV2<'a> {
     /// The entry point patterns at the onResolve plugins: the first place held in `graph.entry_points`, and the matches.
     globs_at_plugins: Vec<(u32, Vec<Box<[u8]>>)>,
 
+    /// By source index. A "use client" file is loaded a second time.
+    data_of_on_resolve: bun_hash::FxHashMap<u32, bun_resolver::PluginData>,
+    /// By source index.
+    data_of_on_load: bun_hash::FxHashMap<u32, bun_resolver::PluginData>,
+    pub plugin_data: crate::plugin_data::PluginDataSlots,
+
     /// Allocations not tracked by a threadlocal heap.
     pub(crate) free_list: Vec<Box<[u8]>>,
 
@@ -753,6 +759,7 @@ pub mod bv2_impl {
         pub mod JSBundler {
             use super::super::BundleV2;
             use crate::options::{Loader, Target};
+            use crate::options_impl::TargetExt as _;
             use crate::parse_task::ParseTask;
             use bun_ast::ImportKind;
             use bun_core::String as BunString;
@@ -786,7 +793,7 @@ pub mod bv2_impl {
                     path: &mut BunString,
                     request: Box<Load<'_>>,
                     default_loader: u8,
-                    is_server_side: bool,
+                    graph: u8,
                 );
                 #[allow(improper_ctypes)] // As above.
                 #[link_name = "JSBundlerPlugin__matchOnResolve"]
@@ -797,6 +804,7 @@ pub mod bv2_impl {
                     importer: &mut BunString,
                     request: Box<Resolve<'_>>,
                     kind: u8,
+                    graph: u8,
                 );
                 #[link_name = "JSBundlerPlugin__drainDeferred"]
                 safe fn JSBundlerPlugin__drainDeferred(this: &Plugin, rejected: bool);
@@ -901,14 +909,14 @@ pub mod bv2_impl {
                     };
                     let mut path_string = BunString::clone_utf8(path.text);
                     let default_loader = load.path_loader.unwrap_or(Loader::Js);
-                    let is_server_side = load.owner.target().is_server_side();
+                    let graph = load.owner.target().bake_graph();
                     JSBundlerPlugin__matchOnLoad(
                         self,
                         &mut namespace_string,
                         &mut path_string,
                         load,
                         default_loader as u8,
-                        is_server_side,
+                        graph as u8,
                     );
                 }
 
@@ -924,6 +932,7 @@ pub mod bv2_impl {
                     let mut path_string = BunString::clone_utf8(record.specifier);
                     let mut importer_string = BunString::clone_utf8(record.source_file);
                     let kind = record.kind;
+                    let graph = record.original_target.bake_graph();
                     JSBundlerPlugin__matchOnResolve(
                         self,
                         &mut namespace_string,
@@ -931,6 +940,7 @@ pub mod bv2_impl {
                         &mut importer_string,
                         resolve,
                         kind as u8,
+                        graph as u8,
                     );
                 }
             }
@@ -1039,8 +1049,8 @@ pub mod bv2_impl {
             pub struct MiniImportRecord<'a> {
                 pub(crate) kind: ImportKind,
                 pub source_file: &'a [u8],
-                pub importer_namespace: &'a [u8],
-                pub importer_suffix: &'a [u8],
+                pub(crate) importer_namespace: &'a [u8],
+                pub(crate) plugin_data: Option<bun_resolver::PluginData>,
                 pub(crate) namespace: &'a [u8],
                 pub(crate) specifier: &'a [u8],
                 pub with: With,
@@ -1106,6 +1116,7 @@ pub mod bv2_impl {
                 pub value: ResolveValue,
                 /// The `errors` and `warnings` that the callbacks returned.
                 pub messages: Vec<bun_ast::Msg>,
+                pub returned_data: Option<bun_resolver::PluginData>,
                 pub(crate) owner: ResolveOwner,
                 /// `jsc.AnyEventLoop.Task` — intrusive node for the Mini-loop queue.
                 pub(crate) task: bun_event_loop::AnyTaskWithExtraContext::AnyTaskWithExtraContext,
@@ -1154,6 +1165,7 @@ pub mod bv2_impl {
                     import_record: record,
                     value: ResolveValue::Pending,
                     messages: Vec::new(),
+                    returned_data: None,
                     owner: ResolveOwner::Bundle,
                     task: bun_event_loop::AnyTaskWithExtraContext::AnyTaskWithExtraContext::default(),
                 }
@@ -1244,6 +1256,7 @@ pub mod bv2_impl {
                 pub value: LoadValue,
                 /// As `Resolve::messages`.
                 pub messages: Vec<bun_ast::Msg>,
+                pub returned_data: Option<bun_resolver::PluginData>,
                 pub owner: LoadOwner<'a>,
                 pub reads_attributes: bool,
                 /// Defer may only be called once.
@@ -1265,6 +1278,7 @@ pub mod bv2_impl {
                     path_loader,
                     value: LoadValue::Pending,
                     messages: Vec::new(),
+                    returned_data: None,
                     owner,
                     reads_attributes: false,
                     called_defer: false,
@@ -1678,6 +1692,8 @@ pub mod bv2_impl {
             pub cancelled: &'a AtomicBool,
             pub poster: &'a dyn bun_event_loop::PostToJs,
             pub turn: &'a dyn Turn,
+            /// The builds of a server's routes share its plugins, and can overlap.
+            pub build_id: u32,
         }
         impl CompletionHandle<'_> {
             pub(crate) fn is_cancelled(&self) -> bool {
@@ -2757,6 +2773,9 @@ pub mod bv2_impl {
                 late_resolve_queue: ResolveQueue::default(),
                 records_at_plugins: ArrayHashMap::new(),
                 globs_at_plugins: Vec::new(),
+                data_of_on_resolve: Default::default(),
+                data_of_on_load: Default::default(),
+                plugin_data: Default::default(),
                 free_list: Vec::new(),
                 unique_key: 0,
                 dynamic_import_entry_points: ArrayHashMap::new(),
@@ -3628,6 +3647,7 @@ pub mod bv2_impl {
             // back into `input_files`, so dropping `pretty` would surface the
             // absolute path as the dev-server module key).
             let task_path = source.path;
+            let plugin_data = self.data_of_on_resolve.get(&source.index.0).copied();
             let contents: &'a [u8] = match &source.contents {
                 std::borrow::Cow::Borrowed(contents) => contents,
                 std::borrow::Cow::Owned(contents) => self.arena().alloc_slice_copy(contents),
@@ -3646,6 +3666,7 @@ pub mod bv2_impl {
             let task = Box::new(ParseTask {
                 ctx: Some(bun_ptr::ParentRef::from_ref_mut(self)),
                 path: task_path,
+                plugin_data,
                 contents_or_fd: parse_task::ContentsOrFd::Contents(contents),
                 side_effects: bun_ast::SideEffects::HasSideEffects,
                 jsx,
@@ -4268,6 +4289,7 @@ pub mod bv2_impl {
             if let Some(error) = load.messages.pop_if(|msg| msg.kind == bun_ast::Kind::Err) {
                 load.value = jsc_api::JSBundler::LoadValue::Err(error);
             }
+            self.plugin_data.add_load(&load);
             if let jsc_api::JSBundler::LoadOwner::Waiter { waiter, .. } = load.owner {
                 // SAFETY: `aot::plugins` frees no waiter before the build shuts down, and that waits
                 // for this call, the one answer of the request.
@@ -4312,6 +4334,7 @@ pub mod bv2_impl {
             {
                 resolve.value = jsc_api::JSBundler::ResolveValue::Err(error);
             }
+            self.plugin_data.add_resolve(&mut resolve);
             if let jsc_api::JSBundler::ResolveOwner::Waiter(waiter) = resolve.owner {
                 // SAFETY: as in `on_load_async`.
                 unsafe { waiter.as_ref() }
@@ -4374,6 +4397,9 @@ pub mod bv2_impl {
                 unreachable!("`on_load_async` answers a waiter");
             };
             let (source_index, path) = (parse_task.source_index, parse_task.path);
+            if let Some(data) = parse_task.plugin_data {
+                this.data_of_on_resolve.insert(source_index.get(), data);
+            }
             if load.reads_attributes {
                 this.graph.input_files.items_flags_mut()[source_index.get() as usize]
                     .insert(crate::Graph::InputFileFlags::DEPENDS_ON_ATTRIBUTES);
@@ -4456,6 +4482,9 @@ pub mod bv2_impl {
                         return;
                     }
                     let source_index = parse_task.source_index;
+                    if let Some(data) = load.returned_data {
+                        this.data_of_on_load.insert(source_index.get(), data);
+                    }
                     // When a plugin returns a file loader, we always need to populate additional_files
                     let should_copy_for_bundling = code.loader.should_copy_for_bundling();
                     if should_copy_for_bundling {
@@ -4814,6 +4843,7 @@ pub mod bv2_impl {
                             primary: path,
                             secondary: None,
                         },
+                        plugin_data: resolve.returned_data,
                         primary_side_effects_data: if result.is_side_effect_free {
                             bun_ast::SideEffects::NoSideEffectsPlugin
                         } else {
@@ -5451,7 +5481,7 @@ pub mod bv2_impl {
                         kind: import_record.kind,
                         source_file: importer.text,
                         importer_namespace: importer.namespace,
-                        importer_suffix: importer.ignored_suffix(),
+                        plugin_data: self.data_of_on_load.get(&source_index).copied(),
                         namespace: import_record.path.namespace,
                         specifier: import_record.path.text,
                         with: jsc_api::JSBundler::with_of(import_record.attributes),
@@ -5493,7 +5523,7 @@ pub mod bv2_impl {
                         kind: ImportKind::EntryPointBuild,
                         source_file: b"", // No importer for entry points
                         importer_namespace: b"",
-                        importer_suffix: b"",
+                        plugin_data: None,
                         namespace: b"file",
                         specifier: self.arena().alloc_slice_copy(entry_point),
                         with: Default::default(),

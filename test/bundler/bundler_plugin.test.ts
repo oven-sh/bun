@@ -1680,6 +1680,61 @@ describe("bundler", () => {
       expect(result.code).toBe(`import"a-loaded";import"b-loaded";`);
     });
 
+    test("the pluginData of an import is not kept when its module exists", async () => {
+      const count = 50;
+      const returned: WeakRef<object>[] = [];
+      const loaded: unknown[] = [];
+      let kept = NaN;
+      await build({ "entry.js": `import "step:0"` }, build => {
+        build.onResolve({ filter: /^shared$/ }, ({ path }) => {
+          const pluginData = {};
+          returned.push(new WeakRef(pluginData));
+          return { path, namespace: "shared", pluginData };
+        });
+        build.onLoad({ filter: /./, namespace: "shared" }, () => ({ contents: "" }));
+        build.onResolve({ filter: /^step:/ }, ({ path }) => ({ path, namespace: "v", pluginData: +path.slice(5) }));
+        build.onLoad({ filter: /./, namespace: "v" }, async ({ pluginData }) => {
+          if (loaded.push(pluginData) < count) return { contents: `import "shared"; import "step:${loaded.length}"` };
+          await new Promise(setImmediate);
+          Bun.gc(true);
+          kept = returned.filter(it => it.deref()).length;
+          return { contents: "" };
+        });
+      });
+      expect(loaded).toEqual(Array.from({ length: count }, (_, i) => i));
+      expect(kept).toBeLessThan(count / 2);
+    });
+
+    test("the server and the browser each get their own pluginData for one file", async () => {
+      const files = {
+        "entry.js": `import page from "./index.html"; import "./shared.js"; console.log(page)`,
+        "index.html": `<script src="./client.js"></script>`,
+        "client.js": `import "./shared.js"`,
+        "shared.js": ``,
+      };
+      const seen: string[] = [];
+      const meet =
+        (both = Promise.withResolvers<void>(), count = 0) =>
+        () => (++count === 2 && both.resolve(), both.promise);
+      const [bothResolve, bothLoad] = [meet(), meet()];
+      const setup = (build: Bun.PluginBuilder, root: string) => {
+        build.onResolve({ filter: /shared/ }, async args => {
+          await bothResolve();
+          return { path: join(root, "shared.js"), pluginData: path.basename(args.importer) };
+        });
+        build.onLoad({ filter: /shared\.js$/ }, async args => {
+          await bothLoad();
+          return { contents: `import "side:${(args as any).side}"`, pluginData: args.pluginData };
+        });
+        build.onResolve(
+          { filter: /^side:/ },
+          args => (seen.push(`${args.path} ${args.pluginData}`), { external: true }),
+        );
+      };
+      await build(files, setup, { target: "bun" });
+      expect(seen.sort()).toEqual(["side:client client.js", "side:server entry.js"]);
+    });
+
     test("pluginData outlasts a second load of the file", async () => {
       const files = { "entry.js": `import "./dep.js"; import "./dep.js" with { type: "text" }`, "dep.js": `` };
       const { code } = await build(files, build => {
@@ -1751,6 +1806,17 @@ describe("bundler", () => {
           { target: "bun" },
         );
         expect(resolved).toEqual({ "entry.js": "other.js", "client.js": "browser.js" });
+      });
+
+      test("runs the callbacks of a namespace in the order they were added", async () => {
+        const order: number[] = [];
+        await build({ "entry.js": "" }, build => {
+          for (const [i, namespace] of [undefined, "ns", "file", undefined, "ns"].entries()) {
+            build.onResolve({ filter: /^name$/, namespace }, () => void order.push(i));
+          }
+          build.onLoad({ filter: /./ }, async () => void (await build.resolve("name", { kind, namespace: "ns" })));
+        });
+        expect(order).toEqual([0, 1, 3, 4]);
       });
 
       test("a result without a namespace is a file", async () => {

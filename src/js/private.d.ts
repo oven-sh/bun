@@ -766,27 +766,30 @@ declare namespace $Node {
   // src/jsc/bindings/JSBundlerPlugin.cpp. The functions of src/js/builtins/BundlerPlugin.ts run with it as `this`.
   interface BundlerPlugin {
     onLoad: Map<string, [RegExp, BundlerPlugin.OnLoadCallback][]> | undefined;
-    onResolve: Map<string, [RegExp, BundlerPlugin.OnResolveCallback, hasNamespace: boolean][]> | undefined;
+    /** In the order they were added. The namespace "" matches any. */
+    onResolve: { filter: RegExp; namespace: string; callback: BundlerPlugin.OnResolveCallback }[] | undefined;
     promises: Promise<unknown>[] | undefined;
     $onEndCallbacks: BundlerPlugin.OnEndCallback[] | undefined;
     /** Runs the `onDispose` callbacks once `running` have settled: by default, the `onStart` callbacks. */
     dispose: ((running?: PromiseLike<unknown>[]) => void) | undefined;
     /** By module. The dev server loads a changed file again without an import. */
     lastAttributes: Map<string, Record<string, string>> | undefined;
-    importAttributes: $Bindgen.Exports["bundler_plugin.bind.ts"]["importAttributes"];
-    suffix: $Bindgen.Exports["bundler_plugin.bind.ts"]["suffix"];
+    /** As `lastAttributes`, by side and path. Only in the dev server. */
+    lastPluginData: Map<string, unknown> | undefined;
+    bindings: Pick<
+      $Bindgen.Exports["bundler_plugin.bind.ts"],
+      "importAttributes" | "suffix" | "buildId" | "pluginDataIndex" | "placePluginData" | "isForDevServer"
+    >;
     /** The importer or the loaded file of each request without an answer. */
     pendingRequests: Map<number, string>;
     /** Calls `answer` with `id` in the async context. The server and the browser can both have a request for `file`. */
-    runRequest(id: number, file: string, answer: () => Promise<unknown>): void;
-    /** `pluginData`, by module. */
-    dataForOnLoad: Map<string, unknown> | undefined;
-    dataForOnResolve: Map<string, unknown> | undefined;
-    /** Stops at the first callback that resolves the path or adds an error to `messages`. */
-    runOnResolveCallbacks(
-      args: Omit<BundlerPlugin.OnResolveArgs, "with"> & { with: Record<string, string> | null | undefined },
-      messages: Required<BundlerPlugin.Messages>,
-    ): Promise<BundlerPlugin.Resolved | undefined>;
+    runRequest(id: number, file: string, answer: () => Promise<unknown> | void): void;
+    /** What the callbacks returned, by build. The bundler carries the index to the request that gets the value. */
+    pluginData: Map<number, unknown[]> | undefined;
+    loadPluginData(id: number): unknown;
+    storePluginData(id: number, value: unknown): void;
+    /** Stops at the first callback that sets `resolved` or adds an error to `messages`. */
+    runOnResolveCallbacks(request: BundlerPlugin.ResolveRequest): Promise<void>;
     /** What the `onStart` callbacks returned. The build starts with them in its log. */
     startMessages: Required<BundlerPlugin.Messages> | undefined;
     /** `internalID`: the request's `BundlerPlugin::RequestID`. */
@@ -851,6 +854,13 @@ declare namespace $Node {
       sideEffects?: boolean;
       suffix?: string;
       pluginData?: unknown;
+    }
+    /** `bake_types::Graph`: client, server, SSR. */
+    type Graph = 0 | 1 | 2;
+    interface ResolveRequest extends Omit<OnResolveArgs, "with"> {
+      with: Record<string, string> | null | undefined;
+      messages: Required<Messages> | undefined;
+      resolved: Resolved | undefined;
     }
     interface Resolved {
       path: string;

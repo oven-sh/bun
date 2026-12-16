@@ -537,7 +537,7 @@ unsafe fn create_record(
         kind: request.kind,
         source_file,
         importer_namespace,
-        importer_suffix: b"",
+        plugin_data: None,
         namespace: FILE_NAMESPACE,
         specifier,
         with: request.attributes.to_vec(),

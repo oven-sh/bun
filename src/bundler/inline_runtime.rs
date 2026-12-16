@@ -44,7 +44,7 @@ pub(crate) fn replace_runtime_import<'a>(
         part.stmts = bun_ast::StoreSlice::EMPTY;
         let names: Vec<&[u8]> = import.items.iter().map(|item| item.alias.slice()).collect();
         let key = names.concat();
-        let function = function_name(options, ast, &key);
+        let function = function_name(options, &key);
         let mut pin = |ref_: Ref, text: &[u8]| {
             if let Some(symbol) = ast.symbols.get_mut(ref_.inner_index() as usize) {
                 symbol.kind = Kind::Unbound;
@@ -73,17 +73,12 @@ pub(crate) fn replace_runtime_import<'a>(
     Ok(Vec::new())
 }
 
-fn function_name(options: &BundleOptions, file: &Ast, key: &[u8]) -> String {
-    // Scripts share their top-level names.
+/// Not a plain short name: scripts share their top-level names, and a banner can declare any.
+fn function_name(options: &BundleOptions, key: &[u8]) -> String {
     let hash = bun_wyhash::hash(key) as u32;
-    if !options.minify_identifiers {
-        return format!("__helpers_{hash:08x}");
-    }
-    let is_unused =
-        |name: &&str| (file.symbols.iter()).all(|it| it.original_name != name.as_bytes());
-    match ["$", "_"].into_iter().find(is_unused) {
-        Some(name) if !file.export_keyword.is_empty() => name.into(),
-        _ => format!("${hash:08x}"),
+    match options.minify_identifiers {
+        true => format!("${hash:08x}"),
+        false => format!("__helpers_{hash:08x}"),
     }
 }
 

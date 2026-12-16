@@ -585,7 +585,7 @@ describe.concurrent("the helpers that --no-bundle inlines", () => {
       `export function undefined() {} ${decorated}`,
       `export let $; ${decorated}`,
       `export let $, _; ${decorated}`,
-      `export function f() { using a = null; ${Array.from({ length: 60 }, (_, i) => `var v${i} = f;`).join("")} } f(); console.log(1)`,
+      `export function f(resource) { using a = resource; ${Array.from({ length: 60 }, (_, i) => `var v${i} = f;`).join("")} } f(); console.log(1)`,
     ];
     const names = sources.map((_, i) => `${i}.js`);
     using dir = tempDir("inlined-helpers", {
@@ -599,8 +599,22 @@ describe.concurrent("the helpers that --no-bundle inlines", () => {
   test("have short names with --minify", async () => {
     using dir = tempDir("inlined-helpers", { "a.js": `export let a; ${decorated}` });
     const { stdout } = await run(String(dir), "build", "--no-bundle", "--minify", "a.js");
-    expect(stdout).toContain("$()[0](");
+    expect(stdout).toMatch(/\$[0-9a-f]{8}\(\)\[0\]\(/);
     expect(stdout).not.toMatch(/__helpers|decorators/);
+  });
+
+  test("leave the names of a banner alone", async () => {
+    using dir = tempDir("inlined-helpers", { "a.js": `export let a; ${decorated}` });
+    await run(
+      String(dir),
+      "build",
+      "--no-bundle",
+      "--minify",
+      '--banner=import { $ } from "bun";',
+      "--outdir=out",
+      "a.js",
+    );
+    expect((await run(String(dir), "out/a.js")).stdout).toBe("1\n");
   });
 
   test("have no async function for a synchronous using", async () => {
@@ -608,7 +622,7 @@ describe.concurrent("the helpers that --no-bundle inlines", () => {
     expect((await run(String(dir), "build", "--no-bundle", "a.js")).stdout).not.toContain("async (");
   });
 
-  test("are not parsed again for each file", async () => {
+  test.serial("are not parsed again for each file", async () => {
     const files = Array.from({ length: 300 }, (_, i) => [`${i}.js`, `using a = f(${i});`]);
     using dir = tempDir("inlined-helpers", Object.fromEntries(files));
     const build = (target: string) => run(String(dir), "build", "--no-bundle", "*.js", "--outdir=out", target);

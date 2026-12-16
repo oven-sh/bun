@@ -37,6 +37,26 @@ use bun_collections::HashMap;
 type ListManaged<'bump, T> = BumpVec<'bump, T>;
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+    /// `{ function arguments$1() {} arguments = arguments$1; }`. Under its own name, the function
+    /// in the block of a generator or an async function would replace the arguments object before
+    /// the block runs.
+    fn store_function_named_arguments(&mut self, name: LocRef) -> Stmt {
+        let renamed = self.temp_var_name(b"arguments");
+        self.symbols[name.ref_.inner_index() as usize].original_name = renamed;
+        let arguments = self.new_symbol(SymbolKind::Unbound, b"arguments");
+        let left = Expr::init_identifier(arguments, name.loc);
+        let right = Expr::init_identifier(name.ref_, name.loc);
+        let op = OpCode::BinAssign;
+        let value = self.new_expr(E::Binary { op, left, right }, name.loc);
+        self.s(
+            S::SExpr {
+                value,
+                ..Default::default()
+            },
+            name.loc,
+        )
+    }
+
     pub(crate) fn visit_stmts_and_prepend_temp_refs(
         &mut self,
         stmts: &mut ListManaged<'a, Stmt>,
@@ -83,6 +103,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let old_fn_or_arrow_data = self.fn_or_arrow_data_visit;
         let old_fn_only_data = core::mem::take(&mut self.fn_only_data_visit);
         self.fn_or_arrow_data_visit = FnOrArrowDataVisit {
+            is_generator_or_async_fn: func.flags.contains(flags::Function::IsAsync)
+                || func.flags.contains(flags::Function::IsGenerator),
             ..Default::default()
         };
         self.fn_only_data_visit = FnOnlyDataVisit {
@@ -1511,6 +1533,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             'stmt_loop: for stmt in stmts.iter_mut() {
                 let mut hoisted_start = None;
                 let mut function_in_switch: Option<LocRef> = None;
+                let mut function_named_arguments: Option<LocRef> = None;
                 let list: &mut ListManaged<'a, Stmt> = 'list_getter: {
                     match stmt.data {
                         StmtData::SExportEquals(_) => {
@@ -1524,17 +1547,27 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // This is only done for function declarations that are not generators
                             // or async functions, since this is a backwards-compatibility hack from
                             // Annex B of the JavaScript standard.
+                            let symbol =
+                                &p.symbols[data.func.name.unwrap().ref_.inner_index() as usize];
                             if !p.current_scope.kind_stops_hoisting()
-                                && p.symbols[data.func.name.unwrap().ref_.inner_index() as usize]
-                                    .kind
-                                    == SymbolKind::HoistedFunction
-                                && (p.is_strict_mode() || p.will_use_renamer())
+                                && symbol.kind == SymbolKind::HoistedFunction
                             {
-                                if kind == StmtsKind::SwitchStmt {
-                                    function_in_switch = data.func.name;
-                                    break 'list_getter &mut visited;
+                                if p.is_strict_mode()
+                                    || p.has_typescript_commonjs_syntax
+                                    || p.will_use_renamer()
+                                    || p.is_in_block_of_repl()
+                                {
+                                    if kind == StmtsKind::SwitchStmt {
+                                        function_in_switch = data.func.name;
+                                        break 'list_getter &mut visited;
+                                    }
+                                    hoisted_start = Some(visited.len());
+                                } else if p.fn_or_arrow_data_visit.is_generator_or_async_fn
+                                    && !p.current_scope.contains_direct_eval
+                                    && symbol.original_name == b"arguments"
+                                {
+                                    function_named_arguments = data.func.name;
                                 }
-                                hoisted_start = Some(visited.len());
                             }
                         }
                         StmtData::SEnum(_) => {
@@ -1555,6 +1588,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 {
                     before.extend_from_slice(&visited[start..]);
                     visited.truncate(start);
+                }
+                if let Some(name) = function_named_arguments {
+                    let stored = p.store_function_named_arguments(name);
+                    visited.push(stored);
+                }
+                if let Some(name) = function_in_switch
+                    && (p.is_in_block_of_repl()
+                        || (p.has_typescript_commonjs_syntax && !p.is_strict_mode()))
+                {
+                    p.functions_kept_in_switch.push(name);
+                    if p.is_in_block_of_repl() && p.is_variable_of_repl(name.ref_) {
+                        let stored = p.store_block_function_of_repl(name);
+                        visited.push(stored);
+                    }
                 }
                 if let Some(name) = function_in_switch
                     && let Some(&hoisted_ref) =
@@ -1607,7 +1654,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let mut let_decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
                 let mut var_decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
                 let mut non_fn_stmts: ListManaged<'a, Stmt> = ListManaged::new_in(p.arena);
-                let mut fn_stmts: HashMap<Ref, u32> = HashMap::default();
+                let mut stored_in_repl: ListManaged<'a, Stmt> = ListManaged::new_in(p.arena);
+                let mut fn_stmts: HashMap<Ref, (bool, u32)> = HashMap::default();
+                let mut copies: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
 
                 for stmt in before.iter().copied() {
                     match stmt.data {
@@ -1637,19 +1686,62 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             }
 
                             let gpe = fn_stmts.get_or_put(name_ref).expect("oom");
-                            let mut index = *gpe.value_ptr;
+                            let (mut is_made_hoisted, mut index) = *gpe.value_ptr;
                             if !gpe.found_existing {
-                                index = u32::try_from(let_decls.len()).expect("int cast");
-                                *gpe.value_ptr = index;
-                                let_decls.push(G::Decl {
-                                    binding: p.b(B::Identifier { r#ref: name_ref }, name.loc),
+                                let hoisted_ref = p
+                                    .hoisted_ref_for_sloppy_mode_block_fn
+                                    .get(&name_ref)
+                                    .copied();
+                                // The variable in the block is renamed, and the function would take its new name.
+                                let is_used = p.symbols[name_ref.inner_index() as usize]
+                                    .use_count_estimate
+                                    > 0;
+                                is_made_hoisted = p.options.features.minify_keep_names
+                                    && hoisted_ref.is_some_and(|it| {
+                                        // Inside a `with`, the hoisted name may belong to its object.
+                                        !is_used
+                                            || !p.symbols[it.inner_index() as usize]
+                                                .must_not_be_renamed()
+                                    });
+                                let decls = if is_made_hoisted {
+                                    &mut var_decls
+                                } else {
+                                    &mut let_decls
+                                };
+                                index = u32::try_from(decls.len()).expect("int cast");
+                                *gpe.value_ptr = (is_made_hoisted, index);
+                                let declared = match hoisted_ref {
+                                    Some(hoisted_ref) if is_made_hoisted => hoisted_ref,
+                                    _ => name_ref,
+                                };
+                                decls.push(G::Decl {
+                                    binding: p.b(B::Identifier { r#ref: declared }, name.loc),
                                     value: None,
                                 });
 
+                                if p.is_in_block_of_repl() && p.is_variable_of_repl(name_ref) {
+                                    stored_in_repl.push(p.store_block_function_of_repl(name));
+                                }
+
                                 // Also write the function to the hoisted sibling symbol if applicable
-                                if let Some(&hoisted_ref) =
-                                    p.hoisted_ref_for_sloppy_mode_block_fn.get(&name_ref)
-                                {
+                                if is_made_hoisted {
+                                    p.record_scope_use(declared);
+                                    if is_used {
+                                        p.record_usage(declared);
+                                        let value = p.new_expr(
+                                            E::Identifier {
+                                                ref_: declared,
+                                                ..Default::default()
+                                            },
+                                            name.loc,
+                                        );
+                                        copies.push(G::Decl {
+                                            binding: p
+                                                .b(B::Identifier { r#ref: name_ref }, name.loc),
+                                            value: Some(value),
+                                        });
+                                    }
+                                } else if let Some(hoisted_ref) = hoisted_ref {
                                     p.record_usage(name_ref);
                                     p.record_scope_use(hoisted_ref);
                                     let value = p.new_expr(
@@ -1669,8 +1761,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                             // The last function statement for a given symbol wins
                             data.func.name = None;
-                            let_decls[index as usize].value =
-                                Some(p.new_expr(E::Function { func: data.func }, stmt.loc));
+                            let value = p.new_expr(E::Function { func: data.func }, stmt.loc);
+                            let decls = if is_made_hoisted {
+                                &mut var_decls
+                            } else {
+                                &mut let_decls
+                            };
+                            decls[index as usize].value = Some(value);
                         }
                         _ => {
                             non_fn_stmts.push(stmt);
@@ -1682,6 +1779,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 before.reserve(
                     usize::from(let_decls.len() > 0)
                         + usize::from(var_decls.len() > 0)
+                        + usize::from(copies.len() > 0)
+                        + stored_in_repl.len()
                         + non_fn_stmts.len(),
                 );
 
@@ -1719,6 +1818,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
 
+                if copies.len() > 0 {
+                    let decls = G::DeclList::from_bump_vec(copies);
+                    let loc = decls.at(0).value.unwrap().loc;
+                    before.push(p.s(
+                        S::Local {
+                            kind: LocalKind::KLet,
+                            decls,
+                            ..Default::default()
+                        },
+                        loc,
+                    ));
+                }
+
+                before.extend_from_slice(&stored_in_repl);
                 before.extend_from_slice(&non_fn_stmts);
 
                 // A directive only counts while it comes first, so the prologue of
@@ -1988,6 +2101,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         break;
                     };
                     let id = ident_ptr.r#ref;
+
+                    // Only a bundle may take away the name that a function or a class gets from its variable.
+                    if (!p.options.bundle || p.options.features.minify_keep_names)
+                        && replacement.is_anonymous_named()
+                    {
+                        break;
+                    }
 
                     let symbol: &Symbol = &p.symbols[id.inner_index() as usize];
 

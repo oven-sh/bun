@@ -22,6 +22,7 @@ use std::borrow::Cow;
 pub(super) struct ListedModules {
     list: ModuleList,
     input_of_module: Vec<Option<u32>>,
+    sources_of_texts: Vec<Vec<u8>>,
 }
 
 struct Collector<'a, 's> {
@@ -100,9 +101,14 @@ pub(super) fn collect_module_list(
         exports: main.map_or_else(Vec::new, |file| collector.export_names(file)),
         inlined_strings: Vec::new(),
     };
+    let sources_of_texts = listed_files
+        .iter()
+        .filter_map(|&file| parsed_source(files, file))
+        .flat_map(|source| source.sources_of_texts.iter().cloned());
     ListedModules {
         list,
         input_of_module,
+        sources_of_texts: sources_of_texts.collect(),
     }
 }
 
@@ -183,10 +189,13 @@ fn find_files_of_expected_names(
 }
 
 impl ListedModules {
-    pub(super) fn add_embedded_files(&mut self, paths: &[Vec<u8>], project_root: &[u8]) {
+    pub(super) fn add_embedded_files(&mut self, mut paths: Vec<Vec<u8>>, project_root: &[u8]) {
+        paths.append(&mut self.sources_of_texts);
+        paths.shared_sort();
+        paths.dedup();
         let inputs = &mut self.list.inputs;
         let listed: FxHashSet<Vec<u8>> = inputs.iter().map(|it| it.path.clone()).collect();
-        for path in paths {
+        for path in &paths {
             let name = compute_display_path(project_root, path).into_vec();
             if listed.contains(&name) {
                 continue;
@@ -444,6 +453,7 @@ mod tests {
                 inlined_strings: Vec::new(),
             },
             input_of_module: vec![Some(0), Some(1), Some(1), None],
+            sources_of_texts: Vec::new(),
         }
     }
 

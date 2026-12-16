@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 
 await using server = createServer((req, res) => res.end(req.rawHeaders.includes("Host") ? "bun" : "undici"));
 await once(server.listen(0, "127.0.0.1"), "listening");
-const origin = "http://127.0.0.1:" + (server.address() as any).port;
+const origin = "http://127.0.0.1:" + server.address().port;
 
 for (const dispatcher of [
   new Agent({ headersTimeout: 60_000, keepAliveTimeout: 1 }),
@@ -13,7 +13,7 @@ for (const dispatcher of [
   new Pool(origin),
   new RetryAgent(new Agent().compose(interceptors.redirect({ maxRedirections: 1 }))),
 ]) {
-  const fetched = await (await fetch(origin, { dispatcher } as object)).text();
+  const fetched = await (await fetch(origin, { dispatcher })).text();
   console.log(dispatcher.constructor.name, fetched, await (await request(origin, { dispatcher })).body.text());
   await dispatcher.close();
 }

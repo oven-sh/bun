@@ -562,7 +562,7 @@ fn headers_from_js(
         }
         let text = value.to_bun_string(global)?;
         // undici 7.0 to 7.19 has decoded it as UTF-8.
-        if text.is_utf16() && text.utf16().iter().any(|&unit| unit > 0xff) {
+        if !text.to_encoded_slice().is_latin1() {
             return Ok(text.to_utf8().to_vec());
         }
         Ok(bytes_of(&text).into_owned())

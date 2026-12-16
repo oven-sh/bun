@@ -4295,7 +4295,8 @@ it.concurrent.each([
         release.promise.then(() => response.end("ok"));
       }));
       const large = new Uint8Array(1 << 25);
-      for (const body of [large, new ReadableStream({ pull: c => c.enqueue(large) })])
+      // Winsock takes a send() of any size whole, so there the request is sent.
+      for (const body of ${isWindows} ? [] : [large, new ReadableStream({ pull: c => c.enqueue(large) })])
         notInForce.push(await send("https:" + steady, { headersTimeout: 4000, proxy: "http:" + (await tunnel(() => {})) }, { method: "POST", body }));
       const narrow = await listen(require("http2").createSecureServer(tls, reply));
       notInForce.push(await send("https:" + narrow + "head", { ...both, protocol: "http2" }, upload(release.promise, 1e5)));
@@ -4322,7 +4323,7 @@ it.concurrent.each([
     const unsent = "head,body,head,body,head,connect,connect";
     const inForce = ms ? `head,body,head,head,head,body,head,head,head,${unsent}` : Array(9).fill("ok");
     expect(stderr).toBe("");
-    expect(stdout).toBe(`${inForce}\n${Array(ms ? 16 : 11).fill(ms ? "ok" : "TimeoutError")}\n`);
+    expect(stdout).toBe(`${inForce}\n${Array(ms ? (isWindows ? 14 : 16) : 11).fill(ms ? "ok" : "TimeoutError")}\n`);
     expect(exitCode).toBe(0);
   },
   30_000,

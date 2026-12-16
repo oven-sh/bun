@@ -625,7 +625,7 @@ fn fetch_impl(
     if let Entry::WithoutDispatcher(given) = entry
         && given.is_object()
     {
-        if !is_http {
+        if !is_http && url_type != URLType::Blob {
             return refuse(NOT_HTTP);
         }
         route = Some(given);
@@ -653,7 +653,9 @@ fn fetch_impl(
                 .is_some()
                 && (value.get(global_this, "dispatch")?).is_some_and(JSValue::is_callable)
                 && !(value.get(global_this, "isMockActive")?).is_some_and(JSValue::to_boolean);
-            if !is_skipped {
+            if is_skipped {
+                transport = sources;
+            } else {
                 route = selected.route;
                 routed = Some((value, given.is_none()));
                 dispatcher = routed.take_if(|_| route.is_none());

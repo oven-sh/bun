@@ -1062,6 +1062,13 @@ describe("undici dispatchers", () => {
       expect(await promise).toBe("end");
     });
 
+    it.each(["Agent", "Client"])("%s refuses a handler without onResponseError", name => {
+      const dispatcher = name === "Agent" ? new undici.Agent() : new undici.Client(plain.origin);
+      const send = () =>
+        dispatcher.dispatch({ origin: plain.origin, path: "/", method: "GET" }, { onRequestStart() {} });
+      expect(send).toThrow("invalid onResponseError method");
+    });
+
     class Getter {
       get connect() {
         return { ca };
@@ -1290,7 +1297,7 @@ describe("undici dispatchers", () => {
       [() => new Agent(Object.create({ connect: { lookup } })), "undici direct"],
       [() => new Agent({ connect: undici.buildConnector({}) }), "undici direct"],
       [() => new Agent({ factory: (origin: string) => new undici.Client(origin) }), "undici direct"],
-      [() => new Agent({ localAddress: "127.0.0.1" }), "undici direct"],
+      [() => new Agent({ localAddress: "127.0.0.1", connect: { family: 4 } }), "undici direct"],
       [() => new Agent().on("connect", () => {}), "undici direct"],
       [() => new Agent().compose(undici.interceptors.dns()), "undici direct"],
       [() => new undici.MockAgent(), "undici direct"],
@@ -1824,34 +1831,44 @@ describe("undici dispatchers", () => {
         console.log([(await sent(file)).body, (await sent(form)).body, await file.text()].map(body => body.includes("Linux version")).join());
         const online = "/sys/devices/system/cpu/online";
         console.log((await sent(Bun.file(online))).body === require("fs").readFileSync(online, "utf8"));
-        console.log((await sent(new (class extends Blob { stat = 1 })(["own"]))).body);
+        console.log((await sent(new (class extends Blob { stat = 1 })(["own"]))).body + (await sent(Bun.file("/dev/null"))).body);
+        console.log((await sent(Bun.file("/dev/zero").slice(0, 4))).body.length);
         const { body, headers } = await sent(Bun.stdin);
-        console.log(body, headers["content-type"]);`;
+        console.log(body, headers["content-type"], headers["content-length"]);`;
       const env = { ...bunEnv, NO_PROXY: "*" };
       await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env, stdin: "pipe", stderr: "pipe" });
       proc.stdin.write("in");
       proc.stdin.end();
       expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([
-        "true,true,true\ntrue\nown\nin application/octet-stream\n",
+        "true,true,true\ntrue\nown\n4\nin application/octet-stream 2\n",
         "",
         0,
       ]);
     });
 
-    it.skipIf(!isLinux)(
-      "request() sends such a file past a mock, and does not wait for the end of a device",
-      async () => {
-        const past = await request(plain.origin, {
-          body: Bun.file("/proc/version"),
-          dispatcher: new undici.MockAgent(),
-        });
-        expect(((await past.body.json()) as any).body).toStartWith("Linux version");
-        let seen: unknown;
-        const dispatch = (opts: any, handler: object) => ((seen = opts.body), mockAgent().dispatch(opts, handler));
-        await codeOf(request(plain.origin, { body: Bun.file("/dev/null"), dispatcher: { dispatch } }));
-        expect(seen).toBeInstanceOf(ReadableStream);
-      },
-    );
+    it("request() does not touch a file that a mock gets", async () => {
+      let asked = 0;
+      using s3 = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(`${++asked}`) });
+      const remote = Bun.s3.file("a", { endpoint: s3.url.href, bucket: "b", accessKeyId: "c", secretAccessKey: "d" });
+      for (const body of [remote, Bun.file(join(import.meta.dir, "missing"))]) {
+        const dispatcher = mockAgent();
+        dispatcher.get(plain.origin).intercept({ path: "/a", method: "PUT", body: (it: unknown) => it === body }).reply(200); // prettier-ignore
+        expect(await codeOf(request(plain.origin + "/a", { body, dispatcher } as any))).toBe("resolved");
+      }
+      expect(asked).toBe(0);
+    });
+
+    it("request() sends a part of a form without a name as a file", async () => {
+      await using handle = await open(import.meta.path);
+      const body = new FormData();
+      body.set("a", Bun.file(handle.fd).slice(0, 6));
+      body.set("b", Bun.file(handle.fd));
+      const sent = await request(plain.origin, { body, dispatcher: new Agent({ connections: 1 }) } as any);
+      expect(((await sent.body.json()) as any).body.match(/(?<=form-data; )name="[ab]".*(?=\r)/g)).toEqual([
+        expect.stringContaining(`name="a"; filename=`),
+        `name="b"; filename=""`,
+      ]);
+    });
 
     it("request() reads only the small files of a form, and leaves a mock the form itself", async () => {
       using dir = tempDir("undici-form", { empty: "", large: Buffer.alloc(40_000, "x") });
@@ -1893,6 +1910,16 @@ describe("undici dispatchers", () => {
       ]).toMatchObject(["UND_ERR_INVALID_ARG", { by: "bun", headers: options.headers }]);
     });
 
+    it("an interceptor under a ProxyAgent can add Proxy-Authorization", async () => {
+      const add = (dispatch: any) => (opts: any, handler: object) =>
+        dispatch({ ...opts, headers: { ...opts.headers, "proxy-authorization": "a" } }, handler);
+      const dispatcher = new ProxyAgent({ uri: proxy.origin, interceptors: { Agent: [add] } });
+      expect([
+        await (await fetch(plain.origin, { dispatcher })).json(),
+        await (await request(plain.origin, { dispatcher })).body.json(),
+      ]).toMatchObject(Array(2).fill({ by: "undici", via: "proxy" }));
+    });
+
     it.concurrent("what script replaces does not take request() past the agent of a proxy", async () => {
       const script = `
         const { ProxyAgent, request } = require("undici"), dispatcher = new ProxyAgent("${proxy.origin}");
@@ -1917,7 +1944,8 @@ describe("undici dispatchers", () => {
         of(new ProxyAgent({ uri: proxy.origin, connectTimeout: 2e4, requestTls: { timeout: 1e4 } })),
         ...[1e4, 2e4, 3e4, 0].map(timeout => of(new ProxyAgent({ uri: secureProxy.origin, connectTimeout: 2e4, requestTls: { timeout } }))), // prettier-ignore
         of(new ProxyAgent({ uri: secureProxy.origin, connectTimeout: 0, requestTls: { timeout: 1e4 } })),
-      ]).toEqual([undefined, 2e4, 3e4, 0, 2e4, 2e4, 1e4, "no route", 2e4, ...Array(3).fill("no route")]);
+        of(new ProxyAgent({ uri: secureProxy.origin, requestTls: { timeout: 1e4 } })),
+      ]).toEqual([undefined, 2e4, 3e4, 0, 2e4, 2e4, 1e4, "no route", 2e4, ...Array(3).fill("no route"), 1e4]);
     });
 
     it.concurrent(
@@ -1935,6 +1963,7 @@ describe("undici dispatchers", () => {
           await (await get(undici.getGlobalDispatcher())).body.text();
         });`;
         using dir = tempDir("undici-files", { "a.test.js": file, "b.test.js": file });
+        // A debug build on a busy machine has taken more than 5 seconds for a file.
         const cmd = [bunExe(), "test", "--isolate=modules", "--timeout=20000", "./a.test.js", "./b.test.js"];
         await using proc = Bun.spawn({ cmd, cwd: String(dir), env: { ...bunEnv, NO_PROXY: "*" }, stderr: "pipe" });
         const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);

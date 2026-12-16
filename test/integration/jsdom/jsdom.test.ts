@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { JSDOM as JSDOM25 } from "jsdom";
 import { JSDOM as JSDOM31 } from "jsdom31";
 import { once } from "node:events";
@@ -20,6 +20,8 @@ describe.each([
 });
 
 describe("jsdom 31 sends with a dispatcher of undici", () => {
+  let window: any;
+  afterEach(() => window?.close());
   const serve = () =>
     Bun.serve({
       port: 0,
@@ -29,29 +31,27 @@ describe("jsdom 31 sends with a dispatcher of undici", () => {
           headers: { "content-encoding": "gzip", "content-type": "text/html" },
         }),
         "/moved": Response.redirect("/"),
-        "/script.js": new Response(`document.title = "from script"`),
+        "/script.js": new Response(`document.title = "from " + "script"`),
         "/echo": async request => new Response(`${request.method} ${await request.text()}`),
       },
     });
 
   test("fromURL() follows a redirect and decodes the page", async () => {
     await using server = serve();
-    const { window } = await JSDOM31.fromURL(`${server.url}moved`);
+    ({ window } = await JSDOM31.fromURL(`${server.url}moved`));
     expect([window.location.pathname, window.document.querySelector("h1").textContent]).toEqual(["/", "page"]);
-    window.close();
   });
 
   test("a page loads its scripts", async () => {
     await using server = serve();
-    const { window } = await JSDOM31.fromURL(server.url.href, { resources: "usable", runScripts: "dangerously" });
+    ({ window } = await JSDOM31.fromURL(server.url.href, { resources: "usable", runScripts: "dangerously" }));
     if (window.document.readyState !== "complete") await once(window, "load");
     expect(window.document.title).toBe("from script");
-    window.close();
   });
 
   test("XMLHttpRequest", async () => {
     await using server = serve();
-    const { window } = new JSDOM31("", { url: server.url.href });
+    ({ window } = new JSDOM31("", { url: server.url.href }));
     const send = async (method: string, path: string, body?: string) => {
       const request = new window.XMLHttpRequest();
       request.open(method, path);
@@ -63,6 +63,5 @@ describe("jsdom 31 sends with a dispatcher of undici", () => {
       [200, "POST body"],
       [200, expect.stringContaining("<h1>page</h1>")],
     ]);
-    window.close();
   });
 });

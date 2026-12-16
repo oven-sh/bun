@@ -89,12 +89,8 @@ function addLegacyCallbacks({ prototype }: any) {
 /** undici 7 lets a handler leave callbacks out. */
 class Forwarder {
   constructor(public handler: any) {}
-  onResponseError(controller: unknown, error: unknown) {
-    if (!this.handler.onResponseError) throw error;
-    return this.handler.onResponseError(controller, error);
-  }
   static {
-    const response = ["Start", "Started", "Data", "End"].map(name => "onResponse" + name);
+    const response = ["Start", "Started", "Data", "End", "Error"].map(name => "onResponse" + name);
     for (const name of ["onRequestStart", "onRequestUpgrade", "onRequestSent", "onBodySent", ...response]) {
       (this.prototype as any)[name] = function (this: Forwarder, ...args: unknown[]) {
         return this.handler[name]?.(...args);
@@ -106,7 +102,8 @@ class Forwarder {
 
 /** A handler with the callbacks of all versions. */
 function wrapHandler(handler: any) {
-  if (handler?.onRequestStart) return handler.onConnect ? handler : new Forwarder(handler);
+  // undici 8 refuses one that cannot hear of an error.
+  if (handler?.onRequestStart) return handler.onConnect || !handler.onResponseError ? handler : new Forwarder(handler);
   if (!$isCallable(handler?.onConnect ?? handler?.onError)) return handler;
   return upstream.dispatcher_dispatcher1_wrapper().wrapHandler(handler);
 }
@@ -256,9 +253,8 @@ function extractBody(entries: Iterable<[string, any]>) {
   for (const [name, value] of entries) {
     let head = `${boundary}\r\nContent-Disposition: form-data; name=${quote(lines(name))}`;
     const isText = typeof value === "string";
-    const filename = !isText && value.name;
-    if (filename) head += `; filename=${quote(filename)}`;
-    if (!isText) head += `\r\nContent-Type: ${value.type || "application/octet-stream"}`;
+    if (!isText)
+      head += `; filename=${quote(value.name ?? "")}\r\nContent-Type: ${value.type || "application/octet-stream"}`;
     parts.push(Buffer.from(head + "\r\n\r\n"), isText ? Buffer.from(lines(value)) : value, Buffer.from("\r\n"));
   }
   parts.push(Buffer.from(boundary + "--\r\n"));
@@ -415,7 +411,7 @@ class NativeClient {
     const route = own({ proxy, headersTimeout, bodyTimeout, maxRedirections, timeoutError });
     route.connectTimeout = connect.timeout === Infinity ? 0 : (connect.timeout ?? connectTimeout);
     // Bun's client has the same one for the handshake with the proxy.
-    if (proxy?.protocol === "https:" && route.connectTimeout !== connectTimeout) return;
+    if (proxy?.protocol === "https:" && (route.connectTimeout ?? 10e3) !== (connectTimeout ?? 10e3)) return;
     try {
       if (hasMisfit(connect, fitAlwaysInConnect))
         route.tls = require("internal/tls").nodeClientTlsToNative(own(connect));
@@ -485,6 +481,11 @@ class NativeClient {
     };
     const request = new NativeRequest(origin, own({ ...opts, body, throwOnError: null }), handler);
     if ((request.host ?? url.host) !== url.host || (request.body && /^(get|head|trace)$/i.test(method))) return false;
+    if (
+      route.proxy &&
+      request.headers.some((it: unknown, i: number) => i % 2 === 0 && /^proxy-authorization$/i.test(`${it}`))
+    )
+      return false;
     const { contentLength } = request;
     if (!isWhole && contentLength != null) request.headers.push("content-length", `${contentLength}`);
     if ((headersTimeout ?? bodyTimeout) != null) {

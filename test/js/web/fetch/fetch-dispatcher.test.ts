@@ -258,6 +258,7 @@ describe("which dispatcher", () => {
       expect(await text({ url: origin, ...option }, { dispatcher: named("given") })).toBe("given");
       expect(await text({ url: origin, ...option })).toBe("global");
     }
+    expect(await text({ url: "http://a.invalid", proxy: origin }, { protocol: "http1.1" })).toBe("native");
     slots[first].isMockActive = true;
     expect((await rejection(text({ url: origin, dispatcher: {} }, { proxy: false }))).message).toBe("fetch failed");
 
@@ -290,7 +291,8 @@ describe("which dispatcher", () => {
 
   test("preconnect() dials nothing under a global one that decides who the peer is", async () => {
     let connections = 0;
-    const socket = { open: () => void connections++, data() {} };
+    const opened = Promise.withResolvers<void>();
+    const socket = { open: () => (connections++, opened.resolve()), data() {} };
     using dialed = Bun.listen({ port: 0, hostname: "127.0.0.1", socket });
     for (slots[first] of [named(""), routed({ proxy: origin }), routed({ keepalive: true })]) {
       expect(connections).toBe(0);
@@ -298,6 +300,7 @@ describe("which dispatcher", () => {
       // The HTTP thread takes its work in order.
       expect(await text(origin, { proxy: false, keepalive: false })).toBe("native");
     }
+    await opened.promise;
     expect(connections).toBe(1);
   });
 

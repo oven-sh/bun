@@ -130,14 +130,14 @@ function toUndiciHeaders(given: any, url: URL, type: unknown) {
   return isSame && kept.length === length ? given || undefined : Object.fromEntries(kept);
 }
 
-/** undici goes by `size`, which is not true of a pipe or of a file in /proc or /sys. No more than that is read of a file that was asked. */
+/** undici goes by `size`, which is not true of a pipe or of a file in /proc or /sys. This reads what fetch() reads. No more than `size` is read of a file that was asked. */
 async function withTrueSize(value: any, isPart: boolean) {
   const { stat, bytes, stream } = Blob.prototype as any;
   const stats = $inheritsBlob(value) && (await stat.$call(value));
-  const isFile = stats?.isFile?.();
-  if (!stats || (isFile && stats.size > 32 * 1024)) return value;
+  if (!stats || (stats.isFile?.() && stats.size >= 32 * 1024)) return value;
   if (isPart) return new File([await bytes.$call(value)], (value as File).name ?? "", { type: value.type });
-  return isFile ? new Blob([await bytes.$call(value)], { type: value.type }) : stream.$call(value);
+  const isS3 = !stats.isFile;
+  return isS3 ? stream.$call(value) : new Blob([await bytes.$call(value)], { type: value.type });
 }
 
 async function toUndiciBody(body: any, dispatcher: unknown) {
@@ -212,7 +212,7 @@ async function send(url: string | URL, options?: RequestOptions) {
     const opts = { ...rest, origin, path: pathname + search, method, __bunFetch: true };
     const isBlob = $inheritsBlob(inputBody);
     const isForm = inputBody instanceof FormData || inputBody instanceof URLSearchParams;
-    if (isBlob || (isForm && !selected.isMockActive)) opts.body = await toUndiciBody(inputBody, selected);
+    if ((isBlob || isForm) && !selected.isMockActive) opts.body = await toUndiciBody(inputBody, selected);
     const lostType = isBlob && $inheritsReadableStream(opts.body) && (inputBody as Blob).type;
     const headers = toUndiciHeaders(inputHeaders, url, lostType);
     if (headers !== inputHeaders) opts.headers = headers;

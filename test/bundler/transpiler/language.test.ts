@@ -170,6 +170,14 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     code: `console.log(JSON.stringify((x => [x[0], x.raw[0]])\`\\é\\\\é\\\u2028\`));`,
     output: JSON.stringify(["é\\é", "\\é\\\\é\\\u2028"]),
   },
+  "a line continuation in a tagged template": {
+    code: `console.log(JSON.stringify((x => [x.length, x[0], x.raw[0]])\`$\\\u2028{1}$\\\u2029\\\u2028{2}\\0\\\u20291\`));`,
+    output: JSON.stringify([1, "${1}${2}\u00001", "$\\\u2028{1}$\\\u2029\\\u2028{2}\\0\\\u20291"]),
+  },
+  "a backslash before a letter that is not ASCII in a regular expression": {
+    code: `console.log(/^\\é[\\é]\\\\é$/.test("éé\\\\é"));`,
+    output: "true",
+  },
   "for await (async of x)": {
     code: `let async; (async () => { for await (async of [7]); console.log(async); })();`,
     output: "7",

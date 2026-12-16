@@ -330,7 +330,7 @@ test.concurrent(
       await using proc = Bun.spawn({
         cmd: [outfile, i % 2 ? "8" : "0"],
         cwd: String(own),
-        env: bunEnv,
+        env: envWithoutFalseLeak,
         stderr: "pipe",
       });
       const result = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);

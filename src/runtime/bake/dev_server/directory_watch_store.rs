@@ -83,14 +83,14 @@ impl DevServer {
         specifier: &[u8],
         renderer: Graph,
         loader: bun_ast::Loader,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         use bun_ast::Loader;
         // When it does not resolve to a file path, there is nothing to track.
         if specifier.is_empty() {
-            return Ok(());
+            return;
         }
         if !bun_paths::is_absolute(import_source) {
-            return Ok(());
+            return;
         }
 
         match loader {
@@ -100,7 +100,7 @@ impl DevServer {
                     // From the `resolveDir` of an onLoad callback.
                     || bun_paths::is_absolute(specifier))
                 {
-                    return Ok(());
+                    return;
                 }
             }
             // Imports in CSS can resolve to relative files without './'
@@ -118,15 +118,14 @@ impl DevServer {
         let _g = self.graph_safety_lock.guard();
         let source_file = match renderer {
             Graph::Client => AnyFileIndex::Client(
-                (self.graphs.client).insert_empty(import_source, FileKind::Unknown)?,
+                (self.graphs.client).insert_empty(import_source, FileKind::Unknown),
             ),
             Graph::Server | Graph::Ssr => AnyFileIndex::Server(
-                (self.graphs.server).insert_empty(import_source, FileKind::Unknown)?,
+                (self.graphs.server).insert_empty(import_source, FileKind::Unknown),
             ),
         };
 
         self.insert_directory_watch(dir, source_file, specifier);
-        Ok(())
     }
 
     fn insert_directory_watch(

@@ -1528,9 +1528,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 && p.symbols[data.func.name.unwrap().ref_.inner_index() as usize]
                                     .kind
                                     == SymbolKind::HoistedFunction
-                                && (p.is_strict_mode() || p.will_use_renamer())
+                                && (p.is_strict_mode()
+                                    || p.will_use_renamer()
+                                    || p.is_in_block_of_repl())
                             {
-                                if kind == StmtsKind::SwitchStmt {
+                                if kind == StmtsKind::SwitchStmt
+                                    && (!p.is_in_block_of_repl()
+                                        || p.is_variable_of_repl(data.func.name.unwrap().ref_))
+                                {
                                     function_in_switch = data.func.name;
                                     break 'list_getter &mut visited;
                                 }
@@ -1555,6 +1560,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 {
                     before.extend_from_slice(&visited[start..]);
                     visited.truncate(start);
+                }
+                if let Some(name) = function_in_switch
+                    && p.is_in_block_of_repl()
+                    && !p.current_scope.contains_direct_eval
+                {
+                    let stored = p.store_block_function_of_repl(name);
+                    visited.push(stored);
                 }
                 if let Some(name) = function_in_switch
                     && let Some(&hoisted_ref) =
@@ -1607,6 +1619,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let mut let_decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
                 let mut var_decls: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
                 let mut non_fn_stmts: ListManaged<'a, Stmt> = ListManaged::new_in(p.arena);
+                let mut stored_in_repl: ListManaged<'a, Stmt> = ListManaged::new_in(p.arena);
                 let mut fn_stmts: HashMap<Ref, (bool, u32)> = HashMap::default();
                 let mut copies: ListManaged<'a, G::Decl> = ListManaged::new_in(p.arena);
 
@@ -1671,6 +1684,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     value: None,
                                 });
 
+                                if p.is_in_block_of_repl() && p.is_variable_of_repl(name_ref) {
+                                    stored_in_repl.push(p.store_block_function_of_repl(name));
+                                }
+
                                 // Also write the function to the hoisted sibling symbol if applicable
                                 if is_made_hoisted {
                                     p.record_scope_use(declared);
@@ -1728,6 +1745,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     usize::from(let_decls.len() > 0)
                         + usize::from(var_decls.len() > 0)
                         + usize::from(copies.len() > 0)
+                        + stored_in_repl.len()
                         + non_fn_stmts.len(),
                 );
 
@@ -1778,6 +1796,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     ));
                 }
 
+                before.extend_from_slice(&stored_in_repl);
                 before.extend_from_slice(&non_fn_stmts);
 
                 // A directive only counts while it comes first, so the prologue of

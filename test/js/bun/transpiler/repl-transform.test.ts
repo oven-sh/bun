@@ -290,6 +290,43 @@ describe("Bun.Transpiler replMode", () => {
     });
   });
 
+  describe("a function declared in a block", () => {
+    const transpiler = new Bun.Transpiler({ loader: "tsx", replMode: true });
+
+    test.each([
+      ["const", ["const f = 1; { function f() {} } f", "f"], [1, 1]],
+      ["let", ["let f = 1; { function f() {} } f", "f"], [1, 1]],
+      ["a destructured const", ["const { f } = { f: 1 }; { function f() {} } f", "f"], [1, 1]],
+      ["a class", ["class f { static value = 1 }; { function f() {} } f.value", "f.value"], [1, 1]],
+      ["const after the block", [";{ function f() {} } const f = 1; f", "f"], [1, 1]],
+      ["const and await", ["const f = await 1; { function f() {} } f", "f"], [1, 1]],
+      ["const and nested blocks", ["const f = 1; { { function f() {} } } f", "f"], [1, 1]],
+      ["const and a loop", ["const f = 1; for (const it of [1]) { function f() {} } f", "f"], [1, 1]],
+      ["const and try", ["const f = 1; try { function f() {} } catch {} f", "f"], [1, 1]],
+      ["const and switch", ["const f = 1; switch (1) { case 1: function f() {} } f", "f"], [1, 1]],
+      ["const and a call in the block", ["const f = 1; let r; { r = f(); function f() { return 5 } } f + r", "f"], [6, 1]],
+      ["const and an assignment in the block", ["const f = 1; { function f() {} f = 7 } f", "f"], [1, 1]],
+      ["a let in the block around it", ["let r; { let f = 1; { function f() {} } r = f } r", "typeof f"], [1, "undefined"]],
+      ["nothing", [";{ function f() {} } typeof f", "typeof f"], ["function", "function"]],
+      ["nothing, read in front", ["typeof f; { function f() {} }", "typeof f"], [undefined, "function"]],
+      ["nothing, in a switch", ["switch (1) { case 1: function f() {} } typeof f", "typeof f"], ["function", "function"]],
+      ["nothing, in a block that does not run", ["if (0) { function f() {} } f", "f"], [undefined, undefined]],
+      ["var", ["var f = 1; { function f() {} } typeof f", "typeof f"], ["function", "function"]],
+      ["an assignment afterwards", [";{ function f() {} } f = 7; f", "f"], [7, 7]],
+      ["a strict line", ["'use strict'; const f = 1; { function f() {} } f", "f"], [1, 1]],
+      ["const in a function", ["function g() { const f = 1; { function f() {} } return f } g()", "g()"], [1, 1]],
+      ["nothing in a function", ["function g() { { function f() {} } return typeof f } g()", "typeof f"], ["function", "undefined"]],
+    ])("beside %s", async (_, lines, expected) => {
+      const context = vm.createContext({});
+      const values: unknown[] = [];
+      for (const line of lines) {
+        const result = await vm.runInContext(transpiler.transformSync(line), context);
+        values.push(result?.value);
+      }
+      expect(values).toEqual(expected);
+    });
+  });
+
   describe("import statements", () => {
     const transpiler = new Bun.Transpiler({ loader: "tsx", replMode: true });
 

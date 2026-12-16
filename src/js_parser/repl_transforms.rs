@@ -12,7 +12,8 @@ use bun_collections::VecExt;
 use bun_ast as js_ast;
 use bun_ast::flags;
 use bun_ast::stmt::Data as StmtData;
-use bun_ast::{B, Binding, E, Expr, ExprNodeList, G, S, Stmt};
+use bun_ast::symbol::follow_symbols;
+use bun_ast::{B, Binding, E, Expr, ExprNodeList, G, Ref, S, Stmt};
 
 use crate::p::P;
 
@@ -70,6 +71,69 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         // Apply transform with is_async based on presence of top-level await
         self.repl_transform_with_hoisting(parts, all_stmts, bump, has_top_level_await);
         true
+    }
+
+    /// The line becomes the body of a function, and its variables are declared around that. A function declared in a block
+    /// would be a variable of the body, even where the line has a `let` of that name.
+    pub(crate) fn is_in_block_of_repl(&self) -> bool {
+        let stops_hoisting = |scope: &&js_ast::Scope<'_>| scope.kind_stops_hoisting();
+        self.options.repl_mode
+            && !self.is_strict_mode()
+            && !self.is_in_module_scope()
+            && self
+                .open_scopes()
+                .map(|scope| &**scope)
+                .filter(stops_hoisting)
+                .count()
+                == 1
+    }
+
+    /// Whether the function `name` of a block is also a variable of the line: no `let`, `const` or class has that name.
+    pub(crate) fn is_variable_of_repl(&self, name: Ref) -> bool {
+        let follow = |found: Ref| follow_symbols(self.symbols.as_slice(), found);
+        let member = self
+            .module_scope()
+            .members
+            .get(self.load_name_from_ref(name));
+        member.is_some_and(|member| follow(member.ref_) == follow(name))
+    }
+
+    /// `this.name = name`
+    pub(crate) fn store_block_function_of_repl(&mut self, name: js_ast::LocRef) -> Stmt {
+        self.block_functions_of_repl.push(name);
+        self.record_usage(name.ref_);
+        let target = self.new_expr(E::This {}, name.loc);
+        let left = self.new_expr(
+            E::Dot {
+                target,
+                name: self.load_name_from_ref(name.ref_).into(),
+                name_loc: name.loc,
+                ..Default::default()
+            },
+            name.loc,
+        );
+        let right = self.new_expr(
+            E::Identifier {
+                ref_: name.ref_,
+                ..Default::default()
+            },
+            name.loc,
+        );
+        let value = self.new_expr(
+            E::Binary {
+                op: js_ast::OpCode::BinAssign,
+                left,
+                right,
+            },
+            name.loc,
+        );
+        self.s(
+            S::SExpr {
+                value,
+                ..Default::default()
+            },
+            name.loc,
+        )
     }
 
     /// Transform code with hoisting and IIFE wrapper
@@ -469,6 +533,16 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                     inner_stmts.push(*stmt);
                 }
             }
+        }
+
+        for name in core::mem::take(&mut self.block_functions_of_repl) {
+            let binding = Binding::alloc(bump, B::Identifier { r#ref: name.ref_ }, name.loc);
+            let hoisted = S::Local {
+                kind: S::Kind::KVar,
+                decls: repl_one_decl(bump, binding),
+                ..Default::default()
+            };
+            hoisted_stmts.push(self.s(hoisted, name.loc));
         }
 
         // Wrap the last expression in return { value: expr }

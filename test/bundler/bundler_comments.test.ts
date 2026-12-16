@@ -585,6 +585,11 @@ describe("magic comments", () => {
     },
   });
 
+  itBundled("are not prose that starts like an option", {
+    files: { "/entry.js": `// webpackConfig is merged here\nclass A { @dec a = 1 }` },
+    onAfterBundle: api => api.expectFile("/out.js").not.toContain("webpackConfig"),
+  });
+
   itBundled("are removed with the whitespace", {
     ...options,
     minifyWhitespace: true,

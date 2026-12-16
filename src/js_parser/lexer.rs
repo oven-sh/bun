@@ -2062,6 +2062,11 @@ impl<'a, 'log> Lexer<'a, 'log> {
         chunk: &[u8],
         pure: PureAnnotation,
     ) -> usize {
+        // Most are JSDoc tags.
+        if !matches!(chunk, [b'_' | b'j' | b' ', ..]) {
+            return 0;
+        }
+
         if pure == PureAnnotation::Allow {
             if strings::has_prefix_with_word_boundary(chunk, b"__PURE__") {
                 self.has_pure_comment_before = true;

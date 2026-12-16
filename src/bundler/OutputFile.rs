@@ -85,6 +85,38 @@ impl OutputFile {
     }
 }
 
+/// The umask decides the permissions of a new file.
+fn create(dir: Fd, path: &[u8], is_executable: bool) -> bun_sys::Maybe<bun_sys::File> {
+    let flags = O::WRONLY | O::CREAT | O::TRUNC | O::CLOEXEC;
+    let mode = if is_executable { 0o777 } else { 0o666 };
+    bun_sys::File::openat(dir, path, flags, mode)
+}
+
+pub(crate) fn write(dir: Fd, path: &[u8], bytes: &[u8], is_executable: bool) -> bun_sys::Maybe<()> {
+    create(dir, path, is_executable)?.write_all(bytes)
+}
+
+/// Joins one block at a time, so that the whole file is never in memory.
+pub(crate) fn write_pieces(
+    dir: Fd,
+    path: &[u8],
+    pieces: &bun_core::string_joiner::StringJoiner,
+) -> bun_sys::Maybe<bun_sys::File> {
+    const BLOCK_SIZE: usize = 512 << 10;
+    let file = create(dir, path, false)?;
+    let mut block = Vec::with_capacity(pieces.len.min(BLOCK_SIZE));
+    for mut piece in pieces.node_slices() {
+        while let Some(end_of_block) = piece.split_off(..BLOCK_SIZE - block.len()) {
+            block.extend_from_slice(end_of_block);
+            file.write_all(&block)?;
+            block.clear();
+        }
+        block.extend_from_slice(piece);
+    }
+    file.write_all(&block)?;
+    Ok(file)
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct BakeExtra {
     pub route: BakeRouteKind,
@@ -195,6 +227,18 @@ impl OutputFile {
         }
     }
 
+    /// What refers to an asset or describes it.
+    pub(crate) fn clone_without_contents(&self) -> OutputFile {
+        OutputFile {
+            src_path: self.src_path.clone(),
+            dest_path: self.dest_path.clone(),
+            value: Value::Noop,
+            referenced_css_chunks: Box::default(),
+            exports: BundleExports::default(),
+            ..*self
+        }
+    }
+
     /// `dest_path` is relative to `root_dir`.
     pub fn write_to_disk(&self, root_dir: Fd) -> Result<(), Error> {
         match &self.value {
@@ -203,14 +247,13 @@ impl OutputFile {
                 // already written to disk
             }
             Value::Buffer { bytes } => {
-                self.make_parent_dir(root_dir)?;
-                let _ = bun_sys::write_file(&bun_sys::WriteFileArgs {
-                    data: bun_sys::WriteFileData::Buffer { buffer: bytes },
-                    encoding: bun_sys::WriteFileEncoding::Buffer,
-                    mode: self.file_mode(),
-                    dirfd: root_dir,
-                    file: bun_sys::PathOrFileDescriptor::Path(&self.dest_path),
+                let open = || create(root_dir, &self.dest_path, self.is_executable);
+                // Only the first file in a directory has to make it.
+                let file = open().or_else(|_| {
+                    self.make_parent_dir(root_dir)?;
+                    open()
                 })?;
+                file.write_all(bytes)?;
             }
             Value::Copy => self.copy_to(root_dir)?,
         }
@@ -227,8 +270,7 @@ impl OutputFile {
             _ => {}
         }
         let src = File::openat(Fd::cwd(), &self.src_path, O::RDONLY | O::CLOEXEC, 0)?;
-        let flags = O::WRONLY | O::CREAT | O::TRUNC | O::CLOEXEC;
-        let dest = File::openat(root_dir, &self.dest_path, flags, self.file_mode())?;
+        let dest = create(root_dir, &self.dest_path, self.is_executable)?;
         bun_sys::copy_file(src.fd(), dest.fd())
     }
 
@@ -238,10 +280,6 @@ impl OutputFile {
             return Ok(());
         }
         bun_sys::Dir::borrow(&root_dir).make_path(parent)
-    }
-
-    fn file_mode(&self) -> bun_sys::Mode {
-        if self.is_executable { 0o755 } else { 0o644 }
     }
 }
 

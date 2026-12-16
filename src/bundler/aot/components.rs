@@ -4,7 +4,7 @@ use crate::options::Target;
 use crate::parse_task::Step;
 use crate::parse_task::parse_worker::run_with_source_code;
 use crate::{ParseTask, Worker};
-use bun_aot::load::source_provider::{ComponentFile, apply_jsx_settings};
+use bun_aot::load::source_provider::{ComponentFile, apply_jsx_settings, ts_config_of};
 use bun_ast::{Index, Log};
 use bun_js_parser::{ExpandedImportMetaGlob, ImportMetaGlobMode};
 use bun_ptr::{ParentRef, detach_lifetime, detach_lifetime_ref};
@@ -60,7 +60,7 @@ fn parse(
             set_main_inlining(worker, inlines_main);
         });
         // Load fails the build on a macro import, so nothing is lost by disabling macros here.
-        worker.transpiler_for_target(TARGET).options.no_macros = true;
+        worker.transpiler.options.no_macros = true;
         set_main_inlining(&mut worker, false);
         let mut task = create_task(context, file);
         let mut step = Step::Pending;
@@ -79,8 +79,7 @@ fn parse(
 
 /// A worker may run an entry point too, so the load folds `import.meta.main` there, not the parser.
 fn set_main_inlining(worker: &mut Worker, inlines_main: bool) {
-    let options = &mut worker.transpiler_for_target(TARGET).options;
-    options.inline_entrypoint_import_meta_main = inlines_main;
+    worker.transpiler.options.inline_entrypoint_import_meta_main = inlines_main;
 }
 
 fn create_task(context: &BuildContext, file: &ComponentFile<'_>) -> ParseTask<'static> {
@@ -102,9 +101,7 @@ fn create_task(context: &BuildContext, file: &ComponentFile<'_>) -> ParseTask<'s
         loader: Some(file.loader),
         jsx,
         source_index: Index::init(SOURCE_INDEX),
-        emit_decorator_metadata: file.settings.emits_decorator_metadata,
-        experimental_decorators: file.settings.experimental_decorators,
-        use_define_for_class_fields: file.settings.use_define_for_class_fields != Some(false),
+        ts_config: ts_config_of(file.settings),
         is_entry_point: file.is_entry_point,
         ..Default::default()
     }

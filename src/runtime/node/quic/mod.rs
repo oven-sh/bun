@@ -2,6 +2,7 @@
 
 pub(crate) mod endpoint;
 pub(crate) mod session;
+mod state_and_stats;
 pub(crate) mod stream;
 pub(crate) mod tls;
 

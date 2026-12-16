@@ -395,6 +395,9 @@ pub(crate) fn schedule_barrel_deferred_imports(
 ) -> Result<i32, AllocError> {
     let ast = &this.graph.ast;
     let file_import_records = &ast.items_import_records()[result_source_index as usize];
+    if file_import_records.is_empty() {
+        return Ok(0);
+    }
     let file_named_imports = &ast.items_named_imports()[result_source_index as usize];
     let file_dynamic_uses = &ast.items_dynamic_import_aliases()[result_source_index as usize];
 

@@ -33,7 +33,7 @@ extern "C" void Bun__napi_register_cleanup_zig(napi_env env);
 extern "C" void Bun__napi_threadsafe_function_env_teardown(napi_env env, void* tsfn);
 extern "C" void Bun__napi_run_finalizers_after_teardown_wait(napi_env env);
 extern "C" void Bun__napi_suppress_crash_on_abort_if_desired();
-extern "C" void Bun__crashHandler(const char* message, size_t message_len);
+extern "C" void Bun__crashHandler(FfiSlice<char> message);
 
 namespace Zig {
 class NapiRef;
@@ -156,10 +156,10 @@ struct napi_async_cleanup_hook_handle__ {
     }
 };
 
-#define NAPI_ABORT(message)                                    \
-    do {                                                       \
-        Bun__napi_suppress_crash_on_abort_if_desired();        \
-        Bun__crashHandler(message "", sizeof(message "") - 1); \
+#define NAPI_ABORT(message)                                        \
+    do {                                                           \
+        Bun__napi_suppress_crash_on_abort_if_desired();            \
+        Bun__crashHandler({ message "", sizeof(message "") - 1 }); \
     } while (0)
 
 #define NAPI_RELEASE_ASSERT(assertion, ...)                                                                         \

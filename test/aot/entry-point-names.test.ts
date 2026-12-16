@@ -154,7 +154,8 @@ for (const [title, flags] of [
     const command = [bunExe(), "build", "--compile", ...flags, ...others, "--outfile", join(String(dir), "none")];
     const refused = await spawned(command, String(dir), bunEnv);
     expect(refused.exitCode).not.toBe(0);
-    expect(refused.stdout + refused.stderr).toContain("No output files to bundle");
+    expect(refused.stdout + refused.stderr).toContain("needs a script that it starts with");
+    expect(refused.stdout + refused.stderr).toContain("--target=browser");
   });
 }
 

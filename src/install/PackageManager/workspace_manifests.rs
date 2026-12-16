@@ -1,7 +1,7 @@
 use core::fmt;
 
 use bstr::BStr;
-use bun_collections::HashMap;
+use bun_collections::{HashMap, MapEntry};
 use bun_core::{Global, Output};
 use bun_semver as Semver;
 
@@ -13,10 +13,7 @@ use crate::lockfile::package::{
 };
 use crate::lockfile::{self, DependencySlice, Lockfile, Package};
 use crate::npm::{FindResult, FindVersionResult, MinimumReleaseAgeExcludes, PackageManifest};
-use crate::{
-    Dependency, DependencyID, Features, PackageID, PackageNameHash, ResolutionTag,
-    invalid_package_id,
-};
+use crate::{Dependency, DependencyID, Features, PackageID, PackageNameHash, ResolutionTag};
 
 use super::PackageManager;
 use super::add_remove_with_filter::{
@@ -255,10 +252,9 @@ impl DeclaredDependencies {
                     },
                 }
             };
-            let installed =
-                manager.lockfile.packages.items_dependencies()[workspace_pkg_id as usize];
-            for dep_id in pkg.dependencies.begin()..pkg.dependencies.end() {
-                let dep = &scratch.lockfile.buffers.dependencies[dep_id as usize];
+            let installed = manager.lockfile.packages.items_dependencies()[workspace_pkg_id];
+            for dep_id in pkg.dependencies.ids() {
+                let dep = &scratch.lockfile.buffers.dependencies[dep_id];
                 let range = scratch
                     .lockfile
                     .catalogs
@@ -270,10 +266,12 @@ impl DeclaredDependencies {
                 else {
                     continue;
                 };
-                let package_id = manager.lockfile.buffers.resolutions[installed_dep_id as usize];
-                if package_id == invalid_package_id
-                    || manager.lockfile.packages.items_resolution()[package_id as usize].tag
-                        != ResolutionTag::Npm
+                let Some(package_id) = manager.lockfile.buffers.resolutions[installed_dep_id].get()
+                else {
+                    continue;
+                };
+                if manager.lockfile.packages.items_resolution()[package_id].tag
+                    != ResolutionTag::Npm
                 {
                     continue;
                 }
@@ -300,7 +298,7 @@ impl DeclaredDependencies {
     }
 
     pub fn dependency(&self, row: &DeclaredDependency) -> &Dependency {
-        &self.lockfile.buffers.dependencies[row.dep_id as usize]
+        &self.lockfile.buffers.dependencies[row.dep_id]
     }
 
     /// An npm range or a dist tag, `catalog:` references resolved through the root package.json.
@@ -347,8 +345,8 @@ fn installed_row(
     dep: &Dependency,
 ) -> Option<DependencyID> {
     let mut same_name = None;
-    for id in rows.begin()..rows.end() {
-        let row = &lockfile.buffers.dependencies[id as usize];
+    for id in rows.ids() {
+        let row = &lockfile.buffers.dependencies[id];
         if same_row(dep, row) {
             return Some(id);
         }
@@ -400,10 +398,10 @@ impl WorkspaceManifests {
         // `workspace:` also links the root package by its name, unless a member has that name.
         let root_name_hash = scratch.root.name_hash;
         let lockfile = &mut scratch.lockfile;
-        if root_name_hash != 0 && !lockfile.workspace_paths.contains(&root_name_hash) {
-            lockfile
-                .workspace_paths
-                .put(root_name_hash, Semver::String::from(b"."));
+        if root_name_hash != 0
+            && let MapEntry::Vacant(path) = lockfile.workspace_paths.entry(root_name_hash)
+        {
+            path.insert(Semver::String::from(b"."));
             let version = fetch_entry(manager, &WorkspaceTarget::root())
                 .root
                 .get(b"version");

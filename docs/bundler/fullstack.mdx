@@ -39,18 +39,14 @@ const server = serve({
       return Response.json(user);
     },
   },
-
-  // Enable development mode for:
-  // - Detailed error messages
-  // - Hot reloading (Bun v1.2.3+ required)
-  development: true,
 });
 
 console.log(`Listening on ${server.url}`);
 ```
 
 ```bash terminal icon="terminal"
-bun run app.ts
+bun --hot app.ts # development: detailed error messages and hot reloading
+bun app.ts       # production
 ```
 
 ## HTML Routes
@@ -180,7 +176,7 @@ export default function App() {
 
 ## Development Mode
 
-When building locally, enable development mode by setting `development: true` in `Bun.serve()`.
+When building locally, enable development mode by running `bun --hot`, or by setting `development: true` in `Bun.serve()`.
 
 ```ts title="src/backend.ts" icon="/icons/typescript.svg"
 import homepage from "./index.html";
@@ -270,9 +266,9 @@ serve({
 
 ### Runtime Bundling
 
-If you'd rather not add a build step, set `development: false` in `Bun.serve()`.
+If you'd rather not add a build step, run the server in production mode, which is the default.
 
-With this setting, Bun:
+In production mode, Bun:
 
 - Enables in-memory caching of bundled assets. Bun bundles assets lazily on the first request to an `.html` file and caches the result in memory until the server restarts.
 - Enables `Cache-Control` and `ETag` headers
@@ -326,7 +322,8 @@ serve({
 
       async DELETE(req) {
         // Handle DELETE requests
-        await deleteUser(req.params.id);
+        const { id } = await req.json();
+        await deleteUser(id);
         return new Response(null, { status: 204 });
       },
     },
@@ -357,7 +354,7 @@ serve({
 
     // Wildcard routes
     "/api/files/*": async req => {
-      const filePath = req.params["*"];
+      const filePath = new URL(req.url).pathname.slice("/api/files/".length);
       const file = await getFile(filePath);
       return new Response(file);
     },
@@ -370,7 +367,7 @@ serve({
 ```ts title="src/backend.ts" icon="/icons/typescript.svg"
 serve({
   routes: {
-    "/api/data": {
+    "/api/data/:id": {
       async POST(req) {
         // Parse JSON body
         const body = await req.json();
@@ -506,11 +503,13 @@ If an environment variable is not set, you may see runtime errors like `Referenc
 
 </Note>
 
+A page gets the values that the server process starts with. To read `.env.production`, start the server with `NODE_ENV=production`.
+
 See [HTML & static sites](/bundler/html-static#inline-environment-variables) for build-time configuration and examples.
 
 ## Sourcemaps
 
-In development, Bun generates linked sourcemaps for bundled routes and serves them alongside the JavaScript and CSS chunks. In production (`development: false`), sourcemaps are disabled by default so the server does not expose your original source code.
+In development, Bun generates linked sourcemaps for bundled routes and serves them alongside the JavaScript and CSS chunks. In production, sourcemaps are disabled by default so the server does not expose your original source code.
 
 To override the default, set the `sourcemap` option in your `bunfig.toml`:
 
@@ -533,7 +532,7 @@ Bun uses `HTMLRewriter` to scan for `<script>` and `<link>` tags in HTML files a
 - Transpiles TypeScript, JSX, and TSX in `<script>` tags
 - Bundles imported dependencies
 - Generates sourcemaps for debugging in development
-- Minifies when `development` is not `true` in `Bun.serve()`
+- Minifies in production
 
 ```html title="index.html" icon="file-code"
 <script type="module" src="./counter.tsx"></script>
@@ -572,6 +571,9 @@ import { serve } from "bun";
 import { Database } from "bun:sqlite";
 import homepage from "./public/index.html";
 import dashboard from "./public/dashboard.html";
+
+const isDevelopment =
+  process.env.NODE_ENV !== "production" && process.execArgv.some(flag => flag === "--hot" || flag === "--watch");
 
 // Initialize database
 const db = new Database("app.db");
@@ -645,8 +647,7 @@ const server = serve({
     },
   },
 
-  // Enable development mode
-  development: {
+  development: isDevelopment && {
     hmr: true,
     console: true,
   },
@@ -915,7 +916,6 @@ my-app/
 
 ```ts title="server/config.ts" icon="/icons/typescript.svg"
 export const config = {
-  development: process.env.NODE_ENV !== "production",
   port: process.env.PORT || 3000,
   database: {
     url: process.env.DATABASE_URL || "./dev.db",
@@ -929,20 +929,9 @@ export const config = {
 ### Error Handling
 
 ```ts title="server/middleware.ts" icon="/icons/typescript.svg"
-export function errorHandler(error: Error, req: Request) {
+export function errorHandler(error: Error) {
   console.error("Server error:", error);
-
-  if (process.env.NODE_ENV === "production") {
-    return Response.json({ error: "Internal server error" }, { status: 500 });
-  }
-
-  return Response.json(
-    {
-      error: error.message,
-      stack: error.stack,
-    },
-    { status: 500 },
-  );
+  return Response.json({ error: "Internal server error" }, { status: 500 });
 }
 ```
 

@@ -4899,6 +4899,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     ref_ = existing.ref_;
                 }
                 MR::ReplaceWithNew => {
+                    if kind.is_function() {
+                        for &labeled in &self.labeled_functions {
+                            if js_ast::symbol::follow_symbols(&self.symbols, labeled)
+                                == existing.ref_
+                            {
+                                self.symbols[labeled.inner_index() as usize]
+                                    .set_remove_overwritten_function_declaration(true);
+                            }
+                        }
+                    }
                     self.symbols[symbol_idx].link.set(ref_);
 
                     let existing_kind = self.symbols[symbol_idx].kind;

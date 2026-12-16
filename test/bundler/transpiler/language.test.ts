@@ -235,6 +235,10 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     code: `{ function f() { return 1; } label: function f() { return 2; } console.log(f()); } console.log(f());`,
     output: "2\n2",
   },
+  "a labeled function that is declared again behind a variable": {
+    code: `console.log(f(), g(), h()); label: function f() { return 1; } var f; function f() { return 2; } label: function g() { return 1; } var g = () => 3; label: function g() { return 2; } label: function h() { return 1; } var h; function h() { return 2; } label: function h() { return 3; } console.log(f(), g(), h());`,
+    output: "2 2 3\n2 3 3",
+  },
   "the name of a function or class in a constant condition": {
     code: `
       var Conditional = true ? class Conditional {} : class Other {};

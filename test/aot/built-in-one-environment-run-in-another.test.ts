@@ -6,7 +6,8 @@ import { describe, expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { basename, join } from "path";
-import { canTrim, withoutFeatures } from "../bundler/compile-trim-features";
+import { withoutFeatures } from "../bundler/compile-trim-features";
+import { without } from "./harness/capabilities";
 import { built, slot, spawned, told, unsupported } from "./harness/commands";
 import { test } from "./harness/default-timeout";
 
@@ -163,7 +164,7 @@ console.log({ a: { b: { c: 1 } } });
     }),
   );
 
-  test.skipIf(!canTrim).each([
+  test.skipIf(!!without("--trim support")).each([
     ["--env-file", "undefined other.env\n"],
     ["--env-file-if-exists", ".env other.env\n"],
   ])("bun compile --trim --compile-autoload-dotenv with %s", (option, stdout) =>

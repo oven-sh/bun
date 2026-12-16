@@ -297,7 +297,7 @@ describe("bundler", () => {
       "entry.js.map": {
         files: ["../a.cjs", "../entry.js"],
         mappingsExactMatch:
-          ";;;;;;;EAAA;AAAA,EACAA,QAAO,UAAW,QAAS,GAAG;AAAA,IAAE,OAAO,OAAO;AAAA,EAAK,EAAG;AAAA;;;ACDtD,QAAQ,IAAI,WAAkB;",
+          ";;;;EAAA;AAAA,EACAA,QAAO,UAAW,QAAS,GAAG;AAAA,IAAE,OAAO,OAAO;AAAA,EAAK,EAAG;AAAA;;;ACDtD,QAAQ,IAAI,WAAkB;",
       },
     },
   });
@@ -323,9 +323,7 @@ describe("bundler", () => {
     },
     format: "cjs",
     onAfterBundle(api) {
-      expect(api.readFile("/out.js")).toMatch(
-        /__esm\(\{\s*"[^"]+"\(\) \{\n\s*"use strict";\n\s*"use other";\n\s*init_b\(\);/,
-      );
+      expect(api.readFile("/out.js")).toMatch(/__esm\(\(\) => \{\n\s*"use strict";\n\s*"use other";\n\s*init_b\(\);/);
     },
     run: { stdout: "b side effect\n2" },
   });

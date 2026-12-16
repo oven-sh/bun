@@ -63,6 +63,7 @@
 
 [bun_brotli]
 "field_valid_only_when:src/brotli/decoder/context_map.rs" = 1
+"wide_table:src/brotli/encoder/command.rs" = 1
 
 [bun_bundler]
 "bool_cluster:src/bundler/defines.rs" = 2
@@ -248,6 +249,7 @@
 "tested_then_indexed:src/http_types/ETag.rs" = 2
 "tested_then_indexed:src/http_types/MimeType.rs" = 1
 "tested_then_indexed:src/http_types/URLPath.rs" = 1
+"wide_table:src/http_types/MimeType.rs" = 1
 
 [bun_icu]
 "generic_body_not_generic:src/icu/capi/ffi/status.rs" = 1
@@ -395,6 +397,7 @@
 "tested_then_indexed:src/lint/rule.rs" = 1
 "tested_then_indexed:src/lint/utils/array.rs" = 1
 "tested_then_indexed:src/lint/utils/ts_utils/misc.rs" = 1
+"wide_table:src/lint/utils/eslint_utils/builtins.rs" = 1
 
 [bun_lint_driver]
 "reimplemented_helper:src/lint/driver/eslintrc.rs" = 1
@@ -544,6 +547,8 @@
 [bun_runtime]
 "bound_checked_only_in_debug:src/runtime/bake/dev_server/serialized_failure.rs" = 1
 "bound_checked_only_in_debug:src/runtime/bake/router/pattern.rs" = 1
+"compressible_embed:src/runtime/cli/init_command.rs" = 1
+"compressible_embed:src/runtime/ffi/ffi_body.rs" = 1
 "const_param_copies_code:src/runtime/server/RequestContext.rs" = 1
 "defaulted_failure:src/runtime/test_runner/pretty_format.rs" = 4
 "duplicate_body:src/runtime/api/bun/h2_frame_parser.rs" = 1
@@ -676,6 +681,7 @@
 "tested_then_unwrapped:src/runtime/ipc_host.rs" = 1
 "tested_then_unwrapped:src/runtime/test_runner/Order.rs" = 1
 "unchecked_construction:src/runtime/server/server_body.rs" = 5
+"wide_table:src/runtime/cli/Arguments.rs" = 2
 
 [bun_s3_signing]
 "tested_then_indexed:src/s3_signing/credentials.rs" = 1

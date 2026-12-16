@@ -47,6 +47,7 @@ mod insert_then_unwrap;
 mod int_facts;
 mod interchangeable_aliases;
 mod key_not_identity;
+mod large_data;
 mod lock_order;
 mod mir_flow;
 mod names;
@@ -187,6 +188,12 @@ pub struct MordantConfig {
     /// Like `freed-while-borrowed-frees`, for fns that free only on some
     /// paths, such as a reference count release that frees on the last one.
     pub freed_while_borrowed_releases: Vec<String>,
+    /// The bytes that a fix has to save before `compressible_embed` and
+    /// `wide_table` ask for it.
+    pub large_data_min_savings: usize = 8192,
+    /// Macros, by name, that embed a compressed file in the build that
+    /// ships, for `compressible_embed`.
+    pub compressing_macros: Vec<String>,
     /// The keys that the lints of `mordant_world` read.
     #[serde(skip)]
     pub world: mordant_world::Config,
@@ -378,6 +385,7 @@ fn register(
         true,
         safe_fn_returns_shared_mut::SafeFnReturnsSharedMut::default,
     );
+    r.add(true, move || large_data::LargeData::new(config));
     r.add_recorder(
         true,
         vec![unused_pub::UNUSED_PUB],

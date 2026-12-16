@@ -748,6 +748,9 @@ async function run(...cmd: string[]) {
   return { stdout: stdout.trim(), stderr, exitCode };
 }
 
+// See isExternalSpecifier in leaksan.supp. To match a suppression, each process would spend seconds in the symbolizer.
+const envWithoutFalseLeak = isASAN ? { ...bunEnv, Malloc: "1" } : bunEnv;
+
 /** Returns whether there is an executable. A hardened build must refuse to make one. */
 async function compileWithPackagesOnDisk(entry: string, outfile: string, ...moreFlags: string[]) {
   const flags = ["--aot-allow-code-from-disk", "--external", "package/*", "--outfile", outfile, ...moreFlags];
@@ -2225,7 +2228,12 @@ test.concurrent(
     const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
     if (!(await compileWithPackagesOnDisk(main, outfile))) return;
     async function output(...args: string[]) {
-      await using proc = Bun.spawn({ cmd: [outfile, ...args], cwd: String(own), env: bunEnv, stderr: "pipe" });
+      await using proc = Bun.spawn({
+        cmd: [outfile, ...args],
+        cwd: String(own),
+        env: envWithoutFalseLeak,
+        stderr: "pipe",
+      });
       return await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     }
     const outputs = ["before", "inside"].flatMap(start => [output(start, "tick"), output(start, "context")]);
@@ -2281,7 +2289,7 @@ test.concurrent(
     });
     const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
     const oneCarrier = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
-    const env = { ...bunEnv, ...oneCarrier, BUN_JSC_jsThreadTimeSlice: "1000000000" };
+    const env = { ...envWithoutFalseLeak, ...oneCarrier, BUN_JSC_jsThreadTimeSlice: "1000000000" };
     async function expectOutputs(command: string[], outputs: Record<string, string>) {
       for (const [how, stdout] of Object.entries(outputs)) {
         for (const first of ["thread", "main"]) {

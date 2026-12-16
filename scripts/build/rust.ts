@@ -36,7 +36,7 @@ import { existsSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { Abi, Arch, Config, OS } from "./config.ts";
 import { assert } from "./error.ts";
-import { computeCpuTargetFlags, rustLtoInLink, usesIcuOfLinuxSystem } from "./flags.ts";
+import { computeCpuTargetFlags, rustLtoInLink, usesBranchProtection, usesIcuOfLinuxSystem } from "./flags.ts";
 import type { Graph } from "./graph.ts";
 import { envify } from "./rust/cargo-env.ts";
 import { emitGeneratedInputsCheck, emitRustPlan, emitRustUnits, registerRustUnitRules } from "./rust/emit.ts";
@@ -364,7 +364,7 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
   // The one of `hardeningFlags` (flags.ts) rustc has and does not already do:
   // its stack probes are inline on this target with or without this.
   if (cfg.hardened) rustflags.push("-Zstack-protector=strong");
-  if (cfg.hardened && cfg.hardenedMalloc && cfg.arm64) rustflags.push("-Zbranch-protection=pac-ret");
+  if (usesBranchProtection(cfg)) rustflags.push("-Zbranch-protection=pac-ret,bti");
   if (cfg.hardened) rustflags.push("-Coverflow-checks=on");
   if (cfg.hardened) rustflags.push("-Zub-checks=yes");
   // Parallel frontend: rustc's default is single-threaded for parse / macro
@@ -437,6 +437,8 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
   rustflags.push("--check-cfg=cfg(bun_hardened_malloc)");
   if (cfg.hardenedMalloc) rustflags.push("--cfg=bun_hardened_malloc");
   rustflags.push("--check-cfg=cfg(bun_hardened)");
+  rustflags.push("--check-cfg=cfg(bun_bti)");
+  if (usesBranchProtection(cfg)) rustflags.push("--cfg=bun_bti");
   rustflags.push("--check-cfg=cfg(bun_starts_without_mdwe)");
   rustflags.push("--check-cfg=cfg(bun_locked_environment)");
   rustflags.push("--check-cfg=cfg(bun_refuses_execute_only_start)");

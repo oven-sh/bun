@@ -2143,11 +2143,10 @@ impl<const SSL: bool> NewServer<SSL> {
             .deprecated_report_extra_memory(core::mem::size_of::<ServerRequestContext<SSL, MUX>>());
 
         let global = self.global_this();
-        let is_transfer_encoding = request_body_length.is_some() && req.has_transfer_encoding();
         // HTTP/2 and HTTP/3 frame the body by END_STREAM or QUIC FIN, not Content-Length.
         let has_body = request_body_length.is_some_and(|len| {
             len > 0
-                || is_transfer_encoding
+                || req.has_transfer_encoding()
                 || (MUX && req.content_length().is_none() && !resp.request_body_ended())
         });
         let body_hive = crate::webcore::body::hive_alloc(if has_body {
@@ -2185,7 +2184,6 @@ impl<const SSL: bool> NewServer<SSL> {
 
         if let Some(req_len) = request_body_length {
             ctx.request_body_content_len.set(req_len);
-            ctx.flags.set_is_transfer_encoding(is_transfer_encoding);
             if has_body {
                 ctx.flags.set_is_waiting_for_request_body(true);
                 // uSockets does not buffer, so the handler is registered before JavaScript runs.

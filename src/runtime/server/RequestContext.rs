@@ -195,7 +195,10 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 // stream handling, error handling.
 use crate::api::native_promise_context;
 use crate::node::types::PathLikeExt as _;
-use crate::server::{AnyRequestContext, FileResponseStream, HTTPStatusText, file_response_stream};
+use crate::server::{
+    AnyRequestContext, AnyRequestContextRef, FileResponseStream, HTTPStatusText,
+    file_response_stream,
+};
 use crate::webcore::blob::BodyFacts;
 use crate::webcore::sink::ReadableSinkController;
 use crate::webcore::streams::ResponseEnd;
@@ -538,12 +541,15 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 crate::dispatch::fold(stream.cancel_with_reason(global_this, JSValue::UNDEFINED));
             }
         }
-        let mut body = core::mem::replace(response.get_body_value(), Body::Value::Used);
+        let body = core::mem::replace(response.get_body_value(), Body::Value::Used);
         // A pending body that was never read has no stream to cancel, only its producer.
-        if let Body::Value::Locked(locked) = &mut body
-            && !locked.producer.has_all_input()
+        if let Body::Value::Locked(locked) = &body
+            && let Some(body_source) = locked
+                .body_source
+                .map(Body::BodySourceHandle::to_source_handle)
+            && !body_source.has_all_input()
         {
-            locked.producer.cancel(JSValue::UNDEFINED);
+            body_source.cancel(JSValue::UNDEFINED);
         }
     }
 
@@ -1302,7 +1308,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         Self::on_abort(this, resp);
     }
 
-    fn on_abort(this: *mut Self, resp: uws::AnyResponse) {
+    pub(super) fn on_abort(this: *mut Self, resp: uws::AnyResponse) {
         ctx_log!("onAbort");
         let pinned = RequestContextRef::pin(this);
         let this = pinned.ctx();
@@ -1500,20 +1506,11 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         self.pathname.set(BunString::EMPTY);
     }
 
-    fn on_file_stream_complete(ctx: *mut c_void, _resp: uws::AnyResponse) {
-        let pinned = RequestContextRef::pin(ctx.cast::<Self>());
+    pub(super) fn on_file_stream_complete(this: *mut Self) {
+        let pinned = RequestContextRef::pin(this);
         let this = pinned.ctx();
         let _base_ref = this.detach_response();
         this.end_request_streaming_and_drain();
-    }
-
-    fn on_file_stream_abort(ctx: *mut c_void, resp: uws::AnyResponse) {
-        Self::on_abort(ctx.cast::<Self>(), resp);
-    }
-
-    fn on_file_stream_error(ctx: *mut c_void, resp: uws::AnyResponse, _err: bun_sys::Error) {
-        // FileResponseStream already force-closed the socket; just clean up.
-        Self::on_file_stream_complete(ctx, resp);
     }
 
     /// Forward uWS's drain notification to the streaming response sink so it
@@ -1813,19 +1810,10 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             file_type,
             offset: sendfile.offset as u64,
             length: regular_size.map(|_| sendfile.remain as u64),
-            owner: file_response_stream::StreamOwner::Ctx {
-                ctx: self.as_ctx_ptr().cast::<c_void>(),
-                on_complete: Self::on_file_stream_complete,
-                on_abort: Some(Self::on_file_stream_abort),
-                on_error: Self::on_file_stream_error,
-            },
+            owner: file_response_stream::StreamOwner::RequestContext(AnyRequestContext::init(
+                self.as_ctx_ptr(),
+            )),
         });
-    }
-
-    fn do_render_with_body_locked(this: NonNull<c_void>, value: &mut Body::Value) {
-        // SAFETY: the +1 taken at the `on_receive_value` registration site.
-        let this = unsafe { RefPtr::from_raw(this.cast::<Self>().as_ptr()) };
-        this.do_render_with_body(std::ptr::from_mut(value), None);
     }
 
     fn render_with_blob_from_body_value(&self) {
@@ -2933,8 +2921,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     return;
                 }
 
-                if lock.task.is_some() {
-                    // The producer waits for `onStartStreaming`.
+                if lock.body_source.is_some() {
+                    // It waits for `on_start_streaming`.
                     let context = this.script_context();
                     let readable = match value.to_readable_stream(&global_this.js_thread(context)) {
                         Ok(readable) => readable,
@@ -2949,12 +2937,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 }
 
                 // No stream and no other consumer: wait for `Value::resolve`.
-                // The registered callback owns a +1 on `this`, released by
-                // `do_render_with_body_locked`.
-                this.ref_();
                 this.flags.set_has_marked_pending(true);
-                lock.on_receive_value = Some(Self::do_render_with_body_locked);
-                lock.task = Some(NonNull::new(this.as_ctx_ptr().cast::<c_void>()).unwrap());
+                let ctx = AnyRequestContextRef::new(AnyRequestContext::init(this.as_ctx_ptr()));
+                lock.set_on_receive_value(Body::OnReceiveValue::RenderResponse(
+                    ctx,
+                    AnyRequestContextRef::do_render_with_body,
+                ));
 
                 return;
             }
@@ -3860,7 +3848,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     }
 
     pub(crate) fn on_start_buffering(&self) {
-        if let Some(server) = self.try_server() {
+        if self.try_server().is_some() {
             ctx_log!("onStartBuffering");
             // `.text()`/`.json()` want the whole body; disable pre-stream backpressure.
             self.flags.set_request_body_buffer_all(true);
@@ -3868,70 +3856,27 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             if let Some(resp) = self.live_resp() {
                 resp.grow_request_window();
             }
-            // TODO: check if is someone calling onStartBuffering other than onStartBufferingCallback
-            // if is not, this should be removed and only keep protect + setAbortHandler
-            // HTTP/3 (RFC 9114): Content-Length is optional; the body is
-            // delimited by stream FIN, so the H1 "no CL + no TE ⇒ empty"
-            // shortcut would drop it.
-            if !MUX
-                && !self.flags.is_transfer_encoding()
-                && self.request_body_content_len.get() == 0
-            {
-                // no content-length or 0 content-length
-                // no transfer-encoding
-                if let Some(body) = self.request_body_mut() {
-                    let mut old = core::mem::replace(body, Body::Value::Null);
-                    if let Body::Value::Locked(l) = &mut old {
-                        l.on_receive_value = None;
-                    }
-                    let mut new_body: Body::Value = Body::Value::Null;
-                    let global_this = server.global_this();
-                    let _ = Body::Value::resolve(
-                        &mut old,
-                        &mut new_body,
-                        &global_this.js_thread(server.context()),
-                    ); // TODO: properly propagate exception upwards
-                    *body = new_body;
-                }
-            }
         }
     }
 
     /// Allocates no buffer before the first chunk: the client can lie about the size, or abort.
     pub(crate) fn pending_request_body(&self, global_this: &JSGlobalObject) -> Body::Value {
         Body::Value::Locked(Body::PendingValue {
-            task: NonNull::new(self.as_ctx_ptr().cast()),
-            on_start_buffering: Some(Self::on_start_buffering_callback),
-            on_start_streaming: Some(Self::on_start_streaming_request_body_callback),
-            on_readable_stream_available: Some(Self::on_request_body_readable_stream_available),
-            producer: WebCore::streams::SourceHandle::ServerRequestBody(AnyRequestContext::init(
-                self.as_ctx_ptr(),
+            body_source: Some(Body::BodySourceHandle::ServerRequestBody(
+                AnyRequestContext::init(self.as_ctx_ptr()),
             )),
             ..Body::PendingValue::new(global_this)
         })
     }
 
-    fn on_request_body_readable_stream_available(
-        ptr: NonNull<c_void>,
+    pub(crate) fn on_request_body_readable_stream_available(
+        &self,
         global_this: &JSGlobalObject,
         readable: WebCore::ReadableStream,
-        _: &jsc::WrapperGuard<'_, WebCore::byte_stream::Source>,
     ) {
-        // SAFETY: `ptr` is the registered live body-callback context.
-        let this = unsafe { ptr.cast::<Self>().as_ref() };
-        debug_assert!(!this.request_body_readable_stream_ref.with_mut(|s| s.has()));
-        this.request_body_readable_stream_ref
+        debug_assert!(!self.request_body_readable_stream_ref.with_mut(|s| s.has()));
+        self.request_body_readable_stream_ref
             .set(readable_stream::Strong::init(readable, global_this));
-    }
-
-    fn on_start_buffering_callback(this: NonNull<c_void>) {
-        // SAFETY: `this` is the registered live body-callback context.
-        unsafe { this.cast::<Self>().as_ref() }.on_start_buffering();
-    }
-
-    fn on_start_streaming_request_body_callback(this: NonNull<c_void>) -> WebCore::DrainResult {
-        // SAFETY: `this` is the registered live body-callback context.
-        unsafe { this.cast::<Self>().as_ref() }.on_start_streaming_request_body()
     }
 
     pub(crate) fn get_remote_socket_info(&self) -> Option<uws::SocketAddress> {
@@ -4174,8 +4119,6 @@ bitflags::bitflags! {
         const HAS_CALLED_ERROR_HANDLER    = 1 << 5;
         const NEEDS_CONTENT_LENGTH        = 1 << 6;
         const NEEDS_CONTENT_RANGE         = 1 << 7;
-        /// Used to avoid looking at the uws.Request struct after it's been freed
-        const IS_TRANSFER_ENCODING        = 1 << 8;
         /// Used to identify if request can be safely deinitialized
         const IS_WAITING_FOR_REQUEST_BODY = 1 << 9;
         /// Used in renderMissing in debug mode to show the user an HTML page
@@ -4240,11 +4183,6 @@ impl Flags {
         needs_content_range,
         set_needs_content_range,
         NEEDS_CONTENT_RANGE
-    );
-    flag_accessor!(
-        is_transfer_encoding,
-        set_is_transfer_encoding,
-        IS_TRANSFER_ENCODING
     );
     flag_accessor!(
         is_waiting_for_request_body,

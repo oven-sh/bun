@@ -3,7 +3,7 @@ use crate::defines::{DefineExpr, DefineFlags, DotDefine};
 use crate::lexer::range_of_identifier;
 use crate::p::P;
 use crate::parser::options::Format;
-use crate::parser::{ExprOut, UsedAs};
+use crate::parser::{ExprOut, Substituted, UsedAs};
 use bstr::BStr;
 use bun_ast::{E, Expr, ExprData as Data, Loc, OptionalChain, symbol};
 use core::borrow::Borrow;
@@ -284,7 +284,7 @@ pub(super) fn end_substituted_optional_chain(
     target: &Expr,
     out: &mut ExprOut,
 ) {
-    let is_substituted = core::mem::take(&mut out.is_substituted);
+    let is_substituted = core::mem::take(&mut out.substituted) == Substituted::PropertyAccess;
     if *chain == Some(OptionalChain::Continuation)
         && !bun_ast::simplify::is_optional_chain(*target)
         // What `fold_optional_chain` leaves

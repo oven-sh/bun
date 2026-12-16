@@ -12,8 +12,8 @@ use crate::lower::import_meta_glob::is_object_keys_call;
 use crate::p::P;
 use crate::parser::{
     Consumer, DroppedCalls, ExprOut, FnOrArrowDataVisit, Form, HookCalls, PrependTempRefsOpts,
-    ReactRefresh, Ref, StrictModeFeature, ThenCatchChain, TransposeState, UsedAs, VisitArgsOpts,
-    prefill,
+    ReactRefresh, Ref, StrictModeFeature, Substituted, ThenCatchChain, TransposeState, UsedAs,
+    VisitArgsOpts, prefill,
 };
 use crate::scan::scan_side_effects::SideEffects;
 use bun_alloc::ArenaVecExt as _;
@@ -269,8 +269,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     && p.substitute_define(e, &[name], value, *flags, used_as)
                 {
                     p.ignore_usage(e_.ref_);
-                    out.is_defined_as_property_access =
-                        matches!(value, DefineExpr::Parts(parts) if parts.len() > 1);
+                    if matches!(value, DefineExpr::Parts(parts) if parts.len() > 1) {
+                        out.substituted = Substituted::NameWithPath;
+                    }
                     return out;
                 }
 
@@ -560,7 +561,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ) -> ExprOut {
         let was_name = matches!(callee.data, Data::EIdentifier(..));
         let out = self.visit_expr_out(callee, used_as);
-        if was_name && out.is_defined_as_property_access {
+        if was_name && out.substituted == Substituted::NameWithPath {
             *kind = E::CallKind::AsPrinted;
         }
         // Unlike in esbuild, this is "import_ns.fn()": CommonJS packages read "this" in their exports
@@ -697,7 +698,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 && p.substitute_define(e, &define.parts, value, *flags, used_as)
             {
                 return ExprOut {
-                    is_substituted: true,
+                    substituted: Substituted::PropertyAccess,
                     ..Default::default()
                 };
             }
@@ -1163,7 +1164,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 && p.substitute_define(e, &define.parts, value, *flags, used_as)
             {
                 return ExprOut {
-                    is_substituted: true,
+                    substituted: Substituted::PropertyAccess,
                     ..Default::default()
                 };
             }

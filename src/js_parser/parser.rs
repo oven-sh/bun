@@ -889,14 +889,21 @@ impl DroppedCalls {
     }
 }
 
+/// What a define replaced, where that matters to the parent.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Substituted {
+    #[default]
+    None,
+    PropertyAccess,
+    /// With `--define q=document.querySelector`, "q()" is called on "document". Not so in esbuild.
+    NameWithPath,
+}
+
 /// What a visited expression tells its parent.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ExprOut {
     pub(crate) dropped_calls: DroppedCalls,
-    /// It was a property access that a define matches.
-    pub(crate) is_substituted: bool,
-    /// With `--define q=document.querySelector`, "q()" is called on "document". Not so in esbuild.
-    pub(crate) is_defined_as_property_access: bool,
+    pub(crate) substituted: Substituted,
 }
 
 /// This function exists to tie all of these checks together in one place

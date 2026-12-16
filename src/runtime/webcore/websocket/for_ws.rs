@@ -184,12 +184,9 @@ pub(crate) fn feed<'a>(
     let Some(view) = chunk.downcast().filter(|&it| is_fixed(it)) else {
         return Err(cx.heap.type_error(format_args!("Expected a Uint8Array")));
     };
-    // Handlers run while it is being parsed. Only a view that has its buffer can be pinned.
-    view.buffer(cx)?;
-    let global = cx.global();
-    let pinned = PinnedArrayBuffer::pin(global, view.to_js())
-        .and_then(|mut it| it.copy_for_call_if_freeable_while_pinned().then_some(it));
-    let pinned = pinned.ok_or(bun_alloc::AllocError)?;
+    // Handlers run while it is being parsed.
+    let pinned =
+        PinnedArrayBuffer::pin_read_only(cx.global(), view.to_js()).ok_or(bun_alloc::AllocError)?;
     if let Some(client) = stream_client(socket) {
         client.feed(pinned.slice());
     }

@@ -266,22 +266,6 @@ impl ShellSubprocess {
         }
     }
 
-    /// `Heap::lastChanceToFinalize` deletes the `JSC::ArrayBuffer` impls
-    /// before the sweep that reaches us, so dropping the redirect target's
-    /// [`PinnedArrayBuffer`](jsc::PinnedArrayBuffer) would write to a
-    /// freed impl; defuse it.
-    ///
-    /// VM-shutdown finalizer only (on a live heap this would leak the pin and
-    /// GC root).
-    pub(crate) fn defuse_array_buffer_unpins(&self) {
-        for pipe in self.readers() {
-            if let BufferedOutput::ArrayBuffer { buf, .. } = &mut *pipe.buffered_output.borrow_mut()
-            {
-                buf.defuse();
-            }
-        }
-    }
-
     /// The caller starts the readers once the `Cmd` owns the result.
     // `sh::Result`'s `ShellErr` is a shared shell-wide error type defined in
     // `shell_body.rs`; boxing it here would change `pub fn` signatures across
@@ -450,8 +434,8 @@ pub(crate) struct SpawnArgs<'a> {
     pub(crate) foreground: bool,
     pub(crate) stdio: [Stdio; 3],
     /// `> ${arraybuffer}` redirect targets; the matching `stdio` slot is `Pipe`.
-    pub(crate) redirect_stdout: Option<jsc::PinnedArrayBuffer>,
-    pub(crate) redirect_stderr: Option<jsc::PinnedArrayBuffer>,
+    pub(crate) redirect_stdout: Option<jsc::ArrayBufferStrong>,
+    pub(crate) redirect_stderr: Option<jsc::ArrayBufferStrong>,
     pub path: &'a [u8],
     // ipc_mode: IPCMode,
     // ipc_callback: JSValue,
@@ -575,7 +559,7 @@ impl UnstartedReader {
 
 pub(crate) enum BufferedOutput {
     Bytelist(Vec<u8>),
-    ArrayBuffer { buf: jsc::PinnedArrayBuffer, i: u32 },
+    ArrayBuffer { buf: jsc::ArrayBufferStrong, i: u32 },
 }
 
 impl Default for BufferedOutput {
@@ -594,11 +578,14 @@ impl BufferedOutput {
     }
 
     /// Returns the bytes the command has written so far. With `2>&1 ${buf}`, the tee reads them from the `ArrayBuffer`.
-    pub(crate) fn slice(&self) -> &[u8] {
+    ///
+    /// SAFETY: no JS runs while the result is borrowed.
+    pub(crate) unsafe fn slice(&self) -> &[u8] {
         match self {
             BufferedOutput::Bytelist(b) => b.slice(),
             BufferedOutput::ArrayBuffer { buf, i } => {
-                let live = buf.live_slice();
+                // SAFETY: fn contract.
+                let live = unsafe { buf.current_slice() };
                 &live[..(*i as usize).min(live.len())]
             }
         }
@@ -611,14 +598,10 @@ impl BufferedOutput {
             }
             BufferedOutput::ArrayBuffer { buf, i } => {
                 // JS can resize the buffer between chunks.
-                let array_buf_slice = buf.live_slice_mut();
-                let idx = *i as usize;
-                // TODO: We should probably throw error here?
-                if idx >= array_buf_slice.len() {
+                let Some(length) = buf.write_at(*i as usize, bytes) else {
+                    // TODO: We should probably throw error here?
                     return;
-                }
-                let length = (array_buf_slice.len() - idx).min(bytes.len());
-                array_buf_slice[idx..idx + length].copy_from_slice(&bytes[..length]);
+                };
                 *i += u32::try_from(length).expect("int cast");
             }
         }
@@ -711,7 +694,7 @@ impl PipeReader {
     fn init(
         out_type: OutKind,
         stdio: &Stdio,
-        redirect_buf: Option<jsc::PinnedArrayBuffer>,
+        redirect_buf: Option<jsc::ArrayBufferStrong>,
         shellio: Option<&Rc<IOWriter>>,
         event_loop: EventLoopHandle,
         pipe: bun_sys::File,

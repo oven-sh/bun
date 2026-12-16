@@ -184,11 +184,6 @@ bool streamLinkMustDefer(JSC::VM& vm)
     return reinterpret_cast<uintptr_t>(currentStackPointer()) < reinterpret_cast<uintptr_t>(vm.softStackLimit()) + headroom;
 }
 
-bool canTransferArrayBuffer(JSC::ArrayBuffer& buffer)
-{
-    return !buffer.isDetached() && buffer.isDetachable();
-}
-
 // spec TransferArrayBuffer(O) = ArrayBufferCopyAndDetach(O, undefined, fixed-length):
 // resizability must NOT survive the transfer, or a later user resize() invalidates every
 // byte length the byte controller recorded. No JSArrayBuffer wrapper cell is created.
@@ -197,21 +192,21 @@ RefPtr<JSC::ArrayBuffer> transferArrayBufferImpl(JSGlobalObject* globalObject, J
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     ASSERT(!buffer.isDetached());
-    if (!buffer.isDetachable()) [[unlikely]] {
+    if (buffer.isWasmMemory() || buffer.isShared()) [[unlikely]] {
         throwTypeError(globalObject, scope, "Cannot transfer an ArrayBuffer that is not detachable"_s);
         return nullptr;
     }
-    if (buffer.isResizableNonShared()) [[unlikely]] {
+    // A pinned buffer is copied and stays attached, as in `ArrayBuffer.prototype.transfer()`.
+    if (buffer.isResizableNonShared() || !buffer.isDetachable()) [[unlikely]] {
         // Same shape as JSC's arrayBufferCopyAndDetach FixedLength slow path: copy into a
-        // fixed-length block, then detach the original.
+        // fixed-length block, then detach the original unless it is pinned.
         RefPtr<JSC::ArrayBuffer> copy = JSC::ArrayBuffer::tryCreate(buffer.span());
         if (!copy) [[unlikely]] {
             throwOutOfMemoryError(globalObject, scope);
             return nullptr;
         }
-        JSC::ArrayBufferContents droppedContents;
-        bool detached = buffer.transferTo(vm, droppedContents);
-        ASSERT_UNUSED(detached, detached);
+        if (buffer.isDetachable())
+            buffer.detach(vm);
         return copy;
     }
     JSC::ArrayBufferContents contents;

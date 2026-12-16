@@ -117,11 +117,9 @@ JSC::JSObject* extractSizeAlgorithm(const QueuingStrategyDict&); // userJS: no �
 // spec IsNonNegativeNumber(v) — pure type + range test, NO coercion.
 bool isNonNegativeNumber(JSC::JSValue); // userJS: no — WebStreamsMisc.cpp
 // spec TransferArrayBuffer(O). Throws TypeError on a non-transferable buffer.
-// (Runs no JS, but DETACHES `buffer`: callers must re-read any cached view length/vector()
+// (Runs no JS, but DETACHES an unpinned `buffer`: callers must re-read any cached view length/vector()
 // of the SOURCE buffer afterward.)
 RefPtr<JSC::ArrayBuffer> transferArrayBufferImpl(JSC::JSGlobalObject*, JSC::ArrayBuffer&); // userJS: no — WebStreamsMisc.cpp
-bool canTransferArrayBuffer(JSC::ArrayBuffer&); // userJS: no — WebStreamsMisc.cpp
-// spec CanTransferArrayBuffer(O) — pure.
 // spec CloneAsUint8Array(O) — allocation-throws only.
 JSC::JSUint8Array* cloneAsUint8Array(JSC::JSGlobalObject*, JSC::JSArrayBufferView*); // userJS: no — WebStreamsMisc.cpp
 // spec StructuredClone(v): no caller — every tee path passes cloneForBranch2 = false.

@@ -1393,6 +1393,16 @@ describe.concurrent("async compression of a resizable ArrayBuffer that shrinks a
   });
 });
 
+it("zstdCompress keeps a 256 KB input attached and compresses its original bytes", async () => {
+  const input = new Uint8Array(256 * 1024).fill(0x41);
+  const promise = zstdCompress(input);
+  new Uint8Array(input.buffer.transfer()).fill(0x42);
+  const byteLengthDuringCall = input.byteLength;
+  const compressed = await promise;
+  expect(byteLengthDuringCall).toBe(256 * 1024);
+  expect(zstdDecompressSync(compressed).equals(Buffer.alloc(256 * 1024, 0x41))).toBe(true);
+});
+
 describe.concurrent("Zstandard HTTP compression", () => {
   // Sample data for HTTP tests
   const testData = {

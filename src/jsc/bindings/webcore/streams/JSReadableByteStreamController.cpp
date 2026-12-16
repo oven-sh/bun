@@ -1134,7 +1134,7 @@ void readableByteStreamControllerRespondInternal(JSGlobalObject* globalObject, J
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSPullIntoDescriptor* firstDescriptor = controller->m_pendingPullIntos.first().get();
-    ASSERT(canTransferArrayBuffer(*firstDescriptor->m_buffer));
+    ASSERT(!firstDescriptor->m_buffer->isDetached() && firstDescriptor->m_buffer->isDetachable());
     readableByteStreamControllerInvalidateBYOBRequest(controller);
     ReadableStreamState state = controller->m_stream->m_state;
     if (state == ReadableStreamState::Closed) {

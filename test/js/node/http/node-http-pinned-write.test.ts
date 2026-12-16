@@ -109,16 +109,13 @@ describe.concurrent("node:http large Buffer writes are sent zero-copy", () => {
     },
   );
 
-  // A plain Buffer has no ArrayBuffer until `.buffer` is touched, and the
-  // pending write holds it without materializing one (doing so registers the
-  // bytes with the GC a second time). transfer() mid-write therefore detaches,
-  // as in Node, but it moves the storage rather than freeing it, so the bytes
-  // still to be written reach the client intact.
+  // A plain Buffer has no ArrayBuffer until the pending write pins it.
   test.skipIf(isWindows)("a plain Buffer transferred while its write is pending still arrives intact", async () => {
     const payload = makePayload(CHUNK_SIZE);
     const expectedHash = sha1(payload);
     let detachedWhilePending: boolean | undefined;
-    let moved: ArrayBuffer | undefined;
+    let detachedAfterDrain: boolean | undefined;
+    let transferred: ArrayBuffer | undefined;
     let handlerError: unknown;
     const serverReady = Promise.withResolvers<void>();
 
@@ -126,10 +123,13 @@ describe.concurrent("node:http large Buffer writes are sent zero-copy", () => {
       try {
         res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": String(CHUNK_SIZE) });
         res.write(payload);
-        moved = payload.buffer.transfer();
+        transferred = payload.buffer.transfer();
+        new Uint8Array(transferred).fill(0);
         detachedWhilePending = payload.buffer.detached;
         serverReady.resolve();
         await once(res, "drain");
+        payload.buffer.transfer();
+        detachedAfterDrain = payload.buffer.detached;
         res.end();
       } catch (e) {
         handlerError = e;
@@ -155,8 +155,9 @@ describe.concurrent("node:http large Buffer writes are sent zero-copy", () => {
     const body = received.subarray(received.indexOf("\r\n\r\n") + 4);
     expect(body.length).toBe(CHUNK_SIZE);
     expect(sha1(body)).toBe(expectedHash);
-    expect(detachedWhilePending).toBe(true);
-    expect(moved?.byteLength).toBe(CHUNK_SIZE);
+    expect(detachedWhilePending).toBe(false);
+    expect(detachedAfterDrain).toBe(true);
+    expect(transferred?.byteLength).toBe(CHUNK_SIZE);
   });
 
   test("Content-Length (non-chunked) path delivers the exact bytes", async () => {

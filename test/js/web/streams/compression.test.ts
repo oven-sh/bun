@@ -493,6 +493,24 @@ describe("CompressionStream and DecompressionStream", () => {
       await drained;
     });
 
+    test("CompressionStream keeps a 256 KB chunk attached and compresses its original bytes", async () => {
+      const chunk = new Uint8Array(256 * 1024).fill(0x41);
+      const cs = new CompressionStream("gzip");
+      const writer = cs.writable.getWriter();
+      const compressed = new Response(cs.readable).bytes();
+
+      const written = writer.write(chunk);
+      // What another thread has done arrives through the event loop, which these do not return to.
+      for (let i = 0; i < 1000; i++) await Promise.resolve();
+      new Uint8Array(chunk.buffer.transfer()).fill(0x42);
+      const byteLengthDuringWrite = chunk.byteLength;
+
+      await written;
+      await writer.close();
+      expect(byteLengthDuringWrite).toBe(256 * 1024);
+      expect(zlib.gunzipSync(await compressed).equals(Buffer.alloc(256 * 1024, 0x41))).toBe(true);
+    });
+
     test("writing a 2MB chunk does not block the JS thread", async () => {
       const big = randomBytes(2 * 1024 * 1024);
       const cs = new CompressionStream("gzip");

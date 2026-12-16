@@ -137,11 +137,6 @@
       "ResultEntry"
     ]
   },
-  "src/runtime/image/Image.rs": {
-    "unsafe impl Send": [
-      "PipelineTask"
-    ]
-  },
   "src/runtime/napi/napi_body.rs": {
     "VmBound<": [
       "TsfnJsSide"

@@ -14,7 +14,8 @@ use bun_jsc::bun_string_jsc;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
     ArrayBuffer, Completion, ErrorCode, JSGlobalObject, JSValue, Job, JobContext, JsError,
-    JsResult, JsThread, PinnedArrayBuffer, Strong, ThreadIsolated, ThreadIsolatedArg,
+    JsResult, JsThread, PinnedArrayBuffer, PinnedArrayBufferMut, Strong, ThreadIsolated,
+    ThreadIsolatedArg,
 };
 
 use crate::node::util::validators;
@@ -499,12 +500,9 @@ fn out_len_from_js(global: &JSGlobalObject, value: JsLocal<'_>) -> JsResult<usiz
 }
 
 /// The codecs `memcpy` from `in` to `out`.
-fn throw_if_overlapping(
-    global: &JSGlobalObject,
-    in_buf: &ArrayBuffer,
-    out_buf: &ArrayBuffer,
-) -> JsResult<()> {
-    if in_buf.overlaps(out_buf) {
+fn throw_if_overlapping(global: &JSGlobalObject, input: &[u8], out: &[u8]) -> JsResult<()> {
+    let (input, out) = (input.as_ptr_range(), out.as_ptr_range());
+    if input.start.max(out.start) < input.end.min(out.end) {
         return Err(global
             .err(
                 ErrorCode::INVALID_ARG_VALUE,
@@ -531,7 +529,7 @@ enum PendingInput {
 /// The ranges an async `write()` reads and fills. They do not overlap.
 struct PendingBuffers {
     input: PendingInput,
-    out: PinnedArrayBuffer,
+    out: PinnedArrayBufferMut,
 }
 
 // SAFETY: `pin` pins both views, or copies the input. The handle's `pendingInput` and `pendingOutput` root them.
@@ -541,32 +539,42 @@ impl PendingBuffers {
     /// Materializing a FastTypedArray's backing store can fail on OOM.
     fn pin(
         global: &JSGlobalObject,
-        in_js: JSValue,
+        in_buf: &ArrayBuffer,
         in_range: Range<usize>,
         out_js: JSValue,
         out_range: Range<usize>,
         input_copy: &mut InputCopy,
     ) -> JsResult<Self> {
-        let pin = |value| {
-            PinnedArrayBuffer::pin(global, value).ok_or_else(|| global.throw_out_of_memory())
-        };
-        let mut out = pin(out_js)?;
-        out.narrow(out_range.start, out_range.len());
+        let out = PinnedArrayBufferMut::pin_without_copy(
+            global,
+            out_js,
+            out_range.start,
+            out_range.len(),
+        )
+        .ok_or_else(|| global.throw_out_of_memory())?;
         if in_range.is_empty() {
             return Ok(Self {
                 input: PendingInput::Empty,
                 out,
             });
         }
-        let mut in_buf = pin(in_js)?;
-        // The pool thread reads the input later: it gets a copy if the pin can't keep the bytes mapped.
-        let input = if in_buf.can_be_freed_while_pinned() {
-            input_copy.fill(global, in_buf.byte_slice())?;
-            PendingInput::Copied(in_range)
-        } else {
-            in_buf.narrow(in_range.start, in_range.len());
-            throw_if_overlapping(global, &in_buf, &out)?;
-            PendingInput::Pinned(in_buf)
+        let pinned = PinnedArrayBuffer::pin_without_copy(
+            global,
+            in_buf.value,
+            in_range.start,
+            in_range.len(),
+        );
+        let input = match pinned {
+            Some(input) => {
+                throw_if_overlapping(global, input.slice(), out.slice())?;
+                PendingInput::Pinned(input)
+            }
+            // The pool thread reads the input later: it gets a copy if the pin can't keep the bytes mapped.
+            None if in_buf.can_be_freed_while_pinned() => {
+                input_copy.fill(global, in_buf.byte_slice())?;
+                PendingInput::Copied(in_range)
+            }
+            None => return Err(global.throw_out_of_memory()),
         };
         Ok(Self { input, out })
     }
@@ -574,7 +582,7 @@ impl PendingBuffers {
     fn slices<'a>(&'a mut self, input_copy: &'a InputCopy) -> (&'a [u8], &'a mut [u8]) {
         let input = match &self.input {
             PendingInput::Empty => &[],
-            PendingInput::Pinned(buffer) => buffer.byte_slice(),
+            PendingInput::Pinned(buffer) => buffer.slice(),
             PendingInput::Copied(range) => &input_copy.bytes[range.clone()],
         };
         (input, self.out.slice_mut())
@@ -876,9 +884,9 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
                 .throw());
         }
 
-        let (in_off, in_len): (usize, usize) = if in_js.is_null() {
+        let (in_buf, in_off, in_len) = if in_js.is_null() {
             // just a flush
-            (0, 0)
+            (ArrayBuffer::default(), 0, 0)
         } else {
             let in_buf = match in_js.as_array_buffer(global_this) {
                 Some(b) => b,
@@ -916,7 +924,7 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
                     )
                     .throw());
             }
-            (in_off, in_len)
+            (in_buf, in_off, in_len)
         };
 
         let Some(out_buf) = out_js.as_array_buffer(global_this) else {
@@ -956,7 +964,7 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
         let mut stream = self.borrow_idle_stream(global_this)?;
         let buffers = PendingBuffers::pin(
             global_this,
-            in_js,
+            &in_buf,
             in_off..in_off + in_len,
             out_js,
             out_off..out_off + out_len,
@@ -974,7 +982,7 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
         if is_short && stream.context.fills_window_first() && in_len + stream.unbroken != 0 {
             is_short = false;
             if let (true, PendingInput::Pinned(input)) = (is_first, &buffers.input) {
-                stream.try_whole_stream(flush, input.byte_slice(), out_len);
+                stream.try_whole_stream(flush, input.slice(), out_len);
             }
         }
         is_short |= out_len <= WorkAhead::MAX_LEN && stream.context.can_just_copy(in_len, out_len);
@@ -1094,7 +1102,7 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
                 .throw());
         }
         out_buf.narrow(out_off, out_len);
-        throw_if_overlapping(global_this, &in_buf, &out_buf)?;
+        throw_if_overlapping(global_this, in_buf.slice(), out_buf.slice())?;
 
         let mut stream = self.borrow_idle_stream(global_this)?;
         stream.begin();

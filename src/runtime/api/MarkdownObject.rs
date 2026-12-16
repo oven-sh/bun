@@ -150,15 +150,8 @@ fn pin(global: &JSGlobalObject, input: &StringOrBuffer) -> JsResult<Option<Pinne
     let StringOrBuffer::Buffer(buffer) = input else {
         return Ok(None);
     };
-    let value = buffer.value;
-    // A view without an `ArrayBuffer` has nothing to pin.
-    if value.materialize_array_buffer_view_buffer()
-        && let Some(mut pinned) = PinnedArrayBuffer::pin(global, value)
-        && pinned.copy_for_call_if_freeable_while_pinned()
-    {
-        return Ok(Some(pinned));
-    }
-    Err(global.throw_out_of_memory())
+    let pinned = PinnedArrayBuffer::pin_read_only(global, buffer.value);
+    pinned.map(Some).ok_or_else(|| global.throw_out_of_memory())
 }
 
 /// `bun:internal-for-testing`'s `setMaxMarkdownBlockBytesForTesting(limit)`:

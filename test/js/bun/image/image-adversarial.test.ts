@@ -1236,8 +1236,8 @@ describe("hostile option objects", () => {
 
   test("OversizeTypedArray input survives `.buffer` → transfer() while worker decodes (pin-after-adopt)", async () => {
     // Fresh Uint8Array > fastSizeLimit elements with no .buffer touched yet =
-    // OversizeTypedArray. The borrow helper adopts its storage into a real
-    // ArrayBuffer (createAdopted — wraps in place, no byte copy) and pins.
+    // OversizeTypedArray. `subarray()` adopts its storage into a real
+    // ArrayBuffer (createAdopted — wraps in place, no byte copy), which the job pins.
     // `transfer()` on a pinned buffer falls back to copyTo (JSC ArrayBuffer
     // .cpp:500), so the call SUCCEEDS but the original storage is untouched
     // — the worker keeps reading the same pointer.
@@ -1253,6 +1253,52 @@ describe("hostile option objects", () => {
     a.buffer.transfer();
     expect(a.byteLength).toBe(0);
   });
+
+  test("an input of more than 1,000 elements stays attached until it is decoded", async () => {
+    const expected = await new Bun.Image(tinyPng).png().toBase64();
+    const input = new Uint8Array(tinyPng.length + 4096);
+    input.set(tinyPng);
+    const pending = new Bun.Image(input).png().toBase64();
+    new Uint8Array(input.buffer.transfer()).fill(0);
+    const byteLengthDuringDecode = input.byteLength;
+    expect(await pending).toBe(expected);
+    expect(byteLengthDuringDecode).toBe(tinyPng.length + 4096);
+    input.buffer.transfer();
+    expect(input.byteLength).toBe(0);
+  });
+
+  test.concurrent.each(["memory.buffer", "new Uint8Array(memory.buffer)"])(
+    "decodes the original bytes of new Bun.Image(%s) when the WebAssembly.Memory grows",
+    async input => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+            const newMemory = () => new WebAssembly.Memory({ initial: 4, maximum: 8 });
+            const png = Buffer.from(process.env.PNG, "base64");
+            const jpeg = await new Bun.Image(png).resize(400, 400).jpeg().bytes();
+            const expected = await new Bun.Image(jpeg).resize(8, 8).png().toBase64();
+
+            const memory = newMemory();
+            new Uint8Array(memory.buffer).set(jpeg);
+            const image = new Bun.Image(${input}).resize(8, 8).png();
+            const pending = Array.from({ length: 64 }, () => image.toBase64());
+            memory.grow(1);
+            const otherViews = Array.from({ length: 4 }, () => new Uint8Array(newMemory().buffer).fill(0xee));
+            console.log((await Promise.all(pending)).every(result => result === expected), otherViews.length);
+          `,
+        ],
+        // Without fast memory, `grow()` moves the block on every platform.
+        env: { ...bunEnv, BUN_JSC_useWasmFastMemory: "0", PNG: Buffer.from(tinyPng).toString("base64") },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr }).toEqual({ stdout: "true 4\n", stderr: "" });
+      expect(exitCode).toBe(0);
+    },
+  );
 
   test("SharedArrayBuffer input is refused (cross-thread mutation surface)", () => {
     const sab = new SharedArrayBuffer(tinyPng.byteLength);

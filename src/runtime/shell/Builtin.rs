@@ -1,7 +1,7 @@
 //! A builtin command runs inside a `Cmd` state node and is reached through that node's `NodeId`.
 
 use bstr::BStr;
-use bun_jsc::PinnedArrayBuffer;
+use bun_jsc::ArrayBufferStrong;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicUsize};
 use std::rc::Rc;
@@ -181,7 +181,7 @@ enum BuiltinIO {
     /// Which buffer of the shell env it appends to: `2>&1` aims stderr at stdout's.
     Buf(EnvId, IoKind),
     ArrayBuf {
-        buf: PinnedArrayBuffer,
+        buf: ArrayBufferStrong,
         i: u32,
     },
     Discard,
@@ -190,7 +190,7 @@ enum BuiltinIO {
 /// Input stream of a builtin.
 pub(crate) enum BuiltinInput {
     Fd(Rc<IOReader>),
-    ArrayBuf { buf: PinnedArrayBuffer },
+    ArrayBuf { buf: ArrayBufferStrong },
     Blob(Box<crate::webcore::Blob>),
     Ignore,
 }
@@ -233,7 +233,7 @@ pub(crate) struct MemorySink<'a>(Memory<'a>);
 enum Memory<'a> {
     Captured(&'a mut Vec<u8>),
     ArrayBuf {
-        buf: &'a mut PinnedArrayBuffer,
+        buf: &'a mut ArrayBufferStrong,
         i: &'a mut u32,
     },
     Discard,
@@ -246,13 +246,10 @@ impl MemorySink<'_> {
             Memory::Captured(captured) => captured.extend_from_slice(bytes),
             Memory::ArrayBuf { buf, i } => {
                 // JS can resize the buffer between chunks.
-                let dst = buf.live_slice_mut().get_mut(*i as usize..);
-                let Some(dst) = dst.filter(|dst| !dst.is_empty()) else {
+                let Some(len) = buf.write_at(*i as usize, bytes) else {
                     use bun_sys::{E, Error, Tag};
                     return Err(Error::from_code(E::ENOSPC, Tag::write));
                 };
-                let len = dst.len().min(bytes.len());
-                dst[..len].copy_from_slice(&bytes[..len]);
                 *i = i.saturating_add(len as u32);
             }
             Memory::Discard => {}
@@ -276,22 +273,6 @@ pub(crate) fn split_flags(args: &[Arg]) -> (&[Arg], &[Arg]) {
 }
 
 impl Builtin {
-    /// `PinnedArrayBuffer::drop`'s unpin would write to a `JSC::ArrayBuffer`
-    /// impl the heap sweep already deleted; see
-    /// `ShellSubprocess::defuse_array_buffer_unpins`. VM-shutdown finalizer
-    /// only.
-    pub(crate) fn defuse_array_buf_pins(&mut self) {
-        if let BuiltinInput::ArrayBuf { buf, .. } = &mut self.stdin {
-            buf.defuse();
-        }
-        if let BuiltinIO::ArrayBuf { buf, .. } = &mut self.stdout {
-            buf.defuse();
-        }
-        if let BuiltinIO::ArrayBuf { buf, .. } = &mut self.stderr {
-            buf.defuse();
-        }
-    }
-
     /// Construct a `Builtin` for `kind`, install it into the owning Cmd's
     /// `exec` slot, then wire up file/jsbuf/`2>&1` redirections. Returns
     /// `None` (meaning: caller should now call `Builtin::start`). A
@@ -468,7 +449,8 @@ impl Builtin {
         if jsval.js_type().is_array_buffer_like() {
             // Each slot gets its own pin + GC root.
             let root = || {
-                PinnedArrayBuffer::root(global, jsval).ok_or_else(|| global.throw_out_of_memory())
+                ArrayBufferStrong::pin_and_root(global, jsval)
+                    .ok_or_else(|| global.throw_out_of_memory())
             };
             if redirect.stdin() {
                 set_stdin(BuiltinInput::ArrayBuf { buf: root()? });

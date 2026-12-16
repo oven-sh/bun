@@ -19,6 +19,7 @@ use crate::shell::subproc::{ShellIO, ShellSubprocess, SpawnArgs, Spawned, StdioK
 use crate::shell::util::{OutKind, Stdio};
 use crate::shell::yield_::Yield;
 use bun_core::strings::trim_suffix;
+use bun_jsc::ArrayBufferStrong;
 use bun_ptr::AliasableBox;
 
 pub(crate) struct Cmd<'a> {
@@ -648,8 +649,8 @@ impl<'a> Cmd<'a> {
                     Stdio::Blob(crate::webcore::blob::Any::from_owned_slice(bytes.to_vec()))
                 };
             }
-            let mut redirect_out = |fd: usize, slot: &mut Option<crate::jsc::PinnedArrayBuffer>| {
-                let Some(buf) = crate::jsc::PinnedArrayBuffer::root(global, jsval) else {
+            let mut redirect_out = |fd: usize, slot: &mut Option<ArrayBufferStrong>| {
+                let Some(buf) = ArrayBufferStrong::pin_and_root(global, jsval) else {
                     return Err(global.throw_out_of_memory());
                 };
                 stdio[fd] = Stdio::Pipe;
@@ -725,15 +726,8 @@ impl<'a> Cmd<'a> {
         Yield::Next(this)
     }
 
-    /// Drops `exec` for the VM-shutdown finalizer: defuses the
-    /// `> ${arraybuffer}` unpins first — the heap sweep already deleted the
-    /// `JSC::ArrayBuffer` impls they would write to.
+    /// Drops `exec` for the VM-shutdown finalizer, before the `io` of any node.
     pub(crate) fn deinit_from_finalizer(&mut self) {
-        match &mut self.exec {
-            Exec::Builtin(b) => b.defuse_array_buf_pins(),
-            Exec::Subproc(sub) => sub.child.defuse_array_buffer_unpins(),
-            Exec::None => {}
-        }
         self.exec = Exec::None;
     }
 
@@ -832,17 +826,19 @@ impl<'a> Cmd<'a> {
             me.exit_code = Some(e.get_errno() as ExitCode);
         }
         let output = pipe.buffered_output.take();
+        // SAFETY: the arms below only copy the bytes.
+        let bytes = unsafe { output.slice() };
         match (io, kind) {
             _ if me.node.redirect.redirects_elsewhere(io_kind) => {}
-            (IoOutKind::Fd(writer), _) => writer.capture(output.slice()),
+            (IoOutKind::Fd(writer), _) => writer.capture(bytes),
             // Quiet, or inside a cmd substitution.
             (&IoOutKind::Pipe(env), OutKind::Stdout) => {
                 let buffered = &mut interp.envs[env].buffered_stdout;
-                buffered.extend_from_slice(output.slice());
+                buffered.extend_from_slice(bytes);
             }
             (&IoOutKind::Pipe(env), OutKind::Stderr) => {
                 let buffered = &mut interp.envs[env].buffered_stderr;
-                buffered.extend_from_slice(output.slice());
+                buffered.extend_from_slice(bytes);
             }
         }
         me.finish_if_done(this)

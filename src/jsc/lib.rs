@@ -192,7 +192,8 @@ pub use self::js_value::{
 // and is wired into `event_loop::tick` directly at link time. No fn-pointer
 // hook is re-exported from the crate root.
 pub use self::array_buffer::{
-    ArrayBuffer, BinaryType, JSCArrayBuffer, PinnedArrayBuffer, TypedArrayType,
+    ArrayBuffer, ArrayBufferStrong, BinaryType, BufferSpansGuard, JSCArrayBuffer,
+    PinnedArrayBuffer, PinnedArrayBufferMut, TypedArrayType, collect_buffer_spans,
 };
 pub use self::console_object as ConsoleObject;
 pub use self::console_object::Formatter;

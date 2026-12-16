@@ -412,11 +412,10 @@ impl Driver<'_> {
         } else {
             input.value
         };
-        if value.materialize_array_buffer_view_buffer() {
-            *pinned = PinnedArrayBuffer::pin(global, value);
-        }
-        *input = **pinned
-            .as_ref()
+        *pinned = PinnedArrayBuffer::pin_read_only(global, value);
+        // The pin moves the bytes of a small view.
+        *input = (pinned.as_ref())
+            .and(value.as_array_buffer(global))
             .ok_or_else(|| global.throw_out_of_memory())?;
         if input.is_detached() {
             return Err(global.throw_type_error(format_args!("Buffer is detached")));

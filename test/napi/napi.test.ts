@@ -590,6 +590,56 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
     });
   });
 
+  describe("the finalizer of an external ArrayBuffer runs once, before that of the instance data", () => {
+    const setup = `
+      const addon = require(${JSON.stringify(join(__dirname, "napi-app/build/Debug/external_buffer_finalizer_order.node"))});
+      const writeToDevNull = (buffer, callback) =>
+        require("fs").write(require("fs").openSync(require("os").devNull, "w"), new Uint8Array(buffer), callback);
+    `;
+    const inWorker = (code: string) =>
+      `new (require("worker_threads").Worker)(${JSON.stringify(setup + code)}, { eval: true });`;
+    const detachOnExit = `const buffer = addon.create(); process.on("exit", () => addon.detach(buffer));`;
+
+    it.each([
+      [
+        "after napi_detach_arraybuffer returns",
+        setup + `addon.detach(addon.create()); setImmediate(() => addon.print("next turn"));`,
+        ["detached", "buffer finalizer", "next turn"],
+      ],
+      [
+        "after the callback of the fs.write that was its last user",
+        setup + `writeToDevNull(addon.create(), () => addon.print("written")); gc();`,
+        ["written", "buffer finalizer"],
+      ],
+      [
+        "after a detach in the callback of fs.write",
+        setup + `const buffer = addon.create(); writeToDevNull(buffer, () => addon.detach(buffer));`,
+        ["detached", "buffer finalizer"],
+      ],
+      ["after a detach in an exit listener", setup + detachOnExit, ["detached", "buffer finalizer"]],
+      ["after a detach in the exit listener of a worker", inWorker(detachOnExit), ["detached", "buffer finalizer"]],
+      [
+        "after a detach in the turn in which a worker exits",
+        inWorker(`addon.detach(addon.create()); process.exit(0);`),
+        ["detached", "buffer finalizer"],
+      ],
+    ])("%s, like Node", async (_, code, expected) => {
+      const run = async (exe: string) => {
+        await using proc = spawn({
+          cmd: [exe, "--expose-gc", "-e", code],
+          env: bunEnv,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout: stdout.trim().split(/\r?\n/), stderr, exitCode };
+      };
+      const [bun, node] = await Promise.all([run(bunExe()), run(await nodeExeMatchingAbi())]);
+      expect(bun).toEqual(node);
+      expect(bun).toEqual({ stdout: [...expected, "instance data finalizer"], stderr: "", exitCode: 0 });
+    });
+  });
+
   it.each(["has", "delete"])("napi_%s_property keeps the key while a Proxy runs code", async operation => {
     const output = await checkSameOutput(
       "test_property_key_outlives_user_code",

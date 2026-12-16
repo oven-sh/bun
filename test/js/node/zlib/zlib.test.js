@@ -1523,15 +1523,24 @@ describe("zlib.zstd", () => {
 });
 
 describe("async write buffer lifetime", () => {
-  it("keeps the input and output buffers attached while a native write is in flight", async () => {
+  it.each([
+    {
+      kind: "views of ArrayBuffers",
+      createBuffer: size => new Uint8Array(new ArrayBuffer(size)),
+      inLen: 64,
+      outLen: 1024,
+    },
+    { kind: "more than 1,000 elements", createBuffer: size => new Uint8Array(size), inLen: 2048, outLen: 4096 },
+  ])("keeps the input and output buffers attached while a native write is in flight ($kind)", async row => {
+    const { createBuffer, inLen, outLen } = row;
     const { promise, resolve } = Promise.withResolvers();
     const deflate = zlib.createDeflate();
     try {
       const handle = deflate._handle;
 
-      const input = new Uint8Array(new ArrayBuffer(64));
+      const input = createBuffer(inLen);
       input.fill(97);
-      const out = new Uint8Array(new ArrayBuffer(1024));
+      const out = createBuffer(outLen);
 
       // Mirror the bookkeeping processChunk() performs before calling
       // handle.write(), so the native write callback can complete normally.
@@ -1559,9 +1568,9 @@ describe("async write buffer lifetime", () => {
       out.buffer.transfer();
       input.buffer.transfer();
       expect(out.buffer.detached).toBe(false);
-      expect(out.byteLength).toBe(1024);
+      expect(out.byteLength).toBe(outLen);
       expect(input.buffer.detached).toBe(false);
-      expect(input.byteLength).toBe(64);
+      expect(input.byteLength).toBe(inLen);
 
       await promise;
 
@@ -1574,6 +1583,21 @@ describe("async write buffer lifetime", () => {
     } finally {
       deflate.close();
     }
+  });
+
+  it.each([
+    ["createGzip", "gunzipSync"],
+    ["createBrotliCompress", "brotliDecompressSync"],
+    ["createZstdCompress", "zstdDecompressSync"],
+  ])("zlib.%s() keeps a 256 KB chunk attached and compresses its original bytes", async (create, inverse) => {
+    const chunk = Buffer.alloc(256 * 1024, "a");
+    const compressor = zlib[create]();
+    compressor.end(chunk);
+    new Uint8Array(chunk.buffer.transfer()).fill(98);
+    const byteLengthDuringWrite = chunk.byteLength;
+    const compressed = Buffer.concat(await compressor.toArray());
+    expect(byteLengthDuringWrite).toBe(256 * 1024);
+    expect(zlib[inverse](compressed).equals(Buffer.alloc(256 * 1024, "a"))).toBe(true);
   });
 });
 

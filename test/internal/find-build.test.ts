@@ -14,10 +14,9 @@ describe.skipIf(isWindows)("bun run ci:errors with a canned `bk`", () => {
     "#!/bin/sh",
     'echo "bk $*" >> "$FAKE/calls"',
     'case "$1 $2" in',
-    '  "api /pipelines/bun/builds/"*"/annotations")',
+    '  "api /pipelines/bun/builds/"*"/annotations?per_page=100&page="*)',
     '    build="${2#/pipelines/bun/builds/}"',
-    '    of_build="$FAKE/annotations-${build%/annotations}.json"',
-    '    if [ -e "$of_build" ]; then cat "$of_build"; else cat "$FAKE/annotations.json"; fi && touch "$FAKE/annotations-read"',
+    '    cat "$FAKE/annotations-of-${build%%/*}-page-${2##*=}.json" && touch "$FAKE/annotations-read"',
     "    ;;",
     '  "api /pipelines/bun/builds/"*"?include_retried_jobs=true")',
     '    [ -e "$FAKE/annotations-read" ] || exit 1',
@@ -50,7 +49,6 @@ describe.skipIf(isWindows)("bun run ci:errors with a canned `bk`", () => {
     signal_reason?: string | null;
     soft_failed?: boolean;
     retried_in_job_id?: string | null;
-    retries_count?: number | null;
     started_at?: string | null;
     parallel_group_index?: number | null;
     parallel_group_total?: number | null;
@@ -66,7 +64,6 @@ describe.skipIf(isWindows)("bun run ci:errors with a canned `bk`", () => {
     signal_reason: null,
     soft_failed: false,
     retried_in_job_id: null,
-    retries_count: null,
     started_at: "2026-12-15T16:28:25.890Z",
     parallel_group_index: 1,
     parallel_group_total: 14,
@@ -88,6 +85,15 @@ describe.skipIf(isWindows)("bun run ci:errors with a canned `bk`", () => {
   const expired = (id: string, more: More = {}) =>
     job({ id, name: mac, state: "expired", exit_status: null, started_at: null, ...more });
   const then = (id: string): More => ({ retried_in_job_id: id });
+  /** A job that no agent took in any of its tries. The last try has the id. */
+  const expiredIn = (tries: number, id: string, more: More = {}) =>
+    Array.from({ length: tries }, (_, index) => {
+      const next = index + 2 === tries ? id : `${id}-try-${index + 2}`;
+      return expired(index + 1 === tries ? id : `${id}-try-${index + 1}`, {
+        ...more,
+        ...(index + 1 < tries && then(next)),
+      });
+    });
 
   const heading = (how: string, name = shard) => `== ${how}: ${name} ==`;
   const logs = `(bun run ci:logs ${build} saves the log of each failed job that ran)`;
@@ -143,7 +149,13 @@ describe.skipIf(isWindows)("bun run ci:errors with a canned `bk`", () => {
     using dir = tempDir("find-build", {
       calls: "",
       ...(jobsFailOnce && { "jobs-fail-once": "" }),
-      "annotations.json": JSON.stringify(annotations),
+      // 100 to a page, and a page that is full has one behind it.
+      ...Object.fromEntries(
+        Array.from({ length: Math.floor(annotations.length / 100) + 1 }, (_, page) => [
+          `annotations-of-${build}-page-${page + 1}.json`,
+          JSON.stringify(annotations.slice(page * 100, page * 100 + 100)),
+        ]),
+      ),
       ...(jobs && { "every-attempt.json": JSON.stringify({ number: build, state: "failed", meta_data, jobs }) }),
       ...(typeof merged === "object" && {
         "merged.json": JSON.stringify(branches.map(([headRefName]) => ({ headRefName }))),
@@ -151,7 +163,7 @@ describe.skipIf(isWindows)("bun run ci:errors with a canned `bk`", () => {
       ...Object.fromEntries(
         branches.flatMap(([branch, errors], index) => [
           [`builds-of-${branch}.json`, JSON.stringify([{ number: index + 1, state: "failed", web_url: "" }])],
-          [`annotations-${index + 1}.json`, JSON.stringify(errors)],
+          [`annotations-of-${index + 1}-page-1.json`, JSON.stringify(errors)],
         ]),
       ),
     });
@@ -177,7 +189,7 @@ describe.skipIf(isWindows)("bun run ci:errors with a canned `bk`", () => {
   }
   /** The requests of a run that compares with nothing, in their order. */
   const twoRequests = [
-    `bk api /pipelines/bun/builds/${build}/annotations`,
+    `bk api /pipelines/bun/builds/${build}/annotations?per_page=100&page=1`,
     `bk api /pipelines/bun/builds/${build}?include_retried_jobs=true`,
   ];
 
@@ -289,19 +301,17 @@ describe.skipIf(isWindows)("bun run ci:errors with a canned `bk`", () => {
   test.concurrent("jobs that no agent took are one entry for each step, with the tries of each", async () => {
     const other = ":darwin: 14 x64 - test-bun";
     const jobs = [
-      expired("replaced", then("one")),
-      expired("one", { retries_count: 1 }),
-      expired("two", { retries_count: 3 }),
-      expired("three", { retries_count: 3 }),
+      ...expiredIn(2, "one"),
+      ...expiredIn(4, "two"),
       expired("other", { name: other }),
-      expired("fourth-try", { name: ":darwin: any aarch64 - test-bun", retries_count: 3 }),
+      ...expiredIn(4, "fourth-try", { name: ":darwin: any aarch64 - test-bun" }),
     ];
     expect(await errorsOf({ jobs, annotations: [failing("test/js/a.test.ts")] })).toEqual({
       lines: [
         ...failingLines("test/js/a.test.ts"),
         `== expired: ${mac} ==`,
         `-- ${url("one")}`,
-        "no agent took these 3 jobs before the time in the queue ran out, in 2 to 4 tries each",
+        "no agent took these 2 jobs before the time in the queue ran out, in 2 to 4 tries each",
         `== expired: ${other} ==`,
         `-- ${url("other")}`,
         "no agent took this job before the time in the queue ran out",
@@ -314,7 +324,7 @@ describe.skipIf(isWindows)("bun run ci:errors with a canned `bk`", () => {
       calls: twoRequests,
     });
     // Each of them is a failed job of the build, and none of them has a log.
-    expect((await errorsOf({ jobs })).lines[0]).toBe("no error annotations, and 5 failed jobs that reported nothing:");
+    expect((await errorsOf({ jobs })).lines[0]).toBe("no error annotations, and 4 failed jobs that reported nothing:");
   });
 
   test.concurrent("a job that the agent ended at its time limit is listed whether it has reported or not", async () => {
@@ -440,7 +450,7 @@ describe.skipIf(isWindows)("bun run ci:errors with a canned `bk`", () => {
       passed("passed"),
       // Its agent was lost, and no agent took the next attempt.
       lost("ran", then("expired")),
-      expired("expired", { retries_count: 1 }),
+      expired("expired"),
     ];
     expect((await errorsOf({ jobs, reported: ["passed"] })).lines).toEqual([
       "no error annotations, and 2 failed jobs that reported nothing:",
@@ -449,7 +459,7 @@ describe.skipIf(isWindows)("bun run ci:errors with a canned `bk`", () => {
       `earlier attempt, process run error: ${url("did-not-start")}`,
       `== expired: ${mac} ==`,
       `-- ${url("expired")}`,
-      "no agent took this job before the time in the queue ran out, in 2 tries",
+      "no agent took this job before the time in the queue ran out",
       `earlier attempt, agent lost: ${url("ran")}`,
       logs,
       "(1 job attempt ended by the agent ran again: 1 agent refused; pass --all to list)",
@@ -461,7 +471,7 @@ describe.skipIf(isWindows)("bun run ci:errors with a canned `bk`", () => {
     const jobs = [
       // Expired twice, then its agent was stopped, then it ran out of time.
       expired("a1", then("a2")),
-      expired("a2", { ...then("a3"), retries_count: 1 }),
+      expired("a2", then("a3")),
       stopped("a3", { ...then("a4"), name: mac }),
       timedOut("a4", { name: mac }),
       // Its agent was stopped, and the next attempt passed.
@@ -545,15 +555,23 @@ describe.skipIf(isWindows)("bun run ci:errors with a canned `bk`", () => {
     ]);
   });
 
-  test.concurrent("a full first page of annotations says that there can be more", async () => {
-    const thirty = Array.from({ length: 30 }, (_, index) => annotation(`info-${index}`, "info", "text"));
-    expect((await errorsOf({ jobs: [], annotations: thirty })).lines).toEqual([
-      "no error annotations (30 warning/info; pass --all to show)",
-      "(30 annotations read: the build can have more)",
-    ]);
-    expect((await errorsOf({ jobs: [], annotations: thirty.slice(1) })).lines).toEqual([
-      "no error annotations (29 warning/info; pass --all to show)",
-    ]);
+  test.concurrent("every page of annotations is read", async () => {
+    const hundred = Array.from({ length: 100 }, (_, index) => annotation(`info-${index}`, "info", "text"));
+    const page = (number: number) => `bk api /pipelines/bun/builds/${build}/annotations?per_page=100&page=${number}`;
+    // The file that failed is the 101st annotation of the build.
+    expect(await errorsOf({ jobs: [], annotations: [...hundred, failing("test/js/a.test.ts")] })).toEqual({
+      lines: failingLines("test/js/a.test.ts"),
+      stderr: "",
+      exitCode: 0,
+      calls: [page(1), page(2), twoRequests[1]],
+    });
+    // A page that is full has one behind it, which can be empty.
+    expect(await errorsOf({ jobs: [], annotations: hundred })).toEqual({
+      lines: ["no error annotations (100 warning/info; pass --all to show)"],
+      stderr: "",
+      exitCode: 0,
+      calls: [page(1), page(2), twoRequests[1]],
+    });
   });
 
   test.concurrent("with the comparison, a failing file has its tag and an entry has none", async () => {

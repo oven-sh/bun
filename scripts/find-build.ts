@@ -150,7 +150,6 @@ type Job = {
   exit_status?: number | null;
   signal_reason?: string | null;
   retried_in_job_id?: string | null;
-  retries_count?: number | null;
   started_at?: string | null;
   parallel_group_index?: number | null;
   parallel_group_total?: number | null;
@@ -168,8 +167,8 @@ function isFailedJob(j: Job) {
 // job that ran out of time and leaves it alone, as it leaves a canceled job alone. Such a build is red and no
 // annotation says why. This is the hook's rule from outside the job, for those jobs too.
 type EveryAttempt = { jobs: Job[]; meta_data?: Record<string, string> | null };
-/** A failed job that reported nothing, and the attempts before it that their agent ended. */
-type Unreported = { job: Job; how: string; earlier: Job[] };
+/** A failed job that reported nothing, the attempts before it that their agent ended, and how many expired. */
+type Unreported = { job: Job; how: string; earlier: Job[]; expiredBefore: number };
 
 // Buildkite lists an attempt that it replaced only when it is asked for them.
 function everyAttempt(build: number): Promise<EveryAttempt> {
@@ -217,14 +216,16 @@ function jobsThatReportedNothing({ jobs, meta_data }: EveryAttempt) {
   };
   const unreported = jobs.flatMap((job): Unreported[] => {
     const how = endedUnreported(job, reported);
-    return how ? [{ job, how, earlier: [] }] : [];
+    return how ? [{ job, how, earlier: [], expiredBefore: 0 }] : [];
   });
   // An attempt that its agent ended and that was tried again. It belongs to the job above when that job is
   // listed. Else a retry has healed it, or the job failed later in a way that is reported.
   const retried: Job[] = [];
   for (const j of jobs) {
-    if (j.type !== "script" || !j.retried_in_job_id || !endedByItsAgent(j)) continue;
+    if (j.type !== "script" || !j.retried_in_job_id) continue;
     const of = unreported.find(({ job }) => job === latest(j));
+    if (of && j.state === "expired") of.expiredBefore++;
+    if (!endedByItsAgent(j)) continue;
     if (of) of.earlier.push(j);
     else retried.push(j);
   }
@@ -261,8 +262,15 @@ function withoutSectionsOf(hook: Annotation, jobs: Set<string>, said: Map<string
   return kept.trim() ? [{ ...hook, body_html: kept }] : [];
 }
 
+// Buildkite hands out 30 annotations unless it is asked for more, and 100 at the most. A job that stops in the
+// middle can leave more than that behind it.
 async function annotations(build: number): Promise<Annotation[]> {
-  return bk("api", `/pipelines/bun/builds/${build}/annotations`);
+  const all: Annotation[] = [];
+  for (let page = 1; ; page++) {
+    const some = await bk<Annotation[]>("api", `/pipelines/bun/builds/${build}/annotations?per_page=100&page=${page}`);
+    all.push(...some);
+    if (some.length < 100) return all;
+  }
 }
 
 function renderTermHTML(html: string): string {
@@ -381,7 +389,8 @@ async function printErrors(
       console.log(`\n${c.red}${c.bold}== expired: ${name} ==${c.reset}`);
       console.log(`${c.dim}-- ${jobs[0]!.job.web_url}${c.reset}`);
       const these = jobs.length === 1 ? "this job" : `these ${jobs.length} jobs`;
-      const tries = jobs.map(({ job }) => (job.retries_count ?? 0) + 1).sort((a, b) => a - b);
+      // The tries that no agent took. An attempt between them that an agent took and ended stands below.
+      const tries = jobs.map(({ expiredBefore }) => expiredBefore + 1).sort((a, b) => a - b);
       const [fewest, most] = [tries[0]!, tries.at(-1)!];
       const inTries = most === 1 ? "" : `, in ${fewest === most ? `${most} tries` : `${fewest} to ${most} tries each`}`;
       console.log(`no agent took ${these} before the time in the queue ran out${inTries}`);
@@ -411,9 +420,6 @@ async function printErrors(
       console.log(
         `\n${c.dim}(could not read the jobs of the build: a job that reported nothing is not listed)${c.reset}`,
       );
-    // Buildkite hands out the first 30. A job that stops in the middle can leave more than that behind it.
-    if (anns.length >= 30)
-      console.log(`\n${c.dim}(${anns.length} annotations read: the build can have more)${c.reset}`);
   };
 
   if (shown.length === 0 && flaky.length === 0) {

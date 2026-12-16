@@ -272,6 +272,7 @@ impl Options<'_, '_> {
                 standard_decorators: f.standard_decorators,
                 remove_cjs_module_wrapper: f.remove_cjs_module_wrapper,
                 lower_using: f.lower_using,
+                lower_import_source: f.lower_import_source,
                 ascii_only: f.ascii_only,
                 inline_script: f.inline_script,
                 bundler_feature_flags: None,

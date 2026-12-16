@@ -488,6 +488,20 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
             }
         }
 
+        for (index, flags) in (0..).zip(files.items_flags()) {
+            if flags.contains(crate::Graph::InputFileFlags::IS_IMPORTED_AS_SOURCE)
+                && let Some(copy) = asset_of(c, index)
+            {
+                let [prefix, rest] =
+                    cheap_prefix_normalizer(c.options.public_path, &copy.dest_path);
+                let resolved = [prefix, rest, c.bundle.query_of_copy(index)].concat();
+                unique_key_to_path.put(
+                    &c.bundle.placeholder_of_copy(index),
+                    resolved.into_boxed_slice(),
+                );
+            }
+        }
+
         // The printer's module info only covers the code it printed, but every chunk also
         // includes `--banner` and `--footer`.
         let raw_text = c.options.raw_text_module_syntax();

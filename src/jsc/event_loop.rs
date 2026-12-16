@@ -113,11 +113,8 @@ pub struct EventLoop {
     pub imminent_gc_timer: AtomicPtr<()>,
 
     /// Boxed `PosixSignalHandle` ring buffer, leaked once by
-    /// `Bun__ensureSignalHandler` and live for the process lifetime. Stored as
-    /// a [`bun_ptr::BackRef`] so the per-tick `drain()` / signal-context
-    /// `enqueue()` reads go through the single audited `BackRef::deref`
-    /// instead of an open-coded `NonNull::as_ref` `unsafe` at each site.
-    pub(crate) signal_handler: Cell<Option<bun_ptr::BackRef<PosixSignalHandle>>>,
+    /// `Bun__ensureSignalHandler` and live for the process lifetime.
+    pub(crate) signal_handler: Cell<Option<&'static PosixSignalHandle>>,
 }
 
 impl EventLoop {

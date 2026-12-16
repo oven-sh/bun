@@ -576,7 +576,7 @@ impl RewriterPipe {
             ref_count: Cell::new(1),
             pump_ref: Cell::new(None),
         });
-        let this = BackRef::from(pipe.as_non_null());
+        let this = BackRef::new(&*pipe);
         this.state.set(State::Idle(rewriter.lol_rewriter(this)));
 
         // The output stream is created when something reads `.body`.

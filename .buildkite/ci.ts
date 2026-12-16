@@ -1029,7 +1029,9 @@ function getCrossCompileSteps(
         isWindows ? `if not exist ${folder} mkdir ${folder}` : `mkdir -p ${folder}`,
         ...buildsFor.map(target => download(`bun-${target}.zip`, `${target}-build-bun`)),
         ...hostsToCompareWith.flatMap(host => buildsFor.map(target => downloadBuilt("programs", host, target))),
-        ...otherHosts.flatMap(host => ["project", "obfuscated", "suite"].map(what => downloadBuilt(what, host, key))),
+        ...otherHosts.flatMap(host =>
+          ["project", "obfuscated", "program-file", "suite"].map(what => downloadBuilt(what, host, key)),
+        ),
         ...(isWindows
           ? // The agent ends a batch script behind the first line that fails.
             [`${runTest} || (cd ${folder} & ${upload} & exit /b 1)`, `cd ${folder}`, `${upload} || exit /b 1`]

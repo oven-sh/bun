@@ -2,7 +2,7 @@
 // Two groups of steps of .buildkite/ci.ts run this file (getCrossCompileSteps). In the first, a few platforms build for all that we release.
 // In the second, each platform that runs tests holds what the others have built for it against what it builds itself, and runs it.
 //
-// By hand: put the bun-<platform>.zip of one build into a folder, name it in BUN_TEST_CROSS_COMPILE_FOLDER, and set what those steps set.
+// By hand: put the bun-<platform>.zip of one build into a folder, name it in BUN_TEST_CROSS_COMPILE_FOLDER, set what those steps set, and pass --timeout.
 import { expect } from "bun:test";
 import { appendFileSync, chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { bunEnv, tempDir, tempDirWithBunTypes } from "harness";
@@ -137,23 +137,19 @@ describe(`on ${self}`, () => {
   const sendPrograms = async (target: string, files: Awaited<ReturnType<typeof compilePrograms>>) =>
     send("programs", target, await new Bun.Archive(files, { compress: "gzip" }).bytes());
 
-  test.skipIf(phase !== "build").each(targets.filter(target => target !== self))(
-    "build for %s",
-    async target => {
-      await sendPrograms(target, await compilePrograms(target));
-      using dir = tempDirWithBunTypes("cross-compile-project", project);
-      using toObfuscate = tempDirWithBunTypes("cross-compile-obfuscated", projectToObfuscate);
-      resolveFileLeftOnDisk(String(toObfuscate));
-      const sendExecutable = async (what: string, cwd: string, ...args: string[]) =>
-        send(what, target, Bun.gzipSync(await compile(target, cwd, what, ...args, ...trim), { level: 1 }));
-      await sendExecutable("project", join(String(dir), "app"), ...entryPoints);
-      send("program-file", target, Bun.gzipSync(await compileProgramFile(target, join(String(dir), "app"))));
-      await sendExecutable("obfuscated", join(String(toObfuscate), "app"), ...entryPoints, buildFlags.obfuscate);
-      await sendExecutable("suite", dirname(suite), suite);
-      rmSync(join(folder, target), { recursive: true });
-    },
-    600_000,
-  );
+  test.skipIf(phase !== "build").each(targets.filter(target => target !== self))("build for %s", async target => {
+    await sendPrograms(target, await compilePrograms(target));
+    using dir = tempDirWithBunTypes("cross-compile-project", project);
+    using toObfuscate = tempDirWithBunTypes("cross-compile-obfuscated", projectToObfuscate);
+    resolveFileLeftOnDisk(String(toObfuscate));
+    const sendExecutable = async (what: string, cwd: string, ...args: string[]) =>
+      send(what, target, Bun.gzipSync(await compile(target, cwd, what, ...args, ...trim), { level: 1 }));
+    await sendExecutable("project", join(String(dir), "app"), ...entryPoints);
+    send("program-file", target, Bun.gzipSync(await compileProgramFile(target, join(String(dir), "app"))));
+    await sendExecutable("obfuscated", join(String(toObfuscate), "app"), ...entryPoints, buildFlags.obfuscate);
+    await sendExecutable("suite", dirname(suite), suite);
+    rmSync(join(folder, target), { recursive: true });
+  });
 
   async function runBuiltBy(host: string, what: string) {
     const path = join(folder, exe(`${what}-by-${host}`, self));
@@ -175,17 +171,12 @@ describe(`on ${self}`, () => {
       const stdout = outputOn(process.platform, process.arch);
       expect(await runBuiltBy(host, what)).toEqual({ stdout, stderr: "", exitCode: 0 });
     },
-    600_000,
   );
 
-  test.skipIf(phase !== "check").each(hosts)(
-    "the suite that %s builds prints what plain Bun prints",
-    async host => {
-      const { stdout } = await spawned([await bunOf(self), suite], folder, env);
-      expect(await runBuiltBy(host, "suite")).toEqual({ stdout, stderr: "", exitCode: 0 });
-    },
-    600_000,
-  );
+  test.skipIf(phase !== "check").each(hosts)("the suite that %s builds prints what plain Bun prints", async host => {
+    const { stdout } = await spawned([await bunOf(self), suite], folder, env);
+    expect(await runBuiltBy(host, "suite")).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
 
   test.skipIf(phase !== "check" || !hostsThatBuildLikeThisOne.length).each(targets)(
     "the others build the same bytes for %s",
@@ -207,6 +198,5 @@ describe(`on ${self}`, () => {
       if (differences.length) await sendPrograms(target, here);
       expect(differences).toEqual([]);
     },
-    600_000,
   );
 });

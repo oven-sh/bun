@@ -596,8 +596,6 @@ pub enum ToUTF16Error {
     InvalidByteSequence,
 }
 
-crate::oom_from_alloc!(ToUTF16Error);
-
 /// UTF-8 text in the narrowest form a JS string can hold it in.
 pub enum DecodedUtf8 {
     /// The input is its own Latin-1 form.

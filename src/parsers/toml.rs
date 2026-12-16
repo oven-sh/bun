@@ -62,14 +62,7 @@ struct Meta {
 enum PErr {
     /// Already logged.
     Syntax,
-    Oom,
     StackOverflow,
-}
-
-impl From<bun_alloc::AllocError> for PErr {
-    fn from(_: bun_alloc::AllocError) -> Self {
-        PErr::Oom
-    }
 }
 
 type PResult<T> = Result<T, PErr>;
@@ -255,7 +248,6 @@ impl TOML {
         match parser.parse_root() {
             Ok(root) => Ok(root),
             Err(PErr::Syntax) => Err(crate::Error::SyntaxError),
-            Err(PErr::Oom) => Err(crate::Error::Alloc(bun_alloc::AllocError)),
             Err(PErr::StackOverflow) => Err(crate::Error::StackOverflow),
         }
     }

@@ -115,7 +115,6 @@ pub(crate) enum ScanError {
     #[error("OutOfMemory")]
     OutOfMemory,
 }
-bun_core::oom_from_alloc!(ScanError);
 
 impl DirEntryIterator for Scanner<'_> {
     fn next(&mut self, entry: &fs::Entry) {

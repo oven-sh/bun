@@ -99,13 +99,13 @@ fn next_token(text: &[u8], offset: u32) -> u32 {
     let mut rest = text.get(offset as usize..).unwrap_or_default();
     loop {
         rest = rest.trim_ascii_start();
-        let end: &[u8] = match rest {
-            [b'/', b'*', ..] => b"*/",
-            [b'/', b'/', ..] | [b'#', b'!', ..] => b"\n",
+        let (comment, end): (_, &[u8]) = match rest {
+            [b'/', b'*', comment @ ..] => (comment, b"*/"),
+            [b'/', b'/', comment @ ..] | [b'#', b'!', comment @ ..] => (comment, b"\n"),
             _ => return (text.len() - rest.len()) as u32,
         };
-        let comment = strings::index_of(&rest[2..], end);
-        rest = &rest[comment.map_or(rest.len(), |it| 2 + it + end.len())..];
+        let length = strings::index_of(comment, end).map_or(comment.len(), |it| it + end.len());
+        rest = &comment[length..];
     }
 }
 

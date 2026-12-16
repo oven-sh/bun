@@ -122,7 +122,7 @@ pub(crate) fn write_json(out: &mut Vec<u8>, path: &[u8], report: &Report<'_>) {
     write_list(out, report.branches(), &|out, (number, it)| {
         put!(out, "\"", number, r#"":{"loc":"#);
         write_range(out, report, it.decision.0, it.decision.1);
-        put!(out, r#","type":""#, it.kind, r#"","locations":["#);
+        put!(out, r#","type":""#, it.kind.name(), r#"","locations":["#);
         write_list(out, it.arms.iter(), &|out, arm| {
             write_range(out, report, arm.start, arm.end);
         });

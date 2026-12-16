@@ -15,7 +15,7 @@ use crate::files::Counts;
 use crate::hints::{Hint, Hints};
 use crate::inline_map::InlineMap;
 use crate::positions::Positions;
-use crate::report::{Arms, Branch, Counted, Function, KnownTo, Report, Warning};
+use crate::report::{Arms, Branch, BranchKind, Counted, Function, KnownTo, Report, Warning};
 
 pub(crate) fn token_after(text: &[u8], end: u32) -> u32 {
     skip_trivia(text, end as usize) as u32
@@ -270,13 +270,11 @@ impl<'a, 't> Walk<'a, 't> {
         }
     }
 
-    fn branch(
-        &mut self,
-        known_to: KnownTo,
-        kind: &'static str,
-        decision: (u32, u32),
-        at: At,
-    ) -> Option<Branch> {
+    fn branch(&mut self, kind: BranchKind, decision: (u32, u32), at: At) -> Option<Branch> {
+        let known_to = match kind {
+            BranchKind::Catch | BranchKind::LogicalAssignment => KnownTo::Bun,
+            _ => KnownTo::Istanbul,
+        };
         self.report_for(at).map(|_| Branch {
             order: known_to.order(decision.0),
             kind,
@@ -294,12 +292,12 @@ impl<'a, 't> Walk<'a, 't> {
     /// Code of which Istanbul does not say whether it ran.
     fn add_only_arm(
         &mut self,
-        kind: &'static str,
+        kind: BranchKind,
         [decision, arm]: [(u32, u32); 2],
         count: u64,
         at: At,
     ) {
-        let mut branch = self.branch(KnownTo::Bun, kind, decision, at);
+        let mut branch = self.branch(kind, decision, at);
         add_arm(&mut branch, arm, count, at);
         self.add(branch);
     }
@@ -509,7 +507,7 @@ impl<'a, 't> Walk<'a, 't> {
             true => (self.entered_body(no), (hir[no].start, end)),
             false => (self.count(start, Event::Skipped), (start, start)),
         };
-        let mut branch = self.branch(KnownTo::Istanbul, "if", range, at);
+        let mut branch = self.branch(BranchKind::If, range, at);
         let at_yes = self.on_line((hir[yes].start, hir[yes].loc.end), range, at_yes);
         add_arm(&mut branch, range, taken, at_yes);
         // Istanbul merges branches whose first arms have one range, and its HTML report throws if there is none.
@@ -519,7 +517,7 @@ impl<'a, 't> Walk<'a, 't> {
                 true => token_after(self.text, hir[yes].loc.end),
                 false => start,
             };
-            (branch.kind, other) = ("else", self.keyword(last_keyword));
+            (branch.kind, other) = (BranchKind::Else, self.keyword(last_keyword));
         }
         add_arm(&mut branch, other, not_taken, at_no);
         self.add(branch);
@@ -528,7 +526,7 @@ impl<'a, 't> Walk<'a, 't> {
 
     fn cases(&mut self, range: (u32, u32), cases: Span<CaseId>, at: At) {
         let hir = self.hir;
-        let mut branch = self.branch(KnownTo::Istanbul, "switch", range, at);
+        let mut branch = self.branch(BranchKind::Switch, range, at);
         let ends = (cases.iter().skip(1).map(|it| hir[it].pos)).chain([range.1 - 1]);
         for (case, end) in cases.iter().map(|it| hir[it]).zip(ends) {
             let at = self.hinted(case.pos, at);
@@ -547,7 +545,7 @@ impl<'a, 't> Walk<'a, 't> {
             StmtKind::Block(list) if kept_statements(hir, list).next().is_none() => {
                 at = self.hinted(token_after(self.text, brace + 1), at);
                 let count = self.entered_body(handler);
-                self.add_only_arm("catch", [self.keyword(keyword); 2], count, at);
+                self.add_only_arm(BranchKind::Catch, [self.keyword(keyword); 2], count, at);
             }
             _ => self.walk_statement(handler, at),
         }
@@ -586,7 +584,7 @@ impl<'a, 't> Walk<'a, 't> {
     fn default_value(&mut self, start: u32, value: ExprId, at: At, name: Name) {
         let (count, used) = (self.evaluated(value), at.ignored_if(self.is_hinted(value)));
         let range = (start, end_of_expr(self.hir, value));
-        let mut branch = self.branch(KnownTo::Istanbul, "default-arg", range, at);
+        let mut branch = self.branch(BranchKind::DefaultArg, range, at);
         add_arm(&mut branch, self.range(value), count, used);
         self.add(branch);
         self.walk_named(value, used, name);
@@ -799,7 +797,7 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     fn logical(&mut self, e: ExprId, at: At) {
-        let mut branch = self.branch(KnownTo::Istanbul, "binary-expr", self.range(e), at);
+        let mut branch = self.branch(BranchKind::BinaryExpr, self.range(e), at);
         let count = self.reached(self.start(e));
         self.first_operands.extend(self.places.pop());
         self.operands.push((e, count, at));
@@ -828,7 +826,7 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     fn conditional(&mut self, e: ExprId, test: ExprId, arms: [ExprId; 2], at: At) {
-        let mut branch = self.branch(KnownTo::Istanbul, "cond-expr", self.range(e), at);
+        let mut branch = self.branch(BranchKind::CondExpr, self.range(e), at);
         for it in arms {
             let at = at.ignored_if(self.is_hinted(it));
             add_arm(&mut branch, self.range(it), self.evaluated(it), at);
@@ -843,7 +841,7 @@ impl<'a, 't> Walk<'a, 't> {
         if let Some(BinOp::And | BinOp::Or | BinOp::Nullish) = op {
             let (count, at) = (self.evaluated(value), at.ignored_if(self.is_hinted(value)));
             let ranges = [self.range(e), self.range(value)];
-            self.add_only_arm("logical-assignment", ranges, count, at);
+            self.add_only_arm(BranchKind::LogicalAssignment, ranges, count, at);
         }
         self.walk_named(value, at, self.name_of_target(target));
     }

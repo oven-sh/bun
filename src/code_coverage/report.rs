@@ -39,9 +39,36 @@ pub(crate) struct Function {
 
 pub(crate) type Arms = SmallVec<[Counted; 2]>;
 
+#[derive(Clone, Copy)]
+pub(crate) enum BranchKind {
+    BinaryExpr,
+    Catch,
+    CondExpr,
+    DefaultArg,
+    Else,
+    If,
+    LogicalAssignment,
+    Switch,
+}
+
+impl BranchKind {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            BranchKind::BinaryExpr => "binary-expr",
+            BranchKind::Catch => "catch",
+            BranchKind::CondExpr => "cond-expr",
+            BranchKind::DefaultArg => "default-arg",
+            BranchKind::Else => "else",
+            BranchKind::If => "if",
+            BranchKind::LogicalAssignment => "logical-assignment",
+            BranchKind::Switch => "switch",
+        }
+    }
+}
+
 pub(crate) struct Branch {
     pub(crate) order: u64,
-    pub(crate) kind: &'static str,
+    pub(crate) kind: BranchKind,
     pub(crate) decision: (u32, u32),
     /// One that is not written is empty. A branch without arms still takes up a number.
     pub(crate) arms: Arms,
@@ -176,7 +203,7 @@ impl<'a> Report<'a> {
         (self.statements).retain(|it| !hints.ignores_line_at(it.1.start));
         for it in &mut self.branches {
             // It does not start with its code.
-            let mut is_first_of_if = matches!(it.kind, "if" | "else");
+            let mut is_first_of_if = matches!(it.kind, BranchKind::If | BranchKind::Else);
             (it.arms).retain(|it| take(&mut is_first_of_if) || !hints.ignores_line_at(it.start));
         }
     }

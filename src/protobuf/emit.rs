@@ -10,8 +10,6 @@ use crate::program::{Declaration, Origin, Program, ROOT, Symbol, qualify, take_u
 use crate::schema::*;
 use crate::{Error, Failure, Options, Target};
 
-const WIRE_HELPERS: &str = include_str!("wire.ts");
-
 /// Keywords, the types that TypeScript builds in, and the other names without `$` that the module uses.
 const RESERVED_IDENTIFIERS: &[&str] = &[
     "Array",
@@ -730,7 +728,8 @@ struct Emitter<'p, 'a> {
 }
 
 fn helper_declarations() -> impl Iterator<Item = (&'static str, &'static str)> {
-    strings::split(WIRE_HELPERS.as_bytes(), b"\n\n").filter_map(|block| {
+    let all = bun_zstd::embed_compressed!("src/protobuf/wire.ts", include_bytes!("wire.ts"));
+    strings::split(all, b"\n\n").filter_map(|block| {
         let text = core::str::from_utf8(block).expect("split at ASCII");
         let code = match text.starts_with("//") {
             true => &text[strings::index_of_char_usize(block, b'\n')? + 1..],

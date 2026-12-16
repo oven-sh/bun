@@ -1557,6 +1557,7 @@ dependencies = [
  "bun_paths",
  "bun_sort",
  "bun_sys",
+ "bun_zstd",
  "thiserror",
 ]
 

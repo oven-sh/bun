@@ -1747,6 +1747,32 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         ))
     }
 
+    #[cold]
+    fn labels_lead_to_function(&mut self, first_label: Ref) -> bool {
+        let old_lexer = self.lexer.snapshot();
+        self.lexer.is_log_disabled = true;
+        let mut labels = vec![self.load_name_from_ref(first_label)];
+        let leads_to_function = loop {
+            match self.lexer.token {
+                T::TFunction => {
+                    break self.lexer.next().is_ok() && self.lexer.token != T::TAsterisk;
+                }
+                T::TIdentifier if !labels.contains(&self.lexer.identifier) => {
+                    labels.push(self.lexer.identifier);
+                    let is_label = self.lexer.next().is_ok()
+                        && self.lexer.token == T::TColon
+                        && self.lexer.next().is_ok();
+                    if !is_label {
+                        break false;
+                    }
+                }
+                _ => break false,
+            }
+        };
+        self.lexer.restore(&old_lexer);
+        leads_to_function
+    }
+
     /// Out-of-line tail for the (uncommon) `label: stmt` form reached from
     /// `parse_stmt_fallthrough`. Keeping the nested `ParseStatementOptions` and the
     /// recursive `parse_stmt` call here keeps `parse_stmt_fallthrough`'s frame small.
@@ -1762,12 +1788,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.lexer.next()?;
 
         if opts.lexical_decl == LexicalDecl::AllowAll
-            && p.lexer.token == T::TFunction
+            && matches!(p.lexer.token, T::TFunction | T::TIdentifier)
             && !p.is_strict_mode()
             && p.esm_import_keyword.len == 0
             && p.esm_export_keyword.len == 0
-            && !p.next_token_matches(|p| p.lexer.token == T::TAsterisk)
+            && p.labels_lead_to_function(label_ref)
         {
+            while p.lexer.token == T::TIdentifier {
+                p.lexer.next()?;
+                p.lexer.expect(T::TColon)?;
+            }
             let stmt = p.parse_stmt(opts)?;
             if p.outer_scopes.is_empty()
                 && let js_ast::StmtData::SFunction(function) = stmt.data

@@ -249,6 +249,10 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     output: 'Conditional And Or Nullish Default Comma\n""',
     runs: ["run", "--minify-syntax"],
   },
+  "a function with several labels": {
+    code: `console.log(f()); a: b: c: function f() { return 1; } { d: e: function g() { return 2; } } console.log(g());`,
+    output: "1\n2",
+  },
   "a backslash before a letter that is not ASCII": {
     code: `console.log(JSON.stringify((x => [x[0], x.raw[0]])\`\\é\\\\é\\\u2028\`));`,
     output: JSON.stringify(["é\\é", "\\é\\\\é\\\u2028"]),

@@ -26,6 +26,16 @@ pub(crate) fn lower_expression(
         return Err(crate::lowering::nested_too_deeply().into());
     }
     let loc = convert_loc(expr.loc);
+    // The passes take the operands and the result for primitives. It is still lowered, for the rules of `bun lint`.
+    if expr.data.may_operate_on_decimals() {
+        builder.record_error(CompilerErrorDetail {
+            category: ErrorCategory::Todo,
+            reason: "(BuildHIR::lowerExpression) Handle operators on Decimals".to_string(),
+            description: None,
+            loc,
+            suggestions: None,
+        })?;
+    }
     match &expr.data {
         Data::EObjectJSON(_) | Data::EArrayJSON(_) => Ok(unsupported_node("JSONValue", loc)),
         Data::EIdentifier(ident) => lower_identifier_reference(builder, ident.ref_, loc),

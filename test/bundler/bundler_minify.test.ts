@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isDebug, normalizeBunSnapshot, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  isASAN,
+  isDebug,
+  normalizeBunSnapshot,
+  runCommandMaxRSS,
+  tempDir,
+  withoutAsanQuarantine,
+} from "harness";
 import mangleCases from "./esbuild/mangle-cases";
 import { itBundled, itMinified, type BundlerTestInput } from "./expectBundled";
 
@@ -3352,6 +3361,25 @@ describe.concurrent("generated code", () => {
     // Windows counts in ticks of 15.6 ms.
     return Number(proc.resourceUsage()!.cpuTime.total) + 15_600;
   }
+
+  async function maxRSSOfBuild(code: string) {
+    using dir = tempDir("generated-code", { "entry.ts": code });
+    const { stderr, exitCode, maxRSS } = await runCommandMaxRSS({
+      cmd: [bunExe(), "build", "--minify", "entry.ts", "--outfile=out.js"],
+      cwd: String(dir),
+      env: withoutAsanQuarantine(bunEnv),
+    });
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return maxRSS;
+  }
+
+  test("an unused object is not copied for each comma around it", async () => {
+    const object = `{ ...a, ${repeat(40_000, () => "b: c,")} }`;
+    const nested = (depth: number) => repeat(depth, () => "a && (") + object + repeat(depth, () => ", f())");
+    const [few, many] = await Promise.all([maxRSSOfBuild(nested(1)), maxRSSOfBuild(nested(100))]);
+    // The copies would take 560 MB.
+    expect(many - few).toBeLessThan(isASAN ? 300e6 : 150e6);
+  });
 
   test("many calls that can end a script take linear time", async () => {
     const calls = repeat(isDebug ? 10_000 : 100_000, () => "{ f() }");

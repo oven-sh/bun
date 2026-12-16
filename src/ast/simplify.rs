@@ -254,12 +254,20 @@ pub fn simplify_unused_expr<'a>(ctx: &mut impl HelperContext<'a>, expr: Expr) ->
             // Arrays with "..." spread expressions can't be unwrapped because the
             // "..." triggers code evaluation via iterators. In that case, just trim
             // the other items instead and leave the array expression there.
-            let items =
-                AstAlloc::vec_from_iter(e.items.iter().filter_map(|&item| match item.data {
+            let items: Vec<Expr> = (e.items.iter())
+                .filter_map(|&item| match item.data {
                     ExprData::EMissing(_) => None,
                     _ if ctx.should_mangle() => simplify_unused_expr(ctx, item),
                     _ => Some(item),
-                }));
+                })
+                .collect();
+            // esbuild always copies, but here a copy is not freed
+            if items.len() == e.items.len()
+                && (e.items.iter().zip(&items)).all(|(&before, &after)| is_unchanged(before, after))
+            {
+                return Some(expr);
+            }
+            let items = AstAlloc::vec_from_slice(&items);
             Some(Expr::init(E::Array { items, ..*e }, expr.loc))
         }
 
@@ -394,12 +402,17 @@ fn simplify_unused_object<'a>(
             || (is_computed(property)
                 && !property.key.is_some_and(|key| key.is_primitive_literal()))
     }) {
-        let properties = AstAlloc::vec_from_iter(e.properties.iter().filter_map(|&property| {
-            if property.kind == G::PropertyKind::Spread {
+        let mut is_changed = false;
+        let properties = Vec::from_iter(e.properties.iter().filter_map(|&property| {
+            if property.kind == G::PropertyKind::Spread
+                || (is_computed(&property) && property.value.is_some_and(is_zero))
+            {
                 return Some(property);
             }
             let original = property.value?;
-            match simplify_unused_expr(ctx, original) {
+            let value = simplify_unused_expr(ctx, original);
+            is_changed |= !value.is_some_and(|value| is_unchanged(original, value));
+            match value {
                 None => is_computed(&property).then(|| G::Property {
                     flags: flags::Property::IsComputed.into(),
                     key: property.key,
@@ -409,6 +422,10 @@ fn simplify_unused_object<'a>(
                 value => Some(G::Property { value, ..property }),
             }
         }));
+        if !is_changed {
+            return Some(expr);
+        }
+        let properties = AstAlloc::vec_from_slice(&properties);
         return Some(Expr::init(E::Object { properties, ..*e }, expr.loc));
     }
 
@@ -417,6 +434,10 @@ fn simplify_unused_object<'a>(
         .fold(None, |result, value| {
             join_with_comma(result, simplify_unused_expr(ctx, value))
         })
+}
+
+fn is_zero(expr: Expr) -> bool {
+    matches!(expr.data, ExprData::ENumber(number) if number.value() == 0.0)
 }
 
 /// Never true for a symbol.
@@ -453,7 +474,9 @@ fn simplify_unused_binary<'a>(
         }
 
         // "a == 123" => "a == 0"
-        OpCode::BinLooseEq | OpCode::BinLooseNe if matches!(e.right.data, ExprData::ENumber(_)) => {
+        OpCode::BinLooseEq | OpCode::BinLooseNe
+            if matches!(e.right.data, ExprData::ENumber(_)) && !is_zero(e.right) =>
+        {
             let right = Expr::init(E::Number::new(0.0), e.right.loc);
             Some(Expr::init(E::Binary { right, ..*e }, expr.loc))
         }

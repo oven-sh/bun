@@ -335,6 +335,22 @@ test("tsconfig.json is assumed jsonc", async () => {
 `);
 });
 
+test.concurrent("the loader for files without an extension leaves the type of a re-export alone", async () => {
+  using dir = tempDir("import-attributes", {
+    "entry.js": `import { data } from "./middle.js"; console.log(data.a);`,
+    "middle.js": `export { default as data } from "./data.txt" with { type: "json" };`,
+    "data.txt": `{ "a": 1 }`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--loader=:tsx", "entry.js"],
+    cwd: String(dir),
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+});
+
 describe.concurrent.each(["run", "test --isolate", "bundle"])("%s", mode => {
   async function run(files: Record<string, string | Buffer>) {
     using dir = tempDir("import-attributes", files);

@@ -4581,15 +4581,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         use js_ast::Loader;
         let index = self.add_statement_import_record(path);
         let record = &mut self.import_records.items_mut()[index as usize];
-        let configured = (self.define.loaders.iter()).filter(|(ext, _)| path.text.ends_with(ext));
+        // A specifier without an extension can name a file that has one.
+        let configured = (self.define.loaders.iter())
+            .filter(|(ext, _)| !ext.is_empty() && path.text.ends_with(ext));
         record.loader.take_if(|it| {
             it.is_ignored_by_re_export_of(path.text)
                 || (*it == Loader::Json
                     && (configured.clone())
                         .any(|(_, own)| own.is_data() || own.is_javascript_like()))
         });
-        // A specifier without an extension can name a file that has one.
-        let own = (configured.filter(|(ext, _)| !ext.is_empty()))
+        let own = configured
             .max_by_key(|(ext, _)| ext.len())
             .map_or_else(|| Loader::of_specifier(path.text), |&(_, own)| Some(own));
         let is_needed = |it: Loader| !it.is_implied_by(own.unwrap_or(Loader::Js));

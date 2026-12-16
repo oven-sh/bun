@@ -1532,10 +1532,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     || p.will_use_renamer()
                                     || p.is_in_block_of_repl())
                             {
-                                if kind == StmtsKind::SwitchStmt
-                                    && (!p.is_in_block_of_repl()
-                                        || p.is_variable_of_repl(data.func.name.unwrap().ref_))
-                                {
+                                if kind == StmtsKind::SwitchStmt {
                                     function_in_switch = data.func.name;
                                     break 'list_getter &mut visited;
                                 }
@@ -1563,10 +1560,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
                 if let Some(name) = function_in_switch
                     && p.is_in_block_of_repl()
-                    && !p.current_scope.contains_direct_eval
                 {
-                    let stored = p.store_block_function_of_repl(name);
-                    visited.push(stored);
+                    p.functions_in_switch_of_repl.push(name);
+                    if p.is_variable_of_repl(name.ref_) {
+                        let stored = p.store_block_function_of_repl(name);
+                        visited.push(stored);
+                    }
                 }
                 if let Some(name) = function_in_switch
                     && let Some(&hoisted_ref) =

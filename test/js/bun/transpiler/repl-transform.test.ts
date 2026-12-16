@@ -294,6 +294,75 @@ describe("Bun.Transpiler replMode", () => {
     const transpiler = new Bun.Transpiler({ loader: "tsx", replMode: true });
 
     test.each([
+      [
+        "const and a switch that calls it first",
+        [
+          "const f = 1; let r; switch (0) { case 0: r = f(); break; case 1: function f() { return 5 } } [f, r].join()",
+          "f",
+        ],
+        ["1,5", 1],
+      ],
+      [
+        "const and a switch on it",
+        ["const f = 1; let r; switch (f) { case 1: r = typeof f; function f() {} } [f, r].join()", "f"],
+        ["1,function", 1],
+      ],
+      [
+        "const and a switch with a variable",
+        [
+          "const f = 1; let r; switch (0) { case 0: let x = 2; case 1: r = f(); break; case 2: function f() { return x } } [f, r].join()",
+          "f",
+        ],
+        ["1,2", 1],
+      ],
+      [
+        "const and a switch in a switch",
+        [
+          "const f = 1; let r; { switch (2) { case 1: function f() { return 5 } case 2: switch (0) { default: r = f() } } } [f, r].join()",
+          "f",
+        ],
+        ["1,5", 1],
+      ],
+      [
+        "const and a switch in a loop",
+        [
+          "const f = 1; const r = []; for (const it of [0, 1, 2]) switch (it) { case 1: function f() { return it } break; case 2: r.push(f()); continue; case 0: r.push(f()) } [f, r].join()",
+          "f",
+        ],
+        ["1,0,2", 1],
+      ],
+      [
+        "const and a switch with default in the middle",
+        [
+          "const f = 1; let r; switch (9) { case 1: r = 0; break; default: r = f(); case 2: function f() { return 5 } } [f, r].join()",
+          "f",
+        ],
+        ["1,5", 1],
+      ],
+      [
+        "const and a labeled switch with two of it",
+        [
+          "const f = 1; let r; out: switch (0) { case 0: r = f(); for (;;) break out; case 1: function f() { return 4 } function f() { return 5 } } [f, r].join()",
+          "f",
+        ],
+        ["1,5", 1],
+      ],
+      [
+        "nothing, in a switch that does not reach it",
+        ["switch (0) { case 0: break; case 1: function f() {} } f", "f"],
+        [undefined, undefined],
+      ],
+      ["nothing, in a switch, and an assignment", ["switch (1) { case 1: function f() {} } f = 7; f", "f"], [7, 7]],
+      [
+        "a function",
+        ["function f() { return 1 } { function f() { return 2 } } f.name + f()", "f.name + f()"],
+        ["f2", "f2"],
+      ],
+      [
+        "a function, read in front",
+        ["const r = f(); { function f() { return 2 } } function f() { return 1 } [r, f()].join()", "f()"],
+        ["1,2", 2],
+      ],
       ["const", ["const f = 1; { function f() {} } f", "f"], [1, 1]],
       ["let", ["let f = 1; { function f() {} } f", "f"], [1, 1]],
       ["a destructured const", ["const { f } = { f: 1 }; { function f() {} } f", "f"], [1, 1]],

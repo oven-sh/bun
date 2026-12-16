@@ -1354,13 +1354,7 @@ pub(crate) fn scan_imports_and_exports(
                 // going to need the "__reExport" symbol from the runtime
                 let mut re_export_uses: u32 = 0;
 
-                // Unlike in esbuild, an `export *` can be live without the others (`mark_barrels_live`)
-                let stars = &ast.export_star_import_records[id][..];
-                let own_star =
-                    super::mark_barrels_live::export_star_of(&uses.parts[id][part_index]);
-                let stars = own_star.as_ref().map_or(stars, core::slice::from_ref);
-
-                for &import_record_index in stars {
+                for &import_record_index in ast.export_star_import_records[id].iter() {
                     let rec_source_index = ast.import_records[id].as_slice()
                         [import_record_index as usize]
                         .source_index;

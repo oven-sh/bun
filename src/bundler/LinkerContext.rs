@@ -52,8 +52,6 @@ bun_core::define_scoped_log!(debug, crate::linker_context_mod::LinkerCtx);
 pub(crate) use debug;
 bun_core::define_scoped_log!(debug_tree_shake, crate::linker_context_mod::TreeShake);
 
-use crate::linker_context::mark_barrels_live::{export_star_of, mark_barrels_live};
-
 // Re-exports from sibling modules in `linker_context/`.
 // Module declarations live in `lib.rs::linker_context`.
 pub(crate) use crate::linker_context::scan_imports_and_exports::scan_imports_and_exports;
@@ -115,8 +113,6 @@ pub(crate) struct LinkerContext<'l, 'a> {
     pub(crate) inits_already_done: Option<AutoBitSet>,
     /// The part `scan_imports_and_exports` adds to each entry point file (`u32::MAX` elsewhere).
     pub(crate) entry_point_part_indices: Vec<u32>,
-    /// The live `export *` statements that `mark_barrels_live` has yet to look at.
-    pub(crate) stars_of_dead_files: Vec<Dependency>,
 }
 
 // SAFETY: workers share `&LinkerContext`. Of `bundle` they read the graph, the transpilers and the
@@ -396,7 +392,6 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             preload_entries: AutoBitSet::init_empty(0).expect("static AutoBitSet"),
             inits_already_done: None,
             entry_point_part_indices: Vec::new(),
-            stars_of_dead_files: Vec::new(),
         };
 
         if this.options.output_format == Format::Cjs {
@@ -838,7 +833,6 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 }
                 self.mark_file_live_for_tree_shaking(&mut worklist, entry_point);
             }
-            mark_barrels_live(self, &mut worklist);
 
             if self.module_preload() {
                 self.mark_preload_entries(&mut worklist)?;
@@ -2418,7 +2412,7 @@ impl LinkerContext<'_, '_> {
         self.drain_tree_shake_worklist(worklist);
     }
 
-    pub(crate) fn drain_tree_shake_worklist(&mut self, worklist: &mut Vec<TreeShakeWork>) {
+    fn drain_tree_shake_worklist(&mut self, worklist: &mut Vec<TreeShakeWork>) {
         while let Some(work) = worklist.pop() {
             match work {
                 TreeShakeWork::File(src) => self.mark_file_live_step(worklist, src),
@@ -2650,19 +2644,13 @@ impl LinkerContext<'_, '_> {
             );
         }
 
-        let part =
-            &self.graph.ast.items_parts()[source_index as usize].as_slice()[part_index as usize];
-
         // Include the file containing this part
         if !self.graph.files_live.is_set(source_index as usize) {
-            match export_star_of(part) {
-                None => worklist.push(TreeShakeWork::File(source_index)),
-                Some(_) => self.stars_of_dead_files.push(Dependency {
-                    source_index: Index::init(source_index),
-                    part_index,
-                }),
-            }
+            worklist.push(TreeShakeWork::File(source_index));
         }
+
+        let part =
+            &self.graph.ast.items_parts()[source_index as usize].as_slice()[part_index as usize];
 
         for dependency in part.dependencies.iter() {
             let dep_source = dependency.source_index.get();

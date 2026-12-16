@@ -3099,9 +3099,8 @@ impl<'p> SymbolTracker<'p> for SymbolTrackerImpl {
 
     /// `ReportTruncationError`, which isn't deferred.
     fn report_truncation_error(&mut self, c: &mut Checker<'p, '_>) {
-        if self.error_location().is_some() {
-            let location =
-                c.get_error_range_for_node(self.current_source_file, self.error_location());
+        if let Some(node) = self.error_location().some() {
+            let location = c.get_error_range_for_node(self.current_source_file, node);
             self.add_diagnostic(location, 7056, Vec::new());
         }
     }

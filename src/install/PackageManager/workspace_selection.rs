@@ -512,8 +512,8 @@ impl WorkspaceGraph {
         let n = names.len();
         let mut by_name: HashMap<&[u8], u32> = HashMap::with_capacity(n);
         for (i, &name) in names.iter().enumerate() {
-            if !name.is_empty() && !by_name.contains_key(name) {
-                by_name.insert(name, i as u32);
+            if !name.is_empty() {
+                by_name.entry(name).or_insert(i as u32);
             }
         }
 

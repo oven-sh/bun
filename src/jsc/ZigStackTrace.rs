@@ -26,6 +26,17 @@ impl Default for SourceLines<'_> {
     }
 }
 
+/// Which stack a trace's frames come from, as in headers-handwritten.h. C++ alone names `Error` and `Throw`.
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum ZigStackTraceSource {
+    /// None, or the text of `error.stack`.
+    None,
+    Error,
+    Throw,
+}
+
 /// Represents a JavaScript stack trace
 #[repr(C)]
 pub struct ZigStackTrace<'a> {
@@ -39,8 +50,8 @@ pub struct ZigStackTrace<'a> {
     frames_ptr: *mut ZigStackFrame<'a>,
     frames_len: u8,
     frames_cap: u8,
-    /// C++ alone writes it: `ZigStackTraceSource`.
-    frames_source: u8,
+    /// C++ alone writes it.
+    frames_source: ZigStackTraceSource,
 
     /// Non-null if `source_lines` points into data owned by a JSC::SourceProvider.
     referenced_source_provider: Option<OwnedSourceProvider>,
@@ -73,7 +84,7 @@ impl<'a> ZigStackTrace<'a> {
             frames_ptr: frames_slice.as_mut_ptr(),
             frames_len: frames_slice.len().min(usize::from(u8::MAX)) as u8,
             frames_cap: frames_slice.len().min(usize::from(u8::MAX)) as u8,
-            frames_source: 0,
+            frames_source: ZigStackTraceSource::None,
 
             referenced_source_provider: None,
         }
@@ -120,11 +131,12 @@ impl<'a> ZigStackTrace<'a> {
     /// Leaves out the frames of the throw where those of the error's own stack show it. Only the ones of a text,
     /// `error.stack`, may: C++ has compared the functions themselves of the others.
     pub(crate) fn leave_out_repeated_frames(&mut self) {
-        const TEXT: u8 = 0;
         let frames = self.frames();
         let made = frames.iter().take_while(|it| !it.is_of_throw).count();
         let (made, thrown) = frames.split_at(made);
-        if self.frames_source == TEXT && ZigStackFrame::lists_throw(made, thrown) {
+        if self.frames_source == ZigStackTraceSource::None
+            && ZigStackFrame::lists_throw(made, thrown)
+        {
             let length = made.len() as u8;
             self.truncate_frames(length);
         }

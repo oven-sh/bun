@@ -127,6 +127,8 @@ fn report_unsupported_options(options: &BundleOptions<'_>, log: &Log) -> bool {
         bytecode.then_some("--bytecode"),
         transform_only.then_some("--no-bundle"),
         options.transform_options.tsconfig_raw.is_some().then_some("--tsconfig-raw"),
+        (options.output.abs_paths.metafile && options.metafile).then_some("--abs-paths=metafile"),
+        options.legal_comments().has_external_file().then_some("--legal-comments in a separate file"),
         server_components.then_some("--server-components"),
         unresolved_argument(allow_unresolved),
         (!macro_remap.is_empty()).then_some("the \"macros\" map of bunfig.toml"),

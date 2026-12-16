@@ -513,7 +513,7 @@ export function runSetupFunction(
     const complete = (message: string | object) => ({
       id: "",
       pluginName: "",
-      text: "",
+      text: (message as Partial<Error> | null)?.message ?? "",
       location: null,
       notes: [],
       detail: undefined,

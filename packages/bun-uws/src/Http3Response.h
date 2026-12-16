@@ -17,6 +17,7 @@ namespace uWS {
  * us_quic_stream_t; per-stream state lives in Http3ResponseData stored in the
  * stream's ext. */
 struct Http3Response {
+    friend struct Http3Context;
 
     Http3ResponseData *getHttpResponseData() {
         return (Http3ResponseData *) us_quic_stream_ext((us_quic_stream_t *) this);
@@ -102,6 +103,7 @@ struct Http3Response {
         }
         d->offset += (uint64_t) w;
         if (writtenPtr) *writtenPtr = (size_t) w;
+        if (w > 0) armTimeout(d);
         if ((size_t) w < data.length()) {
             d->backpressure.append(data.data() + w, data.length() - (size_t) w);
             wantWrite();
@@ -151,7 +153,7 @@ struct Http3Response {
         d->inStream = nullptr;
         if (auto onAborted = std::exchange(d->onAborted, nullptr)) onAborted(this, d->userData);
         if (d->state & Http3ResponseData::HTTP_STATUS_CALLED) {
-            us_quic_stream_reset((us_quic_stream_t *) this, US_QUIC_H3_INTERNAL_ERROR);
+            close(US_QUIC_H3_INTERNAL_ERROR);
             return;
         }
         writeStatus("413");
@@ -177,8 +179,41 @@ struct Http3Response {
 
     size_t getBufferedAmount() { return getHttpResponseData()->backpressure.length(); }
 
-    Http3Response *pause() { us_quic_stream_hold_window((us_quic_stream_t *) this, 1); return this; }
-    Http3Response *resume() { us_quic_stream_hold_window((us_quic_stream_t *) this, 0); return this; }
+    Http3Response *pause() {
+        us_quic_stream_hold_window((us_quic_stream_t *) this, 1);
+        getHttpResponseData()->paused = true;
+        return this;
+    }
+    /* The end of a pause is progress. The pause is not: the timeout keeps running, as in HttpResponse::pauseReads(). */
+    Http3Response *resume() {
+        Http3ResponseData *d = getHttpResponseData();
+        us_quic_stream_hold_window((us_quic_stream_t *) this, 0);
+        if (std::exchange(d->paused, false)) armTimeout(d);
+        return this;
+    }
+
+    /* The idle timeout of this request: after `seconds` without progress, Http3Context resets the stream and calls
+     * onTimeout. The connection and its other streams stay. 0 is no timeout. Progress is a response body byte that the
+     * stream takes, a part of the request body or its end, the end of a pause, and the handler's return without a
+     * complete response. The deadline is counted in the loop's timeout sweeps, as a socket's is. */
+    void setTimeout(uint8_t seconds) {
+        Http3ResponseData *d = getHttpResponseData();
+        d->idleTimeout = seconds;
+        armTimeout(d);
+    }
+    /* The handler has output that it has not written yet. That is no progress while earlier output waits for the peer. */
+    void resetTimeout() {
+        Http3ResponseData *d = getHttpResponseData();
+        if (!d->headersDeferred && d->backpressure.length() == 0) armTimeout(d);
+    }
+    /* Takes the deadline off until the next progress, or the next setTimeout(). */
+    void suspendTimeout() { getHttpResponseData()->timeoutTick = LIBUS_NO_TIMEOUT; }
+
+    /* RESET_STREAM. on_stream_close ends the request, which can be passes later: it has no deadline until then. */
+    void close(uint64_t code) {
+        unlinkTimeout(getHttpResponseData());
+        us_quic_stream_reset((us_quic_stream_t *) this, code);
+    }
 
     Http3Response *cork(MoveOnlyFunction<void()> &&fn) { fn(); return this; }
 
@@ -233,6 +268,7 @@ struct Http3Response {
             if (w == 0) return false;
             d->offset += (uint64_t) w;
             d->backpressure.erase((unsigned) w);
+            armTimeout(d);
         }
         if (d->endAfterDrain) {
             d->endAfterDrain = false;
@@ -249,6 +285,40 @@ struct Http3Response {
 private:
     void appendHeader(Http3ResponseData *d, std::string_view name, std::string_view value) {
         d->appendHeader(name.data(), (unsigned) name.size(), value.data(), (unsigned) value.size());
+    }
+
+    Http3ContextData *getContextData() {
+        return (Http3ContextData *) us_quic_socket_context_ext(us_quic_stream_context((us_quic_stream_t *) this));
+    }
+
+    /* For on_stream_open. The deadline comes from the sweep count alone, which can put it a sweep later than
+     * armTimeout() does: a request that is answered at once never reads the clock. */
+    void startTimeout(Http3ResponseData *d) {
+        Http3ContextData *cd = getContextData();
+        d->idleTimeout = cd->idleTimeout;
+        d->timeoutNext = cd->timeoutHead;
+        if (cd->timeoutHead) cd->timeoutHead->getHttpResponseData()->timeoutPrev = this;
+        cd->timeoutHead = this;
+        d->inTimeoutList = true;
+        if (d->idleTimeout) {
+            d->timeoutTick = cd->loop->data.sweep_tick + 1 + (d->idleTimeout + LIBUS_TIMEOUT_GRANULARITY - 1) / LIBUS_TIMEOUT_GRANULARITY;
+        }
+    }
+
+    void armTimeout(Http3ResponseData *d) {
+        if (d->inTimeoutList) d->timeoutTick = us_internal_timeout_tick(getContextData()->loop, d->idleTimeout);
+    }
+
+    void unlinkTimeout(Http3ResponseData *d) {
+        if (!d->inTimeoutList) return;
+        Http3ContextData *cd = getContextData();
+        if (cd->timeoutIterator == this) cd->timeoutIterator = d->timeoutNext;
+        if (d->timeoutPrev) d->timeoutPrev->getHttpResponseData()->timeoutNext = d->timeoutNext;
+        else cd->timeoutHead = d->timeoutNext;
+        if (d->timeoutNext) d->timeoutNext->getHttpResponseData()->timeoutPrev = d->timeoutPrev;
+        d->timeoutPrev = d->timeoutNext = nullptr;
+        d->inTimeoutList = false;
+        d->timeoutTick = LIBUS_NO_TIMEOUT;
     }
 
     void sendBufferedHeaders(Http3ResponseData *d, bool endStream) {
@@ -283,7 +353,7 @@ private:
         Http3ResponseData *d = getHttpResponseData();
         d->backpressure.clear();
         d->endAfterDrain = false;
-        us_quic_stream_reset((us_quic_stream_t *) this, US_QUIC_H3_INTERNAL_ERROR);
+        close(US_QUIC_H3_INTERNAL_ERROR);
     }
 
     /* lsquic refuses once it has answered the peer's STOP_SENDING with RESET_STREAM. */
@@ -326,6 +396,8 @@ private:
             return true;
         }
         d->offset += (uint64_t) w;
+        /* Not for a response that this completes: it has no timeout left. */
+        if (w > 0 && ((size_t) w < data.length() || d->offset < totalSize)) armTimeout(d);
         if ((size_t) w < data.length()) {
             if (optional) {
                 wantWrite();
@@ -349,6 +421,8 @@ private:
     void markDone(Http3ResponseData *d) {
         d->onWritable = nullptr;
         d->inStream = nullptr;
+        /* A response that is complete has nothing to time out, unless its header block still waits in hdrBuf for drain(). */
+        if (!d->headersDeferred) unlinkTimeout(d);
         /* Leave onAborted armed: unlike an HTTP/1 socket, the QUIC stream
          * is freed once both sides FIN, so on_stream_close fires it for
          * completed responses too — that's how the holder learns the

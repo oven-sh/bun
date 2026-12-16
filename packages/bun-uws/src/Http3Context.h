@@ -16,7 +16,10 @@ struct Http3Context {
 
     struct Deleter {
         void operator()(Http3Context *ctx) const {
-            ctx->getContextData()->~Http3ContextData();
+            Http3ContextData *cd = ctx->getContextData();
+            /* us_quic_socket_context_free() closes the streams that are still open, and their on_stream_close must not find this list. */
+            while (cd->timeoutHead) cd->timeoutHead->unlinkTimeout(cd->timeoutHead->getHttpResponseData());
+            cd->~Http3ContextData();
             us_quic_socket_context_free((us_quic_socket_context_t *) ctx);
         }
     };
@@ -26,10 +29,13 @@ struct Http3Context {
         us_quic_socket_context_t *ctx = us_create_quic_socket_context(
             (us_loop_t *) loop, options, sizeof(Http3ContextData), idleTimeoutSecs);
         if (!ctx) return nullptr;
-        (new (us_quic_socket_context_ext(ctx)) Http3ContextData())->maxRequestBodySize = maxRequestBodySize;
+        Http3ContextData *contextData = new (us_quic_socket_context_ext(ctx)) Http3ContextData();
+        contextData->maxRequestBodySize = maxRequestBodySize;
+        contextData->loop = (us_loop_t *) loop;
+        contextData->idleTimeout = (uint8_t) std::min(idleTimeoutSecs, 255u);
 
         us_quic_socket_context_on_stream_open(ctx, [](us_quic_stream_t *s, int) {
-            new (us_quic_stream_ext(s)) Http3ResponseData();
+            ((Http3Response *) s)->startTimeout(new (us_quic_stream_ext(s)) Http3ResponseData());
         });
 
         us_quic_socket_context_on_stream_headers(ctx, [](us_quic_stream_t *s) {
@@ -44,7 +50,7 @@ struct Http3Context {
             if (rd->state != 0) {
                 if (!Http3Request::validTrailers(us_quic_stream_header(s, 0), us_quic_stream_header_count(s))) {
                     rd->inStream = nullptr;
-                    us_quic_stream_reset(s, US_QUIC_H3_MESSAGE_ERROR);
+                    res->close(US_QUIC_H3_MESSAGE_ERROR);
                 }
                 return;
             }
@@ -76,6 +82,8 @@ struct Http3Context {
             if (!cd->router.route(req.getMethod(), req.getUrl())) {
                 res->writeStatus("404 Not Found")->end();
             }
+            /* Not answered yet, and nothing took the timeout off: from here on the deadline is exact. */
+            if (rd->timeoutTick != LIBUS_NO_TIMEOUT) res->armTimeout(rd);
         });
 
         us_quic_socket_context_on_stream_data(ctx, [](us_quic_stream_t *s, const char *data, unsigned len, int fin) {
@@ -84,17 +92,19 @@ struct Http3Context {
             rd->receivedBodyBytes += len;
             if (!rd->inStream) {
                 /* Nothing waits for a body that is declared to be empty, but it can still come. */
-                if (len && rd->declaredContentLength == 0) us_quic_stream_reset(s, US_QUIC_H3_MESSAGE_ERROR);
+                if (len && rd->declaredContentLength == 0) res->close(US_QUIC_H3_MESSAGE_ERROR);
                 return;
             }
             /* RFC 9114 §4.1.2. lsquic goes by the last header block with a content-length, trailers included. */
             if (fin && (us_quic_stream_connection_failed(s) ||
                     (rd->declaredContentLength != NO_CONTENT_LENGTH && rd->receivedBodyBytes != rd->declaredContentLength))) {
                 rd->inStream = nullptr;
-                return us_quic_stream_reset(s, US_QUIC_H3_MESSAGE_ERROR);
+                return res->close(US_QUIC_H3_MESSAGE_ERROR);
             }
             if (len > rd->requestBodyBudget) return res->refuseRequestBody();
             rd->requestBodyBudget -= len;
+            /* Each part of the body is progress, as over HTTP/2, and so is its end. */
+            res->armTimeout(rd);
             rd->inStream(res, data, len, fin != 0, rd->userData);
         });
 
@@ -106,6 +116,7 @@ struct Http3Context {
         us_quic_socket_context_on_stream_close(ctx, [](us_quic_stream_t *s) {
             Http3Response *res = (Http3Response *) s;
             Http3ResponseData *rd = res->getHttpResponseData();
+            res->unlinkTimeout(rd);
             /* Fire onAborted for both real aborts and post-completion stream
              * teardown. The handler distinguishes via hasResponded(); for the
              * completed case it ends the request here, because this is its
@@ -115,6 +126,24 @@ struct Http3Context {
                 rd->onAborted(res, rd->userData);
             }
             rd->~Http3ResponseData();
+        });
+
+        /* The idle timeout of a request, see Http3Response::setTimeout(). Where HttpContext::onTimeout closes the
+         * connection, this resets the one stream, which lsquic reports as on_stream_close. */
+        us_quic_socket_context_on_sweep(ctx, [](us_quic_socket_context_t *ctx) {
+            Http3ContextData *cd = (Http3ContextData *) us_quic_socket_context_ext(ctx);
+            const uint32_t tick = cd->loop->data.sweep_tick;
+            for (Http3Response *res = cd->timeoutHead; res; res = cd->timeoutIterator) {
+                Http3ResponseData *rd = res->getHttpResponseData();
+                cd->timeoutIterator = rd->timeoutNext;
+                if (tick < rd->timeoutTick) continue;
+                auto onTimeout = rd->onTimeout;
+                void *userData = rd->userData;
+                /* With no header block, nothing of the request was processed, and the client may send it again (RFC 9114 §4.1.1). */
+                res->close(rd->state ? US_QUIC_H3_INTERNAL_ERROR : US_QUIC_H3_REQUEST_REJECTED);
+                /* Last: a handler can let lsquic close the stream. */
+                if (onTimeout) onTimeout(res, userData);
+            }
         });
 
         us_quic_socket_context_on_released(ctx, [](us_quic_socket_context_t *ctx) {

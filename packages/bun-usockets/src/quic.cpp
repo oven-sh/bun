@@ -142,6 +142,11 @@ struct us_quic_socket_context_s : us_allocated_t {
     void (*on_goaway)(us_quic_socket_t *);
     void (*on_close)(us_quic_socket_t *);
     void (*on_released)(us_quic_socket_context_t *);
+    void (*on_sweep)(us_quic_socket_context_t *);
+    /* loop->data.sweep_tick at the last on_sweep. */
+    uint32_t swept_tick;
+    /* Seconds that a server's connection may have no request stream. 0 is no limit. */
+    unsigned int idle_timeout_s;
     void (*on_stream_open)(us_quic_stream_t *, int);
     void (*on_stream_headers)(us_quic_stream_t *);
     void (*on_stream_data)(us_quic_stream_t *, const char *, unsigned int, int);
@@ -163,6 +168,12 @@ struct us_quic_socket_s : us_allocated_t {
     int reject_unauthorized;
     int going_away;
     us_unique_ptr<char, us_free> hostname;
+    /* Streams between on_stream_open and on_stream_close. */
+    unsigned int stream_count;
+    /* loop->data.sweep_tick at which the connection has had none for the context's idle_timeout_s. */
+    uint32_t idle_tick = LIBUS_NO_TIMEOUT;
+    /* idle_tick has passed once, and lsquic_conn_going_away() was called. */
+    int idle_closing;
     /* ext follows */
 };
 
@@ -702,6 +713,12 @@ static int us_quic_server_peer_verified(us_quic_socket_context_t *ctx, lsquic_co
     return us_ssl_socket_verify_error_from_ssl(ssl).error == 0;
 }
 
+/* The first sweep that comes idle_timeout_s after now. It does not read the clock, so it can be a sweep late. */
+static uint32_t us_quic_idle_tick(us_quic_socket_context_t *ctx) {
+    if (!ctx->idle_timeout_s) return LIBUS_NO_TIMEOUT;
+    return ctx->driver->loop->data.sweep_tick + 1 + (ctx->idle_timeout_s + LIBUS_TIMEOUT_GRANULARITY - 1) / LIBUS_TIMEOUT_GRANULARITY;
+}
+
 static lsquic_conn_ctx_t *us_quic_on_new_conn(void *if_ctx, lsquic_conn_t *conn) {
     us_quic_socket_context_t *ctx = (us_quic_socket_context_t *) if_ctx;
     if (ctx->closing || (!ctx->is_client && !us_quic_server_peer_verified(ctx, conn))) {
@@ -712,13 +729,15 @@ static lsquic_conn_ctx_t *us_quic_on_new_conn(void *if_ctx, lsquic_conn_t *conn)
     if (!qs) return NULL;
     qs->conn = conn;
     qs->ctx = ctx;
+    qs->idle_tick = us_quic_idle_tick(ctx);
     /* QUIC connections share one UDP fd, so they aren't real polls. Count
      * each as a virtual poll so the loop stays alive while conns are open —
      * the same invariant H1 gets from each TCP socket being a us_poll_t. */
     ctx->driver->loop->num_polls++;
     ctx->conn_count++;
     /* Arm the sweep-timer refcount so DateHeaderTimer runs for h3-only
-     * servers; the TCP path does this per-socket in context.cpp. */
+     * servers, and so sweep_tick counts for on_sweep while a stream can be open;
+     * the TCP path does this per-socket in context.cpp. */
     us_internal_enable_sweep_timer(ctx->driver->loop);
     qs->next = ctx->conns;
     ctx->conns = qs.get();
@@ -772,6 +791,10 @@ static lsquic_stream_ctx_t *us_quic_on_new_stream(void *if_ctx, lsquic_stream_t 
     s->stream = stream;
     s->ctx = ctx;
     ctx->stream_count++;
+    if (us_quic_socket_t *qs = ctx->idle_timeout_s ? us_quic_stream_socket(s.get()) : NULL) {
+        qs->stream_count++;
+        qs->idle_tick = LIBUS_NO_TIMEOUT;
+    }
     ctx->driver->called_owner = 1;
     if (ctx->on_stream_open) ctx->on_stream_open(s.get(), ctx->is_client);
     lsquic_stream_wantread(stream, 1);
@@ -840,6 +863,8 @@ static void us_quic_on_close(lsquic_stream_t *stream, lsquic_stream_ctx_t *h) {
     std::unique_ptr<us_quic_stream_t> s{(us_quic_stream_t *) h};
     if (!s) return;
     s->ctx->stream_count--;
+    us_quic_socket_t *qs = s->ctx->idle_timeout_s ? us_quic_stream_socket(s.get()) : NULL;
+    if (qs && --qs->stream_count == 0) qs->idle_tick = us_quic_idle_tick(s->ctx);
     s->ctx->driver->called_owner = 1;
     if (s->ctx->on_stream_close) s->ctx->on_stream_close(s.get());
     s->stream = NULL;
@@ -963,9 +988,33 @@ void us_quic_driver_remove_engine(us_quic_driver_t *d, lsquic_engine_t *engine) 
 
 static void us_quic_after_engine_call(us_quic_driver_t *d);
 
+/* The owner counts its deadlines in the loop's timeout sweeps. It looks at them after the engine has reported what the loop read before a sweep. */
+static void us_quic_context_sweep_if_due(us_quic_driver_t *d) {
+    /* A callback of the engine can free the context, and that clears `pass`. */
+    if (!d->pass || d->processing) return;
+    us_quic_socket_context_t *ctx = (us_quic_socket_context_t *) d->owner;
+    const uint32_t tick = d->loop->data.sweep_tick;
+    if (ctx->swept_tick == tick) return;
+    ctx->swept_tick = tick;
+    if (ctx->on_sweep) ctx->on_sweep(ctx);
+    if (!ctx->idle_timeout_s) return;
+    for (us_quic_socket_t *qs = ctx->conns; qs; qs = qs->next) {
+        if (tick < qs->idle_tick) continue;
+        /* After GOAWAY, lsquic closes the connection once no stream waits for the peer. One that still does at the next deadline is not going to end. */
+        if (std::exchange(qs->idle_closing, 1)) {
+            qs->idle_tick = LIBUS_NO_TIMEOUT;
+            lsquic_conn_abort(qs->conn);
+        } else {
+            qs->idle_tick = us_quic_idle_tick(ctx);
+            lsquic_conn_going_away(qs->conn);
+        }
+    }
+}
+
 static int us_quic_context_pass(us_quic_driver_t *d, enum us_quic_pass_point point) {
     d->called_owner = 0;
     us_quic_driver_process(d);
+    us_quic_context_sweep_if_due(d);
     return point == US_QUIC_BEFORE_POLL && d->called_owner ? 0 : us_quic_driver_next_tick_us(d);
 }
 
@@ -1027,11 +1076,14 @@ us_quic_socket_context_t *us_create_quic_socket_context(
     settings.es_ext_http_prio = 0;
     /* 0 is no timeout, for lsquic too. */
     settings.es_idle_timeout = idle_timeout_s > 600 ? 600 : idle_timeout_s;
-    /* lsquic's other idle timeout, which PINGs don't extend, is 60 seconds. */
-    if (!settings.es_idle_timeout || settings.es_idle_timeout > settings.es_noprogress_timeout)
-        settings.es_noprogress_timeout = settings.es_idle_timeout;
+    /* lsquic's other idle timeout closes a connection when no request stream was read or written for that long. Off: Http3Context times out each request. */
+    settings.es_noprogress_timeout = 0;
+    /* Only the peer's packets restart the idle timeout. With this, and an idle timeout of 2 seconds or more, lsquic pings at half of it while it has a request stream. */
+    settings.es_ping_period = LSQUIC_DF_PING_PERIOD;
 
-    return us_quic_context_create(loop, std::move(ssl), ext_size, LSENG_HTTP_SERVER, &settings);
+    us_quic_socket_context_t *ctx = us_quic_context_create(loop, std::move(ssl), ext_size, LSENG_HTTP_SERVER, &settings);
+    if (ctx) ctx->idle_timeout_s = idle_timeout_s;
+    return ctx;
 }
 
 int us_quic_socket_context_add_server_name(us_quic_socket_context_t *ctx,
@@ -1274,6 +1326,7 @@ DEF_CB(on_hsk_done, void (*cb)(us_quic_socket_t *, int))
 DEF_CB(on_goaway, void (*cb)(us_quic_socket_t *))
 DEF_CB(on_close, void (*cb)(us_quic_socket_t *))
 DEF_CB(on_released, void (*cb)(us_quic_socket_context_t *))
+DEF_CB(on_sweep, void (*cb)(us_quic_socket_context_t *))
 DEF_CB(on_stream_open, void (*cb)(us_quic_stream_t *, int))
 DEF_CB(on_stream_headers, void (*cb)(us_quic_stream_t *))
 DEF_CB(on_stream_data, void (*cb)(us_quic_stream_t *, const char *, unsigned int, int))

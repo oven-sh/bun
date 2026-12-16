@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, tempDir, tls } from "harness";
 import { join } from "node:path";
 
 // An HTML route served without the DevServer bundles on its first request. The
@@ -170,6 +170,74 @@ test("a request that waits for its HTML route's build isn't closed at idleTimeou
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout: stdout.trim(), stderr }).toEqual({ stdout: "status 200", stderr: "" });
+  expect(exitCode).toBe(0);
+}, 30_000);
+
+test("a request that waits for its HTML route's build isn't reset at idleTimeout over HTTP/3", async () => {
+  using dir = tempDir("serve-html-build-idle-timeout-h3", {
+    ...fixture,
+    "run.ts": /* ts */ `
+      import { sweepSocketTimers } from "bun:internal-for-testing";
+      import { connect, QuicEndpoint } from "node:quic";
+      import html from "./index.html";
+
+      const parked = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      Object.assign(globalThis, { __mode: "build", __parked: parked.resolve, __release: release.promise });
+
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        development: false,
+        // The server pings a client that waits, from 2 seconds on. The build can take any time.
+        idleTimeout: 4,
+        tls: ${JSON.stringify(tls)},
+        http3: true,
+        routes: { "/": html },
+        fetch: () => new Promise<Response>(() => {}),
+      });
+      // Not fetch(), which sends a GET again when its stream is reset.
+      const client = await connect("127.0.0.1:" + server.port, {
+        endpoint: new QuicEndpoint(),
+        servername: "localhost",
+        verifyPeer: "manual",
+        onerror() {},
+      });
+      client.closed.catch(() => {});
+      await client.opened;
+      async function get(path: string) {
+        const result = Promise.withResolvers<string>();
+        const stream = await client.createBidirectionalStream({
+          headers: { ":method": "GET", ":path": path, ":scheme": "https", ":authority": "localhost" },
+          onheaders: headers => result.resolve("status " + headers[":status"]),
+        });
+        stream.closed.then(
+          () => result.resolve("closed"),
+          error => result.resolve("reset " + error.errorCode),
+        );
+        return result.promise;
+      }
+      const built = get("/");
+      await parked.promise;
+      // The timeout runs for a request that waits for its handler.
+      const unanswered = get("/unanswered");
+      while (server.pendingRequests < 2) await new Promise(setImmediate);
+      sweepSocketTimers(4);
+      console.log("unanswered:", await unanswered);
+      release.resolve();
+      console.log("built:", await built);
+      client.destroy();
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "run.ts"],
+    env: { ...bunEnv, NODE_NO_WARNINGS: "1" },
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr }).toEqual({ stdout: "unanswered: reset 258\nbuilt: status 200\n", stderr: "" });
   expect(exitCode).toBe(0);
 }, 30_000);
 

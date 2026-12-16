@@ -309,10 +309,13 @@ Bun.serve({
 
 `idleTimeout` is also how long Bun keeps an idle keep-alive connection open between requests. Behind a load balancer or a reverse proxy, set it above the keep-alive time the proxy uses for its upstream connections, or to `0`. Otherwise the proxy can send a request on a connection that Bun is closing.
 
+Over HTTP/3 the timeout is per request. Bun resets the stream of a request that is idle for `idleTimeout` seconds, and the connection stays open for its other requests.
+
 <Note>
   **Streaming & Server-Sent Events** — The idle timer applies while a response is being streamed. If your stream goes
-  quiet for longer than `idleTimeout`, Bun closes the connection mid-response. For long-lived streams, disable the
-  timeout for that request with [`server.timeout(req, 0)`](#server-timeout-request-seconds).
+  quiet for longer than `idleTimeout`, Bun closes the connection mid-response. Over HTTP/3, Bun resets the stream. For
+  long-lived streams, call [`server.timeout(req, 0)`](#server-timeout-request-seconds) to disable the timeout for that
+  request.
 </Note>
 
 ---
@@ -454,14 +457,14 @@ const server = Bun.serve({
 });
 ```
 
-Use `server.timeout(req, 0)` to keep a long-lived streaming response (like Server-Sent Events) alive without raising the global `idleTimeout` for every request. Over HTTP/2 the timeout belongs to the connection, so the most permissive value among its open requests applies:
+Use `server.timeout(req, 0)` to keep a long-lived streaming response (like Server-Sent Events) alive without raising the global `idleTimeout` for every request. Over HTTP/3 each request has its own timeout. Over HTTP/2 the timeout belongs to the connection, so the most permissive value among its open requests applies:
 
 ```ts
 Bun.serve({
   routes: {
     "/events": (req, server) => {
       // Disable the idle timeout for this streaming response.
-      // Otherwise the connection will be closed if no bytes
+      // Otherwise Bun ends the response mid-stream if no bytes
       // are sent for 10 seconds (the default idleTimeout).
       server.timeout(req, 0);
 

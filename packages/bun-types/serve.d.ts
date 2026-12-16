@@ -874,6 +874,9 @@ declare module "bun" {
        *
        * This is also how long an idle keep-alive connection stays open between requests.
        *
+       * Over HTTP/3 the timeout is per request: the stream of an idle request
+       * is reset, and its connection stays open.
+       *
        * @default 10
        */
       idleTimeout?: number;

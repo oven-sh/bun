@@ -89,8 +89,9 @@ void uws_h3_res_end_stream(uws_h3_res_t* res, bool close_connection)
 /* RESET_STREAM, not FIN: a FIN would make a truncated body look complete. */
 void uws_h3_res_force_close(uws_h3_res_t* res)
 {
-    ((Http3Response*)res)->clearOnWritableAndAborted();
-    us_quic_stream_reset((us_quic_stream_t*)res, US_QUIC_H3_INTERNAL_ERROR);
+    Http3Response* r = (Http3Response*)res;
+    r->clearOnWritableAndAborted();
+    r->close(US_QUIC_H3_INTERNAL_ERROR);
 }
 
 bool uws_h3_res_try_end(uws_h3_res_t* res, const us_iovec_t* bytes, size_t total_len, bool close)
@@ -135,8 +136,9 @@ bool uws_h3_res_write(uws_h3_res_t* res, const us_iovec_t* data, size_t* written
 bool uws_h3_res_has_responded(uws_h3_res_t* res) { return ((Http3Response*)res)->hasResponded(); }
 size_t uws_h3_res_get_buffered_amount(uws_h3_res_t* res) { return ((Http3Response*)res)->getBufferedAmount(); }
 
-void uws_h3_res_reset_timeout(uws_h3_res_t*) {}
-void uws_h3_res_timeout(uws_h3_res_t*, uint8_t) {}
+void uws_h3_res_reset_timeout(uws_h3_res_t* res) { ((Http3Response*)res)->resetTimeout(); }
+void uws_h3_res_timeout(uws_h3_res_t* res, uint8_t seconds) { ((Http3Response*)res)->setTimeout(seconds); }
+void uws_h3_res_suspend_timeout(uws_h3_res_t* res) { ((Http3Response*)res)->suspendTimeout(); }
 void uws_h3_res_end_sendfile(uws_h3_res_t* res, uint64_t, bool close)
 {
     /* sendfile path falls back to plain end-of-stream over QUIC. */

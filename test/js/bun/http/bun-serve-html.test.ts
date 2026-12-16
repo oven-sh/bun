@@ -2473,6 +2473,7 @@ describe("production headers and import.meta.env", () => {
             hasLinkedMapComment: /sourceMappingURL=\\/chunk-[a-z0-9]+\\.js\\.map/.test(js),
             hasInlineMapComment: js.includes("sourceMappingURL=data:application/json"),
             mapStatus: mapRes.status,
+            cssSources: cssMapRes.ok ? (await cssMapRes.json()).sources : undefined,
           }));
           await server.stop(true);
         `,
@@ -2490,16 +2491,18 @@ describe("production headers and import.meta.env", () => {
         hasLinkedMapComment: boolean;
         hasInlineMapComment: boolean;
         mapStatus: number;
+        cssSources?: string[];
       };
     };
 
+    const cssSources = ["app.css"];
     const cases: [development: string, bunfigValue: string, expected: Awaited<ReturnType<typeof run>>][] = [
       // Opt back into sourcemaps in production.
-      ["false", `"linked"`, { hasLinkedMapComment: true, hasInlineMapComment: false, mapStatus: 200 }],
-      ["false", `true`, { hasLinkedMapComment: true, hasInlineMapComment: false, mapStatus: 200 }],
+      ["false", `"linked"`, { hasLinkedMapComment: true, hasInlineMapComment: false, mapStatus: 200, cssSources }],
+      ["false", `true`, { hasLinkedMapComment: true, hasInlineMapComment: false, mapStatus: 200, cssSources }],
       ["false", `"inline"`, { hasLinkedMapComment: false, hasInlineMapComment: true, mapStatus: 404 }],
       // External emits .map files without a sourceMappingURL comment.
-      ["false", `"external"`, { hasLinkedMapComment: false, hasInlineMapComment: false, mapStatus: 200 }],
+      ["false", `"external"`, { hasLinkedMapComment: false, hasInlineMapComment: false, mapStatus: 200, cssSources }],
       // "none" matches the production default.
       ["false", `"none"`, { hasLinkedMapComment: false, hasInlineMapComment: false, mapStatus: 404 }],
       // Opt out of sourcemaps in development.

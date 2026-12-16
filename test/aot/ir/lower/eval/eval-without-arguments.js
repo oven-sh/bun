@@ -4,10 +4,10 @@
 // CHECK-NEXT: Branch [[isEval]] -> taken [[direct]](), notTaken [[ordinary]](| 0)
 // CHECK: [[direct]]():
 // CHECK-NEXT: [[undefined]] = Undefined
-// CHECK-NEXT: Jump -> next [[join]]([[undefined]])
+// CHECK-NEXT: Return [[undefined]]
 // CHECK: [[ordinary]]([[other]]):
 // CHECK: [[returned]] = Call
-// CHECK: Jump -> next [[join]]([[returned]])
+// CHECK: ReturnCall [[returned]]
 
 // RUN(NONE): lower
 // NONE-NOT: DirectEval

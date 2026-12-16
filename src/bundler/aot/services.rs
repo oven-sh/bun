@@ -667,12 +667,16 @@ impl SourceProvider for BundlerServices {
                 names.that_lead_outside =
                     resolver.find_names_that_lead_outside(&files, &entry_points);
             }
+            let files_as_written: Vec<BuildPaths<'_>> = (paths.program_files.iter())
+                .map(|it| pair(&it.source_path, &it.public_path))
+                .collect();
             if wanted.loads_code_from_disk && !files.is_empty() {
-                let files: Vec<BuildPaths<'_>> = (paths.program_files.iter())
-                    .map(|it| pair(&it.source_path, &it.public_path))
-                    .collect();
                 let root = pair(&wanted.root_directory, &self.context.module_prefix);
-                names.further = resolver.find_further_package_names(&files, root);
+                names.further = resolver.find_further_package_names(&files_as_written, root);
+            }
+            if !wanted.runs_in_place {
+                let folders = resolver.find_main_files_of_folders(&files, &files_as_written);
+                names.further.extend(folders);
             }
         });
         *self.names_of_packages.lock() = names;
@@ -701,6 +705,16 @@ impl SourceProvider for BundlerServices {
         match &self.plugins {
             Some(plugins) => plugins.resolve(request, log),
             None => Ok(Resolution::NotHandled),
+        }
+    }
+
+    fn resolve_all(
+        &self,
+        requests: &[ResolveRequest<'_>],
+    ) -> Vec<(Result<Resolution, Failed>, Log)> {
+        match &self.plugins {
+            Some(plugins) => plugins.resolve_all(requests),
+            None => WithoutServices.resolve_all(requests),
         }
     }
 

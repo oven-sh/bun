@@ -300,6 +300,7 @@ export interface BundlerTestInput {
   plugins?: BunPlugin[] | ((builder: PluginBuilder) => void | Promise<void>);
   install?: string[];
   production?: boolean;
+  development?: boolean;
 
   // pass subprocess.env
   env?: Record<string, any>;
@@ -580,6 +581,7 @@ function expectBundled(
     emitDCEAnnotations,
     deprecatedNamespaceObjectSetters,
     production,
+    development,
     // @ts-expect-error
     _referenceFn,
     expectExactFilesize,
@@ -940,6 +942,7 @@ function expectBundled(
               bytecode && "--bytecode",
               bytecodeDepth !== undefined && `--bytecode-depth=${bytecodeDepth}`,
               production && "--production",
+              development && "--development",
             ]
           : [
               ESBUILD_PATH,
@@ -1309,6 +1312,7 @@ function expectBundled(
           features,
           optimizeImports,
           define: define ?? {},
+          development,
           throw: _throw ?? false,
           compile,
           metafile: !!metafile,

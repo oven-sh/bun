@@ -31,6 +31,7 @@ pub(crate) struct ProgramFacts {
     pub can_be_cluster_worker: bool,
     pub can_replace_builtins: bool,
     pub can_replace_builtin_functions: bool,
+    pub can_replace_prototype_functions: bool,
     pub process_reaches_code_on_its_prototypes: bool,
     pub warnings_load_events: bool,
     pub can_load_node_path: bool,
@@ -158,6 +159,10 @@ pub(crate) fn create_runtime_fold_inputs<'s>(
         define_fact(
             b"CAN_REPLACE_BUILT_IN_FUNCTIONS",
             facts.can_replace_builtin_functions,
+        ),
+        define_fact(
+            b"CAN_REPLACE_PROTOTYPE_FUNCTIONS",
+            facts.can_replace_prototype_functions,
         ),
         define_fact(
             b"PROCESS_REACHES_CODE_ON_ITS_PROTOTYPES",
@@ -320,6 +325,7 @@ mod tests {
         can_be_cluster_worker: false,
         can_replace_builtins: false,
         can_replace_builtin_functions: false,
+        can_replace_prototype_functions: false,
         process_reaches_code_on_its_prototypes: false,
         warnings_load_events: false,
         can_load_node_path: false,
@@ -570,6 +576,17 @@ mod tests {
             "if (CAN_REPLACE_BUILT_IN_FUNCTIONS) import('./calls');",
             |can_replace_builtin_functions| ProgramFacts {
                 can_replace_builtin_functions,
+                ..NO_FACTS
+            },
+        );
+    }
+
+    #[test]
+    fn build_decides_whether_runtime_sources_call_prototype_functions() {
+        assert_fact_decides_import(
+            "if (CAN_REPLACE_PROTOTYPE_FUNCTIONS) import('./calls');",
+            |can_replace_prototype_functions| ProgramFacts {
+                can_replace_prototype_functions,
                 ..NO_FACTS
             },
         );

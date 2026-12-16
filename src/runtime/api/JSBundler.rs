@@ -17,13 +17,14 @@ use bun_core::String as BunString;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsError, JsResult, StringJsc as _};
-use bun_options_types::aot_options::AotOptions;
+use bun_options_types::aot_options::{AotOptions, CompiledOutput};
 use bun_options_types::compile_target::CompileTarget;
 use bun_options_types::schema::api; // bun.schema.api
 use bun_options_types::trim::TrimRequest;
 use bun_standalone_graph::StandaloneModuleGraph;
 
 use crate::api::js_bundle_completion_task::{BuildOwner, JSBundleCompletionTask, park, unpark};
+use crate::cli::build_command::name_of_program_file;
 use crate::cli::compile_command::RequestOrigin;
 use crate::cli::compile_options::{self, AotRequest, CompileFlags, OptionError, TrimFlags};
 
@@ -113,6 +114,7 @@ pub(crate) mod js_bundler {
         pub(crate) tsconfig_override: OwnedString,
         pub(crate) jsx: api::Jsx,
         pub(crate) force_node_env: options::ForceNodeEnv,
+        pub(crate) node_env: options::RequestedNodeEnv,
         pub(crate) code_splitting: bool,
         pub(crate) split_require: bool,
         pub(crate) minify: Minify,
@@ -190,6 +192,7 @@ pub(crate) mod js_bundler {
                     ..Default::default()
                 },
                 force_node_env: options::ForceNodeEnv::Unspecified,
+                node_env: options::RequestedNodeEnv::Unspecified,
                 code_splitting: false,
                 split_require: true,
                 minify: Minify::default(),
@@ -258,6 +261,24 @@ pub(crate) mod js_bundler {
         pub(crate) aot: Option<Box<AotOptions>>,
         /// `compile.trim` of a build without `aot`. With `aot` the request is `AotOptions::trim`.
         pub(crate) trim: TrimRequest,
+    }
+
+    impl CompileOptions {
+        pub(crate) fn output(&self) -> CompiledOutput {
+            self.aot.as_ref().map_or_default(|aot| aot.output)
+        }
+
+        fn has_windows_options(&self) -> bool {
+            let texts = [
+                &self.windows_icon_path,
+                &self.windows_title,
+                &self.windows_publisher,
+                &self.windows_version,
+                &self.windows_description,
+                &self.windows_copyright,
+            ];
+            self.windows_hide_console || texts.iter().any(|text| !text.is_empty())
+        }
     }
 
     impl Default for CompileOptions {
@@ -511,9 +532,12 @@ pub(crate) mod js_bundler {
         order: Vec<Vec<u8>>,
         record_order: Vec<Vec<u8>>,
         omits_function_source: bool,
+        output: CompiledOutput,
         obfuscates: bool,
         admits_inspector: bool,
         allows_code_from_disk: bool,
+        autoload_dotenv: Option<bool>,
+        autoload_bunfig: Option<bool>,
         removes_unused: bool,
         allow: Vec<Vec<u8>>,
         remove: Vec<Vec<u8>>,
@@ -529,6 +553,12 @@ pub(crate) mod js_bundler {
                     .unwrap_or(false),
                 omits_function_source: (compile.get(global_this, "functionSource")?)
                     .is_some_and(|value| !value.is_null() && !value.to_boolean()),
+                output: match compile.get(global_this, "runtime")? {
+                    Some(value) if !value.is_null() && !value.to_boolean() => {
+                        CompiledOutput::ProgramFile
+                    }
+                    _ => CompiledOutput::WithRuntime,
+                },
                 obfuscates: compile
                     .get_boolean_loose(global_this, "obfuscate")?
                     .unwrap_or(false),
@@ -542,6 +572,8 @@ pub(crate) mod js_bundler {
                     "allowCodeFromDisk",
                 )?
                 .is_some_and(JSValue::to_boolean),
+                autoload_dotenv: compile.get_boolean_loose(global_this, "autoloadDotenv")?,
+                autoload_bunfig: compile.get_boolean_loose(global_this, "autoloadBunfig")?,
                 ..Default::default()
             };
 
@@ -631,6 +663,9 @@ pub(crate) mod js_bundler {
                 has_huge_heap: false,
                 is_in_place: false,
                 omits_function_source: self.omits_function_source,
+                output: self.output,
+                has_executable_path: !compile.executable_path.list.is_empty(),
+                has_windows_options: compile.has_windows_options(),
                 obfuscates: self.obfuscates,
                 has_external_source_map: source_map == options::SourceMapOption::External,
                 admits_inspector: self.admits_inspector,
@@ -812,20 +847,6 @@ pub(crate) mod js_bundler {
                 }
             }
 
-            if let Some(autoload_dotenv) =
-                object.get_boolean_loose(global_this, "autoloadDotenv")?
-            {
-                this.autoload_dotenv = autoload_dotenv;
-            }
-
-            let mut is_autoload_bunfig_written = false;
-            if let Some(autoload_bunfig) =
-                object.get_boolean_loose(global_this, "autoloadBunfig")?
-            {
-                this.autoload_bunfig = autoload_bunfig;
-                is_autoload_bunfig_written = true;
-            }
-
             if let Some(autoload_tsconfig) =
                 object.get_boolean_loose(global_this, "autoloadTsconfig")?
             {
@@ -840,9 +861,6 @@ pub(crate) mod js_bundler {
 
             let raw = RawCompileFlags::from_js(global_this, object)?;
             prepend_code_generation_flag(global_this, object, &mut this.exec_argv)?;
-            if raw.removes_unused && !is_autoload_bunfig_written {
-                this.autoload_bunfig = false;
-            }
 
             // `false` is "no order file", as in `compile: { bytecodeOrder: haveProfile && path }`.
             if let Some(bytecode_order) = object.get(global_this, "bytecodeOrder")?
@@ -1726,9 +1744,21 @@ pub(crate) mod js_bundler {
                 let flags = raw.compile_flags(compile, this.source_map, this.check.is_some());
                 let settings = compile_options::resolve(&flags)
                     .map_err(|error| throw_option_error(global_this, error))?;
+                compile.autoload_dotenv =
+                    (raw.autoload_dotenv).unwrap_or_else(|| settings.reads_dotenv_by_default());
+                compile.autoload_bunfig =
+                    (raw.autoload_bunfig).unwrap_or_else(|| settings.reads_bunfig_by_default());
                 compile.aot = settings.aot;
                 compile.trim = settings.trim;
             }
+
+            let is_aot = (this.compile.as_ref()).is_some_and(|compile| compile.aot.is_some());
+            this.node_env = match config.get_boolean_loose(global_this, "development")? {
+                Some(true) => options::RequestedNodeEnv::Development,
+                Some(false) => options::RequestedNodeEnv::Production,
+                None if is_aot => options::RequestedNodeEnv::ProductionByDefault,
+                None => options::RequestedNodeEnv::Unspecified,
+            };
 
             if let Some(compile) = this.compile.as_mut() {
                 // When compile + target=browser + all HTML entrypoints, produce standalone HTML.
@@ -1814,6 +1844,10 @@ pub(crate) mod js_bundler {
                                 dir => dir.map_or(name, bun_paths::basename),
                             },
                             name => name,
+                        };
+                        let outfile: &[u8] = match compile.output() {
+                            CompiledOutput::WithRuntime => outfile,
+                            CompiledOutput::ProgramFile => &name_of_program_file(outfile),
                         };
 
                         // If argv[0] is "bun" or "bunx", we don't check if the binary is standalone

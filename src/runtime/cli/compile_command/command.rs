@@ -10,7 +10,7 @@ use bun_options_types::schema::api;
 use bun_sys::Fd;
 
 use super::build::compile_to_executable;
-use super::configuration::{self, request_from_context};
+use super::configuration::{self, NamedBy, request_from_context};
 use super::printing::{exit_with_failure, print_outcome};
 use super::reports::write_metafiles;
 use super::{CompileCommand, CompileFailure, CompileOutcome, CompileProduct, RequestOrigin};
@@ -22,12 +22,14 @@ impl CompileCommand {
     #[cold]
     #[inline(never)]
     pub(crate) fn exec(ctx: Context<'_>) -> Result<(), crate::Error> {
-        run(ctx, RequestOrigin::BuildFlag)
+        let named_by = NamedBy::of(&ctx.bundler_options.outfile);
+        run(ctx, RequestOrigin::BuildFlag, named_by)
     }
 
     #[cold]
     #[inline(never)]
     pub(crate) fn exec_command(ctx: Context<'_>) -> Result<(), crate::Error> {
+        let named_by = NamedBy::of(&ctx.bundler_options.outfile);
         configuration::use_installed_executable(ctx);
         if ctx.bundler_options.aot.is_none() || ctx.args.target == Some(api::Target::Browser) {
             configuration::use_default_entry_point(ctx);
@@ -40,11 +42,11 @@ impl CompileCommand {
                 return BuildCommand::exec(ctx, None);
             }
         }
-        run(ctx, RequestOrigin::CompileCommand)
+        run(ctx, RequestOrigin::CompileCommand, named_by)
     }
 }
 
-fn run(ctx: Context<'_>, origin: RequestOrigin) -> Result<(), crate::Error> {
+fn run(ctx: Context<'_>, origin: RequestOrigin, named_by: NamedBy) -> Result<(), crate::Error> {
     Global::configure_allocator(Global::AllocatorConfiguration {
         long_running: true,
         ..Default::default()
@@ -71,11 +73,12 @@ fn run(ctx: Context<'_>, origin: RequestOrigin) -> Result<(), crate::Error> {
         crate::cli::fuzzilli_compile_loop::compile_programs(ctx);
     }
 
-    let configuration = configuration::configure(&mut *ctx)?;
+    let configuration = configuration::configure(&mut *ctx, named_by)?;
+    let output = (ctx.bundler_options.aot.as_ref()).map_or_default(|aot| aot.output);
     let location = configuration::output_location(
-        &ctx.bundler_options.compile_target,
         &configuration.outfile,
         configuration.was_renamed_from_index,
+        output.required_extension(ctx.bundler_options.compile_target.os),
     );
     let metafile_path = ctx.bundler_options.metafile.clone();
     let metafile_markdown_path = ctx.bundler_options.metafile_md.clone();
@@ -96,9 +99,10 @@ fn run(ctx: Context<'_>, origin: RequestOrigin) -> Result<(), crate::Error> {
     });
     let finished = bun_core::time::nano_timestamp();
     let log = request.log;
+    let target = request.executable.target;
     match result {
-        Ok(outcome) => print_outcome(log, outcome, &location.outfile, finished),
-        Err(failure) => exit_with_failure(log, request.origin, request.executable.target, &failure),
+        Ok(outcome) => print_outcome(log, outcome, &location.outfile, output, target, finished),
+        Err(failure) => exit_with_failure(log, request.origin, target, &failure),
     }
 }
 
@@ -126,7 +130,7 @@ pub(crate) fn compile_from_context(
     {
         (preload.on_loaded)();
     }
-    let configuration = configuration::configure(&mut *ctx)?;
+    let configuration = configuration::configure(&mut *ctx, NamedBy::Build)?;
     let event_loop = AnyEventLoop::init();
     let mut request = request_from_context(
         ctx,

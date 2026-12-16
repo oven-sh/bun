@@ -992,12 +992,9 @@ pub(crate) mod command {
             }
         }
 
-        #[cfg(not(bun_locked_environment))]
-        if let Some(first) = bun::argv().get(1 + bun::bun_options_argc())
-            && first
-                .as_bytes()
-                .starts_with(run_compiled::PROGRAM_FILE_FLAG)
-            && let Some(graph) = run_compiled::load_program_file()?
+        // Whatever argv[0] is: fork() passes the flag along with the `argv0` of its caller.
+        if run_compiled::has_program_file_flag()
+            && let Some(graph) = call_removable!(Tools, Abort, run_compiled::load_program_file)
         {
             return boot_standalone(graph, uninit);
         }

@@ -154,6 +154,26 @@ describe.skipIf(!without("hardened build")).concurrent("--target", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.skipIf(!isLinux)("a program file is made for the Bun of the target", async () => {
+    using dir = tempDir("cross-compile-program-file", project);
+    const [folder, app] = [String(dir), join(String(dir), "app")];
+    const installed = join(app, `bun-freebsd-${isArm64 ? "aarch64" : "x64"}-v${Bun.version.replace(/-.*/, "")}`);
+    writeCopyFor(platforms.freebsd, installed);
+    const flags = [`--target=bun-freebsd-${process.arch}`, "--no-compile-runtime", "--outfile=../out.aot"];
+    const build = await compile(app, ...entryPoints, ...flags);
+    built(build);
+    expect(build.stdout).not.toContain("run with");
+    const trailer = readFileSync(join(folder, "out.aot")).subarray(-128).latin1Slice();
+    expect(trailer).toContain(` (FreeBSD ${process.arch})\0`);
+
+    renameSync(installed, join(folder, "bun"));
+    for (const name of ["app", "shared"]) renameSync(join(folder, name), join(folder, `${name}, moved away`));
+    const command = [join(folder, "bun"), "--aot-program-file", "out.aot"];
+    const { stdout, stderr, exitCode } = await spawned(command, folder, interpreterForbidden);
+    expect({ stdout, stderr }).toEqual({ stdout: outputOn("freebsd", process.arch), stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
   test.each([
     `bun-freebsd-${process.arch}`,
     `bun-${{ darwin: "darwin", win32: "windows" }[process.platform as string] ?? "linux"}-${otherArch}${isMusl ? "-musl" : ""}`,
@@ -201,6 +221,7 @@ describe.skipIf(!without("hardened build")).concurrent("--target", () => {
       String.raw`B:\~BUN\root\node_modules\tool\lib\plugin.cjs`,
       String.raw`B:\~BUN\root\src\a\worker.ts`,
       String.raw`B:\~BUN\root\src\aB.ts`,
+      String.raw`B:\~BUN\root\src\folder\lib\entry.cjs`,
       String.raw`B:\~BUN\root\src\kid.ts`,
       String.raw`B:\~BUN\root\src\lib\answer.ts`,
       String.raw`B:\~BUN\root\src\main.ts`,
@@ -227,7 +248,14 @@ describe.skipIf(!without("hardened build")).concurrent("--target", () => {
       dirname: image.includes(String.raw`${root}\node_modules\tool\lib`),
       codeOfWorker: image.includes(String.raw`${root}\node_modules\tool\lib\index.cjs` + "`));"),
       pathOfThisMachine: file.includes(realpathSync(app)) || strings.includes(realpathSync(app)),
-    }).toEqual({ root: true, dirname: true, codeOfWorker: true, pathOfThisMachine: false });
+      mainFileOfFolder: /\/src\/folder\/.\0\0\0(B:[\w~./\\]+)/s.exec(behind.latin1Slice())?.[1],
+    }).toEqual({
+      root: true,
+      dirname: true,
+      codeOfWorker: true,
+      pathOfThisMachine: false,
+      mainFileOfFolder: String.raw`B:\~BUN\root\src\folder\lib\entry.cjs`,
+    });
   });
 
   test.skipIf(isWindows)("an obfuscated executable for Windows holds no folder of the build", async () => {

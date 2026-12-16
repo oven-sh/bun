@@ -128,6 +128,17 @@ impl CompileTarget {
         self.version.eql(CompileTarget::default().version)
     }
 
+    /// "Linux x64 musl"
+    pub fn platform_display(&self) -> String {
+        let os = match self.libc {
+            Libc::Android => "Android",
+            _ => self.os.display_string(),
+        };
+        let architecture = (self.aot_architecture()).map_or("unknown", TargetArchitecture::name);
+        let libc = if self.libc == Libc::Musl { " musl" } else { "" };
+        format!("{os} {architecture}{libc}")
+    }
+
     pub fn aot_platform(&self) -> Option<TargetPlatform> {
         match (self.libc, self.os) {
             (Libc::Android, _) => Some(TargetPlatform::Android),

@@ -1132,7 +1132,11 @@ fn is_shared_library_name(name: &[u8]) -> bool {
 const ALIGNMENT_OF_PROGRAMS: usize = 64 * 1024;
 
 #[cfg(unix)]
-fn load_graph_file_at_its_address(descriptor: Fd, offset: usize, size: usize) -> Option<*mut u8> {
+fn load_graph_file_at_its_address(
+    descriptor: Fd,
+    offset: usize,
+    size: usize,
+) -> crate::Result<*mut u8> {
     let reserved = bun_sys::Mmap::new(
         size + ALIGNMENT_OF_PROGRAMS,
         libc::PROT_NONE,
@@ -1140,32 +1144,33 @@ fn load_graph_file_at_its_address(descriptor: Fd, offset: usize, size: usize) ->
         Fd::from_native(-1),
         0,
     );
-    let reserved: *mut u8 = reserved.ok()?.into_raw().as_ptr().cast();
+    let reserved: *mut u8 = reserved?.into_raw().as_ptr().cast();
     let address = reserved.map_addr(|it| it.next_multiple_of(ALIGNMENT_OF_PROGRAMS));
     let (access, flags) = (
         libc::PROT_READ | libc::PROT_WRITE,
         libc::MAP_PRIVATE | libc::MAP_FIXED,
     );
     // SAFETY: the pages of the `size` bytes at `address` lie in what was reserved, to which nothing else refers.
-    unsafe { bun_sys::mmap(address, size, access, flags, descriptor, offset as _) }.ok()
+    Ok(unsafe { bun_sys::mmap(address, size, access, flags, descriptor, offset as _) }?)
 }
 
 #[cfg(windows)]
-fn load_graph_file_at_its_address(descriptor: Fd, offset: usize, size: usize) -> Option<*mut u8> {
-    (offset == 0).then(|| load_graph_file(descriptor, size))?
-}
-
-#[cfg(windows)]
-fn load_graph_file(descriptor: Fd, size: usize) -> Option<*mut u8> {
+fn load_graph_file_at_its_address(
+    descriptor: Fd,
+    offset: usize,
+    size: usize,
+) -> crate::Result<*mut u8> {
     use std::alloc::{Allocator as _, Global, Layout};
 
     const ALLOCATION_ALIGNMENT: usize = 64 * 1024;
-    let layout = Layout::from_size_align(size, ALLOCATION_ALIGNMENT).ok()?;
-    let base: *mut u8 = Global.allocate_zeroed(layout).ok()?.as_ptr().cast();
+    let layout = Layout::from_size_align(size, ALLOCATION_ALIGNMENT).map_err(|_| CORRUPTED)?;
+    let base = (Global.allocate_zeroed(layout)).map_err(|_| bun_alloc::AllocError)?;
+    let base: *mut u8 = base.as_ptr().cast();
     // SAFETY: `size` initialized bytes that nothing else refers to. They are never freed.
     let bytes = unsafe { core::slice::from_raw_parts_mut(base, size) };
     let file = bun_sys::File::borrow(&descriptor);
-    (file.pread_all(bytes, 0).ok()? == size).then_some(base)
+    let count = file.pread_all(bytes, offset as u64)?;
+    (count == size).then_some(base).ok_or(CORRUPTED)
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -1315,13 +1320,13 @@ impl StandaloneModuleGraph {
         descriptor: Fd,
         offset: usize,
     ) -> crate::Result<Option<&'static StandaloneModuleGraph>> {
-        let size = bun_sys::get_file_size(descriptor).map_err(|_| CORRUPTED)?;
+        let size = bun_sys::get_file_size(descriptor)?;
         let size = usize::try_from(size).map_err(|_| CORRUPTED)?;
         let size = size.checked_sub(offset).ok_or(CORRUPTED)?;
         if size < PAYLOAD_HEADER_SIZE {
             return Err(CORRUPTED);
         }
-        let base = load_graph_file_at_its_address(descriptor, offset, size).ok_or(CORRUPTED)?;
+        let base = load_graph_file_at_its_address(descriptor, offset, size)?;
         // SAFETY: `size >= PAYLOAD_HEADER_SIZE` bytes are readable at `base`.
         let length = u64::from_le_bytes(unsafe { base.cast::<[u8; PAYLOAD_HEADER_SIZE]>().read() });
         if length > (size - PAYLOAD_HEADER_SIZE) as u64 {

@@ -301,8 +301,8 @@ static JSValue constructVersions(VM& vm, JSObject* processObject)
         // https://github.com/oven-sh/bun/issues/7921
         // BoringSSL is a fork of OpenSSL 1.1.0, so we can report OpenSSL 1.1.0
         { "openssl", "1.1.0" },
-        // Not linked: src/http1/message parses in its place.
-        { "llhttp", "9.4.2" },
+        // Not linked: src/http1/message (HTTPParser) is modeled on this version. A node:http server that listens parses with src/http1/request.
+        { "llhttp", "9.4.4" },
         // Not linked: src/malloc has its interface.
         { "mimalloc", "3.6.0" },
         { "uwebsockets", BUN_VERSION_UWS },
@@ -403,6 +403,8 @@ static void dispatchExitInternal(JSC::JSGlobalObject* globalObject, Process* pro
 extern "C" BunString Bun__resolveEmbeddedNodeFile(const BunString*);
 #if OS(WINDOWS)
 extern "C" HMODULE Bun__LoadLibraryBunString(BunString*);
+#else
+extern "C" BunString Bun__describeUnusableTmpdir(const BunString*, bool isWritten);
 #endif
 
 static std::unique_ptr<char[]> toFileURI(std::string_view path)
@@ -556,9 +558,11 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
 #define StandaloneModuleGraph__base_path "/$bunfs/"_s
 #endif
     [[maybe_unused]] bool fromEmbedded = false;
+    [[maybe_unused]] WTF::String embeddedName;
     if (filename.startsWith(StandaloneModuleGraph__base_path) || Bun::hasCompiledModules()) {
         BunString bunStr = Bun::toString(filename);
         auto resolved = Bun::OwnedString::adopt(Bun__resolveEmbeddedNodeFile(&bunStr));
+        embeddedName = filename;
         if (!resolved.isDead()) {
             filename = resolved.transferToWTFString();
             // The extracted file is content-hashed and shared across dlopens
@@ -672,6 +676,12 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
         WTF::String msg = errorBuilder.toString();
 #else
         WTF::String msg = WTF::String::fromUTF8(dlerror());
+        if (!embeddedName.isNull()) {
+            BunString name = Bun::toString(embeddedName);
+            auto reason = Bun::OwnedString::adopt(Bun__describeUnusableTmpdir(&name, fromEmbedded));
+            if (!reason.isDead())
+                msg = makeString(msg, reason.transferToWTFString());
+        }
 #endif
         return throwError(globalObject, scope, ErrorCode::ERR_DLOPEN_FAILED, msg);
     }

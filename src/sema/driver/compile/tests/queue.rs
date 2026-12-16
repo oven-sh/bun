@@ -4,7 +4,7 @@ use crate::compile::queue::{LOWERING_ROUNDS, ROLE_ROUNDS, run_queue};
 use crate::compile::{CompileRequest, FileWork, Questions};
 use bun_sema::check::aot::{BuiltinTypeSymbols, NamedValue, NamedValues, QueryInputs};
 use bun_sema::check::{Checker, Precedence, Requested};
-use bun_sema::hir::ExprId;
+use bun_sema::hir::{ExprId, FnId};
 use bun_sema::program::{FileId, FileRole, Files, ReadingTask};
 use bun_sema::util::SharedSort;
 use bun_threading::{Condvar, Guarded};
@@ -702,6 +702,52 @@ fn ask_for_every_type<'s>(
             }
         })
     })
+}
+
+#[test]
+fn a_discarded_visit_answers_no_more_questions() {
+    let files = [(
+        "main.ts",
+        "export function one() { return 1; }\nexport function two() { return [2]; }\nexport function three() { return two(); }\n",
+    )];
+    with_program(&files, &["./main.ts"], 2, |program| {
+        let (all, main) = (program.files(), program.file("main.ts"));
+        let roles = vec![FileRole::Checked; all.modules.len()];
+        let inputs = QueryInputs {
+            roles: &roles,
+            checked_elsewhere: &[],
+            builtin_types: &BuiltinTypeSymbols::compute(all, &[], Box::new(|| &[])),
+            named_values: &NoNamedValues,
+            alias_mentions: None,
+            max_inference_nodes: 0,
+            limits: Default::default(),
+        };
+        let visits = Guarded::new(Vec::new());
+        run_pass(
+            program,
+            LOWERING_PASS,
+            &|_| Requested::EarlyErrors,
+            &|checker, file| {
+                if file != main {
+                    return;
+                }
+                let mut visits = visits.lock();
+                let is_first = visits.is_empty();
+                visits.push(checker.with_queries(file, &inputs, |queries| {
+                    let mut answered = [false; 3];
+                    for (function, answered) in (0..).map(FnId).zip(&mut answered) {
+                        *answered = queries.return_type(function).is_ok();
+                        if is_first && function == FnId(0) {
+                            queries.discard();
+                        }
+                    }
+                    answered
+                }));
+            },
+        );
+        let visits: Vec<[bool; 3]> = visits.lock().clone();
+        assert_eq!(visits, [[true, false, false], [true, true, true]]);
+    });
 }
 
 const MISSING_PROPERTY: (&str, u32) = ("o.missing", 2339);

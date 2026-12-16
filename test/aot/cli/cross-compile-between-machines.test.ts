@@ -4,7 +4,7 @@
 //
 // By hand: put the bun-<platform>.zip of one build into a folder, name it in BUN_TEST_CROSS_COMPILE_FOLDER, and set what those steps set.
 import { expect } from "bun:test";
-import { appendFileSync, chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { appendFileSync, chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { bunEnv, tempDir, tempDirWithBunTypes } from "harness";
 import { dirname, join, resolve } from "path";
 import { canTrim } from "../../bundler/compile-trim-features";
@@ -108,6 +108,17 @@ describe(`on ${self}`, () => {
     return file;
   }
 
+  /** --no-compile-runtime takes no --compile-executable-path. A build looks in its folder in front of the cache. */
+  async function compileProgramFile(target: string, cwd: string) {
+    const installed = join(cwd, `${target}-v${Bun.version.replace(/-.*/, "")}`);
+    await using _ = removedAtTheEnd(installed);
+    copyFileSync(await bunOf(target), installed);
+    const outfile = join(folder, "program.aot");
+    const flags = [`--target=${target}`, "--no-compile-runtime", `--outfile=${outfile}`];
+    built(await spawned([await bunOf(self), "compile", ...entryPoints, ...flags], cwd, env));
+    return readFileSync(outfile);
+  }
+
   /** The hash of each executable, and its image, which tells what differs. */
   async function compilePrograms(target: string) {
     const files: Record<string, Uint8Array | string> = {};
@@ -136,6 +147,7 @@ describe(`on ${self}`, () => {
       const sendExecutable = async (what: string, cwd: string, ...args: string[]) =>
         send(what, target, Bun.gzipSync(await compile(target, cwd, what, ...args, ...trim), { level: 1 }));
       await sendExecutable("project", join(String(dir), "app"), ...entryPoints);
+      send("program-file", target, Bun.gzipSync(await compileProgramFile(target, join(String(dir), "app"))));
       await sendExecutable("obfuscated", join(String(toObfuscate), "app"), ...entryPoints, buildFlags.obfuscate);
       await sendExecutable("suite", dirname(suite), suite);
       rmSync(join(folder, target), { recursive: true });
@@ -147,14 +159,17 @@ describe(`on ${self}`, () => {
     const path = join(folder, exe(`${what}-by-${host}`, self));
     await using _ = removedAtTheEnd(path);
     writeFileSync(path, Bun.gunzipSync(receive(what, host, self)), { mode: 0o755 });
-    const { stdout, stderr, exitCode } = await spawned([path], folder, {
+    const command = what === "program-file" ? [await bunOf(self), "--aot-program-file", path] : [path];
+    const { stdout, stderr, exitCode } = await spawned(command, folder, {
       ...env,
       BUN_JSC_crashIfInterpreterIsUsed: "1",
     });
     return { stdout, stderr, exitCode };
   }
 
-  test.skipIf(phase !== "check").each(hosts.flatMap(host => ["project", "obfuscated"].map(what => [host, what])))(
+  test
+    .skipIf(phase !== "check")
+    .each(hosts.flatMap(host => ["project", "obfuscated", "program-file"].map(what => [host, what])))(
     "what %s builds runs: %s",
     async (host, what) => {
       const stdout = outputOn(process.platform, process.arch);

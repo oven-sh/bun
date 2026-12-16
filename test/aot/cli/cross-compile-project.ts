@@ -22,6 +22,7 @@ import path from "node:path";
 import { Worker as NodeWorker } from "node:worker_threads";
 import { above } from "../../shared/above.ts";
 import note from "../../shared/note.txt" with { type: "file" };
+import entry from "./folder/lib/entry.cjs";
 
 const require = createRequire(import.meta.url);
 const hidden = (text: string) => [...text].reverse().reverse().join("");
@@ -37,6 +38,8 @@ console.log("worker by a hidden name", await answerOf(new NodeWorker(path.join(i
 console.log("worker above", await answerOf(new NodeWorker(new URL("../../shared/job.ts", import.meta.url))));
 console.log("package by a hidden name", require(hidden("tool/plugin")).name);
 console.log("alias by a hidden name", (await import(hidden("@lib/answer.ts"))).answer);
+const folder = path.join(import.meta.dir, hidden("folder"));
+console.log("folder by a hidden name", entry.name, require(folder) === entry, Bun.resolveSync(folder, import.meta.dir));
 const tool = require("tool");
 console.log("package", tool.data(), tool.isAbsolute(), tool.lastFolders(), await answerOf(tool.startWorkerOfText()));
 console.log("fork", await answerOf(fork(path.join(import.meta.dir, "kid.ts"))), await answerOf(tool.fork()));
@@ -117,6 +120,8 @@ let turns = 0;
 for (;;) turns = (turns + 1) | 0;
 `,
   "app/src/kid.ts": `process.send!("kid", () => process.disconnect!());\n`,
+  "app/src/folder/package.json": `{ "main": "./lib/entry.cjs" }`,
+  "app/src/folder/lib/entry.cjs": `exports.name = "entry";\n`,
   "app/src/lib/answer.ts": `export const answer = 42;\n`,
   "app/node_modules/tool/package.json": JSON.stringify({
     name: "tool",
@@ -167,6 +172,7 @@ export function outputOn(platform: string, arch: string) {
     "worker above job",
     "package by a hidden name plugin",
     "alias by a hidden name 42",
+    `folder by a hidden name entry true ${spelled("root/src/folder/lib/entry.cjs")}`,
     "package data true node_modules,tool,lib index.cjs",
     "fork kid joined",
     "C 1,3,5,7,9 3 24",

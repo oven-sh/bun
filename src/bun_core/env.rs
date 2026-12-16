@@ -90,7 +90,7 @@ pub enum OperatingSystem {
 
 impl OperatingSystem {
     /// user-facing name with capitalization
-    pub(crate) const fn display_string(self) -> &'static str {
+    pub const fn display_string(self) -> &'static str {
         match self {
             Self::Mac => "macOS",
             Self::Linux => "Linux",

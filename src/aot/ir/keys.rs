@@ -43,6 +43,11 @@ pub enum FunctionKey {
     },
     /// Constructs what Object.create() makes below the literal that the variable holds.
     PrototypeMaker(Sym),
+    /// The setter without any effect that a helper of a bundler lays beside its getters.
+    ExportSetter {
+        file: FileId,
+        call: ExprId,
+    },
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -69,6 +74,10 @@ pub enum LayoutKey {
         environment: u32,
     },
     ModuleInstance(FileId),
+    MorePrivateNames {
+        class: ClassRef,
+        first: MemberId,
+    },
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -79,6 +88,7 @@ pub enum ClassSlot {
     StaticField(MemberId),
     PrivateMethod(MemberId),
     DecoratorState,
+    TokenOfMorePrivateNames(MemberId),
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -137,7 +147,8 @@ impl FunctionKey {
             | FunctionKey::AccessorSetter { file, .. }
             | FunctionKey::PrivateNameTest { file, .. }
             | FunctionKey::ModuleRequest { file, .. }
-            | FunctionKey::CopiedGetter { file, .. } => file,
+            | FunctionKey::CopiedGetter { file, .. }
+            | FunctionKey::ExportSetter { file, .. } => file,
             FunctionKey::PrototypeMaker(variable) => variable.file,
             FunctionKey::Source(function) | FunctionKey::Signature(function) => function.file,
             FunctionKey::ClassSignature(class)
@@ -188,7 +199,7 @@ impl LayoutKey {
 
     pub fn home_file(&self) -> Option<FileId> {
         match *self {
-            LayoutKey::Class(class) => Some(class.file),
+            LayoutKey::Class(class) | LayoutKey::MorePrivateNames { class, .. } => Some(class.file),
             LayoutKey::ConstructorFunction(function) => Some(function.file),
             LayoutKey::Library(_) => None,
             LayoutKey::ObjectType { origin, .. } => match origin {
@@ -295,6 +306,10 @@ mod tests {
                 helper: FnId(1),
                 getter: FnId(2),
             },
+            FunctionKey::ExportSetter {
+                file: FILE,
+                call: ExprId(3),
+            },
         ];
         for key in keys {
             assert_eq!(key.home_file(), FILE, "{key:?}");
@@ -331,6 +346,10 @@ mod tests {
                 environment: 0,
             },
             LayoutKey::ModuleInstance(FILE),
+            LayoutKey::MorePrivateNames {
+                class: CLASS,
+                first: MEMBER,
+            },
         ];
         keys.extend(origins.map(|origin| LayoutKey::ObjectType {
             origin,
@@ -355,6 +374,7 @@ mod tests {
             ClassSlot::StaticField(MEMBER),
             ClassSlot::PrivateMethod(MEMBER),
             ClassSlot::DecoratorState,
+            ClassSlot::TokenOfMorePrivateNames(MEMBER),
         ];
         for slot in slots {
             let key = VariableKey::ClassSlot { class: CLASS, slot };

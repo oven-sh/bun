@@ -195,6 +195,7 @@ fn with_freeze_input<R>(
         fold: &fold,
         atoms,
         libs: options.typescript_libs,
+        run: None,
         project_origin: FileOrigin::NoFile,
         threads: NonZeroUsize::MIN,
         progress: None,
@@ -491,6 +492,7 @@ fn found_entry_point_follows_the_written_ones_under_its_own_name() {
             started_at: None,
             starts: Vec::new(),
             is_guess: false,
+            only_matches_pattern: false,
         }];
         let input = FreezeInput {
             options: &options,

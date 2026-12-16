@@ -23,8 +23,9 @@ pub use runtime::{
 };
 pub use static_referent::{
     LinkedBinding, LoadedValue, MemberStores, NamespaceReferent, ReferentCertainty,
-    ReferentContext, ResolvedReferent, StaticReferent, UnknownReferent, export_referent,
-    index_member_stores, static_referent, symbol_referent,
+    ReferentContext, ResolvedReferent, StaticReferent, UnknownReferent,
+    collect_exports_stored_by_calls, export_referent, index_member_stores, static_referent,
+    symbol_referent,
 };
 
 use crate::atom::{Atom, known};

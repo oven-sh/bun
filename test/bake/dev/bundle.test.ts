@@ -1271,6 +1271,48 @@ devTest("source phase import is hot reloaded", {
     await c.expectMessage(12);
   },
 });
+devTest("source phase import is accepted by its specifier", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import source op from "./op.wasm";
+      const run = module => new WebAssembly.Instance(module).exports.run(3, 4);
+      console.log("ran " + run(op) + " " + run(await import.source("./lazy.wasm")));
+      import.meta.hot.accept("./op.wasm", next => console.log("op " + run(next.default) + " " + run(op)));
+      import.meta.hot.accept(["./lazy.wasm"], ([next]) => console.log("lazy " + run(next.default)));
+    `,
+    "op.wasm": Buffer.from(addWasm),
+    "lazy.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("ran 7 7");
+    await dev.write("op.wasm", mulWasm, { dedent: false });
+    await c.expectMessage("op 12 12");
+    await dev.write("lazy.wasm", mulWasm, { dedent: false });
+    await c.expectMessage("lazy 12");
+    await dev.write("op.wasm", addWasm, { dedent: false });
+    await c.expectMessage("op 7 7");
+  },
+});
+devTest("source phase import is accepted by its specifier on the server", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import source op from "../op.wasm";
+      const run = module => new WebAssembly.Instance(module).exports.run(3, 4);
+      const results = [run(op)];
+      import.meta.hot.accept("../op.wasm", next => results.push(run(next.default)));
+      export default () => new Response(results.join());
+    `,
+    "op.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("7");
+    await dev.write("op.wasm", mulWasm, { dedent: false });
+    await dev.fetch("/").equals("7,12");
+  },
+});
 devTest("source phase import with a type attribute is hot reloaded", {
   files: {
     "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),

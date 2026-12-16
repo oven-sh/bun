@@ -28,6 +28,9 @@ const calledByNativeCode = [
   `console.log(Array.prototype.toLocaleString.call([{}, 1, "a", true]));`,
   `console.log([].toString.call([1].values()));`,
   `process.unref(setTimeout(() => {}, 100_000)); console.log("ok");`,
+  `process.unref(process.argv.length > 5 ? setTimeout(() => {}, 100_000) : setImmediate(() => {})); console.log("ok");`,
+  `console.log(Array.prototype.toLocaleString.call([process.argv.length > 5 ? new Date(0) : [5]]));`,
+  `console.log(Array.prototype.toLocaleString.call([process.argv.length > 5 ? new Date(0) : new Uint8Array(2)]));`,
   `console.log(Object.defineProperties({}, Object.getOwnPropertyDescriptors([1])).length);`,
   `console.log(Object.defineProperties({}, Object.getOwnPropertyDescriptors(new Proxy({ a: 1 }, {}))).a);`,
 ];

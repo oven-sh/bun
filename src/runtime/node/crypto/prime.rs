@@ -10,8 +10,9 @@ use bun_jsc::{ErrorCode, JSValue};
 
 use super::crypto_job::{CallbackArgs, CryptoJob};
 use super::util::{
-    bignum_from_js, bignum_to_big_int, crypto_error_or_operation_failed, error_with_code,
-    get_option, operation_failed, take_callback, take_crypto_error_or, validate_options,
+    BIGNUM_TYPES, bignum_from_js, bignum_to_big_int, crypto_error_or_operation_failed,
+    error_with_code, get_option, operation_failed, take_callback, take_crypto_error_or,
+    validate_options,
 };
 
 const GENERATE_FAILED: &str = "could not generate prime";
@@ -122,6 +123,9 @@ impl GeneratePrimeJob {
         let mut parse_optional_bignum = |value: JsLocal<'a>, name| {
             if value.is_undefined() {
                 return Ok(None);
+            }
+            if value.as_buffer_source().is_some_and(|it| it.is_detached()) {
+                return Err(cx.invalid_arg_type(&name, BIGNUM_TYPES, value));
             }
             (bignum_from_js(cx, value, name)?.map(Some))
                 .ok_or_else(|| operation_failed(&cx.heap, GENERATE_FAILED))

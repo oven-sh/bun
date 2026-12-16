@@ -414,6 +414,9 @@ pub(super) fn bignum_from_bytes<'a>(
     })?
 }
 
+pub(super) const BIGNUM_TYPES: &str =
+    "of type bigint or an instance of ArrayBuffer, TypedArray, Buffer, or DataView";
+
 /// From a BigInt or a buffer. `None` if BoringSSL refuses that many bytes, with the reason in the error queue.
 pub(super) fn bignum_from_js<'a>(
     cx: &mut JsScope<'a>,
@@ -424,9 +427,7 @@ pub(super) fn bignum_from_js<'a>(
         return Ok(buffer.with_racy_bytes(&cx.heap, OwnedBignum::from_be_bytes));
     }
     let Some(big_int) = value.downcast::<JSBigInt>() else {
-        let expected =
-            "of type bigint or an instance of ArrayBuffer, TypedArray, Buffer, or DataView";
-        return Err(cx.invalid_arg_type(&name, expected, value));
+        return Err(cx.invalid_arg_type(&name, BIGNUM_TYPES, value));
     };
     if big_int.is_negative() {
         return Err(cx.out_of_range(&name, &">= 0", value));

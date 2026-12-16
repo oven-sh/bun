@@ -1363,12 +1363,18 @@ it("leading zeros do not count for the size of a number in an RSA JWK", () => {
   expect(() => crypto.createDiffieHellman(Buffer.from([23])).setPrivateKey(padded)).toThrow("Invalid private key");
 });
 
-it("generatePrimeSync() treats a detached buffer as empty", () => {
-  const rem = new ArrayBuffer(1);
-  rem.transfer();
-  const prime = crypto.generatePrimeSync(16, { rem });
-  expect(prime).toBeInstanceOf(ArrayBuffer);
-  expect([prime.byteLength, crypto.checkPrimeSync(prime)]).toEqual([2, true]);
+it.each(["add", "rem"])("generatePrime(Sync) refuses a detached options.%s", name => {
+  const buffer = new ArrayBuffer(1);
+  const values = [buffer, new Uint8Array(buffer), new DataView(buffer)];
+  buffer.transfer();
+  for (const value of values) {
+    const error = expect.objectContaining({
+      code: "ERR_INVALID_ARG_TYPE",
+      message: `The "options.${name}" property must be of type bigint or an instance of ArrayBuffer, TypedArray, Buffer, or DataView. Received an instance of ${value.constructor.name}`,
+    });
+    expect(() => crypto.generatePrimeSync(16, { [name]: value })).toThrow(error);
+    expect(() => crypto.generatePrime(16, { [name]: value }, () => {})).toThrow(error);
+  }
 });
 
 describe("sign/verify context option", () => {

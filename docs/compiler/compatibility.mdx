@@ -294,6 +294,8 @@ The executable has no JIT, so Bun interprets code that your program generates at
 | zod 4   | Call `z.config({ jitless: true })` before you create a schema                                                                            |
 | Fastify | Call `app.setSerializerCompiler(() => JSON.stringify)`, and write the validators to files with `@fastify/ajv-compiler`'s standalone mode |
 
+To find these calls, build with [`--explain`](/compiler/explain#code-from-strings). A build without it counts them for each package. `--explain=trim` also lists the calls whose string is a constant. If no workaround applies, build with `--no-aot` too and [compare the two](/compiler/aot#when-to-stay-with-the-jit).
+
 Code from a string can import your entry points, but it may not find your other files. Pass it the modules it needs as arguments.
 
 If your program doesn't need `eval`, build with [`--disallow-code-generation-from-strings`](/runtime/code-generation-from-strings). `eval` and `new Function` then throw an `EvalError`, and the compiler can optimize more.

@@ -14,7 +14,7 @@ use super::positions::{PathStyle, Positions, write_shown_position};
 use super::runtime_use::record_at;
 use super::wording::{column_key, level_label, unseen_code_sentence};
 use crate::builtins::table;
-use crate::diagnostics::{SourcePosition, package_with_slow_code};
+use crate::diagnostics::{SlowCode, SourcePosition, package_with_slow_code};
 use crate::engine::{UnseenCodeRecord, builtin_of};
 use crate::ir::generated::AccessCost;
 
@@ -107,32 +107,46 @@ pub(super) fn write_speed_lines(
     write_speed_line(out, b"your code", accesses, without_fix.program);
 }
 
+/// The regular expressions come back as warnings under `--explain`. Code from strings has an entry there, and the text
+/// shows few entries of packages, so its row stays.
 fn write_slow_code_in_packages(input: &ReportInput<'_>, has_colors: bool, out: &mut Vec<u8>) {
-    if input.options.explain.contains(ExplainSet::TEXT) {
-        return;
-    }
+    let explains = input.options.explain.contains(ExplainSet::TEXT);
     let records = input.engine.user_diagnostics().iter();
-    let mut packages: Vec<&[u8]> = records
+    let mut packages: Vec<(SlowCode, &[u8])> = records
         .filter_map(|record| package_with_slow_code(record, input.texts))
+        .filter(|&(slow, _)| !(explains && slow == SlowCode::RegExpCompiledAtRunTime))
         .collect();
     packages.shared_sort_unstable();
     let mut lines: Vec<Vec<u8>> = Vec::new();
-    for same_package in packages.chunk_by(|a, b| a == b) {
-        let count = same_package.len() as u64;
-        let mut line = Vec::new();
-        format::write_counted(
-            &mut line,
-            count,
-            "regular expression",
-            "regular expressions",
-        );
-        let verb: &[u8] = if count == 1 { b" is" } else { b" are" };
-        format::write_parts(&mut line, &[b" in ", same_package[0], verb]);
-        line.extend_from_slice(b" compiled at run time");
-        lines.push(line);
-    }
-    if let Some(last) = lines.last_mut() {
-        last.extend_from_slice(b" (--explain lists them)");
+    for same_kind in packages.chunk_by(|a, b| a.0 == b.0) {
+        let (one, many, singular, plural, where_listed): (_, _, &[u8], &[u8], &[u8]) =
+            match same_kind[0].0 {
+                SlowCode::RegExpCompiledAtRunTime => (
+                    "regular expression",
+                    "regular expressions",
+                    b" is compiled at run time",
+                    b" are compiled at run time",
+                    b" (--explain lists them)",
+                ),
+                SlowCode::CodeFromStrings => (
+                    "call",
+                    "calls",
+                    b" runs code from strings, which is interpreted",
+                    b" run code from strings, which is interpreted",
+                    b" (--explain=json lists them)",
+                ),
+            };
+        for same_package in same_kind.chunk_by(|a, b| a.1 == b.1) {
+            let count = same_package.len() as u64;
+            let mut line = Vec::new();
+            format::write_counted(&mut line, count, one, many);
+            let verb = if count == 1 { singular } else { plural };
+            format::write_parts(&mut line, &[b" in ", same_package[0].1, verb]);
+            lines.push(line);
+        }
+        if let Some(last) = lines.last_mut() {
+            last.extend_from_slice(where_listed);
+        }
     }
     write_note_row("note", &lines, has_colors, out);
 }

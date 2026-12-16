@@ -1,9 +1,10 @@
 use bun_ast::{Kind, Log};
 
 use super::super::Diagnostics;
-use super::super::engine_records::{internal_error_text, package_with_slow_code};
+use super::super::engine_records::{SlowCode, internal_error_text, package_with_slow_code};
 use super::{describe, kinds_and_texts, text, written};
 use crate::diagnostic_codes::Code;
+use crate::engine::testing::ResultRecords;
 use crate::engine::{
     InternalErrorRecord, SourceLocation, TextRange, UserDiagnosticRecord, Witness,
 };
@@ -152,18 +153,49 @@ fn engine_warning_prints_number_and_compiled_line() {
 
 #[test]
 fn slow_code_is_counted_only_in_packages() {
-    let slow = UserDiagnosticKind::RegExpPatternNotConstant;
     let texts = texts();
     let package_of = |kind, location| {
         let record = user_diagnostic(kind, location);
-        package_with_slow_code(&record, &texts).map(<[u8]>::to_vec)
+        package_with_slow_code(&record, &texts).map(|(slow, package)| (slow, package.to_vec()))
     };
-    assert_eq!(package_of(slow, at(DEPENDENCY, 0)), Some(b"b".to_vec()));
-    assert_eq!(package_of(slow, at(PROGRAM, 0)), None);
-    assert_eq!(package_of(slow, at(RUNTIME, 0)), None);
-    assert_eq!(package_of(slow, NO_LOCATION), None);
+    let kinds = [
+        (
+            UserDiagnosticKind::RegExpPatternNotConstant,
+            SlowCode::RegExpCompiledAtRunTime,
+        ),
+        (
+            UserDiagnosticKind::EvaluatedTextNotConstant,
+            SlowCode::CodeFromStrings,
+        ),
+    ];
+    for (kind, slow) in kinds {
+        assert_eq!(
+            package_of(kind, at(DEPENDENCY, 0)),
+            Some((slow, b"b".to_vec()))
+        );
+        assert_eq!(package_of(kind, at(PROGRAM, 0)), None);
+        assert_eq!(package_of(kind, at(RUNTIME, 0)), None);
+        assert_eq!(package_of(kind, NO_LOCATION), None);
+    }
     assert_eq!(package_of(WARNING, at(DEPENDENCY, 0)), None);
     assert_eq!(package_of(ERROR, at(DEPENDENCY, 0)), None);
+}
+
+#[test]
+fn code_from_strings_has_no_line_of_its_own() {
+    let kind = UserDiagnosticKind::EvaluatedTextNotConstant;
+    let records = [PROGRAM, DEPENDENCY].map(|module| user_diagnostic(kind, at(module, 0)));
+    for lists_slow_code_in_packages in [false, true] {
+        let engine = ResultRecords {
+            user_diagnostics: &records,
+            ..ResultRecords::default()
+        };
+        let mut diagnostics = Diagnostics::new();
+        engine.with_result(|engine| {
+            diagnostics.add_engine_records(engine, &texts(), false, lists_slow_code_in_packages);
+        });
+        assert!(describe(&written(diagnostics)).is_empty());
+    }
 }
 
 #[test]

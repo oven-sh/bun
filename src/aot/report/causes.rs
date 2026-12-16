@@ -24,15 +24,18 @@ use super::positions::{
 use super::source_texts::ModuleOrigin;
 use super::summary::{write_access_counts, write_level_counts, write_speed_lines};
 use super::wording::{
-    DOCUMENTATION_URL, FIX_FOR_MAP_OF_UNKNOWN_LIST, FIX_WHERE_EVAL_SEES_OBJECTS,
-    FIX_WHERE_OBJECTS_ARE_PASSED_ON, Topic, WORDING_OF_ACCESSOR_IN_LITERAL, WORDING_OF_SHARED_TYPE,
-    Wording, cause_code, comes_from_outside, entry_point_sentence, extra_work, fix_for_operand,
-    is_optional, operation_subject, origin_code, says_more_than_cause, topic_code, topic_wording,
+    DOCUMENTATION_URL, FIX_FOR_CODE_FROM_STRINGS_IN_PACKAGE, FIX_FOR_MAP_OF_UNKNOWN_LIST,
+    FIX_WHERE_EVAL_SEES_OBJECTS, FIX_WHERE_OBJECTS_ARE_PASSED_ON, SLOWDOWN_OF_CODE_FROM_STRINGS,
+    Topic, WORDING_OF_ACCESSOR_IN_LITERAL, WORDING_OF_SHARED_TYPE, Wording, cause_code,
+    comes_from_outside, entry_point_sentence, extra_work, fix_for_operand, is_optional,
+    operation_subject, origin_code, says_more_than_cause, topic_code, topic_wording,
 };
 use super::{ReportEntry, ReportInput};
 use crate::builtins::table::{self, BuiltinId, BuiltinKind, MemberLookup};
+use crate::diagnostics::{SlowCode, slow_code_of};
 use crate::engine::{
-    AccessRecord, Position, SourceLocation, TextRange, TypeOriginRecord, builtin_of, position_of,
+    AccessRecord, Position, SourceLocation, TextRange, TypeOriginRecord, UserDiagnosticRecord,
+    builtin_of, position_of,
 };
 use crate::ir::generated::{
     AccessCost, AccessKind, KnowledgeLevel, TypeOriginReason, UnprovenCause,
@@ -450,6 +453,7 @@ impl<'r> SlowRecord<'r> {
     fn new(
         record: &'r AccessRecord,
         origins: &[TypeOriginRecord],
+        calls_of_code_from_strings: &BTreeSet<Position>,
         names: Names<'_>,
     ) -> Option<Self> {
         let module_origin = module_origin_of(record, names);
@@ -457,7 +461,12 @@ impl<'r> SlowRecord<'r> {
             return None;
         }
         let class = operation_class(record.kind)?;
+        // The entry is about the call, wherever its operands come from.
+        let runs_code_from_string = class == OperationClass::Call
+            && position_of(record.location)
+                .is_some_and(|it| calls_of_code_from_strings.contains(&it));
         let origin = origins.get(record.origin as usize);
+        let origin = origin.filter(|_| !runs_code_from_string);
         let origin = origin.filter(|origin| says_more_than_cause(origin.reason));
         let load = (class != OperationClass::Operator).then(|| load_behind(record, origin, names));
         let with_place = |&origin: &TypeOriginRecord| match origin.reason {
@@ -542,6 +551,8 @@ struct KnownPlaces<'a> {
     names_of_heirs: BTreeSet<&'a [u8]>,
     calls_of_builtin_methods: BTreeSet<Position>,
     computed_calls_on_known_objects: BTreeSet<Position>,
+    /// The engine says that these evaluate a string that only the run knows.
+    calls_of_code_from_strings: BTreeSet<Position>,
     loops: KnownLoops,
     calls_of_unseen_code: FxHashSet<Position>,
     /// The method is unknown for no other reason.
@@ -980,7 +991,11 @@ fn topic_of(cause: &Cause, known: &KnownPlaces<'_>, names: Names<'_>) -> Topic {
         ExposedVariable, ManyFunctions, OtherBuiltin, OtherFunction, OtherValue, PropertyRead,
     };
     let Some(origin) = cause.origin else {
-        return Topic::Cause(cause.cause);
+        let creates_code = |it| known.calls_of_code_from_strings.contains(&it);
+        return match cause.calls.total() > 0 && cause.position.is_some_and(creates_code) {
+            true => Topic::CodeFromStrings,
+            false => Topic::Cause(cause.cause),
+        };
     };
     let (name, place) = (names.text(origin.name), place_of(&origin, names));
     let is_among = |places: &BTreeSet<Position>| place.is_some_and(|it| places.contains(&it));
@@ -995,6 +1010,8 @@ fn topic_of(cause: &Cause, known: &KnownPlaces<'_>, names: Names<'_>) -> Topic {
     match origin.reason {
         _ if names.outline_says(|outline, _| outline.is_data(), place) => Topic::DataFile,
         _ if cause.exposure == Exposure::Decorated => Topic::Decorator,
+        // What the call returns is the code from the string, or what that code made.
+        BuiltinResult if is_among(&known.calls_of_code_from_strings) => Topic::CodeFromStrings,
         ExposedVariable if name == b"exports" && place.is_some_and(|it| it.offset == 0) => {
             Topic::CommonJsExports
         }
@@ -1392,6 +1409,7 @@ fn topic_by_use(cause: &Cause, known: &KnownPlaces<'_>, names: Names<'_>) -> Top
         names.is_written_at(b".bind", Position { offset, ..it })
     };
     match cause.topic {
+        Topic::CodeFromStrings => Topic::CodeFromStrings,
         Topic::Cause(UnprovenCause::UnknownCallee)
         | Topic::Origin(BuiltinResult | ExposedObject | OutsideCaller)
             if !cause.is_in_package && cause.position.is_some_and(is_call_of_bind) =>
@@ -1530,6 +1548,9 @@ fn advice_for(cause: &Cause, names: Names<'_>) -> Advice {
     match worst.frequency {
         // A cause that the compiler didn't record is a bug of its own, wherever the operation is.
         _ if topic == Topic::Cause(UnprovenCause::Unknown) => Advice::ReportBug,
+        // The call may run once. The code that it creates runs as often as the program calls it.
+        _ if topic == Topic::CodeFromStrings && cause.is_in_package => Advice::LeaveToPackage,
+        _ if topic == Topic::CodeFromStrings => Advice::FixIfCalledOften,
         Frequency::Once => Advice::RunsOnce,
         Frequency::BesideWait => Advice::CostsLittle,
         _ if topic == Topic::BoundFunction => Advice::FixIfCalledOften,
@@ -1684,23 +1705,69 @@ fn cut_into_tasks<'a, 'g, 'r>(groups: &'a [Group<'g, 'r>]) -> Vec<&'a [Group<'g,
     tasks.collect()
 }
 
+/// A call that the engine has no slow operation for, like a direct `eval`, still gets an entry.
+fn calls_of_code_from_strings_without_record(
+    records: &[AccessRecord],
+    code_from_strings: &[UserDiagnosticRecord],
+) -> Vec<AccessRecord> {
+    if code_from_strings.is_empty() {
+        return Vec::new();
+    }
+    let is_slow_call = |it: &&AccessRecord| {
+        operation_class(it.kind) == Some(OperationClass::Call)
+            && instructions_saved_by_types(it) > 0
+    };
+    let slow_calls = records.iter().filter(is_slow_call);
+    let with_record: FxHashSet<Position> =
+        slow_calls.filter_map(|it| position_of(it.location)).collect();
+    let is_without = |it: &&UserDiagnosticRecord| {
+        position_of(it.location).is_some_and(|place| !with_record.contains(&place))
+    };
+    let without = code_from_strings.iter().filter(is_without);
+    without
+        .map(|it| AccessRecord {
+            location: it.location,
+            kind: AccessKind::Call,
+            level: KnowledgeLevel::Unknown,
+            cause: UnprovenCause::UnknownCallee,
+            layout: ABSENT_WORD,
+            copies: 0,
+            function: it.function,
+            cost: AccessCost::ByName,
+            loop_depth: 0,
+            origin: ABSENT_WORD,
+            has_other_origins: 0,
+        })
+        .collect()
+}
+
 /// In no particular order.
 fn collect_causes(
     records: &[AccessRecord],
     origins: &[TypeOriginRecord],
+    code_from_strings: &[UserDiagnosticRecord],
     names: Names<'_>,
     in_parallel: InParallel<'_>,
 ) -> Vec<Vec<Cause>> {
+    let calls_without_record = calls_of_code_from_strings_without_record(records, code_from_strings);
+    let mut known = KnownPlaces {
+        calls_of_code_from_strings: (code_from_strings.iter())
+            .filter_map(|it| position_of(it.location))
+            .collect(),
+        ..KnownPlaces::default()
+    };
     let look_through = |records| {
         let (mut loops, mut slow_records) = (KnownLoops::default(), Vec::new());
+        let calls = &known.calls_of_code_from_strings;
         for record in records {
             loops.add(record, names);
-            slow_records.extend(SlowRecord::new(record, origins, names));
+            slow_records.extend(SlowRecord::new(record, origins, calls, names));
         }
         (loops, slow_records)
     };
-    let tasks = records.chunks(RECORDS_IN_TASK).collect();
-    let (mut known, mut slow_records) = (KnownPlaces::default(), Vec::new());
+    let mut tasks: Vec<_> = records.chunks(RECORDS_IN_TASK).collect();
+    tasks.extend(calls_without_record.chunks(RECORDS_IN_TASK));
+    let mut slow_records = Vec::new();
     for (loops, found) in map_each(tasks, in_parallel, &look_through) {
         known.loops.extend(loops);
         for slow in &found {
@@ -1794,7 +1861,13 @@ fn with_causes(input: &ReportInput<'_>, then: &mut dyn FnMut(&[Vec<Cause>])) {
         _ => for_each_parallel_in_runs(&caches, threads, count, 1, work),
     };
     let (records, origins) = (input.engine.accesses(), input.engine.type_origins());
-    let causes = collect_causes(records, origins, Names::new(input), &in_parallel);
+    let is_code_from_string =
+        |it: &&UserDiagnosticRecord| slow_code_of(it) == Some(SlowCode::CodeFromStrings);
+    let diagnostics = input.engine.user_diagnostics().iter();
+    let code_from_strings: Vec<UserDiagnosticRecord> =
+        diagnostics.filter(is_code_from_string).copied().collect();
+    let names = Names::new(input);
+    let causes = collect_causes(records, origins, &code_from_strings, names, &in_parallel);
     then(&causes);
     drop_each(causes, &in_parallel);
 }
@@ -1910,6 +1983,10 @@ fn fix_of(cause: &Cause, names: Names<'_>) -> Vec<u8> {
         Advice::ReportBug => return fix.to_vec(),
         Advice::LeaveToPackage => {
             let author: &[u8] = b"Only the author of '";
+            let fix = match cause.topic {
+                Topic::CodeFromStrings => FIX_FOR_CODE_FROM_STRINGS_IN_PACKAGE.as_bytes(),
+                _ => fix,
+            };
             return [author, package, b"' can change this. ", fix].concat();
         }
         Advice::Fix => b"",
@@ -2041,7 +2118,13 @@ fn text_entry(cause: &Cause, names: Names<'_>, positions: &mut Positions<'_>) ->
 
     let worst = cause.worst();
     let elsewhere = (worst.position()).filter(|&it| Some(positions.locator.shown(it)) != place);
-    entry.add_note(NoteLabel::Slow, slowdown_of(worst, names), elsewhere);
+    let slowdown = match cause.topic {
+        Topic::CodeFromStrings if elsewhere.is_none() => {
+            SLOWDOWN_OF_CODE_FROM_STRINGS.as_bytes().to_vec()
+        }
+        _ => slowdown_of(worst, names),
+    };
+    entry.add_note(NoteLabel::Slow, slowdown, elsewhere);
     let other_lines = other_slow_lines(cause, positions);
     if !other_lines.is_empty() {
         let text = list_lines(b"Slows down ", &other_lines, positions);

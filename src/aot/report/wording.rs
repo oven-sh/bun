@@ -22,6 +22,8 @@ pub(super) enum Topic {
     /// `super()` reads the `__proto__` of a class.
     Inheritance,
     DynamicImport,
+    /// `eval`, `new Function` and the like, with a string that only the run knows.
+    CodeFromStrings,
     BoundFunction,
     DataFile,
     CommonJsExports,
@@ -60,6 +62,7 @@ pub(super) fn topic_code(topic: Topic) -> &'static str {
         Topic::Origin(reason) => origin_code(reason),
         Topic::Inheritance => "inheritance",
         Topic::DynamicImport => "dynamic-import",
+        Topic::CodeFromStrings => "code-from-strings",
         Topic::BoundFunction => "bound-function",
         Topic::DataFile => "data-file",
         Topic::CommonJsExports => "commonjs-exports",
@@ -80,6 +83,11 @@ pub(super) fn topic_wording(topic: Topic) -> Wording {
             named: None,
             unnamed: "The compiler can't tell what this module exports, because it's loaded at run time",
             fix: "If you know the path, use a static import",
+        },
+        Topic::CodeFromStrings => Wording {
+            named: None,
+            unnamed: "This creates code from a string at run time, so that code runs in the interpreter",
+            fix: "Write the code in a source file. If the string has to come from run time, compare the speed with a --no-aot build",
         },
         Topic::BoundFunction => Wording {
             named: None,
@@ -261,6 +269,9 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
 pub(super) const FIX_WHERE_OBJECTS_ARE_PASSED_ON: &str = "Pass on only the values that are needed, like { id: user.id }, not the object or a spread of it";
 pub(super) const FIX_WHERE_EVAL_SEES_OBJECTS: &str =
     "eval() sees this variable. Read the fields before the loop";
+pub(super) const FIX_FOR_CODE_FROM_STRINGS_IN_PACKAGE: &str = "If this code runs a lot, use the package's mode without eval if it has one, like z.config({ jitless: true }) for zod, or compare the speed with a --no-aot build";
+pub(super) const SLOWDOWN_OF_CODE_FROM_STRINGS: &str =
+    "Interpreted code is several times slower than compiled code";
 pub(super) const FIX_FOR_MAP_OF_UNKNOWN_LIST: &str =
     "Fill a new array with push() in place of this map(), so that the compiler knows it's an array";
 pub(super) const WORDING_OF_SHARED_TYPE: Wording = Wording {

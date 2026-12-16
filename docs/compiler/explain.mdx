@@ -228,6 +228,32 @@ The compiler doesn't know the shape of the object, and can't point to the line w
 
 The compiler can't tell which function a call reaches, so the call is indirect. Call the function by name, with a static `import` if it's in another file. Calls into Bun or Node.js need no fix, so only `--explain=json` lists them.
 
+### code-from-strings
+
+A call like `new Function(text)` or `eval(text)` creates code from a string that isn't a constant, so the build can't compile it. The executable has no JIT, and [Bun interprets that code](/compiler/compatibility#code-from-strings). The entry is at the call that creates the code. If the compiler can follow the result to where your program calls it, the `slow:` line shows that place.
+
+This is always a note. The call may run once while the code that it creates runs in a hot loop, and the compiler can't tell. If the code is hot, write it in a source file.
+
+```ts
+const add = new Function("a", "b", "return a " + operator + " b"); // [!code --]
+const add = (a: number, b: number) => (operator === "+" ? a + b : a - b); // [!code ++]
+```
+
+In a package, only its author can change the call. Some packages have a mode without generated code, like `z.config({ jitless: true })` for zod 4. If there is none, build with `--no-aot` too, which keeps the JIT, and [compare the two under the same load](/compiler/aot#when-to-stay-with-the-jit).
+
+A build without `--explain` counts these calls for each package:
+
+```txt
+note  3 calls in zod run code from strings, which is interpreted (--explain=json lists them)
+```
+
+The report has no entry of this kind for:
+
+- A constant string. The build compiles most of them, like `new Function("a", "return a + 1")`.
+- A string that the build worked out from your code and compiled for that call.
+- `Function.prototype.call`, `apply` and `Reflect.construct` on `Function`.
+- Code that `node:vm` runs, and code that the executable loads from disk.
+
 ### dynamic-import
 
 The module comes from an `import()` or a `require()` that the compiler can't follow, so it can't tell what the module exports. If you know the path, use a static `import`.

@@ -5,7 +5,7 @@ use super::*;
 use crate::builtins::BuiltinId;
 use crate::engine::testing::ResultRecords;
 use crate::engine::{AccessCountRecord, SourceLocation, TextRange};
-use crate::ir::generated::KnowledgeLevel;
+use crate::ir::generated::{KnowledgeLevel, LimitId, TypeSiteKind, UserDiagnosticKind};
 use crate::ir::ids::ABSENT_WORD;
 use crate::report::testing::{
     BODY_OF_PROGRAM, DEPENDENCY, LINE_1_COLUMN_5, LINE_2_COLUMN_14, PROGRAM, RUNTIME,
@@ -121,7 +121,7 @@ fn ranked_causes(
     origins: &[TypeOriginRecord],
     names: Names<'_>,
 ) -> Vec<Cause> {
-    let causes = collect_causes(records, origins, names, &run_serially);
+    let causes = collect_causes(records, origins, &[], names, &run_serially);
     let ranked = rank(causes.iter().flatten(), names);
     ranked.into_iter().cloned().collect()
 }
@@ -2434,6 +2434,170 @@ fn five_causes_in_packages_are_shown_and_the_others_counted() {
         hidden([5, 1, 3, 2, 1]),
         closing("7 places in packages (c.js 3, d 2, @scope/b 1 and 1 more)")
     );
+}
+
+fn code_from_string_at(module: u32, position: u32) -> UserDiagnosticRecord {
+    UserDiagnosticRecord {
+        kind: UserDiagnosticKind::EvaluatedTextNotConstant,
+        function: BODY_OF_PROGRAM,
+        block: ABSENT_WORD,
+        value: ABSENT_WORD,
+        layout: ABSENT_WORD,
+        limit: LimitId::None,
+        count: 0,
+        location: location(module, position),
+        message: TextRange {
+            offset: 0,
+            length: 0,
+        },
+        origin: NO_LOCATION,
+        site_kind: TypeSiteKind::Unknown,
+        minimum: 0.0,
+        maximum: 0.0,
+    }
+}
+
+fn code_from_strings_of(
+    calls: &[UserDiagnosticRecord],
+    records: &[AccessRecord],
+    origins: &[TypeOriginRecord],
+) -> Vec<Cause> {
+    ReportFixture::new(ResultRecords::default()).with_input(|input| {
+        let names = Names::new(input);
+        let causes = collect_causes(records, origins, calls, names, &run_serially);
+        let ranked = rank(causes.iter().flatten(), names);
+        ranked.into_iter().cloned().collect()
+    })
+}
+
+#[test]
+fn call_that_runs_code_from_a_string_has_its_own_topic_where_it_stands() {
+    let calls = [code_from_string_at(PROGRAM, LINE_2_COLUMN_14)];
+    // The engine blames the call on where the string comes from, and that is another place.
+    let origins = [origin_at(
+        TypeOriginReason::PropertyRead,
+        location(PROGRAM, LINE_1_COLUMN_5),
+    )];
+    let call = with_origin(CALL(LINE_2_COLUMN_14), 0);
+    let read = with_origin(LOOKUP(LINE_2_COLUMN_14), 0);
+    let causes = code_from_strings_of(&calls, &[at_top_level(call), read], &origins);
+    let found: Vec<_> = (causes.iter())
+        .map(|it| (it.topic == Topic::CodeFromStrings, it.position, it.origin.is_some()))
+        .collect();
+    let call = at(PROGRAM, LINE_2_COLUMN_14);
+    // The read keeps the place that the engine gives it.
+    let read = at(PROGRAM, LINE_1_COLUMN_5);
+    assert_eq!(found, [(false, read, true), (true, call, false)]);
+    // It runs once, and the code that it creates may run often.
+    assert_eq!(causes[1].advice, Advice::FixIfCalledOften);
+    assert_eq!(causes[1].worst().frequency, Frequency::Once);
+
+    let without_the_diagnostic = code_from_strings_of(&[], &[at_top_level(call_at(call))], &origins);
+    assert_eq!(without_the_diagnostic.len(), 1);
+    assert_ne!(without_the_diagnostic[0].topic, Topic::CodeFromStrings);
+}
+
+fn call_at(place: Option<Position>) -> AccessRecord {
+    let place = place.expect("a place");
+    with_origin(CALL(place.offset), 0)
+}
+
+#[test]
+fn what_code_from_a_string_returns_shares_the_topic() {
+    let calls = [code_from_string_at(PROGRAM, LINE_1_COLUMN_5)];
+    let made = result_of(BuiltinId::Function, location(PROGRAM, LINE_1_COLUMN_5));
+    let uses = [in_loop(with_origin(CALL(LINE_2_COLUMN_14), 0))];
+    let causes = code_from_strings_of(&calls, &uses, &[made]);
+    // The call itself has no slow operation, and has an entry all the same.
+    let found: Vec<_> = (causes.iter())
+        .map(|it| (it.topic, it.advice, it.position, it.uses.clone()))
+        .collect();
+    let (call, used) = (at(PROGRAM, LINE_1_COLUMN_5), at(PROGRAM, LINE_2_COLUMN_14));
+    let topic = Topic::CodeFromStrings;
+    assert_eq!(
+        found,
+        [
+            (topic, Advice::FixIfCalledOften, call, Vec::from_iter(used)),
+            (topic, Advice::FixIfCalledOften, call, Vec::new()),
+        ]
+    );
+
+    let without_the_diagnostic = code_from_strings_of(&[], &uses, &[made]);
+    assert_eq!(without_the_diagnostic.len(), 1);
+    assert_eq!(
+        (without_the_diagnostic[0].topic, without_the_diagnostic[0].advice),
+        (Topic::Cause(UnprovenCause::UnknownCallee), Advice::LeaveToRuntime)
+    );
+}
+
+#[test]
+fn code_from_a_string_in_a_package_is_left_to_its_author() {
+    let calls = [code_from_string_at(DEPENDENCY, 0)];
+    let records = ResultRecords {
+        user_diagnostics: &calls,
+        ..ResultRecords::default()
+    };
+    let json = json_lines(records);
+    assert_eq!(json.len(), 2);
+    let members = [
+        r#""rank":1,"level":"note","runs":"once","reason":"unknown-callee""#.to_string(),
+        r#""file":"node_modules/b/b.js","line":1,"column":1,"inDependency":true"#.to_string(),
+        format!(
+            r#""message":"{}""#,
+            topic_wording(Topic::CodeFromStrings).unnamed
+        ),
+        format!(
+            r#""fix":"Only the author of 'b' can change this. {FIX_FOR_CODE_FROM_STRINGS_IN_PACKAGE}""#
+        ),
+        r#""url":"https://bun.com/docs/compiler/explain#code-from-strings","why":"""#.to_string(),
+        r#""accesses":0,"dependencyAccesses":0,"calls":1,"operators":0"#.to_string(),
+    ];
+    for member in members {
+        assert!(json[1].contains(&member), "{member} in {}", json[1]);
+    }
+}
+
+#[test]
+fn code_from_a_string_in_the_program_is_a_note_with_a_fix() {
+    let calls = [code_from_string_at(PROGRAM, LINE_2_COLUMN_14)];
+    let records = ResultRecords {
+        user_diagnostics: &calls,
+        ..ResultRecords::default()
+    };
+    let entries = text_entries(records);
+    assert_eq!(entries.len(), 3);
+    assert_eq!(text_of(&entries[0]), HEADING);
+    let entry = &entries[1];
+    assert_eq!(entry.level, EntryLevel::Note);
+    assert_eq!(
+        text_of(entry),
+        topic_wording(Topic::CodeFromStrings).unnamed
+    );
+    assert_eq!(entry.position, at(PROGRAM, LINE_2_COLUMN_14));
+    assert_eq!(
+        notes_of(entry),
+        [
+            (
+                NoteLabel::Slow,
+                SLOWDOWN_OF_CODE_FROM_STRINGS.to_string(),
+                None
+            ),
+            (
+                NoteLabel::Fix,
+                format!(
+                    "Only worth it if this code runs a lot. {}",
+                    fix_for(Topic::CodeFromStrings)
+                ),
+                None
+            ),
+            (
+                NoteLabel::Docs,
+                "https://bun.com/docs/compiler/explain#code-from-strings".to_string(),
+                None
+            ),
+        ]
+    );
+    assert_eq!(closing_of(&entries), NO_WARNING);
 }
 
 #[test]

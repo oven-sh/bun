@@ -20,16 +20,48 @@ fn is_about_load_by_unknown_name(record: &UserDiagnosticRecord) -> bool {
     )
 }
 
-/// The package of a diagnostic that only says that code in a package is slower than it could be. Nothing fails, and the
-/// user can't edit the package. So the build counts these by package, and `--explain` lists them.
+/// What a diagnostic says is slower than it could be. Nothing fails.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(crate) enum SlowCode {
+    RegExpCompiledAtRunTime,
+    CodeFromStrings,
+}
+
+pub(crate) fn slow_code_of(record: &UserDiagnosticRecord) -> Option<SlowCode> {
+    match record.kind {
+        UserDiagnosticKind::RegExpPatternNotConstant => Some(SlowCode::RegExpCompiledAtRunTime),
+        UserDiagnosticKind::EvaluatedTextNotConstant => Some(SlowCode::CodeFromStrings),
+        _ => None,
+    }
+}
+
+/// The package of a diagnostic that only says that code in a package is slower than it could be. The user can't edit
+/// the package. So the build counts these by package, and `--explain` lists them.
 pub(crate) fn package_with_slow_code<'t>(
     record: &UserDiagnosticRecord,
     texts: &'t SourceTexts,
-) -> Option<&'t [u8]> {
-    if record.kind != UserDiagnosticKind::RegExpPatternNotConstant {
-        return None;
+) -> Option<(SlowCode, &'t [u8])> {
+    let slow = slow_code_of(record)?;
+    Some((
+        slow,
+        texts.package_name(position_of(record.location)?.module)?,
+    ))
+}
+
+/// A regular expression has a line of its own where the user can change it. Code from strings has an entry of `--explain`
+/// there, which also says how often it runs.
+fn has_line_of_its_own(
+    record: &UserDiagnosticRecord,
+    texts: &SourceTexts,
+    lists_slow_code_in_packages: bool,
+) -> bool {
+    match slow_code_of(record) {
+        None => true,
+        Some(SlowCode::CodeFromStrings) => false,
+        Some(SlowCode::RegExpCompiledAtRunTime) => {
+            lists_slow_code_in_packages || package_with_slow_code(record, texts).is_none()
+        }
     }
-    texts.package_name(position_of(record.location)?.module)
 }
 
 impl Diagnostics {
@@ -45,9 +77,7 @@ impl Diagnostics {
             .user_diagnostics()
             .iter()
             .filter(|record| !(runs_tests && is_about_load_by_unknown_name(record)))
-            .filter(|record| {
-                lists_slow_code_in_packages || package_with_slow_code(record, texts).is_none()
-            })
+            .filter(|record| has_line_of_its_own(record, texts, lists_slow_code_in_packages))
         {
             self.add_user_diagnostic(record, result.text(record.message), texts, &mut locator);
         }

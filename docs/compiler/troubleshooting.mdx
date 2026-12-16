@@ -86,7 +86,7 @@ Look for these causes, in this order.
 
 1. Your hot code is untyped. [`bun compile --explain`](/compiler/explain) lists the code that compiled to a slow path, worst first, with a fix for each.
 2. A value in hot code doesn't match its declared type. The program still works, so you get no error. [Find the guards that fail](/compiler/debugging#find-the-guards-that-fail).
-3. A library generates code at runtime, and [Bun interprets it](/compiler/compatibility#code-from-strings).
+3. A library generates code at runtime, and [Bun interprets it](/compiler/compatibility#code-from-strings). The report of step 1 has a [note at each call that does](/compiler/explain#code-from-strings), and a build without `--explain` counts them for each package. [`--disallow-code-generation-from-strings`](/runtime/code-generation-from-strings) makes those calls throw, which shows whether the program needs them.
 4. The program runs [WebAssembly that the build didn't compile](/compiler/compatibility#webassembly).
 5. The program loads code from disk with `--aot-allow-code-from-disk` or `--external`. Bun interprets that code too.
 

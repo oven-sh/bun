@@ -217,8 +217,16 @@ fn developer_options_are_named() {
 }
 
 fn slow_regexp_in(module: u32) -> UserDiagnosticRecord {
+    slow_code_in(UserDiagnosticKind::RegExpPatternNotConstant, module)
+}
+
+fn code_from_string_in(module: u32) -> UserDiagnosticRecord {
+    slow_code_in(UserDiagnosticKind::EvaluatedTextNotConstant, module)
+}
+
+fn slow_code_in(kind: UserDiagnosticKind, module: u32) -> UserDiagnosticRecord {
     UserDiagnosticRecord {
-        kind: UserDiagnosticKind::RegExpPatternNotConstant,
+        kind,
         function: ABSENT_WORD,
         block: ABSENT_WORD,
         value: ABSENT_WORD,
@@ -258,6 +266,55 @@ fn slow_regexps_in_packages_are_counted() {
         summary(&fixture),
         "             note  1 regular expression in b is compiled at run time (--explain lists them)\n"
     );
+}
+
+#[test]
+fn calls_in_packages_that_run_code_from_strings_are_counted() {
+    let records = [testing::DEPENDENCY, testing::PROGRAM, testing::DEPENDENCY].map(code_from_string_in);
+    let mut fixture = ReportFixture::new(ResultRecords {
+        user_diagnostics: &records,
+        ..ResultRecords::default()
+    });
+    let two = "             note  2 calls in b run code from strings, which is interpreted (--explain=json lists them)\n";
+    assert_eq!(summary(&fixture), two);
+    // The text of --explain shows few entries of packages.
+    fixture.options.explain = ExplainSet::TEXT;
+    assert_eq!(summary(&fixture), two);
+    let fixture = ReportFixture::new(ResultRecords {
+        user_diagnostics: &records[..1],
+        ..ResultRecords::default()
+    });
+    assert_eq!(
+        summary(&fixture),
+        "             note  1 call in b runs code from strings, which is interpreted (--explain=json lists them)\n"
+    );
+    let fixture = ReportFixture::new(ResultRecords {
+        user_diagnostics: &records[1..2],
+        ..ResultRecords::default()
+    });
+    assert_eq!(summary(&fixture), "");
+}
+
+#[test]
+fn each_kind_of_slow_code_in_packages_says_where_it_is_listed() {
+    let records = [
+        code_from_string_in(testing::DEPENDENCY),
+        slow_regexp_in(testing::DEPENDENCY),
+    ];
+    let mut fixture = ReportFixture::new(ResultRecords {
+        user_diagnostics: &records,
+        ..ResultRecords::default()
+    });
+    let calls = "1 call in b runs code from strings, which is interpreted (--explain=json lists them)";
+    assert_eq!(
+        summary(&fixture),
+        format!(
+            "             note  1 regular expression in b is compiled at run time (--explain lists them)\n{:19}{calls}\n",
+            ""
+        )
+    );
+    fixture.options.explain = ExplainSet::TEXT;
+    assert_eq!(summary(&fixture), format!("             note  {calls}\n"));
 }
 
 #[test]

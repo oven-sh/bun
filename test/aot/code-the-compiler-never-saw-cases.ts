@@ -402,7 +402,17 @@ const others = {
 async function build(folder: string, main: string) {
   const executable = join(folder, isWindows ? "program.exe" : "program");
   const built = await spawned(
-    [bunExe(), "build", "--compile", "--aot", "--explain=trim", main, "--outfile", executable],
+    [
+      bunExe(),
+      "build",
+      "--compile",
+      "--aot",
+      "--compile-autoload-bunfig",
+      "--explain=trim",
+      main,
+      "--outfile",
+      executable,
+    ],
     folder,
     { ...bunEnv, NO_COLOR: "1" },
   );

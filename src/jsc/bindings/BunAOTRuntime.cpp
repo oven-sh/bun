@@ -32,6 +32,7 @@
 #include "bun_malloc.h"
 
 #if ENABLE(AOT) && OS(LINUX)
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 #if OS(DARWIN)
@@ -169,18 +170,24 @@ void discardBackEndOptionsOfEnvironment()
 #if OS(LINUX)
 extern "C" uint64_t* Bun__getStandaloneModuleGraphELFVaddr();
 extern "C" size_t Bun__sizeOfPayloadWithCompiledProgram();
+extern "C" size_t Bun__sizeOfProgramFile(int argc, char** argv);
 
 // Called before the first allocation of the process, which is where the allocator reserves its first arena.
-extern "C" void Bun__askForAddressSpaceToStart()
+extern "C" void Bun__askForAddressSpaceToStart(int argc, char** argv)
 {
-    if (!*Bun__getStandaloneModuleGraphELFVaddr())
-        return;
-    size_t sizeOfProgram = Bun__sizeOfPayloadWithCompiledProgram();
+    bool isInExecutable = *Bun__getStandaloneModuleGraphELFVaddr();
+    size_t sizeOfProgram = isInExecutable ? Bun__sizeOfPayloadWithCompiledProgram() : Bun__sizeOfProgramFile(argc, argv);
     if (!sizeOfProgram)
         return;
+    // The engine counts on a program that is mapped already.
+    void* roomForFile = isInExecutable ? nullptr : mmap(nullptr, sizeOfProgram, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     // An arena has the size of the option. If that is refused and the option is larger, it has the second size.
     static constexpr size_t sizesOfArena[] = { GB, 128 * MB };
     auto [needed, left, largestArena, isRefused] = JSC::AOT::askForAddressSpaceToStart(sizeOfProgram, sizesOfArena);
+    if (roomForFile == MAP_FAILED)
+        needed += sizeOfProgram;
+    else if (roomForFile)
+        munmap(roomForFile, sizeOfProgram);
     if (isRefused) {
         char message[256];
         int length = snprintf(message, sizeof(message), "error: this executable needs %zu MB of address space to start, and the limit on address space (ulimit -v) leaves %zu MB. Raise the limit.\n", (needed + MB - 1) / MB, left / MB);

@@ -18,6 +18,7 @@ async function bun(cwd: string | { cwd: string; BUN_OPTIONS: string }, ...args: 
 
 const ofBuild = "--aot, --aot-allow-code-from-disk, --aot-harden, --aot-huge-heap, --aot-order, --aot-record-order";
 const ofRun = "--aot, --aot-allow-code-from-disk";
+const withoutCommand = ofRun + ", --aot-program-file";
 
 describe.concurrent("an unknown flag that starts with --aot is an error", () => {
   test.each([
@@ -42,13 +43,19 @@ describe.concurrent("an unknown flag that starts with --aot is an error", () => 
       "bun run and bun test",
       ofBuild,
     ],
-    [["--aot-allow-code-from-disc", "app.ts"], "--aot-allow-code-from-disc", "--aot-allow-code-from-disk", ofRun],
+    [
+      ["--aot-allow-code-from-disc", "app.ts"],
+      "--aot-allow-code-from-disc",
+      "--aot-allow-code-from-disk",
+      withoutCommand,
+    ],
+    [["--aot-program-fil", "app.aot"], "--aot-program-fil", "--aot-program-file", withoutCommand],
     [["run", "--aot", "--aot-type-errors=log", "app.ts"], "--aot-type-errors", null, ofRun],
     [["run", "--aott", "app.ts"], "--aott", "--aot", ofRun],
     [["test", "--aot-nothing-like-it"], "--aot-nothing-like-it", null, ofRun],
     [["test", "--aott"], "--aott", "--aot", ofRun],
     [["test", "app.test.ts", "--aot-type-errors=log"], "--aot-type-errors", null, ofRun],
-    [["--aot-stamp"], "--aot-stamp", null, ofRun],
+    [["--aot-stamp"], "--aot-stamp", null, withoutCommand],
     [
       ["build", "--compile", "--aot", "--aot-erases-types", "app.ts", "--outfile", "out"],
       "--aot-erases-types",
@@ -103,7 +110,7 @@ describe.concurrent("an unknown flag that starts with --aot is an error", () => 
     ).toBe(0);
     expect(await bun({ cwd, BUN_OPTIONS: "--aott" }, "app.ts")).toEqual({
       stdout: "",
-      stderr: `error: unknown flag --aott. Did you mean --aot? The --aot flags for this command are ${ofRun}\n`,
+      stderr: `error: unknown flag --aott. Did you mean --aot? The --aot flags for this command are ${withoutCommand}\n`,
       exitCode: 1,
     });
   });

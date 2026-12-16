@@ -1904,7 +1904,7 @@ describe("an executable with parts of the profile's code left out", () => {
   const sum = (calls: number[]) => String(calls.reduce((total, n) => total + n, 0));
 
   describe.skipIf(process.platform !== "linux" || !canTrace)("in an ELF", () => {
-    it.each([10, 20])("the tracer records entries in every one of %d segments of code", async pieces => {
+    it.concurrent.each([10, 20])("the tracer records entries in every one of %d segments of code", async pieces => {
       using dir = tempDir("functrace-cut", { "spread.c": spread(0) });
       const root = String(dir);
       const [linked, whole, cut] = ["linked", "whole", "cut"].map(name => join(root, name));
@@ -1930,7 +1930,7 @@ describe("an executable with parts of the profile's code left out", () => {
       });
     });
 
-    it("tells what such an executable still has, and traces it with those starts only", async () => {
+    it.concurrent("tells what such an executable still has, and traces it with those starts only", async () => {
       using dir = tempDir("orderfile-cut-code", { "spread.c": spread(0), "other.c": spread(1) });
       const root = String(dir);
       const [linked, whole, cut, otherLinked, other, otherCut] = [

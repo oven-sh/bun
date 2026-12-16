@@ -211,10 +211,6 @@ export default b.declarations(
     ["Bodies", "Headers", "FormData", "WebStreams"],
     ...nativeBindings("Cpp", "NodeFetch.cpp", "createNodeFetchInternalBinding"),
   ),
-  extendAll(
-    ["Bodies", "Headers", "FormData", "WebStreams", "Url", ...abortSignalFeatures, "WebSocket", "HttpClient"],
-    ...nativeBindings("Cpp", "Undici.cpp", "createUndiciInternalBinding"),
-  ),
 
   extendAll(
     ["InternalForTesting", "HttpClient"],

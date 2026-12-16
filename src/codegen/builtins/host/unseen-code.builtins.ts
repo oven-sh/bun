@@ -285,7 +285,6 @@ const nativeFiles = [
   "ProcessBindingTTYWrap.cpp",
   "StructuredClone.bind.ts",
   "TestEnvironment.cpp",
-  "Undici.cpp",
   "UtilInspect.cpp",
   "WebSocket.bind.ts",
   "ZigSourceProvider.cpp",

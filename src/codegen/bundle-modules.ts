@@ -159,11 +159,13 @@ for (const id of jsModules) {
   }
 }
 
-const bundled = await bundleEach(BASE, preprocessed, {
-  minify: { syntax: !debug, keepNames: !debug },
-  external: [...builtinModules],
-  define: { ...definesFor(options), __intrinsic__debug: debug ? "$debug_log_enabled" : "false" },
-});
+const bundle = (isMinified: boolean) =>
+  bundleEach(BASE, new Map([...preprocessed].filter(([id]) => (id === "internal/undici/upstream.js") === isMinified)), {
+    minify: { syntax: !debug, keepNames: !debug, whitespace: isMinified },
+    external: [...builtinModules],
+    define: { ...definesFor(options), __intrinsic__debug: debug ? "$debug_log_enabled" : "false" },
+  });
+const bundled = [...(await bundle(false)), ...(await bundle(true))];
 
 /** What the engine evaluates, by the id of the module. */
 const outputs = new Map<string, string>();

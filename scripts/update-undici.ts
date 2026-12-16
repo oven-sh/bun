@@ -1,0 +1,106 @@
+// Writes src/js/internal/undici/upstream.js: the dispatchers of the `undici` package, with patches/undici.
+//
+//   bun scripts/update-undici.ts [version]
+//
+// Without an argument the version stays: run it so after a change to a patch or to this file.
+import { $ } from "bun";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, posix } from "node:path";
+
+const root = dirname(import.meta.dir);
+const to = join(root, "src/js/internal/undici/upstream.js");
+const version = process.argv[2] ?? /^\/\/ undici (\S+)/.exec(readFileSync(to, "utf8"))![1];
+
+const work = mkdtempSync(join(tmpdir(), "undici-"));
+process.on("exit", () => rmSync(work, { recursive: true }));
+writeFileSync(join(work, "package.json"), "{}");
+// Checks the tarballs against the integrity that the registry gives. Copies, because the patches change files.
+await $`${process.execPath} add --ignore-scripts --backend=copyfile undici@${version} terser@5.51.4`.cwd(work).quiet();
+const [, integrity] = /"undici@.*"(sha512-.*)"/.exec(readFileSync(join(work, "bun.lock"), "utf8"))!;
+const from = join(work, "node_modules/undici");
+await $`git apply ${join(root, "patches/undici/bun.patch")}`.cwd(from);
+
+/** What is the same in many places. Each has to match. */
+const rewrites: [files: RegExp, from: RegExp, to: string][] = [
+  [/^dispatcher\/(env-http-proxy-|proxy-)?agent$/, /(?<=module\.exports = )\w+/, "require('../bun').adopt($&, 0)"],
+  [/^dispatcher\/(client|.*pool|socks5-.*)$/, /(?<=module\.exports = )\w+/, "require('../bun').adopt($&, 1)"],
+  // Handlers of undici 5 to 7 come in, and handlers for all versions go out.
+  [/^handler\/(decorator|redirect|retry)-/, /(?<=this\.#?handler = )handler/, "require('../bun').wrapHandler(handler)"],
+  [
+    /^mock\/(mock-utils|snapshot-)/,
+    / dispatch \(opts, handler\) {/,
+    "$& handler = require('../bun').wrapHandler(handler)",
+  ],
+  [/^(?!core)/, /^  onRequestStart \(/m, "  static { require('../bun').addLegacyCallbacks(this) }\n$&"],
+  [/^/, /(?<= tls = )require\('node:tls'\)/, "{ connect: o => $&.connect(require('../bun').shadowInherited(o)) }"],
+  [/^core\/request$/, /(?<= |\()channels\./g, "this.channels?."],
+  // As in Node.js, fake timers drive these delays. src/codegen/replacements.ts takes the bare names out of their reach.
+  [/^(mock\/mock-utils|handler\/retry-handler)$/, /(?<![.\w])(set|clear)Timeout\(/g, "globalThis.$&"],
+  // One for all files, below: node:assert takes 0.8 ms to load.
+  [/^/, /^const assert = .*/m, ""],
+];
+const unmatched = new Set(rewrites);
+
+// What esbuild writes is 34 KB larger, and Bun's minifier renames classes.
+const { minify_sync } = require(join(work, "node_modules/terser"));
+const nameOf = (file: string) => file.replace(/\W/g, "_");
+const lines = new Map<string, string>();
+
+function add(file: string) {
+  if (/^(bun$|web\/)/.test(file)) return `require("internal/undici/bun")`;
+  // One build of the parser is 72 KB.
+  file = file.replace(/\.js$/, "").replace("llhttp_simd-wasm", "llhttp-wasm");
+  const name = nameOf(file);
+  if (lines.has(file)) return name + "()";
+  lines.set(file, "");
+
+  let source = readFileSync(join(from, "lib", file + ".js"), "utf8");
+  if (file === "llhttp/constants") {
+    // Nothing reads the other 12 KB.
+    const { TYPE, ERROR } = require(join(from, "lib", file));
+    source = `module.exports = ${JSON.stringify({ TYPE, ERROR })}`;
+  }
+  for (const rewrite of rewrites) {
+    if (!rewrite[0].test(file) || source.search(rewrite[1]) < 0) continue;
+    source = source.replace(rewrite[1], rewrite[2]);
+    unmatched.delete(rewrite);
+  }
+  const body = minify_sync(source, {
+    toplevel: true,
+    keep_classnames: true,
+    keep_fnames: true,
+    // As in Node.js, this leaves out the experimental parser.
+    compress: { global_defs: { "@esbuildDetection": "1" } },
+    mangle: { reserved: ["$"] },
+    format: { ascii_only: true, comments: false },
+  })
+    .code.replace('"use strict";', "")
+    // What is left of line ends is in template literals.
+    .replaceAll("\n", "\\n")
+    // src/codegen/builtin-parser.ts wants a space after such a division.
+    .replace(/(?<=\w\))\/(?=\d)/g, "/ ")
+    .replace(/\brequire\("(\.[^"]*)"\)/g, (_, path) => add(posix.join(posix.dirname(file), path)));
+  const start = `var _${name};function ${name}(){if(_${name})return _${name};var module={exports:{}};`;
+  lines.set(file, `${start}${body}return _${name}=module.exports}`);
+  return name + "()";
+}
+
+const index = readFileSync(join(from, "index.js"), "utf8");
+for (const [, file] of index.matchAll(/require\('\.\/lib\/(?!web|global|api)([^']+)'\)/g)) add(file);
+if (unmatched.size) throw new Error(`no match for ${[...unmatched].map(rewrite => rewrite[1]).join(", ")}`);
+const files = [...lines.keys()].sort();
+
+writeFileSync(
+  to,
+  [
+    `// undici ${version} ${integrity} by scripts/update-undici.ts, one line for each file of lib/. Do not edit.`,
+    `function assert(ok,message){if(!ok)throw Object.assign($ERR_ASSERTION(message??"false == true"),{name:"AssertionError"})}`,
+    `// MIT License. undici: Copyright (c) Matteo Collina and Undici contributors. llhttp: Copyright Fedor Indutny, 2018.`,
+    ...files.map(file => lines.get(file)),
+    `export default {${files.map(nameOf)}};\n`,
+  ].join("\n"),
+);
+
+const versions = join(root, "src/jsc/bindings/BunProcess.cpp");
+writeFileSync(versions, readFileSync(versions, "utf8").replace(/(?<="undici", ")[^"]*/, version));

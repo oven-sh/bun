@@ -68,6 +68,7 @@ mordant-baseline/*/* linguist-generated
 src/jsc/bindings/sqlite/sqlite3.c linguist-vendored
 src/jsc/bindings/sqlite/sqlite3_local.h linguist-vendored
 src/simdutf_sys/bun-simdutf.cpp linguist-vendored
+src/js/internal/undici/upstream.js linguist-vendored linguist-generated
 
 docs/**/* linguist-documentation
 

@@ -1,7 +1,9 @@
 //! `node:http`'s native binding: the server's options, and the `ws` package's server transport.
 
 use bun_jsc::bindgen::{Callable, JsBytes, JsHeap, JsLocal, JsScope};
+use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSValue, JsResult};
+use bun_url::URL;
 use bun_uws_sys::{Opcode, WebSocketBehavior};
 use bun_websocket::deflate::Params;
 
@@ -18,6 +20,15 @@ macro_rules! with_server {
             BunServer::Https($s) => $body,
         }
     };
+}
+
+pub(crate) fn env_proxy_for(url: &[u8]) -> Option<&'static [u8]> {
+    let env = VirtualMachine::get().env_loader();
+    Some(env.get_http_proxy_for(&URL::parse(url))?.href)
+}
+
+pub(crate) fn is_no_proxy(hostname: &[u8], port: u16) -> bool {
+    (VirtualMachine::get().env_loader()).is_no_proxy(hostname, port)
 }
 
 pub(crate) fn set_server_app_flags(

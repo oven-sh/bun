@@ -305,6 +305,8 @@ static JSValue constructVersions(VM& vm, JSObject* processObject)
         { "llhttp", "9.4.4" },
         // Not linked: src/malloc has its interface.
         { "mimalloc", "3.6.0" },
+        // scripts/update-undici.ts writes it.
+        { "undici", "8.12.4" },
         { "uwebsockets", BUN_VERSION_UWS },
         { "webkit", BUN_VERSION_WEBKIT },
         { "zig", BUN_VERSION_ZIG },

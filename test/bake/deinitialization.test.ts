@@ -86,7 +86,7 @@ test.skipIf(!isASAN)(
             serverRegisterClientReferenceExport: "registerClientReference",
           },
         };
-        const start = () => Bun.serve({ port: 0, app: { framework } });
+        const start = () => Bun.serve({ port: 0, development: true, app: { framework } });
 
         async function collect(isDone) {
           for (let i = 0; i < 200 && !isDone(); i++) {
@@ -168,7 +168,7 @@ test.skipIf(!isASAN)(
             serverRegisterClientReferenceExport: "registerClientReference",
           },
         };
-        using server = Bun.serve({ port: 0, app: { framework } });
+        using server = Bun.serve({ port: 0, development: true, app: { framework } });
         for (const name of ${JSON.stringify(names)}) console.log(await (await fetch(server.url + name)).text());
       `,
     });
@@ -627,7 +627,7 @@ test("route parameters are made without running script", async () => {
           serverRegisterClientReferenceExport: "registerClientReference",
         },
       };
-      using server = Bun.serve({ port: 0, app: { framework } });
+      using server = Bun.serve({ port: 0, development: true, app: { framework } });
       const print = async route => console.log(await (await fetch(server.url + route)).text());
       await print("two/a");
       await print("all/a/b/c");

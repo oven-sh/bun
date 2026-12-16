@@ -362,18 +362,11 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         let runtime_export =
             |name: &[u8]| runtime_named_exports.get(name).map(|export| export.ref_);
 
-        let options = LinkerOptions::new(&bundle.transpiler.options);
-        let (cjs_runtime_name, esm_runtime_name): (&[u8], &[u8]) = if options.profiler_names {
-            (b"__commonJS", b"__esm")
-        } else {
-            (b"__commonJSMin", b"__esmMin")
-        };
-
         let mut this = Self {
             bundle,
             resolver: &bundle.transpiler.resolver,
-            cjs_runtime_ref: runtime_export(cjs_runtime_name).expect("infallible: runtime export"),
-            esm_runtime_ref: runtime_export(esm_runtime_name).expect("infallible: runtime export"),
+            cjs_runtime_ref: runtime_export(b"__commonJS").expect("infallible: runtime export"),
+            esm_runtime_ref: runtime_export(b"__esm").expect("infallible: runtime export"),
             unbound_module_ref: Ref::NONE,
             promise_all_runtime_ref: runtime_export(b"__promiseAll")
                 .expect("infallible: runtime export"),
@@ -381,7 +374,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             preload_runtime_ref: runtime_export(b"__preload").unwrap_or(Ref::NONE),
             chunks_runtime_ref: runtime_export(b"__chunks").unwrap_or(Ref::NONE),
             graph,
-            options,
+            options: LinkerOptions::new(&bundle.transpiler.options),
             unique_key_prefix: b"",
             source_maps: SourceMapData {
                 line_offsets: SourceMapTasks::new(&bundle.line_offset_wait_group),
@@ -1030,8 +1023,6 @@ pub(crate) struct LinkerOptions<'l> {
     pub(crate) keep_names: bool,
     hides_plugin_frames: std::sync::OnceLock<bool>,
     pub(crate) minify_identifiers: bool,
-    /// Name the closure that wraps a module after its file, for stack traces and profiles.
-    pub(crate) profiler_names: bool,
     pub(crate) is_library: bool,
     pub(crate) banner: &'l [u8],
     pub(crate) footer: &'l [u8],
@@ -1085,8 +1076,6 @@ impl<'l> LinkerOptions<'l> {
             keep_names: options.keep_names,
             hides_plugin_frames: Default::default(),
             minify_identifiers: options.minify_identifiers,
-            // Unlike esbuild, output that has no paths in comments has none in its code either
-            profiler_names: !options.minify_identifiers && !options.minify_whitespace,
             is_library: options.is_library,
             banner: &options.banner,
             footer: &options.footer,
@@ -1884,6 +1873,9 @@ impl<'a> LinkerContext<'_, 'a> {
             minify_syntax: self.options.minify_syntax,
             minify_restructure: self.options.minify_restructure,
             input_module_type: ast.module_type,
+            input_loader: Some(
+                self.parse_graph().input_files.items_loader()[source_index.get() as usize],
+            ),
             module_type: self.options.output_format,
             import_meta_ref: ast.import_meta_ref,
             import_meta_is_empty: self.options.is_library
@@ -2827,12 +2819,10 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
     /// Unlike in esbuild, not every file runs again after it threw: `--aot` makes faster code of a wrapper that runs once.
     pub(crate) fn cjs_runtime_ref_for(&self, source_index: usize) -> Ref {
-        if !self.graph.meta.items_flags()[source_index].is_required_in_try {
-            self.cjs_runtime_ref
-        } else if self.options.profiler_names {
+        if self.graph.meta.items_flags()[source_index].is_required_in_try {
             self.runtime_function(b"__commonJSRetry")
         } else {
-            self.runtime_function(b"__commonJSRetryMin")
+            self.cjs_runtime_ref
         }
     }
 

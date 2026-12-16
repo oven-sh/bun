@@ -1,6 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
-import { cpSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { longLimit, spawn } from "../children";
 import { env, linesOf, tsc } from "./differential";
@@ -517,6 +527,36 @@ describe.concurrent("the saved state", () => {
   test("-b without incremental is no error if it can't be written", async () => {
     using it = project({ ...files, "out": "", "tsconfig.json": config({ outDir: "out", incremental: undefined }) });
     expect((await it.check("-b")).codes).toEqual(["TS2322"]);
+  });
+
+  describe.each<object>([
+    { tsBuildInfoFile: "info\0" },
+    { tsBuildInfoFile: "cache/deep\0/info" },
+    { outDir: "out\0" },
+    ...(isWindows ? [{ tsBuildInfoFile: "info:stream" }] : []),
+  ])("nothing is written for the invalid path of %j", options => {
+    const entries = [...Object.keys(files), "tsconfig.json"].sort();
+
+    test("TS5033 with incremental", async () => {
+      using it = project({ ...files, "tsconfig.json": config(options) });
+      const { codes, output } = await it.check();
+      expect(readdirSync(it.cwd).sort()).toEqual(entries);
+      expect(codes).toEqual(["TS5033", "TS2322"]);
+      expect(output.stdout).toContain(".bun-check.tsbuildinfo': EINVAL");
+    });
+
+    test("no error with -b alone", async () => {
+      using it = project({ ...files, "tsconfig.json": config({ ...options, ...off }) });
+      const { codes } = await it.check("-b");
+      expect(readdirSync(it.cwd).sort()).toEqual(entries);
+      expect(codes).toEqual(["TS2322"]);
+    });
+  });
+
+  test.skipIf(isWindows)("its name can have a colon, except on Windows", async () => {
+    using it = project({ ...files, "tsconfig.json": config({ tsBuildInfoFile: "info:app" }) });
+    expect((await it.check()).codes).toEqual(["TS2322"]);
+    expect(it.written()).toEqual(["info:app.bun-check.tsbuildinfo"]);
   });
 
   test("-b and a plain check don't share one", async () => {

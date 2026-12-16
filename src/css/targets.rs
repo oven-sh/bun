@@ -400,7 +400,7 @@ impl Browsers {
                         Browser::Safari => &mut browsers.safari,
                         Browser::NoMapping => continue 'for_loop,
                     };
-                    if slot.is_none() || version < slot.unwrap() {
+                    if slot.is_none_or(|oldest| version < oldest) {
                         *slot = Some(version);
                     }
                     continue 'for_loop;

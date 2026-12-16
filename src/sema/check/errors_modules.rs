@@ -34,6 +34,7 @@ use crate::program::{Circularity, ExcludedMeanings};
 use crate::resolve::{ModuleKind, is_relative};
 use crate::util::SharedSort;
 use bun_collections::ArrayHashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 /// `verbatimModuleSyntax`, by the file's `GetEmitModuleFormatOfFile`.
@@ -965,9 +966,9 @@ impl Checker<'_, '_> {
         let is_discarded = self.serialization_level >= super::sink::MAX_SERIALIZATION_LEVEL;
         while self.task.file == Some(alias.file)
             && self.files().flags(alias).contains(SymFlags::ALIAS)
-            && !self.aliases_looked_up.contains_key(&alias)
+            && let Entry::Vacant(entry) = self.aliases_looked_up.entry(alias)
         {
-            self.aliases_looked_up.insert(alias, is_discarded);
+            entry.insert(is_discarded);
             let Some(next) = self.files().alias_links(alias).immediate_target else {
                 break;
             };
@@ -991,7 +992,7 @@ impl Checker<'_, '_> {
         };
         // `checkGrammarModuleElementContext` stops the check of any other.
         let is_checked = |s: StmtId| is_in_appropriate_context(bound, s);
-        (0..).map(ExprId).zip(hir.exprs.iter()).any(|(id, e)| bound.symbol_of_expr(id).is_some() && files.sym(cx.file, bound.symbol_of_expr(id)) == sym && !matches!(bound.parent_of_expr(id), Parent::None) && !self.is_never_checked(e.pos))
+        (0..).map(ExprId).zip(hir.exprs.iter()).any(|(id, e)| bound.symbol_of_expr(id).some().is_some_and(|symbol| files.sym(cx.file, symbol) == sym) && !matches!(bound.parent_of_expr(id), Parent::None) && !self.is_never_checked(e.pos))
             || hir.types.iter().enumerate().any(|(t, node)| match node.kind {
                 TypeNodeKind::Ref { name, .. } | TypeNodeKind::Typeof { name, .. } => !name.is_empty() && !self.is_never_checked(node.pos) && resolves_to_alias(bound.type_scope[t], hir[name.at(0)].text),
                 _ => false,

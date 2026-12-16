@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { spawned, unsupported } from "../aot/harness/commands";
 import { inTurn } from "../aot/harness/shared-builds";
 import { copyWithoutDebugInformation, withoutDebugInformation } from "../aot/harness/without-debug-information";
-import { canTrim, tempDirForAotBuilds } from "./compile-trim-features";
+import { canTrim, readHeaders, sizeOfCopiedTable, tempDirForAotBuilds } from "./compile-trim-features";
 
 const files = {
   "empty.ts": "",
@@ -20,26 +20,6 @@ if (process.argv.length > 5) await Bun.build({ entrypoints: [process.argv[5]] })
 if (process.argv.length > 5) await Bun.build({ entrypoints: [process.argv[5]], check: true });`,
 };
 const sizeOf = (executable: string) => statSync(isWindows ? executable + ".exe" : executable).size;
-
-function readHeaders(bytes: Buffer) {
-  const optionalHeader = bytes.readUInt32LE(0x3c) + 24;
-  const first = optionalHeader + bytes.readUInt16LE(optionalHeader - 4);
-  const sections = Array.from({ length: bytes.readUInt16LE(optionalHeader - 18) }, (_, index) => {
-    const [size, address, , offset] = [8, 12, 16, 20].map(at => bytes.readUInt32LE(first + index * 40 + at));
-    return { name: bytes.toString("latin1", first + index * 40, first + index * 40 + 8), size, address, offset };
-  });
-  const [address, size] = [0, 4].map(at => bytes.readUInt32LE(optionalHeader + 112 + 3 * 8 + at));
-  return { sections, tableOfFunctions: { address, size } };
-}
-
-// On Windows a build copies the table of functions behind the program if the last page of .pdata has no room for one more: at 3 of
-// 1,024 sizes of the table.
-function sizeOfCopiedTable(executable: string) {
-  if (!isWindows) return 0;
-  const { sections, tableOfFunctions } = readHeaders(readFileSync(executable + ".exe"));
-  const isInProgram = sections.some(it => it.name.startsWith(".bun") && tableOfFunctions.address >= it.address);
-  return isInProgram ? tableOfFunctions.size : 0;
-}
 
 describe.skipIf(!canTrim || !!unsupported)("a template made with --trim-template", () => {
   const dir = tempDirForAotBuilds("compile-trim-template", files);

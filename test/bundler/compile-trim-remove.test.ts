@@ -13,6 +13,7 @@ import {
   canTrim,
   describeBytesRemovedWith,
   model,
+  sizeOfCopiedTable,
   tempDirForAotBuilds,
   trimFeatureNamed,
 } from "./compile-trim-features";
@@ -364,7 +365,8 @@ try { ${call.replace("imported", "imported" + index) || "throw { code: 'ERR_FEAT
   const withBuild = (entry: string, trim: object, how: How, work: (built: Built) => Promise<void>) =>
     inFolderOfItsOwn("compile-trim-remove", async own => work(await buildTo(join(own, "built"), entry, trim, how)));
   const env = { ...bunEnv, LIBC: libc, BUN: bunExe(), KEY: tls.key, CERT: tls.cert };
-  const sizeOf = ({ executable }: { executable: string }) => statSync(fileOf(executable)).size;
+  const sizeOf = ({ executable }: { executable: string }) =>
+    statSync(fileOf(executable)).size - sizeOfCopiedTable(executable);
   const isRemovedFrom = ({ executable }: { executable: string }, feature: string) =>
     readRemovedFeatures(fileOf(executable))!.includes(model.features.find(({ name }) => name === feature)!.index);
 
@@ -393,7 +395,7 @@ try { ${call.replace("imported", "imported" + index) || "throw { code: 'ERR_FEAT
         { stdout: "built\n", exitCode: 0 },
         { stdout: "built\n", exitCode: 0 },
       ]);
-      const saved = statSync(fileOf(kept.executable)).size - statSync(fileOf(withoutIt.executable)).size;
+      const saved = sizeOf(kept) - sizeOf(withoutIt);
       if (saved <= smallest[name]! * 1024) {
         const removed = readRemovedFeatures(fileOf(withoutIt.executable)) ?? [];
         const bytes = trimFeatureNamed(name).features.map(feature => describeBytesRemovedWith(feature, removed));

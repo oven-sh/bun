@@ -1,5 +1,6 @@
 import { builtinFeatureUses, readTrimTable } from "bun:internal-for-testing";
-import { bunEnv, bunExe, isLinux, tempDir, tempDirWithBunTypes } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir, tempDirWithBunTypes } from "harness";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { guardFeatureOf } from "../../scripts/build/trim/builtin-uses";
 import {
@@ -40,6 +41,26 @@ export function getMappedSegments(file: Buffer): Buffer[] {
         Number(file.readBigUInt64LE(at + 8) + file.readBigUInt64LE(at + 32)),
       ),
     );
+}
+
+export function readHeaders(bytes: Buffer) {
+  const optionalHeader = bytes.readUInt32LE(0x3c) + 24;
+  const first = optionalHeader + bytes.readUInt16LE(optionalHeader - 4);
+  const sections = Array.from({ length: bytes.readUInt16LE(optionalHeader - 18) }, (_, index) => {
+    const [size, address, , offset] = [8, 12, 16, 20].map(at => bytes.readUInt32LE(first + index * 40 + at));
+    return { name: bytes.toString("latin1", first + index * 40, first + index * 40 + 8), size, address, offset };
+  });
+  const [address, size] = [0, 4].map(at => bytes.readUInt32LE(optionalHeader + 112 + 3 * 8 + at));
+  return { sections, tableOfFunctions: { address, size } };
+}
+
+// On Windows a build copies the table of functions behind the program if the last page of .pdata has no room for one more: at 3 of
+// 1,024 sizes of the table.
+export function sizeOfCopiedTable(executable: string): number {
+  if (!isWindows) return 0;
+  const { sections, tableOfFunctions } = readHeaders(readFileSync(executable + ".exe"));
+  const isInProgram = sections.some(it => it.name.startsWith(".bun") && tableOfFunctions.address >= it.address);
+  return isInProgram ? tableOfFunctions.size : 0;
 }
 
 /** A floor under the number of features that an executable lacks. What Bun's own modules use hangs on the platform in places, and the counts are those of Linux. */

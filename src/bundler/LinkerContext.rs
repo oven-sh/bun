@@ -419,9 +419,10 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 }
 
                 // Entry points with ES6 exports must generate an exports object when
-                // targeting CommonJS. Nothing can observe the exports of an IIFE.
+                // targeting CommonJS. Only its own `module.exports` observes those of an IIFE.
                 if ast_flags.contains(AstFlags::USES_EXPORT_KEYWORD)
-                    && this.options.output_format == Format::Cjs
+                    && (this.options.output_format == Format::Cjs
+                        || ast_flags.contains(AstFlags::USES_MODULE_REF))
                 {
                     ast_flags_list[entry_point.get() as usize].insert(AstFlags::USES_EXPORTS_REF);
                     meta_flags_list[entry_point.get() as usize]

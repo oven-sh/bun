@@ -1265,11 +1265,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 name,
             );
         }
-        if p.open_scopes()
-            .take_while(|scope| !scope.kind_stops_hoisting())
-            .any(|scope| {
-                scope.label_ref.is_valid() && p.load_name_from_ref(scope.label_ref) == name
-            })
+        let was_open = p.open_labels.insert(name, ()).is_some();
+        if was_open
+            && p.open_scopes()
+                .take_while(|scope| !scope.kind_stops_hoisting())
+                .any(|scope| {
+                    scope.label_ref.is_valid() && p.load_name_from_ref(scope.label_ref) == name
+                })
         {
             p.log().add_range_error_fmt(
                 Some(p.source),
@@ -1303,6 +1305,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         data.stmt = p.visit_single_stmt(data.stmt, StmtsKind::None);
         p.pop_scope();
+        if !was_open {
+            p.open_labels.remove(&name);
+        }
 
         if should_drop_label {
             p.is_control_flow_dead = old_is_control_flow_dead;

@@ -510,6 +510,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) is_control_flow_dead: bool,
     /// In a "case" or "catch" that never runs, of a statement that does.
     pub(crate) is_in_dead_clause: bool,
+
+    /// The labels around the statement being visited, those of outer functions included.
+    pub(crate) open_labels: HashMap<&'a [u8], ()>,
     /// Uses of `module` are overcounted in a dead clause, and a file that is wrongly taken
     /// for CommonJS cannot import one with top-level `await`. So this one has no dead clauses.
     pub(crate) may_be_commonjs_with_imports: bool,
@@ -8600,6 +8603,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             classes_may_throw: false,
             is_control_flow_dead: false,
             is_in_dead_clause: false,
+            open_labels: Default::default(),
             may_be_commonjs_with_imports: false,
             in_deleted_export: false,
             used_by_deleted_exports: Default::default(),

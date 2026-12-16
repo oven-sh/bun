@@ -2101,6 +2101,48 @@ test.concurrent(
   120_000,
 );
 
+test.concurrent(
+  "a thread and a compiled CommonJS file share a dependency that makes the loader catch up",
+  async () => {
+    using own = tempDir("threads-loader-catches-up", {
+      "helpers.cjs": helpers,
+      "main.mjs": `
+        import { letOthersBlock, signal, until } from "./helpers.cjs";
+        import { AsyncLocalStorage } from "node:async_hooks";
+        const storage = (globalThis.storage = new AsyncLocalStorage());
+        const ways = { tick: () => process.nextTick, context: () => storage.enterWith("leaked"), import: () => import("./other.mjs") };
+        let thread;
+        globalThis.start = () => ((thread ??= new Thread(() => require("package/first.cjs"))), until("first"));
+        globalThis.inFirst = () => (signal("first"), letOthersBlock());
+        globalThis.inShared = () => (letOthersBlock(), letOthersBlock(), ways[process.argv[3]]());
+        if (process.argv[2] === "before") start();
+        const { first, second, bystander } = await import("./root.mjs");
+        console.log(first.value, second.value, bystander.store, first === thread.join());`,
+      "root.mjs": `
+        export { default as first } from "package/first.cjs";
+        export { default as bystander } from "package/bystander.cjs";
+        export { default as second } from "./second.cjs";`,
+      "other.mjs": `import "package/other.mjs";`,
+      "second.cjs": `start(); exports.value = require("package/shared.cjs").value + 1;`,
+      "node_modules/package/other.mjs": `export {};`,
+      "node_modules/package/bystander.cjs": `exports.store = storage.getStore() ?? "none";`,
+      "node_modules/package/first.cjs": `inFirst(); module.exports = { value: require("./shared.cjs").value };`,
+      "node_modules/package/shared.cjs": `inShared(); exports.value = 1;`,
+    });
+    const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
+    if (!(await compileWithPackagesOnDisk(main, outfile))) return;
+    async function output(...args: string[]) {
+      await using proc = Bun.spawn({ cmd: [outfile, ...args], cwd: String(own), env: bunEnv, stderr: "pipe" });
+      return await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    }
+    const outputs = ["before", "inside"].flatMap(start => [output(start, "tick"), output(start, "context")]);
+    // "inside" with "import" gives unfinished exports: a limit in docs/runtime/threads.mdx.
+    outputs.push(output("before", "import"));
+    expect(await Promise.all(outputs)).toEqual(outputs.map(() => ["1 2 none true\n", "", 0]));
+  },
+  120_000,
+);
+
 const behindAwait = {
   "helpers.cjs": helpers,
   "gate.mjs": `export const gate = Promise.withResolvers();

@@ -380,8 +380,6 @@ impl BunxCommand {
         let package_json_contents = package_json_bytes.as_slice();
         let source = bun_ast::Source::init_path_string(subpath_z.as_bytes(), package_json_contents);
 
-        bun_ast::initialize_store();
-
         let parsed = json::ParsedJson::parse_package_json(&source, transpiler.log())?;
         let expr = parsed.root;
 
@@ -408,7 +406,7 @@ impl BunxCommand {
                         return Ok(bin);
                     }
                 }
-                ExprData::EString(_) => {
+                _ if bin_expr.is_string() => {
                     // The command name of a scoped `name` (`@scope/pkg`) is its unscoped portion.
                     if let Some(name_expr) = expr.get(b"name")
                         && let Some(name) = name_expr.as_utf8_string_literal()
@@ -650,7 +648,6 @@ impl BunxCommand {
     ) -> Option<T> {
         let contents = bun_sys::File::read_from(Fd::cwd(), path).ok()?;
         let source = bun_ast::Source::init_path_string(path, contents.as_slice());
-        bun_ast::initialize_store();
         let parsed = json::ParsedJson::parse_package_json(&source, transpiler.log()).ok()?;
         Some(read(&parsed.root))
     }

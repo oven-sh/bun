@@ -361,10 +361,14 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 .filter(Expr::is_primitive_literal)
             }
             ExprData::EUnary(e) => match e.op {
-                OpCode::UnNot => SideEffects::simplify_boolean(self, e.value).maybe_simplify_not(),
-                OpCode::UnTypeof => {
-                    Some(Expr::init(E::String::init(e.value.data.to_typeof()?), loc))
+                OpCode::UnNot => {
+                    SideEffects::simplify_boolean(self, e.value).maybe_simplify_not(self.arena)
                 }
+                OpCode::UnTypeof => Some(Expr::allocate(
+                    self.arena,
+                    E::String::init(e.value.data.to_typeof()?),
+                    loc,
+                )),
                 OpCode::UnPos => Some(Expr::init(E::Number::new(e.value.data.to_number()?), loc)),
                 OpCode::UnNeg => Some(Expr::init(E::Number::new(-e.value.data.to_number()?), loc)),
                 _ => None,
@@ -389,7 +393,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                     !matches!(it.data, ExprData::EClass(class) if class.extends.is_none())
                         || !self.can_skip_evaluating(it)
                 });
-                Some(effects.map_or(taken, |effects| effects.join_with_comma(taken)))
+                Some(effects.map_or(taken, |effects| effects.join_with_comma(self.arena, taken)))
             }
             _ => None,
         }

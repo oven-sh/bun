@@ -1795,7 +1795,7 @@ fn installed_version(host: &dyn Host, config: &[u8]) -> Option<(Vec<u8>, Json)> 
 
 fn version_of_typescript_at(host: &dyn Host, package: &[u8]) -> Option<(Vec<u8>, Json)> {
     let text = host.read(&inside(package, b"package.json"))?;
-    let fields = host.parse_package_json(Session::new().arena(), &text)?;
+    let fields = host.parse_package_json(&text)?;
     let version = fields.get(b"version")?.as_str()?;
     let minor = strings::index_of_char_usize(version, b'.')? + 1;
     let end = minor + strings::index_of_char_usize(&version[minor..], b'.')?;
@@ -2666,7 +2666,6 @@ fn dependencies_not_installed(
             missing.push((from, package));
         }
     }
-    let arena = Arena::new();
     let nearest = |from| {
         let mut manifests = ancestors(from).map(|dir| join(dir, b"package.json"));
         manifests.find(|path| host.is_file(path))
@@ -2683,7 +2682,7 @@ fn dependencies_not_installed(
         if ancestors(from).any(|dir| has_file(dir, b".pnp.cjs") || has_file(dir, b".pnp.js")) {
             continue;
         }
-        let parse = || host.parse_package_json(&arena, &host.read(&manifest)?);
+        let parse = || host.parse_package_json(&host.read(&manifest)?);
         let Some(json) = &*manifests.entry(manifest.clone()).or_insert_with(parse) else {
             continue;
         };
@@ -4153,11 +4152,11 @@ impl Host for WithOutputs<'_> {
     ) -> Option<bun_sema::hir::File<'s>> {
         self.disk.parse_top_level(arena, path, text, atoms, options)
     }
-    fn parse_package_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
-        self.disk.parse_package_json(arena, text)
+    fn parse_package_json(&self, text: &[u8]) -> Option<Json> {
+        self.disk.parse_package_json(text)
     }
-    fn parse_json(&self, arena: &Arena, text: &[u8]) -> Option<Json> {
-        self.disk.parse_json(arena, text)
+    fn parse_json(&self, text: &[u8]) -> Option<Json> {
+        self.disk.parse_json(text)
     }
     fn content_mapper_processes(&self) -> Option<&Processes> {
         self.disk.content_mapper_processes()
@@ -5020,7 +5019,7 @@ fn has_no_installed_dependencies(host: &dyn Host, config: &[u8]) -> bool {
     let mut manifests = above().map(|it| inside(it, b"package.json"));
     let manifest = manifests.find(|it| host.is_file(it));
     let text = manifest.and_then(|it| host.read(&it));
-    let fields = text.and_then(|it| host.parse_package_json(Session::new().arena(), &it));
+    let fields = text.and_then(|it| host.parse_package_json(&it));
     let packages_in = |field: &[u8]| fields.as_ref()?.get(field)?.as_object();
     let fields = [
         &b"dependencies"[..],

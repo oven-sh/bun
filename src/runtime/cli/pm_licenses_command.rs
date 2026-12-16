@@ -371,30 +371,28 @@ fn tree_locations(lockfile: &Lockfile) -> IdVec<PackageID, Option<Box<[u8]>>> {
 fn read_package_info(dir: &[u8], log: &Log) -> Option<PackageInfo> {
     let path = Path::from_parts(&[dir, b"package.json"]);
     let contents = File::read_from(Fd::cwd(), &path).ok()?;
-    bun_ast::initialize_store_or_reset();
     let source = Source::init_path_string(path.as_bytes(), contents.as_slice());
-    Some(
-        match JSON::parse_package_json_utf8(&source, log, crate::cli::cli_arena()) {
-            Ok(json) => PackageInfo {
-                name: string_field(&json, b"name"),
-                version: string_field(&json, b"version"),
-                license: license_of(&json),
-                homepage: string_field(&json, b"homepage").or_else(|| repository_of(&json)),
-                author: author_of(&json),
-                description: string_field(&json, b"description"),
-                path: dir.into(),
-            },
-            Err(_) => PackageInfo {
-                name: None,
-                version: None,
-                license: UNKNOWN_LICENSE.into(),
-                homepage: None,
-                author: None,
-                description: None,
-                path: dir.into(),
-            },
+    let bump = bun_alloc::AstArena::new_in(crate::cli::cli_arena());
+    Some(match JSON::parse_package_json_utf8(&source, log, &bump) {
+        Ok(json) => PackageInfo {
+            name: string_field(&json, b"name"),
+            version: string_field(&json, b"version"),
+            license: license_of(&json),
+            homepage: string_field(&json, b"homepage").or_else(|| repository_of(&json)),
+            author: author_of(&json),
+            description: string_field(&json, b"description"),
+            path: dir.into(),
         },
-    )
+        Err(_) => PackageInfo {
+            name: None,
+            version: None,
+            license: UNKNOWN_LICENSE.into(),
+            homepage: None,
+            author: None,
+            description: None,
+            path: dir.into(),
+        },
+    })
 }
 
 fn str_of(expr: &Expr) -> Option<&[u8]> {

@@ -1,5 +1,4 @@
 #![warn(unused_must_use)]
-use bun_collections::VecExt;
 
 use bstr::BStr;
 use bun_core::strings;
@@ -513,21 +512,27 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         template.head = escape(head);
 
         let count = template.parts().len() + 1;
-        let mut raw = bun_alloc::ArenaVec::<Expr>::with_capacity_in(count, self.arena);
-        let mut args = bun_alloc::ArenaVec::<Expr>::with_capacity_in(count, self.arena);
-        raw.push(self.new_expr(E::String::init(head.slice()), expr.loc));
-        args.push(expr);
+        let mut raw = ExprNodeList::with_capacity_in(count, arena);
+        let mut args = ExprNodeList::with_capacity_in(count, arena);
+        raw.push(
+            arena,
+            self.new_expr(E::String::init(head.slice()), expr.loc),
+        );
+        args.push(arena, expr);
         for part in template.parts_mut() {
             if let E::TemplateContents::Raw(tail) = &part.tail {
-                raw.push(Expr::init(E::String::init(tail.slice()), part.tail_loc));
+                raw.push(
+                    arena,
+                    Expr::allocate(arena, E::String::init(tail.slice()), part.tail_loc),
+                );
                 part.tail = escape(*tail);
             }
-            args.push(part.value);
+            args.push(arena, part.value);
             part.value = Expr::init(E::Number::new(0.0), part.value.loc);
         }
         let raw = self.new_expr(
             E::Array {
-                items: ExprNodeList::from_bump_vec(raw),
+                items: raw,
                 ..Default::default()
             },
             expr.loc,
@@ -535,13 +540,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         template.tag = Some(E::TemplateTag::new(self.call_runtime(
             expr.loc,
             b"__rawTemplate",
-            ExprNodeList::init_one(raw),
+            ExprNodeList::from_slice_in(&[raw], arena),
         )));
         Some(self.new_expr(
             E::Call {
                 target: tag.expr,
                 kind: tag.kind,
-                args: ExprNodeList::from_bump_vec(args),
+                args,
                 ..Default::default()
             },
             expr.loc,
@@ -901,19 +906,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         let int: usize = number.value() as usize;
                         // [x][0] -> x
                         // ['a', 'b', 'c'][1] -> 'b'
-                        let inlined = if array.items.len_u32() == 1 && int == 0 {
-                            Some(*array.items.at(0))
-                        } else if int < array.items.len_u32() as usize
-                            && !array
-                                .items
-                                .iter()
-                                .any(|item| matches!(item.data, Data::ESpread(_)))
-                            && p.expr_can_be_removed_if_unused(&target)
-                        {
-                            Some(*array.items.at(int))
-                        } else {
-                            None
-                        };
+                        let inlined = array.items.get(int).copied().filter(|_| {
+                            array.items.len_u32() == 1
+                                || (!array
+                                    .items
+                                    .iter()
+                                    .any(|item| matches!(item.data, Data::ESpread(_)))
+                                    && p.expr_can_be_removed_if_unused(&target))
+                        });
                         if let Some(inlined) = inlined {
                             // "[null]?.[0].a" throws, and would look like a chain that was cut short
                             if e_.optional_chain.is_some()
@@ -993,7 +993,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         loc: e_.value.loc,
                         data: prefill::data::ZERO,
                     }
-                    .join_with_comma(e_.value);
+                    .join_with_comma(p.arena, e_.value);
                 }
 
                 if matches!(e_.value.data, Data::ERequireCallTarget) {
@@ -1059,7 +1059,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
 
                         if p.options.features.minify_syntax {
-                            if let Some(exp) = e_.value.maybe_simplify_not() {
+                            if let Some(exp) = e_.value.maybe_simplify_not(p.arena) {
                                 *e = exp;
                                 return;
                             }
@@ -1123,14 +1123,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if !matches!(e_.op, Op::UnDelete | Op::UnTypeof) {
                         if let Data::EBinary(comma) = &e_.value.data {
                             if comma.op == Op::BinComma {
-                                *e = comma.left.join_with_comma(p.new_expr(
-                                    E::Unary {
-                                        op: e_.op,
-                                        value: comma.right,
-                                        flags: e_.flags,
-                                    },
-                                    comma.right.loc,
-                                ));
+                                *e = comma.left.join_with_comma(
+                                    p.arena,
+                                    p.new_expr(
+                                        E::Unary {
+                                            op: e_.op,
+                                            value: comma.right,
+                                            flags: e_.flags,
+                                        },
+                                        comma.right.loc,
+                                    ),
+                                );
                                 return;
                             }
                         }
@@ -1304,7 +1307,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if side_effects.could_have_side_effects {
                 *e = SideEffects::simplify_unused_expr(p, e_.test)
                     .unwrap_or_else(|| p.new_expr(E::Missing {}, e_.test.loc))
-                    .join_with_comma(e_.yes);
+                    .join_with_comma(p.arena, e_.yes);
                 return;
             }
 
@@ -1321,7 +1324,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if side_effects.could_have_side_effects {
                 *e = SideEffects::simplify_unused_expr(p, e_.test)
                     .unwrap_or_else(|| p.new_expr(E::Missing {}, e_.test.loc))
-                    .join_with_comma(e_.no);
+                    .join_with_comma(p.arena, e_.no);
                 return;
             }
 
@@ -1361,7 +1364,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // "[1, ...[2, 3], 4]" => "[1, 2, 3, 4]"
         if p.options.features.minify_syntax && has_spread_to_inline && !used_as.is_assigned() {
-            if let Some(items) = simplify::inline_spreads_of_array_literals(&e_.items) {
+            if let Some(items) = simplify::inline_spreads_of_array_literals(p.arena, &e_.items) {
                 e_.items = items;
             }
         }
@@ -2100,12 +2103,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         // Implement constant folding for 'string'.charCodeAt(n)
-        if e_.args.len_u32() == 1 {
+        if let [arg] = *e_.args {
             if let Some(dot) = e_.target.data.e_dot() {
                 if let Some(target_str) = dot.target.data.e_string() {
                     if !target_str.is_utf16() && dot.name == b"charCodeAt" {
                         let str_ = target_str.data;
-                        let arg1 = e_.args.at(0).unwrap_inlined();
+                        let arg1 = arg.unwrap_inlined();
                         if let Data::ENumber(n) = &arg1.data {
                             let float = n.value();
                             if float % 1.0 == 0.0 && float < (str_.len() as f64) && float >= 0.0 {
@@ -2134,7 +2137,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // "new foo(1, ...[2, 3], 4)" => "new foo(1, 2, 3, 4)"
         if p.should_mangle()
-            && let Some(args) = simplify::inline_spreads_of_array_literals(&e_.args)
+            && let Some(args) = simplify::inline_spreads_of_array_literals(p.arena, &e_.args)
         {
             e_.args = args;
         }

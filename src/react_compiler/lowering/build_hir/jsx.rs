@@ -75,7 +75,10 @@ fn lower_jsx_element_name(builder: &mut HirBuilder, tag: &Expr) -> Result<JsxTag
                     builder,
                     InstructionValue::Primitive {
                         value: PrimitiveValue::String(
-                            crate::diagnostics::JsString::from_wtf8_bytes(bytes),
+                            crate::diagnostics::JsString::from_wtf8_bytes(
+                                builder.host().arena(),
+                                bytes,
+                            ),
                         ),
                         loc,
                     },

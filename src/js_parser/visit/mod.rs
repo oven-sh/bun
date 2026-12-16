@@ -662,7 +662,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                         let mut end: u32 = 0;
                         for property in bound_object.properties() {
-                            if let Some(name) = property.key.as_string_literal(self.arena) {
+                            if let Some(name) = property.key.as_string(self.arena) {
                                 if let Some(query) = object.as_property(name) {
                                     match query.expr.data {
                                         ExprData::EObject(_) | ExprData::EArray(_) => {

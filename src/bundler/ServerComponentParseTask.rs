@@ -4,7 +4,7 @@
 
 use std::fmt::Write as _;
 
-use bun_alloc::{AllocError as OOM, Arena}; // bumpalo::Bump re-export
+use bun_alloc::{AllocError as OOM, AstArena};
 use bun_collections::VecExt;
 
 use bun_ast::{Loc, Log, Source};
@@ -79,7 +79,7 @@ fn task_callback_wrap(thread_pool_task: *mut ThreadPoolTask) {
     let worker = Worker::get(ctx.get());
     let mut log = Log::new();
 
-    let arena: &Arena = worker.arena();
+    let arena = worker.arena();
 
     let value = match task_callback(&mut task, &mut log, arena) {
         Ok(success) => ResultValue::Success(success),
@@ -105,7 +105,7 @@ fn task_callback_wrap(thread_pool_task: *mut ThreadPoolTask) {
 fn task_callback(
     task: &mut ServerComponentParseTask<'static>,
     log: &mut Log,
-    bump: &'static Arena,
+    bump: &'static AstArena<'static>,
 ) -> Result<Success<'static>, OOM> {
     // `ctx` is a `ParentRef` BACKREF to the owning BundleV2; safe `Deref`.
     let ctx: &BundleV2 = task
@@ -277,7 +277,10 @@ fn generate_client_reference_proxy(
                 ref_: error_ref,
                 ..Default::default()
             }),
-            args: bun_ast::ExprNodeList::from_slice(&[b.new_expr(E::String::init(err_msg_string))]),
+            args: bun_ast::ExprNodeList::from_slice_in(
+                &[b.new_expr(E::String::init(err_msg_string))],
+                b.bump,
+            ),
             close_parens_loc: Loc::EMPTY,
             ..Default::default()
         });
@@ -291,17 +294,20 @@ fn generate_client_reference_proxy(
         let arrow_body_stmts: &mut [Stmt] = b.bump.alloc_slice_copy(&[throw_stmt]);
         let value = b.new_expr(E::Call {
             target: register_client_reference,
-            args: ExprNodeList::from_slice(&[
-                b.new_expr(E::Arrow {
-                    body: G::FnBody {
-                        stmts: bun_ast::StoreSlice::new_mut(arrow_body_stmts),
-                        loc: Loc::EMPTY,
-                    },
-                    ..Default::default()
-                }),
-                module_path,
-                b.new_expr(E::String::init(key)),
-            ]),
+            args: ExprNodeList::from_slice_in(
+                &[
+                    b.new_expr(E::Arrow {
+                        body: G::FnBody {
+                            stmts: bun_ast::StoreSlice::new_mut(arrow_body_stmts),
+                            loc: Loc::EMPTY,
+                        },
+                        ..Default::default()
+                    }),
+                    module_path,
+                    b.new_expr(E::String::init(key)),
+                ],
+                b.bump,
+            ),
             ..Default::default()
         });
 

@@ -17,7 +17,6 @@ use bun_js_printer as js_printer;
 use bun_paths::is_absolute;
 
 use crate::bun_json as json;
-use crate::initialize_store;
 use std::borrow::Cow;
 
 pub struct MapEntry {
@@ -65,9 +64,8 @@ impl MapEntry {
             contents: Cow::Owned(self.print(root)?),
             ..Default::default()
         };
-        let heap = bun_alloc::Arena::borrowing_default();
-        let parsed = parse_package_json(&printed, log, &heap, false)?;
-        let root = json::clone_out_of_store(&parsed.root, &printed, log, &heap)?;
+        let backing_arena = bun_alloc::Arena::borrowing_default();
+        let root = parse_package_json(&printed, log, backing_arena.alloc_ast_arena(), false)?.root;
         // Moving the `Vec` keeps its buffer, which `root` points into.
         let old = core::mem::replace(&mut self.source.contents, printed.contents);
         self.stale_contents.push(old);
@@ -81,10 +79,10 @@ pub type Map = StringHashMap<MapEntry>;
 fn parse_package_json(
     source: &Source,
     log: &Log,
-    bump: &bun_alloc::Arena,
+    bump: &bun_alloc::AstArena,
     guess_indentation: bool,
 ) -> Result<json::JsonResult, crate::Error> {
-    Ok(json::parse_package_json_utf8_with_opts(
+    let parsed = json::parse_package_json_utf8_with_opts(
         json::JSONOptions {
             json_warn_duplicate_keys: false,
             guess_indentation,
@@ -93,22 +91,14 @@ fn parse_package_json(
         source,
         log,
         bump,
-    )?)
+    )?;
+    json::check_nesting_depth(&parsed.root, source, log)?;
+    Ok(parsed)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct GetJSONOptions {
-    pub init_reset_store: bool,
     pub guess_indentation: bool,
-}
-
-impl Default for GetJSONOptions {
-    fn default() -> Self {
-        Self {
-            init_reset_store: true,
-            guess_indentation: false,
-        }
-    }
 }
 
 pub enum GetResult<'a> {
@@ -203,27 +193,17 @@ impl WorkspacePackageJSONCache {
             },
         };
 
-        if opts.init_reset_store {
-            initialize_store();
-        }
-
-        let heap = bun_alloc::Arena::borrowing_default();
-        let parsed = match parse_package_json(&source, log, &heap, opts.guess_indentation) {
+        let backing_arena = bun_alloc::Arena::borrowing_default();
+        let bump = backing_arena.alloc_ast_arena();
+        let parsed = match parse_package_json(&source, log, bump, opts.guess_indentation) {
             Ok(p) => p,
             Err(err) => {
                 return GetResult::ParseErr(err);
             }
         };
 
-        let root = match json::clone_out_of_store(&parsed.root, &source, log, &heap) {
-            Ok(root) => root,
-            Err(err) => {
-                return GetResult::ParseErr(err.into());
-            }
-        };
-
         let value = MapEntry {
-            root,
+            root: parsed.root,
             // SAFETY: `source.path` borrows `key`, which the entry keeps beside it.
             // The heap address is stable across the move into the map.
             source: unsafe { source.into_static() },

@@ -49,7 +49,6 @@ bun_core::declare_linked! {
         log: Option<&bun_ast::Log>,
     ) -> Option<Dependency::Version>;
 }
-use crate::cache::Set as CacheSet;
 use crate::compiled_program::{LoadKind, PackageLookup};
 use ::bun_resolve_builtins::node_builtins::NODE_BUILTIN_PATTERNS;
 use ::bun_resolve_builtins::{Alias as HardcodedAlias, Cfg as HardcodedAliasCfg};
@@ -382,7 +381,6 @@ pub struct Resolver<'a> {
 
     pub watcher: Option<Arc<bun_watcher::Watcher>>,
 
-    pub caches: CacheSet,
     pub generation: Generation,
 
     /// Auto-install backend. `bun_install::PackageManager` implements
@@ -497,8 +495,7 @@ impl<'a> Resolver<'a> {
     /// Per-worker constructor — replaces the bundler's prior bitwise
     /// copy-from-`from` for the resolver
     /// portion. Every `Copy` / raw-pointer field is copied from `from`; the
-    /// `watcher` is cloned, and the per-worker `caches` (which drop the
-    /// `Json` cache's `MimallocArena`) and `debug_logs`/`timer` are freshly
+    /// `watcher` is cloned, and `debug_logs`/`timer` are freshly
     /// constructed so nothing the parent owns is aliased into the worker.
     ///
     /// `opts` and `log` are supplied by the caller (the worker projects a
@@ -524,7 +521,6 @@ impl<'a> Resolver<'a> {
             debug_logs: None,
             elapsed: 0,
             watcher: from.watcher.clone(),
-            caches: CacheSet::init(),
             generation: from.generation,
             package_manager: from.package_manager,
             package_manager_log: None,
@@ -713,7 +709,6 @@ impl<'a> Resolver<'a> {
             // allocator dropped
             dir_cache: DirInfo::hash_map_instance(),
             mutex: &RESOLVER_MUTEX,
-            caches: CacheSet::init(),
             opts,
             timer: Timer::start(),
             log,
@@ -3624,7 +3619,7 @@ impl<'a> Resolver<'a> {
         let source = bun_ast::Source::init_path_string_owned(key_path, contents);
         let file_dir = source.path.source_dir();
 
-        let mut result = TSConfigJSON::parse(self.log, &source, &mut self.caches.json)?;
+        let mut result = TSConfigJSON::parse(self.log, &source)?;
 
         // `baseUrl` can be longer than a path buffer. Joins against it are checked, so a long one never matches.
         let in_file_dir = |path: &[u8]| -> Box<[u8]> {

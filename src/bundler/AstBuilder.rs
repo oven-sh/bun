@@ -5,7 +5,7 @@
 //! For in-depth details on the fields, most of these are documented
 //! inside of `js_parser`
 
-use bun_alloc::Arena as Bump;
+use bun_alloc::AstArena;
 
 use bun_alloc::AllocError as OOM;
 use bun_ast::{ImportKind, ImportRecord};
@@ -32,7 +32,7 @@ use crate::options;
 use bun_paths::fs::{Path as FsPath, PathName};
 
 pub(crate) struct AstBuilder<'a, 'bump> {
-    pub(crate) bump: &'bump Bump,
+    pub(crate) bump: &'bump AstArena<'bump>,
     pub(crate) source: &'a Source<'a>,
     pub(crate) source_index: u32,
     pub(crate) stmts: Vec<Stmt>,
@@ -56,7 +56,7 @@ pub(crate) struct AstBuilder<'a, 'bump> {
 // `bun_js_parser`, these stubs are the surface it would formalize.
 impl<'a, 'bump> AstBuilder<'a, 'bump> {
     pub(crate) fn init(
-        bump: &'bump Bump,
+        bump: &'bump AstArena<'bump>,
         source: &'a Source<'a>,
         hot_reloading: bool,
     ) -> Result<Self, OOM> {
@@ -193,11 +193,11 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
     }
 
     pub(crate) fn new_stmt<T: StatementData>(&self, data: T) -> Stmt {
-        Stmt::alloc::<T>(data, Loc::EMPTY)
+        Stmt::allocate::<T>(self.bump, data, Loc::EMPTY)
     }
 
     pub(crate) fn new_expr<T: IntoExprData>(&self, data: T) -> Expr {
-        Expr::init::<T>(data, Loc::EMPTY)
+        Expr::allocate::<T>(self.bump, data, Loc::EMPTY)
     }
 
     pub(crate) fn new_external_symbol(&mut self, name: &'bump [u8]) -> Result<Ref, OOM> {
@@ -334,7 +334,8 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                                 // ImportScanner.recordExportedBinding → recordExport
                                 self.record_export(binding.loc, original_name, ref_);
                                 export_props.push(G::Property {
-                                    key: Some(Expr::init(
+                                    key: Some(Expr::allocate(
+                                        self.bump,
                                         E::String::init(original_name),
                                         binding.loc,
                                     )),
@@ -353,7 +354,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                         // (`registerClientReference(...)`), which is not
                         // `can_be_moved()` — generate a temp const binding and
                         // reference it from `export_props`.
-                        let value = st.value.to_expr();
+                        let value = st.value.to_expr(self.bump);
                         let temp_id = self.generate_temp_ref(Some(b"default_export"));
                         parts[1].declared_symbols.append(DeclaredSymbol {
                             ref_: temp_id,
@@ -362,11 +363,16 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                         parts[1].symbol_uses.put(temp_id, symbol::Use::unscoped(1));
                         VecExt::append(&mut self.current_scope.generated, temp_id);
                         export_props.push(G::Property {
-                            key: Some(Expr::init(E::String::init(b"default"), stmt.loc)),
+                            key: Some(Expr::allocate(
+                                self.bump,
+                                E::String::init(b"default"),
+                                stmt.loc,
+                            )),
                             value: Some(Expr::init_identifier(temp_id, stmt.loc)),
                             ..Default::default()
                         });
-                        hmr_stmts.push(Stmt::alloc(
+                        hmr_stmts.push(Stmt::allocate(
+                            self.bump,
                             S::Local {
                                 kind: S::Kind::KConst,
                                 decls: G::DeclList::from_slice(&[G::Decl {
@@ -389,10 +395,13 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             // ConvertESMExportsForHmr.finalize:
             if !export_props.is_empty() {
                 // `hmr.exports = { ... };`
-                hmr_stmts.push(Stmt::alloc(
+                hmr_stmts.push(Stmt::allocate(
+                    self.bump,
                     S::SExpr {
                         value: Expr::assign(
-                            Expr::init(
+                            self.bump,
+                            Expr::allocate(
+                                self.bump,
                                 E::Dot {
                                     target: Expr::init_identifier(self.hmr_api_ref, Loc::EMPTY),
                                     name: b"exports".into(),
@@ -401,9 +410,13 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                                 },
                                 Loc::EMPTY,
                             ),
-                            Expr::init(
+                            Expr::allocate(
+                                self.bump,
                                 E::Object {
-                                    properties: bun_alloc::AstAlloc::vec_from_iter(export_props),
+                                    properties: G::PropertyList::from_slice_in(
+                                        &export_props,
+                                        self.bump,
+                                    ),
                                     ..Default::default()
                                 },
                                 Loc::EMPTY,

@@ -3,7 +3,7 @@ use crate::lexer::{T, range_of_identifier};
 use crate::p::P;
 use crate::parser::TypeArgumentsIn;
 use bstr::BStr;
-use bun_alloc::{ArenaVecExt as _, AstAlloc};
+use bun_alloc::ArenaVecExt as _;
 use bun_ast::expr::Data as ExprData;
 use bun_ast::op::Level;
 use bun_ast::{E, Expr, G, Loc, Range, flags};
@@ -247,7 +247,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         let mut previous_string_with_backslash_loc = Loc::default();
-        let mut properties = AstAlloc::vec();
+        let mut properties = G::PropertyList::new();
         let mut flags = flags::JSXElementBitset::empty();
         if p.fn_or_arrow_data_parse.allow_super_call {
             flags.insert(flags::JSXElement::IsInDerivedClassCtor);
@@ -374,7 +374,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if props.len() > 1 && p.warns_about_weird_code() {
                 p.warn_about_duplicate_jsx_attributes(&props);
             }
-            properties = AstAlloc::vec_from_iter(props);
+            properties = G::PropertyList::from_slice_in(&props, p.arena);
         }
 
         // People sometimes try to use the output of "JSON.stringify()" as a JSX
@@ -507,7 +507,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     return Ok(p.new_expr(
                         E::JSXElement {
                             tag: tag.expr,
-                            children: AstAlloc::vec_from_iter(children),
+                            children: bun_ast::ExprNodeList::from_slice_in(&children, p.arena),
                             properties,
                             flags,
                             close_tag_loc: end_tag.range.loc,

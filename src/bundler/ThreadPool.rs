@@ -1,6 +1,6 @@
 //! The bundler-side worker pool that
 //! wraps `bun_threading::thread_pool::ThreadPool` and owns the per-thread
-//! [`Worker`] state (mimalloc arena, per-thread `Transpiler` clone, AST store).
+//! [`Worker`] state (mimalloc arena, per-thread `Transpiler` clone).
 //!
 //! `Worker::new` builds the per-worker
 //! `Transpiler` via `Transpiler::for_worker` (per-field deep clone — no
@@ -10,7 +10,9 @@ use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use bun_alloc::Arena as ThreadLocalArena;
+use bun_alloc::ast_alloc::AstAllocState;
+use bun_alloc::{Arena as ThreadLocalArena, AstArena};
+use bun_ast::ScopedAstAlloc;
 use bun_collections::ArrayHashMap;
 use bun_core::{self, output as Output};
 use bun_ptr::{AliasableBox, BackRef};
@@ -261,13 +263,17 @@ pub struct Worker {
     /// `worker.ctx.field` via safe `Deref` instead of open-coding a raw deref.
     pub(crate) ctx: bun_ptr::BackRef<BundleV2<'static>>,
 
-    /// `'static` stands for the borrow of `heap`.
+    /// `'static` stands for the borrow of `_backing_arena`.
     pub(crate) transpiler: Transpiler<'static>,
     other_transpiler: Option<Box<Transpiler<'static>>>,
 
     pub(crate) temporary_arena: bun_alloc::Arena,
     pub(crate) stmt_list: StmtList,
-    ast_memory_store: bun_ast::ASTMemoryAllocator<'static>,
+    /// During a task.
+    ast_scope: Option<ScopedAstAlloc<'static>>,
+    /// Between tasks.
+    ast_alloc_state: Option<Box<AstAllocState>>,
+    arena: &'static AstArena<'static>,
 
     /// `ThreadPoolLib.Thread.current` — `None` when called off a pool thread.
     /// `ParentRef` (not raw `*mut`) because the pool-owned `Thread` strictly
@@ -277,20 +283,18 @@ pub struct Worker {
     drop_task: ThreadPoolLib::Task,
 
     /// Last: the fields above borrow it.
-    heap: AliasableBox<ThreadLocalArena>,
+    _backing_arena: AliasableBox<ThreadLocalArena>,
 }
 
 impl Worker {
     /// What is allocated here lives until the very end of bundling.
     #[inline]
-    pub(crate) fn arena(&self) -> &'static ThreadLocalArena {
-        // SAFETY: callers are task callbacks, which complete before `ThreadPool::drop` releases
-        // the worker. What they return goes to the bundle, which owns that pool.
-        unsafe { &*self.heap.as_ptr() }
+    pub(crate) fn arena(&self) -> &'static AstArena<'static> {
+        self.arena
     }
 }
 
-/// This thread's [`Worker`], whose AST store is the active one until the drop.
+/// This thread's [`Worker`], whose `AstAlloc` state is the active one until the drop.
 pub(crate) struct WorkerGuard(NonNull<Worker>);
 
 impl Deref for WorkerGuard {
@@ -313,13 +317,17 @@ impl DerefMut for WorkerGuard {
 
 impl Drop for WorkerGuard {
     fn drop(&mut self) {
-        self.ast_memory_store.pop();
+        self.ast_alloc_state = self.ast_scope.take().and_then(ScopedAstAlloc::into_state);
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
         bun_core::scoped_log!(ThreadPool, "Worker.drop()");
+        // Leaves the state to the next scope on this thread.
+        if let Some(state) = self.ast_alloc_state.take() {
+            drop(ScopedAstAlloc::with_state(Some(state), self.arena));
+        }
         WORKER_LIVE_COUNT.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -334,7 +342,10 @@ impl Worker {
     // Tying the guard to `ctx`'s lifetime would forbid the `worker` ↔ `ctx` re-borrows in `ParseTask::run_*`.
     pub(crate) fn get(ctx: &BundleV2<'_>) -> WorkerGuard {
         let mut worker = WorkerGuard(ctx.graph.pool().get_worker(ctx));
-        worker.ast_memory_store.push();
+        debug_assert!(worker.ast_scope.is_none());
+        // Shares the heap with the parser: mimalloc caches only the last heap a thread touched.
+        let (state, arena) = (worker.ast_alloc_state.take(), worker.arena());
+        worker.ast_scope = Some(ScopedAstAlloc::with_state(state, arena));
         worker
     }
 
@@ -342,27 +353,31 @@ impl Worker {
         WORKER_LIVE_COUNT.fetch_add(1, Ordering::SeqCst);
         Output::Source::configure_thread();
         let heap = AliasableBox::new(ThreadLocalArena::new());
-        // SAFETY: `heap` is the last field to drop, so it outlives the fields that borrow the
+        // SAFETY: `_backing_arena` is the last field to drop, so it outlives the fields that borrow the
         // arena and the log allocated in it. A `Worker` is used by one thread at a time.
-        let arena: &'static ThreadLocalArena = unsafe { &*heap.as_ptr() };
-        let log = arena.alloc(bun_ast::Log::init());
+        // What task callbacks allocate in the arena goes to the bundle, which owns the pool that owns the worker.
+        let backing_arena: &'static ThreadLocalArena = unsafe { &*heap.as_ptr() };
+        // One block: a worker that never parses uses one size class.
+        let (log, arena) =
+            backing_arena.alloc((bun_ast::Log::init(), AstArena::new_in(backing_arena)));
         // `'static` stands for the bundle's lifetime, here and in the transpilers made from `ctx`.
         let ctx = bun_ptr::BackRef::from(NonNull::from(ctx).cast::<BundleV2<'static>>());
 
         let worker = AliasableBox::new(Worker {
             ctx,
-            transpiler: Transpiler::for_worker(ctx.transpiler(), arena, log),
+            transpiler: Transpiler::for_worker(ctx.transpiler(), backing_arena, log),
             other_transpiler: None,
             temporary_arena: bun_alloc::Arena::new(),
             stmt_list: StmtList::init(),
-            // Shares `heap` with the parser: mimalloc caches only the last heap a thread touched.
-            ast_memory_store: bun_ast::ASTMemoryAllocator::borrowing(arena),
+            ast_scope: None,
+            ast_alloc_state: None,
+            arena,
             thread: NonNull::new(ThreadPoolLib::Thread::current()).map(bun_ptr::ParentRef::from),
             drop_task: ThreadPoolLib::Task {
                 node: ThreadPoolLib::Node::default(),
                 callback: Worker::drop_callback,
             },
-            heap,
+            _backing_arena: heap,
         });
 
         bun_core::scoped_log!(ThreadPool, "Worker.new()");

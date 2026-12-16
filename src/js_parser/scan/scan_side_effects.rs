@@ -1,6 +1,6 @@
 #![warn(unused_must_use)]
 use crate::p::P;
-use bun_alloc::Arena as Bump;
+use bun_alloc::{Arena, AstArena};
 use bun_ast::known_value::{self, Known};
 use bun_ast::simplify::{self, HelperContext};
 use bun_ast::symbol;
@@ -11,7 +11,7 @@ pub struct SideEffects;
 
 impl<'a, const TS: bool> HelperContext<'a> for P<'a, '_, TS> {
     #[inline]
-    fn arena(&self) -> &'a Bump {
+    fn arena(&self) -> &'a AstArena<'a> {
         self.arena
     }
 
@@ -122,7 +122,7 @@ impl SideEffects {
 
     pub(crate) fn should_keep_stmts_in_dead_control_flow(
         stmts: bun_ast::StmtNodeList,
-        bump: &Bump,
+        bump: &Arena,
     ) -> bool {
         for child in stmts.slice() {
             if Self::should_keep_stmt_in_dead_control_flow(*child, bump) {
@@ -145,7 +145,7 @@ impl SideEffects {
     /// assign to a global variable instead.
     ///
     /// Caller is expected to first check `p.options.dead_code_elimination` so we only check it once.
-    pub(crate) fn should_keep_stmt_in_dead_control_flow(stmt: Stmt, bump: &Bump) -> bool {
+    pub(crate) fn should_keep_stmt_in_dead_control_flow(stmt: Stmt, bump: &Arena) -> bool {
         match stmt.data {
             // Omit these statements entirely
             StmtData::SEmpty(_)

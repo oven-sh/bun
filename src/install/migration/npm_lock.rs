@@ -1152,7 +1152,8 @@ pub(super) fn apply_root_overrides(
         b"package.json",
     ]);
     let source = bun_ast::Source::init_path_string(package_json_path, contents.as_slice());
-    let arena = bun_alloc::Arena::new();
+    let backing_arena = bun_alloc::Arena::new();
+    let arena = &bun_alloc::AstArena::new_in(&backing_arena);
     let Ok(parsed) = bun_json::parse_package_json_utf8_with_opts(
         bun_json::JSONOptions {
             json_warn_duplicate_keys: false,
@@ -1161,7 +1162,7 @@ pub(super) fn apply_root_overrides(
         },
         &source,
         log,
-        &arena,
+        arena,
     ) else {
         return Err(Error::InvalidPackageJSON);
     };

@@ -265,7 +265,8 @@ pub(crate) fn add_imports_to_program(
             items.push(make_import_specifier(spec));
         }
 
-        new_stmts.push(Stmt::alloc(
+        new_stmts.push(Stmt::allocate(
+            host.arena(),
             S::Import {
                 namespace_ref,
                 default_name: None,

@@ -739,10 +739,7 @@ fn root_patched_dependencies<'a>(
     } else {
         bun_paths::Path::from(root_package_json_path)
     };
-    let opts = GetJsonOptions {
-        init_reset_store: false,
-        ..Default::default()
-    };
+    let opts = GetJsonOptions::default();
     let GetJsonResult::Entry(entry) = cache.get_with_path(log, &path, opts) else {
         return None;
     };

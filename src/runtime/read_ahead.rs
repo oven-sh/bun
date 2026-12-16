@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bun_alloc::Arena;
-use bun_ast::{ASTMemoryAllocator, ImportKind, Loader};
+use bun_ast::{ImportKind, Loader, ScopedAstAlloc};
 use bun_bundler::options::{ImportPathFormat, ModuleType};
 use bun_bundler::transpiler::{AlreadyBundled, ParseOptions, Transpiler};
 use bun_collections::HashMap;
@@ -463,7 +463,6 @@ impl ReadAhead {
 
     fn work(&'static self) {
         bun_core::Output::Source::configure_named_thread(bun_core::zstr!("Bun Read Ahead"));
-        bun_ast::initialize_store();
         let mut state = self.state.lock();
         loop {
             let next = (state.jobs.pop().map(|job| (job, By::Foresight)))
@@ -536,8 +535,6 @@ impl ReadAhead {
             )
         };
         if shared().get().is_none() {
-            // The resolver parses into these.
-            bun_ast::initialize_store_or_reset();
             let import_kind = match kind {
                 b'i' => ImportKind::Stmt,
                 _ => ImportKind::Require,
@@ -607,9 +604,10 @@ fn transpile(
     loader: Loader,
     module_type: ModuleType,
 ) -> Option<Module> {
-    let arena = Arena::new();
-    let mut ast_memory = ASTMemoryAllocator::borrowing(&arena);
-    let _ast_scope = ast_memory.enter();
+    let backing_arena = Arena::new();
+    let mut buffer = core::mem::MaybeUninit::uninit();
+    let arena = &bun_alloc::AstArena::with_buffer_in(&mut buffer, &backing_arena);
+    let _ast_scope = ScopedAstAlloc::with_spill(arena);
     let mut cache = RuntimeTranspilerCache::default();
     let transpiler = &mut *tools.transpiler;
     let log = transpiler.log();
@@ -618,7 +616,7 @@ fn transpile(
     let mut data_url_body = Vec::new();
     let options = &transpiler.options;
     let parse_options = ParseOptions {
-        arena: &arena,
+        arena,
         log,
         path: *path,
         loader,
@@ -680,7 +678,7 @@ fn transpile(
             tools.printer.ctx.reset();
             let format = bun_js_printer::Format::EsmAscii;
             transpiler
-                .print_with_source_map(&arena, parsed, &mut tools.printer, format, &chunk, None)
+                .print_with_source_map(arena, parsed, &mut tools.printer, format, &chunk, None)
                 .ok()?;
             drop(data_url_body);
             let code = tools.printer.ctx.get_written();

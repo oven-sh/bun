@@ -8,10 +8,9 @@
 
 #![allow(clippy::collapsible_if)]
 
-use bun_collections::VecExt;
 use core::sync::atomic::Ordering;
 
-use bun_alloc::Arena as Bump;
+use bun_alloc::{Arena, AstArena};
 use bun_ast::{E, Expr, ExprTag, expr::Data as ExprData};
 use bun_parsers::json as json_parser;
 use bun_parsers::toml::TOML;
@@ -37,15 +36,15 @@ pub(crate) struct Bunfig;
 
 /// Owned clone of an `EString` payload (transcoding UTF-16 → UTF-8 if needed).
 #[inline]
-fn estring_to_owned(s: &E::EString, bump: &Bump) -> Box<[u8]> {
+fn estring_to_owned(s: &E::EString, bump: &Arena) -> Box<[u8]> {
     Box::<[u8]>::from(s.string(bump))
 }
 
-fn estring_to_path(s: &E::EString, bump: &Bump) -> Box<[u8]> {
+fn estring_to_path(s: &E::EString, bump: &Arena) -> Box<[u8]> {
     from_portable(s.string(bump)).into()
 }
 
-fn estring_to_specifier(s: &E::EString, bump: &Bump) -> Box<[u8]> {
+fn estring_to_specifier(s: &E::EString, bump: &Arena) -> Box<[u8]> {
     let text = s.string(bump);
     let query = bun_core::strings::index_of_char_usize(text, b'?').unwrap_or(text.len());
     let (path, query) = text.split_at(query);
@@ -62,7 +61,7 @@ fn parse_macros_json(
     macros: &Expr,
     log: &bun_ast::Log,
     json_source: &bun_ast::Source,
-    bump: &Bump,
+    bump: &Arena,
 ) -> MacroMap {
     let mut macro_map = MacroMap::default();
     let ExprData::EObject(obj) = &macros.data else {
@@ -161,7 +160,7 @@ struct SectionParser<'a> {
     log: &'a bun_ast::Log,
     /// Arena backing `EString::string()` UTF-16→UTF-8 transcodes; lifetime
     /// matches the `Expr` tree (same bump used for the TOML/JSON parse).
-    bump: &'a Bump,
+    bump: &'a Arena,
     /// True for `./bunfig.toml`, which comes with the project. False for the user's own file and
     /// for `--config`.
     is_project_file: bool,
@@ -1273,8 +1272,8 @@ impl Bunfig {
         // `mi_heap_destroy` on drop), which perf attributed ~1.6% of
         // `bun -e ''` startup to. Borrow the process default heap instead so
         // TOML/JSON parse allocations route through plain `mi_malloc`.
-        // Parsed config lives for the process lifetime either way.
-        let bump = Bump::borrowing_default();
+        let backing_arena = Arena::borrowing_default();
+        let bump = AstArena::new_in(&backing_arena);
 
         let ext = source.path.name().ext;
         let is_toml = ext.len() > 1 && &ext[1..] == b"toml";
@@ -1335,10 +1334,8 @@ impl Bunfig {
 
     /// Checks whether the file sets `[install.security] scanner` without applying any settings.
     pub(crate) fn has_security_scanner(source: &bun_ast::Source) -> crate::Result<bool> {
-        // The AST store is not reset afterwards, because the caller may be in the middle of
-        // parsing a module whose nodes live in the same store.
-        bun_ast::initialize_store();
-        let bump = Bump::borrowing_default();
+        let backing_arena = Arena::borrowing_default();
+        let bump = AstArena::new_in(&backing_arena);
         let file = TOML::parse(source, &bun_ast::Log::init(), &bump, true)?;
         let security = file.get(b"install").and_then(|it| it.get(b"security"));
         Ok(security.is_some_and(|it| it.get(b"scanner").is_some()))
@@ -1348,10 +1345,8 @@ impl Bunfig {
     pub(crate) fn parse_install_section(
         source: &bun_ast::Source,
     ) -> crate::Result<Option<Box<api::BunInstall>>> {
-        // The AST store is not reset afterwards, because the caller may be in the middle of
-        // parsing a module whose nodes live in the same store.
-        bun_ast::initialize_store();
-        let (log, bump) = (&bun_ast::Log::init(), &Bump::borrowing_default());
+        let backing_arena = Arena::borrowing_default();
+        let (log, bump) = (&bun_ast::Log::init(), &AstArena::new_in(&backing_arena));
         let file = TOML::parse(source, log, bump, true)?;
         bun_analytics::features::bunfig.fetch_add(1, Ordering::Relaxed);
         let Some(section) = file.get_object(b"install") else {

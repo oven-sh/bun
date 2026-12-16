@@ -27,7 +27,9 @@ pub(crate) fn lower_expression(
     }
     let loc = convert_loc(expr.loc);
     match &expr.data {
-        Data::EObjectJSON(_) | Data::EArrayJSON(_) => Ok(unsupported_node("JSONValue", loc)),
+        Data::EObjectJSON(_) | Data::EArrayJSON(_) | Data::EStringJSON(_) => {
+            Ok(unsupported_node("JSONValue", loc))
+        }
         Data::EIdentifier(ident) => lower_identifier_reference(builder, ident.ref_, loc),
         Data::EImportIdentifier(ident) => lower_identifier_reference(builder, ident.ref_, loc),
         Data::ENull(_) => Ok(InstructionValue::Primitive {
@@ -43,7 +45,7 @@ pub(crate) fn lower_expression(
             loc,
         }),
         Data::EString(lit) => Ok(InstructionValue::Primitive {
-            value: PrimitiveValue::String(convert_js_string(*lit)),
+            value: PrimitiveValue::String(convert_js_string(builder.host().arena(), *lit)),
             loc,
         }),
         Data::EUndefined(_) => {
@@ -1539,12 +1541,12 @@ fn is_module_level_or_global(builder: &HirBuilder, ref_: Ref) -> bool {
 // Conversion helpers
 // =============================================================================
 
-fn convert_js_string(s: StoreRef<E::EString>) -> JsString {
+fn convert_js_string(arena: &bun_alloc::AstArena, s: StoreRef<E::EString>) -> JsString {
     if s.get().next.is_none() {
         return JsString::new(s);
     }
     // Flatten, so every HIR consumer can ignore ropes.
-    JsString::from_wtf8_bytes(arena_str_from_rope(s.get()).slice())
+    JsString::from_wtf8_bytes(arena, arena_str_from_rope(s.get()).slice())
 }
 
 fn unsupported_node(node_type: &'static str, loc: Option<SourceLocation>) -> InstructionValue {

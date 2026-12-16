@@ -4,7 +4,6 @@ use bstr::{ByteSlice, ByteVec};
 use bun_core::identifier::is_identifier_part;
 use bun_core::strings;
 use bun_sema::resolve::{CodeHost, ancestors, basename, contains_path, inside, parent_directory};
-use bun_sema::session::Session;
 use bun_sema_driver::host::from_native;
 use bun_threading::Guarded;
 use rustc_hash::FxHashMap;
@@ -236,8 +235,7 @@ impl<'h> InstalledPackages<'h> {
     fn read_name(&self, folder: &[u8]) -> Option<Name> {
         let path = inside(folder, b"package.json");
         let text = self.host.is_file(&path).then(|| self.host.read(&path))??;
-        let session = Session::new();
-        let manifest = (self.host).parse_runtime_package_json(session.arena(), &text)?;
+        let manifest = (self.host).parse_runtime_package_json(&text)?;
         let (_, name) = manifest.as_object()?.iter().find(|it| it.0 == b"name")?;
         let name = name.as_str()?;
         is_package_name(name).then(|| name.into())

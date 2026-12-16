@@ -1,8 +1,8 @@
 use crate::mal_prelude::*;
 use core::mem::MaybeUninit;
 
-use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVecExt as _;
+use bun_alloc::AstArena;
 use bun_ast::Loc;
 use bun_collections::{HashMap, VecExt};
 use bun_core::strings;
@@ -43,7 +43,7 @@ impl LinkerContext<'_, '_> {
         let worker = ThreadPool::Worker::get(c.bundle);
 
         // we must use this arena here
-        let arena: &Bump = worker.arena();
+        let arena: &AstArena = worker.arena();
 
         let (ast, meta) = (&c.graph.ast, &c.graph.meta);
         // SAFETY: `id < meta.len() == ast.len()`, and these rows are this call's alone. These five
@@ -374,7 +374,7 @@ impl LinkerContext<'_, '_> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_exports_for_file(
         &self,
-        arena: &Bump,
+        arena: &AstArena,
         id: u32,
         resolved_exports: &ResolvedExports,
         imports_to_bind: &[RefImportData],
@@ -385,23 +385,8 @@ impl LinkerContext<'_, '_> {
         ast_flags: &mut AstFlags,
         ast_parts: &mut bun_ast::PartList,
     ) {
-        // `Stmt.Disabler`/`Expr.Disabler` are debug-only guards
-        // around the global thread-local block store. `Disabler::scope()`
-        // calls `disable()` and re-`enable()`s on drop. In debug builds the
-        // disabler only fires when `Store::append` falls through to that
-        // global slab — i.e. when no `ASTMemoryAllocator` scope is installed.
-        // Bundler workers always install one (`Worker::get` pushes
-        // `ast_memory_store`), so appends in this step — including
-        // `Stmt::assign` below — route to the worker allocator and bypass the
-        // check entirely. The guard
-        // exists to catch accidental global-slab use if this code ever runs
-        // without that allocator installed.
-        let _stmt_guard = bun_ast::stmt::Disabler::scope();
-        let _expr_guard = bun_ast::expr::Disabler::scope();
-
         // 1 property per export
-        let mut properties =
-            bun_alloc::ArenaVec::<G::Property>::with_capacity_in(export_aliases.len(), arena);
+        let mut properties = G::PropertyList::with_capacity_in(export_aliases.len(), arena);
         // A lifted CommonJS module's namespace stands in for `module.exports`:
         // writes through it assign the lifted bindings, so every local export
         // also gets a setter.
@@ -502,7 +487,7 @@ impl LinkerContext<'_, '_> {
             };
             // TODO: test emoji work as expected (relevant for WASM exports)
             let key = Expr::allocate(arena, E::String::init(alias), loc);
-            properties.push(G::Property {
+            let property = G::Property {
                 flags: E::own_key_property_flags(&key),
                 key: Some(key),
                 value: Some(Expr::allocate(
@@ -515,7 +500,8 @@ impl LinkerContext<'_, '_> {
                     loc,
                 )),
                 ..Default::default()
-            });
+            };
+            properties.push(arena, property);
             if lifted_setter_param.is_valid()
                 && exp_data.source_index.get() == id
                 && self
@@ -529,6 +515,7 @@ impl LinkerContext<'_, '_> {
                         arena,
                         S::Return {
                             value: Some(Expr::assign(
+                                arena,
                                 Expr::init_identifier(exp_data.import_ref, loc),
                                 Expr::init_identifier(lifted_setter_param, loc),
                             )),
@@ -631,25 +618,32 @@ impl LinkerContext<'_, '_> {
             } else {
                 self.export_runtime_function()
             });
-            let mut args = bun_ast::ExprNodeList::init_capacity(2 + usize::from(is_lifted));
-            args.push(Expr::init_identifier(exports_ref, loc));
-            args.push(Expr::allocate(
+            let mut args =
+                bun_ast::ExprNodeList::with_capacity_in(2 + usize::from(is_lifted), arena);
+            args.push(arena, Expr::init_identifier(exports_ref, loc));
+            args.push(
                 arena,
-                E::Object {
-                    properties: G::PropertyList::from_bump_vec(properties),
-                    ..Default::default()
-                },
-                loc,
-            ));
-            if is_lifted {
-                args.push(Expr::allocate(
+                Expr::allocate(
                     arena,
                     E::Object {
-                        properties: G::PropertyList::from_bump_vec(setter_properties),
+                        properties,
                         ..Default::default()
                     },
                     loc,
-                ));
+                ),
+            );
+            if is_lifted {
+                args.push(
+                    arena,
+                    Expr::allocate(
+                        arena,
+                        E::Object {
+                            properties: G::PropertyList::from_slice_in(&setter_properties, arena),
+                            ..Default::default()
+                        },
+                        loc,
+                    ),
+                );
                 declared_symbols
                     .append(DeclaredSymbol {
                         ref_: lifted_setter_param,
@@ -697,6 +691,7 @@ impl LinkerContext<'_, '_> {
         if force_include_exports_for_entry_point {
             let to_common_js_ref = self.runtime_function(b"__toCommonJS");
             emit_export_stmt!(Stmt::assign(
+                arena,
                 Expr::allocate(
                     arena,
                     E::Dot {
@@ -711,10 +706,10 @@ impl LinkerContext<'_, '_> {
                     arena,
                     E::Call {
                         target: Expr::init_identifier(to_common_js_ref, Loc::EMPTY),
-                        args: bun_ast::ExprNodeList::from_slice(&[Expr::init_identifier(
-                            exports_ref,
-                            Loc::EMPTY,
-                        )]),
+                        args: bun_ast::ExprNodeList::from_slice_in(
+                            &[Expr::init_identifier(exports_ref, Loc::EMPTY)],
+                            arena,
+                        ),
                         ..Default::default()
                     },
                     Loc::EMPTY,

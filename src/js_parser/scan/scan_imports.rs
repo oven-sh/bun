@@ -140,7 +140,7 @@ impl<'a> ImportScanner<'a> {
         let mut scanner = ImportScanner::default();
         let mut stmts_end: usize = 0;
         // `arena` (p.arena) dropped — see §Allocators (AST crate).
-        // Arena allocs below go through `p.arena` (a &Bump) where they persist.
+        // Arena allocs below go through `p.arena` (a &AstArena) where they persist.
         let is_typescript_enabled: bool = TYPESCRIPT;
 
         for i in 0..stmts.len() {
@@ -711,12 +711,13 @@ impl<'a> ImportScanner<'a> {
                     // But only if it's anonymous
                     // This monomorphization is the parser `P` only (see fn-level TODO).
                     if !is_hot_module_reloading && will_transform_to_common_js {
-                        let expr = core::mem::take(&mut st.value).to_expr();
+                        let expr = core::mem::take(&mut st.value).to_expr(p.arena);
                         // Arena allocation that persists in the AST.
                         let export_default_args = p.arena.alloc_slice_fill_default::<Expr>(2);
                         export_default_args[0] = p.module_exports(expr.loc);
                         export_default_args[1] = expr;
-                        let args = js_ast::ExprNodeList::from_arena_slice(export_default_args);
+                        let args =
+                            js_ast::ExprNodeList::from_slice_in(export_default_args, p.arena);
                         let value = p.call_runtime(expr.loc, b"__exportDefault", args);
                         stmt = p.s(
                             S::SExpr {

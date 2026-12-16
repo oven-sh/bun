@@ -407,10 +407,10 @@ fn has_script(command: FormerScript, path: &[u8], contents: &[u8]) -> Result<boo
     if !(spellings.iter()).any(|it| bun_core::strings::contains(contents, it)) {
         return Ok(false);
     }
-    bun_ast::initialize_store();
     let source = bun_ast::Source::init_path_string(path, contents);
-    let (log, bump) = (bun_ast::Log::init(), bun_alloc::Arena::new());
-    match bun_parsers::json::parse_package_json_utf8(&source, &log, &bump) {
+    let (log, backing_arena) = (bun_ast::Log::init(), bun_alloc::Arena::new());
+    let bump = &bun_alloc::AstArena::new_in(&backing_arena);
+    match bun_parsers::json::parse_package_json_utf8(&source, &log, bump) {
         Ok(json) => Ok((json.as_property(b"scripts"))
             .and_then(|scripts| scripts.expr.as_property(name))
             .is_some_and(|script| matches!(script.expr.data, bun_ast::ExprData::EString(_)))),

@@ -147,7 +147,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // (`module_exports` builds via `new_expr`, `visit_expr` mutates parser state).
         let lhs = p.module_exports(stmt.loc);
         p.visit_expr(&mut data.value);
-        stmts.push(Stmt::assign(lhs, data.value));
+        stmts.push(Stmt::assign(p.arena, lhs, data.value));
         p.record_usage(p.module_ref);
     }
 
@@ -509,7 +509,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     VecExt::append(&mut p.current_scope.generated, temp_id);
 
                     let value_expr = *expr;
-                    stmts.push(Stmt::alloc(
+                    stmts.push(p.s(
                         S::Local {
                             kind: S::Kind::KConst,
                             decls: G::DeclList::from_slice(&[G::Decl {
@@ -682,7 +682,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                         break 'brk temp_id;
                                     };
 
-                                    stmts.push(Stmt::alloc(
+                                    stmts.push(p.s(
                                         S::Local {
                                             kind: S::Kind::KConst,
                                             decls: G::DeclList::from_slice(&[G::Decl {
@@ -877,6 +877,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             stmts.push(*stmt);
             let func_name = data.func.name.expect("infallible: name checked");
             stmts.push(Stmt::assign(
+                p.arena,
                 p.new_expr(
                     E::Dot {
                         target: Expr::init_identifier(enclosing_namespace_arg_ref, stmt.loc),
@@ -1033,6 +1034,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let class_name_ref = class_name.ref_;
             let original_name = p.symbols[class_name_ref.inner_index() as usize].original_name;
             stmts.push(Stmt::assign(
+                p.arena,
                 p.new_expr(
                     E::Dot {
                         target: Expr::init_identifier(
@@ -1113,7 +1115,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         Binding::to_expr(&d.binding, p.arena, p, Self::wrap_identifier_namespace);
                     stmts.push(p.s(
                         S::SExpr {
-                            value: Expr::assign(lhs, val),
+                            value: Expr::assign(p.arena, lhs, val),
                             ..Default::default()
                         },
                         stmt.loc,
@@ -1841,6 +1843,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             if let Some(val) = decl.value {
                                 let id_ref = b_id.r#ref;
                                 stmts.push(Stmt::assign(
+                                    p.arena,
                                     Expr::init_identifier(id_ref, decl.binding.loc),
                                     val,
                                 ));
@@ -2286,6 +2289,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let assign_target = if is_assign_target {
                 // "Enum.Name = value"
                 Expr::assign(
+                    p.arena,
                     p.new_expr(
                         E::Dot {
                             target: Expr::init_identifier(data.arg, value.loc),
@@ -2300,6 +2304,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             } else {
                 // "Enum['Name'] = value"
                 Expr::assign(
+                    p.arena,
                     p.new_expr(
                         E::Index {
                             target: Expr::init_identifier(data.arg, value.loc),
@@ -2321,6 +2326,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             } else {
                 // "Enum[assignTarget] = 'Name'"
                 value_exprs.push(Expr::assign(
+                    p.arena,
                     p.new_expr(
                         E::Index {
                             target: Expr::init_identifier(data.arg, value.loc),

@@ -1113,10 +1113,9 @@ impl JSBundleCompletionTask {
         generation: bun_core::Generation,
     ) {
         let heap = Arena::new();
-        let mut ast_memory_store = bun_ast::ASTMemoryAllocator::default();
+        let _ast_scope = bun_ast::ScopedAstAlloc::with_spill(&heap);
         // Declared here so that it drops after `ticket.post`.
         let mut transpiler = None;
-        let _ast_scope = ast_memory_store.enter();
 
         if seat.has_turn() {
             let event_loop = bun_event_loop::AnyEventLoop::default();

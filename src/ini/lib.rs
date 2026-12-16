@@ -117,11 +117,10 @@ mod draft {
 
     use core::fmt;
 
-    use bun_alloc::{AllocError, Arena, ArenaVec, ArenaVecExt as _};
+    use bun_alloc::{AllocError, Arena, ArenaVec, ArenaVecExt as _, AstArena};
     use bun_ast::E::Rope;
     use bun_ast::{E, Expr, ExprData, StoreRef};
     use bun_ast::{Loc, Log, Source};
-    use bun_collections::VecExt;
     use bun_core::{Output, ZStr};
     use bun_dotenv::Loader as DotEnvLoader;
     use bun_options_types::schema::api::{BunInstall, Ca, NpmRegistry, NpmUrlAuth};
@@ -148,7 +147,6 @@ mod draft {
     pub struct Parser<'a> {
         pub(crate) source: &'a Source<'a>,
         pub(crate) src: &'a [u8],
-        pub out: StoreRef<E::Object>,
         pub(crate) env: &'a DotEnvLoader,
     }
 
@@ -183,7 +181,6 @@ mod draft {
         pub fn init(source: &'a Source<'a>, env: &'a DotEnvLoader) -> Parser<'a> {
             Parser {
                 src: source.contents.as_ref(),
-                out: bun_ast::expr::Store::append(E::Object::default()),
                 source,
                 env,
             }
@@ -191,7 +188,7 @@ mod draft {
 
         // deinit -> Drop: `logger` is owned and drops automatically.
 
-        pub fn parse(&mut self, bump: &'a Arena) -> OOM<()> {
+        pub fn parse(&self, bump: &'a AstArena<'a>) -> OOM<StoreRef<E::Object>> {
             let src = self.src;
             let env = self.env;
             let source_path = self.source.path.text;
@@ -199,7 +196,7 @@ mod draft {
             // `StoreRef` is the arena-backed handle `ExprData` already stores;
             // it is `Copy`, so keeping the root and the current-section head as
             // separate values is a split borrow, not an alias.
-            let root = self.out;
+            let root = StoreRef::new_in(E::Object::default(), bump);
             let mut head = root;
 
             let ropealloc = bump;
@@ -262,7 +259,7 @@ mod draft {
                                 // hello = 420
                                 // ```
                                 //
-                                // In the above case, `this.out[section]` would be a string.
+                                // In the above case, `root[section]` would be a string.
                                 // So what should we do in that case?
                                 //
                                 // npm/ini's will chug along happily trying to assign keys to the string.
@@ -344,7 +341,7 @@ mod draft {
                             )
                             .into_value();
                         }
-                        break 'brk Expr::init(E::EString::init(b""), Loc::EMPTY);
+                        break 'brk Expr::allocate(bump, E::EString::init(b""), Loc::EMPTY);
                     }
                     Expr::init(E::Boolean { value: true }, Loc::EMPTY)
                 };
@@ -369,10 +366,14 @@ mod draft {
                         if !matches!(val.data, ExprData::EArray(_)) {
                             let mut arr = E::Array::default();
                             arr.push(bump, val);
-                            head.put(bump, key, Expr::init(arr, Loc::EMPTY));
+                            head.put(bump, key, Expr::allocate(bump, arr, Loc::EMPTY));
                         }
                     } else {
-                        head.put(bump, key, Expr::init(E::Array::default(), Loc::EMPTY));
+                        head.put(
+                            bump,
+                            key,
+                            Expr::allocate(bump, E::Array::default(), Loc::EMPTY),
+                        );
                     }
                 }
 
@@ -390,15 +391,15 @@ mod draft {
                     head.put(bump, key, value);
                 }
             }
-            Ok(())
+            Ok(root)
         }
 
         fn prepare_str(
             env: &DotEnvLoader,
             source_path: &[u8],
             usage: Usage,
-            bump: &'a Arena,
-            ropealloc: &'a Arena,
+            bump: &'a AstArena<'a>,
+            ropealloc: &'a AstArena<'a>,
             val_: &'a [u8],
             offset_: i32,
         ) -> PrepareResult<'a> {
@@ -436,7 +437,8 @@ mod draft {
                                 // Still need to expand env vars in the content
                                 if usage == Usage::Value {
                                     let expanded = Self::expand_env_vars(env, bump, val);
-                                    return PrepareResult::Value(Expr::init(
+                                    return PrepareResult::Value(Expr::allocate(
+                                        bump,
                                         E::EString::init(expanded),
                                         Loc { start: offset },
                                     ));
@@ -455,7 +457,8 @@ mod draft {
                             str_
                         };
                         if usage == Usage::Value {
-                            return PrepareResult::Value(Expr::init(
+                            return PrepareResult::Value(Expr::allocate(
+                                bump,
                                 E::EString::init(expanded),
                                 Loc { start: offset },
                             ));
@@ -684,18 +687,21 @@ mod draft {
                     }
                     Usage::Value => {
                         if !did_any_escape {
-                            return PrepareResult::Value(Expr::init(
+                            return PrepareResult::Value(Expr::allocate(
+                                bump,
                                 E::EString::init(val),
                                 Loc { start: offset },
                             ));
                         }
                         if unesc.len() <= STACK_BUF_SIZE {
-                            return PrepareResult::Value(Expr::init(
+                            return PrepareResult::Value(Expr::allocate(
+                                bump,
                                 E::EString::init(bump.alloc_slice_copy(&unesc)),
                                 Loc { start: offset },
                             ));
                         }
-                        return PrepareResult::Value(Expr::init(
+                        return PrepareResult::Value(Expr::allocate(
+                            bump,
                             E::EString::init(unesc.into_bump_slice()),
                             Loc { start: offset },
                         ));
@@ -716,7 +722,8 @@ mod draft {
             }
             // fallthrough from `break 'out` above
             if usage == Usage::Value {
-                return PrepareResult::Value(Expr::init(
+                return PrepareResult::Value(Expr::allocate(
+                    bump,
                     E::EString::init(val),
                     Loc { start: offset },
                 ));
@@ -873,21 +880,21 @@ mod draft {
             None
         }
 
-        fn single_str_rope(ropealloc: &'a Arena, str_: &[u8]) -> &'a mut Rope<'a> {
+        fn single_str_rope(ropealloc: &'a AstArena<'a>, str_: &[u8]) -> &'a mut Rope<'a> {
             ropealloc.alloc(Rope {
-                head: Expr::init(E::EString::init(str_), Loc::EMPTY),
+                head: Expr::allocate(ropealloc, E::EString::init(str_), Loc::EMPTY),
                 next: None,
             })
         }
 
         fn commit_rope_part(
-            bump: &'a Arena,
-            ropealloc: &'a Arena,
+            bump: &'a AstArena<'a>,
+            ropealloc: &'a AstArena<'a>,
             unesc: &mut ArenaVec<'a, u8>,
             existing_rope: &mut Option<&'a mut Rope<'a>>,
         ) {
             let slice = bump.alloc_slice_copy(&unesc[..]);
-            let expr = Expr::init(E::EString::init(slice), Loc::EMPTY);
+            let expr = Expr::allocate(bump, E::EString::init(slice), Loc::EMPTY);
             if let Some(r) = existing_rope.as_deref_mut() {
                 r.append(expr, ropealloc);
             } else {
@@ -899,16 +906,16 @@ mod draft {
             unesc.clear();
         }
 
-        fn str_to_rope(ropealloc: &'a Arena, key: &[u8]) -> &'a mut Rope<'a> {
+        fn str_to_rope(ropealloc: &'a AstArena<'a>, key: &[u8]) -> &'a mut Rope<'a> {
             let Some(mut dot_idx) = next_dot(key) else {
                 let rope = ropealloc.alloc(Rope {
-                    head: Expr::init(E::EString::init(key), Loc::EMPTY),
+                    head: Expr::allocate(ropealloc, E::EString::init(key), Loc::EMPTY),
                     next: None,
                 });
                 return rope;
             };
             let rope_head: &'a mut Rope<'a> = ropealloc.alloc(Rope {
-                head: Expr::init(E::EString::init(&key[..dot_idx]), Loc::EMPTY),
+                head: Expr::allocate(ropealloc, E::EString::init(&key[..dot_idx]), Loc::EMPTY),
                 next: None,
             });
 
@@ -918,12 +925,18 @@ mod draft {
                     Some(n) if segments < MAX_SECTION_ROPE_SEGMENTS => dot_idx + 1 + n,
                     _ => {
                         let rest = &key[dot_idx + 1..];
-                        rope_head.append(Expr::init(E::EString::init(rest), Loc::EMPTY), ropealloc);
+                        rope_head.append(
+                            Expr::allocate(ropealloc, E::EString::init(rest), Loc::EMPTY),
+                            ropealloc,
+                        );
                         break;
                     }
                 };
                 let part = &key[dot_idx + 1..next_dot_idx];
-                rope_head.append(Expr::init(E::EString::init(part), Loc::EMPTY), ropealloc);
+                rope_head.append(
+                    Expr::allocate(ropealloc, E::EString::init(part), Loc::EMPTY),
+                    ropealloc,
+                );
                 segments += 1;
                 dot_idx = next_dot_idx;
             }
@@ -1357,15 +1370,14 @@ mod draft {
         source_idx: u32,
         configs: &mut Vec<ConfigItem>,
     ) -> OOM<()> {
-        let arena = Arena::new();
-        let bump = &arena;
-        let mut parser = Parser::init(source, env);
-        parser.parse(bump)?;
+        let backing_arena = Arena::new();
+        let bump = &AstArena::new_in(&backing_arena);
+        let root = Parser::init(source, env).parse(bump)?;
         // Need to be very, very careful here with strings.
         // They are allocated in the Parser's arena, which of course gets
         // deinitialized at the end of the scope.
         // We need to dupe all strings
-        let out: &E::Object = &parser.out;
+        let out: &E::Object = &root;
         // Relative paths in a `.npmrc` are resolved against the directory that contains it.
         let dir = bun_paths::dirname_or_root(source.path.text);
         let resolve_path =

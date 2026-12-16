@@ -88,16 +88,16 @@ impl ContextParameter {
     }
 
     fn parse(text: &[u8], loader: bun_ast::Loader, is_arrow_function: bool, index: usize) -> Option<ContextParameter> {
-        let arena = bun_alloc::Arena::new();
-        let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
-        let _ast_scope = ast_memory_allocator.enter();
+        let backing_arena = bun_alloc::Arena::new();
+        let arena = &bun_alloc::AstArena::new_in(&backing_arena);
+        let _ast_scope = bun_ast::ScopedAstAlloc::with_spill(arena);
         let source = bun_ast::Source::init_path_string(&b"function.js"[..], text);
         let mut options = bun_js_parser::ParserOptions::init(Default::default(), loader);
         options.features.no_macros = true;
         options.suppress_warnings_about_weird_code = true;
         let define = bun_js_parser::Define::default();
         let log = bun_ast::Log::init();
-        bun_js_parser::Parser::init(options, &log, &source, &define, &arena)
+        bun_js_parser::Parser::init(options, &log, &source, &define, arena)
             .and_then(|parser| {
                 parser.parse_only(|parsed| {
                     let [Stmt { data: StmtData::SExpr(only), .. }] = parsed.stmts else {
@@ -105,7 +105,7 @@ impl ContextParameter {
                     };
                     let mut function = &only.value.data;
                     if let Data::EObject(object) = function
-                        && let [G::Property { value: Some(method), .. }] = object.properties.as_slice()
+                        && let [G::Property { value: Some(method), .. }] = object.properties.slice()
                     {
                         function = &method.data;
                     }
@@ -133,7 +133,7 @@ impl ContextParameter {
                     };
                     match &arg.binding.data {
                         B::BObject(_) if has_rest_arg && index + 1 == args.len() => ContextParameter::Other(None),
-                        B::BObject(object) => Self::properties(object.properties.slice(), &arena),
+                        B::BObject(object) => Self::properties(object.properties.slice(), arena),
                         B::BIdentifier(id) if !(has_rest_arg && index + 1 == args.len()) => {
                             ContextParameter::Other(Some(parsed.name_of(id.r#ref).into()))
                         }

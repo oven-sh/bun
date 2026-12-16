@@ -37,7 +37,7 @@ use crate::e::String as EString;
 /// hierarchical scope-based identifier lookup in JavaScript. Lookup now needs
 /// to search sibling scopes in addition to parent scopes. This is accomplished
 /// by sharing the map of exported members between all matching sibling scopes.
-// The `EnumString` payload is a `StoreRef<EString>` (AST-store back-pointer)
+// The `EnumString` payload is a `StoreRef<EString>` (arena back-pointer)
 // rather than an arena-borrowed reference, matching the rest of the AST crate.
 pub struct TSNamespaceScope {
     /// This is specific to this namespace block. It's the argument of the
@@ -129,7 +129,7 @@ pub enum Data {
     /// "enum ns { it }"
     EnumNumber(f64),
     /// "enum ns { it = 'it' }"
-    // LIFETIMES.tsv: ARENA — assigned from Expr.Data.e_string payload (AST Expr store).
+    // LIFETIMES.tsv: ARENA — assigned from Expr.Data.e_string payload.
     EnumString(crate::nodes::StoreRef<EString>),
     /// "enum ns { it = something() }"
     EnumProperty,

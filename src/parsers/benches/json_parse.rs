@@ -29,7 +29,6 @@ fn bench_json(c: &mut Criterion) {
         })
         .collect();
     files.sort();
-    bun_ast::initialize_store();
 
     let mut group = c.benchmark_group("json_parse");
     for path in &files {
@@ -53,24 +52,23 @@ fn bench_json(c: &mut Criterion) {
             })
         });
         group.bench_function(BenchmarkId::new("parse_nowarn", &name), |b| {
-            let mut bump = Bump::new();
+            let mut backing_arena = Bump::new();
             b.iter(|| {
-                let _store_scope = js_ast::StoreResetGuard::new();
                 let mut log = js_ast::Log::init();
-                bump.reset();
+                backing_arena.reset();
+                let bump = backing_arena.alloc_ast_arena();
                 let source = js_ast::Source::init_path_string("fixture.json", &contents[..]);
                 let opts = json::JSONOptions {
                     json_warn_duplicate_keys: false,
                     ..json::JSONOptions::DEFAULT
                 };
-                let e = json::parse_package_json_utf8_with_opts(opts, &source, &mut log, &bump)
+                let e = json::parse_package_json_utf8_with_opts(opts, &source, &mut log, bump)
                     .expect("parse failed");
                 std::hint::black_box(&e);
             })
         });
         group.bench_function(BenchmarkId::new("parse_rows", &name), |b| {
             b.iter(|| {
-                let _store_scope = js_ast::StoreResetGuard::new();
                 let mut log = js_ast::Log::init();
                 let source = js_ast::Source::init_path_string("fixture.json", &contents[..]);
                 let e =
@@ -79,29 +77,29 @@ fn bench_json(c: &mut Criterion) {
             })
         });
         group.bench_function(BenchmarkId::new("parse_nowarn_warm", &name), |b| {
-            let mut bump = Bump::new();
+            let mut backing_arena = Bump::new();
             b.iter(|| {
-                let _store_scope = js_ast::StoreResetGuard::new();
                 let mut log = js_ast::Log::init();
-                bump.reset_retain_with_limit(64 << 20);
+                backing_arena.reset_retain_with_limit(64 << 20);
+                let bump = backing_arena.alloc_ast_arena();
                 let source = js_ast::Source::init_path_string("fixture.json", &contents[..]);
                 let opts = json::JSONOptions {
                     json_warn_duplicate_keys: false,
                     ..json::JSONOptions::DEFAULT
                 };
-                let e = json::parse_package_json_utf8_with_opts(opts, &source, &mut log, &bump)
+                let e = json::parse_package_json_utf8_with_opts(opts, &source, &mut log, bump)
                     .expect("parse failed");
                 std::hint::black_box(&e);
             })
         });
         group.bench_function(BenchmarkId::new("parse_utf8", &name), |b| {
-            let mut bump = Bump::new();
+            let mut backing_arena = Bump::new();
             b.iter(|| {
-                let _store_scope = js_ast::StoreResetGuard::new();
                 let mut log = js_ast::Log::init();
-                bump.reset();
+                backing_arena.reset();
+                let bump = backing_arena.alloc_ast_arena();
                 let source = js_ast::Source::init_path_string("fixture.json", &contents[..]);
-                let e = json::parse_utf8(&source, &mut log, &bump).expect("parse failed");
+                let e = json::parse_utf8(&source, &mut log, bump).expect("parse failed");
                 std::hint::black_box(&e);
             })
         });
@@ -110,11 +108,11 @@ fn bench_json(c: &mut Criterion) {
     group.bench_function("per_parse_overhead/empty_object", |b| {
         let two = b"{}".to_vec();
         b.iter(|| {
-            let _store_scope = js_ast::StoreResetGuard::new();
             let mut log = js_ast::Log::init();
-            let bump = Bump::new();
+            let backing_arena = Bump::new();
+            let bump = backing_arena.alloc_ast_arena();
             let source = js_ast::Source::init_path_string("fixture.json", &two[..]);
-            let e = json::parse_utf8(&source, &mut log, &bump).expect("parse failed");
+            let e = json::parse_utf8(&source, &mut log, bump).expect("parse failed");
             std::hint::black_box(&e);
         })
     });

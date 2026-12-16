@@ -3385,11 +3385,11 @@ pub mod bv2_impl {
                 return Ok(());
             }
 
-            let alloc = self.arena();
+            let arena = self.arena().alloc_ast_arena();
 
             let hmr = self.transpiler.options.hot_module_reloading;
-            let mut server = AstBuilder::init(alloc, &bake::SERVER_VIRTUAL_SOURCE, hmr)?;
-            let mut client = AstBuilder::init(alloc, &bake::CLIENT_VIRTUAL_SOURCE, hmr)?;
+            let mut server = AstBuilder::init(arena, &bake::SERVER_VIRTUAL_SOURCE, hmr)?;
+            let mut client = AstBuilder::init(arena, &bake::CLIENT_VIRTUAL_SOURCE, hmr)?;
 
             let mut server_manifest_props: Vec<G::Property> = Vec::new();
             let mut client_manifest_props: Vec<G::Property> = Vec::new();
@@ -3444,7 +3444,7 @@ pub mod bv2_impl {
 
                     let client_path = server.new_expr(E::EString {
                         data: bun_ast::StoreStr::new(
-                            alloc.alloc_slice_copy(
+                            arena.alloc_slice_copy(
                                 format!(
                                     "{}",
                                     chunk::UniqueKey {
@@ -3460,7 +3460,7 @@ pub mod bv2_impl {
                     });
                     let ssr_path = server.new_expr(E::EString {
                         data: bun_ast::StoreStr::new(
-                            alloc.alloc_slice_copy(
+                            arena.alloc_slice_copy(
                                 format!(
                                     "{}",
                                     chunk::UniqueKey {
@@ -3480,7 +3480,7 @@ pub mod bv2_impl {
                         keys.iter().zip(client_manifest_items.iter_mut())
                     {
                         let server_key_string = bun_ast::StoreStr::new(
-                            alloc.alloc_slice_copy(
+                            arena.alloc_slice_copy(
                                 format!(
                                     "{}#{}",
                                     chunk::UniqueKey {
@@ -3505,23 +3505,26 @@ pub mod bv2_impl {
                                 ..Default::default()
                             })),
                             value: Some(server.new_expr(E::Object {
-                                properties: bun_alloc::AstAlloc::vec_from_iter([
-                                    G::Property {
-                                        key: Some(id_string),
-                                        value: Some(client_path),
-                                        ..Default::default()
-                                    },
-                                    G::Property {
-                                        key: Some(name_string),
-                                        value: Some(export_name),
-                                        ..Default::default()
-                                    },
-                                    G::Property {
-                                        key: Some(chunks_string),
-                                        value: Some(empty_array),
-                                        ..Default::default()
-                                    },
-                                ]),
+                                properties: G::PropertyList::from_slice_in(
+                                    &[
+                                        G::Property {
+                                            key: Some(id_string),
+                                            value: Some(client_path),
+                                            ..Default::default()
+                                        },
+                                        G::Property {
+                                            key: Some(name_string),
+                                            value: Some(export_name),
+                                            ..Default::default()
+                                        },
+                                        G::Property {
+                                            key: Some(chunks_string),
+                                            value: Some(empty_array),
+                                            ..Default::default()
+                                        },
+                                    ],
+                                    arena,
+                                ),
                                 ..Default::default()
                             })),
                             ..Default::default()
@@ -3529,18 +3532,21 @@ pub mod bv2_impl {
                         *client_item = G::Property {
                             key: Some(export_name),
                             value: Some(server.new_expr(E::Object {
-                                properties: bun_alloc::AstAlloc::vec_from_iter([
-                                    G::Property {
-                                        key: Some(name_string),
-                                        value: Some(export_name),
-                                        ..Default::default()
-                                    },
-                                    G::Property {
-                                        key: Some(specifier_string),
-                                        value: Some(ssr_path),
-                                        ..Default::default()
-                                    },
-                                ]),
+                                properties: G::PropertyList::from_slice_in(
+                                    &[
+                                        G::Property {
+                                            key: Some(name_string),
+                                            value: Some(export_name),
+                                            ..Default::default()
+                                        },
+                                        G::Property {
+                                            key: Some(specifier_string),
+                                            value: Some(ssr_path),
+                                            ..Default::default()
+                                        },
+                                    ],
+                                    arena,
+                                ),
                                 ..Default::default()
                             })),
                             ..Default::default()
@@ -3550,7 +3556,7 @@ pub mod bv2_impl {
                     client_manifest_props.push(G::Property {
                         key: Some(client_path),
                         value: Some(server.new_expr(E::Object {
-                            properties: bun_alloc::AstAlloc::vec_from_iter(client_manifest_items),
+                            properties: G::PropertyList::from_iter_in(client_manifest_items, arena),
                             ..Default::default()
                         })),
                         ..Default::default()
@@ -3563,14 +3569,14 @@ pub mod bv2_impl {
             let server_manifest_ref =
                 server.new_symbol(bun_ast::symbol::Kind::Other, b"serverManifest")?;
             let server_manifest_value = server.new_expr(E::Object {
-                properties: bun_alloc::AstAlloc::vec_from_iter(server_manifest_props),
+                properties: G::PropertyList::from_slice_in(&server_manifest_props, arena),
                 ..Default::default()
             });
             server.append_stmt(S::Local {
                 kind: bun_ast::s::Kind::KConst,
                 decls: bun_alloc::AstAlloc::vec_from_iter([G::Decl {
                     binding: Binding::alloc(
-                        alloc,
+                        arena,
                         bun_ast::b::Identifier {
                             r#ref: server_manifest_ref,
                         },
@@ -3584,14 +3590,14 @@ pub mod bv2_impl {
             let ssr_manifest_ref =
                 server.new_symbol(bun_ast::symbol::Kind::Other, b"ssrManifest")?;
             let ssr_manifest_value = server.new_expr(E::Object {
-                properties: bun_alloc::AstAlloc::vec_from_iter(client_manifest_props),
+                properties: G::PropertyList::from_slice_in(&client_manifest_props, arena),
                 ..Default::default()
             });
             server.append_stmt(S::Local {
                 kind: bun_ast::s::Kind::KConst,
                 decls: bun_alloc::AstAlloc::vec_from_iter([G::Decl {
                     binding: Binding::alloc(
-                        alloc,
+                        arena,
                         bun_ast::b::Identifier {
                             r#ref: ssr_manifest_ref,
                         },
@@ -4905,7 +4911,7 @@ pub mod bv2_impl {
             // `quoted_source_contents`, `Part`s, `NamedImport`s, `Scope`s,
             // `ImportData`/`ExportData`, `ArrayHashMap` buckets — is `AstAlloc`-
             // backed. The slab-only `MultiArrayList::drop` strands nothing on the
-            // global heap; `mi_heap_destroy` on the AST arenas reclaims all of it.
+            // global heap; `mi_heap_destroy` on the AST heaps reclaims all of it.
         }
     }
 
@@ -6954,6 +6960,7 @@ pub mod bv2_impl {
                 contents: std::borrow::Cow::Borrowed(&b""[..]),
                 ..Default::default()
             });
+            let arena = heap.alloc_ast_arena();
             let mut js_parser_options = bun_js_parser::ParserOptions::init(
                 self.transpiler_for_target(target).options.jsx.clone(),
                 Loader::Html,
@@ -6978,11 +6985,12 @@ pub mod bv2_impl {
 
             let ast_for_html_entrypoint = JSAst::init(
                 bun_js_parser::new_lazy_export_ast(
-                    heap,
+                    arena,
                     define,
                     js_parser_options,
                     transpiler.log(),
-                    Expr::init(
+                    Expr::allocate(
+                        arena,
                         E::EString {
                             data: unique_key.into(),
                             ..Default::default()

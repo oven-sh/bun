@@ -1,7 +1,7 @@
 use crate::bundled_ast::Flags as AstFlags;
 use crate::mal_prelude::*;
-use bun_alloc::Arena as Bump; // bumpalo::Bump re-export (AST crate: arenas are load-bearing)
 use bun_alloc::ArenaVecExt as _;
+use bun_alloc::AstArena;
 use bun_collections::{BoundedArray, VecExt};
 
 use bun_js_printer::renamer;
@@ -20,18 +20,23 @@ use super::convert_stmts_for_chunk::convert_stmts_for_chunk;
 use super::convert_stmts_for_chunk_for_dev_server::convert_stmts_for_chunk_for_dev_server;
 
 /// `require_foo();`, `init_foo();` or `await init_foo();` for a `wrapped_script`. Nothing else on its page calls it.
-fn call_of_wrapped_script(c: &LinkerContext, script: &ImportRecord) -> Option<Stmt> {
+fn call_of_wrapped_script(
+    arena: &AstArena,
+    c: &LinkerContext,
+    script: &ImportRecord,
+) -> Option<Stmt> {
     let script = c.wrapped_script(script)? as usize;
     let loc = Loc::EMPTY;
     let call = E::Call {
         target: Expr::init_identifier(c.graph.ast.items_wrapper_ref()[script], loc),
         ..Default::default()
     };
-    let mut value = Expr::init(call, loc);
+    let mut value = Expr::allocate(arena, call, loc);
     if c.graph.meta.items_flags()[script].is_async_or_has_async_dependency {
-        value = Expr::init(E::Await { value }, loc);
+        value = Expr::allocate(arena, E::Await { value }, loc);
     }
-    Some(Stmt::alloc(
+    Some(Stmt::allocate(
+        arena,
         S::SExpr {
             value,
             ..Default::default()
@@ -51,8 +56,8 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     to_esm_ref: Ref,
     runtime_require_ref: Option<Ref>,
     stmts: &mut StmtList,
-    arena: &Bump,
-    temp_arena: &Bump,
+    arena: &AstArena,
+    temp_arena: &AstArena,
     module_info: Option<&mut ModuleInfo>,
 ) -> js_printer::PrintResult {
     let source_index = part_range.source_index.get() as usize;
@@ -157,7 +162,8 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
 
             stmts.all_stmts.push(Stmt::allocate_expr(
                 temp_arena,
-                Expr::init(
+                Expr::allocate(
+                    temp_arena,
                     E::Function {
                         func: G::Fn {
                             args: bun_ast::StoreSlice::new_mut(dup_args),
@@ -330,9 +336,11 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
 
         if is_page {
             for &record_index in part.import_record_indices.slice() {
-                if let Some(call) =
-                    call_of_wrapped_script(c, &ast.import_records[record_index as usize])
-                {
+                if let Some(call) = call_of_wrapped_script(
+                    temp_arena,
+                    c,
+                    &ast.import_records[record_index as usize],
+                ) {
                     stmts.inside_wrapper_prefix.append_non_dependency(call);
                 }
             }
@@ -386,7 +394,8 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
 
             // Be careful: the top-level value in a JSON file is not necessarily an object
             if let ExprData::EObject(e_object) = default_expr.data {
-                let mut new_properties = G::PropertyList::from_arena_slice(&e_object.properties);
+                let mut new_properties =
+                    G::PropertyList::from_slice_in(&e_object.properties, temp_arena);
 
                 let resolved_exports = &c.graph.meta.items_resolved_exports()[source_index];
 
@@ -525,21 +534,26 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 // The wrapper must be a regular function, not an arrow, so that a
                 // top-level `arguments` reference in the CommonJS body binds to the
                 // wrapper's own `arguments` object (Node and esbuild both allow it).
-                let cjs_args = bun_ast::ExprNodeList::from_slice(&[Expr::init(
-                    E::Function {
-                        func: G::Fn {
-                            args: bun_ast::StoreSlice::new(args.into_bump_slice()),
-                            body: G::FnBody {
-                                stmts: body_stmts,
-                                loc: bun_ast::Loc::EMPTY,
+                let cjs_args = bun_ast::ExprNodeList::from_slice_in(
+                    &[Expr::allocate(
+                        temp_arena,
+                        E::Function {
+                            func: G::Fn {
+                                args: bun_ast::StoreSlice::new(args.into_bump_slice()),
+                                body: G::FnBody {
+                                    stmts: body_stmts,
+                                    loc: bun_ast::Loc::EMPTY,
+                                },
+                                ..Default::default()
                             },
-                            ..Default::default()
                         },
-                    },
-                    bun_ast::Loc::EMPTY,
-                )]);
+                        bun_ast::Loc::EMPTY,
+                    )],
+                    temp_arena,
+                );
 
-                let commonjs_wrapper_definition = Expr::init(
+                let commonjs_wrapper_definition = Expr::allocate(
+                    temp_arena,
                     E::Call {
                         target: Expr::init(
                             E::Identifier {
@@ -569,7 +583,8 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
 
                     stmts.append(
                         StmtListWhich::OutsideWrapperPrefix,
-                        Stmt::alloc(
+                        Stmt::allocate(
+                            temp_arena,
                             S::Local {
                                 decls,
                                 ..Default::default()
@@ -588,7 +603,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
 
                 struct ExportHoist<'a> {
                     decls: Vec<G::Decl>,
-                    arena: &'a Bump,
+                    arena: &'a AstArena<'a>,
                     symbols: &'a bun_ast::symbol::Map<'a>,
                 }
 
@@ -693,10 +708,10 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                                                 &mut hoist,
                                                 ExportHoist::wrap_identifier,
                                             );
-                                            value = value.join_with_comma(Expr::assign(
-                                                binding,
-                                                initializer,
-                                            ));
+                                            value = value.join_with_comma(
+                                                temp_arena,
+                                                Expr::assign(temp_arena, binding, initializer),
+                                            );
                                         }
                                     } else {
                                         let _ = Binding::to_expr(
@@ -735,6 +750,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                                 break 'stmt Stmt::allocate_expr(
                                     temp_arena,
                                     Expr::assign(
+                                        temp_arena,
                                         lhs,
                                         Expr {
                                             data: ExprData::EClass(class_ref),
@@ -757,7 +773,8 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                 if !hoist.decls.is_empty() {
                     stmts.append(
                         StmtListWhich::OutsideWrapperPrefix,
-                        Stmt::alloc(
+                        Stmt::allocate(
+                            temp_arena,
                             S::Local {
                                 decls: bun_alloc::AstAlloc::vec_from_iter(core::mem::take(
                                     &mut hoist.decls,
@@ -777,20 +794,25 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     debug_assert!(!ast.wrapper_ref.is_empty()); // js_parser's needsWrapperRef thought wrapper was not needed
 
                     // "__esm(() => { ... })"
-                    let esm_args = bun_ast::ExprNodeList::from_slice(&[Expr::init(
-                        E::Arrow {
-                            is_async,
-                            body: G::FnBody {
-                                stmts: inner_stmts,
-                                loc: bun_ast::Loc::EMPTY,
+                    let esm_args = bun_ast::ExprNodeList::from_slice_in(
+                        &[Expr::allocate(
+                            temp_arena,
+                            E::Arrow {
+                                is_async,
+                                body: G::FnBody {
+                                    stmts: inner_stmts,
+                                    loc: bun_ast::Loc::EMPTY,
+                                },
+                                ..Default::default()
                             },
-                            ..Default::default()
-                        },
-                        bun_ast::Loc::EMPTY,
-                    )]);
+                            bun_ast::Loc::EMPTY,
+                        )],
+                        temp_arena,
+                    );
 
                     // "var init_foo = __esm(...);"
-                    let value = Expr::init(
+                    let value = Expr::allocate(
+                        temp_arena,
                         E::Call {
                             target: Expr::init_identifier(c.esm_runtime_ref, bun_ast::Loc::EMPTY),
                             args: esm_args,
@@ -812,7 +834,8 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
 
                     stmts.append(
                         StmtListWhich::OutsideWrapperPrefix,
-                        Stmt::alloc(
+                        Stmt::allocate(
+                            temp_arena,
                             S::Local {
                                 decls,
                                 ..Default::default()
@@ -839,7 +862,8 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     // via a count of external modules, decremented during
                     // linking.
                     if !ast.wrapper_ref.is_empty() {
-                        let value = Expr::init(
+                        let value = Expr::allocate(
+                            temp_arena,
                             E::Arrow {
                                 is_async,
                                 body: G::FnBody {
@@ -853,7 +877,8 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
 
                         stmts.append(
                             StmtListWhich::OutsideWrapperPrefix,
-                            Stmt::alloc(
+                            Stmt::allocate(
+                                temp_arena,
                                 S::Local {
                                     decls: G::DeclList::from_slice(&[G::Decl {
                                         binding: Binding::alloc(
@@ -903,7 +928,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     )
 }
 
-fn merge_adjacent_local_stmts(stmts: &mut Vec<Stmt>, _arena: &Bump) {
+fn merge_adjacent_local_stmts(stmts: &mut Vec<Stmt>, arena: &AstArena) {
     if stmts.is_empty() {
         return;
     }
@@ -936,7 +961,7 @@ fn merge_adjacent_local_stmts(stmts: &mut Vec<Stmt>, _arena: &Bump) {
                         // https://github.com/oven-sh/bun/issues/2942
                         let prev_loc = stmts[end - 1].loc;
                         stmts[end - 1] = Stmt::allocate(
-                            _arena,
+                            arena,
                             S::Local {
                                 decls: clone,
                                 is_export: before.is_export,

@@ -10,7 +10,7 @@ use crate::options;
 use crate::options_impl::TargetExt as _;
 use crate::source_map::CompileResultsForSourceMap;
 use crate::{Chunk, CompileResult, Index, RefImportData, ResolvedExports, ThreadPool};
-use bun_alloc::Arena;
+use bun_alloc::{Arena, AstArena};
 use bun_ast::{self as js_ast, B, Binding, E, Expr, G, Part, Ref, S, Scope, Stmt, StmtOrExpr};
 use bun_ast::{ImportRecord, ImportRecordFlags, ImportRecordTag};
 use bun_collections::VecExt;
@@ -275,14 +275,11 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
         crate::chunk::Content::Javascript(_)
     ));
 
-    bun_ast::expr::data::Store::create();
-    bun_ast::stmt::data::Store::create();
-    // Side arena for `AstAlloc` — linker thread builds wrapper/runtime AST
-    // nodes here outside any `ASTMemoryAllocator` scope; without this their
-    // embedded `Vec<Property>`/`Vec<Expr>` buffers leak from the global heap.
-    let _ast_alloc_heap = js_ast::StoreAstAllocHeap::new();
-
-    let arena = Arena::new();
+    let backing_arena = Arena::new();
+    let mut buffer = core::mem::MaybeUninit::uninit();
+    let arena = &AstArena::with_buffer_in(&mut buffer, &backing_arena);
+    // Frees the `AstVec` buffers of the wrapper and runtime nodes that are built here.
+    let _ast_scope = js_ast::ScopedAstAlloc::with_spill(arena);
 
     // Also generate the cross-chunk binding code
     let mut cross_chunk_prefix: PrintResult;
@@ -318,7 +315,7 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
         ModuleInfo::create(loader)
     });
 
-    let worker_arena: &Arena = worker.arena();
+    let worker_arena: &AstArena = worker.arena();
 
     // An ESM entry point already ends in an `export { }` clause
     // (`generate_entry_point_tail_js`); its cross-chunk exports join that
@@ -483,7 +480,7 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
                 to_esm_ref,
                 chunk.entry_point.source_index(),
                 worker_arena,
-                &arena,
+                arena,
                 renamer,
                 module_info.as_deref_mut(),
                 cross_chunk_exports,
@@ -927,8 +924,8 @@ pub(crate) fn generate_entry_point_tail_js(
     to_common_js_ref: Ref,
     to_esm_ref: Ref,
     source_index: IndexInt,
-    arena: &Arena,
-    temp_arena: &Arena,
+    arena: &AstArena,
+    temp_arena: &AstArena,
     r: js_printer::renamer::Renamer,
     module_info: Option<&mut ModuleInfo>,
     cross_chunk_exports: &[bun_ast::ClauseItem],
@@ -941,7 +938,8 @@ pub(crate) fn generate_entry_point_tail_js(
     let mut external_stars = Vec::new();
 
     let call_wrapper = || {
-        Expr::init(
+        Expr::allocate(
+            temp_arena,
             E::Call {
                 target: Expr::init_identifier(ast.wrapper_ref, loc),
                 ..Default::default()
@@ -956,7 +954,8 @@ pub(crate) fn generate_entry_point_tail_js(
         options::OutputFormat::Esm => {
             match flags.wrap {
                 crate::WrapKind::Cjs => {
-                    stmts.push(Stmt::alloc(
+                    stmts.push(Stmt::allocate(
+                        temp_arena,
                         // "export default require_foo();"
                         S::ExportDefault {
                             default_name: bun_ast::LocRef {
@@ -974,7 +973,7 @@ pub(crate) fn generate_entry_point_tail_js(
                         let mut value = call_wrapper();
                         if flags.is_async_or_has_async_dependency {
                             // "await init_foo();"
-                            value = Expr::init(E::Await { value }, loc);
+                            value = Expr::allocate(temp_arena, E::Await { value }, loc);
                         }
                         stmts.push(Stmt::allocate_expr(temp_arena, value));
                     }
@@ -1073,7 +1072,8 @@ pub(crate) fn generate_entry_point_tail_js(
                                 //     export_foo as foo
                                 //   };
                                 //
-                                stmts.push(Stmt::alloc(
+                                stmts.push(Stmt::allocate(
+                                    temp_arena,
                                     S::Local {
                                         decls: G::DeclList::from_slice(&[G::Decl {
                                             binding: Binding::alloc(
@@ -1146,7 +1146,8 @@ pub(crate) fn generate_entry_point_tail_js(
                         // below for the synthetic-default-export path.
                         let items: &mut [bun_ast::ClauseItem] = arena.alloc_slice_fill_iter(items);
                         if !items.is_empty() {
-                            stmts.push(Stmt::alloc(
+                            stmts.push(Stmt::allocate(
+                                temp_arena,
                                 S::ExportClause {
                                     items: bun_ast::StoreSlice::new_mut(items),
                                     is_single_line: false,
@@ -1161,14 +1162,16 @@ pub(crate) fn generate_entry_point_tail_js(
                             && !had_default_export
                             && !items.is_empty()
                         {
-                            let mut properties = G::PropertyList::init_capacity(items.len());
+                            let mut properties =
+                                G::PropertyList::with_capacity_in(items.len(), temp_arena);
                             let getter_fn_body: &mut [Stmt] =
                                 arena.alloc_slice_fill_default(items.len());
                             let mut remain_getter_fn_body = &mut getter_fn_body[..];
                             for export_item in items.iter() {
                                 let (fn_body, rest) = remain_getter_fn_body.split_at_mut(1);
                                 remain_getter_fn_body = rest;
-                                fn_body[0] = Stmt::alloc(
+                                fn_body[0] = Stmt::allocate(
+                                    temp_arena,
                                     S::Return {
                                         value: Some(Expr::init(
                                             E::Identifier {
@@ -1180,10 +1183,11 @@ pub(crate) fn generate_entry_point_tail_js(
                                     },
                                     bun_ast::Loc::EMPTY,
                                 );
-                                VecExt::append(
-                                    &mut properties,
+                                properties.push(
+                                    temp_arena,
                                     G::Property {
-                                        key: Some(Expr::init(
+                                        key: Some(Expr::allocate(
+                                            temp_arena,
                                             E::String {
                                                 // SAFETY: alias is an arena `*const [u8]`; never null.
                                                 data: export_item.alias.slice().into(),
@@ -1191,7 +1195,8 @@ pub(crate) fn generate_entry_point_tail_js(
                                             },
                                             export_item.alias_loc,
                                         )),
-                                        value: Some(Expr::init(
+                                        value: Some(Expr::allocate(
+                                            temp_arena,
                                             E::Function {
                                                 func: G::Fn {
                                                     body: G::FnBody {
@@ -1211,13 +1216,15 @@ pub(crate) fn generate_entry_point_tail_js(
                                     },
                                 );
                             }
-                            stmts.push(Stmt::alloc(
+                            stmts.push(Stmt::allocate(
+                                temp_arena,
                                 S::ExportDefault {
                                     default_name: bun_ast::LocRef {
                                         ref_: Ref::NONE,
                                         loc: bun_ast::Loc::EMPTY,
                                     },
-                                    value: StmtOrExpr::Expr(Expr::init(
+                                    value: StmtOrExpr::Expr(Expr::allocate(
+                                        temp_arena,
                                         E::Object {
                                             properties,
                                             ..Default::default()
@@ -1243,7 +1250,7 @@ pub(crate) fn generate_entry_point_tail_js(
                             alias: None,
                             import_record_index,
                         };
-                        Stmt::alloc(star, loc)
+                        Stmt::allocate(temp_arena, star, loc)
                     }));
 
                     if c.options.is_library {
@@ -1256,7 +1263,8 @@ pub(crate) fn generate_entry_point_tail_js(
 
                     if default_is_namespace {
                         // "export default exports_foo;"
-                        stmts.push(Stmt::alloc(
+                        stmts.push(Stmt::allocate(
+                            temp_arena,
                             S::ExportDefault {
                                 default_name: bun_ast::LocRef {
                                     ref_: Ref::NONE,
@@ -1295,7 +1303,11 @@ pub(crate) fn generate_entry_point_tail_js(
                     name_loc: loc,
                     ..Default::default()
                 };
-                Expr::assign(Expr::init(module_exports, loc), value)
+                Expr::assign(
+                    temp_arena,
+                    Expr::allocate(temp_arena, module_exports, loc),
+                    value,
+                )
             };
 
             if has_wrapper {

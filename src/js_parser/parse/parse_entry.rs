@@ -4,7 +4,7 @@ use bun_sort::SharedSort;
 
 use crate::Error;
 use crate::Macro::MacroRemap;
-use bun_alloc::Arena; // bumpalo::Bump re-export
+use bun_alloc::{Arena, AstArena};
 use bun_core;
 use bun_core::strings;
 use bun_wyhash::Wyhash;
@@ -96,9 +96,9 @@ pub fn parse_only_text<R>(
     jsc_builtin_syntax: bool,
     f: impl FnOnce(&ParsedOnly<'_, '_, '_>) -> R,
 ) -> Option<R> {
-    let arena = bun_alloc::Arena::new();
-    let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
-    let _ast_scope = ast_memory_allocator.enter();
+    let backing_arena = bun_alloc::Arena::new();
+    let arena = &AstArena::new_in(&backing_arena);
+    let _ast_scope = bun_ast::ScopedAstAlloc::with_spill(arena);
     let source = bun_ast::Source::init_path_string(&b"chunk.js"[..], text);
     let mut options = Options::init(Default::default(), bun_ast::Loader::Js);
     options.features.no_macros = true;
@@ -107,7 +107,7 @@ pub fn parse_only_text<R>(
     options.suppress_warnings_about_weird_code = true;
     let define = Define::default();
     let log = bun_ast::Log::init();
-    let parser = Parser::init(options, &log, &source, &define, &arena).ok()?;
+    let parser = Parser::init(options, &log, &source, &define, arena).ok()?;
     parser.parse_only(f).ok()
 }
 
@@ -116,7 +116,7 @@ pub struct Parser<'a, 'log> {
     pub(crate) lexer: js_lexer::Lexer<'a, 'log>,
     pub(crate) source: &'a bun_ast::Source<'a>,
     pub(crate) define: &'a Define,
-    pub(crate) bump: &'a Arena,
+    pub(crate) bump: &'a AstArena<'a>,
     /// `log.errors` before the priming `lexer.next()` in `init`.
     pub(crate) orig_error_count: u32,
 }
@@ -363,7 +363,7 @@ pub trait Host {
     /// The strings of the result are in `arena`.
     fn call_macro(
         &mut self,
-        arena: &Arena,
+        arena: &AstArena,
         import_record_path: &[u8],
         source_dir: &[u8],
         log: &bun_ast::Log,
@@ -412,7 +412,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         log: &'log bun_ast::Log,
         source: &'a bun_ast::Source<'a>,
         define: &'a Define,
-        bump: &'a Arena,
+        bump: &'a AstArena<'a>,
     ) -> Result<Parser<'a, 'log>, Error> {
         source.check_parseable_len(log, "File")?;
         let orig_error_count = log.errors.get();
@@ -498,6 +498,7 @@ impl<'a, 'log> Parser<'a, 'log> {
             allow_directive_prologue: true,
             ..Default::default()
         };
+        p.arena.reserve_for_source(p.source.contents.len());
         let stmts = p.parse_stmts_up_to(js_lexer::T::TEndOfFile, &mut opts)?;
         // What the parser only logs is still an error: the statements are its best guess.
         if p.log().errors.get() > self.orig_error_count {
@@ -570,6 +571,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         }
 
         // Parse the file in the first pass, but do not bind symbols
+        p.arena.reserve_for_source(p.source.contents.len());
         let mut opts = ParseStatementOptions {
             scope: StatementScope::Module,
             allow_directive_prologue: true,
@@ -712,14 +714,14 @@ impl<'a> JavaScriptParser<'a, '_> {
             final_expr = p.new_expr(
                 E::Call {
                     target,
-                    args: js_ast::ExprNodeList::from_arena_slice(&[expr]),
+                    args: js_ast::ExprNodeList::from_slice_in(&[expr], p.arena),
                     ..Default::default()
                 },
                 expr.loc,
             );
         } else if !helper_call.is_empty() {
             let args_slice: &mut [Expr] = p.arena.alloc_slice_fill_with(1, |_| expr);
-            let args = Vec::from_arena_slice(args_slice);
+            let args = js_ast::ExprNodeList::from_slice_in(args_slice, p.arena);
             final_expr = p.call_runtime(expr.loc, helper_call, args);
         }
 
@@ -728,7 +730,7 @@ impl<'a> JavaScriptParser<'a, '_> {
             ..Default::default()
         };
 
-        let lazy_data = js_ast::StoreRef::from_bump(p.arena.alloc(final_expr.data));
+        let lazy_data = js_ast::StoreRef::new_in(final_expr.data, p.arena);
         let stmts: &mut [Stmt] = p.arena.alloc_slice_fill_with(1, |_| Stmt {
             data: js_ast::StmtData::SLazyExport(lazy_data),
             loc: expr.loc,
@@ -881,7 +883,7 @@ fn lower_one_date_time_literal<'a>(
             *expr = p.new_expr(
                 E::Call {
                     target: from_dot,
-                    args: Vec::from_arena_slice(args_slice),
+                    args: js_ast::ExprNodeList::from_slice_in(args_slice, p.arena),
                     can_be_unwrapped_if_unused: E::CallUnwrap::IfUnused,
                     ..Default::default()
                 },
@@ -1050,6 +1052,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         }
 
         // Parse the file in the first pass, but do not bind symbols
+        p.arena.reserve_for_source(p.source.contents.len());
         let mut opts = ParseStatementOptions {
             scope: StatementScope::Module,
             allow_directive_prologue: true,
@@ -1673,7 +1676,8 @@ impl<'a, 'log> Parser<'a, 'log> {
 
                     VecExt::append(&mut p.module_scope_mut().generated, ns_ref);
 
-                    import_part_stmts[0] = Stmt::alloc(
+                    import_part_stmts[0] = Stmt::allocate(
+                        bump,
                         S::Import {
                             star_name_loc: ns_loc,
                             import_record_index: import_record_id,
@@ -1970,7 +1974,8 @@ impl<'a, 'log> Parser<'a, 'log> {
                         BumpVec::<Stmt>::with_capacity_in(old_stmts.len() + 1, p.arena);
                     new_stmts.extend_from_slice(&old_stmts[..found.stmt_idx]);
                     if let Some(leading) = found.leading {
-                        new_stmts.push(Stmt::alloc(
+                        new_stmts.push(Stmt::allocate(
+                            bump,
                             S::SExpr {
                                 value: leading,
                                 does_not_affect_tree_shaking: false,
@@ -1978,7 +1983,8 @@ impl<'a, 'log> Parser<'a, 'log> {
                             stmt_loc,
                         ));
                     }
-                    new_stmts.push(Stmt::alloc(
+                    new_stmts.push(Stmt::allocate(
+                        bump,
                         S::ExportStar {
                             import_record_index: found.import_record_index,
                             namespace_ref: export_star_ref,

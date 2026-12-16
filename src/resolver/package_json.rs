@@ -90,7 +90,7 @@ pub struct PackageJSON {
     /// The `PackageJSON` itself is the owner so the bytes free if it ever drops.
     /// (This owner field keeps that erased borrow, and the map values above, alive.)
     pub(crate) source_contents: Box<[u8]>,
-    pub(crate) json_tape: Option<Box<js_ast::E::JsonTape<'static>>>,
+    pub(crate) json_tape: Option<js_ast::E::JsonTapeRows>,
     pub(crate) main_fields: MainFieldMap,
     pub module_type: ModuleType,
     pub version: Box<[u8]>,
@@ -177,12 +177,11 @@ impl PackageJSON {
             .iter()
             .zip(&self.installed_dependency_rows);
         groups.rev().flat_map(move |(group, rows)| {
-            let tape = self.json_tape.as_deref().filter(|_| !rows.is_empty());
-            let rows = tape.map_or(&[][..], |tape| tape.properties(rows.clone()));
-            rows.iter()
-                .rev()
-                .filter(move |row| row.key.slice() == name)
-                .filter_map(move |row| Some((row.value.as_str()?, group.behavior())))
+            let tape = self.json_tape.as_ref().filter(|_| !rows.is_empty());
+            (tape.into_iter())
+                .flat_map(move |tape| tape.string_valued_properties(rows.clone()).rev())
+                .filter(move |(key, _)| *key == name)
+                .map(move |(_, version)| (version, group.behavior()))
         })
     }
 }
@@ -309,9 +308,8 @@ impl PackageJSON {
             let mut map = MacroImportReplacementMap::default();
             map.reserve(remap_count);
             value.for_each_property(|import_name, remap_key_loc, remap_value| {
-                let valid =
-                    matches!(&remap_value.data, js_ast::ExprData::EString(s) if !s.data.is_empty());
-                if !valid {
+                let remap_value_str = remap_value.as_utf8_string_literal().unwrap_or_default();
+                if remap_value_str.is_empty() {
                     log.add_warning_fmt(
                         Some(json_source),
                         json_parser::value_loc_of_property(
@@ -326,11 +324,6 @@ impl PackageJSON {
                     );
                     return;
                 }
-
-                let remap_value_str: &[u8] = match remap_value.data.e_string() {
-                    Some(s) => s.data.slice(),
-                    None => return,
-                };
 
                 map.insert(import_name, Box::<[u8]>::from(remap_value_str));
             });
@@ -426,7 +419,8 @@ impl PackageJSON {
         let contents_static: &'static [u8] = unsafe { bun_ptr::detach_lifetime(&entry_contents) };
         let json_source = bun_ast::Source::init_path_string(package_json_path, contents_static);
 
-        let parsed_json = r.caches.json.parse_package_json(r_log, &json_source)?;
+        let parse = json_parser::ParsedJson::parse_package_json;
+        let parsed_json = crate::tsconfig_json::parse_rows(r_log, &json_source, parse)?;
         let json: js_ast::Expr = parsed_json.root;
 
         if !json.is_object() {
@@ -845,7 +839,7 @@ impl PackageJSON {
         // backing buffer into the returned struct (replaces the prior
         // `mem::forget`, forbidden per docs/PORTING.md §Forbidden patterns).
         package_json.source_contents = entry_contents;
-        package_json.json_tape = parsed_json.tape;
+        package_json.json_tape = parsed_json.tape.map(js_ast::E::JsonTape::into_rows);
         Some(package_json)
     }
 }
@@ -931,17 +925,16 @@ pub(crate) struct Visitor<'a> {
 
 impl<'a> Visitor<'a> {
     pub(crate) fn visit(&mut self, expr: js_ast::Expr) -> Entry {
+        if let Some(str) = expr.as_utf8_string_literal() {
+            return Entry {
+                data: EntryData::String(Box::from(str)),
+            };
+        }
         let vloc = json_parser::ValueLocation::Property(expr.loc);
         match &expr.data {
             js_ast::ExprData::ENull(_) => Entry {
                 data: EntryData::Null,
             },
-            js_ast::ExprData::EString(str) => {
-                debug_assert!(!str.is_utf16());
-                Entry {
-                    data: EntryData::String(Box::from(str.data.slice())),
-                }
-            }
             js_ast::ExprData::EObjectJSON(e_obj) => self.visit_object(e_obj.get()),
             js_ast::ExprData::EArrayJSON(e_array) => self.visit_array(e_array.get(), &vloc),
             data => self.invalid_root(data, vloc),

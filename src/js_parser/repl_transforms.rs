@@ -5,7 +5,7 @@
 //! - Wraps code with await in async IIFE with variable hoisting
 //! - Hoists declarations for variable persistence across REPL lines
 
-use bun_alloc::Arena as Bump;
+use bun_alloc::{Arena, AstArena};
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_collections::VecExt;
 
@@ -28,7 +28,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     pub(crate) fn apply_repl_transforms<'bump>(
         &mut self,
         parts: &mut BumpVec<'bump, js_ast::Part>,
-        bump: &'bump Bump,
+        bump: &'bump AstArena<'bump>,
         directives: &[Stmt],
     ) {
         // Collect all statements
@@ -182,7 +182,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         &mut self,
         parts: &mut BumpVec<'bump, js_ast::Part>,
         all_stmts: &[Stmt],
-        bump: &'bump Bump,
+        bump: &'bump AstArena<'bump>,
         is_async: bool,
     ) {
         if all_stmts.is_empty() {
@@ -396,7 +396,11 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                     let options = record.loader.map_or(Expr::EMPTY, |loader| {
                         use crate::lower::import_meta_glob::object_of;
                         let name = E::String::init(loader.type_attribute().as_bytes());
-                        object_of(b"with", object_of(b"type", Expr::init(name, stmt.loc)))
+                        object_of(
+                            bump,
+                            b"with",
+                            object_of(bump, b"type", Expr::allocate(bump, name, stmt.loc)),
+                        )
                     });
                     let str_expr = self.new_expr(
                         E::String {
@@ -648,7 +652,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         let iife = self.new_expr(
             E::Call {
                 target: arrow,
-                args: bun_alloc::AstAlloc::vec(),
+                args: ExprNodeList::new(),
                 ..Default::default()
             },
             bun_ast::Loc::EMPTY,
@@ -695,7 +699,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         await_expr: Expr,
         hoisted_stmts: &mut BumpVec<'bump, Stmt>,
         inner_stmts: &mut BumpVec<'bump, Stmt>,
-        bump: &'bump Bump,
+        bump: &'bump AstArena<'bump>,
         loc: bun_ast::Loc,
     ) {
         // Store the module in the namespace ref: var __ns = await import('mod')
@@ -800,7 +804,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     fn repl_wrap_last_expression_with_return<'bump>(
         &mut self,
         inner_stmts: &mut BumpVec<'bump, Stmt>,
-        bump: &'bump Bump,
+        bump: &'bump AstArena<'bump>,
     ) {
         if !inner_stmts.is_empty() {
             let mut last_idx: usize = inner_stmts.len();
@@ -874,10 +878,14 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
 
     /// Create { __proto__: null, value: expr } wrapper object
     /// Uses null prototype to create a clean data object
-    fn repl_wrap_expr_in_value_object<'bump>(&mut self, expr: Expr, bump: &'bump Bump) -> Expr {
-        let mut properties = BumpVec::<G::Property>::with_capacity_in(2, bump);
+    fn repl_wrap_expr_in_value_object<'bump>(
+        &mut self,
+        expr: Expr,
+        bump: &'bump AstArena<'bump>,
+    ) -> Expr {
+        let mut properties = G::PropertyList::with_capacity_in(2, bump);
         // __proto__: null - creates null-prototype object
-        properties.push(G::Property {
+        let property = G::Property {
             key: Some(self.new_expr(
                 E::String {
                     data: b"__proto__".into(),
@@ -887,9 +895,10 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             )),
             value: Some(self.new_expr(E::Null {}, expr.loc)),
             ..Default::default()
-        });
+        };
+        properties.push(bump, property);
         // value: expr - the actual result value
-        properties.push(G::Property {
+        let property = G::Property {
             key: Some(self.new_expr(
                 E::String {
                     data: b"value".into(),
@@ -899,11 +908,11 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             )),
             value: Some(expr),
             ..Default::default()
-        });
-        let prop_list = G::PropertyList::from_bump_vec(properties);
+        };
+        properties.push(bump, property);
         self.new_expr(
             E::Object {
-                properties: prop_list,
+                properties,
                 ..Default::default()
             },
             expr.loc,
@@ -915,7 +924,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         &mut self,
         binding: Binding,
         value: Expr,
-        bump: &'bump Bump,
+        bump: &'bump AstArena<'bump>,
     ) -> Expr {
         match binding.data {
             B::B::BIdentifier(ident) => {
@@ -968,7 +977,11 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
 
     /// Convert a binding pattern to an expression (for assignment targets)
     /// Handles spread/rest patterns in arrays and objects to match Binding.toExpr behavior
-    fn repl_convert_binding_to_expr<'bump>(&mut self, binding: Binding, bump: &'bump Bump) -> Expr {
+    fn repl_convert_binding_to_expr<'bump>(
+        &mut self,
+        binding: Binding,
+        bump: &'bump AstArena<'bump>,
+    ) -> Expr {
         match binding.data {
             B::B::BIdentifier(ident) => self.new_expr(
                 E::Identifier {
@@ -980,29 +993,31 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             B::B::BArray(arr) => {
                 let arr = arr.get();
                 let arr_items = arr.items();
-                let mut items = BumpVec::with_capacity_in(arr_items.len(), bump);
+                let mut items = ExprNodeList::with_capacity_in(arr_items.len(), bump);
                 for (i, item) in arr_items.iter().enumerate() {
                     let expr = self.repl_convert_binding_to_expr(item.binding, bump);
                     // Check for spread pattern: if has_spread and this is the last element
                     if arr.has_spread && i == arr_items.len() - 1 {
-                        items.push(self.new_expr(E::Spread { value: expr }, expr.loc));
+                        items.push(bump, self.new_expr(E::Spread { value: expr }, expr.loc));
                     } else if let Some(default_val) = item.default_value {
-                        items.push(self.new_expr(
-                            E::Binary {
-                                op: js_ast::OpCode::BinAssign,
-                                left: expr,
-                                right: default_val,
-                            },
-                            item.binding.loc,
-                        ));
+                        items.push(
+                            bump,
+                            self.new_expr(
+                                E::Binary {
+                                    op: js_ast::OpCode::BinAssign,
+                                    left: expr,
+                                    right: default_val,
+                                },
+                                item.binding.loc,
+                            ),
+                        );
                     } else {
-                        items.push(expr);
+                        items.push(bump, expr);
                     }
                 }
-                let item_list = ExprNodeList::from_bump_vec(items);
                 self.new_expr(
                     E::Array {
-                        items: item_list,
+                        items,
                         is_single_line: arr.is_single_line,
                         ..Default::default()
                     },
@@ -1012,9 +1027,9 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             B::B::BObject(obj) => {
                 let obj = obj.get();
                 let obj_props = obj.properties();
-                let mut properties = BumpVec::with_capacity_in(obj_props.len(), bump);
+                let mut properties = G::PropertyList::with_capacity_in(obj_props.len(), bump);
                 for prop in obj_props.iter() {
-                    properties.push(G::Property {
+                    let property = G::Property {
                         flags: prop.flags,
                         key: Some(prop.key),
                         // Set kind to .spread if the property has spread flag
@@ -1026,12 +1041,12 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                         value: Some(self.repl_convert_binding_to_expr(prop.value, bump)),
                         initializer: prop.default_value,
                         ..Default::default()
-                    });
+                    };
+                    properties.push(bump, property);
                 }
-                let prop_list = G::PropertyList::from_bump_vec(properties);
                 self.new_expr(
                     E::Object {
-                        properties: prop_list,
+                        properties,
                         is_single_line: obj.is_single_line,
                         ..Default::default()
                     },
@@ -1045,7 +1060,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
 
 /// Bump-allocate a single-element `G::DeclList`.
 #[inline]
-fn repl_one_decl(bump: &Bump, binding: Binding) -> G::DeclList {
+fn repl_one_decl(bump: &Arena, binding: Binding) -> G::DeclList {
     let slice: &mut [G::Decl] = bump.alloc_slice_fill_with(1, |_| G::Decl {
         binding,
         value: None,

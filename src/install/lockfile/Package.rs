@@ -1,4 +1,3 @@
-use bun_collections::VecExt;
 use core::mem;
 
 use bun_collections::{
@@ -32,7 +31,6 @@ use crate::{
     self as install, Aligner, Bin, Dependency, DependencyID, ExternalStringList, ExternalStringMap,
     Features, Npm, OptionalDependencyID, OptionalPackageID, PackageID, PackageManager,
     PackageNameHash, TruncatedPackageNameHash, bin, default_trusted_dependencies, dependency,
-    initialize_store,
 };
 
 #[path = "Package/Meta.rs"]
@@ -47,19 +45,6 @@ pub use scripts::Scripts;
 pub use workspace_map as WorkspaceMap;
 
 bun_output::declare_scope!(Lockfile, hidden);
-
-trait ExprStr {
-    fn as_utf8<'b>(&self, bump: &'b bun_alloc::Arena) -> Option<&'b [u8]>;
-}
-impl ExprStr for Expr {
-    #[inline]
-    fn as_utf8<'b>(&self, bump: &'b bun_alloc::Arena) -> Option<&'b [u8]> {
-        if let ExprData::EString(s) = &self.data {
-            return Some(s.string(bump));
-        }
-        None
-    }
-}
 
 #[derive(Clone)]
 enum JsonObjectStringRows<'a> {
@@ -95,10 +80,10 @@ impl<'a> Iterator for JsonObjectStringRows<'a> {
             Self::Classic(iter, bump) => {
                 let prop = iter.next()?;
                 let key = prop.key?;
-                let key_bytes = key.as_utf8(*bump)?;
+                let key_bytes = key.as_string(*bump)?;
                 Some((
                     key_bytes,
-                    prop.value.as_ref().and_then(|v| v.as_utf8(*bump)),
+                    prop.value.as_ref().and_then(|v| v.as_string(*bump)),
                     key.loc,
                 ))
             }
@@ -1685,7 +1670,7 @@ impl Diff {
         let bump = bun_alloc::Arena::new();
         (entry.root.get(group))
             .and_then(|rows| rows.get(dep.name.slice(buf)))
-            .and_then(|written| written.as_utf8(&bump))
+            .and_then(|written| written.as_string(&bump))
             .is_some_and(|written| {
                 dependency::trim_literal(written)
                     == dependency::trim_literal(dep.version.literal.slice(buf))
@@ -1993,7 +1978,6 @@ impl Package<u64> {
         kind: PackageKind<'_>,
         features: Features,
     ) -> crate::Result<()> {
-        initialize_store();
         let parsed = match crate::bun_json::ParsedJson::parse_package_json(source, log) {
             Ok(p) => p,
             Err(err) => {
@@ -2493,7 +2477,7 @@ impl Package<u64> {
 
         let name: &[u8] = 'name: {
             if let Some(name_q) = json.as_property(b"name") {
-                if let Some(name) = name_q.expr.as_utf8(&bump) {
+                if let Some(name) = name_q.expr.as_string(&bump) {
                     if !name.is_empty() {
                         // Non-root names become bun.lock `packages` keys, read back only if safe.
                         if is_main || dependency::is_safe_lockfile_package_name(name) {
@@ -2867,13 +2851,11 @@ impl Package<u64> {
 
                     break 'bin;
                 }
-                if let ExprData::EString(stri) = &bin.expr.data {
-                    if !stri.data.is_empty() {
+                if let Some(stri) = bin.expr.as_utf8_string_literal() {
+                    if !stri.is_empty() {
                         self.bin = Bin {
                             tag: bin::Tag::File,
-                            value: bin::Value::init_file(
-                                string_builder.append::<String>(&stri.data),
-                            ),
+                            value: bin::Value::init_file(string_builder.append::<String>(stri)),
                             ..Default::default()
                         };
                         break 'bin;
@@ -2890,7 +2872,7 @@ impl Package<u64> {
                 // the files in an existing bin directory, use
                 // directories.bin.
                 if let Some(bin_prop) = dirs.expr.as_property(b"bin") {
-                    if let Some(str_) = bin_prop.expr.as_utf8(&bump) {
+                    if let Some(str_) = bin_prop.expr.as_string(&bump) {
                         if !str_.is_empty() {
                             self.bin = Bin {
                                 tag: bin::Tag::Dir,
@@ -2953,7 +2935,7 @@ impl Package<u64> {
 
         if is_main {
             *ctx.workspace_root_name_hash = self.name_hash;
-            let version = json.get(b"version").and_then(|v| v.as_utf8(&bump));
+            let version = json.get(b"version").and_then(|v| v.as_string(&bump));
             *ctx.workspace_root_version = version.unwrap_or_default().into();
         }
 

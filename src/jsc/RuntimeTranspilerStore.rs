@@ -6,8 +6,8 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use bun_alloc::Arena;
-use bun_ast::ASTMemoryAllocator;
 use bun_ast::Loader;
+use bun_ast::ScopedAstAlloc;
 use bun_ast::runtime::TestRunRole;
 use bun_ast::{ImportRecord, ImportRecordFlags};
 use bun_bundler::analyze_transpiled_module;
@@ -384,8 +384,7 @@ bun_core::intrusive_field!(TranspilerJob, next: Link<Self>);
 
 /// Per-worker output buffer. The printer is the **only** state
 /// retained across `run()` calls — its backing `Vec<u8>` is genuinely worth
-/// reusing (capped at 512 K / 2 M below). The parse arena and AST memory
-/// store, by contrast, are stack-local per call and bulk-freed on return; see
+/// reusing (capped at 512 K / 2 M below). The parse arena is stack-local per call and bulk-freed on return; see
 /// the RSS-regression note in `run()`.
 //
 // Not `thread_local!`: its `LocalKey` wrapper showed up on the async-import hot path. The buffer is not freed at thread exit.
@@ -516,7 +515,7 @@ impl TranspilerJob {
     fn run(self: Unique<Self>, ticket: &crate::Ticket) {
         // Stack-local per call, bulk-freed on return. An earlier version hoisted
         // this to a per-worker-thread leaked `Box<MimallocArena>` (and a second
-        // one inside a leaked `ASTMemoryAllocator`) and only `reset()` it at
+        // one for the AST) and only `reset()` it at
         // the *start* of the next call. On a 64-core box ~40 thread-pool
         // workers each parse one or two modules then go idle, leaving ~80
         // undestroyed `mi_heap_t`s holding ~7 MB requested / ~10–11 MB
@@ -527,7 +526,9 @@ impl TranspilerJob {
         // `mi_heap_destroy`, so the per-call heap-churn is identical to a
         // start-of-call `reset()` but the worker holds **zero** retained pages
         // between calls.
-        let arena = Arena::new();
+        let backing_arena = Arena::new();
+        let mut buffer = core::mem::MaybeUninit::uninit();
+        let arena = &bun_alloc::AstArena::with_buffer_in(&mut buffer, &backing_arena);
 
         // `defer this.dispatchToMainThread()` — fires on every return path.
         let mut job = scopeguard::guard(self, |this| this.dispatch_to_main_thread(ticket));
@@ -554,11 +555,8 @@ impl TranspilerJob {
             return;
         }
 
-        // `borrowing()`: the AST node store and the
-        // `AstVec` spill share `arena`'s heap and are bulk-freed when `arena`
-        // drops at the end of `run()`.
-        let mut ast_memory_store = ASTMemoryAllocator::borrowing(&arena);
-        let _ast_scope = ast_memory_store.enter();
+        // The `AstVec` spill is bulk-freed when `backing_arena` drops at the end of `run()`.
+        let _ast_scope = ScopedAstAlloc::with_spill(arena);
 
         let path = bun_paths::fs::Path::init(&this.path_text);
         let specifier = path.text;
@@ -587,7 +585,7 @@ impl TranspilerJob {
             ptr::read(transpiler.as_ptr())
         });
         let transpiler: &mut Transpiler<'_> = &mut transpiler_storage;
-        transpiler.set_arena(&arena);
+        transpiler.set_arena(arena);
         transpiler.resolver.log = &log;
         transpiler.resolver.package_manager_log = None;
         // SAFETY: `resolver.opts` is a value field of this copy, which is never dropped, so an alias of the job's list, which outlives the copy, can overwrite its list.
@@ -625,7 +623,7 @@ impl TranspilerJob {
 
         let mut data_url_body = Vec::new();
         let mut parse_options = ParseOptions {
-            arena: &arena,
+            arena,
             log: &log,
             path,
             loader,
@@ -827,9 +825,9 @@ impl TranspilerJob {
                 cache: &cache,
             };
             transpiler.print_with_source_map(
-                // Same per-call `arena` that `transpiler.set_arena(&arena)`
+                // Same per-call `arena` that `transpiler.set_arena(arena)`
                 // and `parse_options.arena` used to build `parse_result.ast`.
-                &arena,
+                arena,
                 parse_result,
                 &mut source_code_printer,
                 js_printer::Format::EsmAscii,
@@ -882,7 +880,7 @@ impl TranspilerJob {
             ..ResolvedSource::printed(printed_ast, source_code)
         };
 
-        // `arena` and `ast_memory_store` drop here (after `_ast_scope` restores
+        // `backing_arena` drops here (after `_ast_scope` restores
         // the thread-local AST heap pointer), `mi_heap_destroy`ing every parse
         // / AST allocation made by this call. Nothing references them past
         // this point — `source_code` above is a fresh WTF::String copy.

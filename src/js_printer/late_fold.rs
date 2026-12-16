@@ -5,7 +5,7 @@
 
 use crate::__gated_printer::Printer;
 use crate::{ExprFlag, ExprFlagSet, WriterTrait};
-use bun_alloc::Arena;
+use bun_alloc::{Arena, AstArena};
 use bun_ast::expr::{EqlParser, Equality, LooseEql, StrictEql};
 use bun_ast::fold_string_addition::{FoldStringAdditionKind, fold_string_addition};
 use bun_ast::known_value::{
@@ -233,7 +233,7 @@ impl<W: WriterTrait> Printer<'_, W> {
                 Some(match self.constant_truthiness(test) {
                     Some(true) => self.late_fold(e.yes),
                     Some(false) => self.late_fold(e.no),
-                    None => Expr::init(E::If { test, ..*e }, expr.loc),
+                    None => Expr::allocate(self.bump, E::If { test, ..*e }, expr.loc),
                 })
             }
             _ => None,
@@ -241,7 +241,9 @@ impl<W: WriterTrait> Printer<'_, W> {
 
         // "a = id(() => {})" does not name the function.
         if folded.is_anonymous_named() {
-            return Some(Expr::init(E::Number::new(0.0), expr.loc).join_with_comma(folded));
+            return Some(
+                Expr::init(E::Number::new(0.0), expr.loc).join_with_comma(self.bump, folded),
+            );
         }
         Some(folded)
     }
@@ -262,7 +264,11 @@ impl<W: WriterTrait> Printer<'_, W> {
             return Some(value);
         }
         let comment = name.into();
-        Some(Expr::init(E::InlinedEnum { value, comment }, loc))
+        Some(Expr::allocate(
+            self.bump,
+            E::InlinedEnum { value, comment },
+            loc,
+        ))
     }
 
     fn late_fold_index(&mut self, e: &E::Index, loc: Loc) -> Option<Expr> {
@@ -288,7 +294,7 @@ impl<W: WriterTrait> Printer<'_, W> {
             optional_chain: e.optional_chain,
             ..Default::default()
         };
-        crate::lexer::is_identifier(&name).then(|| Expr::init(dot, loc))
+        crate::lexer::is_identifier(&name).then(|| Expr::allocate(self.bump, dot, loc))
     }
 
     fn late_fold_template(&mut self, e: &E::Template, loc: Loc) -> Option<Expr> {
@@ -319,14 +325,15 @@ impl<W: WriterTrait> Printer<'_, W> {
             head: unshared_text(&e.head),
         };
         // `fold` can return a pointer to its receiver.
-        let mut template = Expr::init(template, loc).data.e_template()?;
-        Some(template.fold(self.bump, loc))
+        Some(bun_ast::StoreRef::new_in(template, self.bump).fold(self.bump, loc))
     }
 
     /// Comparing and joining strings links and flattens ropes in place.
     fn unshared(&self, expr: Expr) -> Expr {
         match expr.unwrap_inlined().data {
-            ExprData::EString(s) => Expr::init(s.flattened(self.bump).shallow_clone(), expr.loc),
+            ExprData::EString(s) => {
+                Expr::allocate(self.bump, s.flattened(self.bump).shallow_clone(), expr.loc)
+            }
             _ => expr,
         }
     }
@@ -349,11 +356,14 @@ impl<W: WriterTrait> Printer<'_, W> {
                     .iter()
                     .any(|arg| matches!(arg.data, ExprData::ESpread(_)))
             {
-                let effects = args.into_iter().fold(Expr::EMPTY, Expr::join_with_comma);
-                return Some(effects.join_with_comma(undefined));
+                let effects =
+                    (args.iter()).fold(Expr::EMPTY, |a, &b| a.join_with_comma(self.bump, b));
+                return Some(effects.join_with_comma(self.bump, undefined));
             }
             return Some(match simplify_unused_args(self, &args) {
-                Some(effects) => self.late_fold(effects).join_with_comma(undefined),
+                Some(effects) => self
+                    .late_fold(effects)
+                    .join_with_comma(self.bump, undefined),
                 None => undefined,
             });
         }
@@ -376,7 +386,7 @@ impl<W: WriterTrait> Printer<'_, W> {
                 .map(|value| Expr::init(E::Boolean { value: !value }, loc)),
             _ => None,
         };
-        folded.or_else(|| Some(Expr::init(E::Unary { value, ..*e }, loc)))
+        folded.or_else(|| Some(Expr::allocate(self.bump, E::Unary { value, ..*e }, loc)))
     }
 
     /// Iterates, because "a + b + c" nests to the left without a limit.
@@ -399,7 +409,7 @@ impl<W: WriterTrait> Printer<'_, W> {
                 };
                 let folded = self.late_fold_binary(&binary, left_is_unshared, loc);
                 left_is_unshared = folded.is_some() && e.op == OpCode::BinAdd;
-                left = folded.or_else(|| Some(Expr::init(binary, loc)));
+                left = folded.or_else(|| Some(Expr::allocate(self.bump, binary, loc)));
             }
         }
         left
@@ -423,7 +433,10 @@ impl<W: WriterTrait> Printer<'_, W> {
                 let effects = simplify_unused_expr(self, unused).unwrap_or(Expr::EMPTY);
                 // Unwrapping "[a + b]" brings out operators that are not folded yet.
                 let effects = self.late_fold(effects);
-                Some(head.join_with_comma(effects).join_with_comma(e.right))
+                Some(
+                    head.join_with_comma(self.bump, effects)
+                        .join_with_comma(self.bump, e.right),
+                )
             }
             OpCode::BinLooseEq | OpCode::BinLooseNe | OpCode::BinStrictEq | OpCode::BinStrictNe => {
                 let [left, right] = [e.left, e.right].map(|it| self.unshared(it).data);
@@ -463,7 +476,7 @@ impl<W: WriterTrait> Printer<'_, W> {
 }
 
 impl<'a, W: WriterTrait> HelperContext<'a> for Printer<'a, W> {
-    fn arena(&self) -> &'a Arena {
+    fn arena(&self) -> &'a AstArena<'a> {
         self.bump
     }
 

@@ -33,7 +33,7 @@ use bun_jsc::uuid::UUID;
 use bun_jsc::webcore::DOMURL;
 use bun_jsc::{
     self as jsc, ArrayBuffer, GlobalRef, JSGlobalObject, JSPromise, JSValue, JsResult, Node,
-    PendingAbortSignal, StringJsc as _, VirtualMachine,
+    PendingAbortSignal, StringJsc as _,
 };
 use bun_paths as paths;
 use bun_paths::Path;
@@ -140,37 +140,40 @@ pub(crate) mod BunInfo {
     }
 
     #[inline]
-    fn str_expr(s: &[u8]) -> Expr {
-        Expr::init(EString::init(s), Loc::EMPTY)
+    fn str_expr(arena: &bun_alloc::AstArena, s: &[u8]) -> Expr {
+        Expr::allocate(arena, EString::init(s), Loc::EMPTY)
     }
 
     #[inline]
-    fn prop(key: &'static [u8], value: Expr) -> G::Property {
+    fn prop(arena: &bun_alloc::AstArena, key: &'static [u8], value: Expr) -> G::Property {
         G::Property {
-            key: Some(str_expr(key)),
+            key: Some(str_expr(arena, key)),
             value: Some(value),
             ..G::Property::default()
         }
     }
 
-    /// `_transpiler` is an unused witness; expressions allocate from the
-    /// global expr `Store` used by `Expr::init`.
-    pub(crate) fn generate<B>(_transpiler: B) -> Expr {
+    pub(crate) fn generate(arena: &bun_alloc::AstArena) -> Expr {
         let info = BunInfo {
             bun_version: Global::package_json_version.as_bytes(),
             platform: generate_platform::for_os(),
         };
 
         // `JSON.toAST(allocator, BunInfo, info)` — hand-expanded:
-        let platform_props = bun_alloc::AstAlloc::vec_from_iter([
-            prop(b"os", str_expr(os_tag_name(info.platform.os))),
-            prop(
-                b"arch",
-                str_expr(arch_tag_name(bun_core::Environment::ARCH)),
-            ),
-            prop(b"version", str_expr(info.platform.version)),
-        ]);
-        let platform_expr = Expr::init(
+        let platform_props = G::PropertyList::from_slice_in(
+            &[
+                prop(arena, b"os", str_expr(arena, os_tag_name(info.platform.os))),
+                prop(
+                    arena,
+                    b"arch",
+                    str_expr(arena, arch_tag_name(bun_core::Environment::ARCH)),
+                ),
+                prop(arena, b"version", str_expr(arena, info.platform.version)),
+            ],
+            arena,
+        );
+        let platform_expr = Expr::allocate(
+            arena,
             E::Object {
                 properties: platform_props,
                 is_single_line: false,
@@ -179,11 +182,15 @@ pub(crate) mod BunInfo {
             Loc::EMPTY,
         );
 
-        let root_props = bun_alloc::AstAlloc::vec_from_iter([
-            prop(b"bun_version", str_expr(info.bun_version)),
-            prop(b"platform", platform_expr),
-        ]);
-        Expr::init(
+        let root_props = G::PropertyList::from_slice_in(
+            &[
+                prop(arena, b"bun_version", str_expr(arena, info.bun_version)),
+                prop(arena, b"platform", platform_expr),
+            ],
+            arena,
+        );
+        Expr::allocate(
+            arena,
             E::Object {
                 properties: root_props,
                 is_single_line: false,
@@ -1964,10 +1971,10 @@ impl<const SSL: bool> NewServer<SSL> {
         let buffer_writer = bun_js_printer::BufferWriter::init();
         let mut writer = bun_js_printer::BufferPrinter::init(buffer_writer);
         let source = bun_ast::Source::init_empty_file(b"info.json");
-        let transpiler = VirtualMachine::VirtualMachine::get().transpiler.get();
+        let backing_arena = bun_alloc::Arena::borrowing_default();
         let _ = bun_js_printer::print_json(
             &mut writer,
-            BunInfo::generate(transpiler),
+            BunInfo::generate(&bun_alloc::AstArena::new_in(&backing_arena)),
             &source,
             bun_js_printer::PrintJsonOptions {
                 mangled_props: None,

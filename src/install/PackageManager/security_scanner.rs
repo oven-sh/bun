@@ -1278,16 +1278,16 @@ fn parse_security_advisories_from_expr(
 ) -> Result<Box<[SecurityAdvisory]>, Error> {
     let mut advisories_list: Vec<SecurityAdvisory> = Vec::new();
 
-    let ExprData::EArrayJSON(array) = &advisories_expr.data else {
+    if !advisories_expr.is_array() {
         Output::err_generic(
             "Security scanner 'advisories' field must be an array, got: {}",
             (advisories_expr.data.tag_name(),),
         );
         return Err(crate::Error::InvalidAdvisoriesFormat);
-    };
+    }
 
-    for (i, item_value) in array.get().items().iter().enumerate() {
-        let item = Expr::from_json_value(item_value, advisories_expr.loc);
+    let mut items = advisories_expr.as_array();
+    for (i, item) in core::iter::from_fn(|| items.as_mut()?.next()).enumerate() {
         if !matches!(item.data, ExprData::EObjectJSON(_)) {
             Output::err_generic(
                 "Security advisory at index {} must be an object, got: {}",

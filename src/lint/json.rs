@@ -6,7 +6,7 @@ use crate::options::Json;
 use crate::utils::text::{number_to_string, string_from_code_points};
 use bun_ast::E::JsonValue;
 use bun_ast::expr::Data;
-use bun_ast::{ASTMemoryAllocator, Expr, Log, Source};
+use bun_ast::{Expr, Log, Source};
 use bun_core::strings;
 use bun_parsers::json::ParsedJson;
 use bun_parsers::json5::JSON5Parser;
@@ -38,8 +38,6 @@ pub fn parse(text: &[u8]) -> Option<Json> {
     if text.is_empty() {
         return None;
     }
-    let mut allocator = ASTMemoryAllocator::default();
-    let _scope = allocator.enter();
     let source = Source::init_path_string(b"".as_slice(), text);
     let log = Log::init();
     let parsed = ParsedJson::parse_jsonc_document(&source, &log).ok()?;
@@ -197,16 +195,15 @@ pub fn with_parsed<T>(
     text: &[u8],
     read: impl FnOnce(&Expr) -> T,
 ) -> Result<T, SyntaxError> {
-    let arena = bun_alloc::Arena::new();
-    let mut allocator = ASTMemoryAllocator::borrowing(&arena);
-    let _scope = allocator.enter();
+    let backing_arena = bun_alloc::Arena::new();
+    let arena = &bun_alloc::AstArena::new_in(&backing_arena);
     let text = bun_core::strings::without_utf8_bom(text);
     let source = Source::init_path_string(b"".as_slice(), text);
     let mut log = Log::init();
     let root = match notation {
-        Notation::Json5 => JSON5Parser::parse(&source, &log, &arena).ok(),
-        Notation::Toml => TOML::parse(&source, &log, &arena, false).ok(),
-        Notation::Yaml => YAML::parse(&source, &log, &arena, CyclicAliases::Reject).ok(),
+        Notation::Json5 => JSON5Parser::parse(&source, &log, arena).ok(),
+        Notation::Toml => TOML::parse(&source, &log, arena, false).ok(),
+        Notation::Yaml => YAML::parse(&source, &log, arena, CyclicAliases::Reject).ok(),
     };
     let Some(root) = root else {
         let first = log.msgs.get_mut().first().map(|it| &it.data);

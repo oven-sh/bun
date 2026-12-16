@@ -3,7 +3,7 @@
 use crate::convert::{ConvertError, Converted, JsxKind, Recorded, Root, WrappedDefault, convert};
 use crate::finding::{Detail, Finding, FindingKind, Suggestion};
 use crate::host::LintHost;
-use bun_ast::ASTMemoryAllocator;
+use bun_ast::ScopedAstAlloc;
 use bun_core::strings;
 use bun_lint::ast::{BinOp, File, Func};
 use bun_lint::span::Span;
@@ -95,17 +95,16 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), Vec<Finding>> {
         // Nothing from the previous function is still in use. Most functions are small, so a new heap for each would
         // cost more than it's worth.
-        let _ = self.arena.reset_retain_with_limit(8 * 1024 * 1024);
-        let arena = &self.arena;
-        let mut allocator = ASTMemoryAllocator::borrowing(arena);
-        let _scope = allocator.enter();
+        self.arena.reset_retain_with_limit(8 * 1024 * 1024);
+        let arena = &bun_alloc::AstArena::new_in(&self.arena);
+        let _scope = ScopedAstAlloc::with_spill(arena);
         let converted = match convert(self.file, arena, func, self.flavor) {
             Ok(converted) => converted,
             Err(ConvertError::Using) => return Ok(()),
             Err(ConvertError::ThisParameter) => return Err(Vec::new()),
             Err(ConvertError::TooDeep) => return Err(vec![too_deep()]),
         };
-        let host = LintHost::new(&converted, self.file.text());
+        let host = LintHost::new(&converted, self.file, arena);
         let node = match &converted.root {
             Root::Function(function) => FunctionNode::Function(function),
             Root::Arrow(arrow) => FunctionNode::Arrow(arrow),

@@ -8,7 +8,7 @@ use bun_ast::{E, Expr, ExprData, ExprNodeList, G, Loc, ToJSError};
 use bun_ast::{Log, Range, Source};
 use bun_bundler::entry_points::MacroEntryPoint;
 use bun_bundler::transpiler::ParserHost;
-use bun_collections::{HashMap, VecExt};
+use bun_collections::HashMap;
 use bun_core::Output;
 use bun_core::strings;
 use bun_dotenv::Loader as DotEnvLoader;
@@ -41,7 +41,7 @@ fn is_macro_path(str: &[u8]) -> bool {
 #[inline(never)] // --trim cuts macros at the call.
 fn call_macro(
     host: &mut ParserHost<'_, '_>,
-    bump: &bun_alloc::Arena,
+    bump: &bun_alloc::AstArena,
     import_record_path: &[u8],
     source_dir: &[u8],
     log: &Log,
@@ -173,7 +173,7 @@ fn call_macro(
 #[bun_core::define_linked(bun_bundler)]
 fn __bun_call_macro(
     host: &mut ParserHost<'_, '_>,
-    bump: &bun_alloc::Arena,
+    bump: &bun_alloc::AstArena,
     import_record_path: &[u8],
     source_dir: &[u8],
     log: &Log,
@@ -672,7 +672,7 @@ impl Conversion {
 /// Containers are filled once every node has its `Expr`, because they can form cycles.
 fn expr_from_nodes(
     nodes: &[Node],
-    bump: &bun_alloc::Arena,
+    bump: &bun_alloc::AstArena,
     log: &Log,
     caller: Expr,
 ) -> crate::Result<Expr> {
@@ -686,20 +686,24 @@ fn expr_from_nodes(
             &Node::Boolean(value) => Expr::init(E::Boolean { value }, loc),
             &Node::Number(value) => Expr::init(E::Number::new(value), loc),
             // As UTF-16, the printer escapes it correctly.
-            Node::String(text) => {
-                Expr::init(E::EString::init_utf16(bump.alloc_slice_copy(text)), loc)
-            }
-            Node::Array(_) => Expr::init(
+            Node::String(text) => Expr::allocate(
+                bump,
+                E::EString::init_utf16(bump.alloc_slice_copy(text)),
+                loc,
+            ),
+            Node::Array(_) => Expr::allocate(
+                bump,
                 E::Array {
-                    items: bun_alloc::AstAlloc::vec(),
+                    items: ExprNodeList::new(),
                     was_originally_macro: true,
                     ..Default::default()
                 },
                 loc,
             ),
-            Node::Object(_) => Expr::init(
+            Node::Object(_) => Expr::allocate(
+                bump,
                 E::Object {
-                    properties: bun_alloc::AstAlloc::vec(),
+                    properties: G::PropertyList::new(),
                     was_originally_macro: true,
                     ..Default::default()
                 },
@@ -716,17 +720,18 @@ fn expr_from_nodes(
     for (node, expr) in nodes.iter().zip(&exprs) {
         match (node, expr.data) {
             (Node::Array(items), ExprData::EArray(mut array)) => {
-                array.items = ExprNodeList::init_capacity(items.len());
+                array.items = ExprNodeList::with_capacity_in(items.len(), bump);
                 for &item in items {
-                    VecExt::append(&mut array.items, exprs[item]);
+                    array.items.push(bump, exprs[item]);
                 }
             }
             (Node::Object(properties), ExprData::EObject(mut object)) => {
-                object.properties = G::PropertyList::init_capacity(properties.len());
+                object.properties = G::PropertyList::with_capacity_in(properties.len(), bump);
                 for (key, value) in properties {
-                    let key = Expr::init(E::EString::init(bump.alloc_slice_copy(key)), loc);
-                    VecExt::append(
-                        &mut object.properties,
+                    let key =
+                        Expr::allocate(bump, E::EString::init(bump.alloc_slice_copy(key)), loc);
+                    object.properties.push(
+                        bump,
                         G::Property {
                             flags: E::own_key_property_flags(&key),
                             key: Some(key),
@@ -747,7 +752,7 @@ fn expr_from_nodes(
 /// leaf below both.
 fn expr_from_blob(
     bytes: &[u8],
-    bump: &bun_alloc::Arena,
+    bump: &bun_alloc::AstArena,
     content_type: &[u8],
     log: &Log,
     loc: Loc,
@@ -799,7 +804,8 @@ fn expr_from_blob(
             &owned[..]
         };
         let data = Str::new(bump.alloc_slice_copy(unquoted));
-        return Ok(Expr::init(
+        return Ok(Expr::allocate(
+            bump,
             E::String {
                 data,
                 ..Default::default()
@@ -823,7 +829,8 @@ fn expr_from_blob(
     i += mid.len();
     let n = bun_base64::encode(&mut buf[i..], bytes);
     let data = Str::new(&buf[..i + n]);
-    Ok(Expr::init(
+    Ok(Expr::allocate(
+        bump,
         E::String {
             data,
             ..Default::default()

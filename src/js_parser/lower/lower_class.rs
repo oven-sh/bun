@@ -12,7 +12,7 @@
 
 use core::mem::{replace, take};
 
-use bun_alloc::{Arena, ArenaVecExt as _};
+use bun_alloc::{Arena, ArenaVecExt as _, AstArena};
 use bun_ast::g::{DeclList, Property, PropertyKind};
 use bun_ast::{
     self as js_ast, B, E, Expr, ExprData, ExprNodeList, Flags, G, Loc, LocRef, S, Stmt, StmtData,
@@ -462,8 +462,8 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
                 let loc = decorator.loc;
                 let closure = Self::arrow(p, &[], *decorator, loc);
                 let (ref_, assign) = self.capture(p, b"_dec", closure);
-                self.append_to_computed_property_chain(assign);
-                *decorator = call(Self::use_ref(p, ref_, loc), &[], loc);
+                self.append_to_computed_property_chain(p.arena, assign);
+                *decorator = call(p.arena, Self::use_ref(p, ref_, loc), &[], loc);
             }
         }
     }
@@ -557,9 +557,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
                 self.extends_ref = Some(ref_);
             }
             if !class.ts_decorators.is_empty() {
-                let list = array(&take(&mut class.ts_decorators), loc);
+                let list = array(p.arena, &take(&mut class.ts_decorators), loc);
                 let (ref_, assign) = self.capture(p, b"_dec", list);
-                self.out.prefix.push(expr_stmt(assign));
+                self.out.prefix.push(Stmt::allocate_expr(p.arena, assign));
                 class_decorators_ref = Some(ref_);
             }
         }
@@ -652,7 +652,11 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             let (name, loc) = (p.load_name_from_ref(id.r#ref), arg.binding.loc);
             p.record_usage_impl(id.r#ref, false);
             let value = Expr::init_identifier(id.r#ref, loc);
-            assignments.push(Expr::assign(dot(this(loc), name, loc), value));
+            assignments.push(Expr::assign(
+                p.arena,
+                dot(p.arena, this(loc), name, loc),
+                value,
+            ));
 
             if self.info.use_define_for_class_fields {
                 let mut field = Property {
@@ -689,8 +693,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             let Some(key) = prop.key else { continue };
 
             if analysis.decorators == Decorators::Standard {
-                let (ref_, assign) = self.capture(p, b"_dec", array(&prop.ts_decorators, loc));
-                self.append_to_computed_property_chain(assign);
+                let (ref_, assign) =
+                    self.capture(p, b"_dec", array(p.arena, &prop.ts_decorators, loc));
+                self.append_to_computed_property_chain(p.arena, assign);
                 element.decorators_ref = Some(ref_);
             }
 
@@ -707,7 +712,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             let is_captured = is_computed && needs_value_of_key;
             if is_captured {
                 let (ref_, assign) = self.capture(p, b"_computedKey", key);
-                self.append_to_computed_property_chain(assign);
+                self.append_to_computed_property_chain(p.arena, assign);
                 element.key_no_side_effects = Self::use_ref(p, ref_, key.loc);
             }
 
@@ -725,7 +730,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
                 if is_captured {
                     element.prop.key = Some(chain);
                 } else if !chain.is_missing() {
-                    element.prop.key = Some(chain.join_with_comma(key));
+                    element.prop.key = Some(chain.join_with_comma(p.arena, key));
                     element.prop.flags.insert(Flags::Property::IsComputed);
                 }
                 last_key = Some((element, chain, is_computed && !is_captured));
@@ -742,10 +747,14 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             let mut key = element.key_no_side_effects;
             if must_capture {
                 let (ref_, assign) = self.capture(p, b"_computedKey", key);
-                before = before.join_with_comma(assign);
+                before = before.join_with_comma(p.arena, assign);
                 key = Self::use_ref(p, ref_, key.loc);
             }
-            element.prop.key = Some(before.join_with_comma(chain).join_with_comma(key));
+            element.prop.key = Some(
+                before
+                    .join_with_comma(p.arena, chain)
+                    .join_with_comma(p.arena, key),
+            );
             element.prop.flags.insert(Flags::Property::IsComputed);
             return;
         }
@@ -753,15 +762,18 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         // `static [(chain, "__keys")]`, deleted before anything can see it.
         let key = string(p.arena, b"__keys", loc);
         self.out.properties.push(Property {
-            key: Some(chain.join_with_comma(key)),
+            key: Some(chain.join_with_comma(p.arena, key)),
             flags: Flags::Property::IsStatic | Flags::Property::IsComputed,
             ..Default::default()
         });
-        (self.out.static_prologue).push(delete(member(this(loc), key)));
+        (self.out.static_prologue).push(delete(p.arena, member(p.arena, this(loc), key)));
     }
 
-    fn append_to_computed_property_chain(&mut self, expr: Expr) {
-        self.out.computed_property_chain = self.out.computed_property_chain.join_with_comma(expr);
+    fn append_to_computed_property_chain(&mut self, arena: &AstArena, expr: Expr) {
+        self.out.computed_property_chain = self
+            .out
+            .computed_property_chain
+            .join_with_comma(arena, expr);
     }
 
     #[optimize(size)]
@@ -824,7 +836,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
                 ClassSide::Instance => (this(key.loc), &mut self.out.instance_members),
                 ClassSide::Static => (self.outer_class_name(p, class), &mut self.out.suffix),
             };
-            list.push(Expr::assign(member(target, key), value));
+            list.push(Expr::assign(p.arena, member(p.arena, target, key), value));
         }
     }
 
@@ -846,13 +858,13 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
                 Some(value) => Self::keep_function_name(p, value, key),
                 None => undefined(self.class_loc),
             });
-            prop.initializer = Some(join_all_with_comma(&self.out.instance_members));
+            prop.initializer = Some(join_all_with_comma(p.arena, &self.out.instance_members));
             self.out.instance_members.clear();
         }
         self.out.properties.push(prop);
     }
 
-    fn append_member(&mut self, arena: &'a Arena, analysis: PropertyAnalysis, expr: Expr) {
+    fn append_member(&mut self, arena: &'a AstArena<'a>, analysis: PropertyAnalysis, expr: Expr) {
         if analysis.side == ClassSide::Instance {
             self.out.instance_members.push(expr);
         } else {
@@ -868,7 +880,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             return value;
         }
         let key = Self::name_of_key(p, key);
-        member(object(&[(key, value)], value.loc), key)
+        member(p.arena, object(p.arena, &[(key, value)], value.loc), key)
     }
 
     /// Before Bun 1.5, `bun run` folds `{ key: value }.key`, unless the object has a second property.
@@ -878,7 +890,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         }
         let (key, loc) = (Self::name_of_key(p, key), value.loc);
         let other = (string(p.arena, b"_", loc), number(0, loc));
-        member(object(&[other, (key, value)], loc), key)
+        member(p.arena, object(p.arena, &[other, (key, value)], loc), key)
     }
 
     fn name_of_key(p: &P<'a, '_, TYPESCRIPT>, key: Expr) -> Expr {
@@ -941,19 +953,19 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         };
         self.lower_field(p, class, storage, analysis, storage_key);
 
-        let value = member(this(loc), Self::use_private(p, ref_, loc));
+        let value = member(p.arena, this(loc), Self::use_private(p, ref_, loc));
         self.push_getter(p, prop, value);
-        let target = member(this(loc), Self::use_private(p, ref_, loc));
+        let target = member(p.arena, this(loc), Self::use_private(p, ref_, loc));
         let key = Some(key);
         self.push_setter(p, &Property { key, ..*prop }, loc, |_, value| {
-            Expr::assign(target, value)
+            Expr::assign(p.arena, target, value)
         });
     }
 
     /// `get key() { return value }`, with the key and the modifiers of `like`.
     fn push_getter(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, like: &Property, value: Expr) {
         let loc = value.loc;
-        let body = [return_stmt(value)];
+        let body = [return_stmt(p.arena, value)];
         self.out.properties.push(Property {
             kind: PropertyKind::Get,
             key: like.key,
@@ -973,7 +985,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     ) {
         let arg = Self::generate_arg(p, b"_val");
         let value = Self::use_ref(p, arg, loc);
-        let body = [expr_stmt(set(p, value))];
+        let body = [Stmt::allocate_expr(p.arena, set(p, value))];
         self.out.properties.push(Property {
             kind: PropertyKind::Set,
             key: like.key,
@@ -1009,11 +1021,11 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         let (target, list) = match element.analysis.side {
             ClassSide::Static => (name, &mut self.out.static_experimental_decorators),
             ClassSide::Instance => (
-                dot(name, b"prototype", loc),
+                dot(p.arena, name, b"prototype", loc),
                 &mut self.out.instance_experimental_decorators,
             ),
         };
-        let args = [array(&values, loc), target, key, descriptor];
+        let args = [array(p.arena, &values, loc), target, key, descriptor];
         list.push(Self::call_runtime(
             p,
             loc,
@@ -1065,10 +1077,13 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             values.push(p.param_types_metadata(&args, loc));
         }
 
-        let args = [array(&values, loc), self.outer_class_name(p, class)];
+        let args = [
+            array(p.arena, &values, loc),
+            self.outer_class_name(p, class),
+        ];
         let value = Self::call_runtime(p, loc, b"__legacyDecorateClassTS", &args);
         let name = self.outer_class_name(p, class);
-        self.out.suffix.push(Expr::assign(name, value));
+        self.out.suffix.push(Expr::assign(p.arena, name, value));
     }
 
     #[optimize(size)]
@@ -1107,7 +1122,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
                     let function = self.lower_private_method(p, &prop, analysis, hint, fn_ref);
                     let access = Self::private_access(p, private, analysis);
                     let element = decorate_element(p, &[access, function]);
-                    Expr::assign(Self::use_ref(p, fn_ref, loc), element)
+                    Expr::assign(arena, Self::use_ref(p, fn_ref, loc), element)
                 }
             };
             return self.out.decorator_elements[order].push(element);
@@ -1148,9 +1163,13 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
                     self.capture(p, concat(arena, &[b"_", hint, b"_acc"]), element);
                 let (prop, loc) = (unmapped(prop), UNMAPPED);
                 let descriptor = Self::use_ref(p, ref_, loc);
-                self.push_getter(p, &prop, call_on_this(dot(descriptor, b"get", loc), None));
+                self.push_getter(
+                    p,
+                    &prop,
+                    call_on_this(arena, dot(arena, descriptor, b"get", loc), None),
+                );
                 self.push_setter(p, &prop, loc, |_, value| {
-                    call_on_this(dot(descriptor, b"set", loc), Some(value))
+                    call_on_this(arena, dot(arena, descriptor, b"set", loc), Some(value))
                 });
                 assign
             };
@@ -1194,20 +1213,22 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             ..*prop
         });
         let method = || match analysis.side {
-            ClassSide::Static => member(this(loc), string(arena, name, loc)),
-            ClassSide::Instance => {
-                member(dot(this(loc), b"prototype", loc), string(arena, name, loc))
-            }
+            ClassSide::Static => member(arena, this(loc), string(arena, name, loc)),
+            ClassSide::Instance => member(
+                arena,
+                dot(arena, this(loc), b"prototype", loc),
+                string(arena, name, loc),
+            ),
         };
         let (method_ref, assign) = self.capture(p, concat(arena, &[b"_", hint]), method());
         self.out.static_prologue.push(assign);
-        self.out.static_prologue.push(delete(method()));
+        self.out.static_prologue.push(delete(arena, method()));
 
         let (prop, function) = (&unmapped(*prop), Self::use_ref(p, fn_ref, UNMAPPED));
         match analysis.kind {
-            ElementKind::Getter => self.push_getter(p, prop, call_on_this(function, None)),
+            ElementKind::Getter => self.push_getter(p, prop, call_on_this(arena, function, None)),
             ElementKind::Setter => self.push_setter(p, prop, UNMAPPED, |_, value| {
-                call_on_this(function, Some(value))
+                call_on_this(arena, function, Some(value))
             }),
             _ => self.push_getter(p, prop, function),
         }
@@ -1234,14 +1255,18 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             left: name,
             right: target,
         };
-        let has = Self::arrow(p, &[object_ref], Expr::init(has, loc), loc);
+        let has = Self::arrow(p, &[object_ref], Expr::allocate(arena, has, loc), loc);
         if analysis.kind != ElementKind::Field {
             return access_object(arena, &[has], loc);
         }
 
-        let get = Self::arrow(p, &[object_ref], member(target, name), loc);
+        let get = Self::arrow(p, &[object_ref], member(arena, target, name), loc);
         let value_ref = Self::generate_arg(p, b"_val");
-        let set = Expr::assign(member(target, name), Self::use_ref(p, value_ref, loc));
+        let set = Expr::assign(
+            arena,
+            member(arena, target, name),
+            Self::use_ref(p, value_ref, loc),
+        );
         let set = Self::arrow(p, &[object_ref, value_ref], set, loc);
         access_object(arena, &[has, get, set], loc)
     }
@@ -1274,7 +1299,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             None => undefined(loc),
         };
         let start = Self::call_runtime(p, loc, b"__decoratorStart", &[base]);
-        self.out.static_prologue.push(Expr::assign(context, start));
+        self.out
+            .static_prologue
+            .push(Expr::assign(p.arena, context, start));
         for elements in &self.out.decorator_elements {
             self.out.static_prologue.extend_from_slice(elements);
         }
@@ -1297,12 +1324,12 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         let element = Self::call_runtime(p, loc, b"__decorateElement", &args);
         self.out
             .static_prologue
-            .push(Expr::assign(decorated, element));
+            .push(Expr::assign(p.arena, decorated, element));
 
         if self.form == Form::Declaration {
             let name = self.outer_class_name(p, class);
             let decorated = Self::use_ref(p, ref_, name.loc);
-            self.out.suffix.push(Expr::assign(name, decorated));
+            self.out.suffix.push(Expr::assign(p.arena, name, decorated));
         }
         let run = self.run_extra_initializers(p, CLASS_EXTRA_INITIALIZERS, decorated);
         self.out.suffix.push(run);
@@ -1327,7 +1354,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             return;
         }
         let mut stmts = BumpVec::with_capacity_in(self.out.instance_members.len() + 2, p.arena);
-        stmts.extend(self.out.instance_members.iter().copied().map(expr_stmt));
+        stmts.extend(
+            (self.out.instance_members.iter()).map(|&expr| Stmt::allocate_expr(p.arena, expr)),
+        );
 
         if let Some(mut ctor) = self.ctor {
             return self.insert_stmts_after_super_call(p, &mut ctor.func.body, stmts);
@@ -1337,7 +1366,10 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         if class.extends.is_some() {
             let arguments = p.new_symbol(SymbolKind::Unbound, ARGUMENTS_STR);
             VecExt::append(&mut p.current_scope.generated, arguments);
-            stmts.insert(0, call_super_with(Expr::init_identifier(arguments, loc)));
+            stmts.insert(
+                0,
+                call_super_with(p.arena, Expr::init_identifier(arguments, loc)),
+            );
         }
         let ctor = Property {
             key: Some(string(p.arena, b"constructor", loc)),
@@ -1382,8 +1414,8 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         VecExt::append(&mut p.current_scope.generated, args_ref);
         VecExt::append(&mut p.current_scope.generated, super_ctor.ref_);
         p.record_usage(super_ctor.ref_);
-        stmts.insert(0, call_super_with(Self::use_ref(p, args_ref, loc)));
-        stmts.push(return_stmt(this(loc)));
+        stmts.insert(0, call_super_with(arena, Self::use_ref(p, args_ref, loc)));
+        stmts.push(return_stmt(arena, this(loc)));
         let shim = E::Arrow {
             args: Self::args(p, &[args_ref], loc),
             has_rest_arg: true,
@@ -1396,11 +1428,11 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         let local = S::Local {
             decls: DeclList::init_one(G::Decl {
                 binding: Self::binding(p, super_ctor.ref_, loc),
-                value: Some(Expr::init(shim, loc)),
+                value: Some(Expr::allocate(arena, shim, loc)),
             }),
             ..Default::default()
         };
-        insert_after_directives(arena, body, &[Stmt::alloc(local, loc)]);
+        insert_after_directives(arena, body, &[Stmt::allocate(arena, local, loc)]);
     }
 
     /// Appends `stmt`, which declares the class, and the code around it.
@@ -1413,7 +1445,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         stmts.extend(self.temps_declaration(p));
         stmts.extend_from_slice(&self.out.prefix);
         stmts.push(stmt);
-        stmts.extend(self.out.suffix.iter().copied().map(expr_stmt));
+        stmts.extend((self.out.suffix.iter()).map(|&expr| Stmt::allocate_expr(p.arena, expr)));
     }
 
     #[optimize(size)]
@@ -1425,7 +1457,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             .chain([class])
             .chain(self.out.suffix.iter().copied())
             .chain(decorated)
-            .fold(Expr::EMPTY, Expr::join_with_comma);
+            .fold(Expr::EMPTY, |a, b| a.join_with_comma(p.arena, b));
         if self.out.temps.is_empty() {
             return value;
         }
@@ -1441,7 +1473,12 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             None => value,
             Some(name) => Self::keep_name_in_output(p, value, string(p.arena, name, loc)),
         };
-        call(Self::arrow(p, &self.out.temps, value, loc), &[], loc)
+        call(
+            p.arena,
+            Self::arrow(p, &self.out.temps, value, loc),
+            &[],
+            loc,
+        )
     }
 
     fn temps_declaration(&self, p: &mut P<'a, '_, TYPESCRIPT>) -> Option<Stmt> {
@@ -1462,7 +1499,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             decls: DeclList::from_bump_vec(decls),
             ..Default::default()
         };
-        Some(Stmt::alloc(local, self.class_loc))
+        Some(p.s(local, self.class_loc))
     }
 
     fn generate_temp_ref(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, name: &'a [u8]) -> Ref {
@@ -1485,7 +1522,10 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         value: Expr,
     ) -> (Ref, Expr) {
         let ref_ = self.generate_temp_ref(p, name);
-        (ref_, Expr::assign(Self::use_ref(p, ref_, value.loc), value))
+        (
+            ref_,
+            Expr::assign(p.arena, Self::use_ref(p, ref_, value.loc), value),
+        )
     }
 
     /// A parameter of a generated function that has no code of the user in it.
@@ -1513,7 +1553,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         name: &'static [u8],
         args: &[Expr],
     ) -> Expr {
-        p.call_runtime(loc, name, ExprNodeList::from_arena_slice(args))
+        p.call_runtime(loc, name, ExprNodeList::from_slice_in(args, p.arena))
     }
 
     fn new_weak_map(p: &mut P<'a, '_, TYPESCRIPT>, loc: Loc) -> Expr {
@@ -1523,7 +1563,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             close_parens_loc: loc,
             ..Default::default()
         };
-        Expr::init(new, loc)
+        Expr::allocate(p.arena, new, loc)
     }
 
     fn binding(p: &mut P<'a, '_, TYPESCRIPT>, r#ref: Ref, loc: Loc) -> js_ast::Binding {
@@ -1548,7 +1588,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             },
             ..Default::default()
         };
-        Expr::init(E::Function { func }, loc)
+        Expr::allocate(p.arena, E::Function { func }, loc)
     }
 
     fn arrow(p: &mut P<'a, '_, TYPESCRIPT>, args: &[Ref], value: Expr, loc: Loc) -> Expr {
@@ -1556,12 +1596,15 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             args: Self::args(p, args, loc),
             body: G::FnBody {
                 loc,
-                stmts: p.arena.alloc_slice_copy(&[return_stmt(value)]).into(),
+                stmts: p
+                    .arena
+                    .alloc_slice_copy(&[return_stmt(p.arena, value)])
+                    .into(),
             },
             prefer_expr: true,
             ..Default::default()
         };
-        Expr::init(arrow, loc)
+        Expr::allocate(p.arena, arrow, loc)
     }
 }
 
@@ -1588,7 +1631,7 @@ fn insert_after_directives(arena: &Arena, body: &mut G::FnBody, stmts: &[Stmt]) 
 /// False if there is no such call.
 #[optimize(size)]
 fn insert_after_top_level_super_call(
-    arena: &Arena,
+    arena: &AstArena,
     body: &mut G::FnBody,
     super_ctor_ref: Ref,
     stmts: &[Stmt],
@@ -1619,7 +1662,7 @@ struct SplitAtSuperCall {
 
 /// `return a(), __super(), b()` => `a(); super(); return b()`
 fn split_at_super_call(
-    arena: &Arena,
+    arena: &AstArena,
     mut stmt: Stmt,
     super_ctor_ref: Ref,
 ) -> Option<SplitAtSuperCall> {
@@ -1648,7 +1691,7 @@ fn split_at_super_call(
             {
                 break call;
             }
-            _ => before = before.join_with_comma(replace(&mut next, rest.pop()?)),
+            _ => before = before.join_with_comma(arena, replace(&mut next, rest.pop()?)),
         }
     };
     if rest.is_empty() && is_value_used {
@@ -1657,7 +1700,7 @@ fn split_at_super_call(
 
     call.target = Expr::init(E::Super {}, call.target.loc);
     rest.reverse();
-    *expr = join_all_with_comma(&rest);
+    *expr = join_all_with_comma(arena, &rest);
     let after = match (rest.first(), stmt.data) {
         (Some(first), StmtData::SExpr(_)) => Some(Stmt {
             loc: first.loc,
@@ -1671,8 +1714,8 @@ fn split_at_super_call(
         _ => Some(stmt),
     };
     Some(SplitAtSuperCall {
-        before: (!before.is_missing()).then(|| expr_stmt(before)),
-        call: expr_stmt(next),
+        before: (!before.is_missing()).then(|| Stmt::allocate_expr(arena, before)),
+        call: Stmt::allocate_expr(arena, next),
         after,
     })
 }
@@ -1685,8 +1728,8 @@ fn concat<'a, T: Copy>(arena: &'a Arena, parts: &[&[T]]) -> &'a mut [T] {
     all.into_bump_slice_mut()
 }
 
-fn join_all_with_comma(exprs: &[Expr]) -> Expr {
-    (exprs.iter().copied()).fold(Expr::EMPTY, Expr::join_with_comma)
+fn join_all_with_comma(arena: &AstArena, exprs: &[Expr]) -> Expr {
+    (exprs.iter()).fold(Expr::EMPTY, |a, &b| a.join_with_comma(arena, b))
 }
 
 fn this(loc: Loc) -> Expr {
@@ -1702,31 +1745,31 @@ fn number(value: usize, loc: Loc) -> Expr {
 }
 
 /// `{ name: value }.name`
-pub(crate) fn with_name(arena: &Arena, name: &[u8], value: Expr) -> Expr {
+pub(crate) fn with_name(arena: &AstArena, name: &[u8], value: Expr) -> Expr {
     let key = string(arena, name, value.loc);
-    member(object(&[(key, value)], value.loc), key)
+    member(arena, object(arena, &[(key, value)], value.loc), key)
 }
 
-fn string(arena: &Arena, text: &[u8], loc: Loc) -> Expr {
-    Expr::init(E::EString::init_re_encode_utf8(text, arena), loc)
+fn string(arena: &AstArena, text: &[u8], loc: Loc) -> Expr {
+    Expr::allocate(arena, E::EString::init_re_encode_utf8(text, arena), loc)
 }
 
-fn array(items: &[Expr], loc: Loc) -> Expr {
+fn array(arena: &AstArena, items: &[Expr], loc: Loc) -> Expr {
     let array = E::Array {
-        items: ExprNodeList::from_arena_slice(items),
+        items: ExprNodeList::from_slice_in(items, arena),
         ..Default::default()
     };
-    Expr::init(array, loc)
+    Expr::allocate(arena, array, loc)
 }
 
-fn access_object(arena: &Arena, methods: &[Expr], loc: Loc) -> Expr {
+fn access_object(arena: &AstArena, methods: &[Expr], loc: Loc) -> Expr {
     let entries: Vec<_> = ([b"has", b"get", b"set"].into_iter().zip(methods))
         .map(|(name, &method)| (string(arena, name, loc), method))
         .collect();
-    object(&entries, loc)
+    object(arena, &entries, loc)
 }
 
-fn object(entries: &[(Expr, Expr)], loc: Loc) -> Expr {
+fn object(arena: &AstArena, entries: &[(Expr, Expr)], loc: Loc) -> Expr {
     let mut object = E::Object {
         is_single_line: true,
         ..Default::default()
@@ -1740,29 +1783,29 @@ fn object(entries: &[(Expr, Expr)], loc: Loc) -> Expr {
         if !matches!(key.data, ExprData::EString(_)) || is_string(key, b"__proto__") {
             property.flags.insert(Flags::Property::IsComputed);
         }
-        object.properties.push(property);
+        object.properties.push(arena, property);
     }
-    Expr::init(object, loc)
+    Expr::allocate(arena, object, loc)
 }
 
-fn dot(target: Expr, name: &[u8], loc: Loc) -> Expr {
+fn dot(arena: &AstArena, target: Expr, name: &[u8], loc: Loc) -> Expr {
     let dot = E::Dot {
         target,
         name: name.into(),
         name_loc: loc,
         ..Default::default()
     };
-    Expr::init(dot, loc)
+    Expr::allocate(arena, dot, loc)
 }
 
 /// `target.key`, `target[key]` or `target.#key`
-fn member(target: Expr, key: Expr) -> Expr {
+fn member(arena: &AstArena, target: Expr, key: Expr) -> Expr {
     if let ExprData::EString(name) = key.data
         && name.is_utf8()
         && name.next.is_none()
         && js_lexer::is_identifier(&name.data)
     {
-        return dot(target, name.data.slice(), key.loc);
+        return dot(arena, target, name.data.slice(), key.loc);
     }
     let index = E::Index {
         target,
@@ -1770,64 +1813,57 @@ fn member(target: Expr, key: Expr) -> Expr {
         optional_chain: None,
         is_import_property_use: false,
     };
-    Expr::init(index, key.loc)
+    Expr::allocate(arena, index, key.loc)
 }
 
-fn delete(value: Expr) -> Expr {
+fn delete(arena: &AstArena, value: Expr) -> Expr {
     let delete = E::Unary {
         op: js_ast::OpCode::UnDelete,
         value,
         flags: E::UnaryFlags::WAS_ORIGINALLY_DELETE_OF_IDENTIFIER_OR_PROPERTY_ACCESS,
     };
-    Expr::init(delete, value.loc)
+    Expr::allocate(arena, delete, value.loc)
 }
 
-fn call(target: Expr, args: &[Expr], loc: Loc) -> Expr {
+fn call(arena: &AstArena, target: Expr, args: &[Expr], loc: Loc) -> Expr {
     let call = E::Call {
         target,
-        args: ExprNodeList::from_arena_slice(args),
+        args: ExprNodeList::from_slice_in(args, arena),
         ..Default::default()
     };
-    Expr::init(call, loc)
+    Expr::allocate(arena, call, loc)
 }
 
 /// `function.call(this, value)`
-fn call_on_this(function: Expr, value: Option<Expr>) -> Expr {
+fn call_on_this(arena: &AstArena, function: Expr, value: Option<Expr>) -> Expr {
     let loc = function.loc;
-    let target = dot(function, b"call", loc);
+    let target = dot(arena, function, b"call", loc);
     match value {
-        Some(value) => call(target, &[this(loc), value], loc),
-        None => call(target, &[this(loc)], loc),
+        Some(value) => call(arena, target, &[this(loc), value], loc),
+        None => call(arena, target, &[this(loc)], loc),
     }
 }
 
 /// `super(...args);`
-fn call_super_with(args: Expr) -> Stmt {
+fn call_super_with(arena: &AstArena, args: Expr) -> Stmt {
     let loc = args.loc;
-    let spread = Expr::init(E::Spread { value: args }, loc);
-    expr_stmt(call(Expr::init(E::Super {}, loc), &[spread], loc))
+    let spread = Expr::allocate(arena, E::Spread { value: args }, loc);
+    Stmt::allocate_expr(
+        arena,
+        call(arena, Expr::init(E::Super {}, loc), &[spread], loc),
+    )
 }
 
-fn expr_stmt(value: Expr) -> Stmt {
-    let stmt = S::SExpr {
-        value,
-        ..Default::default()
-    };
-    Stmt::alloc(stmt, value.loc)
+fn return_stmt(arena: &AstArena, value: Expr) -> Stmt {
+    Stmt::allocate(arena, S::Return { value: Some(value) }, value.loc)
 }
 
-fn return_stmt(value: Expr) -> Stmt {
-    Stmt::alloc(S::Return { value: Some(value) }, value.loc)
-}
-
-fn static_block(arena: &Arena, exprs: &[Expr], loc: Loc) -> Property {
+fn static_block(arena: &AstArena, exprs: &[Expr], loc: Loc) -> Property {
     let mut stmts = bun_alloc::AstAlloc::vec();
-    stmts.extend(exprs.iter().copied().map(expr_stmt));
+    stmts.extend(exprs.iter().map(|&expr| Stmt::allocate_expr(arena, expr)));
     Property {
         kind: PropertyKind::ClassStaticBlock,
-        class_static_block: Some(StoreRef::from_bump(
-            arena.alloc(G::ClassStaticBlock { loc, stmts }),
-        )),
+        class_static_block: Some(StoreRef::new_in(G::ClassStaticBlock { loc, stmts }, arena)),
         ..Default::default()
     }
 }

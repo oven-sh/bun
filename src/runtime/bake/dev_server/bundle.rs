@@ -338,11 +338,10 @@ impl DevServer {
         // borrows it (self-ref via `CurrentBundle`, see Note on
         // `CurrentBundle.bv2`).
         let heap: Box<bun_alloc::MimallocArena> = Box::new(bun_alloc::MimallocArena::new());
-        // Borrows `heap`, so AST nodes built during bundle setup
+        // Borrows `heap`, so `AstVec`s built during bundle setup
         // live exactly as long as the bundle. The `AstAllocState` is taken
         // into `CurrentBundle` on success and recycled on error paths.
-        let mut ast_memory_store = bun_ast::ASTMemoryAllocator::borrowing(&heap);
-        let ast_scope = ast_memory_store.enter();
+        let ast_scope = bun_ast::ScopedAstAlloc::with_spill(&heap);
 
         let heap_ptr: *const bun_alloc::Arena = &raw const *heap;
         // SAFETY: `heap` is `Box`-allocated above and moved into
@@ -400,8 +399,7 @@ impl DevServer {
         drop(entry_points);
         // End the AST scope and move its state into the bundle so the small
         // `AstVec`s built during setup stay alive until the bundle completes.
-        drop(ast_scope);
-        let ast_alloc_state = ast_memory_store.into_ast_state();
+        let ast_alloc_state = ast_scope.into_state();
         self.current_bundle = Some(CurrentBundle {
             _bv2: bv2,
             _heap: heap,

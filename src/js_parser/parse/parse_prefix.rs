@@ -1,5 +1,4 @@
 #![warn(unused_must_use)]
-use bun_collections::VecExt;
 
 use crate::lexer::T;
 use crate::p::P;
@@ -689,7 +688,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let call_args = p.parse_call_args()?;
             (call_args.list, call_args.loc)
         } else {
-            (bun_alloc::AstAlloc::vec(), bun_ast::Loc::EMPTY)
+            (ExprNodeList::new(), bun_ast::Loc::EMPTY)
         };
 
         Ok(p.new_expr(
@@ -776,7 +775,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // Is this an expression?
             p.log_expr_errors(&mut self_errors);
         }
-        let items_list = ExprNodeList::from_arena_slice(&items);
+        let items_list = ExprNodeList::from_slice_in(&items, p.arena);
         Ok(p.new_expr(
             E::Array {
                 items: items_list,
@@ -863,8 +862,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.log_expr_errors(&mut self_errors);
         }
 
-        // BumpVec → Vec via arena slice; see pfx_t_open_bracket.
-        let properties_list = G::PropertyList::from_bump_vec(properties);
+        let properties_list = G::PropertyList::from_slice_in(&properties, p.arena);
         Ok(p.new_expr(
             E::Object {
                 properties: properties_list,

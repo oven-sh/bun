@@ -4,7 +4,7 @@ use core::ptr::NonNull;
 
 use bun_alloc::Arena as Bump;
 use bun_ast::LexerLog;
-use bun_ast::expr::{Data, Store};
+use bun_ast::expr::Data;
 use bun_ast::{E, Expr, Loc, Log, Range, Source, StoreRef, usize2loc};
 use bun_core::StackCheck;
 use bun_core::strings;
@@ -397,7 +397,8 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
             }),
             b'"' | b'\'' => {
                 let s = self.parse_string()?;
-                Ok(Expr::init(s, loc))
+                let data = Data::EString(self.tape_mut().alloc_node(s));
+                Ok(Expr { data, loc })
             }
             _ => self.parse_scalar(loc),
         }
@@ -694,11 +695,11 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
             return Err(e);
         }
         let (first, count) = self.push_items_block(mark);
-        Ok(Store::append(
-            // SAFETY: `tape_ptr` is the tape allocation's own pointer, and the
-            // tape outlives the AST (`into_tape` hands it to the caller).
-            unsafe { E::ArrayJSON::new(self.tape_ptr(), first, count, is_single_line, close_loc) },
-        ))
+        // SAFETY: `tape_ptr` is the tape allocation's own pointer, and the
+        // tape outlives the AST (`into_tape` hands it to the caller).
+        let array =
+            unsafe { E::ArrayJSON::new(self.tape_ptr(), first, count, is_single_line, close_loc) };
+        Ok(self.tape_mut().alloc_node(array))
     }
 
     fn parse_object(&mut self, loc: Loc) -> PResult<StoreRef<E::ObjectJSON>> {
@@ -823,10 +824,10 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         }
 
         let (first, count) = self.push_props_block(mark);
-        Ok(Store::append(
-            // SAFETY: see `parse_array`.
-            unsafe { E::ObjectJSON::new(self.tape_ptr(), first, count, is_single_line, close_loc) },
-        ))
+        // SAFETY: see `parse_array`.
+        let object =
+            unsafe { E::ObjectJSON::new(self.tape_ptr(), first, count, is_single_line, close_loc) };
+        Ok(self.tape_mut().alloc_node(object))
     }
 
     const DUP_LINEAR_MAX: usize = 32;

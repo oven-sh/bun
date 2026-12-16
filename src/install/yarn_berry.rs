@@ -1,8 +1,8 @@
 //! yarn 2+ ("berry") `yarn.lock` migration. A pin bun cannot keep fails it, with the reason logged.
 
-use bun_alloc::AllocError;
+use bun_alloc::{AllocError, AstArena};
 use bun_ast::{E, Expr, ExprData};
-use bun_collections::{IdVec, MapEntry, StringArrayHashMap, VecExt};
+use bun_collections::{IdVec, MapEntry, StringArrayHashMap};
 use bun_core::strings;
 use bun_paths::{Path, from_portable, portable, without_trailing_sep};
 use bun_semver as semver;
@@ -23,6 +23,7 @@ use crate::migration::{
 };
 use crate::npm;
 use crate::package_manager_real::Options;
+use crate::package_manager_real::add_catalog::string_expr;
 use crate::package_manager_real::add_remove_with_filter::{
     WorkspaceTarget, root_package_json_path, workspace_package_json_path,
 };
@@ -59,7 +60,7 @@ fn shown(text: &[u8]) -> impl core::fmt::Display + '_ {
 
 /// Yarn reads every scalar as a string, but Bun's parser gives plain scalars a type (`2.10` becomes
 /// the number 2.1). This returns the original text.
-pub(crate) fn scalar_text(source: &[u8], expr: &Expr) -> Option<&'static [u8]> {
+pub(crate) fn scalar_text<'a>(source: &'a [u8], expr: &Expr) -> Option<&'a [u8]> {
     if let Some(s) = as_str(expr) {
         return Some(s);
     }
@@ -76,12 +77,12 @@ pub(crate) fn scalar_text(source: &[u8], expr: &Expr) -> Option<&'static [u8]> {
         && text
             .iter()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.' | b'~'));
-    plain.then(|| bun_ast::data_store_dupe_str(text))
+    plain.then_some(text)
 }
 
 /// Returns a key that appears twice in a mapping. Yarn keeps the last value, and `Expr::get`
 /// returns the first.
-fn duplicate_key(source: &[u8], expr: &Expr, depth: u8) -> Option<&'static [u8]> {
+fn duplicate_key<'a>(source: &'a [u8], expr: &Expr, depth: u8) -> Option<&'a [u8]> {
     let mut seen: StringArrayHashMap<()> = StringArrayHashMap::new();
     for (key, value) in props(expr) {
         if let Some(key) = scalar_text(source, key)
@@ -308,7 +309,10 @@ fn read_yarnrc(log: &bun_ast::Log, manager: &PackageManager) -> Result<YarnRc, E
             *range = Box::from(strip_npm_protocol(range));
         }
     }
-    for (key, rule) in props(&extensions_object(&out.extensions)) {
+    let backing_arena = bun_alloc::Arena::new();
+    let bump = AstArena::new_in(&backing_arena);
+    let extensions = extensions_object(&bump, &out.extensions);
+    for (key, rule) in props(&extensions) {
         let key = as_str(key).unwrap_or(b"");
         if let Some(problem) = package_extensions::rule_problem(key, rule) {
             bail!(
@@ -338,13 +342,14 @@ fn read_yarnrc_file(
         Err(_) => bail!(log, "could not read {}", shown(path)),
     };
     let source = bun_ast::Source::init_path_string(path, data.as_slice());
-    let arena = bun_alloc::Arena::new();
+    let backing_arena = bun_alloc::Arena::new();
+    let arena = &AstArena::new_in(&backing_arena);
     // The parser's messages point into `path` and `data`, which `log` outlives.
     let parse_log = bun_ast::Log::init();
     let Ok(root) = bun_parsers::yaml::YAML::parse(
         &source,
         &parse_log,
-        &arena,
+        arena,
         bun_parsers::yaml::CyclicAliases::Reject,
     ) else {
         bail!(log, "{} is not valid YAML", shown(path));
@@ -573,7 +578,6 @@ pub(crate) fn migrate_yarn_berry_lockfile(
     data: &[u8],
 ) -> Result<LoadResult, Error> {
     manager.lockfile.init_empty();
-    crate::initialize_store();
     bun_core::analytics::Features::yarn_migration_inc(1);
 
     let silent = manager.options.log_level.is_silent();
@@ -584,20 +588,15 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             "yarn.lock has a \"<<\" merge key, which yarn and bun read differently"
         );
     }
-    // The nodes are allocated in `arena`, because later package.json reads reset the thread-local
-    // `Store`.
     let source = bun_ast::Source::init_path_string(b"yarn.lock", data);
-    let arena = bun_alloc::Arena::new();
-    let mut allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
-    let parsed = {
-        let _scope = allocator.enter();
-        bun_parsers::yaml::YAML::parse(
-            &source,
-            log,
-            &arena,
-            bun_parsers::yaml::CyclicAliases::Reject,
-        )
-    };
+    let backing_arena = bun_alloc::Arena::new();
+    let arena = &AstArena::new_in(&backing_arena);
+    let parsed = bun_parsers::yaml::YAML::parse(
+        &source,
+        log,
+        arena,
+        bun_parsers::yaml::CyclicAliases::Reject,
+    );
     let Ok(root) = parsed else {
         bail!(log, "yarn.lock is not valid YAML");
     };
@@ -1449,12 +1448,8 @@ pub(crate) fn migrate_yarn_berry_lockfile(
     }
     // This comes after the `patch:` values are rewritten, so that the next install doesn't see them
     // as changed.
-    let keep_store = GetJsonOptions {
-        init_reset_store: false,
-        ..Default::default()
-    };
     let cache = &mut manager.workspace_package_json_cache;
-    if let Ok(root_json) = package_json(cache, log, &root_json_path, keep_store) {
+    if let Ok(root_json) = package_json(cache, log, &root_json_path, Default::default()) {
         let (source, json) = (root_json.source.clone(), root_json.root);
         crate::migration::parse_root_overrides(manager, log, &source, json, &workspace_map)?;
     }
@@ -1675,7 +1670,7 @@ fn resolution_target_entry(
 }
 
 /// Returns the names under `dependenciesMeta` or `peerDependenciesMeta` that have `optional: true`.
-pub(crate) fn optional_names(source: &[u8], entry: &Expr, meta_key: &[u8]) -> Vec<&'static [u8]> {
+pub(crate) fn optional_names<'a>(source: &'a [u8], entry: &Expr, meta_key: &[u8]) -> Vec<&'a [u8]> {
     props(&entry.get(meta_key).unwrap_or_default())
         .filter(|(_, v)| v.get(b"optional").and_then(|e| e.as_bool()) == Some(true))
         .filter_map(|(k, _)| scalar_text(source, k))
@@ -1893,7 +1888,7 @@ fn append_manifest_dependencies(
     ] {
         for (k, v) in props(&manifest.get(group).unwrap_or_default()) {
             let Some(name) = as_str(k) else { continue };
-            let mut spec = as_str(v).unwrap_or(b"");
+            let spec = as_str(v).unwrap_or(b"");
             if being_added(name, spec) {
                 continue;
             }
@@ -1928,11 +1923,11 @@ fn append_manifest_dependencies(
                 }
             }
             // package.json is rewritten to match after migration.
-            if let Some(new_spec) = yarn_only_range_for_bun(name, spec) {
-                add_rewrite(rewrites, name, spec, &new_spec);
-                // Interned, because the dependency's literal points at it.
-                spec = bun_ast::data_store_dupe_str(&new_spec);
+            let new_spec = yarn_only_range_for_bun(name, spec);
+            if let Some(new_spec) = &new_spec {
+                add_rewrite(rewrites, name, spec, new_spec);
             }
+            let spec = new_spec.as_deref().unwrap_or(spec);
             append_dependency(this, log, name, spec, behavior);
             if let Some(existing) = replaces {
                 (this.buffers.dependencies.as_mut_vec()).swap_remove(existing.index());
@@ -2043,32 +2038,27 @@ fn append_dependency(
     });
 }
 
-/// Interned into the store that backs the cached package.json tree.
-#[inline(never)]
-fn string_expr(s: &[u8]) -> Expr {
-    Expr::init(
-        E::EString::init(bun_ast::data_store_dupe_str(s)),
-        bun_ast::Loc::EMPTY,
-    )
+fn object_expr<'a>(bump: &AstArena, entries: impl IntoIterator<Item = (&'a [u8], Expr)>) -> Expr {
+    object_expr_from(bump, &mut entries.into_iter())
 }
 
-fn object_expr<'a>(entries: impl IntoIterator<Item = (&'a [u8], Expr)>) -> Expr {
-    object_expr_from(&mut entries.into_iter())
-}
-
-fn object_expr_from<'a>(entries: &mut dyn Iterator<Item = (&'a [u8], Expr)>) -> Expr {
-    let mut properties = bun_alloc::AstAlloc::vec();
+fn object_expr_from<'a>(
+    bump: &AstArena,
+    entries: &mut dyn Iterator<Item = (&'a [u8], Expr)>,
+) -> Expr {
+    let mut properties = bun_ast::G::PropertyList::new();
     for (key, value) in entries {
-        VecExt::append(
-            &mut properties,
+        properties.push(
+            bump,
             bun_ast::G::Property {
-                key: Some(string_expr(key)),
+                key: Some(string_expr(bump, key)),
                 value: Some(value),
                 ..Default::default()
             },
         );
     }
-    Expr::init(
+    Expr::allocate(
+        bump,
         E::Object {
             properties,
             ..Default::default()
@@ -2077,36 +2067,48 @@ fn object_expr_from<'a>(entries: &mut dyn Iterator<Item = (&'a [u8], Expr)>) -> 
     )
 }
 
-fn sorted_object(map: &StringArrayHashMap<Box<[u8]>>) -> Expr {
+fn sorted_object(bump: &AstArena, map: &StringArrayHashMap<Box<[u8]>>) -> Expr {
     let mut pairs: Vec<(&[u8], &[u8])> = map.iter().map(|(k, v)| (&**k, &**v)).collect();
     pairs.shared_sort();
-    object_expr(pairs.into_iter().map(|(k, v)| (k, string_expr(v))))
+    object_expr(
+        bump,
+        pairs.into_iter().map(|(k, v)| (k, string_expr(bump, v))),
+    )
 }
 
 /// `packageExtensions`, in the shape .yarnrc.yml has them.
-fn extensions_object(extensions: &[PackageExtension]) -> Expr {
-    object_expr(extensions.iter().map(|extension| {
-        let mut fields: Vec<(&[u8], Expr)> = Vec::new();
-        for (group, ranges) in [
-            (b"dependencies".as_slice(), &extension.dependencies),
-            (b"peerDependencies".as_slice(), &extension.peer_dependencies),
-        ] {
-            if !ranges.is_empty() {
-                let ranges = ranges
-                    .iter()
-                    .map(|(name, range)| (&**name, string_expr(range)));
-                fields.push((group, object_expr(ranges)));
+fn extensions_object(bump: &AstArena, extensions: &[PackageExtension]) -> Expr {
+    object_expr(
+        bump,
+        extensions.iter().map(|extension| {
+            let mut fields: Vec<(&[u8], Expr)> = Vec::new();
+            for (group, ranges) in [
+                (b"dependencies".as_slice(), &extension.dependencies),
+                (b"peerDependencies".as_slice(), &extension.peer_dependencies),
+            ] {
+                if !ranges.is_empty() {
+                    let ranges = ranges
+                        .iter()
+                        .map(|(name, range)| (&**name, string_expr(bump, range)));
+                    fields.push((group, object_expr(bump, ranges)));
+                }
             }
-        }
-        if !extension.optional_peers.is_empty() {
-            let meta = object_expr(extension.optional_peers.iter().map(|name| {
-                let optional = Expr::init(E::Boolean { value: true }, bun_ast::Loc::EMPTY);
-                (&**name, object_expr([(b"optional".as_slice(), optional)]))
-            }));
-            fields.push((b"peerDependenciesMeta".as_slice(), meta));
-        }
-        (&*extension.key, object_expr(fields))
-    }))
+            if !extension.optional_peers.is_empty() {
+                let meta = object_expr(
+                    bump,
+                    extension.optional_peers.iter().map(|name| {
+                        let optional = Expr::init(E::Boolean { value: true }, bun_ast::Loc::EMPTY);
+                        (
+                            &**name,
+                            object_expr(bump, [(b"optional".as_slice(), optional)]),
+                        )
+                    }),
+                );
+                fields.push((b"peerDependenciesMeta".as_slice(), meta));
+            }
+            (&*extension.key, object_expr(bump, fields))
+        }),
+    )
 }
 
 /// Leaves existing keys alone. Edits the cached tree and returns what changed.
@@ -2127,7 +2129,6 @@ fn edit_package_json(
     }
     let options = GetJsonOptions {
         guess_indentation: true,
-        init_reset_store: false,
     };
     let cache = &mut manager.workspace_package_json_cache;
     let Ok(entry) = package_json(cache, log, abs_path, options) else {
@@ -2137,7 +2138,7 @@ fn edit_package_json(
     if !json.is_object() {
         return None;
     }
-    let bump = bun_alloc::Arena::new();
+    let bump = &manager.ast_arena;
     let mut changed: Vec<&'static str> = Vec::new();
 
     let mut any = false;
@@ -2169,7 +2170,7 @@ fn edit_package_json(
             if let Some((_, _, new_spec)) =
                 (rewrites.iter()).find(|(of, from, _)| &**of == name && &**from == value)
             {
-                prop.value = Some(string_expr(new_spec));
+                prop.value = Some(string_expr(bump, new_spec));
                 any = true;
             }
         }
@@ -2181,18 +2182,18 @@ fn edit_package_json(
     if !patched.is_empty() {
         // Keep what the user already declared for Bun, and add Yarn's entries to it.
         let existing = json.get(b"patchedDependencies");
-        let mut patches = existing.unwrap_or_else(|| object_expr([]));
+        let mut patches = existing.unwrap_or_else(|| object_expr(bump, []));
         if patches.is_object() {
             let obj = e_object_mut(&mut patches);
             let mut any = false;
             for (key, path) in patched {
                 if obj.get(key).is_none() {
-                    obj.put(&bump, bun_ast::data_store_dupe_str(key), string_expr(path));
+                    obj.put(bump, bump.alloc_slice_copy(key), string_expr(bump, path));
                     any = true;
                 }
             }
             if existing.is_none() {
-                e_object_mut(&mut json).put(&bump, b"patchedDependencies", patches);
+                e_object_mut(&mut json).put(bump, b"patchedDependencies", patches);
             }
             if any {
                 changed.push("added patchedDependencies");
@@ -2221,6 +2222,7 @@ fn edit_package_json(
             let mut workspaces = match json.get(b"workspaces") {
                 Some(existing) if existing.is_object() => existing,
                 existing => object_expr(
+                    bump,
                     existing
                         .filter(|e| e.is_array())
                         .map(|packages| (b"packages".as_slice(), packages)),
@@ -2228,27 +2230,30 @@ fn edit_package_json(
             };
             let ws_obj = e_object_mut(&mut workspaces);
             if let (true, Some(default)) = (want_default, default) {
-                ws_obj.put(&bump, b"catalog", sorted_object(default));
+                ws_obj.put(bump, b"catalog", sorted_object(bump, default));
             }
             if want_named {
                 let groups =
-                    (named.into_iter()).map(|(group, ranges)| (group, sorted_object(ranges)));
-                ws_obj.put(&bump, b"catalogs", object_expr(groups));
+                    (named.into_iter()).map(|(group, ranges)| (group, sorted_object(bump, ranges)));
+                ws_obj.put(bump, b"catalogs", object_expr(bump, groups));
             }
-            e_object_mut(&mut json).put(&bump, b"workspaces", workspaces);
+            e_object_mut(&mut json).put(bump, b"workspaces", workspaces);
             changed.push("copied .yarnrc.yml catalogs to workspaces");
         }
     }
 
     if !extensions.is_empty() && json.get(b"packageExtensions").is_none() {
-        e_object_mut(&mut json).put(&bump, b"packageExtensions", extensions_object(extensions));
+        e_object_mut(&mut json).put(
+            bump,
+            b"packageExtensions",
+            extensions_object(bump, extensions),
+        );
         changed.push("copied .yarnrc.yml packageExtensions to packageExtensions");
     }
 
     if changed.is_empty() {
         return None;
     }
-    // The spliced-in nodes live in `bump` and the AST store: the cache entry must own its tree.
     save_entry(entry, json, log);
     Some(changed)
 }

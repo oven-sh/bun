@@ -7,7 +7,7 @@ use core::iter::{Chain, Once, Rev, once};
 use core::slice::Iter;
 use std::io::Write as _;
 
-use bun_alloc::Arena as Bump;
+use bun_alloc::{Arena, AstArena};
 
 use bun_alloc::ArenaVecExt as _;
 use bun_ast::{ImportKind, ImportRecord};
@@ -97,7 +97,7 @@ impl<'a> ImportRecordList<'a> {
     /// printer now own). Move-and-zero semantics: if `to_ast` merely borrowed
     /// the live BumpVec slice, the BumpVec's Drop would then run element
     /// destructors on records the returned `Ast` still points at.
-    pub(crate) fn move_to_baby_list(&mut self, arena: &'a Bump) -> BumpVec<'a, ImportRecord<'a>> {
+    pub(crate) fn move_to_baby_list(&mut self, arena: &'a Arena) -> BumpVec<'a, ImportRecord<'a>> {
         match core::mem::replace(self, Self::Owned(BumpVec::new_in(arena))) {
             Self::Owned(v) => v,
             // A scan never reaches `to_ast`, so `Scan` never hits
@@ -107,7 +107,7 @@ impl<'a> ImportRecordList<'a> {
     }
 
     /// The list a scan was given, to hand back.
-    pub(crate) fn take_scan(&mut self, arena: &'a Bump) -> Vec<ImportRecord<'a>> {
+    pub(crate) fn take_scan(&mut self, arena: &'a Arena) -> Vec<ImportRecord<'a>> {
         match core::mem::replace(self, Self::Owned(BumpVec::new_in(arena))) {
             Self::Owned(v) => v.into_iter().collect(),
             Self::Scan(v) => v,
@@ -201,7 +201,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// parser / visitor / lowerer body at startup.
     pub(crate) jsx_transform: JSXTransformType,
     pub(crate) macro_: MacroState<'a>,
-    pub(crate) arena: &'a Bump,
+    pub(crate) arena: &'a AstArena<'a>,
     pub(crate) options: ParserOptions<'a, 'log>,
     pub(crate) host: Option<&'log mut dyn crate::Host>,
     pub(crate) define: &'a Define,
@@ -764,9 +764,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
     where
         T: js_ast::expr::IntoExprData,
     {
-        // The import-record side-effect is order-independent of `Expr.init`'s
-        // Store allocation.
-        let expr = Expr::init(t, loc);
+        let expr = Expr::allocate(self.arena, t, loc);
         if let js_ast::ExprData::ECall(call) = expr.data
             && self.scan_only
         {
@@ -779,8 +777,10 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
     fn scan_call(&mut self, call: &E::Call, loc: bun_ast::Loc) {
         if let js_ast::ExprData::EIdentifier(ident) = call.target.data {
             // is this a require("something")
-            if self.load_name_from_ref(ident.ref_) == b"require" && call.args.len_u32() == 1 {
-                if let js_ast::ExprData::EString(s) = call.args.at(0).data {
+            if self.load_name_from_ref(ident.ref_) == b"require"
+                && let [arg] = *call.args
+            {
+                if let js_ast::ExprData::EString(s) = arg.data {
                     let _ = self.add_import_record(ImportKind::Require, loc, s.string(self.arena));
                 }
             }
@@ -792,7 +792,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
     where
         T: js_ast::stmt::StatementData,
     {
-        Stmt::alloc(t, loc)
+        Stmt::allocate(self.arena, t, loc)
     }
 
     pub(crate) fn load_name_from_ref(&self, r#ref: Ref) -> &'a [u8] {
@@ -931,8 +931,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.report_stack_overflow(arg.loc);
             return None;
         }
-        let root = Expr::init(E::If { ..*first }, arg.loc);
-        let mut link = root.data.e_if().expect("infallible: variant checked");
+        let mut link = js_ast::StoreRef::new_in(E::If { ..*first }, self.arena);
+        let root = Expr {
+            data: js_ast::ExprData::EIf(link),
+            ..arg
+        };
         loop {
             link.yes = self.transpose_each_branch(link.yes, leaf)?;
             let no = link.no;
@@ -940,8 +943,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 link.no = leaf(self, no);
                 return Some(root);
             };
-            link.no = Expr::init(E::If { ..*next }, no.loc);
-            link = link.no.data.e_if().expect("infallible: variant checked");
+            let next = js_ast::StoreRef::new_in(E::If { ..*next }, self.arena);
+            link.no.data = js_ast::ExprData::EIf(next);
+            link = next;
         }
     }
 
@@ -1523,7 +1527,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             import_options,
         ];
         let args = &args[..args.len() - usize::from(import_options.is_missing())];
-        Some(self.call_runtime(loc, b"__importSource", ExprNodeList::from_slice(args)))
+        Some(self.call_runtime(
+            loc,
+            b"__importSource",
+            ExprNodeList::from_slice_in(args, self.arena),
+        ))
     }
 
     /// The dev server has no loader for `import.defer()`, and a browser may not parse the syntax itself.
@@ -1569,7 +1577,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.new_expr(
             E::Call {
                 target: require_resolve_ref,
-                args: ExprNodeList::init_one(arg),
+                args: ExprNodeList::from_slice_in(&[arg], self.arena),
                 ..Default::default()
             },
             arg.loc,
@@ -1621,7 +1629,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return self.new_expr(
                 E::Call {
                     target: self.value_for_require(arg.loc),
-                    args: ExprNodeList::init_one(arg),
+                    args: ExprNodeList::from_slice_in(&[arg], self.arena),
                     ..Default::default()
                 },
                 arg.loc,
@@ -1762,7 +1770,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.new_expr(
                     E::Call {
                         target: self.value_for_require(arg.loc),
-                        args: ExprNodeList::init_one(arg),
+                        args: ExprNodeList::from_slice_in(&[arg], self.arena),
                         ..Default::default()
                     },
                     arg.loc,
@@ -5246,7 +5254,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 loc: visited.loc,
                 data: prefill::data::ZERO,
             };
-            *visited = zero.join_with_comma(*visited);
+            *visited = zero.join_with_comma(self.arena, *visited);
         }
     }
 
@@ -6474,6 +6482,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     );
                     let right = self.new_expr(E::Object::default(), name_loc);
                     break 'arg_expr Expr::assign(
+                        arena,
                         Expr::init_identifier(name_ref, name_loc),
                         self.new_expr(
                             E::Binary {
@@ -6505,7 +6514,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             ..Default::default()
         }]));
 
-        let args_list = ExprNodeList::init_one(arg_expr);
+        let args_list = ExprNodeList::from_slice_in(&[arg_expr], arena);
 
         let target = 'target: {
             // "(() => { foo() })()" => "(() => foo())()"
@@ -6733,7 +6742,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut types = E::Array::default();
         for arg in args {
             let value = self.serialize_metadata(arg.ts_metadata);
-            types.items.push(value);
+            types.items.push(self.arena, value);
         }
         let types = self.new_expr(types, bun_ast::Loc::EMPTY);
         self.call_metadata(b"design:paramtypes", types, loc)
@@ -6751,7 +6760,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     fn call_metadata(&mut self, key: &'static [u8], value: Expr, loc: bun_ast::Loc) -> Expr {
         let key = self.new_expr(E::EString::from_static(key), bun_ast::Loc::EMPTY);
-        let args = ExprNodeList::from_arena_slice(&[key, value]);
+        let args = ExprNodeList::from_slice_in(&[key, value], self.arena);
         self.call_runtime(loc, b"__legacyMetadataTS", args)
     }
 
@@ -7323,20 +7332,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     ///
     /// This function replaces all specifier strings with `e_special.resolved_specifier_string`
     pub(crate) fn handle_import_meta_hot_accept_call(&mut self, call: &mut E::Call) {
-        if call.args.len_u32() == 0 {
+        let Some(first) = call.args.first_mut() else {
             return;
-        }
+        };
         // match `data` by value (it is `Copy`) so the `StoreRef<_>`
         // payloads bind owned + `mut`, letting `to_utf8` mutate the EString in
         // place and `arr.items.slice_mut()` write through `DerefMut` into the
         // underlying arena slots.
-        match call.args.at(0).data {
+        match first.data {
             js_ast::ExprData::EString(mut str_) => {
-                let loc = call.args.at(0).loc;
+                let loc = first.loc;
                 let Some(d) = self.rewrite_import_meta_hot_accept_string(&mut str_, loc) else {
                     return;
                 };
-                call.args.mut_(0).data = d;
+                first.data = d;
             }
             js_ast::ExprData::EArray(mut arr) => {
                 for item in arr.items.slice_mut() {
@@ -7469,7 +7478,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let call = self.new_expr(
             E::Call {
                 target: Expr::init_identifier(self.react_refresh.register_ref, loc),
-                args: ExprNodeList::from_slice(&[Expr::init_identifier(r#ref, loc), label_expr]),
+                args: ExprNodeList::from_slice_in(
+                    &[Expr::init_identifier(r#ref, loc), label_expr],
+                    self.arena,
+                ),
                 ..Default::default()
             },
             loc,
@@ -7515,7 +7527,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.new_expr(
             E::Call {
                 target: Expr::init_identifier(self.server_components_wrap_ref, bun_ast::Loc::EMPTY),
-                args: ExprNodeList::from_slice(&[val, module_path, name_expr]),
+                args: ExprNodeList::from_slice_in(&[val, module_path, name_expr], self.arena),
                 ..Default::default()
             },
             bun_ast::Loc::EMPTY,
@@ -7733,7 +7745,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // () => [useCustom1, useCustom2]
             let array = self.new_expr(
                 E::Array {
-                    items: ExprNodeList::from_slice(ctx.user_hooks.values()),
+                    items: ExprNodeList::from_slice_in(ctx.user_hooks.values(), self.arena),
                     ..Default::default()
                 },
                 loc,
@@ -7756,7 +7768,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.new_expr(
             E::Call {
                 target: Expr::init_identifier(ctx.signature_cb, loc),
-                args: ExprNodeList::from_slice(args.as_slice()),
+                args: ExprNodeList::from_slice_in(args.as_slice(), self.arena),
                 ..Default::default()
             },
             loc,
@@ -8295,7 +8307,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn compute_ts_enums_map(&self, _arena: &'a Bump) -> bun_ast::ast_result::TsEnumsMap {
+    pub(crate) fn compute_ts_enums_map(
+        &self,
+        _arena: &'a Arena,
+    ) -> bun_ast::ast_result::TsEnumsMap {
         // When hot module reloading is enabled, we disable enum inlining
         // to avoid making the HMR graph more complicated.
         if self.options.features.hot_module_reloading {
@@ -8420,7 +8435,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
     /// PERF: `P` is over 4 KiB. The literal is the tail expression, with no `Result`, so it is written in the caller's frame.
     pub fn init(
-        arena: &'a Bump,
+        arena: &'a AstArena<'a>,
         source: &'a bun_ast::Source<'a>,
         define: &'a Define,
         mut lexer: js_lexer::Lexer<'a, 'log>,
@@ -8757,7 +8772,7 @@ impl LowerUsingDeclarationsContext {
                     decl.value = Some(p.call_runtime(
                         value_loc,
                         b"__using",
-                        ExprNodeList::from_arena_slice(args),
+                        ExprNodeList::from_slice_in(args, p.arena),
                     ));
                 }
             }
@@ -8921,7 +8936,11 @@ impl LowerUsingDeclarationsContext {
                     loc,
                 ),
             ]);
-            p.call_runtime(loc, b"__callDispose", ExprNodeList::from_arena_slice(args))
+            p.call_runtime(
+                loc,
+                b"__callDispose",
+                ExprNodeList::from_slice_in(args, p.arena),
+            )
         };
 
         let finally_stmts: &'a mut [Stmt] = if self.has_await_using {
@@ -9113,7 +9132,7 @@ pub(crate) fn is_require_marker(record: &ImportRecord, name: &[u8]) -> bool {
 /// depend on the parser's const generics: validate the pattern, record each
 /// key into `map`, and hand back the trailing `...rest` binding if any.
 fn record_destructured_aliases(
-    arena: &Bump,
+    arena: &Arena,
     map: &mut ImportItemForNamespaceMap,
     properties: &[bun_ast::B::Property],
     keep_all: bool,

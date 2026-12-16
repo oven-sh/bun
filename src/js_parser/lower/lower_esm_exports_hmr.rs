@@ -1,5 +1,5 @@
 #![warn(unused_must_use)]
-use bun_alloc::{AllocError, AstAlloc};
+use bun_alloc::{AllocError, AstArena};
 use bun_ast::import_record;
 use bun_collections::StringArrayHashMap;
 use bun_collections::VecExt;
@@ -19,9 +19,9 @@ pub(crate) struct ConvertESMExportsForHmr<'a> {
     pub stmts: Vec<Stmt>,
 }
 // Note: the consumers of the four collections
-// (a move to the AST heap for `export_props`, arena copy for `stmts`) want
+// (arena copies of `export_props` and `stmts`) want
 // global-heap `Vec<T>`. Kept as `Vec` so callers can construct via
-// `Default::default()` without needing `&'a Bump`.
+// `Default::default()` without needing `&'a AstArena`.
 
 #[derive(Default)]
 pub(crate) struct ImportRef {
@@ -76,7 +76,8 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                             // a binding in this scope. we can move it to the exports object.
                             if symbol.use_count_estimate == 0 && value.can_be_moved() {
                                 self.export_props.push(G::Property {
-                                    key: Some(Expr::init(
+                                    key: Some(Expr::allocate(
+                                        p.arena,
                                         E::EString::init(symbol.original_name),
                                         binding.loc,
                                     )),
@@ -125,7 +126,11 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                         if ReactRefresh::is_componentish_name(name) {
                             // Lower to a function statement, and reference the function in the export list.
                             self.export_props.push(G::Property {
-                                key: Some(Expr::init(E::EString::init(b"default"), stmt.loc)),
+                                key: Some(Expr::allocate(
+                                    p.arena,
+                                    E::EString::init(b"default"),
+                                    stmt.loc,
+                                )),
                                 value: Some(Expr::init_identifier(symbol.ref_, stmt.loc)),
                                 ..Default::default()
                             });
@@ -162,9 +167,13 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     },
                 };
                 if can_be_moved_to_inner_scope {
-                    let value = st.value.to_expr();
+                    let value = st.value.to_expr(p.arena);
                     self.export_props.push(G::Property {
-                        key: Some(Expr::init(E::EString::init(b"default"), stmt.loc)),
+                        key: Some(Expr::allocate(
+                            p.arena,
+                            E::EString::init(b"default"),
+                            stmt.loc,
+                        )),
                         value: Some(value),
                         ..Default::default()
                     });
@@ -188,12 +197,16 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                         VecExt::append(&mut p.current_scope.generated, temp_id);
 
                         self.export_props.push(G::Property {
-                            key: Some(Expr::init(E::EString::init(b"default"), stmt.loc)),
+                            key: Some(Expr::allocate(
+                                p.arena,
+                                E::EString::init(b"default"),
+                                stmt.loc,
+                            )),
                             value: Some(Expr::init_identifier(temp_id, stmt.loc)),
                             ..Default::default()
                         });
 
-                        let value = st.value.to_expr();
+                        let value = st.value.to_expr(p.arena);
                         let mut decls = bun_alloc::AstAlloc::vec();
                         VecExt::append(
                             &mut decls,
@@ -206,7 +219,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                                 value: Some(value),
                             },
                         );
-                        break 'stmt Stmt::alloc(
+                        break 'stmt p.s(
                             S::Local {
                                 kind: js_ast::LocalKind::KConst,
                                 decls,
@@ -228,7 +241,11 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                             _ => unreachable!(),
                         };
                         self.export_props.push(G::Property {
-                            key: Some(Expr::init(E::EString::init(b"default"), stmt.loc)),
+                            key: Some(Expr::allocate(
+                                p.arena,
+                                E::EString::init(b"default"),
+                                stmt.loc,
+                            )),
                             value: Some(Expr::init_identifier(ref_, stmt.loc)),
                             ..Default::default()
                         });
@@ -245,7 +262,8 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 let class_name_ref = st.class.class_name.unwrap().ref_;
                 // Export as CommonJS
                 self.export_props.push(G::Property {
-                    key: Some(Expr::init(
+                    key: Some(Expr::allocate(
+                        p.arena,
                         E::EString::init(
                             p.symbols[class_name_ref.inner_index() as usize].original_name,
                         ),
@@ -336,7 +354,8 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     // 'export * as ns from' creates one named property.
                     self.export_props.push(G::Property {
                         // SAFETY: arena-owned name slice valid for the parse.
-                        key: Some(Expr::init(
+                        key: Some(Expr::allocate(
+                            p.arena,
                             E::EString::init(alias.original_name.slice()),
                             stmt.loc,
                         )),
@@ -470,7 +489,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             };
         }
 
-        self.stmts.push(Stmt::alloc(
+        self.stmts.push(p.s(
             S::Import {
                 import_record_index,
                 is_single_line: true,
@@ -555,7 +574,8 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             // of importers. For local live bindings, these can just remember to
             // mutate the field in the exports object. Re-exports can just be
             // encoded into the module format, propagated in `replaceModules`
-            let key = Expr::init(
+            let key = Expr::allocate(
+                p.arena,
                 E::EString::init(export_symbol_name.as_deref().unwrap_or(original_name)),
                 loc,
             );
@@ -578,11 +598,12 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             // 'get abc() { return abc }'
             let body_stmts = p
                 .arena
-                .alloc_slice_copy(&[Stmt::alloc(S::Return { value: Some(id) }, loc)]);
+                .alloc_slice_copy(&[p.s(S::Return { value: Some(id) }, loc)]);
             self.export_props.push(G::Property {
                 kind: G::PropertyKind::Get,
                 key: Some(key),
-                value: Some(Expr::init(
+                value: Some(Expr::allocate(
+                    p.arena,
                     E::Function {
                         func: G::Fn {
                             body: G::FnBody {
@@ -600,7 +621,8 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         } else {
             // 'abc,'
             self.export_props.push(G::Property {
-                key: Some(Expr::init(
+                key: Some(Expr::allocate(
+                    p.arena,
                     E::EString::init(export_symbol_name.as_deref().unwrap_or(original_name)),
                     loc,
                 )),
@@ -611,7 +633,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         Ok(())
     }
 
-    fn take_exports_object(&mut self) -> Expr {
+    fn take_exports_object(&mut self, arena: &AstArena) -> Expr {
         let star_props = core::mem::take(&mut self.export_star_props);
         let mut props = core::mem::take(&mut self.export_props);
         for prop in &mut props {
@@ -619,9 +641,13 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 prop.flags |= E::own_key_property_flags(key);
             }
         }
-        Expr::init(
+        Expr::allocate(
+            arena,
             E::Object {
-                properties: AstAlloc::vec_from_iter(star_props.into_iter().chain(props)),
+                properties: G::PropertyList::from_iter_in(
+                    star_props.into_iter().chain(props),
+                    arena,
+                ),
                 ..Default::default()
             },
             bun_ast::Loc::EMPTY,
@@ -638,13 +664,15 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         head_parts: &mut [js_ast::Part],
     ) -> Result<(), AllocError> {
         if !self.export_star_props.is_empty() || !self.export_props.is_empty() {
-            let obj = self.take_exports_object();
+            let obj = self.take_exports_object(p.arena);
 
             // `hmr.exports = ...`
-            self.stmts.push(Stmt::alloc(
+            self.stmts.push(p.s(
                 S::SExpr {
                     value: Expr::assign(
-                        Expr::init(
+                        p.arena,
+                        Expr::allocate(
+                            p.arena,
                             E::Dot {
                                 target: Expr::init_identifier(p.hmr_api_ref, bun_ast::Loc::EMPTY),
                                 name: b"exports".into(),
@@ -673,11 +701,13 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         }
 
         if p.options.features.react_fast_refresh && p.react_refresh.register_used {
-            self.stmts.push(Stmt::alloc(
+            self.stmts.push(p.s(
                 S::SExpr {
-                    value: Expr::init(
+                    value: Expr::allocate(
+                        p.arena,
                         E::Call {
-                            target: Expr::init(
+                            target: Expr::allocate(
+                                p.arena,
                                 E::Dot {
                                     target: Expr::init_identifier(
                                         p.hmr_api_ref,
@@ -689,7 +719,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                                 },
                                 bun_ast::Loc::EMPTY,
                             ),
-                            args: bun_alloc::AstAlloc::vec(),
+                            args: js_ast::ExprNodeList::new(),
                             ..Default::default()
                         },
                         bun_ast::Loc::EMPTY,

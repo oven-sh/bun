@@ -284,7 +284,7 @@ fn collect_props(
         }
         // TS: env.programContext.addNewReference(newName)
         // We don't have programContext in Rust, but this is needed for unique name tracking
-        let stored = StoreStr::new(bun_ast::data_store_dupe_str(&buf));
+        let stored = StoreStr::new(AstAlloc::vec_from_slice(&buf).leak());
         seen.insert(stored);
         stored
     };

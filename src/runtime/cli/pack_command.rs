@@ -1,4 +1,3 @@
-use bun_collections::VecExt;
 use core::fmt;
 use std::borrow::Cow;
 
@@ -768,12 +767,10 @@ fn add_bundled_dep(
             Global::crash();
         }
     };
-    let parse = || {
-        (source.as_ref())
-            .and_then(|source| JSON::parse_package_json_utf8(source, log, cli_arena()).ok())
-            .inspect(|json| drop_shadowed_properties(*json))
-    };
-    let mut json = parse();
+    let bump = bun_alloc::AstArena::new_in(cli_arena());
+    let json = (source.as_ref())
+        .and_then(|source| JSON::parse_package_json_utf8(source, log, &bump).ok())
+        .inspect(|json| drop_shadowed_properties(*json));
 
     // A folder whose real path below the project has no `node_modules` component is a workspace
     // or a linked folder, not an installed copy. The walk for installed copies reads no ignore
@@ -781,9 +778,7 @@ fn add_bundled_dep(
     let below_project = (real_path.strip_prefix(&*bundle.project_path)).unwrap_or(&real_path);
     let is_own_package = !strings::contains(below_project, path::NODE_MODULES_NEEDLE);
     if is_own_package && manifests.is_none() && json.is_some_and(needs_workspace_manifests) {
-        // Loading the workspace manifests resets the `Store` that holds `json`, so parse it again.
         *manifests = Some(WorkspaceManifests::load(manager));
-        json = parse();
     }
 
     if let Some(json) = &json {
@@ -911,7 +906,11 @@ fn add_own_package(
                 if kind == bun_sys::FileKind::File {
                     add_file(b"package.json", None)?;
                 }
-                Expr::init(E::Object::default(), Default::default())
+                Expr::allocate(
+                    cli_arena().alloc_ast_arena(),
+                    E::Object::default(),
+                    Default::default(),
+                )
             }
         },
     };
@@ -1499,7 +1498,6 @@ pub(crate) fn package_json_entry<'a>(
         abs_package_json_path.as_bytes(),
         WorkspacePackageJSONCache::GetJSONOptions {
             guess_indentation: true,
-            ..Default::default()
         },
     ) {
         WorkspacePackageJSONCache::GetResult::ReadErr(err) => {
@@ -1612,7 +1610,7 @@ pub(crate) fn pack(
     for_publish: bool,
 ) -> Result<Option<Publish::Context>, PackError> {
     let log_level = ctx.manager.options.log_level;
-    let bump = cli_arena();
+    let bump = cli_arena().alloc_ast_arena();
     let mut json = package_json_entry(ctx.manager, abs_package_json_path).root;
 
     let (mut package_name, mut package_version) = name_and_version(&json)?;
@@ -1733,9 +1731,8 @@ pub(crate) fn pack(
     )?;
 
     let json = package_json_entry(ctx.manager, abs_package_json_path);
-    // Edit a copy. The edits add `Store` nodes, and the next workspace of `bun publish -r` still
-    // reads the cached tree.
-    let root = json.root.deep_clone(bump);
+    // Edit a copy. The next workspace of `bun publish -r` still reads the cached tree.
+    let root = json.root.deep_clone(bump, bun_core::StackCheck::init());
     let mut root = root.map_err(|_| PackError::OutOfMemory)?;
     let edited_package_json = edit_root_package_json(
         workspace_manifests.as_ref(),
@@ -1967,6 +1964,7 @@ pub(crate) fn pack(
             },
             package_name,
             package_version,
+            bump,
             &mut root,
             &bun_ast::Source::init_path_string(
                 abs_package_json_path.as_bytes(),
@@ -2559,7 +2557,7 @@ fn edit_root_package_json(
     source: &bun_ast::Source,
     indentation: bun_ast::Indentation,
 ) -> Result<Box<[u8]>, AllocError> {
-    let bump = cli_arena();
+    let bump = cli_arena().alloc_ast_arena();
     for_each_dependency(root, |dependency_group, dependency| {
         let (Some(name), Some(spec)) = (dependency.key.as_ref(), dependency.value.as_ref()) else {
             return;
@@ -2597,7 +2595,8 @@ fn edit_root_package_json(
                 Global::crash();
             }
         };
-        dependency.value = Some(Expr::init(
+        dependency.value = Some(Expr::allocate(
+            bump,
             E::EString::init(replacement),
             Default::default(),
         ));

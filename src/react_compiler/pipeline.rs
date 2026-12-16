@@ -150,7 +150,7 @@ pub(crate) fn compile_fn(
     func: &FunctionNode<'_>,
     fn_name: Option<&str>,
     host: &mut dyn Host,
-    arena: &bun_alloc::Arena,
+    arena: &bun_alloc::AstArena,
     fn_type: ReactFunctionType,
     env_config: &EnvironmentConfig,
     context: &mut ProgramContext,
@@ -199,7 +199,7 @@ pub(crate) fn compile_fn(
         return Err(env.take_errors());
     }
 
-    let (reactive_fn, unique_identifiers) = run_hir_passes(&mut hir, &mut env, context)?;
+    let (reactive_fn, unique_identifiers) = run_hir_passes(arena, &mut hir, &mut env, context)?;
 
     let mut cg = Codegen::new(host, arena);
     let codegen_result = pass!(
@@ -293,7 +293,7 @@ pub(crate) fn compile_outlined_fn(
     codegen_fn: CodegenFunction,
     fn_name: Option<&str>,
     host: &mut dyn Host,
-    arena: &bun_alloc::Arena,
+    arena: &bun_alloc::AstArena,
     fn_type: ReactFunctionType,
     env_config: &EnvironmentConfig,
     context: &mut ProgramContext,
@@ -345,7 +345,7 @@ pub(crate) fn compile_outlined_fn(
         return Err(env.take_errors());
     }
 
-    let (reactive_fn, unique_identifiers) = run_hir_passes(&mut hir, &mut env, context)?;
+    let (reactive_fn, unique_identifiers) = run_hir_passes(arena, &mut hir, &mut env, context)?;
 
     let mut cg = Codegen::new(host, arena);
     let mut codegen_result =
@@ -364,11 +364,12 @@ pub(crate) fn compile_outlined_fn(
 ///
 /// This is extracted from `compile_fn` to allow reuse for outlined functions.
 fn run_hir_passes(
+    arena: &bun_alloc::AstArena,
     hir: &mut crate::hir::HirFunction,
     env: &mut Environment,
     context: &mut ProgramContext,
 ) -> Result<(crate::hir::reactive::ReactiveFunction, HashSet<String>), CompilerError> {
-    run_analysis_passes(hir, env, context, None)?;
+    run_analysis_passes(arena, hir, env, context, None)?;
     run_reactive_scope_passes(hir, env, context)
 }
 
@@ -380,6 +381,7 @@ pub(crate) type IsFollowed<'a> = &'a dyn Fn(&crate::hir::HirFunction, &Environme
 ///
 /// With `is_followed`, what nothing uses is left out, even if it could throw.
 pub(crate) fn run_analysis_passes(
+    arena: &bun_alloc::AstArena,
     hir: &mut crate::hir::HirFunction,
     env: &mut Environment,
     context: &mut ProgramContext,
@@ -439,7 +441,7 @@ pub(crate) fn run_analysis_passes(
     pass!(
         env,
         "ConstantPropagation",
-        crate::optimization::constant_propagation(hir, env)
+        crate::optimization::constant_propagation(arena, hir, env)
     );
 
     pass!(

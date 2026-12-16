@@ -103,7 +103,7 @@ impl Scopes {
             self.taken.last_mut().unwrap()[usize::from(is_promoted_jsx)] = id;
         }
 
-        let stored = StoreStr::new(bun_ast::data_store_dupe_str(&name));
+        let stored = StoreStr::new(bun_alloc::AstAlloc::vec_from_slice(&name).leak());
         self.seen
             .insert(declaration_id, IdentifierName::Named(stored));
         self.stack

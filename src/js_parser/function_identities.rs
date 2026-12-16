@@ -1399,6 +1399,7 @@ impl<'p, 'a, 'log> Walker<'p, 'a, 'log> {
             | Data::EJsxText(_)
             | Data::EObjectJSON(_)
             | Data::EArrayJSON(_)
+            | Data::EStringJSON(_)
             | Data::ERequireString(_)
             | Data::ERequireResolveString(_)
             | Data::ERequireCallTarget

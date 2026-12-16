@@ -3,7 +3,7 @@ use crate::mal_prelude::*;
 use bun_collections::VecExt as _VecExt;
 use std::io::Write as _;
 
-use bun_alloc::AllocError;
+use bun_alloc::{AllocError, AstArena};
 use bun_ast::{B, Binding, E, Expr, ExprData, G, S, Stmt, StmtData};
 use bun_ast::{ImportRecord, Source};
 use bun_js_parser::js_lexer;
@@ -15,6 +15,7 @@ use crate::{Index, IndexInt, LinkerContext};
 type SymbolList<'a> = bun_ast::symbol::List<'a>;
 
 pub(crate) fn generate_code_for_lazy_export(
+    arena: &AstArena,
     this: &mut LinkerContext,
     log: &bun_ast::Log,
     source_index: IndexInt,
@@ -96,21 +97,23 @@ pub(crate) fn generate_code_for_lazy_export(
             all_sources,
         };
         let mut visitor = ComposesVisitor::new(&graph);
-        let arena = this.arena();
 
         for entry in css_ast.local_scope.values() {
             let ref_ = entry.ref_;
             debug_assert!(ref_.inner_index() < symbols.len() as u32);
 
             let name_expr = |name: &ExportedName<'_>| match *name {
-                ExportedName::Local(ref_) => Expr::init(
+                ExportedName::Local(ref_) => Expr::allocate(
+                    arena,
                     E::NameOfSymbol {
                         ref_,
                         ..Default::default()
                     },
                     stmt.loc,
                 ),
-                ExportedName::Global(name) => Expr::init(E::String::init(name), stmt.loc),
+                ExportedName::Global(name) => {
+                    Expr::allocate(arena, E::String::init(name), stmt.loc)
+                }
             };
             let names = visitor.exported_names(css_ast, ref_, css_source_index, log);
             if !is_css_stub {
@@ -131,7 +134,8 @@ pub(crate) fn generate_code_for_lazy_export(
                         }
                     }),
                 ));
-                Expr::init(
+                Expr::allocate(
+                    arena,
                     E::Template {
                         tag: None,
                         parts: parts_slice,
@@ -147,7 +151,7 @@ pub(crate) fn generate_code_for_lazy_export(
 
         if let StmtData::SLazyExport(mut slot) = stmts[0].data {
             // `StoreRef<ExprData>` is a Copy `NonNull` — write through the pointer.
-            *slot = Expr::init(exports, stmt.loc).data;
+            *slot = Expr::allocate(arena, exports, stmt.loc).data;
         }
     }
 
@@ -174,10 +178,11 @@ pub(crate) fn generate_code_for_lazy_export(
         let to_binary = this
             .graph
             .runtime_function(runtime_helper.insert(b"__toBinary"));
-        expr = Expr::init(
+        expr = Expr::allocate(
+            arena,
             E::Call {
                 target: Expr::init_identifier(to_binary, stmt.loc),
-                args: bun_ast::ExprNodeList::from_arena_slice(&[expr]),
+                args: bun_ast::ExprNodeList::from_slice_in(&[expr], arena),
                 ..Default::default()
             },
             stmt.loc,
@@ -187,7 +192,9 @@ pub(crate) fn generate_code_for_lazy_export(
     match exports_kind {
         bun_ast::ExportsKind::Cjs => {
             stmts.slice_mut()[0] = Stmt::assign(
-                Expr::init(
+                arena,
+                Expr::allocate(
+                    arena,
                     E::Dot {
                         target: Expr::init_identifier(module_ref, stmt.loc),
                         name: b"exports".as_slice().into(),
@@ -238,8 +245,8 @@ pub(crate) fn generate_code_for_lazy_export(
                         continue;
                     }
 
-                    let alloc = this.arena();
-                    let alias: &[u8] = key_str.flattened(alloc).string(alloc);
+                    let backing_arena = this.arena();
+                    let alias: &[u8] = key_str.flattened(backing_arena).string(backing_arena);
 
                     // Unlike esbuild, not always: a split `import("./en.json")` would have every key twice.
                     let local_name = if js_lexer::is_identifier(alias) {
@@ -249,7 +256,7 @@ pub(crate) fn generate_code_for_lazy_export(
                         && key_str.eql_bytes(alias)
                         && bun_core::strings::is_valid_utf8(alias)
                     {
-                        alloc.alloc_slice_copy(
+                        backing_arena.alloc_slice_copy(
                             bun_core::fmt::fmt_identifier(alias).to_string().as_bytes(),
                         )
                     } else {
@@ -274,12 +281,13 @@ pub(crate) fn generate_code_for_lazy_export(
                         alias,
                     )?;
                     let new_stmts: &mut [Stmt] =
-                        alloc.alloc_slice_fill_iter(core::iter::once(Stmt::alloc(
+                        backing_arena.alloc_slice_fill_iter(core::iter::once(Stmt::allocate(
+                            arena,
                             S::Local {
                                 is_export: true,
                                 decls: G::DeclList::from_slice(&[G::Decl {
                                     binding: Binding::alloc(
-                                        alloc,
+                                        arena,
                                         B::Identifier { r#ref: generated.0 },
                                         expr.loc,
                                     ),
@@ -304,13 +312,14 @@ pub(crate) fn generate_code_for_lazy_export(
                     all_sources[source_index as usize].fmt_identifier()
                 )
                 .expect("write to Vec<u8> cannot fail");
-                let alloc = this.arena();
-                let name = alloc.alloc_slice_copy(&name_buf);
+                let backing_arena = this.arena();
+                let name = backing_arena.alloc_slice_copy(&name_buf);
 
                 let generated =
                     this.generate_named_export_in_file(source_index, module_ref, name, b"default")?;
                 let new_stmts: &mut [Stmt] =
-                    alloc.alloc_slice_fill_iter(core::iter::once(Stmt::alloc(
+                    backing_arena.alloc_slice_fill_iter(core::iter::once(Stmt::allocate(
+                        arena,
                         S::ExportDefault {
                             default_name: bun_ast::LocRef {
                                 ref_: generated.0,

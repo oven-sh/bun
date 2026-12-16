@@ -75,12 +75,16 @@ struct OpenFunction {
 }
 
 impl<'f> Printer<'f, '_, '_, '_, '_> {
-    pub(super) fn find_replaced_text(&mut self, start: u32, end: u32) -> Option<&'f [u8]> {
+    fn peek_replaced_text(&self, start: u32, end: u32) -> Option<&'f [u8]> {
         let replaced = self.whole.replaced;
         let found = replaced.binary_search_by_key(&(start, end), |part| (part.start, part.end));
-        let part = &replaced[found.ok()?];
+        Some(&replaced[found.ok()?].text)
+    }
+
+    pub(super) fn find_replaced_text(&mut self, start: u32, end: u32) -> Option<&'f [u8]> {
+        let text = self.peek_replaced_text(start, end)?;
         self.whole.replaced_count += 1;
-        Some(&part.text)
+        Some(text)
     }
 }
 
@@ -692,11 +696,15 @@ impl Printer<'_, '_, '_, '_, '_> {
             return;
         };
         self.word(b"else");
-        let rest = self.find_rest_of_dead_branch(otherwise);
-        match hir[otherwise].kind {
+        self.branch(otherwise);
+    }
+
+    fn branch(&mut self, branch: StmtId) {
+        let rest = self.find_rest_of_dead_branch(branch);
+        match self.file.hir[branch].kind {
             StmtKind::Block(_) if let Some(rest) = rest => self.dead_branch_block(rest),
             _ if let Some(rest) = rest => self.dead_branch_statement(rest),
-            _ => self.body(otherwise),
+            _ => self.body(branch),
         }
     }
 
@@ -921,7 +929,13 @@ impl Printer<'_, '_, '_, '_, '_> {
             StmtKind::Labeled { label, body } => {
                 self.name(label);
                 self.text.push(b':');
-                self.body(body);
+                match self.peek_replaced_text(hir[body].start, hir[body].loc.end) {
+                    Some(rest) => {
+                        self.skip_replaced_texts(hir[body].start, hir[body].loc.end);
+                        self.dead_branch_statement(rest.strip_suffix(b";").unwrap_or(rest))
+                    }
+                    None => self.branch(body),
+                }
             }
             StmtKind::ExportDefault(value) | StmtKind::ExportAssign(value) => {
                 self.expression(value, Level::Comma, Around::default());

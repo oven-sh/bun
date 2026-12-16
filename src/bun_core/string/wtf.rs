@@ -377,16 +377,15 @@ impl WTFStringImplExt for WTFStringImplStruct {
     /// transcodes otherwise.
     #[inline]
     fn to_utf8(&self) -> Utf8Bytes<'_> {
-        match self.code_units() {
-            CodeUnits::U8(latin1) => {
-                if let Some(utf8) = strings::to_utf8_from_latin1(latin1) {
-                    return Utf8Bytes::Owned(utf8);
-                }
-
-                Utf8Bytes::Borrowed(latin1)
+        if self.is_8bit() {
+            if let Some(utf8) = strings::to_utf8_from_latin1(self.latin1_slice()) {
+                return Utf8Bytes::Owned(utf8);
             }
-            CodeUnits::U16(utf16) => Utf8Bytes::Owned(strings::to_utf8_alloc(utf16)),
+
+            return Utf8Bytes::Borrowed(self.latin1_slice());
         }
+
+        Utf8Bytes::Owned(strings::to_utf8_alloc(self.utf16_slice()))
     }
 
     /// Allocates a NUL-terminated UTF-8 copy.

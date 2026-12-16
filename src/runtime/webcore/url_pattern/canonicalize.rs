@@ -3,8 +3,7 @@
 use core::iter;
 
 use bun_core::fmt::{ItoaBuf, itoa};
-use bun_core::strings::{self, CodeUnits};
-use bun_core::{BoundedArray, EncodedSlice, String};
+use bun_core::{BoundedArray, EncodedSlice, String, strings};
 use bun_url::whatwg::{Parsed, URL};
 
 use super::{Kind, PatternError};
@@ -105,9 +104,10 @@ pub(super) fn concat<'t>(
     let string = allocated(string)?;
     for piece in pieces {
         let units = &mut units[start..][..piece.len];
-        match piece.code_units() {
-            CodeUnits::U16(utf16) => units.copy_from_slice(utf16),
-            CodeUnits::U8(latin1) => strings::copy_u8_into_u16(units, latin1),
+        if piece.is_16bit() {
+            units.copy_from_slice(piece.utf16_slice());
+        } else {
+            strings::copy_u8_into_u16(units, piece.slice());
         }
         start += piece.len;
     }

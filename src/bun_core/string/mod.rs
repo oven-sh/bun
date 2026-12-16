@@ -1172,11 +1172,13 @@ impl core::fmt::Display for String {
 
 impl core::fmt::Display for EncodedSlice<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self.raw_code_units() {
-            CodeUnits::U8(utf8) if self.is_utf8() => write!(f, "{}", crate::fmt::s(utf8)),
-            CodeUnits::U16(utf16) => crate::fmt::format_utf16_type(utf16, f),
-            CodeUnits::U8(latin1) => crate::fmt::format_latin1(latin1, f),
+        if self.is_utf8() {
+            return write!(f, "{}", crate::fmt::s(self.slice()));
         }
+        if self.is_16bit() {
+            return crate::fmt::format_utf16_type(self.utf16_slice(), f);
+        }
+        crate::fmt::format_latin1(self.slice(), f)
     }
 }
 
@@ -1470,10 +1472,10 @@ impl<'a> EncodedSlice<'a> {
         if self.len == 0 {
             return Utf8Bytes::EMPTY;
         }
-        let bytes = match self.raw_code_units() {
-            CodeUnits::U16(utf16) => return Utf8Bytes::Owned(crate::strings::to_utf8_alloc(utf16)),
-            CodeUnits::U8(bytes) => bytes,
-        };
+        if self.is_16bit() {
+            return Utf8Bytes::Owned(crate::strings::to_utf8_alloc(self.utf16_slice()));
+        }
+        let bytes = self.slice();
         if !self.is_utf8() {
             // Non-UTF-8 = Latin-1; transcode if any byte ≥ 0x80.
             if let Some(v) = crate::strings::to_utf8_from_latin1(bytes) {

@@ -6,12 +6,13 @@ use bun_ast::symbol::{self, Kind, Symbol};
 use bun_ast::{
     E, ExprData, ImportRecordFlags, Loc, Part, Ref, RefTag, Source, Stmt, StmtData, StoreRef, scope,
 };
-use bun_collections::HashMap;
+use bun_collections::{AutoBitSet, HashMap};
+use bun_sort::SortByNumber;
 
 use crate::Graph::{InputFile, InputFileFlags};
 use crate::mal_prelude::*;
 use crate::options::{Format, Loader, Target};
-use crate::{BundleV2, Error, Index, IndexInt, JSAst};
+use crate::{BundleV2, Chunk, Error, Index, IndexInt, JSAst, LinkerContext, WrapKind};
 
 /// What `new_lazy_export_ast` gives, without setting up a parser. Only a stub is printed as
 /// JavaScript, so only it has names in its scope.
@@ -150,5 +151,77 @@ impl BundleV2<'_> {
             ..Default::default()
         })?;
         Ok(index)
+    }
+}
+
+impl LinkerContext<'_, '_> {
+    /// A stub that would be imported from another chunk belongs to no chunk: each one that reads it
+    /// prints a copy. esbuild shares it, which makes tiny chunks and runs the rest of its chunk early.
+    pub(crate) fn find_copied_css_stubs(&self) -> Result<Option<AutoBitSet>, Error> {
+        let graph = &self.graph;
+        // A wrapper and a namespace object need the runtime, and an entry point exports its names.
+        let can_be_copied = |file: IndexInt| {
+            self.css_source_index(file).is_some()
+                && !self.is_css_without_exports(file)
+                && graph.meta.items_flags()[file as usize].wrap == WrapKind::None
+                && !graph.parts_live[file as usize]
+                    .is_set(bun_ast::NAMESPACE_EXPORT_PART_INDEX as usize)
+                && !graph.files.items_entry_point_kind()[file as usize].is_entry_point()
+        };
+        let live_files = (graph.reachable_files.iter())
+            .map(|file| file.get())
+            .filter(|&file| graph.files_live.is_set(file as usize));
+        if !graph.code_splitting || !live_files.clone().any(can_be_copied) {
+            return Ok(None);
+        }
+
+        let entry_bits = graph.files.items_entry_bits();
+        let mut copied = AutoBitSet::init_empty(graph.files.len())?;
+        for file in live_files {
+            for other in self.files_read_by(file) {
+                if can_be_copied(other)
+                    && !entry_bits[file as usize].eql(&entry_bits[other as usize])
+                {
+                    copied.set(other as usize);
+                }
+            }
+        }
+        // The chunk that exports for an entry point may not be the one that holds its file.
+        for &entry in graph.entry_points.items_source_index() {
+            let part_index = self.entry_point_part_indices[entry as usize] as usize;
+            if let Some(part) = graph.ast.items_parts()[entry as usize].get(part_index) {
+                for export in part.dependencies.iter() {
+                    copied.unset(export.source_index.get() as usize);
+                }
+            }
+        }
+        Ok(copied.find_first_set().map(|_| copied))
+    }
+
+    pub(crate) fn is_copied_css_stub(&self, file: IndexInt) -> bool {
+        (self.copied_css_stubs.as_ref()).is_some_and(|copied| copied.is_set(file as usize))
+    }
+
+    pub(crate) fn css_stubs_copied_into(&self, chunk: &Chunk) -> Vec<IndexInt> {
+        let Some(copied) = &self.copied_css_stubs else {
+            return Vec::new();
+        };
+        let mut stubs: Vec<IndexInt> = (chunk.files_with_parts_in_chunk.keys().iter())
+            .flat_map(|&file| self.files_read_by(file))
+            .filter(|&file| copied.is_set(file as usize))
+            .collect();
+        stubs.sort_by_number(|&stub| self.graph.stable_source_indices[stub as usize]);
+        stubs.dedup();
+        stubs
+    }
+
+    fn files_read_by(&self, file: IndexInt) -> impl Iterator<Item = IndexInt> {
+        let is_live = &self.graph.parts_live[file as usize];
+        (self.graph.ast.items_parts()[file as usize]
+            .iter()
+            .enumerate())
+        .filter(|&(index, _)| is_live.is_set(index))
+        .flat_map(|(_, part)| part.dependencies.iter())
+        .map(|dependency| dependency.source_index.get())
     }
 }

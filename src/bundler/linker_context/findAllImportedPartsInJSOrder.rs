@@ -144,6 +144,13 @@ pub(crate) fn find_imported_parts_in_js_order(
             end: u32::MAX,
         });
     }
+    for source_index in this.css_stubs_copied_into(chunk) {
+        layout.place(PartRun {
+            source_index,
+            begin: 0,
+            end: u32::MAX,
+        });
+    }
     for &run in runs {
         if run.source_index != runtime {
             layout.place(run);
@@ -275,6 +282,7 @@ impl WalkPlan {
                 let file = source_index.get() as usize;
                 if c.graph.files_live.is_set(file)
                     && css[file].is_none()
+                    && !c.is_copied_css_stub(source_index.get())
                     && let Some(&chunk_index) =
                         chunk_of_key.get(file_entry_bits[file].bytes(entry_points.len()))
                 {

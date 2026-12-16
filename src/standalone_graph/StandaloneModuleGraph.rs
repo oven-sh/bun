@@ -220,7 +220,7 @@ impl StandaloneModuleGraph {
         }
         #[cfg(windows)]
         {
-            let mut buf = bun_paths::path_buffer_pool::get();
+            let mut buf = path::Path::new();
             return self.files.get_index(normalize_file_key(name, &mut buf));
         }
         #[cfg(not(windows))]

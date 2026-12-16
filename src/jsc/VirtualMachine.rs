@@ -4299,9 +4299,16 @@ pub enum ResolveMode {
     RequireResolve,
     /// `import.meta.resolve()`, `Bun.resolveSync()`: ESM resolution that loads nothing.
     EsmResolve,
+    /// `Module._findPath()`: `RequireResolve` without the global folders. Plugins see `RequireResolve`.
+    FindPath,
 }
 
 impl ResolveMode {
+    #[inline]
+    pub fn is_require_resolve(self) -> bool {
+        matches!(self, Self::RequireResolve | Self::FindPath)
+    }
+
     #[inline]
     pub fn is_esm(self) -> bool {
         matches!(self, Self::Esm | Self::EsmResolve)
@@ -4312,14 +4319,14 @@ impl ResolveMode {
         match self {
             Self::Esm | Self::EsmResolve => bun_ast::ImportKind::Stmt,
             Self::Require => bun_ast::ImportKind::Require,
-            Self::RequireResolve => bun_ast::ImportKind::RequireResolve,
+            Self::RequireResolve | Self::FindPath => bun_ast::ImportKind::RequireResolve,
         }
     }
 
     /// The caller only wants the path; nothing is loaded.
     #[inline]
     pub fn only_resolves(self) -> bool {
-        matches!(self, Self::RequireResolve | Self::EsmResolve)
+        self.is_require_resolve() || self == Self::EsmResolve
     }
 
     /// For functions that load nothing when they resolve as ESM (`import.meta.resolveSync()`).
@@ -5730,7 +5737,7 @@ impl VirtualMachine {
                 ModuleLoader::alias_cfg(),
             ) {
                 return Ok(Ok(
-                    if mode == ResolveMode::RequireResolve && hardcoded.is_node_builtin() {
+                    if mode.is_require_resolve() && hardcoded.is_node_builtin() {
                         specifier.clone()
                     } else {
                         bun_core::String::static_(hardcoded.path.as_bytes())
@@ -5766,7 +5773,7 @@ impl VirtualMachine {
             )
         {
             return Ok(Ok(
-                if mode == ResolveMode::RequireResolve && hardcoded.is_node_builtin() {
+                if mode.is_require_resolve() && hardcoded.is_node_builtin() {
                     specifier.clone()
                 } else {
                     bun_core::String::static_(hardcoded.path.as_bytes())
@@ -5865,6 +5872,7 @@ impl VirtualMachine {
         jsc_vm.transpiler.with_mut(|t| {
             t.resolver.esm_failure = None;
             t.resolver.findings = Default::default();
+            t.resolver.skips_global_folders = mode == ResolveMode::FindPath;
         });
         if mode == ResolveMode::Esm {
             let is_from_disk = jsc_vm.is_code_from_disk(source);
@@ -5918,6 +5926,8 @@ impl VirtualMachine {
         }
         if mode == ResolveMode::Esm {
             (jsc_vm.transpiler).with_mut(|t| t.resolver.resolves_for_code_from_disk = false);
+        } else if mode == ResolveMode::FindPath {
+            (jsc_vm.transpiler).with_mut(|t| t.resolver.skips_global_folders = false);
         }
         let findings = &jsc_vm.transpiler.get().resolver.findings;
         let package_with_invalid_main = findings.package_with_invalid_main;

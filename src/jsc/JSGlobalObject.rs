@@ -662,7 +662,12 @@ impl JSGlobalObject {
         resolve_dir: &BunString,
         mode: crate::virtual_machine::ResolveMode,
     ) -> JsResult<Option<JSValue>> {
+        use crate::virtual_machine::ResolveMode;
         crate::mark_binding();
+        let mode = match mode {
+            ResolveMode::FindPath => ResolveMode::RequireResolve,
+            mode => mode,
+        };
         let ns = (namespace_.length() > 0).then_some(namespace_);
         let result = crate::from_js_host_call(self, || {
             Bun__runOnResolvePlugins(

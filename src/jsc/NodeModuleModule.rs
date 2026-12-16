@@ -87,18 +87,14 @@ fn find_path_inner(
     cur_path: &BunString,
     global: &JSGlobalObject,
 ) -> JsResult<Option<BunString>> {
-    let transpiler = &global.bun_vm().transpiler;
-    let before =
-        transpiler.with_mut(|t| core::mem::replace(&mut t.resolver.skips_global_folders, true));
-    let resolved = VirtualMachine::resolve_maybe_needs_trailing_slash::<true>(
+    Ok(VirtualMachine::resolve_maybe_needs_trailing_slash::<true>(
         global,
         request,
         cur_path,
         None,
-        crate::virtual_machine::ResolveMode::RequireResolve,
-    );
-    transpiler.with_mut(|t| t.resolver.skips_global_folders = before);
-    Ok(resolved?.ok())
+        crate::virtual_machine::ResolveMode::FindPath,
+    )?
+    .ok())
 }
 
 pub(crate) fn stat(path: &[u8]) -> i32 {

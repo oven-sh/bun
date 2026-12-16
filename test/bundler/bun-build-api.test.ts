@@ -3550,6 +3550,8 @@ test.concurrent("require.resolve() of a bundled file does not depend on which fi
         first: require("./deep/in/first.js"),
         files: [${names.map(name => `require("./deep/in/${name}.js")`).join(", ")}],
         packages: [${packages.map(name => `require("./deep/in/${name}.js")`).join(", ")}],
+        fileRedirects: [${names.map(name => `require("./deep/in/redirect-${name}.js")`).join(", ")}],
+        packageRedirects: [${names.map(name => `require("./deep/in/package-redirect-${name}.js")`).join(", ")}],
         onlyResolved: require("./deep/in/only-resolved.js"),
         entry: require.resolve("./entry.js"),
       };
@@ -3563,7 +3565,20 @@ test.concurrent("require.resolve() of a bundled file does not depend on which fi
   for (const name of names) {
     files[`deps/${name}.js`] = `module.exports = ${JSON.stringify(name)};`;
     files[`node_modules/package-${name}/index.js`] = `module.exports = "package";`;
-    files[`requires/${name}.js`] = `module.exports = [require("../deps/${name}.js"), require("package-${name}")];`;
+    files[`deps/redirect-${name}.js`] = `module.exports = require("./${name}.js");`;
+    files[`node_modules/redirect-${name}/index.js`] = `module.exports = require("./lib/main.js");`;
+    files[`node_modules/redirect-${name}/lib/main.js`] = `module.exports = "redirect";`;
+    files[`requires/${name}.js`] = `
+      import packageRedirect from "redirect-${name}";
+      export default [
+        require("../deps/${name}.js"),
+        require("../deps/redirect-${name}.js"),
+        require("package-${name}"),
+        packageRedirect,
+      ];
+    `;
+    files[`deep/in/redirect-${name}.js`] = `module.exports = require.resolve("../../deps/redirect-${name}.js");`;
+    files[`deep/in/package-redirect-${name}.js`] = `module.exports = require.resolve("redirect-${name}");`;
     files[`deep/in/${name}.js`] = `module.exports = require.resolve("../../deps/${name}.js");`;
     files[`deep/in/package-${name}.js`] = `module.exports = require.resolve("package-${name}");`;
   }
@@ -3577,7 +3592,8 @@ test.concurrent("require.resolve() of a bundled file does not depend on which fi
   expect(outputs).toHaveLength(1);
   const source = await outputs[0].text();
   // A package that the bundle also imports is not tied to the machine that builds it.
-  expect(packages.filter(name => !source.includes(`resolve("${name}")`))).toEqual([]);
+  const imported = [...packages, ...names.map(name => `redirect-${name}`)];
+  expect(imported.filter(name => !source.includes(`resolve("${name}")`))).toEqual([]);
 
   await using proc = Bun.spawn({ cmd: [bunExe(), outputs[0].path], env: bunEnv, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -3586,6 +3602,8 @@ test.concurrent("require.resolve() of a bundled file does not depend on which fi
     first: join(root, "deps", "first.js"),
     files: names.map(name => join(root, "deps", `${name}.js`)),
     packages: packages.map(name => join(root, "node_modules", name, "index.js")),
+    fileRedirects: names.map(name => join(root, "deps", `redirect-${name}.js`)),
+    packageRedirects: names.map(name => join(root, "node_modules", `redirect-${name}`, "index.js")),
     onlyResolved: join(root, "node_modules", "only-resolved", "index.js"),
     entry: outputs[0].path,
   });

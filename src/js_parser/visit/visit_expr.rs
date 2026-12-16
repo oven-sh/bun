@@ -353,7 +353,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut e_ = expr.data.e_template().expect("infallible: variant checked");
         if let Some(tag) = e_.tag.as_mut() {
             p.visit_callee(&mut tag.expr, &mut tag.kind, UsedAs::TemplateTag);
-            if p.is_in_parameter_list() {
+            // Only what the linker can turn into "import_ns.tag", as in `visit_callee`
+            if p.options.bundle
+                && p.is_in_parameter_list()
+                && !tag.expr.has_value_for_this_in_call()
+            {
                 tag.kind = E::CallKind::AsPrinted;
             }
             tag.can_be_unwrapped_if_unused =

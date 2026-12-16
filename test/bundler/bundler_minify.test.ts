@@ -2707,7 +2707,7 @@ describe("bundler", () => {
           function (a) { const b = { ["c"]: 1 }; return !b ? a : a.b(); },
           function (a) { return (0, () => a)().b(); },
         ].map(String).filter(text => !/return \\S+\\(/.test(text)));
-        console.log(String(function ({ a = (0, String.raw)\`\`, b }) {}).split(")")[0].endsWith("b }"));
+        console.log(String(function ({ a = (0, cjs)\`\`, b }) {}).split(")")[0].endsWith("b }"));
       `,
       "/lib.cjs": `Object.assign(module.exports, { cjs() {} })`,
     },

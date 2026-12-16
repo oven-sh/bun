@@ -1744,7 +1744,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // Restored manually below.
             let old_should_fold_typescript_constant_expressions =
                 p.should_fold_typescript_constant_expressions;
-            let old_is_control_flow_dead = p.is_control_flow_dead;
+            let was_dead = (p.is_control_flow_dead, p.is_in_dead_clause);
 
             // We want to forcefully fold constants inside of
             // certain calls even when minification is disabled, so
@@ -1769,11 +1769,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 match &e_.target.data {
                     // If we're removing this call, don't count any arguments as symbol uses
                     Data::EIndex(..) | Data::EDot(..) | Data::EIdentifier(..) => {
-                        p.is_control_flow_dead = true;
+                        p.enter_dead_branch();
                     }
                     // Special case from `import.meta.hot.*` functions.
                     Data::EUndefined(..) => {
-                        p.is_control_flow_dead = true;
+                        p.enter_dead_branch();
                     }
                     _ => {
                         method_call_should_be_replaced_with_undefined = false;
@@ -1820,7 +1820,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 old_should_fold_typescript_constant_expressions;
 
             if method_call_should_be_replaced_with_undefined {
-                p.is_control_flow_dead = old_is_control_flow_dead;
+                (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
                 *e = Expr {
                     data: Data::EUndefined(E::Undefined {}),
                     loc: expr.loc,

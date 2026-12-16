@@ -9830,26 +9830,49 @@ describe.skipIf(!isLinux || !cc)("system calls of flush(), end() and drain", () 
       // The server's socket writes, flushes and ends outside a socket handler. The peer only reads.
       "end.js": /* js */ `
         import { createSocketPair } from "bun:internal-for-testing";
+        import { dlopen, ptr } from "bun:ffi";
         const [kind, writes] = process.argv.slice(2);
         const closed = Promise.withResolvers();
         let received = 0;
         const reader = { data: (_, chunk) => void (received += chunk.length), close: closed.resolve };
+        // A TCP socket that no Bun socket owns: connected to 127.0.0.1:port, or bound to a free port of 127.0.0.1.
+        function tcpDescriptor(port = 0) {
+          const { symbols: libc } = dlopen(${JSON.stringify(libcPathForDlopen())}, {
+            socket: { args: ["i32", "i32", "i32"], returns: "i32" },
+            connect: { args: ["i32", "ptr", "u32"], returns: "i32" },
+            bind: { args: ["i32", "ptr", "u32"], returns: "i32" },
+            getsockname: { args: ["i32", "ptr", "ptr"], returns: "i32" },
+          });
+          const address = Buffer.alloc(16);
+          address.writeUInt16LE(2 /* AF_INET */, 0);
+          address.writeUInt16BE(port, 2);
+          address.set([127, 0, 0, 1], 4);
+          const fd = libc.socket(2, 1 /* SOCK_STREAM */, 0);
+          if ((port ? libc.connect : libc.bind)(fd, ptr(address), 16)) throw new Error("no TCP descriptor");
+          if (port) return { fd };
+          libc.getsockname(fd, ptr(address), ptr(new Uint32Array([16])));
+          return { fd, port: address.readUInt16BE(2) };
+        }
         let socket, server;
-        if (kind === "fd") {
+        if (kind === "unix-fd") {
           // Two connected unix sockets, each adopted by its descriptor.
           const [ours, theirs] = createSocketPair();
           await Bun.connect({ fd: theirs, socket: reader });
           socket = await Bun.connect({ fd: ours, socket: { data() {} } });
+        } else if (kind === "tcp-fd") {
+          server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: reader });
+          socket = await Bun.connect({ fd: tcpDescriptor(server.port).fd, socket: { data() {} } });
         } else {
+          const bound = kind === "tcp-listen-fd" ? tcpDescriptor() : undefined;
           const where = kind === "unix" ? { unix: "end.sock" } : { hostname: "127.0.0.1", port: 0 };
           const opened = Promise.withResolvers();
           server = Bun.listen({
-            ...where,
+            ...(bound ? { fd: bound.fd } : where),
             ...(kind === "tls" && { tls: { cert: Bun.file("cert.pem"), key: Bun.file("key.pem") } }),
             socket: { open: opened.resolve, data() {} },
           });
           await Bun.connect({
-            ...(kind === "unix" ? where : { hostname: "127.0.0.1", port: server.port }),
+            ...(kind === "unix" ? where : { hostname: "127.0.0.1", port: bound?.port ?? server.port }),
             ...(kind === "tls" && { tls: { rejectUnauthorized: false } }),
             socket: reader,
           });
@@ -9935,8 +9958,9 @@ describe.skipIf(!isLinux || !cc)("system calls of flush(), end() and drain", () 
     return { stdout, calls, exitCode };
   }
 
-  it.concurrent("tcp: two flushed writes and end(data)", async () => {
-    expect(await run("end.js", "tcp", "3")).toEqual({
+  // A TCP socket, also as an adopted descriptor and as one accepted by a listener over a descriptor.
+  it.concurrent.each(["tcp", "tcp-fd", "tcp-listen-fd"])("%s: two flushed writes and end(data)", async kind => {
+    expect(await run("end.js", kind, "3")).toEqual({
       stdout: "96\n",
       calls: { send: 3, TCP_CORK: 2, FIN: 1 },
       exitCode: 0,
@@ -9944,7 +9968,7 @@ describe.skipIf(!isLinux || !cc)("system calls of flush(), end() and drain", () 
   });
 
   // A unix socket, by its path or as an adopted descriptor: nothing to push, and a close over unread input drops nothing that was sent.
-  it.concurrent.each(["unix", "fd"])("%s: two flushed writes and end(data)", async kind => {
+  it.concurrent.each(["unix", "unix-fd"])("%s: two flushed writes and end(data)", async kind => {
     expect(await run("end.js", kind, "3")).toEqual({ stdout: "96\n", calls: { send: 3 }, exitCode: 0 });
   });
 

@@ -195,6 +195,11 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       try { Symbol.for(key); console.log("none"); } catch (e) { console.log(e.message); }`,
     output: "thrown",
   },
+  "assigning to a using declaration that is null": {
+    code: `try { using a = null; a = {}; } catch (e) { console.log(e.name); }`,
+    output: "TypeError",
+    runs: ["run"],
+  },
   "eval and arguments as variables": {
     code: `
       function f() { arguments = 1; arguments++; [arguments] = [arguments + 1]; return arguments; }

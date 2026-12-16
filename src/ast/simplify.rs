@@ -368,10 +368,11 @@ fn simplify_unused_object<'a>(
 
     // "..." runs getters and a computed key runs "toString". No operator does the
     // same to a key, which can be a symbol. Trim the rest and leave the object there.
-    if e.properties
-        .iter()
-        .any(|property| property.kind == G::PropertyKind::Spread || is_computed(property))
-    {
+    if e.properties.iter().any(|property| {
+        property.kind == G::PropertyKind::Spread
+            || (is_computed(property)
+                && !property.key.is_some_and(|key| key.is_primitive_literal()))
+    }) {
         let properties = AstAlloc::vec_from_iter(e.properties.iter().filter_map(|&property| {
             if property.kind == G::PropertyKind::Spread {
                 return Some(property);

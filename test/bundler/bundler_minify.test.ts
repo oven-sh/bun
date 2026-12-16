@@ -2676,6 +2676,7 @@ describe("bundler", () => {
           function (a) { return (0, a.b)\`c()\`; },
           function (a) { return (0, cjs)(a); },
           function (a) { let dev = false; return dev ? a : a.b(); },
+          function (a) { const b = { ["c"]: 1 }; return !b ? a : a.b(); },
           function (a) { return (0, () => a)().b(); },
         ].map(String).filter(text => !/return \\S+\\(/.test(text)));
         console.log(String(function ({ a = (0, String.raw)\`\`, b }) {}).split(")")[0].endsWith("b }"));

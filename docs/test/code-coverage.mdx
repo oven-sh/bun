@@ -382,7 +382,7 @@ coverageIgnoreSourcemaps = true  # default false
 By default, coverage reports:
 
 - **Include** the files that your tests load (choose the files with `coverageInclude`)
-- **Exclude** files outside of the working directory (include them with `coverageInclude`)
+- **Exclude** files outside of the working directory, also those behind a symbolic link (include them with `coverageInclude`)
 - **Exclude** `node_modules` directories
 - **Exclude** files loaded with non-JS/TS loaders (for example `.css`, `.txt`) unless you specify a custom JS loader
 - **Exclude** test files and preload scripts (include them with `coverageSkipTestFiles = false`)

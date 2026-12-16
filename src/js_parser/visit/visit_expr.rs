@@ -687,7 +687,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         // Substitute user-specified defines
-        let name = (e_.index.data.e_string()).map(|name| name.string(p.arena));
+        let name = (e_.index.data.e_string())
+            .filter(|name| !name.is_utf16() || p.define.has_non_ascii_dot)
+            .map(|name| name.string(p.arena));
         let mut is_dropped = false;
         if let Some(define) = name.and_then(|name| p.find_dot_define(expr, name, used_as)) {
             let DefineData { expr: value, flags } = &define.data;

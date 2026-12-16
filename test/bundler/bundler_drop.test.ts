@@ -131,6 +131,11 @@ describe("bundler", () => {
     drop: ["console"],
     run: { stdout: "string 1 function\nundefined undefined undefined" },
   });
+  itBundled("drop/KeyThatIsNotASCII", {
+    files: { "/a.js": `console.log(logger["é"].info(missing));` },
+    drop: ["logger"],
+    run: { stdout: "undefined" },
+  });
   itBundled("drop/BoundFunctionDoesNothing", {
     files: {
       "/a.js": /* js */ `

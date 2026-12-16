@@ -15133,6 +15133,12 @@ describe("manifest conditional requests", () => {
     },
   );
 
+  function overwrite(path: string, change: (contents: string) => string) {
+    const contents = readFileSync(path, "latin1");
+    expect(change(contents)).not.toBe(contents);
+    writeFileSync(path, change(contents), "latin1");
+  }
+
   test.skipIf(!isLinux).each([
     ["is as it was read", "kept", () => {}],
     ["is gone", "replaced", path => rmSync(path)],
@@ -15149,8 +15155,10 @@ describe("manifest conditional requests", () => {
     [
       "has another ETag of the same length",
       "replaced",
-      path => writeFileSync(path, readFileSync(path, "latin1").replace(etag, etag.replace(/\w/, "_")), "latin1"),
+      path => overwrite(path, it => it.replace(etag, etag.toUpperCase())),
     ],
+    ["has another tarball", "replaced", path => overwrite(path, it => it.replace("1.0.0.tgz", "1.0.1.tgz"))],
+    ["has another first line", "replaced", path => overwrite(path, it => it.replace("env bun", "env Bun"))],
   ] as [string, string, (path: string) => void][])(
     "a 304 renews the cached manifest: a file that %s is %s",
     async (_name, outcome, change) => {

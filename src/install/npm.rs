@@ -1196,12 +1196,11 @@ pub mod package_manifest {
                 .ok_or(crate::Error::BufferTooSmall)
         }
 
-        /// Everything up to the end of `pkg`. Returns its length.
-        fn write_head<W: bun_io::Write>(
+        pub(crate) fn write<W: bun_io::Write>(
             this: &PackageManifest,
             registry: registry::ManifestCacheKey,
             writer: &mut W,
-        ) -> Result<u64, Error> {
+        ) -> Result<(), Error> {
             let mut pos: u64 = 0;
             writer.write_all(Self::HEADER_BYTES.as_bytes())?;
             pos += Self::HEADER_BYTES.len() as u64;
@@ -1220,15 +1219,7 @@ pub mod package_manifest {
                 writer.write_all(bytes)?;
                 pos += bytes.len() as u64;
             }
-            Ok(pos)
-        }
 
-        pub(crate) fn write<W: bun_io::Write>(
-            this: &PackageManifest,
-            registry: registry::ManifestCacheKey,
-            writer: &mut W,
-        ) -> Result<(), Error> {
-            let mut pos = Self::write_head(this, registry, writer)?;
             Self::write_array(writer, &this.string_buf, &mut pos)?;
             Self::write_array(writer, &this.versions, &mut pos)?;
             Self::write_array(writer, &this.external_strings, &mut pos)?;
@@ -1453,7 +1444,7 @@ pub mod package_manifest {
             name
         }
 
-        /// Returns false unless the file is still the one that the registry has answered for.
+        /// Returns false unless that makes the file what `write` would make it.
         fn write_expiry(
             this: &PackageManifest,
             registry: registry::ManifestCacheKey,
@@ -1462,38 +1453,44 @@ pub mod package_manifest {
         ) -> bool {
             use bun_sys::{O, S};
 
-            let mut head = Vec::new();
-            let (Ok(_), Ok(file)) = (
-                Self::write_head(this, registry, &mut head),
-                // NONBLOCK: does not wait for the lease of another process.
-                File::openat(cache_dir, path, O::RDWR | O::NOFOLLOW | O::NONBLOCK, 0),
-            ) else {
+            /// Fails at the first write that does not match.
+            struct Expect<'a>(&'a [u8]);
+            impl bun_io::Write for Expect<'_> {
+                fn write_all(&mut self, bytes: &[u8]) -> bun_io::Result<()> {
+                    self.0 = (self.0.strip_prefix(bytes)).ok_or(bun_core::Error::WriteFailed)?;
+                    Ok(())
+                }
+            }
+            const EXPIRY: usize = (Serializer::HEADER_BYTES.len() + 2 * size_of::<u64>())
+                .next_multiple_of(align_of::<NpmPackage>())
+                + core::mem::offset_of!(NpmPackage, public_max_age);
+
+            // NONBLOCK: does not wait for the lease of another process.
+            let flags = O::RDWR | O::NOFOLLOW | O::NONBLOCK;
+            let Ok(file) = File::openat(cache_dir, path, flags, 0) else {
                 return false;
             };
-            let holds = |at: usize, bytes: &[u8]| {
-                let mut saved = vec![0; bytes.len()];
-                (file.pread_all(&mut saved, at as u64)).is_ok_and(|read| saved[..read] == *bytes)
-            };
-            // Up to 8 bytes are in the head. The rest is in the first array, after its length.
-            let holds_header = |header: &SemverString| {
-                let strings = head.len() + size_of::<u64>();
-                let bytes = header.slice(&this.string_buf);
-                header.is_inline() || holds(strings + header.ptr().off as usize, bytes)
-            };
-            let start = head.len() - size_of::<NpmPackage>()
-                + core::mem::offset_of!(NpmPackage, public_max_age);
-            let end = start + size_of_val(&this.pkg.public_max_age);
-
             // Another cache can have the file too, and root can write to any.
-            file.stat().is_ok_and(|stat| {
+            if !file.stat().is_ok_and(|stat| {
                 stat.st_nlink == 1
                     && stat.st_mode as bun_sys::Mode & S::IWUSR != 0
                     && stat.st_size as usize == this.byte_length(registry)
-            }) && holds(0, &head[..start])
-                && holds(end, &head[end..])
-                && holds_header(&this.pkg.etag)
-                && holds_header(&this.pkg.last_modified)
-                && file.pwrite_all(&head[start..end], start as i64).is_ok()
+            }) {
+                return false;
+            }
+            let Ok(mut saved) = file.read_to_end() else {
+                return false;
+            };
+            let Some(expiry) = saved.get_mut(EXPIRY..).and_then(<[u8]>::first_chunk_mut) else {
+                return false;
+            };
+            *expiry = this.pkg.public_max_age.to_ne_bytes();
+
+            let mut rest = Expect(&saved);
+            Self::write(this, registry, &mut rest).is_ok()
+                && rest.0.is_empty()
+                && (file.pwrite_all(bun_core::bytes_of(&this.pkg.public_max_age), EXPIRY as i64))
+                    .is_ok()
         }
 
         pub(crate) fn save(

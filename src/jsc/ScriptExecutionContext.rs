@@ -5,18 +5,17 @@
 //! in the context that was current when script opened it, and is stopped when
 //! that context stops: VM teardown, the `bun test --isolate` file swap, or the
 //! disposal of the `Bun.ModuleGraph` the context was made for.
-//! `WebCore::ScriptExecutionContext` does the same for `ActiveDOMObject`s, and
-//! owns the Rust context of a graph.
+//! The [`DomContext`](crate::webcore::DomContext) of a graph owns its context.
 
+use core::cell::Cell;
 use core::marker::PhantomData;
 use core::ptr;
 
 use bun_core::IntrusiveField;
 use bun_event_loop::EventLoopTimer::{Clock, EventLoopTimer, OwnedTimer, Tag};
 
-use crate::abort_signal::WebCore__AbortSignal__addListener;
 use crate::virtual_machine::SweepResult;
-use crate::{AbortSignal, AbortSignalRef, JSValue, JsCell, VirtualMachineRef};
+use crate::{AbortSignal, AbortSignalRef, JSValue, JsCell, VirtualMachineRef, WeakDomContext};
 
 pub use bun_event_loop::ContextId;
 
@@ -46,20 +45,18 @@ pub enum AbortCause {
 type AbortFn = unsafe fn(handle: *mut AbortHandle, cause: AbortCause);
 
 pub struct ScriptExecutionContext {
-    id: JsCell<ContextId>,
-    /// Armed handles, oldest first.
-    head: JsCell<*mut AbortHandle>,
-    tail: JsCell<*mut AbortHandle>,
+    id: Cell<ContextId>,
+    /// The newest armed handle.
+    tail: Cell<*mut AbortHandle>,
     /// A graph's context after [`stop`](Self::stop): what is armed from then
     /// on (script of the disposed graph still running) is stopped at once.
-    stopped: JsCell<bool>,
+    stopped: Cell<bool>,
     /// The client sockets script of a graph's context opened (`Bun.connect`,
     /// WebSocket, SQL, Valkey). A VM's own contexts use `RareData`'s.
     socket_groups: core::cell::OnceCell<Box<crate::rare_data::SocketGroups>>,
-    stop_again_queued: JsCell<bool>,
-    /// A graph's context: its `WebCore::ScriptExecutionContext`, which owns this
-    /// one and the ActiveDOMObjects (workers, WebSockets) the graph's script made.
-    dom_context: core::cell::Cell<*mut core::ffi::c_void>,
+    stop_again_queued: Cell<bool>,
+    /// A graph's context: what owns this one.
+    dom_context: WeakDomContext,
     /// A graph's context: its [`ScriptTimer`]s that have not been freed. A VM's own contexts walk the timer heap.
     timers: JsCell<bun_collections::ArrayHashMap<*const EventLoopTimer, ()>>,
 }
@@ -134,23 +131,22 @@ impl Drop for ScriptTimer {
 impl ScriptExecutionContext {
     fn new() -> Self {
         Self {
-            id: JsCell::new(ContextId::default()),
-            head: JsCell::new(ptr::null_mut()),
-            tail: JsCell::new(ptr::null_mut()),
-            stopped: JsCell::new(false),
+            id: Cell::new(ContextId::default()),
+            tail: Cell::new(ptr::null_mut()),
+            stopped: Cell::new(false),
             socket_groups: core::cell::OnceCell::new(),
-            stop_again_queued: JsCell::new(false),
-            dom_context: core::cell::Cell::new(ptr::null_mut()),
+            stop_again_queued: Cell::new(false),
+            dom_context: WeakDomContext::default(),
             timers: JsCell::new(Default::default()),
         }
     }
 
     #[inline]
     pub fn id(&self) -> ContextId {
-        *self.id.get()
+        self.id.get()
     }
 
-    /// `VirtualMachine::root_context`: the Rust half of the context of every global the VM makes.
+    /// `VirtualMachine::root_context`: it owns the native work of every global the VM makes.
     /// Its identifier is the first global's ([`bind`](Self::bind)), which does not change: the
     /// globals `bun test --isolate` makes inherit it.
     pub(crate) fn root() -> Self {
@@ -170,41 +166,23 @@ impl ScriptExecutionContext {
         context
     }
 
-    pub(crate) fn for_graph(id: ContextId, dom_context: *mut core::ffi::c_void) -> Self {
-        let context = Self::new();
+    pub(crate) fn for_graph(id: ContextId, dom_context: WeakDomContext) -> Self {
+        let context = Self {
+            dom_context,
+            ..Self::new()
+        };
         context.id.set(id);
-        context.dom_context.set(dom_context);
         context
     }
 
-    /// The realm or the VM is going: what `dispose()` would have stopped through the
-    /// graph's `WebCore::ScriptExecutionContext` is stopped from here.
-    pub(crate) fn stop_dom_objects(&self) {
-        unsafe extern "C" {
-            fn WebCore__ScriptExecutionContext__stopActiveDOMObjects(
-                context: *mut core::ffi::c_void,
-            );
-        }
-        let dom_context = self.dom_context.get();
-        if !dom_context.is_null() {
-            // SAFETY: non-null until its destructor releases this one (`dom_context_released`).
-            unsafe { WebCore__ScriptExecutionContext__stopActiveDOMObjects(dom_context) }
-        }
-    }
-
-    pub(crate) fn dom_context(&self) -> *mut core::ffi::c_void {
-        self.dom_context.get()
-    }
-
-    /// The `WebCore::ScriptExecutionContext` is being destroyed. This one outlives it
-    /// until what it still owns is closed.
-    pub(crate) fn dom_context_released(&self) {
-        self.dom_context.set(ptr::null_mut());
+    /// This one outlives it until what it still owns is closed.
+    pub(crate) fn dom_context(&self) -> WeakDomContext {
+        self.dom_context.clone()
     }
 
     #[inline]
     pub fn is_stopped(&self) -> bool {
-        *self.stopped.get()
+        self.stopped.get()
     }
 
     /// A graph's context stops for good (JS thread): one stop-phase sweep over
@@ -230,8 +208,7 @@ impl ScriptExecutionContext {
     }
 
     fn track_timer(&self, timer: *const EventLoopTimer) {
-        self.timers
-            .with_mut(|timers| bun_core::handle_oom(timers.put(timer, ())));
+        self.timers.with_mut(|timers| timers.put(timer, ()));
         if self.is_stopped() {
             VirtualMachineRef::get().stop_graph_context_again(self.id());
         }
@@ -274,28 +251,23 @@ impl ScriptExecutionContext {
     /// # Safety
     /// `node` is a live, unlinked handle.
     unsafe fn push(&self, node: *mut AbortHandle) {
-        let tail = *self.tail.get();
+        let tail = self.tail.replace(node);
         // SAFETY: fn contract.
         let handle = unsafe { &*node };
         handle.prev.set(tail);
         handle.next.set(ptr::null_mut());
         handle.context.set(ptr::from_ref(self));
-        if tail.is_null() {
-            self.head.set(node);
-        } else {
+        if !tail.is_null() {
             // SAFETY: linked ⇒ live (handles unlink, on this thread, before they are freed).
             unsafe { (*tail).next.set(node) };
         }
-        self.tail.set(node);
     }
 
     fn unlink(&self, handle: &AbortHandle) {
-        let (prev, next) = (*handle.prev.get(), *handle.next.get());
+        let (prev, next) = (handle.prev.take(), handle.next.take());
         // SAFETY: neighbours of a linked node are linked, hence live.
         unsafe {
-            if prev.is_null() {
-                self.head.set(next);
-            } else {
+            if !prev.is_null() {
                 (*prev).next.set(next);
             }
             if next.is_null() {
@@ -304,8 +276,6 @@ impl ScriptExecutionContext {
                 (*next).prev.set(prev);
             }
         }
-        handle.prev.set(ptr::null_mut());
-        handle.next.set(ptr::null_mut());
         handle.context.set(ptr::null());
     }
 
@@ -315,7 +285,7 @@ impl ScriptExecutionContext {
     pub fn stop_handles(&self, reason: StopReason) -> SweepResult {
         let mut result = SweepResult::Idle;
         loop {
-            let newest = *self.tail.get();
+            let newest = self.tail.get();
             if newest.is_null() {
                 return result;
             }
@@ -338,16 +308,76 @@ impl ScriptExecutionContext {
 ///
 /// Address-stable while armed: embed it in a heap-allocated owner.
 pub struct AbortHandle {
-    prev: JsCell<*mut AbortHandle>,
-    next: JsCell<*mut AbortHandle>,
+    prev: Cell<*mut AbortHandle>,
+    next: Cell<*mut AbortHandle>,
     /// The context this is linked into; null while disarmed.
-    context: JsCell<*const ScriptExecutionContext>,
+    context: Cell<*const ScriptExecutionContext>,
     on_abort: AbortFn,
     signal: JsCell<Option<AbortSignalRef>>,
+    /// The followers of `signal` that this is linked into, or null.
+    followers: Cell<*const AbortFollowers>,
+    prev_follower: Cell<*mut AbortHandle>,
+    next_follower: Cell<*mut AbortHandle>,
     /// Its context stopped it, or had already stopped when it was armed.
     context_stopped: core::cell::Cell<bool>,
     /// The owner never runs script by itself, like the sink of an idle `process.stdout`, or has a keep-alive to say so.
     only_waits_to_be_closed: core::cell::Cell<bool>,
+    /// The owner calls no script when `signal` fires.
+    aborts_silently: Cell<bool>,
+}
+
+/// The handles that follow an `AbortSignal`, oldest first. Each holds a ref on the signal, which owns this.
+#[derive(Default)]
+pub(crate) struct AbortFollowers {
+    head: Cell<*mut AbortHandle>,
+    tail: Cell<*mut AbortHandle>,
+}
+
+impl AbortFollowers {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.head.get().is_null()
+    }
+
+    /// # Safety
+    /// `node` is as [`AbortHandle::arm`] takes it, is not linked, and holds what owns `self`.
+    unsafe fn push(&self, node: *mut AbortHandle) {
+        let tail = self.tail.replace(node);
+        // SAFETY: fn contract, and a linked handle is live.
+        unsafe {
+            (*node).followers.set(self);
+            (*node).prev_follower.set(tail);
+            tail.as_ref().map_or(&self.head, |it| &it.next_follower)
+        }
+        .set(node);
+    }
+
+    fn unlink(&self, handle: &AbortHandle) {
+        handle.followers.set(ptr::null());
+        let (prev, next) = (handle.prev_follower.take(), handle.next_follower.take());
+        // SAFETY: neighbours of a linked handle are linked, hence live.
+        let (before, after) = unsafe { (prev.as_ref(), next.as_ref()) };
+        before.map_or(&self.head, |it| &it.next_follower).set(next);
+        after.map_or(&self.tail, |it| &it.prev_follower).set(prev);
+    }
+
+    /// Tells each owner, but for one that an earlier owner makes stop following. One that calls script stays while `script_waits`.
+    pub(crate) fn abort(&self, reason: JSValue, script_waits: impl Fn() -> bool) {
+        while !self.is_empty() {
+            let (mut next, is_silence) = (self.head.get(), script_waits());
+            // SAFETY: linked ⇒ live. The callback may free the owner; nothing of the handle is touched after it.
+            unsafe {
+                while is_silence && !(*next).aborts_silently.get() {
+                    next = (*next).next_follower.get();
+                    if next.is_null() {
+                        return;
+                    }
+                }
+                self.unlink(&*next);
+                ((*next).on_abort)(next, AbortCause::Signal(reason));
+            }
+        }
+    }
 }
 
 /// An [`AbortHandle`] whose callback is `O::on_abort`.
@@ -365,19 +395,27 @@ impl<O> core::ops::Deref for AbortHandleOf<O> {
 impl AbortHandle {
     pub const fn for_owner<O: AbortHandleOwner>() -> AbortHandleOf<O> {
         let handle = Self {
-            prev: JsCell::new(ptr::null_mut()),
-            next: JsCell::new(ptr::null_mut()),
-            context: JsCell::new(ptr::null()),
+            prev: Cell::new(ptr::null_mut()),
+            next: Cell::new(ptr::null_mut()),
+            context: Cell::new(ptr::null()),
             on_abort: Self::owner_aborted::<O>,
             signal: JsCell::new(None),
+            followers: Cell::new(ptr::null()),
+            prev_follower: Cell::new(ptr::null_mut()),
+            next_follower: Cell::new(ptr::null_mut()),
             context_stopped: core::cell::Cell::new(false),
             only_waits_to_be_closed: core::cell::Cell::new(false),
+            aborts_silently: Cell::new(false),
         };
         AbortHandleOf(handle, PhantomData)
     }
 
     pub fn set_only_waits_to_be_closed(&self) {
         self.only_waits_to_be_closed.set(true);
+    }
+
+    pub fn set_aborts_silently(&self) {
+        self.aborts_silently.set(true);
     }
 
     #[inline]
@@ -437,18 +475,17 @@ impl AbortHandle {
         // SAFETY: fn contract.
         let handle = unsafe { &*this };
         handle.unfollow();
-        let raw = signal.get();
+        let reason = signal.reason_for_late_follower();
+        if reason.is_none() {
+            // SAFETY: fn contract. `unfollow` unlinked it, and it is about to hold the signal.
+            unsafe { signal.followers().push(this) };
+            signal.did_gain_observer();
+        }
         handle.signal.set(Some(signal));
-        // SAFETY: the ref just stored keeps `raw` live, and C++ does not touch it after a callback that dropped the ref.
-        // The listener is removed (`unfollow`) before the handle moves or drops.
-        unsafe { WebCore__AbortSignal__addListener(raw, this.cast(), Self::signal_fired) };
-    }
-
-    /// SAFETY: `this` is a handle as [`follow`](Self::follow) takes it.
-    unsafe extern "C" fn signal_fired(this: *mut core::ffi::c_void, reason: JSValue) {
-        let this = this.cast::<AbortHandle>();
-        // SAFETY: fn contract.
-        unsafe { ((*this).on_abort)(this, AbortCause::Signal(reason)) }
+        if let Some(reason) = reason {
+            // SAFETY: fn contract.
+            unsafe { (handle.on_abort)(this, AbortCause::Signal(reason)) };
+        }
     }
 
     /// Stop following the signal and release it.
@@ -456,7 +493,11 @@ impl AbortHandle {
         let Some(signal) = self.signal.take() else {
             return;
         };
-        signal.clean_native_bindings(ptr::from_ref(self).cast_mut().cast());
+        // SAFETY: null, or a part of what `signal` holds.
+        if let Some(followers) = unsafe { self.followers.get().as_ref() } {
+            followers.unlink(self);
+            signal.did_lose_observer();
+        }
     }
 
     /// Leave the context without being told to stop (the owner finished or
@@ -540,16 +581,6 @@ macro_rules! impl_abort_handle_owner {
     };
 }
 
-// `WebCore::ScriptExecutionContext` owns the context of a `Bun.ModuleGraph`.
-
-/// A global's `WebCore::ScriptExecutionContext` is made with this as its Rust half.
-#[unsafe(no_mangle)]
-extern "C" fn Bun__VirtualMachine__rootContext(
-    vm: &crate::VirtualMachineRef,
-) -> *const ScriptExecutionContext {
-    &raw const vm.root_context
-}
-
 /// ModuleGraph.cpp's `ErrorHandlerContextScope`: the context native code entered becomes
 /// `context` ([`ContextId::NONE`]: none). Returns the one to put back.
 #[unsafe(no_mangle)]
@@ -560,38 +591,4 @@ extern "C" fn Bun__VirtualMachine__replaceEnteredContext(
     vm.entered_context
         .replace((context != ContextId::NONE).then_some(context))
         .unwrap_or(ContextId::NONE)
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn Bun__ScriptExecutionContext__create(
-    vm: &crate::VirtualMachineRef,
-    dom_context: *mut core::ffi::c_void,
-    identifier: u32,
-) -> *mut ScriptExecutionContext {
-    vm.create_graph_context(dom_context, ContextId::from_raw(identifier))
-        .as_ptr()
-}
-
-/// # Safety
-/// `vm` is this thread's live VM and `context` one it created and has not destroyed.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__ScriptExecutionContext__stop(
-    vm: *mut crate::VirtualMachineRef,
-    context: *mut ScriptExecutionContext,
-) {
-    // SAFETY: fn contract.
-    let _ = unsafe {
-        (*vm).stop_graph_context(ptr::NonNull::new_unchecked(context), StopReason::Disposed)
-    };
-}
-
-/// # Safety
-/// As [`Bun__ScriptExecutionContext__stop`]; `context` is not used again.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__ScriptExecutionContext__release(
-    vm: *mut crate::VirtualMachineRef,
-    context: *mut ScriptExecutionContext,
-) {
-    // SAFETY: fn contract.
-    unsafe { (*vm).release_graph_context(ptr::NonNull::new_unchecked(context)) }
 }

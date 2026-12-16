@@ -248,7 +248,7 @@ impl EventLoopDelayMonitor {
     }
 }
 
-pub(crate) use crate::jsc::abort_signal::Timeout as AbortSignalTimeout;
+pub(crate) use crate::jsc::AbortSignalTimeout;
 
 /// Ends a timer that script set, without running it. Runs no JS, and frees nothing but its owner.
 ///
@@ -366,7 +366,9 @@ impl All {
             // SAFETY: see fn contract
             unsafe { self.fake_timers.timers.insert(timer) };
             node.state.set(EventLoopTimerState::ACTIVE);
-            self.fake_timers.post_auto_step();
+            bun_removable_features::removable_body_behind_value!(Test, {
+                self.fake_timers.post_auto_step();
+            });
         } else {
             // SAFETY: see fn contract
             unsafe { self.timers.insert(timer) };

@@ -4,12 +4,12 @@ use bun_alloc::ArenaVecExt as _;
 use bun_options_types::TargetExt as _;
 use core::cell::Cell;
 use std::io::Write as _;
+use std::sync::Arc;
 
 use crate::Error;
 use crate::generated_bindgen::transpiler::{
     TranspilerExternal, TranspilerMinify, TranspilerOptions, TranspilerSourcemap,
 };
-use crate::node::types::Buffer;
 use crate::node::{Encoding, StringOrBuffer, ThreadIsolated};
 use crate::removed_feature::throw_for_removed_feature;
 use bun_alloc::{Arena, ArenaVec}; // bumpalo::Bump / bumpalo::collections::Vec re-exports
@@ -35,6 +35,7 @@ use bun_resolver::package_json::{MacroMap, PackageJSON};
 use bun_resolver::tsconfig_json::TSConfigJSON;
 // `bun_schema::api` → schema lives in `bun_options_types::schema::api`.
 use bun_collections::ArrayHashMapExt;
+use bun_core::scoped::SetForScope;
 use bun_core::{EncodedSlice, String as BunString, StringView};
 use bun_options_types::schema::api;
 
@@ -55,7 +56,6 @@ pub(crate) struct JSTranspiler {
 
 fn default_transform_options() -> api::TransformOptions {
     api::TransformOptions {
-        disable_hmr: true,
         target: Some(api::Target::Browser),
         ..Default::default()
     }
@@ -70,6 +70,7 @@ pub(crate) struct Config {
     pub(crate) macros_buf: Box<[u8]>,
     pub(crate) log: bun_ast::Log,
     pub(crate) runtime: Runtime::Features,
+    pub(crate) replace_exports: bun_ast::runtime::ReplaceableExportMap,
     pub(crate) tree_shaking: bool,
     pub(crate) trim_unused_imports: Option<bool>,
 
@@ -77,6 +78,7 @@ pub(crate) struct Config {
     pub(crate) minify_whitespace: bool,
     pub(crate) minify_identifiers: bool,
     pub(crate) minify_syntax: bool,
+    pub(crate) minify_restructure: bool,
     pub(crate) no_macros: bool,
     pub(crate) repl_mode: bool,
 }
@@ -95,12 +97,14 @@ impl Default for Config {
                 top_level_await: true,
                 ..Default::default()
             },
+            replace_exports: Default::default(),
             tree_shaking: false,
             trim_unused_imports: None,
             dead_code_elimination: true,
             minify_whitespace: false,
             minify_identifiers: false,
             minify_syntax: false,
+            minify_restructure: false,
             no_macros: false,
             repl_mode: false,
         }
@@ -120,12 +124,10 @@ fn code_from_js(
     let StringOrBuffer::Buffer(buffer) = &parsed else {
         return Ok(parsed);
     };
-    if !buffer.buffer.can_change_under_borrow()
-        && buffer.buffer.byte_len > bun_ast::Source::MAX_PARSEABLE_LEN
-    {
+    if !buffer.can_change_under_borrow() && buffer.byte_len > bun_ast::Source::MAX_PARSEABLE_LEN {
         return Ok(parsed);
     }
-    match buffer.buffer.try_copy_bytes() {
+    match buffer.try_copy_bytes() {
         Some(copy) => Ok(StringOrBuffer::owned(copy)),
         None => Err(global.throw_out_of_memory()),
     }
@@ -135,10 +137,10 @@ fn code_from_js(
 /// is needed wherever the map is assigned by value.
 fn clone_macro_map(src: &MacroMap) -> MacroMap {
     let mut out = MacroMap::default();
-    bun_core::handle_oom(out.ensure_unused_capacity(src.count()));
+    out.ensure_unused_capacity(src.count());
     for (k, v) in src.keys().iter().zip(src.values().iter()) {
         // inner map: `StringArrayHashMap<&'static [u8]>` — `&[u8]: Clone` ⇒ inherent `clone()` works.
-        let inner = v.clone().expect("OOM");
+        let inner = v.clone();
         out.put_assume_capacity(k, inner);
     }
     out
@@ -279,7 +281,7 @@ impl Config {
                 // TODO: JSC -> Ast conversion
                 let parsed = VirtualMachine::get().transpiler.with_mut(|t| {
                     TSConfigJSON::parse(
-                        &mut self.log,
+                        &self.log,
                         &bun_ast::Source::init_path_string(
                             b"tsconfig.json",
                             &self.tsconfig_buf[..],
@@ -287,7 +289,7 @@ impl Config {
                         &mut t.resolver.caches.json,
                     )
                 });
-                if let Ok(Some(parsed_tsconfig)) = parsed {
+                if let Some(parsed_tsconfig) = parsed {
                     self.tsconfig = Some(parsed_tsconfig);
                 }
             }
@@ -300,8 +302,8 @@ impl Config {
                 if macros.is_undefined_or_null() {
                     break 'macros;
                 }
-                if macros.is_boolean() {
-                    self.no_macros = !macros.as_boolean();
+                if let Some(enabled) = macros.get_boolean() {
+                    self.no_macros = !enabled;
                     break 'macros;
                 }
                 let kind = macros.js_type();
@@ -328,15 +330,15 @@ impl Config {
                     bun_ast::Source::init_path_string(b"macros.json", &self.macros_buf[..]);
                 let parsed = VirtualMachine::get().transpiler.with_mut(|t| {
                     t.resolver.caches.json.parse_json(
-                        &mut self.log,
+                        &self.log,
                         &source,
                         bun_resolver::tsconfig_json::JsonMode::Json,
                     )
                 });
-                let Ok(Some(json)) = parsed else {
+                let Some(json) = parsed else {
                     break 'macros;
                 };
-                self.macro_map = PackageJSON::parse_macros_json(json, &mut self.log, &source);
+                self.macro_map = PackageJSON::parse_macros_json(json, &self.log, &source);
             }
         }
 
@@ -380,6 +382,10 @@ impl Config {
                     }
                     if let Some(syntax) = minify.identifiers {
                         self.minify_identifiers = syntax;
+                    }
+                    if let Some(restructure) = minify.restructure {
+                        self.minify_restructure = restructure;
+                        self.minify_syntax |= restructure;
                     }
                 }
             }
@@ -445,9 +451,7 @@ impl Config {
                 if total_name_buf_len > 0 {
                     let mut buf: Vec<u8> = Vec::with_capacity(total_name_buf_len as usize);
                     // errdefer buf.deinit(allocator) → Drop
-                    bun_core::handle_oom(
-                        replacements.ensure_unused_capacity(string_count as usize),
-                    );
+                    replacements.ensure_unused_capacity(string_count as usize);
                     {
                         let mut length_iter = JSArrayIterator::init(eliminate, global)?;
                         while let Some(value) = length_iter.next()? {
@@ -486,12 +490,12 @@ impl Config {
                 let iter = JSPropertyIterator::init(global, replace_obj, PROP_ITER_OPTS)?;
 
                 if iter.len > 0 {
-                    bun_core::handle_oom(replacements.ensure_unused_capacity(iter.len));
+                    replacements.ensure_unused_capacity(iter.len);
 
                     // Exception cleanup is covered by RAII: a pending exception
                     // always surfaces as `Err(JsError::Thrown)` through `?`, and
                     // `replacements` is a local (moved into
-                    // `self.runtime.replace_exports` only on success), so the
+                    // `self.replace_exports` only on success), so the
                     // early return drops it — freeing the `Box<[u8]>` keys and
                     // clearing the map.
 
@@ -516,8 +520,7 @@ impl Config {
                         // slot).
                         if let Some(expr) = export_replacement_value(value, global, arena)? {
                             replacements
-                                .put(&key, bun_ast::runtime::ReplaceableExport::Replace(expr))
-                                .map_err(|_| bun_jsc::JsError::OutOfMemory)?;
+                                .put(&key, bun_ast::runtime::ReplaceableExport::Replace(expr));
                             continue;
                         }
 
@@ -537,15 +540,13 @@ impl Config {
                                     )));
                                 }
 
-                                replacements
-                                    .put(
-                                        &key,
-                                        bun_ast::runtime::ReplaceableExport::Inject {
-                                            name: replacement_name.into(),
-                                            value: to_replace,
-                                        },
-                                    )
-                                    .map_err(|_| bun_jsc::JsError::OutOfMemory)?;
+                                replacements.put(
+                                    &key,
+                                    bun_ast::runtime::ReplaceableExport::Inject {
+                                        name: replacement_name.into(),
+                                        value: to_replace,
+                                    },
+                                );
                                 continue;
                             }
                         }
@@ -558,12 +559,12 @@ impl Config {
             }
 
             tree_shaking = Some(tree_shaking.unwrap_or_else(|| replacements.count() > 0));
-            self.runtime.replace_exports = replacements;
+            self.replace_exports = replacements;
         }
 
         if let Some(log_level) = object.log_level {
             if let Some(level) = bun_ast::Level::MAP.get(log_level) {
-                self.log.level = *level;
+                self.log.level.set(*level);
             } else {
                 return Err(global.throw_invalid_arguments(format_args!(
                     "logLevel must be one of \"verbose\", \"debug\", \"info\", \"warn\", or \"error\"",
@@ -597,10 +598,9 @@ pub(crate) struct TransformTask {
     pub replace_exports: bun_ast::runtime::ReplaceableExportMap,
 }
 // SAFETY: see the type doc — VM-owned config is read only under the pool
-// borrow; everything else is owned.
+// borrow; `run` replaces the copy's `resolver.log` before using it; everything else is owned.
 unsafe impl Send for TransformTask {}
 
-#[derive(bun_jsc::JsAffine)]
 pub(crate) struct TransformJs {
     promise: jsc::JSPromiseStrong,
     /// The `JSTranspiler` wrapper whose config the task reads.
@@ -631,19 +631,12 @@ impl TransformTask {
         loader: Loader,
     ) -> JSValue {
         let config = &transpiler.config;
-        let mut log = bun_ast::Log::init();
-        log.level = config.log.level;
-
-        // SAFETY: `ManuallyDrop` keeps this bitwise copy from freeing what the
-        // wrapper owns; `run` re-aims its log pointer.
-        let transpiler_copy = core::mem::ManuallyDrop::new(unsafe {
-            core::ptr::read(transpiler.transpiler.as_ptr())
-        });
+        let log = bun_ast::Log::init();
+        log.level.set(config.log.level.get());
 
         let task = TransformTask {
             input_code,
             output_code: BunString::EMPTY,
-            transpiler: transpiler_copy,
             macro_map: clone_macro_map(&config.macro_map),
             tsconfig: config
                 .tsconfig
@@ -653,9 +646,12 @@ impl TransformTask {
             log,
             err: None,
             loader,
-            replace_exports: bun_ast::runtime::ReplaceableExportMap {
-                entries: config.runtime.replace_exports.entries.clone().expect("OOM"),
-            },
+            replace_exports: config.replace_exports.clone(),
+            // SAFETY: `ManuallyDrop` keeps this bitwise copy from freeing what the
+            // wrapper owns. Only `run` reads it, after replacing `resolver.log`.
+            transpiler: core::mem::ManuallyDrop::new(unsafe {
+                core::ptr::read(transpiler.transpiler.as_ptr())
+            }),
         };
         let promise = jsc::JSPromiseStrong::init(cx.global());
         let value = promise.value();
@@ -678,7 +674,10 @@ impl TransformTask {
 
         let arena = Arena::new();
 
-        let transpiler = &mut *self.transpiler;
+        // SAFETY: `self.log` outlives the guard, which restores the previous `resolver.log` on return.
+        let log = unsafe { bun_ptr::detach_lifetime_ref(&self.log) };
+        let mut transpiler =
+            SetForScope::new(&mut *self.transpiler, |it| &mut it.resolver.log, log);
 
         let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
         let _ast_scope = ast_memory_allocator.enter();
@@ -687,8 +686,6 @@ impl TransformTask {
             name,
             self.input_code.slice(),
         ));
-        transpiler.set_log(&raw mut self.log);
-        // self.log.msgs.allocator = bun.default_allocator → no-op
 
         let jsx = match tsconfig {
             Some(ts) => ts.merge_jsx(transpiler.options.jsx.clone()),
@@ -697,6 +694,7 @@ impl TransformTask {
 
         let parse_options = ParseOptions {
             arena: &arena,
+            log,
             macro_remappings: clone_macro_map(&self.macro_map),
             dirname_fd: bun_sys::Fd::INVALID,
             file_descriptor: None,
@@ -704,16 +702,12 @@ impl TransformTask {
             jsx,
             path: source.path,
             virtual_source: Some(source),
-            replace_exports: self.replace_exports.entries.clone().expect("OOM"),
-            experimental_decorators: tsconfig.is_some_and(|ts| ts.experimental_decorators),
-            emit_decorator_metadata: tsconfig.is_some_and(|ts| ts.emit_decorator_metadata),
-            use_define_for_class_fields: tsconfig
-                .and_then(|ts| ts.use_define_for_class_fields)
-                .unwrap_or(true),
+            data_url_body: None,
+            replace_exports: Some(&self.replace_exports),
+            ts_config: tsconfig.map(TSConfigJSON::settings).unwrap_or_default(),
             macro_last_argument: None,
             opened_file: None,
-            inject_jest_globals: false,
-            is_test_entry_point: false,
+            test_role: bun_ast::runtime::TestRunRole::None,
             set_breakpoint_on_first_line: false,
             remove_cjs_module_wrapper: false,
             dont_bundle_twice: false,
@@ -773,7 +767,7 @@ impl TransformTask {
             let error_value: JsResult<JSValue> = 'brk: {
                 if let Some(err) = &self.err {
                     if !self.log.has_any() {
-                        break 'brk bun_jsc::BuildMessage::create(
+                        break 'brk Ok(bun_jsc::BuildMessage::create(
                             global,
                             bun_ast::Msg {
                                 data: bun_ast::Data {
@@ -782,7 +776,7 @@ impl TransformTask {
                                 },
                                 ..Default::default()
                             },
-                        );
+                        ));
                     }
                 }
 
@@ -809,18 +803,16 @@ fn export_replacement_value(
     global: &JSGlobalObject,
     arena: &Arena,
 ) -> JsResult<Option<bun_ast::Expr>> {
-    if value.is_boolean() {
+    if let Some(boolean) = value.get_boolean() {
         return Ok(Some(Expr {
-            data: bun_ast::ExprData::EBoolean(bun_ast::E::Boolean {
-                value: value.to_boolean(),
-            }),
+            data: bun_ast::ExprData::EBoolean(bun_ast::E::Boolean { value: boolean }),
             loc: bun_ast::Loc::EMPTY,
         }));
     }
 
-    if value.is_number() {
+    if let Some(number) = value.get_number() {
         return Ok(Some(Expr {
-            data: bun_ast::ExprData::ENumber(bun_ast::E::Number::new(value.as_number())),
+            data: bun_ast::ExprData::ENumber(bun_ast::E::Number::new(number)),
             loc: bun_ast::Loc::EMPTY,
         }));
     }
@@ -867,13 +859,7 @@ impl JSTranspiler {
         // NOTE: a non-POD field cannot be left uninitialized in a live Box
         // (zeroed()/assume_init() on Transpiler is UB), so build `config` + `transpiler` on the
         // stack first, then move both into the Box. Nothing observes the
-        // `Box<JSTranspiler>` address before construction completes. The
-        // address-sensitive pointers are `transpiler.arena` (points into the
-        // separately-boxed `arena`, whose address is move-stable) and
-        // `transpiler.log` (initially points at the stack-local `config.log`;
-        // it is re-pointed via `set_log` once the Box exists — see the NOTE
-        // below), so no up-front allocation / `MaybeUninit` in-place init is
-        // needed.
+        // `Box<JSTranspiler>` address before construction completes.
         let mut config = Config {
             log: bun_ast::Log::init(),
             ..Default::default()
@@ -891,7 +877,7 @@ impl JSTranspiler {
 
         config.from_js(global, config_arg, arena_ref)?;
 
-        if (config.log.warnings + config.log.errors) > 0 {
+        if config.log.has_any() {
             return Err(global.throw_value(
                 config
                     .log
@@ -900,16 +886,18 @@ impl JSTranspiler {
         }
 
         let vm = VirtualMachine::get();
-        let transpiler = match Transpiler::Transpiler::init(
-            arena_ref,
-            &raw mut config.log,
-            config.transform.clone(),
-            Some(vm.transpiler.get().env),
-        ) {
+        let mut transpiler = match vm.log.redirect_to(&config.log, || {
+            Transpiler::Transpiler::init(
+                arena_ref,
+                vm.log,
+                config.transform.clone(),
+                Some(vm.transpiler.get().env),
+            )
+        }) {
             Ok(t) => t,
             Err(err) => {
-                let log = &mut config.log;
-                if (log.warnings + log.errors) > 0 {
+                let log = &config.log;
+                if log.has_any() {
                     return Err(global.throw_value(
                         log.to_js(global, format_args!("Failed to create transpiler"))?,
                     ));
@@ -917,6 +905,7 @@ impl JSTranspiler {
                 return Err(global.throw_error(err, "Failed to create the transpiler"));
             }
         };
+        transpiler.options.cli_args = Some(Arc::clone(vm.transpiler.get().options.cli_args()));
 
         let mut this: Box<JSTranspiler> = Box::new(JSTranspiler {
             config,
@@ -927,21 +916,14 @@ impl JSTranspiler {
             ref_count: bun_ptr::RefCount::init(),
         });
 
-        // NOTE: `config` was built on the stack and moved into the Box, so
-        // `transpiler.log` (a `*mut Log`) still points at the moved-from
-        // stack slot. Re-point it at the heap-stable field now that the Box exists.
         let config = &mut this.config;
         let transpiler = this.transpiler.as_mut();
-        transpiler.set_log(&raw mut config.log);
-        // `set_log` doesn't update `options.log`, which `configure_defines` logs to.
-        transpiler.options.log = &raw mut config.log;
 
         transpiler.options.no_macros = config.no_macros;
-        transpiler.configure_linker_with_auto_jsx(false);
         transpiler.options.env.behavior = options::EnvBehavior::disable;
-        if let Err(err) = transpiler.configure_defines() {
-            let log = &mut config.log;
-            if (log.warnings + log.errors) > 0 {
+        if let Err(err) = (vm.log).redirect_to(&config.log, || transpiler.configure_defines()) {
+            let log = &config.log;
+            if log.has_any() {
                 return Err(
                     global.throw_value(log.to_js(global, format_args!("Failed to load define"))?)
                 );
@@ -957,6 +939,7 @@ impl JSTranspiler {
         transpiler.options.dead_code_elimination =
             config.dead_code_elimination && !config.repl_mode;
         transpiler.options.minify_whitespace = config.minify_whitespace;
+        transpiler.options.minify_restructure = config.minify_restructure;
 
         // Keep defaults for these
         if config.minify_syntax {
@@ -990,7 +973,7 @@ impl JSTranspiler {
         code: &'p [u8],
         loader: Option<Loader>,
         macro_last_argument: Option<&'p [u8]>,
-        log: &mut bun_ast::Log,
+        log: &'p bun_ast::Log,
     ) -> JsResult<Option<ParseResult<'p>>> {
         let config = &self.config;
         let name = config.default_loader.stdin_name();
@@ -1023,6 +1006,7 @@ impl JSTranspiler {
 
         let parse_options = ParseOptions {
             arena,
+            log,
             macro_remappings: clone_macro_map(&config.macro_map),
             dirname_fd: bun_sys::Fd::INVALID,
             file_descriptor: None,
@@ -1030,24 +1014,14 @@ impl JSTranspiler {
             jsx,
             path: source.path,
             virtual_source: Some(source),
-            replace_exports: config.runtime.replace_exports.entries.clone().expect("OOM"),
+            data_url_body: None,
+            replace_exports: Some(&config.replace_exports),
             macro_last_argument,
-            experimental_decorators: config
-                .tsconfig
-                .as_deref()
-                .is_some_and(|ts| ts.experimental_decorators),
-            emit_decorator_metadata: config
-                .tsconfig
-                .as_deref()
-                .is_some_and(|ts| ts.emit_decorator_metadata),
-            use_define_for_class_fields: config
-                .tsconfig
-                .as_deref()
-                .and_then(|ts| ts.use_define_for_class_fields)
-                .unwrap_or(true),
+            ts_config: (config.tsconfig.as_deref())
+                .map(TSConfigJSON::settings)
+                .unwrap_or_default(),
             opened_file: None,
-            inject_jest_globals: false,
-            is_test_entry_point: false,
+            test_role: bun_ast::runtime::TestRunRole::None,
             set_breakpoint_on_first_line: false,
             remove_cjs_module_wrapper: false,
             dont_bundle_twice: false,
@@ -1060,11 +1034,8 @@ impl JSTranspiler {
 
         // SAFETY: JS thread, and a parse runs no script on it.
         let transpiler = unsafe { self.transpiler.get_mut() };
-        let old_log = transpiler.log;
-        transpiler.set_log(log);
         let result = transpiler.parse(parse_options, None);
-        self.transpiler.with_mut(|t| t.set_log(old_log));
-        if (log.warnings + log.errors) > 0 {
+        if log.has_any() {
             return Err(global.throw_value(log.to_js(global, format_args!("Parse error"))?));
         }
         Ok(result)
@@ -1084,13 +1055,13 @@ impl JSTranspiler {
         let loader: Option<Loader> = loader_from_js(global, loader_arg.to_js())?;
 
         let arena = Arena::new();
-        let mut log = bun_ast::Log::init();
+        let log = bun_ast::Log::init();
 
         let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
         let _ast_scope = ast_memory_allocator.enter();
 
         let Some(mut parse_result) =
-            self.get_parse_result(global, &arena, code, loader, None, &mut log)?
+            self.get_parse_result(global, &arena, code, loader, None, &log)?
         else {
             return Err(global.throw(format_args!("Failed to parse")));
         };
@@ -1126,7 +1097,7 @@ impl JSTranspiler {
         jsc::mark_binding();
         let code = match code_arg {
             StringOrJsBytes::Bytes(buffer) => {
-                let bytes = Buffer::from_array_buffer(global, buffer.to_js())
+                let bytes = jsc::ArrayBuffer::from_typed_array(global, buffer.to_js())
                     .slice()
                     .to_vec();
                 global.vm().report_extra_memory(bytes.len());
@@ -1201,12 +1172,12 @@ impl JSTranspiler {
         let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
         let _ast_scope = ast_memory_allocator.enter();
 
-        let mut log = bun_ast::Log::init();
-        log.level = self.config.log.level;
+        let log = bun_ast::Log::init();
+        log.level.set(self.config.log.level.get());
 
-        let last_argument = macro_context.as_ref().map(jsc::SerializedScriptValue::data);
+        let last_argument = macro_context.as_deref();
         let Some(parse_result) =
-            self.get_parse_result(global, &arena, code, loader, last_argument, &mut log)?
+            self.get_parse_result(global, &arena, code, loader, last_argument, &log)?
         else {
             return Err(global.throw(format_args!("Failed to parse code")));
         };
@@ -1239,16 +1210,9 @@ impl JSTranspiler {
 }
 
 #[inline(never)]
-fn clone_for_macros(
-    global: &JSGlobalObject,
-    value: JSValue,
-) -> JsResult<jsc::SerializedScriptValue> {
+fn clone_for_macros(global: &JSGlobalObject, value: JSValue) -> JsResult<Box<[u8]>> {
     // All of the value is in the bytes, Blobs included.
-    let flags = jsc::SerializedFlags {
-        for_cross_process_transfer: false,
-        for_storage: true,
-    };
-    value.serialize(global, flags)
+    (value.serialize(global, jsc::SerializeFor::Storage)).map(Vec::into_boxed_slice)
 }
 
 fn named_exports_to_js(
@@ -1337,7 +1301,7 @@ impl JSTranspiler {
         }
 
         let arena = Arena::new();
-        let mut log = bun_ast::Log::init();
+        let log = bun_ast::Log::init();
 
         let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
         let _ast_scope = ast_memory_allocator.enter();
@@ -1363,20 +1327,20 @@ impl JSTranspiler {
             &mut scan_pass_result,
             opts,
             &options.define,
-            &mut log,
+            &log,
             &source,
         );
 
         let result = (|| -> JsResult<JSValue> {
             if let Err(err) = scan_result {
-                if (log.warnings + log.errors) > 0 {
+                if log.has_any() {
                     return Err(global
                         .throw_value(log.to_js(global, format_args!("Failed to scan imports"))?));
                 }
                 return Err(global.throw_error(err, "Failed to scan imports"));
             }
 
-            if (log.warnings + log.errors) > 0 {
+            if log.has_any() {
                 return Err(
                     global.throw_value(log.to_js(global, format_args!("Failed to scan imports"))?)
                 );

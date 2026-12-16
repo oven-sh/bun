@@ -6,11 +6,10 @@
 use core::ffi::{c_int, c_void};
 
 use bun_http::http_context;
-use bun_http_jsc::websocket_client::WebSocket;
-use bun_http_jsc::websocket_client::websocket_upgrade_client::NewHttpUpgradeClient;
+use bun_ptr::RefPtr;
 use bun_sql_jsc::mysql::js_my_sql_connection::JSMySQLConnection;
 use bun_sql_jsc::postgres::PostgresSQLConnection;
-use bun_uws::{NewSocketHandler, SocketOwner, SocketOwnerRef};
+use bun_uws::{NewSocketHandler, SocketCell, SocketOwner, SocketOwnerRef};
 // `SocketKind` / `us_bun_verify_error_t` must come from `bun_uws_sys` — that's
 // what `us_socket_t::kind()` and the `VTable` callback signatures use. The
 // `bun_uws` crate defines its own (distinct) mirrors of both; mixing them is a
@@ -24,6 +23,95 @@ use bun_uws_sys::{
 use super::uws_handlers as handlers;
 use super::{TCPSocket, TLSSocket};
 use crate::valkey_jsc::{hold::Hold, js_valkey};
+use crate::webcore::websocket::{
+    Client as WebSocketClient, IntoConnection, IntoUpgradeClientRef,
+    UpgradeClient as WebSocketUpgradeClient,
+};
+
+// SAFETY: the kinds of an upgrade client, one field, and no `dispatch_*`.
+unsafe impl<const SSL: bool> SocketOwner<SSL> for WebSocketUpgradeClient<SSL>
+where
+    Self: IntoUpgradeClientRef,
+    WebSocketClient<SSL>: IntoConnection,
+{
+    const KIND: SocketKind = if SSL {
+        SocketKind::WsClientUpgradeTls
+    } else {
+        SocketKind::WsClientUpgrade
+    };
+
+    type Handle = NewSocketHandler<'static, SSL>;
+    fn socket(&self) -> &SocketCell<SSL> {
+        &self.tcp
+    }
+
+    fn on_open(self: RefPtr<Self>, s: NewSocketHandler<SSL>) {
+        self.handle_open(s);
+    }
+    fn on_data(self: RefPtr<Self>, s: NewSocketHandler<SSL>, data: &[u8]) {
+        self.handle_data(s, data);
+    }
+    fn on_writable(self: RefPtr<Self>, s: NewSocketHandler<SSL>) {
+        self.handle_writable(s);
+    }
+    fn on_close(self: RefPtr<Self>, s: NewSocketHandler<SSL>, code: i32) {
+        self.handle_close(s, code);
+    }
+    fn on_timeout(self: RefPtr<Self>) {
+        self.handle_timeout();
+    }
+    fn on_end(self: RefPtr<Self>, _: NewSocketHandler<SSL>) {
+        self.handle_end();
+    }
+    fn on_connect_error(self: RefPtr<Self>, s: NewSocketHandler<SSL>, code: i32) {
+        self.handle_connect_error(s, code);
+    }
+    fn on_handshake(
+        self: RefPtr<Self>,
+        s: NewSocketHandler<SSL>,
+        ok: i32,
+        err: us_bun_verify_error_t,
+    ) {
+        self.handle_handshake(s, ok, err);
+    }
+}
+
+// SAFETY: the kinds of a connected client, one field, and no `dispatch_*`.
+unsafe impl<const SSL: bool> SocketOwner<SSL> for WebSocketClient<SSL> {
+    const KIND: SocketKind = if SSL {
+        SocketKind::WsClientTls
+    } else {
+        SocketKind::WsClient
+    };
+    // No `on_end` override — the socket doesn't allow half-open, so uSockets closes it right after.
+    const HAS_ON_END: bool = false;
+
+    type Handle = NewSocketHandler<'static, SSL>;
+    fn socket(&self) -> &SocketCell<SSL> {
+        &self.tcp
+    }
+
+    fn on_data(self: RefPtr<Self>, _: NewSocketHandler<SSL>, data: &[u8]) {
+        self.handle_data(data);
+    }
+    fn on_writable(self: RefPtr<Self>, s: NewSocketHandler<SSL>) {
+        self.handle_writable(s);
+    }
+    fn on_close(self: RefPtr<Self>, s: NewSocketHandler<SSL>, code: i32) {
+        self.handle_close(s, code);
+    }
+    fn on_timeout(self: RefPtr<Self>) {
+        self.handle_timeout();
+    }
+    fn on_handshake(
+        self: RefPtr<Self>,
+        s: NewSocketHandler<SSL>,
+        ok: i32,
+        err: us_bun_verify_error_t,
+    ) {
+        self.handle_handshake(s, ok, err);
+    }
+}
 
 /// kind → vtable. Rust kinds get a monomorphized `Trampolines<H>` vtable
 /// (so the call is *still* indirect by one pointer, but the table itself is
@@ -69,10 +157,10 @@ static TABLES: std::sync::LazyLock<[Option<&'static VTable>; SOCKET_KIND_COUNT]>
 
         // WebSocket client
         removable_body!(WebSocket, ReturnDefault, {
-            register_vtable::<NewHttpUpgradeClient<false>, false>(&mut t);
-            register_vtable::<NewHttpUpgradeClient<true>, true>(&mut t);
-            register_vtable::<WebSocket<false>, false>(&mut t);
-            register_vtable::<WebSocket<true>, true>(&mut t);
+            register_vtable::<WebSocketUpgradeClient<false>, false>(&mut t);
+            register_vtable::<WebSocketUpgradeClient<true>, true>(&mut t);
+            register_vtable::<WebSocketClient<false>, false>(&mut t);
+            register_vtable::<WebSocketClient<true>, true>(&mut t);
         });
 
         // SQL drivers
@@ -255,28 +343,31 @@ pub(crate) extern "C" fn us_dispatch_server_identity(
     ssl: &mut bun_boringssl_sys::SSL,
 ) -> c_int {
     use bun_boringssl::ServerIdentity::Unchecked;
+    use bun_removable_features::removable_body_behind_value;
     let socket = NewSocketHandler::from(s);
     macro_rules! ask_owner {
-        ($($Owner:ty => $check:path,)*) => {
+        ($($feature:ident, $Owner:ty => $check:path,)*) => {
             match s.kind() {
-                // SAFETY: the kind of that handler.
-                SocketKind::HttpClientTls => unsafe {
-                    http_context::Handler::<true>::server_identity(socket, ssl)
-                },
-                $(<$Owner as SocketOwner<true>>::KIND => socket
-                    .ext::<SocketOwnerRef<$Owner, true>>()
-                    // SAFETY: the kind says what the ext holds. A name check runs no script and closes nothing.
-                    .and_then(|ext| unsafe { (*ext).with_owner(|owner| $check(owner, ssl)) })
-                    .unwrap_or(Unchecked),)*
+                SocketKind::HttpClientTls => removable_body_behind_value!(HttpClient, {
+                    // SAFETY: the kind of that handler.
+                    unsafe { http_context::Handler::<true>::server_identity(socket, ssl) }
+                }),
+                $(<$Owner as SocketOwner<true>>::KIND => removable_body_behind_value!($feature, {
+                    socket
+                        .ext::<SocketOwnerRef<$Owner, true>>()
+                        // SAFETY: the kind says what the ext holds. A name check runs no script and closes nothing.
+                        .and_then(|ext| unsafe { (*ext).with_owner(|owner| $check(owner, ssl)) })
+                        .unwrap_or(Unchecked)
+                }),)*
                 _ => Unchecked,
             }
         };
     }
     let verdict = ask_owner! {
-        NewHttpUpgradeClient<true> => NewHttpUpgradeClient::server_identity,
-        PostgresSQLConnection => PostgresSQLConnection::server_identity,
-        JSMySQLConnection => JSMySQLConnection::server_identity,
-        Hold => js_valkey::SocketHandler::<true>::server_identity,
+        WebSocket, WebSocketUpgradeClient<true> => WebSocketUpgradeClient::server_identity,
+        Sql, PostgresSQLConnection => PostgresSQLConnection::server_identity,
+        Sql, JSMySQLConnection => JSMySQLConnection::server_identity,
+        Valkey, Hold => js_valkey::SocketHandler::<true>::server_identity,
     };
     verdict as c_int
 }

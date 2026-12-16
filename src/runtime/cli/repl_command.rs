@@ -78,7 +78,7 @@ impl ReplCommand {
             global_cache: ctx.debug.global_cache,
             smol: ctx.runtime_options.smol,
             eval_mode: true,
-            is_main_thread: true,
+            thread: jsc::virtual_machine::VmThread::Main,
             ..Default::default()
         };
         let vm = VirtualMachine::init(ctx.log, options)?;
@@ -87,16 +87,12 @@ impl ReplCommand {
         vm.dns_result_order.set(dns_order as u8);
 
         // Configure bundler options
-        // `BundleOptions.install` is `Option<NonNull<_>>` so no
-        // lifetime-extension cast is needed.
-        let install_ptr = ctx.install.as_deref().map(core::ptr::NonNull::from);
         let offline = ctx
             .debug
             .offline_mode_setting
             .unwrap_or(OfflineMode::Online);
         let configured = vm.transpiler.with_mut(|b| {
-            b.options.install = install_ptr;
-            b.resolver.opts.install = install_ptr;
+            b.resolver.install = ctx.install.take();
             b.resolver.opts.install_preference = offline;
             b.options.install_preference = offline;
             b.resolver.env_loader = NonNull::new(b.env);
@@ -109,7 +105,7 @@ impl ReplCommand {
             Global::exit(1);
         }
 
-        bun_http::async_http::load_env(vm.log_mut().unwrap(), vm.transpiler.get().env());
+        bun_http::async_http::load_env(vm.log, vm.transpiler.get().env());
         vm.load_extra_env();
 
         bun_jsc::virtual_machine::IS_MAIN_THREAD_VM.set(true);
@@ -136,10 +132,7 @@ impl ReplCommand {
         Output::flush();
         let writer = Output::error_writer_buffered();
         let _flush = Output::flush_guard();
-        if let Some(log) = vm.log.get() {
-            // SAFETY: log is a valid NonNull<Log> for the VM lifetime.
-            let _ = unsafe { (*log.as_ptr()).print(writer) };
-        }
+        let _ = vm.log.print(writer);
     }
 }
 
@@ -185,9 +178,7 @@ impl<'a, 'r> ReplRunner<'a, 'r> {
             }
         } else {
             // Interactive: run the REPL loop
-            if let Err(err) = this.repl.run_with_vm(Some(VirtualMachine::get())) {
-                bun_core::pretty_errorln!("<r><red>REPL error: {}<r>", err.name());
-            }
+            this.repl.run_with_vm(Some(VirtualMachine::get()));
         }
 
         // Clean up

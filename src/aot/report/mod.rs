@@ -40,9 +40,7 @@ pub use self::message::{
     ReportMessage, is_json_report, is_message_report, write_lines, write_messages,
 };
 pub use self::outline::{Links, Outline};
-pub use self::source_texts::{
-    FunctionSources, ModuleLocator, ModuleOrigin, ModuleSource, SourceTexts,
-};
+pub use self::source_texts::{ModuleLocator, ModuleOrigin, ModuleSource, SourceTexts};
 pub use self::summary::{write_developer_options, write_summary};
 use crate::engine::EngineResult;
 use crate::ir::generated::ReportSet;

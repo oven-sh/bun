@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-use super::bindings::{ModuleRequest, NO_STAR_PLACE, SpelledModule};
+use super::bindings::{ModuleRequest, NO_STAR_PLACE, SpelledModule, StarExport};
 use super::exports::ExportTables;
 use super::failures::{
     FailureEffect, FailureOrder, ModuleFailureKind, NumberedFailures, PendingFailure, SitePart,
@@ -35,6 +35,7 @@ use bun_sema::program::{
 };
 use bun_sema::resolve::{CodeFailure, ExternalKind};
 use bun_sema::util::{FxHashMap, FxHashSet};
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use std::collections::hash_map::Entry;
 
@@ -519,6 +520,9 @@ impl FileScanner<'_, '_> {
     }
 
     fn scan_site(&mut self, index: u32, site: &ImportSite, answer: CodeAnswer<'_>) -> ScannedSite {
+        if self.is_source_phase_import(site) {
+            return ScannedSite::Erased;
+        }
         let finds_nothing = matches!(site.kind, ImportSiteKind::ImportCall(_))
             && matches!(answer, CodeAnswer::NotFound(_));
         let is_followed_further = is_followed_further_than_bundler(self.files, self.file, site);
@@ -544,6 +548,12 @@ impl FileScanner<'_, '_> {
             | ImportSpecifier::OneOf(_)
             | ImportSpecifier::Unknown => self.scan_computed_site(site, answer, asks_loader),
         }
+    }
+
+    /// The load stage refuses the statement, and a file that only a Worker may start then throws where it is loaded.
+    fn is_source_phase_import(&self, site: &ImportSite) -> bool {
+        matches!(site.kind, ImportSiteKind::Import(import)
+            if self.hir[import].phase == hir::ImportPhase::Source)
     }
 
     fn leave_site_to_loader(
@@ -877,7 +887,7 @@ impl FileScanner<'_, '_> {
     }
 }
 
-fn find_type_attribute(
+pub(crate) fn find_type_attribute(
     files: &Files<'_>,
     hir: &hir::File<'_>,
     site: &ImportSite,
@@ -891,7 +901,10 @@ fn find_type_attribute(
     };
     let written = hir.import_attribute(attributes, bun_sema::atom::known::r#type);
     let written = written.map(|it| files.atoms.bytes(it));
-    written.and_then(bun_ast::Loader::from_string)
+    let loader = written.and_then(bun_ast::Loader::from_type_attribute)?;
+    (site.specifier_of_re_export())
+        .is_none_or(|it| !loader.is_ignored_by_re_export_of(files.atoms.bytes(it)))
+        .then_some(loader)
 }
 
 pub(super) fn is_replaced_by_object(target: ModuleRef) -> bool {
@@ -968,9 +981,13 @@ fn diagnostic_node(hir: &hir::File<'_>, site: &ImportSite) -> NodeData {
 }
 
 pub(super) fn import_phase(hir: &hir::File<'_>, import: ImportId) -> ImportPhase {
-    match hir[import].is_deferred {
-        true => ImportPhase::Defer,
-        false => ImportPhase::Evaluation,
+    match hir[import].phase {
+        hir::ImportPhase::Evaluation => ImportPhase::Evaluation,
+        hir::ImportPhase::Defer => ImportPhase::Defer,
+        hir::ImportPhase::Source => {
+            debug_assert!(false, "the scan erases a source phase import");
+            ImportPhase::Defer
+        }
     }
 }
 
@@ -981,7 +998,7 @@ pub(super) fn import_call_type_kind(
     call: ExprId,
 ) -> Option<ImportTypeKind> {
     let has_options = match hir[call].kind {
-        ExprKind::ImportCall { args } => args.len() > 1,
+        ExprKind::ImportCall { args, .. } => args.len() > 1,
         _ => true,
     };
     if !has_options {
@@ -1115,13 +1132,17 @@ pub(super) fn finish_requests(
                 && (!mocked_modules.contains(&ModuleRef::File(file)) || reaches_another_mock()));
         let finish_request = |draft: &RequestDraft| ModuleRequest {
             phase: draft.phase,
-            is_star_export: draft.is_star_export,
+            star_export: if !draft.is_star_export {
+                StarExport::None
+            } else if follows_every_star || tables.has_dynamic_names(draft.target) {
+                StarExport::Dynamic
+            } else {
+                StarExport::Static
+            },
             star_place: match is_any_mock_named {
                 true => draft.star_place,
                 false => NO_STAR_PLACE,
             },
-            is_dynamic_star_export: draft.is_star_export
-                && (follows_every_star || tables.has_dynamic_names(draft.target)),
             ..ModuleRequest::import(draft.target)
         };
         match scans.find(file) {
@@ -1145,7 +1166,7 @@ pub(super) fn finish_requests(
         let files = modules.record_files.iter().zip(&finished.files);
         let files = files.filter(|(_, requests)| has_late_star(requests));
         finished.files_with_late_stars = files.map(|(&file, _)| file).collect();
-        finished.files_with_late_stars.sort_unstable();
+        finished.files_with_late_stars.sort_numbers();
     }
     let mut seen = FxHashSet::default();
     for (requests, &file) in finished.files.iter_mut().zip(&modules.record_files) {

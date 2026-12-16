@@ -40,6 +40,7 @@ import { Duplex } from "node:stream";
 import nodeTls from "node:tls";
 import { Worker } from "node:worker_threads";
 import { tmpdir } from "os";
+import { reservedPort } from "../../../_util/reserved-port";
 
 let renderToReadableStream: any = null;
 let app_jsx: any = null;
@@ -474,19 +475,16 @@ describe.todoIf(isBroken && isIntelMacOS)(
 });
 
 it("should display a welcome message when the response value type is incorrect", async () => {
-  await runTest(
-    {
-      // @ts-ignore
-      fetch(req) {
-        return Symbol("invalid response type");
-      },
+  using server = Bun.serve({
+    port: 0,
+    development: true,
+    // @ts-ignore
+    fetch(req) {
+      return Symbol("invalid response type");
     },
-    async server => {
-      const response = await fetch(server.url.origin);
-      const text = await response.text();
-      expect(text).toContain("Welcome to Bun!");
-    },
-  );
+  });
+  const response = await fetch(server.url.origin);
+  expect(await response.text()).toContain("Welcome to Bun!");
 });
 
 // The async handler path already reported non-Response returns to stderr; the
@@ -882,6 +880,40 @@ describe("does not dispatch a pipelined request after Connection: close", () => 
 
     expect(raw).toEndWith("body:/a");
     expect({ handled, responses, closedByServer }).toEqual({ handled: ["/a"], responses: 1, closedByServer: true });
+  });
+
+  it.each([false, true])("behind the response to a CONNECT that is still draining (tls: %p)", async secure => {
+    const handled: string[] = [];
+    const responded = Promise.withResolvers<void>();
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls: secure ? tls : undefined,
+      fetch(req) {
+        if (req.method !== "CONNECT") return (handled.push(new URL(req.url).pathname), new Response());
+        return new Response(
+          new ReadableStream({
+            type: "direct",
+            pull(controller) {
+              // Many writes, because Windows takes a first send of any size whole.
+              for (let i = 0; i < 16; i++) controller.write(Buffer.alloc(1024 * 1024));
+              controller.close();
+              responded.resolve();
+            },
+          }),
+        );
+      },
+    });
+    const to = { port: server.port!, host: "127.0.0.1" };
+    const client = secure ? nodeTls.connect({ ...to, ca: tls.cert }) : net.connect(to);
+    await once(client, secure ? "secureConnect" : "connect");
+    client.pause().write("CONNECT a:80 HTTP/1.1\r\nHost: a:80\r\n\r\n");
+    await responded.promise;
+    client.write(pipelinedB);
+    // The server has read /b by the time it answers a request sent after it.
+    await fetch(new URL("/probe", server.url), { tls: { ca: tls.cert } });
+    await once(client.resume(), "close");
+    expect(handled).toEqual(["/probe"]);
   });
 
   it.each([
@@ -3667,7 +3699,8 @@ it.concurrent("should work with dispose keyword", async () => {
   let url: URL;
   {
     using server = Bun.serve({
-      port: 0,
+      port: await reservedPort(),
+      hostname: "127.0.0.1",
       fetch() {
         return new Response("OK");
       },
@@ -4116,6 +4149,42 @@ it("allow custom timeout per request", async () => {
 
   const res = await longRequest;
   expect({ status: res.status, body: await res.text() }).toEqual({ status: 200, body: "Hello, World!" });
+});
+
+// Windows resets the sockets of a process that exits unless they were shut down, which drops what the kernel has yet to send.
+it.each([
+  ["Connection: close", 8 * 1024 * 1024],
+  ["stop()", 1],
+])("sends a FIN behind the close_notify of the last tls response (%s, %d bytes)", async (closer, size) => {
+  using server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    tls,
+    fetch(_req, server) {
+      if (closer === "stop()") void server.stop();
+      return new Response(Buffer.alloc(size, "x"));
+    },
+  });
+  const tcp = net.connect({ port: server.port!, host: "127.0.0.1", allowHalfOpen: true });
+  // Nothing of the client's follows the request, so the server is not answering a close_notify or a FIN.
+  let isMute = false;
+  const transport = new Duplex({
+    read() {},
+    write: (chunk, _encoding, callback) => void (isMute ? callback() : tcp.write(chunk, callback)),
+  });
+  tcp.on("data", chunk => transport.push(chunk));
+  const client = nodeTls.connect({ socket: transport, host: "127.0.0.1", ca: tls.cert });
+  try {
+    const header = closer === "stop()" ? "" : closer + "\r\n";
+    client.write(`GET / HTTP/1.1\r\nHost: x\r\n${header}\r\n`);
+    let received = 0;
+    client.on("data", chunk => ((isMute = true), (received += chunk.length)));
+    await Promise.all([once(client, "end"), once(tcp, "end")]);
+    expect(received).toBeGreaterThan(size);
+  } finally {
+    client.destroy();
+    tcp.destroy();
+  }
 });
 
 // Not concurrent: a forced sweep moves every socket in this process one tick closer to its timeout.
@@ -5534,8 +5603,6 @@ describe.concurrent("request body backpressure", () => {
   });
 
   it("resumes a paused request body when the handler calls Bun.write(file, req)", async () => {
-    // Bun.write on a Locked body installs on_receive_value without creating a
-    // ByteStream; the pre-stream pause must release via on_start_buffering.
     const TOTAL = 32 * 1024 * 1024;
     const gate = Promise.withResolvers<void>();
     const serverDone = Promise.withResolvers<number>();

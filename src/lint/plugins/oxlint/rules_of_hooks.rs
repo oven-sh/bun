@@ -19,14 +19,15 @@ const ASYNC: &Message = &Message::new(
     "React Hook \"{{hook}}\" cannot be called in an async function. ",
 );
 
-/// The results of code path analysis for a call.
-#[derive(Copy, Clone)]
-pub(crate) struct Flow {
-    pub(crate) is_reachable: bool,
-    /// True if it can be reached from itself.
-    pub(crate) is_cyclic: bool,
-    /// True if some path through the function skips it.
-    pub(crate) is_conditional: bool,
+/// The result of code path analysis for a call.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Flow {
+    Unreachable,
+    /// It can be reached from itself.
+    Cyclic,
+    /// It isn't in a cycle, and some path through the function skips it.
+    Conditional,
+    Unconditional,
 }
 
 fn is_component_or_hook_name(name: &[u8]) -> bool {
@@ -350,8 +351,8 @@ pub(crate) fn check<'a, R: Rule>(
         }
         return;
     }
-    let is_cyclic = flow.is_cyclic || is_within(memo.do_while_loops(cx.file()));
-    if !is_inside_try_catch && !flow.is_reachable {
+    let is_cyclic = flow == Flow::Cyclic || is_within(memo.do_while_loops(cx.file()));
+    if !is_inside_try_catch && flow == Flow::Unreachable {
         return;
     }
     if is_cyclic {
@@ -360,7 +361,7 @@ pub(crate) fn check<'a, R: Rule>(
                 labels.push(keyword, "This loop may execute the Hook more than once.");
             }
         });
-    } else if is_inside_try_catch || flow.is_conditional {
+    } else if is_inside_try_catch || flow == Flow::Conditional {
         report(
             CONDITIONAL,
             "This Hook call is not reachable on every render path.",

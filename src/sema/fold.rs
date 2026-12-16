@@ -21,20 +21,21 @@ mod removed_by_bun_run;
 mod run_order;
 mod string_affixes;
 
+pub(crate) use children::push_parameter_decorators;
 pub use children::{TreeNode, push_children};
 pub use data_literals::data_value_of;
 pub(crate) use dead_code::mark_nodes_below;
 pub(crate) use evaluate::is_exact_power;
 use evaluate::{Evaluator, Value};
 pub use inputs::{
-    Define, DefinePath, DefineRoot, DefineValue, FoldInputs, FoldOptions, PathInPlace,
-    RuntimeValueKind, StoredByMocks,
+    Define, DefineOfParser, DefinePath, DefineRoot, DefineValue, FoldInputs, FoldOptions,
+    NAME_OF_IMPORT_META, PathInPlace, RuntimeValueKind, StoredByMocks,
 };
 pub use known_sets::KnownSets;
 pub(crate) use known_sets::outermost_cast;
 pub use removed_by_bun_run::is_removed_where_never_run;
 pub(crate) use string_affixes::{
-    MembersBehindNames, Passes, PathBelowFolder, PathEnd, find_export_of_module,
+    MembersBehindNames, Passes, PathBelowFolder, PathEnd, PathFunction, find_export_of_module,
     find_export_of_module_with, find_members_below_module, trim_lead_surrogate_at_end,
     trim_to_last_segment, trim_trail_surrogate_at_start,
 };
@@ -235,7 +236,7 @@ impl<'s> Decisions<'s> {
         found.ok().map(|index| reads[index].1)
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn decision(&self, expr: ExprId) -> Decision<'s> {
         if !self.is_decided.has(expr.idx()) {
             return Decision::Unknown;
@@ -261,7 +262,7 @@ impl<'s> Decisions<'s> {
         found.ok().map(|index| &constants[index])
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn constant(&self, hir: &File<'_>, expr: ExprId) -> FoldedValue {
         let Some(node) = hir.exprs.get(expr.idx()) else {
             return FoldedValue::Unknown;

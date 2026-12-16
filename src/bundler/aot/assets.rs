@@ -1,6 +1,7 @@
 use bun_aot::diagnostic_codes::Code;
 use bun_aot::diagnostics::log_diagnostic;
 use bun_aot::load::source_provider::{Failed, SourceFile};
+use bun_aot::module_list::ModuleInput;
 use bun_ast::{Loader, Log, Target};
 use bun_sema::util::SharedSort;
 use bun_threading::Guarded;
@@ -16,6 +17,8 @@ use crate::output_file::{Options, OptionsData};
 #[derive(Default)]
 pub(crate) struct EmbeddedFiles {
     files: Guarded<Vec<OutputFile>>,
+    /// `list_inputs_of_pages`
+    inputs_of_pages: Guarded<Vec<ModuleInput>>,
 }
 
 impl EmbeddedFiles {
@@ -48,7 +51,9 @@ impl EmbeddedFiles {
         Ok(())
     }
 
-    pub(crate) fn embed_page_outputs(&self, mut files: Vec<OutputFile>) {
+    /// A build bundles its pages once.
+    pub(crate) fn embed_page_outputs(&self, mut files: Vec<OutputFile>, inputs: Vec<ModuleInput>) {
+        *self.inputs_of_pages.lock() = inputs;
         let mut embedded = self.files.lock();
         let embedded_length = embedded.len() as u32;
         for file in &mut files {
@@ -66,6 +71,10 @@ impl EmbeddedFiles {
         let retained = retain_distinct_names(&files, &order, &mut final_indices, log)?;
         *files = finish_retained_files(core::mem::take(&mut *files), &retained, &final_indices);
         Ok(())
+    }
+
+    pub(crate) fn take_inputs_of_pages(&self) -> Vec<ModuleInput> {
+        core::mem::take(&mut *self.inputs_of_pages.lock())
     }
 
     pub(crate) fn into_output_files(mut self) -> Vec<OutputFile> {
@@ -105,7 +114,10 @@ fn create_embedded_file(
     };
     let path = match runs_in_place {
         true => bun_paths::to_native(file.path).into_owned(),
-        false => embedded_path(&context.module_prefix, &dest_path),
+        false => embedded_path(
+            &context.module_prefix,
+            &spell_folders_above_root(&dest_path),
+        ),
     };
     let output = OutputFile::init(Options {
         data: OptionsData::Buffer {
@@ -173,7 +185,7 @@ fn create_embedded_template(
     Some(template)
 }
 
-/// A native addon may load libraries by a path relative to itself, so it keeps its path from the root directory.
+/// A native addon may load libraries by a path relative to itself, and code may look for it with `node:fs`, so it keeps its path from the root directory, also above it.
 fn name_under_root(
     context: &BuildContext,
     file: &SourceFile<'_>,
@@ -182,12 +194,20 @@ fn name_under_root(
     let path_from_root = || {
         let working_directory = Fs::FileSystem::get().top_level_dir();
         let relative = relative_path(working_directory, &context.options().root_dir, file.path)?;
-        (!relative.starts_with(b"..")).then(|| posix_path(&relative))
+        (!bun_paths::is_absolute(&relative)).then(|| posix_path(&relative))
     };
     let kept = Some(())
         .filter(|()| file.loader == Loader::Napi)
         .and_then(|()| path_from_root());
     kept.unwrap_or_else(|| print_embedded_name(template))
+}
+
+/// With `_.._` for each `..` at the start: code that normalizes the path of an embedded file would leave the executable by a `..`.
+fn spell_folders_above_root(path: &[u8]) -> Vec<u8> {
+    let folders = bun_core::strings::split(path, b"/");
+    let levels = folders.take_while(|&folder| folder == b"..").count();
+    let below = &path[path.len().min(3 * levels)..];
+    [&b"_.._/".repeat(levels)[..], below].concat()
 }
 
 fn posix_path(path: &[u8]) -> Vec<u8> {
@@ -241,13 +261,14 @@ fn retain_distinct_names(
     for &index in order {
         let file = &files[index as usize];
         let final_index = &mut final_indices[index as usize];
-        let last = retained.last().map(|&last| &files[last as usize]);
-        let same_name = last.filter(|last| last.dest_path == file.dest_path);
-        if let Some(last) = same_name {
+        if let Some(last_index) = retained.last_mut()
+            && let last = &files[*last_index as usize]
+            && last.dest_path == file.dest_path
+        {
             // A build that loads a file more than once embeds it more than once. It is still one file, and a copy whose contents are read later is empty.
             if last.src_path == file.src_path {
                 if last.value.as_slice().is_empty() {
-                    *retained.last_mut().expect("there is a last file") = index;
+                    *last_index = index;
                 }
             } else if last.value.as_slice() != file.value.as_slice() {
                 has_collision = true;
@@ -358,6 +379,29 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
+    fn addon_keeps_its_path_from_the_root() {
+        let name_of_addon = |path: &'static [u8]| {
+            let configure = |options: &mut BundleOptions<'_>| {
+                options.root_dir = Box::from(&b"/p/src"[..]);
+            };
+            with_test_context(configure, |context| {
+                let file = SourceFile {
+                    path,
+                    contents: b"addon",
+                    loader: Loader::Napi,
+                };
+                embedded_name(context, &file, ContentHasher::run(file.contents))
+            })
+        };
+        assert_eq!(name_of_addon(b"/p/src/lib/a.node"), b"lib/a.node");
+        assert_eq!(
+            name_of_addon(b"/p/node_modules/a/a.node"),
+            b"../node_modules/a/a.node"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn asset_naming_replaces_template() {
         let name = name_with_options(|options| {
             options.root_dir = Box::from(&b"/p"[..]);
@@ -439,7 +483,7 @@ mod tests {
                 .unwrap();
             assert_eq!(eager_paths, lazy_paths);
             assert_eq!(describe(eager), describe(lazy));
-            assert_eq!(log.errors, 0);
+            assert_eq!(log.errors.get(), 0);
         });
     }
 
@@ -474,7 +518,7 @@ mod tests {
             create_output(b"shared.map", b"/shared", b"map", u32::MAX),
         ]);
         assert!(embedded.check_names(&mut log).is_ok());
-        assert_eq!(log.errors, 0);
+        assert_eq!(log.errors.get(), 0);
         let files = embedded.into_output_files();
         assert_eq!(
             summarize(&files),
@@ -531,8 +575,8 @@ mod tests {
             create_output(b"x", b"/second", b"2", u32::MAX),
         ]);
         assert!(embedded.check_names(&mut log).is_err());
-        assert_eq!(log.errors, 1);
-        let text = &log.msgs[0].data.text;
+        assert_eq!(log.errors.get(), 1);
+        let text = &log.msgs.get_mut()[0].data.text;
         assert!(text.starts_with(b"TS100054"));
         assert!(strings::contains(text, b"/first"));
         assert!(strings::contains(text, b"/second"));
@@ -549,7 +593,7 @@ mod tests {
                 create_output(b"x.min.js", b"/lib/x.min.js", copies[1], u32::MAX),
             ]);
             assert!(embedded.check_names(&mut log).is_ok());
-            assert_eq!(log.errors, 0);
+            assert_eq!(log.errors.get(), 0);
             let files = embedded.into_output_files();
             assert_eq!(files.len(), 1);
             assert_eq!(files[0].value.as_slice(), b"text");
@@ -568,9 +612,9 @@ mod tests {
             create_output(b"y", b"/b/y", b"2", u32::MAX),
         ]);
         assert!(embedded.check_names(&mut log).is_err());
-        assert_eq!(log.errors, 2);
-        assert!(strings::contains(&log.msgs[0].data.text, b"/b/x"));
-        assert!(strings::contains(&log.msgs[1].data.text, b"/b/y"));
+        assert_eq!(log.errors.get(), 2);
+        assert!(strings::contains(&log.msgs.get_mut()[0].data.text, b"/b/x"));
+        assert!(strings::contains(&log.msgs.get_mut()[1].data.text, b"/b/y"));
     }
 
     #[test]
@@ -652,14 +696,14 @@ mod tests {
                 let embedded = EmbeddedFiles::default();
                 let mut log = Log::init();
                 assert!(embedded.embed_file(context, &file, &mut log).is_err());
-                assert_eq!(log.errors, 1);
+                assert_eq!(log.errors.get(), 1);
                 assert!(
-                    log.msgs[0]
+                    log.msgs.get_mut()[0]
                         .data
                         .text
                         .starts_with(b"the embedded file \"/project/aaa")
                 );
-                assert!(log.msgs[0].data.text.ends_with(b"\" is too long"));
+                assert!(log.msgs.get_mut()[0].data.text.ends_with(b"\" is too long"));
                 assert!(embedded.check_names(&mut log).is_ok());
                 assert!(embedded.into_output_files().is_empty());
             },

@@ -2,6 +2,7 @@
 //! types. They get a module that has the same exports, knows the enums, and loads the real one for anything else.
 
 use bun_core::strings;
+use bun_sort::SharedSort;
 
 pub(crate) fn is_typescript(path: &[u8]) -> bool {
     path.ends_with(b"/node_modules/typescript/lib/typescript.js")
@@ -71,7 +72,7 @@ fn enums(text: &[u8]) -> Vec<(&[u8], &[u8])> {
         };
         found.extend(function());
     }
-    found.sort_unstable();
+    found.shared_sort();
     found
 }
 

@@ -47,6 +47,7 @@ import { connect as tlsConnect } from "node:tls";
 import { inspect } from "node:util";
 import { runInNewContext } from "node:vm";
 import tunnel from "tunnel";
+import { reservedPort } from "../../../_util/reserved-port";
 import { run as runHTTPProxyTest } from "./node-http-proxy.js";
 const { describe, expect, it, beforeAll, afterAll, createDoneDotAll, mock, test } = createTest(import.meta.path);
 
@@ -473,10 +474,10 @@ describe("node:http", () => {
       const server = createServer();
       try {
         const controller = new AbortController();
+        const port = await reservedPort();
         await new Promise<void>(resolve =>
-          server.listen({ port: 0, host: "127.0.0.1", signal: controller.signal }, resolve),
+          server.listen({ port, host: "127.0.0.1", signal: controller.signal }, resolve),
         );
-        const { port } = server.address() as AddressInfo;
         const closed = once(server, "close");
 
         controller.abort();
@@ -568,7 +569,16 @@ describe("node:http", () => {
       expect((server1.address() as AddressInfo).port).not.toBe((server2.address() as AddressInfo).port);
     });
 
-    // Node reports ENOTSUP for reusePort on Windows.
+    // Node reports ENOTSUP there.
+    it.if(isWindows)("listen({ reusePort: true }) keeps the port to itself on Windows", async () => {
+      await using first = createServer();
+      const second = createServer();
+      await once(first.listen({ port: 0, host: "127.0.0.1", reusePort: true }), "listening");
+      const { port } = first.address() as AddressInfo;
+      const [err] = await once(second.listen({ port, host: "127.0.0.1", reusePort: true }), "error");
+      expect(err.code).toBe("EADDRINUSE");
+    });
+
     it.skipIf(isWindows)("listen({ reusePort: true }) lets two servers share a port", async () => {
       await using first = createServer();
       await using second = createServer();
@@ -4224,6 +4234,60 @@ it("close-delimited streaming writes carry raw bytes with no chunk framing artif
   }
 });
 
+// Node sends the length of a body that end() sends with the head, whether or not Transfer-Encoding was removed.
+it.each([
+  ["end(body)", res => res.end("hello"), "hello"],
+  ["end()", res => res.end(), ""],
+  [
+    "a replaced writeHead() and end(body)",
+    res => {
+      res.writeHead = function (...args: any) {
+        return ServerResponse.prototype.writeHead.apply(this, args);
+      };
+      res.end("hello");
+    },
+    "hello",
+  ],
+] as [string, (res: ServerResponse) => void, string][])(
+  "removing Transfer-Encoding before %s keeps the connection",
+  async (_, send, body) => {
+    await using server = createServer((req, res) => {
+      res.sendDate = false;
+      res.removeHeader("transfer-encoding");
+      send(res);
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const socket = connect((server.address() as AddressInfo).port, "127.0.0.1").setEncoding("latin1");
+    const request = (connection: string) => `GET / HTTP/1.1\r\nHost: a\r\nConnection: ${connection}\r\n\r\n`;
+    socket.write(request("keep-alive") + request("close"));
+    const received = (await Array.fromAsync(socket)).join("");
+    const response = (connection: string) =>
+      `HTTP/1.1 200 OK\r\n${connection}\r\nContent-Length: ${body.length}\r\n\r\n${body}`;
+    expect(received).toBe(response("Connection: keep-alive\r\nKeep-Alive: timeout=5") + response("Connection: close"));
+  },
+);
+
+it.each([
+  ["writeHead() and end(body)", res => res.writeHead(200).end("hello")],
+  ["write() and end(body)", res => (res.write("hel"), res.end("lo"))],
+  ["end(body) with Content-Length removed too", res => (res.removeHeader("content-length"), res.end("hello"))],
+] as [string, (res: ServerResponse) => void][])(
+  "removing Transfer-Encoding before %s ends the body at the close",
+  async (_, send) => {
+    await using server = createServer((req, res) => {
+      res.removeHeader("transfer-encoding");
+      send(res);
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const socket = connect((server.address() as AddressInfo).port, "127.0.0.1").setEncoding("latin1");
+    socket.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    const received = (await Array.fromAsync(socket)).join("");
+    expect(received).toMatch(/\r\nConnection: close\r\n/i);
+    expect(received).not.toMatch(/\r\nContent-Length:/i);
+    expect(received).toEndWith("\r\n\r\nhello");
+  },
+);
+
 // A bare `new IncomingMessage(null)` has httpVersionMajor/Minor === null;
 // `null < 1` is true, so the ServerResponse constructor's HTTP/1.0 branch
 // (matching node v26.3.0 lib/_http_server.js L214) sets shouldKeepAlive=false
@@ -7872,8 +7936,10 @@ describe("HTTP server transport shutdown", () => {
     const writeReturned = Promise.withResolvers<boolean>();
     const responseClosed = Promise.withResolvers<void>();
     const callbackErrors: string[] = [];
+    let drained = false;
     const server = createServer((_req, res) => {
       res.on("close", responseClosed.resolve);
+      res.on("drain", () => (drained = true));
       const accepted = res.write(body, (error: NodeJS.ErrnoException | null | undefined) => {
         callbackErrors.push(error?.code ?? "success");
       });
@@ -7890,13 +7956,12 @@ describe("HTTP server transport shutdown", () => {
       await once(client, "connect");
       client.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
       expect(await writeReturned.promise).toBe(false);
-      // Windows 11 takes the whole body at once. The write is then complete before the reset, and its callback has run.
-      const completedBeforeReset = callbackErrors.length > 0;
-      if (!isWindows) expect(completedBeforeReset).toBe(false);
       client.resetAndDestroy();
       await responseClosed.promise;
       await new Promise<void>(resolve => setImmediate(resolve));
-      if (completedBeforeReset) {
+      // Windows 11 takes the whole body at once, and any Windows takes a send() while it is in the middle of the reset.
+      if (!isWindows) expect(drained).toBe(false);
+      if (drained) {
         expect(callbackErrors).toEqual(["success"]);
       } else {
         expect(callbackErrors).toHaveLength(1);

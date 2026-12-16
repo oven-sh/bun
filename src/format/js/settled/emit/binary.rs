@@ -1,37 +1,41 @@
 //! Binary, logical, conditional and sequence expressions.
 
 use super::*;
+use crate::js::utils::conditional::Branch;
+use crate::js::utils::operators::Precedence;
 
-pub(super) fn precedence(op: T) -> u8 {
+pub(super) fn precedence(op: T) -> Precedence {
     match op {
-        T::QuestionQuestion => 1,
-        T::BarBar => 2,
-        T::AmpAmp => 3,
-        T::Bar => 4,
-        T::Caret => 5,
-        T::Amp => 6,
-        T::EqEq | T::BangEq | T::EqEqEq | T::BangEqEq => EQUALS,
-        T::Shl | T::Shr | T::UShr => SHIFT,
-        T::Plus | T::Minus => ADD,
-        T::Star | T::Slash | T::Percent => MULTIPLY,
-        T::StarStar => EXPONENT,
-        _ => 8,
+        T::QuestionQuestion => Precedence::NullishCoalescing,
+        T::BarBar => Precedence::LogicalOr,
+        T::AmpAmp => Precedence::LogicalAnd,
+        T::Bar => Precedence::BitwiseOr,
+        T::Caret => Precedence::BitwiseXor,
+        T::Amp => Precedence::BitwiseAnd,
+        T::EqEq | T::BangEq | T::EqEqEq | T::BangEqEq => Precedence::Equals,
+        T::Shl | T::Shr | T::UShr => Precedence::Shift,
+        T::Plus | T::Minus => Precedence::Add,
+        T::Star | T::Slash | T::Percent => Precedence::Multiply,
+        T::StarStar => Precedence::Exponentiation,
+        _ => Precedence::Compare,
     }
 }
-
-const EQUALS: u8 = 7;
-pub(super) const SHIFT: u8 = 9;
-pub(super) const ADD: u8 = 10;
-const MULTIPLY: u8 = 11;
-const EXPONENT: u8 = 12;
 
 pub(super) fn should_flatten(parent: T, op: T) -> bool {
     let level = precedence(op);
     precedence(parent) == level
         && match level {
-            EXPONENT | EQUALS | SHIFT => false,
-            MULTIPLY => parent == op && op != T::Percent,
-            _ => true,
+            Precedence::Exponentiation | Precedence::Equals | Precedence::Shift => false,
+            Precedence::Multiply => parent == op && op != T::Percent,
+            Precedence::Comma
+            | Precedence::NullishCoalescing
+            | Precedence::LogicalOr
+            | Precedence::LogicalAnd
+            | Precedence::BitwiseOr
+            | Precedence::BitwiseXor
+            | Precedence::BitwiseAnd
+            | Precedence::Compare
+            | Precedence::Add => true,
         }
 }
 
@@ -124,7 +128,7 @@ impl<'t> Emitter<'_, 't> {
         let node = self.node(parent);
         match node.kind {
             K::Prop if node.op == T::Ident => false,
-            K::Prop => node.op == T::Colon || self.is_oxfmt,
+            K::Prop => node.op == T::Colon || self.flavor == Flavor::Oxfmt,
             K::Assign => !node.has(flag::TARGET),
             K::Declarator | K::Field => true,
             _ => false,
@@ -238,8 +242,10 @@ impl<'t> Emitter<'_, 't> {
             || left.kind == node.kind
             || right.kind == node.kind
             || (is_inside_condition && node.kind == K::Logical));
-        let would_end_type_arguments =
-            node.op == T::Gt && left.kind == K::Binary && left.op == T::Lt && !self.is_javascript;
+        let would_end_type_arguments = node.op == T::Gt
+            && left.kind == K::Binary
+            && left.op == T::Lt
+            && self.language.is_typescript();
         let is_inlined = self.should_inline_logical_expression(id) || would_end_type_arguments;
         if (node.flags | self.node(node.parent).flags) & flag::COMMENT != 0 {
             return self.right_side_with_comments(id, should_group, is_inlined);
@@ -341,10 +347,10 @@ impl<'t> Emitter<'_, 't> {
             if is_jsx_chain {
                 e.space();
                 e.keyword("?");
-                e.jsx_chain_expression(yes, false);
+                e.jsx_chain_expression(yes, Branch::Consequent);
                 e.space();
                 e.keyword(":");
-                return e.jsx_chain_expression(no, true);
+                return e.jsx_chain_expression(no, Branch::Alternate);
             }
             e.flush_trailing_comments(after_test);
             let tail = |e: &mut Self| e.consequent_and_alternate(node, yes, no);
@@ -408,7 +414,7 @@ impl<'t> Emitter<'_, 't> {
         branch(self, no, &[]);
     }
 
-    fn jsx_chain_expression(&mut self, id: Id, is_alternate: bool) {
+    fn jsx_chain_expression(&mut self, id: Id, branch: Branch) {
         let node = self.node(id);
         let is_conditional = node.kind == K::Cond;
         let write = |e: &mut Self| match is_conditional {
@@ -418,7 +424,7 @@ impl<'t> Emitter<'_, 't> {
         let is_bare = match node.kind {
             K::Ident => node.op == T::Undefined,
             K::Null => true,
-            _ => is_conditional && is_alternate,
+            _ => is_conditional && branch == Branch::Alternate,
         };
         if is_bare {
             return write(self);
@@ -454,7 +460,9 @@ impl<'t> Emitter<'_, 't> {
         match parent {
             K::Arrow => self.group(|e| e.soft_block_indent(inner)),
             K::Return | K::Throw => {
-                self.group(|e| e.soft_block_indent(|e| e.group_if(e.is_oxfmt, inner)));
+                self.group(|e| {
+                    e.soft_block_indent(|e| e.group_if(e.flavor == Flavor::Oxfmt, inner))
+                });
             }
             _ => self.group(inner),
         }

@@ -17,6 +17,7 @@ use crate::hir::{
 use crate::program::FileId;
 use crate::session::Arena;
 use crate::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use std::sync::OnceLock;
 
@@ -73,6 +74,14 @@ pub trait NamedValues: Sync {
     fn find_library_export(&self, _specifier: Atom, _name: Atom) -> Option<ClassDeclaration> {
         None
     }
+
+    fn find_class_passed_to_mixin(
+        &self,
+        _mixin: FunctionRef,
+        _index: u32,
+    ) -> Option<ClassDeclaration> {
+        None
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -100,9 +109,30 @@ impl LinkEnd {
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub(super) struct PrototypeLink {
     pub(super) child: LinkEnd,
-    pub(super) parent: Option<LinkEnd>,
+    pub(super) parent: LinkParent,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub(super) enum LinkParent {
+    Named(LinkEnd),
+    Unknown,
     /// The prototype object is a literal that names no parent: another statement may name one.
-    pub(super) is_plain_literal: bool,
+    PlainLiteral,
+}
+
+impl LinkParent {
+    pub(super) fn named(self) -> Option<LinkEnd> {
+        match self {
+            LinkParent::Named(end) => Some(end),
+            LinkParent::Unknown | LinkParent::PlainLiteral => None,
+        }
+    }
+}
+
+impl From<Option<LinkEnd>> for LinkParent {
+    fn from(end: Option<LinkEnd>) -> LinkParent {
+        end.map_or(LinkParent::Unknown, LinkParent::Named)
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -656,8 +686,10 @@ impl EndsOfArguments {
         };
         Some(PrototypeLink {
             child: find_argument_for(link.child)?,
-            parent: link.parent.and_then(find_argument_for),
-            is_plain_literal: link.is_plain_literal,
+            parent: match link.parent {
+                LinkParent::Named(end) => find_argument_for(end).into(),
+                LinkParent::Unknown | LinkParent::PlainLiteral => link.parent,
+            },
         })
     }
 }
@@ -730,7 +762,7 @@ impl<'c, 'p, 's> LinkCollector<'c, 'p, 's> {
         let position = self.ends.hir[at].pos;
         let first = self.first_links.entry(child).or_insert(position);
         *first = position.min(*first);
-        self.add(child, parent, false);
+        self.add(child, parent.into());
     }
 
     fn add_plain_literal(&mut self, at: ExprId, child: Option<LinkEnd>) {
@@ -738,15 +770,11 @@ impl<'c, 'p, 's> LinkCollector<'c, 'p, 's> {
             return;
         };
         self.plain_literals.push((child, self.ends.hir[at].pos));
-        self.add(child, None, true);
+        self.add(child, LinkParent::PlainLiteral);
     }
 
-    fn add(&mut self, child: LinkEnd, parent: Option<LinkEnd>, is_plain_literal: bool) {
-        let link = PrototypeLink {
-            child,
-            parent,
-            is_plain_literal,
-        };
+    fn add(&mut self, child: LinkEnd, parent: LinkParent) {
+        let link = PrototypeLink { child, parent };
         if self.known_links.insert(link) {
             self.links.push(link);
         }
@@ -759,7 +787,7 @@ impl<'c, 'p, 's> LinkCollector<'c, 'p, 's> {
                 .get(&child)
                 .is_some_and(|&first| first < position)
             {
-                self.add(child, None, false);
+                self.add(child, LinkParent::Unknown);
             }
         }
     }
@@ -1065,7 +1093,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 Some((passing.call.callee.function, find_receiver(passing.this)?))
             })
             .collect();
-        receivers_passed.sort_unstable();
+        receivers_passed.sort_numbers();
         receivers_passed.dedup();
         let mut receivers_passed_by_name: Vec<(Atom, FnId)> = names_given_receivers
             .iter()
@@ -1101,7 +1129,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 _ => None,
             })
             .collect();
-        functions_sharing_prototype_objects.sort_unstable();
+        functions_sharing_prototype_objects.sort_numbers();
         links_of_parameters.shared_sort_by_key(|entry| entry.0);
         calls_passing_parameters.shared_sort_by_key(|entry| entry.0);
         calls_passing_this

@@ -1,6 +1,6 @@
 use super::{
-    CodeFailure, CodeImportKind, CodeRequest, ComputedCodeRequest, ExternalKind, Host,
-    ParseOptions, SiteResolution, TranspileSettings, find_file_plainly,
+    CodeFailure, CodeImportForm, CodeImportKind, CodeRequest, ComputedCodeRequest, ExternalKind,
+    Host, ParseOptions, SiteResolution, TranspileSettings, find_file_plainly,
 };
 use crate::atom::Interner;
 use crate::bind::Bound;
@@ -11,7 +11,7 @@ use crate::hir_from_data::HostValue;
 use crate::json::Json;
 use crate::module_format::{DeclaredModuleType, ModuleFormat};
 use crate::program::{HostLoader, HostModuleId};
-use crate::resolve::{join_unrooted, normalize_slashes, parent_directory};
+use crate::resolve::{JsDocComments, join_unrooted, normalize_slashes, parent_directory};
 use crate::session::Arena;
 use std::any::Any;
 use std::borrow::Cow;
@@ -29,6 +29,17 @@ pub trait CodeHost: Host {
 
     fn resolve_code(&self, _request: &CodeRequest<'_>) -> HostResolution {
         HostResolution::Unclaimed
+    }
+
+    /// An import that has attributes led to `path`.
+    fn note_import_attributes(&self, _path: &[u8], _attributes: Vec<(Vec<u8>, Vec<u8>)>) {}
+
+    /// `resolve_code()` is about to be asked each of `imports`, which the file `importer` has.
+    fn prepare_to_resolve<'n>(
+        &self,
+        _importer: &'n [u8],
+        _imports: &mut dyn Iterator<Item = (&'n [u8], CodeImportKind, CodeImportForm)>,
+    ) {
     }
 
     fn find_code_file(&self, search: &FileSearch<'_>) -> FoundCode {
@@ -168,6 +179,15 @@ pub trait CodeHost: Host {
         true
     }
 
+    /// `add_re_export_import_record` of the parser.
+    fn is_ignored_by_re_export(&self, _type_attribute: &[u8], _specifier: &[u8]) -> bool {
+        false
+    }
+
+    fn is_implied_by_extension(&self, _path: &[u8], _loader: HostLoader) -> bool {
+        false
+    }
+
     fn read_code(&self, path: &[u8]) -> CodeRead {
         CodeRead::Text(self.read_source(path))
     }
@@ -297,6 +317,27 @@ pub trait CodeHost: Host {
         Vec::new()
     }
 
+    /// Writes the values of `--define` that do not start at a global into a tree. Asked until nothing changes.
+    fn write_defined_paths<'s>(
+        &self,
+        _arena: &'s Arena,
+        _atoms: &Interner<'s>,
+        _request: &mut TransformRequest<'_, 's>,
+        _defined_this: &[ExprId],
+    ) -> TreeChange {
+        TreeChange::Unchanged
+    }
+
+    /// Makes constants of the variables of the top of a file that are assigned where they are declared alone.
+    fn declare_constants<'s>(
+        &self,
+        _hir: &mut File<'s>,
+        _bound: &Bound<'s>,
+        _payload: &mut Option<HostPayload>,
+    ) -> TreeChange {
+        TreeChange::Unchanged
+    }
+
     /// Writes the copies of factories into a tree. See `hir::CopiedFactory`.
     fn copy_factories<'s>(
         &self,
@@ -418,7 +459,7 @@ pub struct CodeParseRequest<'a> {
     pub path: &'a [u8],
     pub loader: HostLoader,
     pub options: ParseOptions,
-    pub reads_jsdoc: bool,
+    pub jsdoc: JsDocComments,
     pub settings: &'a TranspileSettings,
     pub declared_module_type: DeclaredModuleType,
 }

@@ -23,7 +23,8 @@ async function linesOfTheBuild(env: Record<string, string>) {
   using dir = tempDir("aot-report-of-a-build", files);
   const { stdout, stderr, exitCode } = await run([bunExe(), "test", "--aot"], String(dir), { ...bunEnv, ...env });
   expect({ stderr: exitCode ? stderr : "", exitCode }).toEqual({ stderr: "", exitCode: 0 });
-  return (stdout + "\n" + stderr).split("\n").filter(line => line.startsWith("AOT "));
+  // A line of Bun's can begin in the middle of one that a thread of the engine is writing.
+  return (stdout + "\n" + stderr).split(/\n|(?=AOT )/).filter(line => line.startsWith("AOT "));
 }
 
 test("with the stage log each line comes once", async () => {

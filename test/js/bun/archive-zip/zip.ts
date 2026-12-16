@@ -1,4 +1,5 @@
 // A writer that writes whatever it is told, and a reader that takes nothing but the simplest archive. Neither uses Bun's.
+import { createCipheriv, createHmac, pbkdf2Sync } from "node:crypto";
 import { closeSync, openSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { crc32, deflateRawSync, deflateSync, inflateRawSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
@@ -47,12 +48,61 @@ export interface Raw extends Partial<Fields> {
   disk?: number;
   time?: number;
   date?: number;
+  /** In seconds since 1970. */
+  modified?: number;
   comment?: string | Buffer;
   /** What the local header says otherwise. */
   local?: Partial<Fields>;
   offset?: number;
   /** What follows the data. */
   behind?: Buffer;
+}
+
+const compress = ({ method, compressed, data = "" }: Raw) =>
+  compressed ?? (method === 8 ? deflateRawSync(data) : method === 93 ? zstdCompressSync(data) : Buffer.from(data));
+
+/** APPNOTE.TXT 6.1. The header ends with `check`. */
+export function zipCrypto(password: string | Buffer, entry: Raw, check = crc32(entry.data ?? "") >>> 24): Raw {
+  const table = Array.from({ length: 256 }, (_, byte) => ~crc32(Buffer.of(byte), 0xffffffff));
+  let [first, second, third] = [0x12345678, 0x23456789, 0x34567890];
+  const update = (byte: number) => {
+    first = table[(first ^ byte) & 0xff] ^ (first >>> 8);
+    second = (Math.imul(second + (first & 0xff), 134775813) + 1) | 0;
+    third = table[(third ^ (second >>> 24)) & 0xff] ^ (third >>> 8);
+  };
+  Buffer.from(password).forEach(update);
+  const compressed = Buffer.concat([noise(11), Buffer.of(check), compress(entry)]);
+  for (let i = 0; i < compressed.length; i++) {
+    const low = (third & 0xffff) | 2;
+    update(compressed[i]);
+    compressed[i] ^= Math.imul(low, low ^ 1) >>> 8;
+  }
+  return { ...entry, flags: (entry.flags ?? 0x800) | 1, compressed };
+}
+
+export const aesField = (version: number, strength: number, method: number) =>
+  field(0x9901, u16(version), Buffer.from("AE"), Buffer.of(strength), u16(method));
+
+/** https://www.winzip.com/en/support/aes-encryption/ */
+export function winZipAes(password: string | Buffer, entry: Raw, { version = 2, strength = 3 } = {}): Raw {
+  const length = 8 + 8 * strength;
+  const salt = noise(length / 2);
+  const keys = pbkdf2Sync(password, salt, 1000, 2 * length + 2, "sha1");
+  const plain = compress(entry);
+  const counters = new Uint32Array(Math.ceil(plain.length / 16) * 4);
+  for (let i = 0; i < counters.length; i += 4) counters[i] = i / 4 + 1;
+  const stream = createCipheriv(`aes-${length * 8}-ecb`, keys.subarray(0, length), null).update(counters);
+  const encrypted = stream.subarray(0, plain.length);
+  for (let i = 0; i < plain.length; i++) encrypted[i] ^= plain[i];
+  const code = createHmac("sha1", keys.subarray(length, -2)).update(encrypted).digest().subarray(0, 10);
+  return {
+    ...(version === 2 && { crc32: 0 }),
+    ...entry,
+    flags: (entry.flags ?? 0x800) | 1,
+    method: 99,
+    extra: Buffer.concat([entry.extra ?? Buffer.of(), aesField(version, strength, entry.method ?? 0)]),
+    compressed: Buffer.concat([salt, keys.subarray(-2), encrypted, code]),
+  };
 }
 
 export function build(entries: Raw[], comment: string | Buffer = "") {
@@ -62,15 +112,14 @@ export function build(entries: Raw[], comment: string | Buffer = "") {
   for (const entry of entries) {
     const { method = 0, host = 3, mode = host ? 0o100644 : 0, time = 0, date = 0x21 } = entry;
     const data = Buffer.from(entry.data ?? "");
-    const compressed =
-      entry.compressed ?? (method === 8 ? deflateRawSync(data) : method === 93 ? zstdCompressSync(data) : data);
+    const compressed = compress(entry);
     const central: Fields = {
       flags: 0x800,
       method,
       crc32: crc32(data),
       size: data.length,
       compressedSize: compressed.length,
-      extra: Buffer.alloc(0),
+      extra: entry.modified === undefined ? Buffer.alloc(0) : field(0x5455, Buffer.of(1), u32(entry.modified)),
       ...entry,
     };
     const header = (signature: number, length: number, shared: number, it: Fields) => {
@@ -105,6 +154,39 @@ export function build(entries: Raw[], comment: string | Buffer = "") {
     u16(Buffer.byteLength(comment)),
     Buffer.from(comment),
   ]);
+}
+
+/** The names, modes, times and data of `entries` in a tarball. */
+export function buildTar(entries: Raw[]) {
+  const member = (type: string, mode: number, modified: number, data: Buffer) => {
+    const header = Buffer.alloc(512);
+    header.write("in the pax header");
+    header.write(mode.toString(8).padStart(7, "0"), 100);
+    header.write(data.length.toString(8).padStart(11, "0"), 124);
+    // Base 256, which has a sign.
+    header.writeInt32BE(modified < 0 ? -1 : -(2 ** 31), 136);
+    header.writeBigInt64BE(BigInt(modified), 140);
+    header.write(type, 156);
+    header.write("ustar\x0000", 257);
+    header.fill(" ", 148, 156);
+    const sum = header.reduce((sum, byte) => sum + byte, 0);
+    header.write(sum.toString(8).padStart(6, "0") + "\0", 148);
+    return [header, data, Buffer.alloc(-data.length & 511)];
+  };
+  const record = (key: string, value: string | Buffer) => {
+    const rest = Buffer.concat([Buffer.from(` ${key}=`), Buffer.from(value), Buffer.from("\n")]);
+    const digits = String(rest.length + String(rest.length).length).length;
+    return Buffer.concat([Buffer.from(String(rest.length + digits)), rest]);
+  };
+  const members = entries.flatMap(({ name, data = "", mode = 0o100644, modified = 0 }) => {
+    const type = { [0o120000]: "2", [0o040000]: "5" }[mode & 0o170000] ?? (String(name).endsWith("/") ? "5" : "0");
+    const records = [record("path", name), ...(type === "2" ? [record("linkpath", data)] : [])];
+    return [
+      ...member("x", 0o644, 0, Buffer.concat(records)),
+      ...member(type, mode & 0o7777, modified, Buffer.from(type === "0" ? data : "")),
+    ];
+  });
+  return Buffer.concat([...members, Buffer.alloc(1024)]);
 }
 
 /** An archive that counts the `start` bytes in front of it. */
@@ -491,6 +573,7 @@ export async function madeByOthers() {
     [...files].map(async ([name, file]) => ({
       name,
       bytes: Buffer.from(await file.arrayBuffer()),
+      options: name.includes("-password") ? { password: "password" } : {},
       hasModes: !/^(fflate|jar|minizip|zip\.js)/.test(name),
       usualMode: name === "zip.js.zip" ? 0o644 : 0o666,
       hasDirectory: !/^(fflate|minizip|perl)/.test(name),

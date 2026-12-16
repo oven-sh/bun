@@ -1,9 +1,10 @@
 use bun_sema::bind::ScopeId;
 use bun_sema::util::SharedSort;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 use super::{Capture, CaptureInput, CaptureList, CapturePlan, CapturedBinding};
-use crate::lower::scope::{BindingRef, Initialization, WalkedFunction, WalkedFunctionId};
+use crate::lower::scope::{BindingRef, Initialization, Made, WalkedFunction, WalkedFunctionId};
 
 type OwnedEnvironment = (ScopeId, WalkedFunctionId);
 
@@ -13,9 +14,28 @@ const MOST_CAPTURES_HANDED_OVER_AT_A_CALL: usize = 4;
 struct Needs {
     bindings: SmallVec<[BindingRef; 4]>,
     environments: SmallVec<[OwnedEnvironment; 2]>,
-    is_over_limit: bool,
-    is_settled: bool,
-    scopes_supplied: SmallVec<[OwnedEnvironment; 1]>,
+    standing: Standing,
+}
+
+#[derive(Default, Clone)]
+enum Standing {
+    #[default]
+    WithinLimit,
+    OverLimit,
+    /// Over the limit, and needs nothing but these scopes.
+    Settled {
+        scopes_supplied: SmallVec<[OwnedEnvironment; 1]>,
+    },
+}
+
+impl Standing {
+    fn unsettle_unless_supplied(&mut self, scope: impl FnOnce() -> OwnedEnvironment) {
+        if let Standing::Settled { scopes_supplied } = self
+            && scopes_supplied.binary_search(&scope()).is_err()
+        {
+            *self = Standing::OverLimit;
+        }
+    }
 }
 
 struct ListedBindings<'x> {
@@ -112,7 +132,7 @@ fn find_bindings_read_in_held_scopes(
     let mut sibling_functions = Vec::new();
     let mut copied_beside_scope = Vec::new();
     let lists = input.functions.iter().zip(&plan.captures);
-    for (function, list) in lists.filter(|(function, _)| !function.is_only_called_directly) {
+    for (function, list) in lists.filter(|(function, _)| function.made != Made::Never) {
         let number_of_scopes =
             list.partition_point(|capture| matches!(capture, Capture::Environment(_)));
         let (scopes, values) = list.split_at(number_of_scopes);
@@ -137,7 +157,7 @@ fn find_bindings_read_in_held_scopes(
         }
     }
     if !copied_beside_scope.is_empty() {
-        copied_beside_scope.sort_unstable();
+        copied_beside_scope.sort_numbers();
         copied_beside_scope.dedup();
         let mut copied_alone = Vec::new();
         for list in &plan.captures {
@@ -157,7 +177,7 @@ fn find_bindings_read_in_held_scopes(
         return None;
     }
     sibling_functions.extend_from_slice(&plan.fields);
-    sibling_functions.sort_unstable();
+    sibling_functions.sort_numbers();
     sibling_functions.dedup();
     Some(sibling_functions)
 }
@@ -184,7 +204,7 @@ fn plan_captures(problem: &CaptureProblem<'_>, fields_of_scopes: &[BindingRef]) 
     while let Some(function) = queue.pop() {
         is_queued[function.index()] = false;
         let own_needs = &mut needs[function.index()];
-        if own_needs.is_settled {
+        if matches!(own_needs.standing, Standing::Settled { .. }) {
             continue;
         }
         if own_needs.bindings.is_empty()
@@ -198,18 +218,19 @@ fn plan_captures(problem: &CaptureProblem<'_>, fields_of_scopes: &[BindingRef]) 
             true => input.max_captures.min(MOST_CAPTURES_HANDED_OVER_AT_A_CALL),
             false => input.max_captures,
         };
-        if !own_needs.is_over_limit && derived.len() > limit {
-            own_needs.is_over_limit = true;
+        if matches!(own_needs.standing, Standing::WithinLimit) && derived.len() > limit {
+            own_needs.standing = Standing::OverLimit;
             derived = list_captures(problem, function, own_needs, fields_of_scopes);
         }
         let supplied = collect_supplied_captures(listed, own_needs, &derived);
-        if own_needs.is_over_limit {
+        if matches!(own_needs.standing, Standing::OverLimit) {
             debug_assert!(
                 supplied.values.is_empty(),
                 "over the limit everything is supplied as a scope"
             );
-            own_needs.scopes_supplied = SmallVec::from_slice(&supplied.environments);
-            own_needs.is_settled = true;
+            own_needs.standing = Standing::Settled {
+                scopes_supplied: SmallVec::from_slice(&supplied.environments),
+            };
         }
         captures[function.index()] = derived;
         for &supplier in suppliers[function.index()].iter() {
@@ -229,7 +250,7 @@ fn plan_captures(problem: &CaptureProblem<'_>, fields_of_scopes: &[BindingRef]) 
             }
         }
     }
-    fields.sort_unstable();
+    fields.sort_numbers();
     fields.dedup();
     CapturePlan { captures, fields }
 }
@@ -253,7 +274,7 @@ pub(in crate::lower) fn is_initialized_before(
         below_owner = creator;
     }
     let started = &functions[below_owner.index()];
-    if started.is_made_late && started.creator == Some(binding.owner) {
+    if started.made.is_late() && started.creator == Some(binding.owner) {
         return initialization.precedes_hoisted_functions
             || started.created_at > initialization.time;
     }
@@ -321,7 +342,7 @@ fn list_captures(
     let mut copied: SmallVec<[(BindingRef, ScopeId); 4]> = SmallVec::new();
     for &binding in needs.bindings.iter() {
         let captured = listed.find(binding);
-        let is_copied = !needs.is_over_limit
+        let is_copied = matches!(needs.standing, Standing::WithinLimit)
             && captured.is_immutable
             && is_initialized_before(input.functions, captured, function, u32::MAX);
         match is_copied {
@@ -329,7 +350,7 @@ fn list_captures(
             false => captures.push(Capture::Environment(captured.scope)),
         }
     }
-    let is_made_as_closure = !input.functions[function.index()].is_only_called_directly;
+    let is_made_as_closure = input.functions[function.index()].made != Made::Never;
     let number_of_scopes = captures.len();
     for &(binding, scope) in copied.iter() {
         let is_read_in_scope = is_made_as_closure
@@ -388,16 +409,13 @@ fn add_supplier_needs(
     for &(binding, owner) in supplied.values.iter() {
         if owner != supplier && insert_sorted(&mut needs.bindings, binding) {
             has_grown = true;
-            if needs.is_settled {
-                let scope = (listed.find(binding).scope, owner);
-                needs.is_settled = needs.scopes_supplied.binary_search(&scope).is_ok();
-            }
+            (needs.standing).unsettle_unless_supplied(|| (listed.find(binding).scope, owner));
         }
     }
     for &scope in supplied.environments.iter() {
         if scope.1 != supplier && insert_sorted(&mut needs.environments, scope) {
             has_grown = true;
-            needs.is_settled &= needs.scopes_supplied.binary_search(&scope).is_ok();
+            needs.standing.unsettle_unless_supplied(|| scope);
         }
     }
     has_grown

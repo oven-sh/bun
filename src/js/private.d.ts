@@ -25,27 +25,6 @@ declare module "bun" {
         foundRows?: boolean;
         transform?: any;
       };
-
-    /**
-     * Represents the result of the `parseOptions()` function in the sqlite path
-     */
-    type DefinedSQLiteOptions = Define<Bun.SQL.SQLiteOptions> & {
-      filename: string;
-      transform?: import("internal/sql/shared").Transform;
-    };
-
-    /**
-     * Represents the result of the `parseOptions()` function in the postgres, mysql or mariadb path
-     */
-    type DefinedPostgresOrMySQLOptions = Define<Bun.SQL.PostgresOrMySQLOptions, "max" | "prepare"> & {
-      sslMode: import("internal/sql/options").SSLMode;
-      channelBinding: ChannelBinding;
-      foundRows: boolean;
-      query: string;
-      transform?: import("internal/sql/shared").Transform;
-    };
-
-    type DefinedOptions = DefinedSQLiteOptions | DefinedPostgresOrMySQLOptions;
   }
 }
 
@@ -425,7 +404,7 @@ interface TextDecoder {
   decode(input?: ArrayBufferView | ArrayBuffer | SharedArrayBuffer, options?: { stream?: boolean }): string;
 }
 
-// src/jsc/bindings/webcore/JSTextEncoder.cpp
+// src/runtime/webcore/TextEncoder.bind.ts
 interface TextEncoder {
   readonly encoding: "utf-8";
   encode(input?: string): Uint8Array<ArrayBuffer>;
@@ -438,7 +417,7 @@ declare var TextEncoder: {
 
 // Host classes under their public names: the built-ins table binds a native class to the path of its type.
 
-// src/jsc/bindings/webcore/JSEventTarget.cpp
+// src/jsc/webcore/EventTarget.rs
 interface EventTarget {
   addEventListener<E>(
     type: string,
@@ -457,7 +436,7 @@ declare var EventTarget: {
   prototype: EventTarget;
 };
 
-// src/jsc/bindings/webcore/JSAbortSignal.cpp
+// src/jsc/webcore/AbortSignal.rs
 interface AbortSignal extends EventTarget {
   readonly aborted: boolean;
   readonly reason: unknown;
@@ -473,7 +452,7 @@ declare var AbortSignal: {
   any(signals: Iterable<AbortSignal>): AbortSignal;
 };
 
-// src/jsc/bindings/webcore/JSAbortController.cpp
+// src/jsc/webcore/AbortController.rs
 interface AbortController {
   readonly signal: AbortSignal;
   abort(reason?: unknown): void;
@@ -612,7 +591,7 @@ declare var ReadableStreamDefaultReader: {
   new <R = any>(stream: ReadableStream<R>): ReadableStreamDefaultReader<R>;
 };
 
-// src/jsc/bindings/webcore/JSMessagePort.cpp
+// src/jsc/webcore/MessagePort.rs
 interface MessagePort extends EventTarget {
   postMessage(message: unknown, transfer?: Iterable<object> | { transfer?: Iterable<object> }): void;
   start(): void;
@@ -632,7 +611,7 @@ declare var MessagePort: {
   new (): MessagePort;
 };
 
-// src/jsc/bindings/webcore/JSMessageChannel.cpp
+// src/jsc/webcore/MessageChannel.rs
 interface MessageChannel {
   readonly port1: MessagePort;
   readonly port2: MessagePort;
@@ -642,7 +621,7 @@ declare var MessageChannel: {
   new (): MessageChannel;
 };
 
-// src/jsc/bindings/webcore/JSWebSocket.cpp
+// src/runtime/webcore/WebSocket.rs
 interface WebSocket extends EventTarget {
   readonly url: string;
   readonly readyState: number;
@@ -668,7 +647,7 @@ declare var WebSocket: {
   readonly CLOSED: 3;
 };
 
-// src/jsc/bindings/webcore/JSFetchHeaders.cpp
+// src/jsc/webcore/FetchHeaders.bind.ts
 interface Headers {
   readonly count: number;
   append(name: string, value: string): void;
@@ -787,9 +766,32 @@ declare namespace $Node {
   // src/jsc/bindings/JSBundlerPlugin.cpp. The functions of src/js/builtins/BundlerPlugin.ts run with it as `this`.
   interface BundlerPlugin {
     onLoad: Map<string, [RegExp, BundlerPlugin.OnLoadCallback][]> | undefined;
-    onResolve: Map<string, [RegExp, BundlerPlugin.OnResolveCallback][]> | undefined;
+    onResolve: Map<string, [RegExp, BundlerPlugin.OnResolveCallback, hasNamespace: boolean][]> | undefined;
     promises: Promise<unknown>[] | undefined;
     $onEndCallbacks: BundlerPlugin.OnEndCallback[] | undefined;
+    /** Runs the `onDispose` callbacks once `running` have settled: by default, the `onStart` callbacks. */
+    dispose: ((running?: PromiseLike<unknown>[]) => void) | undefined;
+    /** By module. The dev server loads a changed file again without an import. */
+    lastAttributes: Map<string, Record<string, string>> | undefined;
+    importAttributes: $Bindgen.Exports["bundler_plugin.bind.ts"]["importAttributes"];
+    suffix: $Bindgen.Exports["bundler_plugin.bind.ts"]["suffix"];
+    /** The importer or the loaded file of each request without an answer. */
+    pendingRequests: Map<number, string>;
+    /** The request that a callback runs for. The server and the browser can both have one for the same file. */
+    currentRequest: {
+      getStore(): number | undefined;
+      run<Args extends unknown[], R>(id: number, callback: (...args: Args) => R, ...args: Args): R;
+    };
+    /** `pluginData`, by module. */
+    dataForOnLoad: Map<string, unknown> | undefined;
+    dataForOnResolve: Map<string, unknown> | undefined;
+    /** Stops at the first callback that resolves the path or adds an error to `messages`. */
+    runOnResolveCallbacks(
+      args: BundlerPlugin.OnResolveArgs,
+      messages: Required<BundlerPlugin.Messages>,
+    ): Promise<BundlerPlugin.Resolved | undefined>;
+    /** What the `onStart` callbacks returned. The build starts with them in its log. */
+    startMessages: Required<BundlerPlugin.Messages> | undefined;
     /** `internalID`: the request's `BundlerPlugin::RequestID`. */
     onLoadAsync(
       internalID: number,
@@ -801,6 +803,8 @@ declare namespace $Node {
       path: string | null,
       namespace: string | null,
       external: boolean | null | undefined,
+      isSideEffectFree?: boolean,
+      suffix?: string,
     ): void;
     addError(internalID: number, error: unknown): void;
     /** `kind`: 0 for onResolve, 1 for onLoad. */
@@ -809,18 +813,27 @@ declare namespace $Node {
     generateDeferPromise(internalID: number): Promise<void>;
   }
   namespace BundlerPlugin {
+    /** `PluginMessages` in bundler_plugin.bind.ts */
+    interface Messages {
+      errors?: any[];
+      warnings?: any[];
+    }
     interface OnLoadArgs {
       path: string;
       namespace: string;
       loader: string;
       defer: () => Promise<void>;
       side: "server" | "client";
+      suffix: string;
+      with: Record<string, string>;
+      pluginData: unknown;
     }
-    interface OnLoadResult {
+    interface OnLoadResult extends Messages {
       contents?: string | ArrayBufferView | ArrayBuffer | SharedArrayBuffer;
       loader?: string;
       /** With `loader: "object"`. */
       exports?: Record<string, unknown>;
+      pluginData?: unknown;
     }
     type OnLoadCallback = (
       args: OnLoadArgs,
@@ -831,17 +844,31 @@ declare namespace $Node {
       namespace: string;
       resolveDir: string | undefined;
       kind: string;
+      with: Record<string, string>;
+      pluginData: unknown;
     }
-    interface OnResolveResult {
+    interface OnResolveResult extends Messages {
       path?: string;
       namespace?: string;
       external?: boolean | null;
+      sideEffects?: boolean;
+      suffix?: string;
+      pluginData?: unknown;
+    }
+    interface Resolved {
+      path: string;
+      namespace: string;
+      external: boolean;
+      suffix: string;
+      sideEffects: boolean;
+      pluginData?: unknown;
     }
     type OnResolveCallback = (
       args: OnResolveArgs,
     ) => OnResolveResult | undefined | null | void | Promise<OnResolveResult | undefined | null | void>;
     /** `build`: the `Bun.BuildOutput` that native code made. */
-    type OnEndCallback = (build: object) => void | Promise<void>;
+    type OnEndCallback = (build: object) => Messages | undefined | Promise<Messages | undefined>;
+    type OnStartCallback = () => Messages | undefined | Promise<Messages | undefined>;
 
     // What native code hands on from the caller of `Bun.build` and `Bun.serve`, as it got it.
 
@@ -2280,7 +2307,7 @@ declare var Blob: {
   prototype: Blob;
 };
 
-// src/jsc/bindings/webcore/JSDOMURL.cpp
+// src/jsc/webcore/DOMURL.bind.ts
 interface URL {
   href: string;
   readonly origin: string;
@@ -2307,7 +2334,7 @@ declare var URL: {
   revokeObjectURL(url: string): void;
 };
 
-// src/jsc/bindings/webcore/JSURLSearchParams.cpp
+// src/jsc/webcore/DOMURL.bind.ts
 interface URLSearchParams {
   append(name: string, value: string): void;
   delete(name: string, value?: string): void;
@@ -2413,6 +2440,19 @@ declare namespace $Node {
       autoHeaderBits: number,
       keepAliveTimeoutSecs: number,
     ): number | undefined;
+    /** `writeHeadAndWrite` where the arguments are the usual ones. `undefined`: nothing was written. */
+    writeFirstChunk(
+      statusCode: number,
+      statusMessage: string | undefined,
+      headers: string[],
+      chunk: HttpChunk | null | undefined,
+      encoding: string | null | undefined,
+      strictContentLength: number | undefined,
+      autoHeaderBits: number,
+      keepAliveTimeoutSecs: number,
+    ): number | undefined;
+    /** `end()` behind a body that has been written whole. `undefined`: nothing was done. */
+    endWrittenBody(strictContentLength: number | undefined): number | undefined;
     /** `NodeHTTPBodyReadState` */
     readonly hasBody: number;
     /** `event` is a `NodeHTTPResponseAbortEvent`. */
@@ -2434,7 +2474,7 @@ declare namespace $Node {
   /** The native class `NodeHTTPServerSocket` (src/jsc/bindings/node/JSNodeHTTPServerSocket.cpp): one connection. */
   interface NodeHTTPServerSocket {
     /** With the socket: the connection is open, and it's the socket's from here on. */
-    onclose: ((left?: HttpServerSocket) => void) | undefined;
+    onclose: ((left?: HttpServerSocket, head?: Buffer) => void) | undefined;
     duplex: HttpServerSocket | null;
     readonly closed: boolean;
     readonly response: NodeHTTPResponse | null;
@@ -2463,7 +2503,7 @@ declare namespace $Node {
     _idleTimeout: number;
   }
 
-  /** What `Bun.serve()` returns: the native classes `HTTPServer`, `HTTPSServer`, `DebugHTTPServer`, `DebugHTTPSServer`. */
+  /** What `Bun.serve()` returns: the native classes `HTTPServer` and `HTTPSServer`. */
   interface NativeHTTPServer {
     readonly address: SocketAddressInfo | string | null;
     readonly hostname: string | undefined;
@@ -2589,7 +2629,7 @@ declare module "node:string_decoder" {
 }
 // #endregion node:http
 
-// src/jsc/bindings/webcore/JSPerformance*.cpp.
+// src/jsc/webcore/Performance*.rs
 interface PerformanceEntry {
   readonly name: string;
   readonly entryType: string;
@@ -2693,7 +2733,7 @@ declare namespace $Bindgen {
   }
 }
 
-// src/jsc/bindings/webcore/JSWorker.cpp
+// src/jsc/webcore/Worker.rs
 interface Worker extends EventTarget {
   readonly threadId: number;
   postMessage(message: unknown, transfer?: Iterable<object> | { transfer?: Iterable<object> }): void;
@@ -2753,6 +2793,7 @@ declare namespace $Bindgen {
   interface QuicEndpoint {
     /** With `state`: memory that the native side writes. */
     readonly stats: ArrayBuffer;
+    readonly statsByteOffset: number;
     readonly state: ArrayBuffer;
     listen(options: object): void;
     /** `undefined`: the endpoint is closed. */

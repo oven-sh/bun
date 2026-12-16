@@ -13,7 +13,7 @@ use super::flow::{self, FunctionType};
 use super::surrounding_nodes::{
     AttachContext, SurroundingNodes, function_of, has_parameters, union_members,
 };
-use super::{Attachment, CommentContext, Marker, Owner};
+use super::{Attachment, CommentContext, IgnoreEffect, Marker, Owner};
 use crate::js::ast_nodes::{AsAstNodes, AstNodes as N, ExpressionStatement};
 use crate::js::comments::CommentExt;
 use crate::js::print::flow::{
@@ -484,7 +484,7 @@ impl<'a> Rules<'_, 'a, '_> {
                     false => Marker::None,
                 };
                 Some(Attachment {
-                    is_unignored: true,
+                    ignore: IgnoreEffect::Unignored,
                     ..Attachment::dangling_with_marker(enclosing_node, marker)
                 })
             }
@@ -689,13 +689,13 @@ impl<'a> Rules<'_, 'a, '_> {
             N::TSPropertySignature(_) => self.handle_property_signature_comments(),
             // `- /* prettier-ignore */ 1`. The `1` is a node in ESTree, and the comment ignores only that.
             N::TSLiteralType(_) => Some(Attachment {
-                is_unignored: true,
+                ignore: IgnoreEffect::Unignored,
                 ..Attachment::dangling(enclosing_node)
             }),
             // `unique /* prettier-ignore */ symbol`, likewise.
             N::TSTypeOperator(ty) if matches!(ty.kind(), TypeKind::UniqueSymbol) => {
                 Some(Attachment {
-                    is_unignored: true,
+                    ignore: IgnoreEffect::Unignored,
                     ..Attachment::dangling(enclosing_node)
                 })
             }
@@ -979,7 +979,7 @@ impl<'a> Rules<'_, 'a, '_> {
         }
         match node {
             N::Function(_) | N::TSCallSignatureDeclaration(_) => Some(Attachment {
-                is_unignored: true,
+                ignore: IgnoreEffect::Unignored,
                 ..Attachment::leading(Owner::Node(N::FormalParameters(func)))
             }),
             N::TSMethodSignature(member)
@@ -1011,7 +1011,7 @@ impl<'a> Rules<'_, 'a, '_> {
             && self.preceding_node == Some(self.cx.owner_of_type(return_type))
             && self.following_node.is_none())
         .then(|| Attachment {
-            is_unignored: true,
+            ignore: IgnoreEffect::Unignored,
             ..Attachment::dangling(Owner::Node(node))
         })
     }

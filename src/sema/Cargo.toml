@@ -13,7 +13,7 @@ baselines = []
 test_support = []
 
 [dependencies]
-bun_sort_by_number.workspace = true
+bun_sort.workspace = true
 bun_alloc.workspace = true
 bun_collections.workspace = true
 bun_core.workspace = true
@@ -23,7 +23,7 @@ bun_wyhash.workspace = true
 bun_zstd.workspace = true
 bstr.workspace = true
 hashbrown.workspace = true
-rustc-hash = "2"
+rustc-hash.workspace = true
 smallvec.workspace = true
 bitflags.workspace = true
 

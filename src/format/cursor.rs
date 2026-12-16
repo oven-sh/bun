@@ -138,10 +138,16 @@ const fn unmarked_leaf<'a>(span: Span) -> Item<'a> {
     }
 }
 
+/// Whose tree Prettier would walk.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ast {
+    TypeScriptEstree,
+    Babel,
+}
+
 struct Walk<'a> {
     file: &'a File<'a>,
-    /// True for Babel's tree, false for typescript-estree's.
-    is_babel: bool,
+    ast: Ast,
 }
 
 impl<'a> Walk<'a> {
@@ -230,7 +236,7 @@ impl<'a> Walk<'a> {
     /// are the ones in Babel's tree that follow a type cast comment.
     fn kept_parentheses(&self, e: Expr<'a>) -> SmallVec<[Span; 2]> {
         let mut kept = SmallVec::new();
-        if !self.is_babel || !e.is_parenthesized() {
+        if self.ast == Ast::TypeScriptEstree || !e.is_parenthesized() {
             return kept;
         }
         let (text, outer, mut inner) = (self.text(), e.outer_span(), e.span());
@@ -419,12 +425,12 @@ impl<'a> Walk<'a> {
 
     /// Babel has an `Identifier` in a `PrivateName`.
     fn private_name(&self, span: Span) -> Item<'a> {
-        match self.is_babel {
-            true => Item {
+        match self.ast {
+            Ast::Babel => Item {
                 span,
                 kind: Kind::LeafIn(Span::new(span.start + 1, span.end)),
             },
-            false => leaf(span),
+            Ast::TypeScriptEstree => leaf(span),
         }
     }
 
@@ -519,9 +525,9 @@ impl<'a> Walk<'a> {
 
     /// A method's function. In Babel's tree its parts are children of the method itself.
     fn method_value(&self, func: Func<'a>, out: &mut Vec<Item<'a>>) {
-        match self.is_babel {
-            true => self.function_parts(func, false, out),
-            false => out.push(Item {
+        match self.ast {
+            Ast::Babel => self.function_parts(func, false, out),
+            Ast::TypeScriptEstree => out.push(Item {
                 span: func.span_from_params(),
                 kind: Kind::Func(func, false),
             }),
@@ -946,7 +952,7 @@ impl<'a> Walk<'a> {
             // In Babel's tree, `* as a` is an `ExportNamespaceSpecifier`.
             StmtKind::ExportStar {
                 alias: Some(alias), ..
-            } if self.is_babel => {
+            } if self.ast == Ast::Babel => {
                 let star = skip_trivia(self.text(), statement.span().start + "export".len() as u32);
                 out.push(Item {
                     span: Span::new(star, alias.span().end),
@@ -1105,10 +1111,12 @@ impl<'a> Walk<'a> {
             }
             Kind::Leaves(first, second) => out.extend([leaf(first), leaf(second)]),
             Kind::Program => out.extend(self.file.body().iter().map(|it| self.statement(it))),
-            Kind::Expr(e) if !self.is_babel && e.is_chain_root() => out.push(Item {
-                span: item.span,
-                kind: Kind::ChainElement(e),
-            }),
+            Kind::Expr(e) if self.ast == Ast::TypeScriptEstree && e.is_chain_root() => {
+                out.push(Item {
+                    span: item.span,
+                    kind: Kind::ChainElement(e),
+                })
+            }
             Kind::Expr(e) | Kind::ChainElement(e) | Kind::FlattenedOperand(e) => {
                 self.expression_parts(e, out)
             }
@@ -1249,12 +1257,12 @@ impl<'a> Walk<'a> {
             }
             Kind::ImportType(ty) => self.import_type_parts(ty, out),
             // `...a: T` is a `TSNamedTupleMember` in a `TSRestType`.
-            Kind::TupleElem(element) if element.is_rest() && element.name().is_some() => {
+            Kind::TupleElem(element)
+                if element.is_rest()
+                    && let Some(name) = element.name() =>
+            {
                 out.push(Item {
-                    span: Span::new(
-                        element.name().map_or(item.span.start, |it| it.span().start),
-                        item.span.end,
-                    ),
+                    span: Span::new(name.span().start, item.span.end),
                     kind: Kind::NamedTupleMember(element),
                 })
             }
@@ -1317,20 +1325,32 @@ impl<'a> Walk<'a> {
 /// Prettier's `getCursorLocation`. `offset` is the cursor's offset in `file`'s text.
 pub fn locate<'a>(file: &'a File<'a>, offset: u32) -> Region {
     match locate_items(file, offset) {
-        (Some(node), None, true) => Region::Node(node.span),
-        (before, after, _) => Region::Between {
+        Location::Node(node) => Region::Node(node.span),
+        Location::Between { before, after } => Region::Between {
             before: before.map(|it| it.span),
             after: after.map(|it| it.span),
         },
     }
 }
 
-/// Returns `(node, None, true)` if the cursor is in a node without children. Otherwise returns the nodes before and
-/// after the cursor, and `false`.
-fn locate_items<'a>(file: &'a File<'a>, offset: u32) -> (Option<Item<'a>>, Option<Item<'a>>, bool) {
+#[derive(Copy, Clone)]
+enum Location<'a> {
+    /// The cursor is in a node without children.
+    Node(Item<'a>),
+    Between {
+        before: Option<Item<'a>>,
+        after: Option<Item<'a>>,
+    },
+}
+
+fn locate_items<'a>(file: &'a File<'a>, offset: u32) -> Location<'a> {
     let walk = Walk {
         file,
-        is_babel: file.is_javascript(),
+        ast: if file.is_javascript() {
+            Ast::Babel
+        } else {
+            Ast::TypeScriptEstree
+        },
     };
     let contains = |item: &Item<'a>| item.span.start <= offset && offset <= item.span.end;
 
@@ -1352,7 +1372,7 @@ fn locate_items<'a>(file: &'a File<'a>, offset: u32) -> (Option<Item<'a>>, Optio
         children.clear();
         walk.children(last, &mut children);
         if children.is_empty() {
-            return (Some(last), None, true);
+            return Location::Node(last);
         }
     }
 
@@ -1377,7 +1397,7 @@ fn locate_items<'a>(file: &'a File<'a>, offset: u32) -> (Option<Item<'a>>, Optio
             break;
         }
     }
-    (before, after, false)
+    Location::Between { before, after }
 }
 
 // ───────────────────────────── where the region ends up ─────────────────────────────
@@ -1434,10 +1454,7 @@ impl CursorRegion {
         ends_with_children_of: u32::MAX,
     };
 
-    fn new<'a>(
-        offset: u32,
-        (first, second, is_node): (Option<Item<'a>>, Option<Item<'a>>, bool),
-    ) -> CursorRegion {
+    fn new<'a>(offset: u32, location: &Location<'a>) -> CursorRegion {
         let marked = |item: Option<Item<'a>>| match item {
             None
             | Some(Item {
@@ -1464,30 +1481,31 @@ impl CursorRegion {
             }) => element,
             _ => u32::MAX,
         };
-        CursorRegion {
-            extent: Span::new(
-                first.map_or(offset, |it| it.span.start.min(offset)),
-                second
-                    .or(first)
-                    .map_or(offset, |it| it.span.end.max(offset)),
-            ),
-            node: if is_node {
-                marked(first)
-            } else {
-                Extent::NOWHERE
+        match *location {
+            Location::Node(node) => CursorRegion {
+                extent: Span::new(node.span.start.min(offset), node.span.end.max(offset)),
+                node: marked(Some(node)),
+                before: Extent::NOWHERE,
+                after: Extent::NOWHERE,
+                starts_with_children_of: element_of(Some(node)),
+                ends_with_children_of: element_of(Some(node)),
             },
-            before: if is_node {
-                Extent::NOWHERE
-            } else {
-                marked(first)
-            },
-            after: marked(second),
-            starts_with_children_of: element_of(first),
-            // Prettier only looks at the node after the cursor if the node before it isn't text.
-            ends_with_children_of: match (is_node, element_of(first)) {
-                (true, element) => element,
-                (false, u32::MAX) => element_of(second),
-                (false, _) => u32::MAX,
+            Location::Between { before, after } => CursorRegion {
+                extent: Span::new(
+                    before.map_or(offset, |it| it.span.start.min(offset)),
+                    after
+                        .or(before)
+                        .map_or(offset, |it| it.span.end.max(offset)),
+                ),
+                node: Extent::NOWHERE,
+                before: marked(before),
+                after: marked(after),
+                starts_with_children_of: element_of(before),
+                // Prettier only looks at the node after the cursor if the node before it isn't text.
+                ends_with_children_of: match element_of(before) {
+                    u32::MAX => element_of(after),
+                    _ => u32::MAX,
+                },
             },
         }
     }
@@ -1542,12 +1560,25 @@ pub(crate) fn with_node_marks_at<'a>(
     f: &mut Formatter<'a>,
     write: impl FnOnce(&mut Formatter<'a>),
 ) {
-    if !f.context().cursor.is_active() {
-        return write(f);
+    let span = f.context().cursor.is_active().then(span);
+    if let Some(span) = span {
+        enter_node(span, f);
     }
-    let (cursor, span) = (f.context().cursor, span());
-    cursor.enter(span, f);
     write(f);
+    if let Some(span) = span {
+        exit_node(span, f);
+    }
+}
+
+#[cold]
+fn enter_node(span: Span, f: &mut Formatter<'_>) {
+    let cursor = f.context().cursor;
+    cursor.enter(span, f);
+}
+
+#[cold]
+pub(crate) fn exit_node(span: Span, f: &mut Formatter<'_>) {
+    let cursor = f.context().cursor;
     cursor.exit(span, f);
 }
 
@@ -1563,25 +1594,24 @@ pub(crate) fn with_jsx_children_marks<'a>(
     f: &mut Formatter<'a>,
     write: impl FnOnce(&mut Formatter<'a>),
 ) {
-    if !f.context().cursor.is_active() {
-        return write(f);
-    }
-    let cursor = f.context().cursor;
-    let mark = |mark: CursorMark, f: &mut Formatter<'a>| {
-        let mark = crate::prelude::format_with(move |f: &mut Formatter<'a>| {
-            f.write_element(FormatElement::Cursor(mark))
-        });
-        match in_group {
-            true => if_group_breaks(&mark).fmt(f),
-            false => mark.fmt(f),
-        }
-    };
-    if cursor.starts_with_children_of == element {
-        mark(CursorMark::RegionStart, f);
+    let has_cursor = f.context().cursor.is_active();
+    if has_cursor && f.context().cursor.starts_with_children_of == element {
+        write_children_mark(CursorMark::RegionStart, in_group, f);
     }
     write(f);
-    if cursor.ends_with_children_of == element {
-        mark(CursorMark::RegionEnd, f);
+    if has_cursor && f.context().cursor.ends_with_children_of == element {
+        write_children_mark(CursorMark::RegionEnd, in_group, f);
+    }
+}
+
+#[cold]
+fn write_children_mark(mark: CursorMark, in_group: bool, f: &mut Formatter<'_>) {
+    let mark = crate::prelude::format_with(move |f: &mut Formatter<'_>| {
+        f.write_element(FormatElement::Cursor(mark))
+    });
+    match in_group {
+        true => if_group_breaks(&mark).fmt(f),
+        false => mark.fmt(f),
     }
 }
 
@@ -1590,8 +1620,7 @@ pub(crate) fn with_jsx_children_marks<'a>(
 #[inline]
 pub(crate) fn extend_node(span: Span, f: &mut Formatter<'_>) {
     if f.context().cursor.is_active() {
-        let cursor = f.context().cursor;
-        cursor.exit(span, f);
+        exit_node(span, f);
     }
 }
 
@@ -1838,21 +1867,23 @@ pub(crate) fn format_with<'a>(
     let source = file.text();
     let offset =
         offset_in(source, options).filter(|_| !strings::trim_js_whitespace(source).is_empty());
-    let items = offset.map(|offset| locate_items(file, offset.bytes));
+    let location = offset.map(|offset| locate_items(file, offset.bytes));
     let cursor = offset
-        .zip(items)
-        .map_or(CursorRegion::NONE, |(offset, items)| {
-            CursorRegion::new(offset.bytes, items)
+        .zip(location.as_ref())
+        .map_or(CursorRegion::NONE, |(offset, location)| {
+            CursorRegion::new(offset.bytes, location)
         });
 
     let start = out.len();
     let [mut first, mut second] =
         crate::ir::run::format_with_marks(file, options, cursor, scratch, out, write)?;
     // Without a node on one side, the region extends to that end of the document.
-    match items {
-        Some((None, Some(_), _)) => first = Some(0),
-        Some((Some(_), None, false)) => second = Some((out.len() - start) as u32),
-        _ => {}
+    if let Some(Location::Between { before, after }) = location {
+        match (before, after) {
+            (None, Some(_)) => first = Some(0),
+            (Some(_), None) => second = Some((out.len() - start) as u32),
+            (None, None) | (Some(_), Some(_)) => {}
+        }
     }
     if is_aligned {
         let printed = out.get(start..).unwrap_or_default();
@@ -1878,8 +1909,9 @@ pub(crate) fn format_with<'a>(
             })
         )
     };
-    let names = items.map_or((false, false), |(first, second, _)| {
-        (is_name(first), is_name(second))
+    let names = location.map_or((false, false), |location| match location {
+        Location::Node(node) => (is_name(Some(node)), false),
+        Location::Between { before, after } => (is_name(before), is_name(after)),
     });
     Ok(Some(resolve(
         source,

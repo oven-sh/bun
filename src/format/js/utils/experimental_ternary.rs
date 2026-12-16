@@ -98,6 +98,15 @@ pub(crate) fn should_break<'a>(conditional: Expr<'a>, f: &Formatter<'a>) -> bool
         || has_multiline_block_comments(ConditionalLike::ConditionalExpression(conditional), f)
 }
 
+/// Where a conditional is in the conditional around it.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Position {
+    Root,
+    Test,
+    Consequent,
+    Alternate,
+}
+
 pub(crate) fn write_ternary<'a>(conditional: ConditionalLike<'a>, f: &mut Formatter<'a>) {
     // The last operand before the `?`, the one after it, and the one after the `:`.
     let (test, consequent, alternate, parent) = match conditional {
@@ -124,26 +133,30 @@ pub(crate) fn write_ternary<'a>(conditional: ConditionalLike<'a>, f: &mut Format
     };
     let is_ts_conditional = matches!(conditional, ConditionalLike::TSConditionalType(_));
 
-    let (is_parent_ternary, is_in_test, is_in_alternate) = match (conditional, parent) {
+    let position = match (conditional, parent) {
         (ConditionalLike::ConditionalExpression(e), AstNodes::ConditionalExpression(parent)) => {
             match parent.kind() {
-                ExprKind::Cond { test, no, .. } => (true, test == e, no == e),
-                _ => (false, false, false),
+                ExprKind::Cond { test, .. } if test == e => Position::Test,
+                ExprKind::Cond { no, .. } if no == e => Position::Alternate,
+                ExprKind::Cond { .. } => Position::Consequent,
+                _ => Position::Root,
             }
         }
         (ConditionalLike::TSConditionalType(ty), AstNodes::TSConditionalType(parent)) => {
             match parent.kind() {
-                TypeKind::Cond {
-                    check, extends, no, ..
-                } => (true, check == ty || extends == ty, no == ty),
-                _ => (false, false, false),
+                TypeKind::Cond { check, extends, .. } if check == ty || extends == ty => {
+                    Position::Test
+                }
+                TypeKind::Cond { no, .. } if no == ty => Position::Alternate,
+                TypeKind::Cond { .. } => Position::Consequent,
+                _ => Position::Root,
             }
         }
-        _ => (false, false, false),
+        _ => Position::Root,
     };
     let is_consequent_ternary = consequent.is_conditional();
     let is_alternate_ternary = alternate.is_conditional();
-    let is_in_chain = is_alternate_ternary || is_in_alternate;
+    let is_in_chain = is_alternate_ternary || position == Position::Alternate;
     let use_tabs = f.options().indent_style.is_tab();
     let indent_width = f.options().indent_width.value();
     let is_big_tabs = indent_width > 2 || use_tabs;
@@ -192,7 +205,7 @@ pub(crate) fn write_ternary<'a>(conditional: ConditionalLike<'a>, f: &mut Format
     //     some + long + expression
     //   );
     let try_to_parenthesize_alternate = !is_in_chain
-        && !is_parent_ternary
+        && position == Position::Root
         && match (test, consequent) {
             (Operand::Expr(_), Operand::Expr(consequent)) if is_in_jsx => {
                 matches!(consequent.kind(), ExprKind::Null)
@@ -205,8 +218,8 @@ pub(crate) fn write_ternary<'a>(conditional: ConditionalLike<'a>, f: &mut Format
         };
 
     let should_group_test_and_consequent = is_in_chain
-        || (is_ts_conditional && !is_parent_ternary)
-        || (is_parent_ternary
+        || (is_ts_conditional && position == Position::Root)
+        || (position != Position::Root
             && matches!(test, Operand::Expr(test) if is_simple_expression_by_node_count(test, 1, f)))
         || try_to_parenthesize_alternate;
 
@@ -260,7 +273,7 @@ pub(crate) fn write_ternary<'a>(conditional: ConditionalLike<'a>, f: &mut Format
     let format_consequent = format_with(|f| {
         let is_on_its_own_line = is_consequent_ternary
             || (is_in_jsx
-                && (is_parent_ternary
+                && (position != Position::Root
                     || is_in_chain
                     || matches!(consequent, Operand::Expr(consequent) if matches!(consequent.kind(), ExprKind::Jsx(_)))));
         let line = if is_on_its_own_line {
@@ -403,7 +416,7 @@ pub(crate) fn write_ternary<'a>(conditional: ConditionalLike<'a>, f: &mut Format
 
     if is_on_same_line_as_return {
         write!(f, group(&indent(&format_parts)));
-    } else if should_extra_indent || (is_ts_conditional && is_in_test) {
+    } else if should_extra_indent || (is_ts_conditional && position == Position::Test) {
         write!(
             f,
             group(&format_args!(
@@ -411,7 +424,7 @@ pub(crate) fn write_ternary<'a>(conditional: ConditionalLike<'a>, f: &mut Format
                 break_ts_closing_paren.then_some(soft_line_break())
             ))
         );
-    } else if !is_parent_ternary || is_in_test {
+    } else if matches!(position, Position::Root | Position::Test) {
         write!(f, group(&format_parts));
     } else {
         write!(f, format_parts);

@@ -89,6 +89,8 @@ const other = process.platform === "linux" ? "bun-darwin-x64" : "bun-linux-x64";
 const invalidExplain = (value: string) =>
   `Invalid value for --explain: "${value}". Must be one of text, json, guards, guards-json, trim, allocations, forms, statistics`;
 const aotCrossCompile = "--aot can't cross-compile. It only builds for the platform it runs on";
+const needsRuntime = (option: string, noRuntime = "--no-compile-runtime") =>
+  `Cannot use ${option} with ${noRuntime}, which writes no executable`;
 
 const rejected: [string[], string][] = [
   [["build", "--aot"], "--aot requires --compile"],
@@ -96,8 +98,18 @@ const rejected: [string[], string][] = [
   [["build", "--compile", "--explain"], "--explain requires --aot"],
   [["build", "--compile", "--aot-huge-heap"], "--aot-huge-heap requires --aot"],
   [["build", "--compile", "--compile-in-place"], "--compile-in-place requires --aot"],
+  [["build", "--compile", "--no-compile-function-source"], "--no-compile-function-source requires --aot"],
+  [["compile", "--no-aot", "--no-compile-function-source"], "--no-compile-function-source requires --aot"],
+  [["build", "--compile", "--no-compile-runtime"], "--no-compile-runtime requires --aot"],
   [["compile", "--no-aot", "--explain=guards"], "--explain requires --aot"],
+  [["compile", "--no-aot", "--no-compile-runtime"], "--no-compile-runtime requires --aot"],
+  [["compile", "--no-compile-runtime", "--trim"], needsRuntime("--trim")],
+  [["compile", "--no-compile-runtime", "--trim-locales=en"], needsRuntime("--trim-locales")],
+  [["compile", "--no-compile-runtime", "--compile-executable-path=bun"], needsRuntime("--compile-executable-path")],
+  [["compile", "--no-compile-runtime", "--aot-symbols"], needsRuntime("--aot-symbols")],
   [["compile", "--aot", "--no-aot"], "Cannot use both --aot and --no-aot"],
+  [["compile", "--development", "--production"], "--development cannot be used with --production"],
+  [["build", "--development", "--app"], "--development cannot be used with --app"],
   [["build", "--compile", "--aot", `--target=${other}`], aotCrossCompile],
   [
     ["compile", `--target=${other}`],
@@ -105,7 +117,7 @@ const rejected: [string[], string][] = [
   ],
   [
     ["compile", "--aot-type-errors=warn"],
-    "unknown flag --aot-type-errors. The --aot flags for this command are --aot, --aot-allow-code-from-disk, --aot-huge-heap",
+    "unknown flag --aot-type-errors. The --aot flags for this command are --aot, --aot-allow-code-from-disk, --aot-harden, --aot-huge-heap, --aot-order, --aot-record-order",
   ],
   [["compile", "--explain=nonsense"], invalidExplain("nonsense")],
   [["compile", "--explain=json", "--explain=allocation"], invalidExplain("allocation")],
@@ -114,7 +126,7 @@ const rejected: [string[], string][] = [
 ];
 
 const publicFlags: Record<string, string[]> = {
-  "": ["--aot", "--aot-allow-code-from-disk"],
+  "": ["--aot", "--aot-allow-code-from-disk", "--aot-program-file"],
   run: ["--aot", "--aot-allow-code-from-disk"],
   test: ["--aot"],
   build: [
@@ -123,6 +135,7 @@ const publicFlags: Record<string, string[]> = {
     "--aot-harden",
     "--aot-huge-heap",
     "--aot-order",
+    "--aot-program-file",
     "--aot-record-order",
   ],
   compile: [
@@ -132,8 +145,17 @@ const publicFlags: Record<string, string[]> = {
     "--aot-harden",
     "--aot-huge-heap",
     "--aot-order",
+    "--aot-program-file",
     "--aot-record-order",
   ],
+};
+
+const experimentalFlags: Record<string, string[]> = {
+  "": ["--aot-program-file", "--aot"],
+  run: ["--aot"],
+  test: [],
+  build: ["--aot", "--trim", "--app"],
+  compile: ["--aot", "--trim", "--app"],
 };
 
 describe.concurrent("bun compile", () => {
@@ -399,7 +421,16 @@ describe.concurrent("bun compile", () => {
     using dir = tempDir("compile-rejected-api", {
       ...unbuildable,
       "reject.ts": `const requests = [
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", explain: "guards" } },
   { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aotExplain: "guards" } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aot: true, explain: "new", aotExplain: "earlier" } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aotAllowCodeFromDisk: true } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", allowCodeFromDisk: true } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", functionSource: false } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", runtime: false } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aot: true, runtime: false, trim: true } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aot: true, runtime: false, executablePath: process.execPath } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aot: true, runtime: false, windows: { title: "x" } } },
   { entrypoints: ["./wrong.ts"], compile: { aot: true, target: ${JSON.stringify(other)}, outfile: "./out" } },
 ];
 for (const request of requests) {
@@ -416,7 +447,17 @@ for (const request of requests) {
     const ran = await bun(folder, "reject.ts");
     expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({
       stdout:
-        "compile.aotExplain requires compile.aot: true\n" +
+        "compile.explain requires compile.aot: true\n" +
+        "compile.explain requires compile.aot: true\n" +
+        invalidExplain("new").replace("--explain", "compile.explain") +
+        "\n" +
+        "compile.aotAllowCodeFromDisk requires compile.aot: true\n" +
+        "compile.aotAllowCodeFromDisk requires compile.aot: true\n" +
+        "compile.functionSource: false requires compile.aot: true\n" +
+        "compile.runtime: false requires compile.aot: true\n" +
+        ["compile.trim", "compile.executablePath", "compile.windows"]
+          .map(option => needsRuntime(option, "compile.runtime: false") + "\n")
+          .join("") +
         "compile.aot can't cross-compile. It only builds for the platform it runs on\n",
       exitCode: 0,
     });
@@ -491,7 +532,13 @@ if (process.argv[2] === "first") {
     expect(help).not.toContain("--trim-without");
 
     if (command === "build" || command === "compile") {
-      for (const flag of ["--trim", "--explain", "--compile-in-place", "--no-compile-function-source"]) {
+      for (const flag of [
+        "--trim",
+        "--explain",
+        "--compile-in-place",
+        "--no-compile-function-source",
+        "--no-compile-runtime",
+      ]) {
         expect(help).toContain(flag);
       }
       // An eval() that the build didn't find throws with and without this flag.
@@ -502,6 +549,8 @@ if (process.argv[2] === "first") {
     if (command === "build") {
       expect(help).not.toContain("--no-script");
     }
+    const experimental = [...help.matchAll(/^ +(--[a-z-]+)\S* +\(EXPERIMENTAL\) /gm)].map(match => match[1]);
+    expect(experimental).toEqual(experimentalFlags[command]);
   });
 
   test.each([

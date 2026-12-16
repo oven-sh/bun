@@ -19,6 +19,7 @@ use crate::rule::{Meta, Plugin, When};
 use crate::span::Span;
 use crate::utils::sort;
 use bun_core::strings;
+use bun_sort::SortByNumber;
 use bun_wyhash::hash_const;
 use rustc_hash::FxHashMap;
 use std::sync::LazyLock;
@@ -320,7 +321,7 @@ fn sort_preorder<'a>(
         let level = |it: &CalledNode| it.node.map_or(DEEPEST, |it| it.1.into());
         same_start_keys.clear();
         same_start_keys.extend(same_start.iter().filter_map(|it| key(*it as u32, &level)));
-        same_start_keys.sort_unstable();
+        same_start_keys.sort_numbers();
         // Nested nodes with identical spans.
         let is_other_node = |pair: &[u128]| match pair {
             [a, b] => {
@@ -338,7 +339,7 @@ fn sort_preorder<'a>(
             };
             same_start_keys.clear();
             same_start_keys.extend(same_start.iter().filter_map(|it| key(*it as u32, &depth)));
-            same_start_keys.sort_unstable();
+            same_start_keys.sort_numbers();
         }
         for (entry, sorted) in same_start.iter_mut().zip(&same_start_keys) {
             *entry = u64::from(*sorted as u32);
@@ -433,9 +434,9 @@ pub(crate) fn in_run_order<'a, 'r>(
             }
         }
     }
-    nodes.sort_unstable();
+    nodes.sort_numbers();
     if !searched.is_empty() {
-        searched.sort_unstable();
+        searched.sort_numbers();
         let mut searched_nodes: Vec<u64> = Vec::with_capacity(searched.len());
         // How many of `nodes` start at or before the span being searched for.
         let mut before = 0;
@@ -458,14 +459,14 @@ pub(crate) fn in_run_order<'a, 'r>(
             slot.0 = finder.search(it.rule, &kinds, label, near);
             searched_nodes.push((u64::from(slot.0.span.start) << 32) | u64::from(at));
         }
-        searched_nodes.sort_unstable();
+        searched_nodes.sort_numbers();
         nodes = merged(&nodes, &searched_nodes);
     }
     sort_preorder(file, diagnostics, &found, &mut nodes);
-    once.sort_unstable();
-    last.sort_unstable();
+    once.sort_numbers();
+    last.sort_numbers();
     // oxlint visits each Jest call with the rules in rule-number order.
-    calls.sort_unstable();
+    calls.sort_numbers();
     let mut turn_of: Vec<u32> = Vec::new();
     if let Some(in_turns) = file.sink.jest_calls_in_oxlint_order.get() {
         let mut turns = Turns {
@@ -483,7 +484,7 @@ pub(crate) fn in_run_order<'a, 'r>(
                 | (u128::from(span.start) << 32)
                 | u128::from(at);
         }
-        calls.sort_unstable();
+        calls.sort_numbers();
         turn_of.extend(calls.iter().map(|it| (it >> 80) as u32));
         for call in &mut calls {
             *call &= (1 << 64) - 1;

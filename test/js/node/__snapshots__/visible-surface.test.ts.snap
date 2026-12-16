@@ -2007,7 +2007,7 @@ net[Server][prototype][getsockname]: function function name="getsockname" length
 net[Server][prototype][getsockname][length] c-- number
 net[Server][prototype][getsockname][name] c-- string
 net[Server][prototype][Symbol(kForeignListener)] cew function
-net[Server][prototype][Symbol(kForeignListener)]: function function name="" length=3 above=Function extensible=true
+net[Server][prototype][Symbol(kForeignListener)]: function function name="" length=4 above=Function extensible=true
 net[Server][prototype][Symbol(kForeignListener)][length] c-- number
 net[Server][prototype][Symbol(kForeignListener)][name] c-- string
 net[Server][prototype][Symbol(Symbol.asyncDispose)] cew function
@@ -3630,11 +3630,11 @@ worker_threads[BroadcastChannel][prototype][unref] cew function
 worker_threads[BroadcastChannel][prototype][unref]: function native name="unref" length=0 above=Function extensible=true
 worker_threads[BroadcastChannel][prototype][unref][length] c-- number
 worker_threads[BroadcastChannel][prototype][unref][name] c-- string
-worker_threads[BroadcastChannel][prototype][Symbol(Symbol.toStringTag)] c-- string
 worker_threads[BroadcastChannel][prototype][Symbol(nodejs.util.inspect.custom)] c-w function
 worker_threads[BroadcastChannel][prototype][Symbol(nodejs.util.inspect.custom)]: function native name="anonymous" length=2 above=Function extensible=true
 worker_threads[BroadcastChannel][prototype][Symbol(nodejs.util.inspect.custom)][length] c-- number
 worker_threads[BroadcastChannel][prototype][Symbol(nodejs.util.inspect.custom)][name] c-- string
+worker_threads[BroadcastChannel][prototype][Symbol(Symbol.toStringTag)] c-- string
 worker_threads[MessagePort] cew function
 worker_threads[MessagePort]: function native name="MessagePort" length=0 above=Function extensible=true
 worker_threads[MessagePort][length] c-- number

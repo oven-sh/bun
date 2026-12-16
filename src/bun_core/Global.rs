@@ -173,13 +173,21 @@ pub fn dump_stack_trace(trace: &[usize], limits: DumpStackTraceOptions) {
         }
         // Direct fd write: this can run on threads (or pre-init contexts)
         // where the thread-local Output Source was never initialized.
-        let _ = crate::output::File::stderr().write_fmt(format_args!("    at 0x{addr:x}\n"));
+        crate::output::File::stderr().write_fmt(format_args!("    at 0x{addr:x}\n"));
     }
+}
+
+#[cfg(not(test))]
+bun_dispatch::declare_linked! {
+    fn __bun_crash_handler_dump_stack_trace(
+        first_address: Option<usize>,
+        limits: DumpStackTraceOptions,
+    );
 }
 
 /// Capture and dump the current call stack. Dispatches to
 /// `bun_crash_handler::dump_current_stack_trace`.
-/// The upward call is routed through a link-time `extern "Rust"`
+/// The upward call is routed through a `declare_linked!`
 /// symbol defined by `bun_crash_handler` so the function pointer lives in
 /// read-only `.text` instead of a writable `AtomicPtr` slot — memory corruption
 /// cannot redirect it. Under `cfg(test)` (this crate's standalone test binary
@@ -187,15 +195,6 @@ pub fn dump_stack_trace(trace: &[usize], limits: DumpStackTraceOptions) {
 pub fn dump_current_stack_trace(first_address: Option<usize>, limits: DumpStackTraceOptions) {
     #[cfg(not(test))]
     {
-        unsafe extern "Rust" {
-            // Defined `#[no_mangle] extern "Rust"` in `bun_crash_handler` and
-            // linked into every binary that depends on this crate; all args
-            // by-value, no unsafe preconditions.
-            safe fn __bun_crash_handler_dump_stack_trace(
-                first_address: Option<usize>,
-                limits: DumpStackTraceOptions,
-            );
-        }
         __bun_crash_handler_dump_stack_trace(first_address, limits)
     }
     #[cfg(test)]
@@ -762,6 +761,8 @@ pub fn raise_ignoring_panic_handler_raw(sig: c_int) -> ! {
 /// the signal (PID 1 in a pid namespace). Async-signal-safe.
 #[cfg(not(windows))]
 pub fn raise_default_action(sig: c_int) -> ! {
+    crate::unfinished_file::remove_unfinished_files();
+
     let _ = sigaction(sig, Some(&DefaultAction::default()), None);
 
     // raise() only makes a blocked signal pending, and `sig` is blocked inside its own handler.
@@ -771,10 +772,10 @@ pub fn raise_default_action(sig: c_int) -> ! {
     _exit(128 + sig)
 }
 
-/// Exposes `raise_default_action` to C++ (`onExitSignal` in c-bindings.cpp).
+/// `raise_default_action` as a signal handler, and for C++ (`onExitSignal` in c-bindings.cpp).
 #[cfg(not(windows))]
 #[unsafe(no_mangle)]
-extern "C" fn Bun__raiseDefaultAction(sig: c_int) -> ! {
+pub(crate) extern "C" fn Bun__raiseDefaultAction(sig: c_int) -> ! {
     raise_default_action(sig)
 }
 
@@ -787,7 +788,6 @@ pub struct AllocatorConfiguration {
 #[inline]
 pub fn mimalloc_cleanup(force: bool) {
     if USE_MIMALLOC {
-        // `mi_collect` is declared `safe fn` in `bun_mimalloc_sys` (no preconditions).
         bun_alloc::mimalloc::mi_collect(force);
     }
 }

@@ -1,8 +1,8 @@
 use super::{
     ClassId, Expr, ExprFlags, ExprId, ExprKind, File, FileIn, Flags, FnBody, FnId, FnKind, IdList,
-    MemberId, MemberKind, ModifierId, ModifierKind, ModuleId, ModuleName, NameKind, ParamId,
-    PatKind, PatPropId, Prop, PropId, PropKey, PropKind, Span, Stmt, StmtId, StmtKind, Storage,
-    VarDeclId, has_body, is_nested_namespace,
+    Items, MemberId, MemberKind, ModifierId, ModifierKind, ModuleId, ModuleName, NameKind, ParamId,
+    PatKind, PatPropId, Prop, PropId, PropKey, PropKind, ScriptContent, Span, Stmt, StmtId,
+    StmtKind, Storage, Strictness, VarDeclId, has_body, is_nested_namespace,
 };
 use crate::atom::{Atom, known};
 use bun_core::strings;
@@ -11,7 +11,7 @@ use std::ops::Range;
 impl<S: Storage> FileIn<S> {
     #[inline]
     pub fn has_typescript_semantics(&self) -> bool {
-        !self.is_js
+        !self.is_js()
     }
 
     fn runtime_key(&self, key: PropKey, name_pos: u32) -> PropKey {
@@ -25,12 +25,12 @@ impl<S: Storage> FileIn<S> {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn runtime_property_key(&self, p: PropId) -> PropKey {
         self.runtime_key(self[p].key, self[p].pos)
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn runtime_member_key(&self, m: MemberId) -> PropKey {
         self.runtime_key(self[m].key, self[m].name_pos)
     }
@@ -61,7 +61,7 @@ impl<S: Storage> FileIn<S> {
         statements: IdList<StmtId>,
     ) -> impl Iterator<Item = (StmtId, Atom)> + '_ {
         self.ids(statements).filter_map(|stmt| {
-            match self.stmts.get(stmt.idx()).map(|statement| statement.kind) {
+            match self.stmts.item(stmt.idx()).map(|statement| statement.kind) {
                 Some(StmtKind::Directive { raw, .. }) => Some((stmt, raw)),
                 _ => None,
             }
@@ -84,7 +84,7 @@ impl<S: Storage> FileIn<S> {
     }
 
     pub fn is_erased_statement(&self, stmt: StmtId) -> bool {
-        let Some(statement) = self.stmts.get(stmt.idx()) else {
+        let Some(statement) = self.stmts.item(stmt.idx()) else {
             return false;
         };
         match statement.kind {
@@ -131,13 +131,13 @@ impl<S: Storage> FileIn<S> {
             kind: StmtKind::Expr(written) | StmtKind::Directive { expr: written, .. },
             start,
             ..
-        }) = self.stmts.get(statement.idx())
+        }) = self.stmts.item(statement.idx())
         else {
             return false;
         };
         let text = self.skip_type_assertions(written);
         let not_directive = ExprFlags::PARENTHESIZED | ExprFlags::TEMPLATE_LITERAL;
-        match self.exprs.get(text.idx()) {
+        match self.exprs.item(text.idx()) {
             Some(&Expr {
                 kind: ExprKind::String(value),
                 pos,
@@ -152,7 +152,7 @@ impl<S: Storage> FileIn<S> {
     }
 
     fn is_kept_in_namespace(&self, statement: StmtId) -> bool {
-        let Some(kind) = self.stmts.get(statement.idx()).map(|it| it.kind) else {
+        let Some(kind) = self.stmts.item(statement.idx()).map(|it| it.kind) else {
             return true;
         };
         let is_member =
@@ -189,11 +189,14 @@ impl<S: Storage> FileIn<S> {
             && statements.all(|statement| self.is_erased_statement(statement))
     }
 
-    pub fn declares_beside_code(&self) -> bool {
-        self.has_typescript_semantics()
-            && self
-                .ids(self.body)
-                .any(|statement| self.is_erased_statement(statement))
+    pub fn script_content(&self) -> ScriptContent {
+        if self.has_typescript_semantics()
+            && (self.ids(self.body)).any(|statement| self.is_erased_statement(statement))
+        {
+            ScriptContent::CodeAndDeclarations
+        } else {
+            ScriptContent::Code
+        }
     }
 
     /// `IsExternalModule`, asked for a `declare module "m"` or a `declare global` at the top of the file. A script for its
@@ -203,15 +206,34 @@ impl<S: Storage> FileIn<S> {
     }
 
     pub fn declares_as_script(&self, name: ModuleName) -> bool {
-        self.is_script_for_project && matches!(name, ModuleName::String(_))
+        self.script_for_project.is_some() && matches!(name, ModuleName::String(_))
+    }
+
+    #[inline]
+    pub fn is_strict(&self) -> bool {
+        self.strictness != Strictness::Sloppy
     }
 
     pub fn set_strict_by_syntax(&mut self) {
-        self.is_strict = true;
-        self.is_strict_by_syntax = true;
+        self.strictness = Strictness::BySyntax;
         for function in self.fns.iter_mut() {
-            function.is_strict = true;
-            function.is_strict_by_syntax = true;
+            function.strictness = Strictness::BySyntax;
+        }
+    }
+}
+
+impl Strictness {
+    fn in_module(self) -> Strictness {
+        match self {
+            Strictness::Sloppy | Strictness::ByModuleFormat => Strictness::ByModuleFormat,
+            Strictness::BySyntax => Strictness::BySyntax,
+        }
+    }
+
+    fn as_written(self) -> Strictness {
+        match self {
+            Strictness::Sloppy | Strictness::ByModuleFormat => Strictness::Sloppy,
+            Strictness::BySyntax => Strictness::BySyntax,
         }
     }
 }
@@ -221,26 +243,28 @@ impl File<'_> {
     pub fn makes_sloppy_functions(&self) -> bool {
         self.known_evaluations
             .iter()
-            .any(|it| it.is_in_global_scope)
+            .any(|it| it.is_in_global_scope())
     }
 
     pub fn set_strict(&mut self) {
-        self.is_strict = true;
+        self.strictness = self.strictness.in_module();
         let evaluations = &self.known_evaluations[..];
         let is_made_by_function = |start: u32| {
             let count = evaluations.partition_point(|it| it.start <= start);
             let evaluation = evaluations[..count].last();
-            evaluation.is_some_and(|it| it.is_in_global_scope && start < it.end)
+            evaluation.is_some_and(|it| it.is_in_global_scope() && start < it.end)
         };
         for function in self.fns.iter_mut() {
-            function.is_strict |= !is_made_by_function(function.start);
+            if !is_made_by_function(function.start) {
+                function.strictness = function.strictness.in_module();
+            }
         }
     }
 
     pub fn reset_strict(&mut self) {
-        self.is_strict = self.is_strict_by_syntax;
+        self.strictness = self.strictness.as_written();
         for function in self.fns.iter_mut() {
-            function.is_strict = function.is_strict_by_syntax;
+            function.strictness = function.strictness.as_written();
         }
     }
 }
@@ -260,8 +284,10 @@ pub fn has_runtime_member(hir: &File, member: MemberId) -> bool {
     let is_declaration_only = node.flags.intersects(Flags::AMBIENT | Flags::ABSTRACT);
     match node.kind {
         MemberKind::Property => {
-            let is_field = !node.flags.contains(Flags::ACCESSOR);
-            !is_declaration_only || (is_field && has_decorator(hir, node.modifiers))
+            let is_field = !node.flags.contains(Flags::ACCESSOR)
+                || (hir.legacy_decorators && !node.flags.contains(Flags::AMBIENT));
+            let is_public_field = is_field && !matches!(node.key, PropKey::Private(_));
+            !is_declaration_only || (is_public_field && has_decorator(hir, node.modifiers))
         }
         MemberKind::StaticBlock => !is_declaration_only,
         MemberKind::Method | MemberKind::Getter | MemberKind::Setter | MemberKind::Constructor => {
@@ -333,6 +359,10 @@ pub fn is_marked_as_commonjs(mark: &[u8]) -> bool {
         rest = word.get(passed..).unwrap_or_default();
     }
     false
+}
+
+pub fn may_name_lexical_binding(name: Atom) -> bool {
+    name != known::let_
 }
 
 pub fn is_moved_to_file_start(hir: &File, statement: StmtId) -> bool {

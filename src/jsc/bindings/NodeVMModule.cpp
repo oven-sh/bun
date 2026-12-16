@@ -15,9 +15,10 @@
 
 namespace Bun {
 
-NodeVMModuleRequest::NodeVMModuleRequest(WTF::String specifier, WTF::HashMap<WTF::String, WTF::String> importAttributes)
+NodeVMModuleRequest::NodeVMModuleRequest(WTF::String specifier, WTF::HashMap<WTF::String, WTF::String> importAttributes, JSC::ModulePhase phase)
     : m_specifier(WTF::move(specifier))
     , m_importAttributes(WTF::move(importAttributes))
+    , m_phase(phase)
 {
 }
 
@@ -26,7 +27,7 @@ JSArray* NodeVMModuleRequest::toJS(JSGlobalObject* globalObject) const
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    JSArray* array = JSC::constructEmptyArray(globalObject, nullptr, 2);
+    JSArray* array = JSC::constructEmptyArray(globalObject, nullptr, 3);
     RETURN_IF_EXCEPTION(scope, {});
 
     array->putDirectIndex(globalObject, 0, JSC::jsString(globalObject->vm(), m_specifier));
@@ -48,6 +49,9 @@ JSArray* NodeVMModuleRequest::toJS(JSGlobalObject* globalObject) const
         }
     }
     array->putDirectIndex(globalObject, 1, attributes);
+    RETURN_IF_EXCEPTION(scope, {});
+
+    array->putDirectIndex(globalObject, 2, JSC::jsNontrivialString(vm, NodeVM::importPhaseName(m_phase)));
     RETURN_IF_EXCEPTION(scope, {});
 
     return array;
@@ -284,7 +288,8 @@ void NodeVMModule::evaluateDependencies(JSGlobalObject* globalObject, AbstractMo
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    for (const auto& request : record->requestedModules()) {
+    // A source phase import evaluates nothing.
+    for (const auto& request : record->requestedModulesToLink()) {
         if (auto iter = m_resolveCache.find(request.m_specifier.string()); iter != m_resolveCache.end()) {
             auto* dependency = uncheckedDowncast<NodeVMModule>(iter->value.get());
             RELEASE_ASSERT(dependency != nullptr);

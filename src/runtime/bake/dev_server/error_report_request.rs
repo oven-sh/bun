@@ -27,7 +27,8 @@ use bun_jsc::{
     ZigStackFramePosition, ZigStackTrace,
 };
 use bun_uws::{self as uws, AnyResponse, Request};
-use bun_uws_sys::body_reader_mixin::{BodyReaderHandler, BodyResponse};
+use bun_uws_sys::body_reader_mixin::BodyReaderHandler;
+use bun_uws_sys::response::Response;
 
 use super::source_map_store::{self, GetResult, Key as SourceMapKey};
 use super::{CLIENT_PREFIX, DevServer};
@@ -46,7 +47,7 @@ impl BodyReaderHandler for ErrorReportRequest {
 }
 
 impl ErrorReportRequest {
-    pub(crate) fn run<R: BodyResponse>(dev: &mut DevServer, _req: &mut Request, resp: &mut R) {
+    pub(crate) fn run<const SSL: bool>(dev: &mut DevServer, _req: &Request, resp: &Response<SSL>) {
         let dev = PendingRequest::new(bun_ptr::BackRef::new(dev));
         uws::BodyReaderMixin::read_body(ErrorReportRequest { dev }, resp);
     }
@@ -72,14 +73,10 @@ impl ErrorReportRequest {
             frames.push(ZigStackFrame {
                 function_name: StringOrView::from_bytes(function_name),
                 source_url: StringOrView::from_bytes(file_name),
-                position: if line > 0 {
+                position: if let Some(line) = Ordinal::try_from_one_based(line) {
                     ZigStackFramePosition {
-                        line: Ordinal::from_one_based(line),
-                        column: if column < 1 {
-                            Ordinal::INVALID
-                        } else {
-                            Ordinal::from_one_based(column)
-                        },
+                        line,
+                        column: Ordinal::try_from_one_based(column).unwrap_or(Ordinal::INVALID),
                         line_start_byte: 0,
                     }
                 } else {
@@ -92,6 +89,7 @@ impl ErrorReportRequest {
                 code_type: ZigStackFrameCode::NONE,
                 is_async: false,
                 remapped: false,
+                is_of_throw: false,
                 jsc_stack_frame_index: -1,
             });
         }
@@ -107,7 +105,7 @@ impl ErrorReportRequest {
         // HMR chunks use this too, but currently do not host their JS code.
         let mut parsed_source_maps: ArrayHashMap<SourceMapKey, Option<GetResult<'_>>> =
             ArrayHashMap::new();
-        bun_core::handle_oom(parsed_source_maps.ensure_total_capacity(4));
+        parsed_source_maps.ensure_total_capacity(4);
         // Note: `defer for (parsed_source_maps.values()) |*v| v.deinit()` deleted —
         // `GetResult` drops its owned `mappings` automatically.
 
@@ -126,24 +124,18 @@ impl ErrorReportRequest {
             };
 
             // Get and cache the parsed source map
-            let gop = bun_core::handle_oom(parsed_source_maps.get_or_put(id));
-            if !gop.found_existing {
-                match dev.source_maps.get_parsed_source_map(id) {
-                    None => {
-                        bun_core::debug_warn!(
-                            "Failed to find mapping for {}, {}",
-                            bstr::BStr::new(source_url),
-                            id.get()
-                        );
-                        *gop.value_ptr = None;
-                        continue;
-                    }
-                    Some(psm) => {
-                        *gop.value_ptr = Some(psm);
-                    }
+            let parsed = parsed_source_maps.entry(id).or_insert_with(|| {
+                let parsed = dev.source_maps.get_parsed_source_map(id);
+                if parsed.is_none() {
+                    bun_core::debug_warn!(
+                        "Failed to find mapping for {}, {}",
+                        bstr::BStr::new(source_url),
+                        id.get()
+                    );
                 }
-            }
-            let Some(result) = &*gop.value_ptr else {
+                parsed
+            });
+            let Some(result) = &*parsed else {
                 continue;
             };
 
@@ -238,12 +230,13 @@ impl ErrorReportRequest {
             });
         }
 
+        let mut source_lines = Default::default();
         let mut exception = ZigException {
             r#type: JSErrorCode::Error,
             runtime_type: JSRuntimeType::NOTHING,
             name: StringOrView::from_bytes(name),
             message: StringOrView::from_bytes(message),
-            stack: ZigStackTrace::from_frames(&mut frames),
+            stack: ZigStackTrace::from_frames(&mut frames, &mut source_lines),
             exception: core::ptr::null_mut(),
             remapped: false,
             browser_url: StringOrView::from_bytes(browser_url),
@@ -272,7 +265,7 @@ impl ErrorReportRequest {
 
         let mut out: Vec<u8> = Vec::new();
 
-        _ = out.write_int_le::<u32>(exception.stack.frames_len as u32);
+        _ = out.write_int_le::<u32>(exception.stack.frames().len() as u32);
         for frame in exception.stack.frames() {
             _ = out.write_int_le::<i32>(frame.position.line.one_based());
             _ = out.write_int_le::<i32>(frame.position.column.one_based());

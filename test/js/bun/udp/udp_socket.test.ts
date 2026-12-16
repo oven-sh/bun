@@ -10,7 +10,6 @@ import {
   isIPv6,
   isLinux,
   isWindows,
-  randomPort,
   tempDir,
 } from "harness";
 import { closeSync, openSync } from "node:fs";
@@ -410,18 +409,13 @@ describe("udpSocket()", () => {
   });
 
   test("can create a socket with given port", async () => {
-    for (let i = 0; i < 30; i++) {
-      const port = randomPort();
-      try {
-        const socket = await udpSocket({ port });
-        expect(socket.port).toBe(port);
-        expect(socket.address).toMatchObject({ port: socket.port });
-        socket.close();
-        break;
-      } catch (e) {
-        continue;
-      }
-    }
+    const probe = await udpSocket({});
+    const { port } = probe;
+    probe.close();
+    const socket = await udpSocket({ port });
+    expect(socket.port).toBe(port);
+    expect(socket.address).toMatchObject({ port });
+    socket.close();
   });
 
   test("can create a socket with a random port", async () => {

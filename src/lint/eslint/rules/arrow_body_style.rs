@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use bun_lint::prelude::*;
 use bun_lint_oxlint::ast_util::{get_inner_expression, plain};
 use smallvec::{SmallVec, smallvec};
@@ -81,7 +82,7 @@ impl<'a> State<'a> {
                 _ => None,
             });
             let mut initializers: Vec<_> = initializers.map(|it| (it.start, it.end)).collect();
-            initializers.sort_unstable();
+            initializers.sort_numbers();
             let mut greatest_end = 0;
             for (_, end) in &mut initializers {
                 greatest_end = greatest_end.max(*end);
@@ -102,7 +103,7 @@ impl<'a> State<'a> {
                 _ => None,
             });
             let mut operators: Vec<_> = operators.collect();
-            operators.sort_unstable();
+            operators.sort_numbers();
             operators
         });
         let span = e.span();
@@ -323,7 +324,7 @@ impl ArrowBodyStyle {
             if self.require_return_for_object_literal
                 // oxlint doesn't look inside parentheses.
                 && argument.is_some_and(|it| {
-                    it.tag() == ExprTag::Object && !(cx.language().is_oxlint && it.is_parenthesized())
+                    it.tag() == ExprTag::Object && !(cx.language().is_oxlint() && it.is_parenthesized())
                 })
             {
                 return;
@@ -345,7 +346,7 @@ impl ArrowBodyStyle {
             Some(_) => UNEXPECTED_SINGLE_BLOCK,
         };
         cx.report(body, message).fix(|fixer| match returned {
-            Some((statement, Some(argument))) if cx.language().is_oxlint => {
+            Some((statement, Some(argument))) if cx.language().is_oxlint() => {
                 Some(remove_block_as_oxlint(fixer, e, body, statement, argument))
             }
             Some((statement, Some(argument))) => remove_block(fixer, &cx.state, e, body, statement, argument),
@@ -408,10 +409,13 @@ impl ArrowBodyStyle {
                         && body.tag() == ExprTag::Object)
                 {
                     // For oxlint the parentheses are part of the body.
-                    match cx.language().is_oxlint {
-                        true => (cx.report(body.outer_span(), EXPECTED_BLOCK))
-                            .fix(|fixer| add_block_as_oxlint(fixer, body)),
-                        false => cx.report(body, EXPECTED_BLOCK).fix(|fixer| add_block(fixer, &cx.state, e, func)),
+                    match cx.language().tool() {
+                        Tool::Oxlint => {
+                            (cx.report(body.outer_span(), EXPECTED_BLOCK)).fix(|fixer| add_block_as_oxlint(fixer, body))
+                        }
+                        Tool::Eslint => {
+                            cx.report(body, EXPECTED_BLOCK).fix(|fixer| add_block(fixer, &cx.state, e, func))
+                        }
                     };
                 }
             }

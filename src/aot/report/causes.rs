@@ -86,7 +86,7 @@ pub(super) struct SlowOperation {
     pub record: AccessRecord,
     pub frequency: Frequency,
     pub is_in_loop: bool,
-    pub is_in_program: bool,
+    pub module_origin: ModuleOrigin,
     pub scope: Option<(ModuleId, Scope)>,
     /// It uses what another operation of the cause has read.
     pub is_consequence: bool,
@@ -110,6 +110,10 @@ pub(super) enum Visits {
 }
 
 impl SlowOperation {
+    fn is_in_program(&self) -> bool {
+        self.module_origin == ModuleOrigin::Program
+    }
+
     fn position(&self) -> Option<Position> {
         position_of(self.record.location)
     }
@@ -1293,7 +1297,7 @@ fn rank_affected(cause: &mut Cause, names: Names<'_>) {
     // A change in the program only helps the code of a package that gets its unknown values from there alone.
     let is_in_package = cause.is_in_package;
     let is_in_reach =
-        |it: &SlowOperation| it.is_in_program || !is_in_package && !it.has_other_causes();
+        |it: &SlowOperation| it.is_in_program() || !is_in_package && !it.has_other_causes();
     if (cause.affected.iter()).any(|it| is_in_reach(it) && it.adds_up()) {
         let left_out = cause.affected.extract_if(.., |it| !is_in_reach(it));
         let accesses = left_out.filter(SlowOperation::is_access_that_adds_up);
@@ -1334,7 +1338,10 @@ fn rank_affected(cause: &mut Cause, names: Names<'_>) {
     // The head of a for...of comes before its body, and a read in the body says more.
     cause.affected.shared_sort_by_cached_key(|it| {
         (
-            (Reverse((it.frequency, it.is_in_program)), it.is_consequence),
+            (
+                Reverse((it.frequency, it.is_in_program())),
+                it.is_consequence,
+            ),
             (it.is(OperationClass::Call), it.finds_method, it.may_remain),
             it.has_other_causes(),
             Reverse(needs_copy(it)),
@@ -1432,7 +1439,7 @@ fn is_passed_to_package(cause: &Cause, names: Names<'_>) -> bool {
         (worst.reading(names)).is_some_and(|it| outline.sees_object_literals(it))
     };
     cause.is_in_package
-        && worst.is_in_program
+        && worst.is_in_program()
         && matches!(reason, Some(ChangedShape | ExposedObject))
         && (class_origin(cause, names) == Some(ModuleOrigin::Program)
             || names.outline_says(sees_literals, worst.position()))
@@ -1461,14 +1468,14 @@ fn fix_is_a_guess(cause: &Cause, names: Names<'_>) -> bool {
         Topic::Origin(BuiltinResult) if cause.origin.iter().any(is_result_of_method) => {
             worst.has_other_causes()
         }
-        _ => !worst.is_in_program && worst.has_other_causes(),
+        _ => !worst.is_in_program() && worst.has_other_causes(),
     }
 }
 
 /// The program calls a variable, or a method with the name of one of its own functions.
 fn may_call_own_function(cause: &Cause, names: Names<'_>) -> bool {
     let operations = most_frequent(&cause.affected).iter();
-    let mut calls = operations.filter(|it| it.is_in_program && it.is(OperationClass::Call));
+    let mut calls = operations.filter(|it| it.is_in_program() && it.is(OperationClass::Call));
     calls.any(|it| names.outline_says(Outline::may_call_own_function, it.position()))
 }
 
@@ -1519,7 +1526,7 @@ fn advice_for(cause: &Cause, names: Names<'_>) -> Advice {
     let is_about_runtime_class = topic == Topic::Origin(TypeOriginReason::ExposedObject)
         && class_origin(cause, names) == Some(ModuleOrigin::Runtime);
     let can_be_copied =
-        worst.is_in_program && comes_from_outside(topic) || is_passed_to_package(cause, names);
+        worst.is_in_program() && comes_from_outside(topic) || is_passed_to_package(cause, names);
     match worst.frequency {
         // A cause that the compiler didn't record is a bug of its own, wherever the operation is.
         _ if topic == Topic::Cause(UnprovenCause::Unknown) => Advice::ReportBug,
@@ -1615,7 +1622,7 @@ fn cause_of(
                 false => frequency,
             },
             is_in_loop,
-            is_in_program: module_origin == ModuleOrigin::Program,
+            module_origin,
             scope: slow.scope,
             is_consequence: slow.is_consequence,
             finds_method: false,
@@ -1637,10 +1644,7 @@ fn cause_of(
     cause.topic = topic_by_use(&cause, known, names);
     cause.advice = advice_for(&cause, names);
     for access in (cause.affected.iter()).filter(|it| it.is_access_that_adds_up()) {
-        match access.is_in_program {
-            true => cause.accesses_that_add_up.program += 1,
-            false => cause.accesses_that_add_up.dependencies += 1,
-        }
+        (cause.accesses_that_add_up).add_for_origin(access.module_origin, 1);
     }
     cause
 }
@@ -1981,9 +1985,8 @@ fn other_slow_lines(cause: &Cause, positions: &mut Positions<'_>) -> Vec<Positio
         .collect();
     places.shared_sort_unstable();
     let shown = [cause.position, cause.worst().position()].into_iter();
-    let mut seen: BTreeSet<_> = (shown.flatten())
-        .map(|position| line_of(position, positions))
-        .collect();
+    let mut seen = BTreeSet::new();
+    seen.extend((shown.flatten()).map(|position| line_of(position, positions)));
     let mut named = Vec::new();
     for (_, position) in places {
         let is_new = seen.insert(line_of(position, positions));
@@ -1996,7 +1999,8 @@ fn other_slow_lines(cause: &Cause, positions: &mut Positions<'_>) -> Vec<Positio
 
 fn similar_lines(cause: &Cause, positions: &mut Positions<'_>) -> Vec<Position> {
     let shown = cause.position.map(|it| line_of(it, positions));
-    let mut seen: BTreeSet<_> = shown.into_iter().collect();
+    let mut seen = BTreeSet::new();
+    seen.extend(shown);
     let places = cause.similar_places.iter().copied();
     places
         .filter(|&it| seen.insert(line_of(it, positions)))
@@ -2122,7 +2126,8 @@ fn json_entry(
     json.string("why", why.as_bytes());
     for (key, places) in [("uses", &cause.uses), ("similar", &cause.similar_places)] {
         let own = position.map(|it| positions.locator.shown(it));
-        let mut seen: BTreeSet<_> = own.into_iter().collect();
+        let mut seen = BTreeSet::new();
+        seen.extend(own);
         let places = places.iter().map(|&it| positions.locator.shown(it));
         let places: Vec<_> = places.filter(|&it| seen.insert(it)).collect();
         let show = |&position| text_of_position(positions.resolve(position).as_ref());

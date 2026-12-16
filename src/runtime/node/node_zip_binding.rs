@@ -156,6 +156,7 @@ impl ZipIndex {
             size_step: 0,
             compressed_size: entry.compressed_size(),
             offset: 0,
+            encryption: None,
         };
         let member = ZipMember {
             headers: Headers::Read(Arc::clone(&self.0), index),
@@ -193,8 +194,8 @@ pub(crate) fn open_index_sync<'a>(
 #[derive(Clone)]
 enum Headers {
     Read(Arc<Archive>, usize),
-    /// Of [`NewEntry::write_header`]
-    New(Arc<[u8]>),
+    /// Of [`NewEntry::write_header`]. Not an `Arc<[u8]>`: a script chooses the bytes (`global_allocator/sorted.rs`).
+    New(Arc<Box<[u8]>>),
 }
 
 #[derive(Clone)]
@@ -217,7 +218,7 @@ impl ZipMember {
                 (entry.header, entry.local_extra())
             }
             Headers::New(bytes) => {
-                let Ok(header) = Header::take(&mut &**bytes) else {
+                let Ok(header) = Header::take(&mut &***bytes) else {
                     unreachable!("NewEntry wrote it");
                 };
                 (header, header.extra())
@@ -410,12 +411,12 @@ impl ZipMember {
         })
     }
 
-    fn content(&self, cx: &mut JsScope<'_>, input: Input, verify: bool) -> JSValue {
-        schedule(cx, Work::Content(self.clone(), input, checksum(verify)))
+    fn content(&self, cx: &mut JsScope<'_>, input: Input, checksum: Checksum) -> JSValue {
+        schedule(cx, Work::Content(self.clone(), input, checksum))
     }
 
     pub(crate) fn content_of_file(&self, cx: &mut JsScope<'_>, fd: i32, verify: bool) -> JSValue {
-        self.content(cx, Input::File(Fd::from_crt(fd)), verify)
+        self.content(cx, Input::File(Fd::from_crt(fd)), checksum(verify))
     }
 
     pub(crate) fn content_of_bytes(
@@ -424,11 +425,16 @@ impl ZipMember {
         bytes: PinnedBytes,
         verify: bool,
     ) -> JSValue {
-        self.content(cx, Input::Bytes(bytes), verify)
+        self.content(cx, Input::Bytes(bytes), checksum(verify))
     }
 
-    fn content_sync<'a>(&self, heap: &JsHeap<'a>, source: View<'_>, verify: bool) -> Buffer<'a> {
-        let content = (self.read_all(source, checksum(verify))).map_err(|it| thrown(heap, it))?;
+    fn content_sync<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+        source: View<'_>,
+        checksum: Checksum,
+    ) -> Buffer<'a> {
+        let content = (self.read_all(source, checksum)).map_err(|it| thrown(heap, it))?;
         heap.create_buffer_from_box(content.into_boxed_slice())
     }
 
@@ -438,7 +444,7 @@ impl ZipMember {
         fd: i32,
         verify: bool,
     ) -> Buffer<'a> {
-        self.content_sync(heap, view_of_file(&Fd::from_crt(fd)), verify)
+        self.content_sync(heap, view_of_file(&Fd::from_crt(fd)), checksum(verify))
     }
 
     pub(crate) fn content_of_bytes_sync<'a>(
@@ -447,7 +453,7 @@ impl ZipMember {
         bytes: &[u8],
         verify: bool,
     ) -> Buffer<'a> {
-        self.content_sync(heap, View::Memory(bytes), verify)
+        self.content_sync(heap, View::Memory(bytes), checksum(verify))
     }
 
     pub(crate) fn reader<'a>(
@@ -550,7 +556,7 @@ pub(crate) fn create_member<'a>(
     .write_header(&mut header)
     .map_err(|problem| thrown(heap, problem))?;
     let member = ZipMember {
-        headers: Headers::New(header.into()),
+        headers: Headers::New(Arc::new(header.into())),
         contents: Contents {
             method: method::STORE,
             flags: 0,
@@ -559,6 +565,7 @@ pub(crate) fn create_member<'a>(
             size_step: 0,
             compressed_size: 0,
             offset: 0,
+            encryption: None,
         },
         refused: None,
         flags: 0,
@@ -589,7 +596,7 @@ impl Compressed {
 struct Reading {
     member: ZipMember,
     /// `None` when it is over.
-    reader: Guarded<Option<Box<Reader>>>,
+    reader: Guarded<Option<Box<Reader<'static>>>>,
 }
 
 impl Reading {

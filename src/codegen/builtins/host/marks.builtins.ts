@@ -109,8 +109,22 @@ export default b.declarations(
   // What registers a test, a suite or a hook answers undefined, and a modifier answers another function of the kind: ScopeFunctions.bind.ts, BunTest.bind.ts, jest.bind.ts.
   // expect() answers an Expect. A matcher answers undefined, a promise of it, or an object of one of the runner's classes: expect.bind.ts.
   // spyOn() and mock() answer a mock function: JSMockFunction in JSMockFunction.cpp. What lies below mock is not marked: mock.module() goes to the loader.
+  // structuredClone() answers a copy of the class that the original is of, so the original has shown that class.
+  // What os answers is numbers, strings, and ordinary objects and arrays of them: node_os.rs.
+  // The object of node:fs has the methods that node_fs_binding.bind.ts lists. parseArgs() hands back strings and what it was handed.
+  // A MIMEType and its MIMEParams hold strings: MIMEType.rs.
   // The mark on a class stands for all that lies below it.
   marked("ExposesOnlyDescribedObjects", [
+    "structuredClone",
+    ...["cpus", "hostCpuCount", "hostname", "networkInterfaces", "userInfo"].map(
+      name => `native:Bindgen:node_os.bind.ts:${name}`,
+    ),
+    "native:Bindgen:node_fs_binding.bind.ts:binding",
+    "native:Bindgen:parse_args.bind.ts:parseArgs",
+    "native:Bindgen:MIMEType.bind.ts:MIMEParams",
+    "native:Bindgen:MIMEType.bind.ts:MIMEType",
+    "%MIMEParams%",
+    "%MIMEType%",
     "bun:test.test",
     "bun:test.xtest",
     "bun:test.describe",
@@ -143,7 +157,7 @@ export default b.declarations(
   // RequestContext.rs render_missing_invalid_response(): an answer that is no Response.
   marked("PrintsWhatHandlersAnswer", [
     "Bun.serve",
-    ...["HTTPServer", "HTTPSServer", "DebugHTTPServer", "DebugHTTPSServer"].map(name => `%${name}%.prototype.reload`),
+    ...["HTTPServer", "HTTPSServer"].map(name => `%${name}%.prototype.reload`),
   ]),
   // RequestContext.rs: an answer that is a Response is sent, and nobody prints it.
   marked("InstancesAreAnswersThatHostTakes", ["Response"]),

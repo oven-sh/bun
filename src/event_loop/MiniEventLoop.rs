@@ -10,7 +10,6 @@
 //! - Supports concurrent task execution via thread pools
 //! - Provides file polling capabilities for watching filesystem changes
 //! - Manages stdout/stderr streams without JavaScript bindings
-//! - Handles environment variable loading and management
 //!
 //! Use cases:
 //! - Build processes that need async I/O without JavaScript execution
@@ -20,13 +19,13 @@
 
 #[cfg(not(windows))]
 use core::cell::OnceCell;
-use core::cell::{Cell, UnsafeCell};
+use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use bun_collections::linear_fifo::{DynamicBuffer, LinearFifo};
-use bun_dotenv::{self as dotenv, Loader as DotEnvLoader};
+use bun_core::UnwrapOrOom as _;
 #[cfg(not(windows))]
 use bun_io::file_poll::Store as FilePollStore;
 use bun_ptr::Unique;
@@ -38,12 +37,13 @@ use crate::AnyTaskWithExtraContext::{AnyTaskWithExtraContext, MiniTask};
 use crate::EventLoopHandle;
 
 /// Intrusive MPSC queue over `AnyTaskWithExtraContext` linked via its `.next` field.
-type ConcurrentTaskQueue = UnboundedQueue<Unique<AnyTaskWithExtraContext>>;
+type ConcurrentTaskQueue = UnboundedQueue<Node>;
+type Node = Unique<AnyTaskWithExtraContext>;
 
 bun_core::intrusive_field!(AnyTaskWithExtraContext, next: bun_threading::Link<Self>);
 
 /// FIFO of the nodes of queued tasks.
-type Queue = LinearFifo<*mut AnyTaskWithExtraContext, DynamicBuffer<*mut AnyTaskWithExtraContext>>;
+type Queue = LinearFifo<Node, DynamicBuffer<Node>>;
 
 /// The part of a [`MiniEventLoop`] that other threads use.
 pub struct Inbox {
@@ -53,14 +53,11 @@ pub struct Inbox {
 
 /// Shared borrows only: what a tick runs reaches the loop again, and other threads post to it.
 pub struct MiniEventLoop {
-    /// No borrow spans a task.
-    tasks: UnsafeCell<Queue>,
+    tasks: RefCell<Queue>,
     pub inbox: Inbox,
     pub loop_: &'static UwsLoop,
     #[cfg(not(windows))]
     file_polls: OnceCell<Box<FilePollStore>>,
-    /// `NonNull` so that [`EventLoopHandle::env`] can hand out a `*mut` with mutable provenance.
-    env: Option<NonNull<DotEnvLoader>>,
     #[cfg(not(windows))]
     has_file_polls_to_free: Cell<bool>,
     #[cfg(not(windows))]
@@ -68,52 +65,42 @@ pub struct MiniEventLoop {
 }
 
 thread_local! {
-    static GLOBAL: Cell<Option<&'static MiniEventLoop>> = const { Cell::new(None) };
+    /// What `init_global` allocated on this thread, until `free_global`.
+    static GLOBAL: Cell<Option<NonNull<MiniEventLoop>>> = const { Cell::new(None) };
 }
 
-/// Returns this thread's loop. `env` only counts for the call that makes it.
-pub fn init_global(env: Option<&'static mut DotEnvLoader>) -> &'static MiniEventLoop {
+/// Returns this thread's loop.
+pub fn init_global() -> &'static MiniEventLoop {
     if let Some(global) = GLOBAL.get() {
-        return global;
+        // SAFETY: only `free_global` frees it, and its caller does not use the loop again.
+        return unsafe { global.as_ref() };
     }
-    let mut global = MiniEventLoop::init();
-
-    // The process-global loader is stored as `AtomicPtr<Loader>`.
-    global.env = env
-        .map(NonNull::from)
-        .or_else(|| NonNull::new(dotenv::INSTANCE.load(Ordering::Acquire)));
-    if global.env.is_none() {
-        // Thread-lifetime singleton.
-        global.env = Some(bun_core::heap::into_raw_nn(Box::new(DotEnvLoader::init())));
-    }
-
-    let global: &'static MiniEventLoop = Box::leak(Box::new(global));
+    let allocation = bun_core::heap::alloc_nn(MiniEventLoop::init());
+    // SAFETY: as above.
+    let global: &'static MiniEventLoop = unsafe { allocation.as_ref() };
     EventLoopHandle::init_mini(global).set_as_parent_of(global.loop_);
 
-    GLOBAL.set(Some(global));
+    GLOBAL.set(Some(allocation));
     global
 }
 
-impl MiniEventLoop {
-    /// Raw pointer to the `DotEnv::Loader` backref.
-    ///
-    /// Returns `None` until [`init_global`] populates it. Neither a `&`- nor
-    /// a `&mut`-returning accessor is provided: the loader may be shared via
-    /// the process-global `dotenv::INSTANCE` (and `Transpiler::env`), and
-    /// other safe paths materialize `&mut DotEnvLoader` from the same
-    /// allocation via raw deref.
-    /// Handing out a long-lived `&DotEnvLoader` here would let safe code hold
-    /// it across one of those `&mut` paths → aliased `&`/`&mut` UB. Callers
-    /// deref the returned `NonNull` for a tightly-scoped borrow under their
-    /// own SAFETY contract instead.
-    ///
-    /// SAFETY (invariant): when `Some`, points to a thread-/process-lifetime
-    /// loader set in `init_global` that outlives `self` (never freed).
-    #[inline]
-    pub(crate) fn env_ptr(&self) -> Option<NonNull<DotEnvLoader>> {
-        self.env
+/// Frees what `init_global` created on this thread: the loop it returned, and the thread's uSockets loop. For a thread
+/// that ends before the process does. Nothing else frees them then, and nothing refers to them anymore.
+///
+/// # Safety
+/// Whatever was registered on the loop is closed, and neither the loop nor its uSockets loop is used afterwards.
+pub unsafe fn free_global() {
+    let Some(global) = GLOBAL.take() else {
+        return;
+    };
+    // SAFETY: the caller's contract. `init_global` allocated `global`.
+    unsafe {
+        bun_uws::free_thread_loop();
+        bun_core::heap::destroy(global.as_ptr());
     }
+}
 
+impl MiniEventLoop {
     pub fn on_after_event_loop(&self) {
         #[cfg(not(windows))]
         if self.has_file_polls_to_free.get()
@@ -134,7 +121,7 @@ impl MiniEventLoop {
     pub(crate) fn init() -> MiniEventLoop {
         let loop_: &UwsLoop = UwsLoop::get();
         MiniEventLoop {
-            tasks: UnsafeCell::new(Queue::init()),
+            tasks: RefCell::new(Queue::init()),
             inbox: Inbox {
                 tasks: ConcurrentTaskQueue::default(),
                 uws_loop: AtomicPtr::new(core::ptr::from_ref(loop_).cast_mut()),
@@ -142,7 +129,6 @@ impl MiniEventLoop {
             loop_,
             #[cfg(not(windows))]
             file_polls: OnceCell::new(),
-            env: None,
             #[cfg(not(windows))]
             has_file_polls_to_free: Cell::new(false),
             #[cfg(not(windows))]
@@ -152,38 +138,14 @@ impl MiniEventLoop {
 
     /// Moves what was posted into `tasks`, and returns how many are waiting there.
     fn tick_concurrent(&self) -> usize {
-        // SAFETY: no task runs in this borrow.
-        let tasks = unsafe { &mut *self.tasks.get() };
+        let mut tasks = self.tasks.borrow_mut();
         let concurrent = self.inbox.tasks.pop_batch();
-        let count = concurrent.len();
-        if count == 0 {
-            return tasks.readable_length();
+        tasks
+            .ensure_unused_capacity(concurrent.len())
+            .unwrap_or_oom();
+        for task in concurrent {
+            tasks.write_item(task).unwrap_or_oom();
         }
-
-        // `ensure_unused_capacity` early-returns without realigning when
-        // capacity is already sufficient, and `writable_slice(0)` only yields
-        // the first contiguous segment `buf[head+count..]` — so an empty fifo
-        // with `head > 0` would yield a short slice and the loop would `break`
-        // early, silently dropping tasks already popped from `concurrent`. Use
-        // `writable_with_size`, which realigns when the contiguous slice is
-        // too short, so the returned slice is always `>= count` long.
-        //
-        // Fill the writable slice first, track items written in a local, then
-        // commit via `update()` after the borrow ends.
-        let mut written: usize = 0;
-        {
-            let mut writable = tasks.writable_with_size(count).expect("unreachable");
-            for task in concurrent {
-                writable[0] = task.into_raw();
-                writable = &mut writable[1..];
-                written += 1;
-                if writable.is_empty() {
-                    break;
-                }
-            }
-        }
-        tasks.update(written);
-
         tasks.readable_length()
     }
 
@@ -209,15 +171,12 @@ impl MiniEventLoop {
 
     fn run_tasks(&self, context: *mut c_void) {
         loop {
-            // SAFETY: a queued task is live until it runs. It may queue others and free itself, so
-            // nothing is borrowed across the call.
-            let (callback, ctx) = unsafe {
-                let Some(task) = (*self.tasks.get()).read_item() else {
-                    return;
-                };
-                ((*task).callback, (*task).ctx)
+            // The `RefMut` is dropped before the callback, which may re-enter the loop.
+            let Some(task) = self.tasks.borrow_mut().read_item() else {
+                return;
             };
-            callback(ctx.expect("ctx is non-null").as_ptr(), context.cast());
+            let ctx = task.ctx.expect("ctx is non-null");
+            (task.callback)(ctx.as_ptr(), context.cast());
         }
     }
 
@@ -284,8 +243,8 @@ impl Inbox {
         self.enqueue_task_concurrent(node);
     }
 
-    fn enqueue_task_concurrent(&self, task: Unique<AnyTaskWithExtraContext>) {
-        // Read first: the push lets a bundle finish and drop `self`.
+    fn enqueue_task_concurrent(&self, task: Node) {
+        // Read before the push, after which a bundle can finish and drop `self`.
         let uws_loop = self.uws_loop.load(Ordering::Relaxed);
         self.tasks.push(task);
         // SAFETY: the main and bundle threads never call `free_thread_loop`. `Loop` is `!Sync`, but
@@ -302,21 +261,19 @@ impl Inbox {
 
 bun_io::link_impl_EventLoopCtx! {
     Mini for MiniEventLoop => |this| {
-        loop_() => (*this).loop_,
-        file_polls_ptr() => (*this).file_polls(),
+        loop_() => this.loop_,
+        file_polls() => this.file_polls(),
         // Mini has no pending_unref_counter; the upstream deliberately panics.
         increment_pending_unref_counter() => panic!("FIXME TODO"),
-        free_file_polls_after_tick() => (*this).has_file_polls_to_free.set(true),
-        pipe_read_scratch() => &raw const *(*this).pipe_read_scratch,
+        free_file_polls_after_tick() => this.has_file_polls_to_free.set(true),
+        pipe_read_scratch() => &this.pipe_read_scratch,
     }
 }
 
 impl MiniEventLoop {
     #[inline]
     pub fn as_event_loop_ctx(&'static self) -> bun_io::EventLoopCtx {
-        let this = core::ptr::from_ref(self).cast_mut();
-        // SAFETY: `self` is `'static`. Dispatch takes shared borrows only.
-        unsafe { bun_io::EventLoopCtx::new(bun_io::EventLoopCtxKind::Mini, this) }
+        bun_io::EventLoopCtx::from_static(self)
     }
 }
 

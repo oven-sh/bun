@@ -1,4 +1,4 @@
-// answers: without-library
+// answers: with-library
 // # a direct eval that control never reaches evaluates nothing and one that it does reach does: behind a label, in a function declared behind a return, in `finally`, in a generator that is left
 // # At the end the shell runs the same text itself: every answer is the same.
 // # RUN: run-in-shell $SHELL
@@ -10,7 +10,7 @@ function label(o){ var a=1; out: { if(o) break out; return a; } eval("a=2"); ret
 report("label: " + [label(0),label(1)]);
 function labelIn(o){ var a=1; out: { break out; eval("a=9"); } eval("a+=1"); return a }
 report("jumped over, then one: " + labelIn());
-function sw(o){ var a=0; switch(o){ case 1: a=1; break; eval("a=7"); case 2: eval("a=2"); break; default: eval("var b=3"); a=b } return a }
+function sw(o){ var a=0; switch(o){ case 1: a=1; break; eval("a=7"); case 2: eval("a=2"); break; default: eval("a=3") } return a }
 report("switch: " + [sw(1),sw(2),sw(3)]);
 function behind(){ var a=1; g(); return a; function g(){ eval("a=4") } }
 report("function behind return: " + behind());

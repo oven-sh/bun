@@ -857,7 +857,8 @@ describe.concurrent("WebSocket ping", () => {
 
 describe("undici dispatchers", () => {
   const ca = tlsCert.cert;
-  const relayed = new Set<unknown>();
+  /** Both ports of each open tunnel. The system gives one local port to connections with different peers. */
+  const relayed = new Set<string>();
   const echo: http.RequestListener = async (req, res) => {
     const { url, method, headers, rawHeaders, socket } = req;
     const { pathname, searchParams } = new URL(url!, "http://x");
@@ -870,12 +871,18 @@ describe("undici dispatchers", () => {
     res.writeHead(pathname === "/404" ? 404 : 200, { "content-type": "application/json" });
     // Undici's client writes `host`.
     const by = rawHeaders.includes("Host") ? "bun" : "undici";
-    const via = url![0] === "/" && !relayed.has(socket.remotePort) ? "direct" : "proxy";
+    const via = url![0] === "/" && !relayed.has(`${socket.remotePort} ${socket.localPort}`) ? "direct" : "proxy";
     res.end(JSON.stringify({ by, via, url, method, headers, body: await text(req).catch(() => "aborted") }));
   };
   const relay = (a: net.Socket, port: number, ready: Buffer | string) => {
-    const b = net.connect(port, "127.0.0.1", () => (relayed.add(b.localPort), a.write(ready), a.pipe(b).pipe(a)));
-    b.on("error", () => a.destroy()).prependListener("close", () => relayed.delete(b.localPort));
+    const b = net.connect(port, "127.0.0.1", () => {
+      const ports = `${b.localPort} ${port}`;
+      relayed.add(ports);
+      b.on("close", () => relayed.delete(ports));
+      a.write(ready);
+      a.pipe(b).pipe(a);
+    });
+    b.on("error", () => a.destroy());
   };
   // Answers for http: origins itself, and tunnels to the others.
   const withTunnel = <T extends net.Server>(server: T) =>
@@ -1495,8 +1502,9 @@ describe("undici dispatchers", () => {
     });
 
     it("keepAliveTimeout, pipelining: 0 and `reset` decide on the connection", async () => {
-      await using server = await listen(http.createServer((req, res) => res.end(`${req.socket.remotePort}`)));
-      const ports = async (...dispatchers: object[]) => {
+      let id = 0;
+      await using server = await listen(http.createServer((req: any, res) => res.end(`${(req.socket.id ??= ++id)}`)));
+      const sockets = async (...dispatchers: object[]) => {
         const seen = new Set();
         for (const dispatcher of dispatchers) seen.add(await (await fetch(server.origin, { dispatcher })).text());
         return seen.size;
@@ -1504,11 +1512,11 @@ describe("undici dispatchers", () => {
       const agent = (options?: object) => new undici.Agent(options);
       const kept = agent({ keepAliveTimeout: 6e4 });
       expect([
-        await ports(agent(), agent(), wrap(agent())),
-        await ports(kept, kept, wrap(kept)),
-        await ports(agent(), kept, agent({ keepAliveMaxTimeout: 6e4 })),
-        await ports(agent({ pipelining: 0 }), agent({ pipelining: 0 }), wrap(agent({ pipelining: 0 }))),
-        await ports(wrap(agent(), { reset: true }), wrap(agent(), { reset: true })),
+        await sockets(agent(), agent(), wrap(agent())),
+        await sockets(kept, kept, wrap(kept)),
+        await sockets(agent(), kept, agent({ keepAliveMaxTimeout: 6e4 })),
+        await sockets(agent({ pipelining: 0 }), agent({ pipelining: 0 }), wrap(agent({ pipelining: 0 }))),
+        await sockets(wrap(agent(), { reset: true }), wrap(agent(), { reset: true })),
       ]).toEqual([1, 1, 3, 3, 2]);
     });
 

@@ -2021,9 +2021,60 @@ pub mod bv2_impl {
     }
 
     impl<'a> BundleV2<'a> {
+        /// Chooses what each `require.resolve()` of a bundled file prints. While files are parsed, only
+        /// the first import of a file gets its path, and which import is first depends on timing.
+        ///
+        /// An entry point keeps its specifier, which finds its output. So does a package that the
+        /// bundle also imports: its path is only good on this machine. Anything else gets its path.
+        fn choose_require_resolve_paths(&mut self) -> Result<(), Error> {
+            let len = self.graph.input_files.len();
+            let mut imported = DynamicBitSet::init_empty(len)?;
+            let mut has_require_resolve = false;
+            for record in (self.graph.ast.items_import_records().iter()).flat_map(|it| it.as_slice()) {
+                if record.kind == ImportKind::RequireResolve {
+                    has_require_resolve = true;
+                } else if (record.source_index.get() as usize) < len {
+                    imported.set(record.source_index.get() as usize);
+                }
+            }
+            if !has_require_resolve {
+                return Ok(());
+            }
+
+            let mut entry_points = DynamicBitSet::init_empty(len)?;
+            for entry_point in self.graph.entry_points.iter() {
+                entry_points.set(entry_point.get() as usize);
+            }
+
+            let sources = self.graph.input_files.items_source();
+            let records = self.graph.ast.items_import_records_mut().iter_mut();
+            for record in records.flat_map(|it| it.as_mut_slice()) {
+                let index = record.source_index.get() as usize;
+                if record.kind != ImportKind::RequireResolve
+                    || index >= len
+                    || record.original_path.is_empty()
+                {
+                    continue;
+                }
+                let path = &sources[index].path;
+                let keeps_specifier = entry_points.is_set(index)
+                    || (imported.is_set(index)
+                        && path.is_node_module()
+                        && is_package_path(record.original_path));
+                record.path.text = if keeps_specifier {
+                    record.original_path
+                } else {
+                    path.text
+                };
+            }
+            Ok(())
+        }
+
         pub(crate) fn find_reachable_files(&mut self) -> Result<Box<[Index]>, Error> {
             // RAII guard — `Ctx` ends the span on Drop.
             let _trace = crate::perf::trace("Bundler.findReachableFiles");
+
+            self.choose_require_resolve_paths()?;
 
             // Create a quick index for server-component boundaries.
             // We need to mark the generated files as reachable, or else many files will appear missing.

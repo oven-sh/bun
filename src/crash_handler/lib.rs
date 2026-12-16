@@ -2298,7 +2298,7 @@ mod draft {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe extern "C" {
         /// Returns a static NUL-terminated string.
-        safe fn gnu_get_libc_version() -> *const c_char;
+        safe fn gnu_get_libc_version() -> bun_core::CStrRef<'static>;
     }
 
     // Only populated after JSC::VM::tryCreate. C++ writes this as a plain
@@ -2340,13 +2340,7 @@ mod draft {
                 let platform = bun_analytics::GenerateHeader::generate_platform::for_os();
                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
                 {
-                    let version = gnu_get_libc_version();
-                    let version_bytes: &[u8] = if version.is_null() {
-                        b""
-                    } else {
-                        // SAFETY: non-null branch — gnu_get_libc_version returned a valid C string.
-                        unsafe { bun_core::ffi::cstr(version) }.to_bytes()
-                    };
+                    let version_bytes = gnu_get_libc_version().to_cstr().to_bytes();
                     let kernel_version =
                         bun_analytics::GenerateHeader::generate_platform::kernel_version();
                     if platform.os == bun_analytics::OperatingSystem::Wsl {
@@ -3658,32 +3652,27 @@ mod draft {
         panic_impl(msg.slice(), None);
     }
 
-    /// # Safety
-    /// `message_ptr` must be valid for reads of `message_len` bytes.
     #[unsafe(no_mangle)]
-    unsafe extern "C" fn Bun__crashHandler(message_ptr: *const u8, message_len: usize) -> ! {
-        // SAFETY: caller passes a valid (ptr, len) byte slice
-        let msg = unsafe { core::slice::from_raw_parts(message_ptr, message_len) };
+    extern "C" fn Bun__crashHandler(message: bun_core::ffi::FfiSlice<'_>) -> ! {
         crash_handler(
-            CrashReason::Panic(msg),
+            CrashReason::Panic(message.as_slice()),
             TraceSeed::BeginAddr(debug::return_address()),
         );
     }
 
     /// Sets the thread's action to `Dlopen(path)`. `CrashHandler__endDlOpenAction` restores the previous action.
     /// # Safety
-    /// `path` must be a valid NUL-terminated C string that outlives the returned guard.
+    /// The guard must be dropped, not leaked.
     #[unsafe(no_mangle)]
     unsafe extern "C" fn CrashHandler__beginDlOpenAction(
-        path: *const c_char,
-    ) -> Box<ActionGuard<'static>> {
-        // SAFETY: path is a valid NUL-terminated C string that outlives the guard (caller contract)
-        let s: &'static [u8] = unsafe { bun_core::ffi::cstr(path) }.to_bytes();
+        path: bun_core::CStrRef<'_>,
+    ) -> Box<ActionGuard<'_>> {
+        let action = Action::Dlopen(path.to_cstr().to_bytes());
         // SAFETY: `CrashHandler__endDlOpenAction` drops it (caller contract)
-        Box::new(unsafe { ActionGuard::new(Action::Dlopen(s)) })
+        Box::new(unsafe { ActionGuard::new(action) })
     }
 
     /// On the thread that called `CrashHandler__beginDlOpenAction`.
     #[unsafe(no_mangle)]
-    extern "C" fn CrashHandler__endDlOpenAction(_: Box<ActionGuard<'static>>) {}
+    extern "C" fn CrashHandler__endDlOpenAction(_: Box<ActionGuard<'_>>) {}
 } // end mod draft

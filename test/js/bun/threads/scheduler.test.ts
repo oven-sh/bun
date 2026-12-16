@@ -70,7 +70,8 @@ function testCases(command: () => string[], takesAnyOption = true) {
   test.concurrent.each(cases)("eight carriers: %s", passesWith(eightCarriers));
   test.concurrent.each(cases)("one carrier: %s", passesWith(oneCarrier));
   const slowBesideOthers = "many Threads with timers";
-  test.concurrent.each(cases.filter(name => name !== slowBesideOthers))("kept apart: %s", passesWith(keptApart));
+  const fastBesideOthers = cases.filter(name => name !== slowBesideOthers);
+  test.concurrent.each(fastBesideOthers)("kept apart: %s", passesWith(keptApart));
   test.concurrent.each([
     "state of a Thread",
     "preemption",
@@ -159,7 +160,8 @@ function testCases(command: () => string[], takesAnyOption = true) {
   describe.if(takesAnyOption)("moving at every wait", () => {
     test.concurrent.each(cases)("eight carriers: %s", passesWith({ ...eightCarriers, ...moving }));
     test.concurrent.each(cases)("one carrier: %s", passesWith({ ...oneCarrier, ...moving }));
-    test.concurrent.each(cases)("kept apart: %s", passesWith({ ...keptApart, ...moving }));
+    test.concurrent.each(fastBesideOthers)("kept apart: %s", passesWith({ ...keptApart, ...moving }));
+    test.serial.each([slowBesideOthers])("kept apart: %s", passesWith({ ...keptApart, ...moving }));
   });
 
   // With assertions, its 5000 Threads can take longer than the default timeout beside the other cases.

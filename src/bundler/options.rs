@@ -795,9 +795,6 @@ pub(crate) fn defines_from_transform_options(
         let flags = DefineFlags::ONLY_MATCHES_PLAIN_DOT;
         raw_defines.insert(b"process.env.NODE_ENV", (&quoted_node_env, flags));
         raw_defines.insert(b"process.env.BUN_ENV", (&quoted_node_env, flags));
-        if framework_env.is_some_and(|env| env.node_env != ForceNodeEnv::Unspecified) {
-            env_defines.retain(|&(name, _)| !matches!(name, b"NODE_ENV" | b"BUN_ENV"));
-        }
 
         // Automatically set `process.browser` to `true` for browsers and false for node+js
         // This enables some extra dead code elimination
@@ -817,6 +814,10 @@ pub(crate) fn defines_from_transform_options(
             ..parse_define_expr(value, log, bump)?
         };
         insert_define(&mut define, key, data, log);
+    }
+    if framework_env.is_some_and(|env| env.node_env != ForceNodeEnv::Unspecified) {
+        // The mode stays, and so does a define, which can be there to keep a variable out of the bundle
+        env_defines.retain(|&(name, _)| define.get(&[b"process", b"env", name]).is_none());
     }
     for &(name, value) in &env_defines {
         let data = DefineData {
@@ -1548,11 +1549,12 @@ impl<'a> BundleOptions<'a> {
     }
 
     /// For CSS and `--no-bundle`: no `.map` file if the output goes to stdout or into one HTML file.
+    /// The build of a framework writes none either.
     pub(crate) fn source_map_that_fits_destination(&self) -> SourceMapOption {
         let is_stdout = matches!(self.destination, Destination::Stdout);
         if !self.full_source_maps()
             || self.compile_mode.is_standalone_html()
-            || (is_stdout && self.source_map.has_external_files())
+            || ((is_stdout || self.framework.is_some()) && self.source_map.has_external_files())
         {
             return SourceMapOption::None;
         }

@@ -60,6 +60,8 @@ pub(crate) struct Edge<const SIDE: bake::Side> {
     /// Previous edge in the "dependencies" linked list for the `imported` file.
     /// Enables O(1) removal from the middle of the list.
     pub(crate) prev_dependency: Option<EdgeIndex>,
+    /// `dependency` names `imported` in `import.meta.hot.accept`.
+    is_accepted: bool,
 }
 
 /// Heads of one file's two edge linked lists.
@@ -1200,16 +1202,20 @@ impl Graphs {
             }
         }
 
+        let is_accepted = ir_flags.contains(bun_ast::ImportRecordFlags::IS_HOT_ACCEPTED);
         let gop = quick_lookup.get_or_put(imported_file_index);
         if gop.found_existing {
+            let ei = gop.value_ptr.edge_index;
+            let edge = &mut graph.edges[ei.get() as usize];
             // Ends the walk of circular `@import`s. Each css root walks on its own, because two roots
             // of one bundle can import the same file and both need the edge.
             if gop.value_ptr.seen {
+                edge.is_accepted |= is_accepted;
                 return Ok(EdgeAttachmentResult::Stop);
             }
             gop.value_ptr.seen = true;
-            let ei = gop.value_ptr.edge_index;
-            graph.edges[ei.get() as usize].next_import = *new_imports;
+            edge.is_accepted = is_accepted;
+            edge.next_import = *new_imports;
             *new_imports = Some(ei);
         } else {
             // A new edge is needed to represent the dependency and import.
@@ -1220,6 +1226,7 @@ impl Graphs {
                 prev_dependency: None,
                 imported: imported_file_index,
                 dependency: file_index,
+                is_accepted,
             });
             if let Some(dep) = first_dep {
                 graph.edges[dep.get() as usize].prev_dependency = Some(edge);
@@ -1853,6 +1860,10 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
                         let mut it = self.edge_lists[index].first_dep;
                         while let Some(edge_index) = it {
                             let entry = self.edges[edge_index.get() as usize];
+                            it = entry.next_dependency;
+                            if entry.is_accepted {
+                                continue;
+                            }
                             let dep = entry.dependency;
                             self.stale_files.set(dep.get() as usize);
                             let k = &self.bundled_files.keys()[dep.get() as usize];
@@ -1864,7 +1875,6 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
                             } else {
                                 self.append_client_entry_point(entry_points, dep.get() as usize);
                             }
-                            it = entry.next_dependency;
                         }
                         self.append_client_entry_point(entry_points, index);
                     }

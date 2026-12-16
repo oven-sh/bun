@@ -39,6 +39,8 @@ pub(crate) mod io_reader;
 pub(crate) mod io_writer;
 #[path = "ParsedShellScript.rs"]
 pub(crate) mod parsed_shell_script;
+#[path = "StdinPipe.rs"]
+pub(crate) mod stdin_pipe;
 #[path = "Yield.rs"]
 pub(crate) mod yield_;
 

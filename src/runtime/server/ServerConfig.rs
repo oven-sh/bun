@@ -1,3 +1,4 @@
+use core::sync::atomic::Ordering;
 use std::io::Write as _;
 
 use bun_core::{LosslessFrom, ZBox};
@@ -11,6 +12,7 @@ use bun_uws_sys::router::Routes;
 use bun_wyhash::Wyhash;
 
 use bun_http_types::Method as http_method;
+use bun_jsc::virtual_machine::{HotReload, isBunTest};
 use bun_removable_features::{Feature, is_removed};
 use bun_url::{HttpScheme, URL};
 pub(crate) use http_method::{Method, Optional as MethodOptional};
@@ -116,7 +118,7 @@ impl Default for ServerConfig {
             base_uri: Box::default(),
             tls: ServerTls::Off,
             max_request_body_size: 1024 * 1024 * 128,
-            development: DevelopmentOption::Development,
+            development: DevelopmentOption::Production,
             broadcast_console_log_from_browser_to_server_for_bake: false,
             allowed_hosts: AllowedHosts::BuiltIn,
             enable_chrome_devtools_automatic_workspace_folders: true,
@@ -559,6 +561,24 @@ fn process_env_is_production(global: &JSGlobalObject) -> JsResult<bool> {
     Ok(false)
 }
 
+/// The mode of a server that has no `development` option.
+fn default_development(global: &JSGlobalObject) -> JsResult<DevelopmentOption> {
+    let vm = global.bun_vm();
+    // A test gets the same server with `--watch` and without.
+    if vm.hot_reload.get() == HotReload::None
+        || isBunTest.load(Ordering::Relaxed)
+        || vm.env_loader().get(b"NODE_ENV") == Some(b"production")
+        || vm.transpiler.is_production()
+        || process_env_is_production(global)?
+    {
+        return Ok(DevelopmentOption::Production);
+    }
+    Ok(match vm.transpiler.transform_options().serve_hmr {
+        Some(false) => DevelopmentOption::DevelopmentWithoutHmr,
+        _ => DevelopmentOption::Development,
+    })
+}
+
 fn get_routes_object(global: &JSGlobalObject, arg: JSValue) -> JsResult<Option<JSValue>> {
     for key in ["routes", "static"] {
         if let Some(routes) = arg.get(global, key)? {
@@ -682,14 +702,9 @@ impl ServerConfig {
         let bake_pages = vm.bake_pages.take();
 
         let mut args = ServerConfig {
-            development: if let Some(hmr) = vm.transpiler.transform_options().serve_hmr {
-                if !hmr {
-                    DevelopmentOption::DevelopmentWithoutHmr
-                } else {
-                    DevelopmentOption::Development
-                }
-            } else {
-                DevelopmentOption::Development
+            development: match opts.previous_development {
+                Some(development) => development,
+                None => default_development(global)?,
             },
 
             // If this is a node:cluster child, let's default to SO_REUSEPORT.
@@ -699,14 +714,6 @@ impl ServerConfig {
         };
         let mut hostname: Option<ZBox> = None;
         let mut unix: Option<ZBox> = None;
-
-        if env.get(b"NODE_ENV").unwrap_or(b"") == b"production" {
-            args.development = DevelopmentOption::Production;
-        }
-
-        if vm.transpiler.is_production() || process_env_is_production(global)? {
-            args.development = DevelopmentOption::Production;
-        }
 
         // Set tcp port from env / options
         let mut port: u16 = 'brk: {
@@ -774,7 +781,6 @@ impl ServerConfig {
                     DevelopmentOption::Production
                 };
             }
-            args.reuse_port = args.development == DevelopmentOption::Production;
         }
 
         // Only a dev server reads the bunfig list, and `development.allowedHosts` wins over it.
@@ -821,7 +827,7 @@ impl ServerConfig {
                 framework_router_list: Vec::new(),
                 user_routes: &mut args.static_routes,
                 global,
-                may_start_development_server: opts.may_start_development_server,
+                may_start_development_server: opts.previous_development.is_none(),
             };
             let init_ctx = &mut init_ctx_;
 
@@ -1172,7 +1178,7 @@ impl ServerConfig {
 
                     if args.development == DevelopmentOption::Production {
                         return Err(global.throw_invalid_arguments(format_args!(
-                            "TODO: 'development: false' in serve options with 'app'. For now, use `bun build --app` or set 'development: true'",
+                            "`app` is currently only supported when `development: true`. For production, use `bun build --app`",
                         )));
                     }
 
@@ -1388,7 +1394,6 @@ impl ServerConfig {
 #[derive(Clone, Copy)]
 pub(crate) struct FromJSOptions {
     pub(crate) allow_bake_config: bool,
-    pub(crate) may_start_development_server: bool,
     /// What the running server keeps answering with when a `reload()` config
     /// names no handler, as `apply_reload` applies it: `fetch` stays
     /// unless the new config replaces it, and callback routes stay as long as
@@ -1397,6 +1402,8 @@ pub(crate) struct FromJSOptions {
     /// reload, so they count for nothing here. Both are false for `Bun.serve()`.
     pub(crate) previous_fetch: bool,
     pub(crate) previous_routes: bool,
+    /// The mode of the running server, for a `reload()` config without `development`. `None` for `Bun.serve()`.
+    pub(crate) previous_development: Option<DevelopmentOption>,
 }
 
 pub(crate) struct UserRouteBuilder {

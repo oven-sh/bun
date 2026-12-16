@@ -5426,9 +5426,13 @@ impl<'p, 's> Checker<'p, 's> {
                 (self.p.pat_types).insert(&self.task, name, (this, false), Stored::new());
             }
             // `signature.resolvedReturnType = returnType` where the flag is set, unless the first look was cut short.
-            if let Some(ty) = first_look_return.filter(|_| self.interruptions() == interruptions)
-            {
-                (self.p.fn_return_types).insert(&self.task, (file, func), (ty, false), Stored::new());
+            if let Some(ty) = first_look_return.filter(|_| self.interruptions() == interruptions) {
+                (self.p.fn_return_types).insert(
+                    &self.task,
+                    (file, func),
+                    (ty, false),
+                    Stored::new(),
+                );
                 self.note_result(Query::Return(file, func));
             }
         } else if let Some(at) = self.fully_marked.outermost_tainted(&self.frames) {

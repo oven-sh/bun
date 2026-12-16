@@ -43,7 +43,7 @@ impl JSObject {
     }
 
     pub fn to_js(&self) -> JSValue {
-        JSValue::from_cell(self)
+        JSValue::from(self)
     }
 
     /// [`JSValue::fast_get`], which is only for objects.
@@ -140,7 +140,7 @@ impl JSObject {
         // A cell-tagged JSValue's
         // payload IS the JSCell* (NotCellMask bits are zero), so the raw usize
         // is the pointer. SAFETY: caller guarantees `owner.is_cell()`.
-        let owner_cell = owner.0 as *mut JSCell;
+        let owner_cell = owner.encoded() as *mut JSCell;
         // SAFETY: thin FFI shim; `owner_cell` is non-null per caller contract.
         // `global.as_ptr()` yields the raw FFI handle — JSGlobalObject is an
         // opaque JSC cell with interior mutability on the C++ side; Rust holds

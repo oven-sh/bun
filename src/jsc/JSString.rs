@@ -81,7 +81,7 @@ pub struct Latin1Characters<'a> {
 
 impl JSString {
     pub fn to_js(&self) -> JSValue {
-        JSValue::from_cell(self)
+        JSValue::from(self)
     }
 
     #[inline]

@@ -18,11 +18,12 @@ use crate::js_array_buffer::ArrayBufferContents;
 use crate::js_final_object::{DictionaryNames, InlineSlots, Shape};
 use crate::js_object::Identifier;
 use crate::js_string::{RacyText, TextEncoding};
+use crate::js_value::ImmediateValue;
 use crate::webcore::DOMException;
 use crate::webcore_types::serializable;
 use crate::{
-    JSArray, JSArrayBuffer, JSBigInt, JSFinalObject, JSMap, JSSet, JSString, JSValue, JsResult,
-    MarkedList, MarkedValues,
+    JSArray, JSArrayBuffer, JSBigInt, JSFinalObject, JSMap, JSSet, JSString, JsResult, MarkedList,
+    MarkedValues,
 };
 
 /// What comes with the bytes of a `Message`.
@@ -1942,14 +1943,12 @@ fn read_packed_array<'h, 'a>(
 
 /// As [`JsHeap::try_create_array_of_immediates`] does.
 fn decode_element<'a>(bits: u64) -> Option<JsLocal<'a>> {
-    let value = JSValue::from_encoded(bits as usize);
-    Some(match value {
-        _ if value.is_empty() => return None,
-        _ if let Some(int) = value.get_int32() => JsLocal::int32(int),
-        _ if let Some(double) = value.get_double() => JsLocal::number(double),
-        _ if let Some(boolean) = value.get_boolean() => JsLocal::boolean(boolean),
-        _ if value.is_null() => JsLocal::NULL,
-        _ => JsLocal::UNDEFINED,
+    (bits != 0).then(|| match ImmediateValue::from_bits(bits) {
+        ImmediateValue::Int32(int) => JsLocal::int32(int),
+        ImmediateValue::Double(double) => JsLocal::number(double),
+        ImmediateValue::Boolean(boolean) => JsLocal::boolean(boolean),
+        ImmediateValue::Null => JsLocal::NULL,
+        ImmediateValue::Undefined => JsLocal::UNDEFINED,
     })
 }
 

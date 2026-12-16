@@ -7,14 +7,14 @@ use crate::JSValue;
 /// responsible for dropping it, and consumers take fields out by transfer.
 #[repr(C)]
 pub struct Errorable<T> {
-    pub result: Result<T>,
-    pub success: bool,
+    result: Result<T>,
+    success: bool,
 }
 
 #[repr(C)]
-pub union Result<T> {
-    pub value: ManuallyDrop<T>,
-    pub err: JSValue,
+union Result<T> {
+    value: ManuallyDrop<T>,
+    err: JSValue,
 }
 
 impl<T> Errorable<T> {

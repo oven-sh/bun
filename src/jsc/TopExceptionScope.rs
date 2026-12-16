@@ -1,5 +1,4 @@
 use core::ffi::{c_char, c_uint};
-use core::ptr::NonNull;
 
 use crate::{Exception, JSGlobalObject, JSValue, JsError, JsResult};
 
@@ -208,8 +207,7 @@ impl TopExceptionScope {
     /// Only intended to be called when there is a pending exception.
     #[cfg(any(debug_assertions, bun_asan))]
     #[cold]
-    fn assertion_failure(&mut self, proof: NonNull<Exception>) -> ! {
-        let _ = proof;
+    fn assertion_failure(&mut self) -> ! {
         debug_assert!(core::ptr::eq(self.location, &raw const self.bytes[0]));
         TopExceptionScope__assertNoException(&mut self.bytes);
         unreachable!("assertionFailure called without a pending exception");
@@ -219,11 +217,11 @@ impl TopExceptionScope {
         self.exception().is_some()
     }
 
-    /// Get the thrown exception if it exists (like scope.exception() in C++)
-    pub fn exception(&mut self) -> Option<NonNull<Exception>> {
+    /// The pending `JSC::Exception` cell, not the thrown value (scope.exception() in C++)
+    pub fn exception(&mut self) -> Option<JSValue> {
         #[cfg(any(debug_assertions, bun_asan))]
         debug_assert!(core::ptr::eq(self.location, &raw const self.bytes[0]));
-        NonNull::new(TopExceptionScope__pureException(&mut self.bytes))
+        TopExceptionScope__pureException(&mut self.bytes).map(JSValue::from)
     }
 
     /// As `clear_exception`, but a TerminationException stays pending (JSC's
@@ -235,10 +233,10 @@ impl TopExceptionScope {
     }
 
     /// Get the thrown exception if it exists, or if an unhandled trap causes an exception to be thrown
-    pub(crate) fn exception_including_traps(&mut self) -> Option<NonNull<Exception>> {
+    pub(crate) fn exception_including_traps(&mut self) -> Option<&Exception> {
         #[cfg(any(debug_assertions, bun_asan))]
         debug_assert!(core::ptr::eq(self.location, &raw const self.bytes[0]));
-        NonNull::new(TopExceptionScope__exceptionIncludingTraps(&mut self.bytes))
+        TopExceptionScope__exceptionIncludingTraps(&mut self.bytes)
     }
 
     /// Intended for use with `?`. Returns if there is already a pending exception or if traps cause
@@ -272,10 +270,10 @@ impl TopExceptionScope {
             // terminate(), worker process.exit()) regardless of what the host
             // function returned, so it's never a return-value/exception
             // mismatch — let the caller's safepoint observe it.
-            if JSValue::from_cell(e.as_ptr()).is_termination_exception() {
+            if e.is_termination_exception() {
                 return;
             }
-            self.assertion_failure(e);
+            self.assertion_failure();
         }
     }
 
@@ -302,11 +300,11 @@ impl TopExceptionScope {
     /// If a non-termination exception, assertion failure.
     pub(crate) fn assert_no_exception_except_termination(&mut self) -> Result<(), JsError> {
         if let Some(e) = self.exception() {
-            if JSValue::from_cell(e.as_ptr()).is_termination_exception() {
+            if e.is_termination_exception() {
                 return Err(self.err_for_pending());
             }
             #[cfg(any(debug_assertions, bun_asan))]
-            self.assertion_failure(e);
+            self.assertion_failure();
             // In release we deliberately fall through and return `Ok` — an
             // unconditional panic here is worse for our users.
         }
@@ -647,12 +645,12 @@ unsafe extern "C" {
         alignment: usize,
     );
     /// only returns exceptions that have already been thrown. does not check traps
-    safe fn TopExceptionScope__pureException(ptr: &mut [u8; SIZE]) -> *mut Exception;
+    safe fn TopExceptionScope__pureException(ptr: &mut [u8; SIZE]) -> Option<&Exception>;
     safe fn TopExceptionScope__takeTerminationOutsideScript(ptr: &mut [u8; SIZE]) -> bool;
     safe fn TopExceptionScope__clearExceptionExceptTermination(ptr: &mut [u8; SIZE]);
     /// returns if an exception was already thrown, or if a trap (like another thread requesting
     /// termination) causes an exception to be thrown
-    safe fn TopExceptionScope__exceptionIncludingTraps(ptr: &mut [u8; SIZE]) -> *mut Exception;
+    safe fn TopExceptionScope__exceptionIncludingTraps(ptr: &mut [u8; SIZE]) -> Option<&Exception>;
     #[cfg(any(debug_assertions, bun_asan))]
     safe fn TopExceptionScope__assertNoException(ptr: &mut [u8; SIZE]);
     fn TopExceptionScope__destruct(ptr: *mut [u8; SIZE]);

@@ -2322,7 +2322,7 @@ pub(crate) mod js_bundler {
         safe fn JSBundlerPlugin__create(
             global: &JSGlobalObject,
             target: BunPluginTarget,
-        ) -> *mut Plugin;
+        ) -> &Plugin;
         safe fn JSBundlerPlugin__tombstone(plugin: &Plugin);
         safe fn JSBundlerPlugin__runOnEndCallbacks(
             plugin: &Plugin,
@@ -2357,8 +2357,8 @@ pub(crate) mod js_bundler {
         pub(crate) fn new(global: &JSGlobalObject, target: BunPluginTarget) -> Self {
             jsc::mark_binding();
             let plugin = JSBundlerPlugin__create(global, target);
-            JSValue::from_cell(plugin).protect();
-            Self(NonNull::new(plugin).expect("JSBundlerPlugin__create returns a cell"))
+            JSValue::from(plugin).protect();
+            Self(NonNull::from(plugin))
         }
 
         pub(crate) fn as_non_null(&self) -> NonNull<Plugin> {
@@ -2367,7 +2367,7 @@ pub(crate) mod js_bundler {
 
         /// Gives up the root without cancelling anything.
         fn into_js(self) -> JSValue {
-            let plugin = JSValue::from_cell(core::mem::ManuallyDrop::new(self).0.as_ptr());
+            let plugin = JSValue::from(&**core::mem::ManuallyDrop::new(self));
             plugin.unprotect();
             plugin
         }
@@ -2396,7 +2396,7 @@ pub(crate) mod js_bundler {
                 return;
             }
             self.tombstone();
-            JSValue::from_cell(self.0.as_ptr()).unprotect();
+            JSValue::from(&**self).unprotect();
         }
     }
 

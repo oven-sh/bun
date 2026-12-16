@@ -1669,7 +1669,7 @@ impl RewriterPipe {
         let result =
             (callback.function).call_for_running_script(global, callback.this_object, &args);
         if let Some(exception) = scope.exception() {
-            self.record_exception(JSValue::from_cell(exception.as_ptr()));
+            self.record_exception(exception);
             scope.clear_exception_except_termination();
             return stopped();
         }

@@ -26,13 +26,10 @@ const DOUBLE_ENCODE_OFFSET: i64 = 1 << 49;
 /// `PhantomData<*const ()>` enforces `!Send + !Sync` (negative impls are
 /// nightly-only and not used here for portability of the auto-trait inference).
 //
-// The spec encoding is `i64`; the inner field is `usize`
-// (same width on all supported 64-bit targets — see the size assert below)
-// because leaf modules pattern-match on `.0` with pointer/unsigned arithmetic.
-// `from_raw` is the signed view where sign-correct math matters.
+// Invariant: empty, a number, a boolean, `null`, `undefined`, or the address of a `JSC::JSCell`.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct JSValue(pub usize, PhantomData<*const ()>);
+pub struct JSValue(usize, PhantomData<*const ()>);
 
 const _: () = assert!(
     core::mem::size_of::<JSValue>() == core::mem::size_of::<i64>(),
@@ -50,20 +47,14 @@ impl JSValue {
     pub const TRUE: JSValue = JSValue(0x7, PhantomData);
     pub const FALSE: JSValue = JSValue(0x6, PhantomData);
 
-    /// `JSC::JSValue::ValueDeleted` (0x4) — sentinel returned by
-    /// `getIfPropertyExistsImpl` / `fastGet` when the property does not exist.
-    /// Deleted is a special encoding used in JSC hash-map internals for the
-    /// null state; it is re-used here for "not present".
-    pub(crate) const PROPERTY_DOES_NOT_EXIST: JSValue = JSValue(0x4, PhantomData);
-
-    /// Construct a JSValue from an opaque encoded bit-pattern.
+    /// [`is_cell`](Self::is_cell) of bits that need not be a valid value.
     #[inline]
-    pub const fn from_encoded(bits: usize) -> JSValue {
-        JSValue(bits, PhantomData)
+    pub(crate) fn encodes_cell(bits: u64) -> bool {
+        JSValue(bits as usize, PhantomData).is_cell()
     }
     /// Read the raw encoded bit-pattern.
     #[inline]
-    pub const fn encoded(self) -> usize {
+    pub(crate) const fn encoded(self) -> usize {
         self.0
     }
     #[inline]
@@ -71,10 +62,9 @@ impl JSValue {
         JSValue(raw as usize, PhantomData)
     }
 
-    /// Wrap a JSCell pointer as a JSValue (cell-tagged JSValues *are* the
-    /// pointer — `NotCellMask` bits are zero). Mirrors `JSValue.fromCell`.
+    /// SAFETY: `cell` is the address of a `JSC::JSCell`.
     #[inline]
-    pub fn from_cell<T>(cell: *const T) -> JSValue {
+    pub unsafe fn from_cell<T>(cell: *const T) -> JSValue {
         debug_assert!(!cell.is_null());
         JSValue(cell as usize, PhantomData)
     }
@@ -450,6 +440,49 @@ cell_casts! {
     pub(crate) fn as_custom_getter_setter(CustomGetterSetter) -> crate::CustomGetterSetter;
 }
 
+pub(crate) enum ImmediateValue {
+    Int32(i32),
+    Double(f64),
+    Boolean(bool),
+    Null,
+    Undefined,
+}
+
+impl ImmediateValue {
+    /// `bits` need not be a valid [`JSValue`]. Anything but a number, a boolean or `null` decodes as `Undefined`.
+    #[inline]
+    pub(crate) fn from_bits(bits: u64) -> Self {
+        let value = JSValue(bits as usize, PhantomData);
+        match value {
+            _ if let Some(int) = value.get_int32() => Self::Int32(int),
+            _ if let Some(double) = value.get_double() => Self::Double(double),
+            _ if let Some(boolean) = value.get_boolean() => Self::Boolean(boolean),
+            _ if value.is_null() => Self::Null,
+            _ => Self::Undefined,
+        }
+    }
+}
+
+macro_rules! impl_from_cell_ref {
+    ($($T:ty,)*) => {$(
+        impl From<&$T> for JSValue {
+            fn from(cell: &$T) -> Self {
+                JSValue(core::ptr::from_ref(cell) as usize, PhantomData)
+            }
+        }
+    )*};
+}
+
+impl_from_cell_ref! {
+    JSGlobalObject,
+    JSObject,
+    JSPromise,
+    JSString,
+    crate::Exception,
+    crate::JSArray,
+    bun_bundler::bundle_v2::api::JSBundler::Plugin,
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // Constructors.
 // ──────────────────────────────────────────────────────────────────────────
@@ -472,14 +505,11 @@ impl JSValue {
             Self::js_double_number(i as f64)
         }
     }
+    /// NaN payloads are cleared; the sign is preserved.
     pub fn js_number(n: f64) -> JSValue {
         JSC__JSValue__jsNumberFromDouble(n)
     }
-    /// `JSC::purifyNaN` (PureNaN.h) — canonicalizes every NaN to the one
-    /// payload that is safe to NaN-box. Required before boxing any `f64`
-    /// whose bit pattern comes from outside the engine (FFI memory, native
-    /// addons, wire formats): other NaN payloads collide with the JSValue
-    /// tag space and decode as forged cells or immediates.
+    /// `JSC::purifyNaN` (PureNaN.h) — canonicalizes every NaN.
     #[inline]
     pub fn purify_nan(n: f64) -> f64 {
         if n.is_nan() {
@@ -492,9 +522,10 @@ impl JSValue {
     /// `JSValue::jsDoubleNumber` (JSCJSValueInlines.h) — boxes an `f64`
     /// *always* as a double-encoded immediate (no int32 fast path). Required
     /// when the consumer round-trips through `f64::to_bits` / `as_number` and
-    /// must see the original bit pattern (e.g. [`from_ptr_address`]).
+    /// must see the original bit pattern (e.g. [`from_ptr_address`]). Every NaN is canonicalized.
     #[inline]
     pub fn js_double_number(n: f64) -> JSValue {
+        let n = Self::purify_nan(n);
         JSValue::from_raw((n.to_bits() as i64).wrapping_add(DOUBLE_ENCODE_OFFSET))
     }
     pub fn js_empty_string(global: &JSGlobalObject) -> JSValue {
@@ -960,13 +991,7 @@ impl JSValue {
         let v = host_fn::from_js_host_call_generic(global, || {
             JSC__JSValue__fastGet(self, global, builtin_name as u8)
         })?;
-        // `.property_does_not_exist_on_object` (0x4) and
-        // `.js_undefined` map to None; `.zero` ⇒ exception (handled above).
-        if v.0 == JSValue::PROPERTY_DOES_NOT_EXIST.0 || v.is_undefined() {
-            Ok(None)
-        } else {
-            Ok(Some(v))
-        }
+        Ok((!v.is_undefined()).then_some(v))
     }
 
     /// `get` for a key that is one of `BunCommonStrings.h`'s, without the
@@ -978,11 +1003,7 @@ impl JSValue {
     ) -> JsResult<Option<JSValue>> {
         debug_assert!(self.is_object());
         let v = host_fn::from_js_host_call_generic(global, || key.get_property(self, global))?;
-        if v.0 == JSValue::PROPERTY_DOES_NOT_EXIST.0 || v.is_undefined() {
-            Ok(None)
-        } else {
-            Ok(Some(v))
-        }
+        Ok((!v.is_undefined()).then_some(v))
     }
 
     /// Safe to use on any JSValue.
@@ -1020,13 +1041,7 @@ impl JSValue {
                 property.len(),
             )
         }?;
-        // `.property_does_not_exist_on_object` (encoded 0x4 = ValueDeleted)
-        // and `.js_undefined` map to None. `.zero` ⇒ exception (handled above).
-        if v.0 == JSValue::PROPERTY_DOES_NOT_EXIST.0 || v.is_undefined() {
-            Ok(None)
-        } else {
-            Ok(Some(v))
-        }
+        Ok((!v.is_undefined()).then_some(v))
     }
     pub fn get_if_property_exists(
         self,

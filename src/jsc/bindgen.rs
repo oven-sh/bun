@@ -333,7 +333,6 @@ impl<'a> JsHeap<'a> {
 
     #[inline]
     pub fn create_date(&self, time_value: f64) -> JsLocal<'a> {
-        let time_value = JSValue::purify_nan(time_value);
         JsLocal::from_raw(JSValue::from_date_number(self.global_object(), time_value))
     }
 
@@ -941,7 +940,8 @@ impl<'a> JsLocal<'a, JSString> {
     #[doc(hidden)]
     #[inline(always)]
     pub unsafe fn from_cell(cell: *mut c_void, _: &JsHeap<'a>) -> Self {
-        Self::from_raw(JSValue::from_cell(cell))
+        // SAFETY: the caller guarantees that `cell` is a `JSString`.
+        Self::from_raw(unsafe { JSValue::from_cell(cell) })
     }
 
     #[inline(always)]
@@ -1418,7 +1418,7 @@ pub unsafe trait JsPayload: Sized + 'static {
     #[inline]
     unsafe fn wrapper_value(&self) -> JSValue {
         // SAFETY: the payload is at this offset in its cell.
-        JSValue::from_cell(unsafe { core::ptr::from_ref(self).byte_sub(Self::PAYLOAD_OFFSET) })
+        unsafe { JSValue::from_cell(core::ptr::from_ref(self).byte_sub(Self::PAYLOAD_OFFSET)) }
     }
 }
 
@@ -1625,7 +1625,8 @@ impl<'a, T> JsWrapper<'a, T> {
 
     #[inline(always)]
     pub fn to_js(self) -> JSValue {
-        JSValue::from_cell(self.0.as_ptr())
+        // SAFETY: a `JsWrapper` holds the address of a wrapper cell.
+        unsafe { JSValue::from_cell(self.0.as_ptr()) }
     }
 
     /// `heap`, to allocate with the global object of the wrapper's class. The function that was called can be another realm's.

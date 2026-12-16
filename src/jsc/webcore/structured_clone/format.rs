@@ -23,6 +23,7 @@ use crate::bindgen::JsLocal;
 use crate::error_instance::ErrorType;
 use crate::js_array_buffer::ViewType;
 use crate::js_string::{RacyText, TextEncoding};
+use crate::js_value::ImmediateValue;
 use crate::{JSType, JSValue};
 
 const _: () = assert!(cfg!(target_endian = "little"));
@@ -173,18 +174,18 @@ impl Tagged {
 
     #[inline]
     pub(super) fn immediate(value: JSValue) -> Self {
-        if let Some(int) = value.get_int32() {
-            return Self::int32(int);
+        Self::immediate_from_bits(value.encoded() as u64)
+    }
+
+    #[inline]
+    pub(super) fn immediate_from_bits(bits: u64) -> Self {
+        match ImmediateValue::from_bits(bits) {
+            ImmediateValue::Int32(int) => Self::int32(int),
+            ImmediateValue::Double(double) => Self::new(tag::DOUBLE, double.to_bits(), 8),
+            ImmediateValue::Boolean(boolean) => Self::new(tag::FALSE + u8::from(boolean), 0, 0),
+            ImmediateValue::Null => Self::new(tag::NULL, 0, 0),
+            ImmediateValue::Undefined => Self::new(tag::UNDEFINED, 0, 0),
         }
-        if let Some(double) = value.get_double() {
-            return Self::new(tag::DOUBLE, double.to_bits(), 8);
-        }
-        let tag = if let Some(boolean) = value.get_boolean() {
-            tag::FALSE + u8::from(boolean)
-        } else {
-            tag::UNDEFINED + u8::from(value.is_null())
-        };
-        Self::new(tag, 0, 0)
     }
 
     #[inline]

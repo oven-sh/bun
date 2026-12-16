@@ -20,7 +20,7 @@ impl JSArray {
     }
 
     pub(crate) fn iterator<'a>(&self, global: &'a JSGlobalObject) -> JsResult<JSArrayIterator<'a>> {
-        JSValue::from_cell(self).array_iterator(global)
+        JSValue::from(self).array_iterator(global)
     }
 }
 

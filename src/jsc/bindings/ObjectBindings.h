@@ -14,13 +14,6 @@ namespace Bun {
  * This method also does not support index properties.
  */
 JSC::JSValue getIfPropertyExistsPrototypePollutionMitigation(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSObject* object, const JSC::PropertyName& name);
-/**
- * Same as `getIfPropertyExistsPrototypePollutionMitigation`, but uses
- * JSValue::ValueDeleted instead of `JSC::jsUndefined` to encode the lack of a
- * property. This is used by some JS bindings that want to distinguish between
- * the property not existing and the property being undefined.
- */
-JSC::JSValue getIfPropertyExistsPrototypePollutionMitigationUnsafe(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSObject* object, const JSC::PropertyName& name);
 
 ALWAYS_INLINE JSC::JSValue getIfPropertyExistsPrototypePollutionMitigation(JSC::JSGlobalObject* globalObject, JSC::JSObject* object, const JSC::PropertyName& name)
 {

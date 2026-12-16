@@ -421,7 +421,7 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] __attribute__((minsize)) JSC::EncodedJS
     MarkedArgumentBuffer args;
     args.append(JSValue::decode(original));
     args.append(JSFunction::create(vm, globalObject, 0, "now"_s, functionFakePerformanceNow, ImplementationVisibility::Public));
-    args.append(jsNumber(timeOrigin));
+    args.append(jsNumber(purifyNaN(timeOrigin)));
     JSValue fake = JSC::profiledCall(globalObject, ProfilingReason::API, create, JSC::getCallData(create), jsUndefined(), args);
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(fake);

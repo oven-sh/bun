@@ -4927,7 +4927,7 @@ impl VirtualMachine {
         let mut formatter = crate::console_object::Formatter::new(self.global());
         let colors = bun_core::Output::enable_ansi_colors_stderr();
         self.print_errorlike_object(
-            exception.value(),
+            JSValue::from(exception),
             Some(exception),
             exception_list,
             &mut formatter,

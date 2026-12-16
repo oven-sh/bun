@@ -787,15 +787,9 @@ fn immediates_as_elements(writer: &mut Writer, elements: Elements<'_>, start: u3
             all,
             start,
             |it| it == 0,
-            |it| (!encodes_cell(it)).then(|| Tagged::immediate(JSValue::from_encoded(it as usize))),
+            |it| (!JSValue::encodes_cell(it)).then(|| Tagged::immediate_from_bits(it)),
         ),
     }
-}
-
-/// For [`Elements::Values`].
-#[inline]
-fn encodes_cell(value: u64) -> bool {
-    JSValue::from_encoded(value as usize).is_cell()
 }
 
 /// A guess.
@@ -868,9 +862,10 @@ fn pack_elements(writer: &mut Writer, elements: Elements<'_>) -> bool {
             writer.slice(bun_core::slice_as_bytes(elements));
         }
         Elements::Values(elements) => {
-            let has_cell =
-                |chunk: &[u64]| (chunk.iter()).fold(false, |found, &it| found | encodes_cell(it));
-            if elements.first().copied().is_some_and(encodes_cell)
+            let has_cell = |chunk: &[u64]| {
+                (chunk.iter()).fold(false, |found, &it| found | JSValue::encodes_cell(it))
+            };
+            if elements.first().copied().is_some_and(JSValue::encodes_cell)
                 || elements.chunks(16).any(has_cell)
             {
                 return false;

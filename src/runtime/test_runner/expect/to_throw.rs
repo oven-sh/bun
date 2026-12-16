@@ -81,7 +81,7 @@ fn message_of(global: &JSGlobalObject, thrown: JSValue) -> JsResult<Option<JSVal
     if let Some(thrown) = thrown.get_object() {
         thrown.fast_get(global, BuiltinName::Message)
     } else {
-        Ok(Some(JSValue::from_cell(thrown.to_js_string(global)?)))
+        Ok(Some(thrown.to_js_string(global)?.to_js()))
     }
 }
 

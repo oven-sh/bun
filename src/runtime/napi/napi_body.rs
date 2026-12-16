@@ -306,7 +306,7 @@ unsafe extern "C" {
     pub(super) fn NapiHandleScope__open(env: *mut NapiEnv, escapable: bool)
     -> *mut NapiHandleScope;
     pub(super) fn NapiHandleScope__close(env: *mut NapiEnv, current: *mut NapiHandleScope);
-    fn NapiHandleScope__append(env: *mut NapiEnv, value: usize);
+    fn NapiHandleScope__append(env: *mut NapiEnv, value: JSValue);
     safe fn NapiHandleScope__escape(handle_scope: &NapiHandleScope, value: JSValue) -> bool;
 }
 
@@ -336,7 +336,7 @@ impl NapiHandleScope {
     /// native module doesn't keep it visible on the stack.
     fn append(env: &NapiEnv, value: JSValue) {
         // SAFETY: env is valid; C++ appends to the current scope (interior mutability).
-        unsafe { NapiHandleScope__append(env.as_mut_ptr(), value.encoded()) }
+        unsafe { NapiHandleScope__append(env.as_mut_ptr(), value) }
     }
 
     /// Move a value from the current handle scope (which must be escapable) to the reserved escape
@@ -400,16 +400,16 @@ type AddonBox<T> = ManuallyDrop<Box<T>>;
 /// you must use these functions rather than convert between napi_value and jsc::JSValue directly
 #[repr(transparent)]
 #[derive(Copy, Clone)]
-pub(crate) struct napi_value(i64);
+pub(crate) struct napi_value(JSValue);
 
 impl napi_value {
     pub(crate) fn get(self) -> JSValue {
-        JSValue::from_encoded(self.0 as usize)
+        self.0
     }
 
     pub(crate) fn create(env: &NapiEnv, val: JSValue) -> napi_value {
         NapiHandleScope::append(env, val);
-        napi_value(val.encoded() as i64)
+        napi_value(val)
     }
 }
 
@@ -1361,7 +1361,7 @@ unsafe extern "C" fn napi_make_callback(
 
     let this_value = recv;
     let args_slice: &[JSValue] = if arg_count > 0 {
-        // SAFETY: napi_value is repr(transparent) over i64, same as JSValue; the
+        // SAFETY: napi_value is repr(transparent) over JSValue; the
         // arg_count > 0 && args.is_null() case returned napi_invalid_arg above,
         // and caller guarantees [args, args+arg_count) is valid.
         unsafe { bun_core::ffi::slice(args.cast::<JSValue>(), arg_count) }
@@ -1833,10 +1833,7 @@ extern "C" fn napi_create_date(
     bun_output::scoped_log!(napi, "napi_create_date");
     let env = preamble!(env_);
     let result = get_out!(env, result_);
-    result.set(
-        env,
-        JSValue::from_date_number(env.to_js(), JSValue::purify_nan(time)),
-    );
+    result.set(env, JSValue::from_date_number(env.to_js(), time));
     env.ok()
 }
 
@@ -2920,7 +2917,7 @@ impl ThreadSafeFunction {
         // No func at creation => null js_callback (Node), not encoded undefined.
         let js = match target.callback.get() {
             Some(v) => napi_value::create(env, v),
-            None => napi_value(0),
+            None => napi_value(JSValue::ZERO),
         };
         env.complete_in_context(js_side.context, || {
             // SAFETY: the addon's callback, with its context and an item it queued.
@@ -2940,7 +2937,7 @@ impl ThreadSafeFunction {
         };
         while let Some(item) = items.read_item() {
             // SAFETY: as in `deliver`.
-            unsafe { call_js(ptr::null_mut(), napi_value(0), self.ctx, item) };
+            unsafe { call_js(ptr::null_mut(), napi_value(JSValue::ZERO), self.ctx, item) };
         }
     }
 

@@ -73,26 +73,6 @@ static bool getNonIndexPropertySlotPrototypePollutionMitigation(JSC::VM& vm, JSO
     return false;
 }
 
-// Returns empty for exception, returns deleted if not found.
-// Be careful when handling the return value.
-JSC::JSValue getIfPropertyExistsPrototypePollutionMitigationUnsafe(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSObject* object, const JSC::PropertyName& name)
-{
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    auto propertySlot = PropertySlot(object, PropertySlot::InternalMethodType::Get);
-    auto isDefined = getNonIndexPropertySlotPrototypePollutionMitigation(vm, object, globalObject, name, propertySlot);
-
-    if (!isDefined) {
-        RETURN_IF_EXCEPTION(scope, {});
-        return JSValue::decode(JSC::JSValue::ValueDeleted);
-    }
-
-    scope.assertNoExceptionExceptTermination();
-    RETURN_IF_EXCEPTION(scope, {});
-    JSValue value = propertySlot.getValue(globalObject, name);
-    RETURN_IF_EXCEPTION(scope, {});
-    return value;
-}
-
 JSC::JSValue getIfPropertyExistsPrototypePollutionMitigation(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSObject* object, const JSC::PropertyName& name)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -375,8 +355,15 @@ extern "C" EncodedJSValue JSC__JSObject__getIfExistsNamedBy(JSObject* object, JS
 extern "C" EncodedJSValue JSC__JSObject__getOption(JSObject* object, JSGlobalObject* globalObject, const EncodedSlice& name)
 {
     VM& vm = globalObject->vm();
-    auto value = JSValue::encode(getIfPropertyExistsPrototypePollutionMitigationUnsafe(vm, globalObject, object, toIdentifier(vm, name, NameIs::Common)));
-    return value == JSValue::ValueDeleted ? EncodedJSValue {} : value;
+    auto identifier = toIdentifier(vm, name, NameIs::Common);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto propertySlot = PropertySlot(object, PropertySlot::InternalMethodType::Get);
+    auto isDefined = getNonIndexPropertySlotPrototypePollutionMitigation(vm, object, globalObject, identifier, propertySlot);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!isDefined) return {};
+    JSValue value = propertySlot.getValue(globalObject, identifier);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(value);
 }
 
 extern "C" EncodedJSValue JSC__JSObject__getDirectData(JSObject* object, JSGlobalObject* globalObject, JSString* atom)

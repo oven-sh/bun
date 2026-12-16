@@ -316,7 +316,7 @@ extern "C" JSC::EncodedJSValue Bun__CommonStringsForRust__toJS(CommonStringsForR
 // `object[commonString]`, without a StringImpl and an atom-table probe per call:
 // the JSString keeps the atom once it has been asked for its identifier.
 // Same return convention as JSC__JSValue__fastGet: empty for an exception,
-// the deleted value when the property does not exist.
+// undefined when the property does not exist.
 extern "C" JSC::EncodedJSValue Bun__CommonStringsForRust__getProperty(JSC::EncodedJSValue encodedObject, Zig::GlobalObject* globalObject, CommonStringsForRust commonString)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -325,7 +325,7 @@ extern "C" JSC::EncodedJSValue Bun__CommonStringsForRust__getProperty(JSC::Encod
     ASSERT(object);
     auto identifier = JSC::asString(toJS(globalObject, commonString))->toIdentifier(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    RELEASE_AND_RETURN(scope, JSValue::encode(Bun::getIfPropertyExistsPrototypePollutionMitigationUnsafe(vm, globalObject, object, JSC::PropertyName(identifier))));
+    RELEASE_AND_RETURN(scope, JSValue::encode(Bun::getIfPropertyExistsPrototypePollutionMitigation(vm, globalObject, object, JSC::PropertyName(identifier))));
 }
 
 // Must be kept in sync with src/http_types/FetchCacheMode.rs

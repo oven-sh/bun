@@ -1,4 +1,4 @@
-use crate::{JSGlobalObject, JSValue, ZigStackTrace};
+use crate::{JSGlobalObject, ZigStackTrace};
 
 bun_opaque::opaque_handle! {
     /// Opaque representation of a JavaScript exception
@@ -11,15 +11,10 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         stack: &mut ZigStackTrace<'_>,
     );
-    safe fn JSC__Exception__asJSValue(this: &Exception) -> JSValue;
 }
 
 impl Exception {
     pub(crate) fn get_stack_trace(&self, global: &JSGlobalObject, stack: &mut ZigStackTrace<'_>) {
         JSC__Exception__getStackTrace(self, global, stack);
-    }
-
-    pub fn value(&self) -> JSValue {
-        JSC__Exception__asJSValue(self)
     }
 }

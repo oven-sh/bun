@@ -172,7 +172,7 @@ impl StrongCell {
 impl JSPromise {
     #[inline]
     pub fn to_js(&self) -> JSValue {
-        JSValue::from_cell(self)
+        JSValue::from(self)
     }
 
     /// Wrap a fallible host call in a Promise: if `f` throws, the promise is

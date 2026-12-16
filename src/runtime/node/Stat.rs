@@ -18,6 +18,20 @@ pub(crate) struct StatType<const BIG: bool> {
 
 type StatTimespec = Timespec;
 
+mod stat_time_ms {
+    /// A time in milliseconds. It is computed from integers, so it is never NaN.
+    #[repr(transparent)]
+    pub(super) struct StatTimeMs(f64);
+
+    impl StatTimeMs {
+        pub(super) fn new((sec, nsec): (i64, i64)) -> Self {
+            // Floating-point to preserve sub-millisecond precision (e.g. 1773248895434.0544).
+            Self((sec as f64) * 1000.0 + (nsec as f64) / 1_000_000.0)
+        }
+    }
+}
+use stat_time_ms::StatTimeMs;
+
 impl<const BIG: bool> StatType<BIG> {
     // The default `Box::new` / `Drop` give the needed semantics (mimalloc-backed
     // via the global allocator), so no explicit `new`/`deinit` methods are needed.
@@ -37,12 +51,6 @@ impl<const BIG: bool> StatType<BIG> {
         );
         #[cfg(not(windows))]
         (ts.sec, ts.nsec)
-    }
-
-    fn to_time_ms_f64(ts: StatTimespec) -> f64 {
-        let (sec, nsec) = Self::timespec_parts(ts);
-        // Floating-point to preserve sub-millisecond precision (e.g. 1773248895434.0544).
-        (sec as f64) * 1000.0 + (nsec as f64) / 1_000_000.0
     }
 
     fn get_birthtime(stat_: &PosixStat) -> StatTimespec {
@@ -98,10 +106,10 @@ impl<const BIG: bool> StatType<BIG> {
             });
         }
 
-        let atime_ms: f64 = Self::to_time_ms_f64(a_time);
-        let mtime_ms: f64 = Self::to_time_ms_f64(m_time);
-        let ctime_ms: f64 = Self::to_time_ms_f64(c_time);
-        let birthtime_ms: f64 = Self::to_time_ms_f64(b_time);
+        let atime_ms = StatTimeMs::new(Self::timespec_parts(a_time));
+        let mtime_ms = StatTimeMs::new(Self::timespec_parts(m_time));
+        let ctime_ms = StatTimeMs::new(Self::timespec_parts(c_time));
+        let birthtime_ms = StatTimeMs::new(Self::timespec_parts(b_time));
 
         Ok(Bun__createJSStatsObject(
             global,
@@ -139,10 +147,10 @@ unsafe extern "C" {
         size: u64,
         blksize: u64,
         blocks: u64,
-        atime_ms: f64,
-        mtime_ms: f64,
-        ctime_ms: f64,
-        birthtime_ms: f64,
+        atime_ms: StatTimeMs,
+        mtime_ms: StatTimeMs,
+        ctime_ms: StatTimeMs,
+        birthtime_ms: StatTimeMs,
     ) -> JSValue;
 
     safe fn Bun__createJSBigIntStatsObject(

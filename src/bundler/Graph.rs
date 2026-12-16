@@ -20,7 +20,7 @@ pub struct Graph<'a> {
     /// Drops before `pool`, whose workers' arenas hold parts of each stylesheet.
     pub(crate) css_asts: CssAsts<'a>,
     /// Drops before the fields below, which tasks borrow. Boxed: its threads use it while the bundle thread changes the graph.
-    pool: Box<ThreadPool>,
+    pool: Box<ThreadPool<'a>>,
     pub(crate) heap: &'a ThreadLocalArena,
 
     /// Mapping user-specified entry points to their Source Index
@@ -180,7 +180,7 @@ bitflags::bitflags! {
 }
 
 impl<'a> Graph<'a> {
-    pub(crate) fn new(heap: &'a ThreadLocalArena, pool: ThreadPool) -> Self {
+    pub(crate) fn new(heap: &'a ThreadLocalArena, pool: ThreadPool<'a>) -> Self {
         Self {
             css_asts: CssAsts::default(),
             pool: Box::new(pool),
@@ -210,7 +210,7 @@ impl<'a> Graph<'a> {
 
 impl<'a> Graph<'a> {
     #[inline]
-    pub(crate) fn pool(&self) -> &ThreadPool {
+    pub(crate) fn pool(&self) -> &ThreadPool<'a> {
         &self.pool
     }
 

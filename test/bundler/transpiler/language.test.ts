@@ -221,6 +221,16 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     output: "1",
     runs: ["run"],
   },
+  "a labeled function beside a variable of its name": {
+    file: "entry.js",
+    code: `early(); var early; label: function early() { console.log("early", typeof early); } label: function late() {} { var late; } var value = 1; label: function value() {} console.log(typeof late, typeof value);`,
+    output: "early function\nfunction number",
+  },
+  "a labeled function beside a variable of its name, in CommonJS": {
+    file: "entry.cjs",
+    code: `early(); var early; label: function early() { console.log("early", typeof early); } label: function late() {} { var late; } var value = 1; label: function value() {} console.log(typeof late, typeof value);`,
+    output: "early function\nfunction number",
+  },
   "a labeled function that is declared again": {
     code: `{ function f() { return 1; } label: function f() { return 2; } console.log(f()); } console.log(f());`,
     output: "2\n2",

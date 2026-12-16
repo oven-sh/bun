@@ -527,6 +527,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) called_binary: Option<js_ast::StoreRef<E::Binary>>,
     pub(crate) derived_constructor: Option<bun_ast::Loc>,
     pub(crate) has_await_binding: bool,
+    pub(crate) labeled_functions: Vec<Ref>,
     pub(crate) unused_expression_names: HashMap<usize, js_ast::LocRef>,
     pub(crate) loop_body: js_ast::StmtData,
     pub(crate) is_control_flow_dead: bool,
@@ -7792,6 +7793,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         )
     }
 
+    pub(crate) fn is_labeled_function_beside_variable(&self, name: Ref) -> bool {
+        if !self.labeled_functions.contains(&name)
+            || self.symbols[name.inner_index() as usize].remove_overwritten_function_declaration()
+        {
+            return false;
+        }
+        let function = js_ast::symbol::follow_symbols(&self.symbols, name);
+        self.symbols.iter().enumerate().any(|(index, symbol)| {
+            let link = symbol.link.get();
+            let variable = match link.is_valid() {
+                true => js_ast::symbol::follow_symbols(&self.symbols, link).inner_index(),
+                false => index as u32,
+            };
+            symbol.kind == js_ast::symbol::Kind::Hoisted && variable == function.inner_index()
+        })
+    }
+
     pub(crate) fn wrap_identifier_hoisting(&mut self, loc: bun_ast::Loc, r#ref: Ref) -> Expr {
         self.relocated_top_level_vars
             .push(LocRef { loc, ref_: r#ref });
@@ -9282,6 +9300,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             called_binary: None,
             derived_constructor: None,
             has_await_binding: false,
+            labeled_functions: Vec::new(),
             unused_expression_names: HashMap::default(),
             stmt_expr_value: null_expr_data(),
             loop_body: null_stmt_data(),

@@ -1569,6 +1569,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // moves this statement to the end when it generates code.
                             break 'list_getter &mut after;
                         }
+                        StmtData::SFunction(data)
+                            if p.is_labeled_function_beside_variable(
+                                data.func.name.unwrap().ref_,
+                            ) =>
+                        {
+                            hoisted_start = Some(visited.len());
+                        }
                         StmtData::SFunction(data) => {
                             // Manually hoist block-level function declarations to preserve semantics.
                             // This is only done for function declarations that are not generators
@@ -1702,7 +1709,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             // case we give up and do not preserve the semantics of the original code.
                             let name = data.func.name.unwrap();
                             let name_ref = name.ref_;
-                            if p.current_scope.contains_direct_eval {
+                            let is_beside_variable =
+                                p.is_labeled_function_beside_variable(name_ref);
+                            if p.current_scope.contains_direct_eval && !is_beside_variable {
                                 if let Some(hoisted_ref) =
                                     p.hoisted_ref_for_sloppy_mode_block_fn.get(&name_ref)
                                 {
@@ -1726,13 +1735,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 let is_used = p.symbols[name_ref.inner_index() as usize]
                                     .use_count_estimate
                                     > 0;
-                                is_made_hoisted = p.options.features.minify_keep_names
-                                    && hoisted_ref.is_some_and(|it| {
-                                        // Inside a `with`, the hoisted name may belong to its object.
-                                        !is_used
-                                            || !p.symbols[it.inner_index() as usize]
-                                                .must_not_be_renamed()
-                                    });
+                                is_made_hoisted = is_beside_variable
+                                    || p.options.features.minify_keep_names
+                                        && hoisted_ref.is_some_and(|it| {
+                                            // Inside a `with`, the hoisted name may belong to its object.
+                                            !is_used
+                                                || !p.symbols[it.inner_index() as usize]
+                                                    .must_not_be_renamed()
+                                        });
                                 let decls = if is_made_hoisted {
                                     &mut var_decls
                                 } else {
@@ -1756,7 +1766,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 // Also write the function to the hoisted sibling symbol if applicable
                                 if is_made_hoisted {
                                     p.record_scope_use(declared);
-                                    if is_used {
+                                    if is_used && !is_beside_variable {
                                         p.record_usage(declared);
                                         let value = p.new_expr(
                                             E::Identifier {

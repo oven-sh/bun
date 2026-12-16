@@ -1768,7 +1768,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && p.esm_export_keyword.len == 0
             && !p.next_token_matches(|p| p.lexer.token == T::TAsterisk)
         {
-            return p.parse_stmt(opts);
+            let stmt = p.parse_stmt(opts)?;
+            if p.outer_scopes.is_empty()
+                && let js_ast::StmtData::SFunction(function) = stmt.data
+                && let Some(name) = function.func.name
+            {
+                p.labeled_functions.push(name.ref_);
+            }
+            return Ok(stmt);
         }
 
         p.push_scope_for_parse_pass(js_ast::scope::Kind::Label, loc);

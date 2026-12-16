@@ -2454,6 +2454,8 @@ Socket.prototype.ref = function ref() {
   if (tlsSocket) tlsSocket.ref();
   // Once the reads are over, only a pending write holds the loop.
   else if (!this[kended] || this[kWriteReq]) socket.ref();
+  // TLS in TLS has no fd of its own.
+  unadoptedTransport(this)?.ref?.();
   return this;
 };
 
@@ -2628,6 +2630,7 @@ Socket.prototype.unref = function unref() {
   const tlsSocket = socket[kAdoptedTLSRaw];
   if (tlsSocket) tlsSocket.unref();
   else if (!waitsForKernel(this)) socket.unref();
+  unadoptedTransport(this)?.unref?.();
   return this;
 };
 

@@ -429,6 +429,27 @@ test.each(["socket.unref();", "socket.ref(); tlsSocket.unref();"])(
   },
 );
 
+test("TLS over TLS: unref() of the inner socket lets the process exit, and ref() takes that back", async () => {
+  const server = tls.createServer(certs, outer => wrapAndEcho(outer.on("error", () => {})));
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const script = `
+    const tls = require("tls");
+    // A process that cannot exit must not outlive the test.
+    setTimeout(() => process.exit(3), 10_000).unref();
+    const socket = tls.connect({ port: ${(server.address() as net.AddressInfo).port}, host: "127.0.0.1", rejectUnauthorized: false }, () => {
+      const inner = tls.connect({ socket, rejectUnauthorized: false }, () => {
+        inner.unref().ref().write("ping");
+        inner.once("data", data => (console.log(String(data)), inner.unref()));
+      });
+    });`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stdout: "pipe", stderr: "inherit" });
+  try {
+    expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["ping\n", 0]);
+  } finally {
+    server.close();
+  }
+});
+
 test("connect({ socket }) from the 'connectionAttempt' event of an earlier connect() detaches the wrapped socket", async () => {
   await using proc = Bun.spawn({
     cmd: [

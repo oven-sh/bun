@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 54ab6b8ebfa69c0f97994a7283cce37d4b3af9af22e33b543cf2345b8ed55bd5.
+// Written against that file with the SHA-256 2b4e088a1afeded1c0670aa2e550b175f91a065e9d014056a5a96fd9aed4355c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -2869,6 +2869,8 @@ Socket.prototype.ref = function ref(this: $Node.Socket) {
   if (tlsSocket) tlsSocket.ref();
   // Once the reads are over, only a pending write holds the loop.
   else if (!this[kended] || this[kWriteReq]) socket.ref();
+  // TLS in TLS has no fd of its own.
+  unadoptedTransport(this)?.ref?.();
   return this;
 };
 
@@ -3043,6 +3045,7 @@ Socket.prototype.unref = function unref(this: $Node.Socket) {
   const tlsSocket = socket[kAdoptedTLSRaw] as $Node.Socket | undefined;
   if (tlsSocket) tlsSocket.unref();
   else if (!waitsForKernel(this)) socket.unref();
+  unadoptedTransport(this)?.unref?.();
   return this;
 };
 

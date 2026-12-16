@@ -651,7 +651,9 @@ impl<'a> Report<'a> {
 
     #[inline(never)]
     fn reads_oxlint_help(&self) -> bool {
-        self.file.language().is_oxlint() && self.file.sink.wants_help.get() && self.diagnostic.is_some()
+        self.file.language().is_oxlint()
+            && self.file.sink.wants_help.get()
+            && self.diagnostic.is_some()
     }
 
     /// Adds Bun's own sentence under an ESLint message that doesn't say what's wrong or what to do. It replaces

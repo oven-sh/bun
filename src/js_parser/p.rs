@@ -6143,6 +6143,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             _ => return false,
         };
+        js_ast::dotted_type::names(name).is_none() && self.record_property_use(base, name, used_as)
+    }
+
+    fn record_property_use(&mut self, base: Ref, key: &[u8], used_as: UsedAs) -> bool {
         if !self.options.bundle || self.is_control_flow_dead || used_as.is_assigned_or_deleted() {
             return false;
         }
@@ -6155,7 +6159,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let gop = self
             .import_symbol_property_uses
             .get_or_put_value(base, Default::default());
-        let inner_use = gop.value_ptr.get_or_put_value(name, Default::default());
+        let inner_use = gop.value_ptr.get_or_put_value(key, Default::default());
         inner_use.count_estimate += 1;
         inner_use.is_call_target |= used_as.is_callee();
         true
@@ -6813,13 +6817,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn record_metadata_property_use(&mut self, guard: Expr, value: Expr) {
         if let js_ast::ExprData::EBinary(guard) = guard.data
             && let js_ast::ExprData::EUnary(mut type_of) = guard.left.data
-            && let js_ast::ExprData::EImportIdentifier(_) = type_of.value.data
+            && let js_ast::ExprData::EImportIdentifier(root) = type_of.value.data
             && let js_ast::ExprData::EDot(mut first_dot) = value.data
-            && self.record_import_property_use(
-                &type_of.value,
-                &js_ast::dotted_type::key(value),
-                UsedAs::Value,
-            )
+            && self.record_property_use(root.ref_, &js_ast::dotted_type::key(value), UsedAs::Value)
         {
             type_of.flags |= E::UnaryFlags::GUARDS_IMPORT_PROPERTY_USE;
             while let js_ast::ExprData::EDot(inner) = first_dot.target.data {

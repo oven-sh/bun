@@ -1086,7 +1086,7 @@ const _: () = assert!(core::mem::size_of::<PropertyUse>() == 8);
 pub mod dotted_type {
     use crate::{Expr, ExprData};
 
-    /// In front of each name. It is not UTF-8, so no property has such a key.
+    /// In front of each name. An ordinary read whose name starts with it (a define need not be UTF-8) is not recorded.
     const DOT: &[u8] = b"\xFF";
 
     pub fn key(mut value: Expr) -> Vec<u8> {

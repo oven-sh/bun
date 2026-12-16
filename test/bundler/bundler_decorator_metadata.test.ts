@@ -1412,6 +1412,22 @@ describe("bundler", () => {
       run: { stdout: "Client,Client\nsdk" },
     });
 
+    itBundled("decorator_metadata/DottedTypeBesidePropertyThatIsNotUTF8", {
+      files: {
+        ...entry(`
+          import { S } from "./lib";
+          class A { @dec method(a: S.Type, b: S.Users) {} }
+          console.log(S[process.env.KEY_TYPE], S[process.env.KEY_USERS]);
+        `),
+        "/lib.ts": `export * as S from "./services";`,
+        "/services.ts": `export class Users {} export interface Type {}`,
+        "/.env": Buffer.from("KEY_TYPE=\xFFType\nKEY_USERS=\xFFUsers\n", "latin1"),
+      },
+      backend: "cli",
+      dotenv: "KEY_*",
+      run: { stdout: "Object,Users\nundefined undefined" },
+    });
+
     test("do not repeat the warning about a re-export", async () => {
       using dir = tempDir("dotted-types", {
         ...entry(`import { S } from "./lib"; class A { @dec a: S.Foo } class B { @dec b: S.Foo }`),

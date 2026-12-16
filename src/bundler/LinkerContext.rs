@@ -4493,14 +4493,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 {
                     let part = &mut ast.parts[id].as_mut_slice()[part_index];
                     let uses = part.import_symbol_property_uses.as_mut().unwrap();
-                    let properties = uses.get_ptr_mut(&base).unwrap();
-                    if access.is_in_metadata {
-                        properties.retain(|key, _| {
-                            bun_ast::dotted_type::first_name(key) != Some(name.slice())
-                        });
-                    } else {
-                        let _ = properties.remove(name.slice());
-                    }
+                    let _ = uses.get_ptr_mut(&base).unwrap().remove(name.slice());
                     part.symbol_uses
                         .entry(resolved.r#ref)
                         .or_default()
@@ -4528,6 +4521,21 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     });
                 }
                 dependencies.extend_from_slice(&resolved.re_exports);
+            }
+            if part_accesses.iter().any(|it| it.is_in_metadata)
+                && let Some(uses) =
+                    &mut ast.parts[id].as_mut_slice()[part_index].import_symbol_property_uses
+            {
+                for base in &bound_bases {
+                    if let Some(properties) = uses.get_ptr_mut(base)
+                        && let Some(bound) = self.graph.import_member_bindings.get(base)
+                    {
+                        properties.retain(|key, _| {
+                            bun_ast::dotted_type::first_name(key)
+                                .is_none_or(|name| !bound.contains_key(name))
+                        });
+                    }
+                }
             }
             if !dependencies.is_empty() {
                 let part = &mut ast.parts[id].as_mut_slice()[part_index];

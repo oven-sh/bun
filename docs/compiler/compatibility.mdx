@@ -261,6 +261,7 @@ You can't:
 - Change what a built-in inherits from: `Object.setPrototypeOf(Array.prototype, null)`
 - Use a method of `Object.prototype` as a property name after changing what it prints: `obj[Object.prototype.valueOf]` with another `Function.prototype.toString`. In some programs, this throws a `TypeError`
 - Replace these globals: `Object`, `Array`, `String`, `Number`, `Boolean`, `BigInt`, `Symbol`, `RegExp`, `Map`, `Set`, `WeakSet`, `Math`, `JSON`, `Reflect`, `Proxy`, `Atomics`, `ArrayBuffer`, the typed arrays, `globalThis`, `process`
+- Replace `Thread`, `Lock`, `Condition`, `ThreadLocal` or `ConcurrentAccessError` in a program that has [threads](/runtime/threads)
 - Change `process.versions`, `process.release` or `process.isBun`
 
 The build has to see a replacement like `Date.now = fake` in your code. The same assignment inside an `eval` string throws.

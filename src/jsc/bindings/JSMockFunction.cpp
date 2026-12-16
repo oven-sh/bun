@@ -1617,7 +1617,8 @@ static ALWAYS_INLINE void recordInvocation(Zig::GlobalObject* globalObject, JSMo
         array = appendToMockStateSlow(globalObject, fn, state, value);
         // Script may have run and cleared the mock, so register it again.
         fn->willRecord();
-        RETURN_IF_EXCEPTION(scope, nullptr);
+        if (scope.exception()) [[unlikely]]
+            return nullptr;
         lastIndex = std::max(array->length(), 1u) - 1;
         return array;
     };

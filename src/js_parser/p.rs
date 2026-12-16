@@ -7553,7 +7553,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let arg = hook_call.args.slice()[arg_index];
                 arg.data.write_to_hasher(&mut ctx.hasher, &self.symbols);
             }
-        } else {
+        } else if !self.is_control_flow_dead {
             match &hook_call.target.data {
                 js_ast::ExprData::EIdentifier(id) => {
                     let gop = ctx.user_hooks.get_or_put(id.ref_);
@@ -7732,6 +7732,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if have_custom_hooks {
             // () => [useCustom1, useCustom2]
+            for &hook in ctx.user_hooks.keys() {
+                self.record_usage(hook);
+            }
             let array = self.new_expr(
                 E::Array {
                     items: ExprNodeList::from_slice(ctx.user_hooks.values()),

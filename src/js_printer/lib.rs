@@ -1100,7 +1100,9 @@ pub fn write_pre_quoted_string<
 where
     W: Write + ?Sized,
 {
-    write_pre_quoted_string_inner::<W, ENCODING>(text_in, writer, QUOTE_CHAR, ASCII_ONLY, JSON)
+    write_pre_quoted_string_inner::<W, ENCODING, false>(
+        text_in, writer, QUOTE_CHAR, ASCII_ONLY, JSON,
+    )
 }
 
 /// `quote_char` / `ascii_only` / `json` are runtime args (were `const`): the
@@ -1109,7 +1111,7 @@ where
 /// `ENCODING` stays `const` — it changes the code-unit indexing structure of the
 /// loop, so a per-encoding copy is genuinely different code.
 #[inline(never)]
-pub fn write_pre_quoted_string_inner<W, const ENCODING: Encoding>(
+pub fn write_pre_quoted_string_inner<W, const ENCODING: Encoding, const INLINE_SCRIPT: bool>(
     text_in: &[u8],
     writer: &mut W,
     quote_char: u8,
@@ -1193,6 +1195,17 @@ where
                     }
                 }
                 Encoding::Utf16 if c < 0x80 => {
+                    // Avoid generating the sequence "</script" in JS code
+                    if INLINE_SCRIPT
+                        && c == i32::from(b'/')
+                        && i >= 1
+                        && code_unit_at!(i - 1) == i32::from(b'<')
+                        && i + 6 < n
+                        && (0..6)
+                            .all(|j| code_unit_at!(i + 1 + j) | 0x20 == i32::from(b"script"[j]))
+                    {
+                        writer.write_all(b"\\")?;
+                    }
                     writer.write_all(&[c as u8])?;
                     i += 1;
                 }
@@ -1323,7 +1336,9 @@ pub fn quote_for_json(
     // source. The writer still grows on demand if this under-shoots.
     bytes.grow_if_needed(text.len() + (text.len() >> 3) + 8)?;
     bytes.append_char(b'"');
-    write_pre_quoted_string_inner::<_, { Encoding::Utf8 }>(text, bytes, b'"', ascii_only, true)?;
+    write_pre_quoted_string_inner::<_, { Encoding::Utf8 }, false>(
+        text, bytes, b'"', ascii_only, true,
+    )?;
     bytes.append_char(b'"');
     Ok(())
 }
@@ -1333,7 +1348,7 @@ pub fn write_json_string<W: Write + ?Sized, const ENCODING: Encoding>(
     writer: &mut W,
 ) -> crate::Result<()> {
     writer.write_all(b"\"")?;
-    write_pre_quoted_string_inner::<_, ENCODING>(
+    write_pre_quoted_string_inner::<_, ENCODING, false>(
         input, writer, b'"', /* ascii_only */ false, /* json */ true,
     )?;
     writer.write_all(b"\"")?;
@@ -2835,36 +2850,36 @@ pub(crate) mod __gated_printer {
         }
 
         pub(crate) fn print_string_characters_utf8(&mut self, mut text: &[u8], quote: u8) {
+            // esbuild has only UTF-16. The loop for UTF-8 skips plain text with SIMD, and does not stop at a "/".
             while self.options.inline_script
                 && let Some(slash) = strings::index_of_closing_tag(text, b"/script")
                 && let Some((before, after)) = text.split_at_checked(slash)
             {
-                self.print_unquoted::<{ Encoding::Utf8 }>(before, quote);
+                self.print_unquoted::<{ Encoding::Utf8 }, false>(before, quote);
                 self.print(b"\\");
                 text = after;
             }
-            self.print_unquoted::<{ Encoding::Utf8 }>(text, quote);
+            self.print_unquoted::<{ Encoding::Utf8 }, false>(text, quote);
         }
 
-        pub(crate) fn print_string_characters_utf16(&mut self, mut text: &[u16], quote: u8) {
-            while self.options.inline_script
-                && let Some(tag) = (0..text.len())
-                    .filter(|&i| text[i] == u16::from(b'<'))
-                    .find(|&i| strings::has_prefix_case_insensitive_t(&text[i..], b"</script"))
-                && let Some((before, after)) = text.split_at_checked(tag + 1)
-            {
-                self.print_unquoted::<{ Encoding::Utf16 }>(bun_core::slice_as_bytes(before), quote);
-                self.print(b"\\");
-                text = after;
+        pub(crate) fn print_string_characters_utf16(&mut self, text: &[u16], quote: u8) {
+            let text = bun_core::slice_as_bytes(text);
+            if self.options.inline_script {
+                self.print_unquoted::<{ Encoding::Utf16 }, true>(text, quote);
+            } else {
+                self.print_unquoted::<{ Encoding::Utf16 }, false>(text, quote);
             }
-            self.print_unquoted::<{ Encoding::Utf16 }>(bun_core::slice_as_bytes(text), quote);
         }
 
         #[inline]
-        fn print_unquoted<const ENCODING: Encoding>(&mut self, text: &[u8], quote: u8) {
+        fn print_unquoted<const ENCODING: Encoding, const INLINE_SCRIPT: bool>(
+            &mut self,
+            text: &[u8],
+            quote: u8,
+        ) {
             debug_assert!(matches!(quote, b'\'' | b'"' | b'`'));
             let mut writer = self.writer.std_writer();
-            let _ = write_pre_quoted_string_inner::<_, ENCODING>(
+            let _ = write_pre_quoted_string_inner::<_, ENCODING, INLINE_SCRIPT>(
                 text,
                 &mut writer,
                 quote,

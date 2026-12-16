@@ -627,7 +627,7 @@ export default b.declarations(
   b.inherits("DOMException", "Function.prototype"),
   constantsOf("DOMException", codesOfDOMException),
   constantsOf("WebSocket", statesOfWebSocket),
-  // PerformanceObserver.rs makes the list at each read and freezes it.
+  // PerformanceObserver.rs makes the list at the first read and freezes it.
   b.static(
     "PerformanceObserver.supportedEntryTypes",
     b.property(listOfStrings, { createdOnFirstRead: { capability: "heap" } }),

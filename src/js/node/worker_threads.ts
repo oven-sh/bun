@@ -215,7 +215,19 @@ function setupWorkerStdio(stdio) {
   // node routes console.log through process.stdout/stderr; Bun's global console
   // writes the fd directly, so rebind it to the port-backed streams.
   const { Console } = require("node:console");
-  (globalThis as { console: unknown }).console = new Console(stdoutStream, stderrStream);
+  const namespace: any = new Console(stdoutStream, stderrStream);
+  if ($bindgen("node_options_binding.bind.ts", "startedAsNode")()) {
+    // https://console.spec.whatwg.org/#console-namespace: its prototype is an empty object.
+    for (const key of Object.getOwnPropertySymbols(Console.prototype)) {
+      if (Object.hasOwn(namespace, key)) continue;
+      Object.defineProperty(namespace, key, Object.getOwnPropertyDescriptor(Console.prototype, key)!);
+    }
+    Object.setPrototypeOf(namespace, {});
+    for (const name of ["assert", "dir", "table"]) {
+      Object.defineProperty(namespace[name], "length", { __proto__: null, value: 0 });
+    }
+  }
+  (globalThis as { console: unknown }).console = namespace;
 }
 
 const BUN_WORKER_BOOTSTRAP_KEY = "@@bunWorkerThreadsBootstrap";

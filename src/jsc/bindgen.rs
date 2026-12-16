@@ -163,6 +163,13 @@ impl<'a> JsHeap<'a> {
         crate::cpp::Bun__emitAsyncHooksEvent(global, event as u8, value, JSValue::UNDEFINED)
     }
 
+    /// The proxy that `globalThis` is.
+    pub fn global_this_value(&self) -> JsLocal<'a, JSObject> {
+        JsLocal::from_raw(crate::cpp::JSC__JSGlobalObject__globalThis(
+            self.global_object(),
+        ))
+    }
+
     /// The global object itself, not the proxy that `globalThis` is.
     #[inline]
     pub fn global_object_value(&self) -> JsLocal<'a, JSObject> {

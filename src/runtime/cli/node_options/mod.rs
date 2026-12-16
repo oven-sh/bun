@@ -304,6 +304,7 @@ fn unexpected_value_policy(name: &[u8]) -> bun_clap::UnexpectedValue {
         | b"frozen-intrinsics"
         | b"permission"
         | b"permission-audit"
+        | b"trace-sigint"
         | b"trace-sync-io" => Ignore,
         it if it.starts_with(b"allow-")
             || it.starts_with(b"report-")

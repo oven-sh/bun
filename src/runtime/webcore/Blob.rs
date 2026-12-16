@@ -473,8 +473,41 @@ fn content_type_from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Blo
     })
 }
 
+/// An array of what `arg` yields, or `arg` itself if it needs no iterating.
+fn collect_parts(global: &JSGlobalObject, arg: JSValue) -> JsResult<JSValue> {
+    if arg.is_null() && bun_core::node_module_flags::pretends_to_be_node() {
+        return Err(global.throw_invalid_arguments(format_args!("new Blob() expects an Array")));
+    }
+    // Bun takes a buffer or a wrapper as the only part, and refuses a `String` object.
+    let ty = arg.js_type_loose();
+    if !arg.is_object()
+        || ty.is_array()
+        || ty.is_array_buffer_like()
+        || ty.is_string_like()
+        || ty == jsc::JSType::DOMWrapper
+        || !arg.is_iterable(global)?
+    {
+        return Ok(arg);
+    }
+    extern "C" fn append(
+        _: *mut jsc::VM,
+        global: &JSGlobalObject,
+        (parts, len): &mut (JSValue, u32),
+        part: JSValue,
+    ) {
+        // On failure the pending exception ends the iteration.
+        if parts.put_index(global, *len, part).is_ok() {
+            *len += 1;
+        }
+    }
+    let parts = JSValue::create_empty_array(global, 0)?;
+    arg.for_each(global, &mut (parts, 0), append)?;
+    Ok(parts)
+}
+
 /// What `new Blob()` and `new File()` share.
 fn blob_from_parts(global: &JSGlobalObject, parts: JSValue, options: JSValue) -> JsResult<Blob> {
+    let mut parts = collect_parts(global, parts)?;
     if options.is_undefined_or_null() {
         return Blob::get::<false, true>(global, parts);
     }
@@ -482,7 +515,6 @@ fn blob_from_parts(global: &JSGlobalObject, parts: JSValue, options: JSValue) ->
         return Err(global.throw_invalid_argument_type_value("options", "object", options));
     }
 
-    let mut parts = parts;
     if let Some(endings) = options.get_dictionary_member(global, b"endings")? {
         match endings.to_utf8(global)?.slice() {
             b"transparent" => {}

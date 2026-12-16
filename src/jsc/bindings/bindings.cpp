@@ -1673,6 +1673,9 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
     }
 
     bool areOrdinary = areOrdinaryErrors || (c1->type() == FinalObjectType && c2->type() == FinalObjectType);
+    // Node only asks whether the first value is a promise, and a proxy of one is not.
+    if constexpr (checkPrototypes)
+        areOrdinary = areOrdinary || (c1->type() == ProxyObjectType && c2->type() == JSPromiseType);
     std::optional<bool> isSpecialEqual = areOrdinary ? std::nullopt : specialObjectsDequal<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(globalObject, gcBuffer, stack, scope, c1, c2);
     RETURN_IF_EXCEPTION(scope, false);
     if (isSpecialEqual.has_value()) return WTF::move(*isSpecialEqual);
@@ -4689,6 +4692,11 @@ JSC::JSPromise* JSC__JSInternalPromise__resolvedPromise(JSC::JSGlobalObject* arg
 }
 
 #pragma mark - JSC::JSGlobalObject
+
+[[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue JSC__JSGlobalObject__globalThis(JSC::JSGlobalObject* globalObject)
+{
+    return JSValue::encode(globalObject->globalThis());
+}
 
 JSC::EncodedJSValue JSC__JSGlobalObject__generateHeapSnapshot(JSC::JSGlobalObject* globalObject)
 {

@@ -230,7 +230,7 @@ impl EventTarget {
 
     fn as_seen_by_script<'a>(&self, this: Target<'a>, heap: &JsHeap<'a>) -> JsLocal<'a, JSObject> {
         if self.overrides.is_global_scope {
-            this.realm(heap).global_object_value()
+            this.realm(heap).global_this_value()
         } else {
             this.as_value()
         }

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 93f8e634ca4a580d298f7d96fd3fef1498f19f298adec147d4bca690baca71da.
+// Written against that file with the SHA-256 cd51bde09c9cfaf3b154a3bd1a1ad6e2daca9bdfb497c24c0d5f0892073076a5.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -602,11 +602,15 @@ function secureConnectionListener(this: $Node.HttpServer, socket: $Node.HttpServ
 function staysWithNativeParser(socket: $Node.HttpServerSocket) {
   if (socket[kHandle] === undefined || socket[kHandedOff]) return false;
   if (!tookReadsFromParser(socket)) return true;
-  socket[kHandle].detachParser(false);
+  leaveNativeParser(socket);
+  return false;
+}
+
+function leaveNativeParser(socket: $Node.HttpServerSocket) {
+  socket[kHandle]!.detachParser(false);
   detachFromHttp(socket, undefined);
   connectionState(socket);
   startNextResponse(socket);
-  return false;
 }
 
 // https://github.com/nodejs/node/blob/v26.3.0/lib/https.js#L103-L106
@@ -2598,7 +2602,7 @@ function detachFromHttp(socket: $Node.HttpServerSocket, req: $Node.IncomingMessa
   socket.removeListener("end", nativeSocketOnEnd);
   socket.removeListener("pause", onSocketPause);
   socket.removeListener("resume", nativeSocketOnResume);
-  socket.removeListener("data", noopOnData);
+  socket.removeListener("data", nativeSocketOnData);
   socket.removeListener("newListener", unconsumeForListener);
   delete (socket as any)._onTimeout;
   // Only that function ignores the keep-alive timer, which stays armed while a request is in flight.
@@ -3762,7 +3766,7 @@ function nativeConnectionListener(server: $Node.HttpServer, socket: $Node.HttpSe
   socket.parser = createServerParserShim(socket);
   asyncWrap.hooks?.initHTTPConnection(socket);
   // uWS reads for the parser. The listener keeps the socket flowing like Node's, so that 'end' comes at the peer's FIN.
-  socket.on("data", noopOnData);
+  socket.on("data", nativeSocketOnData);
   socket.on("end", nativeSocketOnEnd);
   socket.on("timeout", socketOnTimeout);
   socket.on("error", socketOnError);
@@ -3818,7 +3822,16 @@ function unconsumeForListener(this: $Node.HttpServerSocket, event: $Node.EventNa
   if (event === "data" || event === "readable") unconsume(this);
 }
 (unconsumeForListener as $Node.Listener).$ignoresNonReadEvents = true;
-function noopOnData() {}
+// A consumed socket emits only what the program pushed. uWS can't be fed, so a connection it has read nothing of changes parsers.
+function nativeSocketOnData(this: any, chunk: Buffer) {
+  if (!this.parser?._consumed || this[kHandle] === undefined || this[kHandedOff] || this.destroyed) return;
+  if (this.bytesRead !== 0 || readOption(this, "encrypted")) return;
+  const { server, timeout } = this;
+  leaveNativeParser(this);
+  connectionListenerInternal(server, this);
+  if (this.timeout !== timeout) this.setTimeout(timeout ?? 0);
+  this.emit("data", chunk);
+}
 // From here on the socket gets every read before the HTTP parser does, like Node's parser.unconsume().
 function unconsume(socket: $Node.HttpServerSocket) {
   const parser = socket.parser;
@@ -3841,7 +3854,7 @@ function tookReadsFromParser(socket: $Node.HttpServerSocket) {
   return (
     socket.parser?._consumed === false &&
     socket[kStopParsingOnCloseListener] === true &&
-    socket.listenerCount("data", noopOnData) === 0
+    socket.listenerCount("data", nativeSocketOnData) === 0
   );
 }
 function removeAllListeners(this: $Node.HttpServerSocket, _event?: string | symbol) {

@@ -355,7 +355,10 @@ void throwIfUnknownDataURLFormat(Zig::GlobalObject* globalObject, const String& 
 JSValue resolveImportMetaAsNode(Zig::GlobalObject* globalObject, const String& specifier, const String& url, JSValue parent)
 {
     auto& vm = globalObject->vm();
-    if (vm.hasCompiledCode() || (parent.isUndefined() && !url.startsWith("data:"_s) && !specifier.contains("://"_s) && !specifier.endsWith('/')))
+    if (vm.hasCompiledCode())
+        return jsUndefined();
+    bool isFromFile = parent.isUndefined() ? !url.startsWith("data:"_s) : parent.isString() && asString(parent)->tryGetValue()->startsWith("file:///"_s);
+    if (isFromFile && (specifier.startsWith("file:///"_s) || specifier.startsWith("./"_s) || specifier.startsWith("../"_s) || (!specifier.contains(parent.isUndefined() ? "://"_s : ":"_s) && !specifier.endsWith('/'))))
         return jsUndefined();
     MarkedArgumentBuffer args;
     args.append(jsString(vm, specifier));

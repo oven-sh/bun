@@ -396,6 +396,9 @@ static NEVER_INLINE JSString* tryFormatPlainData(Zig::GlobalObject* globalObject
         }
         text.append(StringView(format).substring(start));
     }
+    // Deciding on colors can warn, also for an empty line.
+    if (!count && bun_stdio_tty[fd])
+        return nullptr;
     for (bool didCheckColors = false; next < count; next++) {
         JSValue value = callFrame->uncheckedArgument(next);
         if (!value.isString() && !std::exchange(didCheckColors, true)) {

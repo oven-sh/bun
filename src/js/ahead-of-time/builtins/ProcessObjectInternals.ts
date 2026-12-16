@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 460b9c817d30b545b4bc30e1ef07164837345eef27458c750b7d4f6194545712.
+// Written against that file with the SHA-256 c4fb2fb3a15a9995294fb2c1e59b200c714ced48e5c8b190c6bdaed82e256ca3.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -260,6 +260,28 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   stream._destroy = function (this: StdinStream, err: Error | null, cb: $Node.ErrorCallback) {
     cb(err);
   };
+
+  // A terminal is open in both directions.
+  if (isTTY) {
+    let writer: any;
+    const getWriter = () => {
+      writer ??= new (require("node:tty").WriteStream)(fd)
+        .on("error", (error: Error) => stream.destroy(error))
+        .on("drain", () => stream.emit("drain"))
+        .on("finish", () => {
+          (stream as any).writableFinished = true;
+          stream.emit("finish");
+        });
+      if (stream.destroyed) writer.destroy();
+      return writer;
+    };
+    (stream as any).write = (chunk: unknown, encoding: unknown, cb: unknown) => getWriter().write(chunk, encoding, cb);
+    (stream as any).end = (chunk: unknown, encoding: unknown, cb: unknown) => {
+      getWriter().end(chunk, encoding, cb);
+      (stream as any).writableEnded = true;
+      return stream;
+    };
+  }
 
   // tty.ReadStream is supposed to extend from net.Socket.
   // but we haven't made that work yet. Until then, we need to manually add some of net.Socket's methods

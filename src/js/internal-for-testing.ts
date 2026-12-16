@@ -742,10 +742,10 @@ export const exposedInternals = {
   // tests can monkeypatch its prototype; getValidStdio is ported from node.
   // A getter so loading this module does not eagerly pull in child_process.
   get "internal/child_process"() {
-    return (cachedInternalChildProcess ??= {
+    return (cachedInternalChildProcess ??= Object.assign(require("internal/shared").childProcessInternals, {
       ChildProcess: require("node:child_process").ChildProcess,
       getValidStdio: nodeGetValidStdio,
-    });
+    }));
   },
   get "internal/crypto/keys"() {
     return { getCryptoKeyHandle: require("node:crypto").KeyObject.from };

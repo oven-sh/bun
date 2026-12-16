@@ -11,6 +11,7 @@ const {
   mkdirSync,
   readdirSync,
   readlinkSync,
+  rmdirSync,
   statSync,
   symlinkSync,
   unlinkSync,
@@ -474,6 +475,24 @@ function mkDirAndCopy(srcMode: number, src: string, dest: string, opts: CpOption
   return setDestMode(dest, srcMode);
 }
 
+// Whether to copy the target of the link `src`. See CopyDirRecursive in https://github.com/nodejs/node/blob/v26.12.1/src/node_file.cc
+function makeRoomForLinkTarget(src: string, dest: string, opts: CpOptions) {
+  const destStat = lstatSync(dest, { throwIfNoEntry: false });
+  if (!destStat) return true;
+  const srcStat = statSync(src);
+  // Throws EEXIST.
+  if (srcStat.isDirectory() && destStat.isFile()) mkdirSync(dest);
+  if (srcStat.isFile() && destStat.isDirectory()) {
+    if (!opts.force) {
+      // Only throws, for `errorOnExist`.
+      mayCopyFile(srcStat, src, dest, opts);
+      return false;
+    }
+    rmdirSync(dest);
+  }
+  return true;
+}
+
 function copyDir(src: string, dest: string, opts: CpOptions) {
   for (const dirent of readdirSync(src, { withFileTypes: true })) {
     const { name } = dirent;
@@ -486,6 +505,14 @@ function copyDir(src: string, dest: string, opts: CpOptions) {
       continue;
     const srcItem = join(src, name);
     const destItem = join(dest, name);
+    if (
+      opts.dereference &&
+      !opts.filter &&
+      dirent.isSymbolicLink() &&
+      $bindgen("node_options_binding.bind.ts", "startedAsNode")() &&
+      !makeRoomForLinkTarget(srcItem, destItem, opts)
+    )
+      continue;
     const { destStat, skipped } = checkPathsSync(srcItem, destItem, opts);
     if (!skipped) getStats(destStat, srcItem, destItem, opts);
   }

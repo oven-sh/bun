@@ -187,7 +187,8 @@ extern "C" [[ZIG_EXPORT(nothrow)]] NEVER_INLINE void Bun__applyNodeGlobalEnumera
         if (value.attributes() & PropertyAttribute::DontEnum || isEnumerableInNode(value.m_key))
             continue;
         auto name = Identifier::fromString(vm, value.m_key);
-        if (!makeNonEnumerable(name))
+        // Deleting one reifies them all, so what is absent then has been deleted.
+        if (!makeNonEnumerable(name) && !globalObject->staticPropertiesReified())
             globalObject->putDirectCustomAccessor(vm, name, lazy, attributesForStructure(value.attributes()) | PropertyAttribute::DontEnum | PropertyAttribute::CustomValue);
     }
     for (auto name : { "self"_s, "onmessage"_s, "onerror"_s })

@@ -270,6 +270,28 @@ export function getStdinStream(
     if (closesLikeSocket && !err) process.nextTick(emitClose);
   };
 
+  // A terminal is open in both directions.
+  if (isTTY) {
+    let writer: any;
+    const getWriter = () => {
+      writer ??= new (require("node:tty").WriteStream)(fd)
+        .on("error", (error: Error) => stream.destroy(error))
+        .on("drain", () => stream.emit("drain"))
+        .on("finish", () => {
+          (stream as any).writableFinished = true;
+          stream.emit("finish");
+        });
+      if (stream.destroyed) writer.destroy();
+      return writer;
+    };
+    (stream as any).write = (chunk: unknown, encoding: unknown, cb: unknown) => getWriter().write(chunk, encoding, cb);
+    (stream as any).end = (chunk: unknown, encoding: unknown, cb: unknown) => {
+      getWriter().end(chunk, encoding, cb);
+      (stream as any).writableEnded = true;
+      return stream;
+    };
+  }
+
   // tty.ReadStream is supposed to extend from net.Socket.
   // but we haven't made that work yet. Until then, we need to manually add some of net.Socket's methods
   if (isSocketLike) {

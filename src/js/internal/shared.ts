@@ -532,7 +532,8 @@ function emitExperimentalWarning(feature: string) {
 }
 
 /** What node:child_process looks up on each call, as Node does in `internal/child_process`. */
-const childProcessInternals: { releaseHTTPParser?: (socket: object) => void } = {};
+const childProcessInternals: { releaseHTTPParser?: (socket: object) => void; spawnSync?: (options: object) => any } =
+  {};
 
 // Filled by internal/v8/coverage, which only a run that collects coverage loads.
 const v8Coverage: { take?(): void; stop?(): void } = { __proto__: null } as {};

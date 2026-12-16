@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 bf2205fb4ab3e82f9a7ce7922d51460959dd27159955f9fff387b4d3eef317c4.
+// Written against that file with the SHA-256 15de3dc08700646e83c9678371db6e9876bb7938c698afc6a48476c3b34c6c54.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -227,7 +227,19 @@ function setupWorkerStdio(stdio) {
   // node routes console.log through process.stdout/stderr; Bun's global console
   // writes the fd directly, so rebind it to the port-backed streams.
   const { Console } = require("node:console");
-  (globalThis as unknown as { console: unknown }).console = new Console(stdoutStream, stderrStream);
+  const namespace: any = new Console(stdoutStream, stderrStream);
+  if ($bindgen("node_options_binding.bind.ts", "startedAsNode")()) {
+    // https://console.spec.whatwg.org/#console-namespace: its prototype is an empty object.
+    for (const key of Object.getOwnPropertySymbols(Console.prototype)) {
+      if (Object.hasOwn(namespace, key)) continue;
+      Object.defineProperty(namespace, key, Object.getOwnPropertyDescriptor(Console.prototype, key)!);
+    }
+    Object.setPrototypeOf(namespace, {});
+    for (const name of ["assert", "dir", "table"]) {
+      Object.defineProperty(namespace[name], "length", { __proto__: null, value: 0 });
+    }
+  }
+  (globalThis as unknown as { console: unknown }).console = namespace;
 }
 
 // In a compiled program, StructuredCloneBinding.cpp marks no object for internal/worker/transfer_hooks.

@@ -334,7 +334,7 @@ const partsWithoutCode = b.union(
 ).optional;
 const joinedParts = [
   b.readsContents(),
-  b.runsTransitively("OwnValues", "PrototypeChain", "ToPrimitive", b.named("length")),
+  b.runsTransitively("Iterate", "OwnValues", "PrototypeChain", "ToPrimitive", b.named("length")),
 ];
 const blobOptions = [b.runs("PrototypeChain"), b.runsTransitively("ToPrimitive", b.named("endings", "type"))];
 

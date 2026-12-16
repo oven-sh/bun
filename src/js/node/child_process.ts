@@ -593,6 +593,13 @@ function spawnSync(file, args, options?): SpawnSyncResult {
     }
   }
 
+  if (!IS_COMPILED_AHEAD_OF_TIME) return require("internal/shared").childProcessInternals.spawnSync!(options);
+  return spawnSyncValidated(options);
+}
+
+if (!IS_COMPILED_AHEAD_OF_TIME) require("internal/shared").childProcessInternals.spawnSync = spawnSyncValidated;
+
+function spawnSyncValidated(options): SpawnSyncResult {
   const binding = require("internal/spawn_sync");
   if (binding.spawn !== originalBindingSpawn) exposeEnvPairs(options);
   const result: SpawnSyncResult = binding.spawn(options);

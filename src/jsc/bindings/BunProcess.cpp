@@ -10,6 +10,7 @@
 #include <JavaScriptCore/JSWeakMap.h>
 #include "UtilInspect.h"
 #include "BunProcess.h"
+#include "TraceSigint.h"
 #include "BunDebugger.h"
 #include "ProcessTimeout.h"
 #include "NodeAsyncHooks.h"
@@ -1934,6 +1935,8 @@ static void uninstallForwardSignalHandler(int signalNumber)
     struct sigaction current;
     if (Bun::setSignalAction(signalNumber, nullptr, &current) == 0 && current.sa_sigaction == forwardSignal)
         Bun::setDefaultSignalAction(signalNumber);
+    if (signalNumber == SIGINT)
+        Bun::resumeTracingSigint();
 }
 
 static bool isInspectorSignalTakenByGC()

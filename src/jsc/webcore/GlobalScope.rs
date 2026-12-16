@@ -41,7 +41,7 @@ impl GlobalScope {
         heap.global_scope_object()?.as_wrapper()
     }
 
-    fn of<'a>(heap: &JsHeap<'a>) -> Object<'a> {
+    pub(super) fn of<'a>(heap: &JsHeap<'a>) -> Object<'a> {
         Self::existing(heap).unwrap_or_else(|| {
             let this = Self::default().into_js(heap);
             heap.set_global_scope_object(this.as_value());

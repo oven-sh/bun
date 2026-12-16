@@ -158,6 +158,8 @@ type ObserverCallback = (
   observer: unknown,
 ) => void;
 
+let supportedEntryTypes: readonly string[] | undefined;
+
 class PerformanceObserverForNodeTypes extends PerformanceObserver {
   declare [kNodeObserver]: NodeEntryObserver | undefined;
   declare [kObserverCallback]: ObserverCallback;
@@ -170,7 +172,9 @@ class PerformanceObserverForNodeTypes extends PerformanceObserver {
 
   /** The native list plus the Node-only types routed through the JS registry. */
   static get supportedEntryTypes() {
-    return [...new Set([...(PerformanceObserver.supportedEntryTypes ?? []), ...kNodeEntryTypes])].sort();
+    return (supportedEntryTypes ??= Object.freeze(
+      [...new Set([...(PerformanceObserver.supportedEntryTypes ?? []), ...kNodeEntryTypes])].sort(),
+    ));
   }
 
   observe(options: PerformanceObserverInit = kEmptyObject) {

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b997725a78809b758e5de37bd3bc1bd1054036ccac3552981b1f5a4e6385a904.
+// Written against that file with the SHA-256 ef349de8669d4ec83fe4887f7dffc5c4ee0f8d86a0286128c9d10bb22cfb0864.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -1524,6 +1524,8 @@ const SocketHandlers = {
       i += 1 + n;
     }
     let result;
+    const hadWrite = self[kPreHandshakeWrite];
+    self[kPreHandshakeWrite] = true;
     try {
       result = cb.$call(self, { servername: servername ?? false, protocols });
     } catch (err) {
@@ -1532,6 +1534,8 @@ const SocketHandlers = {
       // 'tlsClientError'.
       if (self) self[kALPNError] = err;
       return undefined;
+    } finally {
+      leaveHandshakeCallback(self, hadWrite);
     }
     if (result !== undefined && !ArrayPrototypeIncludes.$call(protocols, result)) {
       // Node: the callback selected a protocol the client did not offer -

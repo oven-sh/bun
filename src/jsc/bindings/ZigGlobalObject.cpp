@@ -164,6 +164,7 @@
 #include "ModuleLoader.h"
 #include "NodeCommandLine.h"
 #include "ProcessTimeout.h"
+#include "TraceSigint.h"
 #include "ModuleHooks.h"
 #include "../modules/ObjectModule.h"
 #include "NodeRealmFlags.h"
@@ -535,6 +536,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
         }); // end JSC::initialize lambda
         g_jscConfig.shellTimeoutCheckCallback = [](JSC::VM& vm) {
             Bun::interruptForHeapSizeLimit(vm);
+            Bun::handleTracedSigint(vm);
             JSC::callRemovable<Bun::Feature::NodeOptions, JSC::RemovedFeatureStub::ReturnDefault, Bun::handleProcessTimeoutIfExpired>(vm);
             JSC::callRemovable<Bun::Feature::Inspector, JSC::RemovedFeatureStub::ReturnDefault, Bun::interruptForInspectorMessages>(vm);
         };

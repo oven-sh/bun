@@ -332,6 +332,7 @@ const nativeFiles = [
   "StructuredClone.bind.ts",
   "StructuredCloneBinding.cpp",
   "TestEnvironment.cpp",
+  "TraceSigint.cpp",
   "Undici.cpp",
   "UtilInspect.cpp",
   "WebSocket.bind.ts",

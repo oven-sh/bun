@@ -1117,6 +1117,8 @@ const SocketHandlers = {
       i += 1 + n;
     }
     let result;
+    const hadWrite = self[kPreHandshakeWrite];
+    self[kPreHandshakeWrite] = true;
     try {
       result = cb.$call(self, { servername: servername ?? false, protocols });
     } catch (err) {
@@ -1125,6 +1127,8 @@ const SocketHandlers = {
       // 'tlsClientError'.
       if (self) self[kALPNError] = err;
       return undefined;
+    } finally {
+      leaveHandshakeCallback(self, hadWrite);
     }
     if (result !== undefined && !ArrayPrototypeIncludes.$call(protocols, result)) {
       // Node: the callback selected a protocol the client did not offer -

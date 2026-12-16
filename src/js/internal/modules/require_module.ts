@@ -158,6 +158,8 @@ function warnAboutGuessedMain(pjsonPath: string, main: string, path: string, imp
   );
 }
 
+const packageFolderURLs = new Map<string, { href: string; tried: string[] }>();
+
 // moduleResolve() of the same file, for the requests that name no module on disk.
 function resolveImportMeta(specifier: string, base: string, parent: any): string | undefined {
   if (parent !== undefined) {
@@ -167,6 +169,10 @@ function resolveImportMeta(specifier: string, base: string, parent: any): string
     }
     base = `${parent}`;
   }
+  const key = `${base}\0${specifier}`;
+  const cached = packageFolderURLs.$get(key);
+  if (cached?.tried.every((path, i, { length }) => require("node:fs").existsSync(path) === (i === length - 1)))
+    return cached.href;
   if (isAbsolute(base) || isAbsolute(specifier) || require("node:module").isBuiltin(specifier)) return;
   const isRelative = specifier.startsWith("./") || specifier.startsWith("../");
   const url = URL.parse(specifier, isRelative ? base : undefined);
@@ -186,12 +192,17 @@ function resolveImportMeta(specifier: string, base: string, parent: any): string
   const folder = Bun.fileURLToPath(new URL(".", base));
   const self = readPackageScope(folder);
   if (self?.name === name && self.exports != null) return;
+  const tried: string[] = [];
   for (const modules of require("node:module")._nodeModulePaths(folder)) {
+    tried.push(join(modules, name));
     if (!require("node:fs").existsSync(join(modules, name))) continue;
     const pjson = readPackageScope(join(modules, name));
     if (pjson === null || pjson?.exports != null) return;
     const pjsonPath = join(modules, name, "package.json");
-    return new URL(`.${specifier.slice(name.length)}`, pathToFileURL(pjsonPath)).href;
+    const { href } = new URL(`.${specifier.slice(name.length)}`, pathToFileURL(pjsonPath));
+    if (packageFolderURLs.size >= 256) packageFolderURLs.clear();
+    packageFolderURLs.$set(key, { href, tried });
+    return href;
   }
 }
 

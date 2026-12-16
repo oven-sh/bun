@@ -225,6 +225,9 @@ function installGlobalScope({ url, type, name, source }: Script) {
   });
 
   for (const key of ["self", "navigator", "Navigator", "crypto", "performance"]) delete scope[key];
+  // [Exposed=Window]
+  for (const key of ["alert", "confirm", "prompt"]) delete scope[key];
+  delete scope.Performance.prototype.timing;
   Object.setPrototypeOf(scope, Object.create(DedicatedWorkerGlobalScope.prototype));
   if (type === "classic" && source === undefined) {
     const value = require("node:module").createRequire(locationURL);

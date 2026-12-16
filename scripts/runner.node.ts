@@ -770,8 +770,9 @@ const runsAsNode = new Set([
   "parallel/test-fastutf8stream-flush-sync.js",
   "parallel/test-force-repl-with-eval.js",
   "parallel/test-force-repl.js",
-  "parallel/test-fs-cp-async-special-files-in-tree.mjs",
   "parallel/test-fs-access.js",
+  "parallel/test-fs-cp-async-special-files-in-tree.mjs",
+  "parallel/test-fs-cp-sync-dereference-nested-symlink.mjs",
   "parallel/test-fs-readdir-stack-overflow.js",
   "parallel/test-fs-rm.js",
   "parallel/test-fs-write-sigxfsz.js",
@@ -925,6 +926,8 @@ function getNodeParallelTestTimeout(testPath: string): number {
   if (testPath.endsWith("test-watch-mode.mjs")) return 60_000; // waits for some thirty restarts, one at a time
   if (testPath.endsWith("test-runner-cli.js")) return 60_000; // runs the test runner dozens of times, one at a time
   if (isWindows && testPath.includes("test-inspector-exit-worker-in-wait-for-connection")) return 60_000; // the text itself sleeps 30 seconds on Windows
+  if (testPath.endsWith("test-common-wpt-allowed-rejections.js")) return 180_000; // starts dozens of processes, one at a time
+  if (testPath.includes("/test/wpt/")) return 180_000; // each runs a folder of Web Platform Tests
   if (testPath.includes("test-dns")) return 60_000;
   if (testPath.includes("test-cluster-")) return 60_000; // cluster IPC + socket-handle passing is process-heavy under runner concurrency
   if (testPath.includes("-docker-")) return 60_000;
@@ -1856,7 +1859,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         if (isRunDriver && !title.includes("needs-test")) runWithBunTest = false;
         if (needsNodeRunner.has(title.slice("test/js/node/test/".length))) runWithBunTest = false;
         // node:test has two implementations: Node's runner in a plain script, and one on bun:test under `bun test`.
-        const asNode = runsAsNode.has(title.slice("test/js/node/test/".length));
+        const asNode = runsAsNode.has(title.slice("test/js/node/test/".length)) || title.includes("/test/wpt/");
         const subcommands =
           !runWithBunTest || asNode ? ["run"] : testContent.includes("bun:test") ? ["test"] : ["run", "test"];
         const env: SpawnEnv = {
@@ -3585,8 +3588,9 @@ function isJavaScriptTest(path: string): boolean {
   return isJavaScript(path) && /\.test|spec\./.test(basename(path));
 }
 
+// wpt/test-compression.js and wpt/test-encoding.js do not pass, and only a part of their fixtures is here.
 const nodeSuites =
-  /js\/node\/test\/(?:abort|async-hooks|client-proxy|es-module|ffi|module-hooks|report|test-runner|trace_events|wasi)\/test-[^/]+$/;
+  /js\/node\/test\/(?:abort|async-hooks|client-proxy|es-module|ffi|module-hooks|report|test-runner|trace_events|wasi|wpt(?!\/test-(?:compression|encoding)\.js))\/test-[^/]+$/;
 
 function isNodeTest(path: string): boolean {
   // Do not run node tests on macOS x64 in CI, those machines are slow and expensive.

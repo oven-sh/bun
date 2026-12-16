@@ -1208,3 +1208,13 @@ test.each(["endings", "type"])("what the getter of the option %s throws propagat
   expect(() => new Blob([], options)).toThrow("from the getter");
   expect(() => new File([], "a", options)).toThrow("from the getter");
 });
+
+test("Blob takes its parts from any iterable", async () => {
+  const blob = new Blob(new Set(["a\r", new Uint8Array([98]), new Blob(["c"])]) as any, { endings: "native" } as any);
+  expect(await blob.text()).toBe(process.platform === "win32" ? "a\r\nbc" : "a\nbc");
+  function* failing() {
+    yield "a";
+    throw new Error("from the iterator");
+  }
+  expect(() => new Blob(failing() as any)).toThrow("from the iterator");
+});

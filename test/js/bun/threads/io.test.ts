@@ -114,7 +114,8 @@ describe.concurrent.each(["interpreted", "compiled"])("I/O on threads, %s", mode
       [{}, ['--define=process.env.NODE_ENV="production"'], false],
     ])("under --hot a thread's server has the mode of the main thread with %j %j", async (variables, flags, it) => {
       const cmd = [bunExe(), "--hot", ...flags, ...command.slice(1), "development mode"];
-      const options = { cmd, env: { ...envWithoutMode, ...variables } };
+      // On Windows, --hot warns about a file outside the working directory.
+      const options = { cmd, cwd: import.meta.dir, env: { ...envWithoutMode, ...variables } };
       expect(await run("development mode", options)).toEqual(success([it, it]));
     });
   }

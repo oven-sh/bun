@@ -5468,7 +5468,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             || ((self.options.bundle || self.options.features.remove_unused_parts)
                 // The linker runs a chunk whose parts are all removable in any order
                 && !self.options.code_splitting
-                && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow)
+                && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow
+                && !self.options.features.hot_module_reloading)
     }
 
     /// In "try { RegExp.escape('') } catch {}" the error is the point. `bun run` has to agree with `--aot`.

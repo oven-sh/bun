@@ -8,7 +8,8 @@ use bun_base64::Alphabet;
 use bun_boringssl_sys::{
     BIGNUM, ClearErrorOnReturn, EVP_CIPHER, EVP_MAX_MD_SIZE, EVP_MD, OwnedBignum, error_string,
 };
-use bun_core::{SensitiveBytes, strings};
+use bun_core::SensitiveBytes;
+use bun_core::fmt::bytes_to_hex_lower;
 use bun_crypto::{ErrorQueue, cipher, digest, ec};
 use bun_jsc::bindgen::{BufferSource, Callable, Error, JsHeap, JsLocal, JsScope, Result};
 use bun_jsc::{ErrorCode, JSArray, JSBigInt, JSObject, JSString};
@@ -370,11 +371,10 @@ pub(super) fn encode<'a>(
     let text = match encoding {
         Encoding::Buffer => return Ok(heap.create_sensitive_buffer(bytes)?.as_value()),
         Encoding::Hex if bytes.len() <= FAST_PATH_MAX_LENGTH => {
-            // Padded to the 64 bytes from which `encode_bytes_to_hex` uses SIMD.
-            let (mut padded, mut hex) = ([0; FAST_PATH_MAX_LENGTH], [0; 2 * FAST_PATH_MAX_LENGTH]);
-            padded[..bytes.len()].copy_from_slice(bytes);
-            strings::encode_bytes_to_hex(&mut hex, &padded);
-            heap.create_latin1_string(&hex[..2 * bytes.len()])
+            // Not SIMD: AVX-512 lowers the clock of Skylake servers, which costs the next hash 13%.
+            let mut hex = [0; 2 * FAST_PATH_MAX_LENGTH];
+            let len = bytes_to_hex_lower(bytes, &mut hex);
+            heap.create_latin1_string(&hex[..len])
         }
         Encoding::Base64 | Encoding::Base64url if bytes.len() <= FAST_PATH_MAX_LENGTH => {
             let alphabet = match encoding {

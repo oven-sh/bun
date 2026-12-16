@@ -359,6 +359,32 @@ static RESOLVER_MUTEX: Mutex = Mutex::new();
 static BIN_FOLDERS: bun_threading::Guarded<BoundedArray<&'static [u8], 128>> =
     bun_threading::Guarded::new(BoundedArray::new());
 
+/// <https://nodejs.org/api/modules.html#loading-from-the-global-folders>, without `NODE_PATH`.
+pub fn global_folders() -> impl Iterator<Item = Vec<u8>> {
+    let home = bun_core::env_var::HOME
+        .get()
+        .filter(|_| bun_core::env_var::node_trusts_environment());
+    let exe = bun_core::self_exe_path()
+        .ok()
+        .and_then(|it| bun_paths::dirname(it.as_bytes()));
+    let lib = if cfg!(windows) {
+        "lib/node"
+    } else {
+        "../lib/node"
+    };
+    [
+        (home, ".node_modules"),
+        (home, ".node_libraries"),
+        (exe, lib),
+    ]
+    .into_iter()
+    .filter_map(|(base, folder)| {
+        let base = base.filter(|it| bun_paths::is_absolute(it))?;
+        let path: bun_paths::Path = bun_paths::Path::resolve(&[base, folder.as_bytes()]);
+        Some(path.to_vec())
+    })
+}
+
 pub struct Resolver<'a> {
     pub opts: options::BundleOptions,
     pub log: &'a bun_ast::Log,
@@ -2656,31 +2682,9 @@ impl<'a> Resolver<'a> {
             // Looked for once, unlike in Node.js: they rarely exist, and every failed require() gets here.
             static GLOBAL_FOLDERS: std::sync::LazyLock<Vec<Vec<u8>>> =
                 std::sync::LazyLock::new(|| {
-                    let home = bun_core::env_var::HOME
-                        .get()
-                        .filter(|_| bun_core::env_var::node_trusts_environment());
-                    let exe = bun_core::self_exe_path()
-                        .ok()
-                        .and_then(|it| bun_paths::dirname(it.as_bytes()));
-                    let lib = if cfg!(windows) {
-                        "lib/node"
-                    } else {
-                        "../lib/node"
-                    };
-                    [
-                        (home, ".node_modules"),
-                        (home, ".node_libraries"),
-                        (exe, lib),
-                    ]
-                    .into_iter()
-                    .filter_map(|(base, folder)| {
-                        let base = base.filter(|it| bun_paths::is_absolute(it))?;
-                        let path: bun_paths::Path =
-                            bun_paths::Path::resolve(&[base, folder.as_bytes()]);
-                        Some(path.to_vec())
-                    })
-                    .filter(|path| bun_sys::exists(path))
-                    .collect()
+                    global_folders()
+                        .filter(|path| bun_sys::exists(path))
+                        .collect()
                 });
             for folder in GLOBAL_FOLDERS.iter() {
                 if let Some(status) = this.try_to_resolve_package([folder, b""], &query, out) {

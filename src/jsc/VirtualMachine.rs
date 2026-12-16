@@ -5863,8 +5863,12 @@ impl VirtualMachine {
         let decoded;
         let mut result = ResolveFunctionResult::default();
         let jsc_vm = global.bun_vm();
-        let global_cache =
-            global_cache.unwrap_or_else(|| jsc_vm.transpiler.get().resolver.opts.global_cache);
+        let global_cache = if mode == ResolveMode::FindPath && pretends_to_be_node() {
+            // `module.paths` goes on above the project's node_modules, where a miss would auto-install.
+            bun_resolver::GlobalCache::disable
+        } else {
+            global_cache.unwrap_or_else(|| jsc_vm.transpiler.get().resolver.opts.global_cache)
+        };
 
         // Swap in a fresh log so resolver errors don't pollute the VM's main log.
         let log = jsc_vm.log.set_for_scope(bun_ast::Log::default());

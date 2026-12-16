@@ -531,6 +531,24 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionResolveLookupPaths,
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(resolveLookupPaths(globalObject, request, parent)));
 }
 
+extern "C" JSC::EncodedJSValue NodeModuleModule__globalPaths(JSGlobalObject*);
+
+static JSValue withGlobalPaths(JSGlobalObject* globalObject, JSArray* paths)
+{
+    if (!Bun__pretendsToBeNode)
+        return paths;
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    JSValue globalPaths = JSValue::decode(NodeModuleModule__globalPaths(globalObject));
+    RETURN_IF_EXCEPTION(scope, {});
+    for (unsigned i = 0; i < asArray(globalPaths)->length(); i++) {
+        JSValue path = asArray(globalPaths)->getIndex(globalObject, i);
+        RETURN_IF_EXCEPTION(scope, {});
+        paths->putDirectIndex(globalObject, paths->length(), path);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    return paths;
+}
+
 JSC::JSValue resolveLookupPaths(JSC::JSGlobalObject* globalObject, String request, PathResolveModule parent)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -554,17 +572,18 @@ JSC::JSValue resolveLookupPaths(JSC::JSGlobalObject* globalObject, String reques
                 array->push(globalObject, path);
                 RETURN_IF_EXCEPTION(scope, {});
             }
-            RELEASE_AND_RETURN(scope, array);
+            RELEASE_AND_RETURN(scope, withGlobalPaths(globalObject, array));
         } else if (parent.pathsArrayLazy && parent.filename) {
             auto filenameValue = parent.filename->value(globalObject);
             RETURN_IF_EXCEPTION(scope, {});
             auto filename = Bun::toString(filenameValue);
             auto paths = JSValue::decode(Resolver__nodeModulePathsJSValue(&filename, globalObject, true));
-            RELEASE_AND_RETURN(scope, paths);
+            RETURN_IF_EXCEPTION(scope, {});
+            RELEASE_AND_RETURN(scope, withGlobalPaths(globalObject, asArray(paths)));
         } else {
             auto array = JSC::constructEmptyArray(globalObject, nullptr, 0);
             RETURN_IF_EXCEPTION(scope, {});
-            RELEASE_AND_RETURN(scope, array);
+            RELEASE_AND_RETURN(scope, withGlobalPaths(globalObject, array));
         }
     }
 
@@ -731,9 +750,7 @@ static JSValue getGlobalPathsObject(VM& vm, JSObject* moduleObject)
 {
     // See getBuiltinModulesObject for why this needs a top exception scope.
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-    auto* globalPaths = JSC::constructEmptyArray(
-        moduleObject->globalObject(),
-        static_cast<ArrayAllocationProfile*>(nullptr), 0);
+    JSValue globalPaths = JSValue::decode(NodeModuleModule__globalPaths(moduleObject->globalObject()));
     RETURN_IF_EXCEPTION(scope, {});
     return globalPaths;
 }

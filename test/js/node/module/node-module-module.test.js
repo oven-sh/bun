@@ -2302,7 +2302,66 @@ describe.concurrent("CommonJS as node", () => {
   const names = (id = "./a.cjs") =>
     `import("${id}").then(m => Object.keys(m).filter(k => k !== "module.exports").join())`;
   const large = `(globalThis.seen ??= []).push(typeof this); //${Buffer.alloc(60_000, "x")}`;
-  const home = { ".node_modules/foo.js": "module.exports = 'home'" };
+  const home = { ".node_modules/foo.js": "module.exports = 'home'", "node_modules/.keep": "" };
+
+  test("_findPath asks no registry", async () => {
+    const requests = [];
+    using registry = Bun.serve({
+      port: 0,
+      fetch(request) {
+        requests.push(new URL(request.url).pathname);
+        return new Response(null, { status: 404 });
+      },
+    });
+    using dir = tempDir("find-path-as-node", {
+      "node_modules/.keep": "",
+      "main.cjs": `console.log(require("module")._findPath("foo", module.paths))`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "main.cjs"],
+      argv0: "node",
+      cwd: String(dir),
+      env: {
+        ...bunEnv,
+        BUN_CONFIG_REGISTRY: registry.url.href,
+        BUN_INSTALL_CACHE_DIR: path.join(String(dir), "cache"),
+      },
+    });
+    expect({ stdout: await proc.stdout.text(), requests }).toEqual({ stdout: "false\n", requests: [] });
+    expect(await proc.exited).toBe(0);
+  });
+
+  test.each([
+    ["node", [], true],
+    ["node", ["--no-global-search-paths"], false],
+    ["bun", [], false],
+  ])("globalPaths of %s %j", async (argv0, flags, isListed) => {
+    using dir = tempDir("global-paths", {
+      "main.cjs": `const Module = require("module");
+        console.log(JSON.stringify([
+          process.execPath,
+          Module.globalPaths,
+          require.resolve.paths("foo").slice(module.paths.length),
+          Module._resolveLookupPaths("foo", { paths: ["own"] }).slice(1),
+        ]));`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...flags, "main.cjs"],
+      argv0,
+      cwd: String(dir),
+      env: { ...bunEnv, HOME: String(dir), USERPROFILE: String(dir), NODE_PATH: ["a", "", "b"].join(path.delimiter) },
+    });
+    const [execPath, ...lists] = await proc.stdout.json();
+    const folders = [
+      path.join(String(dir), ".node_modules"),
+      path.join(String(dir), ".node_libraries"),
+      path.resolve(execPath, isWindows ? ".." : "../..", "lib/node"),
+    ];
+    const expected = isListed ? ["a", "b", ...folders] : [];
+    expect(lists).toEqual([expected, expected, expected]);
+    expect(await proc.exited).toBe(0);
+  });
+
   for (const [name, flags, files, expression, expected] of [
     [
       "this in .mjs",

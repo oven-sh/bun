@@ -1,6 +1,7 @@
 //! Moves the initializer of a variable into the only use of it.
 
 use super::visit_binary::BinaryExpressionVisitor;
+use crate::defines::DefineFlags;
 use crate::p::P;
 use crate::parser::{Consumer, ExprOut, Ref, TransposeState, UsedAs};
 use crate::scan::scan_side_effects::SideEffects;
@@ -237,6 +238,18 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             *expr = resolved;
         }
         has_inlined
+    }
+
+    /// A variable from outside of the function can be assigned by code that has not been visited yet.
+    fn is_unassigned_local(&self, expr: Expr) -> bool {
+        use bun_ast::scope::Kind::{Entry, FunctionArgs};
+        expr.data.e_identifier().is_some_and(|id| {
+            let symbol = &self.symbols[id.ref_.inner_index() as usize];
+            !symbol.has_been_assigned_to()
+                && (self.open_scopes())
+                    .take_while(|scope| !matches!(scope.kind, Entry | FunctionArgs))
+                    .any(|scope| scope.members.get(symbol.original_name).is_some())
+        })
     }
 
     /// Only the uses that have been visited count.
@@ -541,6 +554,17 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 }
                 return SUCCESS;
             }
+            // In a "try" it is not removable because it may throw, but it changes nothing
+            ExprData::EIdentifier(_)
+                if sub.replacement_can_be_removed
+                    && self.may_be_feature_test()
+                    && (self
+                        .unbound_name(expr)
+                        .and_then(|name| self.define.for_identifier(name)))
+                    .is_some_and(|it| it.flags.contains(DefineFlags::CAN_BE_REMOVED_IF_UNUSED)) =>
+            {
+                return Continue(());
+            }
             ExprData::ENew(mut e) => {
                 self.substitute_single_use_symbol_in_expr(&mut e.target, sub)?;
                 if sub.replacement_can_be_removed {
@@ -707,7 +731,10 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                     }
 
                     // "..." runs getters
-                    if property.kind == G::PropertyKind::Spread && !sub.replacement.can_be_moved() {
+                    if property.kind == G::PropertyKind::Spread
+                        && !sub.replacement.can_be_moved()
+                        && (self.should_mangle() || !self.is_unassigned_local(sub.replacement))
+                    {
                         return FAILURE;
                     }
                 }

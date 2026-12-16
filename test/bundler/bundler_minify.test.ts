@@ -2694,6 +2694,27 @@ describe("bundler", () => {
     run: { stdout: '["","","","",""]' },
   });
 
+  itBundled("minify/FunctionTextHasNoSingleUseAlias", {
+    files: {
+      "/entry.js": /* js */ `
+        console.log([
+          function (a, b) { const alias = a; return { ...b, c: alias.c }; },
+          function (a) { try { const alias = a; return JSON.stringify(alias.c); } catch {} },
+        ].map(String).filter(text => !/\\ba\\.c/.test(text)));
+
+        let n = 0;
+        function outer(a) { const before = n; return { ...a, before }; }
+        function array(a) { const before = [n]; return { ...a, before }; }
+        function local(b) { var a = { get c() { b++; } }; const before = b; return { ...a, before }; }
+        const counter = { get c() { n++; } };
+        console.log(outer(counter).before, ...array(counter).before, local(2).before);
+      `,
+    },
+    target: "bun",
+    minifySyntax: true,
+    run: ["/entry.js", "/out.js"].map(file => ({ file, stdout: "[]\n0 1 2" })),
+  });
+
   itBundled("minify/FunctionTextKeepsStartOfReturn", {
     files: {
       "/entry.js": /* js */ `

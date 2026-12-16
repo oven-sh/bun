@@ -53,19 +53,13 @@ pub(crate) fn is_entry_pattern(
     detect_glob_syntax(entry) && !is_file(file_map, entry, absolute_entry)
 }
 
+/// `**` does not go through a symbolic link to a directory. A link to a file matches.
 pub(crate) fn glob_matches(pattern: &[u8], working_directory: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let Ok(mut walker) = BunGlobWalker::init_with_cwd(
-        pattern,
-        working_directory,
-        walk::Options {
-            follow_symlinks: true,
-            only_files: true,
-            ..Default::default()
-        },
-        None,
-    ) else {
-        return None;
-    };
+    // `only_files` would leave out the links that are not followed.
+    let options = walk::Options::default();
+    let mut walker =
+        BunGlobWalker::init_with_cwd(pattern, working_directory, options, None).ok()?;
+    walker.follow_matched_symlinks();
     let mut iterator = walk::Iterator::new(&mut walker);
     if !matches!(iterator.init(), Ok(Ok(()))) {
         return None;
@@ -78,6 +72,10 @@ pub(crate) fn glob_matches(pattern: &[u8], working_directory: &[u8]) -> Option<V
             Ok(Err(_)) | Err(_) => return None,
         }
     }
+    matches.retain(|path| {
+        bun_sys::stat(&Path::resolve(&[working_directory, path]))
+            .is_ok_and(|stat| bun_sys::is_regular_file(stat.st_mode as bun_sys::Mode))
+    });
     matches.shared_sort_unstable();
     Some(matches)
 }

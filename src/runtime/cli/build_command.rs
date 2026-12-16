@@ -691,8 +691,7 @@ impl BuildCommand {
         let destination_dir: Box<[u8]> = (this_transpiler.options.destination_dir(true))
             .unwrap_or_default()
             .into();
-        let opt_loaders =
-            bun_core::UnwrapOrOom::unwrap_or_oom(this_transpiler.options.loaders.clone());
+        let opt_loaders = this_transpiler.options.loaders.clone();
         let opt_minify_identifiers = this_transpiler.options.minify_identifiers;
         let opt_minify_whitespace = this_transpiler.options.minify_whitespace;
         let opt_minify_syntax = this_transpiler.options.minify_syntax;

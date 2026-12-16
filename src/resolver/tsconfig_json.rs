@@ -382,7 +382,7 @@ impl TSConfigJSON {
         log: &bun_ast::Log,
         source: &bun_ast::Source,
         json_cache: &mut JsonCache,
-    ) -> Result<Option<Box<TSConfigJSON>>, crate::Error> {
+    ) -> Option<Box<TSConfigJSON>> {
         bun_removable_features::removable_definition!(PackageFiles, Self::parse);
         // Unfortunately "tsconfig.json" isn't actually JSON. It's some other
         // format that appears to be defined by the implementation details of the
@@ -393,10 +393,7 @@ impl TSConfigJSON {
         // emulation of what the TypeScript compiler does (e.g. string escape
         // behavior may also be different).
 
-        let parsed = match json_cache.parse_tsconfig(log, source) {
-            Some(p) => p,
-            None => return Ok(None),
-        };
+        let parsed = json_cache.parse_tsconfig(log, source)?;
         let json: bun_ast::Expr = parsed.root;
 
         bun_analytics::features::tsconfig.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -735,7 +732,7 @@ impl TSConfigJSON {
             debug_assert!(!result.base_url.is_empty());
         }
 
-        Ok(Some(TSConfigJSON::new(result)))
+        Some(TSConfigJSON::new(result))
     }
 
     pub(crate) fn is_valid_tsconfig_path_pattern(

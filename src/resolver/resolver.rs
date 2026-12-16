@@ -1786,13 +1786,8 @@ impl<'a> Resolver<'a> {
                     .map_or(options::ModuleType::Unknown, |pkg| pkg.module_type);
             }
 
-            // Unlike in esbuild, the package.json that led to the file can keep it too. The nearest
-            // one may be a copy in "dist", whose list names nothing from there.
             result.primary_side_effects_data =
-                match (result.package_json).and_then(|pkg| pkg.side_effects_of(found_at)) {
-                    Some(SideEffects::HasSideEffects) => SideEffects::HasSideEffects,
-                    said => primary_side_effects(dir, path.text(), said.is_some()),
-                };
+                primary_side_effects(dir, path.text(), result.package_json, found_at);
             result.package_json = (result.package_json)
                 .filter(|pkg| !pkg.name.is_empty() && !self.care_about_bin_folder)
                 .or(dir.enclosing_package_json);
@@ -5763,16 +5758,43 @@ pub(crate) fn path_through_link(dir: DirInfoRef, real_path: &[u8]) -> Option<bun
 }
 
 /// Looks up the file `path` of `dir` in the "sideEffects" of the nearest package.json.
-/// Unlike in esbuild, one without a name only drops a file if the package.json that led to it agrees.
-fn primary_side_effects(dir: DirInfoRef, path: &[u8], agrees: bool) -> SideEffects {
+/// Unlike in esbuild, `found_by`, which led to the file at `found_at`, can keep it too, and one
+/// without a name only drops it if that agrees.
+fn primary_side_effects(
+    dir: DirInfoRef,
+    path: &[u8],
+    found_by: Option<&PackageJSON>,
+    found_at: &[u8],
+) -> SideEffects {
+    use crate::package_json::SideEffects::{Listed, Unspecified};
+    const KEPT: SideEffects = SideEffects::HasSideEffects;
+
+    let said = found_by.and_then(|pkg| pkg.side_effects_of(found_at));
+    if said == Some(KEPT) {
+        return KEPT;
+    }
     core::iter::successors(Some(dir), |dir| dir.parent)
+        // What is vendored into "dist/node_modules" has none, and belongs to the package around it.
+        .skip_while(|dir| dir.package_json.is_none())
         .take_while(|dir| !dir.is_node_modules())
         .find_map(|dir| {
             let pkg = dir.package_json?;
-            pkg.side_effects_of(path)
-                .filter(|it| agrees || !pkg.name.is_empty() || *it == SideEffects::HasSideEffects)
+            // A copy in "dist" may have only the name of its package, or a list that names nothing from there.
+            match (&pkg.side_effects, dir.enclosing_package_json) {
+                (Unspecified, _) if found_by.is_some_and(|it| it.name == pkg.name) => None,
+                (Listed { .. }, Some(named))
+                    if pkg.name.is_empty()
+                        && matches!(named.side_effects, Listed { .. })
+                        && named.side_effects_of(path) == Some(KEPT) =>
+                {
+                    Some(KEPT)
+                }
+                _ if found_by.is_some_and(|it| core::ptr::eq(it, pkg)) && path == found_at => said,
+                _ => (pkg.side_effects_of(path))
+                    .filter(|it| said.is_some() || !pkg.name.is_empty() || *it == KEPT),
+            }
         })
-        .unwrap_or(SideEffects::HasSideEffects)
+        .unwrap_or(KEPT)
 }
 
 #[inline]

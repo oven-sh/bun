@@ -909,6 +909,13 @@ describe("bundler", () => {
       { "../..": { name: "app", sideEffects: false }, ".": {} },
       "a.js lib/a.js lib/b.css.js lib/[id].js",
     ],
+    [
+      "FolderOnlyHasTheName",
+      "node_modules/pkg",
+      { ".": { name: "pkg", sideEffects: ["./a.js"] }, lib: { name: "pkg", type: "module" } },
+      "a.js",
+    ],
+    ["VendoredFiles", "pkg/node_modules/dep", { "../..": { name: "pkg", sideEffects: ["*.css.js"] } }, "lib/b.css.js"],
   ] as const) {
     const files = ["a.js", "lib/a.js", "lib/b.css.js", "lib/[id].js"];
     itBundled(`dce/PackageJsonSideEffects${name}`, {
@@ -920,6 +927,16 @@ describe("bundler", () => {
       run: { stdout: kept.replaceAll(" ", "\n") },
     });
   }
+  itBundled("dce/PackageJsonSideEffectsArrayCopiedIntoFolder", {
+    files: {
+      "/entry.js": `import "pkg/setup"; import { unused } from "pkg/other"`,
+      "/node_modules/pkg/package.json": `{ "name": "pkg", "exports": { "./*": "./esm/*.js" }, "sideEffects": ["./esm/setup*.js"] }`,
+      "/node_modules/pkg/esm/package.json": `{ "sideEffects": ["./esm/setup*.js"] }`,
+      "/node_modules/pkg/esm/setup.js": `console.log("setup")`,
+      "/node_modules/pkg/esm/other.js": `export const unused = console.log("other")`,
+    },
+    run: { stdout: "setup" },
+  });
   itBundled("dce/PackageJsonSideEffectsArrayListsModuleButNotMain", {
     files: {
       "/entry.js": `import "pkg"`,

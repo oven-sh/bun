@@ -569,7 +569,7 @@ impl<'a> LoadHost<'a> {
         let working_directory = &self.input.options.code.working_directory;
         if let Some(directory) = self
             .plugins
-            .resolve_dir(self.modules_with_queries.file_behind(path))
+            .resolve_dir(self.modules_with_queries.file_with_imports(path))
         {
             return Cow::Owned(directory);
         }
@@ -1333,7 +1333,9 @@ impl CodeHost for LoadHost<'_> {
             | CodeImportForm::ResolveOnly
             | CodeImportForm::WrittenByHost
             | CodeImportForm::Guess => {
-                let importer_file = self.modules_with_queries.file_behind(request.importer);
+                let importer_file = self
+                    .modules_with_queries
+                    .file_with_imports(request.importer);
                 self.plugins.resolve(request, importer_file)
             }
         };
@@ -1420,7 +1422,7 @@ impl CodeHost for LoadHost<'_> {
                 && self.runtime_resolution(specifier).is_none()
         };
         let requests: Vec<CodeRequest<'_>> = requests.filter(is_asked_of_plugins).collect();
-        let importer_file = self.modules_with_queries.file_behind(importer);
+        let importer_file = self.modules_with_queries.file_with_imports(importer);
         self.plugins.resolve_all(&requests, importer_file);
     }
 

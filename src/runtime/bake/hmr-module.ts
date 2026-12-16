@@ -648,7 +648,7 @@ function linkedValue(dep: HMRModule) {
   if (dep.state === State.Loaded) return getEsmExports(dep);
   // It did not run, or it runs now and its `module.exports` can still change.
   unboundCommonJS.add(dep);
-  return dep.state === State.Pending ? toESM(dep.cjs.exports) : undefined;
+  return dep.state === State.Pending ? toESM(dep) : undefined;
 }
 
 /** Binds a CommonJS module that completed to the importers that `link` instantiated before that. */
@@ -919,9 +919,9 @@ function ensureModuleSource(id: Id): ModuleSource {
 
   const source: ModuleSource = { unloaded };
   moduleSources.set(id, source);
-  const load = (mod: HMRModule): any => {
+  const load = (mod: HMRModule) => () => {
     if (!source.module) throw source.failure ?? new Error(`Cannot load the source of "${id}" while it is compiled.`);
-    mod.exports = { default: source.module };
+    mod.namespace.default = source.module;
   };
   // In a production build for the browser it has a top-level await.
   unloadedModuleRegistry[sourceIdPrefix + id] = [[], ["default"], [], load, side === "client"];

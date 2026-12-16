@@ -9,6 +9,7 @@ pub(crate) struct ModuleWithQuery {
     pub file: Vec<u8>,
     pub query: Vec<u8>,
     pub wrapper: Option<Vec<u8>>,
+    is_worker: bool,
 }
 
 #[derive(Default)]
@@ -30,6 +31,7 @@ impl ModulesWithQueries {
                 file: file.to_vec(),
                 query: query.to_vec(),
                 wrapper: constructor.map(|constructor| write_worker_wrapper(file, constructor)),
+                is_worker: constructor.is_some(),
             };
             self.modules.insert_ref(path.clone(), module);
         }
@@ -43,6 +45,7 @@ impl ModulesWithQueries {
                 file: file.to_vec(),
                 query,
                 wrapper: Some(text),
+                is_worker: false,
             };
             self.modules.insert_ref(path, module);
         }
@@ -88,6 +91,14 @@ impl ModulesWithQueries {
 
     pub(crate) fn file_behind<'p>(&'p self, path: &'p [u8]) -> &'p [u8] {
         self.find(path).map_or(path, |module| &module.file)
+    }
+
+    /// The file whose text has the imports of the module. The import in a worker's wrapper is in no file.
+    pub(crate) fn file_with_imports<'p>(&'p self, path: &'p [u8]) -> &'p [u8] {
+        match self.find(path) {
+            Some(module) if !module.is_worker => &module.file,
+            _ => path,
+        }
     }
 }
 
@@ -178,6 +189,7 @@ mod tests {
         assert_eq!(modules.add(b"/p/a.ts", b"?x"), first);
         assert_ne!(modules.add(b"/p/a.ts", b"?y"), first);
         assert_eq!(modules.file_behind(&first), b"/p/a.ts");
+        assert_eq!(modules.file_with_imports(&first), b"/p/a.ts");
         assert_eq!(modules.find(&first).unwrap().query, b"?x");
         assert_eq!(modules.file_behind(b"/p/a.ts"), b"/p/a.ts");
         assert_eq!(modules.file_behind(b"/p/b%3fx.ts"), b"/p/b%3fx.ts");
@@ -198,6 +210,7 @@ mod tests {
         let start = "new SharedWorker(import.meta.dir + \"/a#b.ts\", {";
         assert!(text.contains(start), "{text}");
         assert_eq!(modules.file_behind(&wrapper), b"/p/lib/job.ts");
+        assert_eq!(modules.file_with_imports(&wrapper), &wrapper[..]);
         let again = modules.add(b"/p/lib/job.ts", b"?again");
         assert_eq!(modules.text_in_place_of_file(&again), None);
         assert_eq!(modules.text_in_place_of_file(b"/p/lib/job.ts"), None);

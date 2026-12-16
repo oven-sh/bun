@@ -178,6 +178,18 @@ build.onLoad({ filter: /on-disk\\.ts$/ }, () => ({ contents: 'import { word } fr
     ],
     prints: "in lib in lib\n",
   },
+  "the resolveDir that an onLoad returns is for the globs of the module too": {
+    files: {
+      "main.ts": `import "./globs";`,
+      "globs.ts": ``,
+      "words/a.ts": `export const word = "next to main";`,
+      "lib/words/a.ts": `export const word = "in lib";`,
+    },
+    plugins: [
+      `build.onLoad({ filter: /globs\\.ts$/ }, () => ({ contents: 'console.log(JSON.stringify((import.meta as any).glob("./words/*.ts", { eager: true, import: "word" })));', loader: "ts", resolveDir: join(folder, "lib") }));`,
+    ],
+    prints: `{"./words/a.ts":"in lib"}\n`,
+  },
   "the namespace of each importer of a chain of modules": {
     files: {
       "main.ts": `// @ts-ignore\nimport { word } from "first"; console.log(word);`,
@@ -345,6 +357,46 @@ build.onLoad({ filter: /seen\\.ts$/ }, async (args: any) => { await args.defer()
     ],
     prints: "a.ts,b.ts,c.ts ac b\n",
   },
+});
+
+// Without `aot` the import with a query does not resolve.
+test.concurrent("the resolveDir that an onLoad returns is not for a worker of that file", async () => {
+  using dir = tempDir("aot-resolve-dir-worker", {
+    "main.js": `
+      import { word } from "./job.ts";
+      import JobWorker from "./job.ts?worker";
+      const worker = new JobWorker();
+      worker.onmessage = ({ data }) => { console.log(word, data); worker.terminate(); };
+      worker.onerror = ({ message }) => { console.log("error", message); worker.terminate(); };
+    `,
+    "job.ts": "",
+    "lib/word.ts": `export const word = "in lib";`,
+    "lib/job.ts": `postMessage("the job.ts of lib");`,
+    "build.ts": `
+      await Bun.build({
+        entrypoints: ["./main.js"],
+        compile: { outfile: process.argv[2], aot: true },
+        plugins: [{
+          name: "plugin",
+          setup(build) {
+            build.onLoad({ filter: /job\\.ts$/ }, ({ path }) => {
+              if (/[\\\\/]lib[\\\\/]/.test(path)) return;
+              return {
+                contents: 'import { word } from "./word"; export { word }; if (!Bun.isMainThread) postMessage("job.ts " + word);',
+                loader: "ts",
+                resolveDir: import.meta.dir + "/lib",
+              };
+            });
+          },
+        }],
+      });
+    `,
+  });
+  const executable = join(String(dir), isWindows ? "out.exe" : "out");
+  const build = await spawned([bunExe(), "build.ts", executable], String(dir), bunEnv);
+  expect({ stdout: build.stdout, exitCode: build.exitCode }).toEqual({ stdout: "", exitCode: 0 });
+  const ran = await spawned([executable], String(dir), bunEnv);
+  expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({ stdout: "in lib job.ts in lib\n", exitCode: 0 });
 });
 
 // Without `aot` the import with a query does not resolve.

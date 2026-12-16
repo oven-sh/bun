@@ -332,6 +332,22 @@ describe("bundler", () => {
       run: { stdout: "Home" },
     });
   }
+  for (const target of ["browser", "node", "bun"] as const) {
+    itBundled(`loader/BytesDynamicImport-${target}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import a from "./a.bin" with { type: "bytes" };
+          const ns = await import("./a.bin", { with: { type: "bytes" } });
+          const { default: b } = await import("./b.bin", { with: { type: "bytes" } });
+          console.log(Object.keys(ns).join(), ns.default === a, a.join(), b.join());
+        `,
+        "/a.bin": "ab",
+        "/b.bin": "c",
+      },
+      target,
+      run: { stdout: "default true 97,98 99" },
+    });
+  }
   itBundled("loader/JSONMissingES6", {
     files: {
       "/entry.js": `import {missing} from './test.json'`,

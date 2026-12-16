@@ -1719,7 +1719,8 @@ pub(crate) mod __gated_printer {
         pub(crate) prev_num_end: i32,
         pub(crate) need_space_before_identifier: i32,
         pub(crate) with_nesting: u32,
-        pub(crate) declares_nan_or_undefined: core::cell::OnceCell<bool>,
+        pub(crate) declares_nan: core::cell::OnceCell<bool>,
+        pub(crate) declares_undefined: core::cell::OnceCell<bool>,
         pub(crate) writer: W,
 
         pub(crate) renamer: rename::Renamer<'a>,
@@ -2161,14 +2162,15 @@ pub(crate) mod __gated_printer {
             Level::Comma
         }
 
-        /// "with (x) NaN" may mean "x.NaN", and without a renamer a variable can have either name.
-        fn may_shadow_nan_or_undefined(&self) -> bool {
+        /// "with (x) NaN" may mean "x.NaN", and without a renamer a variable can have the name.
+        #[inline]
+        fn may_shadow(&self, name: &[u8], is_declared: &core::cell::OnceCell<bool>) -> bool {
             self.with_nesting != 0
                 || (!self.options.has_run_symbol_renamer
-                    && *self.declares_nan_or_undefined.get_or_init(|| {
+                    && *is_declared.get_or_init(|| {
                         let mut symbols = self.symbols().symbols_for_source.iter().flatten();
                         symbols.any(|symbol| {
-                            matches!(symbol.original_name, b"NaN" | b"undefined")
+                            symbol.original_name == name
                                 && symbol.kind != js_ast::symbol::Kind::Unbound
                         })
                     }))
@@ -2182,7 +2184,8 @@ pub(crate) mod __gated_printer {
 
         #[inline]
         pub(crate) fn print_undefined(&mut self, loc: bun_ast::Loc, level: Level) {
-            if self.options.minify_syntax || self.may_shadow_nan_or_undefined() {
+            if self.options.minify_syntax || self.may_shadow(b"undefined", &self.declares_undefined)
+            {
                 if level.gte(Level::Prefix) {
                     self.add_source_mapping(loc);
                     self.print(b"(void 0)");
@@ -5243,7 +5246,7 @@ pub(crate) mod __gated_printer {
         pub(crate) fn number_property_key_must_be_computed(&self, value: f64) -> bool {
             value.is_sign_negative()
                 || (value == f64::INFINITY && self.prints_infinity_as_division())
-                || (value.is_nan() && self.may_shadow_nan_or_undefined())
+                || (value.is_nan() && self.may_shadow(b"NaN", &self.declares_nan))
         }
 
         /// Returns true if `key` must be printed as `[key]`. YAML and JSON5 keys can be any value.
@@ -7181,7 +7184,7 @@ pub(crate) mod __gated_printer {
                 self.print_space_before_identifier();
                 self.print(b"null");
             } else if value.is_nan() {
-                if !self.may_shadow_nan_or_undefined() {
+                if !self.may_shadow(b"NaN", &self.declares_nan) {
                     self.print_space_before_identifier();
                     self.print(b"NaN");
                 } else if level.gte(Level::Multiply) {
@@ -7300,7 +7303,8 @@ pub(crate) mod __gated_printer {
                 prev_num_end: -1,
                 need_space_before_identifier: -1,
                 with_nesting: 0,
-                declares_nan_or_undefined: core::cell::OnceCell::new(),
+                declares_nan: core::cell::OnceCell::new(),
+                declares_undefined: core::cell::OnceCell::new(),
                 writer,
                 renamer,
                 prev_stmt_tag: StmtTag::SEmpty,

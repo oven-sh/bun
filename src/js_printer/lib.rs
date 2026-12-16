@@ -7449,14 +7449,16 @@ pub(crate) mod __gated_printer {
                 );
                 self.print(b" => {\n");
                 self.indent();
-                let body = body_stmts.last().and_then(|last| match last.data {
-                    StmtData::SReturn(st) => st
-                        .value
-                        .filter(|value| matches!(value.data, ExprData::EArrow(_))),
-                    _ => None,
+                let body = body_stmts.split_last().and_then(|(last, declarations)| {
+                    match last.data {
+                        StmtData::SReturn(st) => st.value,
+                        _ => None,
+                    }
+                    .filter(|value| matches!(value.data, ExprData::EArrow(_)))
+                    .map(|body| (body, declarations))
                 });
-                if let Some(body) = body {
-                    self.print_block_body(&body_stmts[..body_stmts.len() - 1]);
+                if let Some((body, declarations)) = body {
+                    self.print_block_body(declarations);
                     self.print_semicolon_if_needed();
                     self.print_indent();
                     // The first statement of the body is the nearest source position for this line.

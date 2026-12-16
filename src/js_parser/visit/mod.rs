@@ -953,6 +953,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if let StmtData::SFunction(function) = stmt.data
                     && let Some(name) = function.func.name
                 {
+                    if self.is_in_block_of_repl() && self.current_scope.contains_direct_eval {
+                        self.functions_kept_in_switch.push(name);
+                        body.extend(self.store_block_function_of_repl(name));
+                    }
                     self.guard_against_hoisting(name);
                     let decl = self.hoisted_decl_for_block_level_fn(name);
                     body.extend(self.hoisted_decls_to_stmt(decl.as_slice()));

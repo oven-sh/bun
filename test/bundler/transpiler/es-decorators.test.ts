@@ -1011,6 +1011,33 @@ describe("ES Decorators", () => {
     });
   });
 
+  // A name that is converted to UTF-8 on the way has U+FFFD for each lone surrogate.
+  test("the inferred name of an anonymous class keeps its lone surrogates", async () => {
+    const { stdout, stderr, exitCode } = await runDecorator(`
+      const names = {};
+      const dec = (value, ctx) => { if (ctx.kind === "class") names.ctx = ctx.name; };
+      class A {
+        static "\\udc00" = class { @dec m() {} };
+        "x\\ud800y" = class { @dec m() {} };
+        static "\\u{20BB7}\\udc01" = @dec class {};
+      }
+      names.staticField = A["\\udc00"].name;
+      names.field = new A()["x\\ud800y"].name;
+      names.decorated = A["\\u{20BB7}\\udc01"].name;
+      names.property = { "\\ud801": @dec class {} }["\\ud801"].name;
+      console.log(JSON.stringify(names));
+    `);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual({
+      ctx: "\ud801",
+      staticField: "\udc00",
+      field: "x\ud800y",
+      decorated: "\u{20BB7}\udc01",
+      property: "\ud801",
+    });
+    expect(exitCode).toBe(0);
+  });
+
   describe("anonymous class expressions with reserved-word inferred names", () => {
     test("decorated anonymous class as value of a reserved-word object key", async () => {
       const { stdout, stderr, exitCode } = await runDecorator(`

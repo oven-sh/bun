@@ -996,7 +996,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
         let mut values = Self::merge_parameter_decorators(p, prop.ts_decorators, args_of(prop));
         if p.options.features.emit_decorator_metadata {
-            p.emit_decorator_metadata_for_prop(prop, &mut values, loc);
+            p.emit_decorator_metadata_for_prop(class, prop, &mut values, loc);
         }
 
         // `null` tells the helper to look the descriptor up.

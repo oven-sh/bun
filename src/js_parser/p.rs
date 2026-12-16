@@ -6634,6 +6634,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline(never)]
     pub(crate) fn emit_decorator_metadata_for_prop(
         &mut self,
+        class: &G::Class,
         prop: &G::Property,
         array: &mut BumpVec<'a, Expr>,
         loc: bun_ast::Loc,
@@ -6643,7 +6644,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let Some(function) = prop.value.and_then(|value| value.data.e_function()) else {
             // Models that import each other use `declare`, and reading such a name would throw.
             if prop.kind != PropertyKind::Declare || !self.names_a_binding(prop.ts_metadata) {
-                array.push(self.type_metadata(b"design:type", prop.ts_metadata, loc));
+                array.extend(match prop.kind {
+                    PropertyKind::Declare if class.extends.is_some() => {
+                        self.narrowed_type_metadata(prop.ts_metadata, loc)
+                    }
+                    _ => Some(self.type_metadata(b"design:type", prop.ts_metadata, loc)),
+                });
             }
             return;
         };
@@ -6673,6 +6679,34 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let count = self.metadata_use_counts.get(&ref_).map_or(1, |it| it + 1);
             self.metadata_use_counts.insert(ref_, count);
         }
+    }
+
+    /// `Object` for a type that only tsc can resolve would hide the metadata of the field that `declare` narrows.
+    fn narrowed_type_metadata(
+        &mut self,
+        ts_metadata: bun_ast::ts::Metadata,
+        loc: bun_ast::Loc,
+    ) -> Option<Expr> {
+        use bun_ast::ts::Metadata as M;
+        let root = match ts_metadata {
+            M::MObject | M::MNone => return None,
+            M::MIdentifier(ref_) => ref_,
+            M::MDot(refs) => *refs.first()?,
+            _ => return Some(self.type_metadata(b"design:type", ts_metadata, loc)),
+        };
+        let test = self.check_if_defined_helper(Expr::init_identifier(root, loc));
+        let items =
+            ExprNodeList::from_slice(&[self.type_metadata(b"design:type", ts_metadata, loc)]);
+        let yes = self.new_expr(E::Array::default(), loc);
+        let no = self.new_expr(
+            E::Array {
+                items,
+                ..Default::default()
+            },
+            loc,
+        );
+        let value = self.new_expr(E::If { test, yes, no }, loc);
+        Some(self.new_expr(E::Spread { value }, loc))
     }
 
     fn names_a_binding(&self, ts_metadata: bun_ast::ts::Metadata) -> bool {

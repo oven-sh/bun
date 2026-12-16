@@ -41,6 +41,14 @@
  * right after `bun -e` and before the rest. Not on Windows, where the app's
  * pty, shell and unix-socket features do not apply.
  *
+ * A program compiled with `--aot` runs through a part of bun that nothing
+ * above enters: about 340 of the 1,270 functions a hello world enters, and
+ * most of what compiled code calls into bun for. Scattered, they cost a hello
+ * world about 4 MB of resident code. The aot workloads are traced last: three
+ * small programs (`aotWorkloads`), then the app built with `--aot`. Both groups
+ * are optional: a failure is a warning, and the file is written without them.
+ * On Windows only a program file is traced.
+ *
  * `--hints=<file>[,<file>]` puts names from symbol lists ahead of everything
  * traced here: an application that traces itself knows its own hot set better
  * than any stand-in. The lists may come from another build of bun, so names
@@ -110,8 +118,14 @@ const CLI_INPUT = "world\none\ntwo\nquit\n";
 
 interface Workload {
   name: string;
-  /** What to run the arguments with. Defaults to the binary under trace; an executable compiled from it has the same code at the same addresses. */
+  /**
+   * What to run the arguments with. Defaults to the binary under trace; an
+   * executable compiled from it has the same code at the same addresses, or
+   * with `--aot`, parts of it (`matchCode`).
+   */
   exe?: string;
+  /** What an executable that has only parts of the code is traced with (`writeStartsFor`). Defaults to all of the profile's starts. */
+  starts?: Starts;
   args: string[];
   /** Working directory for the traced process. */
   cwd?: string;
@@ -122,12 +136,30 @@ interface Workload {
   env?: Record<string, string>;
 }
 
+/** A starts file, and how many starts it lists. */
+interface Starts {
+  path: string;
+  count: number;
+}
+
 /** Many small workloads, run several at a time and reported as one line. */
 interface WorkloadGroup {
   group: string;
   workloads: Workload[];
   /** Names of the workloads the order file is not worth publishing without. */
   required: string[];
+  /** What the group wrote that nothing after it needs, to remove once its runs are over. */
+  scratch?: string;
+}
+
+/**
+ * A group the order file is worth publishing without. Whatever stops it (its
+ * executable does not build or is not the profile's code, its runs fail, its
+ * traces do not resolve) is a warning, and the file lists nothing of it.
+ */
+interface OptionalGroup {
+  optional: string;
+  prepare(): WorkloadGroup;
 }
 
 export interface RunOptions {
@@ -458,6 +490,31 @@ export function readTrace(path: string, name: string): number[] {
   return out;
 }
 
+/**
+ * How many of the starts it was given the tracer armed, from a trace's header.
+ * It leaves out a start that is outside the code it mapped, and one that is a
+ * breakpoint already.
+ */
+export function readArmed(path: string): number {
+  const header = readFileSync(path).subarray(0, TRACE_HEADER_WORDS * 8);
+  if (header.byteLength < TRACE_HEADER_WORDS * 8) return 0;
+  return Number(header.readBigUInt64LE(3 * 8));
+}
+
+/**
+ * Fewer of a workload's starts armed than this share means the tracer did not
+ * map all of the code they are in, and the trace is of a part of the run. A
+ * whole trace is short of the starts by the few that are breakpoints already:
+ * 99.8% on linux.
+ */
+const MIN_ARMED = 0.9;
+
+/** What is wrong with a trace that armed `armed` of the `offered` starts, if anything is. */
+export function armedShortfall(name: string, armed: number, offered: number): string | undefined {
+  if (armed >= offered * MIN_ARMED) return undefined;
+  return `workload "${name}" ran with ${armed} of its ${offered} function starts armed, so its trace lacks what it entered of the rest`;
+}
+
 /** A built tracer: how to run one workload under it. */
 interface Tracer {
   /** The linker option the resulting file is for, named in its header. */
@@ -685,6 +742,17 @@ interface CodeRange {
   size: number;
 }
 
+/**
+ * What bun writes over code it removes from an executable (src/trim/removable_features/trap.rs):
+ * `hlt` on x86-64, which is `int3` in a Mach-O, and on arm64 `udf #0`, the zero word.
+ */
+type TrapFill = "hlt" | "int3" | "udf";
+
+interface Code {
+  ranges: CodeRange[];
+  fill: TrapFill;
+}
+
 const readAt = (fd: number, offset: number, size: number): Buffer => {
   const buffer = Buffer.alloc(size);
   return buffer.subarray(0, readSync(fd, buffer, 0, size, offset));
@@ -692,15 +760,17 @@ const readAt = (fd: number, offset: number, size: number): Buffer => {
 
 /**
  * Where an executable's code is: the executable PT_LOAD segments of a 64-bit
- * ELF, or `__TEXT,__text` of a thin 64-bit Mach-O. Read through the program
- * headers and load commands, which no tool can strip and the loader itself
- * goes by.
+ * ELF, or the `__text` sections of a thin 64-bit Mach-O. Read through the
+ * program headers and load commands, which no tool can strip and the loader
+ * itself goes by.
  */
-function codeRanges(fd: number, path: string): CodeRange[] {
+function readCode(fd: number, path: string): Code {
   const header = readAt(fd, 0, 64);
   const ranges: CodeRange[] = [];
+  let fill: TrapFill = "hlt";
   try {
     if (header.readUInt32BE(0) === 0x7f454c46 && header[4] === 2 && header[5] === 1) {
+      if (header.readUInt16LE(18) === 183 /* EM_AARCH64 */) fill = "udf";
       const [phoff, phentsize, phnum] = [Number(header.readBigUInt64LE(32)), header.readUInt16LE(54), header.readUInt16LE(56)]; // prettier-ignore
       const table = readAt(fd, phoff, phentsize * phnum);
       for (let at = 0; at < phentsize * phnum; at += phentsize) {
@@ -713,11 +783,14 @@ function codeRanges(fd: number, path: string): CodeRange[] {
         });
       }
     } else if (header.readUInt32LE(0) === 0xfeedfacf) {
+      fill = header.readUInt32LE(4) === 0x0100000c /* CPU_TYPE_ARM64 */ ? "udf" : "int3";
       const commands = readAt(fd, 32, header.readUInt32LE(20));
       for (let at = 0; at < commands.length; at += Math.max(8, commands.readUInt32LE(at + 4))) {
         if (commands.readUInt32LE(at) !== 0x19 /* LC_SEGMENT_64 */) continue;
         const sections = commands.readUInt32LE(at + 64);
         for (let section = at + 72; section < at + 72 + sections * 80; section += 80) {
+          // A section says which segment it is from, and keeps saying `__TEXT` in the
+          // `__TEXT.<n>` segments of an executable bun wrote with parts of itself left out.
           const name = (from: number) => commands.toString("latin1", from, from + 16).replace(/\0+$/, "");
           if (name(section) !== "__text" || name(section + 16) !== "__TEXT") continue;
           ranges.push({
@@ -734,35 +807,125 @@ function codeRanges(fd: number, path: string): CodeRange[] {
     if (!(error instanceof RangeError)) throw error; // a header that points past the end of the file
   }
   if (!ranges.length) throw new Error(`cannot find the code of ${path}: not a 64-bit ELF or Mach-O executable?`);
-  return ranges;
+  return { ranges, fill };
 }
 
 /**
- * Whether `exe` carries the code of `profile`: the same bytes at the same
- * link-time addresses. The starts are addresses in the profile, and a
- * breakpoint planted at one of them in any other build lands mid-instruction.
- * Stripping and `bun build --compile` both leave the code as it was.
+ * What an executable has of the profile's code.
+ *
+ * - `identical`: all of it, byte for byte, at the same link-time addresses.
+ *   Stripping and `bun build --compile` both leave the code as it was.
+ * - `cut`: parts of it, each at the profile's address. `--aot` and `--trim`
+ *   write an executable with the parts of bun it has no use for left out:
+ *   whole pages are not in the file, and a function removed from a page that
+ *   stays is filled with traps. `has` says whether the instruction the profile
+ *   has at an address is still there.
+ * - `different`: another build, whose functions start elsewhere.
  */
-export function sameCode(profile: string, exe: string): boolean {
+export type CodeMatch = { kind: "identical" } | { kind: "cut"; has(address: number): boolean } | { kind: "different" };
+
+const COMPARE_STEP = 1 << 16;
+
+/**
+ * Compares `exe` with `profile`. The starts are addresses in the profile, and
+ * a breakpoint planted at one of them lands mid-instruction unless the bytes
+ * there are the profile's. So a `cut` executable may differ from the profile
+ * in one way only: a byte the profile has is a trap there. Code of its own
+ * that it has outside the profile's (a compiled program's) does not count.
+ */
+export function matchCode(profile: string, exe: string): CodeMatch {
   const [a, b] = [openSync(profile, "r"), openSync(exe, "r")];
   try {
-    const [ours, theirs] = [codeRanges(a, profile), codeRanges(b, exe)];
-    if (ours.length !== theirs.length) return false;
-    for (const [i, range] of ours.entries()) {
-      const other = theirs[i]!;
-      if (range.address !== other.address || range.size !== other.size) return false;
-      const step = 1 << 22;
-      for (let done = 0; done < range.size; done += step) {
-        const size = Math.min(step, range.size - done);
-        const bytes = readAt(a, range.offset + done, size);
-        if (bytes.length !== size || !bytes.equals(readAt(b, other.offset + done, size))) return false;
+    const [ours, theirs] = [readCode(a, profile), readCode(b, exe)];
+    const step = ours.fill === "udf" ? 4 : 1;
+    /** Whether the instruction at `at`, as far as the bytes go, is the same in both. */
+    const same = (expected: Buffer, actual: Buffer, at: number) => {
+      for (let i = at; i < Math.min(at + step, expected.length); i++) if (expected[i] !== actual[i]) return false;
+      return true;
+    };
+    /** Whether it is a trap. */
+    const isFill = (bytes: Buffer, at: number) => {
+      if (ours.fill !== "udf") return bytes[at] === (ours.fill === "hlt" ? 0xf4 : 0xcc);
+      for (let i = at; i < Math.min(at + step, bytes.length); i++) if (bytes[i] !== 0) return false;
+      return true;
+    };
+
+    /** The profile's addresses the executable has, and those of them it has filled: both sorted, as [start, end). */
+    const kept: [number, number][] = [];
+    const filled: [number, number][] = [];
+    for (const range of theirs.ranges) {
+      const end = range.address + BigInt(range.size);
+      const inside = ours.ranges.find(
+        other => range.address < other.address + BigInt(other.size) && other.address < end,
+      );
+      if (!inside) continue;
+      if (range.address < inside.address || end > inside.address + BigInt(inside.size)) return { kind: "different" };
+      const [address, from] = [Number(range.address), inside.offset + Number(range.address - inside.address)];
+      // Traps are whole instructions: on arm64 that is a word, compared as one.
+      if (address % step !== 0) return { kind: "different" };
+      for (let done = 0; done < range.size; done += COMPARE_STEP) {
+        const size = Math.min(COMPARE_STEP, range.size - done);
+        const [expected, actual] = [readAt(a, from + done, size), readAt(b, range.offset + done, size)];
+        if (expected.length !== size || actual.length !== size) return { kind: "different" };
+        if (expected.equals(actual)) continue;
+        for (let at = 0; at < size; at += step) {
+          if (same(expected, actual, at)) continue;
+          if (!isFill(actual, at)) return { kind: "different" };
+          const start = address + done + at;
+          const last = filled.at(-1);
+          if (last && last[1] === start) last[1] = start + step;
+          else filled.push([start, start + step]);
+        }
       }
+      kept.push([address, address + range.size]);
     }
-    return true;
+    if (!kept.length) return { kind: "different" };
+    kept.sort((x, y) => x[0] - y[0]);
+    filled.sort((x, y) => x[0] - y[0]);
+
+    const all = ours.ranges.map(range => [Number(range.address), Number(range.address) + range.size] as const);
+    all.sort((x, y) => x[0] - y[0]);
+    const whole =
+      !filled.length &&
+      theirs.ranges.length === all.length &&
+      kept.length === all.length &&
+      all.every(([start, end], i) => start === kept[i]![0] && end === kept[i]![1]);
+    if (whole) return { kind: "identical" };
+
+    /** The range that holds `address`, if one does. */
+    const holding = (ranges: [number, number][], address: number) => {
+      let [low, high] = [0, ranges.length];
+      while (low < high) {
+        const middle = (low + high) >> 1;
+        if (ranges[middle]![1] <= address) low = middle + 1;
+        else high = middle;
+      }
+      return low < ranges.length && ranges[low]![0] <= address ? ranges[low] : undefined;
+    };
+    return { kind: "cut", has: address => !!holding(kept, address) && !holding(filled, address) };
   } finally {
     closeSync(a);
     closeSync(b);
   }
+}
+
+/**
+ * Whether `exe` carries the code of `profile`: the same bytes at the same
+ * link-time addresses, all of them.
+ */
+export function sameCode(profile: string, exe: string): boolean {
+  return matchCode(profile, exe).kind === "identical";
+}
+
+/**
+ * The function starts a breakpoint can be planted at in an executable: all of
+ * the profile's where the code is identical, and in a cut executable those
+ * whose first instruction it still has. `undefined` for another build.
+ */
+export function startsIn(match: CodeMatch, symbols: Map<number, string[]>): number[] | undefined {
+  if (match.kind === "different") return undefined;
+  const starts = [...symbols.keys()].sort((a, b) => a - b);
+  return match.kind === "identical" ? starts : starts.filter(match.has);
 }
 
 /**
@@ -819,15 +982,15 @@ export function readFeatures(path: string): { names: string[]; required: string[
   return { names, required: names.filter((_, i) => listed[i]!.startsWith("!")) };
 }
 
-/**
- * Builds the app the app workloads run (app/scaffold.js) into one executable
- * with the binary under trace, and returns a workload per feature, in the
- * order app/features.txt gives. Each is a run of that executable on a terminal
- * with one feature selected, so what the order file takes from a run is that
- * feature's code and whatever earlier runs had not already entered.
- */
-function appWorkloads(bunProfile: string, scratch: string): WorkloadGroup {
-  const source = join(here, "app");
+/** The app the app workloads run, written out (app/scaffold.js), and what a run of it needs. */
+interface AppTree {
+  tree: string;
+  /** The working directory of a run. */
+  temp: string;
+  env: Record<string, string>;
+}
+
+function scaffoldApp(bunProfile: string, scratch: string): AppTree {
   const tree = join(scratch, "app");
   const data = join(scratch, "app-data");
   const temp = join(scratch, "app-tmp");
@@ -839,16 +1002,61 @@ function appWorkloads(bunProfile: string, scratch: string): WorkloadGroup {
   writeFileSync(join(data, "key.pem"), key);
   writeFileSync(join(data, "eccert.pem"), selfSignedCertificate("ec").cert);
 
-  const scaffold = runCommand([bunProfile, join(source, "scaffold.js"), tree], { label: "app scaffold" });
+  const scaffold = runCommand([bunProfile, join(here, "app", "scaffold.js"), tree], { label: "app scaffold" });
   if (scaffold.status !== 0) throw new Error(`could not write the app workloads' source\n${scaffold.stderr}`);
-  const exe = join(scratch, "orderfile-app");
-  const embedded = readdirSync(join(tree, "src", "rt")).map(file => join("src", "rt", file));
+  return { tree, temp, env: { ORDERFILE_APP_DATA: data, TMPDIR: temp, TERM: "xterm-256color" } };
+}
+
+/**
+ * Writes the starts file an executable built by the profile is traced with:
+ * the profile's starts that it still has (`startsIn`). Throws for an
+ * executable that does not have the profile's code where the symbols say it is.
+ */
+function writeStartsFor(bunProfile: string, exe: string, symbols: Map<number, string[]>, label: string): Starts {
+  const addresses = startsIn(matchCode(bunProfile, exe), symbols);
+  if (!addresses) {
+    throw new Error(`${label} did not leave ${basename(bunProfile)}'s code where the symbols say it is`);
+  }
+  const path = `${exe}.starts`;
+  writeStarts(path, addresses);
+  return { path, count: addresses.length };
+}
+
+/**
+ * The features an executable built with `--aot` cannot run. `gap_embedded_cjs`
+ * requires an embedded module by a path relative to `import.meta.url`, which
+ * such an executable only looks up by the path it was built from.
+ */
+const NOT_WITH_AOT: ReadonlySet<string> = new Set(["gap_embedded_cjs"]);
+
+/**
+ * Builds the app into one executable with the binary under trace, and returns
+ * a workload per feature, in the order app/features.txt gives. Each is a run of
+ * that executable on a terminal with one feature selected, so what the order
+ * file takes from a run is that feature's code and whatever earlier runs had
+ * not already entered.
+ *
+ * With `aot` the executable is built with `--aot`: the same application as
+ * machine code, which reaches the functions that compiled code calls into bun
+ * for. Those are a different few thousand than the interpreter and the JIT use.
+ */
+function appWorkloads(
+  bunProfile: string,
+  symbols: Map<number, string[]>,
+  scratch: string,
+  app: AppTree,
+  aot: boolean,
+): WorkloadGroup {
+  const exe = join(scratch, aot ? "orderfile-app-aot" : "orderfile-app");
+  const label = `bun build --compile${aot ? " --aot" : ""} (app workloads)`;
+  const embedded = readdirSync(join(app.tree, "src", "rt")).map(file => join("src", "rt", file));
   const build = runCommand(
     [
       bunProfile,
       "build",
       "--compile",
-      "--bytecode",
+      // One or the other: machine code takes the place of bytecode.
+      aot ? "--aot" : "--bytecode",
       "--splitting",
       "--format=esm",
       "--target=bun",
@@ -862,31 +1070,102 @@ function appWorkloads(bunProfile: string, scratch: string): WorkloadGroup {
       "--outfile",
       exe,
     ],
-    { cwd: tree, label: "bun build --compile (app workloads)", timeout: WORKLOAD_TIMEOUT_MS },
+    { cwd: app.tree, label, timeout: WORKLOAD_TIMEOUT_MS },
   );
   if (build.status !== 0) throw new Error(`could not compile the app workloads\n${build.stdout}${build.stderr}`);
-  if (!sameCode(bunProfile, exe)) {
+  let starts: Starts | undefined;
+  if (aot) {
+    starts = writeStartsFor(bunProfile, exe, symbols, label);
+  } else if (!sameCode(bunProfile, exe)) {
     throw new Error(`bun build --compile did not leave ${basename(bunProfile)}'s code where the symbols say it is`);
   }
 
-  const features = readFeatures(join(source, "features.txt"));
-  const env = { ORDERFILE_APP_DATA: data, TMPDIR: temp, TERM: "xterm-256color" };
-  const name = (feature: string) => `app ${feature}`;
+  const listed = readFeatures(join(here, "app", "features.txt"));
+  const runs = (feature: string) => !(aot && NOT_WITH_AOT.has(feature));
+  const features = { names: listed.names.filter(runs), required: listed.required.filter(runs) };
+  const group = aot ? "aot app" : "app";
+  const name = (feature: string) => `${group} ${feature}`;
   return {
-    group: "app",
+    group,
     required: ["startup", ...features.required].map(name),
     workloads: ["startup", ...features.names].map(feature => ({
       name: name(feature),
       exe,
+      ...(starts ? { starts } : {}),
       args: [],
-      // Not wherever the generator was started: a bunfig.toml or package.json there would be read on every start.
-      cwd: temp,
+      // Not wherever the generator was started: a package.json there would be read on every start.
+      cwd: app.temp,
       tty: true,
       // The terminal features read keys; everything else ignores its stdin.
       ...(feature.startsWith("tui_") ? { input: "hello\r" } : {}),
-      env: { ...env, ORDERFILE_FEATURES: feature },
+      env: { ...app.env, ORDERFILE_FEATURES: feature },
     })),
   };
+}
+
+/**
+ * The two ways a program compiled with `--aot` starts, each through a part of
+ * bun no other workload enters.
+ *
+ * - As an executable (`bun build --compile --aot`), one per program. It has the
+ *   parts of bun it needs at bun's addresses and not the rest: the parser and
+ *   the interpreter are not in its file (`matchCode`). Not with `executables`
+ *   off.
+ * - As a program file (`--no-compile-runtime`) that bun itself runs with
+ *   `--aot-program-file`, for the first program.
+ */
+function aotWorkloads(
+  bunProfile: string,
+  symbols: Map<number, string[]>,
+  scratch: string,
+  programs: { name: string; source: string }[],
+  executables: boolean,
+): WorkloadGroup {
+  const cwd = join(scratch, "aot");
+  mkdirSync(cwd);
+  const compile = (label: string, source: string, flags: string[], out: string) => {
+    const build = runCommand([bunProfile, "build", "--compile", "--aot", ...flags, source, "--outfile", out], {
+      cwd: dirname(source),
+      label,
+      timeout: WORKLOAD_TIMEOUT_MS,
+    });
+    if (build.status !== 0) throw new Error(`${label} failed\n${build.stdout}${build.stderr}`);
+  };
+
+  const workloads = (executables ? programs : []).map(({ name, source }): Workload => {
+    const exe = join(cwd, `orderfile-aot-${name}`);
+    const label = `bun build --compile --aot (${name})`;
+    compile(label, source, [], exe);
+    return { name: `aot ${name}`, exe, starts: writeStartsFor(bunProfile, exe, symbols, label), args: [], cwd };
+  });
+
+  const { name, source } = programs[0]!;
+  const file = join(cwd, `${name}.aot`);
+  compile(`bun build --compile --aot --no-compile-runtime (${name})`, source, ["--no-compile-runtime"], file);
+  workloads.push({ name: `aot ${name} (program file)`, args: ["--aot-program-file", file], cwd });
+
+  return { group: "aot", required: workloads.map(workload => workload.name), workloads, scratch: cwd };
+}
+
+/**
+ * Runs `work` for an optional group. If it throws, that is a warning and the
+ * result is `undefined`, unless the generator itself is being stopped.
+ */
+export async function optionally<T>(
+  group: string,
+  interrupted: AbortSignal,
+  work: () => T | Promise<T>,
+): Promise<T | undefined> {
+  try {
+    return await work();
+  } catch (error) {
+    if (interrupted.aborted) throw error;
+    console.warn(
+      `warning: the order file is written without the ${group} workloads, so what only they enter is not in it:\n` +
+        (error as Error).message,
+    );
+    return undefined;
+  }
 }
 
 /** The longest of a group's runs takes ~15 s under trace (the app's idle feature waits 11.5 s). */
@@ -1007,7 +1286,14 @@ export async function runGroup<T>(
   return { results, failures };
 }
 
-export async function generateOrderFile(options: GenerateOptions): Promise<{ count: number; outPath: string }> {
+export interface GeneratedOrderFile {
+  count: number;
+  outPath: string;
+  /** The optional groups the file was written without: each failed, and said why in a warning. */
+  skipped: string[];
+}
+
+export async function generateOrderFile(options: GenerateOptions): Promise<GeneratedOrderFile> {
   const buildDir = resolve(options.buildDir);
   const outPath = resolve(options.outPath ?? join(buildDir, "linker.order"));
   const minFunctions = options.minFunctions ?? MIN_FUNCTIONS;
@@ -1094,9 +1380,10 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
     const installEnv = { BUN_INSTALL_CACHE_DIR: join(scratch, "install-cache") };
 
     await checkpoint(interrupted);
-    const steps: (Workload | WorkloadGroup)[] = [
+    const appTree = windows ? undefined : scaffoldApp(bunProfile, scratch);
+    const steps: (Workload | WorkloadGroup | OptionalGroup)[] = [
       { name: "bun -e", args: ["-e", "console.log(1)"] },
-      ...(windows ? [] : [appWorkloads(bunProfile, scratch)]),
+      ...(appTree ? [appWorkloads(bunProfile, symbols, scratch, appTree, false)] : []),
       { name: "bun hello.ts", args: [join(fixtures, "hello.ts")] },
       { name: "bun server.js", args: [join(fixtures, "server.js")] },
       { name: "bun test", args: ["test", join(fixtures, "tests", "example.test.ts")] },
@@ -1113,6 +1400,28 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
       { name: "bun check", args: ["check"], cwd: project },
       { name: "bun lint", args: ["lint"], cwd: project },
       { name: "bun fmt", args: ["fmt"], cwd: project },
+      // Last, so that every name above keeps the place it had without them. On Windows
+      // only as a program file: `readCode` reads no PE, so nothing says what an
+      // executable built with --aot has of bun's code there.
+      {
+        optional: "aot",
+        prepare: () =>
+          aotWorkloads(
+            bunProfile,
+            symbols,
+            scratch,
+            [
+              { name: "hello", source: join(fixtures, "hello.ts") },
+              { name: "server", source: join(fixtures, "server.js") },
+              { name: "check-fixture", source: join(project, "index.ts") },
+            ],
+            !windows,
+          ),
+      },
+      // After the small programs, whose starts are what an executable of any size pays.
+      ...(appTree
+        ? [{ optional: "aot app", prepare: () => appWorkloads(bunProfile, symbols, scratch, appTree, true) }]
+        : []),
     ];
 
     // ── Hints first ───────────────────────────────────────────────────────────
@@ -1142,7 +1451,7 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
       const options = {
         env: {
           ...env,
-          BUN_FUNCTRACE_STARTS: startsPath,
+          BUN_FUNCTRACE_STARTS: workload.starts?.path ?? startsPath,
           BUN_FUNCTRACE_OUT: out,
           BUN_DEBUG_QUIET_LOGS: "1",
           ...NO_PROXY_SETTINGS,
@@ -1154,6 +1463,14 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
       };
       return { cmd, options, out };
     };
+    /** A workload's trace. One taken with too few starts armed is refused on linux; elsewhere the share is not known yet, and it is a warning. */
+    const read = (workload: Workload, out: string) => {
+      const entries = readTrace(out, workload.name);
+      const shortfall = armedShortfall(workload.name, readArmed(out), workload.starts?.count ?? symbols.size);
+      if (shortfall && process.platform === "linux") throw new Error(shortfall);
+      if (shortfall) console.warn(`warning: ${shortfall}`);
+      return entries;
+    };
     let traces = 0;
     const emit = (addresses: number[]) => {
       traces++;
@@ -1161,18 +1478,8 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
       return appendNames(order, seen, symbols, addresses);
     };
 
-    for (const step of steps) {
-      await checkpoint(interrupted);
-      if (!("workloads" in step)) {
-        const { cmd, options, out } = launch(step);
-        const r = runCommand(cmd, { ...options, timeout: WORKLOAD_TIMEOUT_MS });
-        if (r.status !== 0) throw new Error(`workload "${step.name}" exited ${r.status}\n${r.stderr}`);
-        const { added, unresolved } = emit(readTrace(out, step.name));
-        const note = unresolved ? ` (${unresolved} unresolved)` : "";
-        log(`  ${step.name.padEnd(21)} +${added} functions${note}`);
-        continue;
-      }
-
+    /** Runs a group's workloads and returns their traces, in the group's order. */
+    const traceGroup = async (step: WorkloadGroup) => {
       // A group's runs are independent processes with a trace each, so they run
       // several at a time; their traces are still taken in the group's order.
       const names = step.workloads.map(workload => workload.name);
@@ -1184,7 +1491,7 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
           const { cmd, options, out } = launch(workload);
           const r = await runCommandAsync(cmd, { ...options, timeout: GROUP_WORKLOAD_TIMEOUT_MS, signal });
           if (r.status !== 0) throw new Error(`workload "${workload.name}" exited ${r.status}\n${r.output}`);
-          return readTrace(out, workload.name);
+          return read(workload, out);
         },
         {
           concurrency: GROUP_CONCURRENCY,
@@ -1193,32 +1500,61 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
           timeoutMs: GROUP_TIMEOUT_MS,
           interrupted,
         },
-      );
+      ).finally(() => {
+        // An executable built from the profile is a few hundred megabytes, and the next group builds another.
+        if (step.scratch) rmSync(step.scratch, { recursive: true, force: true });
+      });
+      // The group's executable was compared with the profile byte for byte (sameCode, matchCode);
+      // what only shows at run time (a load address the tracer got wrong) shows here.
+      const traced = results.flatMap(trace => trace ?? []);
+      const unresolved = traced.filter(address => !symbols.has(address)).length;
+      if (unresolved > traced.length - unresolved) {
+        throw new Error(`the ${step.group} workloads' traces do not match ${basename(bunProfile)}'s symbols`);
+      }
+      return { names, results, failures };
+    };
+
+    const skipped: string[] = [];
+    for (const step of steps) {
+      await checkpoint(interrupted);
+      if ("name" in step) {
+        const { cmd, options, out } = launch(step);
+        const r = runCommand(cmd, { ...options, timeout: WORKLOAD_TIMEOUT_MS });
+        if (r.status !== 0) throw new Error(`workload "${step.name}" exited ${r.status}\n${r.stderr}`);
+        const { added, unresolved } = emit(read(step, out));
+        const note = unresolved ? ` (${unresolved} unresolved)` : "";
+        log(`  ${step.name.padEnd(21)} +${added} functions${note}`);
+        continue;
+      }
+
+      const group = "optional" in step ? step.optional : step.group;
+      const traced =
+        "optional" in step
+          ? await optionally(group, interrupted, () => traceGroup(step.prepare()))
+          : await traceGroup(step);
+      if (!traced) {
+        skipped.push(group);
+        continue;
+      }
+      const { names, results, failures } = traced;
 
       let added = 0;
       let unresolved = 0;
-      let resolved = 0;
       for (const trace of results) {
         if (!trace) continue;
         const result = emit(trace);
         added += result.added;
         unresolved += result.unresolved;
-        resolved += trace.length - result.unresolved;
       }
       const ran = `${names.length - failures.length} of ${names.length} runs`;
       const note = unresolved ? ` (${unresolved} unresolved)` : "";
-      log(`  ${`${step.group} (${ran})`.padEnd(21)} +${added} functions${note}`);
+      log(`  ${`${group} (${ran})`.padEnd(21)} +${added} functions${note}`);
       if (failures.length) {
         console.warn(
-          `warning: what only these ${step.group} workloads enter is missing from the order file: ` +
+          `warning: what only these ${group} workloads enter is missing from the order file: ` +
             failures.map(failure => failure.name).join(", "),
         );
         for (const failure of failures) console.warn(failure.message);
-      }
-      // sameCode compared the group's executable with the profile byte for byte;
-      // what only shows at run time (a load address the tracer got wrong) shows here.
-      if (unresolved > resolved) {
-        throw new Error(`the ${step.group} workloads' traces do not match ${basename(bunProfile)}'s symbols`);
       }
     }
 
@@ -1235,10 +1571,11 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
       "# in first-entry order, so they land together at the front of .text.",
       "# Generated by scripts/orderfile/generate.ts — not committed.",
       `# ${order.length} functions from ${traces} workloads${hinted ? ` and ${hinted} hinted` : ""}.`,
+      ...(skipped.length ? [`# Without the ${skipped.join(" and the ")} workloads, which failed.`] : []),
     ];
     await checkpoint(interrupted);
     writeFileSync(outPath, header.join("\n") + "\n" + order.join("\n") + "\n");
-    return { count: order.length, outPath };
+    return { count: order.length, outPath, skipped };
   });
 }
 
@@ -1265,8 +1602,30 @@ if (import.meta.main) {
       ...(out ? { outPath: resolve(repoRoot, out) } : {}),
       ...(hints ? { hints } : {}),
     };
-    const { count, outPath } = await generateOrderFile(options);
+    const { count, outPath, skipped } = await generateOrderFile(options);
     console.log(`wrote ${outPath} (${count} functions)`);
+    if (skipped.length && process.env.BUILDKITE === "true") {
+      // The step that runs this is green either way, and nobody reads its log: say it on the build.
+      const text =
+        `The symbol order file for ${process.platform} ${process.arch} was written without the ` +
+        `${skipped.join(" and the ")} workloads, which failed: what only they enter is not sorted to the front ` +
+        `of .text in the builds that inherit it. The trace-order step's log has the reason.`;
+      try {
+        runCommand(
+          [
+            "buildkite-agent",
+            "annotate",
+            "--style",
+            "warning",
+            "--context",
+            `orderfile-${process.platform}-${process.arch}`,
+          ],
+          { input: text },
+        );
+      } catch {
+        // No agent to tell: the warning is in the log.
+      }
+    }
   } catch (error) {
     console.error(`error: ${(error as Error).message}`);
     process.exit(1);

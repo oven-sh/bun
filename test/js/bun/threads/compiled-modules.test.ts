@@ -749,8 +749,8 @@ async function run(...cmd: string[]) {
 }
 
 /** Returns whether there is an executable. A hardened build must refuse to make one. */
-async function compileWithPackagesOnDisk(entry: string, outfile: string) {
-  const flags = ["--aot-allow-code-from-disk", "--external", "package/*", "--outfile", outfile];
+async function compileWithPackagesOnDisk(entry: string, outfile: string, ...moreFlags: string[]) {
+  const flags = ["--aot-allow-code-from-disk", "--external", "package/*", "--outfile", outfile, ...moreFlags];
   const refusal = { stderr: expect.stringContaining(`${flags[0]} is not available in this build`), exitCode: 1 };
   expect(await run(bunExe(), "compile", entry, ...flags)).toMatchObject(isHardened ? refusal : { exitCode: 0 });
   return !isHardened;
@@ -1691,6 +1691,142 @@ test.concurrent(
       },
       "ReferenceError ReferenceError ReferenceError\n5\n",
     ),
+  120_000,
+);
+
+const cyclesOfDeferredImports: [name: string, files: Record<string, string>, expected: string][] = [
+  [
+    "the thread that reads the namespace stops waiting, not the one that imports",
+    {
+      "main.mjs": `
+        const thread = new Thread(() => require("./imports.mjs").copy);
+        until("slow");
+        console.log(require("./defers.mjs").read, thread.join());`,
+      "defers.mjs": `import defer * as it from "./imports.mjs"; signal("reads"); export var read = outcome(() => it.copy), value = Number("1");`,
+      "imports.mjs": `import "./slow.mjs"; import { value } from "./defers.mjs"; export const copy = value;`,
+      "slow.mjs": `signal("slow"); until("reads"); letOthersBlock();`,
+    },
+    "TypeError 1",
+  ],
+  [
+    "a module whose read has failed is finished",
+    {
+      "main.mjs": `
+        new Thread(() => (until("slow"), require("./other.mjs")));
+        console.log(require("./root.mjs").copy);`,
+      "root.mjs": `import "./defers.mjs"; import "./slow.mjs"; import { value } from "./other.mjs"; export const copy = value;`,
+      "defers.mjs": `import defer * as root from "./root.mjs"; globalThis.read = outcome(() => root.copy);`,
+      "slow.mjs": `signal("slow"); until("entered"); letOthersBlock();`,
+      "other.mjs": `import "./enters.mjs"; import "./defers.mjs"; export var value = Number("1");`,
+      "enters.mjs": `signal("entered");`,
+    },
+    "1",
+  ],
+  [
+    "an importer of a smaller cycle does not wait for what that defers",
+    {
+      "main.mjs": `
+        new Thread(() => (until("first"), require("./other.mjs")));
+        console.log(require("./root.mjs").copy);`,
+      "root.mjs": `import "./first.mjs"; import "./slow.mjs"; import { value } from "./other.mjs"; export const copy = value;`,
+      "first.mjs": `signal("first"); until("entered");`,
+      "slow.mjs": `import "./member.mjs"; signal("slow"); letOthersBlock();`,
+      "member.mjs": `import defer * as root from "./root.mjs"; import "./slow.mjs"; export { root };`,
+      "other.mjs": `import "./enters.mjs"; import "./member.mjs"; export var value = Number("1");`,
+      "enters.mjs": `signal("entered"); until("slow");`,
+    },
+    "1",
+  ],
+  [
+    "one thread evaluates all of it if it has top-level awaits",
+    {
+      "main.mjs": `
+        new Thread(() => import("./x.mjs"));
+        until("x");
+        signal("asks");
+        console.log((await import("./y.mjs")).it.get());`,
+      "x.mjs": `import "./slow.mjs"; import defer * as it from "./awaits-y.mjs"; export { it }; export var value = Number("1");`,
+      "y.mjs": `import "./slower.mjs"; import defer * as it from "./awaits-x.mjs"; export { it };`,
+      "awaits-x.mjs": `import { value } from "./x.mjs"; await 0; export const get = () => value;`,
+      "awaits-y.mjs": `import "./y.mjs"; await Bun.sleep(20);`,
+      "slow.mjs": `signal("x"); until("asks"); letOthersBlock();`,
+      "slower.mjs": `letOthersBlock(); letOthersBlock();`,
+    },
+    "1",
+  ],
+  [
+    "an importer waits for a member that has had its turn",
+    {
+      "main.mjs": `
+        new Thread(() => import("./root.mjs"));
+        until("slow");
+        signal("asks");
+        console.log((await import("./other.mjs")).copy);`,
+      "root.mjs": `import "./member.mjs"; import "./slow.mjs";`,
+      "member.mjs": `import defer * as it from "./between.mjs"; export { it }; export var value = Number("1");`,
+      "between.mjs": `import "./awaits.mjs";`,
+      "awaits.mjs": `import "./root.mjs"; await 0;`,
+      "slow.mjs": `signal("slow"); until("asks"); letOthersBlock();`,
+      "other.mjs": `import { value } from "./member.mjs"; export const copy = value;`,
+    },
+    "1",
+  ],
+  [
+    "require() does not return such a member before it has run",
+    {
+      "main.mjs": `
+        globalThis.gate = Promise.withResolvers();
+        new Thread(() => import("./root.mjs"));
+        until("slow");
+        signal("asks");
+        console.log(outcome(() => require("./member.mjs").value));
+        gate.resolve();`,
+      "root.mjs": `import "./member.mjs"; import "./slow.mjs";`,
+      "member.mjs": `import defer * as it from "./between.mjs"; export { it }; export var value = Number("1");`,
+      "between.mjs": `import "./awaits.mjs";`,
+      "awaits.mjs": `import "./root.mjs"; await gate.promise;`,
+      "slow.mjs": `signal("slow"); until("asks"); letOthersBlock();`,
+    },
+    "TypeError",
+  ],
+];
+
+test.concurrent.each(cyclesOfDeferredImports)(
+  "in a cycle that import defer closes, %s",
+  async (_, files, stdout) => {
+    const prelude = `import { letOthersBlock, outcome, signal, until } from "./helpers.cjs";`;
+    using own = tempDir("threads-deferred-cycle", {
+      ...Object.fromEntries(Object.entries(files).map(([name, text]) => [name, prelude + text])),
+      "helpers.cjs": helpers,
+    });
+    const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
+    expect(await run(bunExe(), "compile", main, "--outfile", outfile)).toMatchObject({ exitCode: 0 });
+    const expected = { stdout, stderr: "", exitCode: 0 };
+    expect([await run(bunExe(), "--useJSThreads", main), await run(outfile)]).toEqual([expected, expected]);
+  },
+  120_000,
+);
+
+test.concurrent(
+  "threads wait for the rest of a cycle of compiled modules and code from disk",
+  async () => {
+    using own = tempDir("threads-mixed-cycle", {
+      "helpers.cjs": helpers,
+      "main.mjs": `
+        import { inParallel, letOthersBlock, signal, until } from "./helpers.cjs";
+        globalThis.inRoot = () => (signal("root"), until("all", 4), letOthersBlock());
+        new Thread(() => require("package/root.mjs"));
+        until("root");
+        const loads = [() => require("./member.mjs"), () => import("./member.mjs"), () => require("./other.mjs"), () => import("./other.mjs")];
+        console.log((await Promise.all(inParallel(async i => (await loads[i]()).get()))).join());`,
+      "member.mjs": `import { value } from "package/root.mjs"; export const get = () => value;`,
+      "other.mjs": `import * as member from "./member.mjs"; const copy = member.get(); export const get = () => copy;`,
+      "node_modules/package/root.mjs": `import "../../member.mjs"; inRoot(); export var value = 1;`,
+    });
+    const [main, outfile] = ["main.mjs", isWindows ? "program.exe" : "program"].map(name => join(String(own), name));
+    if (await compileWithPackagesOnDisk(main, outfile, "--compile-in-place"))
+      expect(await run(outfile)).toEqual({ stdout: "1,1,1,1", stderr: "", exitCode: 0 });
+  },
   120_000,
 );
 

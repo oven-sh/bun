@@ -154,6 +154,8 @@ pub mod js_meta {
         pub(crate) is_imported: bool,
         /// A `require()` in a `try` block loads this file, directly or through other files.
         pub(crate) is_required_in_try: bool,
+        /// Through an import cycle, a file that runs before it may use its exports.
+        pub(crate) is_reached_early: bool,
         /// It has a call, a constant or an enum for the printer's `late_fold` to inline.
         pub(crate) needs_late_fold: bool,
         pub(crate) wrap: WrapKind,

@@ -1587,6 +1587,25 @@ describe("bundler", () => {
     },
     run: { stdout: "[null,null,1,2,3,4]" },
   });
+  for (const [name, from] of Object.entries({ Direct: "./a", Barrel: "./index" })) {
+    itBundled(`extra/VarInitializerStaysInOrderInCycle${name}`, {
+      files: {
+        "in.js": `import('${from}')`,
+        "index.js": `export * from './b'; export * from './a'`,
+        "a.js": `import { read } from './b'; read(); export var x = 1; read()`,
+        "b.js": `import { x } from '${from}'; export function read() { console.log(x) } read()`,
+      },
+      run: { stdout: "undefined\nundefined\n1" },
+    });
+  }
+  itBundled("extra/VarInitializerStaysBehindCallOfImporter", {
+    files: {
+      "in.js": `import('./b')`,
+      "a.js": `import { read } from './b'; read(); export var x = 1; read()`,
+      "b.js": `import { x } from './a'; export function read() { console.log(x) }`,
+    },
+    run: { stdout: "undefined\n1" },
+  });
   // Engines do not treat a variable that a closure assigns as a constant
   itBundled("extra/VarConstantLeavesWrapper", {
     files: {

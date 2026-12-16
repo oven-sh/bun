@@ -659,7 +659,9 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     let symbol = c.graph.symbol(ref_);
                     symbol.is_hoisted()
                         && match *c.top_level_symbols_to_parts(source_index as u32, ref_) {
-                            [part] => symbol.has_been_assigned_to() || used_early[part as usize],
+                            [part] if !flags.is_reached_early => {
+                                symbol.has_been_assigned_to() || used_early[part as usize]
+                            }
                             _ => true,
                         }
                 };
@@ -919,6 +921,8 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
 fn parts_used_early(c: &LinkerContext, id: usize) -> Vec<bool> {
     let parts = &c.graph.ast.items_parts()[id];
     let (mut used, mut pending) = (vec![false; parts.len()], Vec::new());
+    let order = &c.graph.stable_source_indices;
+    let mut uses_later_file = false;
     let used_early = parts.iter().enumerate().map(|(index, part)| {
         if index != bun_ast::NAMESPACE_EXPORT_PART_INDEX as usize
             && c.graph.parts_live[id].is_set(index)
@@ -928,12 +932,15 @@ fn parts_used_early(c: &LinkerContext, id: usize) -> Vec<bool> {
         }
         while let Some(next) = pending.pop() {
             if !core::mem::replace(&mut used[next], true) {
-                let dependencies = parts[next].dependencies.iter();
-                let in_file = dependencies.filter(|it| it.source_index.get() as usize == id);
-                pending.extend(in_file.map(|it| it.part_index as usize));
+                for dependency in parts[next].dependencies.iter() {
+                    let file = dependency.source_index.get() as usize;
+                    pending.extend((file == id).then_some(dependency.part_index as usize));
+                    // A later file is in a cycle with this one, so its functions may use anything here.
+                    uses_later_file |= order[file] > order[id];
+                }
             }
         }
-        used[index]
+        used[index] || uses_later_file
     });
     used_early.collect()
 }

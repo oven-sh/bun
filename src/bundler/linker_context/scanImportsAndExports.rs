@@ -81,6 +81,8 @@ pub(crate) fn scan_imports_and_exports(
         let entry_point_kinds = this.graph.files.items_entry_point_kind();
         let code_splitting = this.graph.code_splitting;
         let mut required_in_try: Vec<IndexInt> = Vec::new();
+        let order = &this.graph.stable_source_indices;
+        let mut last_imported = 0;
 
         // Step 1: Figure out what modules must be CommonJS
         for source_index_ in &reachable {
@@ -118,6 +120,9 @@ pub(crate) fn scan_imports_and_exports(
 
                 continue;
             }
+
+            // A file comes after its imports, except for those that close a cycle.
+            meta.flags[id].is_reached_early = last_imported >= order[id];
 
             // Named static imports contribute exactly their aliases to the
             // importee's observable-export set (see below); `* as ns` and
@@ -199,6 +204,9 @@ pub(crate) fn scan_imports_and_exports(
                     continue;
                 }
                 let other_kind = ast.exports_kind[other_file];
+                if record.kind != ImportKind::Dynamic {
+                    last_imported = last_imported.max(order[other_file]);
+                }
                 meta.flags[other_file].is_imported |= !is_external_dynamic_import(
                     code_splitting,
                     entry_point_kinds,

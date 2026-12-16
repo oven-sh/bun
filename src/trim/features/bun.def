@@ -46,7 +46,6 @@ feature Secrets "Bun.secrets"
 feature Shell "the Bun.$ shell"
   minimum 200000 elf
   minimum 200000 macho
-  cxx-function ShellCpTask ^core::ptr::drop_glue::<alloc::boxed::Box<bun_runtime::shell::builtins::cp::ShellCpTask>>$
 
 feature Color "Bun.color"
 
@@ -109,6 +108,8 @@ feature RuntimeTranspiler "Bun.Transpiler and the transpiler for code loaded at 
   minimum 700000
 
 feature Macros "macros"
+
+feature FileResolution "finding modules that aren't in the executable"
 
 feature DataFileLoaders "import() and require() of JSON, TOML, YAML, text and other data files that aren't in the executable"
 

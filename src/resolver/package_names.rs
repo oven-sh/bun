@@ -50,7 +50,8 @@ pub struct PathAlias {
     pub kind: AliasKind,
 }
 
-/// A name that code from disk may ask for and that leads to a file of the program, which need not be an entry point: public paths.
+/// A name that leads to a file of the program, which need not be an entry point: public paths. Code from disk may ask for it, or
+/// the program for a folder by a path that it makes as it runs.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FurtherPackageName {
     pub path: Vec<u8>,
@@ -263,7 +264,7 @@ impl Resolver<'_> {
                    specifier: &[u8],
                    hides_other_paths: bool| {
             // The resolver keeps what it is asked for.
-            let store = &resolver.fs_ref().dirname_store;
+            let store = &resolver.fs().dirname_store;
             let Ok(specifier) = store.append_parts(&[specifier]) else {
                 return;
             };
@@ -326,16 +327,63 @@ impl Resolver<'_> {
         names
     }
 
+    /// The folders of the program whose package.json names their main file.
+    pub fn find_main_files_of_folders(
+        &mut self,
+        files: &[BuildPaths<'_>],
+    ) -> Vec<FurtherPackageName> {
+        let mut folders: Vec<BuildPaths<'_>> = files
+            .iter()
+            .filter_map(|file| {
+                Some(BuildPaths {
+                    source_path: parent(file.source_path)?,
+                    public_path: parent(file.public_path)?,
+                })
+            })
+            .flat_map(with_folders_above)
+            .filter(|folder| !is_inside_node_modules(folder.source_path))
+            .collect();
+        folders.shared_sort();
+        folders.dedup();
+
+        // A name that leads nowhere is no error of the build.
+        let _unread_log = self.log.set_for_scope(Log::default());
+        let mut this = self.preferring_main_field();
+        let this = &mut *this;
+        let mut names = Vec::new();
+        for folder in folders {
+            let names_main_file = this
+                .read_dir_info_ignore_error(folder.source_path)
+                .and_then(|directory| directory.package_json)
+                .is_some_and(|manifest| manifest.main_fields.count() > 0);
+            if !names_main_file {
+                continue;
+            }
+            let mut find = |kind: ImportKind| {
+                let file = this.find_entry_point_named(folder.source_path, b"./", kind, files)?;
+                Some(files[file as usize].public_path.to_vec())
+            };
+            let required = find(ImportKind::Require);
+            let imported = find(ImportKind::Dynamic);
+            if required.is_some() || imported.is_some() {
+                names.push(FurtherPackageName {
+                    path: to_portable(&[folder.public_path, b"/"].concat()).into_owned(),
+                    required,
+                    imported,
+                    hides_other_paths: false,
+                });
+            }
+        }
+        names
+    }
+
     /// The names in the cached listing of `folder`, in lower case and in their order.
     fn list_names_in(&mut self, folder: &[u8]) -> Vec<Vec<u8>> {
         let Some(directory) = self.read_dir_info_ignore_error(folder) else {
             return Vec::new();
         };
-        let _lock = crate::fs::FileSystem::instance()
-            .fs
-            .entries_mutex
-            .lock_guard();
-        let entries = directory.get_entries_ref_locked(self.generation);
+        let mut entries_map = self.rfs().entries.lock();
+        let entries = directory.get_entries(&mut entries_map, self.generation);
         let mut names: Vec<Vec<u8>> = entries.map_or_else(Vec::new, |entries| {
             entries.data.keys().map(|name| name.to_vec()).collect()
         });
@@ -356,7 +404,7 @@ impl Resolver<'_> {
 
     /// What an earlier build left at `path`, where this build writes its executable, is no file of the program: `app` beside `app.ts`. No name finds it.
     pub fn pass_over_outfile(&mut self, path: &[u8]) {
-        self.outfile_of_build = self.fs_ref().dirname_store.append_slice(path).ok();
+        self.outfile_of_build = self.fs().dirname_store.append_slice(path).ok();
     }
 
     pub fn outfile_of_build(&self) -> Option<&'static [u8]> {
@@ -437,7 +485,7 @@ impl Resolver<'_> {
                     continue;
                 }
                 // The resolver keeps what it is asked for.
-                let store = &this.fs_ref().dirname_store;
+                let store = &this.fs().dirname_store;
                 let Ok(specifier) = store.append_parts(&[package]) else {
                     continue;
                 };
@@ -583,7 +631,7 @@ impl Resolver<'_> {
             };
             for &(end, written) in forms {
                 // The resolver keeps what it is asked for.
-                let store = &this.fs_ref().dirname_store;
+                let store = &this.fs().dirname_store;
                 let Ok(specifier) = store.append_parts(&[b"./", &name[..], end]) else {
                     continue;
                 };
@@ -631,7 +679,7 @@ impl Resolver<'_> {
                 false => &tsconfig.base_url_for_paths,
             };
             let mut add = |resolver: &Self, key: &[u8], target: &[u8], kind: AliasKind| {
-                let parts = [resolver.fs_ref().top_level_dir(), base_url, target];
+                let parts = [resolver.fs().top_level_dir(), base_url, target];
                 let target = crate::resolve_keeping_sep(&parts);
                 let names_folder = bun_paths::has_trailing_sep(&target);
                 let mut target = to_relative_specifier(place.source_path, &target);
@@ -771,7 +819,7 @@ impl Resolver<'_> {
             }
             for subpath in &subpaths {
                 // The resolver keeps what it is asked for.
-                let store = &this.fs_ref().dirname_store;
+                let store = &this.fs().dirname_store;
                 let Ok(specifier) = store.append_parts(&[package, &subpath[..]]) else {
                     continue;
                 };

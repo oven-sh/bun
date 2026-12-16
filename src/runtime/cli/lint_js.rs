@@ -28,6 +28,7 @@ use bun_lint_driver::js_plugin::{
     has_long_answer, is_last_call, is_same_for_all_files, program, rules_in_message,
 };
 use bun_options_types::schema::api::TransformOptions;
+use bun_removable_features::call_removable;
 use bun_threading::{Condition, Guarded};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -239,6 +240,7 @@ fn start_program(vm: &VirtualMachine) -> Result<LintVm, Vec<u8>> {
 }
 
 /// Creates a VM for this thread.
+#[inline(never)]
 fn start_vm(
     log: &'static bun_ast::Log,
     cli_args: Option<&Arc<TransformOptions>>,
@@ -275,7 +277,6 @@ fn start_vm(
         })
         .map_err(|error| failed(error.name()))?;
     vm.load_extra_env();
-    vm.event_loop().ensure_waker();
     Ok(())
 }
 
@@ -416,14 +417,18 @@ impl Start {
                 true => jsc::expect_few_lint_vms(),
                 false => jsc::expect_vm_per_thread(self.is_short.load(Ordering::Relaxed)),
             }
-            // The first VM also creates process-wide singletons like `FileSystem::instance()`, which isn't safe from
+            // The first VM also initializes process-wide singletons like `FileSystem`, which isn't safe from
             // several threads at once. So the others wait here until it's up.
-            first = Some(start_vm(log, self.cli_args.get()).and_then(|()| {
+            let started =
+                call_removable!(LintJavaScript, Abort, start_vm, log, self.cli_args.get());
+            first = Some(started.and_then(|()| {
                 let vm = VirtualMachine::get();
                 vm.run_with_api_lock(|| program_of(vm).map(|_| ()))
             }));
         });
-        first.unwrap_or_else(|| start_vm(log, self.cli_args.get()))
+        first.unwrap_or_else(|| {
+            call_removable!(LintJavaScript, Abort, start_vm, log, self.cli_args.get())
+        })
     }
 
     /// [`Engine::expect`]

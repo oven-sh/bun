@@ -224,13 +224,13 @@ impl fmt::Display for Integrity {
         f.write_str(algorithm)?;
         f.write_str("-")?;
 
-        let mut base64_buf = [0u8; 512];
+        let mut base64_buf = [0u8; bun_base64::encode_len_from_size(DIGEST_BUF_LEN)];
         let bytes = self.slice();
+        bun_base64::encode(&mut base64_buf, bytes);
+        let without_padding = &base64_buf[..base64.encoder.calc_size(bytes.len())];
 
         // SAFETY: base64 alphabet is pure ASCII.
-        f.write_str(unsafe {
-            core::str::from_utf8_unchecked(base64.encoder.encode(&mut base64_buf, bytes))
-        })?;
+        f.write_str(unsafe { core::str::from_utf8_unchecked(without_padding) })?;
 
         // consistentcy with yarn.lock
         match self.tag {

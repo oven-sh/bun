@@ -1,4 +1,5 @@
 //! Moves archives to and from the disk. The formats themselves are `bun_tar`'s and `bun_zip`'s.
+#![forbid(unsafe_code)]
 #![warn(unused_must_use)]
 // `#[optimize(size)]` is for what is large, and not where the time goes.
 
@@ -307,7 +308,7 @@ fn folder_of_entry(path: &[u8]) -> &[u8] {
 #[cfg(unix)]
 pub fn is_symlink_target_safe(symlink_path: &[u8], link_target_bytes: &[u8]) -> bool {
     // Absolute symlink targets are never safe - they could point anywhere
-    if link_target_bytes.is_empty() || link_target_bytes[0] == b'/' {
+    if matches!(link_target_bytes.first(), None | Some(b'/')) {
         return false;
     }
 
@@ -539,12 +540,12 @@ pub mod archiver {
     }
 
     impl Plucker {
-        pub fn init(filepath: &[OSPathChar], estimated_size: usize) -> crate::Result<Plucker> {
-            Ok(Plucker {
-                contents: MutableString::init(estimated_size)?,
+        pub fn init(filepath: &[OSPathChar], estimated_size: usize) -> Plucker {
+            Plucker {
+                contents: MutableString::init(estimated_size),
                 filename_hash: hash(slice_as_bytes(filepath)),
                 file: None,
-            })
+            }
         }
     }
 
@@ -620,7 +621,7 @@ impl Archiver {
             if in_the_way {
                 let path_to_use = first_sep.map_or(pathname, |sep| &pathname[..=sep]);
 
-                ctx.overwrite_list.get_or_put(path_to_use)?;
+                ctx.overwrite_list.insert(path_to_use, ());
             }
         }
 

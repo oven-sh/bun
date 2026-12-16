@@ -112,6 +112,7 @@ pub(crate) fn describe_checker_queries(
         fold: &fold,
         atoms,
         libs: Libs::Bundled(BUNDLED),
+        run: None,
         project_origin: FileOrigin::NoFile,
         threads,
         progress: None,

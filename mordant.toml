@@ -4,7 +4,7 @@
 #   bun run rust:mordant --lower-baseline
 # Regenerate after changing a lint:
 #   bun run rust:mordant:baseline
-baseline = "mordant-baseline.toml"
+baseline = "mordant-baseline"
 # About 5 KB of machine code.
 copied-code-min-statements = 1000
 validator-resource-errors = ["bun_alloc::AllocError", "bun_sys::Error", "bun_errno::SystemErrno"]
@@ -28,6 +28,8 @@ cell-types = ["JsCell", "RacyCell"]
 column-types = ["MultiArrayList"]
 # Empty without debug assertions.
 debug-only-code = ["scoped_log", "assert_owning_thread", "ThreadLock::*", "DebugOnlyDisabler::*"]
+# Compute a result from the bytes that they are given, and nothing else.
+pure-functions = ["highway_index_of*", "highway_last_index_of*", "highway_mem*", "highway_contains*", "simdutf__validate*", "memcmp", "memchr", "memmem", "strlen"]
 # Words of this code base that come in twos: a bool named after one hides the other.
 opposite-names = ["(import)/require", "(esm)/cjs", "(esm)/(commonjs)", "(javascript)/typescript", "(js)/(ts)", "latin1/utf16", "prettier/oxfmt", "eslint/oxlint", "jest/vitest", "(module)/(script)", "(call)/(construct)", "(call)/(new)", "(truthy)/(falsy)", "(fulfilled)/(rejected)", "(extends)/(implements)"]
 # Below this, two modules that have nothing else in common would share a one-liner.

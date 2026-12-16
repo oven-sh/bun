@@ -1,8 +1,12 @@
-use bun_sema::bind::{CommonJsVariable, Decl, ScopeId, SymbolId};
+use bun_sema::bind::{Binding, CommonJsVariable, Decl, ScopeId, SymbolId};
+use bun_sema::check::aot::FunctionRef;
+use bun_sema::fold::{TreeNode, push_children};
 use bun_sema::hir::{ExprKind, Flags, Span, StmtId, StmtKind, VarDeclId, VarKind};
 
 use super::{Access, Context, PatternRole, Runs, Task, WalkedLoop, WalkedTry, Walker};
+use crate::ir::FunctionKey;
 use crate::lower::scope::ScopeSlot;
+use crate::modules::ModuleRef;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DeclaredIn {
@@ -21,6 +25,7 @@ impl Walker<'_, '_> {
             .creator
             .is_none();
         if is_module_body && self.input.modules.erased(self.input.file, statement) {
+            self.note_functions_exported_early(statement, context);
             return;
         }
         let (hir, bound) = (self.hir, self.bound);
@@ -225,6 +230,36 @@ impl Walker<'_, '_> {
         };
         self.enter_scope(self.bound.own_scope(statement), inner);
         inner
+    }
+
+    fn note_functions_exported_early(&mut self, statement: StmtId, context: Context) {
+        let FunctionKey::Source(FunctionRef { file, function }) =
+            self.walk.functions[context.function.index()].key
+        else {
+            return;
+        };
+        let modules = self.input.modules;
+        let module = ModuleRef::Inner {
+            file,
+            callback: function,
+        };
+        if !modules.half(module) {
+            return;
+        }
+        let (hir, bound) = (self.hir, self.bound);
+        let time = self.tick();
+        let mut stack = vec![TreeNode::Stmt(statement)];
+        while let Some(node) = stack.pop() {
+            if let TreeNode::Expr(name) = node
+                && matches!(hir[name].kind, ExprKind::Ident(_))
+                && let Binding::Symbol(symbol) = bound.binding(name)
+                && let Some(Decl::Fn(exported)) = bound.initializing_declaration(symbol)
+            {
+                let site = (exported, context.function, time);
+                self.walk.sites_that_start.push(site);
+            }
+            push_children(hir, node, &mut stack);
+        }
     }
 
     fn visit_variables(&mut self, list: Span<VarDeclId>, place: DeclaredIn, context: Context) {

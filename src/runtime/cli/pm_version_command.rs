@@ -154,7 +154,7 @@ impl Version {
             // `preid` is parsed strictly, so `01` is invalid. Only the current version is parsed
             // loosely, where `01` means 1.
             if strings::split(preid, b".")
-                .any(|it| it.len() > 1 && it[0] == b'0' && it.iter().all(u8::is_ascii_digit))
+                .any(|it| matches!(it, [b'0', _, ..]) && it.iter().all(u8::is_ascii_digit))
             {
                 return None;
             }
@@ -190,16 +190,12 @@ impl PmVersionCommand {
     ) -> Result<(), crate::Error> {
         let package_json_dir = Self::find_package_dir(original_cwd);
 
-        if positionals.len() <= 1 {
+        let Some(&second) = positionals.get(1) else {
             Self::show_help(ctx, pm, &package_json_dir);
             return Ok(());
-        }
+        };
 
-        let (version_type, new_version) = Self::parse_version_argument(positionals[1]);
-
-        // Bun's shell runs the scripts with the global `MiniEventLoop`'s environment, which only
-        // the first `init_global` call sets. On Windows, spawning git would otherwise be that call.
-        bun_event_loop::MiniEventLoop::init_global(Some(pm.env_mut()));
+        let (version_type, new_version) = Self::parse_version_argument(second);
 
         Self::verify_git(&package_json_dir, pm);
 
@@ -312,13 +308,13 @@ impl PmVersionCommand {
         ];
         for (key, value) in variables {
             if let Some(value) = value {
-                pm.env_mut().map.put(key, value)?;
+                pm.env_mut().map.put(key, value);
             }
         }
 
         run_script(b"preversion")?;
 
-        root_object.put_string(&json_bump, b"version", &new_version_str)?;
+        root_object.put_string(&json_bump, b"version", &new_version_str);
 
         let mut buffer_writer = JSPrinter::BufferWriter::init();
         buffer_writer.append_newline = package_json_contents.ends_with(b"\n");
@@ -349,7 +345,7 @@ impl PmVersionCommand {
 
         pm.env_mut()
             .map
-            .put(b"npm_package_version", &new_version_str)?;
+            .put(b"npm_package_version", &new_version_str);
         run_script(b"version")?;
 
         if pm.options.git_tag_version {

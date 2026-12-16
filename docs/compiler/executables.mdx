@@ -267,6 +267,26 @@ When deploying to production, we recommend the following:
   </Tab>
 </Tabs>
 
+### In a container
+
+On Linux, an executable needs the C library, the C math library and their loader: `libc.so.6`, `libm.so.6` and `ld-linux-x86-64.so.2` (on arm64, `ld-linux-aarch64.so.1`). Any image based on glibc has them, including the distroless ones without a shell.
+
+```dockerfile title="Dockerfile" icon="docker"
+FROM oven/bun:1 AS build
+WORKDIR /app
+COPY . .
+RUN bun install --frozen-lockfile
+RUN bun build --compile --minify ./src/index.ts --outfile /server
+
+FROM gcr.io/distroless/base-debian12
+COPY --from=build /server /server
+CMD ["/server"]
+```
+
+- `FROM scratch` has no C library. The container ends with `exec /server: no such file or directory`, which is about the loader and not about your file.
+- Alpine Linux uses musl. Build with `--target=bun-linux-x64-musl` or `--target=bun-linux-arm64-musl`.
+- The file system of the container can be read-only. An [N-API addon](#embed-n-api-addons) is written to the folder for temporary files before it's loaded, or loaded from memory if that folder can't be written. If the folder is mounted `noexec`, set `BUN_TMPDIR` to another one.
+
 ### Bytecode compilation
 
 To improve startup time, enable bytecode compilation:
@@ -469,6 +489,8 @@ Standalone executables can automatically load configuration files from the direc
 
 - **`tsconfig.json`** and **`package.json`** loading is **disabled** — these are typically only needed at development time, and the bundler already uses them when compiling
 - **`.env`** and **`bunfig.toml`** loading is **enabled** — these often contain runtime configuration that may vary per deployment
+
+[`--aot`](/compiler/compatibility#config-files), the default of `bun compile`, disables `.env` and `bunfig.toml` too.
 
 <Note>
   In a future version of Bun, `.env` and `bunfig.toml` may also be disabled by default for more deterministic behavior.
@@ -1106,7 +1128,7 @@ To trim down the size of the executable, enable minification:
       compile: {
         outfile: "./myapp",
       },
-      minify: true, // Enable all minification
+      minify: true, // Minify whitespace, syntax and identifiers
     });
 
     // Or granular control:
@@ -1354,13 +1376,14 @@ interface CompileBuildOptions {
   executablePath?: string; // Bun executable to use instead of downloading one for target
   autoloadTsconfig?: boolean; // Load tsconfig.json (default: false)
   autoloadPackageJson?: boolean; // Load package.json (default: false)
-  autoloadDotenv?: boolean; // Load .env files (default: true)
-  autoloadBunfig?: boolean; // Load bunfig.toml (default: true, or false with trim)
+  autoloadDotenv?: boolean; // Load .env files (default: true, or false with aot)
+  autoloadBunfig?: boolean; // Load bunfig.toml (default: true, or false with aot or trim)
   bytecodeOrder?: string | string[] | false | null; // Order file(s) to lay the bytecode out by (requires bytecode: true)
   jitPolicy?: number; // JIT tier-up threshold scale at startup (default: 1 = normal)
   aot?: boolean; // Compile the program to machine code ahead of time (default: false)
   explain?: AotReport | AotReport[]; // With aot: reports to add to BuildOutput.logs, such as "guards"
   functionSource?: boolean; // With aot: embed function source code for fn.toString() (default: true)
+  runtime?: boolean; // With aot: include the Bun runtime. false writes a file for bun --aot-program-file (default: true)
   obfuscate?: boolean; // With aot: strip function names and source locations, and write them to <outfile>.map (default: false)
   aotAllowCodeFromDisk?: boolean; // With aot: let import(), require() and new Worker() load code from disk (default: false)
   inspector?: boolean; // With aot: let a debugger attach to the executable (default: false)

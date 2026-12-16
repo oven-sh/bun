@@ -521,7 +521,7 @@ fn answer_require_with_what_the_loader_holds(
         let is_value = is_text
             || parsed_source(input.files, file).is_some_and(|it| {
                 parses_text_as_data(it.loader)
-                    || it.loader == Loader::Css
+                    || it.loader.is_css()
                     || input.runs_in_place && it.loader == Loader::Wasm
             });
         if let Some(interop) = interops[file.idx()].as_mut().filter(|it| {

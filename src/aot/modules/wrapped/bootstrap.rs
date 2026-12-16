@@ -696,6 +696,8 @@ impl Finder<'_, '_> {
             requests: Vec::new(),
             is_refused: false,
             exposes_module_object: module_variable.is_some(),
+            runs_again_after_throw: false,
+            other_exports: None,
         })
     }
 

@@ -19,7 +19,7 @@ mod walk;
 
 use bun_sema::atom::Atom;
 use bun_sema::bind::{Binding, Bound, CommonJsVariable, ScopeId, SymbolId};
-use bun_sema::hir::{self, MemberId};
+use bun_sema::hir::{self, ExprId, MemberId};
 use bun_sema::program::{CompiledModule, FileId};
 
 use super::FunctionLowering;
@@ -76,6 +76,7 @@ pub(crate) enum ScopeSlot {
     ParameterEvalVariables,
     ModuleInstance,
     Class(ClassSlot),
+    TemplateObject(ExprId),
 }
 
 impl ScopeSlot {
@@ -99,6 +100,8 @@ impl ScopeSlot {
             ScopeSlot::Class(ClassSlot::StaticField(member)) => (14, member.0),
             ScopeSlot::Class(ClassSlot::PrivateMethod(member)) => (15, member.0),
             ScopeSlot::Class(ClassSlot::DecoratorState) => (16, 0),
+            ScopeSlot::Class(ClassSlot::TokenOfMorePrivateNames(first)) => (17, first.0),
+            ScopeSlot::TemplateObject(expression) => (18, expression.0),
         }
     }
 }

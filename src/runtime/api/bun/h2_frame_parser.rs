@@ -18,7 +18,7 @@ use crate::api::h2::stream::{
 };
 use crate::api::socket::{TCPSocket, TLSSocket};
 use crate::node::{Encoding, StringOrBuffer};
-use crate::socket::{NativeCallbacks, NewSocket};
+use crate::socket::NewSocket;
 use bstr::BStr;
 use bun_collections::{ByteVecExt, HiveArrayFallback, VecExt, recycle_vec};
 use bun_core::scoped::ScopedFlag as _;
@@ -40,7 +40,7 @@ use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
     GlobalRef, JSGlobalObject, JSValue, JsCell, JsClass, JsRef, JsResult, Strong, StrongOptional,
 };
-use bun_ptr::RefPtr;
+use bun_ptr::{OptionCellExt as _, RefPtr, VecCellExt as _};
 use bun_uws_sys::UsIoVec;
 
 use crate::generated_bindgen::h2_frame_parser::{
@@ -68,7 +68,7 @@ enum BunSocket {
 
 /// What ties the parser to a socket.
 enum Link<const SSL: bool> {
-    /// The parser is the socket's native callback: the socket detaches it before it is freed.
+    /// The parser is the socket's `h2`: the socket detaches it before it is freed.
     Callback(bun_ptr::BackRef<NewSocket<SSL>>),
     /// That slot was taken, so the parser only writes.
     WriteOnly(RefPtr<NewSocket<SSL>>),
@@ -76,7 +76,7 @@ enum Link<const SSL: bool> {
 
 impl<const SSL: bool> Link<SSL> {
     fn new(socket: &NewSocket<SSL>, h2: RefPtr<H2FrameParser>) -> Self {
-        if socket.attach_native_callback(NativeCallbacks::H2(h2)) {
+        if socket.attach_h2(h2) {
             Self::Callback(bun_ptr::BackRef::new(socket))
         } else {
             Self::WriteOnly(socket.ref_guard())
@@ -94,7 +94,7 @@ impl<const SSL: bool> Link<SSL> {
 impl<const SSL: bool> Drop for Link<SSL> {
     fn drop(&mut self) {
         if let Self::Callback(socket) = self {
-            socket.detach_native_callback();
+            socket.detach_h2();
         }
     }
 }
@@ -549,14 +549,14 @@ impl Drop for Keepalive {
 }
 
 // R-2 (host-fn re-entrancy): every JS-exposed method takes `&self`; per-field
-// interior mutability via `Cell` (Copy) / `JsCell` (non-Copy).
+// interior mutability via `Cell` / `JsCell`.
 #[derive(bun_ptr::RefCounted)]
 #[ref_count(destroy = Self::release)]
 pub(crate) struct H2FrameParser {
     /// A session is closed from script (`detach_from_js`, when its socket closes). The script of a
     /// `Bun.ModuleGraph` that was disposed is told nothing, so the graph's context closes it.
     abort_handle: bun_jsc::AbortHandleOf<Self>,
-    pub(crate) strong_this: JsCell<JsRef>,
+    pub(crate) strong_this: JsRef,
     global_this: GlobalRef, // JSC_BORROW — read-only after construction
     // allocator field dropped — global mimalloc
     handlers: Handlers,
@@ -623,14 +623,14 @@ pub(crate) struct H2FrameParser {
     native_keepalives: Cell<u32>,
 
     /// Held while the deferred flush is registered.
-    auto_flush_ref: JsCell<Option<RefPtr<Self>>>,
+    auto_flush_ref: Cell<Option<RefPtr<Self>>>,
 
     engine: Connection,
     /// Frames written, for the perf_hooks session entry.
     frames_sent: Cell<u64>,
     /// Unconsumed inbound tail (the engine holds no reassembly buffer — design B): bytes after the
     /// last complete frame are kept here and prepended to the next read().
-    inbound_tail: JsCell<Vec<u8>>,
+    inbound_tail: Cell<Vec<u8>>,
     /// Read cursor into `inbound_tail` while a batch has its remainder parked there, otherwise 0.
     inbound_tail_pos: Cell<usize>,
     /// `DeferredTaskQueue::passes` at the last `hold_answers_until_caller_returns`.
@@ -1130,7 +1130,7 @@ impl H2FrameParser {
 
     /// Calls `handlers.<event>(ctx, args...)` now.
     fn deliver(&self, event: GetCached, args: &[JSValue]) {
-        let Some(this_value) = self.strong_this.get().try_get() else {
+        let Some(this_value) = self.strong_this.try_get() else {
             return;
         };
         let Some(ctx_value) = js::context_get_cached(this_value) else {
@@ -1213,7 +1213,7 @@ impl H2FrameParser {
 
     /// `onWrite(context, bytes, transportClosed)`. The flag is true once the native socket closed.
     fn call_on_write(&self, bytes: JSValue) -> JSValue {
-        let Some(this_value) = self.strong_this.get().try_get() else {
+        let Some(this_value) = self.strong_this.try_get() else {
             return JSValue::ZERO;
         };
         let Some(ctx_value) = js::context_get_cached(this_value) else {
@@ -1720,7 +1720,7 @@ impl H2FrameParser {
     }
 
     fn register_auto_flush(&self) {
-        if self.auto_flush_ref.get().is_some() {
+        if self.auto_flush_ref.is_some() {
             return;
         }
         self.auto_flush_ref.set(Some(self.ref_guard()));
@@ -1735,7 +1735,7 @@ impl H2FrameParser {
     }
 
     fn unregister_auto_flush(&self) {
-        if self.auto_flush_ref.get().is_none() {
+        if self.auto_flush_ref.is_none() {
             return;
         }
         // A write that drains the buffer must not cancel the deferred tick that a pending session
@@ -1789,7 +1789,7 @@ impl H2FrameParser {
     }
 
     /// Runs from the deferred tick (never under a write): closes the native socket so the
-    /// normal socket-close teardown runs (native callback detach, JS 'close', session
+    /// normal socket-close teardown runs (`detach_h2`, JS 'close', session
     /// destroy) - the same path a peer disconnect takes. Closes WITHOUT detaching: a
     /// close_and_detach here severed the JS wrapper before on_close could dispatch, so
     /// the session saw neither 'error' nor 'close' and callers waiting on the failure
@@ -2153,7 +2153,7 @@ impl H2FrameParser {
 
     /// Whether `dispatch*(event, ..)` reaches JS: the wrapper, its context and the handler exist.
     fn can_dispatch(&self, event: GetCached) -> bool {
-        self.strong_this.get().try_get().is_some_and(|this_value| {
+        self.strong_this.try_get().is_some_and(|this_value| {
             js::context_get_cached(this_value).is_some() && event(this_value).is_some()
         })
     }
@@ -2166,7 +2166,7 @@ impl H2FrameParser {
 
     /// Calls `streamStart` for a new table entry and keeps the JS stream it returns.
     fn announce_stream(&self, stream: &Stream) {
-        let Some(this_value) = self.strong_this.get().try_get() else {
+        let Some(this_value) = self.strong_this.try_get() else {
             return;
         };
         let Some(ctx_value) = js::context_get_cached(this_value) else {
@@ -2228,7 +2228,7 @@ impl H2FrameParser {
         }
         // A JS transport can push bytes back while receive() is on the stack. The running batch picks them up.
         if self.receiving.get() {
-            self.inbound_tail.with_mut(|t| t.extend_from_slice(bytes));
+            self.inbound_tail.extend_from_slice(bytes);
             return;
         }
         // `inbound_tail` is either an incomplete frame or the bytes an outer batch parked before running callbacks.
@@ -2711,9 +2711,9 @@ impl H2FrameParser {
         macro_rules! bool_setting {
             ($key:literal, $id:ident, $bit:expr) => {{
                 if let Some(v) = options.get(global_object, $key)?
-                    && v.is_boolean()
+                    && let Some(v) = v.get_boolean()
                 {
-                    staged.push((SettingId::$id, u32::from(v.as_boolean())));
+                    staged.push((SettingId::$id, u32::from(v)));
                     explicit_settings |= $bit;
                 }
             }};
@@ -2805,10 +2805,9 @@ impl H2FrameParser {
             if remote_custom.is_array() {
                 let mut value_iter = remote_custom.array_iterator(global_object)?;
                 while let Some(item) = value_iter.next()? {
-                    if !item.is_number() {
+                    let Some(id) = item.get_number() else {
                         continue;
-                    }
-                    let id = item.as_number();
+                    };
                     if !(0.0..=65535.0).contains(&id) {
                         continue;
                     }
@@ -3713,7 +3712,7 @@ impl H2FrameParser {
         self.engine
             .streams
             .get(stream_id)
-            .and_then(|stream| stream.js_context.get().get())
+            .and_then(|stream| stream.js_context.get())
             .unwrap_or(JSValue::UNDEFINED)
     }
 
@@ -3763,7 +3762,7 @@ impl H2FrameParser {
         }
         for stream in streams.snapshot() {
             if !stream.close_delivered.get()
-                && let Some(value) = stream.js_context.get().get()
+                && let Some(value) = stream.js_context.get()
             {
                 call(value, stream.is_closed());
             }
@@ -3844,19 +3843,19 @@ impl H2FrameParser {
                 }
             }
             if let Some(trailers_js) = options.get(global_object, "waitForTrailers")? {
-                if trailers_js.is_boolean() {
-                    wait_for_trailers = trailers_js.as_boolean();
+                if let Some(wait) = trailers_js.get_boolean() {
+                    wait_for_trailers = wait;
                 }
             }
             if let Some(end_stream_js) = options.get(global_object, "endStream")? {
-                if !end_stream_js.is_boolean() {
+                let Some(end) = end_stream_js.get_boolean() else {
                     return Err(global_object.throw_invalid_argument_type_value(
                         b"options.endStream",
                         b"boolean",
                         end_stream_js,
                     ));
-                }
-                end_stream = end_stream_js.as_boolean();
+                };
+                end_stream = end;
             }
             Ok(())
         })();
@@ -3990,7 +3989,7 @@ impl H2FrameParser {
     }
 
     fn hold_input(&self, data: &[u8]) {
-        self.inbound_tail.with_mut(|t| t.extend_from_slice(data));
+        self.inbound_tail.extend_from_slice(data);
         if self.holds_input.replace(true) {
             return;
         }
@@ -4147,7 +4146,7 @@ impl H2FrameParser {
             native_keepalives: Cell::new(0),
             handlers: Handlers::new(global_object),
             global_this: GlobalRef::from(global_object),
-            strong_this: JsCell::new(JsRef::empty()),
+            strong_this: JsRef::empty(),
             native_socket: NativeSocket::default(),
             explicit_settings: Cell::new(0),
             custom_settings: JsCell::new(Vec::new()),
@@ -4174,10 +4173,10 @@ impl H2FrameParser {
             draining: Cell::new(Draining::No),
             pending_header_compression_error: Cell::new(false),
             tx_tracker: Cell::new(TxFrameTracker::default()),
-            auto_flush_ref: JsCell::new(None),
+            auto_flush_ref: Cell::new(None),
             engine: Connection::default(),
             frames_sent: Cell::new(0),
-            inbound_tail: JsCell::new(Vec::new()),
+            inbound_tail: Cell::new(Vec::new()),
             inbound_tail_pos: Cell::new(0),
             asked_in_pass: Cell::new(None),
             holds_input: Cell::new(false),
@@ -4300,11 +4299,8 @@ impl H2FrameParser {
             if let Some(strict) =
                 settings_js.get(global_object, "strictFieldWhitespaceValidation")?
             {
-                if strict.is_boolean() {
-                    this_ref
-                        .engine
-                        .strict_field_whitespace
-                        .set(strict.as_boolean());
+                if let Some(strict) = strict.get_boolean() {
+                    this_ref.engine.strict_field_whitespace.set(strict);
                 }
             }
             // node: MathMax(1, x) per key (util.js), applied when both are given (node_http2.cc).
@@ -4394,10 +4390,10 @@ impl H2FrameParser {
             let _ = this.flush();
         }
         this.detach(keep_output);
-        if let Some(this_value) = this.strong_this.get().try_get() {
+        if let Some(this_value) = this.strong_this.try_get() {
             // `global_this` is `GlobalRef` (JSC_BORROW) — Deref gives `&JSGlobalObject`.
             js::context_set_cached(this_value, &this.global_this, JSValue::ZERO);
-            this.strong_this.with_mut(JsRef::downgrade);
+            this.strong_this.downgrade();
         }
     }
 
@@ -4430,7 +4426,7 @@ impl H2FrameParser {
     ///
     /// Called from `finalize` only while the VM is shutting down: the event loop is dead, no JS
     /// (and no stranded frame) can run again, so releasing those refs cannot make anything
-    /// observe a freed parser. The socket's `+1` (`attach_native_callback`) is deliberately left
+    /// observe a freed parser. The socket's `+1` (`attach_h2`) is deliberately left
     /// alone — it has a live owner that releases it in `NewSocket::finalize`.
     fn release_refs_stranded_by_exit(&self) {
         // `uncork()` would `_write()` the corked bytes, which re-enters JS on a non-native
@@ -4479,7 +4475,7 @@ impl H2FrameParser {
     /// What the session's own buffers hold, used or not.
     pub(crate) fn memory_cost(&self) -> usize {
         self.write_buffer.get().capacity()
-            + self.inbound_tail.get().capacity()
+            + self.inbound_tail.capacity()
             + self.inbound_fields.get().memory_cost()
             + self.engine.header_block_capacity()
     }

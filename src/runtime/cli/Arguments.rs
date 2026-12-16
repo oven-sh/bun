@@ -6,6 +6,7 @@
 //! const-fn slice concat (`bun_clap::concat_params!`).
 
 use bun_options_types::LoaderExt as _;
+use bun_options_types::output_options;
 
 use bstr::BStr;
 use bun_bundler::options;
@@ -81,7 +82,7 @@ fn append_test_files_from(list: &[u8], positionals: &mut Vec<Box<[u8]>>) {
 }
 
 pub(crate) fn loader_resolver(input: &[u8]) -> crate::Result<api::Loader> {
-    let option_loader = bun_ast::Loader::from_string(input).ok_or(crate::Error::InvalidLoader)?;
+    let option_loader = bun_ast::Loader::from_option(input).ok_or(crate::Error::InvalidLoader)?;
     Ok(option_loader.to_api())
 }
 
@@ -198,7 +199,9 @@ const TRANSPILER_PARAMS_: &[ParamType] = &[
     parse_param!(
         "--jsx-import-source <STR>         Declares the module specifier to be used for importing the jsx and jsxs factory functions. Default: \"react\""
     ),
-    parse_param!("--jsx-runtime <STR>               \"automatic\" (default) or \"classic\""),
+    parse_param!(
+        "--jsx-runtime <STR>               \"automatic\" (default), \"classic\", or \"preserve\" (bun build only)"
+    ),
     parse_param!(
         "--jsx-side-effects                Treat JSX elements as having side effects (disable pure annotations)"
     ),
@@ -431,6 +434,9 @@ const AUTO_ONLY_PARAMS: &[ParamType] = concat_params!(
         ),
         parse_param!("-v, --version                     Print version and exit"),
         parse_param!("--revision                        Print version with revision and exit"),
+        parse_param!(
+            "--aot-program-file <STR>          (EXPERIMENTAL) Run a file that <b>bun compile --no-compile-runtime<r> wrote. Has to be the first argument"
+        ),
     ],
     AUTO_OR_RUN_PARAMS,
 );
@@ -464,6 +470,7 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
         (Long(b"elide-lines"), Nothing),
         (Long(b"version"), Nothing),
         (Long(b"revision"), Nothing),
+        (Long(b"aot-program-file"), Nothing),
         (Long(b"filter"), Nothing),
         (Long(b"bun"), Nothing),
         (Long(b"no-orphans"), Nothing),
@@ -674,6 +681,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
         parse_param!(
             "--production                     Set NODE_ENV=production and enable minification"
         ),
+        parse_param!("--development                    Set NODE_ENV=development"),
         parse_param!(
             "--compile                        Generate a standalone Bun executable containing your bundled code"
         ),
@@ -687,13 +695,13 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--compile-jit-policy <NUMBER>    JIT tier-up threshold scale the executable starts with (default 1 = normal; see Bun.unsafe.setJITPolicy)"
         ),
         parse_param!(
-            "--compile-autoload-dotenv        Enable autoloading of .env files in standalone executable (default: true)"
+            "--compile-autoload-dotenv        Enable autoloading of .env files in standalone executable (default: true, or false with --aot)"
         ),
         parse_param!(
             "--no-compile-autoload-dotenv     Disable autoloading of .env files in standalone executable"
         ),
         parse_param!(
-            "--compile-autoload-bunfig        Enable autoloading of bunfig.toml in standalone executable (default: true)"
+            "--compile-autoload-bunfig        Enable autoloading of bunfig.toml in standalone executable (default: true, or false with --aot or --trim)"
         ),
         parse_param!(
             "--no-compile-autoload-bunfig     Disable autoloading of bunfig.toml in standalone executable"
@@ -727,6 +735,9 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
         ),
         parse_param!(
             "--no-compile-function-source     With --aot: don't embed function source code. fn.toString() returns [native code]"
+        ),
+        parse_param!(
+            "--no-compile-runtime             With --aot: write the compiled program without the Bun runtime. The same bun runs it with --aot-program-file"
         ),
         parse_param!(
             "--compile-in-place               With --aot: keep modules at their paths on disk and load anything that wasn't compiled from there. The executable only runs on the machine that built it"
@@ -800,10 +811,28 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--sourcemap <STR>?               Build with sourcemaps - 'linked', 'inline', 'external', or 'none'"
         ),
         parse_param!(
+            "--input-sourcemaps               Follow the sourcemaps of input files back to their original sources"
+        ),
+        parse_param!(
+            "--tsconfig-raw <STR>             Use this JSON in place of every tsconfig.json"
+        ),
+        parse_param!(
             "--banner <STR>                   Add a banner to the bundled output such as \"use client\"; for a bundle being used with RSCs"
         ),
         parse_param!(
             "--footer <STR>                   Add a footer to the bundled output such as // built with bun!"
+        ),
+        parse_param!(
+            "--abs-paths <STR>                Use absolute paths in 'code', 'log' or 'metafile' (comma-separated)"
+        ),
+        parse_param!(
+            "--line-limit <INT>               Break lines soon after they reach this many bytes"
+        ),
+        parse_param!(
+            "--legal-comments <STR>           Where to put license comments: 'none', 'inline', 'eof', 'linked', or 'external'"
+        ),
+        parse_param!(
+            "--allow-overwrite                Allow output files to overwrite input files"
         ),
         parse_param!(
             "--format <STR>                   Specifies the module format to build to. \"esm\", \"cjs\" and \"iife\" are supported. Defaults to \"esm\", or \"cjs\" with --bytecode."
@@ -865,15 +894,24 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--library                        Build a package to publish: JavaScript, .d.ts files and a package.json, in --outdir (default: \"dist\")"
         ),
         parse_param!(
+            "--tree-shaking <STR>?            Remove unused top-level code: \"true\" or \"false\". Defaults to \"true\" unless --no-bundle is passed"
+        ),
+        parse_param!(
+            "--drop-labels <STR>...           Remove statements with these labels, e.g. --drop-labels=DEV,TEST"
+        ),
+        parse_param!(
             "--emit-dce-annotations           Re-emit DCE annotations in bundles. Enabled by default unless --minify-whitespace is passed."
         ),
         parse_param!(
             "--no-deprecated-namespace-object-setters  Make bundled module namespace objects getter-only (the default in a future release)"
         ),
-        parse_param!("--minify                         Enable all minification flags"),
+        parse_param!("--minify                         Minify syntax, whitespace and identifiers"),
         parse_param!("--minify-syntax                  Minify syntax and inline data"),
         parse_param!("--minify-whitespace              Minify whitespace"),
         parse_param!("--minify-identifiers             Minify identifiers"),
+        parse_param!(
+            "--minify-restructure             Also rewrite branches, loops and calls. Changes what fn.toString() returns. Not part of --minify"
+        ),
         parse_param!(
             "--keep-names                     Preserve original function and class names when minifying"
         ),
@@ -1212,7 +1250,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         Ok(a) => a,
         Err(err) => {
             // Report useful error and exit
-            let _ = diag.report(Output::error_writer(), err);
+            diag.report(Output::error_writer(), err);
             if !is_removed(Feature::Tools) {
                 command::tag_print_help(cmd, false);
             }
@@ -1357,7 +1395,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     }
 
     if command::LOADS_CONFIG[cmd] {
-        load_config_with_cmd_args(cmd, &args, ctx)?;
+        load_config_with_cmd_args(cmd, &args, ctx);
         if may_refuse_options {
             let named_file = args.option(b"--config").filter(|file| !file.is_empty());
             startup_options::reject_unusable_bunfig_settings(ctx, named_file);
@@ -1980,8 +2018,10 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     let jsx_factory = args.option(b"--jsx-factory");
     let jsx_fragment = args.option(b"--jsx-fragment");
     let jsx_import_source = args.option(b"--jsx-import-source");
-    let jsx_runtime = args.option(b"--jsx-runtime");
-    let jsx_side_effects = args.flag(b"--jsx-side-effects");
+    let jsx_runtime = args
+        .option(b"--jsx-runtime")
+        .filter(|_| !ctx.bundler_options.jsx_preserve);
+    opts.jsx_side_effects = args.flag(b"--jsx-side-effects");
 
     if matches!(cmd, CommandTag::AutoCommand | CommandTag::RunCommand) {
         // "run.silent" in bunfig.toml
@@ -2021,39 +2061,18 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         || jsx_import_source.is_some()
         || jsx_runtime.is_some()
     {
-        let default_factory: &[u8] = b"";
-        let default_fragment: &[u8] = b"";
-        let default_import_source: &[u8] = b"";
-        if opts.jsx.is_none() {
-            opts.jsx = Some(api::Jsx {
-                factory: jsx_factory.unwrap_or(default_factory).into(),
-                fragment: jsx_fragment.unwrap_or(default_fragment).into(),
-                import_source: jsx_import_source.unwrap_or(default_import_source).into(),
-                runtime: if let Some(runtime) = jsx_runtime {
-                    resolve_jsx_runtime(runtime)
-                } else {
-                    api::JsxRuntime::Automatic
-                },
-                development: false,
-                side_effects: jsx_side_effects,
-            });
-        } else {
-            let prev = opts.jsx.take().unwrap();
-            opts.jsx = Some(api::Jsx {
-                factory: jsx_factory.map(Box::<[u8]>::from).unwrap_or(prev.factory),
-                fragment: jsx_fragment.map(Box::<[u8]>::from).unwrap_or(prev.fragment),
-                import_source: jsx_import_source
-                    .map(Box::<[u8]>::from)
-                    .unwrap_or(prev.import_source),
-                runtime: if let Some(runtime) = jsx_runtime {
-                    resolve_jsx_runtime(runtime)
-                } else {
-                    prev.runtime
-                },
-                development: false,
-                side_effects: jsx_side_effects,
-            });
-        }
+        let prev = opts.jsx.take().unwrap_or_else(|| api::Jsx {
+            runtime: api::JsxRuntime::Automatic,
+            ..Default::default()
+        });
+        opts.jsx = Some(api::Jsx {
+            factory: jsx_factory.map_or(prev.factory, Box::from),
+            fragment: jsx_fragment.map_or(prev.fragment, Box::from),
+            import_source: jsx_import_source.map_or(prev.import_source, Box::from),
+            runtime: jsx_runtime.map_or(prev.runtime, resolve_jsx_runtime),
+            development: false,
+            side_effects: opts.jsx_side_effects,
+        });
     }
 
     if is_build {
@@ -2088,8 +2107,6 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             if any_html {
                 ctx.bundler_options.css_chunking = true;
             }
-
-            ctx.bundler_options.production = true;
         }
     }
 
@@ -2531,6 +2548,7 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
 /// [`parse_test_command_options`].
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn parse_build_command_options(
     cmd: CommandTag,
     args: &clap::Args<clap::Help>,
@@ -2563,6 +2581,7 @@ fn parse_build_command_options(
             ("--bytecode", args.flag(b"--bytecode")),
             ("--app", args.flag(b"--app")),
             ("--no-bundle", args.flag(b"--no-bundle")),
+            ("--development", args.flag(b"--development")),
         ];
         if let Some((flag, _)) = unsupported.iter().find(|(_, is_set)| *is_set) {
             Output::err_generic("--library cannot be used with {}", format_args!("{}", flag));
@@ -2626,6 +2645,11 @@ fn parse_build_command_options(
     }
 
     let production = args.flag(b"--production");
+    if args.flag(b"--development") && (production || args.flag(b"--app")) {
+        let other = if production { "--production" } else { "--app" };
+        Output::err_generic("--development cannot be used with {}", (other,));
+        Global::exit(1);
+    }
 
     if args.flag(b"--app") {
         if !FeatureFlags::bake() {
@@ -2654,6 +2678,14 @@ fn parse_build_command_options(
         ctx.bundler_options.public_path = public_path.into();
     }
 
+    if let Some(raw) = args.option(b"--tsconfig-raw").filter(|raw| !raw.is_empty()) {
+        if args.option(b"--tsconfig-override").is_some() {
+            Output::err_generic("Cannot use both --tsconfig-raw and --tsconfig-override", ());
+            Global::exit(1);
+        }
+        opts.tsconfig_raw = Some(raw.into());
+    }
+
     if let Some(banner) = args.option(b"--banner") {
         ctx.bundler_options.banner = banner.into();
     }
@@ -2662,14 +2694,72 @@ fn parse_build_command_options(
         ctx.bundler_options.footer = footer.into();
     }
 
+    ctx.bundler_options.output.input_sourcemaps = args.flag(b"--input-sourcemaps");
+    ctx.bundler_options.output.allow_overwrite = args.flag(b"--allow-overwrite");
+
+    if let Some(value) = args.option(b"--legal-comments") {
+        let Some(&mode) = output_options::LEGAL_COMMENTS_MAP.get(value) else {
+            Output::err_generic(
+                "Invalid value for --legal-comments: \"{}\". Must be one of {}",
+                (BStr::new(value), output_options::LEGAL_COMMENTS_VALUES),
+            );
+            Global::exit(1);
+        };
+        ctx.bundler_options.output.legal_comments = Some(mode);
+    }
+
+    if let Some(value) = args.option(b"--line-limit") {
+        let Ok(line_limit) = strings::parse_int::<u32>(value, 10) else {
+            Output::err_generic(
+                "Invalid value for --line-limit: \"{}\". Must be a non-negative integer",
+                (BStr::new(value),),
+            );
+            Global::exit(1);
+        };
+        ctx.bundler_options.output.line_limit = line_limit;
+    }
+
+    if let Some(value) = args.option(b"--abs-paths") {
+        use output_options::AbsPaths;
+        let Some(abs_paths) =
+            strings::tokenize(value, b",").try_fold(AbsPaths::default(), AbsPaths::with)
+        else {
+            Output::err_generic(
+                "Invalid value for --abs-paths: \"{}\". Must be a comma-separated list of {}",
+                (BStr::new(value), AbsPaths::VALUES),
+            );
+            Global::exit(1);
+        };
+        ctx.bundler_options.output.abs_paths = abs_paths;
+    }
+
     let minify_flag = args.flag(b"--minify") || production;
-    ctx.bundler_options.minify_syntax = minify_flag || args.flag(b"--minify-syntax");
+    let restructure = args.flag(b"--minify-restructure");
+    ctx.bundler_options.minify_restructure = restructure;
+    ctx.bundler_options.minify_syntax = minify_flag || restructure || args.flag(b"--minify-syntax");
     ctx.bundler_options.minify_whitespace = minify_flag || args.flag(b"--minify-whitespace");
     ctx.bundler_options.minify_identifiers = minify_flag || args.flag(b"--minify-identifiers");
     ctx.bundler_options.keep_names = args.flag(b"--keep-names");
 
     ctx.bundler_options.css_chunking = args.flag(b"--css-chunking");
 
+    ctx.bundler_options.tree_shaking = match args.option(b"--tree-shaking") {
+        None => options::TreeShaking::WhenBundling,
+        Some(b"" | b"true") => options::TreeShaking::Always,
+        Some(b"false") => options::TreeShaking::Never,
+        Some(value) => {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: Invalid --tree-shaking: \"{}\". Must be \"true\" or \"false\"",
+                BStr::new(value)
+            );
+            Global::crash();
+        }
+    };
+
+    ctx.bundler_options.drop_labels = (args.options(b"--drop-labels").iter())
+        .flat_map(|labels| strings::split(labels, b","))
+        .map(Box::from)
+        .collect();
     ctx.bundler_options.emit_dce_annotations =
         args.flag(b"--emit-dce-annotations") || !ctx.bundler_options.minify_whitespace;
     ctx.bundler_options.deprecated_namespace_object_setters =
@@ -3229,6 +3319,22 @@ fn parse_build_command_options(
 
     if args.flag(b"--react-compiler") {
         ctx.bundler_options.react_compiler = true;
+    }
+
+    if matches!(args.option(b"--jsx-runtime"), Some(b"preserve")) {
+        let options = &mut ctx.bundler_options;
+        options.jsx_preserve = true;
+        for (is_set, flag) in [
+            (options.compile, "--compile"),
+            (options.bytecode, "--bytecode"),
+            (options.bake, "--app"),
+            (options.react_compiler, "--react-compiler"),
+        ] {
+            if is_set {
+                Output::err_generic("--jsx-runtime=preserve cannot be used with {}", (flag,));
+                Global::exit(1);
+            }
+        }
     }
 
     if let Some(setting) = args.option(b"--sourcemap") {

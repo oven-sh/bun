@@ -348,7 +348,7 @@ fn write_cells() -> Vec<String> {
 fn find_partings(cells: &[String]) -> (usize, Vec<String>) {
     let session = Session::new();
     let (arena, atoms) = (session.arena(), Interner::new_in(&session));
-    let define = Define::with_pure_globals(false, true);
+    let define = Define::with_pure_globals(/* omit_unused_global_calls */ true);
     let builds = [
         ("in place", true, false),
         ("executable", false, false),

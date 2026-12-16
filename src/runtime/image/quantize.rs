@@ -9,8 +9,6 @@
 //! entry. Mapping is nearest-entry by squared RGBA distance, optionally with
 //! Floyd–Steinberg error diffusion (`dither: true`).
 
-use bun_alloc::AllocError;
-
 pub(crate) struct QuantizeResult {
     /// `[colors][4]u8` RGBA palette, of at most the requested `colors`.
     pub palette: Box<[u8]>,
@@ -73,12 +71,7 @@ pub(crate) struct Options {
     pub(crate) dither: bool,
 }
 
-pub(crate) fn quantize(
-    rgba: &[u8],
-    w: u32,
-    h: u32,
-    opts: Options,
-) -> Result<QuantizeResult, AllocError> {
+pub(crate) fn quantize(rgba: &[u8], w: u32, h: u32, opts: Options) -> QuantizeResult {
     let max_colors = opts.max_colors;
     let n: u32 = u32::try_from(rgba.len() / 4).expect("int cast");
     let want: u16 = 1.max(max_colors.min(256));
@@ -143,7 +136,7 @@ pub(crate) fn quantize(
 
     let mut indices = vec![0u8; n as usize];
     if opts.dither {
-        map_floyd_steinberg(rgba, w, h, &palette, &mut indices)?;
+        map_floyd_steinberg(rgba, w, h, &palette, &mut indices);
     } else {
         // Direct nearest-entry mapping. k ≤ 256; the inner search is the
         // highway-dispatched kernel so it runs under the best -march.
@@ -153,11 +146,11 @@ pub(crate) fn quantize(
         }
     }
 
-    Ok(QuantizeResult {
+    QuantizeResult {
         palette: palette.into_boxed_slice(),
         indices: indices.into_boxed_slice(),
         has_alpha,
-    })
+    }
 }
 
 /// Floyd–Steinberg error diffusion. Serial in raster order — each pixel's
@@ -173,13 +166,7 @@ pub(crate) fn quantize(
 /// flips each row, avoiding the directional artefacts a fixed scan produces.
 /// The diffusion itself can't be vectorised (data dependence on the previous
 /// pixel), but the per-pixel palette search goes through the highway kernel.
-fn map_floyd_steinberg(
-    rgba: &[u8],
-    w: u32,
-    h: u32,
-    palette: &[u8],
-    indices: &mut [u8],
-) -> Result<(), AllocError> {
+fn map_floyd_steinberg(rgba: &[u8], w: u32, h: u32, palette: &[u8], indices: &mut [u8]) {
     // Two rows of accumulated error, ×4 channels. i32 not i16: when the
     // palette doesn't span the source range (e.g. colors:2, both entries near
     // 0, source has 255s) the residual grows without bound across the row —
@@ -231,8 +218,6 @@ fn map_floyd_steinberg(
 
         y += 1;
     }
-
-    Ok(())
 }
 
 #[inline]

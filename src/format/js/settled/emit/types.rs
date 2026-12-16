@@ -1,3 +1,4 @@
+use super::follow::After;
 use super::*;
 
 impl Emitter<'_, '_> {
@@ -183,7 +184,7 @@ impl Emitter<'_, '_> {
                         e.line();
                         e.token("| ");
                     }),
-                    false => e.token_if_breaks("| "),
+                    false => e.token_if_breaks_before("| ", After::Anything),
                 }
                 e.union_members(id);
             });

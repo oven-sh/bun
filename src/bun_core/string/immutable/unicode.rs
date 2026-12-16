@@ -171,15 +171,12 @@ pub fn to_utf8_list_with_type_bun<const SKIP_TRAILING_REPLACEMENT: bool>(
 use crate::strings_impl::EncodeIntoResult;
 
 /// Thin wrapper over the canonical T0 `crate::strings_impl::allocate_latin1_into_utf8_with_list`.
-/// Kept `Result`-typed for source-compat with existing callers (TextEncoder /
-/// encoding.rs / ConsoleObject) — the bun_core impl is infallible per
-/// PORTING.md §Allocators (panic-on-OOM), so this is always `Ok`.
-pub fn allocate_latin1_into_utf8(latin1_: &[u8]) -> Result<Vec<u8>, AllocError> {
-    Ok(crate::strings_impl::allocate_latin1_into_utf8_with_list(
+pub fn allocate_latin1_into_utf8(latin1_: &[u8]) -> Vec<u8> {
+    crate::strings_impl::allocate_latin1_into_utf8_with_list(
         Vec::with_capacity(latin1_.len()),
         0,
         latin1_,
-    ))
+    )
 }
 
 // ─── CANONICAL: UTF-16 codepoint decode ─────────────────────────────────────
@@ -930,11 +927,6 @@ static CP1252_TO_UTF16_CONVERSION_TABLE: [u16; 256] = [
 fn cp1252_to_codepoint_bytes_assume_not_ascii16(char: u32) -> u16 {
     CP1252_TO_UTF16_CONVERSION_TABLE[(char as u8) as usize]
 }
-
-// `copy_utf16_into_utf8` (the non-generic wrapper) lives canonically in
-// `crate::strings_impl`; re-exported at `crate::string::immutable`. The
-// `_impl<const ALLOW_TRUNCATED>` variant below is what hot paths
-// (encoding.rs, Sink.rs, websocket_client.rs) call directly.
 
 /// Q: What does the `allow_truncated_utf8_sequence` parameter do?
 /// A: If the output buffer can't fit everything, this function will write

@@ -2,13 +2,11 @@
 
 use bun_sort::SharedSort;
 use std::borrow::Cow;
-use std::cell::Cell;
-use std::ptr::NonNull;
 
 use bun_alloc::Arena;
 use bun_ast::expr::Data as ExprData;
 use bun_ast::fold_string_addition::{FoldStringAdditionKind, fold_string_addition};
-use bun_ast::{self as js_ast, B, E, Expr, G, ImportKind, Loc, Log, S, Stmt};
+use bun_ast::{self as js_ast, B, E, Expr, G, ImportKind, Loc, S, Stmt};
 use bun_collections::VecExt;
 use bun_core::strings;
 use bun_glob::BunGlobWalker;
@@ -17,45 +15,6 @@ use bun_paths::{Path, from_portable, fs};
 use crate::lexer::T;
 use crate::p::P;
 use crate::parser::TransposeState;
-
-type ResolveAlias =
-    unsafe fn(*mut (), &Log, importer_dir: &[u8], glob: &[u8]) -> Option<(Vec<u8>, Vec<u8>)>;
-
-/// Not a `link_interface!`: some test binaries link the parser without the resolver.
-#[derive(Clone, Copy)]
-pub struct ImportMetaGlobHost<'a> {
-    resolver: *mut (),
-    resolver_log: Option<&'a Log>,
-    resolve_alias: ResolveAlias,
-}
-
-impl<'a> ImportMetaGlobHost<'a> {
-    pub const WITHOUT_ALIASES: Self = Self {
-        resolver: std::ptr::null_mut(),
-        resolver_log: None,
-        resolve_alias: |_, _, _, _| None,
-    };
-
-    /// # Safety
-    /// `resolve_alias` must be safe to call with `resolver` for as long as the parse runs.
-    pub unsafe fn new(
-        resolver: *mut (),
-        resolver_log: &'a Log,
-        resolve_alias: ResolveAlias,
-    ) -> Self {
-        Self {
-            resolver,
-            resolver_log: Some(resolver_log),
-            resolve_alias,
-        }
-    }
-
-    fn resolve_alias(self, importer_dir: &[u8], glob: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-        let log = self.resolver_log?;
-        // SAFETY: the contract of `new`.
-        unsafe { (self.resolve_alias)(self.resolver, log, importer_dir, glob) }
-    }
-}
 
 /// A call as the parser has expanded it. `bun build --compile --aot` reads the file into a tree of its own and writes the same object there.
 pub struct ExpandedImportMetaGlob {
@@ -81,41 +40,20 @@ pub struct InvalidImportMetaGlob {
     pub message: Vec<u8>,
 }
 
-thread_local! {
-    static RECORDED: Cell<Option<NonNull<Vec<ExpandedImportMetaGlob>>>> = const { Cell::new(None) };
-    static LEFT_AS_WRITTEN: Cell<bool> = const { Cell::new(false) };
-}
-
-/// No parser on this thread expands a call until `parse` returns.
-pub fn leave_import_meta_globs_as_written<R>(parse: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            LEFT_AS_WRITTEN.set(self.0);
-        }
-    }
-    let _restore = Restore(LEFT_AS_WRITTEN.replace(true));
-    parse()
-}
-
-/// Appends every call that a parser on this thread expands to `expanded` until `parse` returns.
-pub fn record_import_meta_globs<R>(
-    expanded: &mut Vec<ExpandedImportMetaGlob>,
-    parse: impl FnOnce() -> R,
-) -> R {
-    struct Restore(Option<NonNull<Vec<ExpandedImportMetaGlob>>>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            RECORDED.set(self.0);
-        }
-    }
-    let _restore = Restore(RECORDED.replace(Some(NonNull::from(expanded))));
-    parse()
+pub enum ImportMetaGlobMode<'a> {
+    LeaveAsWritten,
+    Expand,
+    ExpandAndRecord(&'a mut Vec<ExpandedImportMetaGlob>),
 }
 
 #[cold]
-fn record(loc: Loc, only_keys: bool, expansion: &Result<Expansion<'_>, Invalid<'_>>) {
-    let Some(mut recorded) = RECORDED.get() else {
+fn record(
+    mode: &mut ImportMetaGlobMode<'_>,
+    loc: Loc,
+    only_keys: bool,
+    expansion: &Result<Expansion<'_>, Invalid<'_>>,
+) {
+    let ImportMetaGlobMode::ExpandAndRecord(recorded) = mode else {
         return;
     };
     let result = match expansion {
@@ -123,7 +61,7 @@ fn record(loc: Loc, only_keys: bool, expansion: &Result<Expansion<'_>, Invalid<'
             only_keys,
             eager: expansion.eager,
             import: expansion.import.to_vec(),
-            import_type: expansion.loader.map(|(_, r#type)| r#type),
+            import_type: expansion.import_type,
             entries: (expansion.entries.iter())
                 .map(|&(key, path)| (key.to_vec(), path.to_vec()))
                 .collect(),
@@ -133,8 +71,7 @@ fn record(loc: Loc, only_keys: bool, expansion: &Result<Expansion<'_>, Invalid<'
             message: invalid.message.to_vec(),
         }),
     };
-    // SAFETY: `record_import_meta_globs` borrows the list until it clears `RECORDED`, and nothing else reads it meanwhile.
-    unsafe { recorded.as_mut() }.push(ExpandedImportMetaGlob {
+    recorded.push(ExpandedImportMetaGlob {
         start: loc.start,
         result,
     });
@@ -181,7 +118,7 @@ enum Below {
 struct Expansion<'a> {
     eager: bool,
     import: &'a [u8],
-    loader: Option<(js_ast::Loader, &'static [u8])>,
+    import_type: Option<&'static [u8]>,
     /// The first pattern's location, where a failed import is reported.
     path_loc: Loc,
     /// (key, import path)
@@ -194,8 +131,7 @@ impl Expansion<'_> {
             loc,
             ..Default::default()
         };
-        if let Some((loader, r#type)) = self.loader {
-            state.import_loader = Some(loader);
+        if let Some(r#type) = self.import_type {
             state.import_options = object_of(
                 b"with",
                 object_of(b"type", Expr::init(E::String::init(r#type), loc)),
@@ -425,7 +361,7 @@ fn find_files(
             }
         };
 
-        let walked = BunGlobWalker::init_with_cwd(
+        let mut walker = BunGlobWalker::init_with_cwd(
             glob,
             &pattern.dir,
             bun_glob::walk::Options {
@@ -436,13 +372,9 @@ fn find_files(
                 only_files: true,
             },
             (!exhaustive).then_some(is_node_modules as fn(&[u8]) -> bool),
-        )
-        .and_then(|walker| match walker {
-            Ok(mut walker) => Ok(bun_glob::walk_bun_glob(&mut walker)?.map(|()| walker)),
-            Err(err) => Ok(Err(err)),
-        });
-        match walked {
-            Ok(Ok(walker)) => {
+        );
+        match bun_glob::walk_bun_glob(&mut walker) {
+            Ok(Ok(())) => {
                 files.extend(walker.matched_paths.keys().iter().map(|file| file.to_vec()));
             }
             Ok(Err(err)) if matches!(err.get_errno(), bun_sys::E::ENOENT | bun_sys::E::ENOTDIR) => {
@@ -554,16 +486,16 @@ impl<'a> Arguments<'a, '_> {
         &mut self,
         &Literals { globs, options }: &Literals<'a>,
         loc: Loc,
-        host: ImportMetaGlobHost<'_>,
+        mut host: Option<&mut (dyn crate::Host + '_)>,
         is_bundling: bool,
     ) -> Result<Expansion<'a>, Invalid<'a>> {
-        // Vite's `?raw` and `?url` map to loaders, and the bundler can't resolve a path with a query.
-        let loader = match options.query {
-            b"?raw" => Some((js_ast::Loader::Text, b"text".as_slice())),
-            b"?url" => Some((js_ast::Loader::File, b"file".as_slice())),
+        // Vite's `?raw` and `?url` map to loaders, and the bundler doesn't resolve a path that has one.
+        let import_type = match options.query {
+            b"?raw" => Some(b"text".as_slice()),
+            b"?url" => Some(b"file".as_slice()),
             _ => None,
         };
-        let query = if loader.is_some() && is_bundling {
+        let query = if import_type.is_some() && is_bundling {
             b""
         } else {
             options.query
@@ -571,7 +503,7 @@ impl<'a> Arguments<'a, '_> {
         let mut expansion = Expansion {
             eager: options.eager,
             import: options.import,
-            loader,
+            import_type,
             path_loc: loc,
             entries: Vec::new(),
         };
@@ -630,8 +562,9 @@ impl<'a> Arguments<'a, '_> {
                 } else {
                     Pattern::new(negated, root, glob)
                 }
-            } else if let Some((dir, aliased)) =
-                host.resolve_alias(importer_dir.unwrap_or(root), glob)
+            } else if let Some(host) = &mut host
+                && let Some((dir, aliased)) =
+                    host.resolve_glob_alias(importer_dir.unwrap_or(root), glob)
             {
                 if strings::contains_char(&dir, 0) || strings::contains_char(&aliased, 0) {
                     return self.invalid(
@@ -903,7 +836,7 @@ impl<'a> Arguments<'a, '_> {
     }
 }
 
-fn object_of(key: &'static [u8], value: Expr) -> Expr {
+pub(crate) fn object_of(key: &'static [u8], value: Expr) -> Expr {
     Expr::init(
         E::Object {
             properties: G::PropertyList::init_one(G::Property {
@@ -1035,13 +968,13 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
 
     /// Must run before `call` is visited, because afterwards `import.meta["glob"]()` looks the same.
     pub(crate) fn is_import_meta_glob_call(&self, call: &E::Call) -> bool {
-        self.options.import_meta_glob.is_some()
-            && self.import_meta_glob_use != ImportMetaGlobUse::Assigned
-            && !self.is_revisit_for_substitution
+        !matches!(
+            self.options.import_meta_glob,
+            ImportMetaGlobMode::LeaveAsWritten
+        ) && self.import_meta_glob_use != ImportMetaGlobUse::Assigned
             && !self.is_control_flow_dead
             && call.optional_chain.is_none()
             && is_import_meta_glob(call.target)
-            && !LEFT_AS_WRITTEN.get()
     }
 
     /// Must run before `call` is visited, since `bun run` and `bun build` fold and inline different things into literals.
@@ -1061,10 +994,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
     }
 
     fn import_meta_glob_throws(&mut self, message: &[u8], loc: Loc) -> Expr {
-        let type_error = self
-            .find_symbol(loc, b"TypeError")
-            .expect("unreachable")
-            .r#ref;
+        let type_error = self.find_symbol(loc, b"TypeError").r#ref;
         throwing_function(
             self.arena,
             type_error,
@@ -1080,8 +1010,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         arguments: &Result<Literals<'a>, Invalid<'a>>,
         only_keys: bool,
     ) {
-        let (ExprData::ECall(mut call), Some(host)) = (e.data, self.options.import_meta_glob)
-        else {
+        let ExprData::ECall(mut call) = e.data else {
             return;
         };
         // A define may have replaced the target.
@@ -1099,10 +1028,15 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             arena: self.arena,
         };
         let expansion = match arguments {
-            Ok(literals) => finder.expand(literals, loc, host, is_bundling),
+            Ok(literals) => finder.expand(literals, loc, self.host.as_deref_mut(), is_bundling),
             Err(invalid) => Err(*invalid),
         };
-        record(loc, only_keys, &expansion);
+        record(
+            &mut self.options.import_meta_glob,
+            loc,
+            only_keys,
+            &expansion,
+        );
         let expansion = match expansion {
             Ok(expansion) => expansion,
             Err(invalid) => {
@@ -1234,7 +1168,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                     .get_mut(&import.namespace_ref)
             {
                 let ref_ = js_ast::Ref::NONE;
-                bun_core::handle_oom(observed.put(expansion.import, js_ast::LocRef { loc, ref_ }));
+                observed.put(expansion.import, js_ast::LocRef { loc, ref_ });
                 self.note_tracked_namespace_use(import.namespace_ref);
             }
             let parameter = self.new_symbol(js_ast::symbol::Kind::Other, b"m");
@@ -1254,8 +1188,19 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
         let name = expansion.import;
         let import_record_index =
             self.add_import_record(ImportKind::Stmt, expansion.path_loc, path);
-        self.import_records.items_mut()[import_record_index as usize].loader =
-            expansion.loader.map(|(loader, _)| loader);
+        self.import_records.items_mut()[import_record_index as usize]
+            .flags
+            .insert(js_ast::ImportRecordFlags::IS_FROM_GLOB);
+        if let Some(value) = expansion.import_type {
+            let entries = self.arena.alloc_slice_copy(&[js_ast::ImportAttribute {
+                key: b"type",
+                value,
+                key_loc: loc,
+                value_loc: loc,
+            }]);
+            self.import_records.items_mut()[import_record_index as usize]
+                .set_attributes(js_ast::ImportAttributes { entries });
+        }
         let namespace_name = bun_alloc::arena_format!(
             in self.arena,
             "import_{}",
@@ -1278,7 +1223,6 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             default_name: None,
             items: js_ast::StoreSlice::EMPTY,
             is_single_line: true,
-            phase_defer: false,
         };
         let value = if name.is_empty() {
             import.star_name_loc = loc;
@@ -1296,7 +1240,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             let local_name = self.temp_var_name(local_name);
             let ref_ = self.new_symbol(js_ast::symbol::Kind::Other, local_name);
             VecExt::append(&mut self.module_scope_mut().generated, ref_);
-            self.is_import_item.insert(ref_, ());
+            self.is_import_item.insert(ref_);
             if self.options.features.hot_module_reloading {
                 self.symbols[ref_.inner_index() as usize].namespace_alias =
                     Some(bun_alloc::ast_box(G::NamespaceAlias {
@@ -1315,7 +1259,7 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
                 },
             ]));
             self.record_usage(ref_);
-            self.new_expr(E::ImportIdentifier::new(ref_, false), loc)
+            self.new_expr(E::ImportIdentifier::new(ref_), loc)
         };
         self.import_meta_glob_imports.push(self.s(import, loc));
         value

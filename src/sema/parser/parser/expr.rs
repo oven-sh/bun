@@ -891,27 +891,24 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     }
                     let options = self.options;
                     // `bun run` doesn't look at what's left when the assertion is erased: it reads `(a + b) * c`, as
-                    // TypeScript 6 does, and `(-a) ** b`.
-                    let checks_erasure = !self.is_flow() && !options.compiles;
-                    // Before TypeScript 7.1, only a higher precedence counted, and `-a as T ** b` was no error.
-                    let is_before_7_1 =
-                        options.dialect.is_typescript_5() || options.is_before_typescript_7_1;
+                    // TypeScript 6 and so the tools that `bun fmt` and `bun lint` follow do, and `(-a) ** b`.
+                    let checks_erasure = !self.is_flow()
+                        && !options.compiles
+                        && !options.dialect.is_typescript_5()
+                        && !options.is_before_typescript_7_1;
                     // "Unary expressions cannot be exposed on the left of '**', but update expressions can."
                     if self.token() == T::AsteriskAsterisk
                         && let Some((operator, at)) = last_unary
                         && checks_erasure
-                        && !is_before_7_1
                     {
                         self.report_invalid_exponentiation_left_operand(operator, at);
                     }
                     // "Stop if the next operator would bind before the last operator when the
                     // assertion is erased": `a + b as T * c`, `a ** b as T ** c`. typescript-go then
                     // reports the operator.
-                    let binds_before = match is_before_7_1 {
-                        true => self.token().binary_precedence() > last_precedence,
-                        false => should_consume_binary_operator(self.token(), last_precedence),
-                    };
-                    if binds_before && checks_erasure {
+                    if checks_erasure
+                        && should_consume_binary_operator(self.token(), last_precedence)
+                    {
                         return left;
                     }
                 }
@@ -2852,7 +2849,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             self.next();
             let value = self.assignment_expression();
             let pos = self.first_operand_pos(value);
-            return self.s.props.push(Prop {
+            return self.push_property(Prop {
                 kind: PropKind::Spread,
                 key: PropKey::None,
                 name_kind: NameKind::Identifier,
@@ -3015,6 +3012,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if self.options.language.is_javascript() && is_function {
             self.check_js_object_method(&prop, modifiers);
         }
+        self.push_property(prop);
+    }
+
+    #[inline(always)]
+    fn push_property(&mut self, prop: Prop) {
         let prop = match self.reads_jsdoc() {
             true => self.property_jsdoc(prop),
             false => prop,

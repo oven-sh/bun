@@ -2163,6 +2163,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match array.items.get(index.value() as usize).map(|it| it.data) {
             Some(Data::ERequireCallTarget | Data::ERequireResolveCallTarget) => true,
             Some(Data::EImportIdentifier(id)) => self.macro_.refs.contains_key(&id.ref_),
+            Some(Data::EDot(dot)) => {
+                matches!(dot.target.data, Data::EIdentifier(id) if self.macro_.refs.contains_key(&id.ref_))
+            }
             // "feature" from "bun:bundle"
             Some(Data::EIdentifier(id)) => id.ref_.eql(self.bundler_feature_flag_ref),
             _ => false,

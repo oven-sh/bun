@@ -1363,6 +1363,7 @@ describe("bundler", () => {
     files: {
       "/entry.js": /* js */ `
         import { macro } from "./macro.ts" with { type: "macro" };
+        import * as macros from "./macro.ts" with { type: "macro" };
         import { feature } from "bun:bundle";
         import { getThis } from "./this.js";
         console.log([require][0]("./a.cjs"));
@@ -1370,6 +1371,7 @@ describe("bundler", () => {
         console.log([[require]][0][0]?.("./c.cjs"));
         console.log(typeof [require.resolve][0]("./a.cjs"));
         console.log([macro][0]("argument"));
+        console.log([macros.macro][0]("namespace"));
         console.log([feature][0]("ON") ? "on" : "off");
         console.log(Array.isArray([getThis][0]()));
       `,
@@ -1383,10 +1385,10 @@ describe("bundler", () => {
     minifySyntax: true,
     target: "bun",
     onAfterBundle(api) {
-      api.expectFile("/out.js").not.toContain("require][0]");
-      api.expectFile("/out.js").toContain('"macro argument"');
+      // The required files are also next to the output, so a call that is not bundled works too.
+      expect(api.readFile("/out.js").match(/\[[^\[\]]+\](\?\.)?\[0\]/g)).toEqual(["[getThis][0]"]);
     },
-    run: { stdout: "a\nb\nc\nstring\nmacro argument\non\ntrue" },
+    run: { stdout: "a\nb\nc\nstring\nmacro argument\nmacro namespace\non\ntrue" },
   });
   itBundled("minify/InlineArraySpread", {
     files: {

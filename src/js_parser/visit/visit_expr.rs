@@ -1296,10 +1296,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if side_effects.value {
             // "true ? live : dead"
             p.visit_expr(&mut e_.yes);
-            let old = p.is_control_flow_dead;
-            p.is_control_flow_dead = true;
+            let was_dead = p.enter_dead_branch();
             p.visit_expr(&mut e_.no);
-            p.is_control_flow_dead = old;
+            (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
 
             if side_effects.could_have_side_effects {
                 *e = SideEffects::simplify_unused_expr(p, e_.test)
@@ -1311,10 +1310,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             *e = e_.yes;
         } else {
             // "false ? dead : live"
-            let old = p.is_control_flow_dead;
-            p.is_control_flow_dead = true;
+            let was_dead = p.enter_dead_branch();
             p.visit_expr(&mut e_.yes);
-            p.is_control_flow_dead = old;
+            (p.is_control_flow_dead, p.is_in_dead_clause) = was_dead;
             p.visit_expr(&mut e_.no);
 
             // "(a, false) ? b : c" => "a, c"

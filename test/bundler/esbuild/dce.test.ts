@@ -1529,6 +1529,26 @@ describe("bundler", () => {
     define: { PLATFORM: '"linux"' },
     run: { stdout: "1" },
   });
+  for (const use of [
+    "if (DEBUG) register(module)",
+    "if (!DEBUG) register(); else register(exports)",
+    "DEBUG && register(module)",
+    "register(!DEBUG || module)",
+    "register(MODE ?? module)",
+    "register(DEBUG ? exports : 0)",
+    "register(!DEBUG ? 0 : module)",
+  ]) {
+    itMinified(`dce/DeadBranchInDeadClauseKeepsNamedExports-${use}`, {
+      files: {
+        "/entry.js": `export * from "./case"; export * from "./catch"`,
+        "/case.js": `exports.a = 1; switch (MODE) { case "win32": ${use} }`,
+        "/catch.js": `exports.b = 2; try {} catch { ${use} }`,
+      },
+      define: { MODE: '"linux"', DEBUG: "false" },
+      runtimeFiles: { "/test.js": `import { a, b } from "./out.js"; console.log(a, b)` },
+      run: { file: "/test.js", stdout: "1 2" },
+    });
+  }
   itBundled("dce/DeadCodeInsideEmptyTry", {
     files: {
       "/entry.js": /* js */ `

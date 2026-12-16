@@ -261,6 +261,8 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function WithThreads ^([^<]*\s)?JSC::(recountElements|tryCollectElements|listAgain)WithThreads[<(]
   cxx-function AllThreads (^|\s)JSC::(Symbol::findOrCreateForAllThreads|AOT::tellAllThreadsOfChangeOfChainObject)\(
   cxx-function Thread (^|\s)JSC::(waitForEvaluationByOtherThreads|settleOnCurrentThread|isCyclicAcrossThreads|tryMoveImportJobToMainThread)\(
+  cxx-function waitForThreadInCycle (^|\s)JSC::(AOT::Modules::)?waitForThreadInCycle\(
+  cxx-function DeferredUseScope (^|\s)JSC::DeferredUseScope::~?DeferredUseScope\(
   cxx-function resumePostponedEndsOfAsyncEvaluation (^|\s)JSC::resumePostponedEndsOfAsyncEvaluation\(
   cxx-function ModuleDirectly (^|\s)JSC::(import|require)ModuleDirectly\(
   cxx-function ModuleClaim (^|\s)JSC::ModuleClaim::(acquire|pathIn|takeSlow|releaseSlow|waitFor|wouldWaitFor|isUnfinished(OnOtherThread)?|involvesWaitingThread|isSeenByOtherThread)\(

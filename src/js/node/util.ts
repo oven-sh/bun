@@ -709,26 +709,14 @@ function newAbortedRegistry(): typeof lazyAbortedRegistry {
     if (signal) signal.removeEventListener("abort", listener);
   });
 }
-function onAbortedCallback(promise: Promise<void>) {
-  lazyAbortedRegistry.unregister(promise);
-
-  $resolvePromiseWithFirstResolvingFunctionCallCheck(promise, undefined);
-}
 
 // Its own function so the listener's scope holds `promise` and not aborted()'s `resource`. Not
-// onAbortedCallback.bind(): that looks up `bind` on Function.prototype, which user code can replace.
-function createAbortedListener(promise: Promise<void>) {
-  if (USES_THREADS) {
-    // The listener can outlive its thread, which drops the registry.
-    const registry = require("internal/threads").ofThread(newAbortedRegistry);
-    const listener = () => {
-      registry.unregister(promise);
-      $resolvePromiseWithFirstResolvingFunctionCallCheck(promise, undefined);
-    };
-    require("internal/threads").markAsOfThisThread(listener);
-    return listener;
-  }
-  return () => onAbortedCallback(promise);
+// a bound function: that looks up `bind` on Function.prototype, which user code can replace.
+function createAbortedListener(promise: Promise<void>, registry: typeof lazyAbortedRegistry) {
+  return () => {
+    registry.unregister(promise);
+    $resolvePromiseWithFirstResolvingFunctionCallCheck(promise, undefined);
+  };
 }
 
 function aborted(signal: AbortSignal, resource: object) {
@@ -749,7 +737,8 @@ function aborted(signal: AbortSignal, resource: object) {
   const registry = USES_THREADS
     ? require("internal/threads").ofThread(newAbortedRegistry)
     : (lazyAbortedRegistry ??= newAbortedRegistry());
-  const listener = createAbortedListener(promise);
+  const listener = createAbortedListener(promise, registry);
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(listener);
   signal.addEventListener("abort", listener, resistStopPropagation({ __proto__: null, once: true }));
 
   // When the resource is garbage collected, clear the listener from the

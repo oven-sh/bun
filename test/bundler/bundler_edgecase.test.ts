@@ -4254,6 +4254,43 @@ describe("bundler", () => {
     },
     run: { stdout: "true 1" },
   });
+  // `delete a` is a SyntaxError in the ES module that the bundle becomes. It is
+  // `false` for a declared variable, and it does not run or remove anything.
+  for (const minify of [false, true]) {
+    itBundled(`edgecase/DeleteDeclaredVariable${minify ? "Minify" : ""}`, {
+      files: {
+        "/entry.cjs": /* js */ `
+          const a = 0;
+          let b = { c: 1 };
+          function d(e) {
+            return [delete e, delete d, delete arguments, e];
+          }
+          console.log(delete a, delete (b), delete b.c, b.c, d(2).join());
+        `,
+      },
+      format: "esm",
+      minifySyntax: minify,
+      minifyWhitespace: minify,
+      minifyIdentifiers: minify,
+      run: { stdout: "false false true undefined false,false,false,2" },
+    });
+  }
+  // Sloppy code can still delete a variable that `eval` declares.
+  itBundled("edgecase/DeleteDeclaredVariableInCommonJSOutput", {
+    files: {
+      "/entry.cjs": /* js */ `
+        var a = 1;
+        function b() {
+          eval("var a = 2");
+          return [delete a, a];
+        }
+        console.log(delete a, b().join());
+      `,
+    },
+    format: "cjs",
+    outfile: "/out.cjs",
+    run: { stdout: "false true,1" },
+  });
   // The bundler rewrites bare `require`/`require.main`/`require.resolve` to an
   // ERequireCallTarget / ERequireMain / ERequireResolveCallTarget that prints
   // as `__require` / `__require.main` / `__require.resolve`.

@@ -421,6 +421,7 @@ fn annex_b_replaces_the_arguments_object() {
         "function g(...x) { { function arguments() {} } return arguments; }",
         "function g() { var arguments; { function arguments() {} } return arguments; }",
         "function g() { if (g) function arguments() {} return arguments; }",
+        "function g() { if (g) function arguments() {} var arguments; return arguments; }",
         "const o = { g() { { function arguments() {} } return arguments; } };",
     ] {
         analyzed_hoist(text, |s, hoist| {
@@ -437,6 +438,8 @@ fn annex_b_replaces_the_arguments_object() {
     for text in [
         "const g = () => { { function arguments() {} } return arguments; };",
         "function g() { function arguments() {} { function arguments() {} } return arguments; }",
+        "function g(x = 1) { { function arguments() {} } var arguments; return arguments; }",
+        "function g(x = 1) { if (x) function arguments() {} var arguments; return arguments; }",
     ] {
         analyzed_hoist(text, |s, hoist| {
             let hoisted = Symbol(hoist.var_symbol);

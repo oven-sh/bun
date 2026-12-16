@@ -224,9 +224,9 @@ describe.concurrent("extends", () => {
     });
   });
 
-  test("the tsconfig of a package", async () => {
+  test.each(["./options.json", ".\\options.json", "options.json"])("the tsconfig of a package: %s", async tsconfig => {
     await expectLegacy({
-      "node_modules/config/package.json": JSON.stringify({ name: "config", tsconfig: "./options.json" }),
+      "node_modules/config/package.json": JSON.stringify({ name: "config", tsconfig }),
       "node_modules/config/options.json": config(legacy),
       "node_modules/config/tsconfig.json": config({ experimentalDecorators: false }),
       "tsconfig.json": config(undefined, "config"),
@@ -274,13 +274,13 @@ describe.concurrent("extends", () => {
   test("a package that doesn't exist, in the file that Bun.build() is given by a relative path", async () => {
     const { stdout, stderr, exitCode } = await run(
       {
-        "build.js": `const { success, logs } = await Bun.build({ entrypoints: ["./index.ts"], tsconfig: "./own.json" }); console.log(success, ...new Set(logs.map(log => log.message.match(/^Cannot find ".*?"/)?.[0])));`,
+        "build.js": `const { success, logs } = await Bun.build({ entrypoints: ["./index.ts"], tsconfig: "./own.json" }); console.log(success, logs.length);`,
         "index.ts": files["index.ts"],
         "own.json": config(undefined, "missing"),
       },
       "build.js",
     );
-    expect({ stdout, stderr, exitCode }).toEqual({ stdout: 'true Cannot find "missing"', stderr: "", exitCode: 0 });
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true 0", stderr: "", exitCode: 0 });
   });
 
   test("files that extend the same ones again and again, where one of them doesn't exist", async () => {
@@ -291,9 +291,7 @@ describe.concurrent("extends", () => {
         configs[`${side}${i}.json`] = config(undefined, [`./a${i + 1}.json`, `./b${i + 1}.json`]);
     configs[`a${levels}.json`] = config(undefined, "./missing.json");
     configs[`b${levels}.json`] = config(legacy);
-    const { stdout, stderr, exitCode } = await run({ ...files, ...configs }, "index.ts");
-    expect({ stdout, exitCode }).toEqual({ stdout: "3 string", exitCode: 0 });
-    expect(stderr.split("\n").filter(line => line.startsWith("warn: "))).toHaveLength(1);
+    await expectLegacy(configs);
   });
 
   // Past 64 files, the first one is ignored.
@@ -340,8 +338,6 @@ describe.concurrent("extends", () => {
       },
       "index.ts",
     );
-    expect({ stdout, exitCode }).toEqual({ stdout: "3 string", exitCode: 0 });
-    const warnings = stderr.split("\n").filter(line => line.startsWith("warn: "));
-    expect(warnings.map(line => line.match(/"(.*?)"/)![1])).toEqual(["./missing.json", "missing", ""]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "3 string", stderr: "", exitCode: 0 });
   });
 });

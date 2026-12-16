@@ -1932,7 +1932,10 @@ pub mod bv2_impl {
                                     [import_record_list_id.get() as usize]
                                     .as_mut_slice()[ir_idx];
                                 import_record.source_index = other_src_idx;
-                                import_record.path = other_path;
+                                // `require.resolve()` gives the path of the file that redirects.
+                                if import_record.kind != ImportKind::RequireResolve {
+                                    import_record.path = other_path;
+                                }
                                 other_source = other_src_idx;
                                 if redirect_count == Self::MAX_REDIRECTS {
                                     import_record.path.is_disabled = true;
@@ -2021,53 +2024,78 @@ pub mod bv2_impl {
     }
 
     impl<'a> BundleV2<'a> {
-        /// Chooses what each `require.resolve()` of a bundled file prints. While files are parsed, only
-        /// the first import of a file gets its path, and which import is first depends on timing.
+        /// Chooses what each `require.resolve()` of a bundled file prints: the path that it resolved
+        /// to, or its specifier.
         ///
         /// An entry point keeps its specifier, which finds its output. So does a package that the
-        /// bundle also imports: its path is only good on this machine. Anything else gets its path.
-        fn choose_require_resolve_paths(&mut self) -> Result<(), Error> {
-            let len = self.graph.input_files.len();
-            let mut imported = DynamicBitSet::init_empty(len)?;
+        /// bundle also imports: its path is only good on this machine.
+        ///
+        /// This must not depend on which file was parsed first. Once a file that only redirects
+        /// (`module.exports = require("./lib")`) is parsed, imports of it get the index of its target.
+        fn choose_require_resolve_specifiers(&mut self) -> Result<(), Error> {
+            let sources = self.graph.input_files.items_source();
+            let redirects = self.graph.ast.items_redirect_import_record_index();
+            let import_records = self.graph.ast.items_import_records();
+            let redirect_of = |index: usize| {
+                let record = get_redirect_id(redirects[index])?;
+                import_records[index].as_slice().get(record as usize)
+            };
+            let target_of = |record: &ImportRecord| {
+                let mut index = record.source_index.get() as usize;
+                if index >= sources.len() {
+                    return None;
+                }
+                for _ in 0..ReachableFileVisitor::MAX_REDIRECTS {
+                    match redirect_of(index) {
+                        Some(next) if (next.source_index.get() as usize) < sources.len() => {
+                            index = next.source_index.get() as usize;
+                        }
+                        _ => break,
+                    }
+                }
+                Some(index)
+            };
+
+            let mut imported = DynamicBitSet::init_empty(sources.len())?;
             let mut has_require_resolve = false;
-            for record in
-                (self.graph.ast.items_import_records().iter()).flat_map(|it| it.as_slice())
-            {
-                if record.kind == ImportKind::RequireResolve {
-                    has_require_resolve = true;
-                } else if (record.source_index.get() as usize) < len {
-                    imported.set(record.source_index.get() as usize);
+            for (index, records) in import_records.iter().enumerate() {
+                for (i, record) in records.as_slice().iter().enumerate() {
+                    if record.kind == ImportKind::RequireResolve {
+                        has_require_resolve = true;
+                    } else if get_redirect_id(redirects[index]) != Some(i as u32)
+                        && let Some(target) = target_of(record)
+                    {
+                        imported.set(target);
+                    }
                 }
             }
             if !has_require_resolve {
                 return Ok(());
             }
 
-            let mut entry_points = DynamicBitSet::init_empty(len)?;
-            for entry_point in self.graph.entry_points.iter() {
-                entry_points.set(entry_point.get() as usize);
-            }
-
-            let sources = self.graph.input_files.items_source();
-            let records = self.graph.ast.items_import_records_mut().iter_mut();
-            for record in records.flat_map(|it| it.as_mut_slice()) {
-                let index = record.source_index.get() as usize;
-                if record.kind != ImportKind::RequireResolve
-                    || index >= len
-                    || record.original_path.is_empty()
-                {
-                    continue;
+            let entry_points: std::collections::BTreeSet<&[u8]> = (self.graph.entry_points.iter())
+                .filter_map(|it| sources.get(it.get() as usize))
+                .map(|source| source.path.text)
+                .collect();
+            let mut keep_specifier: Vec<(usize, usize)> = Vec::new();
+            for (index, records) in import_records.iter().enumerate() {
+                for (i, record) in records.as_slice().iter().enumerate() {
+                    if record.kind == ImportKind::RequireResolve
+                        && !record.original_path.is_empty()
+                        && let Some(target) = target_of(record)
+                        && (entry_points.contains(record.path.text)
+                            || (imported.is_set(target)
+                                && record.path.is_node_module()
+                                && is_package_path(record.original_path)))
+                    {
+                        keep_specifier.push((index, i));
+                    }
                 }
-                let path = &sources[index].path;
-                let keeps_specifier = entry_points.is_set(index)
-                    || (imported.is_set(index)
-                        && path.is_node_module()
-                        && is_package_path(record.original_path));
-                record.path.text = if keeps_specifier {
-                    record.original_path
-                } else {
-                    path.text
-                };
+            }
+            let import_records = self.graph.ast.items_import_records_mut();
+            for (index, i) in keep_specifier {
+                let record = &mut import_records[index].as_mut_slice()[i];
+                record.path.text = record.original_path;
             }
             Ok(())
         }
@@ -2076,7 +2104,7 @@ pub mod bv2_impl {
             // RAII guard — `Ctx` ends the span on Drop.
             let _trace = crate::perf::trace("Bundler.findReachableFiles");
 
-            self.choose_require_resolve_paths()?;
+            self.choose_require_resolve_specifiers()?;
 
             // Create a quick index for server-component boundaries.
             // We need to mark the generated files as reachable, or else many files will appear missing.
@@ -5941,6 +5969,9 @@ pub mod bv2_impl {
                             .get_keyed(&path_primary, key_loader)
                         {
                             import_record.source_index = Index::init(id);
+                            if import_record.kind == ImportKind::RequireResolve {
+                                import_record.path = path_primary;
+                            }
                             continue;
                         }
 
@@ -6369,6 +6400,11 @@ pub mod bv2_impl {
                             self.graph.input_files.items_source()[id as usize].path;
                     } else {
                         import_record.source_index = Index::init(id);
+                        if import_record.kind == ImportKind::RequireResolve {
+                            import_record.path = self
+                                .path_with_pretty_initialized(path, target)
+                                .expect("oom");
+                        }
                     }
                     continue;
                 }

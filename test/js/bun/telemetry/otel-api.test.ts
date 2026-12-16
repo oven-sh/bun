@@ -971,7 +971,7 @@ describe("Bun.otel", () => {
 
   test("non-Latin-1 attribute keys and long non-Latin-1 values are exported as UTF-8", async () => {
     const span = tracer.startSpan("unicode");
-    const long = "值".repeat(4000);
+    const long = Buffer.alloc(12000, "值").toString();
     span.setAttribute("ключ🎉0", 1);
     span.setAttribute("big", long);
     span.setAttributes({ "キー": "値", ascii: "плохо" });

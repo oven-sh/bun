@@ -2053,21 +2053,20 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 bun_resolver::package_json::MacroMap::default()
             } else {
                 // Note: `MacroMap`'s value type
-                // (`StringArrayHashMap<Box<[u8]>>`) has only the fallible
-                // `clone() -> Result<_, AllocError>` (no trait `Clone`), so
+                // (`StringArrayHashMap<Box<[u8]>>`) has only an inherent
+                // `clone()` (no trait `Clone`), so
                 // the outer map can't be `clone()`d generically. Re-key
-                // shallowly here matching `bun_bundler::transpiler` and treat
-                // the inner OOM as a process-fatal alloc failure.
+                // shallowly here matching `bun_bundler::transpiler`.
                 let src = &jsc_vm.transpiler.get().options.macro_remap;
                 if src.is_empty() {
                     // Hot path: a module with no `--define`/`with { type: "macro" }`
-                    // remappings skips the per-entry re-key + per-value fallible
+                    // remappings skips the per-entry re-key + per-value
                     // `clone()` entirely.
                     bun_resolver::package_json::MacroMap::default()
                 } else {
                     let mut m = bun_resolver::package_json::MacroMap::default();
                     for (k, v) in src.iter() {
-                        m.insert(k, bun_core::handle_oom(v.clone()));
+                        m.insert(k, v.clone());
                     }
                     m
                 }

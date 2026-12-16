@@ -3128,11 +3128,7 @@ pub mod formatter {
                 self.map = core::mem::take(&mut node.data);
                 self.map_node = ManuallyDrop::new(Some(node));
             }
-            !self
-                .map
-                .get_or_put(value)
-                .expect("unreachable")
-                .found_existing
+            !self.map.get_or_put(value).found_existing
         }
 
         #[inline]
@@ -5530,7 +5526,7 @@ pub(crate) extern "C" fn Bun__ConsoleObject__count(
     // we don't want to store these strings, it will take too much memory
     let current = {
         let mut counts = ConsoleState::get().counts.lock();
-        let counter = counts.get_or_put(hash).expect("unreachable");
+        let counter = counts.get_or_put(hash);
         let current: u32 = if counter.found_existing {
             *counter.value_ptr
         } else {
@@ -5588,7 +5584,7 @@ pub(crate) extern "C" fn Bun__ConsoleObject__countReset(_: &JSGlobalObject, labe
 pub(crate) extern "C" fn Bun__ConsoleObject__time(label: &BunString) {
     let id = bun_wyhash::hash(&label.to_utf8());
     let mut timers = ConsoleState::get().timers.lock();
-    let result = timers.get_or_put(id).expect("unreachable");
+    let result = timers.get_or_put(id);
     if !result.found_existing || result.value_ptr.is_none() {
         *result.value_ptr = Some(bun_core::time::Timer::start());
     }

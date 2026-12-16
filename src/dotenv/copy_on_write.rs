@@ -2,8 +2,6 @@ use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
-use bun_alloc::AllocError;
-
 use crate::HashTable;
 
 /// A [`HashTable`] whose clones, once it is shared, are only copied when they are changed.
@@ -35,11 +33,13 @@ impl CopyOnWrite {
             *self = Self::alias_of(Arc::new(core::mem::take(&mut *self.table)));
         }
     }
+}
 
-    pub(crate) fn try_clone(&self) -> Result<Self, AllocError> {
+impl Clone for CopyOnWrite {
+    fn clone(&self) -> Self {
         match &self.shared {
-            Some(shared) if self.is_alias => Ok(Self::alias_of(Arc::clone(shared))),
-            _ => HashTable::clone(&self.table).map(Self::from),
+            Some(shared) if self.is_alias => Self::alias_of(Arc::clone(shared)),
+            _ => Self::from(HashTable::clone(&self.table)),
         }
     }
 }
@@ -68,7 +68,7 @@ impl DerefMut for CopyOnWrite {
     fn deref_mut(&mut self) -> &mut HashTable {
         #[cold]
         fn copy(this: &mut CopyOnWrite) {
-            this.table = ManuallyDrop::new(bun_core::handle_oom(HashTable::clone(&this.table)));
+            this.table = ManuallyDrop::new(HashTable::clone(&this.table));
             this.is_alias = false;
         }
         if self.is_alias {

@@ -780,6 +780,22 @@ fn unrelated_items_do_not_change_which_bodies_are_grouped() {
 }
 
 #[test]
+fn a_copy_that_other_crates_can_call_is_not_the_one_to_delete() {
+    let rest = "(x: u32) -> u32 {\n    let a = x.wrapping_mul(3) ^ 1;\n    \
+                let b = a.rotate_left(5) + 1;\n    b / 7 + (a & 3)\n}\n";
+    let lib = format!("fn own{rest}pub fn one{rest}pub fn two{rest}");
+    let root = workspace("exported_copy", &[("src/lib.rs", &lib)]);
+    let stderr = stderr(&cargo_mordant(&root));
+    for (text, count) in [
+        ("as `demo::one`", 2),
+        ("delete this function", 1),
+        ("call the other function from this one", 1),
+    ] {
+        assert_eq!(stderr.matches(text).count(), count, "{stderr}");
+    }
+}
+
+#[test]
 fn list_workspace_lints_prints_one_name_on_each_line() {
     let out = Command::new(CARGO_MORDANT)
         .arg("--list-workspace-lints")
@@ -788,10 +804,13 @@ fn list_workspace_lints_prints_one_name_on_each_line() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "bare_bool_args\nbool_beside_option\nbool_cluster\nbool_named_like_variant\n\
-         bool_picks_one_of_two\nbool_tags_result\nconst_param_copies_code\nderived_field\n\
-         duplicate_body\nenum_collapsed_to_bool\nfield_valid_only_when\n\
-         generic_body_not_generic\noption_bool_as_enum\noptions_as_enum\n\
-         reimplemented_helper\nunused_pub\n"
+         bool_picks_one_of_two\nbool_tags_result\nconst_param_copies_code\n\
+         derived_field\nduplicate_body\n\
+         enum_collapsed_to_bool\nerror_never_returned\n\
+         field_valid_only_when\ngeneric_body_not_generic\n\
+         number_as_enum\noption_bool_as_enum\noptions_as_enum\n\
+         reimplemented_helper\n\
+         stringly_state\ntested_then_unwrapped\nunused_pub\n"
     );
     assert!(out.status.success());
 }
@@ -1925,6 +1944,27 @@ fn facts_leave_constants_that_are_costly_or_never_evaluated() {
 }
 
 #[test]
+fn error_never_returned_leaves_a_module_that_a_feature_replaces() {
+    let lax = "pub fn check(n: u8) -> Result<u8, u8> { Ok(n) }\n";
+    let main = "#[cfg(not(feature = \"strict\"))]\nmod lax;\n#[cfg(feature = \"strict\")]\nmod strict;\n\
+        mod always;\n#[cfg(not(feature = \"strict\"))]\nuse lax::*;\n#[cfg(feature = \"strict\")]\nuse strict::*;\n\
+        fn main() { let _ = (check(1), inner::check(2), always::check(3)); }\n";
+    let files = [
+        (
+            "Cargo.toml",
+            &*(manifest("twins") + "[features]\nstrict = []\n"),
+        ),
+        ("src/main.rs", main),
+        ("src/lax.rs", &*format!("pub mod inner;\n{lax}")),
+        ("src/lax/inner.rs", lax),
+        ("src/always.rs", lax),
+    ];
+    let stderr = stderr(&cargo_mordant(&layout("module_twins", &files)));
+    let found = stderr.matches("`check` never returns `Err`").count();
+    assert!(found == 1 && stderr.contains("src/always.rs:1"), "{stderr}");
+}
+
+#[test]
 fn workspace_lints_take_the_level_from_the_target_that_has_the_item() {
     let main = format!(
         "{DENY}#[cfg(unix)]\n#[allow(options_as_enum)]\nmod m {{\n{EITHER}}}\n\
@@ -2171,6 +2211,62 @@ fn a_stale_baseline_fails_when_asked_and_can_be_lowered() {
     assert!(out.contains("took 6 finding(s) out"), "{out}");
     let lowered = fs::read_to_string(root.join("mordant-baseline.toml")).expect("the baseline");
     assert_eq!(lowered, exact);
+    stderr(&cargo_mordant_with(&root, &[DENY_STALE], &[]));
+}
+
+#[test]
+fn a_baseline_can_be_a_directory_with_a_file_for_each_entry() {
+    let discards = |n| "    \"1\".parse::<u8>().ok();\n".repeat(n);
+    let main = |n| format!("{EITHER}fn main() {{\n    each();\n{}}}\n", discards(n));
+    let files = [
+        ("src/main.rs", &*main(2)),
+        ("mordant.toml", "[mordant]\nbaseline = \"known\"\n"),
+    ];
+    let root = workspace("baseline_directory", &files);
+    fs::create_dir(root.join("known")).expect("make the directory");
+    let write = [("MORDANT_BASELINE_WRITE", "1"), ("TMPDIR", "missing")];
+    stderr(&cargo_mordant_with(&root, &[], &write));
+    let discarded = root.join("known/discarded_error/src.main.rs.toml");
+    let options = root.join("known/options_as_enum/src.main.rs.toml");
+    let text = |n| format!("[\"demo (bin demo)\"]\n\"discarded_error:src/main.rs\" = {n}\n");
+    assert_eq!(fs::read_to_string(&discarded).ok(), Some(text(2)));
+    assert!(options.exists() && root.join("known/.keep").exists());
+    fs::write(root.join("known/README.md"), "kept").expect("write a note");
+    stderr(&cargo_mordant_with(&root, &[DENY_STALE], &[]));
+
+    // An edit of one file is seen without a change to the code.
+    fs::write(&discarded, text(1)).expect("lower the count");
+    let out = stderr_over(&cargo_mordant(&root));
+    assert!(out.contains("and the baseline allows 1"), "{out}");
+    fs::write(&discarded, text(3)).expect("raise the count");
+    let out = stderr_failed(&cargo_mordant_with(&root, &[DENY_STALE], &[]), 101);
+    assert!(
+        out.contains("--> known/discarded_error/src.main.rs.toml:2:1"),
+        "{out}"
+    );
+    stderr(&cargo_mordant_with(&root, &["--lower-baseline"], &[]));
+    assert_eq!(fs::read_to_string(&discarded).ok(), Some(text(2)));
+
+    fs::write(root.join("src/main.rs"), main(0)).expect("fix the findings");
+    let out = stderr_failed(&cargo_mordant_with(&root, &[DENY_STALE], &[]), 101);
+    assert!(out.contains("help: remove this file"), "{out}");
+    stderr(&cargo_mordant_with(&root, &["--lower-baseline"], &[]));
+    assert!(!root.join("known/discarded_error").exists());
+    assert!(options.exists() && root.join("known/README.md").exists());
+    fs::remove_file(&options).expect("remove an entry");
+    stderr_over(&cargo_mordant(&root));
+}
+
+#[test]
+fn a_baseline_file_needs_no_extension() {
+    let files = [
+        ("src/main.rs", MAIN),
+        ("mordant.toml", "[mordant]\nbaseline = \"known\"\n"),
+    ];
+    let root = workspace("baseline_without_extension", &files);
+    let write = [("MORDANT_BASELINE_WRITE", "1")];
+    stderr(&cargo_mordant_with(&root, &[], &write));
+    assert!(root.join("known").is_file());
     stderr(&cargo_mordant_with(&root, &[DENY_STALE], &[]));
 }
 

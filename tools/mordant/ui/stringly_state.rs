@@ -1,4 +1,5 @@
-// A string field or local only ever holding one of a closed set of literals, then compared against them.
+#![allow(number_as_enum)]
+// A string only ever holding one of a closed set of literals, then compared against them.
 
 // Flagged: every store of `kind` is one of two literals and readers compare it.
 struct Task {
@@ -64,7 +65,7 @@ fn is_fast(m: &Mode) -> bool {
     m.label.eq_ignore_ascii_case("FAST")
 }
 
-// Flagged: the struct is public but the field is not, so every store is still in this crate.
+// Flagged: bytes that a pattern takes apart.
 pub struct Conn {
     scheme: &'static [u8],
     pub port: u16,
@@ -162,7 +163,7 @@ fn grown() -> bool {
     s == "ab"
 }
 
-// Fine: one store is not a literal, so the set is open.
+// Flagged: the one caller passes a literal too.
 struct Named {
     name: &'static str,
 }
@@ -292,7 +293,7 @@ fn is_download(s: &Step) -> bool {
     s.kind == "download"
 }
 
-// Fine: `..base` fills the field from somewhere this site does not spell.
+// Flagged: `..base` copies the field, which adds no new value.
 struct Opts {
     level: &'static str,
     n: u32,
@@ -310,7 +311,7 @@ fn is_hi(o: &Opts) -> bool {
     o.level == "hi" && o.n < 5
 }
 
-// Fine: exported, so other crates may store anything.
+// Flagged: nothing outside a binary can store to it.
 pub struct Public {
     pub state: &'static str,
 }
@@ -337,7 +338,52 @@ fn is_get(w: &Wire) -> bool {
     w.op == "get"
 }
 
+// Flagged: where the literals come in, not at each copy.
+fn phase(n: u8) -> Option<&'static str> {
+    match n {
+        0 => None,
+        1 => Some("defer"),
+        _ => Some("source"),
+    }
+}
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|it| it.0 == it.1)
+}
+fn is_deferred(name: Option<&str>) -> bool {
+    name == Some("defer")
+}
+fn command(name: &[u8]) -> bool {
+    same(name, b"check")
+}
+
+// Fine: the default and the literal are one value.
+#[derive(Default)]
+struct Blank {
+    text: &'static str,
+}
+fn blank() -> bool {
+    [Blank::default(), Blank { text: "" }].iter().any(|it| it.text == "x")
+}
+
+// Fine: one arm owns what it was given.
+fn owned(given: Option<String>, is_test: bool) -> bool {
+    let mode: std::borrow::Cow<'_, str> = match given {
+        Some(it) => std::borrow::Cow::Owned(it),
+        None if is_test => std::borrow::Cow::Borrowed("test"),
+        None => std::borrow::Cow::Borrowed("development"),
+    };
+    &*mode == "test"
+}
+
+// Fine: one caller passes what is not a literal.
+fn parse(name: &str) -> bool {
+    name == "a"
+}
+
 fn main() {
+    let arg = std::env::args().next().unwrap_or_default();
+    let _ = is_deferred(phase(arg.len() as u8)) || command(b"check") || command(b"lint");
+    let _ = blank() || owned(std::env::args().next(), true) || parse("a") || parse("b") || parse(&arg) || same(arg.as_bytes(), arg.as_bytes());
     let _ = run(&download(1)) + run(&extract(2));
     let _ = phases().iter().any(is_link);
     let _ = is_fast(&modes(true));

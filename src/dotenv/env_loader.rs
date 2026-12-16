@@ -2,7 +2,6 @@ use core::cell::{Cell, OnceCell};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-use bun_alloc::AllocError;
 use bun_collections::{ArrayHashMapExt, GetOrPutResult, StringSet};
 use bun_core::{self, Output};
 use bun_core::{CStringList, ZStr, strings, zstr};
@@ -536,32 +535,32 @@ impl Loader {
     }
 
     /// A `Worker`'s loader: the map, with the explicit entries marked loaded so a pipe is not read twice.
-    pub fn clone_for_worker(&self) -> Result<Loader, AllocError> {
-        Ok(Loader {
-            map: self.map.clone_with_allocator()?,
+    pub fn clone_for_worker(&self) -> Loader {
+        Loader {
+            map: self.map.clone_with_allocator(),
             default_files_loaded: EnumSet::empty(),
-            custom_files_loaded: self.custom_files_loaded.clone()?,
+            custom_files_loaded: self.custom_files_loaded.clone(),
             quiet: false,
             quiet_loaded_files: false,
             did_load_process: false,
             reject_unauthorized: Cell::new(None),
             aws_credentials: OnceCell::new(),
-        })
+        }
     }
 
     /// Clones the loader for the VM of a macro or of a `Thread`. The clone remembers which files
     /// `self` loaded, so it only reads the ones `self` skipped.
-    pub fn clone_loaded(&self) -> Result<Loader, AllocError> {
-        Ok(Loader {
-            map: self.map.clone_with_allocator()?,
+    pub fn clone_loaded(&self) -> Loader {
+        Loader {
+            map: self.map.clone_with_allocator(),
             default_files_loaded: self.default_files_loaded,
-            custom_files_loaded: self.custom_files_loaded.clone()?,
+            custom_files_loaded: self.custom_files_loaded.clone(),
             quiet: self.quiet,
             quiet_loaded_files: self.quiet_loaded_files,
             did_load_process: self.did_load_process,
             reject_unauthorized: Cell::new(None),
             aws_credentials: OnceCell::new(),
-        })
+        }
     }
 
     pub fn load_process(&mut self) {
@@ -1468,11 +1467,11 @@ impl Map {
         let _ = self.map.swap_remove(key);
     }
 
-    pub fn clone_with_allocator(&self) -> Result<Map, AllocError> {
+    pub fn clone_with_allocator(&self) -> Map {
         // allocator param dropped — global mimalloc
-        Ok(Map {
-            map: self.map.try_clone()?,
-        })
+        Map {
+            map: self.map.clone(),
+        }
     }
 
     /// The process's own (no `.env`), minus `git rev-parse --local-env-vars` except `GIT_CONFIG*`.

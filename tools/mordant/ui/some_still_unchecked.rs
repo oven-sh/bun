@@ -4,6 +4,7 @@
 // that fails it dropped into the same handling as `None`: the condition
 // belongs where the value is produced, not at this consumer.
 #![allow(reimplemented_helper)]
+#![allow(error_never_returned)]
 struct Job {
     ready: bool,
     id: u32,

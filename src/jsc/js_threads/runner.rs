@@ -122,7 +122,7 @@ struct Seed {
 
 impl Group {
     fn new(root: &VirtualMachine) -> Self {
-        let mut env_loader = bun_core::handle_oom(root.env_loader().clone_loaded());
+        let mut env_loader = root.env_loader().clone_loaded();
         env_loader.map.map.share();
         Self {
             root: Root(NonNull::from(root)),
@@ -561,7 +561,7 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
     }
 
     let seed = group.seed.lock();
-    let mut env_loader = bun_core::handle_oom(seed.env_loader.clone_loaded());
+    let mut env_loader = seed.env_loader.clone_loaded();
     let options = InitOptions {
         transform_options: seed.transform_options.clone(),
         cli_args: Some(Arc::clone(&seed.cli_args)),

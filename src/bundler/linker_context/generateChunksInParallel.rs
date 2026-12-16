@@ -1442,7 +1442,8 @@ fn check_paths_of_copies(
 ) -> crate::Result<()> {
     let assets = &c.graph.additional_output_files;
     let is_copy = |file: &options::OutputFile| file.loader == Loader::Copy;
-    if !assets.iter().any(is_copy) {
+    let is_inlined = c.options.compile_mode.is_standalone_html();
+    if is_inlined || !assets.iter().any(is_copy) {
         return Ok(());
     }
     let canonical = |path: &[u8]| bun_paths::Path::join(&[path]).into_portable();

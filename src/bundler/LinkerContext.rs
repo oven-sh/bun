@@ -115,6 +115,8 @@ pub(crate) struct LinkerContext<'l, 'a> {
     pub(crate) inits_already_done: Option<AutoBitSet>,
     /// The part `scan_imports_and_exports` adds to each entry point file (`u32::MAX` elsewhere).
     pub(crate) entry_point_part_indices: Vec<u32>,
+    /// The live `export *` statements that `mark_barrels_live` has yet to look at.
+    pub(crate) stars_of_dead_files: Vec<Dependency>,
 }
 
 // SAFETY: workers share `&LinkerContext`. Of `bundle` they read the graph, the transpilers and the
@@ -394,6 +396,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             preload_entries: AutoBitSet::init_empty(0).expect("static AutoBitSet"),
             inits_already_done: None,
             entry_point_part_indices: Vec::new(),
+            stars_of_dead_files: Vec::new(),
         };
 
         if this.options.output_format == Format::Cjs {
@@ -2415,7 +2418,7 @@ impl LinkerContext<'_, '_> {
         self.drain_tree_shake_worklist(worklist);
     }
 
-    fn drain_tree_shake_worklist(&mut self, worklist: &mut Vec<TreeShakeWork>) {
+    pub(crate) fn drain_tree_shake_worklist(&mut self, worklist: &mut Vec<TreeShakeWork>) {
         while let Some(work) = worklist.pop() {
             match work {
                 TreeShakeWork::File(src) => self.mark_file_live_step(worklist, src),
@@ -2650,9 +2653,15 @@ impl LinkerContext<'_, '_> {
         let part =
             &self.graph.ast.items_parts()[source_index as usize].as_slice()[part_index as usize];
 
-        // Include the file containing this part (`mark_barrels_live` does that for an `export *`)
-        if !self.graph.files_live.is_set(source_index as usize) && export_star_of(part).is_none() {
-            worklist.push(TreeShakeWork::File(source_index));
+        // Include the file containing this part
+        if !self.graph.files_live.is_set(source_index as usize) {
+            match export_star_of(part) {
+                None => worklist.push(TreeShakeWork::File(source_index)),
+                Some(_) => self.stars_of_dead_files.push(Dependency {
+                    source_index: Index::init(source_index),
+                    part_index,
+                }),
+            }
         }
 
         for dependency in part.dependencies.iter() {

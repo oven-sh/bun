@@ -666,6 +666,44 @@ describe("bundler", () => {
     },
     run: { stdout: "1" },
   });
+  for (const [name, setup] of Object.entries({
+    Import: `import './setup'`,
+    ExportStar: `export * from './setup'`,
+    ExportFrom: `export { ready } from './setup'`,
+  })) {
+    itBundled(`extra/ExportStarOfWrappedFileKeepsOnlyEarlierSideEffects${name}`, {
+      files: {
+        "in.js": `import { a } from 'pkg'; console.log(a); let unused = () => [import('pkg/a'), import('pkg/sibling')]`,
+        "node_modules/pkg/package.json": `{ "sideEffects": ["./setup.js", "./later.js"] }`,
+        "node_modules/pkg/index.js": `${setup}; export * from './sibling'; export * from './a'; import './later'`,
+        "node_modules/pkg/setup.js": `globalThis.config = { a: 1 }; export let ready`,
+        "node_modules/pkg/sibling.js": `export let b = console.log('REMOVE')`,
+        "node_modules/pkg/a.js": `export let a = config.a`,
+        "node_modules/pkg/later.js": `console.log('REMOVE')`,
+      },
+      dce: true,
+      run: { stdout: "1" },
+    });
+  }
+  for (const [name, [from, lazy]] of Object.entries({
+    UnwrappedSibling: ["./base", "pkg/internal"],
+    Require: ["./legacy.cjs", "pkg/is-node"],
+  })) {
+    itBundled(`extra/ExportStarOfWrappedFileEntersCycleBefore${name}`, {
+      files: {
+        "in.js": `import { a, isNode } from 'pkg'; console.log(isNode(a)); globalThis.load = () => [import('pkg/a'), import('${lazy}')]`,
+        "node_modules/pkg/package.json": `{ "sideEffects": false }`,
+        "node_modules/pkg/index.js": `export * from './a'; export * from './internal'; export * from './is-node'`,
+        "node_modules/pkg/a.js": `export let a = Math.min(1)`,
+        "node_modules/pkg/is-node.js": `import { Base } from '${from}'; export let isNode = it => it instanceof Base`,
+        "node_modules/pkg/legacy.cjs": `module.exports = { Base: require('./base').Base }`,
+        "node_modules/pkg/internal.js": `export * from './base'; export * from './derived'`,
+        "node_modules/pkg/base.js": `import { Derived } from './internal'; export class Base extends Map { create = () => new Derived() }`,
+        "node_modules/pkg/derived.js": `import { Base } from './internal'; export class Derived extends Base {}`,
+      },
+      run: { stdout: "false" },
+    });
+  }
   itBundled("extra/ESBuildIssue1894", {
     files: {
       "in.ts": `

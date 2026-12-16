@@ -4,21 +4,17 @@
 //! `bun_runtime` crate re-exports these for its own callers.
 
 use bstr::BStr;
+use bun_bundler::options;
 use bun_core::ZStr;
 use bun_core::scoped::ScopedCell as _;
 use bun_core::{self, Global, Output, env_var};
 use bun_options_types::command_tag::{ALWAYS_LOADS_CONFIG, Tag as CommandTag};
 use bun_options_types::context::Context;
-use bun_options_types::default_loaders::DEFAULT_LOADERS;
 use bun_options_types::schema::api;
 use bun_paths::{ParentEqual, Path, is_parent_or_equal};
+use bun_standalone_graph::StandaloneModuleGraph::StandaloneModuleGraph;
 
 use crate::bunfig::{Bunfig, Counts};
-
-bun_core::declare_linked! {
-    /// Whether this is a standalone executable that was built not to load a bunfig by itself.
-    fn __bun_executable_disables_bunfig() -> bool;
-}
 
 /// Reads what a bunfig has for `bun lint` or `bun fmt`, which know their flags. It is called with the whole file.
 /// `Err`: what is wrong, and where.
@@ -235,8 +231,14 @@ pub fn load_config_for_tool(
 ) {
     // If running as a standalone executable with autoloadBunfig disabled, skip config loading
     // unless an explicit config path was provided via --config
-    if user_config_path_.is_none() && __bun_executable_disables_bunfig() {
-        return;
+    if user_config_path_.is_none() {
+        if let Some(graph) = StandaloneModuleGraph::get_ref() {
+            if graph.flags.contains(
+                bun_standalone_graph::StandaloneModuleGraph::Flags::DISABLE_AUTOLOAD_BUNFIG,
+            ) {
+                return;
+            }
+        }
     }
 
     load_global_bunfig(cmd, ctx);
@@ -253,7 +255,7 @@ pub fn load_config_for_tool(
                     ctx.positionals.is_empty()
                         // "bun file.js"
                         || (!ctx.positionals.is_empty()
-                            && DEFAULT_LOADERS
+                            && options::DEFAULT_LOADERS
                                 .contains_key(bun_paths::extension(&ctx.positionals[0])))
                 ))
             // "bun [run] --filter/--workspaces/--parallel/--sequential": these

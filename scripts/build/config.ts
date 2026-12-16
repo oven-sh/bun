@@ -352,7 +352,7 @@ export interface Config {
   strip: string;
   /** llvm-nm, for `DirectBuild.forbidUndefined`; undefined skips those checks. */
   nm: string | undefined;
-  /** llvm-readobj / llvm-objdump, for verify-binary.ts; either one missing skips those checks. */
+  /** llvm-readobj / llvm-objdump / llvm-cxxfilt, for verify-binary.ts; any one missing skips those checks. */
   readobj: string | undefined;
   objdump: string | undefined;
   cxxfilt: string | undefined;

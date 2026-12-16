@@ -1197,96 +1197,6 @@ const CHAINED: [ExprTag; 3] = [ExprTag::Dot, ExprTag::Index, ExprTag::Call];
 /// Calls the unordered methods, in the order [`Rule`] declares them.
 #[inline]
 fn call_unordered<'a, R: Rule>(rule: &R, file: &'a File<'a>, on: &On, cx: &mut Cx<'a, R>) {
-    // `on` is part of `R::ON`. What a `const` rules out is not compiled for `R` at all.
-    macro_rules! kinds {
-        ($field:ident, $visit:expr) => {
-            if const { R::ON.$field != 0 } {
-                each_bit(on.$field, $visit);
-            }
-        };
-    }
-    macro_rules! has {
-        ($($sort:ident)|*) => {
-            const { R::ON.has($(On::$sort)|*) } && on.has($(On::$sort)|*)
-        };
-    }
-    if const { R::ON.exprs | R::ON.call_name_groups()[3] | R::ON.member_name_groups()[3] != 0 } {
-        call_on_exprs(rule, file, on, cx);
-    }
-    if has!(OPTIONAL_CHAINS) {
-        for kind in CHAINED {
-            for &id in file.chained_exprs_of(kind) {
-                rule.optional_chain(grouped_expr(file, id), cx);
-            }
-        }
-    }
-    kinds!(binaries, |op| {
-        for &id in file.binaries_at(op) {
-            rule.binary(grouped_expr(file, id), cx);
-        }
-    });
-    kinds!(unaries, |op| {
-        for &id in file.unaries_at(op) {
-            rule.unary(grouped_expr(file, id), cx);
-        }
-    });
-    kinds!(stmts, |kind| {
-        for &id in file.stmts_of(StmtTag::ALL[kind]) {
-            rule.stmt(Stmt::from_raw(file, id), cx);
-        }
-    });
-    kinds!(types, |kind| {
-        for &id in file.types_of(TypeTag::ALL[kind]) {
-            rule.ty(TypeNode::from_raw(file, id), cx);
-        }
-    });
-    kinds!(pats, |kind| {
-        for &id in file.pats_of(PatTag::ALL[kind]) {
-            rule.pat(Pat::from_raw(file, id), cx);
-        }
-    });
-    macro_rules! sorts {
-        ($($sort:ident $every:ident $method:ident;)*) => {
-            if has!($($sort)|*) {
-                $(if has!($sort) {
-                    file.$every(|it| rule.$method(it, cx));
-                })*
-            }
-        };
-    }
-    sorts! {
-        FUNCS every_func func;
-        CLASSES every_class class;
-        MEMBERS every_member member;
-        PROPS every_prop prop;
-        PARAMS every_param param;
-        TYPE_PARAMS every_type_param type_param;
-        VAR_DECLS every_var_decl var_decl;
-        CASES every_case case;
-        ENUM_MEMBERS every_enum_member enum_member;
-        IMPORT_SPECS every_import_spec import_spec;
-        EXPORT_SPECS every_export_spec export_spec;
-    }
-    if has!(SYMBOLS) {
-        for symbol in file.symbols() {
-            rule.symbol(symbol, cx);
-        }
-    }
-    if has!(STRING_LITERALS) {
-        file.every_string_literal(|it| rule.string_literal(it, cx));
-    }
-    if has!(NUMBER_LITERALS) {
-        file.every_number_literal(|it| rule.number_literal(it, cx));
-    }
-    if const { !R::ON.nodes.is_empty() } && !on.nodes.is_empty() {
-        for node in nodes_of(file, on.nodes) {
-            rule.node(node, cx);
-        }
-    }
-}
-
-#[inline]
-fn call_on_exprs<'a, R: Rule>(rule: &R, file: &'a File<'a>, on: &On, cx: &mut Cx<'a, R>) {
     // Calls and members selected by name take the slot where the whole kind would be.
     let (calls, members) = (on.call_name_groups(), on.member_name_groups());
     let named = (calls[3] << ExprTag::Call as u32) | (members[3] << ExprTag::Dot as u32);
@@ -1306,6 +1216,76 @@ fn call_on_exprs<'a, R: Rule>(rule: &R, file: &'a File<'a>, on: &On, cx: &mut Cx
             file.by_kind().spare.set(found);
         }
     });
+    if on.has(On::OPTIONAL_CHAINS) {
+        for kind in CHAINED {
+            for &id in file.chained_exprs_of(kind) {
+                rule.optional_chain(grouped_expr(file, id), cx);
+            }
+        }
+    }
+    each_bit(on.binaries, |op| {
+        for &id in file.binaries_at(op) {
+            rule.binary(grouped_expr(file, id), cx);
+        }
+    });
+    each_bit(on.unaries, |op| {
+        for &id in file.unaries_at(op) {
+            rule.unary(grouped_expr(file, id), cx);
+        }
+    });
+    each_bit(on.stmts, |kind| {
+        for &id in file.stmts_of(StmtTag::ALL[kind]) {
+            rule.stmt(Stmt::from_raw(file, id), cx);
+        }
+    });
+    each_bit(on.types, |kind| {
+        for &id in file.types_of(TypeTag::ALL[kind]) {
+            rule.ty(TypeNode::from_raw(file, id), cx);
+        }
+    });
+    each_bit(on.pats, |kind| {
+        for &id in file.pats_of(PatTag::ALL[kind]) {
+            rule.pat(Pat::from_raw(file, id), cx);
+        }
+    });
+    macro_rules! sorts {
+        ($($sort:ident $every:ident $method:ident;)*) => {
+            if on.has($(On::$sort)|*) {
+                $(if on.has(On::$sort) {
+                    file.$every(|it| rule.$method(it, cx));
+                })*
+            }
+        };
+    }
+    sorts! {
+        FUNCS every_func func;
+        CLASSES every_class class;
+        MEMBERS every_member member;
+        PROPS every_prop prop;
+        PARAMS every_param param;
+        TYPE_PARAMS every_type_param type_param;
+        VAR_DECLS every_var_decl var_decl;
+        CASES every_case case;
+        ENUM_MEMBERS every_enum_member enum_member;
+        IMPORT_SPECS every_import_spec import_spec;
+        EXPORT_SPECS every_export_spec export_spec;
+    }
+    if on.has(On::SYMBOLS) {
+        for symbol in file.symbols() {
+            rule.symbol(symbol, cx);
+        }
+    }
+    if on.has(On::STRING_LITERALS) {
+        file.every_string_literal(|it| rule.string_literal(it, cx));
+    }
+    if on.has(On::NUMBER_LITERALS) {
+        file.every_number_literal(|it| rule.number_literal(it, cx));
+    }
+    if !on.nodes.is_empty() {
+        for node in nodes_of(file, on.nodes) {
+            rule.node(node, cx);
+        }
+    }
 }
 
 /// A rule running on a file, after `call_unordered`.

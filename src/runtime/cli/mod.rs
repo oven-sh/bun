@@ -1169,13 +1169,6 @@ pub(crate) mod command {
         })
     }
 
-    #[bun_core::define_linked(bun_bunfig)]
-    fn __bun_executable_disables_bunfig() -> bool {
-        use bun_standalone_graph::StandaloneModuleGraph::Flags;
-        bun_standalone_graph::Graph::get_ref()
-            .is_some_and(|graph| graph.flags.contains(Flags::DISABLE_AUTOLOAD_BUNFIG))
-    }
-
     /// `bun build --compile` standalone-executable boot. Never taken for a
     /// plain `bun` binary; out-lined so the ~2 KB of argv-splice / ctx-setup
     /// code is not decoded on the `bun --version` path.

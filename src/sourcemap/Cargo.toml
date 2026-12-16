@@ -21,6 +21,7 @@ bun_core.workspace = true
 bun_collections.workspace = true
 bun_highway.workspace = true
 bun_parsers.workspace = true
+bun_io.workspace = true
 # bun_js_parser not needed: parse_json uses the T2 value-subset Expr from
 # bun_ast::js_ast (what bun_parsers::json::parse returns).
 # bun_js_printer would create a dep cycle (it depends on bun_sourcemap);

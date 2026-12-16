@@ -334,9 +334,9 @@ pub mod text {
         vals: Fraction,
         failing: Fraction,
         failed: bool,
-        writer: &mut impl bun_core::write::Write,
+        writer: &mut impl bun_io::Write,
         indent_name: bool,
-    ) -> bun_core::write::Result<()> {
+    ) -> bun_io::Result<()> {
         if ENABLE_COLORS {
             if failed {
                 writer.write_all(bun_core::pretty_fmt!("<r><b><red>", true).as_bytes())?;
@@ -396,8 +396,8 @@ pub mod text {
         fraction: &Fraction,
         thresholds: &Fraction,
         base_path: &[u8],
-        writer: &mut impl bun_core::write::Write,
-    ) -> bun_core::write::Result<()> {
+        writer: &mut impl bun_io::Write,
+    ) -> bun_io::Result<()> {
         let relative;
         let mut filename: &[u8] = &report.source_url;
         if !base_path.is_empty() {
@@ -432,20 +432,18 @@ pub mod text {
         let comma = bun_core::pretty_str!(ENABLE_COLORS, "<r><d>,<r>");
 
         let mut is_first = true;
-        let mut emit = |writer: &mut dyn bun_core::write::Write,
-                        start: usize,
-                        end: usize|
-         -> bun_core::write::Result<()> {
-            if !core::mem::take(&mut is_first) {
-                writer.write_all(comma.as_bytes())?;
-            }
-            writer.write_all(red.as_bytes())?;
-            if start == end {
-                write!(writer, "{}", start + 1)
-            } else {
-                write!(writer, "{}-{}", start + 1, end + 1)
-            }
-        };
+        let mut emit =
+            |writer: &mut dyn bun_io::Write, start: usize, end: usize| -> bun_io::Result<()> {
+                if !core::mem::take(&mut is_first) {
+                    writer.write_all(comma.as_bytes())?;
+                }
+                writer.write_all(red.as_bytes())?;
+                if start == end {
+                    write!(writer, "{}", start + 1)
+                } else {
+                    write!(writer, "{}-{}", start + 1, end + 1)
+                }
+            };
         let mut range: Option<(usize, usize)> = None;
         while let Some(line) = iter.next() {
             range = match range {
@@ -470,8 +468,8 @@ pub mod lcov {
     pub fn write_format(
         report: &Report,
         base_path: &[u8],
-        writer: &mut impl bun_core::write::Write,
-    ) -> bun_core::write::Result<()> {
+        writer: &mut impl bun_io::Write,
+    ) -> bun_io::Result<()> {
         let relative;
         let mut filename: &[u8] = &report.source_url;
         if !base_path.is_empty() {

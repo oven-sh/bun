@@ -267,7 +267,8 @@ pub mod pipes;
 pub use pipe_read_scratch::{PipeReadScratch, PipeReadScratchGuard};
 #[cfg(windows)]
 pub mod source;
-pub use bun_core::write;
+#[path = "write.rs"]
+pub mod write;
 
 // ── re-exports for higher tiers ─────────────────────────────────────────────
 // Byte-level `Write` trait + helpers. Downstream

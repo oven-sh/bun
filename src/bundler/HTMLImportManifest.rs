@@ -37,7 +37,7 @@ use crate::mal_prelude::*;
 
 use bun_ast::Source;
 use bun_collections::AutoBitSet;
-use bun_core::write::Write;
+use bun_io::Write;
 use bun_js_printer::Encoding;
 use bun_paths::Path;
 use bun_resolver::fs::FileSystem;
@@ -329,7 +329,7 @@ pub mod html_import_manifest {
         linker_graph: &LinkerGraph<'_>,
         chunks: &[Chunk],
     ) -> usize {
-        let mut counter = bun_core::write::DiscardingWriter::new();
+        let mut counter = bun_io::DiscardingWriter::new();
         let _ = super::write_escaped_json(index, bundle, linker_graph, chunks, &mut counter);
         counter.count
     }

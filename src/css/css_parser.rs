@@ -5138,7 +5138,7 @@ impl Token<'_> {
     pub(crate) fn to_css_generic<W: WriteAll + ?Sized>(
         &self,
         writer: &mut W,
-    ) -> bun_core::write::Result<()> {
+    ) -> bun_io::Result<()> {
         match self {
             Token::Ident(v) => serializer::serialize_identifier(v, writer),
             Token::AtKeyword(v) => {
@@ -5255,11 +5255,11 @@ impl Token<'_> {
 }
 
 /// Byte-writer trait for `serializer` and `to_css_generic`.
-/// Aliased to the canonical `bun_core::write::Write`; the associated
+/// Aliased to the canonical `bun_io::Write`; the associated
 /// `type Error` is dropped — every `Result<(), W::Error>` becomes
-/// `bun_core::write::Result<()>`. `Vec<u8>` / `ArenaVec<'_, u8>` / `Printer` all
+/// `bun_io::Result<()>`. `Vec<u8>` / `ArenaVec<'_, u8>` / `Printer` all
 /// implement it upstream.
-pub use bun_core::write::Write as WriteAll;
+pub use bun_io::Write as WriteAll;
 
 // Num/Dimension data layouts hoisted at crate root (lib.rs).
 pub use crate::{Dimension, Num};
@@ -5588,7 +5588,7 @@ pub mod serializer {
     pub(crate) fn serialize_name<W: WriteAll + ?Sized>(
         value: &[u8],
         writer: &mut W,
-    ) -> bun_core::write::Result<()> {
+    ) -> bun_io::Result<()> {
         let mut chunk_start: usize = 0;
         for (i, &b) in value.iter().enumerate() {
             let escaped: Option<&[u8]> = match b {
@@ -5620,7 +5620,7 @@ pub mod serializer {
     pub(crate) fn serialize_string<W: WriteAll + ?Sized>(
         value: &[u8],
         writer: &mut W,
-    ) -> bun_core::write::Result<()> {
+    ) -> bun_io::Result<()> {
         writer.write_all(b"\"")?;
         let mut sw = CssStringWriter::new(writer);
         sw.write_str(value)?;
@@ -5678,7 +5678,7 @@ pub mod serializer {
     pub(crate) fn serialize_identifier<W: WriteAll + ?Sized>(
         value: &[u8],
         writer: &mut W,
-    ) -> bun_core::write::Result<()> {
+    ) -> bun_io::Result<()> {
         if value.is_empty() {
             return Ok(());
         }
@@ -5705,7 +5705,7 @@ pub mod serializer {
     pub(crate) fn serialize_unquoted_url<W: WriteAll + ?Sized>(
         value: &[u8],
         writer: &mut W,
-    ) -> bun_core::write::Result<()> {
+    ) -> bun_io::Result<()> {
         let mut chunk_start: usize = 0;
         for (i, &b) in value.iter().enumerate() {
             let hex = match b {
@@ -5729,7 +5729,7 @@ pub mod serializer {
         int_value: Option<i32>,
         has_sign: bool,
         writer: &mut W,
-    ) -> bun_core::write::Result<()> {
+    ) -> bun_io::Result<()> {
         // `value >= 0` is true for negative 0.
         if has_sign && !value.is_sign_negative() {
             writer.write_all(b"+")?;
@@ -5764,7 +5764,7 @@ pub mod serializer {
     pub(crate) fn hex_escape<W: WriteAll + ?Sized>(
         ascii_byte: u8,
         writer: &mut W,
-    ) -> bun_core::write::Result<()> {
+    ) -> bun_io::Result<()> {
         let bytes: [u8; 4];
         let slice: &[u8] = if ascii_byte > 0x0F {
             let [hi, lo] = bun_core::fmt::hex_byte_lower(ascii_byte);
@@ -5780,7 +5780,7 @@ pub mod serializer {
     pub(crate) fn char_escape<W: WriteAll + ?Sized>(
         ascii_byte: u8,
         writer: &mut W,
-    ) -> bun_core::write::Result<()> {
+    ) -> bun_io::Result<()> {
         let bytes = [b'\\', ascii_byte];
         writer.write_all(&bytes)
     }
@@ -5795,7 +5795,7 @@ pub mod serializer {
             Self { inner }
         }
 
-        pub(crate) fn write_str(&mut self, str: &[u8]) -> bun_core::write::Result<()> {
+        pub(crate) fn write_str(&mut self, str: &[u8]) -> bun_io::Result<()> {
             let mut chunk_start: usize = 0;
             for (i, &b) in str.iter().enumerate() {
                 let escaped: Option<&[u8]> = match b {
@@ -5819,8 +5819,8 @@ pub mod serializer {
     }
 
     /// Fixed-buffer writer for `serialize_dimension` — alias for the canonical
-    /// `bun_core::write::FixedBufferStream`. Callers use `.get_written()` (was `.buffered()`).
-    pub(crate) type FixedBufWriter<'a> = bun_core::write::FixedBufferStream<&'a mut [u8]>;
+    /// `bun_io::FixedBufferStream`. Callers use `.get_written()` (was `.buffered()`).
+    pub(crate) type FixedBufWriter<'a> = bun_io::FixedBufferStream<&'a mut [u8]>;
 }
 
 // ───────────────────────────── misc utilities ─────────────────────────────

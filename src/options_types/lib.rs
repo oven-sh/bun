@@ -8,7 +8,6 @@ pub mod code_coverage_options;
 pub mod command_tag;
 pub mod compile_target;
 pub mod context;
-pub mod default_loaders;
 pub mod error;
 pub mod global_cache;
 pub mod jsx;

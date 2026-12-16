@@ -33,13 +33,12 @@ import { BuildError, assert } from "./error.ts";
 import { unquote } from "./shell.ts";
 import { readArchive } from "./trim/archive.ts";
 import { CoffObject, IMAGE_COMDAT_SELECT_NODUPLICATES, IMAGE_SYM_CLASS_EXTERNAL } from "./trim/coff-objects.ts";
-import { readGlobalDefinitions } from "./trim/elf-file.ts";
 
 export interface VerifySpec {
   /** Display name (`bun-profile`). */
   name: string;
   exe: string;
-  tools: { nm: string; readobj: string; objdump: string };
+  tools: { nm: string; readobj: string; objdump: string; cxxfilt: string };
   expect: BinaryExpectations;
 }
 
@@ -52,6 +51,15 @@ function run(tool: string, args: string[]): string {
   if (r.error) throw new BuildError(`failed to run ${tool}`, { cause: r.error });
   if (r.status !== 0) throw new BuildError(`${tool} ${args.join(" ")} exited ${r.status}:\n${r.stderr}`);
   return r.stdout;
+}
+
+/** Demangle Itanium names (index-aligned with the input; non-mangled names pass through). */
+function demangle(cxxfilt: string, names: string[]): string[] {
+  if (names.length === 0) return [];
+  const r = spawnSync(cxxfilt, [], { input: names.join("\n") + "\n", encoding: "utf8", maxBuffer: 1 << 30 });
+  if (r.error || r.status !== 0) throw new BuildError(`failed to run ${cxxfilt}`, { cause: r.error });
+  const out = r.stdout.split("\n");
+  return names.map((n, i) => out[i] ?? n);
 }
 
 /** `*`-wildcard match (whole string). */
@@ -187,13 +195,14 @@ function setDifference(
 }
 
 /** The export allowlist: the spec's literals plus whatever the referenced files in src/ list right now. */
-function expectedExports(expect: BinaryExpectations): { exact: Set<string>; pat: RegExp } {
+function expectedExports(expect: BinaryExpectations): { exact: Set<string>; pat: RegExp; dpat: RegExp } {
   const fromScript =
-    expect.exports.versionScript !== undefined ? versionScriptGlobals(expect.exports.versionScript) : [];
+    expect.exports.versionScript !== undefined ? versionScriptGlobals(expect.exports.versionScript) : undefined;
   const fromList = expect.exports.symbolList !== undefined ? symbolList(expect.exports.symbolList) : [];
   return {
     exact: new Set([...expect.exports.exact, ...fromList]),
-    pat: globToRegExp([...expect.exports.patterns, ...fromScript]),
+    pat: globToRegExp([...expect.exports.patterns, ...(fromScript?.patterns ?? [])]),
+    dpat: globToRegExp(fromScript?.demangledPatterns ?? []),
   };
 }
 
@@ -299,7 +308,8 @@ function verifyElf(spec: VerifySpec): void {
     exe,
   ]);
 
-  // 1. exports (`name@@VERSION` → name)
+  // 1. exports (`name@@VERSION` → name; demangled separately, index-aligned,
+  // for a version script's `extern "C++"` patterns)
   const dynsyms = run(nm, ["--dynamic", "--defined-only", "--extern-only", "--no-demangle", exe])
     .split("\n")
     .map(l => l.match(/^([0-9a-fA-F]+) \S (.+?)(?:@@?[A-Za-z0-9_.]+)?$/))
@@ -307,7 +317,8 @@ function verifyElf(spec: VerifySpec): void {
     .map(m => ({ addr: BigInt("0x" + m[1]!), name: m[2]! }));
   const exported = dynsyms.map(d => d.name);
   {
-    const { exact, pat } = expectedExports(expect);
+    const demangled = demangle(spec.tools.cxxfilt, exported);
+    const { exact, pat, dpat } = expectedExports(expect);
     // A non-PIE executable "defines" the libc data it touches (environ,
     // stdout, tzname …) through copy relocations; those are libc's exports,
     // not ours.
@@ -316,7 +327,9 @@ function verifyElf(spec: VerifySpec): void {
         .filter(b => /_COPY\b/.test(field(b, "Type") ?? ""))
         .map(b => BigInt(field(b, "Offset")!)),
     );
-    const bad = exported.filter((s, i) => !exact.has(s) && !pat.test(s) && !copyRelocated.has(dynsyms[i]!.addr));
+    const bad = exported.filter(
+      (s, i) => !exact.has(s) && !pat.test(s) && !dpat.test(demangled[i] ?? "") && !copyRelocated.has(dynsyms[i]!.addr),
+    );
     report(
       "exports",
       `${exported.length - copyRelocated.size} exported symbols`,
@@ -833,41 +846,6 @@ export function coffDefinitions(
   return { defs, objects, others };
 }
 
-/**
- * ELF objects: what `llvm-nm --extern-only --defined-only` types T, D, B, R, W, V or C. A debug build has three
- * million, which nm takes longer to print than the linker takes to link. Returns what `coffDefinitions` does.
- */
-export function elfDefinitions(inputs: string[], errors: string[]): ReturnType<typeof coffDefinitions> {
-  const defs: Definition[] = [];
-  const objects = new Set<string>();
-  const others: string[] = [];
-  for (const input of inputs) {
-    let fd: number | undefined;
-    try {
-      const members = [...readArchive(input)].flatMap(([name, list]) => list.map(member => ({ name, ...member })));
-      fd = openSync(input, "r");
-      let allRead = true;
-      for (const { name, offset } of members.length > 0 ? members : [{ name: undefined, offset: 0 }]) {
-        const definitions = readGlobalDefinitions(fd, offset);
-        if (definitions === undefined) {
-          allRead = false;
-          continue;
-        }
-        const obj = name === undefined ? input : `${input}:${name}`; // nm -A's spelling
-        objects.add(obj);
-        for (const { name, size, foldable } of definitions)
-          defs.push({ obj, name, size: size.toString(16).padStart(16, "0"), foldable });
-      }
-      if (!allRead) others.push(input);
-    } catch (error) {
-      errors.push(`${input}: ${(error as Error).message}`);
-    } finally {
-      if (fd !== undefined) closeSync(fd);
-    }
-  }
-  return { defs, objects, others };
-}
-
 /** IMPORT_OBJECT_HEADER: the two signatures that /bigobj objects start with too, and version 0. */
 function isImportStub(fd: number, offset: number): boolean {
   const header = Buffer.alloc(6);
@@ -898,14 +876,16 @@ async function verifyDuplicates(
     .map(l => unquote(l.trim()))
     .filter(l => l.length > 0 && !l.endsWith(".res"));
   assert(inputs.length > 0, `duplicates: ${rspfile} lists no inputs`);
+  const defs: Definition[] = [];
   // A Windows target: COFF members are read above;
   // for the LTO bitcode members nm's Darwin form is right except for MS-ABI
   // vftables/vbtables/RTTI descriptors (??_7 ??_8 ??_R): COMDAT by ABI, but
   // with RTTI on clang models the vftable as an external *alias* into that
   // COMDAT, which nm reports as a plain external definition.
   const errors: string[] = []; // inputs a tool could not read — reported, never skipped silently
-  const { defs, objects, others } = (windowsArch !== undefined ? coffDefinitions : elfDefinitions)(inputs, errors);
-  const msAbiComdat = (name: string): boolean => windowsArch !== undefined && /^\?\?_[78R]/.test(name);
+  const coff = windowsArch !== undefined ? coffDefinitions(inputs, errors) : undefined;
+  for (const d of coff?.defs ?? []) defs.push(d); // not push(...): more entries than an argument list holds
+  const msAbiComdat = (name: string): boolean => coff !== undefined && /^\?\?_[78R]/.test(name);
   // -A: prefix each line with the object (archive:member for archives).
   // -S: print size. --extern-only --defined-only: what can collide.
   // -m: Mach-O and LTO bitcode objects print the Darwin form, which is the
@@ -916,7 +896,7 @@ async function verifyDuplicates(
   for await (const { stdout: out, stderr } of chunkedRun(
     nm,
     ["-A", "-S", "-m", "--no-sort", "--extern-only", ...(windowsArm64 ? [] : ["--defined-only"]), "--no-demangle"],
-    others,
+    coff?.others ?? inputs,
   )) {
     if (windowsArm64) outputs.push(out);
     errors.push(...toolErrors(stderr).filter(e => !/no symbols$/.test(e)));
@@ -939,7 +919,7 @@ async function verifyDuplicates(
       const b = line.match(/^(.*): +[-0-9a-fA-F]* *([-0-9a-fA-F]*) +([A-Za-z]) (\S+)\s*$/);
       if (!b) continue;
       const [obj, type] = [b[1]!, b[3]!];
-      if (objects.has(obj) || !/[TDBRSGWVC]/.test(type)) continue;
+      if (coff?.objects.has(obj) || !/[TDBRSGWVC]/.test(type)) continue;
       defs.push({ obj, name: b[4]!, size: b[2]!.replace(/^-+$/, ""), foldable: "WVC".includes(type) });
     }
   }

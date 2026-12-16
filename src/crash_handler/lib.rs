@@ -357,7 +357,7 @@ pub mod debug {
     }
     impl TtyConfig {
         /// Write the escape sequence for `color` (no-op when colors are disabled).
-        pub fn set_color<W: bun_core::write::Write + ?Sized>(
+        pub fn set_color<W: bun_io::Write + ?Sized>(
             self,
             w: &mut W,
             c: Color,
@@ -379,26 +379,26 @@ pub mod debug {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// Byte-writer trait — D101: deduped to canonical `bun_core::write::Write`.
+// Byte-writer trait — D101: deduped to canonical `bun_io::Write`.
 // The local stub predated `bun_io` compiling; it carried a
 // `core::fmt::Write` supertrait so `write!(…)` returned `fmt::Result`. The
 // canonical trait instead provides its own `write_fmt` returning
 // `Result<(), crate::Error>`, so `write!` on `impl Write` now yields the
 // crate-native error directly (the `fmt_err` shim below became identity).
-// `BoundedArray<u8,N>` and `FmtAdapter` impls live in `bun_core`.
+// `BoundedArray<u8,N>` and `FmtAdapter` impls live in `bun_io` (orphan rules).
 // ──────────────────────────────────────────────────────────────────────────
-pub use bun_core::write::{FmtAdapter, Write};
+pub use bun_io::{FmtAdapter, Write};
 
 /// Raw, unbuffered stderr writer for the crash path. Stand-in for
 /// `bun_sys::stderr_writer()` (not yet exposed by T1).
-/// Only impls `bun_core::write::Write` — `write!` resolves to `bun_core::write::Write::write_fmt`
+/// Only impls `bun_io::Write` — `write!` resolves to `bun_io::Write::write_fmt`
 /// (alloc-free stack `Bridge`, async-signal-safe).
 pub(crate) struct StderrWriter;
 pub(crate) fn stderr_writer() -> StderrWriter {
     StderrWriter
 }
 impl Write for StderrWriter {
-    fn write_all(&mut self, bytes: &[u8]) -> bun_core::write::Result<()> {
+    fn write_all(&mut self, bytes: &[u8]) -> bun_io::Result<()> {
         #[cfg(windows)]
         {
             use bun_sys::windows::{INVALID_HANDLE_VALUE, STD_ERROR_HANDLE, kernel32};
@@ -428,7 +428,7 @@ mod draft {
     #[cfg(not(windows))]
     use core::ffi::c_void;
     use core::fmt;
-    // D101: `core::fmt::Write` intentionally NOT in scope here — `bun_core::write::Write`
+    // D101: `core::fmt::Write` intentionally NOT in scope here — `bun_io::Write`
     // (via `super::Write`) supplies `write_fmt` for `BoundedArray<u8,N>`; importing
     // both makes `write!` ambiguous (E0034).
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -442,7 +442,7 @@ mod draft {
 
     use super::{FmtAdapter, Write, debug, stderr_writer};
 
-    /// D101: maps the `bun_core::write::Write::write_fmt` error into this crate's Error so
+    /// D101: maps the `bun_io::Write::write_fmt` error into this crate's Error so
     /// the ~22 `.map_err(fmt_err)?` sites compose with `crate::Result`.
     #[inline(always)]
     fn fmt_err(e: bun_core::Error) -> crate::Error {

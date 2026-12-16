@@ -22,12 +22,7 @@ import { webkit } from "../../../scripts/build/deps/webkit.ts";
 import { computeDepFlags, computeFlags } from "../../../scripts/build/flags.ts";
 import { rustTarget } from "../../../scripts/build/rust.ts";
 import type { DirectBuild } from "../../../scripts/build/source.ts";
-import {
-  arm64PointerLoads,
-  coffDefinitions,
-  elfDefinitions,
-  weakReferencesToVariables,
-} from "../../../scripts/build/verify-binary.ts";
+import { arm64PointerLoads, coffDefinitions, weakReferencesToVariables } from "../../../scripts/build/verify-binary.ts";
 
 /** A fully-populated fake toolchain — resolveConfig never spawns any of these. */
 function mockToolchain(overrides: Partial<Toolchain> = {}): Toolchain {
@@ -298,7 +293,7 @@ test("the resource script includes nothing: llvm-rc is not told where the SDK is
   expect(readFileSync(join(import.meta.dir, "../../../src/windows-app-info.rc"), "utf8")).not.toContain("#include");
 });
 
-describe("the check for duplicate definitions", () => {
+describe("the check for duplicate definitions in COFF inputs", () => {
   const [ANY, NO_DUPLICATES] = [2, 1];
 
   /** An object with a section of its own for each symbol, which is a COMDAT if it has a selection. */
@@ -389,71 +384,6 @@ describe("the check for duplicate definitions", () => {
       objects: ["a.obj", "big.obj", "c.lib:stub", "c.lib:m.obj", "c.lib:k.dll", "mixed.lib:asm.obj"],
       others: ["mixed.lib", "lto.obj"],
       errors: ["cut-short.obj: a file ended early"],
-    });
-  });
-
-  test("reads ELF objects as nm does", () => {
-    const [LOCAL, GLOBAL, WEAK, UNIQUE, IFUNC] = [0x00, 0x10, 0x20, 0xa0, 0x1a];
-    const [UNDEFINED, TEXT, NOTE, ABSOLUTE, COMMON] = [0, 1, 2, 0xfff1, 0xfff2];
-    function elf(symbols: [name: string, info: number, section: number, size?: number][]): Buffer {
-      const [header, sections, table] = [64, 64 * 5, 24 * symbols.length].map(size => Buffer.alloc(size));
-      let strings = "";
-      symbols.forEach(([name, info, section, size], i) => {
-        table.writeUInt32LE(strings.length, 24 * i);
-        table[24 * i + 4] = info;
-        table.writeUInt16LE(section, 24 * i + 6);
-        table.writeUInt32LE(size ?? 0, 24 * i + 16);
-        strings += name + "\0";
-      });
-      header.write("\x7fELF\x02\x01", "latin1");
-      header.writeUInt32LE(64, 0x28);
-      header.writeUInt16LE(5, 0x3c);
-      sections.writeUInt32LE(6, 64 * TEXT + 8);
-      sections.writeUInt32LE(2, 64 * 3 + 4);
-      sections.writeUInt32LE(64 * 6, 64 * 3 + 24);
-      sections.writeUInt32LE(table.length, 64 * 3 + 32);
-      sections.writeUInt32LE(4, 64 * 3 + 40);
-      sections.writeUInt32LE(symbols.filter(([, info]) => info === LOCAL).length, 64 * 3 + 44);
-      sections.writeUInt32LE(64 * 6 + table.length, 64 * 4 + 24);
-      sections.writeUInt32LE(strings.length, 64 * 4 + 32);
-      return Buffer.concat([header, sections, table, Buffer.from(strings)]);
-    }
-    const files = {
-      "a.o": elf([
-        ["local", LOCAL, TEXT],
-        ["strong", GLOBAL, TEXT],
-        ["weak", WEAK, TEXT, 0x20],
-        ["common", GLOBAL, COMMON, 8],
-        ["undefined", GLOBAL, UNDEFINED],
-        ["absolute", GLOBAL, ABSOLUTE],
-        ["not_loaded", GLOBAL, NOTE],
-        ["unique", UNIQUE, TEXT],
-        ["resolver", IFUNC, TEXT],
-      ]),
-      "mixed.a": archive([
-        ["lto.o", Buffer.concat([Buffer.from([0x42, 0x43, 0xc0, 0xde]), Buffer.alloc(60)])],
-        ["m.o", elf([["strong", GLOBAL, TEXT]])],
-      ]),
-      "cut-short.o": elf([["lost", GLOBAL, TEXT]]).subarray(0, 70),
-    };
-    using dir = tempDir("elf-duplicates", files);
-    const short = (path: string) => path.slice(String(dir).length + 1);
-    const errors: string[] = [];
-    const inputs = Object.keys(files).map(name => join(String(dir), name));
-    const { defs, others } = elfDefinitions(inputs, errors);
-    expect({
-      defs: defs.map(it => `${it.name} in ${short(it.obj)}${it.foldable ? `, folded, size ${it.size}` : ""}`),
-      others: others.map(short),
-      errors: errors.map(short),
-    }).toEqual({
-      defs: [
-        "strong in a.o",
-        "weak in a.o, folded, size 0000000000000020",
-        "common in a.o, folded, size 0000000000000008",
-        "strong in mixed.a:m.o",
-      ],
-      others: ["mixed.a"],
-      errors: ["cut-short.o: a file ended early"],
     });
   });
 });

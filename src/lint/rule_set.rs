@@ -242,6 +242,7 @@ macro_rules! rules_as_a_set {
             pub const LISTENS: [[u64; Rules::COUNT.div_ceil(64)]; $crate::rule::On::ROWS] =
                 $crate::rule_set::listens(&[$(<rules::$module::$rule as $crate::rule::Rule>::ON),*]);
 
+            #[inline]
             pub fn build(local_index: u16, options: &$crate::options::Options) -> Option<Rules> {
                 $(if local_index == LocalIndex::$module as u16 {
                     return Some(Rules::$module($crate::rule_set::boxed(options)));
@@ -249,6 +250,7 @@ macro_rules! rules_as_a_set {
                 None
             }
 
+            #[inline]
             pub fn validate(local_index: u16, options: &$crate::options::Options) -> Result<(), Vec<u8>> {
                 $(if local_index == LocalIndex::$module as u16 {
                     return <rules::$module::$rule as $crate::rule::Rule>::validate(options);
@@ -267,6 +269,7 @@ macro_rules! rules_as_a_set {
         impl $crate::runner::Starts for Rules {
             type Run<'r, 'a: 'r> = Runs<'r, 'a>;
 
+            #[inline]
             fn start<'r, 'a: 'r>(
                 &'r self,
                 start: $crate::runner::Start<'a>,
@@ -280,24 +283,28 @@ macro_rules! rules_as_a_set {
         }
 
         impl<'a> $crate::runner::Running<'a> for Runs<'_, 'a> {
+            #[inline]
             fn walks(&self) -> ($crate::rule::NodeTags, $crate::rule::NodeTags) {
                 match self {
                     $(Runs::$module(run) => run.walks(),)*
                 }
             }
 
+            #[inline]
             fn enter(&mut self, node: $crate::ast::Node<'a>) {
                 match self {
                     $(Runs::$module(run) => run.enter(node),)*
                 }
             }
 
+            #[inline]
             fn exit(&mut self, node: $crate::ast::Node<'a>) {
                 match self {
                     $(Runs::$module(run) => run.exit(node),)*
                 }
             }
 
+            #[inline]
             fn finish(&mut self) {
                 match self {
                     $(Runs::$module(run) => run.finish(),)*

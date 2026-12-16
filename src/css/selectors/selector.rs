@@ -935,7 +935,7 @@ pub(crate) mod serialize {
                     let _ = css::serializer::serialize_identifier(value, &mut dest.scratchbuf);
                     let id_len = dest.scratchbuf.len();
 
-                    let mut counter = bun_core::write::DiscardingWriter::new();
+                    let mut counter = bun_io::DiscardingWriter::new();
                     let _ = css::serializer::serialize_string(value, &mut counter);
 
                     if id_len > 0 && id_len < counter.count {

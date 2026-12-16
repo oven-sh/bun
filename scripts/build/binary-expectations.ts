@@ -30,8 +30,10 @@ export type BinaryFormat = "elf" | "macho" | "pe";
 export interface BinaryExpectations {
   format: BinaryFormat;
   /**
-   * Exported (dynamic) symbols: every export must equal one of `exact` or match
-   * one of `patterns` (`*` wildcards) by its raw name. Nothing may leak past the export lists in src/
+   * Exported (dynamic) symbols: every export must equal one of `exact`, match
+   * one of `patterns` (`*` wildcards) by its raw name, or one of
+   * `demangledPatterns` by its demangled name (a version script's
+   * `extern "C++"` block). Nothing may leak past the export lists in src/
    * (linker.lds / symbols.txt / symbols.def) — on Windows a stray
    * `__declspec(dllexport)` does exactly that.
    */
@@ -157,21 +159,43 @@ export interface BinaryExpectations {
   debugInfo?: { symtab: boolean; debugSections: boolean; compressed: boolean };
 }
 
-/** `global:` patterns of an ld version script (the part before `local:`). They match mangled names. */
-export function versionScriptGlobals(path: string): string[] {
+/**
+ * `global:` patterns of an ld version script (the part before `local:`):
+ * plain ones match mangled names, those inside `extern "C++" { … }` match
+ * demangled names — returned as `patterns` / `demangledPatterns`.
+ */
+export function versionScriptGlobals(path: string): { patterns: string[]; demangledPatterns: string[] } {
   const text = readFileSync(path, "utf8")
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/#.*$/gm, "");
   const globals = text.split(/\blocal\s*:/)[0]!.split(/\bglobal\s*:/)[1] ?? "";
-  return globals
-    .split(/[;\n]/)
-    .map(s => s.trim())
-    .filter(s => s.length > 0 && !s.includes("{") && !s.includes("}"));
+  const patterns: string[] = [];
+  const demangledPatterns: string[] = [];
+  let inCxx = false;
+  for (const raw of globals.split(/[;\n]/)) {
+    const s = raw.trim();
+    if (s.length === 0) continue;
+    if (s.startsWith('extern "C++"')) {
+      inCxx = true;
+      continue;
+    }
+    if (s === "}" || s === "};") {
+      inCxx = false;
+      continue;
+    }
+    if (s.includes("{") || s.includes("}")) continue;
+    (inCxx ? demangledPatterns : patterns).push(s);
+  }
+  return { patterns, demangledPatterns };
 }
 
 /** The `global:` blocks of version scripts in the form lld's `--export-dynamic-symbol-list` reads. */
 export function exportList(versionScripts: string[]): string {
-  const lines = versionScripts.flatMap(versionScriptGlobals).map(p => `  ${p};`);
+  const globals = versionScripts.map(versionScriptGlobals);
+  const patterns = globals.flatMap(g => g.patterns);
+  const demangledPatterns = globals.flatMap(g => g.demangledPatterns);
+  const lines = patterns.map(p => `  ${p};`);
+  if (demangledPatterns.length > 0) lines.push('  extern "C++" {', ...demangledPatterns.map(p => `    ${p};`), "  };");
   return `{\n${lines.join("\n")}\n};\n`;
 }
 
@@ -537,7 +561,7 @@ export function binaryExpectations(cfg: Config): BinaryExpectations {
         format,
         exports: {
           versionScript: versionScriptPath(cfg),
-          exact: definesLibcFunctions(cfg) ? versionScriptGlobals(libcFunctionsScriptPath(cfg)) : [],
+          exact: definesLibcFunctions(cfg) ? versionScriptGlobals(libcFunctionsScriptPath(cfg)).patterns : [],
           patterns: [],
         },
         neededLibs: { names: neededLibs, exact: pinned, allowed: allowedLibs },

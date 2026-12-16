@@ -574,9 +574,11 @@ function duplicateSymbolsStamp(cfg: Config, exeName: string): string | undefined
   return cfg.nm !== undefined ? resolve(cfg.buildDir, `${exeName}.duplicate-symbols-checked`) : undefined;
 }
 
-function binaryVerifyTools(cfg: Config): { nm: string; readobj: string; objdump: string } | undefined {
-  const { nm, readobj, objdump } = cfg;
-  return nm !== undefined && readobj !== undefined && objdump !== undefined ? { nm, readobj, objdump } : undefined;
+function binaryVerifyTools(cfg: Config): { nm: string; readobj: string; objdump: string; cxxfilt: string } | undefined {
+  const { nm, readobj, objdump, cxxfilt } = cfg;
+  return nm !== undefined && readobj !== undefined && objdump !== undefined && cxxfilt !== undefined
+    ? { nm, readobj, objdump, cxxfilt }
+    : undefined;
 }
 
 /**

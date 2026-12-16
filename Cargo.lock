@@ -346,6 +346,7 @@ dependencies = [
  "bun_glob",
  "bun_hash",
  "bun_http_types",
+ "bun_io",
  "bun_js_parser",
  "bun_js_printer",
  "bun_md",
@@ -397,6 +398,7 @@ dependencies = [
  "bun_alloc",
  "bun_analytics",
  "bun_ast",
+ "bun_bundler",
  "bun_clap",
  "bun_collections",
  "bun_core",
@@ -406,7 +408,9 @@ dependencies = [
  "bun_parsers",
  "bun_paths",
  "bun_resolver",
+ "bun_standalone_graph",
  "bun_sys",
+ "enum-map",
  "thiserror",
 ]
 
@@ -494,6 +498,7 @@ dependencies = [
  "bun_collections",
  "bun_core",
  "bun_errno",
+ "bun_io",
  "bun_paths",
  "bun_removable_features",
  "bun_sys",
@@ -538,6 +543,7 @@ dependencies = [
  "bun_collections",
  "bun_core",
  "bun_css_derive",
+ "bun_io",
  "bun_paths",
  "bun_sort",
  "bun_wyhash",
@@ -675,8 +681,6 @@ name = "bun_executable"
 version = "0.0.0"
 dependencies = [
  "bun_aot",
- "bun_icu",
- "bun_icu_data",
  "bun_runtime",
 ]
 
@@ -1072,6 +1076,7 @@ dependencies = [
  "bun_collections",
  "bun_core",
  "bun_crash_handler",
+ "bun_io",
  "bun_options_types",
  "bun_sort",
  "bun_sourcemap",
@@ -1690,6 +1695,8 @@ dependencies = [
  "bun_http1",
  "bun_http_jsc",
  "bun_http_types",
+ "bun_icu",
+ "bun_icu_data",
  "bun_install",
  "bun_install_jsc",
  "bun_install_types",
@@ -1943,6 +1950,7 @@ dependencies = [
  "bun_collections",
  "bun_core",
  "bun_highway",
+ "bun_io",
  "bun_opaque",
  "bun_parsers",
  "bun_paths",
@@ -1962,6 +1970,7 @@ dependencies = [
  "bun_ast",
  "bun_collections",
  "bun_core",
+ "bun_io",
  "bun_js_parser",
  "bun_js_printer",
  "bun_jsc",

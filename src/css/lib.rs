@@ -334,7 +334,7 @@ pub enum Token<'bump> {
 
 impl core::fmt::Display for Token<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        self.to_css_generic(&mut bun_core::write::FmtAdapter::new(f))
+        self.to_css_generic(&mut bun_io::FmtAdapter::new(f))
             .map_err(|_| core::fmt::Error)
     }
 }

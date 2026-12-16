@@ -244,6 +244,9 @@ pub mod linker_context {
     #[path = "generateCompileResultForJSChunk.rs"]
     pub(crate) mod generate_compile_result_for_js_chunk;
 
+    #[path = "callSkippedWrappers.rs"]
+    pub(crate) mod call_skipped_wrappers;
+
     #[path = "findDuplicateCSSRules.rs"]
     pub(crate) mod find_duplicate_css_rules;
 

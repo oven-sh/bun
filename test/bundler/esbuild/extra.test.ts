@@ -575,18 +575,78 @@ describe("bundler", () => {
     format: "cjs",
     run: true,
   });
+  for (const [name, entry] of Object.entries({
+    Named: `import { foo } from 'pkg'; console.log(foo)`,
+    Namespace: `import * as ns from 'pkg'; console.log(Object.values(ns)[0])`,
+    Member: `import { ns } from 'pkg/ns'; console.log(ns.foo)`,
+    EntryExport: `export * from 'pkg'; import(import.meta.url).then(ns => console.log(ns.foo))`,
+  })) {
+    itBundled(`extra/ExportStarOfWrappedFileWithoutSideEffects${name}`, {
+      files: {
+        "in.js": `${entry}; if (globalThis.never) require('pkg/c')`,
+        "node_modules/pkg/package.json": `{ "sideEffects": false }`,
+        "node_modules/pkg/ns.js": `export * as ns from './index'`,
+        "node_modules/pkg/index.js": `export * from './b'`,
+        "node_modules/pkg/b.js": `export * from './c'`,
+        "node_modules/pkg/c.js": `export * from './d'`,
+        "node_modules/pkg/d.js": `export let foo = Math.min(123)`,
+      },
+      run: { stdout: "123" },
+    });
+  }
   itBundled("extra/ExportStarOfWrappedFileLeavesSiblingsOut", {
     files: {
       "in.js": `import { join } from 'pkg'; console.log(join('a', 'b'))`,
       "node_modules/pkg/package.json": `{ "sideEffects": false }`,
       "node_modules/pkg/index.js": `export * from './join'; export * from './chart'; export * from './lazy'; export * from './cjs'`,
-      "node_modules/pkg/join.js": `export function join(...parts) { return parts.join(' ') }`,
+      "node_modules/pkg/join.js": `let separator = String(' '); export let join = (...parts) => parts.join(separator)`,
       "node_modules/pkg/chart.js": `import { join } from './join'; console.log(join('REMOVE'))`,
       "node_modules/pkg/lazy.js": `export let load = () => import('./chart')`,
       "node_modules/pkg/cjs.js": `module.exports = console.log('REMOVE')`,
     },
     dce: true,
     run: { stdout: "a b" },
+  });
+  for (const splitting of [false, true]) {
+    itBundled(`extra/ExportStarOfWrappedFileInOtherEntryPoint${splitting ? "Splitting" : ""}`, {
+      files: {
+        "/one.js": `import { a } from 'pkg'; console.log(a)`,
+        "/all.js": `import * as ns from 'pkg'; console.log(JSON.stringify(ns))`,
+        "/node_modules/pkg/package.json": `{ "sideEffects": false }`,
+        "/node_modules/pkg/index.js": `export * from './a'; export * from './b'`,
+        "/node_modules/pkg/a.js": `export let a = Math.min(1)`,
+        "/node_modules/pkg/b.js": `console.log('b runs'); export let b = 2; export let load = () => require('./a')`,
+        "/other.js": `globalThis.load = () => require('pkg/b')`,
+      },
+      entryPoints: ["/one.js", "/all.js", "/other.js"],
+      splitting,
+      run: [
+        { file: "/out/one.js", stdout: "1" },
+        { file: "/out/all.js", stdout: `b runs\n{"a":1,"b":2}` },
+      ],
+    });
+  }
+  itBundled("extra/ExportStarOfWrappedFileInCycle", {
+    files: {
+      "in.js": `import { Base } from 'pkg'; console.log(Base.create() instanceof Base); globalThis.load = () => import('pkg/internal')`,
+      "node_modules/pkg/package.json": `{ "sideEffects": false }`,
+      "node_modules/pkg/index.js": `export * from './internal'`,
+      "node_modules/pkg/internal.js": `export * from './base'; export * from './derived'`,
+      "node_modules/pkg/base.js": `import { Derived } from './internal'; export class Base extends Object { static create = () => new Derived() }`,
+      "node_modules/pkg/derived.js": `import { Base } from './internal'; export class Derived extends Base {}`,
+    },
+    run: { stdout: "true" },
+  });
+  itBundled("extra/ExportStarOfWrappedFileWithAwait", {
+    files: {
+      "in.js": `import { b, a } from 'pkg'; console.log(a, b); globalThis.load = () => import('pkg/lazy')`,
+      "node_modules/pkg/package.json": `{ "sideEffects": false }`,
+      "node_modules/pkg/index.js": `export * from './a'; export * from './b'; export * from './lazy'`,
+      "node_modules/pkg/a.js": `console.log('a runs'); export let a = await 1`,
+      "node_modules/pkg/b.js": `console.log('b runs'); export let b = await 2`,
+      "node_modules/pkg/lazy.js": `import { a } from './a'; import { b } from './b'; console.log('lazy runs', a, b)`,
+    },
+    run: { stdout: "a runs\nb runs\n1 2" },
   });
   itBundled("extra/ESBuildIssue1894", {
     files: {
@@ -1537,29 +1597,17 @@ describe("bundler", () => {
     },
     run: true,
   });
-  itBundled("extra/RedeclaredVarStaysInOrder", {
+  itBundled("extra/VarInitializerStaysInOrder", {
     files: {
       "in.js": `console.log(JSON.stringify(require('./foo').seen))`,
       "foo.js": `
         export var seen = []
-        for (var i = 0; i < 1; i++); seen.push(i); var i = 2; seen.push(i)
+        seen.push(read); var read = 1
+        assigned = 0; var assigned = 2; seen.push(assigned)
         var twice = 3; seen.push(twice); var twice = 4; seen.push(twice)
       `,
     },
-    run: { stdout: "[1,2,3,4]" },
-  });
-  // Engines do not treat a variable that a closure assigns as a constant
-  itBundled("extra/VarConstantLeavesWrapper", {
-    files: {
-      "in.js": `import { wrap } from 'pkg'; console.log(wrap(5)); globalThis.load = () => import('pkg/ring')`,
-      "node_modules/pkg/package.json": `{ "sideEffects": false }`,
-      "node_modules/pkg/index.js": `export * from './ring'`,
-      "node_modules/pkg/ring.js": `export var table = Array.of(); var MASK = 3; export var wrap = i => i & MASK`,
-    },
-    onAfterBundle(api) {
-      api.expectFile("/out.js").toContain("var table, MASK = 3, wrap = ");
-    },
-    run: { stdout: "1" },
+    run: { stdout: "[null,2,3,4]" },
   });
   itBundled(`extra/ForLoopInitializerHoisting3`, {
     files: {

@@ -652,11 +652,6 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
 
                 let mut inner_stmts = bun_ast::StoreSlice::new_mut(stmts.all_stmts.as_mut_slice());
 
-                let is_redeclared = |ref_| {
-                    let ref_ = c.graph.symbols.follow(ref_);
-                    (c.top_level_symbols_to_parts(source_index as u32, ref_)).len() > 1
-                };
-
                 // Hoist all top-level "var" and "function" declarations out of the closure
                 {
                     let mut end: usize = 0;
@@ -679,10 +674,11 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                                 for decl in local.decls.slice() {
                                     if let Some(initializer) = decl.value {
                                         // Keep in sync with `needs_wrapper_ref` in the parser.
+                                        // Code in front of a "var" can read, assign or declare it.
                                         if initializer.can_be_moved()
                                             && let B::B::BIdentifier(id) = decl.binding.data
                                             && ((end == 0 && value.is_empty())
-                                                || !is_redeclared(id.r#ref))
+                                                || !c.graph.symbol(id.r#ref).is_hoisted())
                                         {
                                             // ie `const main = class { static main() {} }` => `var main = class { static main() {} }`
                                             hoist.decls.push(G::Decl {

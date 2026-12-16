@@ -2699,6 +2699,7 @@ describe("bundler", () => {
       "/entry.js": /* js */ `
         console.log([
           function (a, b) { const alias = a; return { ...b, c: alias.c }; },
+          (a, b) => { try { const alias = a; return { ...b, c: alias.c }; } catch {} },
           function (a) { try { const alias = a; return JSON.stringify(alias.c); } catch {} },
         ].map(String).filter(text => !/\\ba\\.c/.test(text)));
 

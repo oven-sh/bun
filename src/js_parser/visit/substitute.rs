@@ -3,11 +3,11 @@
 use super::visit_binary::BinaryExpressionVisitor;
 use crate::defines::DefineFlags;
 use crate::p::P;
-use crate::parser::{Consumer, ExprOut, Ref, TransposeState, UsedAs};
+use crate::parser::{ARGUMENTS_STR, Consumer, ExprOut, Ref, TransposeState, UsedAs};
 use crate::scan::scan_side_effects::SideEffects;
 use bun_ast::b::B;
 use bun_ast::simplify::is_optional_chain;
-use bun_ast::symbol::Kind;
+use bun_ast::symbol::{Kind, follow_symbols};
 use bun_ast::{AssignTarget, E, Expr, ExprData, G, Loc, OpCode, Stmt, StmtData, StoreRef, flags};
 use core::ops::ControlFlow::{self, Break, Continue};
 
@@ -240,16 +240,29 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         has_inlined
     }
 
-    /// A variable from outside of the function can be assigned by code that has not been visited yet.
-    fn is_unassigned_local(&self, expr: Expr) -> bool {
-        use bun_ast::scope::Kind::{Entry, FunctionArgs};
-        expr.data.e_identifier().is_some_and(|id| {
-            let symbol = &self.symbols[id.ref_.inner_index() as usize];
-            !symbol.has_been_assigned_to()
-                && (self.open_scopes())
-                    .take_while(|scope| !matches!(scope.kind, Entry | FunctionArgs))
-                    .any(|scope| scope.members.get(symbol.original_name).is_some())
-        })
+    fn is_unassigned_local(&mut self, expr: Expr) -> bool {
+        use bun_ast::scope::Kind::{ClassStaticInit, Entry, FunctionArgs, FunctionBody};
+        let ExprData::EIdentifier(id) = expr.data else {
+            return false;
+        };
+        let name = self.load_name_from_ref(id.ref_);
+        let local = |name| {
+            let member = (self.open_scopes())
+                .take_while(|scope| !matches!(scope.kind, Entry | FunctionArgs | ClassStaticInit))
+                .find_map(|scope| scope.members.get(name))?;
+            Some(&self.symbols[follow_symbols(&self.symbols, member.ref_).inner_index() as usize])
+        };
+        if local(name).is_none_or(|it| it.has_been_assigned_to()) {
+            return false;
+        }
+
+        // "arguments[0] = a" assigns to a parameter
+        let arguments = local(ARGUMENTS_STR).filter(|_| !self.is_strict_mode());
+        match self.current_scope.kind {
+            // All of the function has been visited by now
+            FunctionBody => arguments.is_none_or(|it| it.use_count_estimate == 0),
+            _ => arguments.is_none() && !self.reassignments.may_assign(name, self.define),
+        }
     }
 
     /// Only the uses that have been visited count.

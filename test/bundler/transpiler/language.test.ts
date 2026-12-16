@@ -160,6 +160,19 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     output: "/",
     runs: ["run"],
   },
+  "a variable that is read before the getter of a spread assigns it": {
+    file: "entry.cjs",
+    code: `
+      console.log([
+        a => { var o = { get x() { a++; } }; { var a; const v = a; return { ...o, v }; } },
+        b => { var o = { get x() { set(); } }; { const v = b; return { ...o, v }; } function set() { b++; } },
+        (c, o, r) => { do { const v = c; r = { ...o, v }; } while (!o && (o = { get x() { c++; } })); return r; },
+        function (d) { var o = { all: arguments, get x() { this.all[0]++; } }; const v = d; return { ...o, v }; },
+        function (e, o) { for (;;) { if (o) { const v = e; return { ...o, v }; } o = { all: arguments, get x() { this.all[0]++; } }; } },
+      ].map(f => f(1).v).join());`,
+    output: "1,1,1,1,1",
+    runs: ["run"],
+  },
   "return undefined in an async generator": {
     code: `
       const log = [];

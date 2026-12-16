@@ -105,11 +105,8 @@ pub fn interned_name(name: &[u8]) -> Option<&'static [u8]> {
 
 pub fn by_name_static(name: &[u8]) -> Option<MimeType> {
     use super::mime_type_list_sorted::{BUCKETS, NAMES};
-    bun_core::comptime_string_map::sorted_key_slice(name, NAMES, &BUCKETS).map(of_interned)
-}
-
-fn of_interned(interned: &'static [u8]) -> MimeType {
-    match interned {
+    let interned = bun_core::comptime_string_map::sorted_key_slice(name, NAMES, &BUCKETS)?;
+    Some(match interned {
         b"application/webassembly" => WASM,
         b"application/javascript" | b"text/javascript" | b"text/jsx" => JAVASCRIPT,
         b"application/json" => JSON,
@@ -128,37 +125,7 @@ fn of_interned(interned: &'static [u8]) -> MimeType {
             value: Cow::Borrowed(interned),
             category: Category::from_interned(interned),
         },
-    }
-}
-
-/// Where a name of `mime_type_list.txt` lies in `NAMES`.
-#[derive(Clone, Copy)]
-pub(crate) struct Interned {
-    start: u16,
-    len: u8,
-}
-
-impl Interned {
-    const fn of(name: &str) -> Interned {
-        use super::mime_type_list_sorted::{BUCKETS, NAMES};
-        let (name, len) = (name.as_bytes(), name.len());
-        let (mut start, mut same) = (BUCKETS[len].0 as usize, 0);
-        while same < len {
-            (start, same) = match NAMES[start + same] == name[same] {
-                true => (start, same + 1),
-                false => (start + len, 0),
-            };
-        }
-        assert!(start < BUCKETS[len + 1].0 as usize && start <= u16::MAX as usize);
-        Interned {
-            start: start as u16,
-            len: len as u8,
-        }
-    }
-
-    fn slice(self) -> &'static [u8] {
-        &super::mime_type_list_sorted::NAMES[self.start.into()..][..self.len.into()]
-    }
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, strum::IntoStaticStr)]
@@ -442,22 +409,16 @@ pub fn by_extension(ext_without_leading_dot: &[u8]) -> MimeType {
 
 pub fn by_extension_no_default(ext_without_leading_dot: &[u8]) -> Option<MimeType> {
     if let Some(entry) = EXTENSIONS.get_ascii_case_insensitive(ext_without_leading_dot) {
-        return Some(of_interned(entry.slice()));
+        return Some(Compact::from(*entry).to_mime_type());
     }
     None
-}
-
-macro_rules! t {
-    ($s:literal) => {
-        Interned::of($s)
-    };
 }
 
 // Duplicate keys are rejected at compile time. The original table
 // contained duplicate entries for "tsx", "yaml", "yml" — only the first
 // occurrence is kept; later duplicates dropped below.
 bun_core::comptime_string_map! {
-    pub(crate) static EXTENSIONS: Interned = {
+    pub(crate) static EXTENSIONS: Table = {
     b"123" => t!("application/vnd.lotus-1-2-3"),
     b"1km" => t!("application/vnd.1000minds.decision-model+xml"),
     b"3dml" => t!("text/vnd.in3d.3dml"),
@@ -1648,7 +1609,7 @@ bun_core::comptime_string_map! {
     };
 }
 
-const IMAGES_HEADERS: &[(&[u8], Interned)] = &[
+const IMAGES_HEADERS: &[(&[u8], Table)] = &[
     (&[0x42, 0x4d], t!("image/bmp")),
     (&[0xff, 0xd8, 0xff], t!("image/jpeg")),
     (&[0x49, 0x49, 0x2a, 0x00], t!("image/tiff")),
@@ -1667,7 +1628,7 @@ pub fn sniff(bytes: &[u8]) -> Option<MimeType> {
 
     for (header, table) in IMAGES_HEADERS {
         if bytes.len() >= header.len() && &bytes[0..header.len()] == *header {
-            return Some(of_interned(table.slice()));
+            return Some(Compact::from(*table).to_mime_type());
         }
     }
     None

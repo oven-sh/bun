@@ -1,7 +1,8 @@
 //! What `exports` and `module` refer to in a file.
 
+use bun_ast::G::Decl;
 use bun_ast::b::B as BData;
-use bun_ast::symbol::Kind;
+use bun_ast::symbol::{Kind, follow_symbols};
 use bun_ast::{Expr, ExprData, OpCode, Range, Ref, Stmt, StmtData};
 use bun_core::strings;
 
@@ -41,24 +42,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if !self.is_redeclared(b"module", self.module_ref) {
             return;
         }
-        let mut keeps_value = false;
-        let mut may_hide = self
-            .symbols
-            .iter()
-            .any(|symbol| symbol.link.get().eql(self.module_ref));
-        for stmt in stmts {
-            let StmtData::SLocal(local) = stmt.data else {
-                continue;
-            };
-            for decl in local.decls.iter() {
-                match decl.binding.data {
-                    BData::BIdentifier(id) if !id.r#ref.eql(self.module_ref) => {}
-                    BData::BIdentifier(_) if decl.value.is_none() => keeps_value = true,
-                    _ => may_hide = true,
-                }
-            }
-        }
-        self.is_module_hidden = may_hide || !keeps_value;
+        let is_module = |ref_| follow_symbols(&self.symbols, ref_).eql(self.module_ref);
+        // Each declaration has its own symbol, linked to that of the last one.
+        let linked = (self.symbols.iter())
+            .filter(|symbol| symbol.has_link() && is_module(symbol.link.get()))
+            .count();
+        let without_value = (stmts.iter())
+            .filter_map(|stmt| match stmt.data {
+                StmtData::SLocal(local) => Some(local),
+                _ => None,
+            })
+            .map(|local| {
+                let is_bare = |decl: &&Decl| {
+                    decl.value.is_none()
+                        && matches!(decl.binding.data, BData::BIdentifier(id) if is_module(id.r#ref))
+                };
+                local.decls.iter().filter(is_bare).count()
+            })
+            .sum::<usize>();
+        self.is_module_hidden = without_value < linked + 1;
     }
 
     /// Removing a dead clause must not turn a CommonJS file into an ES module.

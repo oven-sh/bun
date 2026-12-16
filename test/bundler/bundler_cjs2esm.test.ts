@@ -1683,6 +1683,9 @@ describe("bundler", () => {
       varModule: `var module = { id: 1, exports: {} }; exports.a = module.id; module.exports.a = 2`,
       varModuleAfterUse: `exports.a = 1; function f() { module.exports.a = 2 } var module = { exports: {} }; f()`,
       varModuleTwice: `var module; exports.a = 1; var module = { exports: {} }; module.exports.a = 2`,
+      varModuleTwiceReversed: `var module = { exports: {} }; exports.a = 1; var module; module.exports.a = 2`,
+      varModuleRequire: `var module = { require: () => 1 }; exports.a = module.require("./missing")`,
+      assignedModuleId: `var module; module = { id: 1 }; exports.a = module.id`,
       nestedVarModule: `var module; exports.a = 1; { var module = { exports: {} } } module.exports.a = 2`,
       loopVarModule: `var module; exports.a = 1; for (var module of [{ exports: {} }]) module.exports.a = 2`,
       patternVarModule: `var module; exports.a = 1; var { module } = { module: { exports: {} } }; module.exports.a = 2`,
@@ -1718,7 +1721,8 @@ describe("bundler", () => {
       value: `var module = {}; exports.f = function () { "use strict"; return this }`,
       moduleExports: `var module; module.exports.f = function () { "use strict"; return this }`,
       both: `exports.g = 1; var module; module.exports.f = function () { "use strict"; return module.exports.g === 1 ? this : 0 }`,
-      id: `var module; exports.f = function () { "use strict"; return module.id === "id.js" ? this : module.id }`,
+      twice: `var module; var module; module.exports.f = function () { "use strict"; return this }`,
+      pattern: `var module; var { g } = { g: 1 }; module.exports.f = function () { "use strict"; return this }`,
     };
     itBundled(`cjs2esm/RedeclaredModule${minifySyntax ? "Minify" : ""}`, {
       files: {

@@ -340,7 +340,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         // Rewrite "module.require()" to "require()" for Webpack compatibility.
                         // See https://github.com/webpack/webpack/pull/7750 for more info.
                         // This also makes correctness a little easier.
-                        if used_as == UsedAs::CallTarget && name == b"require" {
+                        if used_as == UsedAs::CallTarget
+                            && name == b"require"
+                            && !p.is_module_hidden
+                        {
                             p.ignore_usage(p.module_ref);
                             return Some(p.value_for_require(name_loc));
                         } else if !p.commonjs_named_exports_deoptimized && name == b"exports" {
@@ -457,7 +460,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         } else if p.options.bundle
                             && matches!(name, b"id" | b"filename" | b"path")
                             && !used_as.is_assigned()
-                            && !p.is_module_hidden
+                            && !p.is_redeclared(b"module", p.module_ref)
                         {
                             // inline module.id, module.filename and module.path
                             p.ignore_usage(p.module_ref);

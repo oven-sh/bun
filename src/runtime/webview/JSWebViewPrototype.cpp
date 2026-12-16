@@ -697,38 +697,44 @@ JSC_DEFINE_CUSTOM_GETTER(jsWebViewGetter_title, (JSGlobalObject * globalObject, 
     return JSValue::encode(jsString(globalObject->vm(), thisObject->m_title));
 }
 
-JSC_DEFINE_CUSTOM_GETTER(jsWebViewGetter_loading, (JSGlobalObject*, EncodedJSValue thisValue, PropertyName))
+JSC_DEFINE_CUSTOM_GETTER(jsWebViewGetter_loading, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
+    if (Bun::throwIfSpawnedThread(globalObject, "Bun.WebView"_s)) [[unlikely]]
+        return {};
     auto* thisObject = dynamicDowncast<JSWebView>(JSValue::decode(thisValue));
     return JSValue::encode(jsBoolean(thisObject && thisObject->m_loading));
 }
 
 // --- Callback accessors -----------------------------------------------------
 
-#define WEBVIEW_CALLBACK_ACCESSOR(Name, field)                                                                  \
-    JSC_DEFINE_CUSTOM_GETTER(jsWebViewGetter_##Name, (JSGlobalObject*, EncodedJSValue thisValue, PropertyName)) \
-    {                                                                                                           \
-        auto* thisObject = dynamicDowncast<JSWebView>(JSValue::decode(thisValue));                              \
-        if (!thisObject) return JSValue::encode(jsUndefined());                                                 \
-        JSObject* cb = thisObject->field.get();                                                                 \
-        return JSValue::encode(cb ? JSValue(cb) : jsNull());                                                    \
-    }                                                                                                           \
-    JSC_DEFINE_CUSTOM_SETTER(jsWebViewSetter_##Name,                                                            \
-        (JSGlobalObject * globalObject, EncodedJSValue thisValue, EncodedJSValue encodedValue, PropertyName))   \
-    {                                                                                                           \
-        auto* thisObject = dynamicDowncast<JSWebView>(JSValue::decode(thisValue));                              \
-        if (!thisObject) return false;                                                                          \
-        JSValue value = JSValue::decode(encodedValue);                                                          \
-        if (value.isUndefinedOrNull()) {                                                                        \
-            thisObject->field.clear();                                                                          \
-        } else if (value.isCallable()) {                                                                        \
-            thisObject->field.set(globalObject->vm(), thisObject, value.getObject());                           \
-        } else {                                                                                                \
-            auto scope = DECLARE_THROW_SCOPE(globalObject->vm());                                               \
-            Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "callback"_s, "function"_s, value);                 \
-            return false;                                                                                       \
-        }                                                                                                       \
-        return true;                                                                                            \
+#define WEBVIEW_CALLBACK_ACCESSOR(Name, field)                                                                                \
+    JSC_DEFINE_CUSTOM_GETTER(jsWebViewGetter_##Name, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName)) \
+    {                                                                                                                         \
+        if (Bun::throwIfSpawnedThread(globalObject, "Bun.WebView"_s)) [[unlikely]]                                            \
+            return {};                                                                                                        \
+        auto* thisObject = dynamicDowncast<JSWebView>(JSValue::decode(thisValue));                                            \
+        if (!thisObject) return JSValue::encode(jsUndefined());                                                               \
+        JSObject* cb = thisObject->field.get();                                                                               \
+        return JSValue::encode(cb ? JSValue(cb) : jsNull());                                                                  \
+    }                                                                                                                         \
+    JSC_DEFINE_CUSTOM_SETTER(jsWebViewSetter_##Name,                                                                          \
+        (JSGlobalObject * globalObject, EncodedJSValue thisValue, EncodedJSValue encodedValue, PropertyName))                 \
+    {                                                                                                                         \
+        if (Bun::throwIfSpawnedThread(globalObject, "Bun.WebView"_s)) [[unlikely]]                                            \
+            return false;                                                                                                     \
+        auto* thisObject = dynamicDowncast<JSWebView>(JSValue::decode(thisValue));                                            \
+        if (!thisObject) return false;                                                                                        \
+        JSValue value = JSValue::decode(encodedValue);                                                                        \
+        if (value.isUndefinedOrNull()) {                                                                                      \
+            thisObject->field.clear();                                                                                        \
+        } else if (value.isCallable()) {                                                                                      \
+            thisObject->field.set(globalObject->vm(), thisObject, value.getObject());                                         \
+        } else {                                                                                                              \
+            auto scope = DECLARE_THROW_SCOPE(globalObject->vm());                                                             \
+            Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "callback"_s, "function"_s, value);                               \
+            return false;                                                                                                     \
+        }                                                                                                                     \
+        return true;                                                                                                          \
     }
 
 WEBVIEW_CALLBACK_ACCESSOR(onNavigated, m_onNavigated)

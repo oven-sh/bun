@@ -318,6 +318,11 @@ const cases: Record<string, () => unknown> = {
       () => process.chdir("."),
       () => process.dlopen({ exports: {} }, "addon.node"),
       () => new Bun.WebView({ width: 1, height: 1 }),
+      () => Bun.WebView.prototype.loading,
+      () => Bun.WebView.prototype.onNavigated,
+      () => Bun.WebView.prototype.onNavigationFailed,
+      () => (Bun.WebView.prototype.onNavigated = null),
+      () => (Bun.WebView.prototype.onNavigationFailed = null),
       () => vi.stubEnv("A", "a"),
     );
     assert.deepEqual(new Set(race(() => process.cwd())), new Set([process.cwd()]));

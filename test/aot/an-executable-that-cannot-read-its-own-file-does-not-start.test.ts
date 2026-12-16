@@ -65,7 +65,7 @@ if (process.argv[3] === "reuses the descriptor") {
   const target = (fd: string) => { try { return readlinkSync("/proc/self/fd/" + fd); } catch { return ""; } };
   const fd = Number(readdirSync("/proc/self/fd").find(fd => target(fd).includes("JSC instance")));
   for (const change of [() => writeSync(fd, "x"), () => writeSync(fd, "x", 0), () => ftruncateSync(fd, 0)]) {
-    try { change(); } catch { continue; }
+    try { change(); } catch (error) { if ((error as { code?: string }).code === "EPERM") continue; throw error; }
     throw new Error("the instance can be changed through its descriptor");
   }
   closeSync(fd);

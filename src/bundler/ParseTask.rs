@@ -2300,7 +2300,6 @@ pub mod parse_worker {
         }
         opts.module_type = task.module_type;
         opts.is_entry_point = task.is_entry_point;
-        opts.is_graph_scan = topts.ignore_module_resolution_errors;
         if !task.source_index.is_runtime() {
             opts.trivia = topts.trivia_options();
         }

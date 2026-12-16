@@ -322,7 +322,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         )]);
 
         // Make this an error if the "const" may become a "var" or a property, which would not throw
-        if (self.options.bundle && !self.options.is_graph_scan)
+        if self.options.bundle
             || self.is_exported_inside_namespace.contains_key(&ref_)
             || ((self.will_wrap_module_in_try_catch_for_using || self.options.repl_mode)
                 && self

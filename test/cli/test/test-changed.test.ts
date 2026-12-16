@@ -236,19 +236,6 @@ describe.concurrent("bun test --changed", () => {
     expect(exitCode).toBe(0);
   });
 
-  test("a file that assigns to a const selects the test", async () => {
-    using dir = tempDir("test-changed-const", {
-      "dep.js": `export const v = 1;\n`,
-      "a.test.js": `import { v } from "./dep.js"; const a = v; test("a", () => expect(() => (a = 2)).toThrow(TypeError));`,
-    });
-    initRepo(String(dir));
-    appendFileSync(join(String(dir), "dep.js"), "// touched\n");
-
-    const { stderr, exitCode } = await runTestChanged(String(dir));
-    expect(ranFiles(stderr, ["a.test.js"])).toEqual(["a.test.js"]);
-    expect(exitCode).toBe(0);
-  });
-
   test("staged changes are picked up", async () => {
     using dir = tempDir("test-changed-staged", fixture);
     initRepo(String(dir));

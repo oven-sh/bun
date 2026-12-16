@@ -3596,8 +3596,8 @@ declare module "bun" {
 
     /**
      * Build for development (`true`) or for production (`false`), whatever `NODE_ENV` is. This chooses
-     * the value of `process.env.NODE_ENV` and the JSX runtime. It doesn't change `minify`, or the other
-     * variables that `env` inlines.
+     * the value of `process.env.NODE_ENV` and the JSX runtime. It doesn't change `minify`. `env` still
+     * inlines the other variables, apart from those that `define` replaces.
      *
      * Equivalent CLI flag: `--development`
      *

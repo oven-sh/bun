@@ -1006,9 +1006,9 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
         options.to_js(),
         crate::server::server_config::FromJSOptions {
             allow_bake_config: bun_core::FeatureFlags::bake(),
-            may_start_development_server: true,
             previous_fetch: false,
             previous_routes: false,
+            previous_development: None,
         },
     )?;
 

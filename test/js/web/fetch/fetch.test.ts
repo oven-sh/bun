@@ -4207,6 +4207,200 @@ it.concurrent(
   60_000,
 );
 
+// The servers hold what a case names until the last request, which is armed last, has timed out.
+it.concurrent.each([
+  ["replace a shorter idle timeout", "1", 0],
+  ["replace a longer idle timeout", "300", 1],
+])(
+  "the timeouts of a dispatcher's route %s once the request is sent",
+  async (_, idleTimeout, ms) => {
+    const script = /* js */ `
+    const { withRoute } = require("bun:internal-for-testing").fetchDispatcherInternals;
+    const [tls, release] = [${JSON.stringify(tls)}, Promise.withResolvers()];
+    let arrived;
+    async function reply(request, response) {
+      if (request.url === "/warm") return response.end();
+      arrived.resolve();
+      await Array.fromAsync(request).catch(() => {});
+      if (request.url === "/head") await release.promise;
+      response.on("error", () => {}).write("o");
+      await release.promise;
+      response.end("k");
+    }
+    function hold(socket, start, drip, rest) {
+      socket.on("error", () => {}).write(start, arrived.resolve);
+      const timer = setInterval(() => socket.write(drip), 100);
+      release.promise.then(() => (clearInterval(timer), socket.end(rest)));
+    }
+    async function listen(server) {
+      await require("events").once(server.listen(0, "127.0.0.1"), "listening");
+      return "//127.0.0.1:" + server.address().port + "/";
+    }
+    const raw = (...parts) => listen(require("net").createServer(it => it.once("data", () => hold(it, ...parts))));
+    async function origin(path) {
+      const settings = { initialWindowSize: 1 << 24 };
+      const server = require("http2").createSecureServer({ ...tls, allowHTTP1: true, settings }, reply);
+      server.on("session", session => session.setLocalWindowSize(1 << 24));
+      server.on("upgrade", (_, socket) => hold(socket, "HTTP/1.1 101 A\\r\\nUpgrade: a\\r\\n\\r\\no", "", "k"));
+      return "https:" + (await listen(server)) + path;
+    }
+    const timeoutError = phase => ({ code: ["connect", "head", "body"][phase] });
+    async function send(url, route, init, warm) {
+      arrived = Promise.withResolvers();
+      const dispatcher = withRoute({}, () => ({ timeoutError, ...route, tls: { ca: tls.cert } }));
+      if (warm) await fetch(new URL("/warm", url), { dispatcher });
+      const result = fetch(url, { ...init, dispatcher }).then(response => response.text()).catch(error => error.cause?.code ?? error.name);
+      await arrived.promise;
+      return { result };
+    }
+    const upload = (end, size = 1) => ({ method: "POST", body: new ReadableStream({ start: c => (c.enqueue(new Uint8Array(size)), end.then(() => c.close())) }) });
+    const slowHead = ["HTTP/1.1 200 OK\\r\\n", "a", ": 1\\r\\nContent-Length: 2\\r\\n\\r\\nok"];
+    const [inForce, notInForce] = [[], []];
+    for (const protocol of ["http1.1", "http2"]) {
+      const [head, body] = [{ protocol, headersTimeout: ${ms} }, { protocol, bodyTimeout: ${ms} }];
+      inForce.push(await send(await origin("head"), head), await send(await origin("body"), body));
+      inForce.push(await send(await origin("head"), head, upload(Promise.resolve())));
+      // More than one flush, and less than the windows of a session that has the settings.
+      inForce.push(await send(await origin("head"), head, { method: "POST", body: new Uint8Array(1 << 20) }, true));
+      notInForce.push(await send(await origin("body"), head), await send(await origin("head"), body));
+      notInForce.push(await send(await origin("head"), head, { timeout: true }));
+      notInForce.push(await send(await origin("head"), head, upload(release.promise)));
+    }
+    const both = { headersTimeout: ${ms}, bodyTimeout: ${ms} };
+    inForce.push(await send("http:" + (await raw(...slowHead)), both));
+    notInForce.push(await send(await origin("upgrade"), both, { headers: { connection: "upgrade", upgrade: "a" } }));
+    if (!${ms}) {
+      notInForce.push(await send("https:" + (await raw("", "", "")), both));
+      notInForce.push(await send("https://a.invalid", { ...both, proxy: "http:" + (await raw(...slowHead)) }));
+    } else {
+      const deaf = start => listen(require("net").createServer(it => it.once("data", () => hold(it.pause(), start, "", ""))));
+      const [bytes, unread] = [new Uint8Array(1 << 24), require("http2").createSecureServer(tls, () => arrived.resolve())];
+      const endless = () => new ReadableStream({ pull: c => c.enqueue(bytes.subarray(0, 1 << 16)) });
+      for (const body of [() => bytes, endless]) {
+        inForce.push(await send("http:" + (await deaf("")), both, { method: "POST", body: body() }));
+        inForce.push(await send("http:" + (await deaf("HTTP/1.1 200 OK\\r\\nContent-Length: 1\\r\\n\\r\\n")), both, { method: "POST", body: body() }));
+      }
+      inForce.push(await send("https:" + (await listen(unread)), { ...both, protocol: "http2" }, { method: "POST", body: endless() }));
+      inForce.push(await send("https:" + (await deaf("")), { connectTimeout: 1 }));
+      inForce.push(await send("https://a.invalid", { connectTimeout: 1, proxy: "http:" + (await deaf("HTTP/1.1 200 OK\\r\\n\\r\\n")) }));
+      const tunnel = opened => listen(require("http").createServer().on("connect", async (request, socket) => {
+        await opened(socket.on("error", () => {}));
+        const far = require("net").connect(request.url.split(":")[1], "127.0.0.1").on("error", () => {});
+        socket.write("HTTP/1.1 200 OK\\r\\n\\r\\n", () => socket.pipe(far).pipe(socket));
+      }));
+      const late = await tunnel(() => (arrived.resolve(), release.promise));
+      notInForce.push(await send(await origin("head"), { ...both, connectTimeout: 1, proxy: "http:" + late }));
+      const steady = await listen(require("https").createServer(tls, (request, response) => {
+        setInterval(() => request.read(1 << 17), 50, arrived.resolve());
+        release.promise.then(() => response.end("ok"));
+      }));
+      const large = new Uint8Array(1 << 25);
+      for (const body of [large, new ReadableStream({ pull: c => c.enqueue(large) })])
+        notInForce.push(await send("https:" + steady, { headersTimeout: 4000, proxy: "http:" + (await tunnel(() => {})) }, { method: "POST", body }));
+      const narrow = await listen(require("http2").createSecureServer(tls, reply));
+      notInForce.push(await send("https:" + narrow + "head", { ...both, protocol: "http2" }, upload(release.promise, 1e5)));
+      const widened = require("http2").createSecureServer(tls).on("session", it => it.setLocalWindowSize(1 << 24));
+      widened.on("stream", async stream => {
+        while (stream.readableLength <= stream.readableHighWaterMark) await new Promise(setImmediate);
+        stream.session.settings({ initialWindowSize: 1 << 24 }, arrived.resolve);
+        release.promise.then(() => (stream.respond(), stream.end("ok")));
+      });
+      notInForce.push(await send("https:" + (await listen(widened)), { ...both, protocol: "http2" }, upload(release.promise, 3e5)));
+      for (const protocol of ["http1.1", "http2"]) notInForce.push(await send(await origin("head"), { protocol, connectTimeout: 1 }));
+    }
+    await (await send(await origin("head"), { headersTimeout: ${ms ? 4000 : 1} })).result;
+    release.resolve();
+    for (const cases of [inForce, notInForce]) console.log((await Promise.all(cases.map(it => it.result))).join());
+    process.exit();
+  `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: { ...bunEnv, BUN_CONFIG_HTTP_IDLE_TIMEOUT: idleTimeout },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const unsent = "head,body,head,body,head,connect,connect";
+    const inForce = ms ? `head,body,head,head,head,body,head,head,head,${unsent}` : Array(9).fill("ok");
+    expect(stderr).toBe("");
+    expect(stdout).toBe(`${inForce}\n${Array(ms ? 16 : 11).fill(ms ? "ok" : "TimeoutError")}\n`);
+    expect(exitCode).toBe(0);
+  },
+  30_000,
+);
+
+it.concurrent(
+  "the timeouts of a dispatcher's route fail with undici's errors, whose making can do anything to the request",
+  async () => {
+    const script = /* js */ `
+    const { routeOf, withRoute } = require("bun:internal-for-testing").fetchDispatcherInternals;
+    const { Agent, errors, request } = require("undici");
+    const head = "HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\n\\r\\no";
+    const server = require("net").createServer(it => it.on("error", () => {}).once("data", data => data.includes("/body") && it.write(head)));
+    await require("events").once(server.listen(0, "127.0.0.1"), "listening");
+    const origin = "http://127.0.0.1:" + server.address().port;
+    const shorter = { headersTimeout: 1, bodyTimeout: 1 };
+    const agent = new Agent({ headersTimeout: 1e4, bodyTimeout: 1e4 });
+    Object.assign(routeOf(agent), shorter);
+    const show = error => [error.name, error.message, error.code, (error.cause ?? error) instanceof errors.UndiciError].join();
+    const sent = ["/head", "/body"].flatMap(path => [
+      fetch(origin + path, { dispatcher: agent }).then(response => response.text()),
+      fetch(origin + path, { dispatcher: agent.compose(it => it) }).then(response => response.text()),
+      request(origin + path, { dispatcher: agent.compose(it => it) }).then(response => response.body.text()),
+      fetch(origin + path, { dispatcher: agent, timeout: 1 }).then(response => response.text()),
+    ]);
+    const uncaught = new Set();
+    process.on("uncaughtException", error => uncaught.add(error));
+    for (const act of [
+      it => it.controller.abort(new RangeError("aborted")),
+      it => it.reader.cancel(),
+      it => Bun.gc(true, it.unread.pop()),
+      it => it.unread.pop()?.text().catch(() => {}),
+      it => { throw "thrown"; },
+    ]) {
+      const it = { controller: new AbortController(), unread: [] };
+      it.route = { ...shorter, timeoutError: () => (act(it), new SyntaxError("made")) };
+      const send = () => fetch(origin + "/body", { dispatcher: withRoute({}, () => it.route), signal: it.controller.signal });
+      it.unread.push(await send(), await send());
+      it.reader = (await send()).body.getReader();
+      sent.push(it.reader.read().then(() => it.reader.read()).then(read => (it.unread.push(it), read.done)));
+    }
+    // The head and the timeout reach this thread together.
+    const closed = new Int32Array(new SharedArrayBuffer(4));
+    const serve = \`const { parentPort, workerData } = require("worker_threads");
+      const server = require("net").createServer(it => it.on("error", () => {}).once("data", () => it.write(\${JSON.stringify(head)}))
+        .on("close", () => Atomics.notify(workerData, 0))).listen(0, "127.0.0.1", () => parentPort.postMessage(server.address().port));\`;
+    const [port] = await require("events").once(new (require("worker_threads").Worker)(serve, { eval: true, workerData: closed }), "message");
+    sent.push(fetch("http://127.0.0.1:" + port, { dispatcher: agent }).then(it => it.text().catch(error => it.status + show(error))));
+    Atomics.wait(closed, 0, 0);
+    console.log((await Promise.all(sent.map(it => it.catch(show)))).concat(...uncaught).join("\\n"));
+    process.exit();
+  `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout).toMatchInlineSnapshot(`
+      "TypeError,fetch failed,UND_ERR_HEADERS_TIMEOUT,true
+      TypeError,fetch failed,UND_ERR_HEADERS_TIMEOUT,true
+      HeadersTimeoutError,Headers Timeout Error,UND_ERR_HEADERS_TIMEOUT,true
+      TimeoutError,The operation timed out.,23,false
+      TypeError,terminated,UND_ERR_BODY_TIMEOUT,true
+      TypeError,terminated,UND_ERR_BODY_TIMEOUT,true
+      BodyTimeoutError,Body Timeout Error,UND_ERR_BODY_TIMEOUT,true
+      TimeoutError,The operation timed out.,23,false
+      RangeError,aborted,,false
+      true
+      TypeError,terminated,,false
+      TypeError,terminated,,false
+      TimeoutError,The operation timed out.,23,false
+      200TypeError,terminated,UND_ERR_BODY_TIMEOUT,true
+      thrown
+      "
+    `);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+  },
+  30_000,
+);
+
 it.concurrent(
   "the idle timer is an absolute deadline for the response header block (not re-armed by a byte drip)",
   async () => {

@@ -520,11 +520,11 @@ impl ClientSession {
         client.trace_request_stage();
         stream_ref.client = Some(client);
 
-        self.rearm_timeout();
         if let Err(err) = self.pump_send_bodies() {
             self.fail_all(err);
             return;
         }
+        self.rearm_timeout();
 
         if let Some(client) = &mut stream_mut(stream).client
             && client.flags.is_streaming_request_body
@@ -634,11 +634,11 @@ impl ClientSession {
             self.maybe_release();
             return;
         }
-        self.rearm_timeout();
         encode::drain_send_body(self, stream_mut(stream), usize::MAX);
         if let Err(err) = self.pump_send_bodies() {
-            self.fail_all(err);
+            return self.fail_all(err);
         }
+        self.rearm_timeout();
     }
 
     pub(crate) fn write_window_update(&mut self, stream_id: u32, increment: u31) {
@@ -774,7 +774,11 @@ impl ClientSession {
         // PING/SETTINGS-ACK alone don't reset the idle timer; only frames that
         // moved a stream (HEADERS/DATA/WINDOW_UPDATE on an active id) do. The
         // ACK of a liveness PING lifts that PING's cap.
-        if self.stream_progressed || was_awaiting_ping_ack != self.awaiting_ping_ack {
+        if self.stream_progressed
+            || was_awaiting_ping_ack != self.awaiting_ping_ack
+            || (self.streams.values().iter())
+                .any(|s| s.client.as_ref().is_some_and(|c| c.has_left_phase()))
+        {
             self.rearm_timeout();
         }
 

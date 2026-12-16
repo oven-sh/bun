@@ -171,6 +171,7 @@
 #include "webcrypto/JSCryptoKey.h"
 #include "webcrypto/JSSubtleCrypto.h"
 #include "ZigSourceProvider.h"
+#include "Undici.h"
 #include "UtilInspect.h"
 #include "Base64Helpers.h"
 #include "wtf/text/OrdinalNumber.h"
@@ -5260,6 +5261,13 @@ const JSC::ClassInfo GlobalObject::s_info = { "GlobalObject"_s, &Base::s_info, &
     CREATE_METHOD_TABLE(GlobalObject) };
 
 const JSC::ClassInfo NativeGlobals::s_info = { "NativeGlobals"_s, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(NativeGlobals) };
+
+bool GlobalObject::getOwnPropertySlot(JSC::JSObject* object, JSC::JSGlobalObject* lexicalGlobalObject, JSC::PropertyName propertyName, JSC::PropertySlot& slot)
+{
+    if (propertyName.isSymbol()) [[unlikely]]
+        return Bun::getOwnSymbolSlot(uncheckedDowncast<GlobalObject>(object), lexicalGlobalObject, propertyName, slot);
+    return Base::getOwnPropertySlot(object, lexicalGlobalObject, propertyName, slot);
+}
 
 bool NativeGlobals::getOwnPropertySlot(JSC::JSObject* object, JSC::JSGlobalObject* lexicalGlobalObject, JSC::PropertyName propertyName, JSC::PropertySlot& slot)
 {

@@ -125,6 +125,8 @@ public:
 
     static JSC::Structure* createStructure(JSC::VM& vm);
 
+    static bool getOwnPropertySlot(JSC::JSObject*, JSC::JSGlobalObject*, JSC::PropertyName, JSC::PropertySlot&);
+
     // Make binding code generation easier.
     GlobalObject* globalObject() { return this; }
 

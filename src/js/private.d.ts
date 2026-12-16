@@ -1456,6 +1456,7 @@ interface $BunModules {
   "internal/dgram": $ModuleValue<typeof import("./internal/dgram")>;
   "internal/dns": $ModuleValue<typeof import("./internal/dns")>;
   "internal/errors": $ModuleValue<typeof import("./internal/errors")>;
+  "internal/fetch_dispatcher": $ModuleValue<typeof import("./internal/fetch_dispatcher")>;
   "internal/fifo": $ModuleValue<typeof import("./internal/fifo")>;
   "internal/fixed_queue": $ModuleValue<typeof import("./internal/fixed_queue")>;
   "internal/freelist": $ModuleValue<typeof import("./internal/freelist")>;
@@ -2071,6 +2072,21 @@ interface AddEventListenerOptions {
   once?: boolean;
   passive?: boolean;
   signal?: AbortSignal;
+}
+
+// src/runtime/webcore/fetch/FetchTasklet.bind.ts
+declare namespace $Bindgen {
+  interface FetchDispatch {
+    head(status: number, statusText: string, fields: any[]): void;
+    /** Whether there is room for more. `undefined`: nobody wants the rest. */
+    data(chunk: unknown): boolean | undefined;
+    end(): void;
+    fail(message: string | undefined, cause: unknown, code: unknown): void;
+    toFields(headers: unknown): any[];
+    toBytes(chunk: unknown): Uint8Array;
+    toStream(file: Blob): ReadableStream;
+    toText(chunk: Uint8Array): string;
+  }
 }
 
 // src/runtime/node/node_fs_watcher.bind.ts, node_fs_stat_watcher.bind.ts

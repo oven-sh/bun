@@ -129,9 +129,12 @@ export default b.declarations(
     [...fetchFeatures, ...usesWhen(b.whenOperandStartsWith("input", "s3:", "S3:"), ...s3Features)],
     "Bun.fetch",
     "fetch",
+    ...nativeBindings("Bindgen", "fetch.bind.ts", "fetchWithoutDispatcher"),
   ),
   extendAll(fetchFeatures, "Bun.fetch.preconnect", "fetch.preconnect"),
+  extendAll(["Fetch"], ...nativeBindings("Bindgen", "fetch.bind.ts", "routeOrDispatcher", "whenUnfollowed")),
   extendAll([...fetchFeatures, ...s3Features], "Bun.FetchSession"),
+  extendAll(["Fetch"], "%FetchDispatch%"),
 
   extendAll(["Url"], "Bun.pathToFileURL", "URL", "URLSearchParams"),
   extendAll(["Events"], "CloseEvent", "CustomEvent", "ErrorEvent", "Event", "MessageEvent"),

@@ -2,6 +2,8 @@
 const kEmptyObject = Object.create(null);
 
 var fetch: (input: string | URL | Request, init?: object) => Promise<Response> = Bun.fetch;
+const fetchWithoutDispatcher = $bindgen("fetch.bind.ts", "fetchWithoutDispatcher");
+const routeOrDispatcher = $bindgen("fetch.bind.ts", "routeOrDispatcher");
 
 class FileReader extends EventTarget {
   constructor() {
@@ -71,8 +73,6 @@ function resolve(url: any, opts: any) {
 // *   idempotent?: boolean;
 // *   onInfo?: (info: { statusCode: number, headers: Object<string, string | string[]> }) => void;
 // *   responseHeader: 'raw' | null;
-// *   headersTimeout?: number | null;
-// *   bodyTimeout?: number | null;
 // *   upgrade?: boolean | string | null;
 // *   blocking?: boolean;
 
@@ -110,9 +110,56 @@ interface RequestOptions {
   reset?: boolean;
   throwOnError?: boolean;
   opaque?: unknown;
+  headersTimeout?: number | null;
+  bodyTimeout?: number | null;
 }
 
+const refusedByUndici = /^(expect|keep-alive|transfer-encoding|upgrade):|^connection:(?!.*close|keep-alive$)/i;
+
+/** What fetch() takes, as every version of undici takes it. */
+function toUndiciHeaders(given: any, url: URL, type: unknown) {
+  if ($isArray(given) && !$isArray(given[0] ?? given)) return given;
+  const isList = given && require("internal/undici/upstream").core_util().hasSafeIterator(given);
+  const entries = Object.entries(isList ? new Headers(given).toJSON() : given || {});
+  const kept = entries.filter(([name, value]) => !refusedByUndici.test(`${name}:${value}`));
+  const isSame = !isList && kept.length === entries.length;
+  const { length } = kept;
+  if ((url.username || url.password) && !kept.some(([name]) => /^authorization$/i.test(name)))
+    kept.push(["authorization", require("internal/undici/bun").basicAuthorization(url)]);
+  if (type && !kept.some(([name]) => /^content-type$/i.test(name))) kept.push(["content-type", type]);
+  return isSame && kept.length === length ? given || undefined : Object.fromEntries(kept);
+}
+
+/** undici goes by `size`, which is not true of a pipe or of a file in /proc or /sys. No more than that is read of a file that was asked. */
+async function withTrueSize(value: any, isPart: boolean) {
+  const { stat, bytes, stream } = Blob.prototype as any;
+  const stats = $inheritsBlob(value) && (await stat.$call(value));
+  const isFile = stats?.isFile?.();
+  if (!stats || (isFile && stats.size > 32 * 1024)) return value;
+  if (isPart) return new File([await bytes.$call(value)], (value as File).name ?? "", { type: value.type });
+  return isFile ? new Blob([await bytes.$call(value)], { type: value.type }) : stream.$call(value);
+}
+
+async function toUndiciBody(body: any, dispatcher: unknown) {
+  if ($inheritsBlob(body)) return withTrueSize(body, false);
+  // Another copy of undici knows its own FormData only.
+  const isOurs = dispatcher instanceof require("internal/undici/upstream").dispatcher_dispatcher();
+  if (!isOurs || body instanceof URLSearchParams) return new Response(body).blob();
+  const copy = new FormData();
+  let isSame = true;
+  for (const [name, part] of body) {
+    const sized = await withTrueSize(part, true);
+    isSame &&= sized === part;
+    copy.append(name, sized);
+  }
+  return isSame ? body : copy;
+}
+
+const timeoutOr = (ms: unknown, other: unknown) =>
+  typeof ms !== "number" || !(ms >= 0) ? other : ms === Infinity ? 0 : ms;
+
 async function send(url: string | URL, options?: RequestOptions) {
+  const dispatcher = dispatcherOf(options ?? url);
   const isUrlObject = $isObject(url) && !(url instanceof URL) && !require("internal/url").isURL(url);
   if (isUrlObject || (options?.path != null && Object.hasOwn(options, "path"))) {
     const { origin, path } = (options = resolve(url, options));
@@ -127,8 +174,8 @@ async function send(url: string | URL, options?: RequestOptions) {
     // idempotent, // GET and HEAD requests are idempotent by default
     // blocking = false,
     // upgrade = false,
-    // headersTimeout = 30000,
-    // bodyTimeout = 30000,
+    headersTimeout,
+    bodyTimeout,
     reset = false,
     throwOnError = false,
     body: inputBody,
@@ -155,6 +202,26 @@ async function send(url: string | URL, options?: RequestOptions) {
   if (method === "CONNECT") throw invalidArgument("invalid method");
   // idempotent = idempotent === undefined ? method === "GET" || method === "HEAD" : idempotent;
 
+  const selected = routeOrDispatcher(dispatcher);
+  // fetch() knows what a dispatcher means for other schemes, and for none.
+  const isHttp = (selected || (headersTimeout ?? bodyTimeout) != null) && /^\s*https?:/i.test(`${url}`);
+  if (isHttp && $isCallable(selected?.dispatch)) {
+    const { flatten, withLegacyOptions } = require("internal/undici/bun");
+    const { origin, pathname, search } = (url = new URL(url));
+    const { agent: _agent, dispatcher: _dispatcher, query: _query, ...rest } = flatten(options);
+    const opts = { ...rest, origin, path: pathname + search, method, __bunFetch: true };
+    const isBlob = $inheritsBlob(inputBody);
+    const isForm = inputBody instanceof FormData || inputBody instanceof URLSearchParams;
+    if (isBlob || (isForm && !selected.isMockActive)) opts.body = await toUndiciBody(inputBody, selected);
+    const lostType = isBlob && $inheritsReadableStream(opts.body) && (inputBody as Blob).type;
+    const headers = toUndiciHeaders(inputHeaders, url, lostType);
+    if (headers !== inputHeaders) opts.headers = headers;
+    // undici writes a record in its own way, which mocks match.
+    if ($isObject(query) && !query[Symbol.iterator]) Object.assign(opts, { path: pathname, query });
+    return require("internal/undici/upstream").api_api_request().$call(withLegacyOptions(selected, opts), opts);
+  }
+  maxRedirections ??= selected?.maxRedirections;
+
   if (inputBody && (method === "GET" || method === "HEAD")) {
     throw new Error("Body not allowed for GET or HEAD requests");
   }
@@ -170,7 +237,18 @@ async function send(url: string | URL, options?: RequestOptions) {
 
   const followRedirects = maxRedirections != null && maxRedirections > 0;
 
-  const resp = await fetch(url, {
+  let route: any;
+  if (isHttp && (!selected || $isCallable($isObject(selected) && $getByIdDirect(selected, "timeoutError")))) {
+    route = { __proto__: null, timeoutError: require("internal/undici/bun").timeoutError, ...selected };
+    route.headersTimeout = timeoutOr(headersTimeout, route.headersTimeout);
+    route.bodyTimeout = timeoutOr(bodyTimeout, route.bodyTimeout);
+    // The agent has to refuse it.
+    if (route.proxy !== undefined && (inputHeaders = new Headers(inputHeaders || undefined)).has("proxy-authorization"))
+      route = undefined;
+  }
+
+  const init = {
+    __proto__: null,
     signal,
     mode: "cors",
     method,
@@ -178,7 +256,11 @@ async function send(url: string | URL, options?: RequestOptions) {
     body: inputBody,
     redirect: followRedirects ? "follow" : "manual",
     maxRedirects: followRedirects ? maxRedirections : undefined,
-    keepalive: !reset,
+    keepalive: reset ? false : undefined,
+    dispatcher,
+  };
+  const resp: Response = await (route ? fetchWithoutDispatcher(url, init, route) : fetch(url, init)).catch(error => {
+    throw (Error.isError(error) && error.message === "fetch failed" && error.cause) || error;
   });
 
   const { status: statusCode, statusText, headers } = resp;
@@ -268,18 +350,50 @@ function serializeAMimeType() {
   notImplemented();
 }
 
-let globalDispatcher: any;
+const { fallback } = require("internal/fetch_dispatcher");
 
+// The compiler loses sight of the global object if it goes to defineProperty(), or if a key is not written out where it is used.
 function setGlobalDispatcher(dispatcher: any) {
   if (!$isCallable(dispatcher?.dispatch)) throw invalidArgument("Argument agent must implement Agent");
-  globalDispatcher = dispatcher;
+  const Wrapper = require("internal/undici/upstream").dispatcher_dispatcher1_wrapper();
+  let first = dispatcher;
+  if (!(dispatcher instanceof Wrapper) && dispatcher !== require("internal/undici/bun").defaultAgent()) {
+    first = new Wrapper(dispatcher);
+    Object.defineProperty(first, "isMockActive", { __proto__: null, get: () => dispatcher.isMockActive });
+  }
+  // The read defines what is missing, and not as enumerable.
+  store("second", dispatcher, () => {
+    if ((globalThis as any)[Symbol.for("undici.globalDispatcher.2")] !== dispatcher)
+      (globalThis as any)[Symbol.for("undici.globalDispatcher.2")] = dispatcher;
+  });
+  store("first", first, () => {
+    if ((globalThis as any)[Symbol.for("undici.globalDispatcher.1")] !== first)
+      (globalThis as any)[Symbol.for("undici.globalDispatcher.1")] = first;
+  });
 }
 
+function store(slot: "first" | "second", dispatcher: unknown, assign: () => void) {
+  try {
+    assign();
+    dispatcher = undefined;
+  } catch (error) {
+    if (Object.isExtensible(globalThis)) throw error;
+  }
+  fallback[slot] = dispatcher;
+}
+
+// Every version of undici writes the first one. What undici 8 writes there is a wrapper of the second one.
 function getGlobalDispatcher() {
-  return (globalDispatcher ??= require("internal/async_context_frame").run(
-    undefined,
-    () => new (require("internal/undici/upstream").dispatcher_agent())(),
-  ));
+  const first = fallback.first ?? (globalThis as any)[Symbol.for("undici.globalDispatcher.1")];
+  const agent = require("internal/undici/bun").defaultAgent();
+  try {
+    // The read finds nothing in a compiled program that does not name the symbol.
+    if (!first) (globalThis as any)[Symbol.for("undici.globalDispatcher.1")] = agent;
+  } catch {
+    fallback.first = agent;
+  }
+  if (first && first !== agent && !$isCallable(first.constructor?.wrapHandler)) return first;
+  return fallback.second || (globalThis as any)[Symbol.for("undici.globalDispatcher.2")] || first || agent;
 }
 
 // Add missing origin functions
@@ -310,7 +424,8 @@ function define<T>(name: string, value: T): T {
 
 // prettier-ignore
 const moduleExports = {
-  get Agent() { return define("Agent", require("internal/undici/upstream").dispatcher_agent()); },
+  // With a global dispatcher in its place, fetch() sees what the program puts on these two prototypes.
+  get Agent() { getGlobalDispatcher(); return define("Agent", require("internal/undici/upstream").dispatcher_agent()); },
   set Agent(value) { define("Agent", value); },
   get BalancedPool() { return define("BalancedPool", require("internal/undici/upstream").dispatcher_balanced_pool()); },
   set BalancedPool(value) { define("BalancedPool", value); },
@@ -322,7 +437,7 @@ const moduleExports = {
   set createRedirectInterceptor(value) { define("createRedirectInterceptor", value); },
   get DecoratorHandler() { return define("DecoratorHandler", require("internal/undici/upstream").handler_decorator_handler()); },
   set DecoratorHandler(value) { define("DecoratorHandler", value); },
-  get Dispatcher() { return define("Dispatcher", require("internal/undici/upstream").dispatcher_dispatcher()); },
+  get Dispatcher() { getGlobalDispatcher(); return define("Dispatcher", require("internal/undici/upstream").dispatcher_dispatcher()); },
   set Dispatcher(value) { define("Dispatcher", value); },
   get Dispatcher1Wrapper() { return define("Dispatcher1Wrapper", require("internal/undici/upstream").dispatcher_dispatcher1_wrapper()); },
   set Dispatcher1Wrapper(value) { define("Dispatcher1Wrapper", value); },

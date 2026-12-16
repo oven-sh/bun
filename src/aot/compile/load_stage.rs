@@ -974,6 +974,7 @@ impl<'a> Build<'a> {
             keeps_code_without_names: false,
             stays_in_compiled_files: true,
             may_ask_module_loader: false,
+            names_global_dispatcher: contents.names_global_dispatcher,
         };
         let used_at_start = builtins_used_at_start(options.aot, start);
         let further = FurtherLibraryCode {

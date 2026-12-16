@@ -577,6 +577,13 @@ const requestOptionNames = [
   "keepalive",
   "timeout",
   "decompress",
+  "dispatcher",
+  "dispatch",
+  "isMockActive",
+  "connectTimeout",
+  "headersTimeout",
+  "bodyTimeout",
+  "timeoutError",
   "compress",
   "encoding",
   "level",
@@ -1291,6 +1298,8 @@ const sentWithRequest = [
   b.reachableValuesStoredIn(b.resultSlot("reason")),
 ];
 
+const calledWithPhase = { times: "PerEvent", this: b.undefined, args: [b.int(0, 2)], result: "Escapes" } as const;
+
 const fetch = {
   args: { input: b.any.optional, init: b.any.optional },
   returns: settledWithAnyReason(b.instance("Response").fresh),
@@ -1302,13 +1311,12 @@ const fetch = {
   implementation: b.hostCall,
 } satisfies b.FunctionField;
 
-// fetch.rs preconnect: it counts its operands, takes the first as a string and parses it as an address. It opens a connection and answers nothing.
+// fetch.rs preconnect: it counts its operands, takes the first as a string and parses it as an address. It reads the global dispatcher, opens a connection and answers nothing.
 const preconnect = {
   args: { url: b.any.optional },
   returns: b.undefined,
   capability: "js",
   throws: true,
-  runsOnlyOperandCode: true,
   uses: { url: [b.runs("ToPrimitive")] },
   reads: externalState,
   writes: externalState,
@@ -2202,6 +2210,11 @@ export default b.declarations(
   ]),
 
   b.fn("fetch", fetch),
+  b.static("native:Bindgen:fetch.bind.ts:fetchWithoutDispatcher", {
+    ...fetch,
+    args: { ...fetch.args, route: b.any.optional },
+    uses: { ...fetch.uses, route: [...sentWithRequest, b.memberCalled(["timeoutError"], calledWithPhase)] },
+  }),
   // constructBunFetchObject in BunObject.cpp makes both functions, each with a member of its own.
   b.static("fetch.preconnect", preconnect),
   b.static("Bun.fetch.preconnect", preconnect),

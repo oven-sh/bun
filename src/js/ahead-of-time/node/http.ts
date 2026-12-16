@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e711819988cc5c66d009856c4f5973bcfd7e0909a15a207f06610c97f5ddc543.
+// Written against that file with the SHA-256 013bb0c1564164c6b20721c8c5e2aa0ba50f776e7bfd5a7c1200aad5d783da67.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 const { validateInteger, validateObject } = require("internal/validators");
@@ -96,7 +96,7 @@ function noopRestore() {}
 // Points the global http and
 // https agents at the proxy servers configured through the given environment
 // variables, returning a function that restores the previous agents.
-// (The fetch() global dispatcher half is not applicable here.)
+// (Unlike in Node.js, it leaves the global dispatcher of fetch() alone.)
 function setGlobalProxyFromEnv(env: Record<string, string | undefined> = process.env) {
   validateObject(env, "proxyEnv");
   const { parseProxyUrl, redactInvalidProxyUrl } = require("internal/http");

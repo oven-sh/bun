@@ -16,6 +16,8 @@ export const insecureHTTPParser = b.value({ returns: b.bool, rustPath: "bun_http
 /** The proxy that the environment names for a fetch() of `url`. */
 export const envProxyFor = b.fn({ args: { url: b.string.utf8 }, returns: b.string.utf8.nullable });
 export const isNoProxy = b.fn({ args: { hostname: b.string.utf8, port: b.u16 }, returns: b.bool });
+/** Changes when `bun test --isolate` has closed the sockets of a file. */
+export const testIsolationGeneration = b.fn({ returns: b.u32 });
 
 export const BunServer = b.union({ http: HTTPServer, https: HTTPSServer });
 /** `handlers` is `node:net`'s handler table for accepted sockets. Every `req.socket._handle` of `server` calls it, and starts with `data`. `alpnProtocols` is in wire format, empty for none. */

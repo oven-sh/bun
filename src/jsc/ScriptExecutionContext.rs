@@ -331,6 +331,8 @@ pub struct AbortHandle {
 pub(crate) struct AbortFollowers {
     head: Cell<*mut AbortHandle>,
     tail: Cell<*mut AbortHandle>,
+    /// With those that were told and have not let go of the signal.
+    pub(crate) count: Cell<usize>,
 }
 
 impl AbortFollowers {
@@ -475,6 +477,7 @@ impl AbortHandle {
         // SAFETY: fn contract.
         let handle = unsafe { &*this };
         handle.unfollow();
+        signal.followers().count.update(|count| count + 1);
         let reason = signal.reason_for_late_follower();
         if reason.is_none() {
             // SAFETY: fn contract. `unfollow` unlinked it, and it is about to hold the signal.
@@ -496,8 +499,9 @@ impl AbortHandle {
         // SAFETY: null, or a part of what `signal` holds.
         if let Some(followers) = unsafe { self.followers.get().as_ref() } {
             followers.unlink(self);
-            signal.did_lose_observer();
         }
+        signal.followers().count.update(|count| count - 1);
+        signal.did_lose_observer();
     }
 
     /// Leave the context without being told to stop (the owner finished or

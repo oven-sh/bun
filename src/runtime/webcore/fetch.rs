@@ -38,6 +38,7 @@ pub(crate) mod compress_body;
 #[path = "fetch/FetchSession.rs"]
 pub(crate) mod fetch_session;
 pub(crate) use self::fetch_session::FetchSession;
+use self::fetch_session::{ProxyArg, parse_proxy};
 
 #[path = "fetch/RequestInit.rs"]
 pub(crate) mod request_init;
@@ -60,8 +61,8 @@ use bun_http_jsc::method_jsc;
 use bun_http_types::Method::{Method, OwnedMethod};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{HTTPHeaderName, StringJsc as _, URLJsc as _};
-// `FromJsEnum for FetchRedirect` lives in bun_http_jsc; importing the impl crate
-// brings the trait impl into scope for `JSValue::get_optional_enum::<FetchRedirect>`.
+
+use crate::generated_bindgen::response::js_Request;
 use crate::node;
 use crate::node::types::PathLikeExt as _;
 use crate::node::types::{Encoding, PathOrFileDescriptor};
@@ -70,7 +71,9 @@ use crate::webcore::body::{BodyMixin, InternalBlob, Value as BodyValue};
 use crate::webcore::headers_ref::any_blob_content_type_opt;
 use crate::webcore::response::HeadersRef;
 use crate::webcore::s3::client as s3;
-use crate::webcore::{Blob, Body, ObjectURLRegistry, ReadableStream, Request, Response};
+use crate::webcore::{
+    AbortSignal, Blob, Body, ObjectURLRegistry, ReadableStream, Request, Response,
+};
 use crate::webcore::{blob, readable_stream, response};
 use bun_http_jsc as _;
 use bun_http_jsc::headers_jsc::from_fetch_headers;
@@ -82,11 +85,11 @@ use bun_s3_signing::SignOptions;
 use bun_url::PercentEncoding;
 use bun_url::URL as ZigURL;
 
-use self::fetch_tasklet::{FetchOptions, HTTPRequestBody};
 pub(crate) use self::fetch_tasklet::{
-    FetchTasklet, FetchTaskletDeinitHop, FetchTaskletDelivered, FetchTaskletRequestDrain,
-    FetchTaskletTrace,
+    FetchDispatch, FetchTasklet, FetchTaskletDeinitHop, FetchTaskletDelivered,
+    FetchTaskletRequestDrain, FetchTaskletTrace, when_unfollowed,
 };
+use self::fetch_tasklet::{FetchOptions, HTTPRequestBody};
 
 /// The `unix` option when it is a non-empty string.
 fn parse_unix(
@@ -297,6 +300,10 @@ pub(crate) fn preconnect(cx: &mut JsScope<'_>, url: &BunString) -> JsResult<()> 
     if vm.env_loader().get_http_proxy_for(&url).is_some() {
         return Ok(());
     }
+    // Nor may one that follows the global dispatcher.
+    if fetch_tasklet::select_dispatcher(global_object, None)?.is_some_and(|it| it.decides_peer) {
+        return Ok(());
+    }
     http::async_http::preconnect(href.into(), crate::socket::http_client_defaults(vm));
     Ok(())
 }
@@ -331,7 +338,38 @@ pub(crate) fn fetch(
     input: JsLocal<'_>,
     init: JsLocal<'_>,
 ) -> JsResult<JSValue> {
-    fetch_impl(cx.global(), input.to_js(), init.to_js(), None)
+    fetch_impl(cx.global(), input.to_js(), init.to_js(), Entry::Fetch)
+}
+
+pub(crate) fn fetch_without_dispatcher(
+    cx: &mut JsScope<'_>,
+    input: JsLocal<'_>,
+    init: JsLocal<'_>,
+    route: JsLocal<'_>,
+) -> JsResult<JSValue> {
+    let entry = Entry::WithoutDispatcher(route.to_js());
+    fetch_impl(cx.global(), input.to_js(), init.to_js(), entry)
+}
+
+pub(crate) fn route_or_dispatcher(cx: &mut JsScope<'_>, given: JsLocal<'_>) -> JsResult<JSValue> {
+    let given = Some(given.to_js()).filter(|given| given.to_boolean());
+    let selected = fetch_tasklet::select_dispatcher(cx.global(), given)?;
+    Ok(selected.map_or(JSValue::UNDEFINED, |it| it.route.unwrap_or(it.dispatcher)))
+}
+
+/// Whether `init` says how to connect, in options that only Bun's client follows.
+fn names_transport(global: &JSGlobalObject, init: JSValue) -> JsResult<bool> {
+    use jsc::CommonString::*;
+    let get = |key| JsResult::Ok((init.get_common_string(global, key)?).unwrap_or(JSValue::NULL));
+    let (proxy, tls) = (get(FetchOptionProxy)?, get(FetchOptionTls)?);
+    Ok(!get(FetchOptionSession)?.is_null()
+        || get(FetchOptionUnix)?.to_boolean()
+        || get(FetchOptionProtocol)?.is_string()
+        || matches!(parse_proxy(global, proxy)?, ProxyArg::Policy(_))
+        || (tls.is_object() && {
+            let tls = fetch_session::parse_tls(global, tls)?;
+            tls.given.is_some() || tls.check_server_identity.is_some()
+        }))
 }
 
 /// What `session.fetch` is bound from: `fetch()` with `this` as its session.
@@ -345,8 +383,17 @@ pub(crate) fn session_fetch(
         cx.global(),
         input.to_js(),
         init.to_js(),
-        Some(this_value.to_js()),
+        Entry::Session(this_value.to_js()),
     )
+}
+
+#[derive(Copy, Clone)]
+enum Entry {
+    Fetch,
+    /// With the route of the dispatcher that is calling, if it is an object.
+    WithoutDispatcher(JSValue),
+    /// A `session` in the init does not replace it.
+    Session(JSValue),
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -383,8 +430,7 @@ fn fetch_impl(
     ctx: &JSGlobalObject,
     first_arg: JSValue,
     options: JSValue,
-    // `session.fetch()`: the session, which a `session` in the init does not replace.
-    bound_session: Option<JSValue>,
+    entry: Entry,
 ) -> JsResult<JSValue> {
     let context = ctx.bun_vm().context_of_caller();
     // What script of a disposed `Bun.ModuleGraph` starts does not start, and reports nothing: no
@@ -402,6 +448,7 @@ fn fetch_impl(
     let vm_verbose_fetch = vm.get_verbose_fetch();
 
     let mut idle_timeout_seconds: Option<core::ffi::c_uint> = None;
+    let mut timeout_ms: Option<f64> = None;
     let mut verbose: http::HTTPVerboseLevel = if vm.log.level.get().at_least(bun_ast::Level::Debug)
     {
         http::HTTPVerboseLevel::Headers
@@ -563,10 +610,62 @@ fn fetch_impl(
         },
     )?;
 
+    // dispatcher: undici.Dispatcher | undefined;
+    let mut dispatcher = None;
+    let mut routed = None;
+    let mut route = None;
+    let mut transport = sources;
+    let is_http = url_type == URLType::Remote && !url.is_s3();
+    let refuse = |why: &str| {
+        let err =
+            global_this.to_type_error(jsc::ErrorCode::INVALID_ARG_VALUE, format_args!("{why}"));
+        Ok(JSPromise::rejected_promise(global_this, err).to_js())
+    };
+    const NOT_HTTP: &str = "fetch() cannot use a dispatcher with a file: or s3: URL.";
+    if let Entry::WithoutDispatcher(given) = entry
+        && given.is_object()
+    {
+        if !is_http {
+            return refuse(NOT_HTTP);
+        }
+        route = Some(given);
+        (transport.init, transport.input) = (route, None);
+    }
+    // A compiled program has `internal/fetch_dispatcher` only for what runtime-dependencies.builtins.ts lists.
+    if url_type != URLType::Blob && matches!(entry, Entry::Fetch) {
+        let given = sources.member(
+            |object| request_init::dispatcher_member(global_this, object),
+            |_| Ok(js_Request::dispatcher_get_cached(first_arg)),
+        )?;
+        if (is_http || given.is_some())
+            && let Some(selected) = fetch_tasklet::select_dispatcher(global_this, given)?
+            && (is_http || selected.decides_peer)
+        {
+            if !is_http {
+                return refuse(NOT_HTTP);
+            }
+            // An `input` that was meant to be a URL can come from anyone, and does not get to go around the dispatcher.
+            transport.input = input.filter(|_| !selected.decides_peer);
+            let value = selected.dispatcher;
+            // A mock is there to keep requests off the network, and what cannot dispatch is there to fail.
+            let is_skipped = transport
+                .object_member(|it| Ok(names_transport(global_this, it)?.then_some(())))?
+                .is_some()
+                && (value.get(global_this, "dispatch")?).is_some_and(JSValue::is_callable)
+                && !(value.get(global_this, "isMockActive")?).is_some_and(JSValue::to_boolean);
+            if !is_skipped {
+                route = selected.route;
+                routed = Some((value, given.is_none()));
+                dispatcher = routed.take_if(|_| route.is_none());
+                (transport.init, transport.input) = (route, None);
+            }
+        }
+    }
+
     // "session: Bun.FetchSession"
-    let session_hold: Option<fetch_session::SessionHold> = match bound_session {
-        Some(bound) => Some(fetch_session::SessionHold::from_js(global_this, bound)?),
-        None => sources.option(
+    let session_hold: Option<fetch_session::SessionHold> = match entry {
+        Entry::Session(bound) => Some(fetch_session::SessionHold::from_js(global_this, bound)?),
+        Entry::Fetch | Entry::WithoutDispatcher(_) => transport.option(
             global_this,
             jsc::CommonString::FetchOptionSession,
             |value| {
@@ -582,7 +681,7 @@ fn fetch_impl(
     // "tls: TLSConfig". A request's `tls` replaces its session's as a whole.
     let mut request_has_tls = false;
     let mut ssl_config: Option<http::ssl_config::SharedPtr> =
-        sources.option(global_this, jsc::CommonString::FetchOptionTls, |tls| {
+        transport.option(global_this, jsc::CommonString::FetchOptionTls, |tls| {
             if !tls.is_object() {
                 return Ok(None);
             }
@@ -612,7 +711,7 @@ fn fetch_impl(
     }
 
     // unix: string | undefined
-    let mut unix_socket_path: Box<[u8]> = sources
+    let mut unix_socket_path: Box<[u8]> = transport
         .option(
             global_this,
             jsc::CommonString::FetchOptionUnix,
@@ -630,7 +729,7 @@ fn fetch_impl(
     let request_has_unix = !unix_socket_path.is_empty();
 
     // protocol: "http2" | "h2" | "http1.1" | "h1" | undefined.
-    let forced_protocol: Option<http::Protocol> = sources.option(
+    let forced_protocol: Option<http::Protocol> = transport.option(
         global_this,
         jsc::CommonString::FetchOptionProtocol,
         |protocol| {
@@ -653,6 +752,7 @@ fn fetch_impl(
     )?;
 
     // timeout: false | number | undefined
+    let mut route_of_timeouts = route;
     let disable_timeout = sources
         .option(
             global_this,
@@ -663,6 +763,7 @@ fn fetch_impl(
                 };
                 // A finite positive `timeout` (in ms) also governs the socket idle deadline, instead of `BUN_CONFIG_HTTP_IDLE_TIMEOUT`.
                 if ms.is_finite() && ms > 0.0 {
+                    timeout_ms = Some(ms);
                     idle_timeout_seconds =
                         Some((ms / 1000.0).ceil().min(core::ffi::c_uint::MAX as f64)
                             as core::ffi::c_uint);
@@ -671,21 +772,23 @@ fn fetch_impl(
                 Ok(Some(!ms.is_finite() || timeout.to_int32() == 0))
             },
         )?
+        .inspect(|_| route_of_timeouts = None)
         .unwrap_or(false);
 
     // redirect: "follow" | "error" | "manual" | undefined;
     let redirect_type: FetchRedirect = sources
         .member(
-            |object| object.get_optional_enum::<FetchRedirect>(global_this, "redirect"),
+            |object| request_init::redirect_member(global_this, object),
             |req| Ok(Some(req.flags.redirect)),
         )?
         .unwrap_or(FetchRedirect::Follow);
 
     // keepalive: boolean | undefined; the session's setting is the default.
-    let disable_keepalive = sources
-        .option(global_this, jsc::CommonString::FetchOptionKeepalive, |v| {
-            Ok(flag(v))
-        })?
+    let keepalive_of = |init, input| {
+        let key = jsc::CommonString::FetchOptionKeepalive;
+        InitSources { init, input }.option(global_this, key, |v| Ok(flag(v)))
+    };
+    let disable_keepalive = (keepalive_of(options_object, input)?.or(keepalive_of(route, None)?))
         .map_or_else(
             || session.is_some_and(|c| !c.keep_alive()),
             |keepalive| !keepalive,
@@ -716,11 +819,13 @@ fn fetch_impl(
     let mut proxy_headers: Option<Headers> = None;
     let mut proxy_direct = false;
     let mut proxy_respects_no_proxy = true;
+    let mut names_proxy = false;
     {
-        let proxy_option: Option<fetch_session::ProxyOption> = sources.option(
+        let proxy_option: Option<fetch_session::ProxyOption> = transport.option(
             global_this,
             jsc::CommonString::FetchOptionProxy,
             |proxy_arg| {
+                names_proxy = proxy_arg != JSValue::FALSE;
                 Ok(match fetch_session::parse_proxy(global_this, proxy_arg)? {
                     fetch_session::ProxyArg::Policy(policy) => Some(policy),
                     _ => None,
@@ -861,8 +966,19 @@ fn fetch_impl(
                 }
             }
 
+            // A tunnel would take it to the origin, so undici's ProxyAgent refuses it.
+            if names_proxy
+                && route.is_some()
+                && fetch_headers.fast_has(HTTPHeaderName::ProxyAuthorization)
+            {
+                if routed.is_none() {
+                    return refuse("Proxy-Authorization should be sent in ProxyAgent constructor");
+                }
+                (dispatcher, route, route_of_timeouts, proxy) = (routed, None, None, None);
+            }
+
             if let Some(upgrade_) = fetch_headers.fast_get(HTTPHeaderName::Upgrade) {
-                if http::upgrade_header_is_not_h2(upgrade_.slice()) {
+                if dispatcher.is_none() && http::upgrade_header_is_not_h2(upgrade_.slice()) {
                     upgraded_connection = true;
                 }
             }
@@ -1122,6 +1238,7 @@ fn fetch_impl(
             return Ok(rejected_value);
         }
     }
+    let mut file_for_dispatcher = JSValue::UNDEFINED;
     if let Some(blob::store::Data::File(file)) = body.store().map(|store| &store.data) {
         'prepare_body: {
             let mut open_path_buf = bun_paths::Path::new();
@@ -1152,11 +1269,12 @@ fn fetch_impl(
                     .env_loader()
                     .get_http_proxy_for(&url)
                     .is_some_and(|env_proxy| env_proxy.is_https());
-            if proxy.is_none()
-                && !env_proxy_is_tls
-                && compress.is_none()
-                && http::SendFile::is_eligible(&url)
-            {
+            let is_eligible = match dispatcher {
+                // It reads the file by itself, from the start for each hop.
+                Some(_) => matches!(file.pathlike, PathOrFileDescriptor::Path(_)),
+                None => proxy.is_none() && !env_proxy_is_tls && http::SendFile::is_eligible(&url),
+            };
+            if is_eligible && compress.is_none() {
                 'use_sendfile: {
                     let stat: bun_sys::Stat = match bun_sys::fstat(opened_file.fd()) {
                         Ok(result) => result,
@@ -1203,6 +1321,11 @@ fn fetch_impl(
                         break 'prepare_body;
                     }
 
+                    if dispatcher.is_some() {
+                        let window = body.blob().dupe();
+                        window.size.set(sf.remain as blob::SizeType);
+                        file_for_dispatcher = window.into_js(global_this);
+                    }
                     body = HTTPRequestBody::Sendfile(sf);
 
                     break 'prepare_body;
@@ -1243,7 +1366,7 @@ fn fetch_impl(
     // Automatic request-body compression. Only buffered bodies (Blob bytes,
     // ArrayBuffer/TypedArray, string) are handled; ReadableStream and sendfile
     // are skipped. S3 destinations replace the header set with a signed one,
-    // so compression is skipped there too. The actual compression runs on the
+    // so compression is skipped there too. Without a dispatcher, the compression runs on the
     // HTTP thread (HTTPClient::compress_body_for_send) so it can reuse CompressorState's shared
     // scratch buffer; here we only commit to it by appending Content-Encoding
     // and forwarding the option.
@@ -1440,6 +1563,34 @@ fn fetch_impl(
         };
     }
 
+    let (mut phase_timeouts, mut timeout_error) = (None, None);
+    if let Some(route) = route_of_timeouts {
+        let seconds = |name| -> JsResult<_> {
+            let ms = route.get(global_this, name)?.and_then(JSValue::get_number);
+            Ok(ms.map(|ms| (ms / 1000.0).ceil() as core::ffi::c_uint))
+        };
+        let timeouts = [
+            seconds("connectTimeout")?,
+            seconds("headersTimeout")?,
+            seconds("bodyTimeout")?.filter(|_| !upgraded_connection),
+        ];
+        phase_timeouts = Some(timeouts).filter(|it| *it != [None; 3]);
+        if phase_timeouts.is_some()
+            && let Some(make) =
+                (route.get(global_this, "timeoutError")?).filter(|it| it.is_object())
+        {
+            timeout_error = Some(Box::new(fetch_tasklet::TimeoutError {
+                make: jsc::Weak::create_passive(make, global_this),
+                is_cause: matches!(entry, Entry::Fetch),
+                made: Default::default(),
+            }));
+        }
+    }
+    let signal_of_route = match route {
+        Some(route) => route.fast_get(global_this, jsc::BuiltinName::signal)?,
+        None => None,
+    };
+
     // Only create this after we have validated all the input.
     // or else we will leak it
     let promise = jsc::JSPromiseStrong::init(global_this);
@@ -1449,6 +1600,13 @@ fn fetch_impl(
     let url_len = url.href.len();
     let mut request_headers = headers.take().unwrap_or_default();
     let fetch_options = FetchOptions {
+        dispatcher: dispatcher.map(|(value, is_global)| fetch_tasklet::Dispatcher {
+            value,
+            is_global,
+            timeout_ms: disable_timeout.then_some(0.0).or(timeout_ms),
+            sends_text: compress.is_none() && body.is_text(),
+            file: file_for_dispatcher,
+        }),
         method: method.to_ref(&mut request_headers),
         url_len,
         headers: request_headers,
@@ -1457,6 +1615,8 @@ fn fetch_impl(
         disable_keepalive,
         disable_timeout,
         idle_timeout_seconds,
+        phase_timeouts,
+        timeout_error,
         disable_decompression,
         max_redirects,
         reject_unauthorized,
@@ -1474,6 +1634,7 @@ fn fetch_impl(
         proxy_headers: proxy_headers.take(),
         url_proxy_buffer: url_proxy_buffer.into_boxed_slice(),
         signal,
+        signal_of_route: signal_of_route.and_then(AbortSignal::ref_from_js),
         ssl_config: ssl_config.take(),
         upgraded_connection,
         forced_protocol,

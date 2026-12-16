@@ -31,6 +31,10 @@ pub(crate) fn is_no_proxy(hostname: &[u8], port: u16) -> bool {
     (VirtualMachine::get().env_loader()).is_no_proxy(hostname, port)
 }
 
+pub(crate) fn test_isolation_generation() -> u32 {
+    VirtualMachine::get().test_isolation_generation.get()
+}
+
 pub(crate) fn set_server_app_flags(
     server: BunServer<'_>,
     lenient_http_flags: u8,

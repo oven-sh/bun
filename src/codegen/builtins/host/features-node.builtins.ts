@@ -269,7 +269,10 @@ export default b.declarations(
 
   extendAll(["NodeFetch"], "node-fetch", ...nativeBindings("Cpp", "NodeFetch.cpp", "createNodeFetchInternalBinding")),
 
-  extendAll(["Undici"], ...nativeBindings("Bindgen", "node_http_binding.bind.ts", "envProxyFor", "isNoProxy")),
+  extendAll(
+    ["Undici"],
+    ...nativeBindings("Bindgen", "node_http_binding.bind.ts", "envProxyFor", "isNoProxy", "testIsolationGeneration"),
+  ),
 
   extendAll(["NodeEvents"], "node:events"),
   extendAll(["NodeRepl"], "node:repl"),

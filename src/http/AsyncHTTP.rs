@@ -145,6 +145,8 @@ fn make_client<'a>(
         flags: Flags::default(),
         is_streaming_response_body: false,
         idle_timeout_seconds: None,
+        phase_timeouts: None,
+        armed: Default::default(),
         state: InternalState::default(),
         tls_props: None,
         custom_ssl_ctx: None,
@@ -215,6 +217,7 @@ pub struct Options<'a> {
     /// Per-request idle timeout override in seconds; see
     /// `HTTPClient::idle_timeout_seconds`.
     pub idle_timeout_seconds: Option<core::ffi::c_uint>,
+    pub phase_timeouts: Option<crate::PhaseTimeouts>,
     pub verbose: Option<HTTPVerboseLevel>,
     pub disable_keepalive: Option<bool>,
     pub disable_decompression: Option<bool>,
@@ -345,6 +348,7 @@ impl<'a> AsyncHTTP<'a> {
         if let Some(val) = options.idle_timeout_seconds {
             this.client.idle_timeout_seconds = Some(val);
         }
+        this.client.phase_timeouts = options.phase_timeouts;
         if let Some(val) = options.verbose {
             this.client.verbose = val;
         }
@@ -549,7 +553,7 @@ impl InFlightRequest {
         }
     }
 
-    fn into_inner(self) -> AliasableBox<AsyncHTTP<'static>> {
+    pub(crate) fn into_inner(self) -> AliasableBox<AsyncHTTP<'static>> {
         let _ = ManuallyDrop::new(self.unfinished);
         ManuallyDrop::into_inner(self.http)
     }
@@ -607,7 +611,11 @@ impl InFlightRequest {
         let mut this = self.into_inner().into_box();
         this.elapsed = http_thread_timer_read().saturating_sub(this.elapsed);
         bun_core::scoped_log!(AsyncHTTP, "finish: {:?}", this.elapsed);
+        Self::hand_over(this);
+    }
 
+    #[inline]
+    pub(crate) fn hand_over(mut this: FinishedRequest) {
         let mut result = this.client.to_result();
         if result.is_success() {
             result.body_owned = core::mem::take(&mut this.client.state.decoded_body.list);

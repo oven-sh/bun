@@ -158,6 +158,7 @@ const prototypesWithoutConstructor = [
   "%FFI%.prototype",
   "%FFICallback%.prototype",
   "%FSWatcher%.prototype",
+  "%FetchDispatch%.prototype",
   "%FileInternalReadableStreamSource%.prototype",
   "%HTMLBundle%.prototype",
   "%HTMLRewriterTransform%.prototype",

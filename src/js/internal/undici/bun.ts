@@ -1,15 +1,21 @@
-// What patches/undici and scripts/update-undici.ts call from undici's code: what undici 5 to 7 had.
+// What patches/undici and scripts/update-undici.ts call from undici's code: what undici 5 to 7 had, and Bun's own client under fetch().
 const upstream = require("internal/undici/upstream");
 const AsyncContextFrame = require("internal/async_context_frame");
 const errors = upstream.core_errors();
-const { kDispatch, kUrl } = upstream.core_symbols();
+const { kBody, kClients, kClose, kClosed, kDestroy, kDestroyed, kDispatch, kUrl } = upstream.core_symbols();
+const { kHttpProxyAgent, kHttpsProxyAgent, kNoProxyAgent } = upstream.core_symbols();
+const { kMockAgent } = upstream.mock_mock_symbols();
 
+const fetch = $bindgen("fetch.bind.ts", "fetchWithoutDispatcher");
+const whenUnfollowed = $bindgen("fetch.bind.ts", "whenUnfollowed");
 const envProxyFor = $bindgen("node_http_binding.bind.ts", "envProxyFor");
 const isNoProxy = $bindgen("node_http_binding.bind.ts", "isNoProxy");
+const testIsolationGeneration = $bindgen("node_http_binding.bind.ts", "testIsolationGeneration");
 const kController = Symbol("controller");
 const kInnerAgent = Symbol("inner agent");
 /** On the clients of an Agent that a MockAgent has had. */
 const kMocked = Symbol("mocked");
+const kNative = Symbol("native client");
 const kProxy = Symbol("proxy");
 
 // What decides who sends a request calls nothing that script can replace.
@@ -123,10 +129,13 @@ const levels = ["Agent", "BalancedPool", "Pool", "Client"];
 
 /** For each of undici's dispatchers, which has its options in the argument `at`. */
 function adopt(Base: new (...args: any[]) => any, at: number) {
+  const { dispatch } = Base.prototype;
   let level = levels.length - 1;
   while (level >= 0 && levels[level] !== Base.name) level--;
 
   class Adopted extends Base {
+    declare [kNative]: NativeClient | undefined;
+
     constructor(...args: any[]) {
       const isProxyUrl = typeof args[at] === "string" || (Base.name === "ProxyAgent" && args[at] instanceof URL);
       const options = (args[at] = flatten(isProxyUrl ? { uri: args[at] } : args[at]));
@@ -145,6 +154,7 @@ function adopt(Base: new (...args: any[]) => any, at: number) {
       const agent: any = this;
       const frame = AsyncContextFrame.currentGraphFrame();
       let next = (opts: any, handler: unknown) => {
+        if ($getByIdDirect(opts, "__bunFetch") && this[kNative]?.dispatch(opts, handler)) return true;
         // As in node:http, a connection belongs to the Bun.ModuleGraph that made its dispatcher.
         if (AsyncContextFrame.graphOf(frame) === AsyncContextFrame.currentGraph())
           return super[kDispatch](opts, handler);
@@ -155,6 +165,24 @@ function adopt(Base: new (...args: any[]) => any, at: number) {
         const max = opts.maxRedirections ?? options.maxRedirections;
         return max ? redirect(next, max, { origin: agent[kUrl]?.origin, ...opts }, handler) : next(opts, handler);
       };
+
+      if (at) return;
+      let route: () => object | undefined;
+      if (Base.name === "Agent") route = (this[kNative] = new NativeClient(this, options)).route;
+      else if (Base.name === "ProxyAgent") route = () => agent[kInnerAgent].$fetchRoute();
+      else route = routeOfEnvironment(this, options);
+      agent.$fetchRoute = function () {
+        if (this !== agent || this.dispatch !== dispatch || interceptors.length) return;
+        if (!this[kClosed] && !this[kDestroyed]) return route();
+      };
+    }
+
+    [kClose](): Promise<unknown> {
+      return Promise.all([this[kNative]?.end("close"), super[kClose]()]);
+    }
+
+    [kDestroy](error: unknown): Promise<unknown> {
+      return Promise.all([this[kNative]?.end("destroy", error), super[kDestroy](error)]);
     }
   }
   return Object.defineProperties(Adopted, { name: own({ value: Base.name }), length: own({ value: Base.length }) });
@@ -246,20 +274,335 @@ function basicAuthorization({ username, password }: URL) {
 }
 
 const nativeMaxHeaderSize = 1024 * 1024;
+const proxiesOfEnvironment = () => `${envProxyFor("http://")} ${envProxyFor("https://")}`;
+
+function hasValues(object: any) {
+  for (const name in own(object)) if (object[name] != null) return true;
+  return false;
+}
+const isPositive = (value: any) => typeof value === "number" && value > 0 && value < Infinity;
+/** Native timers tick every 4 seconds. */
+const isCoarse = (ms: any) => ms === 0 || (typeof ms === "number" && ms >= 10e3);
+const is = (expected: unknown) => (value: unknown) => value === expected;
+
+// What a route says, or what changes nothing for fetch(): these names with any value, and those with some.
+// prettier-ignore
+const fitAlways = own({
+  connect: 1, tls: 1, socketPath: 1, uri: 1, token: 1, auth: 1, headers: 1, requestTls: 1, proxyTls: 1, interceptors: 1,
+  maxRedirections: 1, keepAliveTimeoutThreshold: 1, autoSelectFamilyAttemptTimeout: 1, strictContentLength: 1,
+  webSocket: 1, eventSource: 1, keepAliveMsecs: 1, maxSockets: 1, maxFreeSockets: 1, maxTotalSockets: 1, timeout: 1,
+  rejectUnauthorized: 1,
+});
+// prettier-ignore
+const fitAlwaysInConnect = own({
+  autoSelectFamilyAttemptTimeout: 1, ALPNProtocols: 1, requestCert: 1, honorCipherOrder: 1, minDHSize: 1, dhparam: 1,
+  sessionTimeout: 1, sessionIdContext: 1, ticketKeys: 1, handshakeTimeout: 1,
+});
+const fits: Record<string, (value: any) => boolean> = own({
+  allowH2: is(false),
+  autoSelectFamily: is(true),
+  bodyTimeout: isCoarse,
+  connections: (count: any) => count === 0 || count >= 256,
+  connectTimeout: isCoarse,
+  headersTimeout: isCoarse,
+  keepAlive: is(true),
+  keepAliveMaxTimeout: isPositive,
+  keepAliveTimeout: isPositive,
+  maxCachedSessions: is(100),
+  maxHeaderSize: is(nativeMaxHeaderSize),
+  maxResponseSize: is(-1),
+  noDelay: is(true),
+  pipelining: (count: any) => typeof count === "number" && count % 1 === 0 && count >= 0,
+  proxyTunnel: is(false),
+  timeout: isCoarse,
+});
+function hasMisfit(options: any, always: object, isAllowed?: (name: string) => boolean) {
+  for (const name in own(options)) {
+    if (options[name] != null && !(name in always) && !fits[name]?.(options[name]) && !isAllowed?.(name)) return true;
+  }
+  return false;
+}
+function isNativeTls(name: string) {
+  const keys = require("internal/tls").nodeClientTlsKeys;
+  let i = keys.length - 1;
+  while (i >= 0 && keys[i] !== name) i--;
+  // Bun's client passes `checkServerIdentity` the certificate without its issuers.
+  return name === "secureProtocol" || (name !== "checkServerIdentity" && i >= 0);
+}
+
+function routeOfEnvironment(agent: any, options: any) {
+  const { [kNoProxyAgent]: direct, [kHttpProxyAgent]: http, [kHttpsProxyAgent]: https } = agent;
+  const { httpProxy, httpsProxy, noProxy, token, auth, headers } = options;
+  const seen = proxiesOfEnvironment();
+  // Bun's client does not take the proxy for http to https.
+  const isPlain =
+    !hasValues([httpProxy, httpsProxy, noProxy, token, auth, headers]) && (https !== http || http === direct);
+  let route: object | undefined;
+  return () => {
+    const given = isPlain && http.$fetchRoute() && https.$fetchRoute() && direct.$fetchRoute();
+    if (given && proxiesOfEnvironment() === seen) return (route ??= own({ ...given, proxy: null }));
+  };
+}
+
+// Keep in sync with src/http/lib.rs
+const enum Phase {
+  Connect,
+  Head,
+  Body,
+}
+function timeoutError(phase: Phase) {
+  if (phase === Phase.Connect) return new errors.ConnectTimeoutError();
+  return phase === Phase.Head ? new errors.HeadersTimeoutError() : new errors.BodyTimeoutError();
+}
+
+/** MockAgent puts its mocks among the clients of its Agent, which must not send past them. */
+const isMock = (client: any) => client?.[kMockAgent]?.isMockActive;
+
+let NativeRequest: any;
+
+class NativeClient {
+  #agent: any;
+  #options: any;
+  #connect: any;
+  /** False for none, and undefined for what the environment says. */
+  #proxy: any;
+  #route: any;
+  /** Of each route that may have a request on it. The default agent gets a new one after close(). */
+  #sessions = new Map<AbortController, Bun.FetchSession | undefined>();
+  #frame = AsyncContextFrame.currentGraphFrame();
+  #proxyAgents = new Map<string, any>();
+
+  constructor(agent: any, options: any) {
+    const { [kProxy]: proxy, tls, socketPath, connect } = options;
+    this.#agent = agent;
+    this.#proxy = proxy;
+    this.#options = proxy ? proxy.opts : options;
+    this.#connect = own(proxy ? proxy.opts.requestTls : { ...tls, socketPath, ...connect });
+    // node:tls reads an own `undefined` as true, whatever NODE_TLS_REJECT_UNAUTHORIZED says.
+    if ("rejectUnauthorized" in this.#connect)
+      this.#connect.rejectUnauthorized = this.#connect.rejectUnauthorized !== false;
+  }
+
+  isWatched() {
+    const { _events: events, [kClients]: clients } = this.#agent;
+    let isWatched = events && (events.connect || events.disconnect || events.connectionError);
+    if (clients[kMocked]) clients.$forEach((client: any) => (isWatched ||= isMock(client)));
+    return isWatched;
+  }
+
+  route = (origin?: string) => {
+    if (this.isWatched()) return;
+    if (this.#route === undefined) this.#route = this.#findRoute() ?? null;
+    const route = this.#route ?? undefined;
+    if (!route?.tls) return route;
+    // Bun's client has one set of TLS options for the proxy and the origin.
+    const proxies = this.#proxy !== undefined ? this.#proxy.url : origin ? envProxyFor(origin) : proxiesOfEnvironment();
+    if (!endsScheme(`${proxies}`, true)) return route;
+  };
+
+  #findRoute() {
+    const options = this.#options;
+    const connect = this.#connect;
+    const proxy = this.#proxy;
+    const { keepAliveTimeout, keepAliveMaxTimeout, proxyTls } = options;
+    if (hasMisfit(options, fitAlways) || hasMisfit(connect, fitAlwaysInConnect, isNativeTls)) return;
+    if (!proxy) {
+      if ($isCallable(options.connect)) return;
+    } else if (proxy.protocol === "https:" ? hasValues(proxyTls) : proxy.protocol !== "http:") return;
+    else if (hasMisfit(proxyTls, fitAlwaysInConnect, isNativeTls)) return;
+
+    const { headersTimeout, bodyTimeout, connectTimeout, maxRedirections } = options;
+    const route = own({ proxy, headersTimeout, bodyTimeout, maxRedirections, timeoutError });
+    route.connectTimeout = connect.timeout === Infinity ? 0 : (connect.timeout ?? connectTimeout);
+    // Bun's client has the same one for the handshake with the proxy.
+    if (proxy?.protocol === "https:" && route.connectTimeout !== connectTimeout) return;
+    try {
+      if (hasMisfit(connect, fitAlwaysInConnect))
+        route.tls = require("internal/tls").nodeClientTlsToNative(own(connect));
+    } catch {
+      return;
+    }
+    if (proxy || keepAliveTimeout || keepAliveMaxTimeout) {
+      const idle = Math.min(keepAliveTimeout ?? Infinity, keepAliveMaxTimeout ?? Infinity);
+      const init = own({ keepAlive: own(idle < Infinity && { idleTimeout: Math.floor(idle / 1e3) || 1 }) });
+      route.session = AsyncContextFrame.run(this.#frame, () => new Bun.FetchSession(init));
+    }
+    if ((connect.allowH2 ?? options.allowH2) === false) route.protocol = "http1.1";
+    if (options.pipelining === 0) route.keepalive = false;
+    const destroyed = new AbortController();
+    this.#sessions.set(destroyed, route.session);
+    route.signal = destroyed.signal;
+    return route;
+  }
+
+  /** For what comes from fetch(). Returns false for what is left to undici's client. */
+  dispatch(given: any, handler: unknown) {
+    const opts = own(given);
+    const origin = `${opts.origin}`;
+    const { _events: events, [kClients]: clients } = this.#agent;
+    if (opts.servername || isMock(clients.$get(origin)) || isMock(clients.$get(origin + "#http1-only"))) return false;
+    // Any library can listen to the default one.
+    if (events?.connect && this.#agent !== theDefaultAgent) return false;
+    const route = this.route(origin);
+    if (route && this.#send(route, origin, opts, handler)) return true;
+
+    const { factory, localAddress, connect } = this.#options;
+    const { lookup, socketPath, path, blockList } = this.#connect;
+    // These want the socket to the origin.
+    if (factory || localAddress || $isCallable(connect) || lookup || socketPath || path || blockList) return false;
+    const proxy = this.#proxy === undefined && envProxyFor(origin);
+    if (!proxy) return false;
+    let proxyAgent = this.#proxyAgents.$get(proxy);
+    if (!proxyAgent) {
+      const requestTls = hasValues(this.#connect) ? this.#connect : null;
+      const options = { ...this.#options, uri: proxy, requestTls, proxyTls: null, token: null, auth: null, headers: null }; // prettier-ignore
+      proxyAgent = AsyncContextFrame.run(this.#frame, () => new (upstream.dispatcher_proxy_agent())(options));
+      this.#proxyAgents.$set(proxy, proxyAgent);
+    }
+    proxyAgent.dispatch(given, handler);
+    return true;
+  }
+
+  #send(route: any, origin: string, opts: any, handler: unknown) {
+    const { path, method, headersTimeout, bodyTimeout } = opts;
+    // fetch() passes an iterable on, and the bytes or the file in it if it has them. What retries or redirects wraps it.
+    let upload = opts.body;
+    while (upload?.[kBody]) upload = upload[kBody];
+    const body = ($isObject(upload) && $getByIdDirectPrivate(upload, "wholeBody")) || opts.body;
+    const isWhole = !$isObject(body) || ArrayBuffer.isView(body) || body instanceof ArrayBuffer || body instanceof Blob;
+    const url = URL.parse(origin + path);
+    if (url?.origin !== origin || url.href !== origin + path || url.href.includes("#")) return false;
+    if (opts.upgrade || opts.onInfo || opts.responseHeaders || opts.allowH2 || opts.typeOfService != null) return false;
+    if (opts.idempotent === false || opts.headers?.next || !(isWhole || body[Symbol.asyncIterator])) return false;
+    if (!isCoarse(headersTimeout ?? 0) || !isCoarse(bodyTimeout ?? 0) || /^(connect|track)$/i.test(method))
+      return false;
+
+    NativeRequest ??= class extends upstream.core_request() {
+      /** Native code publishes for what it sends. */
+      get channels() {
+        return undefined;
+      }
+    };
+    const request = new NativeRequest(origin, own({ ...opts, body, throwOnError: null }), handler);
+    if ((request.host ?? url.host) !== url.host || (request.body && /^(get|head|trace)$/i.test(method))) return false;
+    const { contentLength } = request;
+    if (!isWhole && contentLength != null) request.headers.push("content-length", `${contentLength}`);
+    if ((headersTimeout ?? bodyTimeout) != null) {
+      route = own({ ...route, headersTimeout: headersTimeout ?? route.headersTimeout });
+      route.bodyTimeout = bodyTimeout ?? route.bodyTimeout;
+    }
+    this.#carry(request, route);
+    return true;
+  }
+
+  async #carry(request: any, route: any) {
+    const controller = new AbortController();
+    let pending: Promise<Response> | undefined, resume: (() => void) | undefined;
+    const abort = (error?: unknown) => {
+      if (request.aborted || request.completed) return;
+      upstream.core_util().errorRequest(this.#agent, request, error || new errors.RequestAbortedError());
+      controller.abort();
+      resume?.();
+    };
+    try {
+      request.onRequestStart(abort, null);
+      if (request.aborted) return;
+      const headers: [string, string][] = [];
+      for (let i = 0; i < request.headers.length; i += 2) {
+        for (const value of [request.headers[i + 1]].flat()) headers.push([request.headers[i], value]);
+      }
+      const { method, body, reset } = request;
+      const keepalive = reset == null ? undefined : !reset;
+      const init = {
+        method,
+        headers,
+        body,
+        keepalive,
+        redirect: "manual",
+        decompress: false,
+        signal: controller.signal,
+      };
+      const response: any = await (pending = fetch(request.origin + request.path, own(init), route));
+      if (request.aborted) return;
+      const received = response.headers.toJSON();
+      if (received["set-cookie"]?.length === 1) received["set-cookie"] = received["set-cookie"][0];
+      request.onResponseStarted();
+      let hasRoom = request.onResponseStart(response.status, received, () => resume?.(), response.statusText);
+      for (const reader = response.body?.getReader(); reader;) {
+        if (!hasRoom && !request.aborted) await new Promise<void>(resolve => (resume = resolve));
+        const { done, value } = await reader.read();
+        if (done || request.aborted) break;
+        hasRoom = request.onResponseData(Buffer.from(value.buffer, value.byteOffset, value.length));
+      }
+      if (!request.aborted) request.onResponseEnd([]);
+    } catch (error: any) {
+      const isNative = pending && error !== route.signal.reason && !$isProxyObject(error);
+      if (isNative && Object.isExtensible(error)) error.$nativeFetchError = !(error instanceof errors.UndiciError);
+      abort(error);
+    }
+  }
+
+  end(how: "close" | "destroy", error?: unknown) {
+    const proxyAgents = [...this.#proxyAgents.values()];
+    this.#proxyAgents.clear();
+    this.#route = undefined;
+    const routes = Array.from(this.#sessions, async ([destroyed, session]) => {
+      session?.close();
+      if (how === "destroy") destroyed.abort(error);
+      await whenUnfollowed(destroyed.signal);
+      session?.close();
+      this.#sessions.delete(destroyed);
+    });
+    return Promise.all([...routes, ...proxyAgents.map(agent => agent[how](error))]);
+  }
+}
+
+let theDefaultAgent: any;
+/** `--isolate=modules` closes the sockets of a file, and tells nobody. */
+let forgetClosed: () => void;
+
+/** Every library shares it, so it stays open. */
+function defaultAgent() {
+  if (theDefaultAgent) return (forgetClosed(), theDefaultAgent);
+  const options = { maxHeaderSize: undefined };
+  const agent = (theDefaultAgent = AsyncContextFrame.run(undefined, () => new (upstream.dispatcher_agent())(options)));
+  const { dispatch, [kNative]: native, [kClients]: clients, [kDispatch]: send } = agent;
+  let generation = testIsolationGeneration();
+  forgetClosed = () => {
+    if (generation === (generation = testIsolationGeneration())) return;
+    clients.$forEach((client: any, key: unknown) => client[kMockAgent] || clients.$delete(key));
+    native.end("close");
+  };
+  agent[kDispatch] = (opts: unknown, handler: unknown) => (forgetClosed(), send(opts, handler));
+  agent.$fetchRoute = function () {
+    if (this === agent && this.dispatch === dispatch && !native.isWatched()) return null;
+  };
+  const done = (callback: any) => () => (callback ? callback(null, null) : null);
+  agent.close = (callback: unknown) => (forgetClosed(), agent[kClose]().then(done(callback)));
+  agent.destroy = (error: unknown, callback: unknown) => {
+    if ($isCallable(error)) [error, callback] = [undefined, error];
+    forgetClosed();
+    return agent[kDestroy](error || new errors.ClientDestroyedError()).then(done(callback));
+  };
+  return agent;
+}
 
 export default {
   addLegacyCallbacks,
   adopt,
   basicAuthorization,
   decodeLocation,
+  defaultAgent,
   envProxyFor,
   extractBody,
+  flatten,
   isNoProxy,
   kInnerAgent,
   kMocked,
   kProxy,
   redirect,
   shadowInherited,
+  timeoutError,
   webidl: { is: { FormData: () => true } },
   withLegacyOptions,
   wrapDispatch,

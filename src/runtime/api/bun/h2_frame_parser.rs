@@ -2731,9 +2731,9 @@ impl H2FrameParser {
         macro_rules! bool_setting {
             ($key:literal, $id:ident, $bit:expr) => {{
                 if let Some(v) = options.get(global_object, $key)?
-                    && v.is_boolean()
+                    && let Some(v) = v.get_boolean()
                 {
-                    staged.push((SettingId::$id, u32::from(v.as_boolean())));
+                    staged.push((SettingId::$id, u32::from(v)));
                     explicit_settings |= $bit;
                 }
             }};
@@ -2825,10 +2825,9 @@ impl H2FrameParser {
             if remote_custom.is_array() {
                 let mut value_iter = remote_custom.array_iterator(global_object)?;
                 while let Some(item) = value_iter.next()? {
-                    if !item.is_number() {
+                    let Some(id) = item.get_number() else {
                         continue;
-                    }
-                    let id = item.as_number();
+                    };
                     if !(0.0..=65535.0).contains(&id) {
                         continue;
                     }
@@ -3864,19 +3863,19 @@ impl H2FrameParser {
                 }
             }
             if let Some(trailers_js) = options.get(global_object, "waitForTrailers")? {
-                if trailers_js.is_boolean() {
-                    wait_for_trailers = trailers_js.as_boolean();
+                if let Some(wait) = trailers_js.get_boolean() {
+                    wait_for_trailers = wait;
                 }
             }
             if let Some(end_stream_js) = options.get(global_object, "endStream")? {
-                if !end_stream_js.is_boolean() {
+                let Some(end) = end_stream_js.get_boolean() else {
                     return Err(global_object.throw_invalid_argument_type_value(
                         b"options.endStream",
                         b"boolean",
                         end_stream_js,
                     ));
-                }
-                end_stream = end_stream_js.as_boolean();
+                };
+                end_stream = end;
             }
             Ok(())
         })();
@@ -4320,11 +4319,8 @@ impl H2FrameParser {
             if let Some(strict) =
                 settings_js.get(global_object, "strictFieldWhitespaceValidation")?
             {
-                if strict.is_boolean() {
-                    this_ref
-                        .engine
-                        .strict_field_whitespace
-                        .set(strict.as_boolean());
+                if let Some(strict) = strict.get_boolean() {
+                    this_ref.engine.strict_field_whitespace.set(strict);
                 }
             }
             // node: MathMax(1, x) per key (util.js), applied when both are given (node_http2.cc).

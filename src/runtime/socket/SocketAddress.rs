@@ -85,7 +85,7 @@ impl Options {
         // required. Validated by `validatePort`.
         let _port: u16 = if let Some(p) = obj.get(global, "port")? {
             // Note: shim until `JSValue::is_finite` lands in bun_jsc.
-            if !(p.is_number() && p.as_number().is_finite()) {
+            if !p.get_number().is_some_and(f64::is_finite) {
                 return Err(Self::throw_bad_port(global, p));
             }
             u16::try_from(p.to_int32()).map_err(|_| Self::throw_bad_port(global, p))?
@@ -94,16 +94,16 @@ impl Options {
         };
 
         let _flowlabel = if let Some(fl) = obj.get(global, "flowlabel")? {
-            if !fl.is_number() {
+            let Some(number) = fl.get_number() else {
                 return Err(global.throw_invalid_argument_type_value(
                     b"options.flowlabel",
                     b"number",
                     fl,
                 ));
-            }
+            };
             if !fl.is_uint32_as_any_int() {
                 return Err(global.throw_range_error(
-                    fl.as_number(),
+                    number,
                     bun_jsc::RangeErrorOptions {
                         field_name: b"options.flowlabel",
                         min: 0,

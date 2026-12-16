@@ -2504,9 +2504,7 @@ impl StandaloneModuleGraph {
             }
             ListedSource::Absent => {
                 let mut sources = self.sources_on_disk.lock();
-                if !sources.contains(folder) {
-                    sources.put(folder, None);
-                }
+                sources.entry_ref(folder).or_insert(None);
                 false
             }
             ListedSource::Unknown => false,

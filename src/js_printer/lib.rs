@@ -720,9 +720,9 @@ pub mod analyze_transpiled_module {
         /// What JSC makes of the attributes that `print_import_attributes` prints.
         pub(crate) fn fetch_parameters(
             &mut self,
-            record: &bun_ast::ImportRecord,
+            printed_type: Option<bun_ast::Loader>,
         ) -> FetchParameters {
-            match record.attributes.loader() {
+            match printed_type {
                 None => FetchParameters::None,
                 Some(bun_ast::Loader::Json) => FetchParameters::Json,
                 Some(loader) => {
@@ -1725,7 +1725,8 @@ pub(crate) mod __gated_printer {
         pub(crate) prev_num_end: i32,
         pub(crate) need_space_before_identifier: i32,
         pub(crate) with_nesting: u32,
-        pub(crate) declares_nan_or_undefined: core::cell::OnceCell<bool>,
+        pub(crate) declares_nan: core::cell::OnceCell<bool>,
+        pub(crate) declares_undefined: core::cell::OnceCell<bool>,
         pub(crate) writer: W,
 
         pub(crate) renamer: rename::Renamer<'a>,
@@ -2167,14 +2168,15 @@ pub(crate) mod __gated_printer {
             Level::Comma
         }
 
-        /// "with (x) NaN" may mean "x.NaN", and without a renamer a variable can have either name.
-        fn may_shadow_nan_or_undefined(&self) -> bool {
+        /// "with (x) NaN" may mean "x.NaN", and without a renamer a variable can have the name.
+        #[inline]
+        fn may_shadow(&self, name: &[u8], is_declared: &core::cell::OnceCell<bool>) -> bool {
             self.with_nesting != 0
                 || (!self.options.has_run_symbol_renamer
-                    && *self.declares_nan_or_undefined.get_or_init(|| {
+                    && *is_declared.get_or_init(|| {
                         let mut symbols = self.symbols().symbols_for_source.iter().flatten();
                         symbols.any(|symbol| {
-                            matches!(symbol.original_name, b"NaN" | b"undefined")
+                            symbol.original_name == name
                                 && symbol.kind != js_ast::symbol::Kind::Unbound
                         })
                     }))
@@ -2188,7 +2190,8 @@ pub(crate) mod __gated_printer {
 
         #[inline]
         pub(crate) fn print_undefined(&mut self, loc: bun_ast::Loc, level: Level) {
-            if self.options.minify_syntax || self.may_shadow_nan_or_undefined() {
+            if self.options.minify_syntax || self.may_shadow(b"undefined", &self.declares_undefined)
+            {
                 if level.gte(Level::Prefix) {
                     self.add_source_mapping(loc);
                     self.print(b"(void 0)");
@@ -2648,7 +2651,7 @@ pub(crate) mod __gated_printer {
         }
 
         pub(crate) fn print_class(&mut self, class: &G::Class) {
-            let name_to_keep = if self.keeps_names() {
+            let mut name_to_keep = if self.keeps_names() {
                 self.class_name_to_keep(class)
             } else {
                 None
@@ -2667,11 +2670,12 @@ pub(crate) mod __gated_printer {
             self.print_newline();
             self.indent();
 
-            if let Some(name) = name_to_keep {
-                self.print_class_name_block(class, name);
-            }
-
             for item in slice_of(class.properties).iter() {
+                if let Some(name) =
+                    name_to_keep.take_if(|_| keep_names::is_static_initializer(item))
+                {
+                    self.print_class_name_block(class, name);
+                }
                 self.print_semicolon_if_needed();
                 self.print_indent();
 
@@ -2691,6 +2695,10 @@ pub(crate) mod __gated_printer {
                 } else {
                     self.print_newline();
                 }
+            }
+
+            if let Some(name) = name_to_keep {
+                self.print_class_name_block(class, name);
             }
 
             self.needs_semicolon = false;
@@ -5101,9 +5109,11 @@ pub(crate) mod __gated_printer {
         fn is_in_first_word_of_returned_value(&self) -> bool {
             let text = self.writer.slice();
             !self.options.minify_whitespace
-                && (text.iter().rposition(u8::is_ascii_whitespace))
-                    .and_then(|space| text.get(..space))
-                    .is_some_and(|it| it.ends_with(b"return") || it.ends_with(b"=>"))
+                && (text
+                    .iter()
+                    .rposition(|&it| it.is_ascii_whitespace() || it == b')'))
+                .and_then(|end| text.get(..=end))
+                .is_some_and(|it| it.ends_with(b"return ") || it.ends_with(b"=> "))
         }
 
         /// The target of a call, or the tag of a template.
@@ -5242,7 +5252,7 @@ pub(crate) mod __gated_printer {
         pub(crate) fn number_property_key_must_be_computed(&self, value: f64) -> bool {
             value.is_sign_negative()
                 || (value == f64::INFINITY && self.prints_infinity_as_division())
-                || (value.is_nan() && self.may_shadow_nan_or_undefined())
+                || (value.is_nan() && self.may_shadow(b"NaN", &self.declares_nan))
         }
 
         /// Returns true if `key` must be printed as `[key]`. YAML and JSON5 keys can be any value.
@@ -6003,12 +6013,12 @@ pub(crate) mod __gated_printer {
 
                     let import_record = self.import_record(s.import_record_index as usize);
                     self.print_import_record_path(import_record);
-                    self.print_import_attributes(import_record);
+                    let printed_type = self.print_import_attributes(import_record);
                     self.print_semicolon_after_statement();
 
                     if let Some(mi) = self.module_info() {
                         let irp_id = mi.str(import_record.path.text);
-                        let fetch_parameters = mi.fetch_parameters(import_record);
+                        let fetch_parameters = mi.fetch_parameters(printed_type);
                         mi.request_module(irp_id, fetch_parameters);
                         if let Some(alias) = &s.alias {
                             let alias_id = mi.str(alias.original_name.slice());
@@ -6171,10 +6181,10 @@ pub(crate) mod __gated_printer {
 
                     self.print_whitespacer(ws!(b"} from "));
                     self.print_import_record_path(import_record);
-                    self.print_import_attributes(import_record);
+                    let printed_type = self.print_import_attributes(import_record);
                     self.print_semicolon_after_statement();
 
-                    self.record_export_from(s, import_record);
+                    self.record_export_from(s, import_record, printed_type);
                 }
                 StmtData::SLocal(s) => {
                     // `const { a } = await import(…)` whose names are all bound
@@ -6602,10 +6612,10 @@ pub(crate) mod __gated_printer {
                     }
 
                     self.print_import_record_path(record);
-                    self.print_import_attributes(record);
+                    let printed_type = self.print_import_attributes(record);
                     self.print_semicolon_after_statement();
 
-                    self.record_import(s, record);
+                    self.record_import(s, record, printed_type);
                 }
                 StmtData::SBlock(s) => {
                     self.print_indent();
@@ -6694,12 +6704,17 @@ pub(crate) mod __gated_printer {
         }
 
         #[inline(never)]
-        fn record_export_from(&mut self, s: &S::ExportFrom, import_record: &ImportRecord) {
+        fn record_export_from(
+            &mut self,
+            s: &S::ExportFrom,
+            import_record: &ImportRecord,
+            printed_type: Option<bun_ast::Loader>,
+        ) {
             let Some(mi) = &mut self.module_info else {
                 return;
             };
             let irp_id = mi.str(import_record.path.text);
-            let fetch_parameters = mi.fetch_parameters(import_record);
+            let fetch_parameters = mi.fetch_parameters(printed_type);
             mi.request_module(irp_id, fetch_parameters);
             for item in slice_of(s.items).iter() {
                 let name = self.renamer.name_for_symbol(item.name.ref_);
@@ -6710,12 +6725,17 @@ pub(crate) mod __gated_printer {
         }
 
         #[inline(never)]
-        fn record_import(&mut self, s: &S::Import, record: &ImportRecord) {
+        fn record_import(
+            &mut self,
+            s: &S::Import,
+            record: &ImportRecord,
+            printed_type: Option<bun_ast::Loader>,
+        ) {
             let Some(mi) = &mut self.module_info else {
                 return;
             };
             let irp_id = mi.str(record.path.text);
-            let fetch_parameters = mi.fetch_parameters(record);
+            let fetch_parameters = mi.fetch_parameters(printed_type);
             mi.request_module_with_phase(irp_id, fetch_parameters, record.phase);
 
             if let Some(name) = &s.default_name {
@@ -6773,14 +6793,13 @@ pub(crate) mod __gated_printer {
         }
 
         /// For running, always `with`: `assert` is a syntax error since Node.js 22 and Chrome 126.
-        fn print_import_attributes(&mut self, record: &ImportRecord) {
+        fn print_import_attributes(&mut self, record: &ImportRecord) -> Option<bun_ast::Loader> {
             if self.options.normalize {
-                return self.print_import_attributes_as_written(record);
+                self.print_import_attributes_as_written(record);
+                return None;
             }
             // JSC keys a module by its `type`: with one that Bun ignores, it would load the file twice.
-            let Some(loader) = record.attributes.loader() else {
-                return;
-            };
+            let loader = record.attributes.loader()?;
             let is_supported = match self.dialect {
                 // Bun runs a bundle without `add_re_export_import_record`.
                 Dialect::BunJs => record.loader.is_some() || !self.options.bundling,
@@ -6792,6 +6811,7 @@ pub(crate) mod __gated_printer {
                 self.print_string_literal_utf8(loader.type_attribute().as_bytes(), false);
                 self.print_whitespacer(ws!(b" }"));
             }
+            is_supported.then_some(loader)
         }
 
         pub(crate) fn print_import_record_path(&mut self, import_record: &ImportRecord) {
@@ -7160,7 +7180,7 @@ pub(crate) mod __gated_printer {
                 self.print_space_before_identifier();
                 self.print(b"null");
             } else if value.is_nan() {
-                if !self.may_shadow_nan_or_undefined() {
+                if !self.may_shadow(b"NaN", &self.declares_nan) {
                     self.print_space_before_identifier();
                     self.print(b"NaN");
                 } else if level.gte(Level::Multiply) {
@@ -7275,7 +7295,8 @@ pub(crate) mod __gated_printer {
                 prev_num_end: -1,
                 need_space_before_identifier: -1,
                 with_nesting: 0,
-                declares_nan_or_undefined: core::cell::OnceCell::new(),
+                declares_nan: core::cell::OnceCell::new(),
+                declares_undefined: core::cell::OnceCell::new(),
                 writer,
                 renamer,
                 prev_stmt_tag: StmtTag::SEmpty,

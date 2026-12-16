@@ -137,13 +137,13 @@ for (const mode of ["production", "development"]) {
   });
 }
 
-itBundled("env/--production --no-bundle follows a development define", {
+itBundled("env/--production --no-bundle keeps jsx under a development define", {
   backend: "cli",
   production: true,
   bundling: false,
   define: { "process.env.NODE_ENV": '"development"' },
   files: { "/a.jsx": `console.log(<a />);` },
-  onAfterBundle: api => api.expectFile("/out.js").toContain("react/jsx-dev-runtime"),
+  onAfterBundle: api => api.expectFile("/out.js").toContain("react/jsx-runtime"),
 });
 
 // Assigning to a proxy variable in process.env updates the native env map and frees the old value.
@@ -262,7 +262,10 @@ test.concurrent.each([
 
 test.concurrent.each([
   ["react-jsx", ["--env=disable", "--development"], "react/jsx-dev-runtime"],
-  ["react-jsx", ["--no-bundle", "--development"], "react/jsx-dev-runtime"],
+  ["react-jsx", ["--no-bundle", define("development")], "react/jsx-runtime"],
+  ["react-jsxdev", ["--no-bundle", "--development"], "react/jsx-dev-runtime"],
+  ["react-jsxdev", ["--no-bundle", "--development", define("production")], "react/jsx-runtime"],
+  ["react-jsxdev", ["--no-bundle", "--production", define("development")], "react/jsx-runtime"],
   ["react-jsxdev", ["--no-bundle"], "react/jsx-runtime"],
 ])("tsconfig.json says %s and bun build %j imports %s", async (jsx, flags, runtime) => {
   using dir = tempDir("bun-build-mode-jsx", {

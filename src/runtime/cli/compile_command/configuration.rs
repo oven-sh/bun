@@ -5,6 +5,7 @@ use super::entry_points::{
     find_package_name, is_script_without_extension,
 };
 use super::{BundlerInputs, CompileProduct, CompileRequest, ExecutableSettings, RequestOrigin};
+use crate::cli::build_command::build_preserves_symlinks;
 pub(super) use crate::cli::build_command::compile_outfile;
 use crate::cli::build_command::{name_of_program_file, refuse_fast_refresh_in_production};
 use crate::cli::command::Context;
@@ -385,9 +386,11 @@ fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>
     this_transpiler.options.code_splitting = ctx.bundler_options.code_splitting;
     this_transpiler.options.split_require = ctx.bundler_options.split_require;
     this_transpiler.options.minify_syntax = ctx.bundler_options.minify_syntax;
+    this_transpiler.options.minify_restructure = ctx.bundler_options.minify_restructure;
     this_transpiler.options.minify_whitespace = ctx.bundler_options.minify_whitespace;
     this_transpiler.options.minify_identifiers = ctx.bundler_options.minify_identifiers;
     this_transpiler.options.keep_names = ctx.bundler_options.keep_names;
+    this_transpiler.options.tree_shaking_override = ctx.bundler_options.tree_shaking;
     this_transpiler.options.emit_dce_annotations = ctx.bundler_options.emit_dce_annotations;
     this_transpiler.options.deprecated_namespace_object_setters =
         ctx.bundler_options.deprecated_namespace_object_setters;
@@ -397,7 +400,12 @@ fn apply_bundler_options(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>
         std::borrow::Cow::Owned(ctx.bundler_options.banner.clone().into_vec());
     this_transpiler.options.footer =
         std::borrow::Cow::Owned(ctx.bundler_options.footer.clone().into_vec());
+    this_transpiler.options.output = ctx.bundler_options.output;
     this_transpiler.options.drop = ctx.args.drop.clone().into();
+    this_transpiler
+        .options
+        .drop_labels
+        .clone_from(&ctx.bundler_options.drop_labels);
     {
         let flags: Vec<&[u8]> = ctx.args.feature_flags.iter().map(|s| &**s).collect();
         this_transpiler.options.bundler_feature_flags =
@@ -562,10 +570,13 @@ fn finish(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) -> Result<(),
             .append_slice(&[b"development" as &[u8]]);
     }
 
+    let runs_in_place = (ctx.bundler_options.aot.as_ref()).is_some_and(|aot| aot.runs_in_place);
+    this_transpiler.options.preserve_symlinks = !runs_in_place && build_preserves_symlinks(ctx);
+
     this_transpiler.sync_resolver_opts();
     this_transpiler.resolver.env_loader = NonNull::new(this_transpiler.env);
 
-    if (ctx.bundler_options.aot.as_ref()).is_some_and(|aot| aot.runs_in_place) {
+    if runs_in_place {
         let preserves_symlinks = match this_transpiler.env().get(b"NODE_PRESERVE_SYMLINKS") {
             Some(value) => value == b"1",
             None => ctx.args.preserve_symlinks == Some(true),

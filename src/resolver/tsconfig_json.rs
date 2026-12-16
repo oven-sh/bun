@@ -1,6 +1,7 @@
 use bun_collections::ArrayHashMap;
 use bun_core::strings;
 use bun_js_parser::lexer as js_lexer;
+use bun_options_types::tsconfig::TSConfig;
 use bun_parsers::json_parser;
 use bun_paths::portable::{self, from_portable_rooted};
 use bun_sys::converted_spelling;
@@ -215,16 +216,6 @@ bun_core::declare_scope!(alloc, hidden);
 
 impl TSConfigJSON {
     #[inline]
-    pub fn emits_decorator_metadata(&self) -> bool {
-        self.emit_decorator_metadata == Some(true)
-    }
-
-    #[inline]
-    pub fn uses_experimental_decorators(&self) -> bool {
-        self.experimental_decorators == Some(true)
-    }
-
-    #[inline]
     pub(crate) fn new(v: Self) -> Box<Self> {
         let boxed = Box::new(v);
         if cfg!(debug_assertions) {
@@ -286,6 +277,25 @@ impl TSConfigJSON {
         }
 
         longest_match
+    }
+
+    /// A key other than "*", which is "baseUrl" by another name.
+    pub(crate) fn has_paths_key_for(&self, path: &[u8]) -> bool {
+        self.paths.keys().iter().any(|key| **key == *path)
+            || (self.match_paths_wildcard(path))
+                .is_some_and(|it| !it.prefix.is_empty() || !it.suffix.is_empty())
+    }
+
+    pub(crate) fn is_inside_node_modules(&self) -> bool {
+        crate::fs::Path::init(&self.abs_path).is_node_module()
+    }
+
+    pub fn settings(&self) -> TSConfig {
+        TSConfig {
+            emit_decorator_metadata: Some(self.emit_decorator_metadata == Some(true)),
+            experimental_decorators: self.experimental_decorators,
+            use_define_for_class_fields: self.use_define_for_class_fields,
+        }
     }
 
     pub fn merge_jsx(&self, current: options::jsx::Pragma) -> options::jsx::Pragma {
@@ -372,7 +382,7 @@ impl TSConfigJSON {
         log: &bun_ast::Log,
         source: &bun_ast::Source,
         json_cache: &mut JsonCache,
-    ) -> Result<Option<Box<TSConfigJSON>>, crate::Error> {
+    ) -> Option<Box<TSConfigJSON>> {
         bun_removable_features::removable_definition!(PackageFiles, Self::parse);
         // Unfortunately "tsconfig.json" isn't actually JSON. It's some other
         // format that appears to be defined by the implementation details of the
@@ -383,10 +393,7 @@ impl TSConfigJSON {
         // emulation of what the TypeScript compiler does (e.g. string escape
         // behavior may also be different).
 
-        let parsed = match json_cache.parse_tsconfig(log, source) {
-            Some(p) => p,
-            None => return Ok(None),
-        };
+        let parsed = json_cache.parse_tsconfig(log, source)?;
         let json: bun_ast::Expr = parsed.root;
 
         bun_analytics::features::tsconfig.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -725,7 +732,7 @@ impl TSConfigJSON {
             debug_assert!(!result.base_url.is_empty());
         }
 
-        Ok(Some(TSConfigJSON::new(result)))
+        Some(TSConfigJSON::new(result))
     }
 
     pub(crate) fn is_valid_tsconfig_path_pattern(

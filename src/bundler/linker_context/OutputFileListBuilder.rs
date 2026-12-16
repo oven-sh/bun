@@ -97,11 +97,7 @@ impl OutputFileList {
             'brk: {
                 let mut count: usize = 0;
                 for chunk in chunks {
-                    if chunk
-                        .content
-                        .sourcemap(c.options.source_maps)
-                        .has_external_files()
-                    {
+                    if chunk.content.sourcemap(&c.options).has_external_files() {
                         count += 1;
                     }
                 }

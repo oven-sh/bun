@@ -202,10 +202,6 @@ impl FileLowering<'_, '_, '_, '_> {
             let Some((key, mut flags)) = self.find_field_key(layout, home, entry) else {
                 continue;
             };
-            let is_decorated = matches!(entry.source, ClassMemberSource::Member(node) if class::has_decorators(hir, hir[node].modifiers));
-            if is_decorated && flags.contains(FieldFlags::IS_PRIVATE) {
-                flags |= FieldFlags::IS_HIDDEN;
-            }
             if !is_declared
                 && (accessor_keys.binary_search(&key).is_ok()
                     || self.queries.inherits_accessor(shape, entry.name))
@@ -308,7 +304,8 @@ impl FileLowering<'_, '_, '_, '_> {
                             is_drawn_from_use = expected.is_expected();
                         }
                         if self.says_nullish_alone(expected) {
-                            let checked = self.queries.typed_array_in_named_fields(shape, entry);
+                            let checked =
+                                Ok(self.queries.typed_array_in_named_fields(shape, entry));
                             let types = PositionTypes { checked, ..types };
                             let named_alike = self.create_expected_position(types, false);
                             if named_alike.is_expected() {
@@ -916,7 +913,12 @@ impl FileLowering<'_, '_, '_, '_> {
                 PropKey::None | PropKey::Name(_) | PropKey::Computed(_) => {
                     let text = format!("#{}", member.0 - hir[class.class].members.start);
                     let key = self.hidden_key(layout, text.as_bytes());
-                    (key, flags | FieldFlags::IS_HIDDEN)
+                    let is_in_weak_map = class::has_decorators(hir, hir[member].modifiers)
+                        && !(hir.has_typescript_semantics() && hir.legacy_decorators);
+                    match is_in_weak_map {
+                        true => (key, flags | FieldFlags::IS_HIDDEN),
+                        false => (key, flags),
+                    }
                 }
             };
             let source = ClassMemberSource::Member(member);

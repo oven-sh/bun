@@ -78,6 +78,7 @@ pub(crate) struct Config {
     pub(crate) minify_whitespace: bool,
     pub(crate) minify_identifiers: bool,
     pub(crate) minify_syntax: bool,
+    pub(crate) minify_restructure: bool,
     pub(crate) no_macros: bool,
     pub(crate) repl_mode: bool,
 }
@@ -103,6 +104,7 @@ impl Default for Config {
             minify_whitespace: false,
             minify_identifiers: false,
             minify_syntax: false,
+            minify_restructure: false,
             no_macros: false,
             repl_mode: false,
         }
@@ -138,7 +140,7 @@ fn clone_macro_map(src: &MacroMap) -> MacroMap {
     out.ensure_unused_capacity(src.count());
     for (k, v) in src.keys().iter().zip(src.values().iter()) {
         // inner map: `StringArrayHashMap<&'static [u8]>` — `&[u8]: Clone` ⇒ inherent `clone()` works.
-        let inner = v.clone().expect("OOM");
+        let inner = v.clone();
         out.put_assume_capacity(k, inner);
     }
     out
@@ -287,7 +289,7 @@ impl Config {
                         &mut t.resolver.caches.json,
                     )
                 });
-                if let Ok(Some(parsed_tsconfig)) = parsed {
+                if let Some(parsed_tsconfig) = parsed {
                     self.tsconfig = Some(parsed_tsconfig);
                 }
             }
@@ -380,6 +382,10 @@ impl Config {
                     }
                     if let Some(syntax) = minify.identifiers {
                         self.minify_identifiers = syntax;
+                    }
+                    if let Some(restructure) = minify.restructure {
+                        self.minify_restructure = restructure;
+                        self.minify_syntax |= restructure;
                     }
                 }
             }
@@ -640,7 +646,7 @@ impl TransformTask {
             log,
             err: None,
             loader,
-            replace_exports: config.replace_exports.clone().expect("OOM"),
+            replace_exports: config.replace_exports.clone(),
             // SAFETY: `ManuallyDrop` keeps this bitwise copy from freeing what the
             // wrapper owns. Only `run` reads it, after replacing `resolver.log`.
             transpiler: core::mem::ManuallyDrop::new(unsafe {
@@ -698,11 +704,7 @@ impl TransformTask {
             virtual_source: Some(source),
             data_url_body: None,
             replace_exports: Some(&self.replace_exports),
-            experimental_decorators: tsconfig.is_some_and(|ts| ts.uses_experimental_decorators()),
-            emit_decorator_metadata: tsconfig.is_some_and(|ts| ts.emits_decorator_metadata()),
-            use_define_for_class_fields: tsconfig
-                .and_then(|ts| ts.use_define_for_class_fields)
-                .unwrap_or(true),
+            ts_config: tsconfig.map(TSConfigJSON::settings).unwrap_or_default(),
             macro_last_argument: None,
             opened_file: None,
             test_role: bun_ast::runtime::TestRunRole::None,
@@ -937,6 +939,7 @@ impl JSTranspiler {
         transpiler.options.dead_code_elimination =
             config.dead_code_elimination && !config.repl_mode;
         transpiler.options.minify_whitespace = config.minify_whitespace;
+        transpiler.options.minify_restructure = config.minify_restructure;
 
         // Keep defaults for these
         if config.minify_syntax {
@@ -1014,19 +1017,9 @@ impl JSTranspiler {
             data_url_body: None,
             replace_exports: Some(&config.replace_exports),
             macro_last_argument,
-            experimental_decorators: config
-                .tsconfig
-                .as_deref()
-                .is_some_and(|ts| ts.uses_experimental_decorators()),
-            emit_decorator_metadata: config
-                .tsconfig
-                .as_deref()
-                .is_some_and(|ts| ts.emits_decorator_metadata()),
-            use_define_for_class_fields: config
-                .tsconfig
-                .as_deref()
-                .and_then(|ts| ts.use_define_for_class_fields)
-                .unwrap_or(true),
+            ts_config: (config.tsconfig.as_deref())
+                .map(TSConfigJSON::settings)
+                .unwrap_or_default(),
             opened_file: None,
             test_role: bun_ast::runtime::TestRunRole::None,
             set_breakpoint_on_first_line: false,

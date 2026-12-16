@@ -100,7 +100,7 @@ describe("when importing `.svelte.ts` files with CJS", () => {
     // The bundler wraps the module exactly once, with its own __commonJS((exports, module))
     // helper. Packages CI runs against a released bun, so don't pin the callback's exact
     // syntax (arrow vs. function expression): it has changed across bun versions.
-    expect(code).toMatch(/var require_todo_cjs_svelte = __commonJS\((?:function\s*)?\(exports, module\)/);
+    expect(code).toMatch(/var require_todo_cjs_svelte = __commonJS\((?:function\s*|\{\s*"[^"]+")?\(exports, module\)/);
     expect(code).not.toContain("__filename, __dirname");
   });
 });
@@ -118,23 +118,6 @@ describe("Bun.build", () => {
     const component = await import(componentPath);
     expect(component.default).toBeTypeOf("function");
     expect(render(component.default)).toMatchSnapshot(`foo.svelte - server-side (${target})`);
-  });
-
-  it("renders components compiled for development in a production build", async () => {
-    const res = await Bun.build({
-      entrypoints: [fixturePath("render.ts")],
-      outdir,
-      target: "bun",
-      define: { "process.env.NODE_ENV": '"production"' },
-      plugins: [SveltePlugin({ development: true })],
-    });
-    const { stdout, exitCode } = Bun.spawnSync({
-      cmd: [process.execPath, res.outputs[0].path],
-      env: { ...process.env, NODE_ENV: "production" },
-      stderr: "inherit",
-    });
-    expect(stdout.toString()).toContain("<h1");
-    expect(exitCode).toBe(0);
   });
 
   it("Generates client-side code when targeting 'browser'", async () => {

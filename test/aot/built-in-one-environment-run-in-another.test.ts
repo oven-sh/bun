@@ -141,6 +141,7 @@ console.log({ a: { b: { c: 1 } } });
     [{ NODE_ENV: "production" }, ["--env=inline", define("development")], inlining(development, ".env.development")],
     [{ NODE_ENV: "production" }, ["--config=development.toml"], development],
     [{}, [define("development"), define("production")], shipped],
+    [{}, [`--define=process.env["NODE_ENV"]="development"`, define("production")], development],
     [{}, ["--development", define("production")], shipped.replace(" production", " development")],
     [
       {},

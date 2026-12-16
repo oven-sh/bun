@@ -40,8 +40,6 @@ function SveltePlugin(options: SvelteOptions = kEmptyObject as SvelteOptions): B
           conditions = [conditions];
         }
         conditions.push("svelte");
-        // Components compiled for development call into the development build of Svelte.
-        if (options?.development) conditions.push("development");
         builder.config.conditions = conditions;
       }
 

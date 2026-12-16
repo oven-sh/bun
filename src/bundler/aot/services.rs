@@ -92,7 +92,7 @@ impl FileFinder {
         options.packages = Packages::Bundle;
         options.external = ExternalModules::default();
         options.preserve_symlinks = transpiler.resolver.opts.preserve_symlinks;
-        // `bun build` adds "development" by itself. A compiled program runs the files that `bun run` runs.
+        // `bun build --development` adds "development" by itself. A compiled program runs the files that `bun run` runs.
         let mut asked_for = transpiler.options.custom_conditions.iter();
         if !asked_for.any(|condition| **condition == *b"development") {
             options.conditions.import.swap_remove(b"development");
@@ -129,6 +129,7 @@ impl FileFinder {
         let mut resolver = SetForScope::new(&mut self.0, |it| &mut it.log, log);
         let kind = import_kind(search.kind);
         resolver.prefer_module_field = search.prefers_module_field;
+        resolver.care_about_path_attributes = true;
         resolver.esm_failure = None;
         let mut directory =
             bun_paths::Path::from(&bun_paths::to_native(to_native(search.directory)));
@@ -139,7 +140,7 @@ impl FileFinder {
             kind,
             GlobalCache::disable,
         );
-        let failure = resolver.esm_failure.take();
+        let failure = resolver.esm_failure.take().map(|it| it.status());
         let result = match result {
             ResultUnion::Success(result) => result,
             ResultUnion::Failure(_) | ResultUnion::NotFound => {

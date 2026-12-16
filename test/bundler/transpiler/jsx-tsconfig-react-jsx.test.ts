@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 
-// tsconfig "jsx": "react-jsx" selects the production automatic runtime (jsx/jsxs),
+// At runtime, tsconfig "jsx": "react-jsx" selects the production automatic runtime (jsx/jsxs),
 // "react-jsxdev" selects the development runtime (jsxDEV), matching TypeScript/esbuild.
 // https://github.com/oven-sh/bun/issues/4227
 

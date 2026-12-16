@@ -285,9 +285,9 @@ fn output_for_chunk<'c>(
     for &source_index in chunk.files_with_parts_in_chunk.keys() {
         bytes_in_output.put(source_index, 0);
     }
-    for result in compile_results {
-        let bytes = accurate_final_byte_count(c, chunk, chunks, result.code())?;
-        if !matches!(chunk.content, ChunkContent::Html) {
+    if !matches!(chunk.content, ChunkContent::Html) {
+        for result in compile_results {
+            let bytes = accurate_final_byte_count(c, chunk, chunks, result.code())?;
             let before = bytes_in_output.get(&result.source_index()).copied();
             bytes_in_output.put(result.source_index(), before.unwrap_or(0) + bytes);
         }

@@ -54,9 +54,9 @@ async function spawned(cmd: string[], cwd: string, env: Record<string, string | 
 // app.ts, index.aot.ts and version.aot.ts are compiled with their types, and the build has nothing to say about them.
 const USED = { said: [], typedFiles: 3, exitCode: 0, signal: null, stdout: "7 1.2.3\n" };
 
-async function install(root: string) {
+async function install(root: string, ...flags: string[]) {
   const built = await spawned(
-    [bunExe(), "build", "--library", "src/index.ts", "src/version.ts"],
+    [bunExe(), "build", "--library", "src/index.ts", "src/version.ts", ...flags],
     join(root, "library"),
     env,
   );
@@ -116,6 +116,7 @@ function find(text: string): string | undefined {
 export const version: string = find("1.2")!.trim() + (find(".3") as string).trim();
 `,
     });
+    await install(String(dir), "--minify-whitespace", "--emit-dce-annotations");
     await install(String(dir));
     expect(await compile(String(dir))).toEqual(USED);
   });

@@ -245,12 +245,16 @@ fn spell_windows_path_for_posix(path: &[u8]) -> Vec<u8> {
     let mut spelled = match path {
         // `file:///C:/a` reads as a path of Windows, so the colon does not stay.
         [drive, b':', rest @ ..] if drive.is_ascii_alphabetic() => {
-            [&[b'/', *drive][..], rest].concat()
+            [&[b'/', drive.to_ascii_uppercase()][..], rest].concat()
         }
         [b'\\' | b'/', b'\\' | b'/', rest @ ..] => [b"/", rest].concat(),
         _ => path.to_vec(),
     };
     bun_core::strings::replace_char_in_place(&mut spelled, b'\\', b'/');
+    // The root of a drive or a share is a folder like any other there.
+    if let [_, .., b'/'] = spelled[..] {
+        spelled.pop();
+    }
     spelled
 }
 
@@ -332,8 +336,10 @@ mod tests {
         }
         for (windows, posix) in [
             (&br"D:\a\b.js"[..], &b"/D/a/b.js"[..]),
-            (br"d:/a/b.js", b"/d/a/b.js"),
-            (br"C:\", b"/C/"),
+            (br"d:/a/b.js", b"/D/a/b.js"),
+            (br"C:\", b"/C"),
+            (br"\\server\share\", b"/server/share"),
+            (br"\", b"/"),
             (br"\\server\share\a", b"/server/share/a"),
             (br"//server/share/a", b"/server/share/a"),
             (br"\/server\share\a", b"/server/share/a"),

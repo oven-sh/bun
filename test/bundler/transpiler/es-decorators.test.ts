@@ -1401,8 +1401,13 @@ describe("ES Decorators", () => {
       expect(exitCode).toBe(0);
     });
 
-    test.concurrent("an accessor's initializer does not read the constructor's variables", async () => {
-      const { stdout, stderr, exitCode } = await runDecorator(`
+    test.concurrent.each([
+      ["bun run", []],
+      ["bun build --no-bundle", ["--no-bundle"]],
+      ["bun build", []],
+    ])("%s: an accessor's initializer does not read the constructor's variables", async (command, flags) => {
+      using dir = tempDir("es-dec-shadowed", {
+        "test.js": `
         function dec(_, _c) {}
         function outer() {}
         globalThis.unbound = "global";
@@ -1442,9 +1447,51 @@ describe("ES Decorators", () => {
         ]) {
           console.log(object.x[0] === outer, object.x[1], ...object.own);
         }
-      `);
+      `,
+      });
+      let entry = "test.js";
+      if (command !== "bun run") {
+        entry = "out.js";
+        const build = await runIn(String(dir), ["build", "test.js", "--target=bun", "--outfile=out.js", ...flags]);
+        expect(filterStderr(build.stderr)).toBe("");
+        expect(build.exitCode).toBe(0);
+      }
+      const { stdout, stderr: rawStderr, exitCode } = await runIn(String(dir), [entry]);
+      const stderr = filterStderr(rawStderr);
       expect(stderr).toBe("");
       expect(stdout).toBe("true global own own\n".repeat(4));
+      expect(exitCode).toBe(0);
+    });
+
+    test("Bun.Transpiler renames what shadows a name in the initializer of an accessor", () => {
+      const transpiler = new Bun.Transpiler({ loader: "js" });
+      const code = transpiler.transformSync(`
+        export class A { constructor(a, b) { use(a, b); } accessor x = a; }
+        export class B { constructor(a, b) { use(a, b); } @dec accessor x = a; }
+      `);
+      expect(code).toMatch(/constructor\(a\$\d+, b\) \{[^}]*, a\)\);[^}]*use\(a\$\d+, b\)/);
+    });
+
+    test.concurrent("the constructor keeps its names if no initializer needs another", async () => {
+      const { stdout, stderr, exitCode } = await runDecorator(`
+        function dec(_, _c) {}
+        let a = ["outer"];
+        // The initializer of "x" runs in the field "y".
+        class InField {
+          constructor() { function a() {} this.own = a.name; }
+          @dec accessor x = a;
+          y = 1;
+          @dec accessor z = 1;
+        }
+        class Eval {
+          constructor(a, b = eval("a")) { this.own = b; }
+          @dec accessor x = 1;
+          @dec accessor y = () => a;
+        }
+        console.log(new InField().x === a, new InField().own, new Eval("own").own);
+      `);
+      expect(stderr).toBe("");
+      expect(stdout).toBe("true a own\n");
       expect(exitCode).toBe(0);
     });
 

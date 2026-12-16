@@ -102,7 +102,14 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
             this[key] = value;
           }
         }
-        console.log(JSON.stringify([new C("own"), new WithKey("own", "k2")]));
+        namespace N {
+          export const inner = [value()];
+          export class InNamespace {
+            ${decorator} field = inner;
+            constructor(N: any) {}
+          }
+        }
+        console.log(JSON.stringify([new C("own"), new WithKey("own", "k2"), new N.InNamespace("own")]));
       `,
     });
     const { stdout, stderr, exitCode } = await run(String(dir));
@@ -110,6 +117,7 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
     expect(JSON.parse(stdout)).toEqual([
       { field: "outer", value: "own" },
       { k1: "outer", value: "own", k2: "own" },
+      { field: ["outer"] },
     ]);
     expect(exitCode).toBe(0);
   });

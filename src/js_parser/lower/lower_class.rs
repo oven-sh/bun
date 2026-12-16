@@ -109,8 +109,8 @@ pub(crate) struct LowerClassContext<'a, const TYPESCRIPT: bool> {
     ctor: Option<StoreRef<E::Function>>,
     /// The index of the constructor's scope in the scope of the class body.
     ctor_scope: usize,
-    /// The names outside the class that what moves into the constructor uses.
-    names_used_in_ctor: Vec<&'a [u8]>,
+    /// The names that the fields and accessors use from outside of them, by the location of the key.
+    names_used_by_fields: Vec<(Loc, &'a [u8])>,
     extends_ref: Option<Ref>,
     auto_accessor_count: u32,
     temps_place: TempsPlace,
@@ -128,6 +128,8 @@ struct GeneratedCode<'a> {
     properties: BumpVec<'a, Property>,
     computed_property_chain: Expr,
     instance_members: BumpVec<'a, Expr>,
+    /// The locations of the keys of the members that `instance_members` initializes.
+    instance_member_keys: Vec<Loc>,
     /// A static block in front of the members that were written.
     static_prologue: BumpVec<'a, Expr>,
     prefix: BumpVec<'a, Stmt>,
@@ -145,6 +147,7 @@ impl<'a> GeneratedCode<'a> {
             properties: BumpVec::new_in(arena),
             computed_property_chain: Expr::EMPTY,
             instance_members: BumpVec::new_in(arena),
+            instance_member_keys: Vec::new(),
             static_prologue: BumpVec::new_in(arena),
             prefix: BumpVec::new_in(arena),
             suffix: BumpVec::new_in(arena),
@@ -371,7 +374,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             super_ctor,
             ctor,
             ctor_scope: usize::MAX,
-            names_used_in_ctor: Vec::new(),
+            names_used_by_fields: Vec::new(),
             extends_ref: None,
             auto_accessor_count: 0,
             temps_place: TempsPlace::Statement,
@@ -495,14 +498,15 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         key: &mut Expr,
     ) {
         // The field is assigned in the constructor, and evaluates its key there.
-        self.visit_moved(p, self.info.analyze_property(prop), key);
+        self.visit_moved(p, self.info.analyze_property(prop), key.loc, key);
     }
 
-    /// Visits what moves into the constructor if `analysis` says so.
+    /// Visits what may move into the constructor.
     fn visit_moved(
         &mut self,
         p: &mut P<'a, '_, TYPESCRIPT>,
         analysis: PropertyAnalysis,
+        key_loc: Loc,
         expr: &mut Expr,
     ) {
         if self.ctor.is_none() || p.will_use_renamer() || !analysis.may_move_initializer_into_ctor()
@@ -510,7 +514,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             return p.visit_expr(expr);
         }
         let names = Self::visit_and_find_free_names(p, expr);
-        self.names_used_in_ctor.extend(names);
+        (self.names_used_by_fields).extend(names.into_iter().map(|name| (key_loc, name)));
     }
 
     pub(crate) fn visit_initializer(
@@ -528,7 +532,8 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         {
             p.name_to_keep = None;
         }
-        self.visit_moved(p, analysis, value);
+        let key_loc = prop.key.map_or(Loc::EMPTY, |key| key.loc);
+        self.visit_moved(p, analysis, key_loc, value);
     }
 
     /// Returns the names that `expr` uses and does not declare.
@@ -538,6 +543,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         p.visit_expr(expr);
         let mut found = replace(&mut p.found_symbols, outer).unwrap_or_default();
         found.retain(|&ref_| {
+            if Self::namespace_of(p, ref_).is_some() {
+                return true;
+            }
             let name = p.load_name_from_ref(ref_);
             (p.open_scopes().find_map(|scope| scope.members.get(name)))
                 .is_some_and(|member| member.ref_ == ref_)
@@ -547,8 +555,16 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         }
         found
             .iter()
-            .map(|&ref_| p.load_name_from_ref(ref_))
+            .flat_map(|&ref_| once(ref_).chain(Self::namespace_of(p, ref_)))
+            .map(|ref_| p.load_name_from_ref(ref_))
             .collect()
+    }
+
+    /// `N` if `ref_` is printed as `N.x`.
+    fn namespace_of(p: &P<'a, '_, TYPESCRIPT>, ref_: Ref) -> Option<Ref> {
+        let alias = &p.symbols[ref_.inner_index() as usize].namespace_alias;
+        (alias.as_ref().map(|alias| alias.namespace_ref))
+            .or_else(|| p.is_exported_inside_namespace.get(&ref_).copied())
     }
 
     /// Rewrites the visited `class` in place. Its body must be the current scope, which tells
@@ -833,6 +849,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
                 (None, ElementKind::Field) => self.lower_field(p, class, prop, analysis, key),
                 (None, _) => self.out.properties.push(prop),
             }
+            if analysis.may_move_initializer_into_ctor() {
+                self.out.instance_member_keys.push(key.loc);
+            }
         }
     }
 
@@ -881,6 +900,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             });
             prop.initializer = Some(join_all_with_comma(&self.out.instance_members));
             self.out.instance_members.clear();
+            self.out.instance_member_keys.clear();
         }
         self.out.properties.push(prop);
     }
@@ -1363,9 +1383,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         stmts.extend(self.out.instance_members.iter().copied().map(expr_stmt));
 
         if let Some(mut ctor) = self.ctor {
-            if !stmts.is_empty() {
-                self.rename_shadowing_ctor_symbols(p);
-            }
+            self.rename_shadowing_ctor_symbols(p);
             return self.insert_stmts_after_super_call(p, &mut ctor.func.body, stmts);
         }
 
@@ -1389,19 +1407,22 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     /// Only for output that no renamer sees.
     #[optimize(size)]
     fn rename_shadowing_ctor_symbols(&self, p: &mut P<'a, '_, TYPESCRIPT>) {
-        if self.names_used_in_ctor.is_empty() {
+        // The code in a direct `eval` uses the names as written.
+        let Some(Some(args)) = (p.current_scope.children.get(self.ctor_scope))
+            .filter(|scope| (scope.as_ref()).is_some_and(|args| !args.contains_direct_eval))
+        else {
             return;
-        }
+        };
+        let body = (args.children()).filter(|it| it.kind == js_ast::scope::Kind::FunctionBody);
+        let scopes: Vec<_> = once(&**args).chain(body).collect();
         let mut shadowing = Vec::new();
-        if let Some(Some(args)) = p.current_scope.children.get(self.ctor_scope) {
-            let body = (args.children()).filter(|it| it.kind == js_ast::scope::Kind::FunctionBody);
-            for scope in once(&**args).chain(body) {
-                // The code in a direct `eval` uses the names as written.
-                if !scope.contains_direct_eval {
-                    let members = (self.names_used_in_ctor.iter())
-                        .filter_map(|&name| Some((name, scope.members.get(name)?.ref_)));
-                    shadowing.extend(members);
-                }
+        for &(key_loc, name) in &self.names_used_by_fields {
+            let mut members = scopes
+                .iter()
+                .filter_map(|it| it.members.get(name))
+                .peekable();
+            if members.peek().is_some() && self.out.instance_member_keys.contains(&key_loc) {
+                shadowing.extend(members.map(|member| (name, member.ref_)));
             }
         }
         for (name, ref_) in shadowing {

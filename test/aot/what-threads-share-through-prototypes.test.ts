@@ -305,13 +305,13 @@ describe.concurrent("an addon", () => {
     try { ${load}; console.log(addon.exports.it); } catch (error) { console.log(error.code, error.message); }`;
 
   test.each([
-    ["is not looked for by an analyzed program", start, "ERR_CODE_NOT_COMPILED"],
-    ["is looked for by an analyzed program that names one", `${named} if (!named) throw 0;`, "ERR_DLOPEN_FAILED"],
-  ])("%s", async (_, head, code) => {
+    ["is not looked for by an analyzed program", start, "none", "ERR_CODE_NOT_COMPILED"],
+    ["is enough as a file to end the analysis", `${named} if (!named) throw 0;`, "not analyzed", "ERR_DLOPEN_FAILED"],
+  ])("%s", async (_, head, sharing, code) => {
     using dir = tempDir("missing-addon", { "main.mjs": program(head, hidden()), "addon.node": "unused" });
     const spawn = (...cmd: string[]) => slot(() => spawned(cmd, String(dir), bunEnv));
     const build = await spawn(bunExe(), "compile", "main.mjs", "--explain=sharing", "--outfile=main.exe");
-    expect(build.stdout + build.stderr).toContain("sharing: none");
+    expect(build.stdout + build.stderr).toContain(`sharing: ${sharing}`);
     expect(await spawn(join(String(dir), "main.exe"), "dlopen", "./missing.node")).toMatchObject({
       stdout: expect.stringMatching(`^${code} `),
       exitCode: 0,

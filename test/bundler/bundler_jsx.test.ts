@@ -694,6 +694,12 @@ describe("bundler", () => {
       },
     });
 
+    itBundled("jsx/PreserveKeepsCommentOfShorthand", {
+      files: { "/index.jsx": `use(<a {/*@once*/ b} />);` },
+      jsx: { runtime: "preserve" },
+      onAfterBundle: api => api.expectFile("/out.js").toContain("<a b={/*@once*/ b} />"),
+    });
+
     itBundled("jsx/PreserveInTsconfigStillCompiles", {
       files: { "/index.jsx": `use(<a />);`, "/tsconfig.json": `{ "compilerOptions": { "jsx": "preserve" } }` },
       external: ["react"],

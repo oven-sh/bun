@@ -313,7 +313,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             T::TIdentifier => {
                                 // we need to figure out what the key they mean is
                                 // to do that, we must determine the key name
-                                let expr = p.parse_expr(Level::Lowest)?;
+                                let expr = p.parse_jsx_expr(Level::Lowest)?;
 
                                 let key = 'brk: {
                                     match &expr.data {

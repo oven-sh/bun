@@ -92,7 +92,6 @@ struct Element {
 pub(crate) struct SuperCtor {
     ref_: Ref,
     body_loc: Loc,
-    call_count: u32,
 }
 
 pub(crate) struct LowerClassContext<'a, const TYPESCRIPT: bool> {
@@ -352,7 +351,6 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             SuperCtor {
                 ref_: p.new_symbol(SymbolKind::Other, name),
                 body_loc: ctor.func.body.loc,
-                call_count: 0,
             }
         });
 
@@ -474,10 +472,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             && self.info.analyze_property(prop).is_moved_field()
     }
 
-    pub(crate) fn visit_constructor(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, ctor: &mut Expr) {
+    pub(crate) fn visit_constructor(&self, p: &mut P<'a, '_, TYPESCRIPT>, ctor: &mut Expr) {
         p.super_ctor = self.super_ctor;
         p.visit_expr(ctor);
-        self.super_ctor = p.super_ctor;
     }
 
     pub(crate) fn visit_initializer(
@@ -1357,12 +1354,14 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         mut stmts: BumpVec<'a, Stmt>,
     ) {
         let (arena, loc) = (p.arena, body.loc);
-        let Some(super_ctor) = self.super_ctor.filter(|it| it.call_count > 0) else {
+        let use_count =
+            |it: &SuperCtor| p.symbols[it.ref_.inner_index() as usize].use_count_estimate;
+        let Some(super_ctor) = self.super_ctor.filter(|it| use_count(it) > 0) else {
             return insert_after_directives(arena, body, &stmts);
         };
 
         // It's likely that there's only one call, at the top level of the body.
-        if super_ctor.call_count == 1
+        if use_count(&super_ctor) == 1
             && insert_after_top_level_super_call(arena, body, super_ctor.ref_, &stmts)
         {
             return p.ignore_usage(super_ctor.ref_);
@@ -1568,11 +1567,11 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     /// `super()` => `__super()`. A parameter default cannot see the shim, which the body declares.
     pub(crate) fn maybe_shim_super_ctor_call(&mut self, target: &mut Expr) {
-        if let Some(super_ctor) = &mut self.super_ctor
-            && target.loc.start > super_ctor.body_loc.start
+        if let Some(SuperCtor { ref_, body_loc }) = self.super_ctor
+            && target.loc.start > body_loc.start
+            // esbuild renames a dead call too, though there may be no shim for it to name.
+            && !self.is_control_flow_dead
         {
-            super_ctor.call_count += 1;
-            let ref_ = super_ctor.ref_;
             self.record_usage(ref_);
             *target = Expr::init_identifier(ref_, target.loc);
         }

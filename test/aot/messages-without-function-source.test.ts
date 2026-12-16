@@ -18,6 +18,18 @@ const key = JSON.parse('"held"');
 const nothing = JSON.parse("[null]")[1];
 const none = JSON.parse("null");
 const declared = { kind: "k", type: "t", inline: true };
+class Kept {
+  #field = 1;
+  #method() {}
+  static #staticField = 1;
+  static #staticMethod() {}
+  static hasField(value) { return #field in value; }
+  static hasMethod(value) { return #method in value; }
+  static hasStaticField(value) { return #staticField in value; }
+  static hasStaticMethod(value) { return #staticMethod in value; }
+  static hasFieldBehindName(value) { return #field in value.held; }
+  guard() { if (!(#field in this)) throw missingAsyncResourceError(); return true; }
+}
 const cases = {
   "a text as key read on undefined": () => nothing[text],
   "a text as key read on null": () => none[text],
@@ -38,6 +50,14 @@ const cases = {
   "kind in a number": () => "kind" in number,
   "inline in a string": () => "inline" in text,
   "two in tests in one expression": () => "kind" in text || "x" in text,
+  "a private field in a text": () => Kept.hasField(text),
+  "a private field in a number": () => Kept.hasField(number),
+  "a private field in null": () => Kept.hasField(none),
+  "a private method in a text": () => Kept.hasMethod(text),
+  "a private static field in a text": () => Kept.hasStaticField(text),
+  "a private static method in a text": () => Kept.hasStaticMethod(text),
+  "a private field in a text behind a name": () => Kept.hasFieldBehindName(holder),
+  "a private field in this, ahead of a call": () => Kept.prototype.guard.call(text),
   "a call of a text": () => text(),
   "a call of a number": () => number(),
   "a call of a BigInt": () => big(),
@@ -125,6 +145,14 @@ describe("compile/aot/an executable without the text of functions prints no valu
         "kind in a number | a number is not an Object.",
         "inline in a string | a string is not an Object.",
         "two in tests in one expression | a string is not an Object.",
+        "a private field in a text | a string is not an Object.",
+        "a private field in a number | a number is not an Object.",
+        "a private field in null | null is not an Object.",
+        "a private method in a text | a string is not an Object.",
+        "a private static field in a text | a string is not an Object.",
+        "a private static method in a text | Cannot access static private method or accessor of a non-Object",
+        "a private field in a text behind a name | a string is not an Object.",
+        "a private field in this, ahead of a call | a string is not an Object.",
         "a call of a text | text is not a function. (In 'text()', 'text' is a string)",
         "a call of a number | number is not a function. (In 'number()', 'number' is a number)",
         "a call of a BigInt | big is not a function. (In 'big()', 'big' is a BigInt)",

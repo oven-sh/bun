@@ -410,11 +410,15 @@ async function build(name: string, flags: string[]) {
   const run = await spawned([executable], folder, bunEnv);
   expect({ stderr: run.stderr, exitCode: run.exitCode }).toEqual({ stderr: "", exitCode: 0 });
   const lines = run.stdout.trimEnd().split("\n");
+  // A message quotes short names of variables too.
+  const quoted = lines.filter(line => !showsNames(line)).map(line => line.replace(/'[^']*#[^']*'|\S*#\S*/g, "#"));
+  // Where the message of a private `in` test quotes the test, it names the operand as the build wrote it.
+  const namesOperand = /\S+(?= is not an Object\. \(evaluating #\)$)/;
   return {
     executable,
     names: lines.filter(showsNames),
-    // A message quotes short names of variables too.
-    printed: lines.filter(line => !showsNames(line)).map(line => line.replace(/'[^']*#[^']*'|\S*#\S*/g, "#")),
+    printed: quoted.map(line => line.replace(namesOperand, "<operand>")),
+    operands: quoted.flatMap(line => namesOperand.exec(line) ?? []),
     held: (names: string[]) =>
       names.filter(name => bytes.includes(name, 0, "latin1") || bytes.includes(name, 0, "utf16le")),
   };
@@ -457,6 +461,14 @@ describe("compile/aot/private names", () => {
 
     test("the program prints what it prints without the flags", () => {
       expect(short.printed).toEqual((flags === "--minify" ? plainWithText : plain).printed);
+    });
+
+    test("the message of a private `in` test names a short operand where it quotes the test", () => {
+      const withoutFlags = (flags === "--minify" ? plainWithText : plain).operands;
+      expect(withoutFlags.length > 0).toBe(flags === "--minify");
+      expect(short.operands).toHaveLength(withoutFlags.length);
+      for (const operand of short.operands) expect(operand).toMatch(/^[A-Za-z_$][\w$]*$/);
+      expect(short.operands.filter((operand, index) => operand.length >= withoutFlags[index].length)).toEqual([]);
     });
 
     test("the executable holds none of them but what a direct eval can see and a decorator is told", () => {

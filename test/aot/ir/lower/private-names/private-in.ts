@@ -47,6 +47,15 @@
 // RUN(ADMISSION): lower
 // ADMISSION-NOT: InvalidPrivateBrand
 
+// A message about an operand that is not an object quotes the test, as it quotes the test of any other key. A test that is
+// called has a place of its own, in front of the place of the call.
+// RUN(QUOTED): link
+// QUOTED: quotedSourceText="{{*}}#x in o#m in o#s in o#a in o#sm in o#sg in o(#x in o)()"
+// RUN(NESTED): lower
+// NESTED-LABEL: function {{*}}name="callsTheTest"
+// NESTED: [[test]] = PrivateHas {{*}}
+// NESTED-NEXT: = Call [[test]] @
+
 export class C {
   #x = 1;
   #m() {}
@@ -74,7 +83,11 @@ export class C {
   static hasStaticGetter(o: object) {
     return #sg in o;
   }
+  static callsTheTest(o: object) {
+    // @ts-expect-error
+    return (#x in o)();
+  }
 }
 
 // A method has its body once reached code reads its name.
-export function readsTheNames(o: any) { return [o.hasField, o.hasMethod, o.hasStaticAccessorField, o.hasStaticField, o.hasStaticGetter, o.hasStaticMethod]; }
+export function readsTheNames(o: any) { return [o.callsTheTest, o.hasField, o.hasMethod, o.hasStaticAccessorField, o.hasStaticField, o.hasStaticGetter, o.hasStaticMethod]; }

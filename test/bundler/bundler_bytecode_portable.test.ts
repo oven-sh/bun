@@ -45,7 +45,7 @@ const featuresOutput = [
   `"two:g" "many:?"`,
   `"finally"`,
   `[1.5,2.25,-0.5,1e+21] ["x",7,null,true] [1,2,3,4,5] "ab/2020" -37037036703703703670369n "a|b|c#1,2" "TypeError" "t4"`,
-  `"Derived(Base(1), 2, 82, 42)" 42 true false 1 "Base(5)"`,
+  `"Derived(Base(1), 2, 82, 42)" 42 true false 1 "Base(5)" true`,
   `[0,11,22,1] ["dflt",1024,true,false,true,"undefined",null,2]`,
   `[5,3.5,1,49,-7,null,-8,2,7,5,28,1,1,false] 1 [false,true,true,false,false,false,true,true,false,true] "jg,jge,jneq,jeqn,jnseq,jnl,jnle" [false,false,true,true,false,false,false,false,true,false]`,
   `8 40 7 3 "kfn" true ["Object",1] [7,7] "symbol"`,
@@ -440,8 +440,9 @@ describe("bytecode cache portability", () => {
     expectOutputs(outputs);
   });
 
-  // Last moved on every platform at once by the bundler, which passes a bare function to `__commonJS` and `__esm`: the
-  // `js` and the bytecode of the bundles that wrap a module.
+  // Last moved on every platform at once by a change of JavaScriptCore and a row of features.js that shows it. A private
+  // `in` test records expression info of its own, so that its error quotes the test: the `js` and the bytecode of the
+  // five payloads that hold features.js.
   function expectOutputs(outputs: Record<string, unknown>) {
     expect(
       outputs,
@@ -457,17 +458,17 @@ describe("bytecode cache portability", () => {
           "sha256": "2a5d62fb4ca9d107e3a5bb2abe6a73f3c859a6f1a91c6c3d77653cb8c2053361",
         },
         "bun build --bytecode --minify all.js": {
-          "js": "6ca7cc8219ea9be530f205aefd0e350f0ce474be375a80772fb34835886bf3e6",
+          "js": "20330aa6a4f5a4a8a1030571c019ab9819a08b5865e079035ef097754a566a09",
           "jsc": {
-            "bytes": 1725400,
-            "sha256": "d0556b959a4d81b91f9e7caff4215ab82c4970e6f09d22c0bdf4430c8286bda3",
+            "bytes": 1725760,
+            "sha256": "d8d83e6cbf16df31203f53063ad59262a7485b59efd5518cb1a508b48b92580a",
           },
         },
         "bun build --bytecode --minify features.js": {
-          "js": "54215b4dab8fa07ac92e10166af03ed082cd3f74c1e53325973b30455af1b8da",
+          "js": "35585a33b6eb8c4e24cc01635d1ce12558a35bff27fc584e910b0b7c83f3df7b",
           "jsc": {
-            "bytes": 41304,
-            "sha256": "7794d32a98058afc72990cc6d2ef7b415d09d244eaaa9b49e3fb0e056af94d0b",
+            "bytes": 41696,
+            "sha256": "3544dec8d2e286d2c18428246fcc1d94454228f5fc4a4ffa86cb960dd9d76f15",
           },
         },
         "bun build --bytecode --minify records.js": {
@@ -485,10 +486,10 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode all.js": {
-          "js": "44875199bd551ecb529d43b708b2cb60c18a950516b9a19373c62990b6ae9924",
+          "js": "30fd7e7d7a0338ed7f6f734b9402116a7b07f78862ce74ebfcc4f8edc23d5030",
           "jsc": {
-            "bytes": 1869720,
-            "sha256": "8055cf33b912c9e85ef6512635200cc57cb867ebd4d8e1fa2710c2e3a19afa07",
+            "bytes": 1870088,
+            "sha256": "178f1ecaa27246e32039319878662dd306e22ff7e01c60335bd10e7f4d7a69ac",
           },
         },
         "bun build --bytecode big.js": {
@@ -499,10 +500,10 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode features.js": {
-          "js": "858d66db317f680c47ed1772acb6bbfb2d6db1e5a11d66b73f285f810e393fa9",
+          "js": "be11ca1db2c5a7fd137f3132f3cc0d6a2e3d70e59fff6e66ee09ccebbfdf4028",
           "jsc": {
-            "bytes": 43192,
-            "sha256": "9224e624dd257b0d318345cd518156d38ca94e0f7310ffbb8e7fd461087e5089",
+            "bytes": 43616,
+            "sha256": "80f3a56ffa44ecfb5afb2b37be039135f22d78b6ec03ec1923abe8baf5bf4b73",
           },
         },
         "bun build --bytecode happy-dom/lib/index.js": {
@@ -573,8 +574,8 @@ describe("bytecode cache portability", () => {
           "sha256": "d441acdaf7f4fcad1af6656677b1acad8db5d723ed09f3ac6dc3fded369a8401",
         },
         "vm.Script features.js": {
-          "bytes": 44048,
-          "sha256": "271e11a9ed31e96370a7ad71ef3f1b74ee0ac05dca6ad14d853618b0e91f3a4c",
+          "bytes": 44504,
+          "sha256": "3c8fe7a1d33527895697025965fd10d7e75f92fb1f19eb89730ad121827a730f",
         },
         "vm.Script lodash.js": {
           "bytes": 342600,

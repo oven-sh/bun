@@ -4242,10 +4242,7 @@ node:fs.Dir.prototype closeSync("a", 1)
   throws TypeError: null is not an object <- null
 node:fs.Dir.prototype path, read
   throws TypeError ERR_INVALID_THIS: Value of "this" must be of type Dir <- every object
-  throws TypeError: 7 is not an Object. <- a number
-  throws TypeError: "text" is not an Object. <- a string
-  throws TypeError: undefined is not an Object. <- undefined
-  throws TypeError: null is not an Object. <- null
+  throws TypeError: this is not an Object. <- a number, a string, undefined, null
 node:fs.Dir.prototype [Symbol.dispose]()
   throws TypeError: Cannot access invalid private field <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined

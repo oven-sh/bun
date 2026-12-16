@@ -908,7 +908,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 .items
                                 .iter()
                                 .any(|item| matches!(item.data, Data::ESpread(_)))
-                            && p.expr_can_be_removed_if_unused(&target)
+                            && p.can_skip_evaluating(&target)
                         {
                             Some(*array.items.at(int))
                         } else {
@@ -1046,7 +1046,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                         if let Some(side_effects) = SideEffects::to_boolean(p, &e_.value.data) {
                             if !side_effects.could_have_side_effects
-                                || p.expr_can_be_removed_if_unused(&e_.value)
+                                || p.can_skip_evaluating(&e_.value)
                             {
                                 *e = p.new_expr(
                                     E::Boolean {
@@ -1084,7 +1084,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
                     }
                     Op::UnVoid => {
-                        if p.expr_can_be_removed_if_unused(&e_.value) {
+                        if p.can_skip_evaluating(&e_.value) {
                             *e = p.new_expr(E::Undefined {}, e_.value.loc);
                             return;
                         }

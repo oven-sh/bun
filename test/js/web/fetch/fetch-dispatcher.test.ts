@@ -300,8 +300,9 @@ describe("which dispatcher", () => {
       // The HTTP thread takes its work in order.
       expect(await text(origin, { proxy: false, keepalive: false })).toBe("native");
     }
-    await opened.promise;
-    expect(connections).toBe(1);
+    // preconnect() does nothing on Windows.
+    if (!isWindows) await opened.promise;
+    expect(connections).toBe(isWindows ? 0 : 1);
   });
 
   test("a ShadowRealm has global ones of its own", async () => {

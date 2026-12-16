@@ -106,7 +106,10 @@ describe.concurrent("a program compiled against a package that bun build --libra
     expect(await compile(String(dir))).toEqual(USED);
   });
 
-  test("a cast of a pure call is written into an .aot.ts file that compiles", async () => {
+  test.each([
+    ["an", []],
+    ["a minified", ["--minify-whitespace", "--emit-dce-annotations"]],
+  ])("a cast of a pure call is written into %s .aot.ts file that compiles", async (_, flags) => {
     using dir = tempDir("aot-library-typed-file-pure-call", {
       ...library,
       "library/src/version.ts": `/* @__NO_SIDE_EFFECTS__ */
@@ -116,8 +119,7 @@ function find(text: string): string | undefined {
 export const version: string = find("1.2")!.trim() + (find(".3") as string).trim();
 `,
     });
-    await install(String(dir), "--minify-whitespace", "--emit-dce-annotations");
-    await install(String(dir));
+    await install(String(dir), ...flags);
     expect(await compile(String(dir))).toEqual(USED);
   });
 

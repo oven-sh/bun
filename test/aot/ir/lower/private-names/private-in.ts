@@ -47,6 +47,10 @@
 // RUN(ADMISSION): lower
 // ADMISSION-NOT: InvalidPrivateBrand
 
+// A message about an operand that is not an object quotes the test, as it quotes the test of any other key.
+// RUN(QUOTED): link
+// QUOTED: quotedSourceText="{{*}}#x in o#m in o#s in o#a in o#sm in o#sg in o"
+
 export class C {
   #x = 1;
   #m() {}

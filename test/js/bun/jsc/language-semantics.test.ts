@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import fs from "node:fs";
 import vm from "node:vm";
 
 const sloppy = (body: string) => new Function(body)();
@@ -76,4 +77,55 @@ test("a binding of with that its Symbol.unscopables getter deletes reads as unde
   expect(
     sloppy(`const o = { x: 1, get [Symbol.unscopables]() { delete o.x; return null; } }; with (o) { return x; }`),
   ).toBeUndefined();
+});
+
+test("the error of a private `in` test on a value that is no object quotes the test, at the place of its right operand", () => {
+  const members = {
+    "a field": "#name = 1;",
+    "a static field": "static #name = 1;",
+    "a method": "#name() {}",
+    "a getter": "get #name() { return 1; }",
+    "a static method": "static #name() {}",
+  };
+  // The right operand, and what the message names: the operand, or the value where the quoted text has a second `in`.
+  const operands = [
+    ["this", "this"],
+    ["value", "value"],
+    ["value.member", "value.member"],
+    ["instance", "7"],
+    ["input", "7"],
+  ];
+  const thrown: object[] = [];
+  const expected: object[] = [];
+  for (const [kind, declaration] of Object.entries(members)) {
+    for (const [operand, subject] of operands) {
+      const test = `#name in ${operand}`;
+      // The guard is the first expression of the function, and the helper that it would call has `in` in its name.
+      const text = `(class {\n  ${declaration}\n  static guard(value, instance, input) {\n    if (!(${test}))\n      throw missingAsyncResourceError();\n    return true;\n  }\n})`;
+      const before = text.slice(0, text.indexOf(test) + test.length - operand.length).split("\n");
+      let error: any;
+      try {
+        vm.runInThisContext(text).guard.call(7, operand === "value.member" ? { member: 7 } : 7, 7, 7);
+      } catch (e) {
+        error = e;
+      }
+      thrown.push({ kind, test, name: error?.name, message: error?.message, line: error?.line, column: error?.column });
+      expected.push({
+        kind,
+        test,
+        name: "TypeError",
+        message:
+          kind === "a static method"
+            ? "Cannot access static private method or accessor of a non-Object"
+            : `${subject} is not an Object. (evaluating '${test}')`,
+        line: before.length,
+        column: before.at(-1)!.length + 1,
+      });
+    }
+  }
+  expect(thrown).toEqual(expected);
+});
+
+test("a built-in getter that guards with a private `in` test quotes that test for a receiver that is no object", () => {
+  expect(() => Reflect.get(fs.Dir.prototype, "path", 7)).toThrow("this is not an Object. (evaluating '#path in this')");
 });

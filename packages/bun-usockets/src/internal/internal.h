@@ -220,7 +220,8 @@ extern void Bun__addrinfo_setLastAddress(struct addrinfo_request* addrinfo_req, 
 #define LIBUS_POLL_EOF 1
 #define LIBUS_POLL_HANGUP 2
 void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, int events);
-void us_internal_timer_sweep(us_loop_r loop);
+/* Fires the timeouts that are due in the period `tick`: sweep_period, or an earlier one. */
+void us_internal_timer_sweep(us_loop_r loop, uint32_t tick);
 int us_internal_timer_sweep_next_tick(us_loop_r loop);
 void us_internal_enable_sweep_timer(struct us_loop_t *loop);
 void us_internal_disable_sweep_timer(struct us_loop_t *loop);

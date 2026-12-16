@@ -894,6 +894,65 @@ describe.concurrent("socket", () => {
     expect(exitCode).toBe(0);
   });
 
+  // Every turn of the loop has a handler that holds it for more than a period, and then sets a timeout. That call
+  // counts the periods up to now, so the current period begins after the poll of the turn. The sweep of the turn is
+  // still for the periods that had begun at that poll: a loop that is always this busy fires its timeouts too.
+  it("a loop whose handlers hold it in every turn and set timeouts still fires the timeouts that are due", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        import { advanceSocketSweepClock, sweepSocketTimers } from "bun:internal-for-testing";
+        const HELD_TURNS = 6;
+        const done = Promise.withResolvers();
+        let accepted, busyClient, heldTurns = 0, idleTimeouts = 0;
+        using server = Bun.listen({
+          hostname: "127.0.0.1",
+          port: 0,
+          socket: {
+            open: socket => accepted.resolve(socket),
+            data(socket) {
+              if (socket.data !== "busy") return;
+              // As if this handler had blocked for 5 seconds, and then answered: a response sets the timeout again.
+              advanceSocketSweepClock(5000, true);
+              socket.timeout(60);
+              if (++heldTurns === HELD_TURNS) return done.resolve(idleTimeouts);
+              // The next turn of the loop has the same handler.
+              busyClient.write("x");
+            },
+            timeout(socket) {
+              if (socket.data === "idle") idleTimeouts++;
+            },
+          },
+        });
+        async function connect(name) {
+          accepted = Promise.withResolvers();
+          const client = await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } });
+          const socket = await accepted.promise;
+          socket.data = name;
+          client.timeout(0);
+          socket.timeout(0);
+          return [socket, client];
+        }
+        const [idle] = await connect("idle");
+        [, busyClient] = await connect("busy");
+        // A period begins, and the timeout of the idle socket is due at its end.
+        sweepSocketTimers(1);
+        idle.timeout(1);
+        busyClient.write("x");
+        console.log(JSON.stringify({ heldTurns: HELD_TURNS, idleTimeouts: await done.promise }));
+        process.exit(0);
+        `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(JSON.parse(stdout)).toEqual({ heldTurns: 6, idleTimeouts: 1 });
+    expect(exitCode).toBe(0);
+  });
+
   // A sweep follows a poll that did not wait. The poll that waits for the sweep's deadline may return with nothing, or
   // with what was ready long before: a process that was stopped in it and continues gets EINTR from epoll_wait(), or a
   // wait that ran out. The child's timeout is due `untilDue` ms after it is set. The parent stops the child before

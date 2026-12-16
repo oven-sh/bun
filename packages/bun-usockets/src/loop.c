@@ -351,11 +351,15 @@ void us_internal_sweep_if_due(struct us_loop_t *loop, long long now) {
     const long long polled = loop->data.sweep_hold_ns;
     const uint64_t coarse_ms = us_internal_coarse_ms();
     us_internal_sweep_count_periods(&loop->data, polled, (long long) us_internal_monotonic_ns(), coarse_ms);
-    /* A timeout that a handler of this turn set has counted the periods up to now, and sweep_period began after the poll. */
-    if (polled < loop->data.sweep_base_ns) {
-        return;
+    uint32_t period = loop->data.sweep_period;
+    /* A timeout that a handler of this turn set has counted the periods up to now, so sweep_period began after the poll.
+     * The sweep is for the period that the poll was in. It leaves a deadline in the past for the periods since then, and
+     * the next turn sweeps for those. */
+    const long long since_poll = loop->data.sweep_base_ns - polled;
+    if (UNLIKELY(since_poll > 0)) {
+        period -= (uint32_t) ((since_poll + LIBUS_TIMEOUT_GRANULARITY_NS - 1) / LIBUS_TIMEOUT_GRANULARITY_NS);
     }
-    us_internal_timer_sweep(loop);
+    us_internal_timer_sweep(loop, period);
 }
 
 void us_internal_loop_arm_connect_deadline(struct us_loop_t *loop, long long ns) {
@@ -483,11 +487,11 @@ int us_loop_listens_on(struct us_loop_t *loop, LIBUS_SOCKET_DESCRIPTOR fd) {
 /* Hold a parked socket's timeouts back for at most 120 s, Node's default TLS handshakeTimeout. */
 static const int MAX_LOW_PRIO_TICKS = 120 / LIBUS_TIMEOUT_GRANULARITY;
 
-/* Fires the timeouts that are due in the period sweep_period, and sets the deadline to the soonest of the others.
+/* Fires the timeouts that are due in the period `tick`, and sets the deadline to the soonest of the others. `tick` is
+ * sweep_period, or an earlier period if a handler has counted periods since the poll of the turn.
  * This functions should never run recursively */
-void us_internal_timer_sweep(struct us_loop_t *loop) {
+void us_internal_timer_sweep(struct us_loop_t *loop, const uint32_t tick) {
     struct us_internal_loop_data_t *loop_data = &loop->data;
-    const uint32_t tick = loop_data->sweep_period;
     /* The soonest timeout that the walk passes. us_internal_timeout_tick() arms the deadline for one that a handler sets. */
     uint32_t soonest = LIBUS_NO_TIMEOUT;
     loop_data->sweep_wake_period = LIBUS_NO_TIMEOUT;
@@ -595,7 +599,7 @@ int us_internal_timer_sweep_next_tick(struct us_loop_t *loop) {
     const int late = us_internal_sweep_deadline_is_late(loop);
     loop->data.sweep_period++;
     us_internal_restart_sweep_timer(loop);
-    us_internal_timer_sweep(loop);
+    us_internal_timer_sweep(loop, loop->data.sweep_period);
     return !late;
 }
 

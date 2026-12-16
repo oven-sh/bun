@@ -398,6 +398,29 @@ export default function () {
     expect(exitCode).toBe(1);
   });
 
+  test.concurrent("a style sheet links to no source map, because none is written", async () => {
+    const router = { root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" };
+    const app = { framework: { fileSystemRouterTypes: [router] }, bundlerOptions: { server: { sourcemap: "linked" } } };
+    using dir = tempDir("bake-production-css-map", {
+      "app.ts": `export default ${JSON.stringify({ app })};`,
+      "server.ts": `export const render = () => {}, prerender = () => ({ files: { "/index.html": "" } });`,
+      "routes/index.ts": `import "../a.css"; export default () => {};`,
+      "a.css": `a { top: 0 }`,
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--app", "./app.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(exitCode, stderr).toBe(0);
+    const [css] = new Bun.Glob("dist/**/*.css").scanSync({ cwd: String(dir), absolute: true });
+    expect(await Bun.file(css).text()).not.toContain("sourceMappingURL");
+  });
+
   test.concurrent.each([
     ["resolves", `build.onLoad({ filter: /index\\.ts$/ }, () => { throw new Error("from the plugin"); });`],
     ["rejects", `throw new Error("from the plugin");`],

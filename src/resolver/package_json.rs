@@ -246,12 +246,7 @@ impl SideEffects {
             };
             let _ = set.insert(StringHashMapUnownedKey::init(key), ());
             if strings::index_of_any(key, b"*?[{").is_some() || glob::has_extglob_prefix(key) {
-                // As in esbuild, "!" does not negate.
-                let escape: &[u8] = match pattern {
-                    [b'!', next, ..] if *next != b'(' => b"\\",
-                    _ => b"",
-                };
-                globs.push(glob::Prepared::new([escape, pattern].concat().into()));
+                globs.push(glob::Prepared::new(pattern.into()));
             }
         }
         match exact.is_empty() && names.is_empty() {

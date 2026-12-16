@@ -896,7 +896,12 @@ describe("bundler", () => {
     ["GlobSyntaxInFileName", "pkg", { ".": { name: "pkg", sideEffects: ["./lib/[id].js"] } }, "lib/[id].js"],
     ["GlobSyntaxInBareName", "pkg", { ".": { name: "pkg", sideEffects: ["[id].js"] } }, "lib/[id].js"],
     ["GlobSyntaxInPackagePath", "[pkg]", { ".": { name: "pkg", sideEffects: ["./*.js"] } }, "a.js"],
-    ["NegatedGlob", "pkg", { ".": { name: "pkg", sideEffects: ["./a.js", "!**/*.other.js"] } }, "a.js"],
+    [
+      "NegatedGlob",
+      "pkg",
+      { ".": { name: "pkg", sideEffects: ["./a.js", "!**/*.other.js"] } },
+      "a.js lib/a.js lib/b.css.js lib/[id].js",
+    ],
     ["PathThroughParent", "pkg", { ".": { name: "pkg", sideEffects: ["../pkg/a.js"] } }, "a.js"],
     ["GlobThroughParent", "pkg", { ".": { name: "pkg", sideEffects: ["../**/a.js"] } }, "a.js lib/a.js"],
     ["AllOfParent", "pkg", { ".": { name: "pkg", sideEffects: ["../**"] } }, "a.js lib/a.js lib/b.css.js lib/[id].js"],

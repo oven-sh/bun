@@ -2582,7 +2582,7 @@ impl<'a> Resolver<'a> {
                     !this.dir_cache.get_or_put(&dir).has_checked_if_exists()
                         && !bun_sys::exists_z(&dir)
                 };
-                let esm = esm_.filter(|esm| !is_missing(esm.name));
+                let esm = esm_.filter(|esm| esm.version.is_empty() && !is_missing(esm.name));
                 let query = PackageQuery { esm, ..query };
                 let status = match this.try_to_resolve_package([&path, b""], &query, out) {
                     // NODE_PATH often names source folders, so unlike in Node.js "exports" hides no file here.

@@ -501,6 +501,18 @@ describe("NODE_PATH test", () => {
     ).toMatchObject({ stdout: "loaded", stderr: "", exitCode: 0 });
   });
 
+  it.concurrent("should not take a version off the name of a folder", async () => {
+    using dir = tempDir("node-path-version", {
+      "index.cjs": `console.log(require("pkg@1"), require("pkg"));`,
+      "modules/pkg@1/index.js": `module.exports = "v1";`,
+      "modules/pkg/package.json": `{ "exports": "./main.js" }`,
+      "modules/pkg/main.js": `module.exports = "v2";`,
+    });
+    expect(
+      await bunRun(["--no-install", join(String(dir), "index.cjs")], { NODE_PATH: join(String(dir), "modules") }),
+    ).toMatchObject({ stdout: "v1 v2", stderr: "", exitCode: 0 });
+  });
+
   it.concurrent('should follow "exports"', async () => {
     using dir = tempDir("node-path-exports", {
       "index.cjs": `console.log(require("pkg"), require("pkg/sub"), require("pkg/main.js"));`,

@@ -287,7 +287,8 @@ describe.concurrent("extends", () => {
     const levels = 24;
     const configs: Files = { "tsconfig.json": config(undefined, ["./a0.json", "./b0.json"]) };
     for (let i = 0; i < levels; i++)
-      for (const side of ["a", "b"]) configs[`${side}${i}.json`] = config(undefined, [`./a${i + 1}.json`, `./b${i + 1}.json`]);
+      for (const side of ["a", "b"])
+        configs[`${side}${i}.json`] = config(undefined, [`./a${i + 1}.json`, `./b${i + 1}.json`]);
     configs[`a${levels}.json`] = config(undefined, "./missing.json");
     configs[`b${levels}.json`] = config(legacy);
     await expectLegacy(configs);

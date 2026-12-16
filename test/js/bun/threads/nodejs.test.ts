@@ -20,6 +20,24 @@ async function run(cmd: string[], files: Record<string, string> = {}) {
   return { stdout, stderr, exitCode };
 }
 
+// With threads, flagOfField() repeats by hand what matchKnownFields() decides. This program adds twice each header that either names.
+function repeatedHeaders(directory: string) {
+  const text = readFileSync(join(import.meta.dir, "../../../../src/js", directory, "_http_incoming.ts"), "utf8");
+  const names = ["matchKnownFields", "flagOfField"].flatMap(name => {
+    const [body] = text.match(new RegExp(`^function ${name}\\(.*?^}`, "ms"))!;
+    const names = Array.from(body.matchAll(/"([\w-]+)"/g), ([, name]) => name);
+    expect(names).toContain("set-cookie");
+    return names;
+  });
+  return `
+    import { IncomingMessage } from "node:http";
+    for (const name of ${JSON.stringify([...new Set(names), "X-Unknown"])}) {
+      const message = new IncomingMessage(), headers = {};
+      for (const value of "ab") message._addHeaderLine(name, value, headers);
+      console.log(name, JSON.stringify(headers));
+    }`;
+}
+
 function testCases(command: () => string[]) {
   test.concurrent.each(cases.filter(name => !/stdout|stderr|^open stdin/.test(name)))("%s", async name => {
     expect(await run([...command(), name])).toEqual(silent);
@@ -208,6 +226,13 @@ describe("bun --useJSThreads", () => {
     expect(await run([bunExe(), "--useJSThreads", "main.js"], files)).toEqual(without);
   });
 
+  test.concurrent("a repeated HTTP header is combined as without threads", async () => {
+    const files = { "main.js": repeatedHeaders("node") };
+    const without = await run([bunExe(), "main.js"], files);
+    expect(without).toEqual({ ...silent, stdout: expect.stringContaining('Cookie {"cookie":"a; b"}') });
+    expect(await run([bunExe(), "--useJSThreads", "main.js"], files)).toEqual(without);
+  });
+
   // A debug build has one text of each module.
   test.concurrent.skipIf(isDebug)("without threads a built-in module has none of their code", async () => {
     const source = `console.log(String(/checkOwner/.test(require("node:stream").Readable.prototype.push)))`;
@@ -363,6 +388,13 @@ describe("bun compile", () => {
       ...silent,
       stdout: "1 ConcurrentAccessError,1 ConcurrentAccessError\n",
     });
+  }, 240_000);
+
+  test("a repeated HTTP header is combined as without threads", async () => {
+    const source = repeatedHeaders("ahead-of-time/node");
+    const without = await run([bunExe(), "main.js"], { "main.js": source });
+    expect(without).toEqual({ ...silent, stdout: expect.stringContaining('Cookie {"cookie":"a; b"}') });
+    expect(await compileAndRun(`${source} new Thread(() => {}).join();`)).toEqual(without);
   }, 240_000);
 
   test("the short paths of a request without a body refuse other threads", async () => {

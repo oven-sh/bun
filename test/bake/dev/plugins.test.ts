@@ -1,5 +1,6 @@
 // Plugin tests concern plugins in development mode.
 import { expect } from "bun:test";
+import { isASAN, isDebug } from "harness";
 import { devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
 
 // Note: more in depth testing of plugins is done in test/bundler/bundler_plugin.test.ts
@@ -190,6 +191,68 @@ devTest("resolve(), import attributes and messages", {
     expect((await dev.fetch("/")).status).toBe(500);
     await dev.write("file.ts", "two");
     await dev.fetch("/").equals("two,mint,data,98");
+  },
+});
+devTest("resolve() finds the files that the plugin has just written", {
+  framework: minimalFramework,
+  pluginFile: `
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          build.onResolve({ filter: /^generated-/ }, async ({ path, kind }) => {
+            const resolve = () => build.resolve('./out/' + path, { kind, resolveDir: import.meta.dir });
+            await resolve();
+            require('node:fs').writeFileSync(import.meta.dir + '/out/' + path + '.js', 'export default "' + path + '"');
+            return resolve();
+          });
+        },
+      }
+    ];
+  `,
+  files: {
+    "out/.keep": ``,
+    "routes/index.ts": `
+      import a from 'generated-a';
+      import b from 'generated-b';
+      export default () => Response.json([a, b]);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals(["generated-a", "generated-b"]);
+  },
+});
+devTest("resolve() keeps one listing of a directory, however often it misses", {
+  framework: minimalFramework,
+  pluginFile: `
+    export default [
+      {
+        name: 'a',
+        setup(build) {
+          build.onLoad({ filter: /probe\\.ts$/ }, async () => {
+            const growth = async path => {
+              const before = process.memoryUsage.rss();
+              for (let i = 0; i < 1000; i++) await build.resolve(path, { kind: 'import-statement', resolveDir: import.meta.dir });
+              return process.memoryUsage.rss() - before;
+            };
+            const small = await growth('./routes/missing');
+            return { contents: 'export default ' + ((await growth('./many/missing')) - small) / 2 ** 20 };
+          });
+        },
+      }
+    ];
+  `,
+  files: {
+    ...Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`many/${i}.txt`, ""])),
+    "probe.ts": ``,
+    "routes/index.ts": `
+      import megabytes from '../probe';
+      export default () => Response.json(megabytes);
+    `,
+  },
+  async test(dev) {
+    // A listing for each miss takes about 90 MB.
+    expect(await dev.fetch("/").json()).toBeLessThan(isASAN || isDebug ? 60 : 30);
   },
 });
 devTest("onResolve that declines an html page's script keeps the page loading", {

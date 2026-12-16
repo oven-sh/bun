@@ -779,16 +779,12 @@ impl JSValkeyClient {
         let object_iter;
         let mut args: Vec<Utf8Bytes<'_>> = Vec::new();
 
-        if second_arg.is_object()
+        if let Some(obj) = second_arg.get_object()
             && !second_arg.is_array()
             && !second_arg.js_type().is_array_buffer_like()
             && !second_arg.is::<Blob>()
         {
             // Pattern 1: Object/Record - hset(key, {field: value, ...})
-            let Some(obj) = second_arg.get_object() else {
-                return Err(global.throw_invalid_argument_type(command, "fields", "object"));
-            };
-
             object_iter = JSPropertyIterator::init(
                 global,
                 obj,

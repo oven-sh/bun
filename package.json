@@ -1,7 +1,7 @@
 {
   "private": true,
   "name": "bun",
-  "version": "1.4.6",
+  "version": "1.5.0",
   "workspaces": [
     "./packages/bun-types"
   ],
@@ -36,7 +36,7 @@
     "watch": "cargo watch -x 'check --workspace --message-format=short'",
     "watch-windows": "cargo watch -x \"check --workspace --target x86_64-pc-windows-msvc --message-format=short\"",
     "bd:v": "bun scripts/build.ts --profile=debug",
-    "bd": "BUN_DEBUG_QUIET_LOGS=1 bun scripts/build.ts --profile=debug --quiet",
+    "bd": "BUN_DEBUG_QUIET_LOGS=1 BUN_INTERNAL_CHECK_COMPRESSION=1 bun scripts/build.ts --profile=debug --quiet",
     "build:debug": "bun scripts/build.ts --profile=debug",
     "build:debug:fuzzilli": "bun scripts/build.ts --profile=debug --fuzzilli=on --build-dir=build/debug-fuzz",
     "build:debug:noasan": "bun scripts/build.ts --profile=debug-no-asan",
@@ -65,9 +65,10 @@
     "rust:clippy": "cargo clippy --workspace --no-deps --keep-going",
     "rust:mordant": "bun scripts/rust-mordant.ts",
     "rust:mordant:baseline": "bun scripts/rust-mordant.ts --baseline",
+    "rust:mordant:test": "bun scripts/rust-mordant.ts --test",
     "rust:miri": "bun scripts/rust-miri.ts",
     "rust:test": "bun scripts/rust-test.ts",
-    "codegen:string-maps": "for f in src/**/*.string-map.ts; do bun src/codegen/generate-string-map.ts \"$f\" \"${f%.string-map.ts}.generated.rs\"; done",
+    "codegen:string-maps": "for f in src/**/*.string-map.ts; do bun src/codegen/generate-string-map.ts --input=\"$f\" --output=\"${f%.string-map.ts}.generated.rs\"; done",
     "codegen:verify": "bun run codegen:string-maps && git diff --exit-code 'src/**/*.generated.rs' || (echo '\\n*.generated.rs is stale — run `bun run codegen:string-maps` and commit the result.' >&2; exit 1)",
     "clang-format": "./scripts/run-clang-format.sh format",
     "clang-format:check": "./scripts/run-clang-format.sh check",

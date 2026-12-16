@@ -57,6 +57,26 @@ const FORMATS: &[(&str, &str, ModuleFormat)] = &[
     ("a.mjs", r#""use strict";"#, Esm),
     ("a.mjs", r#"module.require("a");"#, Esm),
     ("a.js", r#"import "m";"#, Esm),
+    ("a.js", r#"import "m"; typeof module;"#, Esm),
+    ("a.mjs", r#"import a from "m"; a; typeof exports;"#, Esm),
+    ("a.ts", r#"import { a } from "m"; a(); typeof module;"#, Esm),
+    (
+        "a.ts",
+        r#"import { a } from "m"; console.log(typeof module);"#,
+        CommonJs,
+    ),
+    (
+        "a.js",
+        r#"import "m"; typeof module === "object" && (module.exports = 1);"#,
+        Esm,
+    ),
+    (
+        "a.js",
+        r#"import "m"; function f() { module.exports = 1; }"#,
+        Esm,
+    ),
+    ("a.js", r#"import "m"; module.exports.a = 1;"#, CommonJs),
+    ("a.js", r#"import "m"; a = exports.b = 1;"#, CommonJs),
     ("a.js", r#"import { a } from "m"; require("x");"#, Esm),
     ("a.ts", r#"import { T } from "m"; require("x");"#, Esm),
     ("a.js", r#""#, Esm),
@@ -818,6 +838,11 @@ const NO_FORMAT_ERROR: &[(&str, &str)] = &[
     ),
     ("a.ts", r#"import { type A } from "m"; module.exports = 1;"#),
     ("a.js", r#"import a from "m"; a; return;"#),
+    ("a.cjs", r#"import "m"; typeof module;"#),
+    (
+        "a.mjs",
+        r#"import "m"; if (typeof module === "object") module.exports = 1;"#,
+    ),
     (
         "a.js",
         r#"import a from "m"; export default a; module.exports = 1;"#,
@@ -1180,14 +1205,17 @@ fn last_call_argument(s: &Analyzed<'_>) -> ExprId {
     });
     let args = match s.hir[calls[calls.len() - 1]].kind {
         ExprKind::Call(call) => s.hir[call].args,
-        ExprKind::ImportCall { args } => args,
+        ExprKind::ImportCall { args, .. } => args,
         kind => panic!("{kind:?} is no call"),
     };
     s.hir.id_at(args, 0)
 }
 
 fn strict_flags(hir: &File<'_>) -> Vec<bool> {
-    hir.fns.iter().map(|function| function.is_strict).collect()
+    hir.fns
+        .iter()
+        .map(|function| function.is_strict())
+        .collect()
 }
 
 fn analyzed_with_main(
@@ -1766,18 +1794,18 @@ fn default_module_becomes_strict() {
     analyzed("a.js", BLOCK_FUNCTION, |s| {
         let f = s.function("f");
         assert_eq!(s.analysis.module_format, Esm);
-        assert!(s.hir.is_strict);
-        assert!(!s.hir.is_strict_by_syntax);
-        assert!(s.hir[f].is_strict);
-        assert!(!s.hir[f].is_strict_by_syntax);
+        assert!(s.hir.is_strict());
+        assert_ne!(s.hir.strictness, Strictness::BySyntax);
+        assert!(s.hir[f].is_strict());
+        assert_ne!(s.hir[f].strictness, Strictness::BySyntax);
         assert!(s.bound.runtime.annex_b_functions().is_empty());
         assert_eq!(s.binding("f", 0), Binding::Free);
     });
     analyzed("a.cjs", BLOCK_FUNCTION, |s| {
         let f = s.function("f");
         assert_eq!(s.analysis.module_format, CommonJs);
-        assert!(!s.hir.is_strict);
-        assert!(!s.hir[f].is_strict);
+        assert!(!s.hir.is_strict());
+        assert!(!s.hir[f].is_strict());
         assert_eq!(s.bound.runtime.annex_b_functions().len(), 1);
     });
 }
@@ -2126,20 +2154,20 @@ fn macro_results_change_format() {
         let g = w.function(&hir, "g");
         assert_eq!(first.pending_macro_calls, [call]);
         assert_eq!(first.module_format, CommonJs);
-        assert!(!hir[g].is_strict);
+        assert!(!hir[g].is_strict());
         assert_eq!(first.import_sites.len(), 2);
 
         let results = [(call, w.host_data(&Data::Boolean(false)))];
         let (_, second) = w.analyze_tree(&mut hir, &source, &fold, &results);
         assert!(second.pending_macro_calls.is_empty());
         assert_eq!(second.module_format, Esm);
-        assert!(hir[g].is_strict);
+        assert!(hir[g].is_strict());
         assert_eq!(second.import_sites.len(), 1);
 
         let results = [(call, w.host_data(&Data::Boolean(true)))];
         let (_, third) = w.analyze_tree(&mut hir, &source, &fold, &results);
         assert_eq!(third.module_format, CommonJs);
-        assert!(!hir[g].is_strict);
+        assert!(!hir[g].is_strict());
     });
 }
 

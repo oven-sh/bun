@@ -13,7 +13,7 @@ use bun_sema::check::aot::{
     BuiltinTypeSymbols, DiagnosticClass, Effect, NamedValue, NamedValues, QueryInputs,
 };
 use bun_sema::hir::ExprId;
-use bun_sema::program::{FileId, FileRole};
+use bun_sema::program::{FileId, FileRole, TreeReaders};
 use bun_sema::util::SharedSort;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -413,8 +413,8 @@ fn is_first_entry_point_held(text: &str) -> (bool, bool) {
             program.file("main.ts"),
             program.file("other.ts"),
         );
-        assert!(files.module(main).is_leaf != files.module(main).is_read_by_every_task);
-        assert!(files.module(other).is_leaf);
+        assert!(files.module(main).tree_readers != TreeReaders::Referrers);
+        assert!(files.module(other).is_leaf());
         let has_tree = || !files.hir(main).stmts.is_empty();
         let had_tree = AtomicBool::new(false);
         let build = check(program, &|_, file| {
@@ -1493,18 +1493,11 @@ fn a_field_read_in_front_of_its_declaration_is_reported_under_every_target() {
 }
 
 #[test]
-fn a_thread_gives_memory_back_under_a_hundred_times_in_a_long_check() {
-    let mut before = 30_000;
-    let mut is_due = |files_left: &usize| {
-        let is_due = crate::has_fallen_by_an_eighth(before, *files_left);
-        if is_due {
-            before = *files_left;
-        }
-        is_due
-    };
-    let due: Vec<usize> = (0..30_000).rev().filter(&mut is_due).collect();
-    assert_eq!(due.len(), 74);
-    assert_eq!(due[..4], [26_250, 22_969, 20_098, 17_586]);
-    assert_eq!(due[due.len() - 4..], [3, 2, 1, 0]);
-    assert!(!crate::has_fallen_by_an_eighth(0, 0));
+fn a_thread_gives_memory_back_ten_times_in_a_long_check() {
+    let is_due = |&left: &usize| crate::is_time_to_give_back(left + 1, left, 32_000);
+    let due: Vec<usize> = (0..32_000).rev().filter(is_due).collect();
+    assert_eq!(due[..3], [23_999, 15_999, 7_999]);
+    assert_eq!(due[3..], [6_999, 5_999, 4_999, 3_999, 2_999, 1_999, 999]);
+    assert!(!crate::is_time_to_give_back(500, 99, 100));
+    assert!(!crate::is_time_to_give_back(0, 0, 0));
 }

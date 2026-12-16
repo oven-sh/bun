@@ -1261,4 +1261,35 @@ describe("bundler", () => {
       stdout: "true\n",
     },
   });
+
+  itBundled("decorator_metadata/ExportOfMergedNamespace", {
+    files: {
+      "/entry.ts": /* ts */ `
+            function d1() {}
+
+            namespace N {
+                export class A {}
+            }
+            namespace N {
+                export class B {
+                    @d1 a: A;
+                }
+                export const a = new A();
+            }
+
+            console.log(N.a instanceof N.A);
+        `,
+      "/tsconfig.json": /* json */ `
+            {
+                "compilerOptions": {
+                    "experimentalDecorators": true,
+                    "emitDecoratorMetadata": true,
+                }
+            }
+        `,
+    },
+    run: {
+      stdout: "true\n",
+    },
+  });
 });

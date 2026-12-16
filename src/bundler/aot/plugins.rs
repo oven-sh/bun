@@ -1,5 +1,5 @@
 use bun_aot::load::source_provider::{
-    Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
+    Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest, SourceOrigin,
 };
 use bun_ast::{Kind, Loader, Log, Msg, Range};
 use bun_ptr::detach_lifetime;
@@ -13,15 +13,26 @@ use crate::BundleV2;
 use crate::DeferredBatchTask::DeferredBatch;
 use crate::bun_fs as Fs;
 use crate::bundle_v2::api::JSBundler::{
-    Load, LoadOwner, LoadValue, MiniImportRecord, Plugin, Resolve, ResolveOwner, ResolveValue,
+    Load, LoadOwner, LoadValue, MiniImportRecord, Plugin, PluginHook, Resolve, ResolveOwner,
+    ResolveValue,
 };
+use crate::bundle_v2::dispatch::CompletionHandle;
 use crate::options::Target;
 
 const FILE_NAMESPACE: &[u8] = b"file";
 
 #[derive(Default)]
+enum Pending {
+    #[default]
+    Nothing,
+    /// Of the thread that has lent the turn until it is woken.
+    Sleeper(CompletionHandle<'static>),
+    DeferNotice,
+}
+
+#[derive(Default)]
 struct WaiterState {
-    has_deferred: bool,
+    pending: Pending,
     answer: Option<Answer>,
 }
 
@@ -29,6 +40,7 @@ struct WaiterState {
 enum Answer {
     Load(LoadValue),
     Resolve(ResolveValue),
+    ResolveBatch(Vec<ResolveValue>),
     Drained,
 }
 
@@ -47,8 +59,8 @@ pub struct PluginWaiter {
 impl PluginWaiter {
     pub fn defer(&self) {
         let mut state = self.state.lock();
-        state.has_deferred = true;
-        self.changed.broadcast();
+        self.wake(&mut state);
+        state.pending = Pending::DeferNotice;
     }
 
     pub(crate) fn answer_load(&self, value: LoadValue) {
@@ -68,7 +80,28 @@ impl PluginWaiter {
         debug_assert!(state.answer.is_none());
         state.answer = Some(answer);
         // Still locked: once the sleeper has the answer, `shut_down` may free the waiter.
+        self.wake(&mut state);
+    }
+
+    fn wake(&self, state: &mut WaiterState) {
+        if let Pending::Sleeper(sleeper) = state.pending {
+            state.pending = Pending::Nothing;
+            sleeper.turn.answer_sent();
+        }
         self.changed.broadcast();
+    }
+
+    fn lend_turn<R>(&self, completion: CompletionHandle<'static>, wait: fn(&Self) -> R) -> R {
+        let mut state = self.state.lock();
+        if state.answer.is_some() || matches!(state.pending, Pending::DeferNotice) {
+            drop(state);
+            return wait(self);
+        }
+        state.pending = Pending::Sleeper(completion);
+        drop(state);
+        let result = completion.wait_for_plugins(|| wait(self));
+        completion.turn.answer_taken();
+        result
     }
 
     fn wait(&self) -> WakeReason {
@@ -77,7 +110,8 @@ impl PluginWaiter {
             if let Some(answer) = state.answer.take() {
                 return WakeReason::Answered(answer);
             }
-            if state.has_deferred {
+            if let Pending::DeferNotice = state.pending {
+                state.pending = Pending::Nothing;
                 return WakeReason::Deferred;
             }
             self.changed.wait_guarded(&mut state);
@@ -92,6 +126,33 @@ impl PluginWaiter {
             }
             self.changed.wait_guarded(&mut state);
         }
+    }
+}
+
+struct BatchAnswers {
+    values: Vec<ResolveValue>,
+    unanswered: usize,
+}
+
+/// Requests whose thread is woken once, by the last answer.
+pub struct ResolveBatch {
+    answers: Guarded<BatchAnswers>,
+    waiter: NonNull<PluginWaiter>,
+}
+
+impl ResolveBatch {
+    pub(crate) fn answer(&self, place: usize, value: ResolveValue) {
+        let mut answers = self.answers.lock();
+        answers.values[place] = value;
+        answers.unanswered -= 1;
+        if answers.unanswered > 0 {
+            return;
+        }
+        let values = core::mem::take(&mut answers.values);
+        drop(answers);
+        let waiter = self.waiter;
+        // SAFETY: the pool owns the waiter. Once that has the answer, the batch may be freed.
+        unsafe { waiter.as_ref() }.answer(Answer::ResolveBatch(values));
     }
 }
 
@@ -148,8 +209,6 @@ struct PendingDeferredLoad {
 struct SharedPlugins(NonNull<Plugin>);
 
 // SAFETY: the plugins never change, and the one method called on them locks each filter itself.
-unsafe impl Send for SharedPlugins {}
-// SAFETY: as `Send`.
 unsafe impl Sync for SharedPlugins {}
 
 struct Carrier(NonNull<BundleV2<'static>>);
@@ -159,6 +218,7 @@ unsafe impl Send for Carrier {}
 
 pub(crate) struct PluginRequests {
     plugins: SharedPlugins,
+    completion: CompletionHandle<'static>,
     post: Guarded<Carrier>,
     waiters: Guarded<WaiterPool>,
     deferred: Guarded<Vec<PendingDeferredLoad>>,
@@ -173,13 +233,13 @@ impl PluginRequests {
     pub(crate) fn new(bundle: NonNull<BundleV2<'static>>) -> PluginRequests {
         // SAFETY: the caller owns the carrier, and no other thread has it yet.
         let carrier = unsafe { bundle.as_ref() };
-        debug_assert!(carrier.completion.is_some());
         let working_directory = Fs::FileSystem::get().top_level_dir();
         let in_memory_files = carrier.file_map.into_iter();
         let in_memory_files =
             in_memory_files.flat_map(|files| in_memory_files_by_path(files, working_directory));
         PluginRequests {
             plugins: SharedPlugins(carrier.plugins.expect("plugin requests need plugins")),
+            completion: carrier.completion.expect("plugins come with one"),
             post: Guarded::new(Carrier(bundle)),
             waiters: Guarded::default(),
             deferred: Guarded::default(),
@@ -202,23 +262,7 @@ impl PluginRequests {
 
         let told_path = self.told_path(request.importer);
         // SAFETY: this thread waits below for the answer, after which nothing reads the record.
-        let (source_file, specifier) = unsafe {
-            (
-                detach_lifetime(&told_path),
-                detach_lifetime(request.specifier),
-            )
-        };
-        let record = MiniImportRecord {
-            kind: request.kind,
-            source_file,
-            namespace: FILE_NAMESPACE,
-            specifier,
-            importer_source_index: u32::MAX,
-            import_record_index: 0,
-            range: Range::NONE,
-            original_target: Target::Bun,
-            loader: None,
-        };
+        let record = unsafe { create_record(request, &told_path) };
         let waiter = self.waiters.lock().acquire();
         self.with_bundle(|bundle| {
             let mut resolve = Box::new(Resolve::init(bundle, record));
@@ -226,15 +270,64 @@ impl PluginRequests {
             resolve.dispatch(bundle);
         });
         // SAFETY: the pool owns every waiter until `self` drops.
-        let answer = unsafe { waiter.as_ref() }.wait_for_answer();
+        let answer = self.wait_for_answer(unsafe { waiter.as_ref() });
         self.waiters.lock().release(waiter);
 
         match answer {
             Answer::Resolve(value) => resolution_from_value(value, log),
-            Answer::Load(_) | Answer::Drained => {
+            Answer::Load(_) | Answer::ResolveBatch(_) | Answer::Drained => {
                 unreachable!("a resolve request gets a resolve answer")
             }
         }
+    }
+
+    pub(crate) fn resolve_all(
+        &self,
+        requests: &[ResolveRequest<'_>],
+    ) -> Vec<(Result<Resolution, Failed>, Log)> {
+        let places = 0..requests.len();
+        let asked: Vec<usize> = places
+            .filter(|&it| self.has_resolve_plugin(requests[it].specifier))
+            .collect();
+        let mut resolutions: Vec<(Result<Resolution, Failed>, Log)> = (requests.iter())
+            .map(|_| (Ok(Resolution::NotHandled), Log::init()))
+            .collect();
+        if asked.is_empty() {
+            return resolutions;
+        }
+        let waiter = self.waiters.lock().acquire();
+        let batch = ResolveBatch {
+            answers: Guarded::new(BatchAnswers {
+                values: asked.iter().map(|_| ResolveValue::Pending).collect(),
+                unanswered: asked.len(),
+            }),
+            waiter,
+        };
+        let told_paths: Vec<Cow<'_, [u8]>> = (asked.iter())
+            .map(|&it| self.told_path(requests[it].importer))
+            .collect();
+        self.with_bundle(|bundle| {
+            for (place, (&it, told_path)) in asked.iter().zip(&told_paths).enumerate() {
+                let request = &requests[it];
+                // SAFETY: this thread waits below for the answers, after which nothing reads the records.
+                let record = unsafe { create_record(request, told_path) };
+                let mut resolve = Box::new(Resolve::init(bundle, record));
+                resolve.owner = ResolveOwner::Batch(NonNull::from(&batch), place);
+                resolve.dispatch(bundle);
+            }
+        });
+        // SAFETY: the pool owns every waiter until `self` drops.
+        let answer = self.wait_for_answer(unsafe { waiter.as_ref() });
+        self.waiters.lock().release(waiter);
+
+        let Answer::ResolveBatch(values) = answer else {
+            unreachable!("a batch gets the answers of a batch");
+        };
+        for (it, value) in asked.into_iter().zip(values) {
+            let (resolution, log) = &mut resolutions[it];
+            *resolution = resolution_from_value(value, log);
+        }
+        resolutions
     }
 
     // The filters are matched one thread at a time.
@@ -243,7 +336,7 @@ impl PluginRequests {
             return is_matched;
         }
         let path = Fs::Path::init_with_namespace(specifier, FILE_NAMESPACE);
-        let is_matched = self.plugins().has_any_matches(&path, false);
+        let is_matched = self.plugins().has_any_matches(&path, PluginHook::OnResolve);
         *self
             .specifiers_matched
             .insert_ref(specifier.to_vec(), is_matched)
@@ -264,12 +357,12 @@ impl PluginRequests {
         let told_path = self.told_path(module);
         let path = Fs::Path::init_with_namespace(&told_path, module.namespace);
         if module.namespace != FILE_NAMESPACE {
-            return self.plugins().has_any_matches(&path, true);
+            return self.plugins().has_any_matches(&path, PluginHook::OnLoad);
         }
         if let Some(&is_matched) = self.files_matched.get_ref(module.path) {
             return is_matched;
         }
-        let is_matched = self.plugins().has_any_matches(&path, true);
+        let is_matched = self.plugins().has_any_matches(&path, PluginHook::OnLoad);
         *self
             .files_matched
             .insert_ref(module.path.to_vec(), is_matched)
@@ -285,7 +378,8 @@ impl PluginRequests {
 
         let pending = self.post_load(request);
         // SAFETY: the pool owns every waiter until `self` drops.
-        match unsafe { pending.waiter.as_ref() }.wait() {
+        let waiter = unsafe { pending.waiter.as_ref() };
+        match waiter.lend_turn(self.completion, PluginWaiter::wait) {
             WakeReason::Answered(answer) => {
                 self.release_load(pending);
                 loaded_from_value(
@@ -343,6 +437,10 @@ impl PluginRequests {
         work(unsafe { bundle.0.as_mut() })
     }
 
+    fn wait_for_answer(&self, waiter: &PluginWaiter) -> Answer {
+        waiter.lend_turn(self.completion, PluginWaiter::wait_for_answer)
+    }
+
     fn post_load(&self, request: &LoadRequest<'_>) -> PendingLoad {
         let waiter = self.waiters.lock().acquire();
         let owner = LoadOwner::Waiter {
@@ -374,7 +472,7 @@ impl PluginRequests {
         });
         match self.drain_waiter.wait_for_answer() {
             Answer::Drained => {}
-            Answer::Load(_) | Answer::Resolve(_) => {
+            Answer::Load(_) | Answer::Resolve(_) | Answer::ResolveBatch(_) => {
                 unreachable!("the drain waiter belongs to no request")
             }
         }
@@ -391,17 +489,45 @@ impl PluginRequests {
             file,
         } = entry;
         // SAFETY: the pool owns every waiter until `self` drops.
-        let value = load_value(unsafe { pending.waiter.as_ref() }.wait_for_answer());
+        let value = load_value(self.wait_for_answer(unsafe { pending.waiter.as_ref() }));
         let (namespace, path) = self.release_load(pending);
         let loaded = loaded_from_value(value, || file, default_loader, log);
         (namespace, path, loaded)
     }
 }
 
+/// # Safety
+/// The request is answered before `request` and `told_path` go.
+unsafe fn create_record(
+    request: &ResolveRequest<'_>,
+    told_path: &[u8],
+) -> MiniImportRecord<'static> {
+    // SAFETY: by the caller.
+    let (source_file, specifier) = unsafe {
+        (
+            detach_lifetime(told_path),
+            detach_lifetime(request.specifier),
+        )
+    };
+    MiniImportRecord {
+        kind: request.kind,
+        source_file,
+        namespace: FILE_NAMESPACE,
+        specifier,
+        importer_source_index: u32::MAX,
+        import_record_index: 0,
+        range: Range::NONE,
+        original_target: Target::Bun,
+        loader: None,
+    }
+}
+
 fn load_value(answer: Answer) -> LoadValue {
     match answer {
         Answer::Load(value) => value,
-        Answer::Resolve(_) | Answer::Drained => unreachable!("a load request gets a load answer"),
+        Answer::Resolve(_) | Answer::ResolveBatch(_) | Answer::Drained => {
+            unreachable!("a load request gets a load answer")
+        }
     }
 }
 
@@ -439,7 +565,7 @@ fn loaded_from_value(
         LoadValue::Success(success) => Ok(Loaded::Source {
             contents: Cow::Owned(success.source_code.into_vec()),
             loader: success.loader,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
         }),
         LoadValue::NoMatch => Ok(Loaded::from_file(read_file(), default_loader)),
         LoadValue::Err(message) => {
@@ -452,11 +578,11 @@ fn loaded_from_value(
     }
 }
 
-fn record_message(message: Msg, log: &mut Log) -> Result<(), Failed> {
+fn record_message(message: Msg, log: &Log) -> Result<(), Failed> {
     let kind = message.kind;
     log.msgs.push(message);
-    log.errors += (kind == Kind::Err) as u32;
-    log.warnings += (kind == Kind::Warn) as u32;
+    log.errors.update(|n| n + (kind == Kind::Err) as u32);
+    log.warnings.update(|n| n + (kind == Kind::Warn) as u32);
     if kind == Kind::Err {
         return Err(Failed);
     }
@@ -484,7 +610,7 @@ mod tests {
     }
 
     fn counts(log: &Log) -> (u32, u32, usize) {
-        (log.errors, log.warnings, log.msgs.len())
+        (log.errors.get(), log.warnings.get(), log.msgs.len())
     }
 
     fn resolve_success(namespace: &[u8], external: bool) -> ResolveValue {
@@ -502,7 +628,7 @@ mod tests {
     fn is_file_source(loaded: &Result<Loaded, Failed>) -> bool {
         matches!(
             loaded,
-            Ok(Loaded::Source { contents, loader: Loader::Ts, is_from_plugin: false })
+            Ok(Loaded::Source { contents, loader: Loader::Ts, origin: SourceOrigin::File })
                 if &**contents == b"from file"
         )
     }
@@ -564,7 +690,7 @@ mod tests {
         assert_eq!(pool.all.len(), 1);
         // SAFETY: the pool is alive.
         let state = unsafe { second.as_ref() }.state.lock();
-        assert!(!state.has_deferred);
+        assert!(matches!(state.pending, Pending::Nothing));
         assert!(state.answer.is_none());
     }
 
@@ -655,7 +781,7 @@ mod tests {
         );
         assert!(matches!(
             loaded,
-            Ok(Loaded::Source { contents, loader: Loader::Json, is_from_plugin: true })
+            Ok(Loaded::Source { contents, loader: Loader::Json, origin: SourceOrigin::Plugin })
                 if &*contents == b"from plugin"
         ));
     }

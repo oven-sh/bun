@@ -98,7 +98,7 @@ impl FileShape {
             is_compiled: files.is_compiled(file),
             is_in_types_program: module.is_in_types_program,
             is_from_external_library: module.is_from_external_library,
-            is_leaf: module.is_leaf,
+            is_leaf: module.is_leaf(),
             has_own_options: !std::ptr::eq(files.module_options(file), files.options),
         }
     }

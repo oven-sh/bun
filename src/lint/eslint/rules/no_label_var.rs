@@ -23,9 +23,9 @@ impl Rule for NoLabelVar {
         };
         let variable = Node::Stmt(stmt).scope().resolve_name(label);
         // oxlint only knows what the file declares.
-        if variable.is_some() || !cx.language().is_oxlint && cx.file().global(label.bytes()).is_some() {
+        if variable.is_some() || !cx.language().is_oxlint() && cx.file().global(label.bytes()).is_some() {
             // oxlint reports at the variable's declaration.
-            let declared = (variable.filter(|_| cx.language().is_oxlint))
+            let declared = (variable.filter(|_| cx.language().is_oxlint()))
                 .and_then(|it| it.declarations().next()?.name_span());
             let start = stmt.span().start;
             cx.report(declared.unwrap_or_else(|| stmt.span()), IDENTIFIER_CLASH_WITH_LABEL)

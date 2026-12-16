@@ -1,19 +1,22 @@
 import { spawn } from "bun";
 import { dlopen } from "bun:ffi";
 import { beforeEach, expect, it } from "bun:test";
+import { cpSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "fs";
 import {
-  copyFileSync,
-  cpSync,
-  mkdirSync,
-  readFileSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  unlinkSync,
-  writeFileSync,
-} from "fs";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir, tmpdirSync, waitForFileToExist } from "harness";
+  bunEnv,
+  bunExe,
+  forEachLine,
+  isASAN,
+  isDebug,
+  isLinux,
+  isWindows,
+  tempDir,
+  tls,
+  tmpdirSync,
+  waitForFileToExist,
+} from "harness";
 import { join } from "path";
+import { reservedPort } from "../../_util/reserved-port";
 
 const timeout = isDebug ? Infinity : 10_000;
 const longTimeout = isDebug ? Infinity : 30_000;
@@ -67,11 +70,11 @@ async function driveErrorReloadCycle(
 
       // Windows: writeHotFileAtomicSync's rm+rename has a brief gap where the
       // entry file doesn't exist. A reload that lands in it prints one of
-      // "Module not found" / "ENOENT reading" / "EPERM reading" (delete
+      // "Module not found" / "Could not read" with ENOENT or EPERM (delete
       // pending). Skip it; the rename's own watcher event drives the real
       // reload, so re-saving here would only race that. POSIX rename is
       // atomic, so these showing up there would be a real bug.
-      if (isWindows && /Module not found|\w+ reading "/.test(line)) continue;
+      if (isWindows && /Module not found|Could not read "/.test(line)) continue;
 
       // If we see the previous error repeated, the pending reload hasn't
       // taken effect yet. Re-save the file and put remaining unprocessed
@@ -401,124 +404,49 @@ it(
   timeout,
 );
 
-it(
-  "should hot reload when a file is deleted and rewritten",
-  async () => {
-    try {
-      const root = hotRunnerRoot + ".tmp.js";
-      copyFileSync(hotRunnerRoot, root);
-      var runner = spawn({
-        cmd: [bunExe(), "--hot", "run", root],
-        env: bunEnv,
-        cwd,
-        stdout: "pipe",
-        stderr: "inherit",
-        stdin: "ignore",
-      });
-
-      var reloadCounter = 0;
-
-      async function onReload() {
-        const contents = readFileSync(root, "utf-8");
-        rmSync(root);
-        writeFileSync(root, contents);
-      }
-
-      var str = "";
-      for await (const line of runner.stdout) {
-        str += new TextDecoder().decode(line);
-        var any = false;
-        if (!/\[#!root\].*[0-9]\n/g.test(str)) continue;
-
-        for (let line of str.split("\n")) {
-          if (!line.includes("[#!root]")) continue;
-          reloadCounter++;
-          str = "";
-
-          if (reloadCounter === 3) {
-            runner.unref();
-            runner.kill();
-            break;
-          }
-
-          expect(line).toContain(`[#!root] Reloaded: ${reloadCounter}`);
-          any = true;
-        }
-
-        if (any) await onReload();
-      }
-      rmSync(root);
-      expect(reloadCounter).toBe(3);
-    } finally {
-      // @ts-ignore
-      runner?.unref?.();
-      // @ts-ignore
-      runner?.kill?.(9);
-    }
-  },
-  timeout,
-);
-
-it(
-  "should hot reload when a file is renamed() into place",
-  async () => {
+it.each<[string, (path: string, contents: string) => void]>([
+  [
+    "deleted and rewritten",
+    (path, contents) => {
+      rmSync(path);
+      writeFileSync(path, contents);
+    },
+  ],
+  [
+    "renamed() into place",
+    (path, contents) => {
+      writeFileSync(path + ".tmpfile", contents);
+      rmSync(path);
+      renameSync(path + ".tmpfile", path);
+    },
+  ],
+])(
+  "should hot reload when a file is %s",
+  async (_, save) => {
     const root = hotRunnerRoot + ".tmp.js";
-    copyFileSync(hotRunnerRoot, root);
-    try {
-      var runner = spawn({
-        cmd: [bunExe(), "--hot", "run", root],
-        env: bunEnv,
-        cwd,
-        stdout: "pipe",
-        stderr: "inherit",
-        stdin: "ignore",
-      });
+    const source = readFileSync(hotRunnerRoot, "utf-8");
+    const contentsOf = (saves: number) => `${source}console.write("[#!save] ${saves}\\n");\n`;
+    writeFileSync(root, contentsOf(0));
+    await using runner = spawn({
+      cmd: [bunExe(), "--hot", "run", root],
+      env: bunEnv,
+      cwd,
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
 
-      var reloadCounter = 0;
-
-      async function onReload() {
-        const contents = readFileSync(root, "utf-8");
-        rmSync(root + ".tmpfile", { force: true });
-        await 1;
-        writeFileSync(root + ".tmpfile", contents);
-        await 1;
-        rmSync(root);
-        await 1;
-        renameSync(root + ".tmpfile", root);
-        await 1;
-      }
-
-      var str = "";
-      for await (const line of runner.stdout) {
-        str += new TextDecoder().decode(line);
-        var any = false;
-        if (!/\[#!root\].*[0-9]\n/g.test(str)) continue;
-
-        for (let line of str.split("\n")) {
-          if (!line.includes("[#!root]")) continue;
-          reloadCounter++;
-          str = "";
-
-          if (reloadCounter === 3) {
-            runner.unref();
-            runner.kill();
-            break;
-          }
-
-          expect(line).toContain(`[#!root] Reloaded: ${reloadCounter}`);
-          any = true;
-        }
-
-        if (any) await onReload();
-      }
-      rmSync(root);
-      expect(reloadCounter).toBe(3);
-    } finally {
-      // @ts-ignore
-      runner?.unref?.();
-      // @ts-ignore
-      runner?.kill?.(9);
+    let saves = 0;
+    let runs = 0;
+    for await (const line of forEachLine(runner.stdout)) {
+      if (line.includes("[#!root]")) expect(line).toEndWith(` Reloaded: ${++runs}`);
+      // A save is several changes, so it can run more than once.
+      if (line !== `[#!save] ${saves}`) continue;
+      if (++saves === 3) break;
+      save(root, contentsOf(saves));
     }
+    expect(saves).toBe(3);
+    expect(runs).toBeGreaterThanOrEqual(3);
   },
   timeout,
 );
@@ -698,7 +626,8 @@ ${Buffer.alloc(counter * 2, " ").toString()}throw new Error(${counter});`,
     expect(reloadCounter).toBe(50);
     bundler.kill();
   },
-  timeout,
+  // The bundler starts 50 times.
+  longTimeout,
 );
 
 const long_comment = Buffer.alloc(400000, "BBBB").toString();
@@ -1302,13 +1231,13 @@ it.each([
   const source = (run: number, tail: string) => `
     globalThis.run = ${run};
     globalThis.kept ??= setInterval(() => console.log("kept interval in run " + globalThis.run), 1);
-    require("fs").watchFile("watched", { interval: 1 }, () => {
-      console.log("watchFile listener of run ${run}");
-      if (${run} === 3) process.exit(0);
+    require("fs").watchFile("watched", { interval: 1 }, ({ size }) => {
+      console.log("watchFile listener of run ${run}: " + size + " bytes");
+      if (${run} === 3 && size) process.exit(0);
     });
     ${tail}
   `;
-  using dir = tempDir("hot-kept-timers", { "main.js": source(1, ""), "watched": "" });
+  using dir = tempDir("hot-kept-timers", { "main.js": source(1, "") });
   await using runner = spawn({
     cmd: [bunExe(), "--hot", "--no-clear-screen", "main.js"],
     env: bunEnv,
@@ -1320,6 +1249,8 @@ it.each([
   const stdout = follow(runner.stdout);
   const stderr = follow(runner.stderr);
   expect(await stdout("kept interval in run 1")).toBe(true);
+  // What is written ahead of the first stat() is no change. That of a missing file is reported.
+  expect(await stdout("watchFile listener of run 1: 0 bytes")).toBe(true);
 
   writeFileSync(join(String(dir), "main.js"), source(2, bug));
   expect(await stderr("error: ")).toBe(true);
@@ -1327,7 +1258,7 @@ it.each([
   writeFileSync(join(String(dir), "main.js"), source(3, ""));
   expect(await stdout("kept interval in run 3")).toBe(true);
   writeFileSync(join(String(dir), "watched"), "changed");
-  expect(await stdout("watchFile listener of run 3")).toBe(true);
+  expect(await stdout("watchFile listener of run 3: 7 bytes")).toBe(true);
   expect(await stdout("failed run's interval in run 3")).not.toBe(true);
   expect(await runner.exited).toBe(0);
 });
@@ -1354,3 +1285,310 @@ it("--hot does not emit beforeExit to the listeners of a failed run", async () =
   expect(await stdout("still running")).toBe(true);
   expect(await runner.exited).toBe(0);
 });
+
+// Yields complete lines, whatever the chunk boundaries are.
+async function* lines(stream: AsyncIterable<Uint8Array>) {
+  let buffered = "";
+  for await (const chunk of stream) {
+    const parts = (buffered + Buffer.from(chunk).toString()).split("\n");
+    buffered = parts.pop()!;
+    yield* parts;
+  }
+}
+
+// https://github.com/oven-sh/bun/issues/26036
+it.each(isWindows ? ["tcp", "tls"] : ["tcp", "unix", "tls"])(
+  "should let Bun.listen() take over the previous run's %s address",
+  async transport => {
+    const { key, cert } = tls;
+    const listenOn = transport === "unix" ? { unix: "s.sock" } : { hostname: "127.0.0.1", port: await reservedPort() };
+    // A save can run twice, and a TLS listener binds again on every call, which drops whoever is connecting.
+    const source = (save: number) => `
+      if (globalThis.save !== ${save}) {
+        globalThis.save = ${save};
+        Bun.listen({
+          ...${JSON.stringify(listenOn)},
+          tls: ${transport === "tls" ? JSON.stringify({ key, cert }) : "undefined"},
+          socket: {
+            open: socket => void socket.write("open ${save}\\n"),
+            data: socket => void socket.write("data ${save}\\n"),
+          },
+        });
+        console.log(${save});
+      }
+    `;
+    using dir = tempDir("hot-listen", { "index.ts": source(1) });
+    await using runner = spawn({
+      cmd: [bunExe(), "--hot", "run", "index.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+
+    const runs = lines(runner.stdout);
+
+    async function connect() {
+      const stream = new TransformStream<Uint8Array, Uint8Array>();
+      const writer = stream.writable.getWriter();
+      const socket = await Bun.connect({
+        ...("unix" in listenOn ? { unix: join(String(dir), listenOn.unix!) } : listenOn),
+        tls: transport === "tls" ? { ca: cert } : undefined,
+        socket: { data: (_socket, chunk) => void writer.write(chunk), close: () => void writer.close() },
+      });
+      const replies = lines(stream.readable);
+      return { socket, nextReply: async () => (await replies.next()).value };
+    }
+
+    expect((await runs.next()).value).toBe("1");
+    const first = await connect();
+    expect(await first.nextReply()).toBe("open 1");
+
+    writeFileSync(join(String(dir), "index.ts"), source(2));
+    expect((await runs.next()).value).toBe("2");
+
+    const second = await connect();
+    expect(await second.nextReply()).toBe("open 2");
+    first.socket.write("x");
+    expect(await first.nextReply()).toBe("data 2");
+
+    first.socket.end();
+    second.socket.end();
+  },
+  timeout,
+);
+
+it(
+  "should keep the previous run's Bun.listen() serving when the new one has a broken certificate",
+  async () => {
+    const reserved = await reservedPort();
+    const source = (cert: string) => `
+      const generation = (globalThis.generation = (globalThis.generation ?? 0) + 1);
+      globalThis.port = ${reserved};
+      let threw = false;
+      try {
+        Bun.listen({
+          hostname: "127.0.0.1",
+          port: globalThis.port,
+          tls: ${JSON.stringify({ key: tls.key, cert })},
+          socket: { open: socket => void socket.end("run " + generation), data() {} },
+        });
+      } catch {
+        threw = true;
+      }
+      console.log(JSON.stringify({ port: globalThis.port, threw }));
+    `;
+    using dir = tempDir("hot-listen-broken", { "index.ts": source(tls.cert) });
+    await using runner = spawn({
+      cmd: [bunExe(), "--hot", "run", "index.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+    const runs = lines(runner.stdout);
+    const { port, threw } = JSON.parse((await runs.next()).value!);
+    expect(threw).toBe(false);
+
+    const broken = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    writeFileSync(join(String(dir), "index.ts"), source(broken));
+    expect(JSON.parse((await runs.next()).value!).threw).toBe(true);
+
+    const { promise: greeting, resolve, reject } = Promise.withResolvers<string>();
+    await Bun.connect({
+      hostname: "127.0.0.1",
+      port,
+      tls: { ca: tls.cert },
+      socket: {
+        data: (_socket, chunk) => resolve(chunk.toString()),
+        error: (_socket, error) => reject(error),
+        close: () => reject(new Error("closed before the greeting")),
+      },
+    });
+    expect(await greeting).toBe("run 1");
+  },
+  timeout,
+);
+
+it.each([
+  ["net.Server", "net.Server"],
+  ["net.Server", "Bun.listen()"],
+  ["Bun.listen()", "net.Server"],
+])(
+  "should leave the previous run's %s its address when a %s asks for it",
+  async (first, second) => {
+    const reserved = await reservedPort();
+    const source = (api: string) => `
+      import { once } from "node:events";
+      import net from "node:net";
+
+      const generation = (globalThis.generation = (globalThis.generation ?? 0) + 1);
+      globalThis.port = ${reserved};
+      const { port } = globalThis;
+      let code;
+      try {
+        if (${JSON.stringify(api)} === "net.Server") {
+          await once(net.createServer(socket => socket.end("run " + generation)).listen(port, "127.0.0.1"), "listening");
+        } else {
+          Bun.listen({ hostname: "127.0.0.1", port, socket: { open: socket => void socket.end("run " + generation), data() {} } });
+        }
+      } catch (error) {
+        code = error.code;
+      }
+      const [reply] = await once(net.connect(port, "127.0.0.1"), "data");
+      console.log(JSON.stringify({ code, reply: String(reply) }));
+    `;
+    using dir = tempDir("hot-listen-net", { "index.ts": source(first) });
+    await using runner = spawn({
+      cmd: [bunExe(), "--hot", "run", "index.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+    const runs = lines(runner.stdout);
+    expect(JSON.parse((await runs.next()).value!)).toEqual({ reply: "run 1" });
+    writeFileSync(join(String(dir), "index.ts"), source(second) + "// second");
+    expect(JSON.parse((await runs.next()).value!)).toEqual({ code: "EADDRINUSE", reply: "run 1" });
+  },
+  timeout,
+);
+
+it.skipIf(isWindows)(
+  "should keep a Bun.listen() on a port apart from one on a path that looks like its address",
+  async () => {
+    const port = await reservedPort();
+    using dir = tempDir("hot-listen-path", {
+      "index.ts": `
+        globalThis.first = Bun.listen({ unix: "127.0.0.1:${port}", socket: { data() {} } });
+        console.log("first run");
+      `,
+    });
+    await using runner = spawn({
+      cmd: [bunExe(), "--hot", "--no-clear-screen", "index.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+    const runs = lines(runner.stdout);
+    expect((await runs.next()).value).toBe("first run");
+
+    writeFileSync(
+      join(String(dir), "index.ts"),
+      `
+        const listener = Bun.listen({ hostname: "127.0.0.1", port: ${port}, socket: { data() {} } });
+        console.log(listener === first, listener.port);
+        process.exit(0);
+      `,
+    );
+    expect((await runs.next()).value).toBe(`false ${port}`);
+    expect(await runner.exited).toBe(0);
+  },
+  timeout,
+);
+
+it.each(["{ listener: listen(), server: serve() }", "{ server: serve(), listener: listen() }"])(
+  "should keep a Bun.listen() apart from a Bun.serve() whose id names its address: %s",
+  async both => {
+    const port = await reservedPort();
+    const source = (body: string) => `
+      const listen = () => Bun.listen({ hostname: "127.0.0.1", port: ${port}, socket: { data() {} } });
+      const serve = (prefix = "") =>
+        Bun.serve({ id: prefix + "[listen]-127.0.0.1:${port}", port: 0, fetch: () => new Response() });
+      ${body}
+    `;
+    using dir = tempDir("hot-listen-serve-id", {
+      "index.ts": source(`
+        const { listener, server } = ${both};
+        server.stop(true);
+        serve("\\xff").stop(true);
+        globalThis.first = { listener, server: serve() };
+        console.log("first run");
+      `),
+    });
+    await using runner = spawn({
+      cmd: [bunExe(), "--hot", "--no-clear-screen", "index.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+    const runs = lines(runner.stdout);
+    expect((await runs.next()).value).toBe("first run");
+
+    writeFileSync(
+      join(String(dir), "index.ts"),
+      source(`
+        try {
+          const { listener, server } = ${both};
+          listener.stop(true);
+          console.log(listener === first.listener, server === first.server, serve() === first.server);
+        } catch (err) {
+          console.log(err.code);
+        }
+        process.exit(0);
+      `),
+    );
+    expect((await runs.next()).value).toBe("true true true");
+    expect(await runner.exited).toBe(0);
+  },
+  timeout,
+);
+
+// How get-port, portfinder and detect-port look for a free port.
+it(
+  "should report EADDRINUSE when one --hot run listens on the same port twice",
+  async () => {
+    using dir = tempDir("hot-listen-twice", {
+      "index.ts": `
+        import { once } from "node:events";
+        import net from "node:net";
+
+        const port = ${await reservedPort()};
+
+        const app = net.createServer(socket => socket.end("app"));
+        await once(app.listen(port, "127.0.0.1"), "listening");
+
+        const probe = net.createServer();
+        const probed = await new Promise(resolve => {
+          probe.once("error", err => resolve(err.code));
+          probe.listen(port, "127.0.0.1", () => probe.close(() => resolve("free")));
+        });
+        const reply = await new Promise(resolve => {
+          const client = net.connect(port, "127.0.0.1");
+          client.on("data", data => resolve(data.toString()));
+          client.on("error", err => resolve(err.code));
+        });
+        app.close();
+
+        Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {} } });
+        let again = "free";
+        try {
+          Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {} } });
+        } catch (err) {
+          again = err.code;
+        }
+        console.log(JSON.stringify({ probed, reply, again }));
+        process.exit(0);
+      `,
+    });
+    await using runner = spawn({
+      cmd: [bunExe(), "--hot", "run", "index.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+    const [stdout, exitCode] = await Promise.all([runner.stdout.text(), runner.exited]);
+    expect(stdout).toBe(JSON.stringify({ probed: "EADDRINUSE", reply: "app", again: "EADDRINUSE" }) + "\n");
+    expect(exitCode).toBe(0);
+  },
+  timeout,
+);

@@ -57,7 +57,7 @@ test("patch application should handle out-of-bounds line numbers gracefully", as
   expect(exitCode).toBe(1);
   expect(normalizeBunSnapshot(stderr)).toMatchInlineSnapshot(`
     "Resolving dependencies
-    error: failed applying patch file: hunk #1 does not apply to fp.js (expected at line 1000)
+    error: failed to apply the patch file: hunk #1 does not apply to fp.js (expected at line 1000)
     error: failed to apply patchfile (patches/lodash+4.17.21.patch)"
   `);
   expect(normalizeBunSnapshot(stdout)).toMatchInlineSnapshot(`"bun install <version> (<revision>)"`);
@@ -101,7 +101,7 @@ test("patch application should handle deletion beyond file bounds", async () => 
     "Resolving dependencies
     3 | @@ -1,5 +1,3 @@
         ^
-    error: failed to parse patchfile: hunk_header_integrity_check_failed
+    error: failed to parse patchfile: a hunk has a different number of lines than its "@@" header says
         at patches/lodash+4.17.21.patch:3:1
     error: failed to apply patchfile (patches/lodash+4.17.21.patch)"
   `);

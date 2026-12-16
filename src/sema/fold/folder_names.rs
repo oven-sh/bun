@@ -14,6 +14,7 @@ use crate::hir::{Chain, ExprId, ExprKind, Flags, FnId, ImportId, MemberKey, Node
 use crate::hir_from_data::DataValue;
 use crate::import_sites::is_in_with_scope;
 use crate::module_format::settled_main_module_operand;
+use bun_sort::SortByNumber;
 use std::cell::Cell;
 
 impl<'s> Folder<'_, 's> {
@@ -102,7 +103,7 @@ impl<'s> Folder<'_, 's> {
                     names.extend(symbols.filter(|&it| self.is_parameter_without_argument(it)));
                 }
             }
-            names.sort_unstable();
+            names.sort_numbers();
             names
         })
     }
@@ -368,7 +369,7 @@ impl<'s> Folder<'_, 's> {
                     _ => None,
                 })
                 .collect();
-            variables.sort_unstable();
+            variables.sort_numbers();
             variables
         });
         variables.binary_search(&symbol).is_ok()
@@ -424,12 +425,49 @@ impl<'s> Folder<'_, 's> {
         {
             return;
         }
-        let FoldedValue::Constant(constant) = self.folded_value(init) else {
+        let Some(constant) = self.find_constant_of_initializer(init) else {
             return;
         };
         let order = self.run_order.get_or_init(|| RunOrder::new(self.hir));
         if order.is_initialized_at(self.hir, self.bound, ident, init) {
             self.constant_reads.push((ident, constant));
+            self.initialized_reads.insert(ident.idx());
+        }
+    }
+
+    fn find_constant_of_initializer(&self, init: ExprId) -> Option<Constant> {
+        if let FoldedValue::Constant(constant) = self.folded_value(init) {
+            return Some(constant);
+        }
+        let folded = self.folded(init).value;
+        match folded {
+            Value::Known(number)
+                if folded.is_number() && self.computes_with_initialized_reads(init) =>
+            {
+                Some(self.evaluator.to_constant(number))
+            }
+            _ => None,
+        }
+    }
+
+    fn computes_with_initialized_reads(&self, mut e: ExprId) -> bool {
+        loop {
+            e = self.hir.skip_type_assertions(e);
+            match self.hir[e].kind {
+                ExprKind::Number(_) => return true,
+                ExprKind::Ident(_) => return self.initialized_reads.contains(e.idx()),
+                ExprKind::Unary {
+                    op: UnOp::Plus | UnOp::Minus | UnOp::BitNot,
+                    operand,
+                } => e = operand,
+                ExprKind::Binary { left, right, .. } => {
+                    if !self.computes_with_initialized_reads(right) {
+                        return false;
+                    }
+                    e = left;
+                }
+                _ => return false,
+            }
         }
     }
 

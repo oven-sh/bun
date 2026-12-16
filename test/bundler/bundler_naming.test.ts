@@ -351,7 +351,7 @@ describe("bundler", () => {
     root: "/lib",
     entryPointsRaw: ["./src/entry.js"],
     bundleErrors: {
-      // "<bun>": [`FileNotFound: failed to open root directory: ${root}/lib`],
+      "<bun>": [`could not open the root directory "${root}${sep}lib": ENOENT`],
     },
   }));
   itBundled("naming/EntrypointOutsideOfRoot", {

@@ -21,30 +21,41 @@ use crate::test_runs::{runs_unseen_code, runs_unseen_code_without_require};
 use bun_sema::bind::{Bound, CodeUnit, FnOwner, Parent};
 use bun_sema::components::strongly_connected_components;
 use bun_sema::fold::Decisions;
-use bun_sema::hir::{self, ExprId, ExprKind, FnId, PatId, PatKind, PropKey, StmtId, StmtKind};
+use bun_sema::hir::{
+    self, ExprId, ExprKind, FnId, ImportPhase, PatId, PatKind, PropKey, StmtId, StmtKind,
+};
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::program::FileId;
+use bun_sort::SortByNumber;
 use core::ops::Range;
+
+/// What the run may do with `require.cache`. Each level includes those before it.
+#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum CacheUse {
+    #[default]
+    Unreached,
+    TableReached,
+    AnyModuleLoadsAgain,
+    AnyModuleTakenOut,
+}
 
 #[derive(Default)]
 pub(super) struct EvictedModules {
-    is_every_module: bool,
-    is_any_module_taken_out: bool,
-    modules: Vec<ModuleRef>,
-    is_table_reached: bool,
+    cache_use: CacheUse,
+    modules: Vec<FileId>,
     library_modules_stored_in_cache: Vec<RuntimeModule>,
 }
 
 impl EvictedModules {
     pub(super) fn contains(&self, module: ModuleRef) -> bool {
-        self.is_every_module || is_among(&self.modules, module)
+        self.is_every_module() || is_among(&self.modules, module)
     }
 
     pub(super) fn leaves(&self, module: ModuleRef) -> bool {
-        self.is_any_module_taken_out || is_among(&self.modules, module)
+        self.is_any_module_taken_out() || is_among(&self.modules, module)
     }
 
-    pub(super) fn modules(&self) -> &[ModuleRef] {
+    pub(super) fn modules(&self) -> &[FileId] {
         &self.modules
     }
 
@@ -57,15 +68,15 @@ impl EvictedModules {
     }
 
     pub(super) fn is_every_module(&self) -> bool {
-        self.is_every_module
+        self.cache_use >= CacheUse::AnyModuleLoadsAgain
     }
 
     pub(super) fn is_any_module_taken_out(&self) -> bool {
-        self.is_any_module_taken_out
+        self.cache_use == CacheUse::AnyModuleTakenOut
     }
 
     pub(super) fn is_table_reached(&self) -> bool {
-        self.is_table_reached
+        self.cache_use >= CacheUse::TableReached
     }
 }
 
@@ -91,13 +102,16 @@ pub(super) fn find_evicted_modules(input: &BindInput<'_, '_>, scans: &Scans) -> 
             && parsed_source(input.files, file)
                 .is_some_and(|source| source.builtins.reaches_module_cache())
     };
-    let is_every_module = input.any_module_loads_again;
     let mut files = input.files.compiled_files().iter();
+    let cache_use = match input.any_module_loads_again {
+        true if input.run.loads.is_any_file_taken_out() => CacheUse::AnyModuleTakenOut,
+        true => CacheUse::AnyModuleLoadsAgain,
+        false if files.any(reaches_module_cache) => CacheUse::TableReached,
+        false => CacheUse::Unreached,
+    };
     EvictedModules {
-        is_every_module,
-        is_any_module_taken_out: is_every_module && input.run.loads.is_any_file_taken_out,
+        cache_use,
         modules: find_files_that_leave(input, scans),
-        is_table_reached: is_every_module || files.any(reaches_module_cache),
         library_modules_stored_in_cache,
     }
 }
@@ -126,7 +140,7 @@ pub(super) fn find_files_that_run_again(
             }
     };
     let is_commonjs = |file: FileId| kind_of(file) == ModuleKind::CommonJs;
-    if evicted.is_any_module_taken_out || !files.clone().any(&is_commonjs) {
+    if evicted.is_any_module_taken_out() || !files.clone().any(&is_commonjs) {
         say_files_that_may_run_again(0);
         let run_again = files.filter(may_load_again).map(ModuleRef::File).collect();
         return (run_again, None);
@@ -276,12 +290,23 @@ impl Request {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Place {
+    Hoisted,
+    At(u32),
+}
+
 #[derive(Copy, Clone)]
 struct Load {
     request: Request,
     timing: LoadTiming,
-    is_hoisted: bool,
-    position: u32,
+    place: Place,
+}
+
+impl Load {
+    fn is_hoisted(&self) -> bool {
+        self.place == Place::Hoisted
+    }
 }
 
 #[derive(Copy, Clone, Default)]
@@ -400,13 +425,12 @@ fn collect_loads(
                 calls.push(call);
             }
             let mut requested_by = RequestedBy::StatementOrRequire;
-            let (mut timing, is_hoisted, position) = match site.kind {
+            let (mut timing, place) = match site.kind {
                 ImportSiteKind::Require(call)
                 | ImportSiteKind::ImportMetaRequire(call)
                 | ImportSiteKind::RequireByTestRunner(call) => (
                     text.find_timing_of_call(call),
-                    false,
-                    text.place_of(hir[call].pos),
+                    Place::At(text.place_of(hir[call].pos)),
                 ),
                 ImportSiteKind::ImportCall(call) | ImportSiteKind::ImportByTestRunner(call) => {
                     let mut timing = text.find_timing_of_call(call);
@@ -416,20 +440,20 @@ fn collect_loads(
                         requested_by = RequestedBy::Job;
                         timing = timing.max(LoadTiming::Guarded);
                     }
-                    (timing, false, text.place_of(hir[call].pos))
+                    (timing, Place::At(text.place_of(hir[call].pos)))
                 }
                 ImportSiteKind::ImportEquals(import) => {
                     let position = text.place_of(hir[hir[import].stmt].start);
-                    (LoadTiming::Unconditional, false, position)
+                    (LoadTiming::Unconditional, Place::At(position))
                 }
-                ImportSiteKind::Import(import) if hir[import].is_deferred => {
-                    (LoadTiming::Deferred, true, 0)
+                ImportSiteKind::Import(import) if hir[import].phase == ImportPhase::Defer => {
+                    (LoadTiming::Deferred, Place::Hoisted)
                 }
                 ImportSiteKind::JsxRuntime
                 | ImportSiteKind::JsxPackage
                 | ImportSiteKind::Import(_)
                 | ImportSiteKind::ExportFrom(_)
-                | ImportSiteKind::ExportStar(_) => (LoadTiming::Unconditional, true, 0),
+                | ImportSiteKind::ExportStar(_) => (LoadTiming::Unconditional, Place::Hoisted),
                 ImportSiteKind::RequireResolve(_)
                 | ImportSiteKind::ImportMetaResolve(_)
                 | ImportSiteKind::GetBuiltinModule(_)
@@ -438,14 +462,15 @@ fn collect_loads(
             let is_one_of_several =
                 matches!(answer, ScannedSite::Candidates(range) if range.end - range.start > 1);
             if timing == LoadTiming::Unconditional
-                && !is_hoisted
+                && let Place::At(position) = place
                 && (is_one_of_several
                     || position
                         > *first_return.get_or_insert_with(|| text.find_first_return_of_body()))
             {
                 timing = LoadTiming::Conditional;
             }
-            let is_linked_with_importer = is_hoisted && scan.interop.kind != ModuleKind::CommonJs;
+            let is_linked_with_importer =
+                place == Place::Hoisted && scan.interop.kind != ModuleKind::CommonJs;
             let load_of = |request: Request| Load {
                 request,
                 timing: match request.file() {
@@ -456,8 +481,7 @@ fn collect_loads(
                     }
                     _ => timing,
                 },
-                is_hoisted,
-                position,
+                place,
             };
             let load_of_file = |file: FileId| load_of(Request::File { file, requested_by });
             match answer {
@@ -471,7 +495,10 @@ fn collect_loads(
                         }
                     }
                 }
-                ScannedSite::AllModules => of_file.push(load_of(Request::AnyFile)),
+                ScannedSite::AllModules => of_file.push(load_of(match finds_by_name_alone {
+                    true => Request::FileFoundByName,
+                    false => Request::AnyFile,
+                })),
                 ScannedSite::Module(_) | ScannedSite::Unresolved | ScannedSite::Erased => {}
             }
         }
@@ -479,8 +506,7 @@ fn collect_loads(
             of_file.push(Load {
                 request: Request::FileFoundByName,
                 timing: LoadTiming::Deferred,
-                is_hoisted: false,
-                position: 0,
+                place: Place::At(0),
             });
         }
         of_file.extend(texts_of_file.iter().map(|spelling| Load {
@@ -489,14 +515,16 @@ fn collect_loads(
                 requested_by: RequestedBy::Job,
             },
             timing: (text.find_timing_of_call(spelling.text)).max(LoadTiming::Guarded),
-            is_hoisted: false,
-            position: text.place_of(hir[spelling.text].pos),
+            place: Place::At(text.place_of(hir[spelling.text].pos)),
         }));
-        of_file.sort_by_key(|load| (!load.is_hoisted, load.position));
+        of_file.sort_by_number(|load| match load.place {
+            Place::Hoisted => (false, 0),
+            Place::At(position) => (true, position),
+        });
         let has_deferred_load = (of_file.iter()).any(|load| load.timing == LoadTiming::Deferred);
         let first_effect_position = match has_deferred_load {
             true => {
-                calls.sort_unstable();
+                calls.sort_numbers();
                 text.find_first_effect_of_body(&calls)
             }
             false => 0,
@@ -543,7 +571,7 @@ fn find_files_found_by_name(
             }
         }
     }
-    found.sort_unstable();
+    found.sort_numbers();
     found.dedup();
     found
 }
@@ -571,7 +599,7 @@ fn find_moved_statements(hir: &hir::File<'_>) -> Vec<(u32, u32)> {
             moved
         })
         .collect();
-    moved.sort_by_key(|&(start, _)| start);
+    moved.sort_by_number(|&(start, _)| start);
     moved
 }
 
@@ -806,13 +834,29 @@ struct PossibleLoad {
     may_be_caught: bool,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Stage {
+    BeforeBody,
+    BeforeFirstEffect,
+    FunctionsAreCallable { from: u32 },
+}
+
+enum Progress {
+    InSynchronousWindow,
+    AmongLoads { next_load: usize, stage: Stage },
+}
+
+impl Progress {
+    const AT_FIRST_LOAD: Progress = Progress::AmongLoads {
+        next_load: 0,
+        stage: Stage::BeforeBody,
+    };
+}
+
 struct StartingFile {
     file: FileId,
     files_run_at_link: Range<u32>,
-    next_load: usize,
-    has_started_body: bool,
-    functions_callable_from: u32,
-    is_synchronous_window: bool,
+    progress: Progress,
 }
 
 struct SynchronousWindow {
@@ -888,7 +932,10 @@ fn add_cyclic_import_loads(
         if is_commonjs(importer) {
             continue;
         }
-        let imports = loads.of(importer).iter().take_while(|load| load.is_hoisted);
+        let imports = loads
+            .of(importer)
+            .iter()
+            .take_while(|load| load.is_hoisted());
         for target in imports.filter_map(|load| load.request.file()) {
             if !is_commonjs(target)
                 || component_of[target.idx()] != component_of[importer.idx()]
@@ -935,9 +982,9 @@ impl StartupWalk<'_> {
             StartedBy::Loader | StartedBy::Require => 0..0,
         };
         self.files_yet_to_run_at_link += files_run_at_link.len() as u32;
-        let is_synchronous_window =
-            started_by == StartedBy::LoaderAsRootOfSynchronousGraph && files_run_at_link.len() > 1;
-        if is_synchronous_window {
+        let mut progress = Progress::AT_FIRST_LOAD;
+        if started_by == StartedBy::LoaderAsRootOfSynchronousGraph && files_run_at_link.len() > 1 {
+            progress = Progress::InSynchronousWindow;
             self.windows.push(SynchronousWindow {
                 opening_time: self.time,
                 start_time_of_last_file: self.time,
@@ -946,10 +993,7 @@ impl StartupWalk<'_> {
         self.stack.push(StartingFile {
             file,
             files_run_at_link,
-            next_load: 0,
-            has_started_body: false,
-            functions_callable_from: NEVER,
-            is_synchronous_window,
+            progress,
         });
     }
 
@@ -994,7 +1038,10 @@ impl StartupWalk<'_> {
         let mut next = 0;
         while let Some(&importer) = self.importers.get(next) {
             next += 1;
-            let hoisted = loads.of(importer).iter().take_while(|load| load.is_hoisted);
+            let hoisted = loads
+                .of(importer)
+                .iter()
+                .take_while(|load| load.is_hoisted());
             for load in hoisted {
                 let Some(target) = load.request.file() else {
                     continue;
@@ -1044,7 +1091,7 @@ impl StartupWalk<'_> {
             if let Some(index) = top.files_run_at_link.next() {
                 self.files_yet_to_run_at_link -= 1;
                 let imported = self.files_run_at_link[index as usize];
-                if top.is_synchronous_window
+                if let Progress::InSynchronousWindow = top.progress
                     && let Some(window) = self.windows.last_mut()
                 {
                     window.start_time_of_last_file = self.time + 1;
@@ -1056,29 +1103,35 @@ impl StartupWalk<'_> {
                 }
                 continue;
             }
-            if core::mem::take(&mut top.is_synchronous_window) {
+            let Progress::AmongLoads { next_load, stage } = &mut top.progress else {
+                top.progress = Progress::AT_FIRST_LOAD;
                 self.close_window();
                 continue;
-            }
-            let load = loads.of(file).get(top.next_load).copied();
-            top.next_load += 1;
-            if !top.has_started_body && !load.is_some_and(|load| load.is_hoisted) {
+            };
+            let load = loads.of(file).get(*next_load).copied();
+            *next_load += 1;
+            if *stage == Stage::BeforeBody && !load.is_some_and(|load| load.is_hoisted()) {
                 self.time += 1;
-                top.has_started_body = true;
+                *stage = Stage::BeforeFirstEffect;
             }
             let first_effect_position = loads.by_file[file.idx()].first_effect_position;
-            if top.has_started_body
-                && top.functions_callable_from == NEVER
-                && !load.is_some_and(|load| load.position < first_effect_position)
+            if *stage == Stage::BeforeFirstEffect
+                && load.is_some_and(
+                    |load| !matches!(load.place, Place::At(at) if at < first_effect_position),
+                )
             {
-                top.functions_callable_from = self.time;
+                *stage = Stage::FunctionsAreCallable { from: self.time };
             }
             let is_importer_commonjs = (self.is_commonjs)(file);
             let Some(load) = load else {
                 let is_callable_ahead_of_body = depth >= cycle_depth && !is_importer_commonjs;
-                let earliest_time = match is_callable_ahead_of_body {
-                    true => self.start_times[file.idx()].min(cycle_time),
-                    false => top.functions_callable_from,
+                let earliest_time = if is_callable_ahead_of_body {
+                    self.start_times[file.idx()].min(cycle_time)
+                } else if let Stage::FunctionsAreCallable { from } = *stage {
+                    from
+                } else {
+                    // Every load stands in front of the first effect.
+                    self.time
                 };
                 if depth <= cycle_depth {
                     (cycle_depth, cycle_time) = (NEVER, NEVER);
@@ -1087,9 +1140,9 @@ impl StartupWalk<'_> {
                 let deferred = deferred.filter(|load| load.timing == LoadTiming::Deferred);
                 self.possible_loads
                     .extend(deferred.map(|load| PossibleLoad {
-                        earliest_time: match load.is_hoisted {
-                            true => 0,
-                            false => earliest_time,
+                        earliest_time: match load.place {
+                            Place::Hoisted => 0,
+                            Place::At(_) => earliest_time,
                         },
                         target: load.request.target(),
                         may_be_caught: true,
@@ -1107,7 +1160,7 @@ impl StartupWalk<'_> {
                 continue;
             }
             let is_in_order = load.timing == LoadTiming::Unconditional
-                && (load.is_hoisted
+                && (load.is_hoisted()
                     || depth == 0
                     || !loads.some_body_awaits
                     || is_importer_commonjs);
@@ -1127,7 +1180,7 @@ impl StartupWalk<'_> {
                     requested_by,
                 } if is_in_order => {
                     if self.start_times[target.idx()] == NEVER {
-                        let is_linked_with_importer = load.is_hoisted && !is_importer_commonjs;
+                        let is_linked_with_importer = load.is_hoisted() && !is_importer_commonjs;
                         let is_commonjs = (self.is_commonjs)(target);
                         let is_import_call = requested_by == RequestedBy::AwaitedImportCall;
                         let started_by = match (is_linked_with_importer, is_commonjs) {
@@ -1213,7 +1266,7 @@ fn find_files_that_may_be_loaded_behind_throw(
     settled_times: &[u32],
     mut possible_loads: Vec<PossibleLoad>,
 ) -> Vec<bool> {
-    possible_loads.sort_by_key(|load| load.earliest_time);
+    possible_loads.sort_by_number(|load| load.earliest_time);
     let mut is_followed = vec![[false; 2]; settled_times.len()];
     let mut is_any_file_followed = [false; 2];
     let mut is_file_found_by_name_followed = [false; 2];

@@ -233,6 +233,40 @@ describe.if(isWindows)("Buffer paths containing malformed byte sequences", () =>
     expect(fs.readdirSync(String(dir) + "\\sub")).toEqual([]);
     expect(fs.readFileSync(String(dir) + "\\e\uFFFDF", "utf8")).toBe("4");
   });
+
+  it("accepts a surrogate pair that is encoded as two 3-byte sequences", async () => {
+    using dir = tempDir("fs-buffer-path-split-pair", {});
+    const path = (suffix = "") =>
+      Buffer.concat([Buffer.from(String(dir) + "\\"), Buffer.from("61eda0bdedb880", "hex"), Buffer.from(suffix)]);
+    fs.writeFileSync(path(), "1");
+    fs.mkdirSync(path("-dir"));
+    fs.linkSync(path(), path("-link"));
+    fs.renameSync(path("-link"), path("-renamed"));
+    expect({
+      entries: fs.readdirSync(String(dir)).sort(),
+      exists: fs.existsSync(path()),
+      readFile: fs.readFileSync(path(), "utf8"),
+      readFilePromise: await fs.promises.readFile(path(), "utf8"),
+      bunFile: await Bun.file(path()).text(),
+      stat: fs.statSync(path()).size,
+      lstat: fs.lstatSync(path()).size,
+      readdir: fs.readdirSync(path("-dir")),
+    }).toEqual({
+      entries: ["a\u{1F600}", "a\u{1F600}-dir", "a\u{1F600}-renamed"],
+      exists: true,
+      readFile: "1",
+      readFilePromise: "1",
+      bunFile: "1",
+      stat: 1,
+      lstat: 1,
+      readdir: [],
+    });
+    fs.watch(path()).close();
+    fs.unlinkSync(path());
+    fs.rmSync(path("-renamed"));
+    fs.rmdirSync(path("-dir"));
+    expect(fs.readdirSync(String(dir))).toEqual([]);
+  });
 });
 
 // A path of MAX_PATH_BYTES or more never reaches a syscall: the argument parser

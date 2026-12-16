@@ -1,5 +1,5 @@
 use bun_sema::atom::known;
-use bun_sema::hir::{ClassId, MemberId, PropKey};
+use bun_sema::hir::{ClassId, ClassSide, MemberId, PropKey};
 use smallvec::SmallVec;
 
 use super::{DecoratedKind, Decoration, DecorationGroup, StandardDecorationResult};
@@ -177,7 +177,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         };
         let kind = self.file.intern_bytes(kind);
         let kind = self.builder.string(kind);
-        let is_static = self.builder.boolean(decoration.is_static);
+        let is_static = self.builder.boolean(decoration.side == ClassSide::Static);
         let is_private = self.builder.boolean(decoration.is_private);
         let arguments = [kind, name, is_static, is_private];
         let element = self.emit_builtin_call(BuiltinId::CompilerHelpersCreateElement, &arguments);
@@ -187,7 +187,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         match (decoration.kind, private_key) {
             (DecoratedKind::Method | DecoratedKind::Getter | DecoratedKind::Setter, None) => {
                 let initializers = find_method_initializers(plan, context, decoration);
-                let holder = self.emit_holder(class_object, decoration.is_static);
+                let holder = self.emit_holder(class_object, decoration.side);
                 let arguments = [decorators, holder, element, metadata, initializers];
                 self.emit_builtin_call(BuiltinId::CompilerHelpersApplyMethodDecorators, &arguments);
             }
@@ -215,7 +215,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
             (DecoratedKind::Accessor, None) => {
                 let [value, extra] = find_value_initializers(context, decoration);
-                let holder = self.emit_holder(class_object, decoration.is_static);
+                let holder = self.emit_holder(class_object, decoration.side);
                 let arguments = [decorators, holder, element, metadata, value, extra];
                 let helper = BuiltinId::CompilerHelpersApplyAccessorDecorators;
                 self.emit_builtin_call(helper, &arguments);
@@ -237,12 +237,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         member: MemberId,
     ) -> (ValueId, Option<PropertyKeyId>) {
         let name = match self.file.hir.runtime_member_key(member) {
-            PropKey::Private(name) => {
+            PropKey::Private(_) => {
+                let name = self.file.bound.private_name_of_member(member);
+                let name = name.expect("the binder records the name of a private member");
                 let key = layouts::private_key(self.file, evaluation.layout, name);
-                let text = self
-                    .file
-                    .find_key_text(key)
-                    .expect("the key of a private name has a text");
+                let text = self.file.intern_decorator_context_name(name);
                 return (self.builder.string(text), Some(key));
             }
             PropKey::Name(name) => PropertyName::Constant(self.file.name_key(name)),
@@ -257,8 +256,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         (self.emit_name_value(name), None)
     }
 
-    pub(super) fn emit_holder(&mut self, class_object: ValueId, is_static: bool) -> ValueId {
-        if is_static {
+    pub(super) fn emit_holder(&mut self, class_object: ValueId, side: ClassSide) -> ValueId {
+        if side == ClassSide::Static {
             return class_object;
         }
         let prototype = self.file.name_key(known::prototype);
@@ -284,7 +283,7 @@ fn find_method_initializers(
     context: &DecorationContext<'_>,
     decoration: Decoration,
 ) -> ValueId {
-    if decoration.is_static {
+    if decoration.side == ClassSide::Static {
         return context
             .static_method_initializers
             .expect("a decorated static method has a list of initializers");

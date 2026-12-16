@@ -2,32 +2,39 @@
 //!
 //! See the doc comment on `Yield` for the design. The Rust port carries
 //! `NodeId`s (indices into `Interpreter::nodes`) instead of `&mut State`
-//! borrows — the only `&mut` is the `&Interpreter` threaded through
+//! borrows — the only `&mut` is the `&mut Interpreter` borrowed per step by
 //! `run`.
 
 use core::cell::Cell;
+use std::rc::Rc;
 
-use crate::shell::interpreter::{Interpreter, NodeId, StateKind, log};
+use crate::shell::builtin::Builtin;
+use crate::shell::interpreter::{Interpreter, NodeId, ShellInterpreter, StateKind, log};
+use crate::shell::io_reader::IOReader;
+use crate::shell::io_writer::{ChildPtr, IOWriter, on_io_writer_chunk};
+use crate::shell::states::cmd::{Cmd, JsRedirect};
 use crate::shell::states::pipeline::Pipeline;
+use crate::shell::{ExitCode, ShellErr};
 
 /// A "continuation" of the shell interpreter. Shell state-machine functions
-/// return a `Yield`; `Yield::run(&Interpreter)` is the trampoline that
+/// return a `Yield`; `Yield::run` is the trampoline that
 /// drives execution without blowing up the call stack.
 ///
 /// Variants name the *next state to step* by `NodeId`. The trampoline looks
 /// up the node and matches on its kind (hoisted dispatch — see
 /// `Interpreter::next_node`).
+#[must_use]
 #[derive(strum::IntoStaticStr)]
 // OnIoWriterChunk's `err` is constructed inline at several sites in IOWriter.rs;
 // boxing it would add an allocation to the synchronous-write fast path for no win.
 #[allow(clippy::large_enum_variant)]
-pub enum Yield {
+pub(crate) enum Yield {
     /// Step the node at this id (`Interpreter::next_node`).
     Next(NodeId),
     /// IOWriter completed a chunk synchronously; fire `on_io_writer_chunk` on
     /// the registered child at top-of-stack.
     OnIoWriterChunk {
-        child: crate::shell::io_writer::ChildPtr,
+        child: ChildPtr,
         written: usize,
         // `bun_sys::SystemError`, consistent with the rest of the shell
         // subsystem (IOWriter/IOReader/Builtin); converted to a JS error at
@@ -37,9 +44,20 @@ pub enum Yield {
     /// Execution is waiting on async IO (epoll/kqueue/IOCP). The caller's task
     /// callback will resume by calling `.run()` again later.
     Suspended,
-    /// The node threw a JS exception; `Interpreter::fail` winds the script down.
+    /// The node threw a JS exception; `ShellInterpreter::fail` winds the script down.
     Failed(NodeId),
     Done,
+
+    // These can re-enter the interpreter, so they run outside the borrow.
+    Throw(NodeId, ShellErr),
+    Finish(ExitCode),
+    Spawn(NodeId),
+    /// Applies the redirect, then starts the builtin.
+    BuiltinJsRedirect(NodeId, JsRedirect),
+    /// See `IOReader::finish_listeners`.
+    OnIoReaderDone(Rc<IOReader>, Option<bun_sys::Error>),
+    /// See `IOWriter::fail_pending_writers`.
+    OnIoWriterError(Rc<IOWriter>, bun_sys::Error, ChildPtr),
 }
 
 impl Yield {
@@ -63,7 +81,7 @@ thread_local! {
 struct DbgDepthGuard;
 
 impl DbgDepthGuard {
-    /// Ideally 1, but resolving the JS Promise in `Interpreter::finish` can
+    /// Ideally 1, but resolving the JS Promise in `ShellInterpreter::finish` can
     /// re-enter another shell script.
     const MAX_DEPTH: usize = 2;
 
@@ -90,24 +108,21 @@ impl Drop for DbgDepthGuard {
 
 impl Yield {
     /// Trampoline: drive the interpreter until it suspends/finishes.
-    pub(crate) fn run(self, interp: &Interpreter) {
+    pub(crate) fn run(self, interp: &ShellInterpreter) {
         let tag: &'static str = (&self).into();
         let _depth = DbgDepthGuard::enter(tag);
 
         // A pipeline starts multiple "threads" of execution (`cmd1 | cmd2 | cmd3`).
         // We start cmd1, return to the pipeline, start cmd2, etc. — so we keep
         // a small stack of pipeline NodeIds to resume.
-        //
-        // PERF: profile if hot; smallvec::SmallVec<[NodeId; 4]> would avoid
-        // the heap allocation.
-        let mut pipeline_stack: Vec<NodeId> = Vec::with_capacity(4);
+        let mut pipeline_stack: Vec<NodeId> = Vec::new();
         let mut rejection = None;
 
         // Tail-call trampoline: `loop { state = match state { ... } }`.
         let mut state = self;
         loop {
             state = match state {
-                Yield::Next(id) => {
+                Yield::Next(id) => interp.with_mut(|interp| {
                     if matches!(interp.node(id).kind(), StateKind::Pipeline) {
                         let done = Pipeline::is_done(interp, id);
                         if done {
@@ -121,28 +136,46 @@ impl Yield {
                         }
                     }
                     interp.next_node(id)
-                }
+                }),
                 Yield::OnIoWriterChunk {
                     child,
                     written,
                     err,
-                } => crate::shell::io_writer::on_io_writer_chunk(interp, child, written, err),
+                } => interp.with_mut(|interp| on_io_writer_chunk(interp, child, written, err)),
                 Yield::Failed(id) => interp.fail(id, &mut rejection),
-                Yield::Suspended | Yield::Done => {
-                    if let Some(y) = Self::drain_pipelines(interp, &mut pipeline_stack) {
-                        y
-                    } else {
-                        if let Some(rejection) = rejection {
-                            interp.reject(rejection);
-                        }
-                        return;
+                // `with_mut` panics after `finish`.
+                Yield::Suspended | Yield::Done if pipeline_stack.is_empty() => break,
+                Yield::Suspended | Yield::Done => interp
+                    .with_mut(|interp| Self::drain_pipelines(interp, &mut pipeline_stack))
+                    .unwrap_or(Yield::Done),
+                Yield::Throw(id, err) => {
+                    interp.throw(err);
+                    Yield::Failed(id)
+                }
+                Yield::Finish(exit_code) => interp.finish(exit_code),
+                Yield::Spawn(cmd) => Cmd::spawn(interp, cmd),
+                Yield::BuiltinJsRedirect(cmd, redirect) => {
+                    match Builtin::init_js_redirect(interp, cmd, redirect) {
+                        Ok(()) => interp.with_mut(|interp| Builtin::start(interp, cmd)),
+                        Err(_) => Yield::Failed(cmd),
                     }
                 }
+                Yield::OnIoReaderDone(reader, err) => reader.finish_listeners(interp, err.as_ref()),
+                // `None`: an inline completion made `child` cancel its chunks, so it has finished.
+                Yield::OnIoWriterError(writer, err, child) => writer
+                    .fail_pending_writers(interp, &err, Some(child))
+                    .unwrap_or(Yield::Done),
             };
+        }
+        if let Some(rejection) = rejection {
+            interp.reject(rejection);
         }
     }
 
-    fn drain_pipelines(interp: &Interpreter, pipeline_stack: &mut Vec<NodeId>) -> Option<Yield> {
+    fn drain_pipelines(
+        interp: &mut Interpreter,
+        pipeline_stack: &mut Vec<NodeId>,
+    ) -> Option<Yield> {
         while let Some(&id) = pipeline_stack.last() {
             if Pipeline::is_starting_cmds(interp, id) {
                 return Some(interp.next_node(id));

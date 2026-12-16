@@ -6,11 +6,22 @@ import { callerSourceOrigin } from "bun:jsc";
 import type { Matchers } from "bun:test";
 import * as esbuild from "esbuild";
 import filenamify from "filenamify";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "fs";
 import { bunEnv, bunExe, isCI, isDebug, isWindows } from "harness";
 import { tmpdir } from "os";
 import path from "path";
 import { SourceMapConsumer } from "source-map";
+import { npmAtOneMoment } from "../_util/npm-at-one-moment";
 
 /** Dedent module does a bit too much with their stuff. we will be much simpler */
 export function dedent(str: string | TemplateStringsArray, ...args: any[]) {
@@ -136,7 +147,7 @@ const FILTER = process.env.BUN_BUNDLER_TEST_FILTER;
 const HIDE_SKIP = process.env.BUN_BUNDLER_TEST_HIDE_SKIP;
 /** Path to the bun. */
 const BUN_EXE = (process.env.BUN_EXE && Bun.which(process.env.BUN_EXE)) ?? bunExe();
-/** Set by test/aot/transpiler-parity.test.ts: a test that runs its outputs is built with `bun build --compile --aot`, one executable per entry point, so what runs is compiled code. Each such test prints `[aot] bundle: <id>` on stderr. */
+/** Set by test/aot/transpiler-parity-cases.ts: a test that runs its outputs is built with `bun build --compile --aot`, one executable per entry point, so what runs is compiled code. Each such test prints `[aot] bundle: <id>` on stderr. */
 const COMPILES_AHEAD_OF_TIME = process.env.BUN_BUNDLER_TEST_AOT;
 export const RUN_UNCHECKED_TESTS = false;
 
@@ -145,7 +156,11 @@ if (!existsSync(path.dirname(tempDirectoryTemplate)))
   mkdirSync(path.dirname(tempDirectoryTemplate), { recursive: true });
 const tempDirectory = mkdtempSync(tempDirectoryTemplate);
 mkdirSync(path.join(tempDirectory, "node_modules", "@types"), { recursive: true });
-symlinkSync(path.join(import.meta.dir, "..", "..", "packages", "bun-types"), path.join(tempDirectory, "node_modules", "@types", "bun"), "junction");
+symlinkSync(
+  path.join(import.meta.dir, "..", "..", "packages", "bun-types"),
+  path.join(tempDirectory, "node_modules", "@types", "bun"),
+  "junction",
+);
 const testsRan = new Set();
 
 const originalCwd = process.cwd();
@@ -285,6 +300,7 @@ export interface BundlerTestInput {
   plugins?: BunPlugin[] | ((builder: PluginBuilder) => void | Promise<void>);
   install?: string[];
   production?: boolean;
+  development?: boolean;
 
   // pass subprocess.env
   env?: Record<string, any>;
@@ -565,6 +581,7 @@ function expectBundled(
     emitDCEAnnotations,
     deprecatedNamespaceObjectSetters,
     production,
+    development,
     // @ts-expect-error
     _referenceFn,
     expectExactFilesize,
@@ -609,18 +626,7 @@ function expectBundled(
 
   entryPoints ??= entryPointsRaw ? [] : [Object.keys(files)[0]];
   if (run === true) run = {};
-  if (
-    COMPILES_AHEAD_OF_TIME &&
-    run &&
-    !compile &&
-    !bundleErrors &&
-    !bundleWarnings &&
-    bundling &&
-    !ESBUILD &&
-    format === "esm" &&
-    entryPoints.length === 1 &&
-    (Array.isArray(run) ? run : [run]).every(({ file, bunArgs, runtime }) => !file && !bunArgs && runtime !== "node")
-  ) {
+  if (compilesAheadOfTime(opts) && entryPoints.length === 1 && runsOf(opts).every(({ file }) => !file)) {
     compile = { aot: true };
     target = "bun";
     // The hook reads the bundle's text, and an executable has none.
@@ -795,6 +801,7 @@ function expectBundled(
       const installProcess = Bun.spawn({
         cmd: [bunExe(), "install", ...install, "--linker=hoisted"],
         cwd: root,
+        env: { ...process.env, ...npmAtOneMoment() },
         stdio: ["ignore", "inherit", "inherit"],
       });
       const installExitCode = await installProcess.exited;
@@ -935,6 +942,7 @@ function expectBundled(
               bytecode && "--bytecode",
               bytecodeDepth !== undefined && `--bytecode-depth=${bytecodeDepth}`,
               production && "--production",
+              development && "--development",
             ]
           : [
               ESBUILD_PATH,
@@ -1304,6 +1312,7 @@ function expectBundled(
           features,
           optimizeImports,
           define: define ?? {},
+          development,
           throw: _throw ?? false,
           compile,
           metafile: !!metafile,
@@ -1982,22 +1991,39 @@ for (const [key, blob] of build.outputs) {
   })();
 }
 
+function runsOf({ run }: BundlerTestInput): BundlerTestRunOptions[] {
+  return run === true ? [{}] : run ? [run].flat() : [];
+}
+
+function compilesAheadOfTime(opts: BundlerTestInput): boolean {
+  if (!COMPILES_AHEAD_OF_TIME || ESBUILD || !opts.run) return false;
+  const { compile, bundleErrors, bundleWarnings, bundling = true, format = "esm" } = opts;
+  return (
+    !compile &&
+    !bundleErrors &&
+    !bundleWarnings &&
+    bundling &&
+    format === "esm" &&
+    runsOf(opts).every(({ bunArgs, runtime }) => !bunArgs && runtime !== "node")
+  );
+}
+
 /** An executable has one entry point. */
 function splitByEntryPoint(id: string, opts: BundlerTestInput): [id: string, opts: BundlerTestInput][] | undefined {
-  const { entryPoints = [], run, outdir = "/out" } = opts;
-  if (!COMPILES_AHEAD_OF_TIME || entryPoints.length < 2 || !Array.isArray(run)) return undefined;
-  const parts: [string, BundlerTestInput][] = [];
-  for (const { file, ...rest } of run) {
+  if (!compilesAheadOfTime(opts)) return undefined;
+  const { files, entryPoints = Object.keys(files).slice(0, 1), outdir = "/out" } = opts;
+  const runs = new Map<string, BundlerTestRunOptions[]>();
+  for (const { file, ...rest } of runsOf(opts)) {
     const entryPoint = entryPoints.find(
       entry => path.posix.join(outdir, path.basename(entry).replace(/\.[jt]sx?$/, ".js")) === file,
     );
     if (entryPoint === undefined) return undefined;
-    parts.push([
-      `${id}/${path.basename(entryPoint)}`,
-      { ...opts, entryPoints: [entryPoint], outdir: undefined, outputPaths: undefined, run: rest },
-    ]);
+    runs.set(entryPoint, [...(runs.get(entryPoint) ?? []), rest]);
   }
-  return parts;
+  return [...runs].map(([entryPoint, run]) => [
+    entryPoints.length > 1 ? `${id}/${path.basename(entryPoint)}` : id,
+    { ...opts, entryPoints: [entryPoint], outdir: undefined, outputPaths: undefined, run },
+  ]);
 }
 
 /** Shorthand for test and expectBundled. See `expectBundled` for what this does.

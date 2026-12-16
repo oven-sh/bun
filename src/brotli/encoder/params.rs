@@ -9,12 +9,11 @@ use crate::format::{
 pub const MIN_QUALITY: i32 = 0;
 pub const MAX_QUALITY: i32 = 11;
 
-pub(super) const LARGE_INPUT_SIZE: usize = 1 << 20;
 const MIN_BLOCK_BITS: u32 = 16;
 const MAX_BLOCK_BITS: u32 = 24;
 const MODE_FONT: u32 = 2;
-/// Qualities 0 and 1 go this far back whatever the window is.
-pub(super) const FAST_WINDOW_BITS: u32 = 18;
+/// The least for qualities 0 and 1.
+const FAST_WINDOW_BITS: u32 = 18;
 
 pub(super) struct Requested {
     mode: u32,
@@ -97,11 +96,18 @@ impl Params {
             .window_bits
             .clamp(MIN_WINDOW_BITS as i32, max_window_bits as i32) as u32;
         let block_bits = match (quality, requested.block_bits) {
-            (0 | 1, _) => window_bits,
-            (2 | 3, _) => 14,
-            (9.., 0) => window_bits.clamp(16, 18),
+            (..2, _) => window_bits.min(16),
+            (..4, _) => 16,
+            (10.., 0) => window_bits.clamp(MIN_BLOCK_BITS, 18),
+            (10.., bits) => bits.clamp(MIN_BLOCK_BITS as i32, 18) as u32,
             (_, 0) => 16,
             (_, bits) => bits.clamp(MIN_BLOCK_BITS as i32, MAX_BLOCK_BITS as i32) as u32,
+        };
+        // A stream that continues another one has the window of that.
+        let window_bits = if quality < 2 && requested.stream_offset == 0 {
+            window_bits.max(FAST_WINDOW_BITS)
+        } else {
+            window_bits
         };
         let (postfix_bits, direct_codes) = match (requested.postfix_bits, requested.direct_codes) {
             _ if quality < 4 => (0, 0),
@@ -127,11 +133,7 @@ impl Params {
     }
 
     pub(super) fn stream_header(&self) -> Bits {
-        let window_bits = u64::from(if self.quality <= 1 {
-            self.window_bits.max(FAST_WINDOW_BITS)
-        } else {
-            self.window_bits
-        });
+        let window_bits = u64::from(self.window_bits);
         match window_bits {
             _ if self.stream_offset != 0 => Bits::EMPTY,
             _ if self.large_window => Bits::new(14, (window_bits << 8) | 0x11),
@@ -140,6 +142,11 @@ impl Params {
             18.. => Bits::new(4, ((window_bits - 17) << 1) | 1),
             _ => Bits::new(7, ((window_bits - 8) << 4) | 1),
         }
+    }
+
+    /// Whether no input waits for more.
+    pub(super) fn is_eager(&self) -> bool {
+        self.quality < 2
     }
 
     pub(super) fn block_size(&self) -> usize {

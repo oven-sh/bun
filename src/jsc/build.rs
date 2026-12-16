@@ -34,7 +34,7 @@ fn main() {
     let cpp_rs = codegen_dir.join("cpp.rs");
     if !cpp_rs.exists() {
         panic!(
-            "cpp.rs not found at {} — run `bun src/codegen/cppbind.ts` (or `bun bd`) first",
+            "cpp.rs not found at {} — run `bun bd` (cppbind codegen) first",
             cpp_rs.display()
         );
     }

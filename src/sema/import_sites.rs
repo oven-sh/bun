@@ -17,6 +17,7 @@ mod touched_exports;
 mod wrapper_variables;
 mod written_arms;
 
+pub use alternatives::is_escaped_in_url;
 pub use call_sites::{
     MockWordsInText, RequireCall, RequireCallForm, WORDS_THAT_MOCK_LOOKS_FOR_IN_FACTORY,
     does_import_meta_resolve_ask_resolver, ends_in_call_that_reads_frame_of_caller,
@@ -30,14 +31,15 @@ pub(crate) use call_sites::{
 };
 pub use call_sites::{is_load_found_late, is_site_of_handed_url};
 pub use changed_files::{
-    TextsOfFile, find_texts_of_exports, write_from_other_folder, write_start_from_other_folder,
+    FoundPath, TextsOfFile, find_texts_of_exports, write_from_other_folder,
+    write_start_from_other_folder,
 };
 pub use encoders::{ENCODERS, Encoder};
 pub use exported_paths::ExportedPath;
 pub use import_uses::find_imports_of_unused_names;
 pub use jsx::{
     AutomaticJsx, JsxCallee, JsxImport, JsxImportSet, JsxMode, KeyAttribute, find_key_attribute,
-    has_static_children, is_ignored_key, jsx_callee, jsx_children,
+    has_static_children, is_ignored_key, is_named_key, jsx_callee, jsx_children,
 };
 pub use macro_calls::{macro_callee, macro_import_symbols};
 pub use made_requires::{
@@ -142,6 +144,14 @@ pub struct ExportedFileChanger {
     pub starts_at_own_directory: bool,
 }
 
+/// What a call does with the file at a path.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum PathAccess {
+    Contents,
+    /// It only asks about the file: `FileAnalysis::path_queries`.
+    Query,
+}
+
 /// `function` reads `path` relative to the module whose `import.meta.url` is passed as argument `place`, or as `property` of that argument.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct CallerRelativeRead {
@@ -149,8 +159,14 @@ pub struct CallerRelativeRead {
     pub place: u32,
     pub property: Option<Atom>,
     pub path: Atom,
-    /// `FileAnalysis::path_queries`.
-    pub is_query: bool,
+    pub access: PathAccess,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum DiskUse {
+    Path,
+    /// A process starts in it.
+    WorkingFolder,
 }
 
 /// A path that the file names relative to its own folder, whoever reads it: `load(path.join(__dirname, "a.txt"))`, `load("a.txt", import.meta.url)`.
@@ -163,9 +179,7 @@ pub struct NamedPath {
     /// A function of an installed package is called with it: `express.static(path.join(__dirname, "public"))`.
     pub is_passed_to_package: bool,
     /// Another program gets it, or is it, or it is found on the disk alone: `spawn("python3", [path.join(__dirname, "a.py")])`.
-    pub is_needed_on_disk: bool,
-    /// A process starts in it.
-    pub becomes_working_folder: bool,
+    pub needed_on_disk: Option<DiskUse>,
 }
 
 /// A call that passes the module's own URL: `function(import.meta.url)` or `function({ property: import.meta.url })`.
@@ -254,6 +268,7 @@ pub(crate) struct ImportScan<'s> {
     pub folders_entered: &'s [(ExprId, Atom)],
     pub reads_below_working_folder: &'s [(ExprId, Atom)],
     pub named_paths: &'s [NamedPath],
+    pub kept_paths: &'s [(ExprId, Atom)],
     pub paths_created: &'s [Atom],
     pub web_assembly_names: &'s [(ExprId, Atom)],
     pub reading_functions: &'s [SymbolId],

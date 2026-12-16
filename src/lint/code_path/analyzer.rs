@@ -11,7 +11,7 @@
 
 use super::matters::Matters;
 use super::reach::Reach;
-use super::state::{ChoiceKind, Cx, LoopKind, State};
+use super::state::{ChoiceKind, Cx, Logical, LoopKind, State};
 use super::{CodePath, Event, Segment, SegmentIds, Store};
 use crate::ast::{
     BinOp, Chain, Expr, ExprKind, ExprTag, File, Flags, FnKind, Func, Key, KeyKind, MemberKind,
@@ -73,11 +73,11 @@ pub(super) struct Builder<'s, 'a> {
     is_settled: bool,
 }
 
-fn choice_kind(op: BinOp) -> Option<ChoiceKind> {
+fn choice_kind(op: BinOp) -> Option<Logical> {
     match op {
-        BinOp::And => Some(ChoiceKind::And),
-        BinOp::Or => Some(ChoiceKind::Or),
-        BinOp::Nullish => Some(ChoiceKind::Nullish),
+        BinOp::And => Some(Logical::And),
+        BinOp::Or => Some(Logical::Or),
+        BinOp::Nullish => Some(Logical::Nullish),
         _ => None,
     }
 }
@@ -657,8 +657,11 @@ impl<'s, 'a> Builder<'s, 'a> {
                 }
             }
             ExprKind::Binary { op, .. } => {
-                if let Some(kind) = choice_kind(op) {
-                    state.push_choice_context(kind, is_forking_by_true_or_false(e, parent));
+                if let Some(operator) = choice_kind(op) {
+                    state.push_choice_context(ChoiceKind::Logical {
+                        operator,
+                        is_forking_as_result: is_forking_by_true_or_false(e, parent),
+                    });
                     more |= Is::HAS_EXIT | Is::CHILD_POSITION_MATTERS;
                 } else if op == BinOp::Comma {
                     more |= Is::CHILD_POSITION_MATTERS;
@@ -666,15 +669,18 @@ impl<'s, 'a> Builder<'s, 'a> {
             }
             ExprKind::Assign { op, .. } => {
                 more |= Is::CHILD_POSITION_MATTERS;
-                if let Some(kind) = op.and_then(choice_kind) {
-                    state.push_choice_context(kind, is_forking_by_true_or_false(e, parent));
+                if let Some(operator) = op.and_then(choice_kind) {
+                    state.push_choice_context(ChoiceKind::Logical {
+                        operator,
+                        is_forking_as_result: is_forking_by_true_or_false(e, parent),
+                    });
                     more |= Is::HAS_EXIT;
                 } else if op.is_none() && is.contains(Is::PATTERN) {
                     more |= Is::HAS_EXIT;
                 }
             }
             ExprKind::Cond { .. } => {
-                state.push_choice_context(ChoiceKind::Test, false);
+                state.push_choice_context(ChoiceKind::Test);
                 more |= Is::HAS_EXIT | Is::CHILD_POSITION_MATTERS;
             }
             _ => {}
@@ -701,7 +707,7 @@ impl<'s, 'a> Builder<'s, 'a> {
                 return Is::HAS_EXIT;
             }
             StmtTag::If => {
-                state.push_choice_context(ChoiceKind::Test, false);
+                state.push_choice_context(ChoiceKind::Test);
                 return Is::HAS_EXIT | Is::CHILD_POSITION_MATTERS;
             }
             StmtTag::While => LoopKind::While,

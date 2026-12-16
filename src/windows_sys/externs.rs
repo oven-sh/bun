@@ -891,6 +891,7 @@ pub mod kernel32 {
         pub Type: u32,
     }
     pub const MEM_COMMIT: u32 = 0x1000;
+    pub const MEM_RESERVE: u32 = 0x2000;
 
     pub const PAGE_NOACCESS: u32 = 0x01;
     pub const PAGE_READONLY: u32 = 0x02;
@@ -911,6 +912,18 @@ pub mod kernel32 {
         pub safe fn GetLastError() -> DWORD;
         /// No preconditions; writes the thread-local Win32 error slot.
         pub safe fn SetLastError(dwErrCode: DWORD);
+        pub fn VirtualAlloc(
+            lpAddress: LPVOID,
+            dwSize: usize,
+            flAllocationType: DWORD,
+            flProtect: DWORD,
+        ) -> LPVOID;
+        #[cfg(target_arch = "x86_64")]
+        pub fn RtlAddFunctionTable(
+            FunctionTable: *mut RUNTIME_FUNCTION,
+            EntryCount: DWORD,
+            BaseAddress: u64,
+        ) -> BOOLEAN;
         pub fn VirtualQuery(
             lpAddress: LPCVOID,
             lpBuffer: *mut MEMORY_BASIC_INFORMATION,
@@ -1094,6 +1107,7 @@ impl NTSTATUS {
     /// `STATUS_END_OF_FILE` — `NtReadFile` past EOF.
     pub const END_OF_FILE: NTSTATUS = NTSTATUS(0xC000_0011);
     pub const CANCELLED: NTSTATUS = NTSTATUS(0xC000_0120);
+    pub const INVALID_CONNECTION: NTSTATUS = NTSTATUS(0xC000_0140);
     pub const DATATYPE_MISALIGNMENT: NTSTATUS = NTSTATUS(0x8000_0002);
     pub const PIPE_BROKEN: NTSTATUS = NTSTATUS(0xC000_014B);
     pub const PIPE_CLOSING: NTSTATUS = NTSTATUS(0xC000_00B1);
@@ -1174,7 +1188,18 @@ pub mod ws2_32 {
             service_len: u32,
             flags: c_int,
         ) -> c_int;
+        pub fn GetNameInfoW(
+            address: *const sockaddr,
+            address_len: socklen_t,
+            node: *mut u16,
+            node_len: u32,
+            service: *mut u16,
+            service_len: u32,
+            flags: c_int,
+        ) -> c_int;
     }
+
+    pub const NI_NAMEREQD: c_int = 0x04;
 
     /// `SOCKADDR_STORAGE` (`ws2def.h`). 128 bytes, 8-aligned.
     #[repr(C)]

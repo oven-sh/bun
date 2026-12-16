@@ -5,7 +5,7 @@ use bun_sema::util::SharedSort;
 use super::{Context, NormalizedUses};
 use crate::ir::FunctionKey;
 use crate::lower::commonjs;
-use crate::lower::scope::analysis::{ArgumentsObjects, sort_unique};
+use crate::lower::scope::analysis::{ArgumentsObjects, shared_sort_unique, sort_unique};
 use crate::lower::scope::lexical_owners::find_container_binding;
 use crate::lower::scope::walk::EvalUse;
 use crate::lower::scope::{ArgumentsObject, BindingForm, BindingRef, ScopeSlot, WalkedFunctionId};
@@ -149,7 +149,7 @@ pub(super) fn normalize_uses(
                 && context.is_module_level_scope[context.declaring_scope(symbol).idx()]
         };
         let (variables, others): (Vec<SymbolId>, Vec<SymbolId>) = bound
-            .ids(eval.file_symbols)
+            .ids(eval.names_of_file())
             .partition(is_variable_of_module);
         let mut is_body_met = vec![false; walk.functions.len()];
         let mut uses_of_names: Vec<(WalkedFunctionId, BindingRef)> = Vec::new();
@@ -172,7 +172,7 @@ pub(super) fn normalize_uses(
                 });
             }
         }
-        sort_unique(&mut eval_uses_of_names);
+        shared_sort_unique(&mut eval_uses_of_names);
         eval_uses = merge_unique(&eval_uses, &eval_uses_of_names);
         if is_in_order {
             sort_unique(&mut uses_of_names);

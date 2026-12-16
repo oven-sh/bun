@@ -64,7 +64,7 @@ for (const key of keys) {
       line = "";
       let seen = "no body";
       try {
-        seen = JSON.stringify(await (await fetch(url, { signal: AbortSignal.timeout(3000) })).text());
+        seen = JSON.stringify(await (await fetch(url)).text());
       } catch {}
       for (let turn = 0; turn < 4; turn++) await new Promise(resolve => setImmediate(resolve));
       console.log(`${text(key)} . ${deed} . ${listens}: ${seen}${line}`);

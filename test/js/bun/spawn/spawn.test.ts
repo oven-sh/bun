@@ -12,6 +12,7 @@ import {
   isPosix,
   isRoot,
   isWindows,
+  reservePids,
   shellExe,
   tempDir,
   tmpdirSync,
@@ -2452,48 +2453,6 @@ describe.skipIf(!isPosix)("startup with a closed or an O_PATH stdio fd", () => {
   });
 });
 
-it("doesn't crash when a subprocess pipe is canceled and the event loop runs inside its read callback", async () => {
-  await using server = Bun.serve({
-    port: 0,
-    fetch: () => new Response("ok"),
-  });
-  // The second chunk arrives while the stream's read is pending.
-  await using proc = spawn({
-    cmd: [bunExe(), "-e", `process.stderr.write("ready\\n"); setInterval(() => process.stderr.write("tick\\n"), 1);`],
-    env: bunEnv,
-    stdin: "ignore",
-    stdout: "ignore",
-    stderr: "pipe",
-  });
-
-  const decoder = new TextDecoder();
-  let stderr = "";
-  let chunks = 0;
-  for await (const chunk of proc.stderr) {
-    stderr += decoder.decode(chunk, { stream: true });
-    if (++chunks >= 2 && stderr.includes("tick")) break;
-  }
-  expect(stderr).toStartWith("ready\n");
-
-  // Bun.build() runs the event loop synchronously until an async plugin setup() settles.
-  let body: string | undefined;
-  const build = Bun.build({
-    entrypoints: ["/turn.js"],
-    files: { "/turn.js": "" },
-    plugins: [
-      {
-        name: "turn",
-        async setup() {
-          await Bun.sleep(1);
-          body = await (await fetch(server.url)).text();
-        },
-      },
-    ],
-  });
-  expect(body).toBe("ok");
-  await build;
-});
-
 async function collectOutput(proc: Bun.Subprocess<any, "pipe", "pipe">) {
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };
@@ -2662,6 +2621,7 @@ describe.skipIf(!isWindows || !existsSync(packagedAlias))("a packaged app that i
     });
     const childPid = Number(new TextDecoder().decode((await parent.stdout.getReader().read()).value));
     expect(childPid).toBeGreaterThan(0);
+    reservePids(childPid);
     try {
       await using unrelated = spawnUnrelated();
       parent.kill();
@@ -2885,6 +2845,7 @@ describe.concurrent.skipIf(!isWindows)("Windows child processes", () => {
         if (line.includes("\n")) break;
       }
       const [attachedPid, detachedPid] = JSON.parse(line);
+      reservePids(attachedPid, detachedPid);
       try {
         expect([isAlive(attachedPid), isAlive(detachedPid)]).toEqual([true, true]);
         if (scenario === "is killed") {

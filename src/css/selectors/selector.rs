@@ -3,7 +3,7 @@ use crate::css_parser::compat::Feature;
 use crate::css_parser::targets::Targets;
 use crate::css_parser::{PrintErr, Printer, StyleContext, VendorPrefix};
 use crate::{CSSStringFns, IdentFns};
-type SymbolList = Vec<bun_ast::Symbol>;
+type SymbolList<'a> = Vec<bun_ast::Symbol<'a>>;
 
 use bun_collections::ArrayHashMap;
 
@@ -1480,8 +1480,7 @@ pub(crate) mod serialize {
 }
 
 pub(crate) fn should_unwrap_is(selectors: &[parser::Selector]) -> bool {
-    if selectors.len() == 1 {
-        let first = &selectors[0];
+    if let [first] = selectors {
         if !has_type_selector(first) && is_simple(first) {
             return true;
         }

@@ -76,6 +76,8 @@ const client = new S3Client({
 The **`file`** method in `S3Client` returns a **lazy reference to a file on S3**.
 
 ```ts s3.ts icon="/icons/typescript.svg"
+import type { S3File } from "bun";
+
 // A lazy reference to a file on S3
 const s3file: S3File = client.file("123.json");
 ```

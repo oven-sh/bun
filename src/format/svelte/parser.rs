@@ -5,9 +5,11 @@
 
 use super::ast::{
     Comment, DirectiveKind, Element, ElementKind, Expression, ExpressionKind, FragmentId, Id, Kind,
-    Pattern, Span, Tree, Value,
+    Pattern, ScriptContext, Span, Tree, Value,
 };
+use crate::options::ScriptLanguage;
 use crate::syntax_error::{Message, SyntaxError};
+use crate::text::CommentKind;
 use bun_core::strings;
 use rustc_hash::FxHashSet;
 use std::borrow::Cow;
@@ -49,8 +51,8 @@ pub(crate) enum Statement {
 /// A JavaScript and TypeScript parser. `text` is the component, cut off where the parser must stop looking, and `at`
 /// is where parsing starts. `Err` is the offset of the first error.
 pub(crate) trait Js {
-    /// Sets whether the code that follows is TypeScript.
-    fn start(&mut self, is_typescript: bool);
+    /// Sets the language of the code that follows.
+    fn start(&mut self, language: ScriptLanguage);
     /// Parses one expression, which can be a comma sequence.
     fn expression_at(
         &mut self,
@@ -318,9 +320,9 @@ fn directive_kind(name: &[u8]) -> Option<std::result::Result<DirectiveKind, ()>>
         b"style" => return Some(Err(())),
         b"on" => DirectiveKind::On,
         b"let" => DirectiveKind::Let,
-        b"in" => DirectiveKind::Transition(true, false),
-        b"out" => DirectiveKind::Transition(false, true),
-        b"transition" => DirectiveKind::Transition(true, true),
+        b"in" => DirectiveKind::In,
+        b"out" => DirectiveKind::Out,
+        b"transition" => DirectiveKind::Transition,
         _ => return None,
     }))
 }
@@ -334,6 +336,12 @@ enum SequenceEnd {
     Unquoted,
     /// `regex_closing_textarea_tag`
     Textarea,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum NameKind {
+    Element,
+    Attribute,
 }
 
 struct Parser<'a, 'j> {
@@ -356,7 +364,7 @@ struct Parser<'a, 'j> {
     /// `tag` and `depth`.
     last_auto_closed_tag: Option<(&'a [u8], usize)>,
     /// `ts`
-    is_typescript: bool,
+    language: ScriptLanguage,
     js: &'j mut dyn Js,
 }
 
@@ -585,37 +593,34 @@ impl<'a> Parser<'a, '_> {
                 }
                 continue;
             }
-            let (is_open, is_close) = match floors.len() > 1 || !is_angle {
-                true => (
-                    matches!(char, b'{' | b'(' | b'['),
-                    matches!(char, b'}' | b')' | b']'),
-                ),
-                false => (char == b'<', char == b'>'),
-            };
-            if is_open {
-                open.push(char);
-            } else if is_close {
-                let floor = floors.last().copied().unwrap_or(0);
-                let popped = (open.len() > floor).then(|| open.pop()).flatten();
-                let expected = match popped {
-                    Some(b'{') => b'}',
-                    Some(b'(') => b')',
-                    Some(b'[') => b']',
-                    Some(b'<') => b'>',
-                    _ => 0,
-                };
-                if char != expected {
-                    return fail(Message::UnexpectedToken, i - 1);
+            match (floors.len() > 1 || !is_angle, char) {
+                (true, b'}' | b')' | b']') | (false, b'>') => {}
+                (true, b'{' | b'(' | b'[') | (false, b'<') => {
+                    open.push(char);
+                    continue;
                 }
-                if open.len() == floor {
-                    if floors.len() == 1 {
-                        return Ok(i);
-                    }
-                    // A template's `${..}` ends here, so continue with the template.
-                    floors.pop();
-                    if self.match_quote(&mut i, b'`')? {
-                        floors.push(open.len());
-                    }
+                _ => continue,
+            }
+            let floor = floors.last().copied().unwrap_or(0);
+            let popped = (open.len() > floor).then(|| open.pop()).flatten();
+            let expected = match popped {
+                Some(b'{') => b'}',
+                Some(b'(') => b')',
+                Some(b'[') => b']',
+                Some(b'<') => b'>',
+                _ => 0,
+            };
+            if char != expected {
+                return fail(Message::UnexpectedToken, i - 1);
+            }
+            if open.len() == floor {
+                if floors.len() == 1 {
+                    return Ok(i);
+                }
+                // A template's `${..}` ends here, so continue with the template.
+                floors.pop();
+                if self.match_quote(&mut i, b'`')? {
+                    floors.push(open.len());
                 }
             }
         }
@@ -658,7 +663,7 @@ impl<'a> Parser<'a, '_> {
             self.index = start;
             return Ok(None);
         }
-        if !self.is_typescript {
+        if self.language == ScriptLanguage::JavaScript {
             return fail(Message::TypeScriptInJavaScript, self.index - 1);
         }
         let (template, index) = (self.template(), self.index);
@@ -708,7 +713,7 @@ impl<'a> Parser<'a, '_> {
     // ───────────── state/element.js ─────────────
 
     /// `read_tag_name`
-    fn read_tag_name(&mut self, is_attribute: bool) -> Result<&'a [u8]> {
+    fn read_tag_name(&mut self, kind: NameKind) -> Result<&'a [u8]> {
         if self.index >= self.len {
             return fail(Message::UnexpectedEnd, self.len);
         }
@@ -717,7 +722,7 @@ impl<'a> Parser<'a, '_> {
         while len < rest.len() {
             let byte = rest[len];
             if matches!(byte, b'/' | b'>')
-                || (is_attribute && matches!(byte, b'"' | b'\'' | b'='))
+                || (kind == NameKind::Attribute && matches!(byte, b'"' | b'\'' | b'='))
                 || strings::js_whitespace_len(&rest[len..]) > 0
             {
                 break;
@@ -740,7 +745,7 @@ impl<'a> Parser<'a, '_> {
 
     /// Reads `</name>`, starting just after the `/`. `start` is the offset of the `<`.
     fn close_element(&mut self, start: usize) -> Result<()> {
-        let name = self.read_tag_name(false)?;
+        let name = self.read_tag_name(NameKind::Element)?;
         self.allow_whitespace();
         self.expect(b">")?;
         if is_void(name) {
@@ -789,7 +794,7 @@ impl<'a> Parser<'a, '_> {
         if self.eat(b"/") {
             return self.close_element(start);
         }
-        let name = self.read_tag_name(false)?;
+        let name = self.read_tag_name(NameKind::Element)?;
         let meta = meta_tag(name);
         if name.starts_with(b"svelte:") && meta.is_none() {
             return fail(Message::UnknownSvelteElement, start + 1);
@@ -920,13 +925,15 @@ impl<'a> Parser<'a, '_> {
         }
         if matches!(name, b"script" | b"style") {
             // `/\slang=["']?ts["']?/`
-            self.tree.uses_typescript |= attributes.iter().any(|&it| match &self.tree[it].kind {
+            if attributes.iter().any(|&it| match &self.tree[it].kind {
                 Kind::Attribute {
                     name: b"lang",
                     value,
                 } => (self.attribute_text(value)).is_some_and(|it| it.starts_with(b"ts")),
                 _ => false,
-            });
+            }) {
+                self.tree.language = ScriptLanguage::TypeScript;
+            }
         }
         if is_top_level_script_or_style {
             self.expect(b">")?;
@@ -1010,7 +1017,7 @@ impl<'a> Parser<'a, '_> {
     /// `read_static_attribute`
     fn read_static_attribute(&mut self) -> Result<Option<Id>> {
         let start = self.index;
-        let name = self.read_tag_name(true)?;
+        let name = self.read_tag_name(NameKind::Attribute)?;
         if name.is_empty() {
             return Ok(None);
         }
@@ -1061,19 +1068,19 @@ impl<'a> Parser<'a, '_> {
     /// `read_comment`
     fn read_comment(&mut self) -> Result<bool> {
         let start = self.index;
-        let is_block = if self.eat(b"//") {
+        let kind = if self.eat(b"//") {
             self.read_until(b"\n")?;
-            false
+            CommentKind::Line
         } else if self.eat(b"/*") {
             self.read_until(b"*/")?;
             self.eat(b"*/");
-            true
+            CommentKind::Block
         } else {
             return Ok(false);
         };
         self.tree.comments.push(Comment {
             span: Span::new(start, self.index),
-            is_block,
+            kind,
         });
         Ok(true)
     }
@@ -1116,7 +1123,7 @@ impl<'a> Parser<'a, '_> {
             };
             return Ok(Some(self.tree.add(kind, start, self.index)));
         }
-        let name = self.read_tag_name(true)?;
+        let name = self.read_tag_name(NameKind::Attribute)?;
         if name.is_empty() {
             return Ok(None);
         }
@@ -1311,7 +1318,7 @@ impl<'a> Parser<'a, '_> {
     /// `read_script`. The content isn't parsed.
     fn read_script(&mut self, start: usize, attributes: Vec<Id>) -> Result<()> {
         let content = self.read_raw_content(b"</script", start, self.index)?;
-        let mut is_module = false;
+        let mut script_context = ScriptContext::Instance;
         for &attribute in &attributes {
             let at = self.tree[attribute].start as usize;
             let Kind::Attribute { name, value } = &self.tree[attribute].kind else {
@@ -1325,26 +1332,26 @@ impl<'a> Parser<'a, '_> {
                     if *value != Value::True {
                         return fail(Message::ValueOfModuleAttribute, at);
                     }
-                    is_module = true;
+                    script_context = ScriptContext::Module;
                 }
                 b"context" => {
                     if self.attribute_text(value) != Some(&b"module"[..]) {
                         return fail(Message::InvalidScriptContext, at);
                     }
-                    is_module = true;
+                    script_context = ScriptContext::Module;
                 }
                 _ => {}
             }
         }
         let kind = Kind::Script {
-            is_module,
+            script_context,
             attributes,
             content,
         };
         let script = self.tree.add(kind, start, self.index);
-        let slot = match is_module {
-            true => &mut self.tree.module,
-            false => &mut self.tree.instance,
+        let slot = match script_context {
+            ScriptContext::Module => &mut self.tree.module,
+            ScriptContext::Instance => &mut self.tree.instance,
         };
         if slot.replace(script).is_some() {
             return fail(Message::RepeatedElement, start);
@@ -1572,11 +1579,10 @@ impl<'a> Parser<'a, '_> {
         Ok(Some(Span::new(start, end)))
     }
 
-    fn add_block(&mut self, kind: Kind<'a>, start: usize, fragment: FragmentId) -> Result<()> {
+    fn add_block(&mut self, kind: Kind<'a>, start: usize, fragment: FragmentId) {
         let block = self.tree.add(kind, start, start);
         self.append(block);
         self.push(block, fragment);
-        Ok(())
     }
 
     /// Reads the expression of `{#each`.
@@ -1619,7 +1625,8 @@ impl<'a> Parser<'a, '_> {
                 consequent,
                 alternate: None,
             };
-            return self.add_block(kind, start, consequent);
+            self.add_block(kind, start, consequent);
+            return Ok(());
         }
         if self.eat(b"each") {
             self.require_whitespace()?;
@@ -1688,7 +1695,8 @@ impl<'a> Parser<'a, '_> {
                 body,
                 fallback: None,
             };
-            return self.add_block(kind, start, body);
+            self.add_block(kind, start, body);
+            return Ok(());
         }
         if self.eat(b"await") {
             self.require_whitespace()?;
@@ -1725,7 +1733,8 @@ impl<'a> Parser<'a, '_> {
                 then,
                 catch,
             };
-            return self.add_block(kind, start, fragment);
+            self.add_block(kind, start, fragment);
+            return Ok(());
         }
         if self.eat(b"key") {
             self.require_whitespace()?;
@@ -1737,7 +1746,8 @@ impl<'a> Parser<'a, '_> {
                 expression,
                 fragment,
             };
-            return self.add_block(kind, start, fragment);
+            self.add_block(kind, start, fragment);
+            return Ok(());
         }
         if self.eat(b"snippet") {
             self.require_whitespace()?;
@@ -1748,7 +1758,7 @@ impl<'a> Parser<'a, '_> {
             self.allow_whitespace();
             let parameters_start = self.index;
             // `{#snippet foo<T>(..)}`
-            if self.is_typescript && self.matches(b"<") {
+            if self.language == ScriptLanguage::TypeScript && self.matches(b"<") {
                 self.index = self.match_bracket(self.index, true)?;
             }
             self.allow_whitespace();
@@ -1776,7 +1786,8 @@ impl<'a> Parser<'a, '_> {
                 end_of_parameters: parameters.end,
                 body,
             };
-            return self.add_block(kind, start, body);
+            self.add_block(kind, start, body);
+            return Ok(());
         }
         fail(Message::UnknownBlock, self.index)
     }
@@ -1848,11 +1859,18 @@ impl<'a> Parser<'a, '_> {
                 Ok(())
             }
             Kind::AwaitBlock { then, catch, .. } => {
-                let is_then = self.eat(b"then");
-                if !is_then && !self.eat(b"catch") {
-                    return fail(Message::MisplacedClause, start);
+                enum Clause {
+                    Then,
+                    Catch,
                 }
-                if (if is_then { then } else { catch }).is_some() {
+                let (clause, existing) = if self.eat(b"then") {
+                    (Clause::Then, then)
+                } else if self.eat(b"catch") {
+                    (Clause::Catch, catch)
+                } else {
+                    return fail(Message::MisplacedClause, start);
+                };
+                if existing.is_some() {
                     return fail(Message::RepeatedClause, start);
                 }
                 let mut pattern = None;
@@ -1871,9 +1889,9 @@ impl<'a> Parser<'a, '_> {
                     ..
                 } = &mut self.tree[block].kind
                 {
-                    match is_then {
-                        true => (*then, *value) = (Some(fragment), pattern.or(*value)),
-                        false => (*catch, *error) = (Some(fragment), pattern.or(*error)),
+                    match clause {
+                        Clause::Then => (*then, *value) = (Some(fragment), pattern.or(*value)),
+                        Clause::Catch => (*catch, *error) = (Some(fragment), pattern.or(*error)),
                     }
                 }
                 Ok(())
@@ -2355,7 +2373,12 @@ fn skip_trivia(text: &[u8], mut at: usize) -> usize {
 /// `parse(text, { modern: true })`
 pub(crate) fn parse<'a>(text: &'a [u8], js: &mut dyn Js) -> Result<Tree<'a>> {
     let text = strings::trim_js_whitespace_end(text);
-    js.start(is_typescript(text));
+    let language = if is_typescript(text) {
+        ScriptLanguage::TypeScript
+    } else {
+        ScriptLanguage::JavaScript
+    };
+    js.start(language);
     let mut tree = Tree::default();
     // It gets id 0, which is `tree.fragment`'s default.
     let fragment = tree.add_fragment();
@@ -2363,7 +2386,7 @@ pub(crate) fn parse<'a>(text: &'a [u8], js: &mut dyn Js) -> Result<Tree<'a>> {
         text,
         len: text.len(),
         index: 0,
-        is_typescript: is_typescript(text),
+        language,
         tree,
         stack: Vec::new(),
         ancestor_flags: Vec::new(),
@@ -2376,6 +2399,8 @@ pub(crate) fn parse<'a>(text: &'a [u8], js: &mut dyn Js) -> Result<Tree<'a>> {
     parser.run()?;
     // Code that was parsed as TypeScript is printed as TypeScript. Svelte also accepts `data-lang="ts"`, but the
     // plugin doesn't, and it turns `f<T>(a)` into `f < T > a`.
-    parser.tree.uses_typescript |= parser.is_typescript;
+    if parser.language == ScriptLanguage::TypeScript {
+        parser.tree.language = ScriptLanguage::TypeScript;
+    }
     Ok(parser.tree)
 }

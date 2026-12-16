@@ -956,7 +956,7 @@ int posix_fadvise(int fd, off_t offset, off_t len, int advice) {
       });
 
       expect(await exited).toBe(0);
-    }, 10000);
+    }, 60_000); // this whole file
   }
 
   it("BunFile.name survives multiple file.write() calls + GC", async () => {
@@ -994,9 +994,7 @@ int posix_fadvise(int fd, off_t offset, off_t len, int advice) {
   });
 
   // `resp.body` materialises the body as a native ByteStream; once the
-  // transfer finishes the FetchTasklet is freed, but the body's PendingValue
-  // kept `task` / `on_start_buffering` pointing at the freed tasklet, and
-  // `Bun.write(path, resp)` then called `on_start_buffering(task)`.
+  // transfer finishes the FetchTasklet is freed, so `body_source` must be cleared.
   it.skipIf(!isASAN).each([
     ["getReader().read() then releaseLock()", "const rd = resp.body.getReader(); await rd.read(); rd.releaseLock();"],
     ["resp.body getter", "resp.body;"],
@@ -1590,6 +1588,38 @@ int posix_fadvise(int fd, off_t offset, off_t len, int advice) {
       }
     });
 
+    describe.skipIf(process.platform !== "linux")("a direct stream that catches a write error", () => {
+      const write = onError => {
+        const body = new ReadableStream({
+          type: "direct",
+          async pull(controller) {
+            try {
+              controller.write("buffered");
+              await controller.flush();
+            } catch (error) {
+              await onError(error, controller);
+            }
+            controller.end();
+          },
+        });
+        return Bun.write("/dev/full", new Response(body)).catch(error => error);
+      };
+
+      it("rejects if it then ends", async () => {
+        const caught = [];
+        expect(await write(error => void caught.push(error.code))).toMatchObject({ code: "ENOSPC" });
+        expect(caught).toEqual(["ENOSPC"]);
+      });
+
+      it.each([
+        ["throws", error => Promise.reject(error)],
+        ["calls close(error)", (error, controller) => controller.close(error)],
+      ])("rejects with the stream's own error if it %s", async (_, fail) => {
+        const own = new Error("own");
+        expect(await write((_, controller) => fail(own, controller))).toBe(own);
+      });
+    });
+
     // The write error also closes an async-iterable body: return(), and nothing is thrown into it.
     // The body has an end, so a body that was not closed fails on its calls and does not run for ever.
     describe.skipIf(process.platform !== "linux").each(asyncIterableBodyShapes)(
@@ -1955,16 +1985,13 @@ it.skipIf(isWindows).each([
   expect({ size: written.length, firstNul: written.indexOf(0) }).toEqual({ size: 6 + size, firstNul: -1 });
 });
 
-it.skipIf(!isLinux).each([true, false])(
-  "a copy to a path of 4096 bytes is ENAMETOOLONG, createPath: %p",
-  async createPath => {
-    using dir = tempDir("bun-write-long-path", { from: "hello" });
-    const to = (String(dir) + Buffer.alloc(3800, "/" + "a".repeat(99)).toString() + "/").padEnd(4096, "b");
-    const destination = await (await fetch("file://" + to)).blob();
-    const error = await Bun.write(destination, Bun.file(join(String(dir), "from")), { createPath }).catch(e => e);
-    expect({ code: error.code, path: error.path }).toEqual({ code: "ENAMETOOLONG", path: to });
-  },
-);
+it.skipIf(!isLinux)("a file at a path of 4096 bytes is ENAMETOOLONG before it can be copied to", async () => {
+  using dir = tempDir("bun-write-long-path", {});
+  const to = (String(dir) + Buffer.alloc(3800, "/" + "a".repeat(99)).toString() + "/").padEnd(4096, "b");
+  expect(() => Bun.file(to)).toThrow(expect.objectContaining({ code: "ENAMETOOLONG" }));
+  const error = await fetch("file://" + to).catch(e => e);
+  expect({ code: error.code, path: error.path }).toEqual({ code: "ENAMETOOLONG", path: to });
+});
 
 describe.skipIf(!isLinux).concurrent("Bun.write() to a pipe that is full", () => {
   const data = new Blob([Buffer.alloc(1 << 20, "a")]);

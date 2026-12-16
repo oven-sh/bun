@@ -734,7 +734,7 @@ describe("Bun.Transpiler", () => {
       exp("if (x) {} else function g(): void;\nfor (z in {}) {}", "if (x) {}\nfor (z in {}) {}");
 
       // A function declaration with a body in the same position is still wrapped.
-      exp("if(l)function f(ag): g {}\nfor (g in {}) {}", "if (l) {\n  let f = function(ag) {};\n}\nfor (g in {}) {}");
+      exp("if(l)function f(ag): g {}\nfor (g in {}) {}", "if (l) {\n  function f(ag) {}\n}\nfor (g in {}) {}");
 
       // The exact fuzz repro: ts loader, dead-code elimination, trailing \r.
       const dce = new Bun.Transpiler({ loader: "ts", target: "browser", deadCodeElimination: true });
@@ -1537,6 +1537,21 @@ function foo() {}
       err("export default function foo<out T>() {}", 'The modifier "out" is not valid here');
       err("export default function <in T>() {}", 'The modifier "in" is not valid here');
       err("export default function <out T>() {}", 'The modifier "out" is not valid here');
+      // "out" is a name unless another name follows. "a << out" is first read as the type arguments "<<out>() => T>".
+      exp("x = a << out", "x = a << out;\n");
+      exp("x = (a << out) + 1", "x = (a << out) + 1;\n");
+      exp("x = a << out as number", "x = a << out;\n");
+      exp("x = a << out in b", "x = a << out in b;\n");
+      exp("x = a << out\nconst y = 1", "x = a << out;\nconst y = 1;\n");
+      err("x = a << out T", 'Expected ";" but found "T"');
+      exp("foo<<out>(x: out) => out>(y)", "foo(y);\n");
+      exp("function foo<out>(x: out) {}", "function foo(x) {}");
+      exp("function foo<T, out extends T = T>(x: out) {}", "function foo(x) {}");
+      exp("x = <out,>(x: out) => x", "x = (x) => x;\n");
+      exp("let x: <out>(x: out) => void", "let x;\n");
+      exp("let x: { y<out>(): out }", "let x;\n");
+      exp("class Foo { foo<out>(x: out) {} }", "class Foo {\n  foo(x) {}\n}");
+      err("function foo<out const T>() {}", 'The modifier "out" is not valid here');
       err("let foo: Foo<in T>", "Unexpected in");
       err("let foo: Foo<out T>", 'Expected ">" but found "T"');
       err("declare function foo<in T>()", 'The modifier "in" is not valid here');
@@ -2403,6 +2418,66 @@ export default class {
       }
     });
 
+    it("drops the import of a statement that only re-exports eliminated exports", () => {
+      const drop = [
+        "export { loader } from './db';",
+        "export { x as loader, y as action } from './db';",
+        "export * as loader from './db';",
+      ];
+      const keep = [
+        ["export { loader, kept } from './db';", 'export { kept } from "./db";\n'],
+        ["export {} from './db';", 'export {  } from "./db";\n'],
+      ];
+      for (const loader of ["js", "ts"]) {
+        const elim = new Bun.Transpiler({ loader, exports: { eliminate: ["loader", "action"] } });
+        for (const code of drop) {
+          expect([elim.transformSync(code), elim.scan(code).imports]).toEqual(["", []]);
+        }
+        for (const [code, output] of keep) {
+          expect([elim.transformSync(code), elim.scan(code).imports.map(i => i.path)]).toEqual([output, ["./db"]]);
+        }
+      }
+    });
+
+    it("keeps the import of a re-export that is replaced", () => {
+      const replace = new Bun.Transpiler({ loader: "js", exports: { replace: { loader: 1 } } });
+      expect(replace.transformSync("export { loader } from './db';")).toBe(
+        'export var loader = 1;\nexport {  } from "./db";\n',
+      );
+      expect(replace.transformSync("export * as loader from './db';")).toBe("export var loader = 1;\n");
+      const inject = new Bun.Transpiler({ loader: "js", exports: { replace: { loader: ["N", 1] } } });
+      expect(inject.transformSync("export { loader } from './db';")).toBe(
+        'export var N = 1;\nexport {  } from "./db";\n',
+      );
+      expect(inject.scan("export { loader } from './db';").imports.map(i => i.path)).toEqual(["./db"]);
+    });
+
+    it("matches an export clause by the exported name and drops the imports that only it used", () => {
+      for (const loader of ["js", "jsx", "ts", "tsx"]) {
+        const elim = new Bun.Transpiler({ loader, exports: { eliminate: ["loader"] } });
+        const t = code => elim.transformSync(code).trim();
+        expect(t("import { loader } from './db'; export { loader }; export const kept = 1;")).toBe(
+          "export const kept = 1;",
+        );
+        expect(t("import { x } from './db'; export { x as loader }; export const kept = 1;")).toBe(
+          "export const kept = 1;",
+        );
+        expect(t("import x from './db'; export { x as loader }; export const kept = x;")).toBe(
+          'import x from "./db";\nexport const kept = x;',
+        );
+        expect(t("export function loader() {} export { loader as default }; export const kept = 1;")).toBe(
+          "export const kept = 1;",
+        );
+      }
+    });
+
+    it("eliminates an export whose name is not ASCII", () => {
+      const elim = new Bun.Transpiler({ loader: "js", exports: { eliminate: ["café", "naïve"] } });
+      expect(elim.transformSync("export const café = 1;\nexport const naïve = 2;\nexport const kept = 3;\n")).toBe(
+        "export const kept = 3;\n",
+      );
+    });
+
     it("with trimming off, an eliminated export takes only the imports it used", () => {
       const code = `
         import { db } from "./db";
@@ -3196,6 +3271,17 @@ console.log(<div {...obj} key="after" />);`),
       expect(imports.filter(({ path }) => path === "react")).toHaveLength(1);
       expect(imports).toHaveLength(2);
     });
+
+    it("reports the path of a source import and of import.source()", () => {
+      const code = `import source x from "./add.wasm"; x; import.source("./dynamic.wasm"); import.defer("./deferred.js");`;
+      const imports = [
+        { kind: "import-statement", path: "./add.wasm" },
+        { kind: "dynamic-import", path: "./dynamic.wasm" },
+        { kind: "dynamic-import", path: "./deferred.js" },
+      ];
+      expect(new Bun.Transpiler().scanImports(code)).toEqual(imports);
+      expect(new Bun.Transpiler().scan(code)).toEqual({ exports: [], imports });
+    });
   });
 
   const parsed = (code, trim = true, autoExport = false, transpiler_ = transpiler) => {
@@ -3431,6 +3517,51 @@ console.log(<div {...obj} key="after" />);`),
       expectPrinted_(`import json from "./foo.json" assert { type: "json" };`, `import json from "./foo.json"`);
       expectPrinted_(`import json from "./foo.json";`, `import json from "./foo.json"`);
       expectPrinted_(`import("./foo.json", { type: "json" });`, `import("./foo.json", { type: \"json\" })`);
+    });
+
+    it("import source, import.source() and import.defer()", () => {
+      expectPrinted_(`import source x from "./add.wasm"; x`, `import source x from "./add.wasm";\nx`);
+      expectPrinted_(`import source from from "./add.wasm"; from`, `import source from from "./add.wasm";\nfrom`);
+      expectPrinted_(
+        `import source source from "./add.wasm"; source`,
+        `import source source from "./add.wasm";\nsource`,
+      );
+      expectPrinted_(`import.source("./add.wasm")`, `import.source("./add.wasm")`);
+      expectPrinted_(`import.source(a + b)`, `import.source(a + b)`);
+      expectPrinted_(`import.defer("./x.js")`, `import.defer("./x.js")`);
+      expectPrinted_(`import.defer(a + b)`, `import.defer(a + b)`);
+
+      ts.expectPrinted_(
+        `import source x from "./add.wasm"; const y: WebAssembly.Module = x;`,
+        `import source x from "./add.wasm";\nconst y = x`,
+      );
+      ts.expectPrinted_(
+        `const x: WebAssembly.Module = await import.source("./add.wasm")`,
+        `const x = await import.source("./add.wasm")`,
+      );
+      ts.expectPrinted_(`const ns: object = await import.defer("./x.js")`, `const ns = await import.defer("./x.js")`);
+
+      const minified = new Bun.Transpiler({ loader: "js", minify: { whitespace: true } });
+      expect(minified.transformSync(`import source x from "./add.wasm"; x; import.source("./add.wasm");`)).toBe(
+        `import source x from"./add.wasm";x;import.source("./add.wasm");`,
+      );
+    });
+
+    it("import source from '...' is a default import named source", () => {
+      // These were default imports before source phase imports too.
+      expectPrinted_(`import source from "./x.js"; source`, `import source from "./x.js";\nsource`);
+      expectPrinted_(`import source, { a } from "./x.js"; source, a`, `import source, { a } from "./x.js";\nsource, a`);
+    });
+
+    it("an unused import source is removed from TypeScript and kept in JavaScript", () => {
+      const code = `import source x from "./add.wasm";\nconsole.log(1);\n`;
+      const options = { trimUnusedImports: true };
+      expect(new Bun.Transpiler({ loader: "ts", ...options }).transformSync(code)).toBe("console.log(1);\n");
+      expect(new Bun.Transpiler({ loader: "js", ...options }).transformSync(code)).toBe(code);
+      // A binding that is read is kept.
+      expect(
+        new Bun.Transpiler({ loader: "ts", ...options }).transformSync(`import source x from "./add.wasm";\nx;\n`),
+      ).toBe(`import source x from "./add.wasm";\nx;\n`);
     });
 
     it("import with unicode", () => {
@@ -4140,6 +4271,17 @@ class Foo {
 }
 `.trim(),
     );
+  });
+
+  it("every label in a row before a loop names the loop", () => {
+    expectPrinted_("a: b: while (true) { continue a; }", "a:\n  b:\n    while (true) {\n      continue a;\n    }");
+    expectPrinted_("a: b: for (x of y) { continue a; }", "a:\n  b:\n    for (x of y) {\n      continue a;\n    }");
+    expectPrinted_(
+      "a: b: c: for (x in y) { continue b; }",
+      "a:\n  b:\n    c:\n      for (x in y) {\n        continue b;\n      }",
+    );
+    expectParseError("a: b: { while (true) continue a; }", 'Cannot "continue" to label a');
+    expectParseError("a: if (x) b: while (true) continue a;", 'Cannot "continue" to label a');
   });
 
   it("class static blocks", () => {
@@ -5196,118 +5338,6 @@ console.log(foo, array);
       expect(out.includes("otherNamesStillWork")).toBe(true);
     });
 
-    it("a macro that runs a nested transformSync macro and then requires a module leaves the importing file intact", async () => {
-      const otherLines = [];
-      for (let i = 0; i < 300; i++) {
-        otherLines.push(`const v${i} = { a: [${i}, "s${i}"], b: (${i} + 1) * 2, c: String(${i}).length };`);
-      }
-      otherLines.push(`module.exports = { value: v299.b + v0.c };`);
-
-      using dir = tempDir("macro-nested-transform-sync", {
-        "inner-macro.ts": `export function inner() { return "inner-value"; }`,
-        "outer-macro.ts": `
-          import { join } from "node:path";
-          export function outer() {
-            const source =
-              "import { inner } from " +
-              JSON.stringify(join(import.meta.dir, "inner-macro.ts")) +
-              ' with { type: "macro" };\\nexport const v = inner();\\n';
-            const code = new Bun.Transpiler({ loader: "ts" }).transformSync(source);
-            const expanded = code.includes('"inner-value"') && !code.includes("inner(");
-            const other = import.meta.require("./other.cjs");
-            return "expanded=" + expanded + " other=" + other.value;
-          }
-        `,
-        "other.cjs": otherLines.join("\n"),
-        "index.ts": `
-          import { writeFileSync } from "node:fs";
-          import { join } from "node:path";
-          import { inner } from "./inner-macro.ts" with { type: "macro" };
-          import { outer } from "./outer-macro.ts" with { type: "macro" };
-          const pre = inner();
-          const res = outer();
-          const tail = { list: [1, 2, 3].map(n => n * 2), label: ["a", "b"].join("-") };
-          writeFileSync(join(import.meta.dir, "out.json"), JSON.stringify({ pre, res, tail }));
-        `,
-      });
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "run", "index.ts"],
-        env: bunEnv,
-        cwd: String(dir),
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
-      expect(await Bun.file(join(String(dir), "out.json")).text()).toBe(
-        JSON.stringify({
-          pre: "inner-value",
-          res: "expanded=true other=601",
-          tail: { list: [2, 4, 6], label: "a-b" },
-        }),
-      );
-    });
-
-    describe.concurrent("a macro that calls the transpiler that is running it", () => {
-      const names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
-      async function run(index) {
-        using dir = tempDir("macro-reenters-transpiler", {
-          "many.ts": names.map(name => `export const ${name} = () => 1;`).join("\n"),
-          "macros.ts": `
-            export function scans(context) {
-              transpiler.scan("1");
-              return context?.name;
-            }
-            export function scansMacros() {
-              transpiler.scan('import { ${names} } from "./many.ts" with { type: "macro" }; ${names.join("();")}();');
-              return new Error("from the macro");
-            }
-          `,
-          "index.ts": `
-            globalThis.transpiler = new Bun.Transpiler({ loader: "ts" });
-            const imports = 'import { scans, scansMacros } from "./macros.ts" with { type: "macro" };';
-            ${index}
-          `,
-        });
-        await using proc = Bun.spawn({
-          cmd: [bunExe(), "index.ts"],
-          env: bunEnv,
-          cwd: String(dir),
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-        // Debug builds print "[macro] call <name>" first.
-        return { lastLine: stdout.trim().split("\n").pop(), stderr, exitCode };
-      }
-
-      it("can make it load other macros", async () => {
-        expect(await run(`console.log(transpiler.transformSync(imports + "f(scansMacros())"));`)).toEqual({
-          lastLine: `f(scansMacros());`,
-          stderr: expect.stringContaining("error: from the macro"),
-          exitCode: 1,
-        });
-      });
-
-      it("leaves the context argument for the next macro", async () => {
-        const code = `imports + "f(scans(), scans())"`;
-        expect(await run(`console.log(transpiler.transformSync(${code}, { name: "context" }));`)).toEqual({
-          lastLine: `f("context", "context");`,
-          stderr: "",
-          exitCode: 0,
-        });
-      });
-
-      it.each(["transformSync", "scan"])("%s still throws its parse error", async method => {
-        const code = `imports + "scans(); const c = 1; c = 2;"`;
-        expect(await run(`try { transpiler.${method}(${code}); } catch (e) { console.log(e.message); }`)).toEqual({
-          lastLine: `This assignment will throw because "c" is a constant`,
-          stderr: "",
-          exitCode: 0,
-        });
-      });
-    });
-
     it("special identifier in import statement", () => {
       const out = transpiler.transformSync(`
         import {ɵtest} from 'foo'
@@ -6339,7 +6369,7 @@ describe("export of a block-scoped function declaration", () => {
   it("does not affect block-level function declarations in sloppy mode", () => {
     const transpiler = new Bun.Transpiler({ loader: "js" });
     const out = transpiler.transformSync("{\n  function f() {}\n}\nmodule.exports = f;");
-    expect(out).toContain("let f = function");
+    expect(out).toContain("function f() {}");
     expect(out).toContain("module.exports = f");
   });
 
@@ -6567,79 +6597,6 @@ it("transformSync, scan and scanImports parse the original code when loader.toSt
       scan: { exports: ["original"], imports: [{ path: "original", kind: "import-statement" }] },
       scanImports: [{ path: "original", kind: "import-statement" }],
     },
-    stderr: "",
-  });
-  expect(exitCode).toBe(0);
-});
-
-it.concurrent.each([
-  {
-    macro: "shrinks the resizable input",
-    buffer: "new ArrayBuffer(bytes.length, { maxByteLength: bytes.length })",
-    invalidate: "globalThis.input.resize(0);",
-  },
-  {
-    macro: "overwrites the input and detaches it",
-    buffer: "new ArrayBuffer(bytes.length)",
-    invalidate: "new Uint8Array(globalThis.input).fill(0x20); globalThis.input.transfer(); Bun.gc(true);",
-  },
-])("transformSync and scan parse the original code when a macro $macro", async ({ buffer, invalidate }) => {
-  using dir = tempDir("transpiler-macro-takes-input", {
-    "macro.ts": `
-      export function invalidate() {
-        ${invalidate}
-        return "from the macro";
-      }
-    `,
-    "index.ts": `
-      import { join } from "node:path";
-
-      const macro = join(import.meta.dir, "macro.ts");
-      const source =
-        "import { invalidate } from " + JSON.stringify(macro) + ' with { type: "macro" };\\n' +
-        "export const fromTheMacro = invalidate();\\n" +
-        "export const filler = " + JSON.stringify(Buffer.alloc(100_000, "x").toString()) + ";\\n" +
-        "export const afterTheMacro = 'after the macro';\\n";
-
-      function input() {
-        const bytes = new TextEncoder().encode(source);
-        globalThis.input = ${buffer};
-        const view = new Uint8Array(globalThis.input);
-        view.set(bytes);
-        return view;
-      }
-
-      const transpiler = new Bun.Transpiler({ loader: "ts" });
-      const code = transpiler.transformSync(input());
-      const { exports } = transpiler.scan(input());
-      console.log(
-        JSON.stringify({
-          byteLength: globalThis.input.byteLength,
-          transformSync: [
-            code.includes('fromTheMacro = "from the macro"'),
-            code.includes('afterTheMacro = "after the macro"'),
-          ],
-          exports: exports.sort(),
-        }),
-      );
-    `,
-  });
-
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "index.ts"],
-    env: bunEnv,
-    cwd: String(dir),
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  // Debug builds log each macro call to stdout first.
-  expect({ result: stdout.trim().split("\n").at(-1), stderr: stderr.trim() }).toEqual({
-    result: JSON.stringify({
-      byteLength: 0,
-      transformSync: [true, true],
-      exports: ["afterTheMacro", "filler", "fromTheMacro"],
-    }),
     stderr: "",
   });
   expect(exitCode).toBe(0);

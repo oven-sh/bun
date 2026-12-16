@@ -1,5 +1,6 @@
 import { pathToFileURL } from "bun";
 import { bunEnv, bunExe, isWindows, tempDir, tempDirWithFiles } from "harness";
+import { once } from "node:events";
 import fs from "node:fs";
 import path from "path";
 
@@ -13,11 +14,26 @@ function repeat(fn: any) {
 }
 // Write to a temp file then rename, so stat never sees a 0-byte intermediate
 // state (writeFileSync uses O_TRUNC which briefly truncates the file to 0
-// bytes, visible to concurrent stat on Windows).
+// bytes, visible to concurrent stat on Windows). On Windows, call it from the
+// listener, where no poll is under way: a stat can have the file open, which
+// fails the rename, or find it gone.
 function updateFile(filepath: string, data: string) {
   const tmp = filepath + ".tmp";
   fs.writeFileSync(tmp, data);
   fs.renameSync(tmp, filepath);
+}
+// The first stat() of a watcher runs on another thread. Only for a missing file does it tell when it is done.
+async function watchOneUpdate(filepath: string, target = filepath) {
+  fs.renameSync(filepath, filepath + ".away");
+  fs.utimesSync(filepath + ".away", 1, 1);
+  const { promise, resolve } = Promise.withResolvers<[fs.Stats, fs.Stats]>();
+  const steps = [() => fs.renameSync(filepath + ".away", filepath), () => updateFile(filepath, "hello1")];
+  fs.watchFile(target, { interval: 50 }, (curr, prev) => (steps.length ? steps.shift()!() : resolve([curr, prev])));
+  try {
+    return await promise;
+  } finally {
+    fs.unwatchFile(target);
+  }
 }
 const encodingFileName = `新建文夹件.txt`;
 let testDir = "";
@@ -88,28 +104,26 @@ describe("fs.watchFile", () => {
     expect(results).toEqual(Array(20).fill({ stdout: `seen ${turns}`, exitCode: 0 }));
   }, 60_000);
   test("it watches a file", async () => {
-    let { promise, resolve } = Promise.withResolvers<void>();
-    let entries: any = [];
-    fs.watchFile(path.join(testDir, "watch.txt"), { interval: 50 }, (curr, prev) => {
-      entries.push([curr, prev]);
-      resolve();
-      resolve = () => {};
-    });
-    let increment = 0;
-    const interval = repeat(() => {
-      increment++;
-      updateFile(path.join(testDir, "watch.txt"), "hello" + increment);
-    });
-    await promise;
-    clearInterval(interval);
-
-    fs.unwatchFile(path.join(testDir, "watch.txt"));
-
-    expect(entries.length).toBeGreaterThan(0);
-    console.log(entries);
-    expect(entries[0][0].size).toBeGreaterThan(5);
-    expect(entries[0][1].size).toBe(5);
-    expect(entries[0][0].mtimeMs).toBeGreaterThan(entries[0][1].mtimeMs);
+    const [curr, prev] = await watchOneUpdate(path.join(testDir, "watch.txt"));
+    expect(curr.size).toBe(6);
+    expect(prev.size).toBe(5);
+    expect(curr.mtimeMs).toBeGreaterThan(prev.mtimeMs);
+  });
+  test("the first change of a file that is there comes with its state before", async () => {
+    const file = path.join(testDir, "watch.txt");
+    const { promise, resolve } = Promise.withResolvers<[fs.Stats, fs.Stats]>();
+    fs.watchFile(file, { interval: 50 }, (curr, prev) => resolve([curr, prev]));
+    const interval = repeat(() => fs.appendFileSync(file, "a"));
+    try {
+      const [curr, prev] = await promise;
+      expect(prev.size).toBeGreaterThanOrEqual(5);
+      // A stat() during a write can have the new time and the old size.
+      expect(prev.size).toBeLessThanOrEqual(curr.size);
+      expect(prev).not.toEqual(curr);
+    } finally {
+      clearInterval(interval);
+      fs.unwatchFile(file);
+    }
   });
   test.skipIf(isWindows)("a backslash is part of the file name", async () => {
     using dir = tempDir("watchfile-backslash", { "a\\b": "abc", "a/b": "the decoy" });
@@ -130,29 +144,10 @@ describe("fs.watchFile", () => {
     }
   });
   test("unicode file name", async () => {
-    let entries: any = [];
-    let { promise, resolve } = Promise.withResolvers<void>();
-    fs.watchFile(path.join(testDir, encodingFileName), { interval: 50 }, (curr, prev) => {
-      entries.push([curr, prev]);
-      resolve();
-      resolve = () => {};
-    });
-
-    let increment = 0;
-    const interval = repeat(() => {
-      increment++;
-      updateFile(path.join(testDir, encodingFileName), "hello" + increment);
-    });
-    await promise;
-    clearInterval(interval);
-
-    fs.unwatchFile(path.join(testDir, encodingFileName));
-
-    expect(entries.length).toBeGreaterThan(0);
-
-    expect(entries[0][0].size).toBe(6);
-    expect(entries[0][1].size).toBe(5);
-    expect(entries[0][0].mtimeMs).toBeGreaterThan(entries[0][1].mtimeMs);
+    const [curr, prev] = await watchOneUpdate(path.join(testDir, encodingFileName));
+    expect(curr.size).toBe(6);
+    expect(prev.size).toBe(5);
+    expect(curr.mtimeMs).toBeGreaterThan(prev.mtimeMs);
   });
 
   test("bigint stats", async () => {
@@ -164,11 +159,7 @@ describe("fs.watchFile", () => {
       resolve = () => {};
     });
 
-    let increment = 0;
-    const interval = repeat(() => {
-      increment++;
-      updateFile(path.join(testDir, encodingFileName), "hello" + "a".repeat(increment));
-    });
+    const interval = repeat(() => fs.appendFileSync(path.join(testDir, encodingFileName), "a"));
     await promise;
     clearInterval(interval);
 
@@ -176,7 +167,7 @@ describe("fs.watchFile", () => {
 
     expect(entries.length).toBeGreaterThan(0);
 
-    expect(typeof entries[0][0].mtimeMs === "bigint").toBe(true);
+    expect(entries[0].map((stats: fs.BigIntStats) => typeof stats.mtimeMs)).toEqual(["bigint", "bigint"]);
   });
 
   test.if(isWindows)("does not fire on atime-only update", async () => {
@@ -196,27 +187,10 @@ describe("fs.watchFile", () => {
     const fileUrl = pathToFileURL(filepath).href; // e.g. file:///tmp/.../space%20dir/space%20file.txt
     expect(fileUrl).toContain("%20");
 
-    let { promise, resolve } = Promise.withResolvers<void>();
-    let entries: any = [];
-    fs.watchFile(fileUrl, { interval: 50 }, (curr, prev) => {
-      entries.push([curr, prev]);
-      resolve();
-      resolve = () => {};
-    });
-    let increment = 0;
-    const interval = repeat(() => {
-      increment++;
-      updateFile(filepath, "hello" + increment);
-    });
-    await promise;
-    clearInterval(interval);
-
-    fs.unwatchFile(fileUrl);
-
-    expect(entries.length).toBeGreaterThan(0);
-    expect(entries[0][0].size).toBeGreaterThan(5);
-    expect(entries[0][1].size).toBe(5);
-    expect(entries[0][0].mtimeMs).toBeGreaterThan(entries[0][1].mtimeMs);
+    const [curr, prev] = await watchOneUpdate(filepath, fileUrl);
+    expect(curr.size).toBe(6);
+    expect(prev.size).toBe(5);
+    expect(curr.mtimeMs).toBeGreaterThan(prev.mtimeMs);
   });
 
   test("watchFile returns a shared StatWatcher and unwatchFile stops it", async () => {
@@ -241,6 +215,37 @@ describe("fs.watchFile", () => {
       expect(watcher.listenerCount("change")).toBe(0);
     } finally {
       fs.unwatchFile(file);
+    }
+  });
+
+  test("the passes of a short interval poll the other watchers only when they are due", async () => {
+    const intervals = { fast: 5, slow: 150, stopped: 150, idle: 600_000 };
+    const names = Object.keys(intervals) as (keyof typeof intervals)[];
+    using dir = tempDir("watch-intervals", Object.fromEntries(names.map(name => [name, "a"])));
+    const file = (name: string) => path.join(String(dir), name);
+    const times = { fast: [], slow: [], stopped: [], idle: [] } as Record<string, number[]>;
+    const slowTwice = Promise.withResolvers<void>();
+    const writer = repeat(() => names.forEach(name => fs.appendFileSync(file(name), "a")));
+    try {
+      const watchers = Object.fromEntries(
+        names.map(name => [
+          name,
+          fs.watchFile(file(name), { interval: intervals[name] }, () => {
+            if (times[name].push(performance.now()) === 2 && name === "slow") slowTwice.resolve();
+          }),
+        ]),
+      );
+      await once(watchers.stopped, "change");
+      fs.unwatchFile(file("stopped"));
+      watchers.stopped.on("change", () => times.stopped.push(performance.now()));
+      await slowTwice.promise;
+      await once(watchers.slow, "change");
+      expect({ stopped: times.stopped.length, idle: times.idle.length }).toEqual({ stopped: 1, idle: 0 });
+      expect(times.fast.length).toBeGreaterThan(times.slow.length);
+      expect(times.slow.at(-1)! - times.slow[0]).toBeGreaterThan(intervals.slow);
+    } finally {
+      clearInterval(writer);
+      for (const name of names) fs.unwatchFile(file(name));
     }
   });
 

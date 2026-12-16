@@ -1,6 +1,6 @@
 use super::inputs::{
-    DefinePath, DefineRoot, DefineValue, FoldInputs, FoldOptions, LinkForm, PathInPlace, PathState,
-    StoredByMocks, TrieNode,
+    DefinePath, DefineRoot, DefineValue, FoldInputs, FoldOptions, LastLink, LinkForm, PathInPlace,
+    PathState, StoredByMocks, TrieNode,
 };
 use super::{Constant, slice_in};
 use crate::atom::Atom;
@@ -62,17 +62,27 @@ impl<'s> FoldInputs<'s> {
             minifies_syntax: options.minifies_syntax,
             runs_in_place: false,
             is_read_left_out_where_unused: options.is_read_left_out_where_unused,
-            has_names_for_brackets: options.minifies_syntax,
             max_string_bytes: options.max_string_bytes,
             max_pattern_bytes: options.max_pattern_bytes,
             stored_by_mocks: StoredByMocks::Nothing,
+            finds_only_import_sites: false,
         }
+    }
+
+    pub fn finding_only_import_sites(self) -> FoldInputs<'s> {
+        FoldInputs {
+            finds_only_import_sites: true,
+            ..self
+        }
+    }
+
+    pub fn finds_only_import_sites(&self) -> bool {
+        self.finds_only_import_sites
     }
 
     pub fn for_program_that_runs_in_place(self) -> FoldInputs<'s> {
         FoldInputs {
             runs_in_place: true,
-            has_names_for_brackets: true,
             names_in_place: self.names_in_place_for_bun_run,
             ..self
         }
@@ -107,8 +117,10 @@ impl<'s> FoldInputs<'s> {
         Some(PathState {
             node: Some(node),
             has_optional_link: false,
-            ends_with_index: false,
-            is_dropped: self.nodes[node as usize].ends_dropped_path,
+            last_link: match self.nodes[node as usize].ends_dropped_path {
+                true => LastLink::DroppedName,
+                false => LastLink::Name,
+            },
             has_dynamic_root: false,
         })
     }
@@ -117,15 +129,19 @@ impl<'s> FoldInputs<'s> {
         let parent = state.node;
         let node = parent.and_then(|parent| find_node(self.nodes[parent as usize].edges, name));
         let has_optional_link = state.has_optional_link || form.is_in_optional_chain;
-        let ends_with_index = form.is_index && !self.has_names_for_brackets;
         let ends_dropped_path = !has_optional_link
             && node.is_some_and(|node| self.nodes[node as usize].ends_dropped_path);
-        let is_dropped = !ends_with_index && (state.is_dropped || ends_dropped_path);
-        (node.is_some() || is_dropped).then_some(PathState {
+        let last_link = if form.is_index && !self.is_held_to_minified_syntax() {
+            LastLink::Index
+        } else if state.is_dropped() || ends_dropped_path {
+            LastLink::DroppedName
+        } else {
+            LastLink::Name
+        };
+        (node.is_some() || last_link == LastLink::DroppedName).then_some(PathState {
             node,
             has_optional_link,
-            ends_with_index,
-            is_dropped,
+            last_link,
             has_dynamic_root: state.has_dynamic_root,
         })
     }
@@ -137,7 +153,8 @@ impl<'s> FoldInputs<'s> {
             value,
             DefineValue::RuntimeValue(_) | DefineValue::RuntimeConstant(_)
         );
-        if (state.has_optional_link || state.ends_with_index) && !is_there_in_every_run {
+        if (state.has_optional_link || state.last_link == LastLink::Index) && !is_there_in_every_run
+        {
             return None;
         }
         match value {
@@ -167,7 +184,7 @@ impl<'s> FoldInputs<'s> {
     }
 
     pub(super) fn is_held_to_minified_syntax(&self) -> bool {
-        self.has_names_for_brackets
+        self.minifies_syntax || self.runs_in_place
     }
 
     pub(super) fn is_read_left_out_where_unused(&self, path: &[&[u8]]) -> bool {

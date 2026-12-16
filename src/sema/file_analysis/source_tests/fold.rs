@@ -626,6 +626,18 @@ const UNDECIDED_LOADER_VALUES: &[DeadCalls] = &[
     ),
     (
         "a.js",
+        r#"import { x } from "./x"; typeof module === "object" ? a() : b(); x;"#,
+        &[],
+        &["a", "b"],
+    ),
+    (
+        "a.js",
+        r#"import { x } from "./x"; typeof exports === "object" ? a() : b(); x;"#,
+        &[],
+        &["a", "b"],
+    ),
+    (
+        "a.js",
         r#"typeof this === "object" ? a() : b(); export {};"#,
         &[],
         &["a", "b"],
@@ -1254,7 +1266,7 @@ fn kinds(s: &Analyzed<'_>) -> Vec<FoldErrorKind> {
 fn arguments(s: &Analyzed<'_>, call: ExprId) -> Vec<ExprId> {
     match s.hir[call].kind {
         ExprKind::Call(call) => s.hir.ids(s.hir[call].args).collect(),
-        ExprKind::ImportCall { args } => s.hir.ids(args).collect(),
+        ExprKind::ImportCall { args, .. } => s.hir.ids(args).collect(),
         kind => panic!("{kind:?} has no arguments"),
     }
 }

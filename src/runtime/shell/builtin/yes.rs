@@ -1,13 +1,13 @@
-use crate::shell::builtin::{Builtin, IoKind, Sink, State};
-use crate::shell::interpreter::{EventLoopHandle, Interpreter, NodeId};
+use crate::shell::builtin::{Arg, Builtin, IoKind, Sink, State};
+use crate::shell::interpreter::{Interpreter, NodeId, ShellInterpreterPtr};
 use crate::shell::yield_::Yield;
 
 use bun_event_loop::AnyTaskWithExtraContext::{AnyTaskWithExtraContext, MiniTask};
 use bun_event_loop::{BoxedTask, TaskTag, task_tag};
 
-pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
+pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &[Arg]) -> Yield {
     let mut line = Vec::new();
-    for arg in Builtin::of(interp, cmd).args() {
+    for arg in args {
         line.extend_from_slice(arg);
         line.push(b' ');
     }
@@ -18,22 +18,21 @@ pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
 
     const BUFSIZ: usize = 8192;
     let chunk = line.repeat((BUFSIZ / line.len()).max(1));
-    if let Sink::Fd(_) = Builtin::sink(interp, cmd, IoKind::Stdout) {
-        Builtin::of_mut(interp, cmd).state = State::Yes(chunk);
+    if let (Sink::Fd(_), state) = Builtin::sink_and_state(interp, cmd, IoKind::Stdout) {
+        *state = State::Yes(chunk);
         return write(interp, cmd);
     }
     let task = YesTask {
         chunk,
-        interp: interp.as_ctx_ptr(),
+        interp: interp.owner(),
         cmd,
         mini_task: AnyTaskWithExtraContext::default(),
     };
     Box::new(task).write(interp)
 }
 
-pub(crate) fn write(interp: &Interpreter, cmd: NodeId) -> Yield {
-    let sink = Builtin::sink(interp, cmd, IoKind::Stdout);
-    match (sink, &Builtin::of(interp, cmd).state) {
+pub(crate) fn write(interp: &mut Interpreter, cmd: NodeId) -> Yield {
+    match Builtin::sink_and_state(interp, cmd, IoKind::Stdout) {
         (Sink::Fd(fd), State::Yes(chunk)) => fd.enqueue(chunk),
         _ => Yield::suspended(),
     }
@@ -42,34 +41,25 @@ pub(crate) fn write(interp: &Interpreter, cmd: NodeId) -> Yield {
 /// `yes` to memory, where no write completes later.
 pub(crate) struct YesTask {
     chunk: Vec<u8>,
-    /// Only this task can finish `cmd`, which the interpreter waits for.
-    interp: *mut Interpreter,
+    /// Live when the task runs: the interpreter waits for `cmd`, which only this task can finish.
+    interp: ShellInterpreterPtr,
     cmd: NodeId,
     mini_task: AnyTaskWithExtraContext,
 }
 
 impl YesTask {
-    /// Four chunks, then the event loop gets a turn.
-    fn write(self: Box<Self>, interp: &Interpreter) -> Yield {
+    /// Writes four chunks, then yields to the event loop.
+    fn write(self: Box<Self>, interp: &mut Interpreter) -> Yield {
         let cmd = self.cmd;
         for _ in 0..4 {
-            if let Sink::Memory(memory) = Builtin::sink(interp, cmd, IoKind::Stdout)
+            if let (Sink::Memory(memory), _) = Builtin::sink_and_state(interp, cmd, IoKind::Stdout)
                 && let Err(e) = memory.write(&self.chunk)
             {
                 let name = bstr::BStr::new(e.name());
                 return Builtin::fail(interp, cmd, format_args!("{name}\n"));
             }
         }
-        match interp.event_loop {
-            // Next loop iteration, after I/O has had a turn.
-            EventLoopHandle::Js { owner } => {
-                owner.enqueue_task_after_yield(bun_jsc::Task::from_boxed(self));
-            }
-            EventLoopHandle::Mini(mini) => {
-                mini.loop_.tick();
-                mini.inbox.post_intrusive(self, |this| &mut this.mini_task);
-            }
-        }
+        interp.enqueue_task_after_yield(self, |this| &mut this.mini_task);
         Yield::suspended()
     }
 }
@@ -85,8 +75,8 @@ impl BoxedTask for YesTask {
 
 impl MiniTask for YesTask {
     fn run_from_main_thread(self: Box<Self>) {
-        // SAFETY: see the field; this is its thread.
-        let interp = unsafe { &*self.interp };
-        self.write(interp).run(interp);
+        // SAFETY: the interpreter is live (see `YesTask::interp`), and this runs on its thread.
+        let interp = unsafe { self.interp.get() };
+        interp.resume(|interp| self.write(interp));
     }
 }

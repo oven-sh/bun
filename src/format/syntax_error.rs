@@ -20,28 +20,26 @@ impl SyntaxError {
 /// pass over the text in total.
 pub(crate) struct BeforeNormalizing<'a> {
     original: &'a [u8],
-    has_carriage_returns: bool,
-    /// The last offset that was looked up, and the matching offset in `original`.
-    last: (usize, usize),
+    /// The last offset that was looked up, and the matching offset in `original`. `None` if it has no carriage returns.
+    last: Option<(usize, usize)>,
 }
 
 impl<'a> BeforeNormalizing<'a> {
     pub(crate) fn new(original: &'a [u8]) -> BeforeNormalizing<'a> {
         BeforeNormalizing {
             original,
-            has_carriage_returns: bun_core::strings::contains_char(original, b'\r'),
-            last: (0, 0),
+            last: bun_core::strings::contains_char(original, b'\r').then_some((0, 0)),
         }
     }
 
     pub(crate) fn original_offset_of(&mut self, normalized_offset: u32) -> u32 {
-        if !self.has_carriage_returns {
+        let Some(last) = &mut self.last else {
             return normalized_offset;
+        };
+        if (normalized_offset as usize) < last.0 {
+            *last = (0, 0);
         }
-        if (normalized_offset as usize) < self.last.0 {
-            self.last = (0, 0);
-        }
-        let (mut remaining, mut at) = (normalized_offset as usize - self.last.0, self.last.1);
+        let (mut remaining, mut at) = (normalized_offset as usize - last.0, last.1);
         while remaining > 0 && at < self.original.len() {
             at += match self.original[at..].starts_with(b"\r\n") {
                 true => 2,
@@ -49,7 +47,7 @@ impl<'a> BeforeNormalizing<'a> {
             };
             remaining -= 1;
         }
-        self.last = (normalized_offset as usize - remaining, at);
+        *last = (normalized_offset as usize - remaining, at);
         at as u32
     }
 }

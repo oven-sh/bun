@@ -90,7 +90,7 @@ A program brings every package that it loads, in a `node_modules` beside or abov
 
 ### A test file
 
-Import `describe` and `test` from `./supported` in place of `bun:test`. They skip the file on a Bun that was built without the compiler. Never skip by a list of platforms.
+Import `describe` and `test` from `./supported` in place of `bun:test`. They skip the file on a Bun that refuses `--aot`. Never skip by a list of platforms.
 
 A test that does not pass today is a `test.todo(..)` with its body.
 

@@ -88,10 +88,10 @@ pub struct FoldInputs<'s> {
     pub(super) minifies_syntax: bool,
     pub(super) runs_in_place: bool,
     pub(super) is_read_left_out_where_unused: Option<fn(&[&[u8]]) -> bool>,
-    pub(super) has_names_for_brackets: bool,
     pub(super) max_string_bytes: usize,
     pub(super) max_pattern_bytes: usize,
     pub(super) stored_by_mocks: StoredByMocks<'s>,
+    pub(super) finds_only_import_sites: bool,
 }
 
 const _: fn() = || {
@@ -113,10 +113,23 @@ impl LinkForm {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub(super) enum LastLink {
+    Name,
+    /// At or below the end of a path whose calls are dropped.
+    DroppedName,
+    Index,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) struct PathState {
     pub(super) node: Option<u32>,
     pub(super) has_optional_link: bool,
-    pub(super) ends_with_index: bool,
-    pub(super) is_dropped: bool,
+    pub(super) last_link: LastLink,
     pub(super) has_dynamic_root: bool,
+}
+
+impl PathState {
+    pub(super) fn is_dropped(self) -> bool {
+        self.last_link == LastLink::DroppedName
+    }
 }

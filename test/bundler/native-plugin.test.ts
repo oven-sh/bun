@@ -4,6 +4,7 @@ import { readdirSync, readlinkSync } from "fs";
 import { bunEnv, bunExe, isASAN, isLinux, isMusl, makeTree, tempDirWithFiles } from "harness";
 import path from "path";
 import bundlerPluginHeader from "../../packages/bun-native-bundler-plugin-api/bundler_plugin.h" with { type: "file" };
+import { npmAtOneMoment } from "../_util/npm-at-one-moment";
 import source from "./native_plugin.cc" with { type: "file" };
 import notAPlugin from "./not_native_plugin.cc" with { type: "file" };
 
@@ -69,7 +70,7 @@ values;`,
 
     process.chdir(tempdir);
 
-    await Bun.$`${bunExe()} i && ${bunExe()} build:napi`.env(bunEnv).cwd(tempdir);
+    await Bun.$`${bunExe()} i && ${bunExe()} build:napi`.env({ ...bunEnv, ...npmAtOneMoment() }).cwd(tempdir);
   });
 
   beforeEach(() => {
@@ -83,7 +84,7 @@ values;`,
   });
 
   it("works in a basic case", async () => {
-    await Bun.$`${bunExe()} i && ${bunExe()} build:napi`.env(bunEnv).cwd(tempdir);
+    await Bun.$`${bunExe()} i && ${bunExe()} build:napi`.env({ ...bunEnv, ...npmAtOneMoment() }).cwd(tempdir);
 
     const napiModule = require(path.join(tempdir, "build/Release/xXx123_foo_counter_321xXx.node"));
     const external = napiModule.createExternal();

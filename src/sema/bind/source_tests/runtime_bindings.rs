@@ -118,7 +118,7 @@ fn position(list: &[SymbolId], symbol: SymbolId) -> usize {
 
 fn eval_symbols(s: &Analyzed<'_>) -> Vec<SymbolId> {
     let scope = s.bound.runtime.eval_scopes()[0].1;
-    let names_of_file = s.bound.ids(scope.file_symbols);
+    let names_of_file = s.bound.ids(scope.names_of_file());
     s.bound.ids(scope.symbols).chain(names_of_file).collect()
 }
 
@@ -414,7 +414,7 @@ fn annex_b_blocked() {
 }
 
 #[test]
-fn annex_b_leaves_the_arguments_object() {
+fn annex_b_replaces_the_arguments_object() {
     for text in [
         "function g() { { function arguments() {} } return arguments; }",
         "function g(x) { { function arguments() {} } return arguments; }",
@@ -423,14 +423,15 @@ fn annex_b_leaves_the_arguments_object() {
         "function g() { if (g) function arguments() {} return arguments; }",
         "const o = { g() { { function arguments() {} } return arguments; } };",
     ] {
-        analyzed("a.cjs", text, |s| {
+        analyzed_hoist(text, |s, hoist| {
             let owner = CodeUnit::Function(s.function("g"));
-            assert_eq!(s.bound.runtime.annex_b_functions(), [], "{text}");
+            assert_eq!(hoist.function, s.function("arguments"), "{text}");
+            assert_eq!(hoist.arguments_of, Some(owner), "{text}");
             assert_eq!(s.binding("arguments", 0), Arguments(owner), "{text}");
         });
     }
-    analyzed("a.cjs", "{ function arguments() {} } arguments;", |s| {
-        assert_eq!(s.bound.runtime.annex_b_functions(), []);
+    analyzed_hoist("{ function arguments() {} } arguments;", |s, hoist| {
+        assert_eq!(hoist.arguments_of, Some(CodeUnit::File));
         assert_eq!(s.binding("arguments", 0), Arguments(CodeUnit::File));
     });
     for text in [
@@ -439,6 +440,7 @@ fn annex_b_leaves_the_arguments_object() {
     ] {
         analyzed_hoist(text, |s, hoist| {
             let hoisted = Symbol(hoist.var_symbol);
+            assert_eq!(hoist.arguments_of, None, "{text}");
             assert_eq!(s.binding("arguments", 0), hoisted, "{text}");
         });
     }
@@ -944,7 +946,7 @@ fn every_eval_of_a_file_has_one_list_of_the_names_of_the_file() {
     analyzed("a.js", text, |s| {
         let scopes = s.bound.runtime.eval_scopes();
         assert_eq!(scopes.len(), 3);
-        let names_of_file: Vec<SymbolId> = s.bound.ids(scopes[0].1.file_symbols).collect();
+        let names_of_file: Vec<SymbolId> = s.bound.ids(scopes[0].1.names_of_file()).collect();
         let expected = [
             s.variable("a", 0),
             function_symbol(s, "f"),

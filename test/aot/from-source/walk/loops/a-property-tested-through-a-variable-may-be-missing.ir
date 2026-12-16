@@ -1,0 +1,15 @@
+# f1 = sum
+# -- source: a-property-tested-through-a-variable-may-be-missing.mjs
+# function sum(list) { let total = 0; for (const row of list) { const quantity = row.quantity; total += row.id; if (quantity != null) total += quantity * row.price; } return total; }
+# print([
+#     '[{"id":1,"price":2},{"id":4,"price":1.5}]',
+#     '[{"id":1,"price":2},{"id":4,"price":1.5,"quantity":2},{"id":1,"price":2,"quantity":null}]',
+#     '[{"id":1,"price":2},{"id":4,"price":1.5,"quantity":"2"},{"id":"x","price":2}]',
+# ].map((text) => String(sum(JSON.parse(text)))).join(";"));
+# -- end of source
+# RUN: walk f1 mechanisms=all
+# CHECK-LABEL: code f1
+# CHECK: GetValueAtSiteOrAbsent {{*}}key="quantity"{{*}}mayLackProperty
+# RUN(ANSWERS): run-in-shell
+# ANSWERS: 5;9;8x
+# ANSWERS-NEXT: exited with 0

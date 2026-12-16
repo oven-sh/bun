@@ -16,7 +16,7 @@ use bun_ast::{B, Binding, E, Expr, ExprNodeList, G, S, Stmt};
 
 use crate::p::P;
 
-impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
+impl<'a, const TS: bool> P<'a, '_, TS> {
     /// Apply REPL-mode transforms to the AST.
     /// This transforms code for interactive evaluation:
     /// - Wraps the last expression in { value: expr } for result capture
@@ -24,15 +24,16 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
     ///
     /// `directives` is the prologue of the line. The transform puts it back in front of the
     /// statements. Returns `false` when it left `parts` as they were and did not place it.
+    #[must_use]
     pub(crate) fn apply_repl_transforms<'bump>(
         &mut self,
         parts: &mut BumpVec<'bump, js_ast::Part>,
         bump: &'bump Bump,
         directives: &[Stmt],
-    ) -> Result<bool, bun_alloc::AllocError> {
+    ) -> bool {
         // Skip transform if there's a top-level return (indicates module pattern)
         if self.has_top_level_return {
-            return Ok(false);
+            return false;
         }
 
         // Collect all statements
@@ -42,7 +43,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
         }
 
         if total_stmts_count == 0 {
-            return Ok(true);
+            return true;
         }
 
         // Collect all statements into a single array
@@ -67,8 +68,8 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
         }
 
         // Apply transform with is_async based on presence of top-level await
-        self.repl_transform_with_hoisting(parts, all_stmts, bump, has_top_level_await)?;
-        Ok(true)
+        self.repl_transform_with_hoisting(parts, all_stmts, bump, has_top_level_await);
+        true
     }
 
     /// Transform code with hoisting and IIFE wrapper
@@ -79,9 +80,9 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
         all_stmts: &[Stmt],
         bump: &'bump Bump,
         is_async: bool,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         if all_stmts.is_empty() {
-            return Ok(());
+            return;
         }
 
         // Lists for hoisted declarations and inner statements
@@ -103,7 +104,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
                         self.repl_extract_identifiers_from_binding(
                             decl.binding,
                             &mut hoisted_decl_list,
-                        )?;
+                        );
                     }
 
                     if !hoisted_decl_list.is_empty() {
@@ -158,12 +159,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
 
                         // Add this.funcName = funcName assignment
                         let this_expr = self.new_expr(E::This {}, stmt.loc);
-                        // `original_name` is an arena-owned `StoreStr` valid for 'a; `.slice()`
-                        // detaches the borrow from `self.symbols` so the &mut self calls below
-                        // don't conflict.
-                        let name_str: &[u8] = self.symbols[name_ref.inner_index() as usize]
-                            .original_name
-                            .slice();
+                        let name_str = self.symbols[name_ref.inner_index() as usize].original_name;
                         let this_dot = self.new_expr(
                             E::Dot {
                                 target: this_expr,
@@ -255,10 +251,9 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
                     //   import { a, b } from 'mod' -> var {a, b} = await import('mod')
                     //   import * as X from 'mod'   -> var X = await import('mod')
                     //   import 'mod'              -> await import('mod')
-                    let path_str: &'a [u8] = self.import_records.items()
-                        [import_data.import_record_index as usize]
-                        .path
-                        .text;
+                    let record =
+                        &self.import_records.items()[import_data.import_record_index as usize];
+                    let (path_str, phase) = (record.path.text, record.phase);
                     let str_expr = self.new_expr(
                         E::String {
                             data: path_str.into(),
@@ -270,7 +265,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
                         E::Import {
                             expr: str_expr,
                             options: Expr::EMPTY,
-                            import_record_index: u32::MAX,
+                            import_record_index: E::Import::no_record(phase),
                             namespace_ref: bun_ast::Ref::NONE,
                         },
                         stmt.loc,
@@ -352,7 +347,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
                                 &mut inner_stmts,
                                 bump,
                                 stmt.loc,
-                            )?;
+                            );
                             let ns_ref_expr = self.new_expr(
                                 E::Identifier {
                                     ref_: import_data.namespace_ref,
@@ -381,6 +376,30 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
                                     op: js_ast::OpCode::BinAssign,
                                     left,
                                     right: dot_default,
+                                },
+                                stmt.loc,
+                            );
+                            inner_stmts.push(self.s(
+                                S::SExpr {
+                                    value: assign,
+                                    ..Default::default()
+                                },
+                                stmt.loc,
+                            ));
+                        } else if phase == bun_ast::ImportPhase::Source {
+                            // import source X from 'mod' -> var X = await import.source('mod')
+                            let left = self.new_expr(
+                                E::Identifier {
+                                    ref_: default_ref,
+                                    ..Default::default()
+                                },
+                                default_name.loc,
+                            );
+                            let assign = self.new_expr(
+                                E::Binary {
+                                    op: js_ast::OpCode::BinAssign,
+                                    left,
+                                    right: await_expr,
                                 },
                                 stmt.loc,
                             );
@@ -434,7 +453,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
                             &mut inner_stmts,
                             bump,
                             stmt.loc,
-                        )?;
+                        );
                     } else {
                         // import 'mod' (side-effect only) -> await import('mod')
                         inner_stmts.push(self.s(
@@ -505,8 +524,6 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
             parts[0].stmts = bun_ast::StoreSlice::new_mut(final_slice);
             parts.truncate(1);
         }
-
-        Ok(())
     }
 
     /// Convert named imports to individual var assignments from the dynamic import
@@ -523,7 +540,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
         inner_stmts: &mut BumpVec<'bump, Stmt>,
         bump: &'bump Bump,
         loc: bun_ast::Loc,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         // Store the module in the namespace ref: var __ns = await import('mod')
         hoisted_stmts.push(self.s(
             S::Local {
@@ -620,8 +637,6 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
                 loc,
             ));
         }
-
-        Ok(())
     }
 
     /// Wrap the last expression in return { value: expr }
@@ -678,7 +693,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
         &mut self,
         binding: Binding,
         decls: &mut BumpVec<'bump, G::Decl>,
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         match binding.data {
             B::B::BIdentifier(ident) => {
                 decls.push(G::Decl {
@@ -688,17 +703,16 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, TS, SCAN> {
             }
             B::B::BArray(arr) => {
                 for item in arr.items().iter() {
-                    self.repl_extract_identifiers_from_binding(item.binding, decls)?;
+                    self.repl_extract_identifiers_from_binding(item.binding, decls);
                 }
             }
             B::B::BObject(obj) => {
                 for prop in obj.properties().iter() {
-                    self.repl_extract_identifiers_from_binding(prop.value, decls)?;
+                    self.repl_extract_identifiers_from_binding(prop.value, decls);
                 }
             }
             B::B::BMissing(_) => {}
         }
-        Ok(())
     }
 
     /// Create { __proto__: null, value: expr } wrapper object

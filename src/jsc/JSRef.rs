@@ -1,7 +1,9 @@
+use core::cell::Cell;
 use core::marker::PhantomData;
 
 use crate::bindgen::JsWrapper;
-use crate::{JSGlobalObject, JSValue, JsCell, Strong, WrapperGuard};
+use crate::virtual_machine::VirtualMachine;
+use crate::{JSGlobalObject, JSValue, WrapperGuard, strong};
 
 /// Holds a reference to a JSValue with lifecycle management.
 ///
@@ -16,7 +18,7 @@ use crate::{JSGlobalObject, JSValue, JsCell, Strong, WrapperGuard};
 ///
 /// ```ignore
 /// struct MyNativeObject {
-///     this_value: JsCell<JsRef>, // `thisValue: "this_value"` in the `.bind.ts` file
+///     this_value: JsRef, // `thisValue: "this_value"` in the `.bind.ts` file
 ///     connection: SomeConnection,
 /// }
 ///
@@ -29,10 +31,10 @@ use crate::{JSGlobalObject, JSValue, JsCell, Strong, WrapperGuard};
 ///     fn update_reference_type(&self, global: &JSGlobalObject) {
 ///         if self.connection.is_active() {
 ///             // Keep object alive while connection is active
-///             self.this_value.with_mut(|r| if r.is_not_empty() { r.upgrade(global) });
+///             if self.this_value.is_not_empty() { self.this_value.upgrade(global) }
 ///         } else {
 ///             // Allow GC when connection is idle
-///             self.this_value.with_mut(|r| r.downgrade());
+///             self.this_value.downgrade();
 ///         }
 ///     }
 ///
@@ -50,10 +52,9 @@ use crate::{JSGlobalObject, JSValue, JsCell, Strong, WrapperGuard};
 ///   The JSValue may become invalid if the object is collected.
 ///   Use `try_get()` to safely check if the value is still alive.
 ///
-/// - **Strong**: Holds a [`Strong`] reference that prevents garbage collection.
+/// - **Strong**: Holds a strong reference that prevents garbage collection.
 ///   The JavaScript object will stay alive as long as this reference exists, and a
-///   `Strong` always holds a value, so this state is never empty (`try_get()` is `Some`).
-///   Released by dropping/overwriting the `JsRef`.
+///   strong `JsRef` always has a value, so this state is never empty (`try_get()` is `Some`).
 ///
 /// - **Finalized**: The object was collected.
 ///   Indicates the JSValue is no longer valid. `try_get()` returns `None`.
@@ -80,172 +81,147 @@ use crate::{JSGlobalObject, JSValue, JsCell, Strong, WrapperGuard};
 /// Common pattern: Start strong, downgrade to weak when idle, upgrade to strong when active.
 /// See ServerWebSocket, UDPSocket and MySQLConnection for examples.
 ///
-/// `JsRef` is `!Send + !Sync` (transitively via `JSValue` and `Strong`): the
+/// `JsRef` is `!Send + !Sync` (transitively via `JSValue` and `strong::Optional`): the
 /// `StrongRootBlock` slot backing `Strong` hangs off the per-VM JSVMClientData
 /// and must be dropped on the JS thread.
-pub enum JsRef {
-    #[non_exhaustive]
-    Weak(JSValue),
-    #[non_exhaustive]
-    Strong(Strong),
-    Finalized,
+pub struct JsRef {
+    /// `UNDEFINED` until it is set, `ZERO` once finalized.
+    value: Cell<JSValue>,
+    /// The GC root of `value` in the strong state. Not allocated in the other states.
+    root: strong::Optional,
 }
 
-// Belt-and-suspenders: JSValue and Strong are already !Send/!Sync, but make it
+// Belt-and-suspenders: JSValue and strong::Optional are already !Send/!Sync, but make it
 // explicit so a future refactor of those types cannot accidentally make JsRef
 // sendable.
 const _: PhantomData<*const ()> = PhantomData;
 
 impl JsRef {
     pub fn empty() -> Self {
-        JsRef::Weak(JSValue::UNDEFINED)
+        JsRef {
+            value: Cell::new(JSValue::UNDEFINED),
+            root: strong::Optional::empty(),
+        }
     }
 
     pub fn try_get(&self) -> Option<JSValue> {
-        match self {
-            JsRef::Weak(weak) => {
-                if weak.is_empty_or_undefined_or_null() || !weak.is_live_cell() {
-                    None
-                } else {
-                    Some(*weak)
-                }
-            }
-            JsRef::Strong(strong) => Some(strong.get()),
-            JsRef::Finalized => None,
-        }
+        let value = self.value.get();
+        (self.is_strong() || (self.is_not_empty() && value.is_live_cell())).then_some(value)
     }
 
-    /// `try_get().unwrap_or(JSValue::UNDEFINED)`. Convenience for callers that
-    /// previously stored a bare `JSValue` field and read it unconditionally —
-    /// the `JsRef` wrapper was added for GC-safety, so `get()` recovers the
-    /// original ergonomics.
-    pub fn get(&self) -> JSValue {
+    pub fn get_or_undefined(&self) -> JSValue {
         self.try_get().unwrap_or(JSValue::UNDEFINED)
     }
 
-    fn set_strong(&mut self, value: JSValue, global: &JSGlobalObject) {
+    /// Resets to `empty()` and returns the GC root, which is empty unless the state was strong.
+    pub fn take_root(&self) -> strong::Optional {
+        self.value.set(JSValue::UNDEFINED);
+        self.root.take()
+    }
+
+    fn set_weak(&self, value: JSValue) {
+        self.value.set(value);
+        self.root.clear();
+    }
+
+    fn set_strong(&self, value: JSValue, global: &JSGlobalObject) {
         debug_assert!(!value.is_empty_or_undefined_or_null());
-        if let JsRef::Strong(strong) = self {
-            strong.set(global, value);
-            return;
-        }
-        *self = JsRef::Strong(Strong::create(value, global));
+        self.root.set(global, value);
+        self.value.set(value);
     }
 
-    pub fn upgrade(&mut self, global: &JSGlobalObject) {
-        match self {
-            JsRef::Weak(weak) => {
-                debug_assert!(!weak.is_empty_or_undefined_or_null());
-                let weak = *weak;
-                if !weak.is_live_cell() {
-                    return;
-                }
-                *self = JsRef::Strong(Strong::create(weak, global));
-            }
-            JsRef::Strong(_) => {}
-            JsRef::Finalized => {
-                debug_assert!(false);
-            }
+    pub fn upgrade(&self, global: &JSGlobalObject) {
+        debug_assert!(self.is_not_empty());
+        if !self.is_strong()
+            && let Some(value) = self.try_get()
+        {
+            self.set_strong(value, global);
         }
     }
 
-    pub fn downgrade(&mut self) {
-        match self {
-            JsRef::Weak(_) => {}
-            JsRef::Strong(strong) => {
-                let value = strong.get();
-                value.ensure_still_alive();
-                // The old `Strong` is dropped by the assignment below; the
-                // `strong` borrow ends at its last use above, permitting
-                // reassignment of `*self`.
-                *self = JsRef::Weak(value);
-            }
-            JsRef::Finalized => {}
+    pub fn downgrade(&self) {
+        if self.is_strong() {
+            self.value.get().ensure_still_alive();
+            self.root.clear();
         }
+    }
+
+    /// [`JsRef::upgrade`], if there is an object, or [`JsRef::downgrade`]. It is not for a finalizer.
+    pub fn keep_object_if(&self, is_needed: impl Fn() -> bool) {
+        if is_needed() {
+            let (false, Some(object)) = (self.is_strong(), self.try_get()) else {
+                return;
+            };
+            self.set_strong(object, VirtualMachine::get().global());
+            // Finalizers can have run.
+            if is_needed() {
+                return;
+            }
+        }
+        self.downgrade();
     }
 
     pub fn is_empty(&self) -> bool {
-        match self {
-            JsRef::Weak(weak) => weak.is_empty_or_undefined_or_null(),
-            JsRef::Strong(_) => false,
-            JsRef::Finalized => true,
-        }
+        self.value.get().is_empty_or_undefined_or_null()
     }
 
     pub fn is_finalized(&self) -> bool {
-        matches!(self, JsRef::Finalized)
+        self.value.get().is_empty()
     }
 
     pub fn is_not_empty(&self) -> bool {
-        match self {
-            JsRef::Weak(weak) => !weak.is_empty_or_undefined_or_null(),
-            JsRef::Strong(_) => true,
-            JsRef::Finalized => false,
-        }
+        !self.is_empty()
     }
 
     /// Test whether this reference is a strong reference.
     pub fn is_strong(&self) -> bool {
-        matches!(self, JsRef::Strong(_))
+        self.root.is_allocated()
     }
 }
 
 /// Generated for a class with `thisValue`. SAFETY: the object's finalizer calls `finalize_js_ref`.
 pub unsafe trait HasJsRef: Sized {
-    fn js_ref(&self) -> &JsCell<JsRef>;
+    fn js_ref(&self) -> &JsRef;
     fn wrapped_by(object: JsWrapper<'_, Self>) -> &Self;
 
     #[doc(hidden)]
     fn finalize_js_ref(&self) {
-        self.js_ref().set(JsRef::Finalized);
+        self.js_ref().set_weak(JSValue::ZERO);
+    }
+    /// What `self` shares its `JsRef` with can have got another object since `collected` died.
+    #[doc(hidden)]
+    fn finalize_js_ref_to(&self, collected: JSValue) {
+        let value = self.js_ref().value.get();
+        if !value.is_cell() || value == collected {
+            self.finalize_js_ref();
+        }
     }
 }
 
 impl<T: HasJsRef> WrapperGuard<'_, T> {
     pub fn set_js_ref_weak(&self) {
-        T::js_ref(self).set(JsRef::Weak(self.to_js()));
+        T::js_ref(self).set_weak(self.to_js());
     }
 
     pub fn set_js_ref_strong(&self, global: &JSGlobalObject) {
-        T::js_ref(self).with_mut(|js_ref| js_ref.set_strong(self.to_js(), global));
+        T::js_ref(self).set_strong(self.to_js(), global);
     }
 }
 
 impl<'a, T: HasJsRef + 'a> JsWrapper<'a, T> {
     pub fn set_js_ref_weak(self) {
-        T::wrapped_by(self).js_ref().set(JsRef::Weak(self.to_js()));
+        T::wrapped_by(self).js_ref().set_weak(self.to_js());
     }
 
     pub fn set_js_ref_strong(self, global: &JSGlobalObject) {
-        (T::wrapped_by(self).js_ref()).with_mut(|js_ref| js_ref.set_strong(self.to_js(), global));
+        T::wrapped_by(self)
+            .js_ref()
+            .set_strong(self.to_js(), global);
     }
 }
 
 impl Default for JsRef {
     fn default() -> Self {
         JsRef::empty()
-    }
-}
-
-/// Forwarding accessors for the common `JsCell<JsRef>` field shape, so call
-/// sites read `field.try_get()` / `field.get_or_undefined()` instead of the
-/// double-step `field.get().try_get()` / `field.get().get()`.
-pub trait JsCellRefExt {
-    /// [`JsRef::try_get`] on the contained ref: the live `JSValue`, or `None`
-    /// if empty/finalized.
-    fn try_get(&self) -> Option<JSValue>;
-    /// [`JsRef::get`] on the contained ref: `try_get().unwrap_or(UNDEFINED)`.
-    fn get_or_undefined(&self) -> JSValue;
-}
-
-impl JsCellRefExt for crate::JsCell<JsRef> {
-    #[inline]
-    fn try_get(&self) -> Option<JSValue> {
-        self.get().try_get()
-    }
-
-    #[inline]
-    fn get_or_undefined(&self) -> JSValue {
-        self.get().get()
     }
 }

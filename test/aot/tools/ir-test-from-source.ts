@@ -198,7 +198,11 @@ export function recordsOfSource(source: string, keepsLibrary = true) {
 if (import.meta.main) {
   const source = process.argv[2];
   if (!source || !testaot) {
-    console.error(source ? "there is no testaot" : "usage: bun test/aot/tools/ir-test-from-source.ts <source file>");
+    console.error(
+      source
+        ? "testaot not found: set $TESTAOT, or put testaot next to the Bun that runs this"
+        : "usage: bun test/aot/tools/ir-test-from-source.ts <source file>",
+    );
     process.exit(2);
   }
   const { text, unknownIDs } = recordsOfSource(source);

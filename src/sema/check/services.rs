@@ -13,6 +13,9 @@
 //!   come up, so equal numbers mean the same `ts.Symbol` object in TypeScript.
 
 mod jsdoc;
+#[cfg(feature = "baselines")]
+#[path = "../standalone/questions.rs"]
+pub mod questions;
 pub(in crate::check) mod symbol_at_location;
 mod symbols;
 mod type_at_location;
@@ -266,7 +269,7 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
             es_module_interop: true,
             allow_js: options.allow_js,
             check_js: options.check_js == Some(true),
-            use_case_sensitive_file_names: options.use_case_sensitive_file_names,
+            case_sensitivity: options.case_sensitivity,
             target: options.target,
             module: options.module,
         }
@@ -287,18 +290,16 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
                 file_name: b"",
                 is_default_library: false,
                 is_from_external_library: false,
-                is_declaration_file: false,
-                is_javascript: false,
+                kind: FileKind::default(),
                 package_name: None,
             };
         }
         let module = self.c.files().module(file);
         FileInfo {
             file_name: module.file_name(),
-            is_default_library: module.is_lib,
+            is_default_library: module.is_lib(),
             is_from_external_library: module.is_from_external_library,
-            is_declaration_file: module.facts.kind == FileKind::Declaration,
-            is_javascript: module.facts.is_js,
+            kind: module.facts.kind,
             package_name: match path_in_node_modules(module.file_name()) {
                 Some(path) => Some(path),
                 None if module.is_from_external_library => self

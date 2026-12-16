@@ -35,11 +35,11 @@ struct DeduplicatedImportResult {
 }
 
 impl<'a> ConvertESMExportsForHmr<'a> {
-    // Note: takes the concrete `P<'p, TS, SCAN>`; `AstBuilder` instead
+    // Note: takes the concrete `P<'p, '_, TS>`; `AstBuilder` instead
     // open-codes the equivalent transform (see bundler/AstBuilder.rs).
-    pub(crate) fn convert_stmt<'p, const TS: bool, const SCAN: bool>(
+    pub(crate) fn convert_stmt<'p, const TS: bool>(
         &mut self,
-        p: &mut P<'p, TS, SCAN>,
+        p: &mut P<'p, '_, TS>,
         stmt: Stmt,
     ) -> Result<(), AllocError> {
         let new_stmt: Stmt = match stmt.data {
@@ -77,8 +77,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                             if symbol.use_count_estimate == 0 && value.can_be_moved() {
                                 self.export_props.push(G::Property {
                                     key: Some(Expr::init(
-                                        // SAFETY: arena-owned name slice valid for the parse.
-                                        E::EString::init(symbol.original_name.slice()),
+                                        E::EString::init(symbol.original_name),
                                         binding.loc,
                                     )),
                                     value: Some(value),
@@ -128,7 +127,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                             break 'fast_refresh_edge_case;
                         };
                         let name = p.symbols[symbol.ref_.inner_index() as usize].original_name;
-                        if ReactRefresh::is_componentish_name(name.slice()) {
+                        if ReactRefresh::is_componentish_name(name) {
                             // Lower to a function statement, and reference the function in the export list.
                             self.export_props.push(G::Property {
                                 key: Some(Expr::init(E::EString::init(b"default"), stmt.loc)),
@@ -190,9 +189,8 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                             })?;
                         self.last_part
                             .symbol_uses
-                            .put_no_clobber(temp_id, js_ast::symbol::Use::unscoped(1))?;
-                        // SAFETY: `current_scope` is a live arena ptr for the parser lifetime.
-                        VecExt::append(&mut p.current_scope_mut().generated, temp_id);
+                            .put_no_clobber(temp_id, js_ast::symbol::Use::unscoped(1));
+                        VecExt::append(&mut p.current_scope.generated, temp_id);
 
                         self.export_props.push(G::Property {
                             key: Some(Expr::init(E::EString::init(b"default"), stmt.loc)),
@@ -253,11 +251,8 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 // Export as CommonJS
                 self.export_props.push(G::Property {
                     key: Some(Expr::init(
-                        // SAFETY: arena-owned name slice valid for the parse.
                         E::EString::init(
-                            p.symbols[class_name_ref.inner_index() as usize]
-                                .original_name
-                                .slice(),
+                            p.symbols[class_name_ref.inner_index() as usize].original_name,
                         ),
                         stmt.loc,
                     )),
@@ -298,7 +293,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     stmt.loc,
                     None,
                     stmt.loc,
-                )?;
+                );
                 for item in st.items.slice_mut().iter_mut() {
                     let ref_ = item.name.ref_;
                     let symbol = &mut p.symbols[ref_.inner_index() as usize];
@@ -340,7 +335,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     stmt.loc,
                     None,
                     stmt.loc,
-                )?;
+                );
 
                 if let Some(alias) = &st.alias {
                     // 'export * as ns from' creates one named property.
@@ -369,6 +364,15 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             // named/default imports here as we always rewrite them as
             // full qualified property accesses (needed for live-bindings)
             js_ast::StmtData::SImport(st) => {
+                // The lowered form reads exports of an evaluated module, which `import source` does not have.
+                let record = &p.import_records.items()[st.import_record_index as usize];
+                if record.phase == bun_ast::ImportPhase::Source {
+                    p.log().add_range_error(
+                        Some(p.source),
+                        record.range,
+                        b"Bundling source phase imports is not supported in the development server",
+                    );
+                }
                 let _ = self.deduplicated_import(
                     p,
                     st.import_record_index,
@@ -377,7 +381,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     st.star_name_loc,
                     st.default_name,
                     stmt.loc,
-                )?;
+                );
                 return Ok(());
             }
             _ => stmt,
@@ -389,20 +393,20 @@ impl<'a> ConvertESMExportsForHmr<'a> {
 
     /// Deduplicates imports, returning a previously used Ref and import record
     /// index if present.
-    fn deduplicated_import<'p, const TS: bool, const SCAN: bool>(
+    fn deduplicated_import<'p, const TS: bool>(
         &mut self,
-        p: &mut P<'p, TS, SCAN>,
+        p: &mut P<'p, '_, TS>,
         import_record_index: u32,
         namespace_ref: Ref,
         items: js_ast::StoreSlice<js_ast::ClauseItem>,
         star_name_loc: bun_ast::Loc,
         default_name: Option<js_ast::LocRef>,
         loc: bun_ast::Loc,
-    ) -> Result<DeduplicatedImportResult, AllocError> {
+    ) -> DeduplicatedImportResult {
         let path_text = p.import_records.items()[import_record_index as usize]
             .path
             .text;
-        let gop = self.imports_seen.get_or_put(path_text)?;
+        let gop = self.imports_seen.get_or_put(path_text);
         if gop.found_existing {
             let stmt_index = gop.value_ptr.stmt_index;
             // Disable this one since an older record is getting used.  It isn't
@@ -442,10 +446,10 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             if namespace_ref.is_valid() {
                 if !stmt.namespace_ref.is_valid() {
                     stmt.namespace_ref = namespace_ref;
-                    return Ok(DeduplicatedImportResult {
+                    return DeduplicatedImportResult {
                         namespace_ref,
                         import_record_index: stmt.import_record_index,
-                    });
+                    };
                 } else {
                     // Erase this namespace ref, but since it may be used in
                     // existing AST trees, a link must be established.
@@ -468,10 +472,10 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     stmt.default_name = Some(dn);
                 }
             }
-            return Ok(DeduplicatedImportResult {
+            return DeduplicatedImportResult {
                 namespace_ref: stmt.namespace_ref,
                 import_record_index: stmt.import_record_index,
-            });
+            };
         }
 
         self.stmts.push(Stmt::alloc(
@@ -482,7 +486,6 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 items,
                 namespace_ref,
                 star_name_loc,
-                phase_defer: false,
             },
             loc,
         ));
@@ -490,15 +493,15 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         *gop.value_ptr = ImportRef {
             stmt_index: u32::try_from(self.stmts.len() - 1).expect("int cast"),
         };
-        Ok(DeduplicatedImportResult {
+        DeduplicatedImportResult {
             namespace_ref,
             import_record_index,
-        })
+        }
     }
 
-    fn visit_binding_to_export<'p, const TS: bool, const SCAN: bool>(
+    fn visit_binding_to_export<'p, const TS: bool>(
         &mut self,
-        p: &mut P<'p, TS, SCAN>,
+        p: &mut P<'p, '_, TS>,
         binding: Binding,
     ) -> Result<(), AllocError> {
         match binding.data {
@@ -520,9 +523,9 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         Ok(())
     }
 
-    fn visit_ref_to_export<'p, const TS: bool, const SCAN: bool>(
+    fn visit_ref_to_export<'p, const TS: bool>(
         &mut self,
-        p: &mut P<'p, TS, SCAN>,
+        p: &mut P<'p, '_, TS>,
         ref_: Ref,
         export_symbol_name: Option<js_ast::StoreStr>,
         loc: bun_ast::Loc,
@@ -561,14 +564,14 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             // mutate the field in the exports object. Re-exports can just be
             // encoded into the module format, propagated in `replaceModules`
             let key = Expr::init(
-                E::EString::init(export_symbol_name.unwrap_or(original_name).slice()),
+                E::EString::init(export_symbol_name.as_deref().unwrap_or(original_name)),
                 loc,
             );
 
             // This is technically incorrect in that we've marked this as a
             // top level symbol. but all we care about is preventing name
             // collisions, not necessarily the best minificaiton (dev only)
-            let arg1 = p.generate_temp_ref(Some(original_name.slice()));
+            let arg1 = p.generate_temp_ref(Some(original_name));
             self.last_part
                 .declared_symbols
                 .append(js_ast::DeclaredSymbol {
@@ -577,9 +580,8 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 })?;
             self.last_part
                 .symbol_uses
-                .put_no_clobber(arg1, js_ast::symbol::Use::unscoped(1))?;
-            // SAFETY: `current_scope` is a live arena ptr for the parser lifetime.
-            VecExt::append(&mut p.current_scope_mut().generated, arg1);
+                .put_no_clobber(arg1, js_ast::symbol::Use::unscoped(1));
+            VecExt::append(&mut p.current_scope.generated, arg1);
 
             // 'get abc() { return abc }'
             let body_stmts = p
@@ -607,7 +609,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             // 'abc,'
             self.export_props.push(G::Property {
                 key: Some(Expr::init(
-                    E::EString::init(export_symbol_name.unwrap_or(original_name).slice()),
+                    E::EString::init(export_symbol_name.as_deref().unwrap_or(original_name)),
                     loc,
                 )),
                 value: Some(id),
@@ -617,9 +619,9 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         Ok(())
     }
 
-    pub(crate) fn finalize<'p, const TS: bool, const SCAN: bool>(
+    pub(crate) fn finalize<'p, const TS: bool>(
         &mut self,
-        p: &mut P<'p, TS, SCAN>,
+        p: &mut P<'p, '_, TS>,
         // Note: `self.last_part` must not alias into this slice
         // (Stacked Borrows: `&mut [Part]` asserts
         // exclusive access to every element). Caller passes the `[0..len-1]`
@@ -660,7 +662,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             // mark a dependency on module_ref so it is renamed
             self.last_part
                 .symbol_uses
-                .put(p.module_ref, js_ast::symbol::Use::unscoped(1))?;
+                .put(p.module_ref, js_ast::symbol::Use::unscoped(1));
             self.last_part
                 .declared_symbols
                 .append(js_ast::DeclaredSymbol {
@@ -711,7 +713,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             for i in 0..part.symbol_uses.count() {
                 let k = part.symbol_uses.keys()[i];
                 let v = part.symbol_uses.values()[i];
-                let gop = self.last_part.symbol_uses.get_or_put(k)?;
+                let gop = self.last_part.symbol_uses.get_or_put(k);
                 if !gop.found_existing {
                     *gop.value_ptr = v;
                 } else {

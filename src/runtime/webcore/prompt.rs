@@ -21,24 +21,15 @@ pub(crate) fn alert(message: Option<&[u8]>) {
             // *  We just don't do this because it's not necessary.
 
             // 5. Show message to the user, treating U+000A LF as a line break.
-            if output.write_all(message).is_err() {
-                // 1. If we cannot show simple dialogs for this, then return.
-                return;
-            }
+            output.write_all(message);
         }
     }
 
-    if output
-        .write_all(if message.is_some() {
-            b" [Enter] " as &[u8]
-        } else {
-            b"Alert [Enter] "
-        })
-        .is_err()
-    {
-        // 1. If we cannot show simple dialogs for this, then return.
-        return;
-    }
+    output.write_all(if message.is_some() {
+        b" [Enter] " as &[u8]
+    } else {
+        b"Alert [Enter] "
+    });
 
     // 6. Invoke WebDriver BiDi user prompt opened with this, "alert", and message.
     // *  Not pertinent to use their complex system in a server context.
@@ -66,26 +57,17 @@ pub(crate) fn confirm(message: Option<&[u8]>) -> bool {
 
         // 3. Set message to the result of optionally truncating message.
         // *  Not necessary so we won't do it.
-        if output.write_all(message).is_err() {
-            // 1. If we cannot show simple dialogs for this, then return false.
-            return false;
-        }
+        output.write_all(message);
     }
 
     // 4. Show message to the user, treating U+000A LF as a line break,
     //    and ask the user to respond with a positive or negative
     //    response.
-    if output
-        .write_all(if message.is_some() {
-            b" [y/N] " as &[u8]
-        } else {
-            b"Confirm [y/N] "
-        })
-        .is_err()
-    {
-        // 1. If we cannot show simple dialogs for this, then return false.
-        return false;
-    }
+    output.write_all(if message.is_some() {
+        b" [y/N] " as &[u8]
+    } else {
+        b"Confirm [y/N] "
+    });
 
     // 5. Invoke WebDriver BiDi user prompt opened with this, "confirm", and message.
     // *  Not relevant in a server context.
@@ -231,10 +213,7 @@ pub(crate) fn prompt<'a>(
 
         // 3. Set message to the result of optionally truncating message.
         // *  Not necessary so we won't do it.
-        if output.write_all(message).is_err() {
-            // 1. If we cannot show simple dialogs for this, then return null.
-            return Ok(JSValue::NULL);
-        }
+        output.write_all(message);
     }
 
     // 4. Set default to the result of optionally truncating default.
@@ -243,31 +222,19 @@ pub(crate) fn prompt<'a>(
     //    and ask the user to either respond with a string value or
     //    abort. The response must be defaulted to the value given by
     //    default.
-    if output
-        .write_all(if message.is_some() {
-            b" " as &[u8]
-        } else {
-            b"Prompt "
-        })
-        .is_err()
-    {
-        // 1. If we cannot show simple dialogs for this, then return false.
-        return Ok(JSValue::FALSE);
-    }
+    output.write_all(if message.is_some() {
+        b" " as &[u8]
+    } else {
+        b"Prompt "
+    });
 
     if let Some(default) = default {
         let default_string = default.to_utf8(global)?;
 
-        if output
-            .print(format_args!(
-                "[{}] ",
-                bstr::BStr::new(default_string.slice())
-            ))
-            .is_err()
-        {
-            // 1. If we cannot show simple dialogs for this, then return false.
-            return Ok(JSValue::FALSE);
-        }
+        output.print(format_args!(
+            "[{}] ",
+            bstr::BStr::new(default_string.slice())
+        ));
     }
 
     // 6. Invoke WebDriver BiDi user prompt opened with this, "prompt" and message.
@@ -355,9 +322,7 @@ pub(crate) fn prompt<'a>(
         }
     }
 
-    if !input.is_empty() && input[input.len() - 1] == b'\r' {
-        input.truncate(input.len() - 1);
-    }
+    input.pop_if(|last| *last == b'\r');
 
     debug_assert!(!input.is_empty());
 

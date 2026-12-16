@@ -41,7 +41,7 @@ struct ContextIdentifierVisitor<'a> {
     /// Lexical scope stack for resolving `RefTag::SourceContentsSlice`
     /// references to their declaring `Symbol` ref (this pass runs before the
     /// parser's visit pass that would normally rewrite them).
-    scope_stack: Vec<&'a ast::Scope>,
+    scope_stack: Vec<&'a ast::scope::Members<'a>>,
     /// Stack of inner function scopes encountered during traversal.
     /// Empty when at the top level of the function being compiled.
     function_stack: Vec<()>,
@@ -76,7 +76,7 @@ impl<'a> ContextIdentifierVisitor<'a> {
     fn push_scope(&mut self, loc: Loc) {
         let next = self
             .host
-            .scope_for_loc(loc)
+            .members_for_loc(loc)
             .unwrap_or_else(|| self.current_scope());
         self.scope_stack.push(next);
     }
@@ -86,7 +86,7 @@ impl<'a> ContextIdentifierVisitor<'a> {
         self.scope_stack.pop();
     }
 
-    fn current_scope(&self) -> &'a ast::Scope {
+    fn current_scope(&self) -> &'a ast::scope::Members<'a> {
         *self.scope_stack.last().expect("scope_stack never empty")
     }
 
@@ -96,14 +96,9 @@ impl<'a> ContextIdentifierVisitor<'a> {
             return ref_;
         }
         let name = self.host.ref_name(ref_);
-        let mut scope = Some(self.current_scope());
-        while let Some(s) = scope {
-            if let Some(member) = s.members.get(name) {
-                return member.ref_;
-            }
-            scope = s.parent.as_deref();
-        }
-        ref_
+        self.current_scope()
+            .get(name)
+            .map_or(ref_, |member| member.ref_)
     }
 
     fn record_decl(&mut self, ref_: Ref) {
@@ -668,7 +663,7 @@ pub(crate) fn find_context_identifiers(
     let mut visitor = ContextIdentifierVisitor {
         host,
         env,
-        scope_stack: vec![host.module_scope()],
+        scope_stack: vec![host.module_members()],
         function_stack: Vec::new(),
         binding_info: RefMap::default(),
         decl_depth: RefMap::default(),

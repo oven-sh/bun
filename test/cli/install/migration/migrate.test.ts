@@ -406,6 +406,41 @@ test.concurrent("migrate npm lockfile with missing `resolved` when scope registr
   expect(lock).not.toContain("repo@myscope");
 });
 
+test.concurrent("the workspaces of a symlinked npm lockfile are in the project", async () => {
+  const root = { name: "root", workspaces: ["packages/*"] };
+  using dir = synthetic("migrate-symlinked-lockfile", {
+    "package.json": JSON.stringify(root),
+    "packages/member/package.json": JSON.stringify({ name: "member" }),
+    "elsewhere/package-lock.json": npmLock("root", {
+      "": root,
+      "node_modules/member": { resolved: "packages/member", link: true },
+      "packages/member": {},
+    }),
+  });
+  fs.symlinkSync(join("elsewhere", "package-lock.json"), join(String(dir), "package-lock.json"), "file");
+
+  const { stderr, exitCode } = await run(dir, "pm", "migrate");
+  expect(normalizeBunSnapshot(stderr)).toMatchInlineSnapshot(`"migrated lockfile from package-lock.json"`);
+  expect(await lockSnapshot(dir)).toMatchInlineSnapshot(`
+    "{
+      "lockfileVersion": 2,
+      "configVersion": 0,
+      "workspaces": {
+        "": {
+          "name": "root",
+        },
+        "packages/member": {
+          "name": "member",
+        },
+      },
+      "packages": {
+        "member": ["member@workspace:packages/member"],
+      }
+    }"
+  `);
+  expect(exitCode).toBe(0);
+});
+
 test.concurrent("npm lockfile with relative workspaces", async () => {
   const workspaces = ["./packages/pkg0", "packages\\pkg1", ".//packages/pkg2", "packages/../packages/pkg3"];
   const names = ["pkg0", "pkg1", "pkg2", "pkg3"];

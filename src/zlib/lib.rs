@@ -22,6 +22,7 @@ pub mod deflate;
 mod error;
 mod format;
 pub mod inflate;
+pub mod one_shot;
 mod vec;
 
 pub use deflate::Deflater;

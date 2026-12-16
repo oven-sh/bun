@@ -322,24 +322,27 @@ describe.concurrent("WriteStream destroy()", () => {
       }
       (async () => {
         // A debug build opens each builtin module's file on first use, so load them while it still can.
+        const inode = fd => { try { return fs.fstatSync(fd).ino; } catch {} };
+        const copiesOfStdout = () => fs.readdirSync("/dev/fd").filter(fd => inode(+fd) === inode(1)).length;
+        const copies = ${exhaustDescriptors} && copiesOfStdout();
         const warmup = new tty.WriteStream(1);
         warmup.destroy();
         await once(warmup, "close");
+        // Another thread closes the descriptor of the warmup.
+        const deadline = Date.now() + 10_000;
+        while (${exhaustDescriptors} && copiesOfStdout() > copies) {
+          if (Date.now() > deadline) throw new Error("the warmup left its descriptor open");
+          await Bun.sleep(1);
+        }
 
         const held = [];
         let code;
-        const streams = [0, 1, 2].map(fd => {
-          for (let attempt = 0; ; attempt++) {
-            try {
-              while (${exhaustDescriptors}) held.push(fs.openSync(process.execPath, "r"));
-            } catch (e) {
-              code = e.code;
-            }
-            const stream = new Sub(fd);
-            // Another thread closes the descriptor of the warmup, which can be after the last open.
-            if (!code || !hasSink(stream) || attempt === 10) return stream;
-          }
-        });
+        try {
+          while (${exhaustDescriptors}) held.push(fs.openSync(process.execPath, "r"));
+        } catch (e) {
+          code = e.code;
+        }
+        const streams = [0, 1, 2].map(fd => new Sub(fd));
         held.forEach(fd => fs.closeSync(fd));
         await new Promise(resolve => setImmediate(resolve)); // a write before construction ends is only queued
         for (const stream of streams) {
@@ -900,14 +903,19 @@ describe.concurrent("stdio in a terminal", () => {
     });
 
     it.each([
-      ["fs.readFileSync(0)", `fs.readFileSync(0, "utf8")`],
-      ["Bun.stdin.text()", `await Bun.stdin.text()`],
-    ])("the EOF key ends %s", async (_, readExpression) => {
-      await using child = await spawnChild(
-        `await new Promise(resolve => send("ready", resolve)); send(${readExpression});`,
-      );
+      // A blocking read misses keys that arrive while the console sets it up, until the next one. In Node too.
+      ["fs.readFileSync(0)", `fs.readFileSync(0, "utf8")`, isWindows],
+      ["Bun.stdin.text()", `await Bun.stdin.text()`, false],
+    ])("the EOF key ends %s", async (_, readExpression, queuesKeysFirst) => {
+      const keys = "one\rtwo\r" + (isWindows ? "\x1a\r" : "\x04");
+      await using child = await spawnChild(`
+        if (${queuesKeysFirst}) writeKeyEvents([...${JSON.stringify(keys)}].map(char => [1, 0x41, char.charCodeAt(0)]));
+        else if (k32) setInterval(writeKeyEvents, 10, [[1, 0x10, 0]]);
+        await new Promise(resolve => send("ready", resolve));
+        send(${readExpression});
+      `);
       expect(await child.receive()).toBe("ready");
-      child.type("one\rtwo\r" + (isWindows ? "\x1a\r" : "\x04"));
+      if (!queuesKeysFirst) child.type(keys);
       expect(await child.receive()).toBe(`one${eol}two${eol}`);
     });
   });
@@ -1207,6 +1215,14 @@ describe.concurrent("stdio in a terminal", () => {
         await child.expectData(expected + "!");
       });
 
+      it("delivers a series of keys that are held down in full", async () => {
+        const events = [..."abc"].flatMap(char => keystroke(0x41, char.charCodeAt(0), 0, 50_000));
+        await using child = await spawnChild(
+          `${keyEventPrelude} writeKeyEvents(${JSON.stringify([...events, ...keystroke(0x31, 0x21)])});`,
+        );
+        await child.expectData([..."abc"].map(char => Buffer.alloc(50_000, char).toString()).join("") + "!");
+      });
+
       it("translates navigation and function keys with every Shift and Ctrl combination", async () => {
         const sequencesByKey: [number, string][] = [
           [0x21, "5~ 5;2~ 5;5~ 5;6~"],
@@ -1243,6 +1259,36 @@ describe.concurrent("stdio in a terminal", () => {
           sequencesByKey.flatMap(([, sequences]) => sequences.split(" ").map(sequence => "\x1b[" + sequence)).join(""),
         );
       });
+    });
+
+    // The shell gets what a program that exits in this turn leaves in the queue.
+    it.each([
+      ["a paste of 6 KB", 0x208, `Array(6_000).fill([1, 0x41, 0x61])`, 6_000],
+      ["a paste of 70 KB", 0x208, `Array(70_000).fill([1, 0x41, 0x61])`, 70_000],
+      ["a paste of 70 KB without VT input", 0x8, `Array(70_000).fill([1, 0x41, 0x61])`, 70_000],
+      ["keys far apart", 0x8, `[[1, 0x41, 0x61], ...Array(10_000).fill([0, 0x41, 0x61]), [1, 0x41, 0x61]]`, 2],
+    ])("raw mode reads %s in one turn", async (_, mode, events, length) => {
+      await using child = await spawnChild(`
+        process.stdin.setRawMode(true);
+        k32.SetConsoleMode(k32.GetStdHandle(STD_INPUT_HANDLE), ${mode});
+        writeKeyEvents(${events});
+        let received = 0;
+        process.stdin.on("data", chunk => {
+          received += chunk.length;
+          setImmediate(() => send(received));
+        });
+      `);
+      expect(await child.receive()).toBe(length);
+    });
+
+    it("raw mode leaves the rest of a paste queued for a slice of stdin", async () => {
+      await using child = await spawnChild(`
+        process.stdin.setRawMode(true);
+        writeKeyEvents(Array(6_000).fill([1, 0x41, 0x61]));
+        const { value } = await Bun.stdin.slice(0, 1).stream().getReader().read();
+        send([value.length, k32.WaitForSingleObject(k32.GetStdHandle(STD_INPUT_HANDLE), 0)]);
+      `);
+      expect(await child.receive()).toEqual([1, 0 /* WAIT_OBJECT_0 */]);
     });
 
     const openConinScript = `const input = new tty.ReadStream(fs.openSync("\\\\\\\\.\\\\CONIN$", "r+")).setEncoding("utf8");`;
@@ -1432,9 +1478,13 @@ describe.concurrent("stdio in a terminal", () => {
         const other = Bun.spawn(["cmd.exe", "/d", "/c", "set /p line="], { stdio: ["inherit", "inherit", "inherit"] });
         await typeIntoLineRead(0, "?");
         forwardData(process.stdin);
-        await settleEventLoop();
-        process.stdin.pause();
-        while (!isOnRow(0, "^^")) await Bun.sleep(1);
+        // Nothing shows that the read has begun, and until then pause() has none to end.
+        while (!isOnRow(0, "^^")) {
+          process.stdin.resume();
+          await settleEventLoop();
+          process.stdin.pause();
+          await settleEventLoop();
+        }
         writeKeyEvents([[1, 0x0d, 0x0d]]);
         await other.exited;
         process.stdin.resume();
@@ -1492,9 +1542,9 @@ describe.concurrent("stdio in a terminal", () => {
     });
 
     it.skipIf(!isWindows).each([
-      ["a line read", ``],
-      ["a raw read", `process.stdin.setRawMode(true);`],
-    ])("reads from the console that the process moves to during %s", async (_, setupScript) => {
+      ["a line read", ``, `typeIntoLineRead(0, "?")`],
+      ["a raw read", `process.stdin.setRawMode(true);`, `settleEventLoop()`],
+    ])("reads from the console that the process moves to during %s", async (_, setupScript, readHasBegun) => {
       await using other = await spawnChild(`send("ready");`);
       expect(await other.receive()).toBe("ready");
       await using child = await spawnChild(`
@@ -1505,7 +1555,7 @@ describe.concurrent("stdio in a terminal", () => {
         ${setupScript}
         // The console host can exit with its last client, which fails the read.
         process.stdin.on("error", () => {}).resume();
-        await settleEventLoop();
+        await ${readHasBegun};
         FreeConsole();
         AttachConsole(${other.proc.pid});
         const line = Bun.file("CONIN$").stream().getReader().read();
@@ -1557,6 +1607,51 @@ describe.concurrent("stdio in a terminal", () => {
         child.type("\r");
         await child.expectData("a\r\n");
       }
+    });
+
+    it.each([
+      ["in a timer", "", "setTimeout", `stdin.setRawMode(true).on("data", onData)`],
+      ["in an immediate", "", "setImmediate", `stdin.setRawMode(true).on("data", onData)`],
+      ["before setRawMode()", "", "setTimeout", `stdin.on("data", onData).setRawMode(true)`],
+      [
+        "with resume()",
+        `stdin.setRawMode(true).on("data", onData); await settleEventLoop(); stdin.pause();`,
+        "setTimeout",
+        `stdin.resume()`,
+      ],
+    ])("a queued key arrives before a due timer when reading starts %s", async (_, setup, schedule, start) => {
+      await using child = await spawnChild(`
+        const { stdin } = process;
+        const onData = () => send("data");
+        ${setup}
+        await settleEventLoop();
+        writeKeyEvents([[1, 0x41, 0x61]]);
+        ${schedule}(() => {
+          ${start};
+          setTimeout(send, 0, "timer");
+          Bun.sleepSync(2);
+        });
+      `);
+      expect([await child.receive(), await child.receive()]).toEqual(["data", "timer"]);
+    });
+
+    it("keys that keep coming are read once per turn", async () => {
+      await using child = await spawnChild(`
+        let reads = 0;
+        process.stdin.setRawMode(true).on("data", () => {
+          reads++;
+          writeKeyEvents([[1, 0x41, 0x61]]);
+        });
+        writeKeyEvents([[1, 0x41, 0x61]]);
+        let most = 0;
+        for (let total = 0; total < 50; total += reads) {
+          reads = 0;
+          await new Promise(setImmediate);
+          most = Math.max(most, reads);
+        }
+        send(most);
+      `);
+      expect(await child.receive()).toBe(1);
     });
 
     it("echoes input while the event loop is blocked", async () => {

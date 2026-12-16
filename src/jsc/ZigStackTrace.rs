@@ -39,7 +39,7 @@ pub struct ZigStackTrace<'a> {
     frames_ptr: *mut ZigStackFrame<'a>,
     frames_len: u8,
     frames_cap: u8,
-    /// C++ alone reads and writes it: `ZigStackTraceSource`.
+    /// C++ alone writes it: `ZigStackTraceSource`.
     frames_source: u8,
 
     /// Non-null if `source_lines` points into data owned by a JSC::SourceProvider.
@@ -47,6 +47,12 @@ pub struct ZigStackTrace<'a> {
 }
 
 impl<'a> ZigStackTrace<'a> {
+    /// Whether its frames come from the text of `error.stack`, but for those of the throw.
+    pub(crate) fn is_text_of_stack(&self) -> bool {
+        const NONE: u8 = 0;
+        self.frames_source == NONE
+    }
+
     /// For C++ to fill.
     pub(crate) fn empty(
         frames: &'a mut [ZigStackFrame<'a>; FRAME_COUNT],

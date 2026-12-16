@@ -147,17 +147,42 @@ test("thrown again", () => {
 test("made by the test", () => {
   const error = new Error("made");
   void error.stack;
-  (function thrower() {
+  function thrower() {
     throw error;
-  })();
+  }
+  thrower();
 });`,
   });
   await using proc = Bun.spawn({ cmd: [bunExe(), "test"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
   const lines = [...stderr.matchAll(/(thrown from:)|listed\.test\.ts:(\d+):\d+/g)].map(it => it[1] ?? Number(it[2]));
-  expect(lines).toEqual([7, 10, 13, 17, 24, 27, "thrown from:", 30, 31]);
+  expect(lines).toEqual([7, 10, 13, 17, 24, 27, "thrown from:", 30, 32]);
   expect(exitCode).toBe(1);
 });
+
+for (const [name, throwAgain] of [
+  ["a function without a name", `queueMicrotask(() => { throw e; });`],
+  ["a function with a name", `queueMicrotask(function later() { throw e; });`],
+  ["a function of the same name", `queueMicrotask({ origin() { throw e; } }.origin);`],
+]) {
+  for (const reads of [false, true]) {
+    test.concurrent(`an error thrown again by ${name}${reads ? " whose stack was read" : ""}`, async () => {
+      const main = `function origin() { throw new Error("made here"); }
+try {
+  origin();
+} catch (e) {
+  ${reads ? "e.stack;" : ""}
+  ${throwAgain}
+}`;
+      using dir = tempDir("uncaught-trace-again", { "main.mjs": main });
+      await using proc = Bun.spawn({ cmd: [bunExe(), "main.mjs"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      const lines = [...stderr.matchAll(/(thrown from:)|main\.mjs:(\d+):\d+/g)].map(it => it[1] ?? Number(it[2]));
+      expect(lines).toEqual([1, 3, "thrown from:", 6]);
+      expect(exitCode).toBe(1);
+    });
+  }
+}
 
 test.concurrent("an error made in a helper names the helper", async () => {
   const { frames } = await traceOf(

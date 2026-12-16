@@ -48,25 +48,36 @@ impl ZigStackFrame<'_> {
     }
 
     /// Whether the stack that an error was `made` with shows where it was `thrown`: the code of `node:assert` left its own
-    /// frames out of that stack, or the error was caught and thrown again further up.
+    /// frames out of that stack, or a function further up caught the error and threw it again. A function is known by its name
+    /// here, so one without a name may be another one.
     pub(crate) fn lists_throw(made: &[Self], thrown: &[Self]) -> bool {
-        let is_same = |a: &Self, b: &Self, is_top: bool| {
+        let is_same_place = |a: &Self, b: &Self| {
             a.source_url.eql(&b.source_url)
+                && a.position.line == b.position.line
+                && a.position.column == b.position.column
+        };
+        let is_same_function = |a: &Self, b: &Self| {
+            !a.function_name.is_empty()
                 && a.function_name.eql(&b.function_name)
-                && (is_top
-                    || (a.position.line == b.position.line
-                        && a.position.column == b.position.column))
+                && a.source_url.eql(&b.source_url)
+        };
+        let are_same_places = |made: &[&Self], thrown: &[&Self]| {
+            (made.iter().zip(thrown)).all(|(a, b)| is_same_place(a, b))
         };
         let made: Vec<&Self> = made.iter().filter(|it| it.has_source()).collect();
         let thrown: Vec<&Self> = thrown.iter().filter(|it| it.has_source()).collect();
-        let is_shown = |thrown: &[&Self], made: &[&Self], any_position_of_top: bool| {
-            !made.is_empty()
-                && made.len() <= thrown.len()
-                && (made.iter().zip(thrown).enumerate())
-                    .all(|(i, (a, b))| is_same(a, b, any_position_of_top && i == 0))
+        let Some((top_of_thrown, callers)) = thrown.split_first() else {
+            return false;
         };
-        (0..thrown.len()).any(|i| is_shown(&thrown[i..], &made, false))
-            || (1..made.len()).any(|i| is_shown(&thrown, &made[i..], true))
+        let leaves_top_out = !made.is_empty()
+            && (made.len()..=thrown.len())
+                .any(|length| are_same_places(&made, &thrown[thrown.len() - length..]));
+        let is_thrown_again = (0..made.len()).any(|i| {
+            made.len() - i == thrown.len()
+                && is_same_function(made[i], top_of_thrown)
+                && are_same_places(&made[i + 1..], callers)
+        });
+        leaves_top_out || is_thrown_again
     }
 
     pub(crate) fn snapshot(&self, root_path: &[u8]) -> exception_list::StackFrame {

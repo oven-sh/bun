@@ -5600,7 +5600,8 @@ impl VirtualMachine {
         let dir = VirtualMachine::get().top_level_dir();
         let made = (stack.iter().position(|it| it.is_of_throw)).unwrap_or(stack.len());
         let (made, thrown) = stack.split_at(made);
-        let is_throw_listed = crate::ZigStackFrame::lists_throw(made, thrown);
+        let is_throw_listed =
+            trace.is_text_of_stack() && crate::ZigStackFrame::lists_throw(made, thrown);
         let mut has_frame_of_throw = false;
 
         for frame in if is_throw_listed { made } else { stack } {

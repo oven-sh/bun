@@ -563,6 +563,7 @@ fn what_an_ended_thread_last_freed_in_a_shared_heap_is_reused() {
     });
 }
 
+#[cfg(not(any(bun_hardened, bun_hardened_malloc)))]
 #[test]
 fn threads_that_share_slabs_share_system_pages_and_no_cache_line() {
     in_own_process(|| {
@@ -587,76 +588,15 @@ fn threads_that_share_slabs_share_system_pages_and_no_cache_line() {
     });
 }
 
-#[cfg(all(bun_hardened_malloc, not(bun_asan)))]
+#[cfg(any(bun_hardened, bun_hardened_malloc))]
 #[test]
-fn threads_share_the_slabs_of_each_permanent_heap() {
+fn threads_of_a_hardened_build_share_no_slab() {
     in_own_process(|| {
-        const THREADS: usize = 64;
-        let ordinary = mi_heap_new_in_domain(1).unwrap();
-        let typed = [5, 5].map(|it| mi_heap_new_typed(it).unwrap());
-        let kinds = [
-            (ordinary, 1, 32),
-            (typed[0], 5, 16),
-            (typed[0], 5, 32),
-            (typed[1], 5, 16),
-        ];
-        assert!(kinds.iter().all(|it| mi_heap_make_permanent(it.0)));
-        let slabs = std::sync::Mutex::new(std::collections::BTreeMap::new());
-        let all_have_allocated = std::sync::Barrier::new(THREADS);
-        let body = || {
+        let slab = || {
             mi_thread_share_slabs();
-            let blocks = kinds.map(|(heap, _, size)| mi_heap_malloc(heap, size - TRAILER));
-            all_have_allocated.wait();
-            assert_eq!(blocks[0].addr() % 64, 0);
-            assert_eq!(mi_heap_zalloc_aligned(ordinary, 4, 4).addr() % 128, 0);
-            assert_eq!(blocks.map(|it| mi_domain_of(it)), kinds.map(|it| it.1));
-            let mut slabs = slabs.lock().unwrap();
-            for (kind, block) in blocks.iter().enumerate() {
-                assert_eq!(*slabs.entry(block.addr() / SLICE).or_insert(kind), kind);
-            }
+            allocate(1, 48)[0] / SLICE
         };
-        thread::scope(|scope| (0..THREADS).for_each(|_| _ = scope.spawn(body)));
-        let slabs = slabs.into_inner().unwrap();
-        assert_eq!(slabs.len(), kinds.len());
-
-        let is_shared = |_: &_| slabs.contains_key(&(mi_heap_malloc(typed[0], 8).addr() / SLICE));
-        let count_shared = || (0..600).filter(is_shared).count();
-        // In the record of one that ended while it shared.
-        on_another_thread(|| mi_thread_share_slabs());
-        assert_eq!(on_another_thread(count_shared), 0);
-        on_another_thread(|| {
-            mi_thread_share_slabs();
-            mi_thread_stop_sharing_slabs();
-            assert_eq!(count_shared(), 0);
-        });
-        mi_thread_share_slabs();
-        assert!(!mi_heap_malloc(typed[0], 5 * MIB).is_null());
-        assert_eq!(count_shared(), 512);
-    });
-}
-
-#[cfg(bun_hardened)]
-#[test]
-fn a_shared_slab_does_not_hand_out_the_block_that_was_just_freed() {
-    in_own_process(|| {
-        let heaps = [
-            mi_heap_main(),
-            #[cfg(bun_hardened_malloc)]
-            mi_heap_new_in_domain(1).unwrap(),
-            #[cfg(bun_hardened_malloc)]
-            mi_heap_new_typed(5).unwrap(),
-        ];
-        mi_thread_share_slabs();
-        let repeats = heaps.map(|heap| {
-            #[cfg(bun_hardened_malloc)]
-            mi_heap_make_permanent(heap);
-            let block = |_| mi_heap_malloc(heap, 40).expose_provenance();
-            // It keeps the slab.
-            block(0);
-            let blocks: Vec<_> = (0..100).map(block).inspect(|&it| free(&[it])).collect();
-            blocks.windows(2).filter(|it| it[0] == it[1]).count()
-        });
-        assert!(repeats.iter().all(|&it| it < 10), "{repeats:?}");
+        assert_ne!(slab(), on_another_thread(slab));
     });
 }
 

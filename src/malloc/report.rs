@@ -1,7 +1,7 @@
 use core::fmt::{self, Write};
 
 use crate::options::Opt;
-use crate::{commons, os};
+use crate::os;
 
 /// Writes into a buffer and counts what does not fit.
 pub(crate) struct Text<'a> {
@@ -62,10 +62,6 @@ pub(crate) enum Misuse {
 #[cold]
 #[inline(never)]
 pub(crate) fn misuse(what: Misuse, address: usize) -> ! {
-    // The panic allocates, perhaps with a lock held for which a turn at the commons waits.
-    if commons::ENABLED {
-        crate::mi_thread_stop_sharing_slabs();
-    }
     let what = match what {
         Misuse::NotLive => "double free or use of a freed block",
         Misuse::NotABlock => "pointer is not the start of an allocated block",

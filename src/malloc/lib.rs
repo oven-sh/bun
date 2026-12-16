@@ -20,8 +20,6 @@ mod capi;
 mod cell;
 #[forbid(unsafe_code)]
 mod class;
-#[forbid(unsafe_code)]
-mod commons;
 #[allow(unsafe_code)]
 mod cpu;
 #[forbid(unsafe_code)]

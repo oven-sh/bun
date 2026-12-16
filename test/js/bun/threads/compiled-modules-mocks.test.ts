@@ -331,3 +331,36 @@ test.concurrent(
   },
   120_000,
 );
+
+test.concurrent(
+  "a thread can require() a compiled module that was deferred before resetModules() evicted its import",
+  async () => {
+    using tests = tempDir("threads-compiled-reset-deferred", {
+      "main.test.mjs": `
+        import { expect, test, vi } from "bun:test";
+        test("require", async () => {
+          let defers;
+          globalThis.runs = 0;
+          // resets.mjs is not evicted until its body ends, so the second defers.mjs links the compiled deferred.mjs.
+          globalThis.inBody = () => {
+            globalThis.inBody = () => {};
+            vi.resetModules();
+            defers = require("./defers.mjs");
+          };
+          await import("./resets.mjs");
+          expect(runs).toBe(0);
+          const read = () => require("./deferred.mjs");
+          const [namespace, two] = await new Thread(() => [read(), read().two]).asyncJoin();
+          expect([two, defers.it.two, runs]).toEqual([2, 2, 1]);
+          expect(read()).toBe(namespace);
+        }, 60_000);`,
+      "resets.mjs": `import "./defers.mjs"; inBody(); export var one = Number("1");`,
+      "defers.mjs": `import defer * as it from "./deferred.mjs"; export { it };`,
+      "deferred.mjs": `import { one } from "./resets.mjs"; globalThis.runs++; export var two = one + 1;`,
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--useJSThreads")).toMatchObject(
+      endOfCompiledTestRun(1),
+    );
+  },
+  120_000,
+);

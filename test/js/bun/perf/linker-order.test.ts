@@ -1795,12 +1795,23 @@ describe("an executable with parts of the profile's code left out", () => {
     filled?: [number, number][];
   }
 
+  /** The most segments `cutElf` makes of the code. */
+  const MOST_PIECES = 20;
+
   /**
    * Rewrites a 64-bit ELF the way bun's writer leaves one: the segment its
    * functions are in becomes `pieces` segments, with no byte of it moved. The program
    * headers no longer fit where they were, so they go to the end of the file,
    * in a segment of their own at the address the file offset implies (which is
    * where a kernel before 5.18 takes them to be).
+   *
+   * The table always has room for `MOST_PIECES`, the rest of it PT_NULL, so
+   * that the ELF header says the same for any number of pieces. bun's own
+   * link keeps its headers out of the code, and a cut leaves the code as it
+   * was. GNU ld on arm64 starts the code segment with the ELF header, where a
+   * different count of program headers would be a different byte of "code". So
+   * the profile of these tests is the linked program written by `cutElf` in
+   * one piece.
    */
   function cutElf(from: string, to: string, { pieces, without = [], filled = [] }: Cut) {
     const file = readFileSync(from);
@@ -1823,6 +1834,7 @@ describe("an executable with parts of the profile's code left out", () => {
     const bounds = [start];
     for (let at = Math.ceil((start + 1) / STRIDE) * STRIDE; at < end && bounds.length < pieces; at += STRIDE) bounds.push(at); // prettier-ignore
     expect(bounds.length).toBe(pieces);
+    expect(pieces).toBeLessThanOrEqual(MOST_PIECES);
     bounds.push(end);
     const kept = bounds
       .slice(0, -1)
@@ -1833,7 +1845,7 @@ describe("an executable with parts of the profile's code left out", () => {
     const base = address(loads[0]!) - offset(loads[0]!);
     const top = Math.max(file.length, ...loads.map(h => address(h) + Number(h.readBigUInt64LE(40)) - base));
     const tableOffset = Math.ceil(top / STRIDE) * STRIDE;
-    const tableSize = (phnum + kept.length) * phentsize;
+    const tableSize = (phnum + MOST_PIECES) * phentsize;
     const table = place(Buffer.from(loads[0]!), tableOffset, base + tableOffset, tableSize);
     table.writeUInt32LE(4 /* PF_R */, 4);
     const rewritten = headers.flatMap(h => {
@@ -1842,13 +1854,14 @@ describe("an executable with parts of the profile's code left out", () => {
       if (type(h) === 6 /* PT_PHDR */) return [place(Buffer.from(h), tableOffset, base + tableOffset, tableSize)];
       return [h];
     });
-    expect(rewritten.length * phentsize).toBe(tableSize);
+    expect(rewritten.length).toBe(phnum + kept.length);
 
+    // Zeroes past the headers written are PT_NULL, which every loader passes over.
     const out = Buffer.alloc(tableOffset + tableSize);
     file.copy(out);
     Buffer.concat(rewritten).copy(out, tableOffset);
     out.writeBigUInt64LE(BigInt(tableOffset), 32);
-    out.writeUInt16LE(rewritten.length, 56);
+    out.writeUInt16LE(phnum + MOST_PIECES, 56);
     const trap = out.readUInt16LE(18) === 183 /* EM_AARCH64 */ ? 0x00 : 0xf4; // udf #0 is the zero word, hlt one byte
     for (const [from, to] of filled) out.fill(trap, toOffset(from), toOffset(to));
     writeFileSync(to, out);
@@ -1894,12 +1907,13 @@ describe("an executable with parts of the profile's code left out", () => {
     it.each([10, 20])("the tracer records entries in every one of %d segments of code", async pieces => {
       using dir = tempDir("functrace-cut", { "spread.c": spread(0) });
       const root = String(dir);
-      const [whole, cut] = [join(root, "whole"), join(root, "cut")];
+      const [linked, whole, cut] = ["linked", "whole", "cut"].map(name => join(root, name));
       await Promise.all([
         compile(["-shared", "-fPIC", "-o", join(root, "functrace.so"), join(orderfile, "functrace.c"), "-ldl", "-lpthread"]), // prettier-ignore
-        compile(["-o", whole, join(root, "spread.c")]),
+        compile(["-o", linked, join(root, "spread.c")]),
       ]);
-      cutElf(whole, cut, { pieces });
+      cutElf(linked, whole, { pieces: 1 });
+      cutElf(linked, cut, { pieces });
       const symbols = readTextSymbols(whole);
 
       const match = matchCode(whole, cut);
@@ -1919,20 +1933,29 @@ describe("an executable with parts of the profile's code left out", () => {
     it("tells what such an executable still has, and traces it with those starts only", async () => {
       using dir = tempDir("orderfile-cut-code", { "spread.c": spread(0), "other.c": spread(1) });
       const root = String(dir);
-      const [whole, cut, other, otherCut] = ["whole", "cut", "other", "other-cut"].map(name => join(root, name));
+      const [linked, whole, cut, otherLinked, other, otherCut] = [
+        "linked",
+        "whole",
+        "cut",
+        "other-linked",
+        "other",
+        "other-cut",
+      ].map(name => join(root, name));
       await Promise.all([
         compile(["-shared", "-fPIC", "-o", join(root, "functrace.so"), join(orderfile, "functrace.c"), "-ldl", "-lpthread"]), // prettier-ignore
-        compile(["-o", whole, join(root, "spread.c")]),
+        compile(["-o", linked, join(root, "spread.c")]),
         // Another build: one operand differs in each function, nothing else.
-        compile(["-o", other, join(root, "other.c")]),
+        compile(["-o", otherLinked, join(root, "other.c")]),
       ]);
+      cutElf(linked, whole, { pieces: 1 });
+      cutElf(otherLinked, other, { pieces: 1 });
       const symbols = readTextSymbols(whole);
       const at = functions(symbols);
       // Its page is not in the file; its page stays, with traps where it was.
       const [gone, trapped] = [5, 9];
       const removal: Cut = { pieces: 12, without: [at.get(gone)!], filled: [[at.get(trapped)!, at.get(trapped)! + 4]] };
-      cutElf(whole, cut, removal);
-      cutElf(other, otherCut, removal);
+      cutElf(linked, cut, removal);
+      cutElf(otherLinked, otherCut, removal);
 
       const match = matchCode(whole, cut);
       if (match.kind !== "cut") throw new Error(`expected a cut executable, got ${match.kind}`);

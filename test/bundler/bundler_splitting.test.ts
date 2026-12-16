@@ -1864,6 +1864,20 @@ describe("bundler", () => {
     run: { file: "/out/e1.js", stdout: 'e1 ab ["b","a"]' },
   });
 
+  itBundled("splitting/EvaluationOrderOfEntryPointInSharedChunk", {
+    files: {
+      "/index.js": `export { x } from "./core.js"`,
+      "/core.js": `import "./polyfill.js"; import { z } from "./deps.js"; console.log(registry, z); export const x = 1`,
+      "/other.js": `import "./polyfill.js"`,
+      "/polyfill.js": `globalThis.registry = "ready"`,
+      "/deps.js": `export const z = 3; export * from "node:path"`,
+    },
+    entryPoints: ["/index.js", "/core.js", "/other.js"],
+    splitting: true,
+    target: "node",
+    run: ["/out/index.js", "/out/core.js"].map(file => ({ file, stdout: "ready 3" })),
+  });
+
   // Removing a tree-shaken importer from a shared chunk must not discard its
   // import order when selecting the root of the A/B cycle. Otherwise A runs
   // first and permanently captures B's uninitialized namespace property.

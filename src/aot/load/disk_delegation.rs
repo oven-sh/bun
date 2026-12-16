@@ -26,7 +26,7 @@ macro_rules! delegate_host_services_to_disk {
 
         crate::load::disk_delegation::forward_to_disk! { Host, $disk,
             fn origin(&self, path: &[u8]) -> usize;
-            fn is_case_sensitive(&self) -> bool;
+            fn case_sensitivity(&self) -> bun_sema::resolve::CaseSensitivity;
             fn scripts_of_page(&self, page: &[u8]) -> Vec<Vec<u8>>;
             fn parse<'tree>(
                 &self,

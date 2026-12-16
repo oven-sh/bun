@@ -147,6 +147,12 @@ export default b.declarations(
     ),
   ),
   extendAll(["InternalForTesting", "Archive"], ...nativeBindings("Bindgen", "pack_command.bind.ts", "readTarball")),
+  extendAll(
+    ["InternalForTesting"],
+    ...nativeBindings("Bindgen", "node_url_binding.bind.ts", "icuToASCII", "icuToUnicode"),
+  ),
+  extendAll(["InternalForTesting"], ...nativeBindings("Bindgen", "Cookie.bind.ts", "decodeURIComponentSIMD")),
+  extendAll(["InternalForTesting"], ...nativeBindings("Bindgen", "FetchHeaders.bind.ts", "lowercaseHeaderNameSIMD")),
   extendAll(["InternalForTesting", "Udp"], ...nativeBindings("Bindgen", "udp_socket.bind.ts", "dgramListenFd")),
   extendAll(["InternalForTesting", "FsStats"], ...nativeBindings("Bindgen", "Stat.bind.ts", "createStatsForIno")),
   extendAll(["InternalForTesting", "Test"], ...nativeBindings("Bindgen", "FakeTimers.bind.ts", "fakeLibraryTimers")),
@@ -243,7 +249,7 @@ export default b.declarations(
   extendAll(["Yaml"], "Bun.YAML"),
   extendAll(["Toml", "Temporal"], "Bun.TOML"),
 
-  extendAll(["Archive", "LibdeflateCompressor", "ZstdCompressor", "LegacyEncodings", "Buffer"], "Bun.Archive"),
+  extendAll(["Archive", "LibdeflateCompressor", "ZstdCompressor", "LegacyEncodings", "Buffer", "Date"], "Bun.Archive"),
 
   extendAll(["Semver"], "Bun.semver"),
   extendAll(["Diff"], "Bun.diff"),
@@ -508,6 +514,7 @@ export default b.declarations(
       "checkServerIdentityInHandshake",
       "firstFlightBeforeFin",
       "releaseHeldFlight",
+      "usePsk",
     ),
     ...nativeBindings(
       "NewCppFunction",
@@ -537,7 +544,7 @@ export default b.declarations(
     ],
     "Bun.serve",
   ),
-  extendAll(["Serve"], "%HTTPServer%", "%ServerWebSocket%"),
+  extendAll(["Serve"], "%HTTPServer%", "%ServerRouteList%", "%ServerWebSocket%"),
 
   b.fn("Bun.file", [
     {
@@ -600,7 +607,16 @@ export default b.declarations(
 
   extendAll(["FileSink"], "%FileSink%"),
 
-  extendAll(["WebAssembly"], "node:wasi"),
+  extendAll(
+    ["WebAssembly"],
+    "node:wasi",
+    ...nativeBindings(
+      "NewCppFunction",
+      "BunModuleSource.cpp",
+      "jsFunctionImportSourceByName",
+      "jsFunctionLoadModuleSource",
+    ),
+  ),
 
   extendAll(inspectorFeatures, ...nativeBindings("NewCppFunction", "BunDebugger.cpp", "jsFunction_openNodeInspector")),
   extendAll(
@@ -616,9 +632,9 @@ export default b.declarations(
     ),
   ),
 
+  extendAll(["Profilers", "JSONParse"], "Bun.generateHeapSnapshot"),
   extendAll(
     ["Profilers"],
-    "Bun.generateHeapSnapshot",
     ...nativeBindings(
       "NewCppFunction",
       "JSInspectorProfiler.cpp",

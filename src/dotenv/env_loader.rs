@@ -1,14 +1,13 @@
-use core::cell::Cell;
+use core::cell::{Cell, OnceCell};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-use bun_alloc::AllocError;
 use bun_collections::{ArrayHashMapExt, GetOrPutResult, StringSet};
 use bun_core::{self, Output};
-use bun_core::{CStringList, strings};
+use bun_core::{CStringList, ZStr, strings, zstr};
 use bun_paths::{self, Path};
 use bun_sys;
-use bun_url::URL;
+use bun_url::{HttpScheme, URL};
 use bun_which::which;
 use enumset::EnumSet;
 
@@ -61,7 +60,7 @@ pub trait DirEntryProbe {
 }
 
 /// Directory-listing basenames copied out under the resolver's
-/// `entries_mutex`, probed between the `.env` file reads in `Loader::load`.
+/// `entries` lock, probed between the `.env` file reads in `Loader::load`.
 pub struct DirEntryKeys(pub Vec<Box<[u8]>>);
 
 impl DirEntryProbe for DirEntryKeys {
@@ -133,7 +132,7 @@ pub struct S3Credentials {
     pub bucket: Box<[u8]>,
     pub session_token: Box<[u8]>,
     /// Important for MinIO support.
-    pub insecure_http: bool,
+    pub scheme: HttpScheme,
 }
 
 pub struct Loader {
@@ -154,7 +153,7 @@ pub struct Loader {
     pub(crate) reject_unauthorized: Cell<Option<bool>>,
 
     // Local POD mirror of `bun_s3_signing::S3Credentials` — see type doc above.
-    aws_credentials: Option<S3Credentials>,
+    aws_credentials: OnceCell<S3Credentials>,
 }
 
 static DID_LOAD_CCACHE_PATH: AtomicBool = AtomicBool::new(false);
@@ -247,61 +246,57 @@ impl Loader {
             .is_some()
     }
 
-    pub fn get_s3_credentials(&mut self) -> &S3Credentials {
-        if self.aws_credentials.is_none() {
-            // Copy to `Box<[u8]>` so the cached struct owns its bytes and we
-            // can release the `&self` borrow before writing `&mut self.aws_credentials`.
-            // One-shot and cached — copies are negligible.
-            let access_key_id: Box<[u8]> = self
-                .get(b"S3_ACCESS_KEY_ID")
-                .or_else(|| self.get(b"AWS_ACCESS_KEY_ID"))
-                .map(Box::from)
-                .unwrap_or_default();
-            let secret_access_key: Box<[u8]> = self
-                .get(b"S3_SECRET_ACCESS_KEY")
-                .or_else(|| self.get(b"AWS_SECRET_ACCESS_KEY"))
-                .map(Box::from)
-                .unwrap_or_default();
-            let region: Box<[u8]> = self
-                .get(b"S3_REGION")
-                .or_else(|| self.get(b"AWS_REGION"))
-                .map(Box::from)
-                .unwrap_or_default();
+    pub fn get_s3_credentials(&self) -> &S3Credentials {
+        if let Some(known) = self.aws_credentials.get() {
+            return known;
+        }
+        let access_key_id: Box<[u8]> = self
+            .get(b"S3_ACCESS_KEY_ID")
+            .or_else(|| self.get(b"AWS_ACCESS_KEY_ID"))
+            .map(Box::from)
+            .unwrap_or_default();
+        let secret_access_key: Box<[u8]> = self
+            .get(b"S3_SECRET_ACCESS_KEY")
+            .or_else(|| self.get(b"AWS_SECRET_ACCESS_KEY"))
+            .map(Box::from)
+            .unwrap_or_default();
+        let region: Box<[u8]> = self
+            .get(b"S3_REGION")
+            .or_else(|| self.get(b"AWS_REGION"))
+            .map(Box::from)
+            .unwrap_or_default();
 
-            let mut endpoint: Box<[u8]> = Box::default();
-            let mut insecure_http = false;
-            if let Some(parsed) = self
-                .get(b"S3_ENDPOINT")
-                .or_else(|| self.get(b"AWS_ENDPOINT"))
-                .and_then(URL::parse_s3_endpoint)
-            {
-                endpoint = parsed.host_with_path;
-                insecure_http = parsed.is_http;
-            }
-
-            let bucket: Box<[u8]> = self
-                .get(b"S3_BUCKET")
-                .or_else(|| self.get(b"AWS_BUCKET"))
-                .map(Box::from)
-                .unwrap_or_default();
-            let session_token: Box<[u8]> = self
-                .get(b"S3_SESSION_TOKEN")
-                .or_else(|| self.get(b"AWS_SESSION_TOKEN"))
-                .map(Box::from)
-                .unwrap_or_default();
-
-            self.aws_credentials = Some(S3Credentials {
-                access_key_id,
-                secret_access_key,
-                region,
-                endpoint,
-                bucket,
-                session_token,
-                insecure_http,
-            });
+        let mut endpoint: Box<[u8]> = Box::default();
+        let mut scheme = HttpScheme::Https;
+        if let Some(parsed) = self
+            .get(b"S3_ENDPOINT")
+            .or_else(|| self.get(b"AWS_ENDPOINT"))
+            .and_then(URL::parse_s3_endpoint)
+        {
+            endpoint = parsed.host_with_path;
+            scheme = parsed.scheme;
         }
 
-        self.aws_credentials.as_ref().unwrap()
+        let bucket: Box<[u8]> = self
+            .get(b"S3_BUCKET")
+            .or_else(|| self.get(b"AWS_BUCKET"))
+            .map(Box::from)
+            .unwrap_or_default();
+        let session_token: Box<[u8]> = self
+            .get(b"S3_SESSION_TOKEN")
+            .or_else(|| self.get(b"AWS_SESSION_TOKEN"))
+            .map(Box::from)
+            .unwrap_or_default();
+
+        self.aws_credentials.get_or_init(|| S3Credentials {
+            access_key_id,
+            secret_access_key,
+            region,
+            endpoint,
+            bucket,
+            session_token,
+            scheme,
+        })
     }
 
     /// Checks whether `NODE_TLS_REJECT_UNAUTHORIZED` is set to `0` (matching
@@ -319,8 +314,13 @@ impl Loader {
     }
 
     pub fn get_http_proxy_for(&self, url: &URL<'_>) -> Option<URL<'_>> {
+        let scheme = if url.is_http() {
+            HttpScheme::Http
+        } else {
+            HttpScheme::Https
+        };
         // `http://DOMAIN\user:pass@proxy:8080` is a domain login, as curl reads it.
-        let proxy = URL::parse_single_reader(self.proxy_env_for_scheme(url.is_http())?);
+        let proxy = URL::parse_single_reader(self.proxy_env_for_scheme(scheme)?);
         if self.is_no_proxy(url.hostname, url.get_port_auto()) {
             return None;
         }
@@ -337,13 +337,16 @@ impl Loader {
 
     /// `http_proxy` / `HTTP_PROXY` (or the `https` pair), falling back to
     /// `all_proxy` / `ALL_PROXY`.
-    pub fn proxy_env_for_scheme(&self, is_http: bool) -> Option<&[u8]> {
-        self.scheme_proxy(is_http).or_else(|| self.all_proxy())
+    pub fn proxy_env_for_scheme(&self, scheme: HttpScheme) -> Option<&[u8]> {
+        self.scheme_proxy(scheme).or_else(|| self.all_proxy())
     }
 
-    /// `[proxy_env_for_scheme(true), proxy_env_for_scheme(false)]`.
+    /// `[proxy_env_for_scheme(Http), proxy_env_for_scheme(Https)]`.
     pub fn proxy_env_for_both_schemes(&self) -> [Option<&[u8]>; 2] {
-        let (http, https) = (self.scheme_proxy(true), self.scheme_proxy(false));
+        let (http, https) = (
+            self.scheme_proxy(HttpScheme::Http),
+            self.scheme_proxy(HttpScheme::Https),
+        );
         if http.is_some() && https.is_some() {
             return [http, https];
         }
@@ -351,11 +354,10 @@ impl Loader {
         [http.or(all), https.or(all)]
     }
 
-    fn scheme_proxy(&self, is_http: bool) -> Option<&[u8]> {
-        let specific = if is_http {
-            self.get_lower_then_upper(b"http_proxy", b"HTTP_PROXY")
-        } else {
-            self.get_lower_then_upper(b"https_proxy", b"HTTPS_PROXY")
+    fn scheme_proxy(&self, scheme: HttpScheme) -> Option<&[u8]> {
+        let specific = match scheme {
+            HttpScheme::Http => self.get_lower_then_upper(b"http_proxy", b"HTTP_PROXY"),
+            HttpScheme::Https => self.get_lower_then_upper(b"https_proxy", b"HTTPS_PROXY"),
         };
         specific.filter(|p| !Self::is_emptyish(p))
     }
@@ -393,15 +395,15 @@ impl Loader {
             return;
         }
         DID_LOAD_CCACHE_PATH.store(true, Ordering::Relaxed);
-        let _ = self.load_ccache_path_impl(fs);
+        self.load_ccache_path_impl(fs);
     }
 
-    fn load_ccache_path_impl(&mut self, fs: &bun_paths::fs::FileSystem) -> Result<(), AllocError> {
+    fn load_ccache_path_impl(&mut self, fs: &bun_paths::fs::FileSystem) {
         // if they have ccache installed, put it in env variable `CMAKE_CXX_COMPILER_LAUNCHER` so
         // cmake can use it to hopefully speed things up
         let path = match self.get(b"PATH") {
             Some(p) => p,
-            None => return Ok(()),
+            None => return,
         };
         let ccache_path: Box<[u8]> = which(path, fs.top_level_dir(), b"ccache")
             .map(|z| Box::<[u8]>::from(z.as_bytes()))
@@ -410,7 +412,7 @@ impl Loader {
         if !ccache_path.is_empty() {
             let cxx_gop = self
                 .map
-                .get_or_put_without_value(b"CMAKE_CXX_COMPILER_LAUNCHER")?;
+                .get_or_put_without_value(b"CMAKE_CXX_COMPILER_LAUNCHER");
             if !cxx_gop.found_existing {
                 *cxx_gop.key_ptr = Box::<[u8]>::from(&**cxx_gop.key_ptr);
                 *cxx_gop.value_ptr = HashTableValue {
@@ -419,23 +421,23 @@ impl Loader {
             }
             let c_gop = self
                 .map
-                .get_or_put_without_value(b"CMAKE_C_COMPILER_LAUNCHER")?;
+                .get_or_put_without_value(b"CMAKE_C_COMPILER_LAUNCHER");
             if !c_gop.found_existing {
                 *c_gop.key_ptr = Box::<[u8]>::from(&**c_gop.key_ptr);
                 *c_gop.value_ptr = HashTableValue { value: ccache_path };
             }
         }
-        Ok(())
     }
 
     /// Populates `NODE` /
     /// `npm_node_execpath` with the resolved node binary path. Returns `false`
     /// only when no node could be discovered and no override was supplied.
+    #[must_use]
     pub fn load_node_js_config(
         &mut self,
         fs: &bun_paths::fs::FileSystem,
         override_node: &[u8],
-    ) -> crate::Result<bool> {
+    ) -> bool {
         let node_path_to_use: Box<[u8]> = if !override_node.is_empty() {
             Box::from(override_node)
         } else {
@@ -448,7 +450,7 @@ impl Loader {
                 c
             } else {
                 let Some(node) = self.get_node_path(fs) else {
-                    return Ok(false);
+                    return false;
                 };
                 Box::from(node.as_bytes())
             }
@@ -456,9 +458,9 @@ impl Loader {
         // Cache to `NODE_PATH_TO_USE_SET_ONCE` first, then `map.put` (which
         // dupes the bytes).
         *NODE_PATH_TO_USE_SET_ONCE.write() = Some(node_path_to_use.clone());
-        self.map.put(b"NODE", &node_path_to_use)?;
-        self.map.put(b"npm_node_execpath", &node_path_to_use)?;
-        Ok(true)
+        self.map.put(b"NODE", &node_path_to_use);
+        self.map.put(b"npm_node_execpath", &node_path_to_use);
+        true
     }
 
     pub(crate) fn get_as_bool(&self, key: &[u8]) -> Option<bool> {
@@ -493,7 +495,7 @@ impl Loader {
 
     pub fn get(&self, key: &[u8]) -> Option<&[u8]> {
         let mut _key = key;
-        if !_key.is_empty() && _key[0] == b'$' {
+        if _key.first() == Some(&b'$') {
             _key = &key[1..];
         }
 
@@ -513,10 +515,6 @@ impl Loader {
         self.get(&key[1..]).unwrap_or(key)
     }
 
-    // `copyForDefine` moved up into `bun_bundler::defines::copy_env_for_define`
-    // — it constructs `E::String` + `DefineData`, both higher-tier types, and
-    // only reads `self.map.map.{keys,values}()` from this crate.
-
     pub fn init() -> Loader {
         Self::init_with_map(Map::init())
     }
@@ -530,47 +528,47 @@ impl Loader {
             quiet_loaded_files: false,
             did_load_process: false,
             reject_unauthorized: Cell::new(None),
-            aws_credentials: None,
+            aws_credentials: OnceCell::new(),
         }
     }
 
     /// A `Worker`'s loader: the map, with the explicit entries marked loaded so a pipe is not read twice.
-    pub fn clone_for_worker(&self) -> Result<Loader, AllocError> {
-        Ok(Loader {
-            map: self.map.clone_with_allocator()?,
+    pub fn clone_for_worker(&self) -> Loader {
+        Loader {
+            map: self.map.clone_with_allocator(),
             default_files_loaded: EnumSet::empty(),
-            custom_files_loaded: self.custom_files_loaded.clone()?,
+            custom_files_loaded: self.custom_files_loaded.clone(),
             quiet: false,
             quiet_loaded_files: false,
             did_load_process: false,
             reject_unauthorized: Cell::new(None),
-            aws_credentials: None,
-        })
+            aws_credentials: OnceCell::new(),
+        }
     }
 
     /// Clones the loader for a macro VM. The clone remembers which files `self` loaded, so it only
     /// reads the ones `self` skipped.
-    pub fn clone_loaded(&self) -> Result<Loader, AllocError> {
-        Ok(Loader {
-            map: self.map.clone_with_allocator()?,
+    pub fn clone_loaded(&self) -> Loader {
+        Loader {
+            map: self.map.clone_with_allocator(),
             default_files_loaded: self.default_files_loaded,
-            custom_files_loaded: self.custom_files_loaded.clone()?,
+            custom_files_loaded: self.custom_files_loaded.clone(),
             quiet: self.quiet,
             quiet_loaded_files: self.quiet_loaded_files,
             did_load_process: self.did_load_process,
             reject_unauthorized: Cell::new(None),
-            aws_credentials: None,
-        })
+            aws_credentials: OnceCell::new(),
+        }
     }
 
-    pub fn load_process(&mut self) -> Result<(), AllocError> {
+    pub fn load_process(&mut self) {
         if self.did_load_process {
-            return Ok(());
+            return;
         }
 
         // SAFETY: copied below. Bun only calls `setenv` on the main thread, while it starts.
         let environ = unsafe { bun_sys::environ() };
-        self.map.map.ensure_total_capacity(environ.len())?;
+        self.map.map.ensure_total_capacity(environ.len());
         for entry in environ {
             let env = entry.to_cstr().to_bytes();
             if let Some(i) = strings::index_of_char(env, b'=') {
@@ -582,23 +580,19 @@ impl Loader {
                     if is_ipc_channel_key(key) {
                         continue;
                     }
-                    self.map.put(key, value)?;
+                    self.map.put(key, value);
                 }
             } else {
                 if !env.is_empty() {
-                    self.map.put(env, b"")?;
+                    self.map.put(env, b"");
                 }
             }
         }
         self.did_load_process = true;
-        Ok(())
     }
 
     // mostly for tests
-    pub fn load_from_string<const OVERWRITE: bool, const EXPAND: bool>(
-        &mut self,
-        str: &[u8],
-    ) -> Result<(), AllocError> {
+    pub fn load_from_string<const OVERWRITE: bool, const EXPAND: bool>(&mut self, str: &[u8]) {
         let mut value_buffer: Vec<u8> = Vec::new();
         Parser::parse_bytes::<OVERWRITE, false, EXPAND>(str, &mut self.map, &mut value_buffer)
     }
@@ -637,6 +631,49 @@ impl Loader {
         }
         Ok(())
     }
+
+    /// Loads the files that `Transpiler::run_env_loader` loads after `load_process`, without listing the working directory.
+    /// Returns whether there are any.
+    pub fn load_from_cwd(
+        &mut self,
+        env_files: &[Box<[u8]>],
+        skips_default_files: bool,
+    ) -> crate::Result<bool> {
+        let exists = |name: &&ZStr| bun_sys::exists_at(bun_sys::Fd::cwd(), name);
+        let mut found = DirEntryKeys(Vec::new());
+        // No file is loaded from a directory that can't be listed.
+        if !skips_default_files
+            && Self::DEFAULT_FILES.iter().any(exists)
+            && bun_sys::Dir::open(b".").is_ok()
+        {
+            let names = Self::DEFAULT_FILES.iter().filter(|name| exists(name));
+            found.0.extend(names.map(|name| Box::from(name.as_bytes())));
+        }
+        if found.0.is_empty() && env_files.is_empty() {
+            return Ok(false);
+        }
+        let suffix = if self.is_test() {
+            DotEnvFileSuffix::Test
+        } else if self.is_production() {
+            DotEnvFileSuffix::Production
+        } else {
+            DotEnvFileSuffix::Development
+        };
+        let env_files: Vec<&[u8]> = env_files.iter().map(|file| &**file).collect();
+        self.load(&found, &env_files, suffix, skips_default_files)?;
+        Ok(true)
+    }
+
+    const DEFAULT_FILES: [&ZStr; 8] = [
+        zstr!(".env"),
+        zstr!(".env.local"),
+        zstr!(".env.development"),
+        zstr!(".env.development.local"),
+        zstr!(".env.production"),
+        zstr!(".env.production.local"),
+        zstr!(".env.test"),
+        zstr!(".env.test.local"),
+    ];
 
     fn loaded_count(&self) -> usize {
         self.default_files_loaded.len() + self.custom_files_loaded.count()
@@ -816,7 +853,7 @@ impl Loader {
                 }
             }
             ReadEnvFile::Bytes(buf) => {
-                Parser::parse_bytes::<OVERRIDE, false, true>(&buf, &mut self.map, value_buffer)?;
+                Parser::parse_bytes::<OVERRIDE, false, true>(&buf, &mut self.map, value_buffer);
             }
         }
 
@@ -843,7 +880,7 @@ impl Loader {
             Ok(f) => f,
             Err(_) => {
                 // prevent retrying
-                self.custom_files_loaded.insert(file_path)?;
+                self.custom_files_loaded.insert(file_path);
                 return Ok(());
             }
         };
@@ -860,11 +897,11 @@ impl Loader {
                 }
             }
             ReadEnvFile::Bytes(buf) => {
-                Parser::parse_bytes::<OVERRIDE, false, true>(&buf, &mut self.map, value_buffer)?;
+                Parser::parse_bytes::<OVERRIDE, false, true>(&buf, &mut self.map, value_buffer);
             }
         }
 
-        self.custom_files_loaded.insert(file_path)?;
+        self.custom_files_loaded.insert(file_path);
         Ok(())
     }
 }
@@ -1001,7 +1038,7 @@ impl<'a> Parser<'a> {
         None
     }
 
-    fn parse_quoted<const QUOTE: u8>(&mut self) -> Result<Option<&[u8]>, AllocError> {
+    fn parse_quoted<const QUOTE: u8>(&mut self) -> Option<&[u8]> {
         debug_assert!(self.src[self.pos] == QUOTE);
         let start = self.pos;
         self.value_buffer.clear(); // Reset the buffer
@@ -1053,38 +1090,38 @@ impl<'a> Parser<'a> {
                             }
                         }
                     }
-                    return Ok(Some(self.value_buffer.as_slice()));
+                    return Some(self.value_buffer.as_slice());
                 }
                 _ => {}
             }
             end += 1;
         }
-        Ok(None)
+        None
     }
 
-    fn parse_value<const IS_PROCESS: bool>(&mut self) -> Result<&[u8], AllocError> {
+    fn parse_value<const IS_PROCESS: bool>(&mut self) -> &[u8] {
         let start = self.pos;
         self.skip_whitespaces();
         let mut end = self.pos;
         if end >= self.src.len() {
-            return Ok(&self.src[self.src.len()..]);
+            return &self.src[self.src.len()..];
         }
         // reshaped for borrowck — `parse_quoted` returns a borrow of
         // `self.value_buffer`; capture only its length, then re-borrow the buffer
         // after the match so the unquoted fallthrough can re-borrow `self`.
         let quoted_len: Option<usize> = match self.src[end] {
-            b'`' => self.parse_quoted::<b'`'>()?.map(|v| v.len()),
-            b'"' => self.parse_quoted::<b'"'>()?.map(|v| v.len()),
-            b'\'' => self.parse_quoted::<b'\''>()?.map(|v| v.len()),
+            b'`' => self.parse_quoted::<b'`'>().map(|v| v.len()),
+            b'"' => self.parse_quoted::<b'"'>().map(|v| v.len()),
+            b'\'' => self.parse_quoted::<b'\''>().map(|v| v.len()),
             _ => None,
         };
         if let Some(len) = quoted_len {
             let value = &self.value_buffer[..len];
-            return Ok(if IS_PROCESS {
+            return if IS_PROCESS {
                 value
             } else {
                 &value[1..value.len() - 1]
-            });
+            };
         }
         end = start;
         while end < self.src.len() {
@@ -1095,18 +1132,18 @@ impl<'a> Parser<'a> {
             end += 1;
         }
         self.pos = end;
-        Ok(strings::trim(&self.src[start..end], WHITESPACE_CHARS))
+        strings::trim(&self.src[start..end], WHITESPACE_CHARS)
     }
 
-    fn expand_value(&mut self, map: &Map, value: &[u8]) -> Result<Option<&[u8]>, AllocError> {
+    fn expand_value(&mut self, map: &Map, value: &[u8]) -> Option<&[u8]> {
         if value.len() < 2 {
-            return Ok(None);
+            return None;
         }
         self.value_buffer.clear();
         if !Self::expand_into(map, value, self.value_buffer, 0) {
-            return Ok(None);
+            return None;
         }
-        Ok(Some(self.value_buffer.as_slice()))
+        Some(self.value_buffer.as_slice())
     }
 
     /// Left-to-right expansion of `$NAME` / `${NAME}` / `${NAME:-default}`.
@@ -1214,17 +1251,17 @@ impl<'a> Parser<'a> {
     fn parse<const OVERRIDE: bool, const IS_PROCESS: bool, const EXPAND: bool>(
         &mut self,
         map: &mut Map,
-    ) -> Result<(), AllocError> {
+    ) {
         let mut count = map.map.count();
         while self.pos < self.src.len() {
             let Some(key) = self.parse_key::<true>() else {
                 self.skip_line();
                 continue;
             };
-            let value = self.parse_value::<IS_PROCESS>()?;
+            let value = self.parse_value::<IS_PROCESS>();
             // reshaped for borrowck — value borrows self.value_buffer; copy before map mut.
             let value_owned: Box<[u8]> = Box::from(value);
-            let entry = map.map.get_or_put(key)?;
+            let entry = map.map.get_or_put(key);
             if entry.found_existing {
                 if entry.index < count {
                     // Allow keys defined later in the same file to override keys defined earlier
@@ -1246,7 +1283,7 @@ impl<'a> Parser<'a> {
             let mut idx = count;
             while idx < total {
                 let current: Box<[u8]> = Box::from(&*map.map.values()[idx].value);
-                if let Some(expanded) = self.expand_value(map, &current)? {
+                if let Some(expanded) = self.expand_value(map, &current) {
                     map.map.values_mut()[idx] = HashTableValue {
                         value: Box::from(expanded),
                     };
@@ -1256,7 +1293,6 @@ impl<'a> Parser<'a> {
             count = 0;
         }
         let _ = count;
-        Ok(())
     }
 
     /// Builds a [`Parser`] over `src` (minus any UTF-8 BOM) and runs [`Parser::parse`] into `map`.
@@ -1264,7 +1300,7 @@ impl<'a> Parser<'a> {
         src: &[u8],
         map: &mut Map,
         value_buffer: &mut Vec<u8>,
-    ) -> Result<(), AllocError> {
+    ) {
         // Clear the buffer before each parse to ensure no leftover data
         value_buffer.clear();
         let mut parser = Parser {
@@ -1353,7 +1389,7 @@ impl Map {
     }
 
     #[inline]
-    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), AllocError> {
+    pub fn put(&mut self, key: &[u8], value: &[u8]) {
         #[cfg(all(windows, debug_assertions))]
         {
             debug_assert!(strings::index_of_char(key, b'\x00').is_none());
@@ -1366,7 +1402,7 @@ impl Map {
         )
     }
 
-    pub fn ensure_unused_capacity(&mut self, additional_count: usize) -> Result<(), AllocError> {
+    pub fn ensure_unused_capacity(&mut self, additional_count: usize) {
         self.map.ensure_unused_capacity(additional_count)
     }
 
@@ -1384,19 +1420,18 @@ impl Map {
     }
 
     #[inline]
-    pub fn put_alloc_key_and_value(&mut self, key: &[u8], value: &[u8]) -> Result<(), AllocError> {
-        let gop = self.map.get_or_put(key)?;
+    pub fn put_alloc_key_and_value(&mut self, key: &[u8], value: &[u8]) {
+        let gop = self.map.get_or_put(key);
         *gop.value_ptr = HashTableValue {
             value: Box::from(value),
         };
         if !gop.found_existing {
             *gop.key_ptr = Box::from(key);
         }
-        Ok(())
     }
 
     #[inline]
-    pub fn put_alloc_value(&mut self, key: &[u8], value: &[u8]) -> Result<(), AllocError> {
+    pub fn put_alloc_value(&mut self, key: &[u8], value: &[u8]) {
         // `HashTableValue { value: Box<[u8]> }` storage forces a copy, so this is
         // equivalent to `put`. Kept as a thin wrapper to preserve call-site alloc intent
         // should storage ever change to `Cow`/borrowed.
@@ -1407,7 +1442,7 @@ impl Map {
     pub fn get_or_put_without_value(
         &mut self,
         key: &[u8],
-    ) -> Result<GetOrPutResult<'_, Box<[u8]>, HashTableValue>, AllocError> {
+    ) -> GetOrPutResult<'_, Box<[u8]>, HashTableValue> {
         self.map.get_or_put(key)
     }
 
@@ -1417,29 +1452,28 @@ impl Map {
     }
 
     #[inline]
-    pub fn put_default(&mut self, key: &[u8], value: &[u8]) -> Result<(), AllocError> {
+    pub fn put_default(&mut self, key: &[u8], value: &[u8]) {
         let _ = self.map.get_or_put_value(
             key,
             HashTableValue {
                 value: Box::from(value),
             },
-        )?;
-        Ok(())
+        );
     }
 
     pub fn remove(&mut self, key: &[u8]) {
         let _ = self.map.swap_remove(key);
     }
 
-    pub fn clone_with_allocator(&self) -> Result<Map, AllocError> {
+    pub fn clone_with_allocator(&self) -> Map {
         // allocator param dropped — global mimalloc
-        Ok(Map {
-            map: self.map.clone()?,
-        })
+        Map {
+            map: self.map.clone(),
+        }
     }
 
     /// The process's own (no `.env`), minus `git rev-parse --local-env-vars` except `GIT_CONFIG*`.
-    pub fn for_git_child() -> Result<Map, AllocError> {
+    pub fn for_git_child() -> Map {
         const REPOSITORY_VARS: &[&[u8]] = &[
             b"GIT_DIR",
             b"GIT_WORK_TREE",
@@ -1456,11 +1490,11 @@ impl Map {
             b"GIT_REPLACE_REF_BASE",
         ];
         let mut loader = Loader::init();
-        loader.load_process()?;
+        loader.load_process();
         for key in REPOSITORY_VARS {
             loader.map.remove(key);
         }
-        Ok(loader.map)
+        loader.map
     }
 }
 
@@ -1472,7 +1506,7 @@ impl Map {
 // the *call site*, not here — manufacturing `&'static mut` inside an accessor
 // is aliased-&mut UB the moment two callers hold results simultaneously
 // (PORTING.md §Forbidden: lifetime-extension via `unsafe { &*(p as *const _) }`).
-pub static INSTANCE: AtomicPtr<Loader> = AtomicPtr::new(core::ptr::null_mut());
+static INSTANCE: AtomicPtr<Loader> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Read the global singleton as a raw pointer — `Some(ptr)` once `set_instance` has been called.
 /// Callers must `unsafe { &mut *ptr }` at point of use under the single-thread

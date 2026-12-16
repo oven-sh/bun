@@ -1,9 +1,9 @@
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::ptr::{self, with_exposed_provenance_mut as at};
 use core::sync::atomic::Ordering::Relaxed;
-use core::sync::atomic::{AtomicPtr, AtomicU32};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64};
 
-use super::patience::Patience;
+use super::patience::{self, Patience};
 use super::{ProcessInfo, Purged};
 use crate::options::Opt;
 use crate::stats;
@@ -34,6 +34,17 @@ struct MemoryCounters {
 }
 
 #[repr(C)]
+#[derive(Default)]
+struct MemoryStatus {
+    length: u32,
+    load: u32,
+    physical: [u64; 2],
+    commit_limit: u64,
+    commit_left: u64,
+    address_space: [u64; 3],
+}
+
+#[repr(C)]
 struct OnePrivilege {
     count: u32,
     id: [u32; 2],
@@ -45,6 +56,7 @@ unsafe extern "system" {
     fn VirtualAlloc(start: *mut c_void, size: usize, kind: u32, protection: u32) -> *mut c_void;
     fn VirtualFree(start: *mut c_void, size: usize, kind: u32) -> i32;
     safe fn VirtualUnlock(start: *mut c_void, size: usize) -> i32;
+    safe fn GlobalMemoryStatusEx(status: &mut MemoryStatus) -> i32;
     safe fn GetCurrentThreadId() -> u32;
     safe fn GetLastError() -> u32;
     safe fn SetLastError(error: u32);
@@ -89,6 +101,7 @@ unsafe extern "system" {
         system: &mut u64,
         user: &mut u64,
     ) -> i32;
+    fn K32QueryWorkingSetEx(process: Handle, page: &mut [usize; 2], size: u32) -> i32;
     fn K32GetProcessMemoryInfo(process: Handle, counters: &mut MemoryCounters, size: u32) -> i32;
 }
 
@@ -193,6 +206,21 @@ pub(crate) fn has_overcommit() -> bool {
     false
 }
 
+/// In milliseconds.
+fn longest_wait(size: usize) -> u64 {
+    match size <= 4 << 30 {
+        true => Opt::RetryOnOom.amount().min(2000) as u64,
+        false => 0,
+    }
+}
+
+/// Repeats `attempt`, which just failed to allocate `size` bytes that the caller cannot do without. It must hold no lock.
+pub(crate) fn outlast_refusal<T>(size: usize, attempt: impl FnMut() -> Option<T>) -> Option<T> {
+    static WITHOUT_RECORD: AtomicU64 = AtomicU64::new(0);
+    let waits_from = Thread::current().map_or(&WITHOUT_RECORD, |it| &it.waits_from);
+    patience::outlast(longest_wait(size), waits_from, attempt)
+}
+
 fn allocate(start: usize, size: usize, kind: u32) -> Option<usize> {
     allocate_or_wait(start, size, kind, true)
 }
@@ -206,7 +234,7 @@ fn allocate_or_wait(start: usize, size: usize, kind: u32, may_wait: bool) -> Opt
     }
     let _error = keep_last_error();
     let milliseconds = match kind & (MEM_COMMIT | MEM_LARGE_PAGES) {
-        MEM_COMMIT if may_wait && size <= 4 << 30 => Opt::RetryOnOom.amount().min(2000) as u64,
+        MEM_COMMIT if may_wait => longest_wait(size),
         _ => 0,
     };
     let more = if kind & MEM_COMMIT == 0 { 0 } else { size };
@@ -288,9 +316,30 @@ pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {}
 
 pub(crate) fn populate(_start: usize, _size: usize) {}
 
-/// Takes all of them to be.
-pub(crate) fn resident_units(_start: usize, count: usize, _unit: usize) -> u64 {
-    crate::bits::below(count)
+/// A bit for each of `count` units whose first page is resident. Only a hint.
+pub(crate) fn resident_units(start: usize, count: usize, unit: usize) -> u64 {
+    let _error = keep_last_error();
+    let is_resident = |index: &usize| {
+        let mut page = [start + index * unit, 0];
+        let size = size_of_val(&page) as u32;
+        // SAFETY: that is the size of `page`.
+        unsafe { K32QueryWorkingSetEx(CURRENT_PROCESS, &mut page, size) == 0 || page[1] & 1 != 0 }
+    };
+    (0..count).filter(is_resident).map(|index| 1 << index).sum()
+}
+
+pub(crate) unsafe fn absent_tail(_start: usize, _count: usize, _unit: usize) -> usize {
+    0
+}
+
+/// Without a larger page file. Where that cannot grow, a commit blocks for a second or two before it is refused.
+pub(crate) fn may_have_room_to_commit(size: usize) -> bool {
+    let _error = keep_last_error();
+    let mut status = MemoryStatus {
+        length: size_of::<MemoryStatus>() as u32,
+        ..MemoryStatus::default()
+    };
+    GlobalMemoryStatusEx(&mut status) == 0 || status.commit_left >= size as u64
 }
 
 /// The range stays accessible.

@@ -1,3 +1,4 @@
+use super::function::FunctionOptions;
 use super::*;
 
 impl Emitter<'_, '_> {
@@ -11,7 +12,7 @@ impl Emitter<'_, '_> {
             K::Var => self.variable_declaration(id),
             K::Return => self.return_or_throw("return", node.a),
             K::If => self.if_statement(id),
-            K::Fn => self.function(id, Default::default()),
+            K::Fn => self.function(id, FunctionOptions::None),
             K::Class => self.class(id),
             K::Throw => self.return_or_throw("throw", node.a),
             K::Block => self.block(id),
@@ -105,7 +106,7 @@ impl Emitter<'_, '_> {
 
     fn expression_statement(&mut self, id: Id) {
         let node = self.node(id);
-        if !self.has_semicolons {
+        if self.semicolons.is_as_needed() {
             let first = self.src.get(node.start as usize);
             let needs_semicolon = self.kind(node.a) == K::Arrow
                 || matches!(first, Some(b'(' | b'[' | b'`' | b'+' | b'-' | b'/' | b'<'));
@@ -180,7 +181,7 @@ impl Emitter<'_, '_> {
         };
         let is_negated_logical = operand_of_not(test)
             .is_some_and(|it| self.kind(operand_of_not(it).unwrap_or(it)) == K::Logical);
-        match is_negated_logical && !self.is_oxfmt {
+        match is_negated_logical && self.flavor == Flavor::Prettier {
             true => self.expr(test),
             false => self.grouped_condition(test),
         }
@@ -295,7 +296,7 @@ impl Emitter<'_, '_> {
     fn hole(&mut self, owner: Id) {
         let hole = self.hole_of(owner);
         self.holes.push(hole);
-        match self.flat.is_on {
+        match self.flat.is_on() {
             true => self.source(hole.start, hole.end),
             false => super::super::write_placeholder(self.f),
         }
@@ -319,7 +320,7 @@ impl Emitter<'_, '_> {
                 K::None => return self.give_up(),
                 K::For | K::While | K::DoWhile => true,
                 K::Catch => self.node(parent.parent).c == NONE,
-                K::Body => self.is_oxfmt,
+                K::Body => self.flavor == Flavor::Oxfmt,
                 _ => false,
             };
             if !collapses {
@@ -412,7 +413,7 @@ impl Emitter<'_, '_> {
         let parent = self.node(node.parent);
         let is_in_loop = matches!(parent.kind, K::For | K::ForIn | K::ForOf);
         let is_in_head = is_in_loop && parent.a == id;
-        let is_parent_for_loop = is_in_head || (is_in_loop && self.is_oxfmt);
+        let is_parent_for_loop = is_in_head || (is_in_loop && self.flavor == Flavor::Oxfmt);
         self.keyword_if(node.has(flag::DECLARE), "declare");
         let declarators = self.tree.list_of(node);
         let has_value = |&it: &Id| self.node(it).c != NONE;

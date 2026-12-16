@@ -9,13 +9,11 @@ mod reports;
 mod stored_strings;
 mod trimming;
 
-use core::ptr::NonNull;
 use core::time::Duration;
 
 use bun_aot::report::ReportMessage;
 use bun_bundler::aot::PluginSetup;
 use bun_bundler::bundle_v2::FileMap;
-use bun_bundler::linker_context_mod::EventLoop;
 use bun_bundler::options::OutputFile;
 use bun_bundler::transpiler::Transpiler;
 use bun_exe_format::identity::IdentityError;
@@ -33,7 +31,7 @@ pub(crate) use self::command::compile_from_context;
 pub(crate) use self::configuration::DEFAULT_LIBRARY_OUTDIR;
 pub(crate) use self::library::{
     TypedOutputs, add_declaration_files, add_package_files, add_typed_files,
-    check_names_of_entry_points, configure_library, is_declaration_file, is_typed_file,
+    check_names_of_entry_points, configure_library,
 };
 pub(crate) use self::printing::{
     exit_with_failure, print_error_and_notes, print_failure, print_log, print_report_messages,
@@ -77,8 +75,8 @@ pub(crate) enum CompileProduct<'r> {
 pub(crate) struct BundlerInputs<'a> {
     pub(crate) transpiler: &'a mut Transpiler<'a>,
     pub(crate) arena: &'a bun_alloc::Arena,
-    pub(crate) event_loop: EventLoop,
-    pub(crate) worker_pool: Option<NonNull<bun_threading::ThreadPool>>,
+    pub(crate) event_loop: &'a bun_event_loop::AnyEventLoop,
+    pub(crate) worker_pool: Option<&'a bun_threading::ThreadPool>,
     pub(crate) plugins: Option<PluginSetup<'a>>,
     pub(crate) file_map: Option<&'a FileMap>,
 }
@@ -128,6 +126,8 @@ pub(crate) struct CompileOutcome {
     pub(crate) unverified_dependency_file_count: u64,
     /// `Compilation::names_added_to_builtins`
     pub(crate) names_added_to_builtins: Vec<(u32, Vec<u8>)>,
+    /// `Compilation::importers`
+    pub(crate) importers: Vec<(Vec<u8>, Vec<u8>)>,
     /// `nano_timestamp()` at the call of the compiler.
     pub(crate) compiler_called_at: i128,
     pub(crate) load_time: Duration,

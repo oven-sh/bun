@@ -12,6 +12,55 @@ use bun_wyhash::Wyhash;
 
 type CStrSlice = Option<Box<[SensitiveCString]>>;
 
+/// Certificates to trust. Often every one that the system has, and given again with each request: equal lists are one.
+#[derive(Clone)]
+pub struct CertificateList(Arc<Certificates>);
+
+struct Certificates {
+    texts: Box<[SensitiveCString]>,
+    hash: u64,
+}
+
+impl CertificateList {
+    /// Copies nothing if an equal list is in use. A certificate ends at its first NUL.
+    pub fn new<'a>(certificates: impl ExactSizeIterator<Item = &'a [u8]> + Clone) -> Self {
+        static LISTS: Mutex<Vec<Weak<Certificates>>> = Mutex::new(Vec::new());
+        let certificates = certificates.map(bun_core::slice_to_nul);
+        let is_equal = |list: &Arc<Certificates>| {
+            list.texts.len() == certificates.len()
+                && (list.texts.iter().map(SensitiveCString::as_bytes)).eq(certificates.clone())
+        };
+        let mut lists = LISTS.lock();
+        lists.retain(|list| list.strong_count() > 0);
+        if let Some(list) = lists.iter().filter_map(Weak::upgrade).find(is_equal) {
+            return Self(list);
+        }
+        let mut hasher = Wyhash::init(0);
+        let texts = certificates.clone().map(|text| {
+            hasher.update(text);
+            hasher.update(&[0]);
+            SensitiveCString::new(text)
+        });
+        let texts = texts.collect();
+        let list = Arc::new(Certificates {
+            texts,
+            hash: hasher.final_(),
+        });
+        lists.push(Arc::downgrade(&list));
+        Self(list)
+    }
+
+    fn texts(&self) -> &[SensitiveCString] {
+        &self.0.texts
+    }
+}
+
+impl PartialEq for CertificateList {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 pub struct SSLConfig {
     pub server_name: Option<SensitiveCString>,
 
@@ -25,7 +74,7 @@ pub struct SSLConfig {
 
     pub key: CStrSlice,
     pub cert: CStrSlice,
-    pub ca: CStrSlice,
+    pub ca: Option<CertificateList>,
     /// `ca` is the `tls.setDefaultCACertificates()` list. A server trusts it without naming it to clients, as in Node.
     pub ca_is_default: bool,
     pub crl: CStrSlice,
@@ -143,12 +192,7 @@ impl Builder {
         {
             // A client's shared context may have the list, or lack it.
             config.requires_custom_request_ctx = true;
-            config.ca = Some(
-                certs
-                    .iter()
-                    .map(|cert| SensitiveCString::new(cert))
-                    .collect(),
-            );
+            config.ca = Some(CertificateList::new(certs.iter().map(|cert| &**cert)));
             config.ca_is_default = true;
         }
         config
@@ -204,7 +248,7 @@ impl SSLConfig {
     /// The `ca` certificates. `None` means the built-in store, and an empty list trusts nothing.
     pub fn ca_bytes(&self) -> Option<impl Iterator<Item = &[u8]>> {
         let ca = self.ca.as_ref()?;
-        Some(ca.iter().map(SensitiveCString::as_bytes))
+        Some(ca.texts().iter().map(SensitiveCString::as_bytes))
     }
 
     /// Extract the raw `*const SSLConfig` from an optional shared handle for
@@ -229,7 +273,7 @@ impl SSLConfig {
             allow_partial_trust_chain: i32::from(self.allow_partial_trust_chain),
             key: self.key.as_deref().into(),
             cert: self.cert.as_deref().into(),
-            ca: self.ca.as_deref().into(),
+            ca: self.ca.as_ref().map(CertificateList::texts).into(),
             secure_options: self.secure_options,
             ssl_min_version: self.ssl_min_version,
             ssl_max_version: self.ssl_max_version,
@@ -324,7 +368,10 @@ impl SSLConfig {
         hash_cstr!(passphrase);
         hash_slice!(key);
         hash_slice!(cert);
-        hash_slice!(ca);
+        hasher.update(&[u8::from(self.ca.is_some())]);
+        if let Some(ca) = &self.ca {
+            hasher.update(&ca.0.hash.to_ne_bytes());
+        }
         hash_slice!(crl);
         hasher.update(&self.secure_options.to_ne_bytes());
         hasher.update(&self.session_timeout.to_ne_bytes());

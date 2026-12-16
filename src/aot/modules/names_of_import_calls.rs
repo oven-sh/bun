@@ -52,7 +52,7 @@ impl FileBinder<'_, '_> {
     /// `const names = await import("./a")`: a name that the file reads off the object is a variable of the module.
     pub(super) fn bind_names_of_import_calls(&mut self) {
         let (hir, bound, analysis, scan) = (self.hir, self.bound, self.analysis, self.scan);
-        if self.context.runs_tests || self.context.input.runs_in_place {
+        if self.context.runs_tests() || self.context.input.runs_in_place {
             return;
         }
         let mut holders = Holders::new();
@@ -105,7 +105,7 @@ impl FileBinder<'_, '_> {
 
     /// The options may ask for another type when the program runs, and then the file is another module.
     fn has_options(&self, call: ExprId) -> bool {
-        matches!(self.hir[call].kind, ExprKind::ImportCall { args } if args.len() > 1)
+        matches!(self.hir[call].kind, ExprKind::ImportCall { args, .. } if args.len() > 1)
     }
 
     fn is_then_of_promise(&self, name: Atom) -> bool {

@@ -4,11 +4,10 @@ use bun_aot::diagnostic_codes::Code;
 use bun_aot::diagnostics::log_diagnostic;
 use bun_aot::engine::{ExecutableIdentity, TargetImageForm};
 use bun_aot::options::{
-    Externals, LoadOptions, Options, PathFilter, PathOptions, RemovableOptions,
+    Externals, LoadOptions, Options, PathFilter, PathOptions, RemovableOptions, TestRunOptions,
 };
 use bun_ast::{Loader, Loc, Log};
 use bun_core::strings;
-use bun_glob::{BunGlobWalker, detect_glob_syntax, walk};
 use bun_options_types::aot_options::AotOptions;
 use bun_paths::{MAX_PATH_BYTES, Path};
 use bun_sema::resolve::{CodeOptions, JsxRuntime, JsxSettings};
@@ -20,9 +19,10 @@ use super::paths::{absolute_path, relative_path, report_long_path};
 use super::services::is_at_or_below;
 use crate::bun_fs::PathName;
 use crate::bundle_v2::FileMap;
+use crate::entry_point_globs::{glob_matches, is_entry_pattern};
 use crate::options::{
-    AllowUnresolved, BundleOptions, DEFAULT_WILDCARD_PATTERNS, Format, PackagesOption,
-    PathTemplate, PlaceholderField, Target, jsx,
+    AllowUnresolved, BundleOptions, DEFAULT_WILDCARD_PATTERNS, Format, NO_SCRIPT_TO_START,
+    PackagesOption, PathTemplate, PlaceholderField, Target, jsx,
 };
 
 pub(crate) struct OptionsInput<'r, 'i, 'a> {
@@ -73,6 +73,7 @@ pub(crate) fn options_from_bundler<'r>(
             has_no_bundle: input.aot.runs_tests || input.aot.runs_in_place,
             is_told_to_minify_syntax: input.bundle_options.minify_syntax
                 && !input.bundle_options.is_library,
+            keeps_names: input.bundle_options.keep_names,
         },
         lists_modules: input.bundle_options.metafile,
         minifies_identifiers: input.bundle_options.minify_identifiers
@@ -86,35 +87,37 @@ fn report_unsupported_options(options: &BundleOptions<'_>, log: &Log) -> bool {
     // Every field is named: a new bundler option must not compile until it is classified here.
     let BundleOptions {
         banner, footer, output_format, target, bytecode, transform_only,
-        server_components, allow_unresolved, macro_remap, inject, framework, dev_server,
+        server_components, allow_unresolved, macro_remap, inject, framework, has_dev_server,
         hot_module_reloading, ignore_module_resolution_errors, disable_transpilation, repl_mode,
         react_compiler_parse_test_pragmas,
         loaders: _, jsx: _, react_compiler: _, react_compiler_filter: _, root_dir: _, preserve_symlinks: _,
         tsconfig_override: _, main_fields: _, transform_options: _, cli_args: _, external: _, packages: _,
         extension_order: _, main_field_extension_order: _, no_macros: _, custom_conditions: _,
         entry_naming: _, compile_entry_point_name: _, force_node_env: _,
-        emit_decorator_metadata: _, experimental_decorators: _, use_define_for_class_fields: _,
-        define: _, drop: _, bundler_feature_flags: _, asset_naming: _,
-        auto_import_jsx: _, allow_runtime: _,
+        ts_config: _,
+        define: _, drop: _, drop_labels: _, bundler_feature_flags: _, asset_naming: _,
+        auto_import_jsx: _, jsx_preserve: _, allow_runtime: _,
         trim_unused_imports: _, ignore_dce_annotations: _, public_path: _, chunk_naming: _,
         source_map: _, minify_whitespace: _, minify_syntax: _, is_library: _, minify_identifiers: _,
+        minify_restructure: _,
         keep_names: _, css_chunking: _, code_splitting: _, split_require: _, min_chunk_size: _,
         fold_chunks: _, module_preload: _, react_fast_refresh: _, emit_dce_annotations: _,
         tree_shaking: _, tree_shaking_override: _, dead_code_elimination: _, inlining: _,
         optimize_imports: _, out_extensions: _, compile_mode: _, production: _, env: _,
-        origin: _, output_dir: _, preserve_extensions: _,
+        origin: _, output_dir: _, output: _, destination: _, no_bundle_trivia: _, preserve_extensions: _,
         entry_points: _, import_path_format: _, defines_loaded: _, mark_builtins_as_external: _,
         polyfill_node_globals: _, load_tsconfig_json: _, load_package_json: _, conditions: _,
-        extra_cjs_extensions: _, global_cache: _, install_preference: _, install: _,
+        extra_cjs_extensions: _, global_cache: _, install_preference: _,
         inline_entrypoint_import_meta_main: _, type_check: _,
         deprecated_namespace_object_setters: _, bytecode_depth: _, optimize_bytecode: _,
         bytecode_order: _, compile_target_builtins: _, metafile: _, metafile_json_path: _,
         metafile_markdown_path: _, serve_plugins: _, bunfig_path: _, unwrap_commonjs_packages: _,
         supports_multiple_outputs: _, rewrite_jest_for_tests: _, vitest_globals: _,
         test_file_imports_vitest: _, own_test_globals: _, code_coverage: _, defers_requires: _, debugger: _,
+        warn_about_weird_code: _,
     } = options;
 
-    let is_development_server = framework.is_some() || !dev_server.is_null() || *hot_module_reloading;
+    let is_development_server = framework.is_some() || *has_dev_server || *hot_module_reloading;
     let is_other_command = *ignore_module_resolution_errors || *disable_transpilation || *repl_mode;
     let unsupported = [
         has_code(banner).then_some("--banner with code"),
@@ -123,6 +126,9 @@ fn report_unsupported_options(options: &BundleOptions<'_>, log: &Log) -> bool {
         target_argument(*target),
         bytecode.then_some("--bytecode"),
         transform_only.then_some("--no-bundle"),
+        options.transform_options.tsconfig_raw.is_some().then_some("--tsconfig-raw"),
+        (options.output.abs_paths.metafile && options.metafile).then_some("--abs-paths=metafile"),
+        options.legal_comments().has_external_file().then_some("--legal-comments in a separate file"),
         server_components.then_some("--server-components"),
         unresolved_argument(allow_unresolved),
         (!macro_remap.is_empty()).then_some("the \"macros\" map of bunfig.toml"),
@@ -286,10 +292,11 @@ fn load_options(input: &OptionsInput<'_, '_, '_>) -> LoadOptions {
         in_memory_file_keys: in_memory_file_keys(input),
         entry_texts: Vec::new(),
         omits_builtin_modules: input.aot.omits_builtin_modules,
-        runs_tests: input.aot.runs_tests,
-        has_globals_of_vitest: input.aot.has_globals_of_vitest,
-        // Nobody reads the test files ahead of the build, so any of them may import it. A file that they share asks as it loads.
-        entry_point_imports_vitest: input.aot.runs_tests,
+        test_run: input.aot.runs_tests.then_some(TestRunOptions {
+            has_globals_of_vitest: input.aot.has_globals_of_vitest,
+            // Nobody reads the test files ahead of the build, so any of them may import it. A file that they share asks as it loads.
+            entry_point_imports_vitest: true,
+        }),
         replaced_builtins: sorted_unique(input.aot.replaced_by_tests.builtins.iter().copied()),
         test_files: follow_links(input, input.aot.replaced_by_tests.test_files.clone()),
         paths_of_preloads: paths_of_preloads(input),
@@ -498,10 +505,10 @@ fn start_with_first_script(
 ) -> Option<Vec<Vec<u8>>> {
     let is_script = |entry: &Vec<u8>| {
         let loader = input.bundle_options.loader(bun_paths::extension(entry));
-        !matches!(loader, Loader::Css | Loader::Html)
+        !loader.is_css() && loader != Loader::Html
     };
     let Some(first) = entry_points.iter().position(is_script) else {
-        log.add_error_fmt(None, Loc::EMPTY, format_args!("No output files to bundle"));
+        log.add_error_fmt(None, Loc::EMPTY, format_args!("{NO_SCRIPT_TO_START}"));
         return None;
     };
     entry_points[..=first].rotate_right(1);
@@ -570,7 +577,7 @@ fn embedded_entry_point_names(
             _ => {
                 let relative = relative_path(working_directory, root_directory, entry)?;
                 let extension: &[u8] = match options.loader(bun_paths::extension(entry)) {
-                    Loader::Css => b"css",
+                    Loader::Css | Loader::LocalCss | Loader::GlobalCss => b"css",
                     Loader::Html => b"html",
                     _ => b"js",
                 };
@@ -675,47 +682,12 @@ pub fn expand_entry_points<T: AsRef<[u8]>>(
         for file in files {
             let path = absolute_path(working_directory, &file);
             if !absolute_paths.contains(&path) {
-                bun_core::handle_oom(absolute_paths.insert(&path));
+                absolute_paths.insert(&path);
                 expanded.push(file);
             }
         }
     }
     (!has_failed).then_some(expanded)
-}
-
-fn is_entry_pattern(file_map: Option<&FileMap>, entry: &[u8], absolute_entry: &[u8]) -> bool {
-    detect_glob_syntax(entry)
-        && !file_map.is_some_and(|file_map| file_map.contains(entry))
-        && !bun_sys::exists(absolute_entry)
-}
-
-fn glob_matches(pattern: &[u8], working_directory: &[u8]) -> Option<Vec<Vec<u8>>> {
-    let Ok(Ok(mut walker)) = BunGlobWalker::init_with_cwd(
-        pattern,
-        working_directory,
-        false,
-        false,
-        true,
-        false,
-        true,
-        None,
-    ) else {
-        return None;
-    };
-    let mut iterator = walk::Iterator::new(&mut walker);
-    if !matches!(iterator.init(), Ok(Ok(()))) {
-        return None;
-    }
-    let mut matches = Vec::new();
-    loop {
-        match iterator.next() {
-            Ok(Ok(Some(path))) => matches.push(path.into_vec()),
-            Ok(Ok(None)) => break,
-            Ok(Err(_)) | Err(_) => return None,
-        }
-    }
-    matches.shared_sort_unstable();
-    Some(matches)
 }
 
 #[cfg(all(test, not(windows)))]

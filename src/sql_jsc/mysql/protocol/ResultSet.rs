@@ -1,6 +1,6 @@
 use crate::jsc::JSGlobalObject;
 use crate::mysql::my_sql_value::DateTime;
-use bun_core::parse_int;
+use bun_core::{LosslessFrom, parse_int};
 
 use bun_sql::mysql::protocol::ColumnDefinition41;
 use bun_sql::mysql::protocol::any_mysql_error::AnyMySQLError;
@@ -14,9 +14,17 @@ use super::decode_binary_value::{self, decode_binary_value};
 
 bun_core::declare_scope!(MySQLResultSet, visible);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Protocol {
+    /// COM_QUERY, for a simple query.
+    Text,
+    /// COM_STMT_EXECUTE
+    Binary,
+}
+
 pub(crate) struct Row<'a> {
     pub columns: &'a [ColumnDefinition41],
-    pub binary: bool,
+    pub protocol: Protocol,
     pub raw: bool,
     pub bigint: bool,
     pub global_object: &'a JSGlobalObject,
@@ -69,16 +77,16 @@ impl<'a> Row<'a> {
             MYSQL_TYPE_LONGLONG => {
                 if column.flags.contains(ColumnFlags::UNSIGNED) {
                     let val: u64 = parse_int::<u64>(value, 10).unwrap_or(0);
-                    if val <= u32::MAX as u64 {
-                        return SQLDataCell::uint4(u32::try_from(val).expect("int cast"));
+                    if let Ok(val) = u32::try_from(val) {
+                        return SQLDataCell::uint4(val);
                     }
                     if self.bigint {
                         return SQLDataCell::uint8(val);
                     }
                 } else {
                     let val: i64 = parse_int::<i64>(value, 10).unwrap_or(0);
-                    if val >= i32::MIN as i64 && val <= i32::MAX as i64 {
-                        return SQLDataCell::int4(i32::try_from(val).expect("int cast"));
+                    if let Ok(val) = i32::try_from(val) {
+                        return SQLDataCell::int4(val);
                     }
                     if self.bigint {
                         return SQLDataCell::int8(val);
@@ -152,7 +160,7 @@ impl<'a> Row<'a> {
                 SQLDataCell::raw(reader.encode_len_string()?)
             } else {
                 reader.skip(result.bytes_read);
-                let string_data = reader.read(usize::try_from(result.value).expect("int cast"))?;
+                let string_data = reader.read(usize::lossless_from(result.value))?;
                 self.parse_value(column, string_data)
             };
             value.set_column(
@@ -198,10 +206,9 @@ impl<'a> Row<'a> {
         &self,
         reader: PacketReader<'_>,
     ) -> Result<Vec<SQLDataCell>, AnyMySQLError> {
-        if self.binary {
-            self.decode_binary(reader)
-        } else {
-            self.decode_text(reader)
+        match self.protocol {
+            Protocol::Text => self.decode_text(reader),
+            Protocol::Binary => self.decode_binary(reader),
         }
     }
 }

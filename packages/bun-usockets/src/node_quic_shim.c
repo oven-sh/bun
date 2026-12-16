@@ -6,26 +6,29 @@
 #include <stdlib.h>
 #include <string.h>
 
+_Static_assert(sizeof(struct us_iovec_t) == 2 * sizeof(void *) && offsetof(struct us_iovec_t, iov_len) == sizeof(void *),
+    "lsquic_sys reads it as bun_core::ffi::FfiSlice");
+_Static_assert(sizeof(struct lsquic_conn_info) == 96 && sizeof(struct lsquic_ext_http_prio) == 2,
+    "update ConnInfo and ExtHttpPrio in src/lsquic_sys/lib.rs");
+
 struct us_nq_vtable {
     void *owner;
-    void *(*on_new_conn)(void *owner, lsquic_conn_t *c);
+    void (*on_new_conn)(void *owner, lsquic_conn_t *c, void *conn_ctx);
     void (*on_hsk_done)(void *conn_ctx, int status);
     void (*on_hsk_confirmed)(void *conn_ctx);
     void (*on_goaway_received)(void *conn_ctx);
     void (*on_conn_closed)(void *conn_ctx);
     void (*on_conncloseframe)(void *conn_ctx, int app_error, uint64_t code,
-                              const char *reason, int reason_len);
-    void (*on_new_token)(void *conn_ctx, const unsigned char *token,
-                         size_t token_size);
-    void (*on_sess_resume)(void *conn_ctx, const unsigned char *blob,
-                           size_t blob_size);
-    void *(*on_new_stream)(void *owner, lsquic_stream_t *s);
+                              struct us_iovec_t reason);
+    void (*on_new_token)(void *conn_ctx, struct us_iovec_t token);
+    void (*on_sess_resume)(void *conn_ctx, struct us_iovec_t blob);
+    void *(*on_new_stream)(void *conn_ctx, lsquic_stream_t *s);
     void (*on_stream_read)(void *stream_ctx, lsquic_stream_t *s);
     void (*on_stream_write)(void *stream_ctx, lsquic_stream_t *s);
     void (*on_stream_close)(void *stream_ctx, lsquic_stream_t *s);
     void (*on_stream_reset)(void *stream_ctx, int how, uint64_t error_code);
     ssize_t (*on_dg_write)(void *conn_ctx, void *buf, size_t buf_sz);
-    void (*on_datagram)(void *conn_ctx, const void *buf, size_t sz);
+    void (*on_datagram)(void *conn_ctx, struct us_iovec_t payload);
     void (*on_datagram_status)(void *conn_ctx, uint64_t id, int status);
     void (*on_early_data_failed)(void *conn_ctx);
     void (*on_path_switch)(void *conn_ctx, int validated, int is_preferred,
@@ -33,23 +36,29 @@ struct us_nq_vtable {
                            const struct sockaddr *new_peer,
                            const struct sockaddr *old_local,
                            const struct sockaddr *old_peer);
-    void (*on_origin)(void *conn_ctx, const unsigned char *chunk, size_t len,
-                      int fin);
+    void (*on_origin)(void *conn_ctx, struct us_iovec_t chunk, int fin);
     SSL_CTX *(*lookup_cert)(void *owner, const struct sockaddr *local,
                             const char *sni);
     void *(*on_new_mini_conn)(void *owner, lsquic_conn_t *c);
     void (*on_mini_conn_failed)(void *conn_ctx, uint64_t error_code);
 };
 
+static struct us_iovec_t nq_slice(const void *ptr, size_t len) {
+    return (struct us_iovec_t) {(void *) ptr, ptr ? len : 0};
+}
+
 /* The conn already has its session: a client's from lsquic_engine_connect(),
- * a server's from its mini conn. Rust reads it from the conn. */
+ * a server's from its mini conn. */
 static lsquic_conn_ctx_t *nq_on_new_conn(void *if_ctx, lsquic_conn_t *c) {
     struct us_nq_vtable *vt = if_ctx;
-    return (lsquic_conn_ctx_t *) vt->on_new_conn(vt->owner, c);
+    if (!vt->owner) return NULL;
+    lsquic_conn_ctx_t *ctx = lsquic_conn_get_ctx(c);
+    vt->on_new_conn(vt->owner, c, ctx);
+    return ctx;
 }
 static lsquic_conn_ctx_t *nq_on_new_mini_conn(void *if_ctx, lsquic_conn_t *c) {
     struct us_nq_vtable *vt = if_ctx;
-    return (lsquic_conn_ctx_t *) vt->on_new_mini_conn(vt->owner, c);
+    return vt->owner ? (lsquic_conn_ctx_t *) vt->on_new_mini_conn(vt->owner, c) : NULL;
 }
 static void nq_on_conn_closed(lsquic_conn_t *c) {
     void *ctx = (void *) lsquic_conn_get_ctx(c);
@@ -89,26 +98,28 @@ static void nq_on_conncloseframe(lsquic_conn_t *c, int app_error, uint64_t code,
     void *ctx = (void *) lsquic_conn_get_ctx(c);
     if (ctx) {
         struct us_nq_vtable *vt = *(struct us_nq_vtable **) ctx;
-        vt->on_conncloseframe(ctx, app_error, code, reason, reason_len);
+        vt->on_conncloseframe(ctx, app_error, code,
+                              nq_slice(reason, reason_len > 0 ? (size_t) reason_len : 0));
     }
 }
 static void nq_on_new_token(lsquic_conn_t *c, const unsigned char *t, size_t n) {
     void *ctx = (void *) lsquic_conn_get_ctx(c);
     if (ctx) {
         struct us_nq_vtable *vt = *(struct us_nq_vtable **) ctx;
-        vt->on_new_token(ctx, t, n);
+        vt->on_new_token(ctx, nq_slice(t, n));
     }
 }
 static void nq_on_sess_resume(lsquic_conn_t *c, const unsigned char *b, size_t n) {
     void *ctx = (void *) lsquic_conn_get_ctx(c);
     if (ctx) {
         struct us_nq_vtable *vt = *(struct us_nq_vtable **) ctx;
-        vt->on_sess_resume(ctx, b, n);
+        vt->on_sess_resume(ctx, nq_slice(b, n));
     }
 }
 static lsquic_stream_ctx_t *nq_on_new_stream(void *if_ctx, lsquic_stream_t *s) {
     struct us_nq_vtable *vt = if_ctx;
-    return (lsquic_stream_ctx_t *) vt->on_new_stream(vt->owner, s);
+    void *ctx = s ? (void *) lsquic_conn_get_ctx(lsquic_stream_conn(s)) : NULL;
+    return ctx ? (lsquic_stream_ctx_t *) vt->on_new_stream(ctx, s) : NULL;
 }
 static void nq_on_read(lsquic_stream_t *s, lsquic_stream_ctx_t *h) {
     if (h) {
@@ -144,9 +155,9 @@ static ssize_t nq_on_dg_write(lsquic_conn_t *c, void *buf, size_t sz) {
 }
 static void nq_on_datagram(lsquic_conn_t *c, const void *buf, size_t sz) {
     void *ctx = (void *) lsquic_conn_get_ctx(c);
-    if (ctx) {
+    if (ctx && buf) {
         struct us_nq_vtable *vt = *(struct us_nq_vtable **) ctx;
-        vt->on_datagram(ctx, buf, sz);
+        vt->on_datagram(ctx, nq_slice(buf, sz));
     }
 }
 /* lsquic_sys mirrors these values as LSQ_DG_*. */
@@ -171,7 +182,7 @@ static void nq_on_origin(lsquic_conn_t *c, const unsigned char *chunk,
     void *ctx = (void *) lsquic_conn_get_ctx(c);
     if (ctx) {
         struct us_nq_vtable *vt = *(struct us_nq_vtable **) ctx;
-        vt->on_origin(ctx, chunk, len, fin);
+        vt->on_origin(ctx, nq_slice(chunk, len), fin);
     }
 }
 static void nq_on_path_switch(lsquic_conn_t *c, int validated, int is_preferred,

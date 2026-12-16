@@ -1068,6 +1068,76 @@ export = twice;
         "index.d.ts": `export { text as a } from "./a.js";\nexport { text as b } from "./b.js";\n`,
       },
     ],
+    ...[
+      ["esm", ` with { type: "json" }`, "cts", "cjs"],
+      ["cjs", "", "ts", "js"],
+    ].map(([format, ofJson, types, code]): Case => [
+      `--format=${format}: import attributes choose the types, and stay where they still say how to load a file`,
+      [`--format=${format}`, "--target=bun", "src/index.ts"],
+      {
+        "package.json": JSON.stringify({
+          name: "shapes",
+          version: "1.0.0",
+          dependencies: { names: "1.0.0" },
+          imports: { "#a": "names/a.json" },
+        }),
+        "src/index.ts": `import json from "./a.json" with { type: "json" };
+import text from "./a.json" with { type: "text" };
+import database from "./a.json" with { type: "sqlite" };
+import installed from "names/a.json" with { type: "json" };
+import aliased from "#a" with { type: "json" };
+import type installedText from "names/a.json" with { type: "text" };
+import type { Name } from "names" with { "resolution-mode": "require" };
+import "names/b.glsl" with { type: "text" };
+import { path } from "./path";
+export { json, text, database, installed, aliased, type installedText, type Name };
+export type Json = typeof import("./a.json", { with: { type: "json" } });
+export const inferred = path();
+`,
+        "src/path.ts": `import file from "./a.json" with { type: "file" };\nexport const path = () => file;\n`,
+        "src/a.json": `{ "a": 1 }`,
+        "src/env.d.ts": `declare module "*.json";
+declare module "*" with { type: "text" } {\n  const text: string;\n  export default text;\n}
+declare module "*" with { type: "sqlite" } {\n  const database: object;\n  export default database;\n}
+declare module "*" with { type: "file" } {\n  export interface Path extends String {}\n  const path: Path;\n  export default path;\n}\n`,
+        "node_modules/names/package.json": JSON.stringify({ name: "names", version: "1.0.0" }),
+        "node_modules/names/index.d.ts": `export type Name = string;\n`,
+        "node_modules/names/a.json": `{ "a": 1 }`,
+      },
+      {
+        "_.d.ts": `export interface Path extends String {}\ndeclare const path: Path;\nexport default path;\n`,
+        "_-2.d.ts": `declare const database: object;\nexport default database;\n`,
+        "_-3.d.ts": `declare const text: string;\nexport default text;\n`,
+        [`a.json.d.${types}`]: `declare const value: {\n    a: number;\n};\nexport = value;\n`,
+        "index.d.ts": `import json from "./a.json.${code}";
+import text from "./_-3.js";
+import database from "./_-2.js";
+import installed from "names/a.json"${ofJson};
+import aliased from "names/a.json"${ofJson};
+import type installedText from "names/a.json" with { type: "text" };
+import type { Name } from "names" with { "resolution-mode": "require" };
+export { json, text, database, installed, aliased, type installedText, type Name };
+export type Json = typeof import("./a.json.${code}");
+export declare const inferred: import("./_.js").Path;
+`,
+        "path.d.ts": `export declare const path: () => import("./_.js").Path;\n`,
+      },
+    ]),
+    [
+      "--format=cjs: an import is untyped if the pattern that its attributes choose can't be written to one file",
+      ["--format=cjs", "src/index.ts"],
+      {
+        "src/index.ts": `import a from "./a.json" with { type: "text" };\nexport { a };\n`,
+        "src/a.json": `1`,
+        "src/env.d.ts": [`const a: string;\n  export default a;`, `const a: 2;\n  export { a as b };`]
+          .map(block => `declare module "*" with { type: "text" } {\n  ${block}\n}\n`)
+          .join(""),
+      },
+      {
+        "_untyped.d.ts": `declare module "untyped:*";\n`,
+        "index.d.ts": `/// <reference path="./_untyped.d.ts" />\nimport a from "untyped:./a.json";\nexport { a };\n`,
+      },
+    ],
     [
       "the files of a referenced project are written once",
       ["src/index.ts", "core/src/index.ts"],
@@ -1123,6 +1193,77 @@ export = twice;
     expect(Object.fromEntries(declarations.map(path => [path, readFileSync(join(dist, path), "utf8")]))).toEqual(
       expected,
     );
+  });
+
+  test.each(["json", "jsonc", "json5", "yaml"])(
+    "a named re-export has the type of its loader, but not of %s",
+    async type => {
+      using dir = tempDir("library-re-export-attributes", {
+        "tsconfig.json": JSON.stringify({ compilerOptions: { allowJs: true, module: "preserve", types: [] } }),
+        "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+        "env.d.ts": `declare module "*" with { type: "text" } {\n  var text: string;\n  export = text;\n}
+declare module "*" with { type: "${type}" } {\n  var contents: any;\n  export = contents;\n}\n`,
+        "a.json": `{ "a": 1 }`,
+        "b.json": `{ "b": 1 }`,
+        "c.glsl": "",
+        "index.js": `export { a } from "./a.json" with { type: "${type}" };
+export { default as b } from "./b.json" with { type: "text" };
+export * as c from "./c.glsl" with { type: "text" };
+`,
+      });
+      const built = await bun(String(dir), "build", "--library");
+      expect(text(join(String(dir), "dist/index.d.ts"))).toBe(`/// <reference path="./_untyped.d.ts" />
+export { a } from "./a.json.cjs";
+export { default as b } from "./_.cjs";
+export * as c from "untyped:./c.glsl";
+`);
+      expect(text(join(String(dir), "dist/_.d.cts"))).toBe(`declare var text: string;\nexport = text;\n`);
+      expect(built.exitCode).toBe(0);
+    },
+  );
+
+  test("a re-export does not have the types of a file that its loader makes something else of", async () => {
+    const rows = [
+      ["{ default as a }", "./a.json", "text", "untyped:./a.json"],
+      ["* as b", "./b.js", "text", "untyped:./b.js"],
+      ["*", "./b", "file", "untyped:./b"],
+      ["{ c }", "./c.txt", "toml", "untyped:./c.txt"],
+      ["{ default as d }", "./c.txt", "bytes", "untyped:./c.txt"],
+      ["{ default as e }", "dep/a.json", "text", "untyped:dep/a.json"],
+      ["{ default as f }", "./c.txt", "file", "./_.txt.js"],
+      ["{ g }", "./b", "js", "./b.js"],
+      ["{ h }", "./a.json", "jsonc", "./a.json.cjs"],
+    ];
+    using dir = tempDir("library-re-export-without-pattern", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { allowJs: true, module: "preserve", types: [] } }),
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", dependencies: { dep: "1" } }),
+      "env.d.ts": `declare module "*.txt" {\n  const text: string;\n  export default text;\n}\n`,
+      "node_modules/dep/a.json": `{}`,
+      "a.json": `{ "h": 1 }`,
+      "b.js": `export const g = 1;`,
+      "c.txt": `c = 1`,
+      "index.js": rows.map(([what, from, type]) => `export ${what} from "${from}" with { type: "${type}" };`).join(""),
+    });
+    const built = await bun(String(dir), "build", "--library");
+    expect(text(join(String(dir), "dist/index.d.ts")).match(/^export .*/gm)).toEqual(
+      rows.map(([what, , , types]) => `export ${what} from "${types}";`),
+    );
+    expect(built.exitCode).toBe(0);
+  });
+
+  test("no type is inferred from the contents of a file that is re-exported as text", async () => {
+    using dir = tempDir("library-inferred-through-re-export", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { module: "preserve", types: [] } }),
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "a.json": `{ "a": 1 }`,
+      "middle.ts": `export { default as text } from "./a.json" with { type: "text" };
+export * as all from "./a.json" with { type: "text" };
+export { default as json } from "./a.json" with { type: "json" };`,
+      "index.ts": `import { text, all, json } from "./middle";\nexport const a = text, b = all.default, c = json.a;`,
+    });
+    const built = await bun(String(dir), "build", "--library");
+    expect(text(join(String(dir), "dist/index.d.ts"))).toBe(`export declare const a: any, b: any, c: number;\n`);
+    expect(built.exitCode).toBe(0);
   });
 
   test("a pattern of a linked package names what it imports by the name of the package", async () => {
@@ -1494,6 +1635,25 @@ export = twice;
       `warn: The "cjs" output format replaces "import.meta.url" with its value on this machine`,
       `note: Use the "esm" output format to keep "import.meta"`,
     ],
+    [
+      "cjs",
+      `export const count = (import.meta.count ||= 5);\n`,
+      `warn: The "cjs" output format replaces "import.meta.count" with undefined`,
+      `note: Use the "esm" output format to keep "import.meta"`,
+    ],
+    [
+      "cjs",
+      `export const here = (null ?? import.meta).url;\n`,
+      `warn: The "cjs" output format replaces "import.meta.url" with its value on this machine`,
+      `note: Use the "esm" output format to keep "import.meta"`,
+    ],
+    ...[`{ url } = import.meta`, `url = import.meta?.url`, `get = name => import.meta[name]`].map(it => [
+      "cjs",
+      `export const ${it};\n`,
+      `warn: The "cjs" output format replaces "import.meta" with an empty object`,
+      `note: Use the "esm" output format to keep "import.meta"`,
+    ]),
+    ["cjs", `export const none = Object.keys(import.meta.glob("./*.json")).length;\n`],
   ])("--format=%s: a warning for what the format doesn't have", async (format, source, ...warning) => {
     using dir = tempDir("library-format-warning", {
       "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
@@ -1502,6 +1662,128 @@ export = twice;
     const built = await bun(String(dir), "build", "--library", `--format=${format}`);
     expect(built.stderr.split("\n").filter(line => /^(warn|note):/.test(line))).toEqual(warning);
     expect(readFileSync(join(String(dir), "dist/index.js"), "utf8")).not.toContain("import.meta");
+    expect(built.exitCode).toBe(0);
+  });
+
+  const [ofObject, ofCount] = [`"import.meta" with an empty object`, `"import.meta.count" with undefined`];
+  test.each([
+    [`export const a = (import.meta.url = 1);`, [], [ofObject]],
+    [`export const a = (import.meta.hot = 1);`, [], [ofObject]],
+    [`META.count = 1; export const a = META.count;`, ["--define=META=import.meta"], [ofCount, ofCount]],
+    [
+      `export const a = Object.assign(META, { a: 1 }) && { ...META }.a;`,
+      ["--define=META=import.meta"],
+      [ofObject, ofObject],
+    ],
+    [`export const { a } = import.meta;`, [`--define=import.meta={"a":1}`, "--target=bun"], []],
+  ])("--format=cjs: import.meta that is assigned to or defined: %s", async (source, flags, warnings) => {
+    using dir = tempDir("library-import-meta-declared", {
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "index.js": source,
+    });
+    const built = await bun(String(dir), "build", "--library", "--format=cjs", ...flags);
+    expect(built.stderr.split("\n").filter(line => line.startsWith("warn:"))).toEqual(
+      warnings.map(it => `warn: The "cjs" output format replaces ${it}`),
+    );
+    expect(built.exitCode).toBe(0);
+    const ran = await bun(String(dir), "-e", `console.log(require("./dist/index.js").a)`);
+    expect({ stdout: ran.stdout.trim(), stderr: ran.stderr }).toEqual({ stdout: "1", stderr: "" });
+    expect(ran.exitCode).toBe(0);
+  });
+
+  test("--format=cjs: code with import.meta is left out if nothing uses it", async () => {
+    using dir = tempDir("library-unused-code", {
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "index.js": `export { a } from "./other.js";\n`,
+      "other.js": `const keep = it => it;\nexport const a = 1;\nexport const b = /* @__PURE__ */ keep(import.meta);\n`,
+    });
+    const built = await bun(String(dir), "build", "--library", "--format=cjs");
+    expect(text(join(String(dir), "dist/index.js"))).not.toMatch(/keep|import_meta/);
+    expect(built.exitCode).toBe(0);
+  });
+
+  test("an entry point that is data has the type of its value", async () => {
+    using dir = tempDir("library-data", {
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "dates.toml": `first-day = 1979-05-27\nlimit = inf\n`,
+      "rows.yaml": `- a: 1\n- a: 2\n- b: ~\n`,
+      "settings.conf": `{ "a": [null, "b"] }`,
+      "modules/package.json": `{ "type": "module" }`,
+      "modules/empty.yaml": "",
+    });
+    const entryPoints = ["dates.toml", "rows.yaml", "settings.conf", "modules/empty.yaml"];
+    const built = await bun(String(dir), "build", "--library", "--loader=.conf:json", ...entryPoints);
+    expect(built.stderr).toBe("");
+    const dist = join(String(dir), "dist");
+    const types = filesIn(dist).filter(path => /\.d\.c?ts$/.test(path));
+    expect(types.map(path => `// ${path}\n${text(join(dist, path))}`).join("")).toMatchInlineSnapshot(`
+      "// dates.d.ts
+      import value = require("./dates.toml.cjs");
+      export default value;
+      export { limit } from "./dates.toml.cjs";
+      // dates.toml.d.cts
+      declare const value: {
+          "first-day": {};
+          limit: number;
+      };
+      export = value;
+      // modules/empty.d.ts
+      declare const value: any;
+      export { value as default };
+      // rows.d.ts
+      import value = require("./rows.yaml.cjs");
+      export default value;
+      // rows.yaml.d.cts
+      declare const value: ({
+          a: number;
+          b?: undefined;
+      } | {
+          a?: undefined;
+          b: null;
+      })[];
+      export = value;
+      // settings.conf.d.cts
+      declare const value: {
+          a: (string | null)[];
+      };
+      export = value;
+      // settings.d.ts
+      import value = require("./settings.conf.cjs");
+      export default value;
+      export { a } from "./settings.conf.cjs";
+      "
+    `);
+    expect(built.exitCode).toBe(0);
+  });
+
+  test.each([{ resolveJsonModule: false }, { noResolve: true }])(
+    "an entry point that is data leaves %j as it is",
+    async options => {
+      using dir = tempDir("library-data-options", {
+        "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+        "tsconfig.json": JSON.stringify({ compilerOptions: { module: "preserve", types: [], ...options } }),
+        "env.d.ts": `declare module "*.json" {\n  const text: string;\n  export default text;\n}\n`,
+        "index.ts": `import data from "./data.json";\nexport const text: string = data;\n`,
+        "data.json": `{ "a": 1 }`,
+      });
+      const built = await bun(String(dir), "build", "--library", "--format=cjs", "index.ts", "data.json");
+      expect(built.stderr).not.toContain("error");
+      expect(text(join(String(dir), "dist/data.d.ts"))).toBe(
+        `declare const value: {\n    a: number;\n};\nexport = value;\n`,
+      );
+      expect(built.exitCode).toBe(0);
+    },
+  );
+
+  test.each(["data.json", "data.yaml"])("main keeps its types if %s is an entry point too", async data => {
+    using dir = tempDir("library-data-and-main", {
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", main: "lib/main.js", types: "main.d.ts" }),
+      "main.d.ts": `export declare const a: number;\n`,
+      "src/entry.js": `export const a = 1;\n`,
+      [`src/${data}`]: `{ "a": 1 }`,
+    });
+    const built = await bun(String(dir), "build", "--library", "src/entry.js", `src/${data}`);
+    expect(text(join(String(dir), "dist/entry.d.ts"))).toBe(`export declare const a: number;\n`);
     expect(built.exitCode).toBe(0);
   });
 
@@ -1521,6 +1803,42 @@ export = twice;
       stderr: `error: could not add "${output}" to "exports" in package.json: #, ?, % and * have a special meaning there\nnote: Rename the entry point or its folder\n`,
       exitCode: 1,
     });
+  });
+
+  test("an entry point that a glob matches is refused before anything is written", async () => {
+    using dir = tempDir("library-glob", { ...sources, "src/a#b.ts": `export const a = 1;\n` });
+    const { stderr, exitCode } = await bun(String(dir), "build", "--library", "./src/*.ts");
+    expect(stderr).toStartWith(`error: could not add "a#b.ts" to "exports" in package.json`);
+    expect(existsSync(join(String(dir), "dist"))).toBe(false);
+    expect(exitCode).toBe(1);
+  });
+
+  test("JSX that is preserved can be written to a .jsx file", async () => {
+    using dir = tempDir("library-jsx", {
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "index.jsx": `export const Shape = () => <svg />;\n`,
+    });
+    const flags = ["--jsx-runtime=preserve", "--entry-naming=[name].jsx"];
+    const built = await bun(String(dir), "build", "--library", "index.jsx", ...flags);
+    expect(built.stderr).toBe("");
+    const dist = join(String(dir), "dist");
+    expect(filesIn(dist)).toEqual(["index.d.ts", "index.jsx", "package.json"]);
+    expect(json(join(dist, "package.json")).exports["."]).toEqual({ types: "./index.d.ts", default: "./index.jsx" });
+    expect(built.exitCode).toBe(0);
+  });
+
+  test("the types keep an --external package that is named like a module of Node.js", async () => {
+    using dir = tempDir("library-external-builtin-name", {
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, paths: { events: ["./vendor/events.ts"] } },
+      }),
+      "vendor/events.ts": `export class Emitter {}\n`,
+      "index.ts": `import type { Emitter } from "events";\nexport function on(emitter: Emitter): void {}\n`,
+    });
+    const built = await bun(String(dir), "build", "--library", "index.ts", "--external=events");
+    expect(text(join(String(dir), "dist/index.d.ts"))).toContain(`from "events"`);
+    expect(built.exitCode).toBe(0);
   });
 
   const cannotBeImported = (flag: string, naming: string, module = "an ES", extension = ".mjs") =>
@@ -1546,6 +1864,7 @@ export = twice;
     [["--bytecode"], () => "error: --library cannot be used with --bytecode\n"],
     [["--app"], () => "error: --library cannot be used with --app\n"],
     [["--no-bundle"], () => "error: --library cannot be used with --no-bundle\n"],
+    [["--development"], () => "error: --library cannot be used with --development\n"],
     [["--entry-naming=[name].cjs"], () => cannotBeImported("--entry-naming", "[name].cjs")],
     [
       ["--entry-naming=[name].mjs", "--format=cjs"],
@@ -1997,8 +2316,8 @@ export function read(keyed: Keyed): string {
     );
     const built = await bun(String(dir), "build", "--library", "src/index.ts");
     expect(built).toMatchObject({ stderr: "", exitCode: 0 });
-    expect(typedFile(dir)).toContain("const written: unique symbol = Symbol();");
-    expect(typedFile(dir)).toContain('const inferred = Symbol("inferred");');
+    expect(typedFile(dir)).toContain("const written: unique symbol = /* @__PURE__ */ Symbol();");
+    expect(typedFile(dir)).toContain('const inferred = /* @__PURE__ */ Symbol("inferred");');
   });
 
   test("a constant keeps the literal type that was inferred for it", async () => {

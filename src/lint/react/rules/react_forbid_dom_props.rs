@@ -47,15 +47,15 @@ impl Rule for ForbidDomProps {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
-        ((!file.language().is_oxlint || is_jsx(file)) && !self.forbid.is_empty()).then_some(())
+        ((!file.language().is_oxlint() || is_jsx(file)) && !self.forbid.is_empty()).then_some(())
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
         let ExprKind::Jsx(jsx) = e.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
-        let Some(tag_name) = dom_tag_name(jsx, is_oxlint) else {
+        let tool = cx.language().tool();
+        let Some(tag_name) = dom_tag_name(jsx, tool) else {
             return;
         };
         for attribute in jsx.attrs() {
@@ -69,12 +69,13 @@ impl Rule for ForbidDomProps {
                 continue;
             };
             // oxlint treats an empty list like a missing one.
-            let disallowed_for = options.disallowed_for.as_deref().filter(|all| !is_oxlint || !all.is_empty());
+            let disallowed_for =
+                options.disallowed_for.as_deref().filter(|all| tool == Tool::Eslint || !all.is_empty());
             if disallowed_for.is_some_and(|all| !all.iter().any(|it| **it == *tag_name)) {
                 continue;
             }
             // oxlint reports the name, and has its own messages.
-            if !is_oxlint {
+            if tool == Tool::Eslint {
                 match options.message.as_deref().filter(|it| !it.is_empty()) {
                     Some(message) => cx.report(attribute, CUSTOM).data("message", custom_message(message, prop_name)),
                     None => cx.report(attribute, PROP_IS_FORBIDDEN).data("prop", prop_name),
@@ -101,14 +102,14 @@ impl Rule for ForbidDomProps {
 }
 
 /// Returns the element's name, unless it's a component.
-fn dom_tag_name(jsx: Jsx<'_>, is_oxlint: bool) -> Option<&[u8]> {
+fn dom_tag_name(jsx: Jsx<'_>, tool: Tool) -> Option<&[u8]> {
     let name = match jsx.tag()?.tag() {
         // oxlint has no name for `<this>`.
-        ExprTag::This if !is_oxlint => b"this".as_slice(),
+        ExprTag::This if tool == Tool::Eslint => b"this".as_slice(),
         _ => get_identifier_name(jsx)?.bytes(),
     };
     // oxlint checks for an ASCII capital.
-    if is_oxlint {
+    if tool == Tool::Oxlint {
         return (!is_react_component_name(name)).then_some(name);
     }
     // `tag[0] !== tag[0].toUpperCase()`. Half of a surrogate pair has no case.

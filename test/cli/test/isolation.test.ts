@@ -117,6 +117,28 @@ describe.concurrent("bun test --isolate", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("with --isolate, require.extensions is new for every file", async () => {
+    const file = `
+      import { test, expect } from "bun:test";
+      test("finds the defaults", () => {
+        expect([require("./data.json"), require("./data.custom")]).toEqual([{ from: "file" }, { from: "file" }]);
+        expect(() => require("./data2")).toThrow("Cannot find module");
+        require.extensions[".json"] = require.extensions[".custom"] = module => (module.exports = { from: "handler" });
+        expect(require("./data2")).toEqual({ from: "handler" });
+      });
+    `;
+    using dir = tempDir("isolate-require-extensions", {
+      "a.test.ts": file,
+      "b.test.ts": file,
+      "data.json": `{ "from": "file" }`,
+      "data.custom": `module.exports = { from: "file" };`,
+      "data2.custom": ``,
+    });
+    const { stderr, exitCode } = await runTests(String(dir), ["--isolate"], ["./a.test.ts", "./b.test.ts"]);
+    expect(stderr).toContain(" 2 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
   test("with --isolate, a file's tls.DEFAULT_CIPHERS and default CA list are undone before the next file", async () => {
     using dir = tempDir("isolate-tls-defaults", {
       "ca.pem": tls.cert,
@@ -546,6 +568,93 @@ describe.concurrent("bun test --isolate", () => {
       expect(normalizeBunSnapshot(stderr, dir), run).toContain("2 pass");
       expect(normalizeBunSnapshot(stderr, dir), run).toContain("0 fail");
       expect(fs.readdirSync(cacheDir), run).toHaveLength(1);
+      expect(exitCode, run).toBe(0);
+    }
+  });
+
+  // The cached module record has to keep the phase of each import. add.wasm is asked at both phases.
+  const sourcePhaseTestFile = `
+    import { test, expect } from "bun:test";
+    import { isolatedModuleCacheSourceType } from "bun:internal-for-testing";
+    import path from "node:path";
+    import source mod from "./add.wasm";
+    import file from "./add.wasm";
+    import { mod as viaClause } from "./reexport.ts";
+    import { mod as viaStar } from "./reexport-star.ts";
+    import * as ns from "./reexport.ts";
+    import defer * as deferred from "./reexport.ts";
+
+    test("source phase imports load", async () => {
+      expect(isolatedModuleCacheSourceType(require.resolve("./reexport.ts"))).toBe("BunTranspiledModule");
+      expect(mod).toBeInstanceOf(WebAssembly.Module);
+      expect(new WebAssembly.Instance(mod).exports.add(2, 3)).toBe(5);
+      expect(file).toBe(path.join(import.meta.dir, "add.wasm"));
+      expect({
+        dynamic: (await import.source("./add.wasm")) === mod,
+        evaluation: (await import("./add.wasm")).default === file,
+        viaClause: viaClause === mod,
+        viaStar: viaStar === mod,
+        viaNamespace: ns.mod === mod,
+        viaDeferred: deferred.mod === mod,
+      }).toEqual({
+        dynamic: true,
+        evaluation: true,
+        viaClause: true,
+        viaStar: true,
+        viaNamespace: true,
+        viaDeferred: true,
+      });
+    });
+  `;
+
+  const sourcePhaseFixture = {
+    // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+    "add.wasm": Buffer.from([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x03, 0x02,
+      0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20,
+      0x01, 0x6a, 0x0b,
+    ]),
+    "reexport.ts": `import source mod from "./add.wasm";\nexport { mod };\n`,
+    "reexport-star.ts": `export * from "./reexport.ts";\n`,
+    "a.test.ts": sourcePhaseTestFile,
+    "b.test.ts": sourcePhaseTestFile,
+  };
+
+  test.each([
+    ["--isolate", ["--isolate"], {}],
+    // One worker takes both files (scale-up gated), so the second file links from the records the first one cached.
+    ["--parallel worker", ["--parallel=2"], { BUN_TEST_PARALLEL_SCALE_MS: "60000" }],
+  ])("cached module records keep the phase of a source import (%s)", async (_, args, env) => {
+    using dir = tempDir("isolate-source-phase", sourcePhaseFixture);
+    const { stderr, exitCode } = await runTests(String(dir), args, ["./a.test.ts", "./b.test.ts"], {
+      ...bunEnv,
+      ...env,
+    });
+    expect(normalizeBunSnapshot(stderr, dir)).toContain("2 pass");
+    expect(normalizeBunSnapshot(stderr, dir)).toContain("0 fail");
+    expect(exitCode).toBe(0);
+  });
+
+  // The padding puts reexport.ts and the test files in the on-disk transpiler cache. The test files share an entry.
+  test("with --isolate, the on-disk transpiler cache keeps the phase of a source import in the stored module record", async () => {
+    const padding = `//${Buffer.alloc(5 * 1024, "f").toString()}\n`;
+    using dir = tempDir("isolate-source-phase-disk-cache", {
+      ...sourcePhaseFixture,
+      "reexport.ts": sourcePhaseFixture["reexport.ts"] + padding,
+      "a.test.ts": sourcePhaseTestFile + padding,
+      "b.test.ts": sourcePhaseTestFile + padding,
+    });
+    const cacheDir = join(String(dir), ".cache");
+    const env = {
+      ...bunEnv,
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: cacheDir,
+      BUN_DEBUG_ENABLE_RESTORE_FROM_TRANSPILER_CACHE: "1",
+    };
+    for (const run of ["cold", "warm"]) {
+      const { stderr, exitCode } = await runTests(String(dir), ["--isolate"], ["./a.test.ts", "./b.test.ts"], env);
+      expect(normalizeBunSnapshot(stderr, dir), run).toContain("2 pass");
+      expect(normalizeBunSnapshot(stderr, dir), run).toContain("0 fail");
+      expect(fs.readdirSync(cacheDir), run).toHaveLength(2);
       expect(exitCode, run).toBe(0);
     }
   });
@@ -3657,4 +3766,50 @@ describe.concurrent.each([[[]], ...isolateFlags.map(flag => [[flag]])])("bun tes
       exitCode: 0,
     });
   });
+});
+
+test.concurrent("--isolate collects a global that had an inspector frontend", async () => {
+  const passes = `import { test } from "bun:test"; test("passes", () => {});`;
+  const files = {
+    // A debug build keeps the first file alive.
+    "a.test.ts": passes,
+    "b.test.ts": `
+      import { test } from "bun:test";
+      import inspector from "node:inspector";
+      globalThis.kept = Array.from({ length: 16 }, () => new URLSearchParams());
+      test("connects", async () => {
+        inspector.open(0);
+        const { promise, resolve, reject } = Promise.withResolvers();
+        const socket = new WebSocket(inspector.url());
+        socket.onerror = socket.onclose = reject;
+        socket.onopen = () => socket.send(JSON.stringify({ id: 1, method: "Debugger.enable" }));
+        socket.onmessage = ({ data }) => {
+          const { id, error } = JSON.parse(data);
+          if (id === 1) error ? reject(error) : resolve();
+        };
+        await promise;
+        inspector.close();
+      });
+    `,
+    "c.test.ts": passes,
+    "d.test.ts": passes,
+    "e.test.ts": `
+      import { heapStats } from "bun:jsc";
+      import { test } from "bun:test";
+      test("collects", async () => {
+        do {
+          Bun.gc(true);
+          await new Promise(setImmediate);
+        } while (heapStats().objectTypeCounts.URLSearchParams >= 16);
+      });
+    `,
+  };
+  using dir = tempDir("isolate-inspector", files);
+  const { stderr, exitCode } = await runTests(
+    String(dir),
+    ["--isolate"],
+    Object.keys(files).map(file => "./" + file),
+  );
+  expect(stderr).toContain(" 5 pass");
+  expect(exitCode).toBe(0);
 });

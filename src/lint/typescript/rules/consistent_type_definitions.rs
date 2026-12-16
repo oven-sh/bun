@@ -17,7 +17,7 @@ fn is_within_declare_global(statement: Stmt) -> bool {
             StmtKind::Module(module) => {
                 // oxlint doesn't require the `declare`.
                 matches!(module.name(), ModuleName::Global)
-                    && (outer.flags().contains(Flags::AMBIENT) || outer.file().language().is_oxlint)
+                    && (outer.flags().contains(Flags::AMBIENT) || outer.file().language().is_oxlint())
             }
             _ => false,
         },
@@ -46,7 +46,7 @@ fn fix_interface<'a>(fixer: Fixer<'a>, statement: Stmt<'a>, interface: Interface
         fixes.push(fixer.replace(Span::before(head_end, body), " = "));
     }
     // oxlint replaces the whole declaration, so that no other fix is applied inside it in the same pass.
-    if file.language().is_oxlint {
+    if file.language().is_oxlint() {
         fixes.push(fixer.replace(body, file.slice(body).to_vec()));
     }
     for heritage in interface.extends() {
@@ -63,7 +63,7 @@ fn fix_interface<'a>(fixer: Fixer<'a>, statement: Stmt<'a>, interface: Interface
 
 /// oxlint points at the keyword, which comes right before the name.
 fn report_span<'a>(name: Ident<'a>, keyword: &str, cx: &Cx<'a, ConsistentTypeDefinitions>) -> Span {
-    if !cx.language().is_oxlint {
+    if !cx.language().is_oxlint() {
         return name.span();
     }
     let end = cx.file().end_of_token_before(name.span().start);
@@ -97,12 +97,12 @@ impl Rule for ConsistentTypeDefinitions {
             match is_within_declare_global(statement) {
                 false => report.fix_where_safe(|| is_only_declaration(interface), fix),
                 // oxlint marks the fix as dangerous there.
-                true if cx.language().is_oxlint => report.fix_dangerously(fix),
+                true if cx.language().is_oxlint() => report.fix_dangerously(fix),
                 true => report,
             };
             // oxlint visits it twice: as the exported declaration and as the interface. The second fix overlaps the
             // first.
-            if cx.language().is_oxlint && statement.is_default_export() {
+            if cx.language().is_oxlint() && statement.is_default_export() {
                 cx.report(report_span(interface.name(), "interface", cx), TYPE_OVER_INTERFACE);
             }
         } else if let StmtKind::TypeAlias(alias) = statement.kind()

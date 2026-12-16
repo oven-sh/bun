@@ -1,6 +1,6 @@
 // answers: with-library
 // # What a turn of a loop reads a list or a view through is a proof like any other: where the storage lies, how long it is, of which kind. A plain build asks in front of the loop and takes pointer, length and kind into the turns.
-// # Under testing=CheckProofsAtRunTime, which --aot-harden=proof-checks stands for, and under testing=CheckBoundsAtRunTime, which --aot-harden=ignore-told-ranges stands for, the walk builds the same records at the same places:
+// # Under testing=CheckProofsAtRunTime, which --aot-harden=proof-checks stands for, and under testing=CheckBoundsAtRunTime, which --aot-harden=bounds-checks stands for, the walk builds the same records at the same places:
 // # a net that builds another form than the one that ships can never stop a false word of the form that ships.
 // # Each access reads pointer, length and kind of the cell where it stands, holds what it was told against them, and stops by name where they differ.
 // # A length that is a value of the program, as the bound of the loop is, is read again in the turn and held against the one in front.

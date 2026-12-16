@@ -80,6 +80,67 @@ devTest('uses "development" condition', {
     await dev.fetch("/").equals("Environment: development");
   },
 });
+devTest('a module that "browser" disables is empty, and a query is ignored', {
+  files: {
+    "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),
+    "package.json": `{ "browser": { "./node.ts": false, "ws": false } }`,
+    "node.ts": `invalid syntax`,
+    "a.ts": `export default 1;`,
+    "index.ts": `
+      import node, { name } from "./node";
+      import a from "./a.ts?v=1";
+      console.log(JSON.stringify([node, name, require("ws")(), a]));
+      import.meta.hot.accept();
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("[{},null,{},1]");
+    await dev.write("a.ts", `export default 2;`);
+    await c.expectMessage("[{},null,{},2]");
+    await dev.patch("index.ts", { find: ", a]", replace: ", -a]" });
+    await c.expectMessage("[{},null,{},-2]");
+  },
+});
+devTest('a module that "browser" disables is not part of a hot update', {
+  files: {
+    "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),
+    "package.json": `{ "browser": { "ws": false } }`,
+    "index.ts": `import { a } from "ws"; import "./accepts"; globalThis.a = a;`,
+    "accepts.ts": `import { a } from "ws"; console.log("one " + a); import.meta.hot.accept();`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("one undefined");
+    await dev.patch("accepts.ts", { find: "one", replace: "two" });
+    await c.expectMessage("two undefined");
+
+    const [, script] = (await dev.fetch("/").text()).match(/src="([^"]+\.js)"/)!;
+    await dev.fetch(script).text();
+    const { sources } = await dev.fetch(script + ".map").json();
+    expect(sources).toContain("bun:///(disabled):ws");
+  },
+});
+devTest("a suffix that would make a second module of a file is an error", {
+  files: {
+    "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),
+    "a.svg": `<svg />`,
+    "index.ts": `
+      import url from "./a.svg?v=1";
+      import raw from "./a.svg?raw";
+      import icon from "./a.svg#icon";
+      console.log(url, raw, icon);
+    `,
+  },
+  async test(dev) {
+    await using _ = await dev.client("/", {
+      errors: [
+        `index.ts:2:17: error: Could not resolve: "./a.svg?raw"`,
+        `index.ts:3:18: error: Could not resolve: "./a.svg#icon"`,
+      ],
+    });
+  },
+});
 devTest("importing a file before it is created", {
   files: {
     "index.html": emptyHtmlFile({
@@ -366,6 +427,30 @@ devTest("deleting imported file shows error then recovers", {
     });
   },
 });
+devTest('a "use client" module exports a decorated class as its default', {
+  framework: minimalFramework,
+  files: {
+    "replace.js": `export const replace = Class => class extends Class { static replaced = true; };`,
+    "named.js": `
+      "use client";
+      import { replace } from "./replace";
+      @replace export default class Named {}
+    `,
+    "anonymous.js": `
+      "use client";
+      import { replace } from "./replace";
+      export default @replace class {}
+    `,
+    "routes/index.ts": `
+      import named from "../named";
+      import anonymous from "../anonymous";
+      export default () => new Response([named.value.replaced, anonymous.value.replaced].join());
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("true,true");
+  },
+});
 // Without a separate SSR graph, the server bundle keeps a "use client" module
 // and the parser wraps its exported values in `registerClientReference(value,
 // file, name)`. The parser chose `file` by the JSX development flag. A
@@ -452,16 +537,11 @@ devTest("repairing a missing import in a framework without server components", {
     await dev.fetch("/").equals("index");
   },
 });
-// Regression test: DirectoryWatchStore.Dep.source_file_path borrows the key
-// string from IncrementalGraph.bundled_files. When a client-component boundary
-// is demoted (its "use client" directive is removed) the server graph calls
-// disconnect_and_delete_client_file which frees that key. Previously the
-// Dep was left pointing at freed memory, and the next directory-watch event
-// that re-resolved that Dep read it (use-after-free, caught by ASAN).
+// Demoting a client component boundary deletes the file from the client graph, along with its directory watches.
 devTest("removing 'use client' from a component with a pending resolution failure", {
   // separateSSRGraph is required so the "use client" file is parsed with the
   // browser target; otherwise the resolution failure is attributed to the
-  // server graph and the client-graph key is never borrowed.
+  // server graph.
   framework: {
     ...minimalFramework,
     serverComponents: {
@@ -501,7 +581,7 @@ devTest("removing 'use client' from a component with a pending resolution failur
     // Re-bundle Comp.ts with a failing import while it is still a CCB.
     // With separateSSRGraph the re-parse runs under the browser target,
     // so trackResolutionFailure inserts a second Dep whose
-    // source_file_path is the client graph's key for Comp.ts.
+    // source_file is Comp.ts in the client graph.
     await dev.write(
       "components/Comp.ts",
       `
@@ -515,7 +595,7 @@ devTest("removing 'use client' from a component with a pending resolution failur
     // Drop the directive and the failing import so the server parse
     // succeeds. The server graph now sees scb=false with
     // was_ccb=true and calls disconnect_and_delete_client_file, which
-    // frees the key string that the Comp.ts Dep still references.
+    // removes the Comp.ts Dep.
     await dev.write(
       "components/Comp.ts",
       `
@@ -526,9 +606,7 @@ devTest("removing 'use client' from a component with a pending resolution failur
 
     // Create the previously-missing file. The components/ directory watch
     // is still alive (Sibling's Dep), so HotReloadEvent.processFileList
-    // walks every Dep for components/ and dereferences each
-    // source_file_path. Under ASAN the stale Comp.ts client-graph Dep is
-    // a heap-use-after-free here and the dev server aborts.
+    // walks every Dep for components/.
     await dev.write("components/missing.ts", `export const value = "ok";`, { errors: null });
 
     // The server must still be alive and responding.
@@ -1131,6 +1209,368 @@ devTest("importing bun on the client", {
     });
   },
 });
+// (module (func (export "run") (param i32 i32) (result i32) local.get 0 local.get 1 <operator>)). Every byte is ASCII.
+const wasmOf = (operator: string) =>
+  `\0asm\x01\0\0\0\x01\x07\x01\x60\x02\x7f\x7f\x01\x7f\x03\x02\x01\0\x07\x07\x01\x03run\0\0\x0a\x09\x01\x07\0\x20\0\x20\x01${operator}\x0b`;
+const [addWasm, mulWasm] = [wasmOf("\x6a"), wasmOf("\x6c")];
+devTest("source phase imports share one module", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import url from "./add.wasm";
+      import source add from "./add.wasm";
+      import { shared } from "./lib.ts";
+      const run = module => new WebAssembly.Instance(module).exports.run(3, 4);
+      const calls = [await import.source("./add.wasm"), await import.source(url)];
+      const same = [shared, ...calls].map(module => module === add);
+      console.log([typeof url, run(add), run(await import.source("./mul.wasm")), ...same].join());
+    `,
+    "lib.ts": `import source shared from "./add.wasm"; export { shared };`,
+    "add.wasm": Buffer.from(addWasm),
+    "mul.wasm": Buffer.from(mulWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("string,7,12,true,true,true");
+  },
+});
+devTest("source phase importer cannot be required in the browser, as in a production build", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      try {
+        require("./lib.ts");
+      } catch (error) {
+        console.log(error.message);
+      }
+    `,
+    "lib.ts": `import source add from "./add.wasm"; export { add };`,
+    "add.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(
+      `Cannot require "lib.ts" because "bun:source:add.wasm" uses top-level await, but 'require' is a synchronous operation.`,
+    );
+  },
+});
+devTest("source phase import is hot reloaded", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import source op from "./op.wasm";
+      console.log(new WebAssembly.Instance(op).exports.run(3, 4));
+      import.meta.hot.accept();
+    `,
+    "op.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(7);
+    await dev.write("op.wasm", mulWasm, { dedent: false });
+    await c.expectMessage(12);
+  },
+});
+devTest("source phase import is accepted by its specifier", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import source op from "./op.wasm";
+      const run = module => new WebAssembly.Instance(module).exports.run(3, 4);
+      console.log("ran " + run(op) + " " + run(await import.source("./lazy.wasm")));
+      import.meta.hot.accept("./op.wasm", next => console.log("op " + run(next.default) + " " + run(op)));
+      import.meta.hot.accept(["./lazy.wasm"], ([next]) => console.log("lazy " + run(next.default)));
+    `,
+    "op.wasm": Buffer.from(addWasm),
+    "lazy.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("ran 7 7");
+    await dev.write("op.wasm", mulWasm, { dedent: false });
+    await c.expectMessage("op 12 12");
+    await dev.write("lazy.wasm", mulWasm, { dedent: false });
+    await c.expectMessage("lazy 12");
+    await dev.write("op.wasm", addWasm, { dedent: false });
+    await c.expectMessage("op 7 7");
+  },
+});
+devTest("source phase import is accepted by its specifier on the server", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import source op from "../op.wasm";
+      const run = module => new WebAssembly.Instance(module).exports.run(3, 4);
+      const results = [run(op)];
+      import.meta.hot.accept("../op.wasm", next => results.push(run(next.default)));
+      export default () => new Response(results.join());
+    `,
+    "op.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("7");
+    await dev.write("op.wasm", mulWasm, { dedent: false });
+    await dev.fetch("/").equals("7,12");
+  },
+});
+devTest("source phase import with a type attribute is hot reloaded", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import source op from "./op.bin" with { type: "wasm" };
+      console.log(new WebAssembly.Instance(op).exports.run(3, 4));
+      import.meta.hot.accept();
+    `,
+    "op.bin": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(7);
+    await dev.write("op.bin", mulWasm, { dedent: false });
+    await c.expectMessage(12);
+  },
+});
+devTest("source phase import behind import() does not delay the page", {
+  files: {
+    // The file compiles only after the entry point has run.
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }).replace(
+      "<head>",
+      `<head><script>
+        const compile = WebAssembly.compile, started = new Promise(resolve => (globalThis.start = resolve));
+        WebAssembly.compile = bytes => started.then(() => compile(bytes));
+      </script>`,
+    ),
+    "index.ts": `
+      import("./lazy.ts").then(({ result }) => console.log(result));
+      start();
+    `,
+    "lazy.ts": `export { result } from "./lib.ts";`,
+    "lib.ts": `
+      import source add from "./add.wasm";
+      export const result = new WebAssembly.Instance(add).exports.run(3, 4);
+    `,
+    "add.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(7);
+  },
+});
+devTest("source phase import that a hot update adds", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `console.log("before"); import.meta.hot.accept();`,
+    "add.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("before");
+    await dev.write(
+      "index.ts",
+      `import source add from "./add.wasm"; console.log(new WebAssembly.Instance(add).exports.run(3, 4));`,
+    );
+    await c.expectMessage(7);
+  },
+});
+devTest("source phase import of the URL of a file gives the module of the file", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import url from "./add.wasm";
+      console.log((await import.source(url)) === (await import.source("./add.wasm")));
+    `,
+    "add.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(true);
+  },
+});
+devTest("source phase import that never settles does not hold up a hot update", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      const { fetch } = globalThis;
+      globalThis.fetch = url => (console.log(url), new Promise(() => {}));
+      import.source(["", "never.wasm"].join("/"));
+      globalThis.fetch = fetch;
+      import.meta.hot.accept();
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("/never.wasm");
+    await dev.write("index.ts", `console.log("updated");`);
+    await c.expectMessage("updated");
+  },
+});
+devTest("source phase import of a module without a source does not run it", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      const failures = [];
+      for (const load of [
+        () => import.source("./esm.ts"),
+        () => import.source("./cjs.cjs"),
+        () => import.source("./style.css"),
+        () => import.source(["node", "fs"].join(":")),
+        () => import("./statement.ts"),
+        () => import.source("./invalid.wasm"),
+      ]) {
+        try {
+          await load();
+        } catch (error) {
+          failures.push(error.code ?? error.name);
+        }
+      }
+      console.log(failures.join());
+    `,
+    "statement.ts": `import source none from "./esm.ts"; console.log("ran", none);`,
+    "esm.ts": `console.log("ran"); export {};`,
+    "cjs.cjs": `console.log("ran"); module.exports = "/";`,
+    "style.css": `a { color: red; }`,
+    "invalid.wasm": Buffer.from(addWasm.slice(0, 12)),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage([...Array(5).fill("ERR_SOURCE_PHASE_NOT_DEFINED"), "CompileError"].join());
+  },
+});
+devTest("source phase import of a module without a source leaves its hot reload alone", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `import "./dep.ts"; import.source("./dep.ts").catch(error => console.log(error.code));`,
+    "dep.ts": `export {}; import.meta.hot.accept();`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("ERR_SOURCE_PHASE_NOT_DEFINED");
+    await dev.write("dep.ts", `export {}; console.log("updated");`);
+    await c.expectMessage("updated");
+  },
+});
+devTest("source phase import in the browser compiles with the options of an ES module", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      const { compile } = WebAssembly;
+      WebAssembly.compile = (bytes, options) => (console.log(JSON.stringify(options)), compile(bytes));
+      await import.source("./add.wasm");
+    `,
+    "add.wasm": Buffer.from(addWasm),
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage(`{"builtins":["js-string"],"importedStringConstants":"wasm:js/string-constants"}`);
+  },
+});
+devTest("source phase imports on the server compile what a plugin loads", {
+  framework: minimalFramework,
+  pluginFile: `
+    const modules = ${JSON.stringify({ add: btoa(addWasm), sub: btoa(wasmOf("\x6b")), mul: btoa(mulWasm) })};
+    const load = name => ({ contents: Buffer.from(modules[name], "base64"), loader: "wasm" });
+    export default [
+      {
+        name: "wasm",
+        setup(build) {
+          build.onResolve({ filter: /^generated$/ }, ({ path }) => ({ path, namespace: "virtual" }));
+          build.onLoad({ filter: /./, namespace: "virtual" }, () => load("sub"));
+          build.onLoad({ filter: /replaced.wasm$/ }, () => load("mul"));
+          build.onLoad({ filter: /op.wat$/ }, async ({ path }) => load((await Bun.file(path).text()).trim()));
+        },
+      },
+    ];
+  `,
+  files: {
+    "routes/index.ts": `
+      import source replaced from "../replaced.wasm";
+      import source op from "../op.wat";
+      export default async function () {
+        const modules = [replaced, op, await import.source("generated")];
+        return new Response(modules.map(module => new WebAssembly.Instance(module).exports.run(3, 4)).join());
+      }
+    `,
+    "replaced.wasm": Buffer.from(addWasm),
+    "op.wat": "add",
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("12,7,-1");
+    await dev.write("op.wat", "mul");
+    await dev.fetch("/").equals("12,12,-1");
+  },
+});
+devTest("source phase imports on the server with a computed specifier", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import source op from "../op.wasm";
+      import url from "../op.wasm";
+      export default async function () {
+        const same = op === (await import.source(url));
+        const outside = await import.source(process.cwd() + "/outside.bin", { with: { type: "wasm" } });
+        return new Response([same, new WebAssembly.Instance(outside).exports.run(3, 4)].join());
+      }
+    `,
+    "op.wasm": Buffer.from(addWasm),
+    "outside.bin": Buffer.from(mulWasm),
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("true,12");
+  },
+});
+devTest("source phase imports on the server", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import source op from "../op.wasm";
+      import source strings from "../strings.wasm";
+      new WebAssembly.Instance(strings, {});
+      export default async function () {
+        const same = op === (await import.source("../op.wasm"));
+        const builtin = await import.source("node:fs").catch(error => error.code);
+        return new Response([new WebAssembly.Instance(op).exports.run(3, 4), same, builtin].join());
+      }
+    `,
+    "op.wasm": Buffer.from(addWasm),
+    // (module (import "wasm:js/string-constants" "hi" (global externref)))
+    "strings.wasm": Buffer.from("\0asm\x01\0\0\0\x02\x20\x01\x18wasm:js/string-constants\x02hi\x03\x6f\0"),
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("7,true,ERR_SOURCE_PHASE_NOT_DEFINED");
+    await dev.write("op.wasm", mulWasm, { dedent: false });
+    await dev.fetch("/").equals("12,true,ERR_SOURCE_PHASE_NOT_DEFINED");
+  },
+});
+// The dev server cannot defer a module. A call without an import record would be printed as written, which a browser may not parse.
+for (const [name, code, errors] of [
+  [
+    "import.defer() of a string is a build error",
+    `import.defer("./dep.ts").then(console.log);`,
+    ["index.ts:1:14: error: Bundling deferred imports is not supported in the development server"],
+  ],
+  [
+    "import.defer() of a specifier that is not a string is a build error",
+    `
+      const specifier = (name: string) => "./" + name;
+      import.defer(specifier("dep.ts")).then(console.log);
+    `,
+    ["index.ts:2:1: error: Bundling deferred imports is not supported in the development server"],
+  ],
+] as const) {
+  devTest(name, {
+    files: {
+      "index.html": emptyHtmlFile({
+        styles: [],
+        scripts: ["index.ts"],
+      }),
+      "index.ts": code,
+      "dep.ts": `export const value = 1;`,
+    },
+    async test(dev) {
+      await using c = await dev.client("/", { errors: [...errors] });
+    },
+  });
+}
 devTest("import.meta.main", {
   files: {
     "index.html": emptyHtmlFile({
@@ -2142,6 +2582,21 @@ devTest("dev server survives a css resolution error with an edge adjustment", {
   },
 });
 
+devTest("a CommonJS module can use the automatic JSX runtime", {
+  files: {
+    "index.html": emptyHtmlFile({ scripts: ["index.ts"] }),
+    "index.ts": `
+      import element from "./commonjs.jsx";
+      console.log(element);
+    `,
+    "commonjs.jsx": `module.exports = <commonjs />;`,
+    "node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = tag => tag;`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("commonjs");
+  },
+});
 // The dev server builds its define table from the env map once. Assigning to a proxy variable frees the map's value.
 const startupProxy = "http://proxy-at-startup.example:8080/" + Buffer.alloc(120, "a").toString();
 async function clientBundle(dev: Dev) {

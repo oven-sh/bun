@@ -6,7 +6,7 @@
 use crate::{Category, Diagnostic, Report, TaskOutput};
 use bstr::{BStr, BString, ByteSlice};
 use bun_core::strings;
-use bun_sema::resolve::{get_relative_path_from_directory, parent_directory};
+use bun_sema::resolve::{CaseSensitivity, get_relative_path_from_directory, parent_directory};
 use bun_sema::util::FxHashMap;
 use bun_sema::util::SharedSort;
 use std::io::Write;
@@ -40,8 +40,8 @@ pub struct Style<'a> {
     pub color: bool,
     /// The directory that displayed paths are relative to, in the checker's path format.
     pub cwd: &'a [u8],
-    /// `UseCaseSensitiveFileNames`: `Report::is_case_sensitive`.
-    pub is_case_sensitive: bool,
+    /// `UseCaseSensitiveFileNames`: `Report::case_sensitivity`.
+    pub case_sensitivity: CaseSensitivity,
     /// Also print `::error` workflow commands, which GitHub Actions turns into annotations.
     pub github_annotations: bool,
     /// The terminal width in columns. 0 if it's unknown or not a terminal.
@@ -62,7 +62,7 @@ fn display_path(path: &[u8], style: &Style) -> BString {
 
 /// `ConvertToRelativePath`
 fn relative_path(path: &[u8], from: &[u8], style: &Style) -> BString {
-    get_relative_path_from_directory(from, path, style.is_case_sensitive).into()
+    get_relative_path_from_directory(from, path, style.case_sensitivity).into()
 }
 
 /// Formats `1234` as `1,234`.
@@ -99,9 +99,9 @@ fn truncate_to_width(text: &[u8], width: usize) -> &[u8] {
 /// lines up to the line it starts on. Only an error includes its code.
 fn to_data(d: &Diagnostic, style: &Style, includes_code: bool, max_lines: usize) -> bun_ast::Data {
     // Bun's own diagnostics have no code.
-    let text = match d.code {
-        code if code != 0 && includes_code => alloc_print!("TS{code}: {}", d.text.as_bstr()).into(),
-        _ => d.text.clone(),
+    let text = match d.code_label().filter(|_| includes_code) {
+        Some(code) => alloc_print!("{}: {}", code.as_bstr(), d.text.as_bstr()).into(),
+        None => d.text.clone(),
     };
     // Leading blank lines carry no information.
     let lines = &d.source[..d.source.len().min((d.line - d.source_line) as usize + 1)];
@@ -273,14 +273,11 @@ fn write_plain(out: &mut Vec<u8>, d: &Diagnostic, path: &BStr) {
     if !d.path.is_empty() {
         let _ = write!(out, "{path}({},{}): ", d.line, d.column);
     }
-    match d.code {
-        0 => {
-            let _ = writeln!(out, "{}: {}", d.category.name(), d.text.as_bstr());
-        }
-        code => {
-            let _ = writeln!(out, "{} TS{code}: {}", d.category.name(), d.text.as_bstr());
-        }
+    let _ = write!(out, "{}", d.category.name());
+    if let Some(code) = d.code_label() {
+        let _ = write!(out, " {}", code.as_bstr());
     }
+    let _ = writeln!(out, ": {}", d.text.as_bstr());
 }
 
 /// Escapes an attribute value. Doesn't add the quotes.
@@ -332,8 +329,8 @@ fn write_agent(out: &mut Vec<u8>, d: &Diagnostic, duplicates: &[&Diagnostic], st
             d.column
         );
     }
-    if d.code != 0 {
-        let _ = write!(out, " code=\"TS{}\"", d.code);
+    if let Some(code) = d.code_label() {
+        let _ = write!(out, " code=\"{}\"", attribute(&code));
     }
     if !duplicates.is_empty() {
         let _ = write!(out, " times=\"{}\"", duplicates.len() + 1);
@@ -433,7 +430,9 @@ fn write_github_annotation(out: &mut Vec<u8>, d: &Diagnostic, style: &Style) {
         b"%0D",
     );
     let text = strings::replace_owned(&text, b"\n", b"%0A");
-    let _ = writeln!(out, "title=TS{}::{}", d.code, text.as_bstr());
+    let code = d.code_label().unwrap_or_default();
+    let code = bun_core::fmt::github_action_property(&code);
+    let _ = writeln!(out, "title={code}::{}", text.as_bstr());
 }
 
 /// Writes the diagnostics, in order.
@@ -551,9 +550,9 @@ fn write_grouped(out: &mut Vec<u8>, report: &Report, style: &Style) {
             pretty!(
                 out,
                 style.color,
-                "  {:>2$}  <d>TS{:<6}<r>",
+                "  {:>2$}  <d>{:<8}<r>",
                 with_commas(group.len()),
-                first.code,
+                first.code_label().unwrap_or_default().as_bstr(),
                 width
             );
             let reported = summary_line(&first.text);

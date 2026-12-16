@@ -4,6 +4,7 @@
 # function forwardsBehindParameter(first) { return target.apply(this, arguments) + 1; }
 # function known(x) { return target.call(null, x, 2) + 1; }
 # sink(forwards, forwardsBehindParameter, known);
+# for (let turn = 0; turn < 2; turn++) known(turn);
 # -- end of source
 # `return target.apply(this, arguments)`: what apply would read out of an `arguments` that nothing else has is what the caller handed over.
 # So the parameters of the callee are read out of the list of what came, and the callee is entered directly. Nothing gives target an `apply` of its own and target has not left the program,

@@ -56,7 +56,7 @@ impl<'a> TypeNode<'a> {
             hir::TypeNodeKind::JSDoc {
                 ty,
                 kind: hir::JSDocTypeKind::Nullable,
-                is_postfix: false,
+                fixity: hir::Fixity::Prefix,
             } => TypeNode::some(self.file, ty),
             _ => None,
         }
@@ -118,8 +118,8 @@ impl<'a> TupleElem<'a> {
         let first = self.file.flow_token_span_at(raw.start);
         // A `?` or `:` follows the label.
         let after = self.file.slice(next_token(text, first.end));
-        if raw.has_dots || after == b":" || after == b"?" {
-            let start = if raw.has_dots {
+        if raw.has_dots() || after == b":" || after == b"?" {
+            let start = if raw.has_dots() {
                 next_token(text, first.end).start
             } else {
                 first.start

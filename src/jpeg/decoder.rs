@@ -3,7 +3,9 @@
 use crate::arithmetic::Arithmetic;
 use crate::bit_reader::Window;
 use crate::block::{self, Block, Zigzag};
-use crate::header::{ColorSpace, Frame, Grid, Header, Process, Scan, Segments, Tables};
+use crate::header::{
+    ColorSpace, EntropyCoding, Frame, Grid, Header, Process, Scan, Segments, Tables,
+};
 use crate::output::Output;
 use crate::progressive::{self, Progressive};
 use crate::scan::{EntropyDecoder, Layout, Region, Regions, Restarts};
@@ -188,7 +190,8 @@ impl<'a> Decoder<'a> {
         let color_space = self.segments.color_space(&self.frame);
         let is_lossless = self.frame.process == Process::Lossless;
         let needs_conversion = !matches!(color_space, ColorSpace::Rgb | ColorSpace::Cmyk);
-        if self.frame.precision > 8 || is_lossless && (self.frame.is_arithmetic || needs_conversion)
+        if self.frame.precision > 8
+            || is_lossless && (self.frame.coding == EntropyCoding::Arithmetic || needs_conversion)
         {
             return Err(Error::Unsupported);
         }
@@ -254,10 +257,9 @@ impl<'a> Decoder<'a> {
 
         let Segments { input, tables, .. } = &mut self.segments;
         let mut restarts = Restarts::new(tables.restart_interval.into());
-        let step_tables = if self.frame.is_arithmetic {
-            None
-        } else {
-            Some(StepTables::new(tables, scan, input.len_left())?)
+        let step_tables = match self.frame.coding {
+            EntropyCoding::Arithmetic => None,
+            EntropyCoding::Huffman => Some(StepTables::new(tables, scan, input.len_left())?),
         };
         let window = &mut Window::new(input);
         let (mut huffman, mut arithmetic);
@@ -329,10 +331,9 @@ impl<'a> Decoder<'a> {
         let layout = Layout::new(&self.frame, scan)?;
         let Segments { input, tables, .. } = &mut self.segments;
         let mut restarts = Restarts::new(tables.restart_interval.into());
-        let huffman_tables = if self.frame.is_arithmetic {
-            None
-        } else {
-            Some(progressive::tables_for(scan, tables)?)
+        let huffman_tables = match self.frame.coding {
+            EntropyCoding::Arithmetic => None,
+            EntropyCoding::Huffman => Some(progressive::tables_for(scan, tables)?),
         };
         fill_up(&mut all.blocks, all.regions.len, block::ZERO)?;
         fill_up(&mut all.nonzero, all.regions.len, 0)?;

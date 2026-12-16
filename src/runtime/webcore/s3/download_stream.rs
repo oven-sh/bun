@@ -1,54 +1,61 @@
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::cell::{Cell, UnsafeCell};
+use core::sync::atomic::Ordering;
 
-use bun_core::MutableString;
+use bun_core::{MutableString, from_field_ptr};
 use bun_event_loop::ConcurrentTask::{ConcurrentTask, OwnedConcurrentTask};
 use bun_event_loop::{Task, TaskTag, Taskable, task_tag};
-use bun_http::{HTTPClientResult, Headers};
+use bun_http::{FinishedRequest, HTTPClientResult, HTTPThread, Method, headers, signals};
 use bun_io::JsKeepAlive;
-use bun_ptr::AliasableBox;
-use bun_s3_signing::credentials::SignResult;
+use bun_jsc::virtual_machine::VirtualMachine;
+use bun_ptr::{AliasableBox, BackRef, Unique, UniqueMut};
 use bun_s3_signing::error::S3Error;
+use bun_threading::guarded::GuardedLock;
+use bun_threading::{Guarded, Mutex};
 
 use crate::webcore::s3::client::S3DownloadStreamWrapper;
+use crate::webcore::s3::simple_request::SignedRequest;
 use crate::webcore::s3::xml_response;
-use bun_threading::Mutex;
+use crate::webcore::streams::SourceHandle;
 
 bun_core::declare_scope!(S3, hidden);
 
 pub struct S3HttpDownloadStreamingTask {
-    /// Held while the download is out on the HTTP thread: how it delivers
-    /// chunks, and what makes the VM wait for it.
-    pub(crate) http_ticket: Option<bun_jsc::Ticket>,
-    pub(crate) sign_result: SignResult,
-    pub(crate) headers: Headers,
-    /// JS thread only.
-    pub(crate) wrapper: AliasableBox<S3DownloadStreamWrapper>,
-    /// `None` while it is queued in `concurrent_task`. Guarded by `mutex`.
-    pub(crate) self_box: Option<AliasableBox<Self>>,
-    pub(crate) signal_store: bun_http::signals::Store,
-    pub poll_ref: JsKeepAlive,
+    request: SignedRequest,
+    pub(crate) signal_store: signals::Store,
+    pub(crate) wrapper: S3DownloadStreamWrapper,
+    pub(crate) is_cancelled: Cell<bool>,
+    pub(crate) poll_ref: JsKeepAlive,
+    progress: Guarded<Progress>,
+    http_state: UnsafeCell<HttpThreadState>,
+    concurrent_task: UnsafeCell<ConcurrentTask>,
+    async_http_id: u64,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
+}
 
-    pub(crate) mutex: Mutex,
-    pub(crate) reported_response_buffer: MutableString,
-    /// `reported_response_buffer` could not grow. HTTP thread only.
-    pub(crate) is_out_of_memory: bool,
-    /// The HTTP-level failure, if any. Guarded by `mutex`; the `request_error`
-    /// bit in `state` mirrors `request_error.is_some()`.
-    pub(crate) request_error: Option<bun_http::Error>,
-    pub(crate) state: AtomicU64,
+/// Shared by the HTTP thread, which stores results, and the JS thread, which consumes them.
+#[derive(Default)]
+struct Progress {
+    /// Owns the task. `None` while it is queued.
+    update: Option<OwnedConcurrentTask>,
+    body: MutableString,
+    request_error: Option<bun_http::Error>,
+    /// Whether the first response head has status 200, 204 or 206.
+    has_ok_status: Option<bool>,
+    is_done: bool,
+    /// `body` could not grow. HTTP thread only.
+    is_out_of_memory: bool,
+}
 
-    pub(crate) concurrent_task: ConcurrentTask,
-    pub(crate) proxy_url: Box<[u8]>,
-    pub(crate) async_http_id: u64,
-    pub(crate) abort_handle: bun_jsc::AbortHandleOf<Self>,
+/// Owned by the HTTP thread.
+#[derive(Default)]
+struct HttpThreadState {
+    /// Posts chunks to the JS thread and makes VM teardown wait.
+    ticket: Option<bun_jsc::Ticket>,
 }
 
 bun_jsc::impl_abort_handle_owner!(S3HttpDownloadStreamingTask, abort_handle, |this, _cause| {
     // SAFETY: trait contract — `this` is live (armed ⇒ not yet freed by `on_response`).
-    unsafe {
-        (*this).signal_store.aborted.store(true, Ordering::Relaxed);
-        bun_http::HTTPThread::schedule_shutdown((*this).async_http_id);
-    }
+    unsafe { (*this).abort() };
 });
 
 impl Taskable for S3HttpDownloadStreamingTask {
@@ -65,55 +72,75 @@ impl Taskable for S3HttpDownloadStreamingTask {
     }
 }
 
+impl Progress {
+    fn failed(&self) -> bool {
+        self.has_ok_status != Some(true) || self.request_error.is_some()
+    }
+}
+
 impl S3HttpDownloadStreamingTask {
-    const HOLDS_TICKET: &str = "S3 download on the HTTP thread holds a ticket";
-
-    pub(crate) fn get_state(&self) -> State {
-        State(self.state.load(Ordering::Acquire))
-    }
-
-    pub(crate) fn set_state(&self, state: State) {
-        self.state.store(state.0, Ordering::Relaxed);
-    }
-
-    /// `on_chunk` and `on_error` run JS, which reaches back into this task through the stream
-    /// wrapper's pointer (`pause_receive`, `poll_ref`). No borrow of `this` may span that call,
-    /// so this takes the raw pointer and scopes every access to its statement.
-    ///
-    /// # Safety
-    /// `this` is live and exclusively accessed by this thread for the duration of the call
-    /// (`on_response`).
-    unsafe fn report_progress(this: *mut Self, state: State) {
-        let has_more = state.has_more();
-        let failed = match state.status_code() {
-            200 | 204 | 206 => state.request_error() != 0,
-            _ => true,
+    pub(crate) fn send(
+        context: &bun_jsc::ScriptExecutionContext,
+        request: SignedRequest,
+        headers: headers::EntryList,
+        wrapper: S3DownloadStreamWrapper,
+    ) {
+        let mut task = AliasableBox::new(Self {
+            request,
+            signal_store: Default::default(),
+            wrapper,
+            is_cancelled: Cell::new(false),
+            poll_ref: JsKeepAlive::active(),
+            progress: Default::default(),
+            http_state: Default::default(),
+            concurrent_task: Default::default(),
+            async_http_id: 0,
+            abort_handle: bun_jsc::AbortHandle::for_owner::<Self>(),
+        });
+        let this = task.as_ptr();
+        // SAFETY: the task is freed only after `is_done` is set, and `http` is dropped before that.
+        let (request, signal_store): (&'static SignedRequest, &'static signals::Store) =
+            unsafe { (&(*this).request, &(*this).signal_store) };
+        let signals = signal_store.to_with_backpressure();
+        let http = request.to_async_http(Method::GET, headers, b"", signals);
+        task.async_http_id = http.client.async_http_id;
+        bun_http::http_thread::init(&Default::default());
+        task.http_state.get_mut().ticket = Some(VirtualMachine::get().ticket());
+        task.wrapper
+            .stream
+            .set_producer(SourceHandle::S3DownloadBody(BackRef::new(&task)));
+        let update = task.into_concurrent_task();
+        // SAFETY: the task is not shared with another thread yet, its abort handle is dropped with it, and nothing
+        // else accesses `http_state`.
+        let http_state = unsafe {
+            (*this).progress.get_mut().update = Some(update);
+            bun_jsc::AbortHandle::arm_owner(this, context);
+            Unique::from_raw(UnsafeCell::raw_get(&raw const (*this).http_state))
         };
-        // SAFETY: fn contract; the wrapper is a separate allocation, so `*this` is not borrowed.
-        let wrapper: &S3DownloadStreamWrapper = unsafe { &(*this).wrapper };
+        HTTPThread::schedule([http.with_owner(http_state)]);
+    }
+
+    /// `on_chunk` and `on_error` run JS, which can re-enter this task through its stream.
+    fn report_progress(&self, progress: &mut Progress) {
         bun_core::scoped_log!(
             S3,
-            "reportProgres failed: {} has_more: {} len: {}",
-            failed,
-            has_more,
-            // SAFETY: fn contract.
-            unsafe { (*this).reported_response_buffer.list.len() }
+            "reportProgres failed: {} is_done: {} len: {}",
+            progress.failed(),
+            progress.is_done,
+            progress.body.list.len()
         );
 
-        if failed {
-            if has_more {
+        if progress.failed() {
+            if !progress.is_done {
                 return;
             }
             let mut code: &[u8] = b"UnknownError";
             let mut message: &[u8] = b"an unexpected error has occurred";
             let parsed;
-            // SAFETY: fn contract.
-            if let Some(req_err) = unsafe { (*this).request_error } {
+            if let Some(req_err) = progress.request_error {
                 code = req_err.name().as_bytes();
             } else {
-                // SAFETY: fn contract; the buffer is not touched again before `on_error`
-                // returns, and `message` is not used after it.
-                let bytes = unsafe { (*this).reported_response_buffer.list.as_slice() };
+                let bytes = progress.body.list.as_slice();
                 if !bytes.is_empty() {
                     message = bytes;
                 }
@@ -123,265 +150,136 @@ impl S3HttpDownloadStreamingTask {
                     message = error.message.as_deref().unwrap_or(message);
                 }
             }
-            return wrapper.on_error(&S3Error { code, message });
+            return self.wrapper.on_error(&S3Error { code, message });
         }
 
         // dont report empty chunks if we have more data to read
-        // SAFETY: fn contract.
-        if !has_more || unsafe { (*this).reported_response_buffer.list.len() } > 0 {
-            // `core::mem::take` transfers ownership of the buffer, leaving an
-            // empty MutableString behind.
-            // SAFETY: fn contract; the borrow ends with the statement.
-            let chunk = unsafe { core::mem::take(&mut (*this).reported_response_buffer) };
-            wrapper.on_chunk(&chunk, has_more);
-            // SAFETY: fn contract; `on_chunk` does not free the task, `on_response` does,
-            // after this returns.
-            unsafe { (*this).reported_response_buffer.reset() };
+        if progress.is_done || !progress.body.list.is_empty() {
+            self.on_chunk(&core::mem::take(&mut progress.body), !progress.is_done);
         }
     }
 
     /// this is the task callback from the last task result and is always in the main thread
     pub(crate) fn on_response(self: AliasableBox<Self>) {
-        let this = self.as_ptr();
-        // SAFETY: only this thread frees `this`: below, or in a later task. No borrow spans
-        // `report_progress` (which invokes `on_chunk` or `on_error`).
-        unsafe {
-            let guard = (*this).mutex.lock_guard();
-            // the state is atomic let's load it once
-            let state = (*this).get_state();
-            // The HTTP thread does not call back again once `has_more` is false.
-            let finished = if state.has_more() {
-                (*this).self_box = Some(self);
-                None
-            } else {
-                Some(self)
-            };
-            Self::report_progress(this, state);
-            drop(guard);
-            drop(finished);
-        }
-    }
-
-    /// this function is only called from the http callback in the HTTPThread and returns true if we
-    /// should wait until we are done buffering the response body to report
-    /// should only be called when already locked
-    fn update_state(
-        &mut self,
-        // borrowed so the caller (process_http_callback) can still read
-        // `result.body` afterward.
-        result: &HTTPClientResult,
-        state: &mut State,
-    ) -> bool {
-        let is_done = !result.has_more;
-        // if we got a error or fail wait until we are done buffering the response body to report
-        let wait_until_done;
-        {
-            state.set_has_more(!is_done);
-
-            self.request_error = result.fail;
-            state.set_request_error(if result.fail.is_some() { 1 } else { 0 });
-            if state.status_code() == 0 {
-                // `certificate_info` / `metadata` free their owned buffers via `Drop`
-                // when `HTTPClientResult` is dropped by the caller after this returns.
-                if let Some(m) = &result.metadata {
-                    state.set_status_code(m.status_code());
-                }
-            }
-            match state.status_code() {
-                200 | 204 | 206 => wait_until_done = state.request_error() != 0,
-                _ => wait_until_done = true,
-            }
-            // store the new state
-            self.set_state(*state);
-        }
-        wait_until_done
-    }
-
-    /// HTTP thread. Returns the task to enqueue.
-    fn process_http_callback(
-        &mut self,
-        mut result: HTTPClientResult,
-    ) -> Option<AliasableBox<Self>> {
-        // lets lock and unlock to be safe we know the state is not in the middle of a callback when locked
-        // The RAII guard unlocks on every
-        // return path. The guard holds the mutex by raw pointer (see
-        // `Mutex::lock_guard`), so `&mut self` stays freely usable while
-        // locked, and it drops before this fn returns — strictly before the
-        // task can be freed by the main thread.
-        let _guard = self.mutex.lock_guard();
-
-        let buffer = &mut self.reported_response_buffer;
-        if !self.is_out_of_memory && result.try_body_into(&mut buffer.list).is_err() {
-            *buffer = MutableString::default();
-            self.is_out_of_memory = true;
-            self.signal_store.aborted.store(true, Ordering::Relaxed);
-            bun_http::HTTPThread::schedule_shutdown(self.async_http_id);
-        }
-        if self.is_out_of_memory {
-            if result.has_more {
-                return None;
-            }
-            result.fail = Some(bun_alloc::AllocError.into());
-        }
-
-        // remember the state is atomic load it once, and store it again
-        let mut state = self.get_state();
-        // old state should have more otherwise it's an HTTP-client bug
-        debug_assert!(state.has_more());
-        let is_done = !result.has_more;
-        let wait_until_done = self.update_state(&result, &mut state);
-        let should_enqueue = !wait_until_done || is_done;
-        bun_core::scoped_log!(
-            S3,
-            "state err: {} status_code: {} has_more: {} should_enqueue: {}",
-            state.request_error(),
-            state.status_code(),
-            state.has_more(),
-            should_enqueue
-        );
-
-        // Only a body that is being delivered can be resumed: the wrapper resumes as JS takes
-        // chunks. An error body is collected whole before it is reported, with no chunk
-        // delivered in between, so pausing it would never be undone.
-        if !is_done
-            && !wait_until_done
-            && self.reported_response_buffer.list.len() >= bun_http::signals::BODY_HIGH_WATER_MARK
-        {
-            self.signal_store.pause_receive();
-        }
-        if should_enqueue {
-            if self.reported_response_buffer.list.is_empty() && !is_done {
-                return None;
-            }
-            return self.self_box.take();
-        }
-        None
+        // SAFETY: only this thread frees the task: at the end of this function, or in a later task.
+        let this = unsafe { &*self.as_ptr() };
+        let mut progress = this.progress.lock();
+        let finished = if progress.is_done {
+            Some(self)
+        } else {
+            progress.update = Some(self.into_concurrent_task());
+            None
+        };
+        this.report_progress(&mut progress);
+        drop(progress);
+        drop(finished);
     }
 
     fn into_concurrent_task(self: AliasableBox<Self>) -> OwnedConcurrentTask {
-        let this = self.as_ptr();
-        // SAFETY: nothing else uses the node, and `self_box` is filled again only once it has left the queue.
-        unsafe {
-            ConcurrentTask::in_place(&raw mut (*this).concurrent_task, Task::new::<Self>(self))
-        }
-    }
-
-    /// this is the AsyncHTTP callback and is always called from the HTTPThread
-    ///
-    /// # Safety
-    /// `this` must be a live heap pointer, valid for the duration of the
-    /// HTTP request; `mutex` serializes against `on_response`.
-    pub(crate) fn http_callback(
-        this: *mut Self,
-        finished: Option<bun_http::FinishedRequest>,
-        result: HTTPClientResult,
-    ) {
-        drop(finished);
-        // SAFETY: `this` is live for the duration of the HTTP request; HTTPThread holds the only
-        // concurrent reference and `mutex` serializes against `on_response`.
-        let is_done = !result.has_more;
-        // No refcount here: on the final callback `on_response` may free `this`
-        // as soon as the task is queued, so the ticket has to be out first.
-        let done_ticket = is_done.then(|| {
-            // SAFETY: as above; HTTP-thread field.
-            unsafe { (*this).http_ticket.take() }.expect(Self::HOLDS_TICKET)
-        });
-        // SAFETY: as above; the HTTP thread is the only one touching it here.
-        if let Some(owner) = unsafe { (*this).process_http_callback(result) } {
-            // we are always unlocked here and its safe to enqueue
-            let task = owner.into_concurrent_task();
-            // SAFETY: not done ⇒ `this` (and the ticket in it) outlives the post.
-            unsafe {
-                done_ticket
-                    .as_ref()
-                    .unwrap_or_else(|| (*this).http_ticket.as_ref().expect(Self::HOLDS_TICKET))
-                    .post(task);
-            }
-        }
-        drop(done_ticket);
-    }
-
-    /// `HTTPClientResultCallback::release_at_shutdown`: the exiting main
-    /// thread parked the HTTP thread, which will not call back; hand the
-    /// download back as failed/finished so its VM's wait ends and the JS
-    /// thread frees it.
-    ///
-    /// # Safety
-    /// `this` is the live task registered with the callback; HTTP thread parked.
-    pub(crate) unsafe fn release_at_shutdown(this: *mut ()) {
-        let this = this.cast::<Self>();
-        // SAFETY: fn contract — nothing else touches the task now (the JS
-        // thread is waiting in the HTTP shutdown).
-        unsafe {
-            let ticket = (*this).http_ticket.take().expect(Self::HOLDS_TICKET);
-            let owner = {
-                let _guard = (*this).mutex.lock_guard();
-                let mut state = (*this).get_state();
-                state.set_has_more(false);
-                (*this).request_error = Some(bun_http::Error::Aborted);
-                state.set_request_error(1);
-                (*this).set_state(state);
-                (*this).self_box.take()
-            };
-            if let Some(owner) = owner {
-                ticket.post(owner.into_concurrent_task());
-            }
-            drop(ticket);
-        }
+        let node = self.concurrent_task.get();
+        // SAFETY: `node` is a field of the task, and is not queued while the box exists.
+        unsafe { ConcurrentTask::in_place(node, Task::new::<Self>(self)) }
     }
 
     /// A consumer took bytes: undo a pause from either side of the hop.
     pub(crate) fn resume_receive(&self) {
         if self.signal_store.unpause_receive() {
-            bun_http::HTTPThread::schedule_receive_resume(self.async_http_id);
+            HTTPThread::schedule_receive_resume(self.async_http_id);
         }
     }
-}
 
-/// Manual bitfield over a transparent u64. Layout (LSB-first):
-///   bits  0..32 : status_code (u32)
-///   bits 32..48 : request_error (u16)
-///   bit  48     : has_more (bool)
-///   bits 49..64 : _reserved (u15)
-#[repr(transparent)]
-#[derive(Copy, Clone)]
-pub(crate) struct State(pub(crate) u64);
-
-impl State {
-    const STATUS_CODE_SHIFT: u32 = 0;
-    const REQUEST_ERROR_SHIFT: u32 = 32;
-    const HAS_MORE_SHIFT: u32 = 48;
-
-    #[inline]
-    const fn status_code(self) -> u32 {
-        (self.0 >> Self::STATUS_CODE_SHIFT) as u32
-    }
-    #[inline]
-    fn set_status_code(&mut self, v: u32) {
-        self.0 = (self.0 & !0xFFFF_FFFF) | (v as u64);
-    }
-    #[inline]
-    const fn request_error(self) -> u16 {
-        (self.0 >> Self::REQUEST_ERROR_SHIFT) as u16
-    }
-    #[inline]
-    fn set_request_error(&mut self, v: u16) {
-        self.0 = (self.0 & !(0xFFFF << Self::REQUEST_ERROR_SHIFT))
-            | ((v as u64) << Self::REQUEST_ERROR_SHIFT);
-    }
-    #[inline]
-    const fn has_more(self) -> bool {
-        (self.0 >> Self::HAS_MORE_SHIFT) & 1 != 0
-    }
-    #[inline]
-    fn set_has_more(&mut self, v: bool) {
-        self.0 = (self.0 & !(1 << Self::HAS_MORE_SHIFT)) | ((v as u64) << Self::HAS_MORE_SHIFT);
+    pub(crate) fn abort(&self) {
+        self.signal_store.aborted.store(true, Ordering::Relaxed);
+        HTTPThread::schedule_shutdown(self.async_http_id);
     }
 }
 
-impl Default for State {
-    fn default() -> Self {
-        // status_code = 0, request_error = 0, has_more = true, _reserved = 0
-        State(1u64 << State::HAS_MORE_SHIFT)
+impl HttpThreadState {
+    const HOLDS_TICKET: &str = "S3 download on the HTTP thread holds a ticket";
+
+    /// Takes the update to post if `f` returns true. Once `is_done` is set, the task may be freed on unlock.
+    fn with_progress(
+        self: &UniqueMut<'_, Self>,
+        f: impl FnOnce(&signals::Store, u64, &mut Progress) -> bool,
+    ) -> Option<OwnedConcurrentTask> {
+        // SAFETY: `send` created `self` from `http_state` and is the only writer of `async_http_id`. `is_done` is
+        // not set yet.
+        let (signal_store, async_http_id, progress) = unsafe {
+            let task = from_field_ptr!(S3HttpDownloadStreamingTask, http_state, self.as_ptr());
+            let progress = &raw const (*task).progress;
+            (&(*task).signal_store, (*task).async_http_id, progress)
+        };
+        let f = |progress: &mut GuardedLock<'_, Progress, Mutex>| {
+            f(signal_store, async_http_id, progress).then(|| progress.update.take())?
+        };
+        // SAFETY: the JS thread acquires the lock before it frees the task. `update` is only posted to that thread.
+        unsafe { Guarded::with_lock_raw(progress, f) }
+    }
+
+    fn store(
+        self: &UniqueMut<'_, Self>,
+        mut result: HTTPClientResult<'_>,
+    ) -> Option<OwnedConcurrentTask> {
+        self.with_progress(|signal_store, async_http_id, progress| {
+            if !progress.is_out_of_memory && result.try_body_into(&mut progress.body.list).is_err()
+            {
+                progress.body = MutableString::default();
+                progress.is_out_of_memory = true;
+                signal_store.aborted.store(true, Ordering::Relaxed);
+                HTTPThread::schedule_shutdown(async_http_id);
+            }
+            if progress.is_out_of_memory {
+                if result.has_more {
+                    return false;
+                }
+                result.fail = Some(bun_alloc::AllocError.into());
+            }
+
+            debug_assert!(!progress.is_done);
+            progress.is_done = !result.has_more;
+            progress.request_error = result.fail;
+            if progress.has_ok_status.is_none()
+                && let Some(m) = &result.metadata
+            {
+                progress.has_ok_status = Some(matches!(m.status_code(), 200 | 204 | 206));
+            }
+            // An error body is collected whole before it is reported, so a pause would never be undone.
+            if progress.is_done || progress.failed() {
+                return progress.is_done;
+            }
+            if progress.body.list.len() >= signals::BODY_HIGH_WATER_MARK {
+                signal_store.pause_receive();
+            }
+            !progress.body.list.is_empty()
+        })
+    }
+}
+
+impl bun_http::RequestOwner for HttpThreadState {
+    fn on_progress(self: UniqueMut<'_, Self>, result: HTTPClientResult<'_>) {
+        if let Some(update) = self.store(result) {
+            self.ticket.as_ref().expect(Self::HOLDS_TICKET).post(update);
+        }
+    }
+
+    fn on_finish(mut self: Unique<Self>, request: FinishedRequest, result: HTTPClientResult<'_>) {
+        drop(request);
+        let ticket = self.ticket.take().expect(Self::HOLDS_TICKET);
+        if let Some(update) = self.reborrow().store(result) {
+            ticket.post(update);
+        }
+    }
+
+    /// Posts the download as failed, so its VM's wait ends and the JS thread frees it.
+    fn on_shutdown(mut self: Unique<Self>) {
+        let ticket = self.ticket.take().expect(Self::HOLDS_TICKET);
+        let update = self.reborrow().with_progress(|_, _, progress| {
+            progress.is_done = true;
+            progress.request_error = Some(bun_http::Error::Aborted);
+            true
+        });
+        if let Some(update) = update {
+            ticket.post(update);
+        }
     }
 }

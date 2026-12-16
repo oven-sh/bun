@@ -994,9 +994,7 @@ int posix_fadvise(int fd, off_t offset, off_t len, int advice) {
   });
 
   // `resp.body` materialises the body as a native ByteStream; once the
-  // transfer finishes the FetchTasklet is freed, but the body's PendingValue
-  // kept `task` / `on_start_buffering` pointing at the freed tasklet, and
-  // `Bun.write(path, resp)` then called `on_start_buffering(task)`.
+  // transfer finishes the FetchTasklet is freed, so `body_source` must be cleared.
   it.skipIf(!isASAN).each([
     ["getReader().read() then releaseLock()", "const rd = resp.body.getReader(); await rd.read(); rd.releaseLock();"],
     ["resp.body getter", "resp.body;"],
@@ -1588,6 +1586,38 @@ int posix_fadvise(int fd, off_t offset, off_t len, int advice) {
       for (const res of [streamed, arrived, js]) {
         await expect(Bun.write("/dev/full", res)).rejects.toThrow(expect.objectContaining({ code: "ENOSPC" }));
       }
+    });
+
+    describe.skipIf(process.platform !== "linux")("a direct stream that catches a write error", () => {
+      const write = onError => {
+        const body = new ReadableStream({
+          type: "direct",
+          async pull(controller) {
+            try {
+              controller.write("buffered");
+              await controller.flush();
+            } catch (error) {
+              await onError(error, controller);
+            }
+            controller.end();
+          },
+        });
+        return Bun.write("/dev/full", new Response(body)).catch(error => error);
+      };
+
+      it("rejects if it then ends", async () => {
+        const caught = [];
+        expect(await write(error => void caught.push(error.code))).toMatchObject({ code: "ENOSPC" });
+        expect(caught).toEqual(["ENOSPC"]);
+      });
+
+      it.each([
+        ["throws", error => Promise.reject(error)],
+        ["calls close(error)", (error, controller) => controller.close(error)],
+      ])("rejects with the stream's own error if it %s", async (_, fail) => {
+        const own = new Error("own");
+        expect(await write((_, controller) => fail(own, controller))).toBe(own);
+      });
     });
 
     // The write error also closes an async-iterable body: return(), and nothing is thrown into it.

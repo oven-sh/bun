@@ -2,11 +2,11 @@
 //! checks the file parses, binds and links all of it, so its trees exist for no longer than that task.
 
 use super::{
-    AliasSymbolLinks, FailedLookup, FileId, Files, ModuleSymbolLinks, Sym, WHOLE_COMPONENT,
-    add_transient_symbols, few_in, has_conditional_or_mapped_type, is_nested, keep_list,
-    rename_private_names, slice_in,
+    AliasSymbolLinks, FailedLookup, FileId, Files, ModuleSymbolLinks, Phase, Sym, TransientKind,
+    WHOLE_COMPONENT, add_transient_symbols, few_in, has_conditional_or_mapped_type, is_nested,
+    keep_list, rename_private_names, slice_in,
 };
-use crate::bind::{Decl, SymFlags, SymbolId};
+use crate::bind::{BindExtent, Decl, SymFlags, SymbolId};
 use crate::hir::ArenaFew;
 use crate::resolve::Host;
 use crate::session::ArenaVec;
@@ -37,7 +37,7 @@ pub(super) struct LateAlias {
 impl<'s> Files<'s> {
     /// True if only the head of `file` is parsed. Only the task that checks `file` may ask while tasks run.
     pub fn awaits_parse(&self, file: FileId) -> bool {
-        self.options.parses_leaves_when_checked && self.bound(file).is_unbound
+        self.options.parses_leaves_when_checked && self.bound(file).extent == BindExtent::Unbound
     }
 
     #[inline(never)]
@@ -66,7 +66,7 @@ impl<'s> Files<'s> {
     /// No reference into the `ModuleTrees` of `file` may be alive on any thread.
     #[inline(never)]
     pub unsafe fn parse_leaf(&self, host: &dyn Host, file: FileId) {
-        debug_assert!(self.awaits_parse(file) && self.is_linked);
+        debug_assert!(self.awaits_parse(file) && self.phase == Phase::Linked);
         let (cell, arena) = (&self.modules[file.idx()], self.thread_arena());
         let (path, options) = (cell.file_name(), self.options.for_parsing());
         working_on(Step::Load, path, || {
@@ -96,7 +96,10 @@ impl<'s> Files<'s> {
         });
 
         let created = self.transient_symbols_of(file, self.transient_candidates_of(file));
-        if created.iter().any(|it| it.0.is_combined) {
+        if created
+            .iter()
+            .any(|it| it.0.kind == TransientKind::Combined)
+        {
             self.has_symbols_to_combine.store(true, Ordering::Relaxed);
         }
         // SAFETY: caller contract, and `created` doesn't borrow from the trees of `file`.

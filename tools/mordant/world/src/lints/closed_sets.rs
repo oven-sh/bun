@@ -31,7 +31,10 @@ pub const LINTS: &[Lint] = &[STRINGLY_STATE, NUMBER_AS_ENUM];
 struct Seen {
     name: String,
     values: BTreeMap<Known, String>,
+    /// For the path of a `const` item, its value on the first target.
+    items: FastMap<String, Known>,
     tested: Option<Location>,
+    is_used: bool,
 }
 
 pub struct ClosedSets<'a> {
@@ -69,8 +72,11 @@ impl Pass for ClosedSets<'_> {
             let Some((name, span)) = facts.declared else {
                 continue;
             };
-            let is_text = matches!(facts.values.keys().next(), Some(Known::Text(..)));
-            if facts.is_open || facts.is_used && !is_text || span.expn != Expn::default() {
+            let is_number = matches!(
+                facts.values.keys().next(),
+                Some(Known::Number(_) | Known::Char(_))
+            );
+            if facts.is_open || facts.is_used && is_number || span.expn != Expn::default() {
                 ruled_out
                     .entry(span.file)
                     .or_default()
@@ -84,9 +90,13 @@ impl Pass for ClosedSets<'_> {
             seen.name = world.str(name).to_string();
             let tested = facts.tested.filter(|_| facts.is_origin);
             seen.tested = seen.tested.take().or(tested.map(|it| world.location(it)));
-            for (value, item) in facts.values {
-                let shown = show(world, &value, item);
-                seen.values.insert(value, shown);
+            seen.is_used |= facts.is_used;
+            for (value, &item) in &facts.values {
+                let path = item.map(|it| world.path(it).to_string());
+                let first = path.map(|it| seen.items.entry(it).or_insert_with(|| value.clone()));
+                if first.is_none_or(|it| facts.values.contains_key(it)) {
+                    seen.values.insert(value.clone(), show(world, value, item));
+                }
             }
         }
         for (file, starts) in ruled_out {
@@ -96,23 +106,17 @@ impl Pass for ClosedSets<'_> {
     }
 
     fn finish(&mut self, found: &mut Vec<Finding>) {
-        for (
-            (at, part),
-            Seen {
-                name,
-                values,
-                tested,
-            },
-        ) in &self.seen
-        {
+        for ((at, part), seen) in &self.seen {
+            let (name, values) = (&seen.name, &seen.values);
             let ruled_out = self.ruled_out.get(&at.file);
             let holds =
                 values.len() > 1 && !ruled_out.is_some_and(|it| it.contains(&(at.lo, *part)));
-            let Some(tested) = tested.as_ref().filter(|_| holds) else {
+            let Some(tested) = seen.tested.as_ref().filter(|_| holds) else {
                 continue;
             };
             let lint = match values.keys().next() {
                 Some(Known::Text(..)) => STRINGLY_STATE.name,
+                _ if seen.is_used => continue,
                 _ => NUMBER_AS_ENUM.name,
             };
             let item = part.map_or(String::new(), |it| format!("item {it} of "));

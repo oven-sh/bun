@@ -805,12 +805,12 @@ fn list_workspace_lints_prints_one_name_on_each_line() {
         String::from_utf8_lossy(&out.stdout),
         "bare_bool_args\nbool_beside_option\nbool_cluster\nbool_named_like_variant\n\
          bool_picks_one_of_two\nbool_tags_result\nconst_param_copies_code\n\
-         derived_field\nduplicate_body\n\
-         enum_collapsed_to_bool\nerror_never_returned\n\
-         field_valid_only_when\ngeneric_body_not_generic\n\
-         number_as_enum\noption_bool_as_enum\noptions_as_enum\n\
-         reimplemented_helper\n\
-         stringly_state\ntested_then_unwrapped\nunused_pub\n"
+         derived_field\nduplicate_body\nenum_collapsed_to_bool\n\
+         error_never_returned\nfield_valid_only_when\nfound_then_looked_up\n\
+         generic_body_not_generic\nnull_means_absent\nnumber_as_enum\n\
+         option_bool_as_enum\noptions_as_enum\nreimplemented_helper\nstringly_state\n\
+         tested_then_asserted\ntested_then_indexed\ntested_then_unwrapped\n\
+         unused_pub\n"
     );
     assert!(out.status.success());
 }
@@ -1962,6 +1962,53 @@ fn error_never_returned_leaves_a_module_that_a_feature_replaces() {
     let stderr = stderr(&cargo_mordant(&layout("module_twins", &files)));
     let found = stderr.matches("`check` never returns `Err`").count();
     assert!(found == 1 && stderr.contains("src/always.rs:1"), "{stderr}");
+}
+
+#[test]
+fn closed_sets_join_the_values_of_each_target() {
+    let main = "#[cfg(unix)]\nconst SEP: &str = \"/\";\n#[cfg(windows)]\nconst SEP: &str = \"|\";\n\
+        #[cfg(unix)]\nconst BUSY: u8 = 1;\n#[cfg(windows)]\nconst BUSY: u8 = 2;\n\
+        fn by_item(sep: &str, code: u8) -> bool { sep == \"/\" || code == 1 }\n\
+        fn by_caller(os: &str) -> bool { os == \"unix\" }\n\
+        fn on_one(mode: &str) -> bool { mode == \"a\" || mode.len() > 1 }\n\
+        fn main() {\n    by_item(SEP, BUSY);\n    #[cfg(unix)]\n    by_caller(\"unix\");\n    \
+        #[cfg(windows)]\n    let _ = (by_caller(\"nt\"), on_one(\"a\"), on_one(\"b\"));\n}\n";
+    let root = workspace("closed_sets_targets", &[("src/main.rs", main)]);
+    let both = [&LINUX[..], &["--target", "x86_64-pc-windows-msvc"]].concat();
+    let out = stderr(&cargo_mordant_with(&root, &both, &[]));
+    let found = ["sep", "code", "os", "mode"].map(|it| out.contains(&format!("`{it}` is only")));
+    assert_eq!(found, [false, false, true, true], "{out}");
+}
+
+#[test]
+fn closed_sets_leave_a_static_that_a_published_library_exports() {
+    let lib = "use std::sync::atomic::{AtomicU8, Ordering::Relaxed};\n\
+        pub static SHARED: AtomicU8 = AtomicU8::new(0);\nstatic OWN: AtomicU8 = AtomicU8::new(0);\n\
+        pub fn set() -> bool {\n    SHARED.store(1, Relaxed);\n    OWN.store(1, Relaxed);\n    \
+        SHARED.load(Relaxed) == 1 && OWN.load(Relaxed) == 1\n}\n";
+    let root = workspace("closed_sets_static", &[("src/lib.rs", lib)]);
+    let out = stderr(&cargo_mordant(&root));
+    let found = ["SHARED", "OWN"].map(|it| out.contains(&format!("`{it}` is only")));
+    assert_eq!(found, [false, true], "{out}");
+}
+
+#[test]
+fn error_never_returned_leaves_what_a_feature_picks_in_another_crate() {
+    let root = members(
+        "picked_elsewhere",
+        "pub fn lax() -> Result<u8, u8> { Ok(1) }\npub fn own() -> Result<u8, u8> { Ok(1) }\n",
+        "#[cfg(not(feature = \"strict\"))]\nuse a::lax as check;\n\
+         #[cfg(feature = \"strict\")]\nuse a::strict as check;\n\
+         fn main() { let _ = (self::check(), a::own()); }\n",
+    );
+    fs::write(
+        root.join("mordant.toml"),
+        "[mordant]\nclosed-workspace = true\n",
+    )
+    .expect("config");
+    let out = stderr(&cargo_mordant_with(&root, &LINUX, &[]));
+    let found = ["lax", "own"].map(|it| out.contains(&format!("`{it}` never returns")));
+    assert_eq!(found, [false, true], "{out}");
 }
 
 #[test]

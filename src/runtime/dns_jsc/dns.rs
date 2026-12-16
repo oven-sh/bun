@@ -1831,8 +1831,6 @@ pub(crate) struct Resolver {
     pub(crate) abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
 
-bun_event_loop::impl_timer_owner!(Resolver; from_timer_ptr => event_loop_timer);
-
 bun_jsc::impl_abort_handle_owner!(Resolver, abort_handle, |this, _cause| {
     // SAFETY: trait contract.
     let _ = unsafe { RefPtr::init_ref(this) }.close_client_for_terminate();

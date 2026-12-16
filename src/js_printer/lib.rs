@@ -5386,7 +5386,7 @@ pub(crate) mod __gated_printer {
                 }
 
                 // Handle key syntax compression for cross-module constant inlining
-                if self.folds_late()
+                if self.options.minify_syntax
                     && item.flags.contains(js_ast::flags::Property::IsComputed)
                     && let Some(key) = item.key.and_then(|key| self.late_fold_key(key))
                 {

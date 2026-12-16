@@ -72,8 +72,6 @@ pub(crate) struct StatWatcherScheduler {
     ref_count: ThreadSafeRefCount<StatWatcherScheduler>,
 }
 
-bun_event_loop::impl_timer_owner!(StatWatcherScheduler; from_timer_ptr => event_loop_timer);
-
 /// Fields drop in order: the VM may go with the ticket.
 struct StatPass {
     scheduler: RefPtr<StatWatcherScheduler>,

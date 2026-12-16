@@ -7,8 +7,9 @@ use core::mem::MaybeUninit;
 
 use bun_alloc::AllocError;
 use bun_base64::Alphabet;
+use bun_core::strings::{self, CodeUnits};
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
-use bun_core::{EncodedSlice, RacyBytes, SensitiveBytes, secure_zero_uninit, strings};
+use bun_core::{EncodedSlice, RacyBytes, SensitiveBytes, secure_zero_uninit};
 use bun_crypto::decode_base64;
 use bun_jsc::bindgen::{BufferSource, JsHeap, JsLocal, JsScope, Result};
 use bun_jsc::js_array_buffer::BorrowedBytes;
@@ -289,14 +290,11 @@ fn for_each_text_chunk<'a>(
             view.to_encoded_slice()
         }
     };
-    if encoding == Encoding::Utf8 && units.is_16bit() {
-        utf16_to_utf8_chunks(units.utf16_slice(), update);
-    } else if is_encoded_as(units, encoding) {
-        update(units.byte_slice());
-    } else if encoding == Encoding::Utf8 {
-        latin1_to_utf8_chunks(units.slice(), update);
-    } else {
-        update(&decode(units, encoding)?);
+    match (encoding, units.code_units()) {
+        (Encoding::Utf8, CodeUnits::U16(utf16)) => utf16_to_utf8_chunks(utf16, update),
+        _ if is_encoded_as(units, encoding) => update(units.byte_slice()),
+        (Encoding::Utf8, CodeUnits::U8(latin1)) => latin1_to_utf8_chunks(latin1, update),
+        _ => update(&decode(units, encoding)?),
     }
     text.keep_alive();
     Ok(())
@@ -305,7 +303,7 @@ fn for_each_text_chunk<'a>(
 #[inline]
 fn is_encoded_as(text: EncodedSlice<'_>, encoding: Encoding) -> bool {
     match encoding {
-        Encoding::Utf8 => !text.is_16bit() && strings::is_all_ascii(text.slice()),
+        Encoding::Utf8 => !text.is_16bit() && text.is_ascii(),
         Encoding::Latin1 | Encoding::Ascii | Encoding::Buffer => !text.is_16bit(),
         Encoding::Ucs2 | Encoding::Utf16le => text.is_16bit(),
         Encoding::Hex | Encoding::Base64 | Encoding::Base64url => false,
@@ -317,28 +315,30 @@ fn decode(
     encoding: Encoding,
 ) -> core::result::Result<SensitiveBytes, AllocError> {
     let mut bytes;
-    match encoding {
-        Encoding::Utf8 => return to_utf8(text),
-        Encoding::Base64 => return decode_base64(text, Alphabet::Standard),
-        Encoding::Base64url => return decode_base64(text, Alphabet::UrlSafe),
-        Encoding::Hex => {
+    match (encoding, text.code_units()) {
+        (Encoding::Utf8, _) => return to_utf8(text),
+        (Encoding::Base64, _) => return decode_base64(text, Alphabet::Standard),
+        (Encoding::Base64url, _) => return decode_base64(text, Alphabet::UrlSafe),
+        (Encoding::Hex, digits) => {
             bytes = SensitiveBytes::try_zeroed(text.len / 2)?;
-            let len = if text.is_16bit() {
-                strings::decode_hex_to_bytes_truncate(&mut bytes, text.utf16_slice())
-            } else {
-                strings::decode_hex_to_bytes_truncate(&mut bytes, text.slice())
+            let len = match digits {
+                CodeUnits::U8(it) => strings::decode_hex_to_bytes_truncate(&mut bytes, it),
+                CodeUnits::U16(it) => strings::decode_hex_to_bytes_truncate(&mut bytes, it),
             };
             bytes.truncate(len);
         }
-        _ if is_encoded_as(text, encoding) => return SensitiveBytes::try_copy(text.byte_slice()),
-        Encoding::Latin1 | Encoding::Ascii | Encoding::Buffer => {
-            bytes = SensitiveBytes::try_zeroed(text.len)?;
-            strings::copy_u16_into_u8(&mut bytes, text.utf16_slice());
+        (Encoding::Latin1 | Encoding::Ascii | Encoding::Buffer, CodeUnits::U16(utf16)) => {
+            bytes = SensitiveBytes::try_zeroed(utf16.len())?;
+            strings::copy_u16_into_u8(&mut bytes, utf16);
         }
-        Encoding::Ucs2 | Encoding::Utf16le => {
-            bytes = SensitiveBytes::try_zeroed(text.len * size_of::<u16>())?;
-            let units = bytes.as_chunks_mut().0.iter_mut().zip(text.slice());
+        (Encoding::Ucs2 | Encoding::Utf16le, CodeUnits::U8(latin1)) => {
+            bytes = SensitiveBytes::try_zeroed(latin1.len() * size_of::<u16>())?;
+            let units = bytes.as_chunks_mut().0.iter_mut().zip(latin1);
             units.for_each(|(unit, &byte)| *unit = u16::from(byte).to_le_bytes());
+        }
+        (Encoding::Latin1 | Encoding::Ascii | Encoding::Buffer, CodeUnits::U8(_))
+        | (Encoding::Ucs2 | Encoding::Utf16le, CodeUnits::U16(_)) => {
+            return SensitiveBytes::try_copy(text.byte_slice());
         }
     }
     Ok(bytes)
@@ -346,16 +346,19 @@ fn decode(
 
 fn to_utf8(text: EncodedSlice<'_>) -> core::result::Result<SensitiveBytes, AllocError> {
     let mut utf8;
-    if text.is_16bit() {
-        let text = WithUtf8Len::utf16_with_replacement(text.utf16_slice());
-        utf8 = SensitiveBytes::try_with_capacity(text.utf8_len())?;
-        utf8.append_with(text.utf8_len(), |to| utf16_to_utf8(text, to));
-    } else {
-        let text = WithUtf8Len::latin1(text.slice());
-        utf8 = SensitiveBytes::try_with_capacity(text.utf8_len())?;
-        utf8.append_with(text.utf8_len(), |to| {
-            simdutf::convert::latin1::to::utf8(text, to);
-        });
+    match text.code_units() {
+        CodeUnits::U16(utf16) => {
+            let text = WithUtf8Len::utf16_with_replacement(utf16);
+            utf8 = SensitiveBytes::try_with_capacity(text.utf8_len())?;
+            utf8.append_with(text.utf8_len(), |to| utf16_to_utf8(text, to));
+        }
+        CodeUnits::U8(latin1) => {
+            let text = WithUtf8Len::latin1(latin1);
+            utf8 = SensitiveBytes::try_with_capacity(text.utf8_len())?;
+            utf8.append_with(text.utf8_len(), |to| {
+                simdutf::convert::latin1::to::utf8(text, to);
+            });
+        }
     }
     Ok(utf8)
 }

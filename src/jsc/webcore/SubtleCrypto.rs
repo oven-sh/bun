@@ -149,14 +149,14 @@ impl SubtleJob {
         }
     }
 
-    fn schedule<'a>(self, cx: &mut JsScope<'a>) -> MethodResult<'a> {
+    fn schedule<'a>(self, cx: &mut JsScope<'a>) -> JsLocal<'a> {
         let promise = JSPromiseStrong::init(cx.global());
         let value = JsLocal::new(&cx.heap, promise.value());
         match self {
             Self::Done(_) => Job::<Self>::run_inline(&cx.js_thread(), self, promise),
             _ => Job::<Self>::schedule(&cx.js_thread(), self, promise),
         }
-        Ok(value)
+        value
     }
 }
 
@@ -197,14 +197,14 @@ fn key_to_js<'a>(heap: &JsHeap<'a>, key: web::CryptoKey) -> JsLocal<'a> {
     CryptoKey::create(heap, key).as_value().as_value()
 }
 
-fn fulfilled_or_pending_promise<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> MethodResult<'a> {
+fn fulfilled_or_pending_promise<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> JsLocal<'a> {
     let context = DomContext::current(&cx.heap);
     let promise = if context.is_stopped() || context.is_js_execution_forbidden() {
         JSPromise::create(cx.global()).to_js()
     } else {
         JSPromise::resolved_promise_value(cx.global(), value.to_js())
     };
-    Ok(JsLocal::new(&cx.heap, promise))
+    JsLocal::new(&cx.heap, promise)
 }
 
 fn promise_from_output<'a>(
@@ -212,7 +212,7 @@ fn promise_from_output<'a>(
     output: web::Result<JobOutput>,
 ) -> MethodResult<'a> {
     let value = output.map_web_err(cx)?.into_js(cx)?;
-    fulfilled_or_pending_promise(cx, value)
+    Ok(fulfilled_or_pending_promise(cx, value))
 }
 
 /// Never inspects the value, so key material cannot leak into the message.
@@ -280,7 +280,7 @@ fn run_cipher<'a>(
     let should_run_off_thread = cipher.should_run_off_thread();
     let job = SubtleJob::Cipher(cipher, data, import_params);
     if should_run_off_thread {
-        return job.schedule(cx);
+        return Ok(job.schedule(cx));
     }
     promise_from_output(cx, job.compute())
 }
@@ -334,7 +334,7 @@ impl SubtleCrypto {
         let data = args.next().to_buffer_source(&cx.heap)?;
         let algorithm = algorithm.normalize(cx, Operation::Sign)?;
         let operation = SignOperation::new(SignMode::Sign, algorithm, &key).map_web_err(cx)?;
-        SubtleJob::Sign(operation, copy_bytes(&cx.heap, data)?).schedule(cx)
+        Ok(SubtleJob::Sign(operation, copy_bytes(&cx.heap, data)?).schedule(cx))
     }
 
     pub(crate) fn verify<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> MethodResult<'a> {
@@ -344,12 +344,12 @@ impl SubtleCrypto {
         let signature = args.next().to_buffer_source(&cx.heap)?;
         let data = args.next().to_buffer_source(&cx.heap)?;
         let algorithm = algorithm.normalize(cx, Operation::Sign)?;
-        SubtleJob::Verify {
+        let job = SubtleJob::Verify {
             operation: SignOperation::new(SignMode::Verify, algorithm, &key).map_web_err(cx)?,
             signature: copy_bytes(&cx.heap, signature)?,
             data: copy_bytes(&cx.heap, data)?,
-        }
-        .schedule(cx)
+        };
+        Ok(job.schedule(cx))
     }
 
     pub(crate) fn digest<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> MethodResult<'a> {
@@ -362,12 +362,12 @@ impl SubtleCrypto {
             web::check_data_length(data.len())?;
             Ok((data.len() < OFF_THREAD_THRESHOLD).then(|| JobOutput::digest(hash, data)))
         });
-        match digest.map_web_err(cx)? {
+        let job = match digest.map_web_err(cx)? {
             // It settles in a task of its own, however short the input is.
             Some(digest) => SubtleJob::Done(Ok(digest)),
             None => SubtleJob::Digest(hash, copy_bytes(&cx.heap, data)?),
-        }
-        .schedule(cx)
+        };
+        Ok(job.schedule(cx))
     }
 
     pub(crate) fn generate_key<'a>(
@@ -382,7 +382,7 @@ impl SubtleCrypto {
             GenerateKeyOperation::new(&algorithm, key_args.is_extractable, key_args.usages)
                 .map_web_err(cx)?;
         if generate.should_run_off_thread() {
-            return SubtleJob::GenerateKey(generate).schedule(cx);
+            return Ok(SubtleJob::GenerateKey(generate).schedule(cx));
         }
         promise_from_output(cx, generate.run().map(JobOutput::from))
     }
@@ -403,7 +403,7 @@ impl SubtleCrypto {
         .and_then(|()| {
             DeriveBitsOperation::new(algorithm, &base_key, length_algorithm.key_length()?)
         });
-        SubtleJob::DeriveBits(derive.map_web_err(cx)?, Some(import_params)).schedule(cx)
+        Ok(SubtleJob::DeriveBits(derive.map_web_err(cx)?, Some(import_params)).schedule(cx))
     }
 
     pub(crate) fn derive_bits<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> MethodResult<'a> {
@@ -419,7 +419,7 @@ impl SubtleCrypto {
             KeyUsage::DeriveBits,
         )
         .and_then(|()| DeriveBitsOperation::new(algorithm, &base_key, length));
-        SubtleJob::DeriveBits(derive.map_web_err(cx)?, None).schedule(cx)
+        Ok(SubtleJob::DeriveBits(derive.map_web_err(cx)?, None).schedule(cx))
     }
 
     pub(crate) fn import_key<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> MethodResult<'a> {
@@ -469,7 +469,7 @@ impl SubtleCrypto {
                 cx.heap.create_jwk(&jwk)?
             }
         };
-        fulfilled_or_pending_promise(cx, exported)
+        Ok(fulfilled_or_pending_promise(cx, exported))
     }
 
     pub(crate) fn wrap_key<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> MethodResult<'a> {
@@ -552,7 +552,7 @@ impl SubtleCrypto {
             ciphertext: cx.heap.create_array_buffer_from_vec(ciphertext)?,
         }
         .into_js(&cx.heap)?;
-        fulfilled_or_pending_promise(cx, bits)
+        Ok(fulfilled_or_pending_promise(cx, bits))
     }
 
     pub(crate) fn encapsulate_key<'a>(
@@ -577,7 +577,7 @@ impl SubtleCrypto {
             shared_key: CryptoKey::create(&cx.heap, shared_key),
         }
         .into_js(&cx.heap)?;
-        fulfilled_or_pending_promise(cx, encapsulated)
+        Ok(fulfilled_or_pending_promise(cx, encapsulated))
     }
 
     pub(crate) fn decapsulate_bits<'a>(

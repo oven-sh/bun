@@ -14,6 +14,10 @@ bun build <entry points>
   Set <code>NODE_ENV=development</code>
 </ParamField>
 
+<ParamField path="--tsconfig-override" type="string">
+  Specify custom <code>tsconfig.json</code>. Default <code>$cwd/tsconfig.json</code>
+</ParamField>
+
 <ParamField path="--tsconfig-raw" type="string">
   Use this JSON in place of every <code>tsconfig.json</code>. Paths in it are relative to the working directory.{" "}
   <code>--check</code> and <code>--dts</code> do not read it, and <code>--aot</code> does not support it

@@ -2672,6 +2672,27 @@ describe("bundler", () => {
     run: { stdout: "2 3" },
   });
 
+  for (const bundling of [true, false]) {
+    itBundled(`minify/InOperatorMovedIntoForInitializer${bundling ? "" : "NoBundle"}`, {
+      files: {
+        "/entry.js": /* js */ `
+          function empty() {}
+          console.log([
+            (o, a) => { empty(a = () => { if ("x" in o) throw 0; return 0; }, 0); while (o.y) o.y--; return a(); },
+            (o, a) => { a = () => { if ("x" in o) throw 0; return 1; }; while (o.y) o.y--; return a(); },
+            o => { var f = (a = "x" in o) => a; for (var i = 0; i < 1; i++); return f(); },
+            (o, a) => { ({ a = "x" in o } = o); while (o.y) o.y--; return a; },
+            o => { [o["x" in o]] = [2]; while (o.y) o.y--; return o.false; },
+            o => { var { a = "x" in o, ["x" in o]: b } = o; while (o.y) o.y--; return a; },
+          ].map(f => f({})).join());
+        `,
+      },
+      bundling,
+      minifyRestructure: true,
+      run: { stdout: "0,1,false,false,2,false" },
+    });
+  }
+
   itMinified("minify/FieldsAfterSuperAfterEarlyReturn", {
     files: {
       "/entry.ts": /* ts */ `

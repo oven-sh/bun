@@ -3185,12 +3185,9 @@ impl<'a> Transfer<'_, 'a, '_> {
                     (Order::Slot, [&b"!"[..], &text].concat())
                 }
                 Place::MemberType
-                    if self
-                        .optional_parameter_properties
-                        .contains_key(&(source, key)) =>
+                    if let Some(&(annotation, is_parenthesized)) =
+                        self.optional_parameter_properties.get(&(source, key)) =>
                 {
-                    let (annotation, is_parenthesized) =
-                        self.optional_parameter_properties[&(source, key)];
                     let (open, close): (&[u8], &[u8]) = if is_parenthesized {
                         (b" (", b") | undefined")
                     } else {
@@ -3794,11 +3791,9 @@ impl<'a> Transfer<'_, 'a, '_> {
                         _ if linked.replaced_statements.contains(&(index, id.0)) => continue,
                         StmtKind::Module(_)
                             if depth == 0
-                                && module.merged_augmentation_text(statement).is_some() =>
+                                && let Some(text) = module.merged_augmentation_text(statement) =>
                         {
-                            module
-                                .merged_augmentation_text(statement)
-                                .unwrap_or_default()
+                            text
                         }
                         StmtKind::Module(_) if depth > 0 => continue,
                         StmtKind::Module(_) if !syntax.is_type_only_statement(id) => {

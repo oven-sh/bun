@@ -1898,6 +1898,11 @@ impl Ordinal {
         debug_assert!(int >= 0);
         Self(int)
     }
+    /// `None` if `int` is negative.
+    #[inline]
+    pub const fn try_from_zero_based(int: core::ffi::c_int) -> Option<Self> {
+        if int >= 0 { Some(Self(int)) } else { None }
+    }
     /// `None` if `int` is zero or negative.
     #[inline]
     pub const fn try_from_one_based(int: core::ffi::c_int) -> Option<Self> {
@@ -4677,9 +4682,10 @@ impl core::fmt::Display for f16 {
 // callsites (audited r5) are bundler/parser hot paths where Linux ftrace is
 // the profiling target. Windows/other platforms are no-ops.
 pub mod perf {
+    use crate::{AtomicTriState, TriState};
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use core::sync::atomic::AtomicBool;
-    use core::sync::atomic::{AtomicU8, Ordering};
+    use core::sync::atomic::Ordering;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     use std::sync::Once;
 
@@ -4714,10 +4720,7 @@ pub mod perf {
     // on every `trace()` call across the bundler/parser hot paths). The flag
     // is write-once-at-init so Relaxed is sufficient; a benign init race just
     // re-runs the env probe.
-    const UNSET: u8 = 0;
-    const DISABLED: u8 = 1;
-    const ENABLED: u8 = 2;
-    static IS_ENABLED: AtomicU8 = AtomicU8::new(UNSET);
+    static IS_ENABLED: AtomicTriState = AtomicTriState::unknown();
 
     #[cold]
     fn is_enabled_init() -> bool {
@@ -4733,16 +4736,19 @@ pub mod perf {
         // only need Linux ftrace. T0 therefore reports disabled on macOS.
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let on = false;
-        IS_ENABLED.store(if on { ENABLED } else { DISABLED }, Ordering::Relaxed);
+        IS_ENABLED.store(
+            if on { TriState::Yes } else { TriState::No },
+            Ordering::Relaxed,
+        );
         on
     }
 
     #[inline]
     pub(crate) fn is_enabled() -> bool {
         match IS_ENABLED.load(Ordering::Relaxed) {
-            DISABLED => false,
-            ENABLED => true,
-            _ => is_enabled_init(),
+            TriState::No => false,
+            TriState::Yes => true,
+            TriState::Unknown => is_enabled_init(),
         }
     }
 

@@ -890,9 +890,9 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         let mut seen: FxHashSet<(Atom, u32, Atom, Option<FileId>)> = FxHashSet::default();
         for (caller, passed) in passed {
             let (property, place) = (passed.property, passed.place);
-            if !loads.contains_key(&(property, place)) {
+            let Some(under_name) = loads.get(&(property, place)) else {
                 continue;
-            }
+            };
             let called = (passed.loaded_at).and_then(|site| find_loaded_file(code, caller, site));
             let is_whole = passed.loaded_at.is_some() && property == known::exports;
             if (passed.loaded_at.is_some() && called.is_none())
@@ -913,7 +913,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             }
             let (source, naming) = match found.is_empty() && !is_whole {
                 true => {
-                    found.extend(loads.get(&(property, place)).into_iter().flatten());
+                    found.extend(under_name);
                     (NameSource::Guessed, Naming::Guess)
                 }
                 false => (NameSource::Written, Naming::Sure),

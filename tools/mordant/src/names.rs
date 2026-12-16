@@ -12,7 +12,6 @@ const GROUPS: &[(&str, &[&str])] = &[
             "always_unwrapped_option",
             "parallel_vecs",
             "parallel_params",
-            "stringly_state",
             "tuple_wants_struct",
             "some_still_unchecked",
         ],
@@ -77,6 +76,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "freed_while_borrowed",
         ],
     ),
+    ("size", &["compressible_embed", "wide_table"]),
     ("unused", &["unused_pub"]),
     ("custom", &["forbidden_reach"]),
 ];

@@ -1,0 +1,2 @@
+[bun_bundler]
+"compressible_embed:src/bundler/ParseTask.rs" = 1

@@ -1240,8 +1240,7 @@ fn reads_crlf_as_lf(path: &[u8], text: &[u8]) -> bool {
     ];
     let extension = bun_paths::extension(path).to_ascii_lowercase();
     // cmd.exe can miss a label after a bare `\n`.
-    let is_all_crlf =
-        || strings::count_char(text, b'\n') == strings::split(text, b"\r\n").count() - 1;
+    let is_all_crlf = || strings::count_char(text, b'\n') == strings::count(text, b"\r\n");
     normalize::kind_for(path).is_some()
         || is_only_read(path, text)
         || (ALSO.contains(&&*extension)

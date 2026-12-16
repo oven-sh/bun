@@ -2085,46 +2085,26 @@ impl<'a, 'log> Lexer<'a, 'log> {
         if strings::has_prefix_with_word_boundary(chunk, b"jsx") {
             if let Some(span) = PragmaArg::scan(self.start + offset_for_errors, b"jsx", chunk) {
                 self.jsx_pragma._jsx = span;
-                return "jsx".len()
-                    + if span.range.len > 0 {
-                        usize::try_from(span.range.len).expect("int cast")
-                    } else {
-                        0
-                    };
+                return "jsx".len() + span.text.len();
             }
         } else if strings::has_prefix_with_word_boundary(chunk, b"jsxFrag") {
             if let Some(span) = PragmaArg::scan(self.start + offset_for_errors, b"jsxFrag", chunk) {
                 self.jsx_pragma._jsx_frag = span;
-                return "jsxFrag".len()
-                    + if span.range.len > 0 {
-                        usize::try_from(span.range.len).expect("int cast")
-                    } else {
-                        0
-                    };
+                return "jsxFrag".len() + span.text.len();
             }
         } else if strings::has_prefix_with_word_boundary(chunk, b"jsxRuntime") {
             if let Some(span) =
                 PragmaArg::scan(self.start + offset_for_errors, b"jsxRuntime", chunk)
             {
                 self.jsx_pragma._jsx_runtime = span;
-                return "jsxRuntime".len()
-                    + if span.range.len > 0 {
-                        usize::try_from(span.range.len).expect("int cast")
-                    } else {
-                        0
-                    };
+                return "jsxRuntime".len() + span.text.len();
             }
         } else if strings::has_prefix_with_word_boundary(chunk, b"jsxImportSource") {
             if let Some(span) =
                 PragmaArg::scan(self.start + offset_for_errors, b"jsxImportSource", chunk)
             {
                 self.jsx_pragma._jsx_import_source = span;
-                return "jsxImportSource".len()
-                    + if span.range.len > 0 {
-                        usize::try_from(span.range.len).expect("int cast")
-                    } else {
-                        0
-                    };
+                return "jsxImportSource".len() + span.text.len();
             }
         } else if let Some(url) = chunk.strip_prefix(b" sourceMappingURL=") {
             // Nothing in the URL is a pragma. These can be extremely long, so we use SIMD.

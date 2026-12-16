@@ -251,8 +251,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline(never)]
     pub(crate) fn mangle_class(&self, class: &mut G::Class) {
         // Lowering hands the keys to the decorators, and assigns fields only if no key is computed
-        if class.has_decorators
-            || class.should_lower_standard_decorators
+        if class.decorators != G::ClassDecorators::None
             || (TYPESCRIPT && !self.options.use_define_for_class_fields)
         {
             return;

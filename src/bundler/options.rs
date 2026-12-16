@@ -795,9 +795,6 @@ pub(crate) fn defines_from_transform_options(
         let flags = DefineFlags::ONLY_MATCHES_PLAIN_DOT;
         raw_defines.insert(b"process.env.NODE_ENV", (&quoted_node_env, flags));
         raw_defines.insert(b"process.env.BUN_ENV", (&quoted_node_env, flags));
-        if framework_env.is_some_and(|env| env.node_env != ForceNodeEnv::Unspecified) {
-            env_defines.retain(|&(name, _)| !matches!(name, b"NODE_ENV" | b"BUN_ENV"));
-        }
 
         // Automatically set `process.browser` to `true` for browsers and false for node+js
         // This enables some extra dead code elimination
@@ -817,6 +814,10 @@ pub(crate) fn defines_from_transform_options(
             ..parse_define_expr(value, log, bump)?
         };
         insert_define(&mut define, key, data, log);
+    }
+    if framework_env.is_some_and(|env| env.node_env != ForceNodeEnv::Unspecified) {
+        // The mode stays, and so does a define, which can be there to keep a variable out of the bundle
+        env_defines.retain(|&(name, _)| define.get(&[b"process", b"env", name]).is_none());
     }
     for &(name, value) in &env_defines {
         let data = DefineData {
@@ -931,28 +932,25 @@ pub fn loaders_from_transform_options(
         loaders.insert(ext, loader_values[i]);
     }
 
-    // contains+insert (only when absent); `Loader` is not `Default`
-    // so the `V: Default`-gated `StringArrayHashMap::get_or_put_value` does not
-    // apply.
     for ext in DEFAULT_LOADER_EXT {
-        if !loaders.contains(*ext) {
-            loaders.insert(*ext, *DEFAULT_LOADERS.get(*ext).unwrap());
-        }
+        loaders
+            .entry_ref(*ext)
+            .or_insert_with(|| *DEFAULT_LOADERS.get(*ext).unwrap());
     }
 
     if target.is_bun() {
         for ext in DEFAULT_LOADER_EXT_BUN {
-            if !loaders.contains(*ext) {
-                loaders.insert(*ext, *DEFAULT_LOADERS.get(*ext).unwrap());
-            }
+            loaders
+                .entry_ref(*ext)
+                .or_insert_with(|| *DEFAULT_LOADERS.get(*ext).unwrap());
         }
     }
 
     if target == Target::Browser {
         for ext in DEFAULT_LOADER_EXT_BROWSER {
-            if !loaders.contains(*ext) {
-                loaders.insert(*ext, *DEFAULT_LOADERS.get(*ext).unwrap());
-            }
+            loaders
+                .entry_ref(*ext)
+                .or_insert_with(|| *DEFAULT_LOADERS.get(*ext).unwrap());
         }
     }
 
@@ -1342,13 +1340,13 @@ pub use bun_options_types::ForceNodeEnv;
 pub use bun_options_types::bundle_enums::{RequestedNodeEnv, TreeShaking};
 
 /// Manual deep clone for `MacroRemap` (= `StringArrayHashMap<StringArrayHashMap<Box<[u8]>>>`).
-/// The inner map's `clone()` is an inherent fallible method (not `impl Clone`),
+/// The inner map's `clone()` is an inherent method (not `impl Clone`),
 /// so the outer `StringArrayHashMap::<V: Clone>::clone()` bound is unmet —
 /// rebuild entrywise instead.
 fn clone_macro_remap(src: &MacroRemap) -> MacroRemap {
     let mut out = MacroRemap::default();
     for (k, v) in src.iter() {
-        out.put(k, bun_core::handle_oom(v.clone()));
+        out.put(k, v.clone());
     }
     out
 }
@@ -1399,8 +1397,8 @@ impl<'a> BundleOptions<'a> {
             bundler_feature_flags: self
                 .bundler_feature_flags
                 .as_deref()
-                .map(|s| Box::new(bun_core::handle_oom(s.clone()))),
-            loaders: bun_core::handle_oom(self.loaders.clone()),
+                .map(|s| Box::new(s.clone())),
+            loaders: self.loaders.clone(),
             jsx: self.jsx.clone(),
             ts_config: self.ts_config,
             auto_import_jsx: self.auto_import_jsx,
@@ -1455,10 +1453,10 @@ impl<'a> BundleOptions<'a> {
             macro_remap: clone_macro_remap(&self.macro_remap),
             no_macros: self.no_macros,
             conditions: ESMConditions {
-                default: bun_core::handle_oom(self.conditions.default.clone()),
-                import: bun_core::handle_oom(self.conditions.import.clone()),
-                require: bun_core::handle_oom(self.conditions.require.clone()),
-                style: bun_core::handle_oom(self.conditions.style.clone()),
+                default: self.conditions.default.clone(),
+                import: self.conditions.import.clone(),
+                require: self.conditions.require.clone(),
+                style: self.conditions.style.clone(),
             },
             tree_shaking: self.tree_shaking,
             tree_shaking_override: self.tree_shaking_override,

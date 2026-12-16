@@ -144,6 +144,9 @@ impl<W: WriterTrait> Printer<'_, W> {
 
     /// The plain key that a computed key turns into.
     pub(crate) fn late_fold_key(&mut self, key: Expr) -> Option<Expr> {
+        if !self.folds_late() && !matches!(key.data, ExprData::EDot(_)) {
+            return None;
+        }
         let key = self.try_late_fold(key)?.unwrap_inlined();
         match key.data {
             ExprData::ENumber(_) => true,

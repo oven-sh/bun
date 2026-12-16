@@ -66,6 +66,34 @@ describe("the transpiler keeps reads in order", () => {
     expect(result).toEqual({ stdout: "true true true\n", stderr: "", exitCode: 0 });
   });
 
+  test("around a toString()", async () => {
+    const source = `
+      let value = 0;
+      const object = { toString: () => new Thread(() => (value++, "o")).join() };
+      function before() { const read = value; return \`\${object}:\${read}\`; }
+      function after() { const head = object + ":"; return head + \`\${value}\`; }
+      function afterEmpty() { const head = object + ""; return head + (":" + value); }
+      function shadowed(globalThis, it = { toString: () => new Thread(() => (globalThis++, "o")).join() }) {
+        const read = globalThis;
+        return \`\${it}:\${read}\`;
+      }
+      console.log(before(), after(), afterEmpty(), shadowed(0));`;
+    const result = await run([bunExe(), "--useJSThreads", "-e", source]);
+    expect(result).toEqual({ stdout: "o:0 o:2 o:3 o:0\n", stderr: "", exitCode: 0 });
+  });
+
+  test("and still finds a define behind a variable", async () => {
+    const source = `
+      function ofGlobal(x) { const it = globalThis; return x ?? it.NAME; }
+      function ofMeta(x) { const it = import.meta; return x ?? it.NAME; }
+      function ofEnv(x) { const it = import.meta.env; return x ?? it.NAME; }
+      function ofKey(x) { ofEnv(); const key = "NAME"; return x ?? globalThis[key]; }
+      console.log(ofGlobal(), ofMeta(), ofEnv(), ofKey());`;
+    const defines = ["globalThis", "import.meta", "import.meta.env"].map((it, i) => `--define=${it}.NAME="${i}"`);
+    const result = await run([bunExe(), "--useJSThreads", ...defines, "-e", source]);
+    expect(result).toEqual({ stdout: "0 1 2 0\n", stderr: "", exitCode: 0 });
+  });
+
   test("in imported and required files", async () => {
     using dir = tempDir("threads-order-of-reads", files);
     await expectOrder(String(dir), bunExe(), "--useJSThreads", join(String(dir), "main.mjs"));

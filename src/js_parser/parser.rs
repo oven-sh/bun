@@ -402,7 +402,7 @@ pub mod Runtime {
             }
 
             if self.keeps_read_order {
-                hasher.update(b"keeps_read_order");
+                hasher.update(b"read_order");
             }
 
             if self.lists_loads {

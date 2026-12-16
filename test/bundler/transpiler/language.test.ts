@@ -33,6 +33,13 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       test();`,
     output: "1\n2",
   },
+  "the text of a function in a block that is not hoisted": {
+    code: `
+      function test(f) { { function f() {} console.log(String(f)); } console.log(f); }
+      test(1);`,
+    output: "function f() {}\n1",
+    runs: ["run"],
+  },
   "a function in a block of strict code": {
     code: `
       "use strict";

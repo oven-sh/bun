@@ -108,6 +108,8 @@ const rejected: [string[], string][] = [
   [["compile", "--no-compile-runtime", "--compile-executable-path=bun"], needsRuntime("--compile-executable-path")],
   [["compile", "--no-compile-runtime", "--aot-symbols"], needsRuntime("--aot-symbols")],
   [["compile", "--aot", "--no-aot"], "Cannot use both --aot and --no-aot"],
+  [["compile", "--development", "--production"], "--development cannot be used with --production"],
+  [["build", "--development", "--app"], "--development cannot be used with --app"],
   [["build", "--compile", "--aot", `--target=${other}`], aotCrossCompile],
   [
     ["compile", `--target=${other}`],

@@ -136,7 +136,8 @@ pub fn apply_standalone_runtime_flags(
     use bun_options_types::schema::api::DotEnvBehavior;
     let disable_env = graph.flags.contains(Flags::DISABLE_DEFAULT_ENV_FILES);
     b.options.env.disable_default_env_files = disable_env;
-    b.options.env.behavior = if disable_env {
+    // `disable` also drops `--env-file`, and inlines `NODE_ENV` into code from disk.
+    b.options.env.behavior = if disable_env && graph.compiled_program.is_none() {
         DotEnvBehavior::disable
     } else {
         DotEnvBehavior::LoadAllWithoutInlining

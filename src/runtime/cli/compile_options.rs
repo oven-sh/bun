@@ -6,7 +6,7 @@ use bun_clap as clap;
 use bun_core::{CodeGenerationFromStrings, Global, strings};
 use bun_options_types::aot_options::CompiledOutput;
 use bun_options_types::aot_options::{AotOptions, ExplainSet, HeapSize};
-use bun_options_types::bundle_enums::Format;
+use bun_options_types::bundle_enums::{Format, RequestedNodeEnv};
 use bun_options_types::compile_target::CompileTarget;
 use bun_options_types::context::{Debugger, HotReload};
 use bun_options_types::schema::api;
@@ -742,8 +742,14 @@ fn resolve_trim<'a>(flags: &CompileFlags<'a>) -> Result<TrimRequest, OptionError
 }
 
 impl CompileSettings {
-    pub(crate) fn trim_request(&self) -> &TrimRequest {
-        self.aot.as_ref().map_or(&self.trim, |aot| &aot.trim)
+    /// A program that is compiled in place starts as it does under `bun run`.
+    pub(crate) fn reads_dotenv_by_default(&self) -> bool {
+        self.aot.as_ref().is_none_or(|aot| aot.runs_in_place)
+    }
+
+    pub(crate) fn reads_bunfig_by_default(&self) -> bool {
+        let trim = self.aot.as_ref().map_or(&self.trim, |aot| &aot.trim);
+        self.reads_dotenv_by_default() && !trim.removes_unused
     }
 }
 
@@ -1151,9 +1157,21 @@ pub(crate) fn parse_build_flags(cmd: Tag, args: &clap::Args<clap::Help>, ctx: Co
         Err(error) => exit_with_error(&error, origin),
     };
     let options = &mut ctx.bundler_options;
-    if settings.trim_request().removes_unused && !args.flag(b"--compile-autoload-bunfig") {
+    if !settings.reads_bunfig_by_default() && !args.flag(b"--compile-autoload-bunfig") {
         options.compile_autoload_bunfig = false;
     }
+    if !settings.reads_dotenv_by_default() && !args.flag(b"--compile-autoload-dotenv") {
+        options.compile_autoload_dotenv = false;
+    }
+    options.node_env = if args.flag(b"--development") {
+        RequestedNodeEnv::Development
+    } else if args.flag(b"--production") {
+        RequestedNodeEnv::Production
+    } else if cmd == Tag::CompileCommand || settings.aot.is_some() {
+        RequestedNodeEnv::ProductionByDefault
+    } else {
+        RequestedNodeEnv::Unspecified
+    };
     options.aot = settings.aot;
     options.trim = settings.trim;
 }

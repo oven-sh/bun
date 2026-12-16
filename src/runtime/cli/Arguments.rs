@@ -678,6 +678,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
         parse_param!(
             "--production                     Set NODE_ENV=production and enable minification"
         ),
+        parse_param!("--development                    Set NODE_ENV=development"),
         parse_param!(
             "--compile                        Generate a standalone Bun executable containing your bundled code"
         ),
@@ -691,13 +692,13 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--compile-jit-policy <NUMBER>    JIT tier-up threshold scale the executable starts with (default 1 = normal; see Bun.unsafe.setJITPolicy)"
         ),
         parse_param!(
-            "--compile-autoload-dotenv        Enable autoloading of .env files in standalone executable (default: true)"
+            "--compile-autoload-dotenv        Enable autoloading of .env files in standalone executable (default: true, or false with --aot)"
         ),
         parse_param!(
             "--no-compile-autoload-dotenv     Disable autoloading of .env files in standalone executable"
         ),
         parse_param!(
-            "--compile-autoload-bunfig        Enable autoloading of bunfig.toml in standalone executable (default: true)"
+            "--compile-autoload-bunfig        Enable autoloading of bunfig.toml in standalone executable (default: true, or false with --aot or --trim)"
         ),
         parse_param!(
             "--no-compile-autoload-bunfig     Disable autoloading of bunfig.toml in standalone executable"
@@ -2095,8 +2096,6 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             if any_html {
                 ctx.bundler_options.css_chunking = true;
             }
-
-            ctx.bundler_options.production = true;
         }
     }
 
@@ -2570,6 +2569,7 @@ fn parse_build_command_options(
             ("--bytecode", args.flag(b"--bytecode")),
             ("--app", args.flag(b"--app")),
             ("--no-bundle", args.flag(b"--no-bundle")),
+            ("--development", args.flag(b"--development")),
         ];
         if let Some((flag, _)) = unsupported.iter().find(|(_, is_set)| *is_set) {
             Output::err_generic("--library cannot be used with {}", format_args!("{}", flag));
@@ -2633,6 +2633,11 @@ fn parse_build_command_options(
     }
 
     let production = args.flag(b"--production");
+    if args.flag(b"--development") && (production || args.flag(b"--app")) {
+        let other = if production { "--production" } else { "--app" };
+        Output::err_generic("--development cannot be used with {}", (other,));
+        Global::exit(1);
+    }
 
     if args.flag(b"--app") {
         if !FeatureFlags::bake() {

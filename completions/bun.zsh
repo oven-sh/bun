@@ -590,6 +590,7 @@ _bun_build_completion() {
         '*: :->file' \
         '--outfile[Write the output to a specific file (default: stdout)]:outfile' \
         '--outdir[Write the output to a directory (required for splitting)]:outdir' \
+        '--development[Set NODE_ENV=development]' \
         '--minify[Enable all minification flags]' \
         '--minify-whitespace[Remove unneeded whitespace]' \
         '--minify-syntax[Transform code to use less syntax]' \
@@ -801,6 +802,7 @@ _bun_compile_completion() {
         '--env[Inline environment variables\: inline, disable or a prefix*]:env' \
         '--asset[Embed a file or directory into the executable]:asset:_files' \
         '--external[Exclude a module from the executable]:external' \
+        '--development[Set NODE_ENV=development]' \
         '--minify[Enable all minification flags]' \
         '--sourcemap[Build with sourcemaps]:sourcemap' \
         '--tsconfig-override[Use this tsconfig.json]:tsconfig-override:_files' \
@@ -852,6 +854,7 @@ _bun_check_completion() {
         '--aot[Also report the errors bun compile would report for these entry points]' \
         '--explain[With --aot\: print a report. guards lists every type guard that can fail at run time]:report' \
         '--define[With --aot\: substitute k with v while parsing, like bun compile --define]:define' \
+        '--development[With --aot\: check a development build, like bun compile --development]' \
         '--help[Print this help menu]' \
         '-h[Print this help menu]' &&
         ret=0

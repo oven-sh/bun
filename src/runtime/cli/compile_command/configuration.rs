@@ -548,11 +548,7 @@ fn finish(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) -> Result<(),
         .prefix
         .clone_from(&ctx.bundler_options.env_prefix);
 
-    if ctx.bundler_options.production {
-        // SAFETY: `env` is a process-lifetime singleton set in `Transpiler::init`.
-        unsafe { (*this_transpiler.env).map.put(b"NODE_ENV", b"production") };
-    }
-
+    this_transpiler.set_node_env_of_process(ctx.bundler_options.node_env);
     this_transpiler.configure_defines()?;
     this_transpiler.configure_from_tsconfig();
 
@@ -576,7 +572,7 @@ fn finish(ctx: &ContextData, this_transpiler: &mut Transpiler<'_>) -> Result<(),
         this_transpiler.resolver.opts.preserve_symlinks = preserves_symlinks;
     }
 
-    if ctx.bundler_options.production {
+    if this_transpiler.builds_for_production() {
         this_transpiler.options.jsx.development = false;
         this_transpiler.resolver.opts.jsx.development = false;
     }

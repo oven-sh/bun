@@ -37,7 +37,7 @@ test("an executable resolves, loads, serves and starts workers without a transpi
   using cwd = tempDir("aot-transpiler-at-first-need-cwd", {});
   const executable = join(String(dir), isWindows ? "main.exe" : "main");
   const built = await run(
-    [bunExe(), "build", "--compile", "--aot", "--outfile", executable, "main.js", "worker.js"],
+    [bunExe(), "compile", "--compile-autoload-dotenv", "--outfile", executable, "main.js", "worker.js"],
     String(dir),
     bunEnv,
   );

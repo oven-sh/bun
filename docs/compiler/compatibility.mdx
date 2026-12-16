@@ -14,7 +14,8 @@ The differences come from doing the work at build time. The executable only cont
 | [Reads files next to its source](#files-beside-your-code)         | Embed them with `--asset`                  |
 | [Starts a copy of itself](#start-a-copy-of-your-program)          | Leave the script path out of the arguments |
 | [Imports a path it builds at runtime](#dynamic-imports)           | Start the path with a folder               |
-| [Reads `process.env.NODE_ENV`](#build-time-constants)             | Set it when you build, too                 |
+| [Reads `process.env.NODE_ENV`](#build-time-constants)             | Pass `--development` for `development`     |
+| [Needs `.env` or `bunfig.toml`](#config-files) at runtime         | Turn them on when you build                |
 | [Patches built-ins](#built-in-objects-are-read-only) like `Array` | Add methods instead of replacing them      |
 | [Uses `eval` or `new Function`](#code-from-strings)               | Keep that code out of hot paths            |
 | [Hooks `require()`](#loader-hooks-and-the-module-cache)           | Use `paths` in `tsconfig.json`             |
@@ -198,27 +199,37 @@ Next.js and Angular load your pages by dynamic paths. [Libraries](/compiler/libr
 
 ## Build-time constants
 
-The build replaces `process.env.NODE_ENV`, `process.env.BUN_ENV`, `process.platform` and `process.arch` with their values, as `bun build --compile` does. Setting `NODE_ENV` when you run the executable doesn't change `process.env.NODE_ENV`:
+The build replaces `process.env.NODE_ENV`, `process.env.BUN_ENV`, `process.platform` and `process.arch` with their values. `process.env.NODE_ENV` is `production`, even if you set `NODE_ENV` when you build or run:
 
 ```ts env.ts icon="/icons/typescript.svg"
 console.log(process.env.NODE_ENV);
 ```
 
 ```bash terminal icon="terminal"
-bun compile ./env.ts && NODE_ENV=production ./env
+bun compile ./env.ts && NODE_ENV=development ./env
 ```
 
 ```txt
-development
+production
 ```
 
-Set it when you build, or pass `--production`:
+For a development build, pass `--development`:
 
 ```bash terminal icon="terminal"
-NODE_ENV=production bun compile ./env.ts
+bun compile ./env.ts --development
 ```
 
-Other ways to read the variable, like `const { NODE_ENV } = process.env` or `Bun.env.NODE_ENV`, still get the value at runtime. Keep setting it there as well.
+Other ways to read the variable, like `const { NODE_ENV } = process.env` or `Bun.env.NODE_ENV`, still get the value at runtime. So does code that the executable loads from disk. Keep setting it there as well.
+
+## Config files
+
+The executable doesn't read `.env` or `bunfig.toml` from the folder it runs in. To read them, pass these flags:
+
+```bash terminal icon="terminal"
+bun compile ./server.ts --compile-autoload-dotenv --compile-autoload-bunfig
+```
+
+To read `.env.production`, also set `NODE_ENV=production` when you run it.
 
 ## Built-in objects are read-only
 
@@ -405,8 +416,8 @@ These differences are rare, and most of them come without a warning.
 | Breakpoints and `debugger`                                      | Debug the source with `bun --inspect-brk ./app.ts`                                         |
 | `--inspect` in `BUN_OPTIONS`, `BUN_INSPECT`                     | Build with `--compile-inspector`                                                           |
 | `--preload` or `--import` in `BUN_OPTIONS`                      | Import the file from your entry point, or build with `--compile-inspector`                 |
-| `preload` in `bunfig.toml`                                      | Ignored unless you build with `--compile-inspector`. Import the file from your entry point |
-| The same, with `--no-compile-function-source` or `--obfuscate`  | The executable won't start. Build with `--no-compile-autoload-bunfig`                      |
+| `preload` in `bunfig.toml`                                      | Import that file, or build with both `--compile-autoload-bunfig` and `--compile-inspector` |
+| The same, with `--no-compile-function-source` or `--obfuscate`  | The executable won't start. Leave out `--compile-autoload-bunfig`                          |
 | `--unhandled-rejections` or `--sql-preconnect` in `BUN_OPTIONS` | Pass the flag at build time with `--compile-exec-argv`                                     |
 | `ShadowRealm`                                                   | Use a `node:vm` context                                                                    |
 | `cc()` from `bun:ffi`, on Linux 6.7 and later                   | Compile the C file first, then `dlopen()` it                                               |

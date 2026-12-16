@@ -100,6 +100,28 @@ pub enum ForceNodeEnv {
     Production,
 }
 
+impl ForceNodeEnv {
+    pub fn value(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Unspecified => None,
+            Self::Development => Some(b"development"),
+            Self::Production => Some(b"production"),
+        }
+    }
+}
+
+/// The mode that a build asks for.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub enum RequestedNodeEnv {
+    #[default]
+    Unspecified,
+    Development,
+    Production,
+    /// Unless `process.env.NODE_ENV` is defined as `"development"`.
+    ProductionByDefault,
+}
+
 /// package.json `"type"` field.
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]

@@ -142,7 +142,8 @@ If the project also has an ESLint config, Bun uses the oxlint config. Pick the o
 
 If `bun lint` and oxlint 1.87 disagree about a rule, that's a bug. [Open an issue](https://github.com/oven-sh/bun/issues). These differences are intentional:
 
-- **The rules are oxlint 1.87's**, whatever version you had installed. One option is from a later oxlint: `allowMixedPromiseArrays` of [`typescript/await-thenable`](/lint/rules/typescript/await-thenable#options), from 1.90.
+- **The rules are oxlint 1.87's**, whatever version you had installed.
+- **One rule option is from a later oxlint**: `allowMixedPromiseArrays` of [`typescript/await-thenable`](/lint/rules/typescript/await-thenable#options), from 1.90. Any other option that a later oxlint added is rejected, like an option that no oxlint has. If a config that you extend sets one in its `rules`, set the rule again without it in your own `rules`.
 - **No `jsdoc/*` or `vue/*` rules.** If you turn one on by name, the run exits with code `2`. If you only list the plugin, you get a note. To run `eslint-plugin-jsdoc` or `eslint-plugin-vue` instead, add it to [`jsPlugins`](/lint/plugins) under another name, as in oxlint: `{ "name": "jsdoc-js", "specifier": "eslint-plugin-jsdoc" }`.
 - **An unknown rule doesn't stop the run.** oxlint rejects the config. Bun runs the other rules, then exits with code `2`. `--allow-unsupported` turns that into a warning.
 - **Output is sorted** by file and line. oxlint prints files as its threads finish.

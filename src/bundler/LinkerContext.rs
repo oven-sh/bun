@@ -3057,6 +3057,7 @@ struct PropertyAccess {
 }
 
 /// A `base.name` in decorator metadata that names no value of the namespace `base`.
+/// Not in esbuild, which has no `emitDecoratorMetadata` and so never reads a type at run time.
 struct TypeAccess {
     part_index: usize,
     base: Ref,

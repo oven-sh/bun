@@ -143,7 +143,8 @@ devTest("standard decorators runtime import", {
     "index.html": emptyHtmlFile({ styles: [], scripts: ["index.js"] }),
     "index.js": `
       const double = () => ({ init: value => value * 2 });
-      class A { @double accessor a = 1; }
+      const key = { toString: () => "a" };
+      class A { @double accessor [key] = 1; }
       console.log("a = " + new A().a);
     `,
   },

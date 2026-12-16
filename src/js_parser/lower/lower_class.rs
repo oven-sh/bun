@@ -706,7 +706,8 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
             let is_captured = is_computed && needs_value_of_key;
             if is_captured {
-                let (ref_, assign) = self.capture(p, b"_computedKey", key);
+                let value = Self::call_runtime(p, key.loc, b"__propKey", &[key]);
+                let (ref_, assign) = self.capture(p, b"_computedKey", value);
                 self.append_to_computed_property_chain(assign);
                 element.key_no_side_effects = Self::use_ref(p, ref_, key.loc);
             }

@@ -249,6 +249,10 @@ export var __privateSet = (obj, member, value, setter) => (
 );
 export var __privateMethod = (obj, member, method) => (__accessCheck(obj, member, "access private method"), method);
 
+// The key that `{ [key]: 0 }` defines. A key that a lowered class uses twice is converted only once.
+export var __propKey = key =>
+  typeof key === "string" || typeof key === "symbol" ? key : Reflect.ownKeys({ [key]: 0 })[0];
+
 export var __decoratorStart = base => [, , , __create(base?.[__knownSymbol("metadata")] ?? null)];
 var __decoratorStrings = ["class", "method", "getter", "setter", "accessor", "field", "value", "get", "set"];
 var __expectFn = fn => (fn !== void 0 && typeof fn !== "function" ? __typeError("Function expected") : fn);

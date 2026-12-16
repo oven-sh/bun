@@ -1,0 +1,2 @@
+[bun_sema_baselines]
+"tested_then_indexed:src/sema/baselines/lib.rs" = 1

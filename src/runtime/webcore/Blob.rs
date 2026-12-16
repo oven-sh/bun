@@ -2628,8 +2628,7 @@ pub(crate) fn on_structured_clone_deserialize(
                 PathOrFileDescriptorSerializeTag::Fd => {
                     let fd = Fd(read_number(reader)?);
                     // Wire bytes are untrusted: enforce the same range as `FdJsc::from_js_validated`
-                    // so a crafted record cannot materialize an fd no JS could construct (fd == -1
-                    // hits `Fd::as_borrowed_fd`'s `raw != -1` assert on posix and aborts).
+                    // so a crafted record cannot materialize an fd no JS could construct.
                     #[cfg(not(windows))]
                     if fd.0 < 0 {
                         return Err(crate::Error::InvalidValue);

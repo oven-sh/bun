@@ -342,7 +342,16 @@ fn parse_custom_at_rule_prelude<'bump, T: CustomAtRuleParser<'bump>>(
     }
 
     input.skip_whitespace();
-    let tokens = input.parse_with_raw_url_tokens(|i| TokenListFns::parse(i, options, 0))?;
+    let start = input.state();
+    // `@function --f(--a: url(a.png))`
+    let has_values = input
+        .expect_function()
+        .is_ok_and(|it| it.starts_with(b"--"));
+    input.reset(&start);
+    let tokens = match has_values {
+        true => TokenListFns::parse(input, options, 0)?,
+        false => input.parse_with_raw_url_tokens(|i| TokenListFns::parse(i, options, 0))?,
+    };
     Ok(AtRulePrelude::Unknown { name, tokens })
 }
 

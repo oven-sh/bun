@@ -859,6 +859,11 @@ describe("css parser", () => {
     ]);
   });
 
+  test.concurrent("a url() in the parameters of @function is bundled", async () => {
+    const { css } = await minify(`@function --f(--a: url(./a.png)) { result: var(--a) }`, { "a.png": "a" });
+    expect(css).toContain("url(data:image/png;base64,YQ==)");
+  });
+
   itBundled("css/UrlNoBundle", {
     bundling: false,
     files: { "/entry.css": `a { background: url(https://example.com/a.png) }` },

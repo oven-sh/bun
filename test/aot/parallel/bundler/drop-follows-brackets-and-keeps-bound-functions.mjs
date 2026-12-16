@@ -8,3 +8,4 @@ log(console["log"](1), console[method](2), console[method].call(console, 3), too
 const bound = [console.log.bind(console), console[method]["bind"](console, log("argument")), tools?.trace?.bind(null)];
 log(bound.map(it => [it(6), it.name, it.length]).join(" "), keys.bind(7), typeof console.log.bind, console.log.name);
 tools["kept"](8), tools.kept.bind(null)(9);
+log(typeof console[method].toString(), typeof console[Symbol.asyncIterator]());

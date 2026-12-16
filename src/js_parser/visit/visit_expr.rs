@@ -11,8 +11,9 @@ use crate::lower::defer_requires::function_called_in_place;
 use crate::lower::import_meta_glob::is_object_keys_call;
 use crate::p::P;
 use crate::parser::{
-    Consumer, ExprOut, FnOrArrowDataVisit, Form, HookCalls, PrependTempRefsOpts, ReactRefresh, Ref,
-    StrictModeFeature, ThenCatchChain, TransposeState, UsedAs, VisitArgsOpts, prefill,
+    Consumer, DroppedCalls, ExprOut, FnOrArrowDataVisit, Form, HookCalls, PrependTempRefsOpts,
+    ReactRefresh, Ref, StrictModeFeature, ThenCatchChain, TransposeState, UsedAs, VisitArgsOpts,
+    prefill,
 };
 use crate::scan::scan_side_effects::SideEffects;
 use bun_alloc::ArenaVecExt as _;
@@ -280,8 +281,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 // If the user passed --drop=console, drop all property accesses to console.
-                out.call_must_be_replaced_with_undefined =
-                    flags.contains(DefineFlags::METHOD_CALLS_MUST_BE_REPLACED_WITH_UNDEFINED);
+                if flags.contains(DefineFlags::METHOD_CALLS_MUST_BE_REPLACED_WITH_UNDEFINED) {
+                    out.dropped_calls = DroppedCalls::All;
+                }
             }
 
             // See `bind_exports_and_module`
@@ -704,10 +706,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 _ => UsedAs::Object,
             },
         );
-        if out.call_must_be_replaced_with_undefined && matches!(name, Some(b"bind")) {
+        if out.dropped_calls != DroppedCalls::None && matches!(name, Some(b"bind")) {
             out = p.bind_dropped_function(&mut e_.target, used_as);
         }
-        out.call_must_be_replaced_with_undefined |= is_dropped;
+        out.dropped_calls = match name {
+            _ if is_dropped => DroppedCalls::All,
+            Some(name) => out.dropped_calls.of_property(name),
+            None => out.dropped_calls.of_computed_property(&e_.index),
+        };
         let link = &mut *e_;
         end_substituted_optional_chain(&mut link.optional_chain, &link.target);
         match e_.index.data {
@@ -1197,10 +1203,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 _ => UsedAs::Object,
             },
         );
-        if out.call_must_be_replaced_with_undefined && e_.name == b"bind" {
+        if out.dropped_calls != DroppedCalls::None && e_.name == b"bind" {
             out = p.bind_dropped_function(&mut e_.target, used_as);
         }
-        out.call_must_be_replaced_with_undefined |= is_dropped;
+        out.dropped_calls = match is_dropped {
+            true => DroppedCalls::All,
+            false => out.dropped_calls.of_property(&e_.name),
+        };
         let link = &mut *e_;
         end_substituted_optional_chain(&mut link.optional_chain, &link.target);
 
@@ -1763,7 +1772,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // When a value is targeted by `--drop`, it will be removed.
             // The HMR APIs in `import.meta.hot` are implicitly dropped when HMR is disabled.
             let mut method_call_should_be_replaced_with_undefined =
-                target_out.call_must_be_replaced_with_undefined;
+                target_out.dropped_calls != DroppedCalls::None;
             if method_call_should_be_replaced_with_undefined {
                 match &e_.target.data {
                     // If we're removing this call, don't count any arguments as symbol uses

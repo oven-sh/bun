@@ -164,6 +164,7 @@ impl<'s> Folder<'_, 's> {
         let Some((obj, MemberKey::Name(name))) = hir.member_key(e) else {
             if let Some((obj, _)) = hir.member_key(e)
                 && let Some(&state) = self.path_states.get(&obj).filter(|it| it.is_dropped)
+                && self.is_dropped_computed_member(e)
             {
                 self.path_states.insert(
                     e,
@@ -622,6 +623,22 @@ impl<'s> Folder<'_, 's> {
     pub(super) fn is_assignment_target(&self, e: ExprId) -> bool {
         let target = self.find_outermost_cast(e);
         self.bound.get_assignment_target(self.hir, target).is_some()
+    }
+
+    /// `console[a]` in `console[a]()` or `console[a].call()`. `console[Symbol.asyncIterator]()` reads stdin.
+    fn is_dropped_computed_member(&self, e: ExprId) -> bool {
+        let name_of = |member| match self.hir.member_key(member) {
+            Some((_, MemberKey::Name(name))) => self.atoms.bytes(name),
+            _ => b"",
+        };
+        if let ExprKind::Index { index, .. } = self.hir[e].kind
+            && name_of(self.hir.skip_type_assertions(index)) == b"asyncIterator"
+        {
+            return false;
+        }
+        let method = (self.parent_expr(self.find_outermost_cast(e)))
+            .filter(|&parent| matches!(name_of(parent), b"call" | b"apply" | b"bind"));
+        self.is_called(method.unwrap_or(e))
     }
 
     fn is_called(&self, e: ExprId) -> bool {

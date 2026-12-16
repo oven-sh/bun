@@ -1673,12 +1673,25 @@ describe("bundler", () => {
       "in.js": `console.log(JSON.stringify(require('./foo').seen))`,
       "foo.js": `
         export var seen = []
-        seen.push(read); var read = 1
+        for (var key in 'a'); var key = 1; seen.push(key)
         assigned = 0; var assigned = 2; seen.push(assigned)
         var twice = 3; seen.push(twice); var twice = 4; seen.push(twice)
       `,
     },
-    run: { stdout: "[null,2,3,4]" },
+    run: { stdout: "[1,2,3,4]" },
+  });
+  // Engines do not treat a variable that a closure assigns as a constant
+  itBundled("extra/VarConstantLeavesWrapper", {
+    files: {
+      "in.js": `import { wrap } from 'pkg'; console.log(wrap(5)); globalThis.load = () => import('pkg/ring')`,
+      "node_modules/pkg/package.json": `{ "sideEffects": false }`,
+      "node_modules/pkg/index.js": `export * from './ring'`,
+      "node_modules/pkg/ring.js": `export var table = Array.of(); var MASK = 3; export var wrap = i => i & MASK`,
+    },
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain("var table, MASK = 3, wrap = ");
+    },
+    run: { stdout: "1" },
   });
   itBundled(`extra/ForLoopInitializerHoisting3`, {
     files: {

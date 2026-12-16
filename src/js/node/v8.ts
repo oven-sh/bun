@@ -491,7 +491,7 @@ const loadBuilder: () => typeof import("internal/v8/startup_snapshot").default =
   "jsFunctionLoadSnapshotBuilder",
   0,
 );
-function builder() {
+function getBuilder() {
   if (!isBuildingSnapshot()) {
     throw $ERR_NOT_BUILDING_SNAPSHOT("Operation cannot be invoked when not building startup snapshot");
   }
@@ -501,13 +501,13 @@ function builder() {
 const promiseHooks = require("internal/promise_hooks"),
   startupSnapshot = {
     addDeserializeCallback(callback, data) {
-      builder().addDeserializeCallback(callback, data);
+      getBuilder().addDeserializeCallback(callback, data);
     },
     addSerializeCallback(callback, data) {
-      builder().addSerializeCallback(callback, data);
+      getBuilder().addSerializeCallback(callback, data);
     },
     setDeserializeMainFunction(callback, data) {
-      builder().setDeserializeMainFunction(callback, data);
+      getBuilder().setDeserializeMainFunction(callback, data);
     },
     isBuildingSnapshot,
   };
@@ -542,7 +542,7 @@ export default {
 
 hideFromStack(
   notimpl,
-  builder,
+  getBuilder,
   cachedDataVersionTag,
   getHeapSnapshot,
   getHeapStatistics,

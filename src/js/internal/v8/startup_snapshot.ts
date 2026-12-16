@@ -12,7 +12,7 @@ let deserializeMain: Callback | undefined;
 
 const { shift } = Array.prototype;
 
-function run(callbacks: Callback[]) {
+function runCallbacks(callbacks: Callback[]) {
   while (callbacks.length !== 0) {
     const { 0: callback, 1: data } = shift.$call(callbacks);
     callback(data);
@@ -131,12 +131,13 @@ export default {
     }
   },
   runSerializeCallbacks() {
-    run(serializeCallbacks);
+    runCallbacks(serializeCallbacks);
     const initial = initialStackTraceLimit;
     if (!initial) return;
     initialStackTraceLimit = undefined;
-    const now = Object.getOwnPropertyDescriptor(Error, "stackTraceLimit");
-    if (!now || ["value", "configurable", "writable", "enumerable"].every(key => now[key] === initial[key])) return;
+    const current = Object.getOwnPropertyDescriptor(Error, "stackTraceLimit");
+    if (!current || ["value", "configurable", "writable", "enumerable"].every(key => current[key] === initial[key]))
+      return;
     (process as any)._rawDebug(
       "Error.stackTraceLimit has been modified by the snapshot builder script.\n" +
         "It will be preserved after snapshot deserialization and override --stack-trace-limit passed into the deserialized application.\n" +
@@ -144,7 +145,7 @@ export default {
     );
   },
   runDeserializeCallbacks() {
-    run(deserializeCallbacks);
+    runCallbacks(deserializeCallbacks);
   },
   runDeserializeMain() {
     const { 0: callback, 1: data } = deserializeMain!;

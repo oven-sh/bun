@@ -61,7 +61,7 @@ bool g_isReading = false;
 static std::span<const uint8_t> s_heap;
 static bool s_logsCodeCache = false;
 
-bool willRead() { return !s_heap.empty(); }
+bool hasBlob() { return !s_heap.empty(); }
 
 using IntrinsicGetter = JSValue (*)(Zig::GlobalObject*);
 #define INTRINSIC(expression) [](Zig::GlobalObject* g) -> JSValue { return expression; }
@@ -176,13 +176,13 @@ __attribute__((minsize)) void innerValues(Zig::GlobalObject* globalObject, JSCel
     } else if (hasListeners(cell)) {
         JSValue result = Bindgen::Generated::JSEventTarget::listenersForSnapshot(globalObject, cell);
         scope.releaseAssertNoExceptionExceptTermination();
-        for (JSValue listener : elementsOf(result))
-            values.appendVector(elementsOf(listener));
+        for (JSValue listener : arrayElements(result))
+            values.appendVector(arrayElements(listener));
     }
     (void)scope.tryClearException();
 }
 
-Vector<JSValue> elementsOf(JSValue value)
+Vector<JSValue> arrayElements(JSValue value)
 {
     auto* array = value ? dynamicDowncast<JSArray>(value) : nullptr;
     return Vector<JSValue>(array ? array->length() : 0, [&](size_t i) { return array->getIndexQuickly(i); });
@@ -229,19 +229,19 @@ bool isNativeSetter(JSCell* cell)
 bool isHiddenEdge(Edge edge, UniquedStringImpl* key, unsigned number)
 {
     if (edge == Edge::Module)
-        return InternalModuleRegistry::nameOf(number).startsWith("internal"_s);
+        return InternalModuleRegistry::nameForId(number).startsWith("internal"_s);
     if (key && key->isSymbol() && static_cast<SymbolImpl*>(key)->isPrivate())
         return true;
     return edge == Edge::LinkTimeConstant || edge == Edge::Binding || edge == Edge::FunctionScope || edge == Edge::Inner || edge == Edge::WeakMapValue;
 }
 
-bool trustsItsCallers(Edge edge, JSCell* cell)
+bool trustsCallers(Edge edge, JSCell* cell)
 {
     auto* function = dynamicDowncast<JSFunction>(cell);
     return function && function->classInfo() == JSFunction::info() && (function->isHostFunction() || edge == Edge::LinkTimeConstant);
 }
 
-bool canReplaceInBuiltinModule(JSValue old, JSValue value)
+bool canReplaceBuiltinVariable(JSValue old, JSValue value)
 {
     if (!old || !old.isObject() || old == value)
         return true;
@@ -263,7 +263,7 @@ bool isInAsyncHooksModule(FunctionExecutable* executable)
     return isInBuiltinCode(executable) && executable->sourceURL() == "node:async_hooks"_s;
 }
 
-bool readsInternalFieldsOfVariables(JSCell* cell)
+bool accessesVariableInternalFields(JSCell* cell)
 {
     auto* function = dynamicDowncast<JSFunction>(cell);
     if (!function || function->isHostFunction() || !isInBuiltinCode(function->jsExecutable()))
@@ -292,7 +292,7 @@ static EncodedJSValue JSC_HOST_CALL_ATTRIBUTES settleIfPending(JSGlobalObject* g
     return JSValue::encode(jsUndefined());
 }
 
-static void checkPromisesOfBuiltinCode(Zig::GlobalObject* globalObject)
+static void installCheckedPromiseFunctions(Zig::GlobalObject* globalObject)
 {
     VM& vm = globalObject->vm();
     auto replace = [&](LinkTimeConstant constant, NativeFunction function) {
@@ -304,7 +304,7 @@ static void checkPromisesOfBuiltinCode(Zig::GlobalObject* globalObject)
     replace(LinkTimeConstant::rejectPromiseWithFirstResolvingFunctionCallCheck, settleIfPending<[](JSGlobalObject* g, JSPromise* promise, JSValue value) { promise->reject(g->vm(), value); }>);
 }
 
-static JSValue exportOf(Zig::GlobalObject* globalObject, InternalModuleRegistry::Field id, ASCIILiteral name)
+static JSValue moduleExport(Zig::GlobalObject* globalObject, InternalModuleRegistry::Field id, ASCIILiteral name)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -315,7 +315,7 @@ static JSValue exportOf(Zig::GlobalObject* globalObject, InternalModuleRegistry:
 
 JSValue nativesExport(Zig::GlobalObject* globalObject, ASCIILiteral name)
 {
-    return exportOf(globalObject, InternalModuleRegistry::InternalV8SnapshotNatives, name);
+    return moduleExport(globalObject, InternalModuleRegistry::InternalV8SnapshotNatives, name);
 }
 
 static std::array<UniquedStringImpl*, 3> arrowVariableNames(VM& vm)
@@ -326,8 +326,8 @@ static std::array<UniquedStringImpl*, 3> arrowVariableNames(VM& vm)
 
 bool isHiddenVariable(VM& vm, UniquedStringImpl* name)
 {
-    bool isOfComputedField = name->isSymbol() && static_cast<SymbolImpl*>(name)->isPrivate() && static_cast<SymbolImpl*>(name)->isRegistered();
-    return isOfComputedField || std::ranges::contains(arrowVariableNames(vm), name);
+    bool isComputedFieldKey = name->isSymbol() && static_cast<SymbolImpl*>(name)->isPrivate() && static_cast<SymbolImpl*>(name)->isRegistered();
+    return isComputedFieldKey || std::ranges::contains(arrowVariableNames(vm), name);
 }
 
 bool generateCode(Zig::GlobalObject* globalObject, Code& code)
@@ -377,15 +377,15 @@ Code linkInnerFunction(VM& vm, const Code& outer, UnlinkedFunctionExecutable* in
     return { executable, nullptr, seesOuterVariables ? outer.arrowVariables : static_cast<uint8_t>(0) };
 }
 
-Ref<SourceProvider> createSourceProvider(const String& text, const String& url, const String& origin, const TextPosition& position, bool isOfCompiledFunction)
+Ref<SourceProvider> createSourceProvider(const String& text, const String& url, const String& origin, const TextPosition& position, bool isCompiledFunction)
 {
     SourceOrigin sourceOrigin { WTF::URL(origin) };
-    if (isOfCompiledFunction)
+    if (isCompiledFunction)
         return NodeVM::createCompiledFunctionSourceProvider(text, sourceOrigin, String(url), position);
     return StringSourceProvider::create(text, sourceOrigin, String(url), SourceTaintedOrigin::Untainted, position, SourceProviderSourceType::Program);
 }
 
-uint64_t checksumOfBytecode(std::span<const uint8_t> bytes, StringView text)
+uint64_t bytecodeChecksum(std::span<const uint8_t> bytes, StringView text)
 {
     auto characters = text.is8Bit() ? asBytes(text.span8()) : asBytes(text.span16());
     return highway_xxhash3_64(bytes.data(), bytes.size(), highway_xxhash3_64(characters.data(), characters.size(), 0));
@@ -395,20 +395,20 @@ struct ModuleBytecode {
     uint64_t checksum { 0 };
     std::span<const uint8_t> bytes;
 };
-static std::array<ModuleBytecode, BUN_NATIVE_MODULE_START_INDEX>* s_bytecodeOfModules;
+static std::array<ModuleBytecode, BUN_NATIVE_MODULE_START_INDEX>* s_moduleBytecode;
 
-void setBytecodeOfModule(unsigned id, uint64_t checksum, std::span<const uint8_t> bytes)
+void setModuleBytecode(unsigned id, uint64_t checksum, std::span<const uint8_t> bytes)
 {
-    if (!s_bytecodeOfModules)
-        s_bytecodeOfModules = new std::remove_pointer_t<decltype(s_bytecodeOfModules)>();
-    (*s_bytecodeOfModules)[id] = { checksum, bytes };
+    if (!s_moduleBytecode)
+        s_moduleBytecode = new std::remove_pointer_t<decltype(s_moduleBytecode)>();
+    (*s_moduleBytecode)[id] = { checksum, bytes };
 }
 
 NEVER_INLINE UnlinkedFunctionExecutable* decodeModule(VM& vm, uint32_t id, const SourceCode& source)
 {
     BUN_REMOVABLE_DEFINITION(Tools, decodeModule);
-    auto [checksum, bytes] = s_bytecodeOfModules ? (*s_bytecodeOfModules)[id] : ModuleBytecode();
-    if (bytes.empty() || checksum != checksumOfBytecode(bytes, source.view()))
+    auto [checksum, bytes] = s_moduleBytecode ? (*s_moduleBytecode)[id] : ModuleBytecode();
+    if (bytes.empty() || checksum != bytecodeChecksum(bytes, source.view()))
         return nullptr;
     return decodeBuiltinFunction(vm, NodeVM::createOwnedCachedBytecode(bytes), *source.provider(), bun_internal_modules_header.sourceStamp);
 }
@@ -419,7 +419,7 @@ struct Variable {
 };
 
 // Nothing where a scope that is searched when the code runs comes first.
-static Variable findStatically(JSScope* scope, UniquedStringImpl* name)
+static Variable resolveStatically(JSScope* scope, UniquedStringImpl* name)
 {
     for (; scope && scope->type() == LexicalEnvironmentType; scope = scope->next()) {
         auto* environment = uncheckedDowncast<JSLexicalEnvironment>(scope);
@@ -433,7 +433,7 @@ static Variable findStatically(JSScope* scope, UniquedStringImpl* name)
 
 JSLexicalEnvironment* findAsyncContextScope(Zig::GlobalObject* globalObject, JSScope* scope)
 {
-    auto variable = findStatically(scope, Identifier::fromString(globalObject->vm(), asyncContextVariableName).impl());
+    auto variable = resolveStatically(scope, Identifier::fromString(globalObject->vm(), asyncContextVariableName).impl());
     return variable.value == globalObject->m_asyncContextData.get() ? variable.scope : nullptr;
 }
 
@@ -448,7 +448,7 @@ ASCIILiteral findBrokenAssumption(VM& vm, FunctionExecutable* executable, uint8_
         for (unsigned i = 0; i < arrowNames.size(); ++i) {
             if (!(arrowVariables & (1 << i)))
                 continue;
-            auto variable = findStatically(scope, arrowNames[i]);
+            auto variable = resolveStatically(scope, arrowNames[i]);
             bool isThis = !i;
             if (!variable.scope || !(isThis ? !variable.value || variable.value.isObject() : variable.value && variable.value.isConstructor()))
                 return "an arrow function lacks the state of the constructor it is in"_s;
@@ -464,7 +464,7 @@ ASCIILiteral findBrokenAssumption(VM& vm, FunctionExecutable* executable, uint8_
     };
     if (auto* privateNames = unlinked->parentPrivateNameEnvironment()) {
         for (auto& [name, entry] : *privateNames) {
-            auto variable = findStatically(scope, name.get());
+            auto variable = resolveStatically(scope, name.get());
             if (!variable.scope || !variable.value)
                 return "a function lacks a private name of its class"_s;
             if (entry.isField() ? !isPrivateSymbol(variable.value) : !variable.value.isObject() || !hasBrands(variable.scope, entry.isStatic()))
@@ -472,7 +472,7 @@ ASCIILiteral findBrokenAssumption(VM& vm, FunctionExecutable* executable, uint8_
         }
     }
     if (unlinked->privateBrandRequirement() == PrivateBrandRequirement::Needed) {
-        auto variable = findStatically(scope, names.privateBrandPrivateName().impl());
+        auto variable = resolveStatically(scope, names.privateBrandPrivateName().impl());
         if (!variable.scope || !hasBrands(variable.scope, false))
             return "a constructor lacks the brand of its class"_s;
     }
@@ -481,7 +481,7 @@ ASCIILiteral findBrokenAssumption(VM& vm, FunctionExecutable* executable, uint8_
         for (auto& element : *unlinked->classElementDefinitions()) {
             if (element.kind != UnlinkedFunctionExecutable::ClassElementDefinition::Kind::FieldWithComputedPropertyKey)
                 continue;
-            JSValue key = findStatically(scope, element.ident.impl()).value;
+            JSValue key = resolveStatically(scope, element.ident.impl()).value;
             if (!key || !(key.isString() || key.isSymbol()) || isPrivateSymbol(key))
                 return "a class lacks the computed name of a field"_s;
         }
@@ -508,14 +508,14 @@ ASCIILiteral findBrokenAssumption(VM& vm, FunctionExecutable* executable, uint8_
         }
         for (auto* name : emptyNames) {
             if (name == names.thisPrivateName().impl()) {
-                if (unlinked->isArrowFunction() && !isInDerivedConstructor && findStatically(scope, name).scope == environment)
+                if (unlinked->isArrowFunction() && !isInDerivedConstructor && resolveStatically(scope, name).scope == environment)
                     return "an arrow function has no `this`"_s;
                 continue;
             }
             // Only the code that evaluates the class reads one that no private name needs.
             if (name == names.privateBrandPrivateName().impl() || name == names.privateClassBrandPrivateName().impl())
                 continue;
-            if (auto* first = findStatically(scope, name).scope; first && first != environment)
+            if (auto* first = resolveStatically(scope, name).scope; first && first != environment)
                 continue;
             // A direct eval checks the variables of such scopes only.
             if (table->scopeType() != SymbolTable::LexicalScope)
@@ -533,7 +533,7 @@ ASCIILiteral findBrokenAssumption(VM& vm, FunctionExecutable* executable, uint8_
 static JSValue callExport(Zig::GlobalObject* globalObject, ASCIILiteral name)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    JSValue function = exportOf(globalObject, InternalModuleRegistry::InternalV8StartupSnapshot, name);
+    JSValue function = moduleExport(globalObject, InternalModuleRegistry::InternalV8StartupSnapshot, name);
     RETURN_IF_EXCEPTION(scope, {});
     JSValue result = JSC::call(globalObject, function, ArgList(), "not a function"_s);
     RETURN_IF_EXCEPTION(scope, {});
@@ -557,9 +557,9 @@ extern "C" NEVER_INLINE EncodedJSValue Bun__StartupSnapshot__start(Zig::GlobalOb
         return JSValue::encode(jsUndefined());
     }
     static bool hasStarted = false;
-    if (!willRead() || std::exchange(hasStarted, true))
+    if (!hasBlob() || std::exchange(hasStarted, true))
         return JSValue::encode(jsUndefined());
-    checkPromisesOfBuiltinCode(globalObject);
+    installCheckedPromiseFunctions(globalObject);
     unsigned numberOfCodeCaches = 0;
     if (String error = read(globalObject, s_heap, numberOfCodeCaches); !error.isNull()) {
         fprintf(stderr, "Failed to load the startup snapshot: %s.\n", makeUTF8CString(error).legacyCStringPointer());

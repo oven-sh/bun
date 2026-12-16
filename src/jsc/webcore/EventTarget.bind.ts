@@ -80,7 +80,7 @@ export const EventTarget = b.class({
     listenersForInspector: { static: true, args: { value: b.any }, returns: b.any, capability: "heap", throws: true },
     /** `[type, callback, flags, signal]` for each listener of a target or a global object. */
     listenersForSnapshot: { static: true, args: { target: b.any }, returns: b.any, capability: "heap", throws: true },
-    addListenerOfSnapshot: {
+    addListenerFromSnapshot: {
       static: true,
       args: { target: b.any, type: b.any, callback: b.any, flags: b.u8, signal: b.any },
       ...js,

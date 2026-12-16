@@ -1614,7 +1614,7 @@ fn table_without_room_for_a_row_is_copied() {
 }
 
 #[test]
-fn row_takes_a_page_of_the_hole_behind_a_trimmed_table() {
+fn row_takes_a_page_of_the_hole_after_a_trimmed_table() {
     let payload = [7u8; 4001];
     let original = toy_with_functions(Architecture::X86_64, &toy_functions()[..2000]);
     let keep_rows = |template: &[u8], rows: u32| {

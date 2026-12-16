@@ -7,7 +7,7 @@ const { getOwnPropertyDescriptor, getOwnPropertyNames, getPrototypeOf } = Object
 const { stringify, parse, isRawJSON, rawJSON } = JSON as any;
 const global = globalThis as any;
 
-function reader(prototype: object, ...names: PropertyKey[]) {
+function createReader(prototype: object, ...names: PropertyKey[]) {
   const functions = names.map(name => {
     let descriptor, holder;
     for (holder = prototype; !(descriptor = getOwnPropertyDescriptor(holder, name));) holder = getPrototypeOf(holder);
@@ -20,7 +20,7 @@ function reader(prototype: object, ...names: PropertyKey[]) {
   };
 }
 
-function classesOf(namespace: object | undefined, method: string) {
+function classNamesWithMethod(namespace: object | undefined, method: string) {
   return (namespace ? getOwnPropertyNames(namespace) : []).filter(
     name => typeof namespace![name]?.prototype?.[method] === "function" && $isCallable(namespace![name]),
   );
@@ -38,13 +38,13 @@ let observe: Function;
 let restoredTimerIds: Set<number> | undefined;
 const eventFields = ["type", "bubbles", "cancelable", "composed", "defaultPrevented"];
 const moduleFields = ["id", "filename", "path", "paths", "loaded", "children", "parent", "_compile"];
-const detailOf = (bytes: string) => require("node:v8").deserialize(Buffer.from(bytes, "latin1"));
+const deserializeDetail = (bytes: string) => require("node:v8").deserialize(Buffer.from(bytes, "latin1"));
 
 let describers: Record<string, (object: any, inner: any[]) => Description | undefined>;
 // What an object hands out and keeps, like the signal of an AbortController.
 const parts = new Map<object, Description>();
 
-function whole(kind: string, object: object, name: string, part: object, create: unknown[]) {
+function describeWithPart(kind: string, object: object, name: string, part: object, create: unknown[]) {
   parts.$set(part, ["part", [object, name]]);
   return [kind, create, [part]] as Description;
 }
@@ -58,8 +58,8 @@ function withoutDisabledStores(frame, masked = frame?.masked) {
 }
 
 function prepare() {
-  const simple = (kind: string, prototype: object, ...names: string[]) => {
-    const read = reader(prototype, ...names);
+  const createDescriber = (kind: string, prototype: object, ...names: string[]) => {
+    const read = createReader(prototype, ...names);
     return (object: unknown) => [kind, read(object)] as Description;
   };
   const { StringDecoder } = require("node:string_decoder");
@@ -69,12 +69,12 @@ function prepare() {
   clearTimeout(timeout);
   clearImmediate(immediate);
 
-  const readURL = reader(URL.prototype, "href", "searchParams");
-  const readMIME = reader(MIMEType.prototype, "toString", "params");
-  const readController = reader(AbortController.prototype, "signal");
-  const readSignal = reader(AbortSignal.prototype, "aborted", "reason");
-  const readDecoder = reader(StringDecoder.prototype, "encoding", "lastChar", "lastNeed", "lastTotal");
-  const readTimeout = reader(
+  const readURL = createReader(URL.prototype, "href", "searchParams");
+  const readMIME = createReader(MIMEType.prototype, "toString", "params");
+  const readController = createReader(AbortController.prototype, "signal");
+  const readSignal = createReader(AbortSignal.prototype, "aborted", "reason");
+  const readDecoder = createReader(StringDecoder.prototype, "encoding", "lastChar", "lastNeed", "lastTotal");
+  const readTimeout = createReader(
     getPrototypeOf(timeout),
     Symbol.toPrimitive,
     "_destroyed",
@@ -83,8 +83,8 @@ function prepare() {
     "_repeat",
     "hasRef",
   );
-  const readImmediate = reader(getPrototypeOf(immediate), "_destroyed");
-  const readTextDecoder = reader(TextDecoder.prototype, "encoding", "fatal", "ignoreBOM");
+  const readImmediate = createReader(getPrototypeOf(immediate), "_destroyed");
+  const readTextDecoder = createReader(TextDecoder.prototype, "encoding", "fatal", "ignoreBOM");
   const { decode } = TextDecoder.prototype;
   const byteOrderMarks = {
     __proto__: null,
@@ -92,11 +92,11 @@ function prepare() {
     "utf-16le": new Uint8Array([0xff, 0xfe]),
     "utf-16be": new Uint8Array([0xfe, 0xff]),
   };
-  const readModule = reader(new (require("node:module"))(""), ...moduleFields);
-  const readEntry = reader(PerformanceEntry.prototype, "name", "startTime", "duration");
+  const readModule = createReader(new (require("node:module"))(""), ...moduleFields);
+  const readEntry = createReader(PerformanceEntry.prototype, "name", "startTime", "duration");
   const readDetail = {
-    PerformanceMark: reader(PerformanceMark.prototype, "detail"),
-    PerformanceMeasure: reader(PerformanceMeasure.prototype, "detail"),
+    PerformanceMark: createReader(PerformanceMark.prototype, "detail"),
+    PerformanceMeasure: createReader(PerformanceMeasure.prototype, "detail"),
   };
   const { getEntriesByName } = performance;
   const { includes } = Array.prototype;
@@ -108,14 +108,18 @@ function prepare() {
     $arrayPush(create, includes.$call(getEntriesByName.$call(performance, create[0]), entry));
     return [kind, create];
   }
-  const readHeaders = reader(Headers.prototype, "entries");
-  const branded = [
-    ...classesOf(Intl, "resolvedOptions").map(name => ["Intl", name, reader(Intl[name].prototype, "resolvedOptions")]),
-    ["Intl", "Locale", reader(Intl.Locale.prototype, "toString")],
-    ...classesOf(global.Temporal, "toJSON").map(name => [
+  const readHeaders = createReader(Headers.prototype, "entries");
+  const brandedClasses = [
+    ...classNamesWithMethod(Intl, "resolvedOptions").map(name => [
+      "Intl",
+      name,
+      createReader(Intl[name].prototype, "resolvedOptions"),
+    ]),
+    ["Intl", "Locale", createReader(Intl.Locale.prototype, "toString")],
+    ...classNamesWithMethod(global.Temporal, "toJSON").map(name => [
       "Temporal",
       name,
-      reader(global.Temporal[name].prototype, "toJSON"),
+      createReader(global.Temporal[name].prototype, "toJSON"),
     ]),
   ] as [string, string, (object: unknown) => unknown[]][];
 
@@ -123,12 +127,12 @@ function prepare() {
     __proto__: null!,
     URL(url) {
       const { 0: href, 1: searchParams } = readURL(url);
-      return whole("URL", url, "searchParams", searchParams, [href]);
+      return describeWithPart("URL", url, "searchParams", searchParams, [href]);
     },
-    URLSearchParams: simple("URLSearchParams", URLSearchParams.prototype, "toString"),
+    URLSearchParams: createDescriber("URLSearchParams", URLSearchParams.prototype, "toString"),
     MIMEType(type) {
       const { 0: text, 1: params } = readMIME(type);
-      return whole("MIMEType", type, "params", params, [text]);
+      return describeWithPart("MIMEType", type, "params", params, [text]);
     },
     TextEncoder: () => ["TextEncoder", []],
     TextDecoder(decoder) {
@@ -138,12 +142,12 @@ function prepare() {
       if (decode.$call(decoder, mark) === (mark && options[2] ? "\ufeff" : "")) return ["TextDecoder", options];
     },
     EventTarget: () => ["EventTarget", []],
-    Event: simple("Event", Event.prototype, ...eventFields),
-    CustomEvent: simple("Event", CustomEvent.prototype, ...eventFields, "detail"),
-    DOMException: simple("DOMException", DOMException.prototype, "message", "name"),
+    Event: createDescriber("Event", Event.prototype, ...eventFields),
+    CustomEvent: createDescriber("Event", CustomEvent.prototype, ...eventFields, "detail"),
+    DOMException: createDescriber("DOMException", DOMException.prototype, "message", "name"),
     AbortController(controller) {
       const { 0: signal } = readController(controller);
-      return whole("AbortController", controller, "signal", signal, readSignal(signal));
+      return describeWithPart("AbortController", controller, "signal", signal, readSignal(signal));
     },
     AbortSignal(signal, { 0: sources }) {
       const { 0: aborted, 1: reason } = readSignal(signal);
@@ -155,12 +159,12 @@ function prepare() {
     PerformanceMark: mark => describeEntry("PerformanceMark", mark),
     PerformanceMeasure: measure => describeEntry("PerformanceMeasure", measure),
     Headers(headers) {
-      const flat: string[] = [];
+      const flatEntries: string[] = [];
       for (const { 0: name, 1: value } of readHeaders(headers)[0]) {
-        $arrayPush(flat, name);
-        $arrayPush(flat, value);
+        $arrayPush(flatEntries, name);
+        $arrayPush(flatEntries, value);
       }
-      return ["Headers", flat];
+      return ["Headers", flatEntries];
     },
     StringDecoder(decoder) {
       const { 0: encoding, 1: lastChar, 2: lastNeed, 3: lastTotal } = readDecoder(decoder);
@@ -169,9 +173,9 @@ function prepare() {
       return description;
     },
     Timeout(timer, contextAndArgs) {
-      const { 0: id, 1: destroyed, 2: callback, 3: after, 4: repeat, 5: hasRef } = readTimeout(timer);
+      const { 0: id, 1: destroyed, 2: callback, 3: idleTimeout, 4: repeat, 5: hasRef } = readTimeout(timer);
       // What a timer holds may have been made from the timer. StartupSnapshotReader.cpp puts these back.
-      const finish = [callback, after, repeat, destroyed ? undefined : withoutDisabledStores(contextAndArgs[0])];
+      const finish = [callback, idleTimeout, repeat, destroyed ? undefined : withoutDisabledStores(contextAndArgs[0])];
       for (let i = 1; i < contextAndArgs.length; i++) $arrayPush(finish, contextAndArgs[i]);
       const create = [id, destroyed, timerWasCleared(timer), timerDelay(timer), timerRepeats(timer), hasRef];
       return ["Timeout", create, finish];
@@ -180,8 +184,8 @@ function prepare() {
     PerformanceObserver: (_, inner) => ["PerformanceObserver", [inner[0]], [inner[1], inner[2]]],
     Object(object) {
       if (isRawJSON(object)) return ["rawJSON", [object.rawJSON]];
-      for (let i = 0; i < branded.length; i++) {
-        const { 0: namespace, 1: name, 2: read } = branded[i];
+      for (let i = 0; i < brandedClasses.length; i++) {
+        const { 0: namespace, 1: name, 2: read } = brandedClasses[i];
         try {
           return [namespace, [name, stringify(read(object)[0])]];
         } catch {}
@@ -223,11 +227,11 @@ export default {
     globalChannel,
     Module: () => new (require("node:module"))(""),
     PerformanceMark(name, startTime, _, detail, isBuffered) {
-      const options = { startTime, detail: detailOf(detail) };
+      const options = { startTime, detail: deserializeDetail(detail) };
       return isBuffered ? performance.mark(name, options) : new PerformanceMark(name, options);
     },
     PerformanceMeasure(name, start, duration, detail, isBuffered) {
-      if (!isBuffered) return createUnbufferedMeasure(name, +start, +start + +duration, detailOf(detail));
+      if (!isBuffered) return createUnbufferedMeasure(name, +start, +start + +duration, deserializeDetail(detail));
       // measure() takes no negative number, but works out one from the other two.
       const times =
         duration < 0
@@ -235,11 +239,11 @@ export default {
           : start < 0
             ? { end: start + duration, duration }
             : { start, duration };
-      return performance.measure(name, { ...times, detail: detailOf(detail) });
+      return performance.measure(name, { ...times, detail: deserializeDetail(detail) });
     },
-    Headers(...flat) {
+    Headers(...flatEntries) {
       const headers = new Headers();
-      for (let i = 0; i < flat.length; i += 2) headers.append(flat[i], flat[i + 1]);
+      for (let i = 0; i < flatEntries.length; i += 2) headers.append(flatEntries[i], flatEntries[i + 1]);
       return headers;
     },
     StringDecoder(encoding, ...pending) {

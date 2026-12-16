@@ -21,7 +21,7 @@ use crate::timer;
 const MAGIC: [u8; 8] = *b"\x19\xda\x43\x01bun\x01";
 const HAS_MAIN_FUNCTION: u8 = 1;
 /// `ExitCode::kStartupSnapshotFailure`
-const FAILURE: u32 = 14;
+const SNAPSHOT_FAILURE_EXIT_CODE: u32 = 14;
 
 static WITHOUT_CODE_CACHE: AtomicBool = AtomicBool::new(false);
 
@@ -47,15 +47,15 @@ fn fail(code: u32, message: core::fmt::Arguments<'_>) -> ! {
     Global::exit(code)
 }
 
-fn describe(error: &bun_sys::Error) -> (&'static str, &'static str) {
+fn error_code_and_reason(error: &bun_sys::Error) -> (&'static str, &'static str) {
     error
         .uv_code_label()
         .unwrap_or(("UNKNOWN", "unknown error"))
 }
 
 /// What a blob has to have been built with, and how a difference is called.
-fn identity() -> [(&'static str, Vec<u8>); 5] {
-    let text = |it: &str| it.as_bytes().to_vec();
+fn build_identity() -> [(&'static str, Vec<u8>); 5] {
+    let to_bytes = |it: &str| it.as_bytes().to_vec();
     let stamp = Bun__StartupSnapshot__builtinsStamp();
     let version = format!(
         "{} ({stamp:08x})",
@@ -69,12 +69,12 @@ fn identity() -> [(&'static str, Vec<u8>); 5] {
     [
         (
             "Node.js version",
-            text(bun_core::Environment::REPORTED_NODEJS_VERSION),
+            to_bytes(bun_core::Environment::REPORTED_NODEJS_VERSION),
         ),
         ("Bun version", version.into_bytes()),
-        ("architecture", text(Global::arch_name)),
-        ("platform", text(Global::os_name)),
-        ("command", text(mode)),
+        ("architecture", to_bytes(Global::arch_name)),
+        ("platform", to_bytes(Global::os_name)),
+        ("command", to_bytes(mode)),
     ]
 }
 
@@ -83,7 +83,10 @@ struct Cursor(&'static [u8]);
 impl Cursor {
     fn take(&mut self, count: usize) -> &'static [u8] {
         let Some((taken, rest)) = self.0.split_at_checked(count) else {
-            fail(FAILURE, format_args!("The startup snapshot is truncated."));
+            fail(
+                SNAPSHOT_FAILURE_EXIT_CODE,
+                format_args!("The startup snapshot is truncated."),
+            );
         };
         self.0 = rest;
         taken
@@ -99,22 +102,25 @@ impl Cursor {
 /// The flags and the heap.
 fn read_blob(path: &[u8]) -> (u8, &'static [u8]) {
     let Ok(contents) = File::read_from(Fd::cwd(), path) else {
-        fail(FAILURE, format_args!("Cannot open {}", BStr::new(path)));
+        fail(
+            SNAPSHOT_FAILURE_EXIT_CODE,
+            format_args!("Cannot open {}", BStr::new(path)),
+        );
     };
     let contents: &'static [u8] = contents.leak();
     let Some(rest) = contents.strip_prefix(&MAGIC) else {
         fail(
-            FAILURE,
+            SNAPSHOT_FAILURE_EXIT_CODE,
             format_args!("The startup snapshot is not a Node.js snapshot blob."),
         );
     };
     let mut cursor = Cursor(rest);
-    for (name, current) in identity() {
+    for (name, current) in build_identity() {
         let length = usize::from(cursor.take(1)[0]);
         let built_with = cursor.take(length);
         if built_with != current {
             fail(
-                FAILURE,
+                SNAPSHOT_FAILURE_EXIT_CODE,
                 format_args!(
                     "Failed to load the startup snapshot because it was built with {name} {} and the current {name} is {}.",
                     BStr::new(built_with),
@@ -127,13 +133,19 @@ fn read_blob(path: &[u8]) -> (u8, &'static [u8]) {
     let checksum = cursor.u64();
     let body = cursor.take(usize::try_from(length).unwrap_or(usize::MAX));
     if !cursor.0.is_empty() || bun_highway::xxhash3_64(0, body) != checksum {
-        fail(FAILURE, format_args!("The startup snapshot is corrupted."));
+        fail(
+            SNAPSHOT_FAILURE_EXIT_CODE,
+            format_args!("The startup snapshot is corrupted."),
+        );
     }
     let mut cursor = Cursor(body);
     let flags = cursor.take(1)[0];
     let first_timer_id = cursor.u64();
     if !(1..1 << 53).contains(&first_timer_id) {
-        fail(FAILURE, format_args!("The startup snapshot is corrupted."));
+        fail(
+            SNAPSHOT_FAILURE_EXIT_CODE,
+            format_args!("The startup snapshot is corrupted."),
+        );
     }
     timer::FIRST_ID.set(first_timer_id);
     (flags, cursor.0)
@@ -141,14 +153,14 @@ fn read_blob(path: &[u8]) -> (u8, &'static [u8]) {
 
 /// The builder script and `withoutCodeCache`.
 fn read_configuration(path: &[u8]) -> (Box<[u8]>, bool) {
-    let shown = BStr::new(path);
+    let display_path = BStr::new(path);
     let contents = match File::read_from(Fd::cwd(), path) {
         Ok(contents) => contents,
         Err(error) => fail(
             1,
             format_args!(
-                "Cannot read snapshot configuration from {shown}: {}",
-                describe(&error).1
+                "Cannot read snapshot configuration from {display_path}: {}",
+                error_code_and_reason(&error).1
             ),
         ),
     };
@@ -164,28 +176,28 @@ fn read_configuration(path: &[u8]) -> (Box<[u8]>, bool) {
             _ => None,
         });
     let Some(root) = root else {
-        fail(1, format_args!("Cannot parse JSON from {shown}"));
+        fail(1, format_args!("Cannot parse JSON from {display_path}"));
     };
     let without_code_cache = match root.get().get(b"withoutCodeCache") {
         None => false,
         Some(JsonValue::Boolean(value)) => *value,
         Some(_) => fail(
             1,
-            format_args!("\"withoutCodeCache\" field of {shown} is not a boolean"),
+            format_args!("\"withoutCodeCache\" field of {display_path} is not a boolean"),
         ),
     };
     match root.get().get(b"builder").and_then(JsonValue::as_str) {
         Some(builder) if !builder.is_empty() => (builder.into(), without_code_cache),
         _ => fail(
             1,
-            format_args!("\"builder\" field of {shown} is not a non-empty string"),
+            format_args!("\"builder\" field of {display_path} is not a non-empty string"),
         ),
     }
 }
 
-/// What to run in place of what the command line names. The first `command_words` positionals are the `run` of `bun run`.
+/// What to run in place of what the command line names. The first `subcommand_arg_count` positionals are the `run` of `bun run`.
 #[cold]
-pub(crate) fn prepare(ctx: &mut ContextData, command_words: usize) -> Option<NodeMain> {
+pub(crate) fn prepare(ctx: &mut ContextData, subcommand_arg_count: usize) -> Option<NodeMain> {
     removable_definition!(Tools, prepare);
     let options = node_options::process();
     if !options.flag("--build-snapshot") {
@@ -203,9 +215,9 @@ pub(crate) fn prepare(ctx: &mut ContextData, command_words: usize) -> Option<Nod
     if let Some(path) = options.text("--build-snapshot-config") {
         let builder;
         (builder, without_code_cache) = read_configuration(path);
-        ctx.positionals.insert(command_words, builder);
+        ctx.positionals.insert(subcommand_arg_count, builder);
     }
-    let Some(builder) = ctx.positionals.get(command_words) else {
+    let Some(builder) = ctx.positionals.get(subcommand_arg_count) else {
         fail(
             9,
             format_args!(
@@ -224,7 +236,7 @@ pub(crate) fn prepare(ctx: &mut ContextData, command_words: usize) -> Option<Nod
         path => match File::read_from(Fd::cwd(), path) {
             Ok(source) => source.leak(),
             Err(error) => {
-                let (code, reason) = describe(&error);
+                let (code, reason) = error_code_and_reason(&error);
                 fail(
                     1,
                     format_args!(
@@ -280,7 +292,9 @@ pub(crate) fn write(vm: &VirtualMachine) {
         append,
     );
     if !is_written {
-        vm.exit_handler.exit_code.set(FAILURE as u8);
+        vm.exit_handler
+            .exit_code
+            .set(SNAPSHOT_FAILURE_EXIT_CODE as u8);
         return;
     }
     body[0] = if has_main_function {
@@ -292,7 +306,7 @@ pub(crate) fn write(vm: &VirtualMachine) {
     body[1..9].copy_from_slice(&timer_all().last_id.get().to_le_bytes());
 
     let mut blob = MAGIC.to_vec();
-    for (_, value) in identity() {
+    for (_, value) in build_identity() {
         blob.push(value.len() as u8);
         blob.extend_from_slice(&value);
     }
@@ -302,13 +316,15 @@ pub(crate) fn write(vm: &VirtualMachine) {
 
     let path = node_options::process()
         .text("--snapshot-blob")
-        .filter(|_| node_options::is_snapshot_blob_for_this_process())
+        .filter(|_| node_options::snapshot_blob_flag_applies())
         .unwrap_or(b"snapshot.blob");
     if File::write_file(Fd::cwd(), &bun_core::ZBox::from_bytes(path), &blob).is_err() {
         Output::print_errorln(format_args!(
             "Cannot open {} for writing a snapshot.",
             BStr::new(path)
         ));
-        vm.exit_handler.exit_code.set(FAILURE as u8);
+        vm.exit_handler
+            .exit_code
+            .set(SNAPSHOT_FAILURE_EXIT_CODE as u8);
     }
 }

@@ -457,9 +457,9 @@ test.concurrent("bun run builds and loads a snapshot", async () => {
   expect(await bunRun("--build-snapshot", "builder.js")).toMatchObject({ stdout: "", exitCode: 0 });
   expect(await bunRun("main.js")).toMatchObject({ stdout: "number", exitCode: 0 });
   expect(await bunRun("--build-snapshot", "with-main.js")).toMatchObject({ stdout: "", exitCode: 0 });
-  const words = ["a", "test", "run", "lint"];
-  expect(await Promise.all(words.map(word => bunRun(word, "b")))).toMatchObject(
-    words.map(word => ({ stdout: `["${word}","b"]`, exitCode: 0 })),
+  const firstArgs = ["a", "test", "run", "lint"];
+  expect(await Promise.all(firstArgs.map(arg => bunRun(arg, "b")))).toMatchObject(
+    firstArgs.map(arg => ({ stdout: `["${arg}","b"]`, exitCode: 0 })),
   );
 });
 
@@ -573,7 +573,7 @@ describe("a file that is not what the builder wrote", () => {
     for (let i = 0; i < 5; i++) header += 1 + blob[header];
     return { blob, header, body: header + 16 };
   }
-  async function blobOfLanguageFixture(dir: string) {
+  async function buildLanguageFixtureBlob(dir: string) {
     const builder = join(import.meta.dir, "startup-snapshot-language.fixture.js");
     writeFileSync(join(dir, "config.json"), JSON.stringify({ builder, withoutCodeCache: true }));
     await run(dir, ["--snapshot-blob", "a.blob", "--build-snapshot-config", "config.json"]);
@@ -586,7 +586,7 @@ describe("a file that is not what the builder wrote", () => {
 
   test.concurrent("is refused by its header", async () => {
     using dir = tempDir("snapshot", {});
-    const { blob, header, body } = await blobOfLanguageFixture(String(dir));
+    const { blob, header, body } = await buildLanguageFixtureBlob(String(dir));
     const changed = (index: number) => Buffer.from(blob).fill(blob[index] ^ 1, index, index + 1);
     const results = await Promise.all([
       load(String(dir), "0", Buffer.alloc(0)),
@@ -616,7 +616,7 @@ describe("a file that is not what the builder wrote", () => {
 
   test.concurrent("runs or is refused when its checksum is right", async () => {
     using dir = tempDir("snapshot", {});
-    const { blob, header, body } = await blobOfLanguageFixture(String(dir));
+    const { blob, header, body } = await buildLanguageFixtureBlob(String(dir));
     const count = isASAN || isDebug ? 4 : 16;
     const records = blob.length - 8000;
     const results = await Promise.all(
@@ -651,7 +651,7 @@ describe("a file that is not what the builder wrote", () => {
   ])("is refused when it %s the async context of node:async_hooks", async (_, variable, reason) => {
     const builder = `const { AsyncLocalStorage } = require("async_hooks"); new AsyncLocalStorage(); const call = AsyncLocalStorage.snapshot();`;
     using dir = tempDir("snapshot", { "builder.js": withMain(builder, `return call(() => 1)`) });
-    await buildWithBun(String(dir));
+    expect(await buildWithBun(String(dir))).toMatchObject({ exitCode: 0 });
     const { blob, header, body } = readBlob(String(dir));
     expect(await load(String(dir), "b.blob", blob)).toMatchObject({ stdout: "1", exitCode: 0 });
 
@@ -666,6 +666,95 @@ describe("a file that is not what the builder wrote", () => {
       stderr: `Failed to load the startup snapshot: ${reason}.`,
       exitCode: 14,
     });
+  });
+
+  // `edit` gets the body as Latin-1. The numbers in it are those of StartupSnapshotFormat.h.
+  async function loadEdited(builder: string, edit: (body: string) => string) {
+    using dir = tempDir("snapshot", {
+      "builder.js": builder,
+      "main.js": `const storage = new (require("async_hooks").AsyncLocalStorage)(); console.log(storage.run("1", () => storage.getStore()));`,
+      // Bytecode could contain what an edit searches for.
+      "config.json": JSON.stringify({ builder: "builder.js", withoutCodeCache: true }),
+    });
+    const args = ["--snapshot-blob", "a.blob", "--build-snapshot-config", "config.json"];
+    expect(await run(String(dir), args)).toMatchObject({ exitCode: 0 });
+    const { blob, header, body } = readBlob(String(dir));
+    const changed = Buffer.concat([blob.subarray(0, body), Buffer.from(edit(blob.toString("latin1", body)), "latin1")]);
+    changed.writeBigUInt64LE(BigInt(changed.length - body), header);
+    changed.writeBigUInt64LE(Bun.hash.xxHash3(changed.subarray(body)), header + 8);
+    writeFileSync(join(String(dir), "b.blob"), changed);
+    return await run(String(dir), ["--snapshot-blob", "b.blob", "main.js"]);
+  }
+  const textRecord = (kind: number, text: string) => String.fromCharCode(kind, text.length << 1) + text;
+  const refused = { stderr: expect.stringContaining("its contents are not valid (check"), exitCode: 14 };
+
+  test.concurrent.each([
+    ["DefineValue", "unused", (key: string) => `\x02${key}\0\x09`, { stdout: "1", exitCode: 0 }],
+    ["DefineAccessor", "unused", (key: string) => `\x03${key}\0\0\0`, refused],
+    ["Put", "asyncContext", (key: string) => `\x04${key}\x09`, refused],
+    ["Finish", "Module", (key: string) => `\x23${key}\x01\x09`, refused],
+  ])("can only add properties to a scope: %s", async (_, name, operation, expected) => {
+    const result = await loadEdited(`new (require("async_hooks").AsyncLocalStorage)();`, body => {
+      // `hasConstructorRun = true` in the scope of node:async_hooks becomes a last record of operations.
+      const [record, scope, key] = body.match(/\x33([\x80-\xff]*[\0-\x7f])\x0f([\x80-\xff]*[\0-\x7f])\x08\0/)!;
+      const rest = body.replace(record, "").replace(textRecord(1, "hasConstructorRun"), textRecord(1, name));
+      return `${rest.slice(0, -1)}\x34${scope}${operation(key)}\0\0`;
+    });
+    expect(result).toMatchObject(expected);
+  });
+
+  test.concurrent.each(["asyncContext", "internalModuleRegistry", "requireMap"])(
+    "is refused when it replaces the private global @%s",
+    async name => {
+      const result = await loadEdited(`globalThis.marker = 1;`, body =>
+        body.replace(textRecord(1, "marker"), textRecord(3, name)),
+      );
+      expect(result).toMatchObject(refused);
+    },
+  );
+
+  const encodeNumber = (n: number): string =>
+    n < 128 ? String.fromCharCode(n) : String.fromCharCode((n & 127) | 128) + encodeNumber(n >> 7);
+  const encode = (...numbers: number[]) => numbers.map(encodeNumber).join("");
+  type Cells = { code: number; scope: number; closure: number; add(record: string): number };
+  // This blob has one built-in closure. `forge` adds cells after the last one, and returns the records that fill them.
+  function loadForged(forge: (cells: Cells) => { variables: string; operations: string } | void) {
+    return loadEdited(`globalThis.marker = require("util").promisify(Math.abs);`, body => {
+      // Its executable, the closure, the arrays that end the cells, and the first record of variables.
+      const match = body.match(/\x0f([\0-\x7f])\x14([\0-\x7f])([\0-\x7f])(\x19*)(?=\x33)/)!;
+      const [code, executable, scope] = match.slice(1, 4).map(it => it.charCodeAt(0));
+      const [end, closure] = [match.index! + match[0].length, executable + 1];
+      const added: string[] = [];
+      const { variables = "", operations = "" } =
+        forge({ code, scope, closure, add: record => closure + match[4].length + added.push(record) }) ?? {};
+      return `${body.slice(0, end)}${added.join("")}${variables}${body.slice(end, -1)}${operations}\0`;
+    });
+  }
+  // A symbol table with at most one variable, and a scope of it.
+  const addScope = ({ add, scope }: Cells, flags: number, key?: number) =>
+    add(encode(17, add(encode(16, 0, flags, ...(key === undefined ? [0, 0] : [1, 1, key, 0, 0]), 0)), scope));
+
+  test.concurrent.each<[string, (cells: Cells) => number, object]>([
+    ["an ordinary scope", cells => addScope(cells, 0), { stdout: "1", exitCode: 0 }],
+    ["a with scope", ({ add, scope, closure }) => add(encode(18, closure * 4 + 3, scope)), refused],
+    ["the scope of a strict eval()", ({ add, scope }) => add(encode(19, scope)), refused],
+    ["a scope with a sloppy eval()", cells => addScope(cells, 1), refused],
+    ["a variable @asyncContext", cells => addScope(cells, 0, cells.add(textRecord(3, "asyncContext"))), refused],
+  ])("has a built-in closure under %s", async (_, addForgedScope, expected) => {
+    const result = await loadForged(cells => {
+      const scope = addForgedScope(cells);
+      cells.add(encode(20, cells.add(encode(15, cells.code)), scope));
+    });
+    expect(result).toMatchObject(expected);
+  });
+
+  test.concurrent("is refused when it defines a property over an uninitialized variable", async () => {
+    const result = await loadForged(cells => {
+      const key = cells.add(textRecord(1, "x"));
+      const scope = addScope(cells, 0, key);
+      return { variables: encode(51, scope, 14, 16, 0), operations: encode(52, scope, 2, key, 0, 9, 0) };
+    });
+    expect(result).toMatchObject(refused);
   });
 
   test.concurrent("runs without a code cache that is not for its text", async () => {

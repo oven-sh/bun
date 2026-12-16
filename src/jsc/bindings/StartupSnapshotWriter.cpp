@@ -145,21 +145,21 @@ template<typename T> static bool isSame(const Vector<T>& a, const Vector<T>& b)
 static bool isWeakCollection(JSCell* cell) { return cell->type() == JSWeakMapType || cell->type() == JSWeakSetType; }
 
 // An attribute of ours: it looks like a data property, and native code has the value.
-static constexpr unsigned keptNatively = 1u << 30;
+static constexpr unsigned nativeValueAttribute = 1u << 30;
 
 // What the collector finds in a cell.
-class Children final : public AbstractSlotVisitor {
+class ChildCollector final : public AbstractSlotVisitor {
 public:
-    static Vector<JSCell*> of(VM& vm, JSCell* cell)
+    static Vector<JSCell*> collect(VM& vm, JSCell* cell)
     {
-        Children children(vm);
-        cell->methodTable()->visitChildren(cell, children);
-        cell->methodTable()->visitOutputConstraints(cell, children);
-        return WTF::move(children.m_found);
+        ChildCollector collector(vm);
+        cell->methodTable()->visitChildren(cell, collector);
+        cell->methodTable()->visitOutputConstraints(cell, collector);
+        return WTF::move(collector.m_found);
     }
 
 private:
-    Children(VM& vm)
+    ChildCollector(VM& vm)
         : AbstractSlotVisitor(vm.heap.collector(), "Snapshot"_s, m_roots)
     {
     }
@@ -191,11 +191,11 @@ private:
 };
 
 // What the collector keeps because native code says so.
-class NativeRoots final : public HeapAnalyzer {
+class NativeRootFinder final : public HeapAnalyzer {
 public:
-    static HashSet<JSCell*> collectAndFind(VM& vm)
+    static HashSet<JSCell*> findAfterFullCollection(VM& vm)
     {
-        NativeRoots roots;
+        NativeRootFinder roots;
         vm.ensureHeapProfiler().setActiveHeapAnalyzer(&roots);
         vm.heap.collectNow(Sync, CollectionScope::Full);
         vm.ensureHeapProfiler().setActiveHeapAnalyzer(nullptr);
@@ -245,7 +245,7 @@ static void captureElements(Zig::GlobalObject* globalObject, JSObject* object, S
 }
 
 // The offset, the name and the attributes of each.
-static Vector<std::tuple<unsigned, UniquedStringImpl*, unsigned>> variablesOf(SymbolTable* table)
+static Vector<std::tuple<unsigned, UniquedStringImpl*, unsigned>> sortedVariables(SymbolTable* table)
 {
     Vector<std::tuple<unsigned, UniquedStringImpl*, unsigned>> variables;
     {
@@ -261,7 +261,7 @@ static Vector<std::tuple<unsigned, UniquedStringImpl*, unsigned>> variablesOf(Sy
 
 template<typename Environment> static void captureVariables(Environment* environment, State& state)
 {
-    for (auto [offset, key, attributes] : variablesOf(environment->symbolTable()))
+    for (auto [offset, key, attributes] : sortedVariables(environment->symbolTable()))
         state.variables.append({ key, environment->variableAt(ScopeOffset(offset)).get(), attributes });
 }
 
@@ -272,7 +272,7 @@ static bool isStandardStream(UniquedStringImpl* key)
 }
 
 // The ones of the process belong to the process that runs, and the ones of a prototype to its instances.
-static bool isLikeDataProperty(VM& vm, Zig::GlobalObject* globalObject, JSObject* object, const Slot& slot)
+static bool looksLikeDataProperty(VM& vm, Zig::GlobalObject* globalObject, JSObject* object, const Slot& slot)
 {
     if (slot.attributes & PropertyAttribute::CustomValue)
         return !isStandardStream(slot.key.get());
@@ -325,11 +325,11 @@ static State capture(Zig::GlobalObject* globalObject, JSCell* cell, ReadsCustomV
         return true;
     });
     for (auto& slot : state.properties) {
-        if (readsCustomValues == ReadsCustomValues::Yes && isLikeDataProperty(vm, globalObject, object, slot)) {
+        if (readsCustomValues == ReadsCustomValues::Yes && looksLikeDataProperty(vm, globalObject, object, slot)) {
             slot.value = readCustomValue(globalObject, object, slot.key.get());
             // Most of them replace themselves.
             if (!object->getDirect(vm, slot.key.get(), slot.attributes) || (slot.attributes & PropertyAttribute::CustomAccessorOrValue))
-                slot.attributes = (slot.attributes & publicAttributes) | keptNatively;
+                slot.attributes = (slot.attributes & publicAttributes) | nativeValueAttribute;
         }
     }
     if (structure->isBrandedStructure()) {
@@ -388,7 +388,7 @@ template<typename Functor> static void forEachValue(const State& state, const Fu
         functor(value);
 }
 
-static bool isSymbolOfEveryProcess(VM& vm, SymbolImpl& uid)
+static bool isProcessIndependentSymbol(VM& vm, SymbolImpl& uid)
 {
     if (uid.isRegistered())
         return true;
@@ -434,8 +434,8 @@ struct Name {
     unsigned module { none };
     // What a process that has done the same events has, as far as it is known.
     State baseline;
-    bool areElementsUnknown { false };
-    bool isInnerUnknown { false };
+    bool hasUnknownElements { false };
+    bool hasUnknownInnerValues { false };
 };
 
 // Something that makes cells without running code of the builder: a module is loaded, or a lazy property is made.
@@ -443,7 +443,7 @@ struct Event {
     unsigned module { none };
     // The name whose resolution is the event.
     unsigned name { none };
-    bool wasAskedForByBuilder { false };
+    bool wasRequestedByBuilder { false };
     bool hasThrown { false };
 };
 
@@ -480,7 +480,7 @@ static constexpr Activity activities[] = {
     { {}, "openNodeInspector"_s, "closeNodeInspector"_s },
 };
 
-static const Activity* activityOf(const String& name)
+static const Activity* findActivity(const String& name)
 {
     auto* found = std::ranges::find_if(activities, [&](auto& it) { return name == it.start || name == it.end; });
     return found == std::end(activities) ? nullptr : found;
@@ -508,30 +508,30 @@ public:
     VM& vm;
     Vector<Name> names;
     Vector<Event> events;
-    HashMap<JSCell*, unsigned> nameOf;
-    HashMap<ScriptExecutable*, unsigned> functionIn;
-    HashMap<std::pair<UniquedStringImpl*, void*>, unsigned> ownerOfAccessor;
-    BitVector wasLoadedAtStart;
+    HashMap<JSCell*, unsigned> nameIndexByCell;
+    HashMap<ScriptExecutable*, unsigned> functionNameByExecutable;
+    HashMap<std::pair<UniquedStringImpl*, void*>, unsigned> accessorOwners;
+    BitVector modulesLoadedAtStart;
     Vector<NativeCall> calls;
     // By the name of the function that ends them, and the label.
     HashMap<std::pair<String, String>, Vector<String>> openActivities;
-    HashSet<JSCell*> keptByRecorder;
+    HashSet<JSCell*> protectedCells;
     // Stands for a value of the baseline that only this process has.
-    JSValue unknown;
+    JSValue unknownValue;
     // Keeps what their baselines hold alive without making each a root, which would count as native code keeping it.
-    JSArray* ofWeakCollections { nullptr };
+    JSArray* weakCollectionBaselines { nullptr };
 
     void start()
     {
         DeferGC deferGC(vm);
-        SetForScope noBuilderYet(m_isReifying, true);
-        unknown = Symbol::create(vm);
-        gcProtect(unknown);
-        ofWeakCollections = JSArray::create(vm, globalObject->arrayStructureForIndexingTypeDuringAllocation(ArrayWithContiguous));
-        gcProtect(ofWeakCollections);
+        SetForScope isReifying(m_isReifying, true);
+        unknownValue = Symbol::create(vm);
+        gcProtect(unknownValue);
+        weakCollectionBaselines = JSArray::create(vm, globalObject->arrayStructureForIndexingTypeDuringAllocation(ArrayWithContiguous));
+        gcProtect(weakCollectionBaselines);
         events.append({});
         for (unsigned id = 0; id < BUN_INTERNAL_MODULE_COUNT; ++id)
-            wasLoadedAtStart.set(id, !globalObject->internalModuleRegistry()->internalField(static_cast<InternalModuleRegistry::Field>(id)).get().isUndefined());
+            modulesLoadedAtStart.set(id, !globalObject->internalModuleRegistry()->internalField(static_cast<InternalModuleRegistry::Field>(id)).get().isUndefined());
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
         for (unsigned i = 0; i < numberOfIntrinsics(); ++i) {
             JSValue value = intrinsic(globalObject, i);
@@ -560,7 +560,7 @@ public:
         SuspendExceptionScope suspended(vm);
         bool isOutermost = m_depth == 1;
         JSValue exports = globalObject->internalModuleRegistry()->internalField(static_cast<InternalModuleRegistry::Field>(id)).get();
-        events.append({ .module = id, .wasAskedForByBuilder = isOutermost && !m_isReifying, .hasThrown = exports.isUndefined() });
+        events.append({ .module = id, .wasRequestedByBuilder = isOutermost && !m_isReifying, .hasThrown = exports.isUndefined() });
         ++m_numberOfLoads;
         addName(exports, { .edge = Edge::Module, .number = id });
         expand();
@@ -573,16 +573,16 @@ public:
 
     void didCreateBinding(unsigned id, JSValue binding)
     {
-        if (m_depth || m_isReifying || !binding || !binding.isCell() || nameOf.contains(binding.asCell()) || m_functionBindings.get(id))
+        if (m_depth || m_isReifying || !binding || !binding.isCell() || nameIndexByCell.contains(binding.asCell()) || m_functionBindings.get(id))
             return;
         DeferGC deferGC(vm);
         events.append({});
         addName(binding, { .edge = Edge::Binding, .number = id });
         // Built-in code can make one for each call. No snapshot refers to it, but calls that are made again need each.
-        if (trustsItsCallers(Edge::Binding, binding.asCell()) && !originalFunctions().contains(binding.asCell()))
+        if (trustsCallers(Edge::Binding, binding.asCell()) && !originalFunctions().contains(binding.asCell()))
             m_functionBindings.set(id);
         expand();
-        if (m_withLazyProperties.isEmpty())
+        if (m_namesWithLazyProperties.isEmpty())
             return;
         beginEvent();
         endEvent();
@@ -593,7 +593,7 @@ public:
         if (m_depth || m_isReifying)
             return;
         String name = function->name(vm);
-        if (auto* activity = activityOf(name)) {
+        if (auto* activity = findActivity(name)) {
             String label = "default"_s;
             if (activity->takesLabel && callFrame->argument(0).isString())
                 label = asString(callFrame->argument(0))->tryGetValue().data;
@@ -620,15 +620,15 @@ public:
             break;
         }
         JSValue first = callFrame->argument(0);
-        JSValue subject = call.thisValue.isObject() && !nameOf.contains(call.thisValue.asCell()) ? call.thisValue : first.inherits<Bindgen::Generated::JSEventTarget>() ? first
-                                                                                                                                                                        : JSValue();
-        auto keep = [&](JSValue value) {
-            if (value.isCell() && value != subject && keptByRecorder.add(value.asCell()).isNewEntry)
+        JSValue subject = call.thisValue.isObject() && !nameIndexByCell.contains(call.thisValue.asCell()) ? call.thisValue : first.inherits<Bindgen::Generated::JSEventTarget>() ? first
+                                                                                                                                                                                 : JSValue();
+        auto retain = [&](JSValue value) {
+            if (value.isCell() && value != subject && protectedCells.add(value.asCell()).isNewEntry)
                 gcProtect(value);
         };
-        keep(call.thisValue);
+        retain(call.thisValue);
         for (auto value : call.arguments)
-            keep(value);
+            retain(value);
         if ((call.hasSubject = !!subject))
             call.subject = asObject(subject);
         calls.append(WTF::move(call));
@@ -639,12 +639,12 @@ public:
     unsigned append(Name&& name)
     {
         gcProtect(name.cell);
-        nameOf.add(name.cell, names.size());
+        nameIndexByCell.add(name.cell, names.size());
         names.append(WTF::move(name));
         return names.size() - 1;
     }
 
-    bool isOfRunningProcess(const Name& name, UniquedStringImpl* key)
+    bool isProcessSpecific(const Name& name, UniquedStringImpl* key)
     {
         JSCell* owner = name.cell;
         if (name.key && WTF::equal(name.key.get(), "console"_s) && isStandardStream(key))
@@ -654,7 +654,7 @@ public:
         if (owner->type() == LexicalEnvironmentType) {
             if (name.module == InternalModuleRegistry::InternalDNS && WTF::equal(key, "dnsOrder"_s))
                 return !calls.containsIf([&](auto& call) { return call.function->name(vm) == "setConnectResultOrder"_s; });
-            static constexpr std::pair<InternalModuleRegistry::Field, ASCIILiteral> ofModules[] = {
+            static constexpr std::pair<InternalModuleRegistry::Field, ASCIILiteral> moduleVariables[] = {
                 { InternalModuleRegistry::NodeZlib, "idleHandles"_s },
                 { InternalModuleRegistry::NodeOS, "tmpdir"_s },
                 { InternalModuleRegistry::InternalOptions, "optionsFlags"_s },
@@ -662,16 +662,16 @@ public:
                 { InternalModuleRegistry::InternalStreamsNativeReadable, "dynamicallyAdjustChunkSize"_s },
                 { InternalModuleRegistry::InternalInspectorConsoleRequire, "cwd"_s },
             };
-            return std::ranges::any_of(ofModules, [&](auto& it) { return it.first == name.module && WTF::equal(key, it.second); });
+            return std::ranges::any_of(moduleVariables, [&](auto& it) { return it.first == name.module && WTF::equal(key, it.second); });
         }
-        static constexpr ASCIILiteral ofProcess[] = { "argv"_s, "argv0"_s, "execArgv"_s, "execPath"_s, "pid"_s, "env"_s, "stdin"_s, "stdout"_s, "stderr"_s, "channel"_s, "send"_s, "disconnect"_s, "_exiting"_s, "_eval"_s, "mainModule"_s, "moduleLoadList"_s, "report"_s, "_preload_modules"_s };
-        static constexpr ASCIILiteral ofBun[] = { "argv"_s, "env"_s, "main"_s, "cwd"_s, "stdin"_s, "stdout"_s, "stderr"_s, "enableANSIColors"_s };
-        auto isAmong = [&](auto& list) { return std::ranges::any_of(list, [&](auto it) { return WTF::equal(key, it); }); };
-        return owner == globalObject->processObject() ? isAmong(ofProcess) : owner == globalObject->bunObject() && isAmong(ofBun);
+        static constexpr ASCIILiteral processProperties[] = { "argv"_s, "argv0"_s, "execArgv"_s, "execPath"_s, "pid"_s, "env"_s, "stdin"_s, "stdout"_s, "stderr"_s, "channel"_s, "send"_s, "disconnect"_s, "_exiting"_s, "_eval"_s, "mainModule"_s, "moduleLoadList"_s, "report"_s, "_preload_modules"_s };
+        static constexpr ASCIILiteral bunProperties[] = { "argv"_s, "env"_s, "main"_s, "cwd"_s, "stdin"_s, "stdout"_s, "stderr"_s, "enableANSIColors"_s };
+        auto containsKey = [&](auto& list) { return std::ranges::any_of(list, [&](auto it) { return WTF::equal(key, it); }); };
+        return owner == globalObject->processObject() ? containsKey(processProperties) : owner == globalObject->bunObject() && containsKey(bunProperties);
     }
 
 private:
-    static bool isOfRunningProcess(InternalModuleRegistry::Field module)
+    static bool isProcessSpecific(InternalModuleRegistry::Field module)
     {
         switch (module) {
         case InternalModuleRegistry::InternalProcessTickRing:
@@ -691,11 +691,11 @@ private:
         if (m_isReifying)
             return;
         m_deferGC.emplace(vm);
-        m_before = names.map([&](auto& name) { return name.ignoresChanges ? State() : captureNamed(name); });
+        m_statesBeforeEvent = names.map([&](auto& name) { return name.ignoresChanges ? State() : captureNamed(name); });
         HeapIterationScope iterationScope(vm.heap);
         vm.heap.objectSpace().forEachLiveCell(iterationScope, [&](HeapCell* cell, HeapCell::Kind kind) {
             if (isJSCellKind(kind))
-                m_olderCells.add(static_cast<JSCell*>(cell));
+                m_preexistingCells.add(static_cast<JSCell*>(cell));
             return IterationStatus::Continue;
         });
     }
@@ -708,8 +708,8 @@ private:
     void endEvent()
     {
         reifyLazyProperties();
-        m_before.clear();
-        m_olderCells.clear();
+        m_statesBeforeEvent.clear();
+        m_preexistingCells.clear();
         m_deferGC.reset();
     }
 
@@ -718,12 +718,12 @@ private:
         if (!value || !value.isCell())
             return;
         JSCell* cell = value.asCell();
-        if (cell->isSymbol() ? isSymbolOfEveryProcess(vm, asSymbol(cell)->uid()) : !cell->isObject())
+        if (cell->isSymbol() ? isProcessIndependentSymbol(vm, asSymbol(cell)->uid()) : !cell->isObject())
             return;
         name.cell = cell;
         name.event = events.size() - 1;
         name.isHidden = isHiddenEdge(name.edge, name.key.get(), name.number) || (name.parent != none && names[name.parent].isHidden);
-        if (auto known = nameOf.find(cell); known != nameOf.end()) {
+        if (auto known = nameIndexByCell.find(cell); known != nameIndexByCell.end()) {
             if (name.isHidden || !names[known->value].isHidden || names[known->value].publicName != none)
                 return;
             name.firstName = known->value;
@@ -732,21 +732,21 @@ private:
             m_unexpanded.append(names.size());
             return names.append(WTF::move(name));
         }
-        if (m_olderCells.contains(cell))
+        if (m_preexistingCells.contains(cell))
             return;
         // What it holds, it holds in this process only.
         if (name.edge == Edge::Module && name.number == InternalModuleRegistry::InternalV8SnapshotNatives)
             return;
         if (name.parent != none) {
             auto& parent = names[names[name.parent].firstName == none ? name.parent : names[name.parent].firstName];
-            bool isOwnedByProcess = name.key && isOfRunningProcess(parent, name.key.get());
+            bool isOwnedByProcess = name.key && isProcessSpecific(parent, name.key.get());
             // Node.js makes new arrays, and who kept the old ones has the old arguments.
             if (isOwnedByProcess && isJSArray(cell))
                 return;
             name.ignoresChanges = isOwnedByProcess || parent.ignoresChanges;
             name.module = parent.module;
         } else if (name.edge == Edge::Module) {
-            name.ignoresChanges = isOfRunningProcess(static_cast<InternalModuleRegistry::Field>(name.number));
+            name.ignoresChanges = isProcessSpecific(static_cast<InternalModuleRegistry::Field>(name.number));
             name.module = name.number;
         }
         recordCallsIfNeeded(cell, name.parent);
@@ -759,7 +759,7 @@ private:
         if (!function || !function->isHostFunction())
             return;
         auto* executable = uncheckedDowncast<NativeExecutable>(function->executable());
-        auto isOfActivity = [&](auto& activity) {
+        auto matchesActivity = [&](auto& activity) {
             if (executable->name() != activity.start && executable->name() != activity.end)
                 return false;
             if (activity.owner.isNull())
@@ -770,7 +770,7 @@ private:
             }
             return false;
         };
-        if (!isNativeSetter(function) && (executable->name().isEmpty() || !std::ranges::any_of(activities, isOfActivity)))
+        if (!isNativeSetter(function) && (executable->name().isEmpty() || !std::ranges::any_of(activities, matchesActivity)))
             return;
         originalFunctions().add(function, executable->function().retagged<CFunctionPtrTag>());
         auto* recording = vm.getHostFunction(callAndRecord, executable->implementationVisibility(), callHostFunctionAsConstructor, executable->length(), executable->name());
@@ -781,29 +781,29 @@ private:
     // A symbol that is a key of the path has to have a name first.
     bool canBeKey(UniquedStringImpl* key)
     {
-        return !key->isSymbol() || isSymbolOfEveryProcess(vm, static_cast<SymbolImpl&>(*key)) || nameOf.contains(Symbol::create(vm, static_cast<SymbolImpl&>(*key)));
+        return !key->isSymbol() || isProcessIndependentSymbol(vm, static_cast<SymbolImpl&>(*key)) || nameIndexByCell.contains(Symbol::create(vm, static_cast<SymbolImpl&>(*key)));
     }
 
-    void noteOwnerOfAccessor(const Slot& slot, unsigned owner)
+    void recordAccessorOwner(const Slot& slot, unsigned owner)
     {
         auto* accessor = uncheckedDowncast<CustomGetterSetter>(slot.value.asCell());
         if (auto getter = accessor->getter())
-            ownerOfAccessor.add({ slot.key.get(), std::bit_cast<void*>(getter) }, owner);
+            accessorOwners.add({ slot.key.get(), std::bit_cast<void*>(getter) }, owner);
         if (auto setter = accessor->setter())
-            ownerOfAccessor.add({ slot.key.get(), std::bit_cast<void*>(setter) }, owner);
+            accessorOwners.add({ slot.key.get(), std::bit_cast<void*>(setter) }, owner);
     }
 
-    void addNamesBelow(unsigned parent)
+    void addChildNames(unsigned parent)
     {
         JSCell* cell = names[parent].cell;
-        State state = names[nameOf.get(cell)].baseline;
+        State state = names[nameIndexByCell.get(cell)].baseline;
         parent = bestName(parent);
         addName(state.prototype, { .edge = Edge::Prototype, .parent = parent });
         for (auto& slot : state.variables)
             addName(slot.value, { .edge = Edge::Variable, .parent = parent, .key = slot.key });
         unsigned numberOfSymbols = 0;
         for (auto& slot : state.properties) {
-            if (slot.key->isSymbol() && !isSymbolOfEveryProcess(vm, static_cast<SymbolImpl&>(*slot.key)))
+            if (slot.key->isSymbol() && !isProcessIndependentSymbol(vm, static_cast<SymbolImpl&>(*slot.key)))
                 addName(Symbol::create(vm, static_cast<SymbolImpl&>(*slot.key)), { .edge = Edge::SymbolKey, .parent = parent, .number = numberOfSymbols });
             numberOfSymbols += slot.key->isSymbol();
             if (!canBeKey(slot.key.get()))
@@ -815,7 +815,7 @@ private:
                 if (!accessor->isSetterNull())
                     addName(accessor->setter(), { .edge = Edge::Setter, .parent = parent, .key = slot.key });
             } else if (slot.attributes & PropertyAttribute::CustomAccessorOrValue) {
-                noteOwnerOfAccessor(slot, parent);
+                recordAccessorOwner(slot, parent);
             } else
                 addName(slot.value, { .edge = Edge::Property, .parent = parent, .key = slot.key });
         }
@@ -830,7 +830,7 @@ private:
                 addName(state.inner[i], { .edge = Edge::Inner, .parent = parent, .number = i });
         }
         if (auto* function = dynamicDowncast<JSFunction>(cell); function && !function->isHostFunction()) {
-            functionIn.add(function->jsExecutable()->topLevelExecutable(), parent);
+            functionNameByExecutable.add(function->jsExecutable()->topLevelExecutable(), parent);
             addName(function->scope(), { .edge = Edge::FunctionScope, .parent = parent });
         } else if (auto* scope = dynamicDowncast<JSScope>(cell); scope && scope->next())
             addName(scope->next(), { .edge = Edge::NextScope, .parent = parent });
@@ -841,15 +841,15 @@ private:
         auto hide = [&](JSValue& value) {
             if (!value || !value.isCell())
                 return false;
-            bool isBuilders = !value.isString() && m_olderCells.contains(value.asCell()) && !nameOf.contains(value.asCell());
+            bool isBuilderValue = !value.isString() && m_preexistingCells.contains(value.asCell()) && !nameIndexByCell.contains(value.asCell());
             if (auto* accessor = dynamicDowncast<GetterSetter>(value.asCell())) {
-                auto isOlder = [&](JSObject* it) { return m_olderCells.contains(it) && !nameOf.contains(it) && !it->inherits<InternalFunction>(); };
-                isBuilders = isOlder(accessor->getter()) || isOlder(accessor->setter());
-            } else if (value.isCustomGetterSetter() || (value.isSymbol() && isSymbolOfEveryProcess(vm, asSymbol(value)->uid())))
-                isBuilders = false;
-            if (isBuilders)
-                value = unknown;
-            return isBuilders;
+                auto isPreexisting = [&](JSObject* it) { return m_preexistingCells.contains(it) && !nameIndexByCell.contains(it) && !it->inherits<InternalFunction>(); };
+                isBuilderValue = isPreexisting(accessor->getter()) || isPreexisting(accessor->setter());
+            } else if (value.isCustomGetterSetter() || (value.isSymbol() && isProcessIndependentSymbol(vm, asSymbol(value)->uid())))
+                isBuilderValue = false;
+            if (isBuilderValue)
+                value = unknownValue;
+            return isBuilderValue;
         };
         hide(state.prototype);
         for (auto& slot : state.properties)
@@ -857,14 +857,14 @@ private:
         for (auto& slot : state.variables)
             hide(slot.value);
         for (auto& element : state.elements)
-            name.areElementsUnknown |= hide(element.value);
+            name.hasUnknownElements |= hide(element.value);
         for (auto& value : state.inner)
             hide(value);
         if (isWeakCollection(name.cell)) {
             auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
             forEachValue(state, [&](JSValue value) {
                 if (value && value.isCell())
-                    ofWeakCollections->putDirectIndex(globalObject, ofWeakCollections->length(), value);
+                    weakCollectionBaselines->putDirectIndex(globalObject, weakCollectionBaselines->length(), value);
                 scope.releaseAssertNoExceptionExceptTermination();
             });
         } else
@@ -882,7 +882,7 @@ private:
                 if (unsigned first = names[index].firstName; first != none) {
                     // Otherwise it is yet to come.
                     if (names[first].baseline.prototype)
-                        addNamesBelow(first);
+                        addChildNames(first);
                     continue;
                 }
                 if (auto* function = dynamicDowncast<JSFunction>(cell)) {
@@ -895,16 +895,16 @@ private:
                 (void)scope.tryClearException();
                 State state = capture(globalObject, cell, ReadsCustomValues::No);
                 names[index].hasLazyProperties = (cell->isObject() && TypeInfo::hasStaticPropertyTable(cell->inlineTypeFlags()) && !asObject(cell)->staticPropertiesReified())
-                    || state.properties.containsIf([&](auto& slot) { return isLikeDataProperty(vm, globalObject, asObject(cell), slot); });
+                    || state.properties.containsIf([&](auto& slot) { return looksLikeDataProperty(vm, globalObject, asObject(cell), slot); });
                 if (names[index].hasLazyProperties)
-                    m_withLazyProperties.append(index);
+                    m_namesWithLazyProperties.append(index);
                 setBaseline(names[index], WTF::move(state));
-                addNamesBelow(index);
+                addChildNames(index);
             }
             for (unsigned map : m_weakMaps) {
                 auto entries = names[map].baseline.inner;
                 for (unsigned i = 0; i < entries.size(); i += 2) {
-                    if (auto key = entries[i] == unknown ? nameOf.end() : nameOf.find(entries[i].asCell()); key != nameOf.end())
+                    if (auto key = entries[i] == unknownValue ? nameIndexByCell.end() : nameIndexByCell.find(entries[i].asCell()); key != nameIndexByCell.end())
                         addName(entries[i + 1], { .edge = Edge::WeakMapValue, .parent = map, .number = key->value });
                 }
             }
@@ -936,14 +936,14 @@ private:
     void adoptChanges()
     {
         for (unsigned index = 0, count = names.size(); index < count; ++index) {
-            if ((names[index].ignoresChanges && index < m_before.size()) || names[index].firstName != none)
+            if ((names[index].ignoresChanges && index < m_statesBeforeEvent.size()) || names[index].firstName != none)
                 continue;
             State after = captureNamed(names[index]);
             Name& name = names[index];
-            const State& before = index < m_before.size() ? m_before[index] : name.baseline;
-            bool sameElements = isSame(before.elements, after.elements) && before.length == after.length && before.isLengthWritable == after.isLengthWritable;
-            bool sameInner = isSame(before.inner, after.inner);
-            if (sameElements && sameInner && isSame(before.prototype, after.prototype) && isSame(before.scalar, after.scalar) && before.isExtensible == after.isExtensible && isSame(before.properties, after.properties) && isSame(before.variables, after.variables))
+            const State& before = index < m_statesBeforeEvent.size() ? m_statesBeforeEvent[index] : name.baseline;
+            bool hasSameElements = isSame(before.elements, after.elements) && before.length == after.length && before.isLengthWritable == after.isLengthWritable;
+            bool hasSameInnerValues = isSame(before.inner, after.inner);
+            if (hasSameElements && hasSameInnerValues && isSame(before.prototype, after.prototype) && isSame(before.scalar, after.scalar) && before.isExtensible == after.isExtensible && isSame(before.properties, after.properties) && isSame(before.variables, after.variables))
                 continue;
             State merged = name.baseline;
             mergeSlots(merged.properties, before.properties, after.properties);
@@ -955,20 +955,20 @@ private:
             if (before.isExtensible != after.isExtensible)
                 merged.isExtensible = after.isExtensible;
             // Where the builder changed a list first, a position in it means something else in another process.
-            if (!sameElements && isSame(before.elements, merged.elements)) {
+            if (!hasSameElements && isSame(before.elements, merged.elements)) {
                 merged.elements = after.elements;
                 merged.length = after.length;
                 merged.isLengthWritable = after.isLengthWritable;
-            } else if (!sameElements)
-                name.areElementsUnknown = true;
-            if (!sameInner && isSame(before.inner, merged.inner))
+            } else if (!hasSameElements)
+                name.hasUnknownElements = true;
+            if (!hasSameInnerValues && isSame(before.inner, merged.inner))
                 merged.inner = after.inner;
-            else if (!sameInner)
-                name.isInnerUnknown = true;
+            else if (!hasSameInnerValues)
+                name.hasUnknownInnerValues = true;
             setBaseline(name, WTF::move(merged));
-            if (index < m_before.size())
-                m_before[index] = WTF::move(after);
-            addNamesBelow(index);
+            if (index < m_statesBeforeEvent.size())
+                m_statesBeforeEvent[index] = WTF::move(after);
+            addChildNames(index);
         }
         expand();
     }
@@ -978,10 +978,10 @@ private:
     {
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
         SetForScope isReifying(m_isReifying, true);
-        while (!m_withLazyProperties.isEmpty()) {
-            unsigned index = m_withLazyProperties.takeFirst();
+        while (!m_namesWithLazyProperties.isEmpty()) {
+            unsigned index = m_namesWithLazyProperties.takeFirst();
             JSObject* object = asObject(names[index].cell);
-            auto asEvent = [&](const Identifier& key, const auto& makeValue) {
+            auto recordAsEvent = [&](const Identifier& key, const auto& makeValue) {
                 unsigned numberOfLoads = m_numberOfLoads;
                 JSValue value = makeValue();
                 (void)scope.tryClearException();
@@ -1007,10 +1007,10 @@ private:
                         reified.add(key.impl());
                         if (isValidOffset(object->getDirectOffset(vm, key)))
                             continue;
-                        asEvent(key, [&] {
+                        recordAsEvent(key, [&] {
                             reifyStaticProperty(vm, info->staticPropHashTable->classForThis, key, entry, *object);
-                            bool makesMore = entry.attributes() & (PropertyAttribute::PropertyCallback | PropertyAttribute::CellProperty | PropertyAttribute::ClassStructure);
-                            return makesMore ? object->getDirect(vm, key) : JSValue();
+                            bool createsCell = entry.attributes() & (PropertyAttribute::PropertyCallback | PropertyAttribute::CellProperty | PropertyAttribute::ClassStructure);
+                            return createsCell ? object->getDirect(vm, key) : JSValue();
                         });
                     }
                 }
@@ -1019,12 +1019,12 @@ private:
                 (void)scope.tryClearException();
             }
             for (auto& slot : capture(globalObject, object, ReadsCustomValues::No).properties) {
-                if (!isLikeDataProperty(vm, globalObject, object, slot))
+                if (!looksLikeDataProperty(vm, globalObject, object, slot))
                     continue;
-                noteOwnerOfAccessor(slot, index);
+                recordAccessorOwner(slot, index);
                 auto key = Identifier::fromUid(vm, slot.key.get());
                 reified.add(slot.key);
-                asEvent(key, [&] { return readCustomValue(globalObject, object, slot.key.get()); });
+                recordAsEvent(key, [&] { return readCustomValue(globalObject, object, slot.key.get()); });
             }
             names[index].hasLazyProperties = false;
             events.append({});
@@ -1039,17 +1039,17 @@ private:
                     merged.properties[known] = slot;
             }
             setBaseline(names[index], WTF::move(merged));
-            addNamesBelow(index);
+            addChildNames(index);
             expand();
         }
     }
 
     Deque<unsigned> m_unexpanded;
-    Deque<unsigned> m_withLazyProperties;
+    Deque<unsigned> m_namesWithLazyProperties;
     ListHashSet<unsigned> m_weakMaps;
     BitVector m_functionBindings;
-    Vector<State> m_before;
-    HashSet<JSCell*> m_olderCells;
+    Vector<State> m_statesBeforeEvent;
+    HashSet<JSCell*> m_preexistingCells;
     std::optional<DeferGC> m_deferGC;
     unsigned m_depth { 0 };
     unsigned m_numberOfLoads { 0 };
@@ -1064,7 +1064,7 @@ void startRecording(Zig::GlobalObject* globalObject)
     s_recorder->start();
 }
 
-static Recorder* recorderOf(JSGlobalObject* globalObject)
+static Recorder* activeRecorder(JSGlobalObject* globalObject)
 {
     return s_recorder && s_recorder->globalObject == globalObject ? s_recorder : nullptr;
 }
@@ -1074,14 +1074,14 @@ JSC_DEFINE_HOST_FUNCTION(callAndRecord, (JSGlobalObject * globalObject, CallFram
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     auto* function = uncheckedDowncast<JSFunction>(callFrame->jsCallee());
     // The function and the recorder both need the label, and its toString() runs once.
-    if (auto* activity = activityOf(function->name(globalObject->vm())); activity && activity->takesLabel && !callFrame->argument(0).isUndefined()) {
+    if (auto* activity = findActivity(function->name(globalObject->vm())); activity && activity->takesLabel && !callFrame->argument(0).isUndefined()) {
         JSString* label = callFrame->argument(0).toString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         callFrame->setArgument(0, label);
     }
     EncodedJSValue result = originalFunctions().get(function)(globalObject, callFrame);
     RETURN_IF_EXCEPTION(scope, {});
-    if (auto* recorder = recorderOf(globalObject))
+    if (auto* recorder = activeRecorder(globalObject))
         recorder->didCall(function, callFrame);
     return result;
 }
@@ -1089,21 +1089,21 @@ JSC_DEFINE_HOST_FUNCTION(callAndRecord, (JSGlobalObject * globalObject, CallFram
 NEVER_INLINE void willLoadModule(JSGlobalObject* globalObject)
 {
     BUN_REMOVABLE_DEFINITION(Tools, willLoadModule);
-    if (auto* recorder = recorderOf(globalObject))
+    if (auto* recorder = activeRecorder(globalObject))
         recorder->willLoadModule();
 }
 
 NEVER_INLINE void didLoadModule(JSGlobalObject* globalObject, uint32_t id)
 {
     BUN_REMOVABLE_DEFINITION(Tools, didLoadModule);
-    if (auto* recorder = recorderOf(globalObject))
+    if (auto* recorder = activeRecorder(globalObject))
         recorder->didLoadModule(id);
 }
 
 NEVER_INLINE void didCreateBinding(JSGlobalObject* globalObject, uint32_t id, JSValue binding)
 {
     BUN_REMOVABLE_DEFINITION(Tools, didCreateBinding);
-    if (auto* recorder = recorderOf(globalObject))
+    if (auto* recorder = activeRecorder(globalObject))
         recorder->didCreateBinding(id, binding);
 }
 
@@ -1134,18 +1134,18 @@ public:
             if (!open.isEmpty())
                 refuse(makeString("A call of "_s, open.first(), "() whose effect lasts"_s));
         }
-        nameWhatWasMadeOnDemand();
+        nameLazilyCreatedCells();
         for (unsigned index = 0, count = m_recorder.names.size(); index < count; ++index)
             describeChanges(index);
         for (auto* root : nativeRoots) {
             if (root->inherits<Bindgen::Generated::JSTimeout>())
-                itemFor(root, "the event loop"_s);
+                itemForCell(root, "the event loop"_s);
         }
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
         auto addAll = [&](JSValue array, ASCIILiteral label) {
             scope.releaseAssertNoException();
-            for (JSValue value : elementsOf(array))
-                itemFor(value.asCell(), label);
+            for (JSValue value : arrayElements(array))
+                itemForCell(value.asCell(), label);
         };
         auto* performance = uncheckedDowncast<Bindgen::Generated::JSPerformance>(globalObject->m_performanceObject.getInitializedOnMainThread(globalObject));
         addAll(performance->observers(globalObject), "the event loop"_s);
@@ -1155,9 +1155,9 @@ public:
             hasMore = describeNativeCalls();
         }
         for (auto* root : nativeRoots)
-            m_keptNatively.append({ root, none });
-        for (auto [cell, holder] : m_keptNatively)
-            refuseIfItLeadsToBuilder(cell, holder);
+            m_nativelyRetainedCells.append({ root, none });
+        for (auto [cell, holder] : m_nativelyRetainedCells)
+            refuseIfReachesBuilderFunction(cell, holder);
         if (m_error.isNull())
             serialize(out);
         if (m_error.isNull())
@@ -1183,11 +1183,11 @@ private:
         // After the operations of all cells.
         Tokens lastOperations;
         // What has to exist first.
-        Vector<unsigned> needs;
+        Vector<unsigned> dependencies;
         unsigned prototype { none };
         unsigned index { none };
         bool isBeingOrdered { false };
-        bool hasWaited { false };
+        bool wasDeferred { false };
     };
 
     static void put(Tokens& tokens, uint64_t number) { tokens.append({ Token::Number, number }); }
@@ -1217,7 +1217,7 @@ private:
 
     unsigned putCell(Tokens& tokens, JSCell* cell, const String& label = {})
     {
-        unsigned item = itemFor(cell, label);
+        unsigned item = itemForCell(cell, label);
         putItem(tokens, item);
         return item;
     }
@@ -1228,9 +1228,9 @@ private:
         if (!value)
             special(SpecialValue::Empty);
         else if (value.isCell()) {
-            unsigned item = itemFor(value.asCell(), label);
-            if (unsigned name = m_items[item].name; name != none && m_recorder.names[name].isHidden && trustsItsCallers(m_recorder.names[name].edge, value.asCell()))
-                refuse(makeString("A reference to the internal function "_s, pathOfName(name)));
+            unsigned item = itemForCell(value.asCell(), label);
+            if (unsigned name = m_items[item].name; name != none && m_recorder.names[name].isHidden && trustsCallers(m_recorder.names[name].edge, value.asCell()))
+                refuse(makeString("A reference to the internal function "_s, pathForName(name)));
             tokens.append({ Token::CellValue, item });
             return item;
         } else if (value.isInt32()) {
@@ -1260,7 +1260,7 @@ private:
 
     unsigned itemForKey(UniquedStringImpl* key)
     {
-        return key->isSymbol() ? itemFor(Symbol::create(vm, static_cast<SymbolImpl&>(*key))) : itemForString(String(key));
+        return key->isSymbol() ? itemForCell(Symbol::create(vm, static_cast<SymbolImpl&>(*key))) : itemForString(String(key));
     }
 
     void putKey(Tokens& tokens, UniquedStringImpl* key) { putItem(tokens, itemForKey(key)); }
@@ -1298,25 +1298,25 @@ private:
         if (!function)
             return std::nullopt;
         auto* key = function->propertyName().impl();
-        auto owner = m_recorder.ownerOfAccessor.find({ key, std::bit_cast<void*>(function->customFunctionPointer()) });
-        if (owner == m_recorder.ownerOfAccessor.end())
+        auto owner = m_recorder.accessorOwners.find({ key, std::bit_cast<void*>(function->customFunctionPointer()) });
+        if (owner == m_recorder.accessorOwners.end())
             return std::nullopt;
         return m_recorder.append({ .cell = cell, .edge = edge, .parent = m_recorder.bestName(owner->value), .key = key, .event = static_cast<unsigned>(m_recorder.events.size() - 1), .ignoresChanges = true });
     }
 
-    unsigned itemFor(JSCell* cell, const String& label = {})
+    unsigned itemForCell(JSCell* cell, const String& label = {})
     {
         if (cell->isString())
             return itemForString(asString(cell)->tryGetValue().data);
         if (auto it = m_cells.find(cell); it != m_cells.end())
             return it->value;
-        if (auto it = m_recorder.nameOf.find(cell); it != m_recorder.nameOf.end())
+        if (auto it = m_recorder.nameIndexByCell.find(cell); it != m_recorder.nameIndexByCell.end())
             return itemForName(m_recorder.bestName(it->value));
         if (auto name = nameAccessorFunction<JSCustomGetterFunction>(cell, Edge::CustomGetter).or_else([&] { return nameAccessorFunction<JSCustomSetterFunction>(cell, Edge::CustomSetter); }))
             return itemForName(*name);
         unsigned item = m_items.size();
         m_cells.add(cell, item);
-        if (cell->isSymbol() && isSymbolOfEveryProcess(vm, asSymbol(cell)->uid())) {
+        if (cell->isSymbol() && isProcessIndependentSymbol(vm, asSymbol(cell)->uid())) {
             auto& uid = asSymbol(cell)->uid();
             Tokens record;
             put(record, uid.isRegistered() ? Record::RegisteredSymbol : uid.isPrivate() ? Record::PrivateName
@@ -1332,14 +1332,14 @@ private:
         return item;
     }
 
-    String pathOfName(unsigned index)
+    String pathForName(unsigned index)
     {
         const Name& name = m_recorder.names[index];
         if (name.edge == Edge::Module)
-            return makeString('<', InternalModuleRegistry::nameOf(name.number), '>');
+            return makeString('<', InternalModuleRegistry::nameForId(name.number), '>');
         if (name.parent == none)
             return name.cell == globalObject ? "globalThis"_s : String(name.cell->classInfo()->className);
-        return name.key ? makeString(pathOfName(name.parent), '.', StringView(name.key.get())) : makeString(pathOfName(name.parent), ".["_s, static_cast<unsigned>(name.edge), ':', name.number, ']');
+        return name.key ? makeString(pathForName(name.parent), '.', StringView(name.key.get())) : makeString(pathForName(name.parent), ".["_s, static_cast<unsigned>(name.edge), ':', name.number, ']');
     }
 
     void refuse(const String& what)
@@ -1349,7 +1349,7 @@ private:
         Vector<String> path;
         for (unsigned item = m_current; item != none; item = m_items[item].retainer) {
             if (m_items[item].name != none)
-                path.append(pathOfName(m_items[item].name));
+                path.append(pathForName(m_items[item].name));
             else if (!m_items[item].label.isEmpty())
                 path.append(m_items[item].label);
         }
@@ -1486,27 +1486,27 @@ private:
                 m_weakEntries.append({ m_current, entries[i].asCell(), Operation::AddEntry, entries[i + 1], {} });
         }
         for (auto* key : known.keys()) {
-            if (m_recorder.nameOf.contains(key))
+            if (m_recorder.nameIndexByCell.contains(key))
                 m_weakEntries.append({ m_current, key, Operation::RemoveEntry, {}, {} });
         }
     }
 
-    bool isLocked(unsigned scope)
+    bool isLockedScope(unsigned scope)
     {
         while (m_recorder.names[scope].edge == Edge::NextScope)
             scope = m_recorder.names[scope].parent;
-        return readsInternalFieldsOfVariables(m_recorder.names[m_recorder.names[scope].parent].cell);
+        return accessesVariableInternalFields(m_recorder.names[m_recorder.names[scope].parent].cell);
     }
 
     template<typename Predicate> void nameProperties(JSCell* owner, const Predicate& isWanted)
     {
         for (auto& slot : capture(globalObject, owner, ReadsCustomValues::No).properties) {
-            if (slot.value.isObject() && !m_recorder.nameOf.contains(slot.value.asCell()) && !slot.key->isSymbol() && isWanted(slot))
-                m_recorder.append({ .cell = slot.value.asCell(), .edge = Edge::Property, .parent = m_recorder.bestName(m_recorder.nameOf.get(owner)), .key = slot.key, .event = static_cast<unsigned>(m_recorder.events.size() - 1), .ignoresChanges = true });
+            if (slot.value.isObject() && !m_recorder.nameIndexByCell.contains(slot.value.asCell()) && !slot.key->isSymbol() && isWanted(slot))
+                m_recorder.append({ .cell = slot.value.asCell(), .edge = Edge::Property, .parent = m_recorder.bestName(m_recorder.nameIndexByCell.get(owner)), .key = slot.key, .event = static_cast<unsigned>(m_recorder.events.size() - 1), .ignoresChanges = true });
         }
     }
 
-    void nameWhatWasMadeOnDemand()
+    void nameLazilyCreatedCells()
     {
         auto entry = globalObject->symbolTable()->get(WebCore::builtinNames(vm).nativesPrivateName().impl());
         nameProperties(globalObject->variableAt(entry.scopeOffset()).get().asCell(), [](auto&) { return true; });
@@ -1545,7 +1545,7 @@ private:
                 old.add(slot.key.get(), &slot);
             for (auto& slot : state.properties) {
                 auto* previous = old.take(slot.key.get());
-                if ((previous && isSame(*previous, slot)) || m_recorder.isOfRunningProcess(m_recorder.names[index], slot.key.get()))
+                if ((previous && isSame(*previous, slot)) || m_recorder.isProcessSpecific(m_recorder.names[index], slot.key.get()))
                     continue;
                 bool isAssignment = previous && previous->attributes == slot.attributes && !(slot.attributes & (PropertyAttribute::ReadOnlyOrAccessorOrCustomAccessorOrValue));
                 if (!isAssignment) {
@@ -1557,7 +1557,7 @@ private:
                 putValue(tokens, slot.value, slot.key.get());
             }
             for (auto& slot : baseline.properties) {
-                if (old.contains(slot.key.get()) && !m_recorder.isOfRunningProcess(m_recorder.names[index], slot.key.get())) {
+                if (old.contains(slot.key.get()) && !m_recorder.isProcessSpecific(m_recorder.names[index], slot.key.get())) {
                     put(tokens, Operation::Delete);
                     putKey(tokens, slot.key.get());
                 }
@@ -1566,9 +1566,9 @@ private:
         for (unsigned i = 0; i < state.variables.size(); ++i) {
             auto& slot = state.variables[i];
             bool isNew = i >= baseline.variables.size();
-            if (!isNew && (isSame(baseline.variables[i].value, slot.value) || m_recorder.isOfRunningProcess(m_recorder.names[index], slot.key.get())))
+            if (!isNew && (isSame(baseline.variables[i].value, slot.value) || m_recorder.isProcessSpecific(m_recorder.names[index], slot.key.get())))
                 continue;
-            if (!isNew && object->type() == LexicalEnvironmentType && (isLocked(index) || !canReplaceInBuiltinModule(baseline.variables[i].value, slot.value)))
+            if (!isNew && object->type() == LexicalEnvironmentType && (isLockedScope(index) || !canReplaceBuiltinVariable(baseline.variables[i].value, slot.value)))
                 refuse(makeString("A change of the variable \""_s, StringView(slot.key.get()), '"'));
             put(variables, isNew ? Operation::AddVariable : Operation::SetVariable);
             putKey(variables, slot.key.get());
@@ -1580,12 +1580,12 @@ private:
             put(tokens, Operation::AddBrand);
             putKey(tokens, brand.get());
         }
-        if (m_recorder.names[index].areElementsUnknown || baseline.length != state.length || !isSame(baseline.elements, state.elements)) {
+        if (m_recorder.names[index].hasUnknownElements || baseline.length != state.length || !isSame(baseline.elements, state.elements)) {
             put(tokens, Operation::DeleteIndexes);
             putElements(tokens, object, state);
         }
 
-        bool hasInnerChanged = m_recorder.names[index].isInnerUnknown || !isSame(baseline.inner, state.inner);
+        bool hasInnerChanged = m_recorder.names[index].hasUnknownInnerValues || !isSame(baseline.inner, state.inner);
         bool hasScalarChanged = !isSame(baseline.scalar, state.scalar) || baseline.isLengthWritable != state.isLengthWritable;
         size_t numberOfWeakEntries = m_weakEntries.size();
         if (hasListeners(object)) {
@@ -1628,7 +1628,7 @@ private:
             }
         }
         putLastOperations(tokens, object, baseline, state);
-        noteWhatIsKeptNatively(object, state);
+        recordNativelyRetainedCells(object, state);
 
         for (auto& entry : m_weakEntries.mutableSpan().subspan(numberOfWeakEntries))
             entry.ownerName = index;
@@ -1639,29 +1639,29 @@ private:
         m_items[item].operations = WTF::move(tokens);
     }
 
-    void noteWhatIsKeptNatively(JSObject* object, const State& state)
+    void recordNativelyRetainedCells(JSObject* object, const State& state)
     {
         if (object->type() == FinalObjectType || object->type() == JSFunctionType || object->type() == LexicalEnvironmentType || isWeakCollection(object))
             return;
-        forEachValue(state, [&](JSValue value) { if (value && value.isCell()) m_isHandedOverAgain.add(value.asCell()); });
-        for (auto* child : Children::of(vm, object))
-            m_keptNatively.append({ child, m_current });
+        forEachValue(state, [&](JSValue value) { if (value && value.isCell()) m_accountedCells.add(value.asCell()); });
+        for (auto* child : ChildCollector::collect(vm, object))
+            m_nativelyRetainedCells.append({ child, m_current });
     }
 
-    // It would be gone without a word.
-    void refuseIfItLeadsToBuilder(JSCell* first, unsigned holder)
+    // Otherwise the snapshot would silently drop that function.
+    void refuseIfReachesBuilderFunction(JSCell* first, unsigned holder)
     {
         SetForScope current(m_current, holder);
         Vector<JSCell*> pending { first };
         while (!pending.isEmpty()) {
             JSCell* cell = pending.takeLast();
-            if (!(cell->isObject() || cell->type() == JSCellButterflyType) || m_recorder.nameOf.contains(cell) || !m_isHandedOverAgain.add(cell).isNewEntry)
+            if (!(cell->isObject() || cell->type() == JSCellButterflyType) || m_recorder.nameIndexByCell.contains(cell) || !m_accountedCells.add(cell).isNewEntry)
                 continue;
             auto* function = dynamicDowncast<JSFunction>(cell);
             if (function && !function->isHostFunction() && !isInBuiltinCode(function->jsExecutable()))
                 return refuse(makeString("The function \""_s, function->name(vm), "\" that an open handle or other native code keeps"_s));
             if (!isWeakCollection(cell))
-                pending.appendVector(Children::of(vm, cell));
+                pending.appendVector(ChildCollector::collect(vm, cell));
         }
     }
 
@@ -1671,10 +1671,10 @@ private:
         m_describedCalls.grow(m_recorder.calls.size());
         for (unsigned i = 0; i < m_recorder.calls.size(); ++i) {
             auto& call = m_recorder.calls[i];
-            if (!m_describedCalls[i].isEmpty() || (call.hasSubject && (!call.subject || !(m_cells.contains(call.subject.get()) || m_recorder.nameOf.contains(call.subject.get())))))
+            if (!m_describedCalls[i].isEmpty() || (call.hasSubject && (!call.subject || !(m_cells.contains(call.subject.get()) || m_recorder.nameIndexByCell.contains(call.subject.get())))))
                 continue;
             hasMore = true;
-            unsigned item = itemFor(call.function);
+            unsigned item = itemForCell(call.function);
             SetForScope current(m_current, item);
             Tokens& tokens = m_describedCalls[i];
             put(tokens, Record::Operations);
@@ -1685,14 +1685,14 @@ private:
             for (auto argument : call.arguments) {
                 putValue(tokens, argument, "argument"_s);
                 if (argument.isCell())
-                    m_isHandedOverAgain.add(argument.asCell());
+                    m_accountedCells.add(argument.asCell());
             }
             put(tokens, Operation::End);
         }
         return hasMore;
     }
 
-    bool describeNative(unsigned item, Tokens& record, Vector<unsigned>& needs)
+    bool describeNative(unsigned item, Tokens& record, Vector<unsigned>& dependencies)
     {
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
         JSCell* cell = m_items[item].cell;
@@ -1702,11 +1702,11 @@ private:
             auto* frame = dynamicDowncast<AsyncContextFrame>(timer->m_callback.get());
             inner.append(frame ? frame->context.get() : jsUndefined());
             if (frame)
-                m_isHandedOverAgain.add(frame);
+                m_accountedCells.add(frame);
             JSValue arguments = timer->m_arguments.get();
-            if (auto* several = dynamicDowncast<JSCellButterfly>(arguments)) {
-                for (unsigned i = 0; i < several->length(); ++i)
-                    inner.append(several->get(i));
+            if (auto* argumentList = dynamicDowncast<JSCellButterfly>(arguments)) {
+                for (unsigned i = 0; i < argumentList->length(); ++i)
+                    inner.append(argumentList->get(i));
             } else if (arguments && !arguments.isUndefined())
                 inner.append(arguments);
         } else if (auto* observer = dynamicDowncast<Bindgen::Generated::JSPerformanceObserver>(cell)) {
@@ -1730,15 +1730,15 @@ private:
         auto* description = dynamicDowncast<JSArray>(callNatives(globalObject, "describe"_s, arguments));
         if (!description)
             return false;
-        auto putList = [&](Tokens& tokens, JSValue list, bool isNeeded) {
+        auto putList = [&](Tokens& tokens, JSValue list, bool isDependency) {
             auto* array = uncheckedDowncast<JSArray>(list);
             putCell(tokens, description->getIndexQuickly(0).asCell());
             put(tokens, array->length());
             for (unsigned i = 0; i < array->length(); ++i) {
                 if (array->getIndexQuickly(i).isCell())
-                    m_isHandedOverAgain.add(array->getIndexQuickly(i).asCell());
-                if (unsigned value = putValue(tokens, array->getIndexQuickly(i), "part"_s); isNeeded)
-                    needs.append(value);
+                    m_accountedCells.add(array->getIndexQuickly(i).asCell());
+                if (unsigned value = putValue(tokens, array->getIndexQuickly(i), "part"_s); isDependency)
+                    dependencies.append(value);
             }
         };
         put(record, Record::Native);
@@ -1752,19 +1752,19 @@ private:
         return true;
     }
 
-    template<typename Iterator> void describeIterator(unsigned item, Iterator* iterator, Record kind, Tokens& record, Vector<unsigned>& needs)
+    template<typename Iterator> void describeIterator(unsigned item, Iterator* iterator, Record kind, Tokens& record, Vector<unsigned>& dependencies)
     {
         put(record, kind);
-        needs.append(putValue(record, iterator->iteratedObject(), "iterated"_s));
+        dependencies.append(putValue(record, iterator->iteratedObject(), "iterated"_s));
         put(record, iterator->kind());
         bool isClosed = iterator->tryGetStorage() == vm.orderedHashTableSentinel();
-        unsigned done = iterator->iteratedObject()->size();
+        unsigned numberConsumed = iterator->iteratedObject()->size();
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-        for (JSValue unused; iterator->next(globalObject, unused); --done)
+        for (JSValue unused; iterator->next(globalObject, unused); --numberConsumed)
             scope.releaseAssertNoException();
         scope.releaseAssertNoException();
         put(m_items[item].lastOperations, Operation::Advance);
-        put(m_items[item].lastOperations, isClosed ? iterator->iteratedObject()->size() + 1 : done);
+        put(m_items[item].lastOperations, isClosed ? iterator->iteratedObject()->size() + 1 : numberConsumed);
     }
 
     void putField(Tokens& tokens, unsigned index, JSValue value, ASCIILiteral label)
@@ -1846,13 +1846,13 @@ private:
     void putBytecode(Tokens& tokens, RefPtr<CachedBytecode>&& bytecode, StringView text)
     {
         auto bytes = bytecode ? bytecode->span() : std::span<const uint8_t>();
-        put(tokens, bytecode ? checksumOfBytecode(bytes, text) : 0);
+        put(tokens, bytecode ? bytecodeChecksum(bytes, text) : 0);
         put(tokens, bytes.size());
         putBytes(tokens, bytes);
         m_bytecode.append(WTF::move(bytecode));
     }
 
-    void putBytecodeOfProgram(Tokens& tokens, ProgramExecutable* program)
+    void putProgramBytecode(Tokens& tokens, ProgramExecutable* program)
     {
         bool isTaintedByWithScope = program->lexicallyScopedFeatures() & TaintedByWithScopeLexicallyScopedFeature;
         put(tokens, isTaintedByWithScope);
@@ -1864,9 +1864,9 @@ private:
     }
 
     // With the ones that it can load, and that were loaded here.
-    void emitBytecodeOfModule(Vector<uint8_t>& out, unsigned id)
+    void emitModuleBytecode(Vector<uint8_t>& out, unsigned id)
     {
-        if (!m_hasCodeCache || id >= BUN_NATIVE_MODULE_START_INDEX || m_recorder.wasLoadedAtStart.get(id) || m_modulesWithBytecode.set(id))
+        if (!m_hasCodeCache || id >= BUN_NATIVE_MODULE_START_INDEX || m_recorder.modulesLoadedAtStart.get(id) || m_modulesWithBytecode.set(id))
             return;
         SourceCode source;
         auto bytecode = InternalModuleRegistry::generateBytecode(vm, id, source);
@@ -1881,11 +1881,11 @@ private:
             at += load.length();
             auto other = parseIntegerAllowingTrailingJunk<unsigned>(text.substring(at));
             if (other && *other < BUN_NATIVE_MODULE_START_INDEX && !globalObject->internalModuleRegistry()->internalField(static_cast<InternalModuleRegistry::Field>(*other)).get().isUndefined())
-                emitBytecodeOfModule(out, *other);
+                emitModuleBytecode(out, *other);
         }
     }
 
-    unsigned rootFor(ScriptExecutable* top)
+    unsigned rootNodeForExecutable(ScriptExecutable* top)
     {
         if (auto it = m_roots.find(top); it != m_roots.end())
             return it->value;
@@ -1896,7 +1896,7 @@ private:
         if (auto* program = dynamicDowncast<ProgramExecutable>(top); program && isWholeText) {
             put(record, Record::ProgramCode);
             putSource(record, *source.provider());
-            putBytecodeOfProgram(record, program);
+            putProgramBytecode(record, program);
             templates = &program->ensureTemplateObjectMap(vm);
         } else if (auto* eval = dynamicDowncast<EvalExecutable>(top); eval && isWholeText) {
             put(record, Record::EvalCode);
@@ -1908,7 +1908,7 @@ private:
             putSource(record, *source.provider());
             putText(record, function->name().string());
             templates = &function->ensureTemplateObjectMap(vm);
-        } else if (auto named = m_recorder.functionIn.find(top); function && named != m_recorder.functionIn.end() && !readsInternalFieldsOfVariables(m_recorder.names[named->value].cell)) {
+        } else if (auto named = m_recorder.functionNameByExecutable.find(top); function && named != m_recorder.functionNameByExecutable.end() && !accessesVariableInternalFields(m_recorder.names[named->value].cell)) {
             put(record, Record::BuiltinCode);
             putItem(record, itemForName(named->value));
         } else {
@@ -1933,7 +1933,7 @@ private:
     }
 
     // Where in the text of the program. Two kinds of functions have no text of their own.
-    static std::pair<unsigned, unsigned> rangeOf(UnlinkedFunctionExecutable* unlinked, const SourceCode& linked)
+    static std::pair<unsigned, unsigned> sourceRange(UnlinkedFunctionExecutable* unlinked, const SourceCode& linked)
     {
         if (unlinked->isBuiltinDefaultClassConstructor())
             return { unlinked->classSource().startOffset(), unlinked->classSource().startOffset() };
@@ -1953,7 +1953,7 @@ private:
         auto& code = m_code[node].code;
         for (unsigned i = 0, count = numberOfInnerFunctions(code); i < count; ++i) {
             auto* inner = innerFunction(code, i);
-            auto [start, end] = rangeOf(inner, inner->linkedSourceCode(code.executable->source()));
+            auto [start, end] = sourceRange(inner, inner->linkedSourceCode(code.executable->source()));
             m_code[node].children.append({ start, end, i, none });
         }
         sortBy(m_code[node].children, &CodeNode::Child::start);
@@ -2016,17 +2016,17 @@ private:
         putItem(record, parent);
         put(record, m_code[node].indexInParent);
         put(record, m_code[node].code.executable->source().startOffset());
-        m_items.append({ .section = Item::New, .record = WTF::move(record), .needs = { parent } });
+        m_items.append({ .section = Item::New, .record = WTF::move(record), .dependencies = { parent } });
         return m_code[node].item = m_items.size() - 1;
     }
 
-    unsigned nodeFor(FunctionExecutable* executable)
+    unsigned nodeForExecutable(FunctionExecutable* executable)
     {
         if (auto it = m_nodes.find(executable->unlinkedExecutable()); it != m_nodes.end())
             return it->value;
-        unsigned node = rootFor(executable->topLevelExecutable());
+        unsigned node = rootNodeForExecutable(executable->topLevelExecutable());
         if (node != none && executable != executable->topLevelExecutable()) {
-            auto [start, end] = rangeOf(executable->unlinkedExecutable(), executable->source());
+            auto [start, end] = sourceRange(executable->unlinkedExecutable(), executable->source());
             node = findCode(node, executable, start, end);
             if (node == none)
                 refuse("A function whose text only compiles where eval() was called"_s);
@@ -2038,7 +2038,7 @@ private:
     // Functions that share linked code have scopes of one layout.
     unsigned itemForExecutable(JSFunction* function)
     {
-        unsigned node = nodeFor(function->jsExecutable());
+        unsigned node = nodeForExecutable(function->jsExecutable());
         if (node == none)
             return none;
         auto& code = m_code[node].code;
@@ -2060,7 +2060,7 @@ private:
         Tokens record;
         put(record, Record::Executable);
         putItem(record, codeItem);
-        m_items.append({ .section = Item::New, .record = WTF::move(record), .needs = { codeItem } });
+        m_items.append({ .section = Item::New, .record = WTF::move(record), .dependencies = { codeItem } });
         known.append({ WTF::move(layout), m_items.size() - 1 });
         return m_items.size() - 1;
     }
@@ -2073,10 +2073,10 @@ private:
         put(record, table->scopeType());
         put(record, (table->usesSloppyEval() ? usesSloppyEvalFlag : 0) | (table->isNestedLexicalScope() ? nestedLexicalScopeFlag : 0));
         put(record, table->scopeSize());
-        auto variables = variablesOf(table);
+        auto variables = sortedVariables(table);
         put(record, variables.size());
         for (auto [offset, key, attributes] : variables) {
-            if (key->isSymbol() && !isSymbolOfEveryProcess(vm, static_cast<SymbolImpl&>(*key)))
+            if (key->isSymbol() && !isProcessIndependentSymbol(vm, static_cast<SymbolImpl&>(*key)))
                 return refuse("A scope with a variable that is named by a symbol"_s);
             putKey(record, key);
             put(record, offset);
@@ -2094,14 +2094,14 @@ private:
         }
     }
 
-    bool describeFunction(JSFunction* function, const State& state, Tokens& record, Tokens& operations, Vector<unsigned>& needs)
+    bool describeFunction(JSFunction* function, const State& state, Tokens& record, Tokens& operations, Vector<unsigned>& dependencies)
     {
         if (function->inherits<JSBoundFunction>()) {
             auto* bound = uncheckedDowncast<JSBoundFunction>(function);
             put(record, Record::BoundFunction);
             put(record, state.inner.size() - 2);
             for (auto value : state.inner)
-                needs.append(putValue(record, value, "bound"_s));
+                dependencies.append(putValue(record, value, "bound"_s));
             putDouble(record, bound->length(vm));
             putCell(record, bound->name(vm));
         } else if (auto* withFields = dynamicDowncast<JSFunctionWithFields>(function)) {
@@ -2110,7 +2110,7 @@ private:
             std::optional<PromiseFunctionKind> kind;
             if (executable == vm.proxyRevokeExecutable()) {
                 put(record, Record::ProxyRevoke);
-                needs.append(putValue(record, first, "proxy"_s));
+                dependencies.append(putValue(record, first, "proxy"_s));
             } else if (executable == vm.promiseFirstResolvingFunctionResolveExecutable())
                 kind = PromiseFunctionKind::FirstResolve;
             else if (executable == vm.promiseFirstResolvingFunctionRejectExecutable())
@@ -2124,7 +2124,7 @@ private:
             if (kind) {
                 put(record, Record::PromiseFunction);
                 put(record, *kind);
-                needs.append(putValue(record, first, "promise"_s));
+                dependencies.append(putValue(record, first, "promise"_s));
             }
             if (kind >= PromiseFunctionKind::Resolve) {
                 put(operations, Operation::SetOtherResolvingFunction);
@@ -2138,8 +2138,8 @@ private:
                 return true;
             put(record, Record::Function);
             putItem(record, executable);
-            needs.append(executable);
-            needs.append(putCell(record, function->scope(), makeString("scope of "_s, function->jsExecutable()->ecmaName().string(), "()"_s)));
+            dependencies.append(executable);
+            dependencies.append(putCell(record, function->scope(), makeString("scope of "_s, function->jsExecutable()->ecmaName().string(), "()"_s)));
         }
         if (auto* rareData = function->rareData()) {
             unsigned flags = (rareData->hasReifiedLength() ? reifiedLengthFlag : 0) | (rareData->hasReifiedName() ? reifiedNameFlag : 0)
@@ -2179,7 +2179,7 @@ private:
         JSCell* cell = m_items[item].cell;
         State state = capture(globalObject, cell);
         Tokens record, operations;
-        Vector<unsigned> needs;
+        Vector<unsigned> dependencies;
         const ClassInfo* info = cell->classInfo();
         bool isSupported = true;
         bool isNative = false;
@@ -2203,8 +2203,8 @@ private:
         else if (info == JSLexicalEnvironment::info()) {
             auto* environment = uncheckedDowncast<JSLexicalEnvironment>(cell);
             put(record, Record::Scope);
-            needs.append(putCell(record, environment->symbolTable()));
-            needs.append(putCell(record, environment->next()));
+            dependencies.append(putCell(record, environment->symbolTable()));
+            dependencies.append(putCell(record, environment->next()));
             Tokens variables;
             put(variables, Operation::SetSlots);
             for (unsigned i = 0, size = environment->symbolTable()->scopeSize(); i < size; ++i)
@@ -2212,13 +2212,13 @@ private:
             m_items[item].variables = WTF::move(variables);
         } else if (auto* with = dynamicDowncast<JSWithScope>(cell)) {
             put(record, Record::WithScope);
-            needs.append(putValue(record, with->object(), "with"_s));
-            needs.append(putCell(record, with->next()));
+            dependencies.append(putValue(record, with->object(), "with"_s));
+            dependencies.append(putCell(record, with->next()));
         } else if (auto* activation = dynamicDowncast<StrictEvalActivation>(cell)) {
             put(record, Record::StrictEvalScope);
-            needs.append(putCell(record, activation->next()));
+            dependencies.append(putCell(record, activation->next()));
         } else if (auto* function = dynamicDowncast<JSFunction>(cell))
-            isSupported = describeFunction(function, state, record, operations, needs);
+            isSupported = describeFunction(function, state, record, operations, dependencies);
         else if (info == JSFinalObject::info()) {
             put(record, Record::Object);
             put(record, state.properties.size());
@@ -2229,8 +2229,8 @@ private:
             if (auto* scoped = dynamicDowncast<ScopedArguments>(cell)) {
                 auto* aliases = reinterpret_cast<WriteBarrier<ScopedArgumentsTable>*>(reinterpret_cast<char*>(cell) + ScopedArguments::offsetOfTable())->get();
                 put(record, Record::ScopedArguments);
-                needs.append(putValue(record, scoped->callee(), "callee"_s));
-                needs.append(putCell(record, reinterpret_cast<WriteBarrier<JSLexicalEnvironment>*>(reinterpret_cast<char*>(cell) + ScopedArguments::offsetOfScope())->get()));
+                dependencies.append(putValue(record, scoped->callee(), "callee"_s));
+                dependencies.append(putCell(record, reinterpret_cast<WriteBarrier<JSLexicalEnvironment>*>(reinterpret_cast<char*>(cell) + ScopedArguments::offsetOfScope())->get()));
                 unsigned count = std::min(aliases->length(), scoped->internalLength());
                 put(record, count);
                 for (unsigned i = 0; i < count; ++i)
@@ -2245,10 +2245,10 @@ private:
             addWeakEntries({}, state.inner);
         } else if (info == JSWeakObjectRef::info()) {
             put(record, Record::WeakRef);
-            needs.append(putValue(record, state.inner[0], "WeakRef"_s));
+            dependencies.append(putValue(record, state.inner[0], "WeakRef"_s));
         } else if (auto* registry = dynamicDowncast<JSFinalizationRegistry>(cell)) {
             put(record, Record::FinalizationRegistry);
-            needs.append(putValue(record, state.inner[0], "callback"_s));
+            dependencies.append(putValue(record, state.inner[0], "callback"_s));
             putRegistrations(operations, registry);
         } else if (info == DateInstance::info()) {
             put(record, Record::Date);
@@ -2265,7 +2265,7 @@ private:
             put(record, uncheckedDowncast<ErrorInstance>(cell)->errorType());
         } else if (info == StringObject::info() || info == NumberObject::info() || info == BooleanObject::info() || info == SymbolObject::info() || info == BigIntObject::info()) {
             put(record, Record::Wrapper);
-            needs.append(putValue(record, uncheckedDowncast<JSWrapperObject>(cell)->internalValue()));
+            dependencies.append(putValue(record, uncheckedDowncast<JSWrapperObject>(cell)->internalValue()));
             if (info == StringObject::info())
                 state.properties.removeAllMatching([&](auto& slot) { return slot.key == vm.propertyNames->length.impl(); });
         } else if (auto* buffer = dynamicDowncast<JSArrayBuffer>(cell)) {
@@ -2285,12 +2285,12 @@ private:
                 if (view->isOutOfBounds() && !view->isDetached())
                     return refuse("A typed array beyond the end of its buffer"_s);
                 put(record, view->byteOffsetRaw());
-                needs.append(putValue(record, state.inner[0], "buffer"_s));
+                dependencies.append(putValue(record, state.inner[0], "buffer"_s));
             } else
                 putBytes(record, view->span());
         } else if (info == ProxyObject::info()) {
             put(record, Record::Proxy);
-            needs.append(putValue(record, state.inner[0], "target"_s));
+            dependencies.append(putValue(record, state.inner[0], "target"_s));
             Tokens last;
             put(last, Operation::SetHandler);
             putValue(last, state.inner[1], "handler"_s);
@@ -2308,25 +2308,25 @@ private:
             put(record, Record::CompletedAsyncGenerator);
         } else if (auto* iterator = dynamicDowncast<JSArrayIterator>(cell)) {
             put(record, Record::ArrayIterator);
-            needs.append(putValue(record, iterator->iteratedObject(), "iterated"_s));
+            dependencies.append(putValue(record, iterator->iteratedObject(), "iterated"_s));
             put(record, iterator->kind());
             put(record, iterator->index() + 1);
         } else if (auto* iterator = dynamicDowncast<JSMapIterator>(cell))
-            describeIterator(item, iterator, Record::MapIterator, record, needs);
+            describeIterator(item, iterator, Record::MapIterator, record, dependencies);
         else if (auto* iterator = dynamicDowncast<JSSetIterator>(cell))
-            describeIterator(item, iterator, Record::SetIterator, record, needs);
+            describeIterator(item, iterator, Record::SetIterator, record, dependencies);
         else if (auto* iterator = dynamicDowncast<JSStringIterator>(cell)) {
             put(record, Record::StringIterator);
             putCell(record, iterator->iteratedString().asCell());
             put(record, iterator->index().asInt32() + 1);
         } else if (auto* frame = dynamicDowncast<AsyncContextFrame>(cell)) {
             put(record, Record::AsyncContextFrame);
-            needs.append(putValue(record, frame->callback.get(), "callback"_s));
-            needs.append(putValue(record, frame->context.get(), "context"_s));
+            dependencies.append(putValue(record, frame->callback.get(), "callback"_s));
+            dependencies.append(putValue(record, frame->context.get(), "context"_s));
         } else if (info == InternalFieldTuple::info()) {
             put(record, Record::Tuple);
             putFields(operations, state);
-        } else if (!std::exchange(m_items[item].hasWaited, true) && (cell->inherits<Bindgen::Generated::JSAbortSignal>() || cell->inherits<Bindgen::Generated::JSURLSearchParams>() || cell->inherits<Bindgen::Generated::JSMIMEParams>())) {
+        } else if (!std::exchange(m_items[item].wasDeferred, true) && (cell->inherits<Bindgen::Generated::JSAbortSignal>() || cell->inherits<Bindgen::Generated::JSURLSearchParams>() || cell->inherits<Bindgen::Generated::JSMIMEParams>())) {
             // How it is made depends on whether the object it is a part of is there.
             // What it holds may be all that leads to that object. These operations are only made to get there.
             for (auto& slot : state.properties) {
@@ -2337,7 +2337,7 @@ private:
             putListeners(operations, {}, state.inner);
             return m_parts.append(item);
         } else {
-            isSupported = isNative = cell->isObject() && describeNative(item, record, needs);
+            isSupported = isNative = cell->isObject() && describeNative(item, record, dependencies);
             state.properties.removeAllMatching([](auto& slot) { return slot.attributes & PropertyAttribute::CustomAccessor; });
             if (hasListeners(cell))
                 putListeners(operations, {}, state.inner);
@@ -2348,10 +2348,10 @@ private:
                     putField(operations, 1, jsBoolean(true), "exports"_s);
             }
             if (isNative) {
-                m_isHandedOverAgain.add(cell);
+                m_accountedCells.add(cell);
                 // An event is saved without its target.
                 if (!cell->inherits<Bindgen::Generated::JSEvent>())
-                    noteWhatIsKeptNatively(asObject(cell), state);
+                    recordNativelyRetainedCells(asObject(cell), state);
             }
         }
 
@@ -2362,7 +2362,7 @@ private:
 
         if (cell->isObject()) {
             Tokens first;
-            bool hasUnnamedNativePrototype = isNative && state.prototype.isObject() && state.prototype.asCell()->type() != FinalObjectType && !m_recorder.nameOf.contains(state.prototype.asCell());
+            bool hasUnnamedNativePrototype = isNative && state.prototype.isObject() && state.prototype.asCell()->type() != FinalObjectType && !m_recorder.nameIndexByCell.contains(state.prototype.asCell());
             if (!cell->inherits<JSScope>() && info != ProxyObject::info() && info != InternalFieldTuple::info() && info != AsyncContextFrame::info() && !hasUnnamedNativePrototype) {
                 put(first, Operation::SetPrototype);
                 unsigned prototype = putValue(first, state.prototype, "prototype"_s);
@@ -2379,10 +2379,10 @@ private:
             putElements(operations, cell, state);
             putLastOperations(operations, cell, {}, state);
         }
-        needs.removeAll(none);
+        dependencies.removeAll(none);
         m_items[item].record = WTF::move(record);
         m_items[item].operations = WTF::move(operations);
-        m_items[item].needs = WTF::move(needs);
+        m_items[item].dependencies = WTF::move(dependencies);
     }
 
     void drain()
@@ -2393,7 +2393,7 @@ private:
             // An entry counts once something else leads to its key.
             auto entries = std::exchange(m_weakEntries, {});
             for (auto& entry : entries) {
-                if (!m_cells.contains(entry.key) && !m_recorder.nameOf.contains(entry.key)) {
+                if (!m_cells.contains(entry.key) && !m_recorder.nameIndexByCell.contains(entry.key)) {
                     m_weakEntries.append(entry);
                     continue;
                 }
@@ -2450,7 +2450,7 @@ private:
         emit(out, m_items[item].record.span());
     }
 
-    void emitInOrderOfMaking(Vector<uint8_t>& out, unsigned first, Vector<unsigned>& order)
+    void emitInDependencyOrder(Vector<uint8_t>& out, unsigned first, Vector<unsigned>& order)
     {
         Vector<unsigned> stack { first };
         while (!stack.isEmpty()) {
@@ -2462,10 +2462,10 @@ private:
             unsigned prototype = m_items[item].prototype;
             if (!std::exchange(m_items[item].isBeingOrdered, true)) {
                 // The prototype may have been set later, so it alone can close a circle.
-                if (prototype != none && isPlainChain(prototype))
+                if (prototype != none && canEmitAsDependency(prototype))
                     stack.append(prototype);
-                for (unsigned need : m_items[item].needs)
-                    stack.append(need);
+                for (unsigned dependency : m_items[item].dependencies)
+                    stack.append(dependency);
                 continue;
             }
             stack.removeLast();
@@ -2484,7 +2484,7 @@ private:
         }
     }
 
-    bool isPlainChain(unsigned item) { return m_items[item].needs.isEmpty() && !m_items[item].isBeingOrdered; }
+    bool canEmitAsDependency(unsigned item) { return m_items[item].dependencies.isEmpty() && !m_items[item].isBeingOrdered; }
 
     void serialize(Vector<uint8_t>& out)
     {
@@ -2495,23 +2495,23 @@ private:
             else if (m_items[item].section == Item::Atom && !m_items[item].record.isEmpty())
                 emitRecord(out, item);
         }
-        auto eventOf = [&](unsigned item) { return m_recorder.names[m_items[item].name].event; };
-        sortBy(named, [&](unsigned item) { return uint64_t { eventOf(item) } << 32 | m_items[item].name; });
+        auto eventForItem = [&](unsigned item) { return m_recorder.names[m_items[item].name].event; };
+        sortBy(named, [&](unsigned item) { return uint64_t { eventForItem(item) } << 32 | m_items[item].name; });
         for (unsigned event = 0, next = 0; event < m_recorder.events.size(); ++event) {
-            bool isNeeded = m_recorder.events[event].wasAskedForByBuilder || (next < named.size() && eventOf(named[next]) == event);
+            bool isNeeded = m_recorder.events[event].wasRequestedByBuilder || (next < named.size() && eventForItem(named[next]) == event);
             if (isNeeded && m_recorder.events[event].module != none) {
-                emitBytecodeOfModule(out, m_recorder.events[event].module);
+                emitModuleBytecode(out, m_recorder.events[event].module);
                 emitNumber(out, static_cast<uint64_t>(Record::LoadModule));
                 emitNumber(out, m_recorder.events[event].module);
                 emitNumber(out, m_recorder.events[event].hasThrown);
             }
-            for (; next < named.size() && eventOf(named[next]) == event; ++next)
+            for (; next < named.size() && eventForItem(named[next]) == event; ++next)
                 emitRecord(out, named[next]);
         }
         Vector<unsigned> order;
         for (unsigned item = 0; item < m_items.size(); ++item) {
             if (m_items[item].section == Item::New)
-                emitInOrderOfMaking(out, item, order);
+                emitInDependencyOrder(out, item, order);
         }
         order.appendVector(named);
         for (auto operations : { &Item::variables, &Item::operations, &Item::lastOperations }) {
@@ -2551,8 +2551,8 @@ private:
     Deque<unsigned> m_undescribed;
     Vector<unsigned> m_parts;
     Vector<Tokens> m_describedCalls;
-    Vector<std::pair<JSCell*, unsigned>> m_keptNatively;
-    HashSet<JSCell*> m_isHandedOverAgain;
+    Vector<std::pair<JSCell*, unsigned>> m_nativelyRetainedCells;
+    HashSet<JSCell*> m_accountedCells;
     Vector<WeakEntry> m_weakEntries;
     Vector<std::span<const uint8_t>> m_bytes;
     Vector<String> m_texts;
@@ -2569,10 +2569,10 @@ bool write(Zig::GlobalObject* globalObject, bool withCodeCache, Vector<uint8_t>&
 {
     VM& vm = globalObject->vm();
     vm.finalizeSynchronousJSExecution();
-    auto roots = NativeRoots::collectAndFind(vm);
+    auto roots = NativeRootFinder::findAfterFullCollection(vm);
     DeferGC deferGC(vm);
     std::unique_ptr<Recorder> recorder(std::exchange(s_recorder, nullptr));
-    roots.remove(recorder->ofWeakCollections);
+    roots.remove(recorder->weakCollectionBaselines);
     return Writer(*recorder, withCodeCache).run(roots, out);
 }
 

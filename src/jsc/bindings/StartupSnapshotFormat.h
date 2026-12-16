@@ -186,18 +186,18 @@ static constexpr unsigned valuesPerListener = 4;
 bool hasListeners(JSCell*);
 
 // Of an array that native code has just made.
-Vector<JSValue> elementsOf(JSValue);
+Vector<JSValue> arrayElements(JSValue);
 
 // A native function that keeps what it is given outside of the heap. The calls are made again.
 bool isNativeSetter(JSCell*);
 
 // Whether the path leaves what a program can reach. Native functions there trust their callers, so they cannot be moved.
 bool isHiddenEdge(Edge, UniquedStringImpl* key, unsigned number);
-bool trustsItsCallers(Edge, JSCell*);
+bool trustsCallers(Edge, JSCell*);
 // Built-in modules count on what some of their variables hold.
-bool canReplaceInBuiltinModule(JSValue old, JSValue);
+bool canReplaceBuiltinVariable(JSValue old, JSValue);
 // Then all of its variables are left alone.
-bool readsInternalFieldsOfVariables(JSCell* function);
+bool accessesVariableInternalFields(JSCell* function);
 // The one exception: node:async_hooks keeps `$asyncContext` in this variable. A snapshot can neither set nor shadow it.
 static constexpr auto asyncContextVariableName = "asyncContext"_s;
 bool isInAsyncHooksModule(FunctionExecutable*);
@@ -232,11 +232,11 @@ unsigned numberOfInnerFunctions(const Code&);
 UnlinkedFunctionExecutable* innerFunction(const Code&, unsigned index);
 Code linkInnerFunction(VM&, const Code& outer, UnlinkedFunctionExecutable*);
 
-Ref<SourceProvider> createSourceProvider(const String& text, const String& url, const String& origin, const TextPosition&, bool isOfCompiledFunction);
+Ref<SourceProvider> createSourceProvider(const String& text, const String& url, const String& origin, const TextPosition&, bool isCompiledFunction);
 
 // The decoder trusts its input. This ties it to the text that it was made from.
-uint64_t checksumOfBytecode(std::span<const uint8_t>, StringView text);
-void setBytecodeOfModule(unsigned id, uint64_t checksum, std::span<const uint8_t>);
+uint64_t bytecodeChecksum(std::span<const uint8_t>, StringView text);
+void setModuleBytecode(unsigned id, uint64_t checksum, std::span<const uint8_t>);
 
 // The compiler leaves out checks where it knows what the scopes around a function hold. Null if `scope` holds that.
 ASCIILiteral findBrokenAssumption(VM&, FunctionExecutable*, uint8_t arrowVariables, JSScope*);

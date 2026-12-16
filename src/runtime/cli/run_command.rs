@@ -1596,7 +1596,7 @@ impl Run<'_> {
                 !crate::cli::check_command::check_project_before(&ctx.args, watching)
             }
         };
-        let builds_snapshot =
+        let is_building_snapshot =
             vm.main_entry_point.get() == MainEntryPoint::Node(NodeMain::BuildSnapshot);
         let loaded = (!has_type_errors).then(|| vm.load_entry_point(entry));
         match loaded {
@@ -1719,7 +1719,7 @@ impl Run<'_> {
                 vm.on_before_exit();
             }
 
-            if builds_snapshot {
+            if is_building_snapshot {
                 cli::startup_snapshot::run_serialize_callbacks(vm);
             }
 
@@ -1746,7 +1746,7 @@ impl Run<'_> {
             vm.exit_handler.requested.set(true);
         }
         vm.on_exit();
-        if builds_snapshot {
+        if is_building_snapshot {
             cli::startup_snapshot::write(vm);
         }
 
@@ -3033,9 +3033,10 @@ impl RunCommand {
         if !node_module_flags::USES_STARTUP_SNAPSHOT.load(Ordering::Relaxed) {
             return;
         }
-        let command_words = usize::from(tag == CommandTag::RunCommand).min(ctx.positionals.len());
-        if let Some(main) = cli::startup_snapshot::prepare(ctx, command_words) {
-            ctx.positionals.drain(..command_words);
+        let subcommand_arg_count =
+            usize::from(tag == CommandTag::RunCommand).min(ctx.positionals.len());
+        if let Some(main) = cli::startup_snapshot::prepare(ctx, subcommand_arg_count) {
+            ctx.positionals.drain(..subcommand_arg_count);
             Self::exec_node_main(ctx, main);
         }
     }

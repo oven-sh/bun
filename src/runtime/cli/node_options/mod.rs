@@ -1136,7 +1136,7 @@ pub(crate) fn needs_node_watch_mode() -> bool {
 }
 
 /// One in `NODE_OPTIONS` is for the `node` that `bun <script>` starts.
-pub(crate) fn is_snapshot_blob_for_this_process() -> bool {
+pub(crate) fn snapshot_blob_flag_applies() -> bool {
     removable_body!(NodeOptions, ReturnDefault, {
         let count = |options: Options<'_>| options.list("--snapshot-blob").count();
         is_node() || count(process()) > count(Options(preset()))

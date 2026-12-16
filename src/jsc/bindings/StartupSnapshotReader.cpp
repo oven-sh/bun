@@ -61,7 +61,7 @@
 
 namespace Bun::StartupSnapshot {
 
-static constexpr unsigned frameSlotsOfCompletedGenerator = 0;
+static constexpr unsigned completedGeneratorFrameSlots = 0;
 
 // After the first failure every read answers zero or null, and whoever gets null stops.
 class Reader {
@@ -80,7 +80,7 @@ public:
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
         m_scope = &scope;
         while (!hasFailed()) {
-            auto record = static_cast<Record>(readBelow(256));
+            auto record = static_cast<Record>(readBounded(256));
             auto phase = record == Record::End || record == Record::Operations ? Phase::Operations : record == Record::Variables ? Phase::Variables
                                                                                                                                  : Phase::Cells;
             if (phase < m_phase)
@@ -92,9 +92,9 @@ public:
             if (phase != Phase::Cells)
                 applyOperations();
             else if (record == Record::ModuleBytecode) {
-                unsigned id = readBelow(BUN_NATIVE_MODULE_START_INDEX);
+                unsigned id = readBounded(BUN_NATIVE_MODULE_START_INDEX);
                 uint64_t checksum = readNumber();
-                setBytecodeOfModule(id, checksum, readBytes(readNumber()));
+                setModuleBytecode(id, checksum, readBytes(readNumber()));
                 ++numberOfCodeCaches;
             } else if (record == Record::LoadModule)
                 loadModule();
@@ -147,7 +147,7 @@ private:
         return 0;
     }
 
-    uint64_t readBelow(uint64_t limit)
+    uint64_t readBounded(uint64_t limit)
     {
         uint64_t number = readNumber();
         if (number < limit)
@@ -156,11 +156,11 @@ private:
         return 0;
     }
 
-    bool readBool() { return readBelow(2); }
-    uint32_t readUInt32() { return readBelow(1ull << 32); }
+    bool readBool() { return readBounded(2); }
+    uint32_t readUInt32() { return readBounded(1ull << 32); }
     // Of things that follow, each in one byte or more.
-    uint32_t readCount() { return readBelow(std::min<uint64_t>(m_rest.size(), std::numeric_limits<int32_t>::max()) + 1); }
-    unsigned readAttributes() { return readBelow(256) & publicAttributes; }
+    uint32_t readCount() { return readBounded(std::min<uint64_t>(m_rest.size(), std::numeric_limits<int32_t>::max()) + 1); }
+    unsigned readAttributes() { return readBounded(256) & publicAttributes; }
     double readDouble() { return purifyNaN(std::bit_cast<double>(std::byteswap(readNumber()))); }
 
     std::span<const uint8_t> readBytes(uint64_t length)
@@ -174,7 +174,7 @@ private:
 
     String readText()
     {
-        uint64_t header = readBelow(static_cast<uint64_t>(String::MaxLength) << 1);
+        uint64_t header = readBounded(static_cast<uint64_t>(String::MaxLength) << 1);
         size_t length = header >> 1;
         if (!(header & 1)) {
             auto bytes = readBytes(length);
@@ -189,7 +189,7 @@ private:
 
     JSCell* readCell()
     {
-        unsigned index = m_lastIndex = readBelow(m_cells.size());
+        unsigned index = m_lastIndex = readBounded(m_cells.size());
         return hasFailed() ? nullptr : m_cells.at(index).asCell();
     }
 
@@ -207,7 +207,7 @@ private:
     }
 
     enum class Allow : uint8_t { Nothing,
-        WhatScopesHold,
+        ScopeValue,
         FieldInitializer };
 
     // What JavaScript may hold. Undefined after a failure.
@@ -218,7 +218,7 @@ private:
         switch (static_cast<ValueTag>(number & 3)) {
         case ValueTag::Special: {
             std::array values { jsUndefined(), jsNull(), jsBoolean(true), jsBoolean(false), JSValue() };
-            if (payload < values.size() - (allow != Allow::WhatScopesHold))
+            if (payload < values.size() - (allow != Allow::ScopeValue))
                 return values[payload];
             break;
         }
@@ -233,11 +233,11 @@ private:
             if (cell->isString() || cell->isHeapBigInt())
                 return cell;
             if (cell->isSymbol()) {
-                if (!asSymbol(cell)->uid().isPrivate() || allow == Allow::WhatScopesHold)
+                if (!asSymbol(cell)->uid().isPrivate() || allow == Allow::ScopeValue)
                     return cell;
                 break;
             }
-            if (cell->isObject() && !m_isHidden.get(payload) && (!cell->inherits<JSScope>() || cell == globalObject) && (allow == Allow::FieldInitializer || !isFieldInitializer(cell)))
+            if (cell->isObject() && !m_hiddenCells.get(payload) && (!cell->inherits<JSScope>() || cell == globalObject) && (allow == Allow::FieldInitializer || !isFieldInitializer(cell)))
                 return cell;
             break;
         }
@@ -293,7 +293,7 @@ private:
 
     void loadModule()
     {
-        unsigned id = readBelow(BUN_INTERNAL_MODULE_COUNT);
+        unsigned id = readBounded(BUN_INTERNAL_MODULE_COUNT);
         bool hasThrownInBuilder = readBool();
         if (!hasFailed())
             requireModule(id);
@@ -322,21 +322,21 @@ private:
         return entry.isNull() ? JSValue() : environment->variableAt(entry.scopeOffset()).get();
     }
 
-    __attribute__((minsize)) JSValue follow(Edge edge, String& description, bool& isHidden)
+    __attribute__((minsize)) JSValue followEdge(Edge edge, String& description, bool& isHidden)
     {
         isHidden = edge != Edge::Module && isHiddenEdge(edge, nullptr, 0);
         switch (edge) {
         case Edge::Intrinsic:
-            return intrinsic(globalObject, readBelow(numberOfIntrinsics()));
+            return intrinsic(globalObject, readBounded(numberOfIntrinsics()));
         case Edge::LinkTimeConstant:
-            return linkTimeConstant(globalObject, readBelow(numberOfLinkTimeConstants));
+            return linkTimeConstant(globalObject, readBounded(numberOfLinkTimeConstants));
         case Edge::Module: {
-            unsigned id = readBelow(BUN_INTERNAL_MODULE_COUNT);
+            unsigned id = readBounded(BUN_INTERNAL_MODULE_COUNT);
             isHidden = isHiddenEdge(edge, nullptr, id);
             return hasFailed() ? JSValue() : requireModule(id);
         }
         case Edge::Binding: {
-            unsigned id = readBelow(JS2Native::numberOfNativeBindings());
+            unsigned id = readBounded(JS2Native::numberOfNativeBindings());
             return hasFailed() ? JSValue() : JS2Native::nativeBinding(globalObject, id);
         }
         default:
@@ -346,8 +346,8 @@ private:
         JSObject* parent = read<JSObject>();
         if (!parent)
             return {};
-        isHidden |= m_isHidden.contains(m_lastIndex);
-        auto noted = [&](Identifier&& key) {
+        isHidden |= m_hiddenCells.contains(m_lastIndex);
+        auto recordKey = [&](Identifier&& key) {
             description = key.string();
             isHidden |= key.isPrivateName();
             return WTF::move(key);
@@ -356,7 +356,7 @@ private:
         case Edge::Property:
         case Edge::Getter:
         case Edge::Setter: {
-            Identifier key = noted(readPropertyKey());
+            Identifier key = recordKey(readPropertyKey());
             unsigned attributes = 0;
             JSValue value = hasFailed() ? JSValue() : ownProperty(parent, key, attributes);
             if (!value || (attributes & PropertyAttribute::CustomAccessorOrValue) || !!(attributes & PropertyAttribute::Accessor) == (edge == Edge::Property))
@@ -368,14 +368,14 @@ private:
         }
         case Edge::CustomGetter:
         case Edge::CustomSetter: {
-            Identifier key = noted(readPropertyKey());
+            Identifier key = recordKey(readPropertyKey());
             PropertyDescriptor descriptor;
             if (hasFailed() || !parent->getOwnPropertyDescriptor(globalObject, key, descriptor) || hasFailed() || !descriptor.isAccessorDescriptor())
                 return {};
             return edge == Edge::CustomGetter ? descriptor.getter() : descriptor.setter();
         }
         case Edge::Variable: {
-            Identifier key = noted(readKey());
+            Identifier key = recordKey(readKey());
             if (auto* environment = dynamicDowncast<JSLexicalEnvironment>(parent))
                 return variable(environment, key);
             auto* segmented = dynamicDowncast<JSSegmentedVariableObject>(parent);
@@ -409,7 +409,7 @@ private:
             auto* function = dynamicDowncast<JSFunction>(parent);
             if (!function || function->isHostFunction())
                 return {};
-            if (readsInternalFieldsOfVariables(function))
+            if (accessesVariableInternalFields(function))
                 m_lockedScopes.add(function->scope());
             return function->scope();
         }
@@ -433,14 +433,14 @@ private:
 
     JSCell* resolveName()
     {
-        auto edge = static_cast<Edge>(readBelow(256));
-        auto type = static_cast<JSC::JSType>(readBelow(256));
+        auto edge = static_cast<Edge>(readBounded(256));
+        auto type = static_cast<JSC::JSType>(readBounded(256));
         String description;
         bool isHidden;
-        JSValue value = follow(edge, description, isHidden);
+        JSValue value = followEdge(edge, description, isHidden);
         if (!hasFailed() && value && value.isCell() && value.asCell()->type() == type) {
             if (isHidden)
-                m_isHidden.add(m_cells.size(), trustsItsCallers(edge, value.asCell()));
+                m_hiddenCells.add(m_cells.size(), trustsCallers(edge, value.asCell()));
             return value.asCell();
         }
         return fail(makeString("it uses a built-in value that this process does not have ("_s, description.isNull() ? "anonymous"_s : description, "). Are the options the same as when it was built?"_s));
@@ -454,10 +454,10 @@ private:
         String url = readText();
         String origin = readText();
         constexpr uint64_t limit = std::numeric_limits<int32_t>::max();
-        int line = readBelow(limit - text.length());
-        int column = readBelow(limit - text.length());
-        bool isOfCompiledFunction = readBool();
-        return SourceCode(createSourceProvider(text, url, origin, TextPosition(OrdinalNumber::fromZeroBasedInt(line), OrdinalNumber::fromZeroBasedInt(column)), isOfCompiledFunction));
+        int line = readBounded(limit - text.length());
+        int column = readBounded(limit - text.length());
+        bool isCompiledFunction = readBool();
+        return SourceCode(createSourceProvider(text, url, origin, TextPosition(OrdinalNumber::fromZeroBasedInt(line), OrdinalNumber::fromZeroBasedInt(column)), isCompiledFunction));
     }
 
     JSCell* addCode(Code code)
@@ -487,7 +487,7 @@ private:
         Code code { ProgramExecutable::create(globalObject, source) };
         globalObject->clearGlobalScopeExtension();
         auto mode = globalObject->defaultCodeGenerationMode();
-        if (!bytecode.empty() && checksum == checksumOfBytecode(bytecode, source.view())) {
+        if (!bytecode.empty() && checksum == bytecodeChecksum(bytecode, source.view())) {
             SourceCodeKey key(source, {}, SourceCodeType::ProgramType, code.executable->lexicallyScopedFeatures(), JSParserScriptMode::Classic, DerivedContextType::None, EvalContextType::None, false, mode, std::nullopt);
             code.codeBlock = decodeCodeBlock<UnlinkedProgramCodeBlock>(vm, key, NodeVM::createOwnedCachedBytecode(bytecode));
             m_keptAlive.appendWithCrashOnOverflow(code.codeBlock);
@@ -502,7 +502,7 @@ private:
         if (!outer || !generateCode(globalObject, *outer))
             return fail();
         m_keptAlive.appendWithCrashOnOverflow(outer->codeBlock);
-        unsigned index = readBelow(numberOfInnerFunctions(*outer));
+        unsigned index = readBounded(numberOfInnerFunctions(*outer));
         unsigned start = readUInt32();
         if (hasFailed())
             return nullptr;
@@ -545,8 +545,12 @@ private:
             return fail();
         if (!known->value.firstScope) {
             known->value.firstScope = scope;
-            for (auto* next = scope; next && !isInBuiltinCode(executable); next = next->next()) {
-                if (next->type() == LexicalEnvironmentType && !m_tables.contains(uncheckedDowncast<JSLexicalEnvironment>(next)->symbolTable()))
+            bool isBuiltin = isInBuiltinCode(executable);
+            for (auto* next = scope; next; next = next->next()) {
+                auto* table = next->type() == LexicalEnvironmentType ? uncheckedDowncast<JSLexicalEnvironment>(next)->symbolTable() : nullptr;
+                // Its properties could shadow a private global.
+                bool isDynamic = table ? table->usesSloppyEval() : next->type() == WithScopeType || next->type() == StrictEvalActivationType;
+                if (isBuiltin ? isDynamic : table && !m_tables.contains(table))
                     return fail();
             }
             if (isInAsyncHooksModule(executable)) {
@@ -571,10 +575,17 @@ private:
         return function;
     }
 
+    // Built-in code trusts what these hold, such as `$asyncContext` and `$internalModuleRegistry`.
+    bool isPrivateGlobalConstant(const Identifier& key)
+    {
+        unsigned attributes = 0;
+        return key.isPrivateName() && (globalObject->symbolTable()->contains(key.impl()) || (globalObject->getDirect(vm, key, attributes) && (attributes & PropertyAttribute::ReadOnly)));
+    }
+
     JSCell* createSymbolTable()
     {
-        auto type = static_cast<SymbolTable::ScopeType>(readBelow(SymbolTable::FunctionNameScope + 1));
-        unsigned flags = readBelow(4);
+        auto type = static_cast<SymbolTable::ScopeType>(readBounded(SymbolTable::FunctionNameScope + 1));
+        unsigned flags = readBounded(4);
         unsigned size = readCount();
         if (type == SymbolTable::GlobalLexicalScope || ((flags & nestedLexicalScopeFlag) && type != SymbolTable::LexicalScope) || size >= (1 << 24))
             return fail();
@@ -588,9 +599,9 @@ private:
         unsigned nextOffset = 0;
         for (unsigned count = readCount(); count-- && !hasFailed();) {
             Identifier key = readKey();
-            unsigned offset = readBelow(size);
+            unsigned offset = readBounded(size);
             unsigned attributes = readAttributes();
-            if (hasFailed() || table->contains(key.impl()) || offset < nextOffset)
+            if (hasFailed() || table->contains(key.impl()) || isPrivateGlobalConstant(key) || offset < nextOffset)
                 return fail();
             nextOffset = offset + 1;
             table->add(key.impl(), SymbolTableEntry(VarOffset(ScopeOffset(offset)), attributes));
@@ -599,11 +610,11 @@ private:
         auto& names = vm.propertyNames->builtinNames();
         for (unsigned count = readCount(); count-- && !hasFailed();) {
             Identifier key = readKey();
-            PrivateNameEntry entry(readBelow(16));
+            PrivateNameEntry entry(readBounded(16));
             if (hasFailed() || key.isSymbol() || table->hasPrivateName(key.impl()) || !table->contains(key.impl()))
                 return fail();
-            auto isAt = [&](const Identifier& brand, unsigned offset) { auto it = table->get(brand.impl()); return !it.isNull() && it.scopeOffset().offset() == offset; };
-            if (!entry.isField() && !(isAt(names.privateClassBrandPrivateName(), PrivateNameEntry::privateClassBrandOffset) && isAt(names.privateBrandPrivateName(), PrivateNameEntry::privateBrandOffset)))
+            auto hasBrandAtOffset = [&](const Identifier& brand, unsigned offset) { auto it = table->get(brand.impl()); return !it.isNull() && it.scopeOffset().offset() == offset; };
+            if (!entry.isField() && !(hasBrandAtOffset(names.privateClassBrandPrivateName(), PrivateNameEntry::privateClassBrandOffset) && hasBrandAtOffset(names.privateBrandPrivateName(), PrivateNameEntry::privateBrandOffset)))
                 return fail();
             table->addPrivateName(key.impl(), entry);
         }
@@ -617,10 +628,10 @@ private:
         if (!m_tables.contains(table))
             return void(fail());
         for (unsigned i = 0, size = table->scopeSize(); i < size && !hasFailed(); ++i)
-            environment->variableAt(ScopeOffset(i)).set(vm, environment, readValue(Allow::WhatScopesHold));
+            environment->variableAt(ScopeOffset(i)).set(vm, environment, readValue(Allow::ScopeValue));
     }
 
-    bool holdsWhatItsTableSays(JSLexicalEnvironment* environment)
+    bool matchesSymbolTable(JSLexicalEnvironment* environment)
     {
         auto* table = environment->symbolTable();
         ConcurrentJSLocker locker(table->m_lock);
@@ -643,7 +654,7 @@ private:
     void checkScopes()
     {
         for (auto* environment : m_scopes) {
-            if (!holdsWhatItsTableSays(environment))
+            if (!matchesSymbolTable(environment))
                 return void(fail());
         }
         for (auto [function, arrowVariables] : m_functions) {
@@ -670,8 +681,8 @@ private:
 
     JSCell* createArrayBuffer()
     {
-        unsigned flags = readBelow(8);
-        size_t maxByteLength = readBelow(MAX_ARRAY_BUFFER_SIZE + 1);
+        unsigned flags = readBounded(8);
+        size_t maxByteLength = readBounded(MAX_ARRAY_BUFFER_SIZE + 1);
         auto bytes = readBytes(readNumber());
         bool isShared = flags & sharedFlag;
         if (hasFailed() || (isShared && (flags & detachedFlag)) || ((flags & resizableFlag) && maxByteLength < bytes.size()))
@@ -687,11 +698,11 @@ private:
         if (isShared && !buffer->isShared())
             buffer->makeShared();
         if (flags & detachedFlag)
-            m_toDetach.append(buffer);
+            m_buffersToDetach.append(buffer);
         return JSArrayBuffer::create(vm, globalObject->arrayBufferStructure(buffer->sharingMode()), WTF::move(buffer));
     }
 
-    Structure* structureOfView(TypedArrayType type, unsigned flags, bool isResizable)
+    Structure* viewStructure(TypedArrayType type, unsigned flags, bool isResizable)
     {
         if (type != TypeUint8 || !(flags & isBufferFlag))
             return globalObject->typedArrayStructure(type, isResizable);
@@ -700,15 +711,15 @@ private:
 
     __attribute__((minsize)) JSCell* createView()
     {
-        auto type = typedArrayType(static_cast<JSC::JSType>(FirstTypedArrayType + readBelow(NumberOfTypedArrayTypes)));
-        unsigned flags = readBelow(8);
-        size_t length = readBelow(MAX_ARRAY_BUFFER_SIZE + 1);
+        auto type = typedArrayType(static_cast<JSC::JSType>(FirstTypedArrayType + readBounded(NumberOfTypedArrayTypes)));
+        unsigned flags = readBounded(8);
+        size_t length = readBounded(MAX_ARRAY_BUFFER_SIZE + 1);
         if (!(flags & ownsBytesFlag)) {
-            size_t offset = readBelow(MAX_ARRAY_BUFFER_SIZE + 1);
+            size_t offset = readBounded(MAX_ARRAY_BUFFER_SIZE + 1);
             auto* buffer = dynamicDowncast<JSArrayBuffer>(readValue());
             if (!buffer || hasFailed() || offset % elementSize(type) || ((flags & tracksLengthFlag) && !buffer->isResizableOrGrowableShared()))
                 return fail();
-            Structure* structure = structureOfView(type, flags, buffer->isResizableOrGrowableShared());
+            Structure* structure = viewStructure(type, flags, buffer->isResizableOrGrowableShared());
             auto fixedLength = flags & tracksLengthFlag ? std::nullopt : std::optional { length };
             // These check the range.
             switch (type) {
@@ -727,7 +738,7 @@ private:
         auto bytes = readBytes(length * elementSize(type));
         if (hasFailed())
             return nullptr;
-        Structure* structure = structureOfView(type, flags, false);
+        Structure* structure = viewStructure(type, flags, false);
         JSArrayBufferView* view = nullptr;
         switch (type) {
 #define CASE(name)                                                                    \
@@ -771,7 +782,7 @@ private:
         auto* table = environment->symbolTable();
         Vector<unsigned> unmapped;
         for (unsigned i = 0; i < count; ++i) {
-            unsigned offset = readBelow(table->scopeSize() + 1);
+            unsigned offset = readBounded(table->scopeSize() + 1);
             if (!offset--) {
                 unmapped.append(i);
                 continue;
@@ -836,13 +847,13 @@ private:
     template<typename Iterator, typename Collection> JSCell* createIterator(Structure* structure)
     {
         auto* collection = dynamicDowncast<Collection>(readValue());
-        auto kind = static_cast<IterationKind>(readBelow(3));
+        auto kind = static_cast<IterationKind>(readBounded(3));
         return collection ? Iterator::create(vm, structure, collection, kind) : nullptr;
     }
 
     JSCell* createPromiseFunction()
     {
-        auto kind = static_cast<PromiseFunctionKind>(readBelow(4));
+        auto kind = static_cast<PromiseFunctionKind>(readBounded(4));
         auto* promise = dynamicDowncast<JSPromise>(readValue());
         if (!promise)
             return fail();
@@ -928,7 +939,7 @@ private:
         }
         case Record::BuiltinCode: {
             auto* function = read<JSFunction>();
-            return function && !function->isHostFunction() && isInBuiltinCode(function->jsExecutable()) && !readsInternalFieldsOfVariables(function) ? addCode({ function->jsExecutable()->topLevelExecutable() }) : nullptr;
+            return function && !function->isHostFunction() && isInBuiltinCode(function->jsExecutable()) && !accessesVariableInternalFields(function) ? addCode({ function->jsExecutable()->topLevelExecutable() }) : nullptr;
         }
         case Record::InnerCode:
             return createInnerCode();
@@ -1001,7 +1012,7 @@ private:
             return regExp && regExp->isValid() ? RegExpObject::create(vm, globalObject->regExpStructure(), regExp, hasLegacyFeatures) : nullptr;
         }
         case Record::Error:
-            return ErrorInstance::create(globalObject, String(), static_cast<ErrorType>(readBelow(NumberOfErrorType)), {}, String(), String());
+            return ErrorInstance::create(globalObject, String(), static_cast<ErrorType>(readBounded(NumberOfErrorType)), {}, String(), String());
         case Record::Wrapper: {
             JSValue value = readValue();
             return value.isObject() || value.isUndefinedOrNull() ? nullptr : value.toObject(globalObject);
@@ -1017,19 +1028,19 @@ private:
         case Record::Promise:
             return *m_newPromises.add(JSPromise::create(vm, globalObject->promiseStructure())).iterator;
         case Record::CompletedGenerator: {
-            auto* generator = JSGenerator::create(vm, globalObject->generatorStructure(), frameSlotsOfCompletedGenerator);
+            auto* generator = JSGenerator::create(vm, globalObject->generatorStructure(), completedGeneratorFrameSlots);
             generator->setState(static_cast<int32_t>(JSGenerator::State::Completed));
             return generator;
         }
         case Record::CompletedAsyncGenerator: {
-            auto* generator = JSAsyncGenerator::create(vm, globalObject->asyncGeneratorStructure(), frameSlotsOfCompletedGenerator);
+            auto* generator = JSAsyncGenerator::create(vm, globalObject->asyncGeneratorStructure(), completedGeneratorFrameSlots);
             generator->setState(static_cast<int32_t>(JSAsyncGenerator::AsyncGeneratorState::Completed));
             return generator;
         }
         case Record::ArrayIterator: {
             auto* iterated = readObject();
-            auto kind = static_cast<IterationKind>(readBelow(3));
-            int64_t index = static_cast<int64_t>(readBelow(1ull << 53)) - 1;
+            auto kind = static_cast<IterationKind>(readBounded(3));
+            int64_t index = static_cast<int64_t>(readBounded(1ull << 53)) - 1;
             if (hasFailed())
                 return nullptr;
             auto* iterator = JSArrayIterator::create(vm, globalObject->arrayIteratorStructure(), iterated, kind);
@@ -1042,7 +1053,7 @@ private:
             return createIterator<JSSetIterator, JSSet>(globalObject->setIteratorStructure());
         case Record::StringIterator: {
             auto* string = read<JSString>();
-            int32_t index = string ? static_cast<int32_t>(readBelow(string->length() + 2ull)) - 1 : 0;
+            int32_t index = string ? static_cast<int32_t>(readBounded(string->length() + 2ull)) - 1 : 0;
             if (hasFailed())
                 return nullptr;
             auto* iterator = JSStringIterator::create(vm, globalObject->stringIteratorStructure(), string);
@@ -1065,8 +1076,8 @@ private:
             return revoke;
         }
         case Record::Native: {
-            JSValue made = callNatives("create"_s, nullptr);
-            return made ? made.getObject() : nullptr;
+            JSValue created = callNatives("create"_s, nullptr);
+            return created ? created.getObject() : nullptr;
         }
         case Record::Tuple:
             return InternalFieldTuple::create(vm, globalObject->internalFieldTupleStructure());
@@ -1091,9 +1102,13 @@ private:
         JSValue value = readValue(isInitializer ? Allow::FieldInitializer : Allow::Nothing);
         if (hasFailed())
             return;
+        // putDirect() ignores ReadOnly, and defineOwnProperty() does not expect an uninitialized variable.
+        auto* scope = dynamicDowncast<JSSymbolTableObject>(object);
+        if (object == globalObject ? isPrivateGlobalConstant(key) : scope && scope->symbolTable()->contains(key.impl()))
+            return void(fail());
         auto* function = dynamicDowncast<JSFunction>(object);
         bool isNew = !isValidOffset(object->getDirectOffset(vm, key)) && object->isStructureExtensible() && object->staticPropertiesReified();
-        if (isNew && (isOrdinary(object, key) || (function && hasReifiedOrIsNotLazy(function, key)))) {
+        if (isNew && (isOrdinary(object, key) || (function && isPropertyReified(function, key)))) {
             if (function && key == vm.propertyNames->prototype && function->rareData())
                 function->rareData()->clear("Restored the prototype");
             object->putDirect(vm, key, value, attributes);
@@ -1103,7 +1118,7 @@ private:
             object->methodTable()->defineOwnProperty(object, globalObject, key, PropertyDescriptor(value, attributes), false);
     }
 
-    bool hasReifiedOrIsNotLazy(JSFunction* function, const Identifier& key)
+    bool isPropertyReified(JSFunction* function, const Identifier& key)
     {
         auto* rareData = function->rareData();
         if (key == vm.propertyNames->length)
@@ -1125,7 +1140,7 @@ private:
 
     void defineIndex(JSObject* object, bool isAccessor)
     {
-        unsigned index = readBelow(static_cast<uint64_t>(MAX_ARRAY_INDEX) + 1);
+        unsigned index = readBounded(static_cast<uint64_t>(MAX_ARRAY_INDEX) + 1);
         PropertyDescriptor descriptor;
         if (isAccessor)
             descriptor = readAccessor();
@@ -1164,7 +1179,7 @@ private:
         Identifier key = readPropertyKey();
         unsigned attributes = readAttributes();
         bool isLexical = object == globalObject->globalLexicalEnvironment();
-        JSValue value = readValue(isLexical ? Allow::WhatScopesHold : Allow::Nothing);
+        JSValue value = readValue(isLexical ? Allow::ScopeValue : Allow::Nothing);
         if (hasFailed() || key.isSymbol() || isPrivateSymbol(value) || (!isLexical && object != globalObject))
             return void(fail());
         auto* environment = uncheckedDowncast<JSSegmentedVariableObject>(object);
@@ -1207,13 +1222,13 @@ private:
     {
         Identifier type = readKey();
         auto* function = readObject();
-        uint8_t flags = readBelow(256);
+        uint8_t flags = readBounded(256);
         JSValue signal = readValue();
         if (hasFailed() || !hasListeners(object))
             return void(fail());
         auto* emitter = dynamicDowncast<WebCore::JSEventEmitter>(object);
         if (!emitter)
-            return Bindgen::Generated::JSEventTarget::addListenerOfSnapshot(globalObject, object, jsString(vm, type.string()), function, flags, signal);
+            return Bindgen::Generated::JSEventTarget::addListenerFromSnapshot(globalObject, object, jsString(vm, type.string()), function, flags, signal);
         emitter->wrapped().addListener(type, WebCore::JSEventListener::create(*function, *object, globalObject->world()), flags & onceFlag, flags & prependFlag);
         vm.writeBarrier(object, function);
     }
@@ -1229,7 +1244,7 @@ private:
         JSC::call(globalObject, function, getCallData(function), thisValue, arguments);
     }
 
-    void setPrototypeOfGlobalObject(JSValue prototype)
+    void setGlobalObjectPrototype(JSValue prototype)
     {
         for (JSValue link = prototype; link.isObject(); link = asObject(link)->getPrototypeDirect()) {
             if (link == globalObject || link == globalObject->globalThis())
@@ -1247,7 +1262,7 @@ private:
             map = &eval->ensureTemplateObjectMap(vm);
         else if (auto* function = dynamicDowncast<FunctionExecutable>(cell); function && !function->isBuiltinFunction())
             map = &function->ensureTemplateObjectMap(vm);
-        for (Operation operation; (operation = static_cast<Operation>(readBelow(256))) != Operation::End;) {
+        for (Operation operation; (operation = static_cast<Operation>(readBounded(256))) != Operation::End;) {
             uint64_t offset = readUInt32();
             auto* array = dynamicDowncast<JSArray>(readValue());
             if (operation != Operation::TemplateObject || !map || !offset || !array)
@@ -1257,7 +1272,7 @@ private:
         }
     }
 
-    template<typename T, typename Functor> void as(JSObject* object, const Functor& functor)
+    template<typename T, typename Functor> void withDowncast(JSObject* object, const Functor& functor)
     {
         if (auto* typed = dynamicDowncast<T>(object); typed && !hasFailed())
             functor(typed);
@@ -1274,11 +1289,14 @@ private:
             return setTemplateObjects(cell);
         JSObject* object = asObject(cell);
         while (!hasFailed()) {
-            auto operation = static_cast<Operation>(readBelow(256));
+            auto operation = static_cast<Operation>(readBounded(256));
             if (operation == Operation::End)
                 return;
             bool setsVariables = operation == Operation::SetSlots || operation == Operation::SetVariable || operation == Operation::AddVariable;
             if (setsVariables != (m_phase == Phase::Variables))
+                return void(fail());
+            // A sloppy eval() adds properties to a scope. Anything else could change a variable behind the checks, or hand the scope to JavaScript.
+            if (!setsVariables && operation != Operation::DefineValue && object->inherits<JSScope>() && object != globalObject)
                 return void(fail());
             apply(operation, object);
         }
@@ -1289,10 +1307,10 @@ private:
         switch (operation) {
         case Operation::SetPrototype: {
             JSValue prototype = readValue();
-            if (hasFailed() || !(prototype.isObject() || prototype.isNull()) || object->inherits<JSScope>() != (object == globalObject))
+            if (hasFailed() || !(prototype.isObject() || prototype.isNull()))
                 fail();
             else if (object == globalObject)
-                setPrototypeOfGlobalObject(prototype);
+                setGlobalObjectPrototype(prototype);
             else if (!JSObject::setPrototype(object, globalObject, prototype, false))
                 fail();
             return;
@@ -1326,7 +1344,7 @@ private:
         case Operation::DefineIndexAccessor:
             return defineIndex(object, operation == Operation::DefineIndexAccessor);
         case Operation::AppendElements:
-            return as<JSArray>(object, [&](auto* array) {
+            return withDowncast<JSArray>(object, [&](auto* array) {
                 for (unsigned count = readCount(); count-- && !hasFailed() && array->length() <= MAX_ARRAY_INDEX;)
                     array->putDirectIndex(globalObject, array->length(), readValue());
             });
@@ -1334,10 +1352,10 @@ private:
             return deleteIndexes(object);
         case Operation::SetLength: {
             unsigned length = readUInt32();
-            return as<JSArray>(object, [&](auto* array) { array->setLength(globalObject, length); });
+            return withDowncast<JSArray>(object, [&](auto* array) { array->setLength(globalObject, length); });
         }
         case Operation::FreezeLength:
-            return as<JSArray>(object, [&](auto* array) {
+            return withDowncast<JSArray>(object, [&](auto* array) {
                 PropertyDescriptor descriptor;
                 descriptor.setWritable(false);
                 JSArray::defineOwnProperty(array, globalObject, vm.propertyNames->length, descriptor, false);
@@ -1354,35 +1372,35 @@ private:
             object->methodTable()->preventExtensions(object, globalObject);
             return;
         case Operation::SetSlots:
-            return as<JSLexicalEnvironment>(object, [&](auto* environment) { setSlots(environment); });
+            return withDowncast<JSLexicalEnvironment>(object, [&](auto* environment) { setSlots(environment); });
         case Operation::SetVariable: {
             Identifier key = readKey();
             JSValue value = readValue();
             if (auto* environment = dynamicDowncast<JSLexicalEnvironment>(object); environment && !hasFailed()) {
-                if (m_lockedScopes.contains(environment) || key == asyncContextVariableName || !canReplaceInBuiltinModule(variable(environment, key), value))
+                if (m_lockedScopes.contains(environment) || !canReplaceBuiltinVariable(variable(environment, key), value))
                     return void(fail(makeString("it cannot change the variable \""_s, key.string(), "\" of a built-in module"_s)));
                 return setVariable(environment, key, value);
             }
-            return as<JSSegmentedVariableObject>(object, [&](auto* segmented) { setVariable(segmented, key, value); });
+            return withDowncast<JSSegmentedVariableObject>(object, [&](auto* segmented) { setVariable(segmented, key, value); });
         }
         case Operation::AddVariable:
             return addVariable(object);
         case Operation::Clear:
             if (auto* map = dynamicDowncast<JSMap>(object))
                 return map->clear(globalObject);
-            return as<JSSet>(object, [&](auto* set) { set->clear(globalObject); });
+            return withDowncast<JSSet>(object, [&](auto* set) { set->clear(globalObject); });
         case Operation::AddEntry:
             return addEntry(object);
         case Operation::RemoveEntry: {
             JSCell* key = readWeakKey();
             if (auto* map = dynamicDowncast<JSWeakMap>(object); map && key)
                 return void(map->remove(key));
-            return as<JSWeakSet>(object, [&](auto* set) { set->remove(key); });
+            return withDowncast<JSWeakSet>(object, [&](auto* set) { set->remove(key); });
         }
         case Operation::SetLastIndex: {
             JSValue lastIndex = readValue();
             bool isWritable = readBool();
-            return as<RegExpObject>(object, [&](auto* regExp) {
+            return withDowncast<RegExpObject>(object, [&](auto* regExp) {
                 regExp->setLastIndex(globalObject, lastIndex, false);
                 if (!isWritable)
                     regExp->setLastIndexIsNotWritable();
@@ -1390,11 +1408,11 @@ private:
         }
         case Operation::SetTime: {
             double time = readDouble();
-            return as<DateInstance>(object, [&](auto* date) { date->setInternalNumber(time); });
+            return withDowncast<DateInstance>(object, [&](auto* date) { date->setInternalNumber(time); });
         }
         case Operation::SetBytes: {
             auto bytes = readBytes(readNumber());
-            return as<JSArrayBuffer>(object, [&](auto* buffer) {
+            return withDowncast<JSArrayBuffer>(object, [&](auto* buffer) {
                 if (buffer->impl()->byteLength() == bytes.size())
                     memcpySpan(buffer->impl()->mutableSpan(), bytes);
                 else
@@ -1402,9 +1420,9 @@ private:
             });
         }
         case Operation::Settle: {
-            auto status = static_cast<JSPromise::Status>(readBelow(3));
+            auto status = static_cast<JSPromise::Status>(readBounded(3));
             JSValue result = readValue();
-            return as<JSPromise>(object, [&](auto* promise) {
+            return withDowncast<JSPromise>(object, [&](auto* promise) {
                 if (promise->status() != JSPromise::Status::Pending)
                     return;
                 if (status == JSPromise::Status::Fulfilled)
@@ -1415,8 +1433,8 @@ private:
         }
         case Operation::SetPromiseFlags: {
             constexpr uint16_t mask = JSPromise::isHandledFlag | JSPromise::isFirstResolvingFunctionCalledFlag;
-            uint16_t flags = readBelow(256) & mask;
-            return as<JSPromise>(object, [&](auto* promise) {
+            uint16_t flags = readBounded(256) & mask;
+            return withDowncast<JSPromise>(object, [&](auto* promise) {
                 // One that has settled cannot settle again.
                 if (promise->status() != JSPromise::Status::Pending)
                     flags |= JSPromise::isFirstResolvingFunctionCalledFlag;
@@ -1431,17 +1449,17 @@ private:
                 fail();
             if (auto* derived = dynamicDowncast<JSPromise>(result); derived && !m_promisesWithSettler.add(derived).isNewEntry)
                 fail();
-            return as<JSPromise>(object, [&](auto* promise) { promise->performPromiseThen(vm, globalObject, onFulfilled, onRejected, result); });
+            return withDowncast<JSPromise>(object, [&](auto* promise) { promise->performPromiseThen(vm, globalObject, onFulfilled, onRejected, result); });
         }
         case Operation::SetOtherResolvingFunction: {
             JSValue other = readValue();
             auto isResolving = [&](JSValue value) { auto* function = dynamicDowncast<JSFunctionWithFields>(value); return function && m_resolvingFunctions.contains(function); };
             if (!isResolving(object) || !(other.isNull() || isResolving(other)))
                 fail();
-            return as<JSFunctionWithFields>(object, [&](auto* function) { function->setField(vm, JSFunctionWithFields::Field::ResolvingOther, other); });
+            return withDowncast<JSFunctionWithFields>(object, [&](auto* function) { function->setField(vm, JSFunctionWithFields::Field::ResolvingOther, other); });
         }
         case Operation::SetField: {
-            unsigned index = readBelow(InternalFieldTuple::numberOfInternalFields);
+            unsigned index = readBounded(InternalFieldTuple::numberOfInternalFields);
             JSValue value = readValue();
             if (auto* module = dynamicDowncast<JSCommonJSModule>(object); module && !hasFailed()) {
                 if (index)
@@ -1450,7 +1468,7 @@ private:
                     module->m_exportsAtLoad.set(vm, module, value);
                 return;
             }
-            return as<InternalFieldTuple>(object, [&](auto* tuple) { tuple->putInternalField(vm, index, value); });
+            return withDowncast<InternalFieldTuple>(object, [&](auto* tuple) { tuple->putInternalField(vm, index, value); });
         }
         case Operation::Register: {
             JSCell* target = readWeakKey();
@@ -1458,7 +1476,7 @@ private:
             JSValue token = readValue();
             if (!token.isUndefined() && !canBeHeldWeakly(token))
                 fail();
-            return as<JSFinalizationRegistry>(object, [&](auto* registry) { registry->registerTarget(vm, target, held, token); });
+            return withDowncast<JSFinalizationRegistry>(object, [&](auto* registry) { registry->registerTarget(vm, target, held, token); });
         }
         case Operation::AddListener:
             return addListener(object);
@@ -1468,7 +1486,7 @@ private:
             JSValue handler = readValue();
             if (!handler.isObject() && !(handler.isNull() && !m_revocableProxies.contains(object)))
                 fail();
-            return as<ProxyObject>(object, [&](auto* proxy) { proxy->internalField(ProxyObject::Field::Handler).set(vm, proxy, handler); });
+            return withDowncast<ProxyObject>(object, [&](auto* proxy) { proxy->internalField(ProxyObject::Field::Handler).set(vm, proxy, handler); });
         }
         case Operation::Advance: {
             unsigned count = readUInt32();
@@ -1479,18 +1497,18 @@ private:
             };
             if (auto* iterator = dynamicDowncast<JSMapIterator>(object))
                 return advance(iterator);
-            return as<JSSetIterator>(object, advance);
+            return withDowncast<JSSetIterator>(object, advance);
         }
         case Operation::Finish:
             callNatives("finish"_s, object);
             return;
         case Operation::SetMaxListeners: {
             unsigned count = readUInt32();
-            return as<WebCore::JSEventEmitter>(object, [&](auto* emitter) { emitter->wrapped().setMaxListeners(count); });
+            return withDowncast<WebCore::JSEventEmitter>(object, [&](auto* emitter) { emitter->wrapped().setMaxListeners(count); });
         }
         case Operation::ReifiedNames: {
-            unsigned flags = readBelow(16);
-            return as<JSFunction>(object, [&](auto* function) {
+            unsigned flags = readBounded(16);
+            return withDowncast<JSFunction>(object, [&](auto* function) {
                 auto* rareData = function->ensureRareData(vm);
                 if (flags & reifiedLengthFlag)
                     rareData->setHasReifiedLength();
@@ -1525,8 +1543,8 @@ private:
     MarkedArgumentBuffer m_keptAlive;
     HashMap<JSCell*, Code> m_code;
     HashMap<FunctionExecutable*, Executable> m_executables;
-    // And whether it trusts its callers.
-    HashMap<unsigned, bool, DefaultHash<unsigned>, WTF::UnsignedWithZeroKeyHashTraits<unsigned>> m_isHidden;
+    // By index, with whether the cell trusts its callers.
+    HashMap<unsigned, bool, DefaultHash<unsigned>, WTF::UnsignedWithZeroKeyHashTraits<unsigned>> m_hiddenCells;
     unsigned m_lastIndex { 0 };
     HashSet<JSScope*> m_lockedScopes;
     HashSet<JSCell*> m_revocableProxies;
@@ -1540,7 +1558,7 @@ private:
     Vector<std::pair<JSFunction*, uint8_t>> m_functions;
 
 public:
-    Vector<RefPtr<ArrayBuffer>> m_toDetach;
+    Vector<RefPtr<ArrayBuffer>> m_buffersToDetach;
     unsigned numberOfCodeCaches { 0 };
 };
 
@@ -1552,7 +1570,7 @@ String read(Zig::GlobalObject* globalObject, std::span<const uint8_t> bytes, uns
     Reader reader(globalObject, bytes);
     String error = reader.run();
     numberOfCodeCaches = reader.numberOfCodeCaches;
-    for (auto& buffer : reader.m_toDetach)
+    for (auto& buffer : reader.m_buffersToDetach)
         buffer->detach(vm);
     return error;
 }

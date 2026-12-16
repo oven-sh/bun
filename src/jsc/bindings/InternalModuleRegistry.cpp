@@ -195,7 +195,7 @@ static String internalModuleString(uint32_t offset, uint32_t length)
     return WTF::StringImpl::createWithoutCopying(std::span<const char>(bun_internal_modules_data + offset, length));
 }
 
-String InternalModuleRegistry::nameOf(uint32_t id)
+String InternalModuleRegistry::nameForId(uint32_t id)
 {
     if (id >= bun_internal_modules_header.moduleCount)
         return "native module"_s;
@@ -473,7 +473,7 @@ JSValue InternalModuleRegistry::requireId(JSGlobalObject* globalObject, VM& vm, 
 
     auto value = internalField(id).get();
     if (!value || value.isUndefined()) {
-        StartupSnapshot::ModuleLoadScope recorded(globalObject, id);
+        StartupSnapshot::ModuleLoadScope moduleLoadScope(globalObject, id);
         value = createInternalModuleById(globalObject, vm, id);
         RETURN_IF_EXCEPTION(throwScope, {});
         internalField(id).set(vm, this, value);
@@ -565,7 +565,7 @@ JSC_DEFINE_HOST_FUNCTION(InternalModuleRegistry::jsCreateInternalModuleById, (JS
     RETURN_IF_EXCEPTION(throwScope, {});
 
     auto registry = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject)->internalModuleRegistry();
-    StartupSnapshot::ModuleLoadScope recorded(lexicalGlobalObject, id);
+    StartupSnapshot::ModuleLoadScope moduleLoadScope(lexicalGlobalObject, id);
     auto mod = registry->createInternalModuleById(lexicalGlobalObject, vm, static_cast<Field>(id));
     RETURN_IF_EXCEPTION(throwScope, {});
     registry->internalField(static_cast<Field>(id)).set(vm, registry, mod);

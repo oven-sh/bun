@@ -431,7 +431,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
                 JSC::Options::useWasm() = false;
             }
             // Shared code takes for granted that the closures of one text have scopes of one shape.
-            if (Bun::StartupSnapshot::willRead()) [[unlikely]]
+            if (Bun::StartupSnapshot::hasBlob()) [[unlikely]]
                 JSC::Options::useBaselineJITCodeSharing() = false;
             JSC::Options::useTemporal() = true;
             JSC::Options::useAOT() = runsCompiledCode;

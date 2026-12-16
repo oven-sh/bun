@@ -12,7 +12,7 @@ namespace StartupSnapshot {
 
 extern bool g_isBuilding;
 inline bool isBuilding() { return g_isBuilding; }
-bool willRead();
+bool hasBlob();
 JSC::UnlinkedFunctionExecutable* decodeModule(JSC::VM&, uint32_t id, const JSC::SourceCode&);
 extern bool g_isReading;
 inline bool isReading() { return g_isReading; }

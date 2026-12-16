@@ -795,7 +795,7 @@ impl EventTarget {
         Ok(Self::dispatch(this, cx, event.base())?)
     }
 
-    fn of<'a>(heap: &JsHeap<'a>, value: JsLocal<'a>) -> Option<Target<'a>> {
+    fn target_from_value<'a>(heap: &JsHeap<'a>, value: JsLocal<'a>) -> Option<Target<'a>> {
         match heap.realm_of_global_object(value) {
             Some(realm) => Some(GlobalScope::target(realm)),
             None => value.as_wrapper(),
@@ -806,7 +806,7 @@ impl EventTarget {
         heap: &JsHeap<'a>,
         value: JsLocal<'a>,
     ) -> Result<'a, JsLocal<'a>> {
-        let Some(this) = Self::of(heap, value) else {
+        let Some(this) = Self::target_from_value(heap, value) else {
             return Ok(JsLocal::UNDEFINED);
         };
         let target = this.payload_guard();
@@ -832,7 +832,7 @@ impl EventTarget {
         Ok(listeners.as_value())
     }
 
-    pub(crate) fn add_listener_of_snapshot<'a>(
+    pub(crate) fn add_listener_from_snapshot<'a>(
         cx: &mut JsScope<'a>,
         target: JsLocal<'a>,
         kind: JsLocal<'a>,
@@ -841,7 +841,9 @@ impl EventTarget {
         signal: JsLocal<'a>,
     ) -> Result<'a, ()> {
         let (kind, heap) = (kind.to_atom_string(cx)?, &cx.heap);
-        let (Some(this), Some(callback)) = (Self::of(heap, target), callback.downcast()) else {
+        let (Some(this), Some(callback)) =
+            (Self::target_from_value(heap, target), callback.downcast())
+        else {
             return Ok(());
         };
         let flags = Flags::from_bits_truncate(flags) - Flags::WEAK;
@@ -852,7 +854,7 @@ impl EventTarget {
         heap: &JsHeap<'a>,
         value: JsLocal<'a>,
     ) -> Result<'a, JsLocal<'a>> {
-        let Some(this) = Self::of(heap, value) else {
+        let Some(this) = Self::target_from_value(heap, value) else {
             return Ok(JsLocal::UNDEFINED);
         };
         let target = this.payload_guard();

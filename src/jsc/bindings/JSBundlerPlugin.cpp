@@ -307,6 +307,8 @@ bool BundlerPlugin::FilterRegExp::match(JSC::VM& vm, const String& path)
 {
     if (!m_bytecode || path.isNull())
         return false;
+    if (m_pattern == ".*"_s)
+        return true;
     WTF::Locker locker { lock };
     Yarr::MatchingContextHolder regExpContext(vm, nullptr, Yarr::MatchFrom::CompilerThread);
     Vector<unsigned, 32> offsets;

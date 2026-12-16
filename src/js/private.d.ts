@@ -777,17 +777,14 @@ declare namespace $Node {
     suffix: $Bindgen.Exports["bundler_plugin.bind.ts"]["suffix"];
     /** The importer or the loaded file of each request without an answer. */
     pendingRequests: Map<number, string>;
-    /** The request that a callback runs for. The server and the browser can both have one for the same file. */
-    currentRequest: {
-      getStore(): number | undefined;
-      run<Args extends unknown[], R>(id: number, callback: (...args: Args) => R, ...args: Args): R;
-    };
+    /** Calls `answer` with `id` in the async context. The server and the browser can both have a request for `file`. */
+    runRequest(id: number, file: string, answer: () => Promise<unknown>): void;
     /** `pluginData`, by module. */
     dataForOnLoad: Map<string, unknown> | undefined;
     dataForOnResolve: Map<string, unknown> | undefined;
     /** Stops at the first callback that resolves the path or adds an error to `messages`. */
     runOnResolveCallbacks(
-      args: BundlerPlugin.OnResolveArgs,
+      args: Omit<BundlerPlugin.OnResolveArgs, "with"> & { with: Record<string, string> | null | undefined },
       messages: Required<BundlerPlugin.Messages>,
     ): Promise<BundlerPlugin.Resolved | undefined>;
     /** What the `onStart` callbacks returned. The build starts with them in its log. */

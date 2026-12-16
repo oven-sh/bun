@@ -353,7 +353,28 @@ export function runSetupFunction(
   this.importAttributes ??= $bindgen("bundler_plugin.bind.ts", "importAttributes");
   this.suffix ??= $bindgen("bundler_plugin.bind.ts", "suffix");
   this.pendingRequests ??= new Map();
-  this.currentRequest ??= new (require("node:async_hooks").AsyncLocalStorage)();
+  $newCppFunction("NodeAsyncHooks.cpp", "jsSetAsyncHooksEnabled", 1)(true);
+  this.runRequest ??= (id, file, answer) => {
+    const { pendingRequests } = self;
+    pendingRequests.$set(id, file);
+
+    // As AsyncLocalStorage.run(), without the time that node:async_hooks takes to load and compile.
+    const prev = $getInternalField($asyncContext, 0);
+    const frame = { __proto__: null, storage: pendingRequests as any, value: id, prev, masked: prev?.masked };
+    $putInternalField($asyncContext, 0, frame);
+    let promise: Promise<unknown>;
+    try {
+      promise = answer();
+    } finally {
+      $putInternalField($asyncContext, 0, prev);
+    }
+
+    if ($peekPromiseStatus(promise) === 1) return;
+    promise.then(undefined, e => {
+      pendingRequests.$delete(id);
+      self.addError(id, e);
+    });
+  };
   this.runOnResolveCallbacks ??= async (args, messages) => {
     let callbacks = self.onResolve?.$get("file") ?? [];
     const { namespace } = args;
@@ -378,7 +399,7 @@ export function runSetupFunction(
         namespace: args.namespace,
         resolveDir: args.resolveDir,
         kind: args.kind,
-        with: { ...args.with },
+        with: args.with ? { ...args.with } : {},
         pluginData: args.pluginData,
       });
 
@@ -459,7 +480,9 @@ export function runSetupFunction(
 
   /** The build resolves for the target of a request, and lasts until that is answered. */
   function requestToResolveFor(importer: string) {
-    const current = self.currentRequest.getStore();
+    let frame = $getInternalField($asyncContext, 0);
+    while (frame && (frame.storage as object) !== self.pendingRequests) frame = frame.prev;
+    const current = frame?.value as number | undefined;
     if (current !== undefined && self.pendingRequests.$has(current)) return current;
 
     // Called from an event listener, as for a compiler in another process.
@@ -662,21 +685,20 @@ export function runOnResolvePlugins(
   internalID: number,
   kindId: number,
 ) {
-  const answer = async () => {
+  this.runRequest(internalID, importer, async () => {
     const args = {
       path: specifier,
       importer,
       namespace: inputNamespace,
       resolveDir: inputNamespace === "file" ? require("node:path").dirname(importer) : undefined,
       kind: $ImportKindIdToLabel[kindId],
-      with: this.importAttributes(this, internalID) ?? {},
+      with: this.importAttributes(this, internalID),
       pluginData: this.dataForOnResolve?.$get($bindgen("bundler_plugin.bind.ts", "importerKey")(this, internalID)),
     };
     const messages = { errors: [], warnings: [] };
     let resolved: $Node.BundlerPlugin.Resolved | undefined;
-    this.pendingRequests.$set(internalID, importer);
     try {
-      const promise = this.currentRequest.run(internalID, this.runOnResolveCallbacks, args, messages);
+      const promise = this.runOnResolveCallbacks(args, messages);
       resolved = $peekPromiseStatus(promise) === 1 ? $peekPromiseSettledValue(promise) : await promise;
     } finally {
       this.pendingRequests.$delete(internalID);
@@ -698,16 +720,13 @@ export function runOnResolvePlugins(
       }
       if (pluginData !== undefined) {
         (this.dataForOnLoad ??= new Map()).$set(
-          `${namespace}:${path}${suffix}${JSON.stringify(args.with)}`,
+          `${namespace}:${path}${suffix}${JSON.stringify(args.with ?? {})}`,
           pluginData,
         );
       }
     }
     this.onResolveAsync(internalID, path, namespace, external, !sideEffects, suffix);
-  };
-
-  const promise = answer();
-  if ($peekPromiseStatus(promise) !== 1) promise.then(undefined, e => this.addError(internalID, e));
+  });
 }
 
 export function runOnLoadPlugins(
@@ -719,22 +738,14 @@ export function runOnLoadPlugins(
   isServerSide: boolean,
 ) {
   const LOADERS_MAP = $LoaderLabelToId;
-  const loaderName = $LoaderIdToLabel[defaultLoaderId];
+  const defaultLoader = $LoaderIdToLabel[defaultLoaderId];
 
   const generateDefer = () => this.generateDeferPromise(internalID);
   const answer = (contents: string | ArrayBufferView | null, loaderId: number | null) => {
     this.pendingRequests.$delete(internalID);
     this.onLoadAsync(internalID, contents, loaderId);
   };
-  this.pendingRequests.$set(internalID, path);
-  var promiseResult: Promise<null> | null | undefined = (async (
-    internalID: number,
-    path: string,
-    namespace: string,
-    isServerSide: boolean,
-    defaultLoader: string,
-    generateDefer: () => Promise<void>,
-  ) => {
+  this.runRequest(internalID, path, async () => {
     var results = this.onLoad!.$get(namespace);
     if (!results) {
       answer(null, null);
@@ -781,7 +792,7 @@ export function runOnLoadPlugins(
           suffix,
           pluginData: this.dataForOnLoad?.$get(moduleKey + JSON.stringify(attributes)),
         } as $Node.BundlerPlugin.OnLoadArgs;
-        var result = this.currentRequest.run(internalID, callback, Object.defineProperty(args, "with", withProperty));
+        var result = callback(Object.defineProperty(args, "with", withProperty));
 
         while (result && $isPromise(result) && $peekPromiseStatus(result) === 1) {
           result = $peekPromiseSettledValue(result);
@@ -839,19 +850,5 @@ export function runOnLoadPlugins(
 
     answer(null, null);
     return null;
-  })(internalID, path, namespace, isServerSide, loaderName, generateDefer);
-
-  while (promiseResult && $isPromise(promiseResult) && $peekPromiseStatus(promiseResult) === 1) {
-    promiseResult = $peekPromiseSettledValue(promiseResult);
-  }
-
-  if (promiseResult && $isPromise(promiseResult)) {
-    promiseResult.then(
-      () => {},
-      e => {
-        this.pendingRequests.$delete(internalID);
-        this.addError(internalID, e);
-      },
-    );
-  }
+  });
 }

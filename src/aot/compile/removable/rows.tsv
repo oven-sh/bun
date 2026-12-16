@@ -639,8 +639,8 @@
 +	+	+	-	-	ts	const k = "other"; class MARK { static [k]() {} }
 +	+	+	-	-	ts	function f(...a: any[]): any {} class MARK { #a = f(); static #b = 1; #m() {} static #s() {} get #g() { return 1; } }
 -	-	-	-	-	ts	function f(...a: any[]): any {} class MARK { static #b = f(); }
-+	+	+	-	-	ts	class MARK { accessor a = 1; }
-+	+	+	-	-	ts	class MARK { static accessor a = 1; }
+-	-	-	-	-	ts	class MARK { accessor a = 1; }
+-	-	-	-	-	ts	class MARK { static accessor a = 1; }
 -	-	-	-	-	ts	function f(...a: any[]): any {} @f class MARK {}
 -	-	-	-	-	ts	function f(...a: any[]): any {} @f() class MARK {}
 -	-	-	-	-	ts	function f(...a: any[]): any {} class MARK { @f m() {} }

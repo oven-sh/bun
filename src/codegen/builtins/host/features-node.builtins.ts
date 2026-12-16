@@ -349,7 +349,14 @@ export default b.declarations(
   ),
   extendAll(
     ["Sockets"],
-    ...nativeBindings("Bindgen", "socket_body.bind.ts", "removeTLS", "writeBypassingTLS"),
+    ...nativeBindings(
+      "Bindgen",
+      "socket_body.bind.ts",
+      "rejectsUnauthorized",
+      "removeTLS",
+      "usesSecureContext",
+      "writeBypassingTLS",
+    ),
     ...nativeBindings("Bindgen", "ipc_host.bind.ts", "duplicateSocket"),
     ...nativeBindings("Bindgen", "node_cluster_binding.bind.ts", "releaseNamedPipe", "reserveNamedPipe"),
     ...nativeBindings("NewCppFunction", "node/NodeTimers.cpp", "functionSetNativeImmediate"),

@@ -203,6 +203,9 @@ export const writeBypassingTLS = b.fn({
   args: { socket: SocketHandle, data: b.bytes({ from: ["buffer"] }) },
   returns: b.i32,
 });
+/** Whether a peer whose certificate does not verify is dropped after the handshake. */
+export const rejectsUnauthorized = b.fn({ args: { socket: SocketHandle }, returns: b.bool });
+export const usesSecureContext = b.fn({ args: { socket: SocketHandle, context: SecureContext }, returns: b.bool });
 export const isNamedPipeSocket = b.fn({ args: { socket: SocketHandle }, returns: b.bool });
 /** Node's `handle.hasPendingRead()`: data, a FIN or an error that the loop has not polled for yet. */
 export const hasPendingRead = b.fn({ args: { socket: SocketHandle }, returns: b.bool });

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4d4427510958c8ac2f161ffc6eea7d913064ba51d8abdc3ace63de6ec47020d5.
+// Written against that file with the SHA-256 b997725a78809b758e5de37bd3bc1bd1054036ccac3552981b1f5a4e6385a904.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -56,6 +56,8 @@ const { isIPv4, isIPv6, isIP } = require("internal/net/isIP");
 const netSymbols = require("internal/net/symbols");
 const kAcceptedTLS: typeof netSymbols.kAcceptedTLS = netSymbols.kAcceptedTLS;
 const kOwnListener: typeof netSymbols.kOwnListener = netSymbols.kOwnListener;
+const kAcceptedTLSSocket: typeof netSymbols.kAcceptedTLSSocket = netSymbols.kAcceptedTLSSocket;
+const kListenVerifyMode: typeof netSymbols.kListenVerifyMode = netSymbols.kListenVerifyMode;
 const kResumeHandshake: typeof netSymbols.kResumeHandshake = netSymbols.kResumeHandshake;
 const kArmHandshakeTimeout: typeof netSymbols.kArmHandshakeTimeout = netSymbols.kArmHandshakeTimeout;
 const kDestroyOnRead: typeof netSymbols.kDestroyOnRead = netSymbols.kDestroyOnRead;
@@ -302,6 +304,7 @@ declare global {
       [kPsk]?: PskOptions;
       _tlsOptions?: Record<string, any>;
       _newSessionPending?: boolean;
+      [kListenVerifyMode]?: unknown;
       [kResumeHandshake]?: () => void;
       [kStandaloneWrap]: boolean;
       [kUpgradeClientTLS](connection: Socket, servername: string | undefined): void;
@@ -1987,6 +1990,13 @@ function onconnection(this: ListenerHandle, err: number, clientHandle: $Node.Soc
   if (isTLS) {
     initAcceptedTLSSocket(self, _socket as $Node.TLSSocket);
     _socket[kAcceptedTLS] = self;
+    const listenVerifyMode = handle[kListenVerifyMode];
+    if (listenVerifyMode) {
+      _socket[kListenVerifyMode] = listenVerifyMode;
+      // setSecureContext() may have replaced the context that had this mode.
+      if (listenVerifyMode.requestCert)
+        netSymbols.tlsHelpers!.requestClientCertificate(clientHandle, listenVerifyMode.rejectUnauthorized);
+    }
     _socket[kPsk] = options[kPsk];
     const tlsServer = self[kInnerTLSServer]?.() ?? self;
     _socket[kEnableTrace] = tlsServer[kEnableTrace] ?? _socket[kEnableTrace];
@@ -2009,6 +2019,9 @@ function onconnection(this: ListenerHandle, err: number, clientHandle: $Node.Soc
   try {
     options[kOnAccepted]?.(self, _socket);
     self.emit("connection", connection);
+    // With no 'connection' listener left, the handshake goes on all the same.
+    if (!isObservedByUser && connection[kAcceptedTLS] === self)
+      netSymbols.tlsHelpers!.applyAssignedVerifyMode(self, connection);
   } catch (e) {
     reportUncaughtException(e);
   }
@@ -2063,6 +2076,7 @@ function withholdHandshake(server: $Node.NetServer, transport: $Node.Socket, tls
 function createTransportSocket(server: $Node.NetServer, tlsSocket: $Node.TLSSocket) {
   const handle: any = new (netSymbols.tlsHelpers!.acceptedTransport().TCP)(tlsSocket);
   handle[kAdoptedTLSRaw] = tlsSocket;
+  handle[kAcceptedTLSSocket] = tlsSocket;
   const transport: any = new Socket({
     handle,
     allowHalfOpen: server.allowHalfOpen,

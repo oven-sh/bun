@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e8bee35a71d79ba69353fd0847fe4863aa33cfd7de9976055a42e33bee4c0b57.
+// Written against that file with the SHA-256 93f8e634ca4a580d298f7d96fd3fef1498f19f298adec147d4bca690baca71da.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -97,6 +97,8 @@ const kAcceptedTLS: typeof netSymbols.kAcceptedTLS = netSymbols.kAcceptedTLS;
 const kPsk: typeof netSymbols.kPsk = netSymbols.kPsk;
 const kRealListen: typeof netSymbols.kRealListen = netSymbols.kRealListen;
 const kOwnListener: typeof netSymbols.kOwnListener = netSymbols.kOwnListener;
+const kDefaultContextNames: typeof netSymbols.kDefaultContextNames = netSymbols.kDefaultContextNames;
+const kListenVerifyMode: typeof netSymbols.kListenVerifyMode = netSymbols.kListenVerifyMode;
 const kResumeHandshake: typeof netSymbols.kResumeHandshake = netSymbols.kResumeHandshake;
 const kSharesWrites: typeof netSymbols.kSharesWrites = netSymbols.kSharesWrites;
 const readInProgress = netSymbols.readInProgress;
@@ -272,6 +274,7 @@ function traceServerRequestEnd() {
   traceEvents.emitEvent("e", kHttpTraceCat, "http.server.request");
 }
 
+const setListenerSecureContext = $bindgen("Listener.bind.ts", "setSecureContext");
 const addServerName = $bindgen("Listener.bind.ts", "addServerName") as (
   listener: $Node.NativeHTTPServer,
   hostname: string,
@@ -573,6 +576,7 @@ function normalizeServerTls(tls: $Node.HttpServerTLSOptions) {
 function connectionListener(this: $Node.HttpServer, socket: $Node.HttpServerSocket) {
   if (socket[kAcceptedTLS] === this) {
     socket[kAcceptedTLS] = null;
+    if (this[tlsSymbol]) netSymbols.tlsHelpers!.applyAssignedVerifyMode(this, socket);
     socket[kResumeHandshake]?.();
     return;
   }
@@ -585,6 +589,8 @@ function connectionListener(this: $Node.HttpServer, socket: $Node.HttpServerSock
     tlsServer.removeAllListeners(event);
     if (this.listenerCount(event) > 0) tlsServer.on(event, (...args) => this.emit(event, ...args));
   }
+  tlsServer.requestCert = this.requestCert;
+  tlsServer.rejectUnauthorized = this.rejectUnauthorized;
   tlsServer.emit("connection", socket);
 }
 
@@ -717,6 +723,8 @@ declare global {
     }
 
     interface HttpServer extends EventEmitter {
+      requestCert?: unknown;
+      rejectUnauthorized?: unknown;
       /** The listener that `createServer()` was given. A request goes to it by value while it is all that `emit("request")` would call. */
       $requestListener: RequestListener | undefined;
       readonly listening: boolean;
@@ -958,6 +966,8 @@ function initHttpServer(
       ...transportOptions,
       ...ignoredByHttpsServer,
     }));
+    this.requestCert = tlsServer.requestCert;
+    this.rejectUnauthorized = tlsServer.rejectUnauthorized;
     tlsServer.on("secureConnection", socket => this.emit("secureConnection", socket));
     tlsServer.on("tlsClientError", (err, socket) => this.emit("tlsClientError", err, socket));
     this.on("secureConnection", secureConnectionListener);
@@ -2119,9 +2129,17 @@ Server.prototype[kRealListen] = function (
       const previous = owners.get(handle);
       owners.set(handle, this);
       if (previous != null) releaseListener(previous);
+      // The listener keeps the names of the previous server's addContext().
+      for (const { 0: name } of previous?.[tlsSymbol]?.[kSNIContexts] ?? []) handle[kDefaultContextNames]?.add(name);
     }
     const tlsServer = this[tlsSymbol];
     if (tlsServer) {
+      // `bun --hot` reuses a listener, and a cluster worker can call setSecureContext() while it waits for its address.
+      if (tls?.secureContext) {
+        const { secureContext } = tlsServer[buntls](null)[0];
+        setListenerSecureContext(handle, secureContext);
+        for (const name of handle[kDefaultContextNames]) addServerName(handle, name, secureContext);
+      }
       for (const { 0: hostname, 1: context } of tlsServer[kSNIContexts]) {
         addServerName(handle, hostname, context.context);
       }
@@ -2316,6 +2334,18 @@ function applyServerCustomOptions(server: $Node.HttpServer) {
     // Only uWS has the settings of listen({ tls }). connectionListener would serve a plain socket without them.
     tls?.secureContext ? leaveHttp : undefined,
   );
+  if (tls) {
+    const { secureContext, requestCert, rejectUnauthorized } = tls;
+    // A listener that `bun --hot` reuses does not take the options of another listen({ tls }).
+    if (handle[kDefaultContextNames] === undefined) {
+      const serverName = !secureContext && (tls.serverName || tls.servername);
+      handle[kDefaultContextNames] = new Set(serverName ? [serverName] : []);
+      handle[kListenVerifyMode] = { requestCert, rejectUnauthorized, hasCA: !!(tls.ca || tls.caFile) };
+    }
+    if (secureContext) handle[kListenVerifyMode] = undefined;
+    // `data._handle` is the `this` of onconnection().
+    data._handle[kListenVerifyMode] = handle[kListenVerifyMode];
+  }
   // The native side keeps the async context it's called in for every handler. What a socket emits runs in nobody's AsyncLocalStorage store, as in Node.
   const frame = AsyncContextFrame.current();
   const socketFrame = AsyncContextFrame.currentGraphFrame();

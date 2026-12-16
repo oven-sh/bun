@@ -4040,6 +4040,21 @@ pub(crate) fn upgrade_duplex_to_tls<'a>(
     Ok(array)
 }
 
+pub(crate) fn rejects_unauthorized(socket: SocketHandle<'_>) -> bool {
+    matches!(socket, SocketHandle::Tls(this) if this.flags.get().contains(Flags::REJECT_UNAUTHORIZED))
+}
+
+pub(crate) fn uses_secure_context(socket: SocketHandle<'_>, context: &SecureContext) -> bool {
+    let SocketHandle::Tls(this) = socket else {
+        return false;
+    };
+    this.socket.get().ssl().is_some_and(|ssl| {
+        // SAFETY: an attached socket is open.
+        let current = unsafe { boringssl_sys::SSL_get_SSL_CTX(ssl) };
+        core::ptr::addr_eq(current, context.ctx.as_ptr())
+    })
+}
+
 pub(crate) fn is_named_pipe_socket(socket: SocketHandle<'_>) -> bool {
     match socket {
         SocketHandle::Tcp(this) => this.socket.get().is_transport(),

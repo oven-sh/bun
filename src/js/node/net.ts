@@ -52,6 +52,8 @@ const { validateFunction, validateNumber, validateObject, validatePort, validate
 const { isIPv4, isIPv6, isIP } = require("internal/net/isIP");
 const {
   kAcceptedTLS,
+  kAcceptedTLSSocket,
+  kListenVerifyMode,
   kArmHandshakeTimeout,
   kBoundSocketConsume,
   kDestroyOnRead,
@@ -1582,6 +1584,13 @@ function onconnection(err, clientHandle) {
   if (isTLS) {
     initAcceptedTLSSocket(self, _socket);
     _socket[kAcceptedTLS] = self;
+    const listenVerifyMode = handle[kListenVerifyMode];
+    if (listenVerifyMode) {
+      _socket[kListenVerifyMode] = listenVerifyMode;
+      // setSecureContext() may have replaced the context that had this mode.
+      if (listenVerifyMode.requestCert)
+        require("internal/tls").requestClientCertificate(clientHandle, listenVerifyMode.rejectUnauthorized);
+    }
     _socket[kPsk] = options[kPsk];
     const tlsServer = self[kInnerTLSServer]?.() ?? self;
     _socket[kEnableTrace] = tlsServer[kEnableTrace] ?? _socket[kEnableTrace];
@@ -1604,6 +1613,9 @@ function onconnection(err, clientHandle) {
   try {
     options[kOnAccepted]?.(self, _socket);
     self.emit("connection", connection);
+    // With no 'connection' listener left, the handshake goes on all the same.
+    if (!isObservedByUser && connection[kAcceptedTLS] === self)
+      require("internal/tls").applyAssignedVerifyMode(self, connection);
   } catch (e) {
     reportUncaughtException(e);
   }
@@ -1658,6 +1670,7 @@ function withholdHandshake(server, transport, tlsSocket) {
 function createTransportSocket(server, tlsSocket) {
   const handle = new (require("internal/net/accepted_transport").TCP)(tlsSocket);
   handle[kAdoptedTLSRaw] = tlsSocket;
+  handle[kAcceptedTLSSocket] = tlsSocket;
   const transport: any = new Socket({
     handle,
     allowHalfOpen: server.allowHalfOpen,

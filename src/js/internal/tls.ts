@@ -710,9 +710,65 @@ function askPskCallback(
   return { psk, identity };
 }
 
+// Node reads these two properties for each connection: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1259-L1272
+// Returns undefined unless they are stricter than what the server was built with.
+function getAssignedVerifyMode(server) {
+  if (!server.requestCert) return;
+  const rejectUnauthorized = !!server.rejectUnauthorized;
+  if (server._requestCert && (server._rejectUnauthorized || !rejectUnauthorized)) return;
+  return { requestCert: true, rejectUnauthorized };
+}
+
+// Returns whether the socket refuses unauthorized clients. One that already does goes on refusing them.
+function requestClientCertificate(handle, rejectUnauthorized: boolean): boolean {
+  rejectUnauthorized ||= $bindgen("socket_body.bind.ts", "rejectsUnauthorized")(handle);
+  handle.setVerifyMode(true, rejectUnauthorized);
+  return rejectUnauthorized;
+}
+
+// `socket` is what the accept path emitted as 'connection': the TLSSocket, or the net.Socket under it.
+function applyAssignedVerifyMode(server, socket) {
+  let mode, context;
+  try {
+    mode = getAssignedVerifyMode(server);
+    if (!mode) return;
+    context = server._sharedCreds?.context;
+  } catch (error) {
+    // The handshake would go on.
+    socket.destroy();
+    throw error;
+  }
+  const { kAcceptedTLSSocket, kListenVerifyMode } = require("internal/net/symbols");
+  const tlsSocket = socket._handle?.[kAcceptedTLSSocket] ?? socket;
+  const handle = tlsSocket._handle;
+  if (!handle) return;
+  try {
+    const listenVerifyMode = tlsSocket[kListenVerifyMode];
+    // Node verifies against `_sharedCreds`. The listener's context may trust other issuers.
+    if (!listenVerifyMode?.hasCA && !$bindgen("socket_body.bind.ts", "usesSecureContext")(handle, context)) {
+      if (listenVerifyMode) {
+        tlsSocket.destroy($ERR_INVALID_STATE("requestCert is assigned to the server, so listen({ tls }) needs a `ca`"));
+        return;
+      }
+      handle.setKeyCert(context);
+    }
+    const alreadyRejects = !!(tlsSocket._requestCert && tlsSocket._rejectUnauthorized);
+    tlsSocket._rejectUnauthorized = requestClientCertificate(handle, mode.rejectUnauthorized || alreadyRejects);
+    tlsSocket._requestCert = true;
+  } catch (cause) {
+    const error = $ERR_INVALID_STATE(
+      "requestCert is assigned to the server, so its new secure context needs a certificate",
+    );
+    error.cause = cause;
+    tlsSocket.destroy(error);
+  }
+}
+
 export {
   SSL_OP_CIPHER_SERVER_PREFERENCE,
+  applyAssignedVerifyMode,
   askPskCallback,
+  getAssignedVerifyMode,
   getSessionForReuse,
   hasStreamMethods,
   ignoredByHttpsServer,
@@ -725,6 +781,7 @@ export {
   processPfxOptions,
   readPskOptions,
   readSecureContextOptions,
+  requestClientCertificate,
   stripTls13CipherNames,
   throwOnInvalidTLSArray,
   tlsHandshakeError,

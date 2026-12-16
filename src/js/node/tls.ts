@@ -20,6 +20,8 @@ const {
   validateSecureContextOptions,
   SSL_OP_CIPHER_SERVER_PREFERENCE,
   hasStreamMethods,
+  applyAssignedVerifyMode,
+  getAssignedVerifyMode,
   getSessionForReuse,
   wrapSessionState,
 } = require("internal/tls");
@@ -1076,6 +1078,8 @@ function Server(options, secureConnectionListener): void {
   const serverOptions = options instanceof InternalSecureContext ? undefined : options;
   this._requestCert = serverOptions?.requestCert === true ? true : undefined;
   this._rejectUnauthorized = serverOptions?.rejectUnauthorized !== false;
+  this.requestCert = this._requestCert === true;
+  this.rejectUnauthorized = this._rejectUnauthorized;
   this.servername = undefined;
   this.ALPNProtocols = undefined;
   // Constructor-only in node, like the two flags above: setSecureContext() never reads it.
@@ -1222,24 +1226,28 @@ function Server(options, secureConnectionListener): void {
     // Skip only the accept path's own emit. A TLSSocket emitted again gets a TLS session inside it, like in Node.
     if (socket[kAcceptedTLS] === this) {
       socket[kAcceptedTLS] = null;
+      applyAssignedVerifyMode(this, socket);
       socket[kResumeHandshake]?.();
       return;
     }
+    const assigned = getAssignedVerifyMode(this);
+    const requestCert = assigned?.requestCert ?? this._requestCert;
+    const rejectUnauthorized = assigned?.rejectUnauthorized ?? this._rejectUnauthorized;
     const wrapped = new TLSSocket(socket, {
       secureContext: this._sharedCreds,
       isServer: true,
       server: this,
       enableTrace: this[kEnableTrace],
-      requestCert: this._requestCert,
-      rejectUnauthorized: this._rejectUnauthorized,
+      requestCert,
+      rejectUnauthorized,
       SNICallback: this._SNICallback ?? (contexts.size ? SNICallback : undefined),
       ALPNProtocols: this.ALPNProtocols,
       ALPNCallback: this._ALPNCallback,
       pskCallback: psk?.callback,
       pskIdentityHint: psk?.identityHint,
     });
-    wrapped._requestCert = this._requestCert;
-    wrapped._rejectUnauthorized = this._rejectUnauthorized;
+    wrapped._requestCert = requestCert;
+    wrapped._rejectUnauthorized = rejectUnauthorized;
     this[kArmHandshakeTimeout](wrapped);
   };
   this.on("connection", this[kOwnListener]);

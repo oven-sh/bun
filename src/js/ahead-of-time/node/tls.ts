@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 65f7fcf544cf9c74a03b32a921262ca5d09def4a0dfcc1f0d041636cd449f90e.
+// Written against that file with the SHA-256 103cc991e9c94212307b8270a155bda7b2f7a0a2b7c4332ec875be97e3affc87.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -37,6 +37,8 @@ const {
   validateSecureContextOptions,
   SSL_OP_CIPHER_SERVER_PREFERENCE,
   hasStreamMethods,
+  applyAssignedVerifyMode,
+  getAssignedVerifyMode,
   getSessionForReuse,
   wrapSessionState,
 } = require("internal/tls");
@@ -53,10 +55,12 @@ const {
 const { Server: NetServer, Socket: NetSocket } = net;
 const netSymbols = require("internal/net/symbols");
 netSymbols.tlsHelpers = {
+  applyAssignedVerifyMode,
   askPskCallback,
   getSessionForReuse,
   hasStreamMethods,
   isValidPskIdentityHint,
+  requestClientCertificate: require("internal/tls").requestClientCertificate,
   tlsHandshakeError: require("internal/tls").tlsHandshakeError,
   wrapSessionState,
   callbacks: () => require("internal/tls_callbacks"),
@@ -158,6 +162,8 @@ declare global {
       minVersion?: string;
       maxVersion?: string;
       ALPNProtocols: Uint8Array | undefined;
+      requestCert: unknown;
+      rejectUnauthorized: unknown;
       _requestCert: boolean | undefined;
       _rejectUnauthorized: boolean;
       _handshakeTimeout: number;
@@ -1245,6 +1251,8 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
   const serverOptions = options instanceof InternalSecureContext ? undefined : options;
   this._requestCert = serverOptions?.requestCert === true ? true : undefined;
   this._rejectUnauthorized = serverOptions?.rejectUnauthorized !== false;
+  this.requestCert = this._requestCert === true;
+  this.rejectUnauthorized = this._rejectUnauthorized;
   this.servername = undefined;
   this.ALPNProtocols = undefined;
   // Constructor-only in node, like the two flags above: setSecureContext() never reads it.
@@ -1391,24 +1399,28 @@ function Server(this: $Node.TLSServer, options?, secureConnectionListener?): voi
     // Skip only the accept path's own emit. A TLSSocket emitted again gets a TLS session inside it, like in Node.
     if (socket[kAcceptedTLS] === this) {
       socket[kAcceptedTLS] = null;
+      applyAssignedVerifyMode(this, socket);
       socket[kResumeHandshake]?.();
       return;
     }
+    const assigned = getAssignedVerifyMode(this);
+    const requestCert = assigned?.requestCert ?? this._requestCert;
+    const rejectUnauthorized = assigned?.rejectUnauthorized ?? this._rejectUnauthorized;
     const wrapped = new TLSSocket(socket, {
       secureContext: this._sharedCreds,
       isServer: true,
       server: this,
       enableTrace: this[kEnableTrace],
-      requestCert: this._requestCert,
-      rejectUnauthorized: this._rejectUnauthorized,
+      requestCert,
+      rejectUnauthorized,
       SNICallback: this._SNICallback ?? (contexts.size ? SNICallback : undefined),
       ALPNProtocols: this.ALPNProtocols,
       ALPNCallback: this._ALPNCallback,
       pskCallback: psk?.callback,
       pskIdentityHint: psk?.identityHint,
     });
-    wrapped._requestCert = this._requestCert;
-    wrapped._rejectUnauthorized = this._rejectUnauthorized;
+    wrapped._requestCert = requestCert;
+    wrapped._rejectUnauthorized = rejectUnauthorized;
     this[kArmHandshakeTimeout](wrapped);
   };
   this.on("connection", this[kOwnListener]);

@@ -1,7 +1,13 @@
 export default {
   // The tls.Server that accepted this TLSSocket. Cleared by that server's 'connection' listener.
   kAcceptedTLS: Symbol("kAcceptedTLS"),
+  // On the handle of the net.Socket that a TLS server emits as 'connection'.
+  kAcceptedTLSSocket: Symbol("kAcceptedTLSSocket"),
   kArmHandshakeTimeout: Symbol("kArmHandshakeTimeout"),
+  // On node:http's TLS listener: the server names that select its default context.
+  kDefaultContextNames: Symbol("kDefaultContextNames"),
+  // On the listener of listen({ tls }), and on the TLSSockets it accepts.
+  kListenVerifyMode: Symbol("kListenVerifyMode"),
   // net.BoundSocket.prototype method: gives up its handle.
   kBoundSocketConsume: Symbol("kBoundSocketConsume"),
   // Set while a socket must receive nothing (an idle socket in an http.Agent

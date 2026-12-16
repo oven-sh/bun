@@ -5466,6 +5466,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn infers_pure_calls(&self) -> bool {
         self.should_mangle()
             || ((self.options.bundle || self.options.features.remove_unused_parts)
+                // The linker runs a chunk whose parts are all removable in any order
+                && !self.options.code_splitting
                 && self.fn_or_arrow_data_visit.is_outside_fn_or_arrow)
     }
 

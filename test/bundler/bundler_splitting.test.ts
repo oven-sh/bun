@@ -1864,6 +1864,28 @@ describe("bundler", () => {
     run: { file: "/out/e1.js", stdout: 'e1 ab ["b","a"]' },
   });
 
+  for (const [name, code] of Object.entries({
+    Symbol: `export const key = Symbol(), seen = state`,
+    IIFE: `export const seen = (() => state)()`,
+    NoSideEffects: `/* @__NO_SIDE_EFFECTS__ */ function read() { return state } export const seen = read()`,
+    NoSideEffectsTag: "/* @__NO_SIDE_EFFECTS__ */ function read() { return state } export const seen = read``",
+  })) {
+    itBundled(`splitting/EvaluationOrderOfInferredPureCall${name}`, {
+      files: {
+        "/eager.js": `import { seen } from "./snapshot.js"; import "./change.js"; console.log(seen)`,
+        "/lazy.js": `import "./snapshot.js"; import "./change.js"; import("./print.js")`,
+        "/other.js": `import "./change.js"`,
+        "/print.js": `import { seen } from "./snapshot.js"; console.log(seen)`,
+        "/snapshot.js": `import { state } from "./state.js"; ${code}`,
+        "/change.js": `import { change } from "./state.js"; change()`,
+        "/state.js": `export let state = "before"; export function change() { state = "after" }`,
+      },
+      entryPoints: ["/eager.js", "/lazy.js", "/other.js", "/print.js"],
+      splitting: true,
+      run: ["/out/eager.js", "/out/lazy.js"].map(file => ({ file, stdout: "before" })),
+    });
+  }
+
   itBundled("splitting/EvaluationOrderOfEntryPointInSharedChunk", {
     files: {
       "/index.js": `export { x } from "./core.js"`,

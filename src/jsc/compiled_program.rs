@@ -586,6 +586,16 @@ pub fn is_file_in_executable(path: &bun_core::String) -> bool {
             .is_some_and(|graph| graph.find_assume_standalone_path(path).is_some())
 }
 
+/// The WebAssembly file at `path` is part of the program: embedded, or compiled where it lies, with or without `type: "wasm"`.
+pub fn has_web_assembly_file(path: &bun_core::String) -> bool {
+    if !runs_in_place() {
+        return is_file_in_executable(path);
+    }
+    let path = path.to_utf8();
+    let with_type = bun_aot::module_keys::path_of_form(path.slice(), bun_ast::Loader::Wasm);
+    is_compiled_module(&with_type) || path.ends_with(b".wasm") && is_compiled_module(path.slice())
+}
+
 /// BunCompiledModules.cpp. `is_file_in_executable`.
 #[unsafe(no_mangle)]
 pub extern "C" fn Bun__AOT__isFileInExecutable(path: &bun_core::String) -> bool {

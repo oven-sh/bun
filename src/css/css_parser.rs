@@ -343,7 +343,7 @@ fn parse_custom_at_rule_prelude<'bump, T: CustomAtRuleParser<'bump>>(
 
     input.skip_whitespace();
     let start = input.state();
-    // `@function --f(--a: url(a.png))`
+    // esbuild bundles no `url()` in a prelude, but in `@function --f(--a: url(a.png))` it is a value that gets loaded.
     let has_values = input
         .expect_function()
         .is_ok_and(|it| it.starts_with(b"--"));
@@ -1457,7 +1457,7 @@ mod rule_parsers {
             let mut iter = RuleBodyParser::new(input, self);
             while let Some(result) = iter.next() {
                 if let Err(e) = result {
-                    if !iter.parser.options.error_recovery {
+                    if iter.parser.options.error_recovery != ErrorRecovery::All {
                         return Err(e);
                     }
                     iter.parser.options.warn(&e);
@@ -1983,6 +1983,8 @@ mod rule_parsers {
             };
 
             let mut is_block_global = input.flags.contains(ParserOpts::GLOBAL_SCOPE);
+            // In esbuild any bare `:global` lasts into the block, so one pass is enough. Here only one that
+            // ends the prelude does: `:global .a { animation: b }` refers to the local `b`.
             if input.input.has_scope_switch {
                 let (end, flags) = (input.state(), input.flags);
                 input.reset(&start);
@@ -2623,7 +2625,7 @@ mod stylesheet_impl {
             while let Some(result) = rule_list_parser.next() {
                 if let Err(e) = result {
                     let result_options = rule_list_parser.parser.options;
-                    if result_options.error_recovery {
+                    if result_options.error_recovery == ErrorRecovery::All {
                         result_options.warn(&e);
                         continue;
                     }
@@ -2933,6 +2935,16 @@ impl<'a> WarningSource<'a> {
     }
 }
 
+/// What is a warning and not an error.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ErrorRecovery {
+    None,
+    /// What `ParserOptions::reject` reports.
+    IneffectiveRules,
+    /// Also invalid rules and declarations, which are ignored.
+    All,
+}
+
 pub struct ParserOptions<'a> {
     /// Names the file in CSS module hashes.
     pub filename: &'a [u8],
@@ -2943,10 +2955,7 @@ pub struct ParserOptions<'a> {
     /// The source index to assign to all parsed rules. Impacts the source map
     /// when the style sheet is serialized.
     pub(crate) source_index: u32,
-    /// Whether to ignore invalid rules and declarations rather than erroring.
-    pub error_recovery: bool,
-    /// Whether `reject` only warns.
-    pub allows_ineffective_rules: bool,
+    pub error_recovery: ErrorRecovery,
     /// A list that will be appended to when a warning occurs.
     logger: Option<&'a Log>,
     /// Feature flags to enable.
@@ -2969,10 +2978,9 @@ impl<'a> ParserOptions<'a> {
     /// For text that parses but can have no effect. The parser goes on, and the build fails.
     #[cold]
     pub(crate) fn reject(&self, text: &str, at: SourceLocation, notes: Box<[bun_ast::Data]>) {
-        let kind = if self.error_recovery || self.allows_ineffective_rules {
-            bun_ast::Kind::Warn
-        } else {
-            bun_ast::Kind::Err
+        let kind = match self.error_recovery {
+            ErrorRecovery::None => bun_ast::Kind::Err,
+            ErrorRecovery::IneffectiveRules | ErrorRecovery::All => bun_ast::Kind::Warn,
         };
         if let Some(log) = self.logger {
             log.add_fmt_at(kind, self.source.locate(at), format_args!("{text}"), notes);
@@ -2985,8 +2993,7 @@ impl<'a> ParserOptions<'a> {
             source: WarningSource::default(),
             css_modules: None,
             source_index: 0,
-            error_recovery: false,
-            allows_ineffective_rules: false,
+            error_recovery: ErrorRecovery::None,
             logger: log,
             flags: ParserFlags::default(),
         }
@@ -3858,7 +3865,7 @@ pub struct ParserInput<'bump> {
     token_list_parse_failures: u64,
     /// See `StylesheetExtra::may_revert_rule`.
     may_revert_rule: bool,
-    /// Monotonic count. See `Calc::try_to_reduce_calc_expression`.
+    /// Monotonic count. See `Calc::parse_or_keep_as_written`.
     pub(crate) extreme_calc_numbers: u64,
 }
 

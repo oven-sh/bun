@@ -153,7 +153,7 @@ impl<D> DimensionPercentage<D> {
         Self: crate::values::calc::CalcValue,
         D: protocol::Parse<'bump>,
     {
-        match Calc::<Self>::try_to_reduce_calc_expression(input) {
+        match Calc::<Self>::parse_or_keep_as_written(input) {
             Some(Calc::Value(v)) => return Ok(*v),
             // `calc(0)` is a number, and unlike `0` not a dimension.
             Some(Calc::Number(_)) => {

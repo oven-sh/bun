@@ -1162,10 +1162,14 @@ pub mod parse_worker {
                     parseropts.source =
                         bun_css::css_parser::WarningSource::new(source.path.text, source_code);
                     parseropts.filename = source.path.pretty;
-                    // A plugin can inline the CSS of a package, and a scan for imports writes no CSS.
-                    parseropts.allows_ineffective_rules =
-                        matches!(contents_or_fd, ContentsOrFd::Contents(_))
-                            || topts.ignore_module_resolution_errors;
+                    // A plugin or a data URL can hold the CSS of a package, and a scan for imports writes no CSS.
+                    // esbuild needs no exception, because it never fails a build over these rules.
+                    if matches!(contents_or_fd, ContentsOrFd::Contents(_))
+                        || topts.ignore_module_resolution_errors
+                    {
+                        parseropts.error_recovery =
+                            bun_css::css_parser::ErrorRecovery::IneffectiveRules;
+                    }
                     parseropts.css_modules =
                         bun_css::CssModuleConfig::for_file(loader, source.path.text);
                     parseropts.keep_comments_for(topts.legal_comments());

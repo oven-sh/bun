@@ -352,8 +352,8 @@ impl<V: CalcValue> Calc<V> {
     fn has_extreme_number(&self) -> bool {
         let is_extreme_value = |v: &V| v.try_op_to(v, (), |(), n, _| is_extreme(n)) == Some(true);
         match self {
-            _ if !V::CAN_HOLD_CALC => false,
             Calc::Number(number) | Calc::Product { number, .. } => is_extreme(*number),
+            _ if !V::CAN_HOLD_CALC => false,
             Calc::Value(value) => is_extreme_value(value),
             Calc::Quotient { dividend, divisor } => {
                 is_extreme_value(dividend) || is_extreme(*divisor)
@@ -423,9 +423,10 @@ impl<V: CalcValue> Calc<V> {
         }
     }
 
-    /// `parse`, but the function stays as written if folding it may overflow. Browsers fold in an `f64`.
+    /// `parse`, but the function stays as written if folding it may overflow an `f32`.
+    /// esbuild has no need for this: it folds in an `f64`, as browsers do.
     #[inline]
-    pub(crate) fn try_to_reduce_calc_expression<'bump>(
+    pub(crate) fn parse_or_keep_as_written<'bump>(
         input: &mut css::Parser<'_, 'bump>,
     ) -> Option<Self> {
         input.skip_whitespace();
@@ -598,7 +599,9 @@ impl<V: CalcValue> Calc<V> {
                 let a = Self::parse_numeric(i, parse_ident)?;
                 i.expect_comma()?;
                 let b = Self::parse_numeric(i, parse_ident)?;
-                Ok(Calc::Number(a.powf(b)))
+                let power = a.powf(b);
+                i.input.extreme_calc_numbers += u64::from(a != 0.0 && !power.is_normal());
+                Ok(Calc::Number(power))
             }),
             CalcUnit::Log => input.parse_nested_block(|i| {
                 let value = Self::parse_numeric(i, parse_ident)?;
@@ -665,7 +668,11 @@ impl<V: CalcValue> Calc<V> {
             let v = Self::parse_numeric(i, parse_ident)?;
             Ok(Calc::Number(match op {
                 NumericFnOp::Sqrt => v.sqrt(),
-                NumericFnOp::Exp => v.exp(),
+                NumericFnOp::Exp => {
+                    let power = v.exp();
+                    i.input.extreme_calc_numbers += u64::from(!power.is_normal());
+                    power
+                }
             }))
         })
     }
@@ -768,7 +775,7 @@ impl<V: CalcValue> Calc<V> {
                 let rhs = Self::parse_value(input, parse_ident)?;
                 input.input.extreme_calc_numbers += u64::from(rhs.has_extreme_number());
                 if let Calc::Number(val) = rhs {
-                    if val != 0.0 {
+                    if !(1.0 / val).is_infinite() || (V::CAN_HOLD_CALC && val != 0.0) {
                         if let Calc::Sum(sum) = &mut node {
                             sum.map_values(Self::div_f32, val);
                             factor *= 1.0 / val;
@@ -788,6 +795,8 @@ impl<V: CalcValue> Calc<V> {
             && factor != 1.0
         {
             sum.mul_others(factor);
+            input.input.extreme_calc_numbers +=
+                u64::from(sum.terms.iter().any(Self::has_extreme_number));
         }
         Ok(node)
     }
@@ -1251,7 +1260,15 @@ impl<V: CalcValue> Calc<V> {
 fn try_parse_atan2_args<'bump, Value: CalcValue>(
     input: &mut css::Parser<'_, 'bump>,
 ) -> CssResult<'bump, Angle> {
-    input.try_parse(|i| Calc::<Value>::parse_atan2_args(i, &|_| None))
+    input.try_parse(|i| {
+        let extreme_numbers = i.input.extreme_calc_numbers;
+        let angle = Calc::<Value>::parse_atan2_args(i, &|_| None)?;
+        // An `Angle` cannot stay as written.
+        if i.input.extreme_calc_numbers != extreme_numbers {
+            return Err(i.new_custom_error(css::ParserError::invalid_value));
+        }
+        Ok(angle)
+    })
 }
 
 #[derive(Copy, Clone)]

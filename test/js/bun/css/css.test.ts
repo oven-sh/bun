@@ -267,8 +267,22 @@ describe("css tests", () => {
       "abs(1%)/1e18/1e18/1e18",
       "0em/1e-40 + 0px/(1.0000001 - 1)",
       "1e-44%*infinity/1e-40",
+      "pow(10,40)/1e19*1px",
+      "exp(100)/exp(99)*1px",
+      "sqrt(1e30*1e30)/1e19*1px",
+      "((min(1px,1%)*1e19 + max(1px,1%))*1e19)*10",
     ]) {
       minify_test(`a{left:calc(${source})}`, `a{left:calc(${source})}`);
+    }
+    for (const declaration of [
+      "opacity:calc(.5 + 0/1e-40)",
+      "line-height:calc(2e-39/1e-39)",
+      "rotate:calc(10deg + 0deg/1e-40)",
+      "rotate:atan2(1px + 0px/1e-40,1px)",
+      "rotate:atan2(1 + 0/1e-40,1)",
+      "transition-delay:calc(1s + 0s/1e-40)",
+    ]) {
+      minify_test(`a{${declaration}}`, `a{${declaration}}`);
     }
     minify_test("a{width:calc(1e30px*1e30);height:calc(2*1.0px)}", "a{width:calc(1e30px*1e30);height:2px}");
     minify_test("@media (width:calc(1px/1e-40)){a{top:1.0px}}", "@media (width:calc(1px/1e-40)){a{top:1px}}");

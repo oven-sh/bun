@@ -424,7 +424,7 @@ impl Length {
     }
 
     pub(crate) fn parse<'bump>(input: &mut Parser<'_, 'bump>) -> CssResult<'bump, Length> {
-        match Calc::<Length>::try_to_reduce_calc_expression(input) {
+        match Calc::<Length>::parse_or_keep_as_written(input) {
             // PERF: I don't like this redundant allocation
             Some(Calc::Value(v)) => return Ok(*v),
             // `calc(0)` is a number, and unlike `0` not a length.

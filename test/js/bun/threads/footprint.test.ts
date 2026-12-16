@@ -1,6 +1,8 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, libcPathForDlopen, tempDir, tls } from "harness";
 import { join } from "node:path";
+import { isHardened } from "../../../aot/hardened";
+import { hasHardenedMalloc } from "../../../aot/hardened-malloc";
 
 const fixture = join(import.meta.dir, "footprint-fixture.ts");
 
@@ -35,8 +37,12 @@ function runUnderFilter(...cmd: string[]) {
   return run(bunExe(), "-e", script);
 }
 
+// The threads of a hardened build share no slabs, and with hardened malloc each has some in dozens of heaps.
+const ownSlabsInKB = hasHardenedMalloc ? 700 : isHardened ? 100 : 0;
+
 function testLimits(command: () => string[], limits: Record<string, number>) {
-  for (const [history, limit] of Object.entries(limits)) {
+  for (const [history, usualLimit] of Object.entries(limits)) {
+    const limit = usualLimit + ownSlabsInKB;
     test.concurrent.each(["blocked", "in its event loop", "ended"])(
       `a thread that ${history} and is %s takes less than ${limit} KB`,
       async where => expect(await run(...command(), where, history, String(limit))).toEqual(ok),

@@ -11,6 +11,31 @@ const CDN_PUBLIC_PATH = "https://cdn.example/app/";
 const cdnUrls = (source: string) => [...source.matchAll(/"(https:\/\/cdn\.example\/[^"]+)"/g)].map(match => match[1]);
 
 describe("bundler", () => {
+  for (const format of ["cjs", "iife"] as const) {
+    itBundled(`edgecase/FunctionInBlockNamedAsParameter/${format}`, {
+      files: {
+        "/entry.js": /* js */ `
+          function block(f) { { function f() {} } return typeof f; }
+          function pattern({ f }) { if (f) { function f() {} } return typeof f; }
+          function rest(...f) { try { throw 1; } catch { function f() {} } return typeof f; }
+          function inSwitch(f) { switch (f) { default: function f() {} } return typeof f; }
+          function nested(f) { for (;;) { { function f() {} } break; } return typeof f; }
+          function variable(f) { var f; { function f() {} } return typeof f; }
+          function evaluates(f) { { function f() {} } eval(""); return typeof f; }
+          const arrow = (f = 1) => { { function f() {} } return typeof f; };
+          function ofOuter(f) { return (() => { { function f() {} } return typeof f; })(); }
+          function inBlock(f) { { function f() { return "called"; } return f(); } }
+          console.log(block(1), pattern({ f: 1 }), rest(1), inSwitch(1), nested(1), variable(1), evaluates(1), arrow());
+          console.log(ofOuter(1), inBlock(1));
+        `,
+      },
+      format,
+      run: {
+        stdout: "number number object number number number number number\nfunction called",
+        runtime: "node",
+      },
+    });
+  }
   itBundled("edgecase/VarDeclaredAgainInBlock", {
     files: {
       "/entry.js": /* js */ `

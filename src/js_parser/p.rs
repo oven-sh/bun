@@ -3482,6 +3482,21 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         hash = Some(Scope::get_member_hash(name));
                     }
 
+                    if is_sloppy_mode_block_level_fn_stmt
+                        && let Some(body) = outer.iter().rposition(|it| it.0.stops_hoisting())
+                        && outer[body].0 == js_ast::scope::Kind::FunctionBody
+                        && let Some(args) = body.checked_sub(1)
+                        && outer[args].0 == js_ast::scope::Kind::FunctionArgs
+                        && let Some(parameter) = outer[args].1.get_hashed(hash.unwrap(), name)
+                        && self.symbols[parameter.ref_.inner_index() as usize].kind
+                            != js_ast::symbol::Kind::Arguments
+                    {
+                        let _ = self
+                            .hoisted_ref_for_sloppy_mode_block_fn
+                            .remove(&original_member_ref);
+                        continue 'next_member;
+                    }
+
                     for (depth, (scope_kind, members)) in outer.iter_mut().enumerate().rev() {
                         let scope_kind = *scope_kind;
 

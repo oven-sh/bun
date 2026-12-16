@@ -871,6 +871,11 @@ describe.concurrent("metafile outputs", () => {
     expect([outputs["./a.png"].entryPoint, outputs["./b.png"].entryPoint]).toEqual(["a.png", undefined]);
   });
 
+  test("a CSS module entry point exports its class names", async () => {
+    const { outputs } = await build({ "a.module.css": `.x { top: 0 } .y { left: 0 }` }, "a.module.css");
+    expect(outputs["./a.module.css"].exports).toEqual(["default", "x", "y"]);
+  });
+
   test("absPaths", async () => {
     using dir = tempDir("metafile-abs", {
       "a.js": `import "./a.css"; import("./b.js"); import("ext");`,

@@ -1579,6 +1579,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     if p.options.bundle {
                         p.scope_contains_direct_eval
                             .resize(p.visit_scope_count as usize, false);
+                        if let Some(Data::EString(code)) = e_.args.first().map(|it| it.data) {
+                            p.eval_redeclares_constant |=
+                                p.redeclares_constant(code.string(p.arena));
+                        }
                     }
                     for scope in p.outer_scopes.iter_mut().chain([&mut p.current_scope]) {
                         scope.contains_direct_eval = true;

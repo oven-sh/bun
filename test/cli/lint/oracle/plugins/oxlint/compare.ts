@@ -1,55 +1,44 @@
 // Compares `bun lint` with oxlint on small projects, for plugin rules whose oxlint port behaves differently from the
 // plugin. With an oxlint config, `bun lint` follows oxlint.
 //
-//   BUN_LINT="bun lint" OXLINT_BIN=<oxlint 1.87> OXLINT_TSGOLINT_PATH=<tsgolint 7.0.2003> bun compare.ts [--record] [name..]
+//   BUN_LINT="bun lint" OXLINT_BIN=<oxlint 1.87> OXLINT_TSGOLINT_PATHS=<tsgolint 7.0.2003>:<tsgolint 7.0.2004> bun compare.ts [--record] [name..]
 //
 // Without OXLINT_BIN, oxlint's reports are read from expected.json, which `--record` writes. It was recorded with
-// oxlint 1.87.0 and tsgolint 7.0.2003. A report is `file:line:column+length rule`. Duplicates are kept, because two
-// reports can start at the same position. labels.json likewise has `file rule line:column+length "text" | ..` for each
-// report with more than one label or with label text.
-//
-// A project with `tsgolint` is recorded with that version of tsgolint instead. oxlint only runs for a typed project if
-// OXLINT_TSGOLINT_PATH is the tsgolint its recording is from, so recording everything takes one run per version:
-//
-//   BUN_LINT="bun lint" OXLINT_BIN=<oxlint 1.87> OXLINT_TSGOLINT_PATH=<tsgolint 7.0.2004> bun compare.ts --record
+// oxlint 1.87.0 and tsgolint 7.0.2003, and for a project with `tsgolint`, with that version of tsgolint. oxlint runs
+// each typed project with the tsgolint that its recording is from. A report is `file:line:column+length rule`.
+// Duplicates are kept, because two reports can start at the same position. labels.json likewise has
+// `file rule line:column+length "text" | ..` for each report with more than one label or with label text, and
+// helps.json has `file rule line:column+length "help"` for each report that `helpOf` covers.
 
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { labelsOf, type Project, projects, TSGOLINT, tsgolintVersion } from "./projects.ts";
+import { helpOf, labelsOf, projects, tsgolintEnv } from "./projects.ts";
 
 const args = process.argv.slice(2);
 const names = args.filter(it => !it.startsWith("--"));
 const expectedPath = join(import.meta.dir, "expected.json");
 const labelsPath = join(import.meta.dir, "labels.json");
+const helpsPath = join(import.meta.dir, "helps.json");
 const oxlint = process.env.OXLINT_BIN;
 const [ours, ...oursArgs] = (process.env.BUN_LINT ?? "bun lint").split(" ");
-const recorded: Record<string, string[]> = JSON.parse(readFileSync(expectedPath, "utf8"));
-const recordedLabels: Record<string, string[]> = JSON.parse(readFileSync(labelsPath, "utf8"));
+const read = (path: string): Record<string, string[]> => JSON.parse(readFileSync(path, "utf8"));
+const recorded = { reports: read(expectedPath), labels: read(labelsPath), helps: read(helpsPath) };
 // With names, `--record` keeps the other projects' recordings.
-const expected = oxlint && names.length === 0 ? {} : recorded;
-const expectedLabels = oxlint && names.length === 0 ? {} : recordedLabels;
+const expected = oxlint && names.length === 0 ? { reports: {}, labels: {}, helps: {} } : structuredClone(recorded);
 
-const tsgolint = oxlint ? tsgolintVersion() : undefined;
-/** Whether oxlint runs for `project`. If not, its recording is used and kept. */
-const runsOxlint = (project: Project) => !!oxlint && (!project.typed || (project.tsgolint ?? TSGOLINT) === tsgolint);
-const rerecorded = projects.filter(it => it.typed && (names.length === 0 || names.includes(it.name)));
-if (oxlint && args.includes("--record") && rerecorded.length > 0 && !rerecorded.some(runsOxlint)) {
-  const versions = [...new Set(rerecorded.map(it => it.tsgolint ?? TSGOLINT))].join(", ");
-  console.error(
-    `These projects are recorded with tsgolint ${versions}. OXLINT_TSGOLINT_PATH is ${tsgolint ?? "not a tsgolint next to its package.json"}.`,
-  );
-  process.exit(2);
-}
+type Found = { reports: string[]; labels: string[]; helps: string[] };
 
 /**
  * `reports` has `file:line:column+length rule` for each diagnostic, at its first label, which is where oxlint prints
- * it. `labels` has all the labels of the diagnostics that `labelsOf` covers.
+ * it. `labels` has all the labels of the diagnostics that `labelsOf` covers, and `helps` the help of those that
+ * `helpOf` covers.
  */
-function run(command: string, before: string[], cwd: string): { reports: string[]; labels: string[] } {
+function run(command: string, before: string[], cwd: string, env = process.env): Found {
   const { stdout, stderr, error } = spawnSync(command, [...before, "-f", "json", "."], {
     cwd,
+    env,
     encoding: "utf8",
     timeout: 60_000,
     maxBuffer: 1 << 28,
@@ -76,6 +65,7 @@ function run(command: string, before: string[], cwd: string): { reports: string[
       )
       .sort(),
     labels: found.flatMap((it: any) => (labelsOf(it) ? [`${it.filename} ${it.code} ${labelsOf(it)}`] : [])).sort(),
+    helps: found.flatMap((it: any) => (helpOf(it) ? [`${it.filename} ${it.code} ${helpOf(it)}`] : [])).sort(),
   };
 }
 
@@ -115,21 +105,20 @@ for (const project of projects) {
       mkdirSync(dirname(join(cwd, path)), { recursive: true });
       symlinkSync(join(cwd, target), join(cwd, path), "junction");
     }
-    if (!runsOxlint(project)) {
-      if (recorded[project.name]) expected[project.name] = recorded[project.name];
-      if (recordedLabels[project.name]) expectedLabels[project.name] = recordedLabels[project.name];
-    } else if (oxlint) {
-      const { reports, labels } = run(oxlint, typed, cwd);
-      expected[project.name] = reports;
-      // The file only lists projects that have labels.
-      delete expectedLabels[project.name];
-      if (labels.length > 0) expectedLabels[project.name] = labels;
+    if (oxlint) {
+      const found = run(oxlint, typed, cwd, project.typed ? tsgolintEnv(project.tsgolint) : undefined);
+      expected.reports[project.name] = found.reports;
+      // These files only list the projects that have labels or help.
+      for (const kind of ["labels", "helps"] as const) {
+        delete expected[kind][project.name];
+        if (found[kind].length > 0) expected[kind][project.name] = found[kind];
+      }
     }
-    const wanted = [...(expected[project.name] ?? []), ...(expectedLabels[project.name] ?? [])];
+    const wanted = (["reports", "labels", "helps"] as const).flatMap(kind => expected[kind][project.name] ?? []);
     // One thread, fewer threads than files, and the default.
     for (const threads of project.name.startsWith("no-cycle/") ? ["--threads=1", "--threads=2", ""] : [""]) {
-      const { reports, labels } = run(ours, [...oursArgs, ...typed, ...(threads ? [threads] : [])], cwd);
-      const actual = [...reports, ...labels];
+      const { reports, labels, helps } = run(ours, [...oursArgs, ...typed, ...(threads ? [threads] : [])], cwd);
+      const actual = [...reports, ...labels, ...helps];
       const missing = more(wanted, actual);
       const extra = more(actual, wanted);
       if (missing.length + extra.length > 0) {
@@ -145,11 +134,15 @@ for (const project of projects) {
   }
 }
 if (args.includes("--record")) {
-  // In the order of the file, so that a run with one tsgolint only changes the recordings that are from it.
+  // In the order of the file, so that recording one project doesn't move the others.
   const inOrder = (all: Record<string, string[]>, before: Record<string, string[]>) =>
     Object.fromEntries([...Object.keys(before), ...Object.keys(all)].filter(it => it in all).map(it => [it, all[it]]));
-  writeFileSync(expectedPath, JSON.stringify(inOrder(expected, recorded), null, 1) + "\n");
-  writeFileSync(labelsPath, JSON.stringify(inOrder(expectedLabels, recordedLabels), null, 1) + "\n");
+  for (const [kind, path] of [
+    ["reports", expectedPath],
+    ["labels", labelsPath],
+    ["helps", helpsPath],
+  ] as const)
+    writeFileSync(path, JSON.stringify(inOrder(expected[kind], recorded[kind]), null, 1) + "\n");
 }
-console.log(`${projects.length} projects, ${failed} differ`);
+console.log(`${projects.length} projects, ${failed} differ from ${oxlint ? "oxlint" : "the recordings"}`);
 process.exit(failed > 0 ? 1 : 0);

@@ -1,14 +1,12 @@
 // `bun lint` ports the rules that oxlint shares with ESLint and typescript-eslint from the originals. With an oxlint
 // config, their messages use oxlint's text.
 //
-//   OXLINT_TSGOLINT_PATH=<tsgolint 7.0.2003> bun messages.ts <oxlint 1.87>
+//   OXLINT_TSGOLINT_PATHS=<tsgolint 7.0.2003>:<tsgolint 7.0.2004> bun messages.ts <oxlint 1.87>
 //
 // For each message id whose text is replaced, messages.json has a short input for which oxlint reports the problem that
 // `bun lint` reports with that id, plus oxlint's text and `help`. That problem is the only one reported for the input,
-// or the last one if the entry has an `index`. This script records the text and `help` from oxlint again, for the
-// entries whose recording is from the tsgolint it's given. An entry with `tsgolint` is recorded with that version:
-//
-//   OXLINT_TSGOLINT_PATH=<tsgolint 7.0.2004> bun messages.ts <oxlint 1.87>
+// or the last one if the entry has an `index`. This script records the text and `help` from oxlint again. An entry
+// with `tsgolint` is recorded with that version of tsgolint, the others with 7.0.2003.
 //
 // tsgolint 7.0.2004 puts the types in the `help` of typescript/no-unnecessary-condition, typescript/no-unsafe-assignment,
 // typescript/no-unsafe-return and typescript/no-unsafe-type-assertion (oxc-project/tsgolint#1271). These rules also
@@ -18,7 +16,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { TSGOLINT, tsgolintVersion } from "./projects.ts";
+import { TSGOLINT, tsgolintEnv } from "./projects.ts";
 
 export type Entry = {
   /** oxlint's name for the rule. */
@@ -43,6 +41,9 @@ export type Entry = {
 
 const path = join(import.meta.dir, "messages.json");
 export const entries: Entry[] = JSON.parse(readFileSync(path, "utf8"));
+
+/** The tsgolint that an entry's recording is from. */
+export const versionOf = (it: Entry) => it.tsgolint ?? TSGOLINT;
 
 /** Returns an entry's directory. */
 export const directoryOf = (index: number) => String(index);
@@ -91,38 +92,37 @@ export const helpsOf = (stdout: string, all: Entry[]) =>
 if (import.meta.main) {
   const oxlint = process.argv[2];
   if (!oxlint) throw new Error("usage: bun messages.ts <oxlint>");
-  const tsgolint = tsgolintVersion();
-  if (!entries.some(it => (it.tsgolint ?? TSGOLINT) === tsgolint)) {
-    const versions = [...new Set(entries.map(it => it.tsgolint ?? TSGOLINT))].join(", ");
-    throw new Error(
-      `The messages are recorded with tsgolint ${versions}. OXLINT_TSGOLINT_PATH is ${tsgolint ?? "not a tsgolint next to its package.json"}.`,
-    );
-  }
   const cwd = mkdtempSync(join(tmpdir(), "oxlint-messages-"));
   try {
     for (const [file, text] of Object.entries(filesOf(entries))) {
       mkdirSync(dirname(join(cwd, file)), { recursive: true });
       writeFileSync(join(cwd, file), text);
     }
-    const { stdout, stderr } = spawnSync(oxlint, ["--type-aware", "-f", "json", "."], {
-      cwd,
-      encoding: "utf8",
-      maxBuffer: 1 << 28,
-    });
-    if (!stdout.startsWith("{")) throw new Error(stderr || stdout);
     let changed = 0;
-    messagesOf(stdout, entries).forEach((messages, index) => {
-      const it = entries[index];
-      if ((it.tsgolint ?? TSGOLINT) !== tsgolint) return;
-      const at = it.index ?? 0;
-      if (messages.length !== at + 1)
-        throw new Error(`${it.rule} ${it.id}: oxlint reports ${messages.length} problems: ${JSON.stringify(it.code)}`);
-      const help = helpsOf(stdout, entries)[index];
-      if (it.message !== messages[at] || it.help !== help) changed++;
-      it.message = messages[at];
-      delete it.help;
-      if (help !== undefined) it.help = help;
-    });
+    // One run for each tsgolint that an entry is recorded with.
+    for (const version of new Set(entries.map(versionOf))) {
+      const { stdout, stderr } = spawnSync(oxlint, ["--type-aware", "-f", "json", "."], {
+        cwd,
+        env: tsgolintEnv(version),
+        encoding: "utf8",
+        maxBuffer: 1 << 28,
+      });
+      if (!stdout.startsWith("{")) throw new Error(stderr || stdout);
+      messagesOf(stdout, entries).forEach((messages, index) => {
+        const it = entries[index];
+        if (versionOf(it) !== version) return;
+        const at = it.index ?? 0;
+        if (messages.length !== at + 1)
+          throw new Error(
+            `${it.rule} ${it.id}: oxlint reports ${messages.length} problems: ${JSON.stringify(it.code)}`,
+          );
+        const help = helpsOf(stdout, entries)[index];
+        if (it.message !== messages[at] || it.help !== help) changed++;
+        it.message = messages[at];
+        delete it.help;
+        if (help !== undefined) it.help = help;
+      });
+    }
     writeFileSync(path, JSON.stringify(entries, null, 1) + "\n");
     console.log(`${entries.length} messages, ${changed} changed`);
   } finally {

@@ -5372,6 +5372,118 @@
   "help": "The checked value has type `{ c: number; }`. Remove the optional chain; the value cannot be `null` or `undefined`."
  },
  {
+  "rule": "typescript/no-unnecessary-condition",
+  "id": "typeGuardAlreadyIsType",
+  "file": "a.ts",
+  "code": "declare function isText(x: string): x is string;\n[\"a\"].filter(isText);\nexport {};\n",
+  "options": [
+   {
+    "checkTypePredicates": true
+   }
+  ],
+  "message": "Type predicate is unnecessary as the parameter type already satisfies the predicate.",
+  "tsgolint": "7.0.2004",
+  "help": "Type `string` already satisfies predicate type `string`. Remove the redundant type check."
+ },
+ {
+  "rule": "typescript/no-unnecessary-condition",
+  "id": "typeGuardAlreadyIsType",
+  "file": "a.ts",
+  "code": "[\"a\"].filter((x: string): x is string => x.length > 0);\nexport {};\n",
+  "options": [
+   {
+    "checkTypePredicates": true
+   }
+  ],
+  "message": "Type predicate is unnecessary as the parameter type already satisfies the predicate.",
+  "tsgolint": "7.0.2004",
+  "help": "Type `string` already satisfies predicate type `string`. Remove the redundant type check."
+ },
+ {
+  "rule": "typescript/no-unnecessary-condition",
+  "id": "typeGuardAlreadyIsType",
+  "file": "a.ts",
+  "code": "declare function assertText(x: unknown): asserts x is string;\ndeclare const a: string;\nassertText(a);\nexport {};\n",
+  "options": [
+   {
+    "checkTypePredicates": true
+   }
+  ],
+  "message": "Type predicate is unnecessary as the parameter type already satisfies the predicate.",
+  "tsgolint": "7.0.2004",
+  "help": "Type `string` already satisfies predicate type `string`. Remove the redundant type check."
+ },
+ {
+  "rule": "typescript/no-unnecessary-condition",
+  "id": "alwaysTruthy",
+  "file": "a.ts",
+  "code": "declare const o: { a: 1 };\n[1].filter(() => o);\nexport {};\n",
+  "options": [],
+  "message": "Unnecessary conditional, value is always truthy.",
+  "tsgolint": "7.0.2004",
+  "help": "The callback returns type `{ a: 1; }`."
+ },
+ {
+  "rule": "typescript/no-unnecessary-condition",
+  "id": "alwaysTruthy",
+  "file": "a.ts",
+  "code": "[1].filter(() => {\n  return true;\n});\nexport {};\n",
+  "options": [],
+  "message": "Unnecessary conditional, value is always truthy.",
+  "tsgolint": "7.0.2004",
+  "help": "The callback returns type `true`."
+ },
+ {
+  "rule": "typescript/no-unnecessary-condition",
+  "id": "alwaysTruthy",
+  "file": "a.ts",
+  "code": "declare const o: { a: 1 };\n[1].filter(function () {\n  return o;\n});\nexport {};\n",
+  "options": [],
+  "message": "Unnecessary conditional, value is always truthy.",
+  "tsgolint": "7.0.2004",
+  "help": "The callback returns type `{ a: 1; }`."
+ },
+ {
+  "rule": "typescript/no-unnecessary-condition",
+  "id": "alwaysFalsy",
+  "file": "a.ts",
+  "code": "[1].filter(() => 0 as 0);\nexport {};\n",
+  "options": [],
+  "message": "Unnecessary conditional, value is always falsy.",
+  "tsgolint": "7.0.2004",
+  "help": "The callback returns type `0`."
+ },
+ {
+  "rule": "typescript/no-unnecessary-condition",
+  "id": "neverOptionalChain",
+  "file": "a.ts",
+  "code": "declare const q: { b: { c: 1 } };\nexport const t = typeof q?.b === \"object\";\n",
+  "options": [],
+  "message": "Unnecessary optional chain on a non-nullish value.",
+  "tsgolint": "7.0.2004",
+  "help": "The checked value has type `{ b: { c: 1; }; }`. Remove the optional chain; the value cannot be `null` or `undefined`."
+ },
+ {
+  "rule": "typescript/no-unnecessary-condition",
+  "id": "neverOptionalChain",
+  "file": "a.ts",
+  "code": "declare const q: { b: { c: 1 } } | undefined;\nq?.b?.c;\nexport {};\n",
+  "options": [],
+  "message": "Unnecessary optional chain on a non-nullish value.",
+  "tsgolint": "7.0.2004",
+  "help": "The checked value has type `{ c: 1; }`. Remove the optional chain; the value cannot be `null` or `undefined`."
+ },
+ {
+  "rule": "typescript/no-unnecessary-condition",
+  "id": "neverOptionalChain",
+  "file": "a.ts",
+  "code": "declare function f(): { b: 1 };\nf()?.b;\nexport {};\n",
+  "options": [],
+  "message": "Unnecessary optional chain on a non-nullish value.",
+  "tsgolint": "7.0.2004",
+  "help": "The checked value has type `{ b: 1; }`. Remove the optional chain; the value cannot be `null` or `undefined`."
+ },
+ {
   "rule": "typescript/no-unnecessary-parameter-property-assignment",
   "id": "unnecessaryAssign",
   "file": "a.ts",
@@ -5598,6 +5710,22 @@
   "help": "The destructured value has type `error`, and this binding receives `error`. Use a safely typed source or narrow the value before destructuring it."
  },
  {
+  "rule": "typescript/no-unsafe-assignment",
+  "id": "anyAssignmentThis",
+  "file": "a.ts",
+  "code": "export function f() {\n  const x = this[{}];\n  return 1;\n}\n",
+  "options": [],
+  "tsconfig": {
+   "compilerOptions": {
+    "strict": true,
+    "noImplicitThis": false
+   }
+  },
+  "message": "Unsafe assignment of an error typed value. `this` is typed as `any`.",
+  "tsgolint": "7.0.2004",
+  "help": "Assigned value has type `error`, so the target is also inferred as `error`. Enable `noImplicitThis` or add an explicit `this` parameter to the function."
+ },
+ {
   "rule": "typescript/no-unsafe-call",
   "id": "errorCall",
   "file": "a.ts",
@@ -5772,6 +5900,38 @@
   "message": "Unsafe return of a value of type error.",
   "tsgolint": "7.0.2004",
   "help": "Returned expression has type `error`. Return a safely typed value or narrow the value before returning it."
+ },
+ {
+  "rule": "typescript/no-unsafe-return",
+  "id": "unsafeReturnThis",
+  "file": "a.ts",
+  "code": "export function f() {\n  return this[{}];\n}\n",
+  "options": [],
+  "tsconfig": {
+   "compilerOptions": {
+    "strict": true,
+    "noImplicitThis": false
+   }
+  },
+  "message": "Unsafe return of a value of type error. `this` is typed as `any`.",
+  "tsgolint": "7.0.2004",
+  "help": "Returned expression has type `error`. Enable `noImplicitThis` or add an explicit `this` parameter to the function."
+ },
+ {
+  "rule": "typescript/no-unsafe-return",
+  "id": "unsafeReturnThis",
+  "file": "a.ts",
+  "code": "export function f(): string {\n  return this[{}];\n}\n",
+  "options": [],
+  "tsconfig": {
+   "compilerOptions": {
+    "strict": true,
+    "noImplicitThis": false
+   }
+  },
+  "message": "Unsafe return of a value of type error. `this` is typed as `any`.",
+  "tsgolint": "7.0.2004",
+  "help": "Returned expression has type `error`; the function return type is `string`. Enable `noImplicitThis` or add an explicit `this` parameter to the function."
  },
  {
   "rule": "typescript/no-unsafe-type-assertion",

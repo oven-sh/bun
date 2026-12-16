@@ -1,8 +1,8 @@
 // One project for each way oxlint's port of a rule differs from the original plugin, and some for behavior that's the
 // same.
 
-import { readFileSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { delimiter, dirname, join } from "node:path";
 import audit from "./audit.json";
 
 export interface Project {
@@ -26,14 +26,42 @@ export interface Project {
 /** The tsgolint that a recording is from, unless the project or the message has `tsgolint`. */
 export const TSGOLINT = "7.0.2003";
 
-/** The version in the package.json next to the tsgolint that oxlint runs. The binary doesn't print one. */
-export function tsgolintVersion(): string | undefined {
+/** The version of the tsgolint package that `path` is in. The binary doesn't print one. */
+function tsgolintVersion(path: string): string | undefined {
   try {
-    const dir = dirname(realpathSync(process.env.OXLINT_TSGOLINT_PATH!));
-    return JSON.parse(readFileSync(join(dir, "package.json"), "utf8")).version;
-  } catch {
-    return undefined;
-  }
+    // The platform's binary, its directory, or the script that node_modules/.bin links to.
+    for (let dir = realpathSync(path), up = 0; up < 3; dir = dirname(dir), up++) {
+      if (!existsSync(join(dir, "package.json"))) continue;
+      const { name, version } = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+      return /tsgolint/.test(name) ? version : undefined;
+    }
+  } catch {}
+  return undefined;
+}
+
+/**
+ * The environment in which oxlint runs tsgolint `version`. OXLINT_TSGOLINT_PATHS has one tsgolint for each version
+ * that a recording is from, separated like PATH. OXLINT_TSGOLINT_PATH is read too. It throws if neither has that
+ * version, so a recording is never compared with, or written from, another version.
+ */
+export function tsgolintEnv(version = TSGOLINT): Record<string, string | undefined> {
+  const { OXLINT_TSGOLINT_PATH: one, OXLINT_TSGOLINT_PATHS: more } = process.env;
+  const paths = [one, ...(more ?? "").split(delimiter)].filter(it => !!it) as string[];
+  const path = paths.find(it => tsgolintVersion(it) === version);
+  if (path) return { ...process.env, OXLINT_TSGOLINT_PATH: path };
+  const found = paths.map(it => `${it} (${tsgolintVersion(it) ?? "not in a tsgolint package"})`).join(", ");
+  throw new Error(`OXLINT_TSGOLINT_PATHS has no tsgolint ${version}. It has: ${found || "nothing"}`);
+}
+
+/** The rules whose help has the types of the report. Until tsgolint 7.0.2004 those were in its labels. */
+const typesInHelp =
+  /^typescript\((no-unnecessary-condition|no-unsafe-assignment|no-unsafe-return|no-unsafe-type-assertion)\)$/;
+
+/** Returns where a diagnostic of one of those rules is and its help, or `undefined` for another rule or without help. */
+export function helpOf({ code, help, labels }: { code?: string; help?: string; labels: Label[] }): string | undefined {
+  if (!help || !typesInHelp.test(code ?? "")) return undefined;
+  const { line, column, length } = labels[0].span;
+  return `${line}:${column}+${length} ${JSON.stringify(help)}`;
 }
 
 type Label = { label?: string; span: { line: number; column: number; length: number } };
@@ -5489,6 +5517,20 @@ const hand: Project[] = [
         `export const l = d ?? "m";`,
         `export const n = 1 === 1;`,
         `export const o = [1].filter(() => true);`,
+      ),
+    },
+  },
+  {
+    name: "no-unnecessary-condition/a-literal-in-parentheses",
+    about: "check_node, check_node_for_nullish: the parentheses are part of the range, also before tsgolint 7.0.2004",
+    config: rules(["typescript"], { "typescript/no-unnecessary-condition": "error" }),
+    typed: true,
+    files: {
+      "a.ts": lines(
+        `export const a = (null) ?? 1;`,
+        `if ((true)) {}`,
+        `while ((1)) { break; }`,
+        `export const b = !(0);`,
       ),
     },
   },

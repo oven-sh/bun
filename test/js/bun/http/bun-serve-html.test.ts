@@ -234,7 +234,7 @@ console.log("How...dashing?");
   {
     const css = await (await fetch(cssSrc!)).text();
     /* the order of the properties may change because we made add more handlers to DeclarationHandler which changes the order in which they are flushed, but semantically it should be the same */
-    expect(css.replace(/chunk-\w+/, "chunk-HASH")).toMatchInlineSnapshot(`
+    expect(css).toMatchInlineSnapshot(`
 "/* styles.css */
 .container {
   text-align: center;
@@ -257,7 +257,6 @@ button:hover {
   color: #fff;
   background: #000;
 }
-/*# sourceMappingURL=/chunk-HASH.css.map */
 "
 `);
   }
@@ -349,10 +348,8 @@ export default p;
     const cssResponse = await fetch(`http://${hostname}:${port}/chunk-${hash}.css`);
     expect(cssResponse.status).toBe(200);
     const css = await cssResponse.text();
-    const map = await (await fetch(`${cssResponse.url}.map`)).json();
-    expect(map.sources).toEqual(["styles.css"]);
     // the base64 encoding of "LMAO OOGA BOOGA"
-    expect(css.replace(/chunk-\w+/, "chunk-HASH")).toMatchInlineSnapshot(`
+    expect(css).toMatchInlineSnapshot(`
 "/* styles.css */
 .text-file-content {
   content: url("data:text/plain;base64,TE1BTyBPT0dBIEJPT0dB");
@@ -360,7 +357,6 @@ export default p;
   white-space: pre;
   font-family: monospace;
 }
-/*# sourceMappingURL=/chunk-HASH.css.map */
 "
 `);
   });
@@ -2460,7 +2456,8 @@ describe("production headers and import.meta.env", () => {
     const run = async (development: string, bunfig: string) => {
       const dir = tempDirWithFiles("html-sourcemap-override", {
         "index.html": `<!DOCTYPE html><html><body><script type="module" src="./app.ts"></script></body></html>`,
-        "app.ts": `console.log("hello" as string);`,
+        "app.ts": `import "./app.css"; console.log("hello" as string);`,
+        "app.css": `a { top: 0 }`,
         "bunfig.toml": bunfig,
         "serve.ts": /*js*/ `
           import index from "./index.html";
@@ -2470,6 +2467,8 @@ describe("production headers and import.meta.env", () => {
           const jsPath = html.match(/src="([^"]+\\.js)"/)[1];
           const js = await (await fetch(new URL(jsPath, base))).text();
           const mapRes = await fetch(new URL(jsPath + ".map", base));
+          const cssMapRes = await fetch(new URL(html.match(/href="([^"]+\\.css)"/)[1] + ".map", base));
+          if (cssMapRes.status !== mapRes.status) throw new Error("the map of the style sheet: " + cssMapRes.status);
           console.log(JSON.stringify({
             hasLinkedMapComment: /sourceMappingURL=\\/chunk-[a-z0-9]+\\.js\\.map/.test(js),
             hasInlineMapComment: js.includes("sourceMappingURL=data:application/json"),

@@ -2183,13 +2183,14 @@ fn a_baseline_can_be_a_directory_with_a_file_for_each_entry() {
         ("mordant.toml", "[mordant]\nbaseline = \"known\"\n"),
     ];
     let root = workspace("baseline_directory", &files);
-    let write = [("MORDANT_BASELINE_WRITE", "1")];
+    fs::create_dir(root.join("known")).expect("make the directory");
+    let write = [("MORDANT_BASELINE_WRITE", "1"), ("TMPDIR", "missing")];
     stderr(&cargo_mordant_with(&root, &[], &write));
     let discarded = root.join("known/discarded_error/src.main.rs.toml");
     let options = root.join("known/options_as_enum/src.main.rs.toml");
     let text = |n| format!("[\"demo (bin demo)\"]\n\"discarded_error:src/main.rs\" = {n}\n");
     assert_eq!(fs::read_to_string(&discarded).ok(), Some(text(2)));
-    assert!(options.exists());
+    assert!(options.exists() && root.join("known/.keep").exists());
     fs::write(root.join("known/README.md"), "kept").expect("write a note");
     stderr(&cargo_mordant_with(&root, &[DENY_STALE], &[]));
 
@@ -2214,6 +2215,19 @@ fn a_baseline_can_be_a_directory_with_a_file_for_each_entry() {
     assert!(options.exists() && root.join("known/README.md").exists());
     fs::remove_file(&options).expect("remove an entry");
     stderr_over(&cargo_mordant(&root));
+}
+
+#[test]
+fn a_baseline_file_needs_no_extension() {
+    let files = [
+        ("src/main.rs", MAIN),
+        ("mordant.toml", "[mordant]\nbaseline = \"known\"\n"),
+    ];
+    let root = workspace("baseline_without_extension", &files);
+    let write = [("MORDANT_BASELINE_WRITE", "1")];
+    stderr(&cargo_mordant_with(&root, &[], &write));
+    assert!(root.join("known").is_file());
+    stderr(&cargo_mordant_with(&root, &[DENY_STALE], &[]));
 }
 
 #[test]

@@ -5,13 +5,13 @@
 //! this file by path, so nothing here may depend on the compiler.
 //!
 //! The file is TOML: one table per section, each crate compilation's own,
-//! holding `"<lint>:<file>" = <count>`. A baseline whose name does not end in
-//! `.toml` is a directory with such a file for each key, so that two branches
-//! only conflict over the same key.
+//! holding `"<lint>:<file>" = <count>`. A baseline that is a directory has
+//! such a file for each key, so that two branches only conflict over the same
+//! key.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use crate::records::write_whole;
@@ -25,13 +25,13 @@ pub fn write_mode() -> bool {
     std::env::var_os(WRITE_ENV).is_some()
 }
 
-fn is_toml(path: &Path) -> bool {
-    path.extension().is_some_and(|it| it == "toml")
+fn read_doc(text: &str) -> Doc {
+    toml::from_str(text).unwrap_or_default()
 }
 
 /// The file of `baseline` that holds `entry`.
 pub fn part_of(baseline: &Path, entry: &str) -> PathBuf {
-    if is_toml(baseline) {
+    if !baseline.is_dir() {
         return baseline.to_path_buf();
     }
     let (lint, file) = entry.split_once(':').unwrap_or((entry, ""));
@@ -40,7 +40,7 @@ pub fn part_of(baseline: &Path, entry: &str) -> PathBuf {
 }
 
 fn parts(baseline: &Path) -> std::io::Result<Vec<PathBuf>> {
-    if is_toml(baseline) {
+    if !baseline.is_dir() {
         return Ok(vec![baseline.to_path_buf()]);
     }
     let mut parts = Vec::new();
@@ -48,7 +48,10 @@ fn parts(baseline: &Path) -> std::io::Result<Vec<PathBuf>> {
         let lint = lint?.path();
         if lint.is_dir() {
             for part in std::fs::read_dir(lint)? {
-                parts.extend(Some(part?.path()).filter(|it| is_toml(it)));
+                let part = part?.path();
+                if part.extension().is_some_and(|it| it == "toml") {
+                    parts.push(part);
+                }
             }
         }
     }
@@ -86,16 +89,15 @@ pub fn write(baseline: &Path, doc: &Doc) -> Result<(), String> {
     let not_written =
         |path: &Path, cause: &dyn Display| format!("could not write `{}`: {cause}", path.display());
     let mut split: BTreeMap<PathBuf, Doc> = BTreeMap::new();
-    if is_toml(baseline) {
-        split.insert(baseline.to_path_buf(), doc.clone());
-    } else {
-        std::fs::create_dir_all(baseline).map_err(|it| not_written(baseline, &it))?;
+    if baseline.is_dir() {
         for (section, entries) in doc {
             for (entry, &n) in entries {
                 let part = split.entry(part_of(baseline, entry)).or_default();
                 (part.entry(section.clone()).or_default()).insert(entry.clone(), n);
             }
         }
+    } else {
+        split.insert(baseline.to_path_buf(), doc.clone());
     }
     for (part, doc) in &split {
         let text = toml::to_string_pretty(doc).map_err(|it| not_written(part, &it))?;
@@ -186,16 +188,40 @@ pub fn recorded(path: &Path) -> HashMap<(String, String), usize> {
 /// compilations write concurrently, so the read-modify-write happens under
 /// an exclusive lock.
 pub fn update(path: &Path, edit: impl FnOnce(&mut Doc)) {
-    let mut name = DefaultHasher::new();
-    path.hash(&mut name);
-    let name = format!("mordant-baseline-{:016x}.lock", name.finish());
-    let Ok(lock) = std::fs::File::create(std::env::temp_dir().join(name)) else {
+    let is_dir = path.is_dir();
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        // Not `truncate`: the file is read first, then rewritten in place
+        // under the lock via `set_len(0)`.
+        .truncate(false)
+        .read(true)
+        .write(true)
+        // Committed, it also keeps a directory without findings in git.
+        .open(if is_dir {
+            path.join(".keep")
+        } else {
+            path.into()
+        })
+    else {
         return;
     };
-    let _ = lock.lock();
-    let mut doc = readable(path);
+    let _ = f.lock();
+    if is_dir {
+        let mut doc = readable(path);
+        edit(&mut doc);
+        let _ = write(path, &doc);
+        return;
+    }
+    let mut existing = String::new();
+    let _ = f.read_to_string(&mut existing);
+    let mut doc = read_doc(&existing);
     edit(&mut doc);
-    let _ = write(path, &doc);
+    if let Ok(out) = toml::to_string_pretty(&doc) {
+        let _ = f.set_len(0);
+        let _ = f.rewind();
+        let _ = f.write_all(out.as_bytes());
+    }
+    let _ = f.unlock();
 }
 
 /// What a run says once for a lint and a file that are over the baseline,

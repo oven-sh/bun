@@ -20,9 +20,9 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 const repo = resolve(import.meta.dirname, "..");
 const source = join(repo, "tools/mordant");
@@ -153,20 +153,29 @@ for (const [section, entries] of Object.entries(write("all", TARGETS))) {
   }
 }
 
-// As mordant writes it: a file for each key, with the sections in byte order.
+// As mordant writes it: a file for each key, with sections and keys in byte order.
+const parts: Record<string, Doc> = {};
+for (const section of Object.keys(merged).sort()) {
+  for (const key of Object.keys(merged[section]).sort()) {
+    const colon = key.indexOf(":");
+    const part = join(key.slice(0, colon), `${key.slice(colon + 1).replace(/[/\\:]/g, ".")}.toml`);
+    ((parts[part] ??= {})[section] ??= {})[key] = merged[section][key];
+  }
+}
 const baseline = join(repo, "mordant-baseline");
+mkdirSync(baseline, { recursive: true });
+writeFileSync(join(baseline, ".keep"), "");
 for (const entry of readdirSync(baseline, { withFileTypes: true })) {
   if (entry.isDirectory()) rmSync(join(baseline, entry.name), { recursive: true });
 }
-for (const section of Object.keys(merged).sort()) {
-  // A binary's section is `crate (bin name)`, which is not a bare key.
-  const header = /^[A-Za-z0-9_-]+$/.test(section) ? section : JSON.stringify(section);
-  for (const [key, count] of Object.entries(merged[section])) {
-    const colon = key.indexOf(":");
-    const dir = join(baseline, key.slice(0, colon));
-    const file = join(dir, `${key.slice(colon + 1).replace(/[/\\:]/g, ".")}.toml`);
-    mkdirSync(dir, { recursive: true });
-    appendFileSync(file, `${existsSync(file) ? "\n" : ""}[${header}]\n${JSON.stringify(key)} = ${count}\n`);
-  }
+for (const [part, doc] of Object.entries(parts)) {
+  const tables = Object.entries(doc).map(([section, entries]) => {
+    // A binary's section is `crate (bin name)`, which is not a bare key.
+    const header = /^[A-Za-z0-9_-]+$/.test(section) ? section : JSON.stringify(section);
+    const lines = Object.entries(entries).map(([key, count]) => `${JSON.stringify(key)} = ${count}\n`);
+    return `[${header}]\n${lines.join("")}`;
+  });
+  mkdirSync(dirname(join(baseline, part)), { recursive: true });
+  writeFileSync(join(baseline, part), tables.join("\n"));
 }
-console.log(`\x1b[36m[mordant]\x1b[0m wrote mordant-baseline (${Object.keys(merged).length} sections)`);
+console.log(`\x1b[36m[mordant]\x1b[0m wrote mordant-baseline (${Object.keys(parts).length} files)`);

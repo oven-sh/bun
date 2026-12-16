@@ -77,10 +77,12 @@ impl Counts {
             for it in lowered(&read(path)?, found, &self.off) {
                 gone += it.from - it.to;
                 let part = baseline_file::part_of(path, &it.entry);
-                let (lo, hi) = line_of(&std::fs::read_to_string(&part).unwrap_or_default(), &it);
+                let text = std::fs::read_to_string(&part).unwrap_or_default();
+                let (lo, hi) = line_of(&text, &it);
+                let entries = text.lines().filter(|it| it.starts_with('"')).count();
                 let help = match it.to {
-                    0 if part == *path => "remove this line".to_string(),
-                    0 => "remove this file".to_string(),
+                    0 if part != *path && entries == 1 => "remove this file".to_string(),
+                    0 => "remove this line".to_string(),
                     n => format!("lower it to {n}"),
                 };
                 let located = Located {

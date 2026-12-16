@@ -55,7 +55,7 @@ baseline = "mordant-baseline.toml"
 MORDANT_BASELINE_WRITE=1 cargo mordant --workspace
 ```
 
-In one file, branches that change neighbouring lines conflict. A name that does not end in `.toml`, such as `baseline = "mordant-baseline"`, is a directory with a small file for each lint and file. Keep another file in it, such as a `README.md`, so that git keeps the directory when the last finding is fixed.
+In one file, branches that change neighbouring lines conflict. If the name is that of a directory (`mkdir mordant-baseline`, `baseline = "mordant-baseline"`), it gets a small file for each lint and file. Commit the `.keep` in it, so that git keeps the directory when the last finding is fixed.
 
 The baseline holds a count, not which findings. So a file that goes over shows every finding of that lint, with the count the baseline allows: the new one is among them.
 

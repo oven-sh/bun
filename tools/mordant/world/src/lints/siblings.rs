@@ -75,7 +75,7 @@ impl Pass for Siblings<'_> {
             };
             let mut facts = Facts {
                 func: world.func(func.def)?,
-                fields: scan(world, &self.config.cell_types, &code.exprs),
+                fields: scan(world, &code.exprs),
                 sites: code.sites(),
                 returns: code.returns(func),
                 repeated: Vec::new(),

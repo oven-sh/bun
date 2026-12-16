@@ -70,6 +70,32 @@ impl Table {
     }
 }
 
+#[derive(Default)]
+pub struct Chair(std::cell::Cell<u8>);
+
+impl Chair {
+    fn clear(&self) {
+        self.0.take();
+    }
+
+    fn get(&self) -> u8 {
+        self.0.get()
+    }
+}
+
+#[derive(Default)]
+pub struct SideTable {
+    pub cleared: Chair,
+    pub looked_at: Chair,
+}
+
+impl SideTable {
+    pub fn turn_over(&self) -> u8 {
+        self.cleared.clear();
+        self.looked_at.get()
+    }
+}
+
 // Quiet from here on.
 
 pub struct Words {

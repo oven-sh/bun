@@ -73,6 +73,11 @@ fn ui() {
             of = ["Table"]
             holding = ["Seat"]
 
+            [[mordant.full-resets]]
+            by = ["SideTable::turn_over"]
+            of = ["SideTable"]
+            holding = ["Chair"]
+
             [[mordant.forbidden-reach]]
             from = "hot_path"
             never = ["std::vec::Vec::push"]

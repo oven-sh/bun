@@ -3,7 +3,7 @@
 use crate::exprs::Exprs;
 use crate::flow::{Origin, Origins, Site};
 use crate::ir::*;
-use crate::{FastMap, FastSet, FieldId, Patterns, World};
+use crate::{FastMap, FastSet, FieldId, World};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum How {
@@ -141,17 +141,11 @@ impl World {
     }
 }
 
-/// Whether a method that is given `&` to a cell, an atomic or a lock can change what it holds.
-fn changes_cell(world: &World, cells: &Patterns, callee: Def) -> bool {
-    let (path, name) = (world.path(callee), world.name(callee));
-    let owner = path.rsplit_once("::").map_or("", |it| it.0);
-    let is_cell = ["core::cell::", "core::sync::atomic::", "std::sync::"]
-        .iter()
-        .any(|it| path.starts_with(it))
-        || cells.matches(owner);
-    is_cell
+/// Whether a method that is given `&` to a value with a cell, an atomic or a lock can change it.
+fn changes_cell(world: &World, receiver: Ty, callee: Def) -> bool {
+    !world.flags(receiver).has(TyFlags::FREEZE)
         && !matches!(
-            name,
+            world.name(callee),
             "get" | "load" | "borrow" | "try_borrow" | "read" | "with"
         )
 }
@@ -234,7 +228,7 @@ impl Fields<'_> {
     }
 }
 
-pub fn scan(world: &World, cells: &Patterns, exprs: &Exprs<'_>) -> OfBody {
+pub fn scan(world: &World, exprs: &Exprs<'_>) -> OfBody {
     let (body, origins, mut found) = (exprs.body, &exprs.origins, OfBody::default());
     let member = |ty| {
         world
@@ -252,7 +246,7 @@ pub fn scan(world: &World, cells: &Patterns, exprs: &Exprs<'_>) -> OfBody {
     for it in uses(world, body, origins) {
         let writes = match it.how {
             How::Assign | How::Pass(Mutability::Mut, ..) => true,
-            How::Pass(_, to, 0) => to.is_some_and(|to| changes_cell(world, cells, to)),
+            How::Pass(_, Some(to), 0) => changes_cell(world, world.place_ty(body, &it.place), to),
             _ => false,
         };
         let fields = world.fields_in(body, &it.place);

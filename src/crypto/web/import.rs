@@ -1,7 +1,5 @@
 //! `importKey()`, `getPublicKey()`, `toCryptoKey()` and structured clone.
 
-use core::ffi::c_int;
-
 use bun_boringssl_sys::{
     Asn1Value, CHACHA20_POLY1305_KEY_LENGTH, ClearErrorOnReturn, EC_KEY, EVP_PKEY, EVP_PKEY_EC,
     MarkPopErrorOnReturn, OwnedAsn1Sequence, OwnedEvpPkey, RSA, RsaPrivateComponents,
@@ -17,6 +15,8 @@ use crate::ec::{self, NamedCurve};
 use crate::jwk;
 use crate::key::{AsymmetricAlgorithm, Key, KeyType, OKP_PRIVATE_KEY_LENGTH};
 
+const READ_SPKI_FAILED: &str = "Failed to read asymmetric key";
+
 #[derive(Clone, Copy)]
 pub enum KeyData<'a> {
     /// In any format but [`KeyFormat::Jwk`].
@@ -25,8 +25,12 @@ pub enum KeyData<'a> {
     KeyObject(&'a Key),
 }
 
-/// The NID of the curve, and the point. `EVP_parse_public_key` does not know `id-ecDH` (RFC 5480, 2.1.2).
-fn parse_ec_spki(mut spki: &[u8], algorithm: Algorithm) -> Option<(Option<c_int>, Vec<u8>)> {
+/// `None` unless it names a curve and has a point. `EVP_parse_public_key` does not know `id-ecDH` (RFC 5480, 2.1.2).
+fn import_ec_spki(
+    mut spki: &[u8],
+    algorithm: Algorithm,
+    curve: NamedCurve,
+) -> Option<Result<OwnedEvpPkey>> {
     use Asn1Value::{BitString, Object, Sequence};
     const ID_EC_DH: &[u8] = b"\x2b\x81\x04\x01\x0c";
     let _pop = MarkPopErrorOnReturn::new();
@@ -35,12 +39,20 @@ fn parse_ec_spki(mut spki: &[u8], algorithm: Algorithm) -> Option<(Option<c_int>
         return None;
     };
     let identifier = OwnedAsn1Sequence::parse(&mut identifier)?;
-    let [Object(oid), Object(curve)] = identifier.elements()? else {
+    let [Object(oid), Object(parameters)] = identifier.elements()? else {
         return None;
     };
     let is_supported = oid.nid() == Some(EVP_PKEY_EC)
         || (oid.as_bytes() == ID_EC_DH && algorithm == Algorithm::Ecdh);
-    is_supported.then(|| (curve.nid(), point.to_vec()))
+    is_supported.then(|| {
+        ensure(
+            parameters.nid() == Some(curve.nid()),
+            ErrorKind::DataError,
+            NAMED_CURVE_MISMATCH,
+        )?;
+        ec::import_raw_public(curve.nid(), point)
+            .ok_or_else(|| Error::invalid_key_data(Cause::from_error_queue(READ_SPKI_FAILED)))
+    })
 }
 
 /// What follows an RSA key is ignored.
@@ -122,7 +134,6 @@ fn import_asymmetric(
     is_extractable: bool,
     usages: KeyUsages,
 ) -> Result<Option<Key>> {
-    const READ_SPKI_FAILED: &str = "Failed to read asymmetric key";
     let (algorithm, class) = (normalized.algorithm, normalized.algorithm.key_class());
     let is_private = match (data, class) {
         (KeyData::KeyObject(key), _) => key.key_type() == KeyType::Private,
@@ -176,16 +187,9 @@ fn import_asymmetric(
             Key::Private(check_parsed_key(parse_pkcs8(&bytes, class)?, normalized)?)
         }
         (KeyData::Bytes(KeyFormat::Spki, _), _, &Params::NamedCurve(Some(curve)))
-            if let Some((nid, point)) = parse_ec_spki(&bytes, algorithm) =>
+            if let Some(key) = import_ec_spki(&bytes, algorithm, curve) =>
         {
-            ensure(
-                nid == Some(curve.nid()),
-                ErrorKind::DataError,
-                NAMED_CURVE_MISMATCH,
-            )?;
-            Key::Public(ec::import_raw_public(curve.nid(), &point).ok_or_else(|| {
-                Error::invalid_key_data(Cause::from_error_queue(READ_SPKI_FAILED))
-            })?)
+            Key::Public(key?)
         }
         (KeyData::Bytes(KeyFormat::Spki, _), ..) => {
             let key = parse_der(&bytes, OwnedEvpPkey::parse_spki, READ_SPKI_FAILED)?;

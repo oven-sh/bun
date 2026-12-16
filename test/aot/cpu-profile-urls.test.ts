@@ -54,11 +54,12 @@ async function checkSamples(
   env: typeof bunEnv,
   check: (hits: HitCountsByCall) => void,
   onRun = (_: ProfileNode[]) => {},
+  cmd = [join(cwd, "program")],
 ) {
   const hits: HitCountsByCall = {};
   let total = 0;
   for (const end = Date.now() + 20_000; ;) {
-    const { stdout, exitCode } = await spawned([join(cwd, "program")], cwd, env);
+    const { stdout, exitCode } = await spawned(cmd, cwd, env);
     expect({ stdout, exitCode }).toEqual({ stdout: "true\n", exitCode: 0 });
     const nodes = readNodes(join(cwd, "own.cpuprofile"));
     rmSync(join(cwd, "own.cpuprofile"));
@@ -260,6 +261,33 @@ test("so does a job or a module that starts the profile", async () => {
   }
 });
 
+test.skipIf(!without("hardened build"))("a program file has the frames that an executable has", async () => {
+  using dir = tempDir("aot-cpu-profile-program-file", {
+    "main.ts": `
+      const list = Array.from({ length: 1000 }, (_, id) => ({ id }));
+      function computes(): number { let sum = 0; for (let i = 0; i < 100_000; i++) sum = (sum * 31 + i) | 0; return sum; }
+      function clones(): number { return structuredClone(list).length; }
+      let total = 0;
+      for (const step of [computes, clones])
+        for (const end = Date.now() + 200; Date.now() < end; ) total |= step();
+      console.log(total !== 0);`,
+  });
+  const cwd = String(dir);
+  await buildProgramThatProfilesItself(cwd, "--no-compile-runtime", "main.ts");
+
+  await checkSamples(
+    cwd,
+    bunEnv,
+    areMostlyIn(["(module) > computes"], ["clones > structuredClone"]),
+    nodes => {
+      for (const { callFrame } of nodes.filter(node => node.callFrame.functionName === "clones")) {
+        expect(callFrame).toMatchObject({ url: expect.stringMatching(/^file:\/\/.*\/main\.ts$/), lineNumber: 3 });
+      }
+    },
+    [bunExe(), "--aot-program-file", "program"],
+  );
+});
+
 test("a job that calls no function is (program)", async () => {
   using dir = tempDir("aot-cpu-profile-jobs-without-function", {
     "main.mjs": `
@@ -270,20 +298,25 @@ test("a job that calls no function is (program)", async () => {
       session.post("Profiler.setSamplingInterval", { interval: 100 });
       async function before() { await 0; }
       const resolved = Promise.resolve();
-      const hits = { "before": 0, "(program)": 0 };
-      const isRight = () => hits["(program)"] > 5 * hits["before"];
-      // A thread that is kept from running collects samples wherever it happens to be.
-      const needsMore = () => hits["before"] + hits["(program)"] < (isRight() ? 50 : 10_000);
+      const right = [], wrong = [];
       const deadline = Date.now() + 30_000;
-      for (let jobs = 20_000; needsMore() && Date.now() < deadline; jobs = Math.min(jobs * 2, 1_000_000)) {
+      // A thread that is kept from running collects samples wherever it happens to be, so one batch proves nothing.
+      let hits = { "before": 0, "(program)": 0 };
+      for (let jobs = 20_000; right.length < 3 && wrong.length < 3 && Date.now() < deadline; ) {
         resolved.then(() => session.post("Profiler.start"));
         before();
         for (let i = 0; i < jobs; i++) resolved.then();
         const { profile } = await resolved.then(() => session.post("Profiler.stop"));
         for (const { callFrame, hitCount } of profile.nodes)
           if (callFrame.functionName in hits) hits[callFrame.functionName] += hitCount;
+        if (hits["before"] + hits["(program)"] < 50) {
+          jobs = Math.min(jobs * 2, 1_000_000);
+          continue;
+        }
+        (hits["(program)"] > 5 * hits["before"] ? right : wrong).push(hits);
+        hits = { "before": 0, "(program)": 0 };
       }
-      console.log(isRight() || hits);`,
+      console.log(right.length > wrong.length || wrong);`,
   });
   const cwd = String(dir);
   await buildProgram(cwd, "main.mjs");

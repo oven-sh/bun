@@ -1120,6 +1120,7 @@ extern "C" void Bun__SamplingProfiler__report(JSC::VM* vm, BunString* out)
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(*vm);
         profiler->reportTopFunctionsAndBytecodes(report);
         // That DeferTermination throws on its way out if termination was requested, and SuspendExceptionScope expects none to be left.
+        ASSERT(!scope.exception() || vm->isTerminationException(scope.exception()));
         scope.clearException();
     }
     *out = Bun::toStringRef(report.toString()).leak();

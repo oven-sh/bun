@@ -1,7 +1,7 @@
 // Runs alone: it compares what a timer samples with a clock.
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "fs";
-import { bunEnv, bunExe, isGlibc, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isGlibc, isLinux, isWindows, libcPathForDlopen, tempDir } from "harness";
 import { join } from "path";
 
 // Every workload below is time-bounded for 500ms. The sampler is a thread of its own, which on a busy machine runs a few
@@ -854,10 +854,10 @@ describe.concurrent("--cpu-prof", () => {
     });
 
     test("a C function that optimized code calls belongs to its caller", async () => {
-      const { nodes, json } = await againIfNotSampled(
+      const { nodes, samples } = await againIfNotSampled(
         [60, 300],
-        rounds =>
-          runWithBothFormats(
+        async rounds => {
+          const { nodes, json } = await runWithBothFormats(
             [],
             `import { noInline } from "bun:jsc";
              function sines(sum) {
@@ -877,24 +877,150 @@ describe.concurrent("--cpu-prof", () => {
                for (const end = performance.now() + 5; performance.now() < end; ) sum = integers(sum);
              }
              for (let i = 0; i < ${rounds}; i++) repeatSines(0), repeatIntegers(0);`,
-          ),
-        ({ samples }) => samples >= 100,
+          );
+          // More in a row than fit into 5ms are those of a thread that is kept from running, wherever it happens to be.
+          const isInStep = (id: number, i: number, ids: number[]) =>
+            i < 6 || ids.slice(i - 6, i).some(before => before !== id);
+          return { nodes, samples: JSON.parse(json).samples.filter(isInStep) as number[] };
+        },
+        ({ samples }) => samples.length >= 100,
       );
       const callers = nodes.filter(node => node.callFrame.functionName === "repeatSines");
       const callees = nodes.filter(node => callers.some(caller => caller.children?.includes(node.id)));
-
-      // A thread that is kept from running collects samples wherever it happens to be, so those in a row count once.
-      const visited = JSON.parse(json).samples.filter((id: number, i: number, ids: number[]) => id !== ids[i - 1]);
-      const visits = (nodes: any[], ...names: string[]) =>
-        visited.filter((id: number) =>
-          nodes.some(node => node.id === id && names.includes(node.callFrame.functionName)),
-        ).length;
+      const samplesIn = (nodes: any[], ...names: string[]) =>
+        samples.filter(id => nodes.some(node => node.id === id && names.includes(node.callFrame.functionName))).length;
 
       expect({
-        sines: visits(nodes, "sines", "sin"),
-        besideSines: visits([...callers, ...callees], "repeatSines", "now"),
-        integers: visits(nodes, "integers"),
-      }).toSatisfy(visits => visits.sines > visits.integers / 4 && visits.sines > 2 * visits.besideSines);
+        sines: samplesIn(nodes, "sines", "sin"),
+        besideSines: samplesIn([...callers, ...callees], "repeatSines", "now"),
+        integers: samplesIn(nodes, "integers"),
+      }).toSatisfy(hits => hits.sines > hits.integers / 4 && hits.sines > 4 * hits.besideSines);
+    });
+
+    test("a function keeps its time if code is compiled right after it", async () => {
+      const areAlike = (hits: { inARow: number; beforeEval: number }) =>
+        hits.inARow >= 10 && hits.beforeEval > hits.inARow / 3;
+      const hits = await againIfNotSampled(
+        [500, 1500],
+        async ms => {
+          const { nodes } = await runWithBothFormats(
+            [],
+            `import { noInline } from "bun:jsc";
+             function inARow(count) {
+               let sum = 0;
+               for (let i = 0; i < count; i++) sum = (sum * 31 + i) | 0;
+               return sum;
+             }
+             function beforeEval(count) {
+               let sum = 0;
+               for (let i = 0; i < count; i++) sum = (sum * 31 + i) | 0;
+               return sum;
+             }
+             noInline(inARow);
+             noInline(beforeEval);
+             for (let count = 100, end = performance.now() + ${ms}; performance.now() < end; ) {
+               const start = performance.now();
+               for (let i = 0; i < 200; i++) inARow(count);
+               const middle = performance.now();
+               for (let i = 0; i < 200; i++) beforeEval(count), (0, eval)("this");
+               // Both are short: what was lost is the time it takes to suspend a thread.
+               const loops = middle - start, evals = performance.now() - middle - loops;
+               count = Math.max(count * Math.min(Math.max(evals / 2 / loops, 1 / 4), 16), 50);
+             }`,
+          );
+          return { inARow: hitCount(nodes, "inARow"), beforeEval: hitCount(nodes, "beforeEval") };
+        },
+        areAlike,
+      );
+
+      expect(hits).toSatisfy(areAlike);
+    });
+
+    test.skipIf(!isLinux).each([
+      {
+        name: "WebAssembly traps",
+        prepare: `
+          // (module (memory 1) (func (export "load") (param i32) (result i32) (i32.load (local.get 0))))
+          const bytes = Uint8Array.fromBase64("AGFzbQEAAAABBgFgAX8BfwMCAQAFAwEAAQcIAQRsb2FkAAAKCQEHACAAKAIACw==");
+          const { load } = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
+          const fail = () => load(0x7ffffff0), isExpected = error => error instanceof WebAssembly.RuntimeError;`,
+      },
+      {
+        name: "optimized code is interrupted",
+        prepare: `
+          import { Script } from "node:vm";
+          const script = new Script("for (let i = 0; ; i++);");
+          const fail = () => script.runInThisContext({ timeout: ms / ${isDebug || isASAN ? 4 : 100} });
+          const isExpected = error => error.code === "ERR_SCRIPT_EXECUTION_TIMEOUT";`,
+      },
+    ])("$name while signal handlers run on another stack", async ({ prepare }) => {
+      const hitsBelow = (nodes: any[], node: any): number =>
+        (node.children ?? []).reduce((sum: number, id: number) => sum + hitsBelow(nodes, nodes[id - 1]), node.hitCount);
+      const fewestHits = (nodes: any[]) =>
+        Math.min(
+          ...["faults", "suspensions"].map(name =>
+            hitsBelow(nodes, nodes.find(node => node.callFrame.functionName === name) ?? { hitCount: 0 }),
+          ),
+        );
+      const { stdout, nodes } = await againIfNotSampled(
+        [300, 1000],
+        ms =>
+          runWithBothFormats(
+            [`--cpu-prof-interval=${isDebug || isASAN ? 1000 : 100}`],
+            `import { dlopen, ptr } from "bun:ffi";
+             const { alarm, sigaction, sigaltstack } = dlopen(${JSON.stringify(libcPathForDlopen())}, {
+               alarm: { args: ["u32"], returns: "u32" },
+               sigaction: { args: ["i32", "ptr", "ptr"], returns: "i32" },
+               sigaltstack: { args: ["ptr", "ptr"], returns: "i32" },
+             }).symbols;
+             alarm(30); // Ends the process if it hangs.
+             const ms = ${ms};
+             ${prepare}
+
+             const stack = (globalThis.stack = Buffer.alloc(1 << 20)), previousStack = new BigUint64Array(3);
+             const results = [sigaltstack(new BigUint64Array([BigInt(ptr(stack)), 0n, BigInt(stack.length)]), previousStack)];
+
+             let calls = 0, failures = 0, handlers = 0;
+             function failWithHandlerOnStack(signal) {
+               // What the Go runtime does to the handlers that it finds.
+               const SA_ONSTACK = 0x08000000, handler = 8, mask = 128, flags = 8, restorer = 8;
+               const action = new DataView(new ArrayBuffer(handler + mask + flags + restorer));
+               results.push(sigaction(signal, null, action));
+               handlers += action.getBigUint64(0, true) > 1n;
+               action.setUint32(handler + mask, action.getUint32(handler + mask, true) | SA_ONSTACK, true);
+               results.push(sigaction(signal, action, null));
+
+               for (const end = performance.now() + ms; performance.now() < end; calls++) {
+                 try {
+                   fail();
+                 } catch (error) {
+                   failures += isExpected(error);
+                 }
+               }
+             }
+             const SIGSEGV = 11, SIGPWR = 30;
+             (function faults() { failWithHandlerOnStack(SIGSEGV); })();
+             const stackWasUsed = !stack.equals(Buffer.alloc(stack.length));
+             (function suspensions() { failWithHandlerOnStack(SIGPWR); })();
+             results.push(sigaltstack(previousStack, null));
+             console.log(JSON.stringify({ results, handlers, allFail: failures === calls, stackWasUsed }));`,
+            {
+              ...bunEnv,
+              ASAN_OPTIONS: `${bunEnv.ASAN_OPTIONS ?? ""}:allow_user_segv_handler=1`,
+              BUN_JSC_useConcurrentJIT: "0",
+              BUN_JSC_useWasmIPInt: "0",
+            },
+          ),
+        ({ stdout, nodes }) => fewestHits(nodes) >= 100 && JSON.parse(stdout).stackWasUsed,
+      );
+
+      expect(JSON.parse(stdout)).toEqual({
+        results: [0, 0, 0, 0, 0, 0],
+        handlers: 2,
+        allFail: true,
+        stackWasUsed: true,
+      });
+      expect(fewestHits(nodes)).toBeGreaterThan(25);
     });
 
     test("a call that returns before its stack is read belongs to the function that was called", async () => {

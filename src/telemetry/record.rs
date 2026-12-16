@@ -39,15 +39,11 @@ impl Carried {
 #[inline(always)]
 fn key_bit(key: &[u8]) -> u64 {
     let n = key.len();
-    let h = match n {
-        0 => 0,
-        _ => {
-            n.wrapping_mul(31)
-                ^ (key[0] as usize).wrapping_mul(7)
-                ^ (key[n - 1] as usize).wrapping_mul(13)
-                ^ (key[n / 2] as usize)
-        }
-    };
+    let byte = |at: Option<&u8>| at.map_or(0, |&b| b as usize);
+    let h = n.wrapping_mul(31)
+        ^ byte(key.first()).wrapping_mul(7)
+        ^ byte(key.last()).wrapping_mul(13)
+        ^ byte(key.get(n / 2));
     1u64 << (h & 63)
 }
 

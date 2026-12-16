@@ -460,9 +460,9 @@ pub fn from_env(get: &dyn Fn(&str) -> Option<Vec<u8>>) -> EnvConfig {
             if n.is_empty() {
                 continue;
             }
-            let (n, force) = match n.last() {
-                Some(b'!') => (&n[..n.len() - 1], Some(true)),
-                Some(b'?') => (&n[..n.len() - 1], Some(false)),
+            let (n, force) = match n {
+                [name @ .., b'!'] => (name, Some(true)),
+                [name @ .., b'?'] => (name, Some(false)),
                 _ => (n, None),
             };
             match Instrument::from_name(n) {

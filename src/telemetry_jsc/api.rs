@@ -359,12 +359,12 @@ impl ContextManager {
         if target.is_callable() {
             return bind("bound", target);
         }
-        if target.is_object()
+        if let Some(emitter) = target.get_object()
             && let Some(emit) = target.get(global, "emit")?
             && emit.is_callable()
             && !engine::is_forwarder(emit, Bun__Telemetry__callBound)
         {
-            engine::assign(global, target, "emit", bind("emit", emit)?)?;
+            engine::assign(global, emitter, "emit", bind("emit", emit)?)?;
         }
         Ok(target)
     }
@@ -429,7 +429,7 @@ fn set_header(
         set.call_for_running_script(global, setter, &[carrier, key, value])?;
     } else if let Some(set) = method(global, carrier, "set")? {
         set.call_for_running_script(global, carrier, &[key, value])?;
-    } else if carrier.is_object() {
+    } else if let Some(carrier) = carrier.get_object() {
         engine::assign(global, carrier, name, value)?;
     }
     Ok(())

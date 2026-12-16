@@ -4,7 +4,7 @@ use core::ffi::c_void;
 
 use bun_core::{String as BunString, StringView};
 use bun_jsc::host_fn::{JSHostFn, from_js_host_call, from_js_host_call_generic};
-use bun_jsc::{JSGlobalObject, JSPromise, JSType, JSValue, JsResult};
+use bun_jsc::{JSGlobalObject, JSObject, JSPromise, JSType, JSValue, JsResult};
 
 #[repr(C)]
 #[derive(Default)]
@@ -57,9 +57,9 @@ unsafe extern "C" {
         error: JSValue,
         out: &mut ErrorDescription,
     ) -> bool;
-    fn Bun__Telemetry__assign(
+    safe fn Bun__Telemetry__assign(
         global: &JSGlobalObject,
-        object: JSValue,
+        object: &JSObject,
         key: &BunString,
         value: JSValue,
     );
@@ -230,14 +230,12 @@ pub(crate) fn describe_pending_exception(global: &JSGlobalObject) -> Option<Erro
 /// `object[key] = value`
 pub(crate) fn assign(
     global: &JSGlobalObject,
-    object: JSValue,
+    object: &JSObject,
     key: &'static str,
     value: JSValue,
 ) -> JsResult<()> {
-    assert!(object.is_object());
     from_js_host_call_generic(global, || {
-        // SAFETY: `object` is an object.
-        unsafe { Bun__Telemetry__assign(global, object, &BunString::static_(key), value) }
+        Bun__Telemetry__assign(global, object, &BunString::static_(key), value)
     })
 }
 

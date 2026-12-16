@@ -498,8 +498,10 @@ pub fn forwarded_client<'a>(
         let first = strings::split(f, b",").next().unwrap_or(f);
         for param in strings::split(first, b";") {
             let param = strings::trim(param, b" \t");
-            if param.len() > 4 && param[..4].eq_ignore_ascii_case(b"for=") {
-                return without_port(strings::trim(&param[4..], b"\""));
+            if let Some((name, value @ [_, ..])) = param.split_first_chunk::<4>()
+                && name.eq_ignore_ascii_case(b"for=")
+            {
+                return without_port(strings::trim(value, b"\""));
             }
         }
     }

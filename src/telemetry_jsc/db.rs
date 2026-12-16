@@ -2,6 +2,7 @@
 
 use core::ffi::{CStr, c_char};
 
+use bun_core::strings::CodeUnits;
 use bun_jsc::{JSGlobalObject, JSValue};
 use bun_removable_features::removable_definition;
 use bun_telemetry::db::{self, QUERY_TEXT_MAX, sql_operation};
@@ -105,10 +106,9 @@ impl QuerySpan {
 }
 
 fn describe_sql(record: &mut Record, statement: &bun_core::String) {
-    let operation = if statement.is_utf16() {
-        sql_operation(statement.utf16())
-    } else {
-        sql_operation(statement.byte_slice())
+    let operation = match statement.to_encoded_slice().code_units() {
+        CodeUnits::U8(latin1) => sql_operation(latin1),
+        CodeUnits::U16(utf16) => sql_operation(utf16),
     };
     // A code unit takes a byte or more, so this is over the limit if the statement is.
     let text = capture_db_statement().then(|| statement.trunc(QUERY_TEXT_MAX + 1));

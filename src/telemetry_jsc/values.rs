@@ -14,11 +14,10 @@ const MAX_ARRAY_ELEMENTS: u32 = 4096;
 
 #[optimize(speed)]
 fn non_string_scalar(value: JSValue) -> Option<Value<'static>> {
-    if value.is_int32() {
-        return Some(Value::Int(value.as_int32().into()));
+    if let Some(n) = value.get_int32() {
+        return Some(Value::Int(n.into()));
     }
-    if value.is_number() {
-        let n = value.as_number();
+    if let Some(n) = value.get_number() {
         let is_safe_integer = n.trunc() == n && n.abs() <= bun_jsc::MAX_SAFE_INTEGER as f64;
         return Some(if is_safe_integer {
             Value::Int(n as i64)
@@ -26,8 +25,8 @@ fn non_string_scalar(value: JSValue) -> Option<Value<'static>> {
             Value::Double(n)
         });
     }
-    if value.is_boolean() {
-        return Some(Value::Bool(value.as_boolean()));
+    if let Some(boolean) = value.get_boolean() {
+        return Some(Value::Bool(boolean));
     }
     if value.is_big_int() && value.is_big_int_in_int64_range(i64::MIN, i64::MAX) {
         return JSBigInt::from_js(&value).map(|n| Value::Int(n.to_int64()));
@@ -162,8 +161,7 @@ fn given_time_input(global: &JSGlobalObject, value: JSValue) -> u64 {
             0
         }
     };
-    if value.is_number() {
-        let ms = value.as_number();
+    if let Some(ms) = value.get_number() {
         // As in the SDK, a number up to `performance.now()` is one of its readings.
         let uptime_ns = global.bun_vm().origin_timer.elapsed().as_nanos() as u64;
         if ms >= 0.0 && ms * 1e6 <= uptime_ns as f64 {

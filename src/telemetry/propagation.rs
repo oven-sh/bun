@@ -10,10 +10,8 @@ pub const TRACEPARENT_LEN: usize = 55;
 /// allowed. Version `ff` is invalid.
 #[optimize(speed)]
 pub fn parse_traceparent(h: &[u8]) -> Option<SpanContext> {
-    let h = bun_core::strings::trim(h, b" \t");
-    if h.len() < TRACEPARENT_LEN {
-        return None;
-    }
+    let (h, more_fields) =
+        bun_core::strings::trim(h, b" \t").split_first_chunk::<TRACEPARENT_LEN>()?;
     let hex_byte = |pair: &[u8]| -> Option<u8> {
         let mut b = [0u8; 1];
         bun_core::strings::decode_hex_to_bytes(&mut b, pair).ok()?;
@@ -26,17 +24,14 @@ pub fn parse_traceparent(h: &[u8]) -> Option<SpanContext> {
     if h[2] != b'-' || h[35] != b'-' || h[52] != b'-' {
         return None;
     }
-    if version == 0 && h.len() != TRACEPARENT_LEN {
-        return None;
-    }
-    if version != 0 && h.len() > TRACEPARENT_LEN && h[55] != b'-' {
+    if more_fields
+        .first()
+        .is_some_and(|&c| version == 0 || c != b'-')
+    {
         return None;
     }
     // Spec: lowercase hex only.
-    if h[..TRACEPARENT_LEN]
-        .iter()
-        .any(|c| matches!(c, b'A'..=b'F'))
-    {
+    if h.iter().any(|c| matches!(c, b'A'..=b'F')) {
         return None;
     }
     let trace_id = TraceId::from_hex(&h[3..35])?;

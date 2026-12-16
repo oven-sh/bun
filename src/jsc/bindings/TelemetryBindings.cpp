@@ -446,9 +446,8 @@ extern "C" bool Bun__Telemetry__describePassingError(JSGlobalObject* globalObjec
 }
 
 // `object[key] = value`
-extern "C" void Bun__Telemetry__assign(JSGlobalObject* globalObject, EncodedJSValue encodedObject, const BunString* key, EncodedJSValue value)
+extern "C" void Bun__Telemetry__assign(JSGlobalObject* globalObject, JSObject* object, const BunString* key, EncodedJSValue value)
 {
-    JSObject* object = asObject(JSValue::decode(encodedObject));
     PutPropertySlot slot(object, true);
     object->methodTable()->put(object, globalObject, Identifier::fromString(getVM(globalObject), key->toWTFString()), JSValue::decode(value), slot);
 }

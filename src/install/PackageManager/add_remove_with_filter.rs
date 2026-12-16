@@ -720,7 +720,7 @@ pub(super) fn update_filtered_workspaces_and_install(
         package_json_write_back::record(
             manager,
             pending.target.clone(),
-            subcommand != Subcommand::Remove,
+            !pending.received.is_empty(),
         );
     }
     if subcommand == Subcommand::Remove && changed.is_empty() {

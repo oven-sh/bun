@@ -1,0 +1,68 @@
+warning: `heap_size` does not read `body`, which has the type of `title`
+  --> $DIR/forgotten_field.rs:11:12
+   |
+LL |     pub fn heap_size(&self) -> usize {
+   |            ^^^^^^^^^
+   |
+note: the field
+  --> $DIR/forgotten_field.rs:6:5
+   |
+LL |     body: String,
+   |     ^^^^
+   = help: handle it like the other fields
+   = note: `#[warn(forgotten_field)]` on by default
+
+warning: `compare` does not read `revision`, which `equals` reads
+  --> $DIR/forgotten_field.rs:26:12
+   |
+LL |     pub fn compare(&self, other: &Pin) -> Ordering {
+   |            ^^^^^^^
+   |
+note: the field
+  --> $DIR/forgotten_field.rs:18:5
+   |
+LL |     revision: u32,
+   |     ^^^^^^^^
+   = help: handle it like the other fields
+
+warning: `hash_into` does not read `is_mirrored`, which is set along with the fields that it hashes
+  --> $DIR/forgotten_field.rs:44:12
+   |
+LL |     pub fn hash_into(&self, state: &mut impl Hasher) {
+   |            ^^^^^^^^^
+   |
+note: the field
+  --> $DIR/forgotten_field.rs:36:5
+   |
+LL |     is_mirrored: bool,
+   |     ^^^^^^^^^^^
+   = help: handle it like the other fields
+
+warning: neither `turn_over` nor what it calls, four calls deep, writes `guests`
+  --> $DIR/forgotten_field.rs:63:12
+   |
+LL |     pub fn turn_over(&mut self) {
+   |            ^^^^^^^^^
+   |
+note: the field
+  --> $DIR/forgotten_field.rs:55:9
+   |
+LL |     pub guests: Vec<Option<Seat>>,
+   |         ^^^^^^
+   = help: handle it like the other fields
+
+warning: neither `turn_over` nor what it calls, four calls deep, writes `looked_at`
+  --> $DIR/forgotten_field.rs:93:12
+   |
+LL |     pub fn turn_over(&self) -> u8 {
+   |            ^^^^^^^^^
+   |
+note: the field
+  --> $DIR/forgotten_field.rs:89:9
+   |
+LL |     pub looked_at: Chair,
+   |         ^^^^^^^^^
+   = help: handle it like the other fields
+
+warning: 5 warnings emitted
+

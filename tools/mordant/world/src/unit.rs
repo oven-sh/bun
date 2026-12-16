@@ -22,7 +22,7 @@ pub struct Unit {
 }
 
 /// The last byte is the version of the format. The length of the facts follows.
-const MAGIC: &[u8; 8] = b"mordant\x06";
+const MAGIC: &[u8; 8] = b"mordant\x07";
 
 /// Where the facts of a file start, if it is whole and of this format.
 pub(crate) fn facts_start(bytes: &[u8]) -> Option<usize> {

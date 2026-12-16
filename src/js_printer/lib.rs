@@ -720,9 +720,9 @@ pub mod analyze_transpiled_module {
         /// What JSC makes of the attributes that `print_import_attributes` prints.
         pub(crate) fn fetch_parameters(
             &mut self,
-            record: &bun_ast::ImportRecord,
+            printed_type: Option<bun_ast::Loader>,
         ) -> FetchParameters {
-            match record.attributes.loader() {
+            match printed_type {
                 None => FetchParameters::None,
                 Some(bun_ast::Loader::Json) => FetchParameters::Json,
                 Some(loader) => {
@@ -1380,6 +1380,13 @@ impl OnSourceMapChunk for core::cell::Cell<Option<SourceMap::Chunk>> {
 // ───────────────────────────────────────────────────────────────────────────
 use js_ast::{CommonJSNamedExports, TsEnumsMap};
 
+/// Where hmr-module.ts gets the bytes of a WebAssembly file.
+pub enum DevServerWasmFile {
+    Fetched,
+    OnDisk,
+    Base64(Vec<u8>),
+}
+
 pub struct Options<'a> {
     pub bundling: bool,
     pub to_commonjs_ref: Ref,
@@ -1405,6 +1412,8 @@ pub struct Options<'a> {
 
     pub module_info: Option<&'a mut analyze_transpiled_module::ModuleInfo>,
     pub input_files_for_dev_server: Option<&'a [bun_ast::Source<'a>]>,
+    pub wasm_file_for_dev_server: Option<DevServerWasmFile>,
+    pub input_loader: Option<bun_ast::Loader>,
 
     /// Borrowed from `BundledAst.commonjs_named_exports`; the printer only
     /// reads from it.
@@ -1499,6 +1508,8 @@ impl<'a> Default for Options<'a> {
             target: bun_ast::Target::Browser,
             module_info: None,
             input_files_for_dev_server: None,
+            wasm_file_for_dev_server: None,
+            input_loader: None,
             commonjs_named_exports: None,
             commonjs_named_exports_deoptimized: false,
             commonjs_module_exports_assigned_deoptimized: false,
@@ -1694,6 +1705,11 @@ pub(crate) mod __gated_printer {
         }
     }
 
+    fn binds_namespace(s: &S::Import, record: &ImportRecord) -> bool {
+        !s.star_name_loc.is_empty()
+            || (record.flags).contains(ImportRecordFlags::CONTAINS_IMPORT_STAR)
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Dialect {
         Js,
@@ -1719,7 +1735,8 @@ pub(crate) mod __gated_printer {
         pub(crate) prev_num_end: i32,
         pub(crate) need_space_before_identifier: i32,
         pub(crate) with_nesting: u32,
-        pub(crate) declares_nan_or_undefined: core::cell::OnceCell<bool>,
+        pub(crate) declares_nan: core::cell::OnceCell<bool>,
+        pub(crate) declares_undefined: core::cell::OnceCell<bool>,
         pub(crate) writer: W,
 
         pub(crate) renamer: rename::Renamer<'a>,
@@ -2161,14 +2178,15 @@ pub(crate) mod __gated_printer {
             Level::Comma
         }
 
-        /// "with (x) NaN" may mean "x.NaN", and without a renamer a variable can have either name.
-        fn may_shadow_nan_or_undefined(&self) -> bool {
+        /// "with (x) NaN" may mean "x.NaN", and without a renamer a variable can have the name.
+        #[inline]
+        fn may_shadow(&self, name: &[u8], is_declared: &core::cell::OnceCell<bool>) -> bool {
             self.with_nesting != 0
                 || (!self.options.has_run_symbol_renamer
-                    && *self.declares_nan_or_undefined.get_or_init(|| {
+                    && *is_declared.get_or_init(|| {
                         let mut symbols = self.symbols().symbols_for_source.iter().flatten();
                         symbols.any(|symbol| {
-                            matches!(symbol.original_name, b"NaN" | b"undefined")
+                            symbol.original_name == name
                                 && symbol.kind != js_ast::symbol::Kind::Unbound
                         })
                     }))
@@ -2182,7 +2200,8 @@ pub(crate) mod __gated_printer {
 
         #[inline]
         pub(crate) fn print_undefined(&mut self, loc: bun_ast::Loc, level: Level) {
-            if self.options.minify_syntax || self.may_shadow_nan_or_undefined() {
+            if self.options.minify_syntax || self.may_shadow(b"undefined", &self.declares_undefined)
+            {
                 if level.gte(Level::Prefix) {
                     self.add_source_mapping(loc);
                     self.print(b"(void 0)");
@@ -2642,7 +2661,7 @@ pub(crate) mod __gated_printer {
         }
 
         pub(crate) fn print_class(&mut self, class: &G::Class) {
-            let name_to_keep = if self.keeps_names() {
+            let mut name_to_keep = if self.keeps_names() {
                 self.class_name_to_keep(class)
             } else {
                 None
@@ -2661,11 +2680,12 @@ pub(crate) mod __gated_printer {
             self.print_newline();
             self.indent();
 
-            if let Some(name) = name_to_keep {
-                self.print_class_name_block(class, name);
-            }
-
             for item in slice_of(class.properties).iter() {
+                if let Some(name) =
+                    name_to_keep.take_if(|_| keep_names::is_static_initializer(item))
+                {
+                    self.print_class_name_block(class, name);
+                }
                 self.print_semicolon_if_needed();
                 self.print_indent();
 
@@ -2685,6 +2705,10 @@ pub(crate) mod __gated_printer {
                 } else {
                     self.print_newline();
                 }
+            }
+
+            if let Some(name) = name_to_keep {
+                self.print_class_name_block(class, name);
             }
 
             self.needs_semicolon = false;
@@ -2971,7 +2995,7 @@ pub(crate) mod __gated_printer {
                 }
             }
 
-            if record.source_index.is_valid() {
+            if record.source_index.is_valid() && record.phase != ImportPhase::Source {
                 let mut meta = self.options.require_or_import_meta_for_source(
                     record.source_index.get(),
                     was_unwrapped_require,
@@ -3244,15 +3268,12 @@ pub(crate) mod __gated_printer {
             let wrap_with_to_esm = record.flags.contains(ImportRecordFlags::WRAP_WITH_TO_ESM);
 
             // Allow it to fail at runtime, if it should
-            if module_type != bundle_opts::Format::InternalBakeDev
-                || record.phase != ImportPhase::Evaluation
-            {
+            if module_type != bundle_opts::Format::InternalBakeDev {
                 self.print_import_call_start(record.phase);
                 self.print_expr_comments(leading_interior_comments);
                 self.print_import_record_path(record);
             } else {
-                self.print_symbol(self.options.hmr_ref);
-                self.print(b".dynamicImport(");
+                self.print_dev_server_import_call_start(record.phase);
                 let path = &record.path;
                 self.print_string_literal_utf8(path.pretty, false);
             }
@@ -3260,7 +3281,9 @@ pub(crate) mod __gated_printer {
             // A bundled target is now a JavaScript chunk: attributes such as
             // `with { type: "json" }` described the source file, not the chunk.
             if !import_options.is_missing()
-                && !record.flags.contains(ImportRecordFlags::IMPORTS_CHUNK)
+                && !record.flags.intersects(
+                    ImportRecordFlags::IMPORTS_CHUNK | ImportRecordFlags::IMPORTS_BUNDLED_SOURCE,
+                )
             {
                 self.print_whitespacer(ws!(b", "));
                 self.print_expr(import_options, Level::Comma, ExprFlagSet::empty());
@@ -3296,6 +3319,14 @@ pub(crate) mod __gated_printer {
                 ImportPhase::Evaluation => self.print(b"import("),
                 ImportPhase::Defer => self.print(b"import.defer("),
                 ImportPhase::Source => self.print(b"import.source("),
+            }
+        }
+
+        fn print_dev_server_import_call_start(&mut self, phase: ImportPhase) {
+            self.print_symbol(self.options.hmr_ref);
+            match phase {
+                ImportPhase::Evaluation | ImportPhase::Defer => self.print(b".dynamicImport("),
+                ImportPhase::Source => self.print(b".importSource("),
             }
         }
 
@@ -4009,11 +4040,11 @@ pub(crate) mod __gated_printer {
 
                         self.print_space_before_identifier();
                         self.add_source_mapping(expr.loc);
-                        if self.options.module_type == bundle_opts::Format::InternalBakeDev
-                            && phase == ImportPhase::Evaluation
-                        {
-                            self.print_symbol(self.options.hmr_ref);
-                            self.print(b".dynamicImport(");
+                        let is_dev_server =
+                            self.options.module_type == bundle_opts::Format::InternalBakeDev;
+                        let has_loader = self.dialect == Dialect::BunJs;
+                        if is_dev_server && !(has_loader && phase == ImportPhase::Defer) {
+                            self.print_dev_server_import_call_start(phase);
                         } else {
                             self.print_import_call_start(phase);
                         }
@@ -4024,8 +4055,38 @@ pub(crate) mod __gated_printer {
                             self.print_whitespacer(ws!(b", "));
                             self.print_expr(e.options, Level::Comma, ExprFlagSet::empty());
                         }
+                        // On the server, Bun's own loader finds a source that is not in the bundle.
+                        if is_dev_server && has_loader && phase == ImportPhase::Source {
+                            if e.options.is_missing() {
+                                self.print(b", void 0");
+                            }
+                            self.print(b", (id, opts) => import.source(id, opts)");
+                        }
 
                         self.print(b")");
+                        if wrap {
+                            self.print(b")");
+                        }
+                    } else if let record = self.import_record(e.import_record_index as usize)
+                        && record
+                            .flags
+                            .contains(ImportRecordFlags::IMPORTS_BUNDLED_SOURCE)
+                        && record.phase == ImportPhase::Evaluation
+                    {
+                        let wrap = level.gte(Level::New) || flags.contains(ExprFlag::IsNewTarget);
+                        if wrap {
+                            self.print(b"(");
+                        }
+                        self.add_source_mapping(expr.loc);
+                        self.print_require_or_import_expr(
+                            e.import_record_index,
+                            false,
+                            &[],
+                            e.options,
+                            Level::Postfix,
+                            ExprFlagSet::empty(),
+                        );
+                        self.print_whitespacer(ws!(b".then((m) => m.default)"));
                         if wrap {
                             self.print(b")");
                         }
@@ -5095,9 +5156,11 @@ pub(crate) mod __gated_printer {
         fn is_in_first_word_of_returned_value(&self) -> bool {
             let text = self.writer.slice();
             !self.options.minify_whitespace
-                && (text.iter().rposition(u8::is_ascii_whitespace))
-                    .and_then(|space| text.get(..space))
-                    .is_some_and(|it| it.ends_with(b"return") || it.ends_with(b"=>"))
+                && (text
+                    .iter()
+                    .rposition(|&it| it.is_ascii_whitespace() || it == b')'))
+                .and_then(|end| text.get(..=end))
+                .is_some_and(|it| it.ends_with(b"return ") || it.ends_with(b"=> "))
         }
 
         /// The target of a call, or the tag of a template.
@@ -5236,7 +5299,7 @@ pub(crate) mod __gated_printer {
         pub(crate) fn number_property_key_must_be_computed(&self, value: f64) -> bool {
             value.is_sign_negative()
                 || (value == f64::INFINITY && self.prints_infinity_as_division())
-                || (value.is_nan() && self.may_shadow_nan_or_undefined())
+                || (value.is_nan() && self.may_shadow(b"NaN", &self.declares_nan))
         }
 
         /// Returns true if `key` must be printed as `[key]`. YAML and JSON5 keys can be any value.
@@ -5357,7 +5420,7 @@ pub(crate) mod __gated_printer {
                 }
 
                 // Handle key syntax compression for cross-module constant inlining
-                if self.folds_late()
+                if self.options.minify_syntax
                     && item.flags.contains(js_ast::flags::Property::IsComputed)
                     && let Some(key) = item.key.and_then(|key| self.late_fold_key(key))
                 {
@@ -5997,12 +6060,12 @@ pub(crate) mod __gated_printer {
 
                     let import_record = self.import_record(s.import_record_index as usize);
                     self.print_import_record_path(import_record);
-                    self.print_import_attributes(import_record);
+                    let printed_type = self.print_import_attributes(import_record);
                     self.print_semicolon_after_statement();
 
                     if let Some(mi) = self.module_info() {
                         let irp_id = mi.str(import_record.path.text);
-                        let fetch_parameters = mi.fetch_parameters(import_record);
+                        let fetch_parameters = mi.fetch_parameters(printed_type);
                         mi.request_module(irp_id, fetch_parameters);
                         if let Some(alias) = &s.alias {
                             let alias_id = mi.str(alias.original_name.slice());
@@ -6165,32 +6228,10 @@ pub(crate) mod __gated_printer {
 
                     self.print_whitespacer(ws!(b"} from "));
                     self.print_import_record_path(import_record);
-                    self.print_import_attributes(import_record);
+                    let printed_type = self.print_import_attributes(import_record);
                     self.print_semicolon_after_statement();
 
-                    if self.module_info.is_some() {
-                        // reshaped for borrowck — re-borrow module_info per item so
-                        // `name_for_symbol` (which borrows `self`) can run between uses.
-                        let (irp_id, fetch_parameters) = {
-                            let mi = self.module_info().expect("infallible: module_info enabled");
-                            let id = mi.str(import_record.path.text);
-                            let fetch_parameters = mi.fetch_parameters(import_record);
-                            mi.request_module(id, fetch_parameters);
-                            (id, fetch_parameters)
-                        };
-                        for item in slice_of(s.items).iter() {
-                            let name = self.name_for_symbol(item.name.ref_);
-                            let mi = self.module_info().expect("infallible: module_info enabled");
-                            let alias_id = mi.str(item.alias.slice());
-                            let name_id = mi.str(name);
-                            mi.add_export_info_indirect(
-                                alias_id,
-                                name_id,
-                                irp_id,
-                                fetch_parameters,
-                            );
-                        }
-                    }
+                    self.record_export_from(s, import_record, printed_type);
                 }
                 StmtData::SLocal(s) => {
                     // `const { a } = await import(…)` whose names are all bound
@@ -6462,8 +6503,7 @@ pub(crate) mod __gated_printer {
                     debug_assert!(self.options.module_type != bundle_opts::Format::InternalBakeDev);
 
                     let record: &ImportRecord = self.import_record(s.import_record_index as usize);
-                    let has_star = !s.star_name_loc.is_empty()
-                        || (record.flags).contains(ImportRecordFlags::CONTAINS_IMPORT_STAR);
+                    let has_star = binds_namespace(s, record);
                     self.print_indent();
                     self.print_space_before_identifier();
                     self.add_source_mapping(stmt.loc);
@@ -6619,73 +6659,10 @@ pub(crate) mod __gated_printer {
                     }
 
                     self.print_import_record_path(record);
-                    self.print_import_attributes(record);
+                    let printed_type = self.print_import_attributes(record);
                     self.print_semicolon_after_statement();
 
-                    if self.module_info.is_some() {
-                        // reshaped for borrowck — `module_info()` borrows `&mut self`,
-                        // so we re-borrow it between `name_for_symbol` calls instead of holding
-                        // a single long-lived `mi` across the whole block. `irp_id` is Copy.
-                        let (irp_id, fetch_parameters) = {
-                            let mi = self.module_info().expect("infallible: module_info enabled");
-                            let irp_id = mi.str(record.path.text);
-                            let fetch_parameters = mi.fetch_parameters(record);
-                            mi.request_module_with_phase(irp_id, fetch_parameters, record.phase);
-                            (irp_id, fetch_parameters)
-                        };
-
-                        if let Some(name) = &s.default_name {
-                            let local_name = self.name_for_symbol(name.ref_);
-                            let mi = self.module_info().expect("infallible: module_info enabled");
-                            let local_name_id = mi.str(local_name);
-                            if record.phase == ImportPhase::Source {
-                                // `import source x from "mod"` binds the module source, not the default export.
-                                mi.add_import_info_source(irp_id, local_name_id, fetch_parameters);
-                            } else {
-                                let default_id = mi.str(b"default");
-                                mi.add_import_info_single(
-                                    irp_id,
-                                    default_id,
-                                    local_name_id,
-                                    fetch_parameters,
-                                    false,
-                                );
-                            }
-                        }
-
-                        for item in slice_of(s.items).iter() {
-                            let local_name = self.name_for_symbol(item.name.ref_);
-                            let mi = self.module_info().expect("infallible: module_info enabled");
-                            let local_name_id = mi.str(local_name);
-                            let alias_id = mi.str(item.alias.slice());
-                            mi.add_import_info_single(
-                                irp_id,
-                                alias_id,
-                                local_name_id,
-                                fetch_parameters,
-                                false,
-                            );
-                        }
-
-                        if has_star {
-                            let local_name = self.name_for_symbol(s.namespace_ref);
-                            let mi = self.module_info().expect("infallible: module_info enabled");
-                            let local_name_id = mi.str(local_name);
-                            if record.phase == ImportPhase::Defer {
-                                mi.add_import_info_namespace_defer(
-                                    irp_id,
-                                    local_name_id,
-                                    fetch_parameters,
-                                );
-                            } else {
-                                mi.add_import_info_namespace(
-                                    irp_id,
-                                    local_name_id,
-                                    fetch_parameters,
-                                );
-                            }
-                        }
-                    }
+                    self.record_import(s, record, printed_type);
                 }
                 StmtData::SBlock(s) => {
                     self.print_indent();
@@ -6773,12 +6750,81 @@ pub(crate) mod __gated_printer {
             self.prev_stmt_tag = new_tag;
         }
 
-        /// Always `with`: `assert` is a syntax error since Node.js 22 and Chrome 126.
-        fn print_import_attributes(&mut self, record: &ImportRecord) {
-            // JSC keys a module by its `type`: with one that Bun ignores, it would load the file twice.
-            let Some(loader) = record.attributes.loader() else {
+        #[inline(never)]
+        fn record_export_from(
+            &mut self,
+            s: &S::ExportFrom,
+            import_record: &ImportRecord,
+            printed_type: Option<bun_ast::Loader>,
+        ) {
+            let Some(mi) = &mut self.module_info else {
                 return;
             };
+            let irp_id = mi.str(import_record.path.text);
+            let fetch_parameters = mi.fetch_parameters(printed_type);
+            mi.request_module(irp_id, fetch_parameters);
+            for item in slice_of(s.items).iter() {
+                let name = self.renamer.name_for_symbol(item.name.ref_);
+                let alias_id = mi.str(item.alias.slice());
+                let name_id = mi.str(name);
+                mi.add_export_info_indirect(alias_id, name_id, irp_id, fetch_parameters);
+            }
+        }
+
+        #[inline(never)]
+        fn record_import(
+            &mut self,
+            s: &S::Import,
+            record: &ImportRecord,
+            printed_type: Option<bun_ast::Loader>,
+        ) {
+            let Some(mi) = &mut self.module_info else {
+                return;
+            };
+            let irp_id = mi.str(record.path.text);
+            let fetch_parameters = mi.fetch_parameters(printed_type);
+            mi.request_module_with_phase(irp_id, fetch_parameters, record.phase);
+
+            if let Some(name) = &s.default_name {
+                let local_name = self.renamer.name_for_symbol(name.ref_);
+                let local_name_id = mi.str(local_name);
+                if record.phase == ImportPhase::Source {
+                    // `import source x from "mod"` binds the module source, not the default export.
+                    mi.add_import_info_source(irp_id, local_name_id, fetch_parameters);
+                } else {
+                    let default_id = mi.str(b"default");
+                    mi.add_import_info_single(
+                        irp_id,
+                        default_id,
+                        local_name_id,
+                        fetch_parameters,
+                        false,
+                    );
+                }
+            }
+
+            for item in slice_of(s.items).iter() {
+                let local_name = self.renamer.name_for_symbol(item.name.ref_);
+                let local_name_id = mi.str(local_name);
+                let alias_id = mi.str(item.alias.slice());
+                mi.add_import_info_single(irp_id, alias_id, local_name_id, fetch_parameters, false);
+            }
+
+            if binds_namespace(s, record) {
+                let local_name = self.renamer.name_for_symbol(s.namespace_ref);
+                let local_name_id = mi.str(local_name);
+                if record.phase == ImportPhase::Defer {
+                    mi.add_import_info_namespace_defer(irp_id, local_name_id, fetch_parameters);
+                } else {
+                    mi.add_import_info_namespace(irp_id, local_name_id, fetch_parameters);
+                }
+            }
+        }
+
+        /// Always `with`: `assert` is a syntax error since Node.js 22 and Chrome 126.
+        fn print_import_attributes(&mut self, record: &ImportRecord) -> Option<bun_ast::Loader> {
+            // JSC keys a module by its `type`: with one that Bun ignores, it would load the file twice.
+            let loader = record.attributes.loader()?;
             let is_supported = match self.dialect {
                 // Bun runs a bundle without `add_re_export_import_record`.
                 Dialect::BunJs => record.loader.is_some() || !self.options.bundling,
@@ -6790,6 +6836,7 @@ pub(crate) mod __gated_printer {
                 self.print_string_literal_utf8(loader.type_attribute().as_bytes(), false);
                 self.print_whitespacer(ws!(b" }"));
             }
+            is_supported.then_some(loader)
         }
 
         pub(crate) fn print_import_record_path(&mut self, import_record: &ImportRecord) {
@@ -7158,7 +7205,7 @@ pub(crate) mod __gated_printer {
                 self.print_space_before_identifier();
                 self.print(b"null");
             } else if value.is_nan() {
-                if !self.may_shadow_nan_or_undefined() {
+                if !self.may_shadow(b"NaN", &self.declares_nan) {
                     self.print_space_before_identifier();
                     self.print(b"NaN");
                 } else if level.gte(Level::Multiply) {
@@ -7273,7 +7320,8 @@ pub(crate) mod __gated_printer {
                 prev_num_end: -1,
                 need_space_before_identifier: -1,
                 with_nesting: 0,
-                declares_nan_or_undefined: core::cell::OnceCell::new(),
+                declares_nan: core::cell::OnceCell::new(),
+                declares_undefined: core::cell::OnceCell::new(),
                 writer,
                 renamer,
                 prev_stmt_tag: StmtTag::SEmpty,
@@ -7328,6 +7376,9 @@ pub(crate) mod __gated_printer {
                     .first()
                     .and_then(|stmt| stmt.data.s_lazy_export())
             {
+                if self.options.wasm_file_for_dev_server.is_some() {
+                    self.print(b": Object.assign(function ");
+                }
                 self.print_fn_args(
                     Some(func.open_parens_loc),
                     slice_of(func.args),
@@ -7340,6 +7391,10 @@ pub(crate) mod __gated_printer {
                     self.print_indent();
                     self.print_symbol(self.options.hmr_ref);
                     self.print(b".cjs.exports = ");
+                    if self.options.input_loader == Some(bun_ast::Loader::Binary) {
+                        self.print_symbol(self.options.hmr_ref);
+                        self.print(b".bytes = ");
+                    }
                     self.print_expr(
                         Expr {
                             data: *lazy,
@@ -7352,7 +7407,28 @@ pub(crate) mod __gated_printer {
                     self.unindent();
                 }
                 self.print_indent();
-                self.print(b"},\n");
+                if let Some(wasm) = self.options.wasm_file_for_dev_server.take() {
+                    self.print(b"}, { wasmUrl: ");
+                    let url = Expr {
+                        data: *lazy,
+                        loc: body_stmts[0].loc,
+                    };
+                    self.print_expr(url, Level::Comma, ExprFlagSet::empty());
+                    match wasm {
+                        DevServerWasmFile::Fetched => {}
+                        DevServerWasmFile::OnDisk => {
+                            self.print(b", wasmPath: ");
+                            self.print_string_literal_utf8(source.path.text, false);
+                        }
+                        DevServerWasmFile::Base64(contents) => {
+                            self.print(b", wasmBase64: ");
+                            self.print_string_literal_utf8(&contents, false);
+                        }
+                    }
+                    self.print(b" }),\n");
+                } else {
+                    self.print(b"},\n");
+                }
                 return;
             }
             // ESM is represented by an array tuple [ dependencies, exports, starImports, load, async ];
@@ -7366,7 +7442,13 @@ pub(crate) mod __gated_printer {
                         self.print_indent();
                         let import = stmt.data.s_import().unwrap();
                         let record = self.import_record(import.import_record_index as usize);
-                        self.print_string_literal_utf8(record.path.pretty, false);
+                        if record.phase == ImportPhase::Source {
+                            // The prefix is `sourceIdPrefix` of hmr-module.ts.
+                            let id = [b"bun:source:", record.path.pretty].concat();
+                            self.print_string_literal_utf8(&id, false);
+                        } else {
+                            self.print_string_literal_utf8(record.path.pretty, false);
+                        }
 
                         let item_count = u32::from(import.default_name.is_some())
                             + u32::try_from(slice_of(import.items).len()).expect("int cast");

@@ -318,6 +318,42 @@ unsafe impl<U> Atom for Option<NonNull<U>> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// AtomicTriState
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// A yes or no that may not be known yet.
+#[repr(u8)]
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum TriState {
+    Unknown = 0,
+    No = 1,
+    Yes = 2,
+}
+
+/// A [`TriState`] in one byte. Unlike with [`AtomicCell`], the caller chooses the ordering.
+pub struct AtomicTriState(AtomicU8);
+
+impl AtomicTriState {
+    pub const fn unknown() -> Self {
+        Self(AtomicU8::new(TriState::Unknown as u8))
+    }
+
+    #[inline]
+    pub fn load(&self, order: Ordering) -> TriState {
+        match self.0.load(order) {
+            0 => TriState::Unknown,
+            1 => TriState::No,
+            _ => TriState::Yes,
+        }
+    }
+
+    #[inline]
+    pub fn store(&self, value: TriState, order: Ordering) {
+        self.0.store(value as u8, order);
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // ThreadCell<T>
 // ═══════════════════════════════════════════════════════════════════════════
 

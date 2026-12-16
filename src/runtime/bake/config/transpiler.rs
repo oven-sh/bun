@@ -97,6 +97,11 @@ impl Framework {
             out.options.env.behavior = bundler_options.env;
             out.options.env.prefix = bundler_options.env_prefix.clone().unwrap_or_default();
         }
+        out.options.env.disable_default_env_files = mode == Mode::Development;
+        out.options.env.node_env = match mode {
+            Mode::Development => bun_bundler::options::ForceNodeEnv::Development,
+            Mode::ProductionStatic => bun_bundler::options::ForceNodeEnv::Production,
+        };
         // The resolver crate carries a FORWARD_DECL subset of
         // `BundleOptions`, so re-project via the dedicated helper rather than
         // `Clone`.
@@ -104,8 +109,6 @@ impl Framework {
 
         out.configure_from_tsconfig();
         out.configure_defines()?;
-
-        out.options.jsx.development = mode == Mode::Development;
 
         add_import_meta_defines(
             &mut out.options.define,

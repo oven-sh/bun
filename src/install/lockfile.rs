@@ -7,6 +7,7 @@ use std::io::Write as _;
 
 use crate::Error as BunError;
 use bun_alloc::AllocError;
+use bun_collections::string_hash_map::EntryRef;
 use bun_collections::zig_hash_map::MapEntry;
 use bun_collections::{
     ArrayHashMap, ArrayIdentityContext, ArrayIdentityContextU64, HashMap as BunHashMap, IdSet,
@@ -257,9 +258,9 @@ impl LinkedMembers {
         while end < path.len() {
             end = strings::index_of_char_pos(path, b'/', end + 1).unwrap_or(path.len());
             let folder = &path[..end];
-            if self.real_folders.contains_key(folder) {
+            let EntryRef::Vacant(real_folder) = self.real_folders.entry_ref(folder) else {
                 continue;
-            }
+            };
             let abs = Path::resolve(&[FileSystem::get().top_level_dir(), folder]);
             let is_link = !sys::lstat(&abs).is_ok_and(|st| {
                 sys::kind_from_mode(st.st_mode as sys::Mode) != sys::EntryKind::SymLink
@@ -267,7 +268,7 @@ impl LinkedMembers {
             if is_link {
                 return self.add(path);
             }
-            self.real_folders.put(folder, ());
+            real_folder.insert(());
         }
     }
 

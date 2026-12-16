@@ -114,15 +114,10 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 // When React Fast Refresh needs to tag the default export, the statement
                 // cannot be moved, since a local reference is required.
                 if p.options.features.react_fast_refresh
-                    && matches!(st.value, js_ast::StmtOrExpr::Stmt(s) if matches!(s.data, js_ast::StmtData::SFunction(_)))
+                    && let js_ast::StmtOrExpr::Stmt(s) = &st.value
+                    && let js_ast::StmtData::SFunction(f) = s.data
                 {
                     'fast_refresh_edge_case: {
-                        let js_ast::StmtOrExpr::Stmt(s) = &st.value else {
-                            unreachable!()
-                        };
-                        let js_ast::StmtData::SFunction(f) = s.data else {
-                            unreachable!()
-                        };
                         let Some(symbol) = f.func.name else {
                             break 'fast_refresh_edge_case;
                         };
@@ -364,14 +359,11 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             // named/default imports here as we always rewrite them as
             // full qualified property accesses (needed for live-bindings)
             js_ast::StmtData::SImport(st) => {
-                // The lowered form reads exports of an evaluated module, which `import source` does not have.
+                // To the HMR runtime the source of a module is another module than the module itself.
                 let record = &p.import_records.items()[st.import_record_index as usize];
                 if record.phase == bun_ast::ImportPhase::Source {
-                    p.log().add_range_error(
-                        Some(p.source),
-                        record.range,
-                        b"Bundling source phase imports is not supported in the development server",
-                    );
+                    self.stmts.push(stmt);
+                    return Ok(());
                 }
                 let _ = self.deduplicated_import(
                     p,

@@ -8,6 +8,7 @@ use rustc_ast::{self as ast, AttrArgs, Attribute, BinOpKind, ExprKind, ItemKind}
 use rustc_data_structures::fx::{FxHashSet, FxIndexMap};
 use rustc_errors::DiagCtxt;
 use rustc_errors::emitter::SilentEmitter;
+use rustc_hir as hir;
 use rustc_parse::lexer::StripTokens;
 use rustc_session::parse::ParseSess;
 use rustc_span::{Ident, SourceFile, Span, Symbol, kw, sym};
@@ -282,8 +283,18 @@ impl<'a> Visitor<'a> for Walk {
     }
 
     fn visit_use_tree(&mut self, it: &'a ast::UseTree) {
-        if let ast::UseTreeKind::Simple(_) = it.kind {
-            self.declare(it.ident().name);
+        let gate = self.open.last().map(|&it| &self.gated[it]);
+        match it.kind {
+            ast::UseTreeKind::Simple(_) => self.declare(it.ident().name),
+            ast::UseTreeKind::Glob(_)
+                if gate
+                    .is_some_and(|it| (it.by, it.what) == (Gate::Setting, GatedCode::Import)) =>
+            {
+                let all = Ident::from_str_and_span("*", it.prefix.span);
+                self.declare(all.name);
+                self.idents.push(all);
+            }
+            _ => {}
         }
         visit::walk_use_tree(self, it);
     }
@@ -370,6 +381,38 @@ impl Recorder<'_> {
                 self.unit.syntax.extend(syntax);
             }
         }
+        for item in tcx.hir_free_items().map(|it| tcx.hir_item(it)) {
+            if let hir::ItemKind::Use(tree) = item.kind {
+                self.chosen_items(tree, false, !item.vis_span.is_empty());
+            }
+        }
+    }
+
+    fn chosen_items(&mut self, tree: hir::UseTree<'_>, in_chosen: bool, is_exported: bool) {
+        let path = self.span(match tree.kind {
+            hir::UseKind::Single(name) => tree.prefix.span.to(name.span),
+            _ => tree.prefix.span,
+        });
+        let Some(file) = (self.unit.syntax.iter()).position(|it| it.file == path.file) else {
+            return;
+        };
+        let mut names = self.unit.syntax[file].chosen_names.iter();
+        let is_chosen = in_chosen || names.any(|&it| path.contains(it));
+        if let hir::UseKind::Nested { items } = tree.kind {
+            (items.iter()).for_each(|it| self.chosen_items(it.0, is_chosen, is_exported));
+        } else if is_chosen {
+            let mut all = self.unit.syntax[file].chosen_items.to_vec();
+            for id in tree
+                .prefix
+                .res
+                .present_items()
+                .filter_map(|it| it.opt_def_id())
+            {
+                let path = self.path(id);
+                all.push((self.sym(&path), is_exported));
+            }
+            self.unit.syntax[file].chosen_items = all.into();
+        }
     }
 
     fn syntax(&mut self, file: &SourceFile, is_optional: bool) -> Option<ir::Syntax> {
@@ -402,6 +445,7 @@ impl Recorder<'_> {
                 .map(|&it| self.span(it).lo)
                 .collect(),
             chosen_names: chosen.map(|it| self.span(it.span).lo).collect(),
+            chosen_items: Box::default(),
             namesakes: namesakes
                 .map(|it| it.iter().map(|&it| self.span(it).lo).collect())
                 .collect(),

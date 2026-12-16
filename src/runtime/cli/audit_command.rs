@@ -801,10 +801,9 @@ fn find_dependency_paths(
     }
 
     while let Some(current) = queue.pop_front() {
-        if visited.contains_key(&*current) {
+        if visited.fetch_put(&current, ()).is_some() {
             continue;
         }
-        visited.put(&current, ());
 
         let workspace_name_for_dep: Option<&[u8]> = (workspaces.iter())
             .find(|(_, workspace_deps)| depends_on(workspace_deps, &current))
@@ -818,12 +817,11 @@ fn find_dependency_paths(
 
             // Walks dependent → dependency.
             loop {
-                if seen_in_trace.contains_key(&*trace) {
+                if seen_in_trace.fetch_put(&trace, ()).is_some() {
                     break;
                 }
 
                 path.push(trace.clone());
-                seen_in_trace.put(&trace, ());
 
                 if let Some(parent) = parent_map.get(&*trace) {
                     trace.clone_from(parent);

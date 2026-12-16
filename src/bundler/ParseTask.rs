@@ -777,7 +777,6 @@ pub mod parse_worker {
         host: &mut ParserHost<'_, 'static>,
         source: &'static Source<'static>,
         loader: Loader,
-        contents_or_fd: &ContentsOrFd<'_>,
         unique_key_prefix: u64,
         unique_key_for_additional_file: &mut FileLoaderHash,
         has_any_css_locals: &AtomicU32,
@@ -1162,11 +1161,8 @@ pub mod parse_worker {
                     parseropts.source =
                         bun_css::css_parser::WarningSource::new(source.path.text, source_code);
                     parseropts.filename = source.path.pretty;
-                    // A plugin or a data URL can hold the CSS of a package, and a scan for imports writes no CSS.
-                    // esbuild needs no exception, because it never fails a build over these rules.
-                    if matches!(contents_or_fd, ContentsOrFd::Contents(_))
-                        || topts.ignore_module_resolution_errors
-                    {
+                    // A scan for imports writes no CSS.
+                    if topts.ignore_module_resolution_errors {
                         parseropts.error_recovery =
                             bun_css::css_parser::ErrorRecovery::IneffectiveRules;
                     }
@@ -2335,7 +2331,6 @@ pub mod parse_worker {
                     &mut host,
                     source,
                     loader,
-                    &task.contents_or_fd,
                     task_ctx.unique_key,
                     &mut unique_key_for_additional_file,
                     &task_ctx.has_any_css_locals,

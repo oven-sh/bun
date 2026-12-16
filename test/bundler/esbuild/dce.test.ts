@@ -4043,6 +4043,10 @@ describe("bundler", () => {
         function start() { console.log("started") }
         start();
 
+        // @__NO_SIDE_EFFECTS__ @license MIT
+        function stop() { console.log("stopped") }
+        stop();
+
         /*! #__NO_SIDE_EFFECTS__ */
         // @__NO_SIDE_EFFECTS__
         function define() { console.log("REMOVE") }
@@ -4050,7 +4054,7 @@ describe("bundler", () => {
       `,
     },
     dce: true,
-    run: { stdout: "installed\nstarted" },
+    run: { stdout: "installed\nstarted\nstopped" },
   });
   itBundled("dce/NoSideEffectsCommentOnReplacedFunction", {
     files: {

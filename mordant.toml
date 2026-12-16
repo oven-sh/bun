@@ -22,6 +22,8 @@ lock-methods = ["threading::Mutex::lock"]
 unlock-methods = ["threading::Mutex::unlock"]
 # Nothing outside this repo links these crates.
 closed-workspace = true
+# Release builds embed the zstd twin of what it is given.
+compressing-macros = ["embed_compressed"]
 # Hold a value the way `Cell` does.
 cell-types = ["JsCell", "RacyCell"]
 # Stores each field in an array of its own.

@@ -10,6 +10,11 @@ use bun_parsers::json_parser;
 
 pub(crate) const NODE_ENV: &[&[u8]] = &[b"process", b"env", b"NODE_ENV"];
 
+/// In any spelling, such as `process.env["NODE_ENV"]`.
+pub fn is_node_env_key(key: &[u8]) -> bool {
+    parse_global_name(key).is_some_and(|it| are_parts_equal(&it, NODE_ENV))
+}
+
 /// The environment variables to inline: all of them, or only those starting with `prefix`.
 pub(crate) fn env_to_inline<'e>(
     env: &'e bun_dotenv::Loader,

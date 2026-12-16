@@ -764,6 +764,32 @@ export default function () {
     expect(exitCode).toBe(0);
   });
 
+  test("builds for production under NODE_ENV=development", async () => {
+    using dir = tempDir("bake-production-node-env", {
+      "server.ts": `
+        export function render() {}
+        export const prerender = meta => ({ files: { "index.html": meta.pageModule.default() } });
+      `,
+      "routes/index.tsx": `export default () => process.env.NODE_ENV + " " + <a />;`,
+      "node_modules/react/jsx-runtime.js": `export const jsx = () => "jsx";`,
+      "node_modules/react/jsx-dev-runtime.js": `export const jsxDEV = () => "jsxDEV";`,
+      "app.ts": `
+        const fsr = { root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" };
+        export default { app: { framework: { fileSystemRouterTypes: [fsr] } } };
+      `,
+    });
+
+    const { exitCode, stderr } = await Bun.$`${bunExe()} build --app ./app.ts`
+      .cwd(String(dir))
+      .env({ ...bunEnv, NODE_ENV: "development" })
+      .throws(false);
+    const html = await Bun.file(path.join(String(dir), "dist", "index.html"))
+      .text()
+      .catch(() => stderr.toString());
+    expect(html).toBe("production jsx");
+    expect(exitCode).toBe(0);
+  });
+
   test("handles build with no pages directory without crashing", async () => {
     const dir = await tempDirWithBakeDeps("bake-production-no-pages", {
       "app.ts": `export default { app: { framework: "react" } };`,

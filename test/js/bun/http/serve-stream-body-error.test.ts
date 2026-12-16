@@ -80,11 +80,8 @@ test.concurrent("pull-throw in development mode: the connection is closed withou
 // when the server flushed them) and the source then errors without ever
 // producing a chunk. The 200 is irrevocable, so the connection is closed
 // without the terminating chunk: headers, then an incomplete body.
-//
-// No stderr assertion: see the mid-stream test below for why this path is
-// quiet with `development: false`.
 test.concurrent("pending-error-after-headers: headers go out, the body is not terminated as complete", async () => {
-  const { stdout, exitCode } = await runFixture("pending-error-after-headers");
+  const { stdout, stderr, exitCode } = await runFixture("pending-error-after-headers");
   expect(JSON.parse(stdout)).toEqual({
     statusLine: "HTTP/1.1 200 OK",
     cleanChunkedTerminator: false,
@@ -93,6 +90,7 @@ test.concurrent("pending-error-after-headers: headers go out, the body is not te
     unhandled: 0,
     secondStatusLine: "HTTP/1.1 200 OK",
   });
+  expect(stderr).toContain("boom");
   expect(exitCode).toBe(0);
 });
 
@@ -238,15 +236,8 @@ for (const flags of [[], ["development"]]) {
 // 200 is irrevocable at that point, but the connection must be closed without
 // the terminating `0\r\n\r\n` chunk (RFC 9112 section 7) so the client can
 // tell the body is incomplete.
-//
-// No stderr assertion: a rejection on this path already had a reaction
-// attached (it never became an unhandledRejection), so there is no lost
-// report for this change to restore. `development: false` intentionally
-// keeps handle_reject_stream quiet here, which the existing
-// serve-direct-readable-stream.test.ts and serve-stream-reject-flush-leak
-// tests rely on. The development-mode variant below asserts the report.
-test.concurrent("mid-stream error: the chunked body is not terminated as complete", async () => {
-  const { stdout, exitCode } = await runFixture("mid-stream-reject");
+test.concurrent("mid-stream error: reported and not terminated as complete", async () => {
+  const { stdout, stderr, exitCode } = await runFixture("mid-stream-reject");
   expect({ result: JSON.parse(stdout), exitCode }).toEqual({
     result: {
       statusLine: "HTTP/1.1 200 OK",
@@ -258,12 +249,12 @@ test.concurrent("mid-stream error: the chunked body is not terminated as complet
     },
     exitCode: 0,
   });
+  expect(stderr).toContain("boom");
 });
 
-// Under `development: true` (the default for a plain script) the mid-stream
-// error is reported by handle_reject_stream, and the connection must still be
-// aborted: development mode never has a dev_server() for a plain Bun.serve,
-// so the dev fallback page cannot swallow the force-close.
+// Under `development: true` the connection must still be aborted: development
+// mode never has a dev_server() for a plain Bun.serve, so the dev fallback page
+// cannot swallow the force-close.
 test.concurrent("mid-stream error in development mode: reported and not terminated as complete", async () => {
   const { stdout, stderr, exitCode } = await runFixture("mid-stream-reject", "development");
   expect({ result: JSON.parse(stdout), exitCode }).toEqual({
@@ -483,8 +474,9 @@ test.skipIf(!isASAN)(
     // The stream errors after "EB" is on the wire, so the body is force-closed
     // without the terminating 0\r\n\r\n chunk (RFC 9112 section 7).
     const expected = Array(6).fill({ status: "HTTP/1.1 597 HM", terminated: false });
-    expect({ stderr, results: stdout.trim() ? JSON.parse(stdout) : stdout, exitCode }).toEqual({
-      stderr: "",
+    const reports = stderr.match(/^error: .*/gm);
+    expect({ reports, results: stdout.trim() ? JSON.parse(stdout) : stdout, exitCode }).toEqual({
+      reports: Array(6).fill("error: nested"),
       results: expected,
       exitCode: 0,
     });

@@ -263,6 +263,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             )
     }
 
+    fn written_class_decorators(&self) -> G::ClassDecorators {
+        if self.options.features.standard_decorators {
+            G::ClassDecorators::StandardToLower
+        } else {
+            G::ClassDecorators::Present
+        }
+    }
+
     // By the time we call this, the identifier and type parameters have already
     // been parsed. We need to start parsing from the "extends" clause.
     pub(crate) fn parse_class(
@@ -275,7 +283,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let old_enclosing_class_keyword =
             core::mem::replace(&mut p.enclosing_class_keyword, class_keyword);
         let mut extends: Option<Expr> = None;
-        let mut has_decorators: bool = false;
+        let mut has_auto_accessor = false;
+        let mut decorators = match class_opts.ts_decorators {
+            [] => G::ClassDecorators::None,
+            _ => p.written_class_decorators(),
+        };
 
         if p.lexer.token == T::TExtends {
             p.lexer.next()?;
@@ -347,7 +359,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if opts.allow_ts_decorators {
                 opts.ts_decorators = p.parse_type_script_decorators()?.into();
                 opts.has_class_decorators = class_opts.ts_decorators.len() > 0;
-                has_decorators = has_decorators || opts.ts_decorators.len() > 0;
             }
 
             // This property may turn out to be a type in TypeScript, which should be ignored
@@ -383,9 +394,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     );
                 }
                 properties.push(property);
+                if property.kind == G::PropertyKind::AutoAccessor {
+                    has_auto_accessor = true;
+                }
 
-                // Forbid decorators on class constructors
                 if opts.ts_decorators.len() > 0 {
+                    decorators = p.written_class_decorators();
+
+                    // Forbid decorators on class constructors
                     if let Some(key) = property.key {
                         if let js_ast::expr::Data::EString(str_) = &key.data {
                             if str_.eql_comptime(b"constructor") {
@@ -399,8 +415,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     }
                 }
 
-                has_decorators = has_decorators || opts.has_argument_decorators;
+                if opts.has_argument_decorators && decorators == G::ClassDecorators::None {
+                    decorators = G::ClassDecorators::Present;
+                }
             } else {
+                if opts.ts_decorators.len() > 0 && decorators == G::ClassDecorators::None {
+                    decorators = G::ClassDecorators::Present;
+                }
                 // The property was dropped (e.g. a TypeScript overload signature or
                 // abstract method), which drops its decorators and computed key too.
                 // Discard any scopes recorded while parsing them.
@@ -420,12 +441,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let close_brace_loc = p.lexer.loc();
         p.lexer.expect(T::TCloseBrace)?;
 
-        let has_class_decorators = !class_opts.ts_decorators.is_empty();
-        let has_auto_accessor =
-            (properties.iter()).any(|prop| prop.kind == G::PropertyKind::AutoAccessor);
-        let should_lower_standard_decorators = p.options.features.standard_decorators
-            && (has_class_decorators
-                || (has_decorators && properties.iter().any(|it| !it.ts_decorators.is_empty())));
         Ok(G::Class {
             class_name: name,
             extends,
@@ -437,13 +452,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             class_keyword,
             body_loc,
             properties: bun_ast::StoreSlice::new_mut(properties.into_bump_slice_mut()),
-            decorators: if should_lower_standard_decorators {
-                G::ClassDecorators::StandardToLower
-            } else if has_decorators || has_class_decorators {
-                G::ClassDecorators::Present
-            } else {
-                G::ClassDecorators::None
-            },
+            decorators,
             has_auto_accessor,
         })
     }

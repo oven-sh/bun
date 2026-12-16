@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b6605bf4aa50d57a67111d1fb224669118e492b325139330b59cc224525b5255.
+// Written against that file with the SHA-256 15f90ffc93b551ab13007254ab79ac634db6e095a0286f73ec0fd196a9f5714b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -327,7 +327,7 @@ function ReadStream(
     }
     this[kFs] = fileHandleStreamFs(fd);
     this.fd = fd[kFd];
-    fd[kRef]();
+    fd[kRef]("createReadStream");
     fd.on(
       "close",
       USES_THREADS ? require("internal/threads").onThisThread(this.close.bind(this)) : this.close.bind(this),
@@ -595,7 +595,7 @@ function WriteStream(
       throw $ERR_METHOD_NOT_IMPLEMENTED("FileHandle with fs");
     }
     this[kFs] = customFs = fileHandleStreamFs(fd);
-    fd[kRef]();
+    fd[kRef]("createWriteStream");
     fd.on(
       "close",
       USES_THREADS ? require("internal/threads").onThisThread(this.close.bind(this)) : this.close.bind(this),

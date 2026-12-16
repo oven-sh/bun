@@ -242,7 +242,7 @@ function newCloser() {
   return {};
 }
 
-function refSharedHandle(handle: any): void {
+function refSharedHandle(handle: any, syscall: string | undefined): void {
   const { lock, unlock, ofThread } = require("internal/threads");
   lock(handle);
   try {
@@ -252,7 +252,9 @@ function refSharedHandle(handle: any): void {
   }
   // The caller may have read the descriptor before that.
   const closedBy = handle[kClosedBy];
-  if (closedBy !== undefined && closedBy !== ofThread(newCloser)) throwEBADFIfNecessary("close", -1);
+  if (closedBy === undefined || closedBy === ofThread(newCloser)) return;
+  if (syscall === undefined) throw $ERR_INVALID_STATE("The FileHandle is closed");
+  throwEBADFIfNecessary(syscall, -1);
 }
 
 function unrefSharedHandle(handle: any, close: (fd: number) => Promise<void>): void {
@@ -292,7 +294,7 @@ declare global {
       readonly fd: number;
       /** -1 once the handle is closed. */
       [kFd]: number;
-      [kRef](): void;
+      [kRef](syscall?: string): void;
       [kUnref](): void;
       [kDeserialize](data: { fd: number; flag: string | number }): void;
       read<T extends ArrayBufferView>(
@@ -601,7 +603,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       }
 
       try {
-        this[kRef]();
+        this[kRef]("writeFile");
         return await writeFile(fd, data, { encoding, flush, flag: this[kFlag] });
       } finally {
         this[kUnref]();
@@ -613,7 +615,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("fchmod", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("fchmod");
         return await fchmod(fd, mode);
       } finally {
         this[kUnref]();
@@ -625,7 +627,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("fchown", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("fchown");
         return await fchown(fd, uid, gid);
       } finally {
         this[kUnref]();
@@ -637,7 +639,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("fdatasync", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("fdatasync");
         return await fdatasync(fd);
       } finally {
         this[kUnref]();
@@ -649,7 +651,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("fsync", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("fsync");
         return await fsync(fd);
       } finally {
         this[kUnref]();
@@ -691,7 +693,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       length ??= buffer?.byteLength - offset;
 
       try {
-        this[kRef]();
+        this[kRef]("read");
         const bytesRead = await read(fd, buffer, offset, length, position);
         return { buffer, bytesRead };
       } finally {
@@ -704,7 +706,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("readv", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("readv");
         return await readv(fd, buffers, position);
       } finally {
         this[kUnref]();
@@ -716,7 +718,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("readFile", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("readFile");
         return await readFile(fd, options);
       } finally {
         this[kUnref]();
@@ -736,7 +738,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("fstat", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("fstat");
         return await fstat(fd, options);
       } finally {
         this[kUnref]();
@@ -748,7 +750,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("ftruncate", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("ftruncate");
         return await ftruncate(fd, len);
       } finally {
         this[kUnref]();
@@ -760,7 +762,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("futimes", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("futimes");
         return await futimes(fd, atime, mtime);
       } finally {
         this[kUnref]();
@@ -799,7 +801,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         validateEncoding(buffer, length);
       }
       try {
-        this[kRef]();
+        this[kRef]("write");
         return {
           buffer,
           bytesWritten: await write(fd, buffer, offset, length, position),
@@ -814,7 +816,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("writev", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("writev");
         return await writev(fd, buffers, position);
       } finally {
         this[kUnref]();
@@ -839,7 +841,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       }
 
       try {
-        this[kRef]();
+        this[kRef]("writeFile");
         return await writeFile(fd, data, {
           encoding,
           flag: this[kFlag],
@@ -1302,6 +1304,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         position: number,
         signal: AbortSignal | undefined,
       ) {
+        acquireRef();
         asyncPending++;
         try {
           let retries = 0;
@@ -1339,6 +1342,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       // Writev with retry. On partial write, concatenates remaining
       // buffers and falls back to writeAll.
       async function writevAll(buffers: Uint8Array[], position: number, signal: AbortSignal | undefined) {
+        acquireRef();
         asyncPending++;
         try {
           let totalSize = 0;
@@ -1461,7 +1465,6 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
           chunkByteLength ??= chunk.byteLength;
           const position = pos;
           if (pos >= 0) pos += chunkByteLength;
-          acquireRef();
           return writeAll(chunk, 0, chunkByteLength, position, signal);
         },
 
@@ -1494,7 +1497,6 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
           if (bytesRemaining > 0) bytesRemaining -= totalSize;
           const position = pos;
           if (pos >= 0) pos += totalSize;
-          acquireRef();
           return writevAll(chunks, position, signal);
         },
 
@@ -1694,8 +1696,8 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       }
     }
 
-    [kRef]() {
-      if (USES_THREADS) return refSharedHandle(this);
+    [kRef](syscall?: string) {
+      if (USES_THREADS) return refSharedHandle(this, syscall);
       this[kRefs]++;
     }
 

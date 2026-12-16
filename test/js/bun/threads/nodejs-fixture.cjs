@@ -1637,6 +1637,49 @@ const cases = {
     await reader.closed;
   },
 
+  async "a FileHandle call that loses to another thread's close() fails as a later call does"() {
+    const writers = new Map();
+    const writerOf = handle => writers.getOrInsertComputed(handle, () => handle.writer());
+    const sources = new Map();
+    const calls = {
+      "write": handle => handle.write("text"),
+      "pull": handle => Array.fromAsync(sources.getOrInsertComputed(handle, () => handle.pull())),
+      "pullSync": handle => Array.from(handle.pullSync()),
+      "writer.write": handle => writerOf(handle).write("text"),
+      "writer.writev": handle => writerOf(handle).writev(["text"]),
+      "writer.writeSync": handle => writerOf(handle).writeSync("text"),
+      "writer.writevSync": handle => writerOf(handle).writevSync(["text"]),
+    };
+    const methods = `appendFile chmod chown createReadStream createWriteStream datasync read readableWebStream
+      readFile readv stat sync truncate utimes writeFile writev`;
+    for (const method of methods.split(/\s+/)) calls[method] = handle => handle[method]();
+    function failureOf(call, handle) {
+      const describe = (how, { name, code, syscall, message }) => `${how} ${name} ${code} ${syscall} ${message}`;
+      try {
+        return Promise.resolve(call(handle)).then(assert.fail, error => describe("rejects", error));
+      } catch (error) {
+        return describe("throws", error);
+      }
+    }
+    const [racing, later] = [{}, {}];
+    for (const [name, call] of Object.entries(calls)) {
+      const handle = await require("node:fs/promises").open("closed.txt", "w+");
+      const kRef = Object.getOwnPropertySymbols(Object.getPrototypeOf(handle)).find(key => key.description === "kRef");
+      // Closes it after the method has found it open.
+      handle[kRef] = (...args) => {
+        delete handle[kRef];
+        new Thread(() => handle.close()).join();
+        handle[kRef](...args);
+      };
+      racing[name] = await failureOf(call, handle);
+      later[name] = await failureOf(call, handle);
+      assert.strictEqual(handle.fd, -1);
+      // This needs the handle's lock.
+      await new Thread(() => handle.close()).asyncJoin();
+    }
+    assert.deepStrictEqual(racing, later);
+  },
+
   async "close() of a FileHandle settles while its caller is blocked"() {
     const handle = await require("node:fs/promises").open("pending.txt", "w+");
     const state = { step: 0 };

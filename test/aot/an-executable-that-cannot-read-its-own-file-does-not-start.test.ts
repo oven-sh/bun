@@ -59,11 +59,15 @@ const launcherWithoutRemap = launcher.replace("killProcess]", `${failsWithEPERM}
 const memfdCreate = process.arch === "arm64" ? 279 : 319;
 const launcherWithNeither = launcherWithoutRemap.replace("[jumpIfEqual,", `[jumpIfEqual, 1, 0, ${memfdCreate}], $&`);
 
-const threads = `import { closeSync, openSync, readdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
+const threads = `import { closeSync, ftruncateSync, openSync, readdirSync, readFileSync, readlinkSync, writeFileSync, writeSync } from "node:fs";
 writeFileSync(process.argv[2], "");
 if (process.argv[3] === "reuses the descriptor") {
   const target = (fd: string) => { try { return readlinkSync("/proc/self/fd/" + fd); } catch { return ""; } };
   const fd = Number(readdirSync("/proc/self/fd").find(fd => target(fd).includes("JSC instance")));
+  for (const change of [() => writeSync(fd, "x"), () => writeSync(fd, "x", 0), () => ftruncateSync(fd, 0)]) {
+    try { change(); } catch { continue; }
+    throw new Error("the instance can be changed through its descriptor");
+  }
   closeSync(fd);
   while (openSync(process.argv[2], "r+") < fd);
 }

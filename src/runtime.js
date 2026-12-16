@@ -103,24 +103,11 @@ export var __toCommonJS = from => {
 /*__PURE__*/
 var __moduleCache;
 
-// Wraps a CommonJS closure and returns a require() function. `--aot` knows the wrappers by their text (src/aot/known_helpers).
-// The "Min" variants take the closure itself, the others a method named after the file, for stack traces.
-export var __commonJS = (cb, mod) =>
-  function __require() {
-    return (mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports);
-  };
-export var __commonJSMin = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
+// When you do know the module is CJS
+export var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
 
 // A module that threw runs again, as in Node.js.
-export var __commonJSRetry = (cb, mod) =>
-  function __require() {
-    try {
-      return (mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports);
-    } catch (e) {
-      throw ((mod = 0), e);
-    }
-  };
-export var __commonJSRetryMin = (cb, mod) => () => {
+export var __commonJSRetry = (cb, mod) => () => {
   try {
     return (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
   } catch (e) {
@@ -347,22 +334,15 @@ export var __decorateElement = (array, flags, name, decorators, target, extra) =
 };
 
 // A module whose evaluation threw throws the same error on every later import.
-export var __esm = (fn, res, err) =>
-  function __init() {
-    if (err) throw err[0];
+export var __esm = (fn, res, err) => () => {
+  if (fn)
     try {
-      return (fn && (res = (0, fn[__getOwnPropNames(fn)[0]])((fn = 0))), res);
+      res = fn((fn = 0));
     } catch (e) {
-      throw ((err = [e]), e);
+      err = [e];
     }
-  };
-export var __esmMin = (fn, res, err) => () => {
   if (err) throw err[0];
-  try {
-    return (fn && (res = fn((fn = 0))), res);
-  } catch (e) {
-    throw ((err = [e]), e);
-  }
+  return res;
 };
 
 // This is used for JSX inlining with React.

@@ -123,19 +123,6 @@ bun_core::comptime_string_map! {
         b"sha-512_256" => Algorithm::Sha512_256,
     };
 }
-// Aliases the Zig table listed but never wired up:
-// b"md5-sha1" => .@"MD5-SHA1",
-// b"dsa-sha" => .@"DSA-SHA",
-// b"dsa-sha1" => .@"DSA-SHA1",
-// b"ecdsa-with-sha1" => .@"ecdsa-with-SHA1",
-// b"rsa-md5" => .@"RSA-MD5",
-// b"rsa-sha1" => .@"RSA-SHA1",
-// b"rsa-sha1-2" => .@"RSA-SHA1-2",
-// b"rsa-sha224" => .@"RSA-SHA224",
-// b"rsa-sha256" => .@"RSA-SHA256",
-// b"rsa-sha384" => .@"RSA-SHA384",
-// b"rsa-sha512" => .@"RSA-SHA512",
-// b"rsa-ripemd160" => .@"RSA-RIPEMD160",
 
 /// ASCII-case-insensitive name → `Algorithm`.
 pub(crate) fn lookup_ignore_case(bytes: &[u8]) -> Option<Algorithm> {

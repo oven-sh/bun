@@ -849,6 +849,10 @@ pub(crate) fn defines_from_transform_options(
 
         user_defines.get_or_put_value(b"process.env.NODE_ENV", quoted_node_env.clone());
         user_defines.get_or_put_value(b"process.env.BUN_ENV", quoted_node_env);
+        if framework_env.is_some_and(|env| env.node_env != ForceNodeEnv::Unspecified) {
+            environment_defines.swap_remove(b"process.env.NODE_ENV");
+            environment_defines.swap_remove(b"process.env.BUN_ENV");
+        }
 
         // Automatically set `process.browser` to `true` for browsers and false for node+js
         // This enables some extra dead code elimination
@@ -1380,6 +1384,7 @@ pub struct BundleOptions<'a> {
 // bun_options_types; re-exported here so `options::ForceNodeEnv` call sites in
 // bundle_v2.rs / transpiler.rs are unchanged.
 pub use bun_options_types::ForceNodeEnv;
+pub use bun_options_types::bundle_enums::RequestedNodeEnv;
 
 /// Manual deep clone for `MacroRemap` (= `StringArrayHashMap<StringArrayHashMap<Box<[u8]>>>`).
 /// The inner map's `clone()` is an inherent fallible method (not `impl Clone`),
@@ -1589,6 +1594,10 @@ impl<'a> BundleOptions<'a> {
         // into the loader). `Cow` keeps the literals zero-alloc — matters because
         // every VM with no `NODE_ENV` in its env hits the `"development"` arm.
         let node_env: Option<Cow<[u8]>> = 'node_env: {
+            if let Some(value) = self.env.node_env.value() {
+                break 'node_env Some(Cow::Borrowed(value));
+            }
+
             if let Some(e) = loader_.as_deref() {
                 if let Some(env_) = e.get_node_env() {
                     break 'node_env Some(Cow::Owned(env_.to_vec()));
@@ -1985,6 +1994,9 @@ pub struct Env {
 
     /// If true, disable loading of default .env files (from --no-env-file flag or bunfig)
     pub disable_default_env_files: bool,
+
+    /// The mode of a build, which goes before `NODE_ENV` of the process and of `.env` files.
+    pub node_env: ForceNodeEnv,
 }
 
 impl Default for Env {
@@ -1994,6 +2006,7 @@ impl Default for Env {
             prefix: Box::default(),
             files: Box::default(),
             disable_default_env_files: false,
+            node_env: ForceNodeEnv::Unspecified,
         }
     }
 }

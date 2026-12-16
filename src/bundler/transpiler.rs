@@ -2348,6 +2348,7 @@ impl<'a> Transpiler<'a> {
         let queue = core::mem::take(&mut self.resolve_queue);
         self.output_files.reserve(queue.len());
         let mut arena = Arena::new();
+        let mut runtime_cache = Default::default();
         for (index, item) in queue.iter().enumerate() {
             bun_ast::Expr::data_store_reset();
             bun_ast::Stmt::data_store_reset();
@@ -2359,6 +2360,7 @@ impl<'a> Transpiler<'a> {
             let errors_before = self.log().errors.get();
             let output_file = match self.build_with_resolve_result_eager(
                 &arena,
+                &mut runtime_cache,
                 item,
                 import_path_format,
                 others,
@@ -2446,6 +2448,7 @@ impl<'a> Transpiler<'a> {
     fn build_with_resolve_result_eager(
         &mut self,
         arena: &Arena,
+        runtime_cache: &mut crate::inline_runtime::RuntimeCache,
         resolve_result: &resolver::Result,
         import_path_format: options::ImportPathFormat,
         others: &mut no_bundle::OtherOutputs,
@@ -2569,6 +2572,7 @@ impl<'a> Transpiler<'a> {
                 let helpers = crate::inline_runtime::replace_runtime_import(
                     arena,
                     &self.options,
+                    runtime_cache,
                     &mut result,
                 )?;
                 info = no_bundle::FileInfo::for_js(

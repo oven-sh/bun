@@ -59,6 +59,17 @@ describe.concurrent("bun build --dts", () => {
     expect(read("point.proto.d.ts")).toContain("x?: bigint | number | undefined;");
   });
 
+  test.each(["text", "base64"])("doesn't publish the types of a .proto file that is re-exported as %s", async type => {
+    using dir = tempDir("build-dts", {
+      "tsconfig.json": project["tsconfig.json"],
+      "src/index.ts": `export { default as a } from "./a.proto" with { type: "${type}" };\n`,
+      "src/a.proto": `syntax = "proto3";\nmessage A {}\n`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "out/index.d.ts"), "utf8")).toContain(`from "untyped:./a.proto"`);
+  });
+
   test("names it after the bundle if the .proto file is an entry point", async () => {
     using dir = tempDir("build-dts", {
       "tsconfig.json": project["tsconfig.json"],

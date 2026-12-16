@@ -14,6 +14,7 @@ use super::assets::EmbeddedFiles;
 use super::css_modules;
 use super::data_values::{data_value_from_expr, report_not_data};
 use super::services::{BuildContext, with_ast_scope};
+use crate::encoded_file::encode;
 
 const REPLACEMENT_CHARACTER: &[u8] = "\u{FFFD}".as_bytes();
 
@@ -63,16 +64,25 @@ pub(crate) fn parse_data<'s>(
                 Err(DataFailure::InvalidText)
             }
         },
-        Loader::Dataurl | Loader::Base64 | Loader::Bunsh => {
-            Ok(create_string_module(b"", arena, atoms))
+        Loader::Dataurl | Loader::Base64 => {
+            let encoded = encode(file.loader, file.path, file.contents);
+            Ok(create_string_module(&encoded, arena, atoms))
         }
-        Loader::Css if css_modules::is_module_path(file.path) => Ok(DataModule::Value {
+        Loader::Binary => Ok(DataModule::Bytes {
+            base64: atoms.intern(&encode(file.loader, file.path, file.contents)),
+        }),
+        Loader::Copy => {
+            log_diagnostic(log, Code::UnsupportedOption, &[b"the \"copy\" loader"]);
+            Err(DataFailure::Build)
+        }
+        Loader::Bunsh => Ok(create_string_module(b"", arena, atoms)),
+        loader if css_modules::is_module(loader, file.path) => Ok(DataModule::Value {
             default: css_modules::exported_names(context, file, arena, atoms, log)?,
             exports_keys: true,
         }),
-        Loader::Css => Ok(DataModule::MarkedDefault(
-            arena.alloc(DataValue::Object(&[])),
-        )),
+        Loader::Css | Loader::LocalCss | Loader::GlobalCss | Loader::Empty => Ok(
+            DataModule::MarkedDefault(arena.alloc(DataValue::Object(&[]))),
+        ),
         Loader::File | Loader::Wasm => {
             let path = embedded.embed_file(context, file, log)?;
             let runs_in_place = context.module_prefix.is_empty();
@@ -463,9 +473,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn unimplemented_loaders_are_empty_strings() {
-        for loader in [Loader::Dataurl, Loader::Base64, Loader::Bunsh] {
-            assert_string_module(loader, b"contents", b"");
-        }
+        assert_string_module(Loader::Bunsh, b"contents", b"");
     }
 
     #[test]

@@ -259,6 +259,14 @@ build.onLoad({ filter: /.*/, namespace: "virtual" }, () => ({ contents: 'export 
     ],
     prints: "string not a number 2 string\n",
   },
+  "a type that names the loader of the file": {
+    files: {
+      "main.ts": `import a from "./data.json" with { type: "json" }; import b from "./data.json"; console.log(JSON.stringify([a, b]));`,
+      "data.json": `{ "n": 0 }`,
+    },
+    plugins: [`build.onLoad({ filter: /data\\.json$/ }, (args: any) => ({ contents: JSON.stringify(args.with) }));`],
+    prints: "[{},{}]\n",
+  },
   "one file imported with two loaders": {
     files: {
       "main.ts": `import data from "./data.json"; import text from "./data.json" with { type: "text" }; console.log(data.n, typeof text, JSON.stringify(text));`,

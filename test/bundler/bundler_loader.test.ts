@@ -702,13 +702,14 @@ describe("bundler", async () => {
   test.concurrent.each([
     [[], "warn: A .proto entry point is compiled to a module.", "0\n"],
     [["--loader=.proto:file"], "", "1\n"],
+    [["--loader=.raw.proto:file"], "", "1\n"],
   ])("bun build --compile with a .proto entry point and %j", async (flags, warning, embedded) => {
     using dir = tempDir("proto-entry-point", {
       "entry.ts": `console.log(Bun.embeddedFiles.length);`,
-      "a.proto": protoService["/a.proto"],
+      "a.raw.proto": protoService["/a.proto"],
     });
     const options = { cwd: String(dir), env: bunEnv, stderr: "pipe" } as const;
-    const cmd = [bunExe(), "build", "--compile", ...flags, "entry.ts", "a.proto", "--outfile=out"];
+    const cmd = [bunExe(), "build", "--compile", ...flags, "entry.ts", "a.raw.proto", "--outfile=out"];
     await using build = Bun.spawn({ cmd, ...options, stdout: "ignore" });
     expect((await build.stderr.text()).slice(0, warning.length || undefined)).toBe(warning);
     expect(await build.exited).toBe(0);
@@ -720,6 +721,18 @@ describe("bundler", async () => {
     target: "browser",
     files: protoService,
     run: { stdout: "/S/Get\nS.routes requires --target=bun" },
+  });
+
+  itBundled("bun/loader-proto-longest-extension", {
+    target: "bun",
+    loader: { ".raw.proto": "text", ".api.txt": "proto" },
+    files: {
+      "/entry.ts": `import { A, B } from "./a.api.txt"; import text from "./c.raw.proto"; console.log(A.typeName, B.typeName, text);`,
+      "/a.api.txt": `syntax = "proto3"; import public "b.raw.proto"; message A { B b = 1; }`,
+      "/b.raw.proto": `syntax = "proto3"; message B {}`,
+      "/c.raw.proto": `text`,
+    },
+    run: { stdout: "A B text" },
   });
 
   itBundled("bun/loader-proto-entry-point", {
@@ -910,6 +923,61 @@ describe("bundler", async () => {
     },
   });
 
+  for (const target of ["node", "browser", "bun"] as const) {
+    for (const bundling of [true, false]) {
+      itBundled(`${target}/external-import-attributes-${bundling ? "bundle" : "no-bundle"}`, {
+        target,
+        bundling,
+        minifyWhitespace: !bundling,
+        external: bundling ? ["pkg"] : undefined,
+        outfile: "/out.mjs",
+        files: {
+          "/entry.js": /* js */ `
+            import a from "pkg/a.json" with { type: "json" };
+            export { default as b } from "pkg/a.json" assert { type: "json" };
+            export * as c from "pkg/a.json" with { type: "json" };
+            export * from "pkg/a.json" with { type: "json" };
+            export { a };
+          `,
+        },
+        runtimeFiles: {
+          "/node_modules/pkg/a.json": `1`,
+          "/test.mjs": `import { a, b, c } from "./out.mjs"; console.log([a, b, c.default].join());`,
+        },
+        run: { file: "/test.mjs", runtime: target === "bun" && bundling ? "bun" : "node", stdout: "1,1,1" },
+      });
+    }
+  }
+
+  itBundled("bun/external-re-export-of-json-with-comments", {
+    target: "bun",
+    external: ["pkg"],
+    files: { "/entry.js": `export { default } from "pkg/tsconfig.json" with { type: "json" };` },
+    runtimeFiles: {
+      "/node_modules/pkg/tsconfig.json": `{ "a": /* comment */ 1 }`,
+      "/test.js": `import config from "./out.js"; console.log(config.a);`,
+    },
+    run: { file: "/test.js", stdout: "1" },
+  });
+
+  itBundled("node/external-import-with-a-type-of-bun", {
+    target: "node",
+    external: ["pkg"],
+    outfile: "/out.mjs",
+    files: {
+      "/entry.js": /* js */ `
+        import a from "pkg/a.mjs" with { type: "js" };
+        import "pkg/a.mjs" with { type: "text" };
+        import "pkg/a.mjs" with { type: "javascript" };
+        import "pkg/a.mjs" with { runtime: "shared" };
+        export { default } from "pkg/a.mjs" with { type: "file" };
+        console.log(a);
+      `,
+    },
+    runtimeFiles: { "/node_modules/pkg/a.mjs": `export default "a"` },
+    run: { runtime: "node", stdout: "a" },
+  });
+
   describe("handles empty files", () => {
     for (const target of ["bun", "node", "browser"] as const) {
       itBundled(`${target}/loader-empty-text-file`, {
@@ -946,6 +1014,64 @@ describe("bundler", async () => {
   // Lazy-export modules (JSON, TOML, CSS modules, ...) used to crash the
   // printer when bundled with the dev server's module format.
   // https://github.com/oven-sh/bun/issues/31943
+  describe("import phases", () => {
+    const files = {
+      "/entry.js": /* js */ `
+        import defer * as a from "pkg";
+        import source b from "pkg";
+        console.log(a.x, b, import.defer("pkg"), import.source("pkg"));
+      `,
+      "/node_modules/pkg/index.js": `export let x = 1; export default 2;`,
+    };
+    itBundled("phases/external", {
+      files,
+      external: ["pkg"],
+      minifyWhitespace: true,
+      onAfterBundle: api =>
+        api
+          .expectFile("/out.js")
+          .toBe(
+            `import defer*as a from"pkg";import source b from"pkg";console.log(a.x,b,import.defer("pkg"),import.source("pkg"));\n`,
+          ),
+    });
+    for (const [format, why] of [
+      ["esm", "unless they are external"],
+      ["cjs", `with the "cjs" output format`],
+      ["iife", `with the "iife" output format`],
+    ] as const) {
+      itBundled(`phases/unsupported-${format}`, {
+        files: { ...files, "/entry.js": files["/entry.js"].replace("import defer", "import") },
+        format,
+        external: format === "esm" ? [] : ["pkg"],
+        bundleErrors: {
+          "/entry.js": ["source phase", "deferred", "source phase"].map(
+            phase => `Bundling ${phase} imports is not supported ${why}`,
+          ),
+        },
+      });
+    }
+    itBundled("phases/deferred-and-disabled-does-not-warn", {
+      backend: "cli",
+      target: "browser",
+      files: { "/entry.js": `import defer * as fs from "node:fs"; console.log(fs.readFile);` },
+      run: { stdout: "undefined" },
+    });
+    itBundled("phases/deferred-is-eager", {
+      backend: "cli",
+      files: {
+        "/entry.js": `import defer * as a from "pkg"; console.log(a.x);`,
+        "/node_modules/pkg/index.js": `import defer * as b from "./b.js"; export let x = b.x;`,
+        "/node_modules/pkg/b.js": `export let x = 1;`,
+      },
+      bundleWarnings: {
+        "/entry.js": [
+          "Bundling deferred imports is not supported unless they are external, so this module is evaluated eagerly",
+        ],
+      },
+      run: { stdout: "1" },
+    });
+  });
+
   describe("internal_bake_dev lazy exports", () => {
     itBundled("bake-dev/loader-json-default-import", {
       format: "internal_bake_dev",

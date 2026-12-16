@@ -170,8 +170,14 @@ export const enums = {
     "json5",
     "md",
     "xml",
+    "binary",
+    "empty",
+    "copy",
+    "local-css",
+    "global-css",
     "proto",
   ],
+  // Indexed by `bun_ast::ImportKind`.
   ImportKind: [
     "entry-point-run",
     "entry-point-build",
@@ -180,7 +186,10 @@ export const enums = {
     "dynamic-import",
     "require-resolve",
     "import-rule",
+    "import-rule", // with conditions
     "url-token",
+    "composes-from",
+    "import-statement", // of an HTML file, on the server
     "internal",
   ],
 };

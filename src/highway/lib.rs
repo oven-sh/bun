@@ -1244,18 +1244,22 @@ pub fn encode_hex_lower(src: &[u8], dst: &mut [u8]) {
 
 /// Decode pairs of ASCII hex digits from `src` into bytes in `dst`, stopping at
 /// the first pair that contains a non-hex character. Returns the number of
-/// bytes written (`min(src.len() / 2, dst.len())` when the input is fully
+/// bytes written (`min(src.len() / 2, dst.capacity())` when the input is fully
 /// valid). A trailing lone hex digit is ignored.
 #[inline(always)]
-pub fn decode_hex(src: &[u8], dst: &mut [u8]) -> usize {
-    let pairs = (src.len() / 2).min(dst.len());
+pub fn decode_hex(src: &[u8], mut dst: BorrowedCursor<'_, u8>) -> usize {
+    let pairs = (src.len() / 2).min(dst.capacity());
     if pairs == 0 {
         return 0;
     }
 
     // SAFETY: `src` is readable for at least `2 * pairs` bytes and `dst` is
-    // writable for at least `pairs` bytes; the kernel reads/writes at most that.
-    let written = unsafe { highway_decode_hex8(src.as_ptr(), dst.as_mut_ptr(), pairs) };
+    // writable for at least `pairs` bytes; the kernel reads/writes at most that, and has written `written`.
+    let written = unsafe {
+        let written = highway_decode_hex8(src.as_ptr(), dst.as_mut().as_mut_ptr().cast(), pairs);
+        dst.advance(written);
+        written
+    };
 
     debug_assert!(written <= pairs);
     written
@@ -1265,15 +1269,19 @@ pub fn decode_hex(src: &[u8], dst: &mut [u8]) -> usize {
 /// byte, as Node's `Buffer` hex decoder does: U+FF41 decodes as `'A'`, and a
 /// unit whose low byte is not a hex digit stops decoding.
 #[inline(always)]
-pub fn decode_hex_u16(src: &[u16], dst: &mut [u8]) -> usize {
-    let pairs = (src.len() / 2).min(dst.len());
+pub fn decode_hex_u16(src: &[u16], mut dst: BorrowedCursor<'_, u8>) -> usize {
+    let pairs = (src.len() / 2).min(dst.capacity());
     if pairs == 0 {
         return 0;
     }
 
     // SAFETY: `src` is readable for at least `2 * pairs` code units and `dst`
-    // is writable for at least `pairs` bytes; the kernel reads/writes at most that.
-    let written = unsafe { highway_decode_hex16(src.as_ptr(), dst.as_mut_ptr(), pairs) };
+    // is writable for at least `pairs` bytes; the kernel reads/writes at most that, and has written `written`.
+    let written = unsafe {
+        let written = highway_decode_hex16(src.as_ptr(), dst.as_mut().as_mut_ptr().cast(), pairs);
+        dst.advance(written);
+        written
+    };
 
     debug_assert!(written <= pairs);
     written
@@ -1282,22 +1290,28 @@ pub fn decode_hex_u16(src: &[u16], dst: &mut [u8]) -> usize {
 /// Apply a WebSocket mask to data using SIMD acceleration
 /// If skip_mask is true, data is copied without masking
 #[inline(always)]
-pub fn fill_with_skip_mask(mask: [u8; 4], output: &mut [u8], input: &[u8], skip_mask: bool) {
+pub fn fill_with_skip_mask(
+    mask: [u8; 4],
+    mut output: BorrowedCursor<'_, u8>,
+    input: &[u8],
+    skip_mask: bool,
+) {
     if input.is_empty() {
         return;
     }
-    let output = &mut output[..input.len()];
+    assert!(input.len() <= output.capacity());
 
-    // SAFETY: mask is 4 bytes; input.ptr/len readable; output.ptr writable for input.len() bytes.
+    // SAFETY: mask is 4 bytes; the kernel reads `input` and writes `input.len()` bytes, which `output` has room for.
     unsafe {
         highway_fill_with_skip_mask(
             mask.as_ptr(),
             4,
-            output.as_mut_ptr(),
+            output.as_mut().as_mut_ptr().cast(),
             input.as_ptr(),
             input.len(),
             skip_mask,
         );
+        output.advance(input.len());
     }
 }
 

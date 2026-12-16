@@ -34,13 +34,14 @@ enum Pending {
 struct WaiterState {
     pending: Pending,
     answer: Option<Answer>,
+    messages: Vec<Msg>,
 }
 
 #[allow(clippy::large_enum_variant)]
 enum Answer {
     Load(LoadValue),
     Resolve(ResolveValue),
-    ResolveBatch(Vec<ResolveValue>),
+    ResolveBatch(Vec<(ResolveValue, Vec<Msg>)>),
     Drained,
 }
 
@@ -61,6 +62,17 @@ impl PluginWaiter {
         let mut state = self.state.lock();
         self.wake(&mut state);
         state.pending = Pending::DeferNotice;
+    }
+
+    pub(crate) fn with_messages(&self, messages: Vec<Msg>) -> &Self {
+        self.state.lock().messages = messages;
+        self
+    }
+
+    fn log_messages(&self, log: &Log) {
+        for message in self.state.lock().messages.drain(..) {
+            log.add_and_count(message);
+        }
     }
 
     pub(crate) fn answer_load(&self, value: LoadValue) {
@@ -130,7 +142,7 @@ impl PluginWaiter {
 }
 
 struct BatchAnswers {
-    values: Vec<ResolveValue>,
+    values: Vec<(ResolveValue, Vec<Msg>)>,
     unanswered: usize,
 }
 
@@ -141,9 +153,9 @@ pub struct ResolveBatch {
 }
 
 impl ResolveBatch {
-    pub(crate) fn answer(&self, place: usize, value: ResolveValue) {
+    pub(crate) fn answer(&self, place: usize, value: ResolveValue, messages: Vec<Msg>) {
         let mut answers = self.answers.lock();
-        answers.values[place] = value;
+        answers.values[place] = (value, messages);
         answers.unanswered -= 1;
         if answers.unanswered > 0 {
             return;
@@ -270,7 +282,7 @@ impl PluginRequests {
             resolve.dispatch(bundle);
         });
         // SAFETY: the pool owns every waiter until `self` drops.
-        let answer = self.wait_for_answer(unsafe { waiter.as_ref() });
+        let answer = self.wait_for_answer(unsafe { waiter.as_ref() }, log);
         self.waiters.lock().release(waiter);
 
         match answer {
@@ -298,7 +310,10 @@ impl PluginRequests {
         let waiter = self.waiters.lock().acquire();
         let batch = ResolveBatch {
             answers: Guarded::new(BatchAnswers {
-                values: asked.iter().map(|_| ResolveValue::Pending).collect(),
+                values: asked
+                    .iter()
+                    .map(|_| (ResolveValue::Pending, Vec::new()))
+                    .collect(),
                 unanswered: asked.len(),
             }),
             waiter,
@@ -317,14 +332,18 @@ impl PluginRequests {
             }
         });
         // SAFETY: the pool owns every waiter until `self` drops.
-        let answer = self.wait_for_answer(unsafe { waiter.as_ref() });
+        let answer =
+            unsafe { waiter.as_ref() }.lend_turn(self.completion, PluginWaiter::wait_for_answer);
         self.waiters.lock().release(waiter);
 
         let Answer::ResolveBatch(values) = answer else {
             unreachable!("a batch gets the answers of a batch");
         };
-        for (it, value) in asked.into_iter().zip(values) {
+        for (it, (value, messages)) in asked.into_iter().zip(values) {
             let (resolution, log) = &mut resolutions[it];
+            for message in messages {
+                log.add_and_count(message);
+            }
             *resolution = resolution_from_value(value, log);
         }
         resolutions
@@ -381,6 +400,7 @@ impl PluginRequests {
         let waiter = unsafe { pending.waiter.as_ref() };
         match waiter.lend_turn(self.completion, PluginWaiter::wait) {
             WakeReason::Answered(answer) => {
+                waiter.log_messages(log);
                 self.release_load(pending);
                 loaded_from_value(
                     load_value(answer),
@@ -437,8 +457,10 @@ impl PluginRequests {
         work(unsafe { bundle.0.as_mut() })
     }
 
-    fn wait_for_answer(&self, waiter: &PluginWaiter) -> Answer {
-        waiter.lend_turn(self.completion, PluginWaiter::wait_for_answer)
+    fn wait_for_answer(&self, waiter: &PluginWaiter, log: &Log) -> Answer {
+        let answer = waiter.lend_turn(self.completion, PluginWaiter::wait_for_answer);
+        waiter.log_messages(log);
+        answer
     }
 
     fn post_load(&self, request: &LoadRequest<'_>) -> PendingLoad {
@@ -447,6 +469,7 @@ impl PluginRequests {
             waiter,
             path: self.told_path(request.module).into(),
             namespace: request.module.namespace.into(),
+            with: request.attributes.to_vec(),
         };
         self.with_bundle(|bundle| Box::new(Load::init(bundle, owner)).dispatch(bundle));
         PendingLoad {
@@ -489,7 +512,7 @@ impl PluginRequests {
             file,
         } = entry;
         // SAFETY: the pool owns every waiter until `self` drops.
-        let value = load_value(self.wait_for_answer(unsafe { pending.waiter.as_ref() }));
+        let value = load_value(self.wait_for_answer(unsafe { pending.waiter.as_ref() }, log));
         let (namespace, path) = self.release_load(pending);
         let loaded = loaded_from_value(value, || file, default_loader, log);
         (namespace, path, loaded)
@@ -503,17 +526,21 @@ unsafe fn create_record(
     told_path: &[u8],
 ) -> MiniImportRecord<'static> {
     // SAFETY: by the caller.
-    let (source_file, specifier) = unsafe {
+    let (source_file, importer_namespace, specifier) = unsafe {
         (
             detach_lifetime(told_path),
+            detach_lifetime(request.importer.namespace),
             detach_lifetime(request.specifier),
         )
     };
     MiniImportRecord {
         kind: request.kind,
         source_file,
+        importer_namespace,
+        importer_suffix: b"",
         namespace: FILE_NAMESPACE,
         specifier,
+        with: request.attributes.to_vec(),
         importer_source_index: u32::MAX,
         import_record_index: 0,
         range: Range::NONE,
@@ -580,9 +607,7 @@ fn loaded_from_value(
 
 fn record_message(message: Msg, log: &Log) -> Result<(), Failed> {
     let kind = message.kind;
-    log.msgs.push(message);
-    log.errors.update(|n| n + (kind == Kind::Err) as u32);
-    log.warnings.update(|n| n + (kind == Kind::Warn) as u32);
+    log.add_and_count(message);
     if kind == Kind::Err {
         return Err(Failed);
     }
@@ -618,6 +643,7 @@ mod tests {
             path: Box::from(&b"/p/a.ts"[..]),
             namespace: Box::from(namespace),
             external,
+            ..Default::default()
         })
     }
 

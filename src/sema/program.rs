@@ -4486,8 +4486,11 @@ fn is_among_imports(visited: &[(u32, u32, bool)], atoms: &Interner, u: &Specifie
     })
 }
 
-/// `export .. from` isn't among them: `bun run` and `bun build` ignore its `type`.
-fn only_imported_as_text_or_file(hir: &hir::File, atoms: &Interner) -> FxHashSet<Atom> {
+fn type_attribute_leaves_unparsed(value: &[u8]) -> bool {
+    matches!(value, b"text" | b"file" | b"bytes" | b"base64" | b"dataurl")
+}
+
+fn only_imported_unparsed(hir: &hir::File, atoms: &Interner, options: &Options) -> FxHashSet<Atom> {
     let uses = (hir.specifier_uses.iter()).filter(|it| !it.kind.is_source_phase());
     let calls = (uses.clone()).filter(|it| it.kind == SpecifierKind::ImportCall);
     let calls: FxHashSet<(Atom, u32)> = calls.map(|it| (it.spec, it.pos)).collect();
@@ -4512,12 +4515,20 @@ fn only_imported_as_text_or_file(hir: &hir::File, atoms: &Interner) -> FxHashSet
     });
     let imports = (hir.imports.iter()).filter(|it| it.phase != ImportPhase::Source);
     let imports = imports.map(|it| (it.spec, it.attributes));
+    let exports = hir.exports.iter().map(|it| (it.spec, it.attributes));
+    let stars = hir.export_star_attributes.iter();
+    let stars = stars.filter_map(|&(stmt, attributes)| match hir[stmt].kind {
+        StmtKind::ExportStar { spec, .. } => Some((spec, attributes)),
+        _ => None,
+    });
+    // `module_of_export` publishes such a file without its types.
+    let exports = (exports.chain(stars)).filter(|_| !options.build_files.publishes_types);
     let mut unmatched: FxHashMap<Atom, isize> = FxHashMap::default();
-    for (spec, attributes) in imports.chain(calls) {
+    for (spec, attributes) in imports.chain(exports).chain(calls) {
         let loader = hir.import_attribute_value(attributes, known::r#type);
         let loader = loader.map(|it| hir[hir.skip_type_assertions(it)].kind);
         if let Some(ExprKind::String(loader)) = loader
-            && matches!(atoms.bytes(loader), b"text" | b"file")
+            && type_attribute_leaves_unparsed(atoms.bytes(loader))
         {
             *unmatched.entry(spec).or_default() += 1;
         }
@@ -9305,7 +9316,7 @@ impl<'s> Files<'s> {
             (Vec::new(), Vec::new());
         let (mut ts_extension_imports, mut project_reference_imports) = (Vec::new(), Vec::new());
         let (mut unbuilt_imports, mut redirected_imports) = (Vec::new(), Vec::new());
-        let text_or_files = std::cell::OnceCell::new();
+        let unparsed = std::cell::OnceCell::new();
         let (mut extra_extension_imports, mut unclaimed_imports) = (Vec::new(), Vec::new());
         for (spec, mode, name_use) in module_names {
             let text = atoms.bytes(spec);
@@ -9328,7 +9339,7 @@ impl<'s> Files<'s> {
                 !is_script_to_host_alone(host, it.file_name)
                     || it.using_extra_extension
                     || bound.ambient_modules.iter().any(|m| m.0 == spec)
-                    || !(text_or_files.get_or_init(|| only_imported_as_text_or_file(hir, atoms)))
+                    || !(unparsed.get_or_init(|| only_imported_unparsed(hir, atoms, options)))
                         .contains(&spec)
             });
             let Some(resolved) = resolved else {
@@ -12050,7 +12061,22 @@ impl<'s> Files<'s> {
             _ => return None,
         };
         let attributes = self.import_attributes(file, hir.attributes_of_statement(s));
-        self.module_of_specifier_with(file, spec, self.mode_of_import(file, mode), &attributes)
+        let module = self.module_of_specifier_with(
+            file,
+            spec,
+            self.mode_of_import(file, mode),
+            &attributes,
+        )?;
+        // Without a pattern, tsc has the types of what is in the file. A build must not publish them for its text.
+        let leaves_unparsed = |it: &ImportAttribute| {
+            self.atoms.bytes(it.name) == b"type"
+                && (it.value).is_some_and(|it| type_attribute_leaves_unparsed(self.atoms.bytes(it)))
+        };
+        let is_untyped = self.options.build_files.publishes_types
+            && attributes.iter().any(leaves_unparsed)
+            && self.module(module.file).facts.kind != FileKind::Declaration
+            && self.attributes_of_module(module).is_empty();
+        (!is_untyped).then_some(module)
     }
 
     /// The module that the alias declaration `decl` of `file` imports from or requires.

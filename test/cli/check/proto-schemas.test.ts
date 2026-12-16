@@ -115,6 +115,10 @@ test.concurrent("a file that is imported as text or as a file is not read as a s
 test.concurrent.each([
   `export const text: string = (await import("./a.proto", { with: { type: "text" } })).default;`,
   `export const load = async (): Promise<string> => (await import(\`./a.proto\`, { with: { type: "file" } })).default;`,
+  `export { default as text } from "./a.proto" with { type: "text" };`,
+  `export * as file from "./a.proto" with { type: "file" };`,
+  `export * from "./a.proto" with { type: "text" };`,
+  ...["bytes", "base64", "dataurl"].map(type => `import a from "./a.proto" with { type: "${type}" };`),
   `await import("./a.proto", { with: { type: "text" } } as const);`,
   `await import("./a.proto", { with: { type: "text" as const } satisfies ImportAttributes });`,
   `import a from "./a.proto" with { type: "text" };\nawait import("./a.proto", { with: { type: "file" } });`,
@@ -131,10 +135,22 @@ test.concurrent.each([
   expect(exitCode).toBe(1);
 });
 
+test.concurrent("a re-export as text is text to the checker and at run time", async () => {
+  const files = {
+    "main.ts": `import { text } from "./re";\nconsole.log(text satisfies string);\n`,
+    "re.ts": `export { default as text } from "./a.proto" with { type: "text" };\n`,
+    "files.d.ts": `declare module "*.proto" {\n  const contents: string;\n  export default contents;\n}\ndeclare const console: any;\n`,
+    "a.proto": "not a schema",
+  };
+  const options = { module: "preserve", target: "esnext", lib: ["esnext"] };
+  expect(await check(files, options, "check")).toMatchObject({ exitCode: 0 });
+  expect(await check(files, options, "main.ts")).toEqual({ output: "not a schema\n", exitCode: 0 });
+});
+
 test.concurrent.each([
   ["import()", `const { User } = await import("./a.proto");`],
   ["import() with other attributes", `const { User } = await import("./a.proto", { with: {} });`],
-  ["export from, which ignores the type", `import { User } from "./re";`],
+  ["export from", `import { User } from "./re";`],
   [
     "an import beside a call that TypeScript does not resolve",
     `import { User } from "./a.proto"; await import(("./a.proto"), { with: { type: "text" } });`,
@@ -142,7 +158,7 @@ test.concurrent.each([
 ])("%s has the types of the schema", async (_, load) => {
   const files = {
     "main.ts": `${load}\nexport const name: number = User.decode(new Uint8Array()).name;\n`,
-    "re.ts": `export * from "./a.proto" with { type: "text" };\n`,
+    "re.ts": `export * from "./a.proto" with { type: "proto" };\n`,
     "a.proto": schema,
   };
   const options = { module: "preserve", target: "esnext" };

@@ -576,6 +576,16 @@ describe.concurrent("loading", () => {
     });
   });
 
+  test("--loader with an extension that has two dots", async () => {
+    const files = {
+      "a.proto": `syntax = "proto3"; import public "b.raw.proto"; message A { B b = 1; }`,
+      "b.raw.proto": `syntax = "proto3"; message B { int32 b = 1; }`,
+      "main.ts": `import { A, B } from "./a.proto"; console.log(A.encode({ b: { b: 1 } }).toHex(), B.typeName);`,
+    };
+    const expected = { stdout: "0a020801 B\n", stderr: "", exitCode: 0 };
+    expect(await run(files, "--loader=.raw.proto:text", "main.ts")).toEqual(expected);
+  });
+
   test("a plugin", async () => {
     const script = `
       Bun.plugin({

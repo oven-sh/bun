@@ -8015,7 +8015,7 @@ pub fn print_ast<'a>(
 
         top_level_symbols.sort_by_number(rename::StableSymbolCount::order);
 
-        minify_renamer.allocate_top_level_symbol_slots(&symbols, &top_level_symbols)?;
+        minify_renamer.allocate_top_level_symbol_slots(&symbols, &top_level_symbols);
         if opts.keep_names {
             minify_renamer.keep_names(&symbols, &mut core::iter::once(module_scope));
         }

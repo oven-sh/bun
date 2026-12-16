@@ -361,7 +361,7 @@ fn find_files(
             }
         };
 
-        let walked = match BunGlobWalker::init_with_cwd(
+        let mut walker = BunGlobWalker::init_with_cwd(
             glob,
             &pattern.dir,
             bun_glob::walk::Options {
@@ -372,14 +372,9 @@ fn find_files(
                 only_files: true,
             },
             (!exhaustive).then_some(is_node_modules as fn(&[u8]) -> bool),
-        ) {
-            Ok(mut walker) => {
-                bun_glob::walk_bun_glob(&mut walker).map(|walked| walked.map(|()| walker))
-            }
-            Err(err) => Ok(Err(err)),
-        };
-        match walked {
-            Ok(Ok(walker)) => {
+        );
+        match bun_glob::walk_bun_glob(&mut walker) {
+            Ok(Ok(())) => {
                 files.extend(walker.matched_paths.keys().iter().map(|file| file.to_vec()));
             }
             Ok(Err(err)) if matches!(err.get_errno(), bun_sys::E::ENOENT | bun_sys::E::ENOTDIR) => {

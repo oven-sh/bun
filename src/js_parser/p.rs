@@ -1945,13 +1945,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // The parse pass (TypeScript decorator metadata resolves type
             // names then): no scope numbering yet.
             self.span_uses.push(ScopeUseSpan::whole_file(symbol));
-        } else if scope.kind == js_ast::scope::Kind::ClassBody {
-            // A field initializer is visited in the class body scope but may
-            // be printed inside the constructor.
-            let span = class_body(scope.visit_span[0]);
-            if self.span_uses.last() != Some(&span) {
-                self.span_uses.push(span);
-            }
         } else {
             let point = js_ast::ast_result::ScopeUse {
                 scope: scope.visit_span[0],

@@ -1230,6 +1230,21 @@ describe("bundler", () => {
     },
     run: { stdout: `{"onOuter":1}` },
   });
+  itBundled("ts/DecoratorsRenameNothingInMethods", {
+    files: {
+      "/entry.ts": /* ts */ `
+        const dec = (...args: any[]) => (...args: any[]) => {};
+        const config = {};
+        @dec() class Model {
+          constructor(config: any) {}
+          static scoped(@dec(config) id?: string) { return class Model {}; }
+        }
+        console.log(String(Model).match(/constructor\\((\\w+)/)![1], Model.scoped().name);
+      `,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
+    },
+    run: { stdout: "config Model" },
+  });
   itBundled("ts/TypeScriptDecoratorScopeESBuildIssue2147", {
     files: {
       "/entry.ts": /* ts */ `

@@ -1299,3 +1299,40 @@ test.concurrent(
   },
   120_000,
 );
+
+test.concurrent(
+  "threads that import the source of a WebAssembly file at once get the same module",
+  () => {
+    const names = Array.from({ length: 300 }, (_, i) => `file${i}.wasm`);
+    // A custom section tells the files apart.
+    const bytes = (name: string) => `\0asm\x01\0\0\0\0${String.fromCharCode(name.length + 1, name.length)}${name}`;
+    return expectCompiledRaceToPrint(
+      {
+        "main.mjs": `
+          const literals = [${names.map(name => `() => import.source("./${name}")`)}];
+          const computed = i => import.source(JSON.parse('"./file' + i + '.wasm"'));
+          const gate = new Int32Array(new SharedArrayBuffer(8));
+          async function loadAll(load) {
+            const modules = [];
+            for (let i = 0; i < literals.length; i++) {
+              // Waiting keeps the threads on one file on a busy machine, and spinning lines them up.
+              Atomics.add(gate, 0, 1);
+              Atomics.notify(gate, 0);
+              for (let seen; (seen = Atomics.load(gate, 0)) < 4 * (i + 1); ) Atomics.wait(gate, 0, seen);
+              Atomics.add(gate, 1, 1);
+              for (let spins = 0; spins < 100_000 && Atomics.load(gate, 1) < 4 * (i + 1); spins++);
+              modules.push(await load(i).catch(error => error.code));
+            }
+            return modules;
+          }
+          const threads = [i => literals[i](), computed, computed].map(load => new Thread(loadAll, load));
+          const lists = [await loadAll(computed), ...(await Promise.all(threads.map(thread => thread.asyncJoin())))];
+          const all = [...new Set(lists.flat())];
+          console.log(String(all.length), all.filter(it => !(it instanceof WebAssembly.Module)).join() || "modules");`,
+        ...Object.fromEntries(names.map(name => [name, bytes(name)])),
+      },
+      `${names.length} modules\n`,
+    );
+  },
+  120_000,
+);

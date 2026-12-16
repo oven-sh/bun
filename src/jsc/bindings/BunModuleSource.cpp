@@ -13,6 +13,7 @@
 #include <JavaScriptCore/JSWebAssembly.h>
 #include <JavaScriptCore/JSWebAssemblyModule.h>
 #include <JavaScriptCore/ModuleRegistryEntry.h>
+#include <JavaScriptCore/ModuleThreads.h>
 #include <JavaScriptCore/WasmCapabilities.h>
 #include <wtf/URL.h>
 
@@ -44,7 +45,7 @@ static bool isModuleOfLoader(JSModuleLoader* loader, const Identifier& key, Abst
     if (!record)
         return true;
     for (auto& [mapKey, entry] : loader->moduleMap()) {
-        if (mapKey.first == key.impl() && entry && entry->record() == record)
+        if (mapKey.first == key.impl() && entry && entry->recordOfAnyThread() == record)
             return true;
     }
     return false;
@@ -63,6 +64,7 @@ static String urlOfModuleKey(const String& key)
 
 static JSObject* loadModuleSourceSynchronously(JSGlobalObject* globalObject, const Identifier& key, const Identifier& referrer, RefPtr<ScriptFetchParameters>&& parameters)
 {
+    ModuleLocker moduleLocker;
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSModuleLoader* loader = globalObject->moduleLoader();
@@ -88,6 +90,9 @@ static JSObject* loadModuleSourceSynchronously(JSGlobalObject* globalObject, con
         throwException(globalObject, scope, promise->result());
         return nullptr;
     case JSPromise::Status::Pending:
+        // Another thread that made the record has the remaining steps of this load in its queue.
+        if (auto* entry = threadsEnabled() ? loader->getRegisteredMayBeNull(key, type) : nullptr; entry && entry->recordOfAnyThread()) [[unlikely]]
+            RELEASE_AND_RETURN(scope, entry->recordOfAnyThread()->moduleSource(globalObject));
         // Only a plugin or a mock loads asynchronously, and neither has a module source.
         RELEASE_AND_RETURN(scope, moduleLoaderModuleSource(globalObject, loader, key, nullptr));
     }

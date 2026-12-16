@@ -137,7 +137,8 @@ impl<'bump, Impl: ValidSelectorImpl<'bump>> SelectorBuilder<'bump, Impl> {
         &mut self,
         spec: SpecificityAndFlags,
     ) -> BuildResult<'bump, Impl> {
-        let mut components = Vec::new_in(self.alloc);
+        let len = self.simple_selectors.0.len() + self.combinators.0.len();
+        let mut components = Vec::with_capacity_in(len, self.alloc);
 
         let mut compound_len = self.current_len;
         loop {

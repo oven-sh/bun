@@ -301,7 +301,7 @@ impl HotReloader {
                 .env()
                 .has_set_no_clear_terminal_on_reload(!Output::enable_ansi_colors_stdout()),
             #[cfg(not(windows))]
-            loaders: bun_core::handle_oom(transpiler.options.loaders.clone()),
+            loaders: transpiler.options.loaders.clone(),
             verbose: false,
             main: MainFile::default(),
             #[cfg(not(windows))]

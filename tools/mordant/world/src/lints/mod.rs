@@ -3,13 +3,16 @@ mod bool_named_like_variant;
 mod bool_picks_one_of_two;
 mod bool_tags_result;
 mod bools;
+mod closed_sets;
 mod const_param_copies_code;
 mod derived_constant;
 mod duplicate_body;
 mod enum_collapsed_to_bool;
+mod error_never_returned;
 mod generic_body_not_generic;
 mod impossible_state;
 mod option_bool_as_enum;
+mod tested_then_unwrapped;
 
 use crate::bools::names::Pair;
 use crate::calls::{Foreign, ForeignCall};
@@ -80,11 +83,15 @@ pub const LINTS: &[Lint] = &[
     impossible_state::DERIVED_FIELD,
     duplicate_body::DUPLICATE_BODY,
     enum_collapsed_to_bool::LINT,
+    error_never_returned::LINT,
     impossible_state::FIELD_VALID_ONLY_WHEN,
     generic_body_not_generic::LINT,
+    closed_sets::NUMBER_AS_ENUM,
     option_bool_as_enum::LINT,
     impossible_state::OPTIONS_AS_ENUM,
     duplicate_body::REIMPLEMENTED_HELPER,
+    closed_sets::STRINGLY_STATE,
+    tested_then_unwrapped::LINT,
 ];
 
 /// The analyses that report for a lint that is on.
@@ -133,6 +140,18 @@ pub(crate) fn passes<'a>(
             config,
             seen: Default::default(),
         }),
+    );
+    add(
+        closed_sets::LINTS,
+        Box::new(closed_sets::ClosedSets::new(config)),
+    );
+    add(
+        &[error_never_returned::LINT],
+        Box::<error_never_returned::ErrorNeverReturned>::default(),
+    );
+    add(
+        &[tested_then_unwrapped::LINT],
+        Box::<tested_then_unwrapped::TestedThenUnwrapped>::default(),
     );
     passes
 }

@@ -80,6 +80,7 @@ pub struct CompiledModule<'s> {
     pub host_module: Option<HostModuleId>,
     pub loader: HostLoader,
     pub is_aot_source: bool,
+    pub is_in_node_modules: bool,
 }
 
 pub trait CodeView<'s>: Sync {

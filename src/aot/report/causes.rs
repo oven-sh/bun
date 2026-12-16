@@ -2118,13 +2118,14 @@ fn text_entry(cause: &Cause, names: Names<'_>, positions: &mut Positions<'_>) ->
 
     let worst = cause.worst();
     let elsewhere = (worst.position()).filter(|&it| Some(positions.locator.shown(it)) != place);
-    let slowdown = match cause.topic {
-        Topic::CodeFromStrings if elsewhere.is_none() => {
-            SLOWDOWN_OF_CODE_FROM_STRINGS.as_bytes().to_vec()
+    // What is slow is the code that the call creates, wherever the program uses it.
+    match cause.topic {
+        Topic::CodeFromStrings => {
+            let slowdown = SLOWDOWN_OF_CODE_FROM_STRINGS.as_bytes().to_vec();
+            entry.add_note(NoteLabel::Slow, slowdown, None);
         }
-        _ => slowdown_of(worst, names),
-    };
-    entry.add_note(NoteLabel::Slow, slowdown, elsewhere);
+        _ => entry.add_note(NoteLabel::Slow, slowdown_of(worst, names), elsewhere),
+    }
     let other_lines = other_slow_lines(cause, positions);
     if !other_lines.is_empty() {
         let text = list_lines(b"Slows down ", &other_lines, positions);

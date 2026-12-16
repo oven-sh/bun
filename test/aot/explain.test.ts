@@ -1348,6 +1348,44 @@ try { new Function("a", "return a['\\n]()") } catch {}
 module.exports = function () { return data.x }`,
 };
 
+// Lines 2 to 8 evaluate a string that only the run knows. The build compiles the string of line 10 and reads those of
+// lines 11 and 12.
+const createsCodeFromStrings: Files = {
+  "main.ts": `const text = process.argv[2] ?? "return 1";
+const made = new Function("a", text);
+const called = Function(text);
+const F = Function;
+const renamed = new F("a", "b", text);
+const evaluated = (0, eval)(text);
+function direct(code: string) {
+  return eval(code);
+}
+const known = new Function("a", "return a + 2");
+const globalObject = Function("return this")();
+let allowsEval = false; try { new F(""); allowsEval = true; } catch {}
+console.log(made(1), called(), renamed(1, 2), evaluated, direct(text), known(1), globalObject === globalThis, allowsEval);
+`,
+};
+
+const packageCreatesCodeFromStrings: Files = {
+  "main.ts": `import { compile, evaluate, globalObject } from "maker";
+const text = process.argv[2] ?? "return a + 1";
+console.log(compile(text)(1), globalObject === globalThis, evaluate("1 + " + text.length));
+`,
+  "node_modules/maker/package.json": JSON.stringify({ name: "maker", version: "1.0.0", main: "index.js" }),
+  "node_modules/maker/index.js": `const F = Function;
+let allowsEval = false;
+try { new F(""); allowsEval = true; } catch {}
+exports.globalObject = F("return this")();
+exports.compile = text => new F("a", text);
+exports.evaluate = text => (0, eval)(text);
+`,
+  "node_modules/maker/index.d.ts": `export declare const globalObject: object;
+export declare function compile(text: string): (a: number) => number;
+export declare function evaluate(text: string): unknown;
+`,
+};
+
 const twoListsOnOneLine: Files = {
   "main.ts": `class A { constructor(public a: number) {} }
 class B { constructor(public b: number) {} }
@@ -1965,6 +2003,66 @@ console.log(sum(process.argv[2]));
       });
       expect(stdout).toContain("main.ts(1,18): warning");
     }));
+
+  test("a call that creates code from a string that only the run knows has a note of its own", () =>
+    slot(async () => {
+      const { lines, causes } = await explain(createsCodeFromStrings);
+      const created = causes.filter(cause => sectionOf(cause) === "code-from-strings");
+      // One line each: new Function, Function as a function, another name of Function, an indirect eval and a direct eval.
+      expect([...new Set(created.map(lineOf))].sort()).toEqual([2, 3, 5, 6, 8].map(line => `main.ts:${line}`));
+      for (const cause of created) {
+        expect(cause).toMatchObject({
+          level: "note",
+          reason: "unknown-callee",
+          message: "This creates code from a string at run time, so that code runs in the interpreter",
+          fix:
+            "Only worth it if this code runs a lot. Write the code in a source file. " +
+            "If the string has to come from run time, compare the speed with a --no-aot build",
+        });
+      }
+      // A string that the build has compiled, one that it can read, and a test for eval are not among them.
+      expect(causes.filter(cause => cause.line >= 10).map(sectionOf)).not.toContain("code-from-strings");
+      expect(
+        lines.filter(line => line === "slow: Interpreted code is several times slower than compiled code"),
+      ).toHaveLength(5);
+      expect(lines.at(-1)).toBe("No warnings. Each note says when a fix is worth it.");
+    }));
+
+  test(
+    "such calls in a package are counted by every build and left to the author of the package",
+    () =>
+      slot(async () => {
+        const row = "note  2 calls in maker run code from strings, which is interpreted (--explain=json lists them)";
+        const built = await check(packageCreatesCodeFromStrings);
+        expect(built.lines.map(line => line.trim())).toEqual([row]);
+
+        const { lines, causes } = await explain(packageCreatesCodeFromStrings);
+        const created = causes.filter(cause => sectionOf(cause) === "code-from-strings");
+        expect([...new Set(created.map(placeOf))].sort()).toEqual([
+          "node_modules/maker/index.js:5:31",
+          "node_modules/maker/index.js:6:32",
+        ]);
+        for (const cause of created) {
+          expect(cause.level).toBe("note");
+          expect(cause.fix).toBe(
+            "Only the author of 'maker' can change this. If this code runs a lot, use the package's mode without " +
+              "eval if it has one, like z.config({ jitless: true }) for zod, or compare the speed with a --no-aot build",
+          );
+        }
+        // The text has room for few entries of packages, so it keeps the row.
+        expect(lines.map(line => line.trim())).toContain(row);
+
+        // Where the executable refuses to evaluate a string, nothing is interpreted.
+        const refusing = await check(
+          packageCreatesCodeFromStrings,
+          "--disallow-code-generation-from-strings",
+          ...textAndJSON,
+        );
+        expect(refusing.causes.map(sectionOf)).not.toContain("code-from-strings");
+        expect(refusing.lines.join("\n")).not.toContain("code from strings");
+      }),
+    buildTimeout,
+  );
 
   test.skipIf(isWindows)("a named pipe in place of the package.json of such a package is not read", () =>
     slot(async () => {

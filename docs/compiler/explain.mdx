@@ -230,7 +230,7 @@ The compiler can't tell which function a call reaches, so the call is indirect. 
 
 ### code-from-strings
 
-A call like `new Function(text)` or `eval(text)` creates code from a string that isn't a constant, so the build can't compile it. The executable has no JIT, and [Bun interprets that code](/compiler/compatibility#code-from-strings). The entry is at the call that creates the code. If the compiler can follow the result to where your program calls it, the `slow:` line shows that place.
+A call like `new Function(text)` or `eval(text)` creates code from a string that isn't a constant, so the build can't compile it. The executable has no JIT, and [Bun interprets that code](/compiler/compatibility#code-from-strings). The entry is at the call that creates the code. In `--explain=json`, `uses` lists the places where the compiler sees your program use the result.
 
 This is always a note. The call may run once while the code that it creates runs in a hot loop, and the compiler can't tell. If the code is hot, write it in a source file.
 
@@ -251,7 +251,7 @@ The report has no entry of this kind for:
 
 - A constant string. The build compiles most of them, like `new Function("a", "return a + 1")`.
 - A string that the build worked out from your code and compiled for that call.
-- `Function.prototype.call`, `apply` and `Reflect.construct` on `Function`.
+- `Function` when it's called through `call`, `apply` or `Reflect.construct`, or read from the `constructor` of another function.
 - Code that `node:vm` runs, and code that the executable loads from disk.
 
 ### dynamic-import

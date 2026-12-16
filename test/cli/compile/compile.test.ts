@@ -178,11 +178,16 @@ module.exports = { pack };
       const notes = (text: string) => text.split("\n").filter(line => /^ {13,}[a-z]/.test(line));
       const counted =
         "             note  2 regular expressions in packer are compiled at run time (--explain lists them)";
+      // The eval of line 11. The string of line 6 is a constant.
+      const interpreted =
+        "                   1 call in packer runs code from strings, which is interpreted (--explain=json lists them)";
+      const rows = (text: string) => text.split("\n").filter(line => line.includes(" in packer "));
 
       const built = await compile(String(dir), "app.ts");
-      expect({ codes: codes(built.stderr), notes: notes(built.stderr) }).toEqual({
+      expect({ codes: codes(built.stderr), notes: notes(built.stderr), rows: rows(built.stderr) }).toEqual({
         codes: ["TS100064", "TS100064"],
         notes: [counted],
+        rows: [counted, interpreted],
       });
       expect(built.exitCode).toBe(0);
       expect(await run(String(dir), [executable(String(dir), "app")])).toEqual({
@@ -193,7 +198,7 @@ module.exports = { pack };
 
       const explained = await compile(String(dir), "app.ts", "--explain");
       expect(codes(explained.stderr).sort()).toEqual(["TS100058", "TS100058", "TS100064", "TS100064", "TS100088"]);
-      expect(explained.stderr).not.toContain("regular expressions in packer");
+      expect(rows(explained.stderr)).toEqual([interpreted.replace(/^ +/, "             note  ")]);
       expect(explained.stderr).not.toContain("(reason ");
 
       const checked = await bun(String(dir), "check", "--aot", "--trim", "app.ts");

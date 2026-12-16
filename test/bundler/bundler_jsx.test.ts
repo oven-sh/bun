@@ -1427,7 +1427,6 @@ describe("bundler", () => {
         },
         backend: "cli",
         reactFastRefresh: true,
-        development: true,
         onAfterBundle(api) {
           expect(signatures(api.readFile("out.js"))).toBe(0);
         },
@@ -1444,7 +1443,6 @@ describe("bundler", () => {
         },
         backend: "cli",
         reactFastRefresh: true,
-        development: true,
         onAfterBundle(api) {
           expect(signatures(api.readFile("out.js"))).toBe(0);
         },
@@ -1461,7 +1459,6 @@ describe("bundler", () => {
         },
         backend: "cli",
         reactFastRefresh: true,
-        development: true,
         onAfterBundle(api) {
           expect(signatures(api.readFile("out.js"))).toBe(0);
         },
@@ -1498,7 +1495,6 @@ describe("bundler", () => {
       },
       backend: "cli",
       reactFastRefresh: true,
-      development: true,
       onAfterBundle(api) {
         const registered = [...api.readFile("out.js").matchAll(/:(\w+)"\);/g)].map(m => m[1]);
         expect(registered).toEqual(["Memo", "Fwd", "Both", "Dotted", "Plain", "Wrapped", "Imported"]);
@@ -1557,7 +1553,6 @@ describe("bundler", () => {
         },
         backend: "cli",
         reactFastRefresh: true,
-        development: true,
         onAfterBundle(api) {
           expect(api.readFile("out.js").includes(`:default");`)).toBe(registers);
         },
@@ -1591,7 +1586,6 @@ describe("bundler", () => {
       },
       backend: "cli",
       reactFastRefresh: true,
-      development: true,
       minifyIdentifiers: true,
       onAfterBundle(api) {
         expect(signatures(api.readFile("out.js"))).toBe(6);
@@ -1616,7 +1610,6 @@ describe("bundler", () => {
       },
       backend: "api",
       reactFastRefresh: true,
-      development: true,
       onAfterBundle(api) {
         expect(signatures(api.readFile("out.js"))).toBe(1);
       },

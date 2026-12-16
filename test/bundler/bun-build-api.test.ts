@@ -113,6 +113,34 @@ describe("Bun.build", () => {
     },
   );
 
+  test.concurrent.each([
+    [{ useDefineForClassFields: false, emitDecoratorMetadata: true }, {}, "metadata"],
+    [
+      { useDefineForClassFields: true },
+      { useDefineForClassFields: false, emitDecoratorMetadata: true },
+      "metadata field",
+    ],
+    [{ emitDecoratorMetadata: false }, { useDefineForClassFields: false, emitDecoratorMetadata: true }, ""],
+  ])("a file behind a symlink keeps its own %j over the %j of the link", async (own, ofLink, expected) => {
+    using dir = tempDir("bun-build-api-symlink-own-settings", {
+      "app/tsconfig.json": JSON.stringify({ compilerOptions: { experimentalDecorators: true, ...ofLink } }),
+      "app/entry.ts": `import "./link/model";`,
+      "lib/tsconfig.json": JSON.stringify({ compilerOptions: own }),
+      "lib/src/model.ts": `
+        const seen = new Set();
+        Reflect.metadata = () => void seen.add("metadata");
+        const log = (_, key) => console.log(key);
+        class Model { field; @log save() {} }
+        console.log(...seen, ...Object.keys(new Model()));`,
+    });
+    symlinkSync(join(String(dir), "lib/src"), join(String(dir), "app/link"), "junction");
+    const { outputs } = await Bun.build({
+      entrypoints: [join(String(dir), "app/entry.ts")],
+      outdir: join(String(dir), "out"),
+    });
+    expect(await bunRun(outputs[0].path)).toMatchObject({ stdout: `save\n${expected}`.trim(), exitCode: 0 });
+  });
+
   // A symlink to a file needs a privilege on Windows.
   test.concurrent.each(isWindows ? ["foo"] : ["foo", "foo/index.js"])(
     "preserveSymlinks with a link at %s",

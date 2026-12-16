@@ -209,7 +209,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.fn_or_arrow_data_parse.allow_await
     }
 
-    /// The variable can be a global, be declared further down, or be hoisted out of a block.
+    /// It can be a global in a `.cjs` file, a `var` above, or a `function await` anywhere.
     #[cold]
     fn is_use_of_variable_named_await(&mut self) -> bool {
         let can_follow_name = self.lexer.has_newline_before

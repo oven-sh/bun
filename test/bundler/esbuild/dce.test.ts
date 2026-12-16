@@ -4035,6 +4035,27 @@ describe("bundler", () => {
     `eval ("f = g")`,
     `@eval("f = g, it => it") class A {}`,
   ].flatMap(code => [`# ${code};`, `${code}; #`]);
+  itBundled("dce/NoSideEffectsCommentLeftBehindAsLegalComment", {
+    files: {
+      "/entry.js": `import "./lib.js"`,
+      "/lib.js": /* js */ `
+        /*! #__NO_SIDE_EFFECTS__ */
+        function install() { console.log("installed") }
+        install();
+
+        /* @preserve @__NO_SIDE_EFFECTS__ */
+        function start() { console.log("started") }
+        start();
+
+        /*! #__NO_SIDE_EFFECTS__ */
+        // @__NO_SIDE_EFFECTS__
+        function define() { console.log("REMOVE") }
+        define();
+      `,
+    },
+    dce: true,
+    run: { stdout: "installed\nstarted" },
+  });
   itBundled("dce/NoSideEffectsCommentOnReplacedFunction", {
     files: {
       "/entry.js": replacementsOfF.map((_, i) => `require("./${i}.cjs");`).join("\n"),

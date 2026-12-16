@@ -679,7 +679,7 @@ const x = /*@__PURE__*/ expensive();
 // removed entirely
 ```
 
-A `/*@__NO_SIDE_EFFECTS__*/` annotation on a function declaration, or on a `const` that holds a function, marks every call to it in the same file as pure. Without `--minify-restructure`, only calls outside of functions are marked, and only when bundling.
+A `/*@__NO_SIDE_EFFECTS__*/` annotation on a function declaration, or on a `const` that holds a function, marks every call to it in the same file as pure. Without `--minify-restructure`, only calls outside of functions are marked, and only when bundling. Bun ignores the annotation inside a legal comment (`/*!`, `//!`, `@license` or `@preserve`).
 
 ```ts Input
 /*@__NO_SIDE_EFFECTS__*/

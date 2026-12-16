@@ -297,25 +297,31 @@ describe.concurrent("bun test --isolate", () => {
 
   // Windows counts a parallel worker's IPC pipe as work, so only serial runs
   // can abandon this timeout-free hook when the event loop becomes empty.
-  test.each(
-    ["--isolate", "--isolate=modules", "--parallel=2", "--parallel=2 --isolate=modules"].filter(
-      mode => !isWindows || !mode.startsWith("--parallel"),
-    ),
-  )("%s does not resume an abandoned hook during teardown", async mode => {
-    using dir = tempDir("isolate-abandoned-hook", {
-      "node_modules/happy-dom/package.json": JSON.stringify({ name: "happy-dom", main: "index.js" }),
-      "node_modules/happy-dom/index.js": `
+  const abandonedHookCases: [string, boolean][] = [
+    ["--isolate", false],
+    ["--isolate=modules", false],
+    ["--parallel=2", false],
+    ["--parallel=2 --isolate=modules", false],
+    ["--isolate", true],
+  ];
+  test.each(abandonedHookCases.filter(([mode]) => !isWindows || !mode.startsWith("--parallel")))(
+    "%s does not resume an abandoned hook during teardown (settle during environment: %p)",
+    async (mode, settleDuringEnvironment) => {
+      using dir = tempDir("isolate-abandoned-hook", {
+        "node_modules/happy-dom/package.json": JSON.stringify({ name: "happy-dom", main: "index.js" }),
+        "node_modules/happy-dom/index.js": `
           exports.Window = class Window {
             document = {};
             happyDOM = { async abort() {} };
             close() {}
           };
         `,
-      "a-owner.test.ts": `
+        "a-owner.test.ts": `
           import { afterAll, afterEach, test } from "bun:test";
           import { appendFileSync } from "node:fs";
           const record = message => appendFileSync("events.txt", message + "\\n");
           const pendingHook = Promise.withResolvers();
+          const hookSettled = pendingHook.promise.then(() => record("hook settled"));
           // Resources appear only after the empty event loop has abandoned the hook.
           happyDOM.abort = async () => {
             record("environment teardown");
@@ -327,7 +333,7 @@ describe.concurrent("bun test --isolate", () => {
                 data() {},
                 close() {
                   record("close owner");
-                  pendingHook.resolve();
+                  if (!${settleDuringEnvironment}) pendingHook.resolve();
                 },
               },
             });
@@ -335,38 +341,48 @@ describe.concurrent("bun test --isolate", () => {
               hostname: "127.0.0.1", port: listener.port, socket: { data() {} },
             });
             await accepted.promise;
+            if (${settleDuringEnvironment}) {
+              pendingHook.resolve();
+              await hookSettled;
+              await new Promise(resolve => setImmediate(resolve));
+            }
           };
           afterEach(() => pendingHook.promise, 0);
           afterAll(() => record("unexpected afterAll"));
           test("first", () => record("first owner"));
           test("must not resume", () => record("unexpected test"));
         `,
-      "b-observer.test.ts": `
+        "b-observer.test.ts": `
           import { test } from "bun:test";
           import { appendFileSync } from "node:fs";
           test("observer passes", () => appendFileSync("events.txt", "observer\\n"));
         `,
-    });
-    const { stderr, exitCode } = await runTests(
-      String(dir),
-      [...mode.split(" "), "--environment=happy-dom"],
-      ["./a-owner.test.ts", "./b-observer.test.ts"],
-      { ...bunEnv, BUN_TEST_PARALLEL_SCALE_MS: "0" },
-    );
-    expect(exitCode).toBe(1);
-    expect(stderr).toContain("A test or hook with no timeout never settled");
-    const events = fs
-      .readFileSync(join(String(dir), "events.txt"), "utf8")
-      .trim()
-      .split("\n");
-    expect(events.filter(event => event === "first owner")).toHaveLength(1);
-    expect(events.filter(event => event === "environment teardown")).toHaveLength(1);
-    expect(events.filter(event => event === "close owner")).toHaveLength(1);
-    expect(events.indexOf("environment teardown")).toBeLessThan(events.indexOf("close owner"));
-    expect(events.filter(event => event === "observer")).toHaveLength(1);
-    expect(events).not.toContain("unexpected test");
-    expect(events).not.toContain("unexpected afterAll");
-  });
+      });
+      const { stderr, exitCode } = await runTests(
+        String(dir),
+        [...mode.split(" "), "--environment=happy-dom"],
+        ["./a-owner.test.ts", "./b-observer.test.ts"],
+        { ...bunEnv, BUN_TEST_PARALLEL_SCALE_MS: "0" },
+      );
+      expect(exitCode).toBe(1);
+      expect(stderr).toContain("A test or hook with no timeout never settled");
+      const events = fs
+        .readFileSync(join(String(dir), "events.txt"), "utf8")
+        .trim()
+        .split("\n");
+      expect(events.filter(event => event === "first owner")).toHaveLength(1);
+      expect(events.filter(event => event === "environment teardown")).toHaveLength(1);
+      expect(events.filter(event => event === "close owner")).toHaveLength(1);
+      expect(events.indexOf("environment teardown")).toBeLessThan(events.indexOf("close owner"));
+      if (settleDuringEnvironment) {
+        expect(events.filter(event => event === "hook settled")).toHaveLength(1);
+        expect(events.indexOf("hook settled")).toBeLessThan(events.indexOf("close owner"));
+      }
+      expect(events.filter(event => event === "observer")).toHaveLength(1);
+      expect(events).not.toContain("unexpected test");
+      expect(events).not.toContain("unexpected afterAll");
+    },
+  );
 
   test.each(isolateFlags)("with %s, a file's process.chdir() is undone before the next file", async isolate => {
     const cwdFixtures = {

@@ -4019,6 +4019,9 @@ impl TestCommand {
                 }
             }
 
+            entered_file.finalize_file = failed_to_load || repeat_index + 1 == repeat_count;
+            entered_file.begin_teardown();
+
             crate::test_runner::vi_utils::on_test_file_end(vm.global(), next_load_shares_global);
             if next_load_shares_global {
                 crate::test_runner::timers::fake_timers::on_test_file_end(vm.global());
@@ -4050,7 +4053,6 @@ impl TestCommand {
             if repeat_index == repeat_count {
                 environment.teardown(vm);
             }
-            entered_file.finalize_file = repeat_index == repeat_count;
         }
         reporter.with_junit(|junit| {
             let _ = junit.end_file(Some(junit_file_name(file_path)), None);
@@ -4086,16 +4088,21 @@ struct EnteredFile<'a> {
     end_output_group: bool,
 }
 
-impl Drop for EnteredFile<'_> {
-    fn drop(&mut self) {
-        let vm = self.global.bun_vm();
-        let swap = self.finalize_file && self.isolation == FileIsolation::SwapGlobal;
-        if swap {
-            // Close callbacks must not resume an abandoned test or hook.
+impl EnteredFile<'_> {
+    fn begin_teardown(&self) {
+        if self.finalize_file && self.isolation == FileIsolation::SwapGlobal {
             if let Some(active) = self.bun_test_root.clone_active_file() {
                 active.begin_file_teardown();
             }
         }
+    }
+}
+
+impl Drop for EnteredFile<'_> {
+    fn drop(&mut self) {
+        let vm = self.global.bun_vm();
+        let swap = self.finalize_file && self.isolation == FileIsolation::SwapGlobal;
+        self.begin_teardown();
         // Pending patches and mocks belong to the outgoing global, before it is retired.
         bun_jsc::cpp::JSMock__forgetPendingModulePatches(self.global);
         bun_jsc::cpp::JSMock__undoModuleMocksOfTestFile(self.global, self.next_load_shares_global);

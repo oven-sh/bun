@@ -1122,16 +1122,16 @@ describe("node:http", () => {
         let closing: Promise<void> | undefined;
         const close = () =>
           (closing ??= (async () => {
+            const closed = server.listening
+              ? new Promise<void>((resolve, reject) => {
+                  server.close(error => (error ? reject(error) : resolve()));
+                })
+              : Promise.resolve();
             for (const { req, reason } of requests) {
               if (!req.destroyed) req.destroy(reason);
             }
             server.closeAllConnections();
-            await Promise.all(requests.map(({ closed }) => closed));
-            if (server.listening) {
-              await new Promise<void>((resolve, reject) => {
-                server.close(error => (error ? reject(error) : resolve()));
-              });
-            }
+            await closed;
           })());
         cleanup = close;
         try {

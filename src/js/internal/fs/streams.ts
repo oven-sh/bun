@@ -206,7 +206,7 @@ function ReadStream(this: FSStream, path, options): void {
     }
     this[kFs] = fileHandleStreamFs(fd);
     this.fd = fd[kFd];
-    fd[kRef]();
+    fd[kRef]("createReadStream");
     fd.on(
       "close",
       USES_THREADS ? require("internal/threads").onThisThread(this.close.bind(this)) : this.close.bind(this),
@@ -465,7 +465,7 @@ function WriteStream(this: FSStream, path: string | null | undefined, options?: 
       throw $ERR_METHOD_NOT_IMPLEMENTED("FileHandle with fs");
     }
     this[kFs] = customFs = fileHandleStreamFs(fd);
-    fd[kRef]();
+    fd[kRef]("createWriteStream");
     fd.on(
       "close",
       USES_THREADS ? require("internal/threads").onThisThread(this.close.bind(this)) : this.close.bind(this),

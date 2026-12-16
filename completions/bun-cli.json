@@ -4742,6 +4742,13 @@
           "multiple": false
         },
         {
+          "name": "no-compile-runtime",
+          "description": "With --aot: write the compiled program without the Bun runtime. The same bun runs it with --aot-program-file",
+          "hasValue": false,
+          "required": false,
+          "multiple": false
+        },
+        {
           "name": "compile-in-place",
           "description": "With --aot: keep modules at their paths on disk and load anything that wasn't compiled from there. The executable only runs on the machine that built it",
           "hasValue": false,
@@ -5168,6 +5175,14 @@
       "name": "revision",
       "description": "Print version with revision and exit",
       "hasValue": false,
+      "required": false,
+      "multiple": false
+    },
+    {
+      "name": "aot-program-file",
+      "description": "(EXPERIMENTAL) Run a file that bun compile --no-compile-runtime wrote. Has to be the first argument",
+      "hasValue": true,
+      "valueType": "val",
       "required": false,
       "multiple": false
     },

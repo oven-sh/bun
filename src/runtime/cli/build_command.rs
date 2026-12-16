@@ -1366,6 +1366,11 @@ pub(crate) fn compile_outfile(outfile: &[u8]) -> &[u8] {
     }
 }
 
+/// What the build calls a program file where it would call an executable `outfile`.
+pub(crate) fn name_of_program_file(outfile: &[u8]) -> Vec<u8> {
+    [compile_outfile(outfile), b".aot"].concat()
+}
+
 fn exit_or_watch(code: u8, watch: bool) -> ! {
     if watch {
         // the watcher thread will exit the process. `std::thread::sleep`

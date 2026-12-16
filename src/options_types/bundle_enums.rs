@@ -68,7 +68,7 @@ bun_core::comptime_string_map! {
     };
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct WindowsOptions {
     pub hide_console: bool,
     pub icon: Option<Box<[u8]>>,

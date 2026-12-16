@@ -17,13 +17,14 @@ use bun_core::String as BunString;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsError, JsResult, StringJsc as _};
-use bun_options_types::aot_options::AotOptions;
+use bun_options_types::aot_options::{AotOptions, CompiledOutput};
 use bun_options_types::compile_target::CompileTarget;
 use bun_options_types::schema::api; // bun.schema.api
 use bun_options_types::trim::TrimRequest;
 use bun_standalone_graph::StandaloneModuleGraph;
 
 use crate::api::js_bundle_completion_task::{BuildOwner, JSBundleCompletionTask, park, unpark};
+use crate::cli::build_command::name_of_program_file;
 use crate::cli::compile_command::RequestOrigin;
 use crate::cli::compile_options::{self, AotRequest, CompileFlags, OptionError, TrimFlags};
 
@@ -260,6 +261,24 @@ pub(crate) mod js_bundler {
         pub(crate) aot: Option<Box<AotOptions>>,
         /// `compile.trim` of a build without `aot`. With `aot` the request is `AotOptions::trim`.
         pub(crate) trim: TrimRequest,
+    }
+
+    impl CompileOptions {
+        pub(crate) fn output(&self) -> CompiledOutput {
+            self.aot.as_ref().map_or_default(|aot| aot.output)
+        }
+
+        fn has_windows_options(&self) -> bool {
+            let texts = [
+                &self.windows_icon_path,
+                &self.windows_title,
+                &self.windows_publisher,
+                &self.windows_version,
+                &self.windows_description,
+                &self.windows_copyright,
+            ];
+            self.windows_hide_console || texts.iter().any(|text| !text.is_empty())
+        }
     }
 
     impl Default for CompileOptions {
@@ -513,6 +532,7 @@ pub(crate) mod js_bundler {
         order: Vec<Vec<u8>>,
         record_order: Vec<Vec<u8>>,
         omits_function_source: bool,
+        output: CompiledOutput,
         obfuscates: bool,
         admits_inspector: bool,
         allows_code_from_disk: bool,
@@ -533,6 +553,12 @@ pub(crate) mod js_bundler {
                     .unwrap_or(false),
                 omits_function_source: (compile.get(global_this, "functionSource")?)
                     .is_some_and(|value| !value.is_null() && !value.to_boolean()),
+                output: match compile.get(global_this, "runtime")? {
+                    Some(value) if !value.is_null() && !value.to_boolean() => {
+                        CompiledOutput::ProgramFile
+                    }
+                    _ => CompiledOutput::WithRuntime,
+                },
                 obfuscates: compile
                     .get_boolean_loose(global_this, "obfuscate")?
                     .unwrap_or(false),
@@ -637,6 +663,9 @@ pub(crate) mod js_bundler {
                 has_huge_heap: false,
                 is_in_place: false,
                 omits_function_source: self.omits_function_source,
+                output: self.output,
+                has_executable_path: !compile.executable_path.list.is_empty(),
+                has_windows_options: compile.has_windows_options(),
                 obfuscates: self.obfuscates,
                 has_external_source_map: source_map == options::SourceMapOption::External,
                 admits_inspector: self.admits_inspector,
@@ -1808,6 +1837,10 @@ pub(crate) mod js_bundler {
                                 dir => dir.map_or(name, bun_paths::basename),
                             },
                             name => name,
+                        };
+                        let outfile: &[u8] = match compile.output() {
+                            CompiledOutput::WithRuntime => outfile,
+                            CompiledOutput::ProgramFile => &name_of_program_file(outfile),
                         };
 
                         // If argv[0] is "bun" or "bunx", we don't check if the binary is standalone

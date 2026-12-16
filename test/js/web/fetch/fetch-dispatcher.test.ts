@@ -182,6 +182,19 @@ describe("which dispatcher", () => {
     }
   });
 
+  test.each(["init", "input"])("`tls` and `proxy` that skip a dispatcher are parsed once: %s", async where => {
+    using secure = Bun.serve({ port: 0, hostname: "127.0.0.1", tls, fetch: () => new Response("secure") });
+    using proxy = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: it => new Response(it.headers.get("a")) });
+    const send = (url: string, options: object, dispatcher = routed({})) =>
+      where === "init" ? text(url, { ...options, dispatcher }) : text({ url, ...options }, { tls: {}, dispatcher });
+    let reads = 0;
+    const once = Object.defineProperty({}, "ca", { get: () => (reads++, tls.cert) });
+    expect([await send(secure.url.href, { tls: once }), reads]).toEqual(["secure", 1]);
+    expect(await send(origin, { proxy: { url: proxy.url, headers: new Map([["a", "b"]]).entries() } })).toBe("b");
+    expect(await send(secure.url.href, { tls: {} }, routed({ tls: { ca: tls.cert } }))).toBe("secure");
+    expect(await send(origin, { proxy: {} }, routed({ proxy: { url: proxy.url, headers: { a: "c" } } }))).toBe("c");
+  });
+
   test("a route is followed as a whole or not at all", async () => {
     using proxy = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("proxy") });
     using secure = Bun.serve({ port: 0, hostname: "127.0.0.1", tls, fetch: () => new Response("secure") });

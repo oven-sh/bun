@@ -357,17 +357,31 @@ pub(crate) fn route_or_dispatcher(cx: &mut JsScope<'_>, given: JsLocal<'_>) -> J
     Ok(selected.map_or(JSValue::UNDEFINED, |it| it.route.unwrap_or(it.dispatcher)))
 }
 
-/// Whether `init` says how to connect, in options that only Bun's client follows.
-fn names_transport(global: &JSGlobalObject, init: JSValue) -> JsResult<bool> {
+/// With the values that they come from. Parsing reads files and uses iterators up.
+#[derive(Default)]
+struct ParsedTransport {
+    proxy: Option<(JSValue, ProxyArg)>,
+    tls: Option<(JSValue, fetch_session::TlsOption)>,
+}
+
+/// Whether `init` says how to connect, in options that only Bun's client follows. Keeps what it parses to find out.
+fn names_transport(
+    global: &JSGlobalObject,
+    init: JSValue,
+    parsed: &mut ParsedTransport,
+) -> JsResult<bool> {
     use jsc::CommonString::*;
     let get = |key| JsResult::Ok((init.get_common_string(global, key)?).unwrap_or(JSValue::NULL));
     let (proxy, tls) = (get(FetchOptionProxy)?, get(FetchOptionTls)?);
     Ok(!get(FetchOptionSession)?.is_null()
         || get(FetchOptionUnix)?.to_boolean()
         || get(FetchOptionProtocol)?.is_string()
-        || matches!(parse_proxy(global, proxy)?, ProxyArg::Policy(_))
+        || matches!(
+            parsed.proxy.insert((proxy, parse_proxy(global, proxy)?)),
+            (_, ProxyArg::Policy(_))
+        )
         || (tls.is_object() && {
-            let tls = fetch_session::parse_tls(global, tls)?;
+            let (_, tls) = (parsed.tls).insert((tls, fetch_session::parse_tls(global, tls)?));
             tls.given.is_some() || tls.check_server_identity.is_some()
         }))
 }
@@ -615,6 +629,7 @@ fn fetch_impl(
     let mut routed = None;
     let mut route = None;
     let mut transport = sources;
+    let mut parsed = ParsedTransport::default();
     let is_http = url_type == URLType::Remote && !url.is_s3();
     let refuse = |why: &str| {
         let err =
@@ -649,7 +664,9 @@ fn fetch_impl(
             let value = selected.dispatcher;
             // A mock is there to keep requests off the network, and what cannot dispatch is there to fail.
             let is_skipped = transport
-                .object_member(|it| Ok(names_transport(global_this, it)?.then_some(())))?
+                .object_member(|it| {
+                    Ok(names_transport(global_this, it, &mut parsed)?.then_some(()))
+                })?
                 .is_some()
                 && (value.get(global_this, "dispatch")?).is_some_and(JSValue::is_callable)
                 && !(value.get(global_this, "isMockActive")?).is_some_and(JSValue::to_boolean);
@@ -688,7 +705,10 @@ fn fetch_impl(
                 return Ok(None);
             }
             request_has_tls = true;
-            let parsed = fetch_session::parse_tls(global_this, tls)?;
+            let parsed = match parsed.tls.take_if(|(from, _)| *from == tls) {
+                Some((_, parsed)) => parsed,
+                None => fetch_session::parse_tls(global_this, tls)?,
+            };
             if let Some(reject) = parsed.reject_unauthorized {
                 reject_unauthorized = reject;
             }
@@ -828,7 +848,11 @@ fn fetch_impl(
             jsc::CommonString::FetchOptionProxy,
             |proxy_arg| {
                 names_proxy = proxy_arg != JSValue::FALSE;
-                Ok(match fetch_session::parse_proxy(global_this, proxy_arg)? {
+                let parsed = match parsed.proxy.take_if(|(from, _)| *from == proxy_arg) {
+                    Some((_, parsed)) => parsed,
+                    None => parse_proxy(global_this, proxy_arg)?,
+                };
+                Ok(match parsed {
                     fetch_session::ProxyArg::Policy(policy) => Some(policy),
                     _ => None,
                 })

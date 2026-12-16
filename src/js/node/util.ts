@@ -614,21 +614,6 @@ function prepareCallSites(_err: Error, callSites: NodeJS.CallSite[]) {
   return result;
 }
 
-function reconstructCallSite(callSite: CallSiteObject) {
-  const { scriptName, lineNumber, columnNumber } = callSite;
-  const sourceMap = require("node:module").findSourceMap(scriptName);
-  if (!sourceMap) return;
-  const entry = sourceMap.findEntry(lineNumber - 1, columnNumber - 1);
-  if (!entry?.originalSource) return;
-  return {
-    functionName: entry.name || callSite.functionName,
-    scriptName: entry.originalSource,
-    lineNumber: entry.originalLine + 1,
-    column: entry.originalColumn + 1,
-    columnNumber: entry.originalColumn + 1,
-  } as Omit<CallSiteObject, "scriptId"> as CallSiteObject;
-}
-
 function validateSourceMapOption(options) {
   const { sourceMap } = options;
   if (sourceMap !== undefined) {
@@ -684,7 +669,18 @@ function getCallSites(frameCount = 10, options) {
   }
   if (options.sourceMap === true || (process.sourceMapsEnabled && options.sourceMap !== false)) {
     for (let i = 0; i < callSites.length; i++) {
-      callSites[i] = reconstructCallSite(callSites[i]) ?? callSites[i];
+      const { functionName, scriptName, lineNumber, columnNumber } = callSites[i];
+      const sourceMap = require("node:module").findSourceMap(scriptName);
+      if (!sourceMap) continue;
+      const entry = sourceMap.findEntry(lineNumber - 1, columnNumber - 1);
+      if (!entry?.originalSource) continue;
+      callSites[i] = {
+        functionName: entry.name || functionName,
+        scriptName: entry.originalSource,
+        lineNumber: entry.originalLine + 1,
+        column: entry.originalColumn + 1,
+        columnNumber: entry.originalColumn + 1,
+      } as Omit<CallSiteObject, "scriptId"> as CallSiteObject;
     }
   }
   return callSites;

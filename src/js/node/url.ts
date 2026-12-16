@@ -1159,10 +1159,7 @@ const encodePathCharsMap = {
   "~": "%7E",
 };
 
-function encodeWindowsPathChar(ch: string) {
-  return ch === "\\" ? "/" : encodePathCharsMap[ch];
-}
-function encodePosixPathChar(ch: string) {
+function encodePathChar(ch: string) {
   return encodePathCharsMap[ch];
 }
 
@@ -1170,9 +1167,8 @@ function encodePosixPathChar(ch: string) {
 function createFileURL(filepath: string, windows: boolean, hostname?: string) {
   let outURL: URL;
   try {
-    outURL = new URL(
-      "file://" + filepath.replace(encodePathCharsRe, windows ? encodeWindowsPathChar : encodePosixPathChar),
-    );
+    const pathname = windows ? filepath.replace(/\\/g, "/") : filepath;
+    outURL = new URL("file://" + pathname.replace(encodePathCharsRe, encodePathChar));
   } catch {
     throw $ERR_INVALID_URL(filepath);
   }

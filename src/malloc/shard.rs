@@ -13,9 +13,9 @@ use crate::meta::{Pool, PoolLinks, Pooled, Record};
 use crate::page::Page;
 use crate::slab::Cursor;
 use crate::thread::Thread;
-use crate::{bitmap, bits, commons, cpu, domain, huge, orphans, os, run, slab};
+use crate::{bitmap, bits, cpu, domain, huge, orphans, os, run, slab};
 
-pub(crate) const CACHE_LINE: usize = cfg_select! {
+const CACHE_LINE: usize = cfg_select! {
     all(target_vendor = "apple", target_arch = "aarch64") => 128,
     _ => 64,
 };
@@ -125,7 +125,10 @@ impl Shard {
                     let is_touched =
                         !zero && (size <= class::UNIT || align == class::MAX_SLAB_BLOCK);
                     if slab::refill(self, class, slab, is_touched).is_none() {
-                        return self.allocate_in_shared_slab(class, zero).or_else(in_gap);
+                        return match slab::CAN_BE_SHARED {
+                            true => self.allocate_in_shared_slab(class, zero).or_else(in_gap),
+                            false => in_gap(),
+                        };
                     }
                 }
                 let (address, is_zero) = cursor.pop::<true>()?;
@@ -148,7 +151,9 @@ impl Shard {
     }
 
     pub(crate) fn stop_sharing_slabs(&self) {
-        (self.cursors[..SLAB_CLASSES].iter()).for_each(|it| it.shared_left.set(0));
+        if slab::CAN_BE_SHARED {
+            (self.cursors[..SLAB_CLASSES].iter()).for_each(|it| it.shared_left.set(0));
+        }
     }
 
     fn abandon_page_of(&self, cursor: &Cursor) {
@@ -164,9 +169,6 @@ impl Shard {
         let left = &self.cursor(class).shared_left;
         left.set(left.get().checked_sub(1)?);
         let size = SLABS[class].size();
-        if commons::ENABLED {
-            return commons::allocate(self.heap(), size, 1, zero);
-        }
         let cursor = self.cursor(class::of(size, CACHE_LINE));
         let left = cursor.shared_left.get();
         cursor.shared_left.set(0);

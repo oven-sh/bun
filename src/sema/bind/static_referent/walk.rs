@@ -315,7 +315,12 @@ fn is_evaluated_by_file_body(hir: &File<'_>, bound: &Bound<'_>, mut expr: ExprId
     })
 }
 
-fn find_value_unless_this_has_one(hir: &File<'_>, expr: ExprId) -> Option<ExprId> {
+fn find_value_unless_this_has_one<'s, C: ReferentContext<'s>>(
+    context: &C,
+    file: FileId,
+    expr: ExprId,
+) -> Option<ExprId> {
+    let (hir, bound) = (context.hir(file), context.bound(file));
     let ExprKind::Binary {
         op: BinOp::Or,
         left,
@@ -324,7 +329,11 @@ fn find_value_unless_this_has_one(hir: &File<'_>, expr: ExprId) -> Option<ExprId
     else {
         return None;
     };
-    let is_this = |it: ExprId| matches!(hir[hir.skip_type_assertions(it)].kind, ExprKind::This);
+    let is_this = |it: ExprId| {
+        matches!(hir[hir.skip_type_assertions(it)].kind, ExprKind::This)
+            || find_symbol_named_by(hir, bound, it)
+                .is_some_and(|variable| context.begins_with_inner_exports(file, variable))
+    };
     let read = match hir[hir.skip_type_assertions(left)].kind {
         ExprKind::Binary {
             op: BinOp::And,
@@ -916,7 +925,7 @@ impl<'c, 's, C: ReferentContext<'s>> ReferentWalk<'c, 's, C> {
             } => Step::Expression(file, value),
             ExprKind::Object(properties) => self.step_object_literal(file, properties),
             ExprKind::Binary { op: BinOp::Or, .. } => {
-                match find_value_unless_this_has_one(hir, expr) {
+                match find_value_unless_this_has_one(context, file, expr) {
                     Some(value) => {
                         self.certainty = ReferentCertainty::Expected;
                         Step::Expression(file, value)

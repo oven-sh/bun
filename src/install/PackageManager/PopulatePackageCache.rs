@@ -9,7 +9,7 @@ use super::install_with_manager::{install_with_manager, wait_for_everything_exce
 use super::package_manager_options::{Do, LogLevel};
 use super::{Command, PackageManager};
 use crate::network_task::ForTarballError;
-use crate::{DependencyID, PackageID, PreinstallState, TaskCallbackContext, invalid_dependency_id};
+use crate::{OptionalDependencyID, PackageID, PreinstallState, TaskCallbackContext};
 
 #[derive(Clone, Copy, Default)]
 pub struct Summary {
@@ -69,18 +69,19 @@ pub(crate) fn download_pinned_packages(
     let _ = manager.get_temporary_directory();
 
     // Enqueueing is keyed by dependency. Prefer a required one, so that failures are errors.
-    let dep_ids: IdVec<PackageID, DependencyID> = {
+    let dep_ids: IdVec<PackageID, OptionalDependencyID> = {
         let dependencies = manager.lockfile.buffers.dependencies.as_slice();
-        let mut index = IdVec::from_elem(invalid_dependency_id, manager.lockfile.packages.len());
+        let mut index =
+            IdVec::from_elem(OptionalDependencyID::NONE, manager.lockfile.packages.len());
         for (dep_id, &pkg_id) in manager.lockfile.buffers.resolutions.iter_enumerated() {
             let Some(slot) = index.get_mut(pkg_id) else {
                 continue;
             };
-            if *slot == invalid_dependency_id
-                || (!dependencies[*slot].behavior.is_required()
-                    && dependencies[dep_id].behavior.is_required())
-            {
-                *slot = dep_id;
+            if slot.get().is_none_or(|chosen| {
+                !dependencies[chosen].behavior.is_required()
+                    && dependencies[dep_id].behavior.is_required()
+            }) {
+                *slot = dep_id.into();
             }
         }
         index
@@ -90,9 +91,9 @@ pub(crate) fn download_pinned_packages(
 
     for (pkg_id, &dep_id) in dep_ids.iter_enumerated() {
         // Nothing in the lockfile depends on this package.
-        if dep_id == invalid_dependency_id {
+        let Some(dep_id) = dep_id.get() else {
             continue;
-        }
+        };
         if only.is_some_and(|only| only != pkg_id) {
             continue;
         }

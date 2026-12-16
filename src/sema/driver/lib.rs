@@ -124,7 +124,7 @@ impl ThreadCaches {
 
     /// Frees the buffers of the parser and the binder, which have the capacity of the largest file a thread has loaded.
     /// Call outside a parallel region.
-    pub(crate) fn drop_parser_caches(&self) {
+    pub fn drop_parser_caches(&self) {
         drop(bun_sema_parser::ThreadCaches::take());
         drop(bun_sema::bind::ThreadCaches::take());
         for set in self.idle.lock().iter_mut() {
@@ -1437,8 +1437,9 @@ pub struct PlanOptions {
     /// they're `Request::libs`. That way this reads the same declaration of `Element` as the project's own compiler.
     /// The configuration file is also interpreted the way that compiler does. See `resolve::INSTALLED_VERSION`.
     pub prefers_project_typescript_libs: bool,
-    /// `a ** b as T ** c` and `-a as T ** b` are no syntax errors, and `<#a />` is an element named `#a`. `bun lint`
-    /// reads the trees of the programs, and typescript-eslint's parser accepts all three. oxlint accepts the first two.
+    /// `a + b as T * c`, `a ** b as T ** c` and `-a as T ** b` are no syntax errors, and `<#a />` is an element named
+    /// `#a`. `bun lint` reads the trees of the programs, and typescript-eslint's parser accepts all four. oxlint accepts
+    /// the second and the third.
     pub parses_as_before_typescript_7_1: bool,
     /// Selects what a request's programs share, parsed once and kept until the end (`program::Run`). Off (`bun check`):
     /// the declaration files. On (`bun lint`): every file, including sources, because a typed run over a monorepo loads
@@ -6679,6 +6680,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     let visit = &mut visits.lock()[index];
                     visit.commits_compared = program.last_commit();
                     visit.files_done = files_done.load(Ordering::Acquire);
+                    visit.imports_awaited = Vec::new();
                 }
                 {
                     let final_files = final_files.lock();
@@ -6867,6 +6869,8 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         seen.retain(|&it| {
                             !final_files.0[it] && component_of(it) != component_of(index)
                         });
+                        drop(final_files);
+                        seen.shrink_to_fit();
                         seen
                     };
                     {

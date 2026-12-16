@@ -117,6 +117,7 @@ The build only stops where `tsc` reports an error under your own `tsconfig.json`
 | JavaScript files                                                                                   | No, even with `checkJs` or `// @ts-check`. A syntax error still stops the build |
 | An entry point that `exclude` in `tsconfig.json` rules out, and what only it imports               | No                                                                              |
 | A folder whose `tsconfig.json` sets `strictNullChecks` or `lib` differently from the entry point's | No. The `check` line of the build counts its files as compiled without types    |
+| A file that only an `import()` of a computed path can load, and that `bun check` doesn't reach     | Yes, but its type errors are warnings                                           |
 
 During development, [`bun run --aot`](/compiler/debugging) runs the same checks and then runs your program from its source. [`bun test --aot`](/compiler/debugging#run-your-tests-compiled) compiles your tests and runs the compiled code.
 
@@ -173,6 +174,31 @@ await Bun.build({
 - **Only the layout changes.** The program behaves the same, and builds stay reproducible. The profile contains module paths and function names, not source code.
 - Recording works on Linux, in executables built with `--aot-record-order`. A recording run is several times slower.
 - `%p` in `BUN_AOT_ORDER_OUT` becomes the process id. `Worker` threads are recorded too.
+
+### Share one runtime between programs
+
+Every executable has its own copy of the Bun runtime. With `--no-compile-runtime`, the build writes only your compiled program, and `bun` runs it. Programs on the same machine then share one runtime, on disk and in memory.
+
+```ts greet.ts icon="/icons/typescript.svg"
+console.log("hello", process.argv[2]);
+```
+
+```bash terminal icon="terminal"
+bun compile --no-compile-runtime ./greet.ts
+bun --aot-program-file ./greet.aot world
+```
+
+```txt
+hello world
+```
+
+`--aot-program-file` has to be the first argument, and everything after the path goes to your program. In `Bun.build`, pass `compile: { aot: true, runtime: false }`.
+
+- **Build and run with the same `bun`.** Another version or platform refuses the file, so build again after `bun upgrade`.
+- **`process.execPath` is `bun`**, not your program. Start a copy of your program with `fork(process.argv[1])`. Pass the paths of files on disk in an argument or an environment variable.
+- **Flags for Bun**, like `--smol`, go in `--compile-exec-argv` or `BUN_OPTIONS`.
+- **Replace the file with `mv` while a program runs from it.** `cp` and `scp` write over the code that is running, which breaks the program. On Windows, stop the program first.
+- **There is no executable**, so `--trim`, `--compile-executable-path` and the `--windows-*` flags are errors.
 
 ## Read next
 

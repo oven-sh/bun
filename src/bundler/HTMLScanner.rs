@@ -151,6 +151,7 @@ impl<'a> HTMLScanner<'a> {
             range: Range::NONE,
             tag: ImportRecordTag::default(),
             phase: Default::default(),
+            attributes: Default::default(),
             loader: None,
             source_index: AstIndex::default(),
             original_path: b"",

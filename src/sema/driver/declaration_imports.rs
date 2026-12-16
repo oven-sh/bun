@@ -326,20 +326,29 @@ fn resolve_imports_in(
         let loading = (end_of_attributes > end)
             .then(|| top_level().find(|&it| holds(it) && loads_a_module(&parsed, it)))
             .flatten();
-        // The bundler picks no loader for `export .. from`.
-        if is_in_block || loading.is_some_and(|it| !matches!(parsed[it].kind, StmtKind::Import(_)))
-        {
+        if is_in_block {
             attributes.clear();
         }
-        let named = (specifier, &attributes[..]);
-        let mut declared =
-            checker.resolve_declared_import((file, owner), named, kind, mode, linkage);
-        if let DeclaredImport::Ambient(module, _) = declared
-            && !attributes.is_empty()
-            && checker.describe_module(module).is_none()
-        {
-            declared = DeclaredImport::Unresolved;
-        }
+        let mut resolve = |attributes: &[(&[u8], &[u8])]| {
+            let named = (specifier, attributes);
+            match checker.resolve_declared_import((file, owner), named, kind, mode, linkage) {
+                DeclaredImport::Ambient(module, _)
+                    if !attributes.is_empty() && checker.describe_module(module).is_none() =>
+                {
+                    DeclaredImport::Unresolved
+                }
+                declared => declared,
+            }
+        };
+        let declared = match loading.map(|it| parsed[it].kind) {
+            None | Some(StmtKind::Import(_)) => resolve(&attributes),
+            Some(statement) => {
+                // A loader's pattern is usually an `export =`, which `export *` can't name. An external file may lose the attribute.
+                let can_use_pattern = matches!(statement, StmtKind::ExportNamed(_))
+                    && linkage != Some(Linkage::External);
+                resolve_re_export((specifier, &attributes), can_use_pattern, &mut resolve)
+            }
+        };
         let default = match imports_default(&parsed, holds) {
             false => ImportedDefault::None,
             true if checker.is_its_own_default(file, &declared) => ImportedDefault::WholeModule,
@@ -411,6 +420,47 @@ fn resolve_imports_in(
     }
     list.sort_by_number(|import| import.start);
     list
+}
+
+/// The file keeps its types unless a `type` attribute makes another kind of value of it.
+#[optimize(size)]
+fn resolve_re_export<'p>(
+    (specifier, attributes): (&[u8], &[(&[u8], &[u8])]),
+    can_use_pattern: bool,
+    resolve: &mut dyn FnMut(&[(&[u8], &[u8])]) -> DeclaredImport<'p>,
+) -> DeclaredImport<'p> {
+    use bun_ast::Loader;
+    let of_file = resolve(&[]);
+    let own = match (Loader::of_specifier(specifier), &of_file) {
+        (_, DeclaredImport::Json(_)) => Loader::Json,
+        (None, DeclaredImport::File(_) | DeclaredImport::Package(_)) => Loader::Js,
+        (own, _) => own.unwrap_or(Loader::File),
+    };
+    let loader = (attributes.iter().find(|it| it.0 == b"type"))
+        .and_then(|it| Loader::from_type_attribute(it.1))
+        .filter(|it| !it.is_ignored_by_re_export_of(specifier))
+        .unwrap_or(own);
+    let both = |is: fn(Loader) -> bool| is(own) && is(loader);
+    if (loader == own && !matches!(of_file, DeclaredImport::Unresolved))
+        || both(Loader::is_data)
+        || both(Loader::is_javascript_like)
+    {
+        return of_file;
+    }
+    // The pattern for data has no named exports.
+    if can_use_pattern
+        && !loader.is_data()
+        && let pattern @ DeclaredImport::Ambient(module, _) = resolve(attributes)
+        && !matches!(of_file, DeclaredImport::Ambient(same, _) if same == module)
+    {
+        return pattern;
+    }
+    // Only the project can have declared what an unknown extension holds.
+    let is_declared = own == Loader::File && loader != Loader::Binary;
+    match is_declared || both(|it| matches!(it, Loader::File | Loader::Text | Loader::Md)) {
+        true => of_file,
+        false => DeclaredImport::Unresolved,
+    }
 }
 
 /// The names and values, without the `resolution-mode` that the emit can have added, and `Import::end_of_attributes`.

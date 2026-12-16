@@ -20,6 +20,7 @@ use core::ptr;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::debugger::Debugger;
+use bun_jsc::lazy_transpiler::LazyTranspiler;
 use bun_jsc::module_loader::{ArenaResetGuard, FetchFlags};
 use bun_jsc::resolved_source::{Bytecode, ModuleSystem};
 use bun_jsc::runtime_transpiler_cache::RuntimeTranspilerCache;
@@ -79,6 +80,8 @@ pub(crate) struct RuntimeState {
     /// Lazy-init by [`crate::dns_jsc::global_resolver`]; released when this box
     /// drops in [`deinit_runtime_state`].
     pub(crate) dns_resolver: core::cell::OnceCell<bun_ptr::RefPtr<crate::dns_jsc::Resolver>>,
+    /// Closes `dns_resolver`. Whoever makes the resolver sets it: an executable that makes none keeps nothing of DNS.
+    pub(crate) stop_dns: core::cell::Cell<Option<fn() -> SweepResult>>,
     /// `vm.body_value_pool` — pooled storage for `Body.Value`
     /// (`Request.body` payloads).
     /// Boxed because `HiveAllocator` is `Fallback<HiveRef<Body::Value, 256>, 256>`
@@ -264,7 +267,7 @@ fn ssl_ctx_cache_get_or_create(
 /// VM init does that names a `bun_runtime` type.
 fn init_runtime_state(
     handle: VmHandle,
-    transpiler: &mut Transpiler<'static>,
+    transpiler: &LazyTranspiler,
     opts: &InitOptions,
 ) -> (OpaqueRuntimeState, Option<&'static Debugger>) {
     // With a module graph, `apply_standalone_runtime_flags` has yet to apply `compile.autoloadTsconfig: false`.
@@ -275,7 +278,7 @@ fn init_runtime_state(
             .is_some_and(|program| program.allows_code_from_disk)
     });
     if reads_tsconfig {
-        transpiler.configure_from_tsconfig();
+        transpiler.configure(|t| t.configure_from_tsconfig());
     }
 
     let debugger = match opts.thread {
@@ -288,6 +291,7 @@ fn init_runtime_state(
         sql_rare: Default::default(),
         ssl_ctx_cache: Default::default(),
         dns_resolver: core::cell::OnceCell::new(),
+        stop_dns: core::cell::Cell::new(None),
         body_value_pool: {
             // `Box::new(ManuallyDrop::new(HiveAllocator::init()))` still builds the
             // ~100 KB pool in a stack temporary before moving it into the box (see
@@ -329,7 +333,7 @@ fn init_runtime_state(
 /// `BUN_INSPECT*` env vars into the initial value of `vm.debugger` so
 /// `ensure_debugger` (below) actually starts the inspector.
 fn configure_debugger(
-    transpiler: &mut Transpiler<'static>,
+    transpiler: &LazyTranspiler,
     cli_flag: &bun_options_types::context::Debugger,
 ) -> Option<&'static Debugger> {
     use bun_core::env_var;
@@ -458,10 +462,12 @@ fn configure_debugger(
     bun_jsc::runtime_transpiler_cache::IS_DISABLED
         .store(true, core::sync::atomic::Ordering::Relaxed);
     if debugger.mode != Mode::Connect {
-        transpiler.options.minify_identifiers = false;
-        transpiler.options.minify_syntax = false;
-        transpiler.options.minify_whitespace = false;
-        transpiler.options.debugger = true;
+        transpiler.configure(|t| {
+            t.options.minify_identifiers = false;
+            t.options.minify_syntax = false;
+            t.options.minify_whitespace = false;
+            t.options.debugger = true;
+        });
     }
     Some(Box::leak(Box::new(debugger)))
 }
@@ -502,15 +508,22 @@ fn load_preloads(
     let global = vm.global();
     vm.is_in_preload.set(true);
     bun_jsc::compiled_program::will_run_preloads(global);
+    // An executable whose trimming removed the resolver refuses preload scripts.
+    bun_removable_features::call_removable!(FileResolution, Abort, begin_preloads, vm, then)
+}
 
+#[inline(never)]
+fn begin_preloads(
+    vm: &VirtualMachine,
+    then: AfterPreloads,
+) -> bun_jsc::CrateResult<&JSInternalPromise> {
+    let global = vm.global();
     let options = &vm.transpiler.get().options;
     if options.rewrite_jest_for_tests && options.vitest_globals {
-        bun_removable_features::call_removable!(
-            Test,
-            Abort,
-            crate::test_runner::jest::Jest::define_vitest_globals,
-            global
-        )
+        // Only the code of `bun test` sets these options.
+        removable_body_behind_value!(Test, {
+            crate::test_runner::jest::Jest::define_vitest_globals(global)
+        })
         .inspect_err(|_| _ = vm.end_preloads())
         .map_err(|_| bun_jsc::CrateError::JSError)?;
     }
@@ -522,6 +535,7 @@ fn load_preloads(
 }
 
 /// Returns `load` if there is a preload left, or else the promise of what comes after them.
+#[inline(never)]
 fn continue_load<'a>(
     vm: &'a VirtualMachine,
     load: &'a JSInternalPromise,
@@ -599,8 +613,17 @@ pub(crate) fn on_resolve_preload(
     let index = get(1)?.as_number() as usize;
     let top_level_dir = get(2)?.as_array_buffer(vm.global()).unwrap();
     let then = AfterPreloads::ALL[get(3)?.as_number() as usize];
-    let next = continue_load(vm, load, index, top_level_dir.byte_slice(), then)
-        .or_else(|err| vm.reject_failed_load(err))?;
+    let next = bun_removable_features::call_removable!(
+        FileResolution,
+        Abort,
+        continue_load,
+        vm,
+        load,
+        index,
+        top_level_dir.byte_slice(),
+        then,
+    )
+    .or_else(|err| vm.reject_failed_load(err))?;
     if !ptr::eq(next, load) {
         load.pipe_from(vm.global(), next);
     }
@@ -1381,8 +1404,8 @@ fn stop_dns_for_vm_teardown() -> SweepResult {
         return SweepResult::Idle;
     };
     let mut result = SweepResult::Idle;
-    if let Some(resolver) = state.dns_resolver.get() {
-        result = result.and(resolver.close_client_for_terminate());
+    if let Some(stop) = state.stop_dns.get() {
+        result = result.and(stop());
     }
     #[cfg(target_os = "macos")]
     crate::dns_jsc::dns_sd::SharedConnection::close_for_terminate();
@@ -1861,6 +1884,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
         | L::Yaml
         | L::Json5
         | L::Xml
+        | L::Binary
         | L::Text
         | L::Md => {
             let _ast_scope = bun_ast::ast_memory_allocator::Scope::enter(None);
@@ -1970,21 +1994,20 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 bun_resolver::package_json::MacroMap::default()
             } else {
                 // Note: `MacroMap`'s value type
-                // (`StringArrayHashMap<Box<[u8]>>`) has only the fallible
-                // `clone() -> Result<_, AllocError>` (no trait `Clone`), so
+                // (`StringArrayHashMap<Box<[u8]>>`) has only an inherent
+                // `clone()` (no trait `Clone`), so
                 // the outer map can't be `clone()`d generically. Re-key
-                // shallowly here matching `bun_bundler::transpiler` and treat
-                // the inner OOM as a process-fatal alloc failure.
+                // shallowly here matching `bun_bundler::transpiler`.
                 let src = &jsc_vm.transpiler.get().options.macro_remap;
                 if src.is_empty() {
                     // Hot path: a module with no `--define`/`with { type: "macro" }`
-                    // remappings skips the per-entry re-key + per-value fallible
+                    // remappings skips the per-entry re-key + per-value
                     // `clone()` entirely.
                     bun_resolver::package_json::MacroMap::default()
                 } else {
                     let mut m = bun_resolver::package_json::MacroMap::default();
                     for (k, v) in src.iter() {
-                        m.insert(k, bun_core::handle_oom(v.clone()));
+                        m.insert(k, v.clone());
                     }
                     m
                 }
@@ -2047,9 +2070,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     opened_file: Some(&mut input_file),
                     macro_remappings,
                     jsx: options.jsx.clone(),
-                    emit_decorator_metadata: options.emit_decorator_metadata,
-                    experimental_decorators: options.experimental_decorators,
-                    use_define_for_class_fields: options.use_define_for_class_fields,
+                    ts_config: options.ts_config,
                     virtual_source,
                     data_url_body: Some(&mut data_url_body),
                     dont_bundle_twice: true,
@@ -2090,7 +2111,8 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 // Both the file-only and transpiled arms hit the same
                 // `parse_internal` body, so
                 // dispatch at runtime via the const-generic bool.
-                let return_file_only = disable_transpilying || loader == L::Json;
+                let return_file_only =
+                    disable_transpilying || matches!(loader, L::Json | L::Binary);
                 let parse_result: Option<ParseResult> = if DATA_ONLY {
                     // SAFETY: JS thread; a data file runs no script.
                     let transpiler = unsafe { &mut *transpiler };
@@ -2206,6 +2228,18 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         });
                     }
                     FetchFlags::Transpile => {}
+                }
+
+                if loader == L::Binary {
+                    return Ok(ResolvedSource {
+                        jsvalue_for_export: bun_jsc::JSUint8Array::from_bytes_copy(
+                            global_object,
+                            &source.contents,
+                        )?,
+                        source_url: input_specifier.create_if_different(path.text),
+                        tag: ResolvedSourceTag::ExportDefaultOnly,
+                        ..Default::default()
+                    });
                 }
 
                 if matches!(loader, L::Text)
@@ -2674,8 +2708,8 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
 
             // `export default <path string>`.
             use bun_jsc::resolved_source::Tag as ResolvedSourceTag;
-            if matches!(loader, L::Css) {
-                if bun_css::css_modules::is_module_path(path.text) {
+            if loader.is_css() || loader == L::Empty {
+                if bun_css::css_modules::is_module(loader, path.text) {
                     let exports = bun_removable_features::call_removable_or!(
                         Bundler,
                         Throw,
@@ -2690,6 +2724,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         jsc_vm,
                         global_object,
                         path.text,
+                        loader,
                         args.virtual_source,
                         args.log
                     )?;
@@ -2814,6 +2849,7 @@ fn css_module_exports(
     jsc_vm: &VirtualMachine,
     global: &JSGlobalObject,
     path_text: &[u8],
+    loader: Loader,
     virtual_source: Option<&bun_ast::Source<'_>>,
     log: &bun_ast::Log,
 ) -> crate::Result<JSValue> {
@@ -2823,7 +2859,7 @@ fn css_module_exports(
         Some(source) => std::borrow::Cow::Borrowed(&*source.contents),
         None => read(path_text, log).ok_or(crate::Error::ParseError)?.into(),
     };
-    let exports = match load_exports(&mut CssModuleHost(jsc_vm), path_text, &contents) {
+    let exports = match load_exports(&mut CssModuleHost(jsc_vm), path_text, loader, &contents) {
         Ok(exports) => exports,
         Err(Failure::StackOverflow) => return Err(global.throw_stack_overflow().into()),
         Err(Failure::Path(error)) => return Err(error.into()),
@@ -3045,7 +3081,7 @@ fn __bun_fetch_builtin_module(
     // A WebAssembly file is no module of the graph (`is_module_of_graph`): the loader of its path reads it from the executable (`contents_in_executable`).
     if let Some(file) = bun_standalone_graph::Graph::get_ref()
         .and_then(|graph| graph_file_of_key(graph, spec))
-        .filter(|file| is_module_of_graph(file, &jsc_vm.transpiler.get().options.loaders))
+        .filter(|file| is_module_of_graph(file, configured_loaders(jsc_vm)))
     {
         use bun_standalone_graph::StandaloneModuleGraph::ModuleFormat;
 
@@ -3156,6 +3192,11 @@ fn force_loader_from_api_u8(api_loader: u8) -> Option<Loader> {
         20 => Some(L::Json5),
         21 => Some(L::Md),
         22 => Some(L::Xml),
+        23 => Some(L::Binary),
+        24 => Some(L::Empty),
+        25 => Some(L::Copy),
+        26 => Some(L::LocalCss),
+        27 => Some(L::GlobalCss),
         // 254 = `_none`; everything else is open-tail.
         _ => None,
     }
@@ -3172,9 +3213,9 @@ pub(crate) fn loader_for_path(
     }
     let name = path.name();
     let ext = name.ext;
-    let result = loaders
-        .get(ext)
-        .copied()
+    let result = Loader::from_file_extension(name.filename, |ext| loaders.get(ext).copied())
+        // The bundler leaves such a file to the runtime.
+        .filter(|&loader| loader != Loader::Copy)
         .or_else(|| Loader::from_string(ext));
     if result.is_none() || result == Some(Loader::Json) {
         let str = name.filename;
@@ -3256,21 +3297,34 @@ fn graph_file_of_key(
 /// Whether `__bun_fetch_builtin_module` serves a file of the executable's graph. The loader of a WebAssembly file reads it, as it reads a file on disk.
 fn is_module_of_graph(
     file: &bun_standalone_graph::File,
-    loaders: &bun_ast::LoaderHashTable,
+    loaders: Option<&bun_ast::LoaderHashTable>,
 ) -> bool {
     match file.loader {
         Loader::Wasm => false,
         // What `type: "file"` or `--asset` embedded is a WebAssembly file by its name.
-        Loader::File => loader_for_path(&Fs::Path::init(file.name), loaders) != Some(Loader::Wasm),
+        Loader::File => {
+            let path = Fs::Path::init(file.name);
+            let loader = match loaders {
+                Some(loaders) => loader_for_path(&path, loaders),
+                None => Loader::from_string(path.name().ext),
+            };
+            loader != Some(Loader::Wasm)
+        }
         _ => true,
     }
+}
+
+/// `None` when nothing has needed the transpiler yet: reading them doesn't make it.
+fn configured_loaders(jsc_vm: &VirtualMachine) -> Option<&bun_ast::LoaderHashTable> {
+    let transpiler = jsc_vm.transpiler.get_if_made()?;
+    Some(&transpiler.options.loaders)
 }
 
 /// The contents of the file at `path` where the executable holds them, for `loader` to read. `None`: the file is on disk.
 fn contents_in_executable(
     path: &[u8],
     loader: Option<Loader>,
-    loaders: &bun_ast::LoaderHashTable,
+    loaders: Option<&bun_ast::LoaderHashTable>,
 ) -> Option<(std::borrow::Cow<'static, [u8]>, Contents)> {
     let written = match loader {
         Some(
@@ -3281,8 +3335,11 @@ fn contents_in_executable(
             | Loader::Yaml
             | Loader::Xml
             | Loader::Md
+            | Loader::Binary
             | Loader::Text
-            | Loader::Css,
+            | Loader::Css
+            | Loader::LocalCss
+            | Loader::GlobalCss,
         ) => bun_standalone_graph::find_written_file(path),
         _ => bun_standalone_graph::find_written_code(path),
     };
@@ -3327,7 +3384,7 @@ fn get_loader_and_virtual_source<'a>(
     };
     let mut virtual_source: Option<&'a bun_ast::Source<'a>> = None;
     let mut contents = Contents::OfFile;
-    let attribute_loader = type_attribute_str.and_then(Loader::from_string);
+    let attribute_loader = type_attribute_str.and_then(Loader::from_type_attribute);
     let suffix = match attribute_loader {
         Some(_) => None,
         None => options::ImportSuffix::find(query, loader),
@@ -3390,7 +3447,7 @@ fn get_loader_and_virtual_source<'a>(
             attribute_loader
                 .or_else(|| suffix.map(options::ImportSuffix::loader))
                 .or(loader),
-            &jsc_vm.transpiler.get().options.loaders,
+            Some(&jsc_vm.transpiler.get().options.loaders),
         )
     {
         *virtual_source_to_use = Some(bun_ast::Source {
@@ -3430,6 +3487,7 @@ fn get_loader_and_virtual_source<'a>(
     })
 }
 
+#[inline(never)]
 fn package_json_of<'a>(
     jsc_vm: &'a VirtualMachine,
     path: &Fs::Path<'_>,
@@ -3487,7 +3545,14 @@ pub(crate) extern "C" fn Bun__isESModuleByExtensionOrPackageType(
 ) -> bool {
     let path = path.to_utf8();
     let path = Fs::Path::init(path.slice());
-    let package_json = package_json_of(global.bun_vm(), &path);
+    // Only the code of `bun test` comes here.
+    let package_json = bun_removable_features::call_removable!(
+        FileResolution,
+        ReturnDefault,
+        package_json_of,
+        global.bun_vm(),
+        &path,
+    );
     module_type_of(&path, package_json) == ModuleType::Esm
 }
 
@@ -3543,6 +3608,8 @@ fn what_loading_gives(loader: Loader) -> Loaded {
         | Loader::Md => Loaded::Code,
         Loader::Sqlite | Loader::SqliteEmbedded | Loader::Html => Loaded::HostObject,
         Loader::Css
+        | Loader::LocalCss
+        | Loader::GlobalCss
         | Loader::File
         | Loader::Json
         | Loader::Jsonc
@@ -3552,6 +3619,9 @@ fn what_loading_gives(loader: Loader) -> Loaded {
         | Loader::Text
         | Loader::Yaml
         | Loader::Json5
+        | Loader::Binary
+        | Loader::Empty
+        | Loader::Copy
         | Loader::Xml => Loaded::Data,
     }
 }
@@ -4124,11 +4194,10 @@ pub(crate) extern "C" fn Bun__compiledProgramDataFileIsPrintedAsJavaScript(
     path: &bun_core::String,
 ) -> bool {
     let path = path.to_utf8();
-    let loaders = &global.bun_vm().transpiler.get().options.loaders;
-    matches!(
-        loader_for_path(&Fs::Path::init(path.slice()), loaders),
-        Some(Loader::Text | Loader::Md)
-    )
+    let path = Fs::Path::init(path.slice());
+    let loader =
+        (global.bun_vm().transpiler).with_loaders(|loaders| loader_for_path(&path, loaders));
+    matches!(loader, Some(Loader::Text | Loader::Md))
 }
 
 /// Where the bytes of a module are, by the path that the loader gave it, for `Bun__webAssemblyModuleSourceOfFile` to read them again.
@@ -4219,8 +4288,7 @@ fn compile_web_assembly_module_source(
             }
         }
         Some(ModuleSourceBytes::InFile) => {
-            let loaders = &vm.transpiler.get().options.loaders;
-            match contents_in_executable(path, Some(Loader::Wasm), loaders) {
+            match contents_in_executable(path, Some(Loader::Wasm), configured_loaders(vm)) {
                 Some((contents, _)) => contents,
                 None => match bun_sys::File::read_from(bun_sys::Fd::cwd(), path) {
                     Ok(contents) => Cow::Owned(contents),
@@ -4362,8 +4430,61 @@ pub(crate) fn resolve_embedded_file(input_path: &[u8], extname: &[u8]) -> Option
         return Some(bun_paths::Path::from(&path));
     }
     let file = bun_standalone_graph::Graph::get_ref()?.find_library(input_path)?;
-    let file_contents: &[u8] = file.contents();
+    let contents = file.contents();
+    let written = write_embedded_library(contents, extname);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let written = written.or_else(|| copy_embedded_library_to_memory(contents));
+    written
+}
 
+/// Where the folder for temporary files is missing or can't be written. A folder that is mounted noexec says that no file
+/// of the program's may be run, so nothing goes around that.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cold]
+fn copy_embedded_library_to_memory(contents: &[u8]) -> Option<bun_paths::Path> {
+    // One file for a library, which the loader then loads only once.
+    static COPIES: bun_threading::Guarded<Vec<(u64, bun_sys::Fd)>> =
+        bun_threading::Guarded::new(Vec::new());
+
+    if is_tmpdir_mounted_noexec() || !bun_sys::exists(b"/proc/self/fd") {
+        return None;
+    }
+    let hash = bun_wyhash::hash(contents);
+    let mut copies = COPIES.lock();
+    let known = copies.iter().find(|copy| copy.0 == hash);
+    let descriptor = match known.map(|copy| copy.1) {
+        Some(descriptor) => descriptor,
+        None => {
+            let flags = bun_sys::MemfdFlags::Executable;
+            let descriptor = bun_sys::memfd_create(c"bun-embedded-library".into(), flags).ok()?;
+            let file = bun_sys::File::from_fd(descriptor);
+            file.write_all(contents).ok()?;
+            let descriptor = file.into_raw();
+            copies.push((hash, descriptor));
+            descriptor
+        }
+    };
+    let path = format!("/proc/self/fd/{}", descriptor.native());
+    Some(bun_paths::Path::from(path.as_bytes()))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn is_tmpdir_mounted_noexec() -> bool {
+    let path = bun_core::ZBox::from_bytes(Fs::RealFS::tmpdir_path());
+    let mut stat = core::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the path ends with NUL, and a call that succeeds has written `stat`.
+    unsafe {
+        libc::statvfs(path.as_ptr().cast(), stat.as_mut_ptr()) == 0
+            && stat.assume_init().f_flag & libc::ST_NOEXEC != 0
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn is_tmpdir_mounted_noexec() -> bool {
+    false
+}
+
+fn write_embedded_library(file_contents: &[u8], extname: &[u8]) -> Option<bun_paths::Path> {
     // `.bun-{uid}-{wyhash(contents)}.{ext}`: the hash dedupes; the uid keeps
     // users on a shared `/tmp` from colliding.
     let content_hash = bun_wyhash::hash(file_contents);
@@ -4536,6 +4657,38 @@ pub(crate) extern "C" fn Bun__resolveEmbeddedNodeFile(path: &bun_core::String) -
         Some(path) => bun_core::String::clone_utf8(&path),
         None => bun_core::String::DEAD,
     }
+}
+
+/// What to add to the error of an addon that can't be loaded, if it's a file of the executable and the folder for temporary
+/// files is at fault. `is_written`: `Bun__resolveEmbeddedNodeFile` has given a path.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__describeUnusableTmpdir(
+    path: &bun_core::String,
+    is_written: bool,
+) -> bun_core::String {
+    let Some(graph) = bun_standalone_graph::Graph::get_ref() else {
+        return bun_core::String::DEAD;
+    };
+    if graph.find_library(path.to_utf8().slice()).is_none() {
+        return bun_core::String::DEAD;
+    }
+    let tmpdir = Fs::RealFS::tmpdir_path();
+    let is_whole = is_written && graph.preserved_shared_libraries().next().is_none();
+    let reason = if is_tmpdir_mounted_noexec() {
+        "is mounted noexec"
+    } else if !is_whole
+        && bun_sys::access(&bun_core::ZBox::from_bytes(tmpdir), bun_sys::posix::W_OK).is_err()
+    {
+        "can't be written"
+    } else {
+        return bun_core::String::DEAD;
+    };
+    let text = format!(
+        ". Bun writes the addons of an executable to {} before it loads them, and this folder {reason}. Set BUN_TMPDIR or TMPDIR to another one",
+        bun_core::fmt::s(tmpdir)
+    );
+    bun_core::String::clone_utf8(text.as_bytes())
 }
 
 /// C++ entry point: if `specifier` names a builtin module, writes its resolved

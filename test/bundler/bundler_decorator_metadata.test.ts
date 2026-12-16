@@ -725,6 +725,18 @@ var Reflect2;
 `;
 
 describe("bundler", () => {
+  itBundled("decorator_metadata/KeyOfDecoratedFieldNamesItsClass", {
+    files: {
+      "/entry.ts": /* ts */ `
+        const dec = (_, key) => console.log(key);
+        class A { static KEY = String("q"); @dec static [A.KEY] = 1; @dec [A.KEY] = 2; }
+        console.log(A.q, new A().q);
+      `,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
+    },
+    run: { stdout: "q\nq\n1 2" },
+  });
+
   itBundled("decorator_metadata/TypeSerialization", {
     files: {
       "/entry.ts": /* ts */ `

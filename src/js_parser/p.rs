@@ -648,9 +648,10 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) after_arrow_body_loc: bun_ast::Loc,
 
     pub(crate) const_values: bun_ast::ast_result::ConstValuesMap,
-    /// Values that are only inlined into the arguments of a macro, which runs before any assignment does.
+    /// Variables that are assigned and constants of an earlier "case". A macro runs before either matters.
     pub(crate) build_time_values: bun_ast::ast_result::ConstValuesMap,
     pub(crate) is_in_macro_args: bool,
+    pub(crate) is_in_specifier: bool,
 
     // These are backed by stack fallback allocators in _parse, and are uninitialized until then.
     pub(crate) binary_expression_stack: ListManaged<'a, BinaryExpressionVisitor>,
@@ -8630,6 +8631,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             const_values: Default::default(),
             build_time_values: Default::default(),
             is_in_macro_args: false,
+            is_in_specifier: false,
             binary_expression_stack: BumpVec::new_in(arena),
             ref_to_ts_namespace_member: Default::default(),
             ts_namespace: RecentlyVisitedTSNamespace {

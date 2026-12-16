@@ -1505,7 +1505,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline(never)]
     fn visit_specifier(&mut self, specifier: &mut Expr) {
         let restructure = core::mem::take(&mut self.options.features.minify_restructure);
+        let was_in_specifier = core::mem::replace(&mut self.is_in_specifier, true);
         self.visit_expr(specifier);
+        self.is_in_specifier = was_in_specifier;
         self.options.features.minify_restructure = restructure;
     }
 

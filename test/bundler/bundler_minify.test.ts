@@ -2964,6 +2964,19 @@ describe("bundler", () => {
     run: { stdout: "81,false,c,2,3,4" },
   });
 
+  itMinified("minify/ConstOfEarlierCaseIsMacroArgumentAndPath", {
+    files: {
+      "/entry.js": /* js */ `
+        import { echo } from "./macro.js" with { type: "macro" };
+        switch (Date) { case Date: const path = "./dep.cjs"; default: console.log(echo(path), require(path)); }
+      `,
+      "/macro.js": `export const echo = a => a;`,
+      "/dep.cjs": `module.exports = 1`,
+    },
+    outfile: "/out/entry.js",
+    run: { stdout: "./dep.cjs 1" },
+  });
+
   itMinified("minify/UnusedAssignmentToMacroResult", {
     files: {
       "/entry.js": /* js */ `

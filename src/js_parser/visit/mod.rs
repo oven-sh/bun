@@ -617,10 +617,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     pub(crate) fn const_value(&self, ref_: Ref) -> Option<Expr> {
-        match self.const_values.get(&ref_) {
-            None if self.is_in_macro_args => self.build_time_values.get(&ref_).copied(),
-            value => value.copied(),
+        if let Some(&value) = self.const_values.get(&ref_) {
+            return Some(value);
         }
+        let is_bundled_path = self.is_in_specifier
+            && self.options.bundle
+            && self.symbols[ref_.inner_index() as usize].kind == SymbolKind::Constant;
+        (self.build_time_values.get(&ref_).copied())
+            .filter(|_| self.is_in_macro_args || is_bundled_path)
     }
 
     /// For the target of an assignment whose reads are inlined.

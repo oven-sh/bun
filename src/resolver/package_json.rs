@@ -236,7 +236,7 @@ impl SideEffects {
             let pattern: &[u8] = &pattern.into_portable();
             // "../**" leads back into the package.
             let pattern = core::iter::successors(Some(pattern), |it| it.strip_prefix(b"../"))
-                .find(|it| it.starts_with(b"**/"))
+                .find(|it| *it == b"**" || it.starts_with(b"**/"))
                 .unwrap_or(pattern);
 
             // "./[id].js" is a glob and the name of a file.

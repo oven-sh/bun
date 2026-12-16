@@ -899,6 +899,7 @@ describe("bundler", () => {
     ["NegatedGlob", "pkg", { ".": { name: "pkg", sideEffects: ["./a.js", "!**/*.other.js"] } }, "a.js"],
     ["PathThroughParent", "pkg", { ".": { name: "pkg", sideEffects: ["../pkg/a.js"] } }, "a.js"],
     ["GlobThroughParent", "pkg", { ".": { name: "pkg", sideEffects: ["../**/a.js"] } }, "a.js lib/a.js"],
+    ["AllOfParent", "pkg", { ".": { name: "pkg", sideEffects: ["../**"] } }, "a.js lib/a.js lib/b.css.js lib/[id].js"],
     ["NoName", "pkg", { ".": { sideEffects: false } }, "a.js lib/a.js lib/b.css.js lib/[id].js"],
     ["FolderSaysNothing", "pkg", { ".": { name: "pkg", sideEffects: ["./a.js"] }, lib: { type: "module" } }, "a.js"],
     [

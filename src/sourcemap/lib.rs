@@ -929,11 +929,12 @@ pub fn node_data_url_json<'a>(
     use bun_core::strings;
 
     const SCHEME: &[u8] = b"data:";
-    if !strings::has_prefix_case_insensitive(url, SCHEME) {
+    let Some((_, path)) = (url.split_at_checked(SCHEME.len()))
+        .filter(|(scheme, _)| strings::has_prefix_case_insensitive(scheme, SCHEME))
+    else {
         return Err(crate::Error::UnsupportedFormat);
-    }
+    };
     // Node.js splits `URL.pathname`, which stops at a query or a fragment.
-    let path = &url[SCHEME.len()..];
     let path = &path[..strings::index_of_any(path, b"?#").unwrap_or(path.len())];
     let Some((format, after_comma)) = strings::split_once_char(path, b',') else {
         return Err(crate::Error::UnsupportedFormat);

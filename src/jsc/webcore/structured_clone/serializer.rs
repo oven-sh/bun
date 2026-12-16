@@ -2092,7 +2092,7 @@ impl<'a> Serializer<'_, 'a> {
     fn other_object(&mut self, object: JsLocal<'a, JSObject>) -> Result<()> {
         let class = Class::of(object);
         match class {
-            Class::Port(port) => return self.port(port),
+            Class::Port(_) => {}
             Class::Other if self.marked_object(object)? => return Ok(()),
             _ => self.check_cloneable(object)?,
         }
@@ -2112,7 +2112,7 @@ impl<'a> Serializer<'_, 'a> {
                     self.error(error)?;
                 }
             }
-            Class::Port(_) => unreachable!(),
+            Class::Port(port) => return self.port(port),
             Class::Channel(channel) => {
                 if self.record(object) {
                     self.channel(channel)?;

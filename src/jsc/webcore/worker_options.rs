@@ -68,11 +68,7 @@ fn read_resource_limits<'a>(
 ) -> JsResult<ResourceLimits> {
     let mut get = |name| -> JsResult<f64> {
         let value = limits.get_named(cx, name)?.to_js();
-        Ok(if value.is_number() {
-            value.as_number()
-        } else {
-            0.0
-        })
+        Ok(value.get_number().unwrap_or(0.0))
     };
     Ok(ResourceLimits {
         max_old_generation_size: get("maxOldGenerationSizeMb")?,

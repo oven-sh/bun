@@ -188,9 +188,9 @@ pub(crate) fn do_send(
                     zig_handle = Handle::init_export(fd, peer_pid, handle, !keep_open);
                 }
             }
-        } else if bound_fd.is_number() {
-            if bound_fd.as_number() >= 0.0 {
-                let fd = bun_sys::Fd::from_native(bound_fd.as_number() as _);
+        } else if let Some(bound_fd) = bound_fd.get_number() {
+            if bound_fd >= 0.0 {
+                let fd = bun_sys::Fd::from_native(bound_fd as _);
                 if transfers_bound_fd {
                     pause_target = handle;
                 }

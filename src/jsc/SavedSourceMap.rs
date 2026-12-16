@@ -570,11 +570,11 @@ impl SavedSourceMap {
         }
         drop(map);
 
-        let Some((first, source_index)) = matching_maps.first() else {
+        let Some(((first, source_index), others)) = matching_maps.split_first() else {
             return ShownSource::Unclaimed;
         };
         let text = first.own.source_text(*source_index);
-        let same_text = matching_maps[1..]
+        let same_text = others
             .iter()
             .all(|(other, index)| other.own.source_text(*index) == text);
         match first.own.parsed.get() {

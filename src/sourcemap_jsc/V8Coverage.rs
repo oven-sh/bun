@@ -38,10 +38,10 @@ fn is_identifier_part(unit: u16) -> bool {
 }
 
 fn to_utf16(text: &bun_core::String) -> Vec<u16> {
-    if text.is_utf16() {
-        text.utf16().to_vec()
-    } else {
-        text.latin1().iter().map(|&it| u16::from(it)).collect()
+    use bun_core::strings::CodeUnits;
+    match text.to_encoded_slice().code_units() {
+        CodeUnits::U16(units) => units.to_vec(),
+        CodeUnits::U8(units) => units.iter().map(|&it| u16::from(it)).collect(),
     }
 }
 

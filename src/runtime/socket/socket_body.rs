@@ -985,7 +985,7 @@ impl<const SSL: bool> NewSocket<SSL> {
 
         // As the `_handle` of a `net.Socket`, it is Node's `handle.setKeepAlive()`, which takes seconds.
         if let Some(owner) = self.this_value.try_get().and_then(Self::data_get_cached)
-            && owner.is_object()
+            && let Some(owner) = owner.get_object()
             && (owner.fast_get(global, bun_jsc::BuiltinName::ownsNetHandle)?).is_some()
         {
             let [delay, interval, count] = [initial_delay.to_js(), interval.to_js(), count.to_js()]

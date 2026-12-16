@@ -396,12 +396,12 @@ impl Context {
         heap: &JsHeap<'a>,
         keys: &[u8],
     ) -> bindgen::Result<'a, ()> {
-        if keys.len() != 80 {
+        let Ok(keys) = <&[u8; 80]>::try_from(keys) else {
             return Err(heap.error_with_code(
                 ErrorCode::INVALID_ARG_VALUE,
                 format_args!("options.ticketKeys must be exactly 80 bytes"),
             ));
-        }
+        };
         let mut ticket_keys = Box::new(TicketKeys {
             name: [0; 16],
             hmac: [0; 32],

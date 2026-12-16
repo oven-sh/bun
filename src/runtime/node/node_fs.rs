@@ -3674,7 +3674,7 @@ pub(crate) mod args {
                         encoding = Encoding::assert(val, ctx, encoding)?;
                     }
                     _ => {
-                        if val.is_object() {
+                        if let Some(options) = val.get_object() {
                             encoding = get_encoding(val, ctx, encoding)?;
                             if let Some(value) = val.get(ctx, "recursive")?
                                 && !value.is_null()
@@ -3686,7 +3686,8 @@ pub(crate) mod args {
                             }
                             if recursive
                                 && with_file_types
-                                && (val.fast_get(ctx, bun_jsc::BuiltinName::internal)?).is_some()
+                                && (options.fast_get(ctx, bun_jsc::BuiltinName::internal)?)
+                                    .is_some()
                             {
                                 links = ReaddirLinks::ListOnly;
                             }
@@ -4490,7 +4491,7 @@ pub(crate) mod args {
                             ));
                         }
                     }
-                    let buffer = arg.get_common_string(ctx, bun_jsc::CommonString::Buffer)?;
+                    let buffer = arg.get(ctx, "buffer")?;
                     if let Some(buffer) = buffer {
                         destination = Some(ReadFileDestination::from_js(
                             ctx,

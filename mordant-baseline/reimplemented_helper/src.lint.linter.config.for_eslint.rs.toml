@@ -1,0 +1,2 @@
+[bun_lint]
+"reimplemented_helper:src/lint/linter/config/for_eslint.rs" = 1

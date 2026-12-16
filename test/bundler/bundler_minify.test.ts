@@ -515,6 +515,16 @@ describe("bundler", () => {
     minifyIdentifiers: true,
     target: "bun",
   });
+  itBundled("minify/ImportedConstantsAreFoldedIfThatIsShorter", {
+    files: {
+      "/entry.js": `import { a, b } from "./b.js"; f(100 / a, 0.1 * a, a + 1, a * 2, a << 1, a << 24, b >>> 0, b ** a, a - b);`,
+      "/b.js": `export const a = 3, b = -1;`,
+    },
+    minifySyntax: true,
+    minifyWhitespace: true,
+    minifyRestructure: true,
+    onAfterBundle: api => api.expectFile("/out.js").toBe("f(100/3,.1*3,4,6,6,3<<24,-1>>>0,(-1)**3,4);\n"),
+  });
   itBundled("minify/KeepNamesPreservesNames", {
     files: {
       "/entry.js": /* js */ `
@@ -600,6 +610,24 @@ describe("bundler", () => {
       });
     }
   }
+  itBundled("minify/KeepNamesLeavesTheFirstParametersOfAClass", {
+    files: {
+      "/entry.js": /* js */ `
+        import * as other from "./other.js";
+        class A {}
+        class B { constructor(b) {} field }
+        class C { constructor(c) {} static method() {} field }
+        class D { constructor(d) {} field; static seen = this.name }
+        for (const it of [A, B, C, D]) console.log(it.name, /\\((.*?)\\)/.exec(it)?.[1]);
+        console.log(D.seen, Object.keys(other).length);
+      `,
+      "/other.js": `export class A {} export class B {} export class C {} export class D {}`,
+    },
+    keepNames: true,
+    minifyWhitespace: true,
+    target: "bun",
+    run: { stdout: "A undefined\nB b\nC c\nD d\nD 4" },
+  });
   itBundled("minify/KeepNamesNoBundle", {
     files: { "/entry.js": keptNames },
     bundling: false,

@@ -192,7 +192,8 @@ impl<T, A: Allocator + Copy> BabyVec<T, A> {
         if self.len == self.cap {
             self.grow_to(self.len as usize + 1);
         }
-        // SAFETY: `len < cap` after grow; slot is in-bounds and uninit.
+        // SAFETY: `len < cap` after grow; slot is in-bounds and uninit. The write
+        // initializes it, and the borrow of it lasts as long as that of `self`.
         let slot = unsafe {
             let slot = self.ptr.as_ptr().add(self.len as usize);
             slot.write(value);

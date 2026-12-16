@@ -1,0 +1,2 @@
+[bun_runtime]
+"const_param_copies_code:src/runtime/server/RequestContext.rs" = 1

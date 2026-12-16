@@ -3596,8 +3596,8 @@ declare module "bun" {
 
     /**
      * Build for development (`true`) or for production (`false`), whatever `NODE_ENV` is. This chooses
-     * the value of `process.env.NODE_ENV` and the JSX runtime. It doesn't change `minify`, or the other
-     * variables that `env` inlines.
+     * the value of `process.env.NODE_ENV` and the JSX runtime. It doesn't change `minify`. `env` still
+     * inlines the other variables, apart from those that `define` replaces.
      *
      * Equivalent CLI flag: `--development`
      *
@@ -9331,7 +9331,7 @@ declare module "bun" {
     /**
      * Synchronously get the exit code of the process
      *
-     * `null` if the process hasn't exited yet
+     * `null` if the process hasn't exited yet, or if a signal ended it
      */
     readonly exitCode: number | null;
 
@@ -9408,7 +9408,14 @@ declare module "bun" {
   > {
     stdout: SpawnOptions.ReadableToSyncIO<Out>;
     stderr: SpawnOptions.ReadableToSyncIO<Err>;
-    exitCode: number;
+    /**
+     * The exit code of the process
+     *
+     * `null` if a signal ended the process. {@link SyncSubprocess.signalCode} is
+     * then the signal. The `timeout` and `maxBuffer` options send a signal
+     * (`killSignal`) to stop the process.
+     */
+    exitCode: number | null;
     success: boolean;
     /**
      * Resource usage of the process, such as max RSS and CPU time

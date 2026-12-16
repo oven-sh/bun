@@ -1026,16 +1026,14 @@ impl<'a> JsonTape<'a> {
     /// [`alloc_str`](Self::alloc_str) of the concatenation `a ++ b`.
     pub fn alloc_str_join(&mut self, a: &[u8], b: &[u8]) -> Str {
         let len = a.len() + b.len();
-        let fits = self
-            .str_chunks
-            .last()
-            .is_some_and(|c| c.capacity() - c.len() >= len);
-        if !fits {
-            let cap = len.max(Self::STR_CHUNK);
-            let chunk = Vec::with_capacity_in(cap, self.alloc());
-            self.str_chunks.push(chunk);
-        }
-        let chunk = self.str_chunks.last_mut().expect("chunk pushed above");
+        let chunk = match self.str_chunks.last_mut() {
+            Some(c) if c.capacity() - c.len() >= len => c,
+            _ => {
+                let cap = len.max(Self::STR_CHUNK);
+                let chunk = Vec::with_capacity_in(cap, self.alloc());
+                self.str_chunks.push_mut(chunk)
+            }
+        };
         let start = chunk.len();
         if len <= 32 {
             chunk.extend(a.iter().chain(b));

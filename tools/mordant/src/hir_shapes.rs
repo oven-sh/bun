@@ -63,7 +63,7 @@ pub(crate) fn owns_signature(cx: &LateContext<'_>, def_id: LocalDefId) -> bool {
 /// The bare `self` path.
 pub(crate) fn is_self_path(e: &Expr<'_>) -> bool {
     matches!(&e.kind, ExprKind::Path(QPath::Resolved(None, p))
-        if p.segments.len() == 1 && p.segments[0].ident.name == kw::SelfLower)
+        if matches!(p.segments, [only] if only.ident.name == kw::SelfLower))
 }
 
 /// `self.field`: the `self` expression it is read off and the field name.

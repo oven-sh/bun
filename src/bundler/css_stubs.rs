@@ -6,7 +6,7 @@ use bun_ast::symbol::{self, Kind, Symbol};
 use bun_ast::{
     E, ExprData, ImportRecordFlags, Loc, Part, Ref, RefTag, Source, Stmt, StmtData, StoreRef, scope,
 };
-use bun_collections::{AutoBitSet, HashMap};
+use bun_collections::{DynamicBitSet, HashMap};
 use bun_sort::SortByNumber;
 
 use crate::Graph::{InputFile, InputFileFlags};
@@ -157,7 +157,7 @@ impl BundleV2<'_> {
 impl LinkerContext<'_, '_> {
     /// A stub that would be imported from another chunk belongs to no chunk: each one that reads it
     /// prints a copy. esbuild shares it, which makes tiny chunks and runs the rest of its chunk early.
-    pub(crate) fn find_copied_css_stubs(&self) -> Result<Option<AutoBitSet>, Error> {
+    pub(crate) fn find_copied_css_stubs(&self) -> Result<DynamicBitSet, Error> {
         let graph = &self.graph;
         // A wrapper and a namespace object need the runtime, and an entry point exports its names.
         let can_be_copied = |file: IndexInt| {
@@ -172,11 +172,11 @@ impl LinkerContext<'_, '_> {
             .map(|file| file.get())
             .filter(|&file| graph.files_live.is_set(file as usize));
         if !graph.code_splitting || !live_files.clone().any(can_be_copied) {
-            return Ok(None);
+            return Ok(DynamicBitSet::default());
         }
 
         let entry_bits = graph.files.items_entry_bits();
-        let mut copied = AutoBitSet::init_empty(graph.files.len())?;
+        let mut copied = DynamicBitSet::init_empty(graph.files.len())?;
         for file in live_files {
             for other in self.files_read_by(file) {
                 if can_be_copied(other)
@@ -195,20 +195,23 @@ impl LinkerContext<'_, '_> {
                 }
             }
         }
-        Ok(copied.find_first_set().map(|_| copied))
+        if copied.count() == 0 {
+            return Ok(DynamicBitSet::default());
+        }
+        Ok(copied)
     }
 
     pub(crate) fn is_copied_css_stub(&self, file: IndexInt) -> bool {
-        (self.copied_css_stubs.as_ref()).is_some_and(|copied| copied.is_set(file as usize))
+        (self.copied_css_stubs).is_set_allow_out_of_bound(file as usize, false)
     }
 
     pub(crate) fn css_stubs_copied_into(&self, chunk: &Chunk) -> Vec<IndexInt> {
-        let Some(copied) = &self.copied_css_stubs else {
+        if self.copied_css_stubs.bit_length() == 0 {
             return Vec::new();
-        };
+        }
         let mut stubs: Vec<IndexInt> = (chunk.files_with_parts_in_chunk.keys().iter())
             .flat_map(|&file| self.files_read_by(file))
-            .filter(|&file| copied.is_set(file as usize))
+            .filter(|&file| self.is_copied_css_stub(file))
             .collect();
         stubs.sort_by_number(|&stub| self.graph.stable_source_indices[stub as usize]);
         stubs.dedup();

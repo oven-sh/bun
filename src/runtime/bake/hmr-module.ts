@@ -181,12 +181,13 @@ export class HMRModule {
   }
 
   /** Lowered from `import.source(id)` */
-  async importSource(specifier: unknown) {
+  async importSource(specifier: unknown, opts?: unknown, importUnbundled?: (id: Id, opts: unknown) => unknown) {
     let id = `${specifier}`;
     // A plain import of the file gives its URL.
     for (const file of registry.keys()) {
-      if (locationOfWasmFile(file) === id) id = file;
+      if (urlOfWasmFile(file) === id) id = file;
     }
+    if (importUnbundled && !urlOfWasmFile(id)) return importUnbundled(id, opts);
     if (moduleSources.get(id)?.failure) moduleSources.delete(id);
     for (let pending; (pending = ensureModuleSource(id).pending);) await pending;
     return (await loadModuleAsync(sourceIdPrefix + id, false, this)).exports.default;
@@ -587,9 +588,15 @@ function getEsmExports(m: HMRModule) {
   return m.esm ? m.exports : (m.exports ??= toESM(m.cjs.exports));
 }
 
-/** The URL of a WebAssembly file of the bundle, or its path on the server. */
-function locationOfWasmFile(id: Id) {
-  return (unloadedModuleRegistry[id] as { wasm?: string } | undefined)?.wasm;
+/** What the module of a WebAssembly file has. On the server it has one of the last two. */
+interface WasmFile {
+  wasmUrl?: string;
+  wasmPath?: string;
+  wasmBase64?: string;
+}
+
+function urlOfWasmFile(id: Id) {
+  return (unloadedModuleRegistry[id] as WasmFile | undefined)?.wasmUrl;
 }
 
 /** Starts to compile the current contents of `id`, and defines the module that exports the result. */
@@ -612,16 +619,20 @@ function ensureModuleSource(id: Id): ModuleSource {
   try {
     const isInBundle = unloaded || id.endsWith(".css");
     const isUrl = side === "client" && !isInBundle && /^(\.{0,2}\/|(https?|data|blob):)/.test(id);
-    const location = isUrl ? id : locationOfWasmFile(id);
-    if (location === undefined) {
+    const url = isUrl ? id : urlOfWasmFile(id);
+    if (url === undefined) {
       throw Object.assign(new SyntaxError(`Source phase import object is not defined for module '${id}'`), {
         code: "ERR_SOURCE_PHASE_NOT_DEFINED",
       });
     }
     if (side === "server") {
-      source.module = new WebAssembly.Module(import.meta.require("node:fs").readFileSync(location), wasmCompileOptions);
+      const { wasmPath, wasmBase64 } = unloaded as WasmFile;
+      const bytes = wasmPath
+        ? import.meta.require("node:fs").readFileSync(wasmPath)
+        : Buffer.from(wasmBase64!, "base64");
+      source.module = new WebAssembly.Module(bytes, wasmCompileOptions);
     } else {
-      source.pending = fetchModuleSource(location)
+      source.pending = fetchModuleSource(url)
         .then(
           module => (source.module = module),
           error => (source.failure = error),
@@ -646,7 +657,7 @@ async function fetchModuleSource(url: string) {
  */
 export function compileModuleSources(modules: Record<Id, UnloadedModule>): Promise<void> | undefined {
   for (const [id, unloaded] of Object.entries(modules)) {
-    if (moduleSources.has(id) && locationOfWasmFile(id)) {
+    if (moduleSources.has(id) && urlOfWasmFile(id)) {
       ensureModuleSource(id).blocksModules = true;
       modules[sourceIdPrefix + id] = unloadedModuleRegistry[sourceIdPrefix + id];
     }

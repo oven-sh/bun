@@ -7,6 +7,7 @@ use bun_ast::{
     ImportPhase, ImportRecordFlags, ImportRecordTag, Index, Loader, SideEffects, Target,
 };
 use bun_core::strings;
+use bun_js_printer::DevServerWasmFile;
 use bun_paths::{Path, fs};
 
 use crate::Graph::InputFileFlags;
@@ -51,7 +52,7 @@ fn inline_module(contents: &[u8]) -> String {
 }
 
 impl BundleV2<'_> {
-    pub(crate) fn is_wasm_file(&self, file: usize) -> bool {
+    fn is_wasm_file(&self, file: usize) -> bool {
         let files = &self.graph.input_files;
         match files.items_loader()[file] {
             Loader::Wasm => true,
@@ -62,6 +63,24 @@ impl BundleV2<'_> {
             }
             _ => false,
         }
+    }
+
+    pub(crate) fn wasm_file_for_dev_server(&self, file: usize) -> Option<DevServerWasmFile> {
+        let files = &self.graph.input_files;
+        let source = &files.items_source()[file];
+        // A file that changed is loaded again without the `type` that it was imported with.
+        let has_wasm_bytes =
+            files.items_loader()[file] == Loader::File && source.contents.starts_with(b"\0asm");
+        if !self.is_wasm_file(file) && !has_wasm_bytes {
+            return None;
+        }
+        // `IS_LOADED_BY_PLUGIN` does not tell of a native plugin.
+        let is_on_disk = source.path.is_file() && self.plugins.is_none();
+        Some(match self.graph.ast.items_target()[file] {
+            Target::Browser => DevServerWasmFile::Fetched,
+            _ if is_on_disk => DevServerWasmFile::OnDisk,
+            _ => DevServerWasmFile::Base64(bun_base64::encode_alloc(&source.contents)),
+        })
     }
 
     /// Runs when every file is parsed, because an `onLoad` plugin may choose the loader. `validate_imports` reports what this leaves.

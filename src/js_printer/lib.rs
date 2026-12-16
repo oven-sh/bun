@@ -1308,6 +1308,13 @@ impl OnSourceMapChunk for core::cell::Cell<Option<SourceMap::Chunk>> {
 // ───────────────────────────────────────────────────────────────────────────
 use js_ast::{CommonJSNamedExports, TsEnumsMap};
 
+/// Where hmr-module.ts gets the bytes of a WebAssembly file.
+pub enum DevServerWasmFile {
+    Fetched,
+    OnDisk,
+    Base64(Vec<u8>),
+}
+
 pub struct Options<'a> {
     pub bundling: bool,
     pub to_commonjs_ref: Ref,
@@ -1328,7 +1335,7 @@ pub struct Options<'a> {
 
     pub module_info: Option<&'a mut analyze_transpiled_module::ModuleInfo>,
     pub input_files_for_dev_server: Option<&'a [bun_ast::Source<'a>]>,
-    pub is_wasm_file_for_dev_server: bool,
+    pub wasm_file_for_dev_server: Option<DevServerWasmFile>,
 
     /// Borrowed from `BundledAst.commonjs_named_exports`; the printer only
     /// reads from it.
@@ -1411,7 +1418,7 @@ impl<'a> Default for Options<'a> {
             target: bun_ast::Target::Browser,
             module_info: None,
             input_files_for_dev_server: None,
-            is_wasm_file_for_dev_server: false,
+            wasm_file_for_dev_server: None,
             commonjs_named_exports: None,
             commonjs_named_exports_deoptimized: false,
             commonjs_module_exports_assigned_deoptimized: false,
@@ -3633,10 +3640,10 @@ pub(crate) mod __gated_printer {
 
                         self.print_space_before_identifier();
                         self.add_source_mapping(expr.loc);
-                        // On the server, Bun's own loader finds a source that is not in the bundle.
-                        if self.options.module_type == bundle_opts::Format::InternalBakeDev
-                            && (phase == ImportPhase::Evaluation || self.dialect != Dialect::BunJs)
-                        {
+                        let is_dev_server =
+                            self.options.module_type == bundle_opts::Format::InternalBakeDev;
+                        let has_loader = self.dialect == Dialect::BunJs;
+                        if is_dev_server && !(has_loader && phase == ImportPhase::Defer) {
                             self.print_dev_server_import_call_start(phase);
                         } else {
                             self.print_import_call_start(phase);
@@ -3647,6 +3654,13 @@ pub(crate) mod __gated_printer {
                         if !e.options.is_missing() {
                             self.print_whitespacer(ws!(b", "));
                             self.print_expr(e.options, Level::Comma, ExprFlagSet::empty());
+                        }
+                        // On the server, Bun's own loader finds a source that is not in the bundle.
+                        if is_dev_server && has_loader && phase == ImportPhase::Source {
+                            if e.options.is_missing() {
+                                self.print(b", void 0");
+                            }
+                            self.print(b", (id, opts) => import.source(id, opts)");
                         }
 
                         // TODO: leading_interior_comments
@@ -7017,7 +7031,7 @@ pub(crate) mod __gated_printer {
                     .first()
                     .and_then(|stmt| stmt.data.s_lazy_export())
             {
-                if self.options.is_wasm_file_for_dev_server {
+                if self.options.wasm_file_for_dev_server.is_some() {
                     self.print(b": Object.assign(function ");
                 }
                 self.print_fn_args(
@@ -7045,16 +7059,23 @@ pub(crate) mod __gated_printer {
                     self.unindent();
                 }
                 self.print_indent();
-                if self.options.is_wasm_file_for_dev_server {
-                    self.print(b"}, { wasm: ");
-                    if self.dialect == Dialect::BunJs {
-                        self.print_string_literal_utf8(source.path.text, false);
-                    } else {
-                        let url = Expr {
-                            data: *lazy,
-                            loc: body_stmts[0].loc,
-                        };
-                        self.print_expr(url, Level::Comma, ExprFlagSet::empty());
+                if let Some(wasm) = self.options.wasm_file_for_dev_server.take() {
+                    self.print(b"}, { wasmUrl: ");
+                    let url = Expr {
+                        data: *lazy,
+                        loc: body_stmts[0].loc,
+                    };
+                    self.print_expr(url, Level::Comma, ExprFlagSet::empty());
+                    match wasm {
+                        DevServerWasmFile::Fetched => {}
+                        DevServerWasmFile::OnDisk => {
+                            self.print(b", wasmPath: ");
+                            self.print_string_literal_utf8(source.path.text, false);
+                        }
+                        DevServerWasmFile::Base64(contents) => {
+                            self.print(b", wasmBase64: ");
+                            self.print_string_literal_utf8(&contents, false);
+                        }
                     }
                     self.print(b" }),\n");
                 } else {

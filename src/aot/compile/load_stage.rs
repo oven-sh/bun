@@ -301,11 +301,17 @@ fn warn_of_types_unread_at_loads(diagnostics: &mut Diagnostics, view: ProgramVie
                 && may_name_type_at_run_time(hir, files.bound(file), &analysis.decisions, site)
             {
                 Code::RequiredTypeIsNotRead
-            } else if site.kind.phase_of_written_module(hir) == Some(ImportPhase::Defer)
-                && site.specifier != ImportSpecifier::Unknown
+            } else if let Some(phase) = site.kind.phase_of_written_module(hir)
+                && match site.specifier {
+                    ImportSpecifier::Unknown => false,
+                    ImportSpecifier::Constant(name) if phase == ImportPhase::Source => {
+                        !files.atoms.bytes(name).ends_with(b".wasm")
+                    }
+                    _ => true,
+                }
                 && has_unread_options(hir, site)
             {
-                Code::DeferredTypeIsNotRead
+                Code::TypeOfPhaseImportIsNotRead
             } else {
                 continue;
             };

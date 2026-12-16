@@ -39,6 +39,7 @@ use bun_sema_parser::{
 };
 use bun_threading::Guarded;
 
+use crate::builtins::table::{RuntimeModule, object_replacing_namespace};
 use crate::builtins::{BuiltinNames, LanguageMembers, Platforms};
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{
@@ -1557,8 +1558,20 @@ impl CodeHost for LoadHost<'_> {
         let is_web_assembly = |path: &[u8]| {
             written_loader.unwrap_or_else(|| self.default_loader(path)) == Loader::Wasm
         };
+        let host_module = match request.target {
+            CodeResolution::File(file) => file.host_module,
+            CodeResolution::HostModule(id) => Some(id),
+            _ => None,
+        };
+        let is_replaced_by_object = host_module
+            .and_then(|id| RuntimeModule::from_registry_id(id.0))
+            .and_then(object_replacing_namespace)
+            .is_some();
         let mut type_attribute = request.type_attribute;
         let imported = match (request.phase, target) {
+            (hir::ImportPhase::Defer, _) if is_replaced_by_object => {
+                Imported::DeferredNamespaceFromLoader
+            }
             (hir::ImportPhase::Defer, _) => Imported::DeferredNamespace,
             (_, Some(path)) if is_web_assembly(path) => {
                 if runs_in_place {

@@ -1745,13 +1745,12 @@ impl<'a> LinkerContext<'_, 'a> {
                 Ref::NONE
             },
 
-            // A file that changed is loaded again without the `type` that it was imported with.
-            is_wasm_file_for_dev_server: self.options.output_format == Format::InternalBakeDev
-                && (self.bundle.is_wasm_file(source_index.get() as usize)
-                    || (source.contents.starts_with(b"\0asm")
-                        && self.parse_graph().input_files.items_loader()
-                            [source_index.get() as usize]
-                            == Loader::File)),
+            wasm_file_for_dev_server: match self.options.output_format {
+                Format::InternalBakeDev => self
+                    .bundle
+                    .wasm_file_for_dev_server(source_index.get() as usize),
+                _ => None,
+            },
             input_files_for_dev_server: if self.options.output_format == Format::InternalBakeDev {
                 Some(self.parse_graph().input_files.items_source())
             } else {
@@ -1889,7 +1888,8 @@ impl<'a> LinkerContext<'_, 'a> {
                                     [piece.query.index() as usize]
                                     .slice();
                             debug_assert!(!additional_files.is_empty());
-                            if let AdditionalFile::OutputFile(output_file_id) = &additional_files[0]
+                            if let Some(AdditionalFile::OutputFile(output_file_id)) =
+                                additional_files.last()
                             {
                                 let path = &self.graph.additional_output_files
                                     [*output_file_id as usize]

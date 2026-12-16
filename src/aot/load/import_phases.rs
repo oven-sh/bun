@@ -12,6 +12,8 @@ pub(crate) const TARGET: &[u8] = b"%target";
 
 pub(crate) enum Imported<'a> {
     DeferredNamespace,
+    /// Of "bun", for which a statement binds the `Bun` object.
+    DeferredNamespaceFromLoader,
     /// The default export of the file is its path in the executable.
     SourceOfEmbeddedFile,
     SourceOfFileInPlace {
@@ -53,6 +55,10 @@ pub(crate) fn write_module(
     };
     let declaration = match *imported {
         Imported::DeferredNamespace => format!("import defer * as value from {from};"),
+        // The export has the build compile the members.
+        Imported::DeferredNamespaceFromLoader => format!(
+            "export * as members from {from};\nconst value = $importDeferredByName({name}, {options}, import.meta.path);"
+        ),
         Imported::SourceOfEmbeddedFile => format!("import path from {from};\n{}", load("path")),
         // The call only has the build compile the file. With a statement, a mock of the file would have the importers run again.
         Imported::SourceOfFileInPlace { path } => {

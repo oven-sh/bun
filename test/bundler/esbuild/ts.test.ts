@@ -2405,6 +2405,21 @@ describe("bundler", () => {
       expect(api.captureFile("/out.js").map(x => x.replace(/\/\*.*\*\//g, "").trim())).toEqual(["0", "123", '"xyz"']);
     },
   });
+  itBundled("ts/EnumCrossModuleInliningKeys", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import { E } from './enums'
+        console.log({ [E.Name]: 0, [E.One]: 0, [E.Negative]: 0, [E.Proto]: 0, [E.One + 1]: 0 }, class { [E.Name]() {} [E.One] = 0 })
+      `,
+      "/enums.ts": `export enum E { Name = 'a', One = 1, Negative = -1, Proto = '__proto__' }`,
+    },
+    minifySyntax: true,
+    minifyWhitespace: true,
+    minifyRestructure: false,
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toBe(`console.log({a:0,1:0,[-1]:0,["__proto__"]:0,[1+1]:0},class{a(){}1=0});\n`);
+    },
+  });
   itBundled("ts/EnumCrossModuleInliningReExport", {
     files: {
       "/entry.js": /* js */ `

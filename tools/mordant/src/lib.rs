@@ -47,6 +47,7 @@ mod insert_then_unwrap;
 mod int_facts;
 mod interchangeable_aliases;
 mod key_not_identity;
+mod large_data;
 mod lock_order;
 mod mir_flow;
 mod names;
@@ -188,6 +189,12 @@ pub struct MordantConfig {
     /// Like `freed-while-borrowed-frees`, for fns that free only on some
     /// paths, such as a reference count release that frees on the last one.
     pub freed_while_borrowed_releases: Vec<String>,
+    /// The bytes that a fix has to save before `compressible_embed` and
+    /// `wide_table` ask for it.
+    pub large_data_min_savings: usize = 8192,
+    /// Macros, by name, that embed a compressed file in the build that
+    /// ships, for `compressible_embed`.
+    pub compressing_macros: Vec<String>,
     /// The keys that the lints of `mordant_world` read.
     #[serde(skip)]
     pub world: mordant_world::Config,
@@ -321,6 +328,7 @@ fn register(
         unread_error_variant::UnreadErrorVariant, wildcard_over_own_enum::WildcardOverOwnEnum,
     };
     let disabled: &'static [String] = resolve_disabled(&config.disabled).leak();
+    baseline::disable(disabled);
     let mut r = Registrar {
         store: s,
         disabled,
@@ -382,6 +390,7 @@ fn register(
         true,
         safe_fn_returns_shared_mut::SafeFnReturnsSharedMut::default,
     );
+    r.add(true, move || large_data::LargeData::new(config));
     r.add_recorder(
         true,
         vec![unused_pub::UNUSED_PUB],
@@ -510,6 +519,7 @@ fn config_default_thresholds_match_docs() {
     assert!(!c.parallel_params_enabled);
     assert!(!c.some_still_unchecked_enabled);
     assert_eq!(c.parallel_params_min_fns, 3);
+    assert_eq!(c.large_data_min_savings, 8192);
 }
 
 /// An empty table (file present, keys omitted) must not drift from
@@ -663,8 +673,11 @@ fn disabled_expands_a_group_to_its_members() {
                 "same_match_twice",
                 "const_param_copies_code",
                 "duplicate_body",
+                "forgotten_field",
                 "generic_body_not_generic",
+                "one_sided_call",
                 "reimplemented_helper",
+                "repeated_condition",
                 "group:nope"
             ]
         );

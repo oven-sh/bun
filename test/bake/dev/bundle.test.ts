@@ -102,6 +102,25 @@ devTest('a module that "browser" disables is empty, and a query is ignored', {
     await c.expectMessage("[{},null,{},-2]");
   },
 });
+devTest('a module that "browser" disables is not part of a hot update', {
+  files: {
+    "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),
+    "package.json": `{ "browser": { "ws": false } }`,
+    "index.ts": `import { a } from "ws"; import "./accepts"; globalThis.a = a;`,
+    "accepts.ts": `import { a } from "ws"; console.log("one " + a); import.meta.hot.accept();`,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("one undefined");
+    await dev.patch("accepts.ts", { find: "one", replace: "two" });
+    await c.expectMessage("two undefined");
+
+    const [, script] = (await dev.fetch("/").text()).match(/src="([^"]+\.js)"/)!;
+    await dev.fetch(script).text();
+    const { sources } = await dev.fetch(script + ".map").json();
+    expect(sources).toContain("bun:///(disabled):ws");
+  },
+});
 devTest("a suffix that would make a second module of a file is an error", {
   files: {
     "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),

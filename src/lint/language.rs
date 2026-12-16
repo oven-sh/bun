@@ -386,8 +386,8 @@ impl LanguageOptions {
                 return Err(b"Key \"ecmaVersion\": Expected a number or \"latest\".".to_vec());
             }
         }
-        if language_options.get(b"sourceType").is_some()
-            && source_type_of(language_options.get(b"sourceType")).is_none()
+        if let Some(source_type) = language_options.get(b"sourceType")
+            && source_type_of(Some(source_type)).is_none()
         {
             return Err(
                 b"Key \"sourceType\": Expected \"script\", \"module\", or \"commonjs\".".to_vec(),

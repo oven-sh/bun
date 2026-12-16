@@ -140,6 +140,10 @@ impl Entry {
                 source_map_strings.extend_from_slice(b"\"");
             } else {
                 source_map_strings.extend_from_slice(b"\"bun://");
+                // As a host, "namespace:path" has an invalid port.
+                if bun_core::strings::contains_char(path, b':') {
+                    source_map_strings.push(b'/');
+                }
                 bun_core::percent_encode_write(path, &mut source_map_strings);
                 source_map_strings.extend_from_slice(b"\"");
             }

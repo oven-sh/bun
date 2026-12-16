@@ -36,6 +36,44 @@ fn may_be_imported_name(index: &Expr) -> bool {
     )
 }
 
+fn approximate_printed_int_char_count(int_value: f64) -> f64 {
+    1.0 + int_value.abs().log10().floor().max(0.0) + f64::from(int_value < 0.0)
+}
+
+/// For the operators that `fold_binary_operator` has.
+fn should_fold_binary_operator_when_minifying(binary: &E::Binary) -> bool {
+    let Some([left, right]) = Expr::extract_numeric_values(&binary.left.data, &binary.right.data)
+    else {
+        return true;
+    };
+    let are_integers_up_to = |max: f64| {
+        [left, right]
+            .iter()
+            .all(|&it| it == it.trunc() && it.abs() <= max)
+    };
+    let is_not_longer = |result: f64, op: &str| {
+        let len = approximate_printed_int_char_count;
+        len(result) <= len(left) + op.len() as f64 + len(right)
+    };
+    let shift = to_int32(right) as u32;
+    match binary.op {
+        OpCode::BinShr
+        | OpCode::BinBitwiseAnd
+        | OpCode::BinBitwiseOr
+        | OpCode::BinBitwiseXor
+        | OpCode::BinLt
+        | OpCode::BinGt
+        | OpCode::BinLe
+        | OpCode::BinGe => true,
+        OpCode::BinAdd | OpCode::BinSub => are_integers_up_to(u32::MAX.into()),
+        OpCode::BinMul => are_integers_up_to(u8::MAX.into()),
+        OpCode::BinDiv => right == 0.0,
+        OpCode::BinShl => is_not_longer(to_int32(left).wrapping_shl(shift).into(), "<<"),
+        OpCode::BinUShr => is_not_longer((to_int32(left) as u32).wrapping_shr(shift).into(), ">>>"),
+        _ => false,
+    }
+}
+
 impl<W: WriterTrait> Printer<'_, W> {
     #[inline]
     pub(crate) fn folds_late(&self) -> bool {
@@ -144,6 +182,9 @@ impl<W: WriterTrait> Printer<'_, W> {
 
     /// The plain key that a computed key turns into.
     pub(crate) fn late_fold_key(&mut self, key: Expr) -> Option<Expr> {
+        if !self.folds_late() && !matches!(key.data, ExprData::EDot(_)) {
+            return None;
+        }
         let key = self.try_late_fold(key)?.unwrap_inlined();
         match key.data {
             ExprData::ENumber(_) => true,
@@ -413,8 +454,10 @@ impl<W: WriterTrait> Printer<'_, W> {
                 let right = self.unshared(e.right);
                 fold_string_addition(left, right, self.bump, FoldStringAdditionKind::Normal)
             }
-            _ => fold_logical_operator(e, self.stack_check)
-                .or_else(|| fold_binary_operator(loc, e, self.bump)),
+            _ => fold_logical_operator(e, self.stack_check).or_else(|| {
+                should_fold_binary_operator_when_minifying(e)
+                    .then(|| fold_binary_operator(loc, e, self.bump))?
+            }),
         }
     }
 }

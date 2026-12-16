@@ -208,6 +208,12 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             ExprData::ENew(e) => Some(&mut e.target),
             ExprData::EAwait(e) => Some(&mut e.value),
             ExprData::ESpread(e) => Some(&mut e.value),
+            ExprData::EUnary(e)
+                if e.op != OpCode::UnDelete
+                    && OpCode::unary_assign_target(e.op) == AssignTarget::None =>
+            {
+                Some(&mut e.value)
+            }
             ExprData::EIf(e) => Some(&mut e.test),
             ExprData::EBinary(e) if e.op.binary_assign_target() == AssignTarget::None => {
                 Some(&mut e.left)
@@ -320,6 +326,14 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         let (target, name) = match expr.data {
             ExprData::ECall(e) => return self.resolve_call_after_substitution(loc, e),
             ExprData::EDot(e) => (e.target, e.name.slice()),
+            ExprData::EIndex(e)
+                if !e.index.is_string() && !used_as.is_callee() && e.optional_chain.is_none() =>
+            {
+                // The function in "{ a: [() => {}][0] }" must not get a name
+                return self
+                    .fold_index_of_literal(loc, &e)
+                    .filter(|it| !it.is_anonymous_named());
+            }
             ExprData::EIndex(e) => (e.target, e.index.data.e_string()?.slice(self.arena)),
             ExprData::EImport(e)
                 if self.options.bundle
@@ -503,7 +517,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 let must_stay = !sub.resolves
                     && matches!(
                         sub.replacement.data,
-                        ExprData::EString(_) | ExprData::EIf(_)
+                        ExprData::EString(_) | ExprData::ENumber(_) | ExprData::EIf(_)
                     );
                 if must_stay && self.options.bundle && e.phase_without_record().is_some() {
                     return FAILURE;

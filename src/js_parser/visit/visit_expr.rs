@@ -867,75 +867,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
-        let target = e_.target.unwrap_inlined();
-        let index = e_.index.unwrap_inlined();
-
         // `[x][0] = v`, `delete [x][0]` and `[x][0]()` use the temporary.
         if p.options.features.minify_syntax
             && !used_as.is_assigned_or_deleted()
             && !used_as.is_callee()
+            && let Some(item) = p.fold_index_of_literal(expr.loc, &e_)
         {
-            if let Some(number) = index.data.as_e_number() {
-                if number.value() >= 0.0
-                    && number.value() < (usize::MAX as f64)
-                    && number.value() % 1.0 == 0.0
-                {
-                    // "foo"[2] -> "o"
-                    if let Some(str_) = target.data.as_e_string() {
-                        if !str_.is_utf16() {
-                            let literal = str_.data;
-                            let num: usize = number.to_usize();
-                            debug_assert!(strings::is_all_ascii(&literal));
-                            if num < literal.len() {
-                                *e = p.new_expr(
-                                    E::String {
-                                        data: E::Str::new(&literal[num..num + 1]),
-                                        ..Default::default()
-                                    },
-                                    expr.loc,
-                                );
-                                return out;
-                            }
-                        }
-                    } else if let Some(array) = target.data.as_e_array() {
-                        let int: usize = number.value() as usize;
-                        // [x][0] -> x
-                        // ['a', 'b', 'c'][1] -> 'b'
-                        let inlined = if array.items.len_u32() == 1 && int == 0 {
-                            Some(*array.items.at(0))
-                        } else if int < array.items.len_u32() as usize
-                            && !array
-                                .items
-                                .iter()
-                                .any(|item| matches!(item.data, Data::ESpread(_)))
-                            && p.expr_can_be_removed_if_unused(&target)
-                        {
-                            Some(*array.items.at(int))
-                        } else {
-                            None
-                        };
-                        if let Some(inlined) = inlined {
-                            // "[null]?.[0].a" throws, and would look like a chain that was cut short
-                            if e_.optional_chain.is_some()
-                                && (inlined.is_missing()
-                                    || SideEffects::to_null_or_undefined(p, &inlined.data)
-                                        .is_some_and(|known| known.value))
-                            {
-                                return out;
-                            }
-                            // ['a', , 'c'][1] -> undefined
-                            if matches!(inlined.data, Data::EMissing(..)) {
-                                *e = p.new_expr(E::Undefined {}, inlined.loc);
-                                return out;
-                            }
-                            if inlined.can_be_inlined_from_property_access() {
-                                *e = inlined;
-                                return out;
-                            }
-                        }
-                    }
-                }
-            }
+            *e = item;
+            return out;
         }
 
         // Create an error for assigning to an import namespace when bundling. Even
@@ -962,6 +901,48 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // DerefMut into the same arena slot `expr.data` already points at,
         // so `*e` is already up to date.
         out
+    }
+
+    pub(super) fn fold_index_of_literal(
+        &mut self,
+        loc: bun_ast::Loc,
+        e: &E::Index,
+    ) -> Option<Expr> {
+        let number = e.index.unwrap_inlined().data.as_e_number()?.value();
+        let index = (number >= 0.0 && number % 1.0 == 0.0).then_some(number as usize)?;
+        let target = e.target.unwrap_inlined();
+
+        // "foo"[2] -> "o"
+        if let Some(string) = target.data.as_e_string().filter(|it| !it.is_utf16()) {
+            // A define can hold UTF-8
+            let start =
+                (string.data.slice().get(..=index)).filter(|it| strings::is_all_ascii(it))?;
+            return Some(self.new_expr(E::String::init(&start[index..]), loc));
+        }
+
+        // [x][0] -> x
+        // ['a', 'b', 'c'][1] -> 'b'
+        let array = target.data.as_e_array()?;
+        let item = *array.items.get(index)?;
+        if array.items.len() > 1
+            && ((array.items.iter()).any(|item| matches!(item.data, Data::ESpread(_)))
+                || !self.expr_can_be_removed_if_unused(&target))
+        {
+            return None;
+        }
+        // "[null]?.[0].a" throws, and would look like a chain that was cut short
+        if e.optional_chain.is_some()
+            && (item.is_missing()
+                || SideEffects::to_null_or_undefined(self, &item.data)
+                    .is_some_and(|known| known.value))
+        {
+            return None;
+        }
+        // ['a', , 'c'][1] -> undefined
+        if item.is_missing() {
+            return Some(self.new_expr(E::Undefined {}, item.loc));
+        }
+        item.can_be_inlined_from_property_access().then_some(item)
     }
 
     fn e_unary(p: &mut Self, e: &mut Expr) {

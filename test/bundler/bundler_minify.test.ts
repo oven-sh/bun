@@ -2889,6 +2889,24 @@ describe("bundler", () => {
     run: { file: "/out/entry.js", stdout: "a\nb\nc\nd\ne" },
   });
 
+  itMinified("minify/InlinedPartOfImportPathIsBundled", {
+    files: {
+      "/entry.js": /* js */ `
+        for (const f of [
+          async () => { let n = 1; const m = await import(\`./v\${n}.js\`); return m.default ?? 0; },
+          async m => { const paths = ["./v1.js"]; m = await import(paths[0]); return m.default; },
+          () => { const env = process.env; const off = (!env.FLAG).toString(); return "off=" + off; },
+          () => { const fns = [() => {}]; const o = { k: fns[0] }; return o.k.name === ""; },
+          () => { let name = NAME; return name[0] + NAME[2]; },
+        ]) console.log(await f());
+      `,
+      "/v1.js": `export default 1`,
+    },
+    outfile: "/out/entry.js",
+    define: { "process.env.FLAG": '"1"', NAME: '"Élan"' },
+    run: { stdout: "1\n1\noff=false\ntrue\nÉa" },
+  });
+
   itMinified("minify/HiddenImportPathIsNotBundled", {
     files: {
       "/entry.js": /* js */ `

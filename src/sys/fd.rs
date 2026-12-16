@@ -84,7 +84,7 @@ impl FdExt for Fd {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 debug_assert!(self.native() >= 0);
-                // Raw `SYS_close` via rustix — no glibc wrapper (which is a
+                // Raw `SYS_close` — no glibc wrapper (which is a
                 // pthread cancellation point). Never retry on EINTR.
                 match sys::linux_syscall::close(self.native()) {
                     Err(e) if e == libc::EBADF => Some(sys::Error {

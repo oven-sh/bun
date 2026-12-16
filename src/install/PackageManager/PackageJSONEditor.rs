@@ -312,7 +312,7 @@ pub(crate) fn edit_update_no_args(
 
 /// `bun update <name>`: entries declared as `<key>: npm:<name>@…` move like every entry of a bare update does.
 #[must_use]
-fn edit_update_aliases_of_requests(
+pub(super) fn edit_update_aliases_of_requests(
     manager: &mut PackageManager,
     updates: &[UpdateRequest],
     current_package_json: &mut Expr,

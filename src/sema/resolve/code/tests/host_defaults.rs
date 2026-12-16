@@ -97,6 +97,7 @@ fn default_host_claims_no_specifier() {
             directory: b"/project",
             kind,
             form: CodeImportForm::Static,
+            attributes: &[],
         };
         assert_eq!(Bare.resolve_code(&request), HostResolution::Unclaimed);
     }

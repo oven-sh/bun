@@ -5,13 +5,10 @@
 
 use std::io::Write;
 
-use bun_aot::module_list::{
-    DataType, ImportTarget, ModuleFormat, ModuleImport, ModuleInput, ModuleList,
-};
+use bun_aot::module_list::{ImportTarget, ModuleFormat, ModuleImport, ModuleInput, ModuleList};
 use bun_ast::{ExportsKind, ImportKind, ImportRecord, ImportRecordFlags};
 use bun_core::fmt::format_json_string_utf8;
 use bun_sema::util::FxHashMap;
-use core::sync::atomic::Ordering;
 
 use crate::bundle_v2::write_metafile_output;
 use crate::linker_context::metafile_builder::generate_markdown;
@@ -119,9 +116,11 @@ fn write_input(json: &mut Vec<u8>, modules: &ModuleList, input: &ModuleInput) {
 }
 
 fn write_import(json: &mut Vec<u8>, modules: &ModuleList, import: &ModuleImport) {
-    let path = match &import.target {
-        ImportTarget::Input(input) => &modules.inputs[*input as usize].path,
-        ImportTarget::External(path) => path,
+    let (path, loader) = match &import.target {
+        ImportTarget::Input(input, loader) => {
+            (&modules.inputs[*input as usize].path, Some(*loader))
+        }
+        ImportTarget::External(path) => (path, None),
     };
     json.extend_from_slice(b"\n        {\n          \"path\": ");
     write_string(json, path);
@@ -135,15 +134,7 @@ fn write_import(json: &mut Vec<u8>, modules: &ModuleList, import: &ModuleImport)
     if matches!(import.target, ImportTarget::External(_)) {
         json.extend_from_slice(b",\n          \"external\": true");
     }
-    if let Some(data_type) = import.data_type {
-        json.extend_from_slice(b",\n          \"with\": { \"type\": \"");
-        json.extend_from_slice(match data_type {
-            DataType::Json => b"json",
-            DataType::Toml => b"toml",
-            DataType::Text => b"text",
-        });
-        json.extend_from_slice(b"\" }");
-    }
+    let _ = crate::linker_context::metafile_builder::write_with(json, &import.attributes, loader);
     json.extend_from_slice(b"\n        }");
 }
 
@@ -156,17 +147,26 @@ pub(super) fn list_inputs_of_pages(
     let graph = linker.parse_graph();
     let sources = graph.input_files.items_source();
     let loaders = graph.input_files.items_loader();
-    let import_records = graph.ast.items_import_records();
+    let import_records = linker.graph.ast.items_import_records();
     let exports_kinds = linker.graph.ast.items_exports_kind();
+
+    let input_of = |file: u32| linker.css_source_index(file).map_or(file, Index::get);
 
     let mut files: Vec<(u32, u64)> = Vec::new();
     let mut places: FxHashMap<u32, u32> = FxHashMap::default();
-    for chunk in chunks {
+    for (chunk, compile_results) in linker.printed_chunks(chunks) {
         let in_chunk = &chunk.files_with_parts_in_chunk;
         if in_chunk.keys().contains(&entry_point.get()) {
             continue;
         }
-        for (&file, byte_count) in in_chunk.keys().iter().zip(in_chunk.values()) {
+        let printed = (compile_results.iter())
+            .filter(|result| {
+                !matches!(result, crate::CompileResult::Html { .. })
+                    && in_chunk.contains(&result.source_index())
+            })
+            .map(|result| (result.source_index(), result.code().len()));
+        for (file, byte_count) in in_chunk.keys().iter().map(|&file| (file, 0)).chain(printed) {
+            let file = input_of(file);
             if file == Index::RUNTIME.get() || sources[file as usize].path.pretty.is_empty() {
                 continue;
             }
@@ -174,7 +174,7 @@ pub(super) fn list_inputs_of_pages(
                 files.push((file, 0));
                 files.len() as u32 - 1
             });
-            files[place as usize].1 += byte_count.load(Ordering::Relaxed) as u64;
+            files[place as usize].1 += byte_count as u64;
         }
     }
 
@@ -197,20 +197,16 @@ pub(super) fn list_inputs_of_pages(
                 .is_valid()
                 .then(|| record.source_index.get()),
         };
-        let loader = file.map(|file| loaders[file as usize]);
         Some(ModuleImport {
             target: match file {
-                Some(file) => ImportTarget::Input(*places.get(&file)?),
+                Some(file) => {
+                    ImportTarget::Input(*places.get(&input_of(file))?, loaders[file as usize])
+                }
                 None => ImportTarget::External(record.path.text.to_vec()),
             },
             kind: record.kind,
             original: record.original_path.to_vec(),
-            data_type: match loader {
-                Some(Loader::Json) => Some(DataType::Json),
-                Some(Loader::Toml) => Some(DataType::Toml),
-                Some(Loader::Text) => Some(DataType::Text),
-                _ => None,
-            },
+            attributes: crate::bundle_v2::api::JSBundler::with_of(record.attributes),
         })
     };
     let described = files.iter().map(|&(file, code_byte_count)| {
@@ -240,7 +236,7 @@ pub(super) fn list_inputs_of_pages(
                     }
                 }
                 Loader::Json => Some(ModuleFormat::Json),
-                Loader::Css => Some(ModuleFormat::Css),
+                Loader::Css | Loader::LocalCss | Loader::GlobalCss => Some(ModuleFormat::Css),
                 _ => None,
             },
             imports: records.filter_map(describe_import).collect(),
@@ -272,7 +268,7 @@ pub(super) fn add_inputs_of_pages(modules: &mut ModuleList, pages: Vec<ModuleInp
         let input = &mut inputs[place as usize];
         input.code_byte_count += page.code_byte_count;
         for mut import in page.imports {
-            if let ImportTarget::Input(target) = &mut import.target {
+            if let ImportTarget::Input(target, _) = &mut import.target {
                 *target = places[*target as usize];
             }
             if !input.imports.contains(&import) {
@@ -366,10 +362,10 @@ mod tests {
 
     fn import_of(place: u32, kind: ImportKind) -> ModuleImport {
         ModuleImport {
-            target: ImportTarget::Input(place),
+            target: ImportTarget::Input(place, Loader::Js),
             kind,
             original: Vec::new(),
-            data_type: None,
+            attributes: Vec::new(),
         }
     }
 
@@ -423,16 +419,16 @@ mod tests {
     fn members_of_an_import() {
         let imports = vec![
             ModuleImport {
-                target: ImportTarget::Input(1),
+                target: ImportTarget::Input(1, Loader::Json),
                 kind: ImportKind::Stmt,
                 original: b"./\"b\".json".to_vec(),
-                data_type: Some(DataType::Json),
+                attributes: Vec::new(),
             },
             ModuleImport {
                 target: ImportTarget::External(b"fs".to_vec()),
                 kind: ImportKind::Require,
                 original: b"fs".to_vec(),
-                data_type: None,
+                attributes: Vec::new(),
             },
         ];
         let modules = ModuleList {

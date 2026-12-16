@@ -1400,6 +1400,7 @@ impl<'p, 'a, 'log> Walker<'p, 'a, 'log> {
             Data::EMissing(_) => self.byte(t | 24),
             // Made by the visit pass or by other loaders; not in what is parsed here.
             Data::EJsxElement(_)
+            | Data::EJsxText(_)
             | Data::EObjectJSON(_)
             | Data::EArrayJSON(_)
             | Data::ERequireString(_)

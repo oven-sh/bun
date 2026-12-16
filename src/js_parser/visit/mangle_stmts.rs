@@ -197,15 +197,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 StmtData::SReturn(mut s) => {
-                    if let Some(value) = &mut s.value {
-                        self.absorb_last_expr_stmt(&mut result, value);
-                    }
-                    is_control_flow_dead = true;
+                    let is_merged = (s.value.as_mut())
+                        .is_some_and(|value| self.absorb_last_expr_stmt(&mut result, value));
+                    // Like esbuild, keep what follows "a(); return b": "a" can read a "let" there. Only restructuring removes it.
+                    is_control_flow_dead = !is_merged || self.should_mangle();
                 }
 
                 StmtData::SThrow(mut s) => {
-                    self.absorb_last_expr_stmt(&mut result, &mut s.value);
-                    is_control_flow_dead = true;
+                    let is_merged = self.absorb_last_expr_stmt(&mut result, &mut s.value);
+                    is_control_flow_dead = !is_merged || self.should_mangle();
                 }
 
                 StmtData::SBreak(_) | StmtData::SContinue(_) => is_control_flow_dead = true,

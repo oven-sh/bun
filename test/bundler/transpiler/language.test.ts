@@ -148,6 +148,20 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       Promise.resolve().then(() => log.push("first")).then(() => log.push("second")).then(() => {}).then(() => console.log(log.join()));`,
     output: "2,first,0,1,second",
   },
+  "a loop with a pattern after a return": {
+    code: `
+      function f(o) { console.log(a, b); return o; for (var [a, b] of o); }
+      function g(o) { return [a, b]; for (var { a, b } in o); }
+      f(), console.log(...g());`,
+    output: "undefined undefined\nundefined undefined",
+  },
+  "a let after a call and a return": {
+    code: `
+      function f() { console.log(read()); return 1; let x; function read() { try { return typeof x; } catch (e) { return e.name; } } }
+      f();`,
+    output: "ReferenceError",
+    runs: ["--minify"],
+  },
   "this before super()": {
     code: `
       class A { constructor() { this; } }

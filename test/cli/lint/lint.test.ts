@@ -4785,6 +4785,70 @@ maybe(() => { return f; });
         },
       );
 
+      // typescript-eslint's and oxlint's fixes don't.
+      test.each(assertionConfigs)(
+        "a fix that removes a type keeps what follows it apart, with %s",
+        async (_, config) => {
+          const rows = [
+            ["const x1 = a as string\n(o as any).p = 2", "const x1 = a;\n(o as any).p = 2"],
+            ["const x2 = l as number[] // d\n[0].toFixed()", "const x2 = l; // d\n[0].toFixed()"],
+            ["const x3 = a as string /* d */\n`${b}`.trim()", "const x3 = a; /* d */\n`${b}`.trim()"],
+            ["const x4 = a as unknown as string\n(o as any).p = 2", "const x4 = a;\n(o as any).p = 2"],
+            ["const x5 = () => a as string\n(o as any).p = 2", "const x5 = () => a;\n(o as any).p = 2"],
+            ["if (b) a as string\n(o as any).p = 2", "if (b) a;\n(o as any).p = 2"],
+            ["class A {\n  p = a as string\n  [a] = 1\n}", "class A {\n  p = a;\n  [a] = 1\n}"],
+            ["const x6 = a as string\n;(o as any).p = 2", "const x6 = a\n;(o as any).p = 2"],
+            ["const x7 = `${a as string}`", "const x7 = `${a}`"],
+            // Both fixes are applied at once.
+            ["const x8 = a as string\nb + c as number * 2", "const x8 = a\n;(b + c) * 2"],
+            // `g<string> + a` is `(g < string) > +a`.
+            ["const x9 = g<string> as G + a", "const x9 = (g<string>) + a"],
+            ["const y1 = (g<string>) as unknown as G + a", "const y1 = (g<string>) + a"],
+            ["const y2 = a + g<string> as string - c", "const y2 = (a + g<string>) - c"],
+            ["const y3 = g<string> as G * c", "const y3 = g<string> * c"],
+          ];
+          const file = (at: 0 | 1) =>
+            [
+              "declare const a: string, g: <T>(x: T) => T",
+              "type G = (x: string) => string",
+              "const b = 1, c = 2, o = { p: 1 }, l = [0]",
+              ...rows.map(it => it[at]),
+              "export {}\n",
+            ].join("\n");
+          const texts = {
+            "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
+            ...config,
+            "a.ts": file(0),
+          };
+          const result = await lint(texts, ["--type-aware", "--fix", "a.ts"], { reads: ["a.ts"] });
+          expect(result.files["a.ts"]).toBe(file(1));
+        },
+      );
+
+      test.each([
+        {
+          rule: `"typescript/non-nullable-type-assertion-style" = "error"`,
+          flag: "--fix",
+          before: "const x = n as string",
+          after: "const x = n!;",
+        },
+        {
+          rule: `"typescript/consistent-type-assertions" = ["error", { assertionStyle = "as", objectLiteralTypeAssertions = "never" }]`,
+          flag: "--fix-suggestions",
+          before: "const x = { p: 1 } as { p: number }",
+          after: "const x: { p: number } = { p: 1 };",
+        },
+      ])("`$after` in place of `$before` keeps the next line apart", async ({ rule, flag, before, after }) => {
+        const file = (line: string) => `declare const n: string | undefined\n${line}\n[0].toString()\nexport {}\n`;
+        const texts = {
+          "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true } }),
+          "bunfig.toml": `[lint.rules]\n${rule}\n`,
+          "a.ts": file(before),
+        };
+        const result = await lint(texts, ["--type-aware", flag, "a.ts"], { reads: ["a.ts"] });
+        expect(result.files["a.ts"]).toBe(file(after));
+      });
+
       // Recorded from oxlint 1.87.0 with tsgolint.
       test("a type-aware rule reports with the severity of the ESLint rule of the same name, if that one is on", async () => {
         const texts = {

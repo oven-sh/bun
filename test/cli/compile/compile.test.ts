@@ -30,6 +30,21 @@ describe.concurrent("bun compile", () => {
     });
   });
 
+  test.each(["--workspaces", "--filter=one"])(
+    "a checker project value %j does not select a compile script",
+    async project => {
+      using dir = tempDir("compile-project-value", {
+        "package.json": JSON.stringify({ scripts: { compile: "echo scripted" } }),
+        [`${project}/tsconfig.json`]: JSON.stringify({ compilerOptions: { types: [] } }),
+        [`${project}/index.ts`]: "export {};",
+      });
+      const result = await bun(String(dir), "--check", "--project", project, "compile", "--library");
+      expect(result.stdout).not.toContain("scripted");
+      expect(result.stderr).toContain("bun build --library");
+      expect(result.exitCode).toBe(1);
+    },
+  );
+
   test("--no-aot --check checks before producing an executable", async () => {
     using dir = tempDir("compile-checked", {
       "good.ts": `export const count: number = 1;`,

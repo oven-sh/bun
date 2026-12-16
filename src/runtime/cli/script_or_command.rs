@@ -220,7 +220,10 @@ pub(crate) fn command_after_flags() -> Option<&'static [u8]> {
 }
 
 /// `args` up to `--`, without the values of flags of `bun` and `bun build`.
-fn without_values<'a>(args: &'a [&'a [u8]]) -> impl Iterator<Item = &'a [u8]> {
+fn without_values<'a>(
+    args: &'a [&'a [u8]],
+    consumed: &'a [&'a [u8]],
+) -> impl Iterator<Item = &'a [u8]> {
     let of_build = |long: &[u8]| {
         let mut flags = super::arguments::BUILD_ONLY_PARAMS.iter();
         flags
@@ -234,7 +237,10 @@ fn without_values<'a>(args: &'a [&'a [u8]]) -> impl Iterator<Item = &'a [u8]> {
     };
     let mut args = args.iter().copied();
     core::iter::from_fn(move || {
-        let arg = args.next().filter(|arg| *arg != b"--")?;
+        let arg = args
+            .by_ref()
+            .find(|arg| !consumed.iter().any(|value| core::ptr::eq(*arg, *value)))
+            .filter(|arg| *arg != b"--")?;
         if has_value_in_next_argument(arg) || arg.strip_prefix(b"--").is_some_and(of_build) {
             args.next();
         }
@@ -243,7 +249,7 @@ fn without_values<'a>(args: &'a [&'a [u8]]) -> impl Iterator<Item = &'a [u8]> {
 }
 
 fn has_library(args: &[&[u8]]) -> bool {
-    without_values(args).any(|arg| name_of(arg) == b"--library")
+    without_values(args, &[]).any(|arg| name_of(arg) == b"--library")
 }
 
 /// What `bun` is asked for by a line that starts with flags and then reads like `bun build`. In
@@ -258,7 +264,7 @@ pub(crate) fn command_that_reads_like_build() -> Tag {
     }
     let (before, after) = args.split_at(place_of_first_word(&args).unwrap_or(args.len()));
     match after.first().copied().unwrap_or_default() {
-        b"build" | b"bun" if !(has_library(after) && chooses_packages(&before)) => {
+        b"build" | b"bun" if !(has_library(after) && chooses_packages(&before, &[])) => {
             Tag::BuildCommand
         }
         b"run" => Tag::RunCommand,
@@ -267,9 +273,9 @@ pub(crate) fn command_that_reads_like_build() -> Tag {
 }
 
 /// Whether the flags `before` a name choose the packages whose script it is, which gets what follows the name.
-fn chooses_packages(before: &[&[u8]]) -> bool {
+fn chooses_packages(before: &[&[u8]], consumed: &[&[u8]]) -> bool {
     let typed = before.get(1 + bun_core::bun_options_argc()..);
-    let typed = || without_values(typed.unwrap_or_default());
+    let typed = || without_values(typed.unwrap_or_default(), consumed);
     let chooses = |flag: &[u8]| {
         matches!(name_of(flag), b"--filter" | b"--workspaces")
             || short_with_value(flag) == Some(b'F')
@@ -336,7 +342,9 @@ pub(crate) fn is_of_the_project(command: FormerScript) -> bool {
         return false;
     }
     let mut of_command = of_command.iter().take_while(|arg| **arg != b"--");
-    let is_for_scripts = |arg: &[u8]| name_of(arg) == b"--library" && chooses_packages(&args[..at]);
+    let consumed = super::arguments::checked_option_values(command.name());
+    let is_for_scripts =
+        |arg: &[u8]| name_of(arg) == b"--library" && chooses_packages(&args[..at], &consumed);
     if of_command.any(|arg| asks_the_command(command, arg) && !is_for_scripts(arg)) {
         return false;
     }

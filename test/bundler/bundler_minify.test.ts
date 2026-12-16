@@ -3283,6 +3283,22 @@ describe("bundler", () => {
     run: { stdout: "run time\nbundled" },
   });
 
+  itBundled("minify/LocalJSXFactoryKeepsOrderAndThis", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        /** @jsxRuntime classic */ /** @jsx L.h */
+        let state = "loading";
+        function load() { state = "ready"; return { h: tag => tag }; }
+        function order() { const L = load(); const element = <a />; return [state, element]; }
+        async function imported() { const L = await import("./lib.js"); return <b />; }
+        console.log(...order(), await imported());
+      `,
+      "/lib.js": `export const prefix = "x-"; export function h(tag) { return this.prefix + tag; }`,
+    },
+    minifySyntax: true,
+    run: ["/entry.jsx", "/out.js"].map(file => ({ file, stdout: "ready a x-b" })),
+  });
+
   itMinified("minify/SingleUseInliningKeepsMeaning", {
     files: {
       "/entry.js": /* js */ `

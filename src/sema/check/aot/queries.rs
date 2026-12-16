@@ -1201,13 +1201,13 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         &mut self,
         shape: &ClassShape<'_>,
         member: &ClassMember,
-    ) -> CheckedType {
+    ) -> TypeId {
         match (self.can_ask_about_field(shape, member), member.name) {
             (true, MemberName::String(field)) => {
                 let found = self.typed_arrays_in_fields().get(&field).copied().flatten();
-                Ok(found.unwrap_or(TypeId::ANY))
+                found.unwrap_or(TypeId::ANY)
             }
-            _ => Ok(TypeId::ANY),
+            _ => TypeId::ANY,
         }
     }
 

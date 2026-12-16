@@ -154,7 +154,7 @@ fn call_macro(
     static THREAD: OnceLock<crate::Result<VmHandle>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
         let cli_args = TransformOptions::clone(host.options.cli_args());
-        start_thread(host.env().clone_loaded()?, cli_args)
+        start_thread(host.env().clone_loaded(), cli_args)
     });
     let thread = thread.as_ref().map_err(|err| *err)?;
 

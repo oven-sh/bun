@@ -161,8 +161,8 @@ pub struct TSConfigJSON {
 
     pub(crate) preserve_imports_not_used_as_values: Option<bool>,
 
-    pub emit_decorator_metadata: bool,
-    pub experimental_decorators: bool,
+    pub emit_decorator_metadata: Option<bool>,
+    pub experimental_decorators: Option<bool>,
     /// `None` = unset (keeps native [[Define]] class-field semantics).
     pub use_define_for_class_fields: Option<bool>,
     pub(crate) has_compiler_options: bool,
@@ -185,8 +185,8 @@ impl Default for TSConfigJSON {
             jsx: options::jsx::Pragma::default(),
             jsx_flags: JsxFieldSet::empty(),
             preserve_imports_not_used_as_values: Some(false),
-            emit_decorator_metadata: false,
-            experimental_decorators: false,
+            emit_decorator_metadata: None,
+            experimental_decorators: None,
             use_define_for_class_fields: None,
             has_compiler_options: false,
         }
@@ -214,6 +214,16 @@ bun_core::comptime_string_map! {
 bun_core::declare_scope!(alloc, hidden);
 
 impl TSConfigJSON {
+    #[inline]
+    pub fn emits_decorator_metadata(&self) -> bool {
+        self.emit_decorator_metadata == Some(true)
+    }
+
+    #[inline]
+    pub fn uses_experimental_decorators(&self) -> bool {
+        self.experimental_decorators == Some(true)
+    }
+
     #[inline]
     pub(crate) fn new(v: Self) -> Box<Self> {
         let boxed = Box::new(v);
@@ -291,6 +301,7 @@ impl TSConfigJSON {
 
         if self.jsx_flags.contains(JsxField::ImportSource) {
             out.import_source = self.jsx.import_source.clone();
+            out.package_name.clone_from(&self.jsx.package_name);
         }
 
         if self.jsx_flags.contains(JsxField::Runtime) {
@@ -483,12 +494,12 @@ impl TSConfigJSON {
 
             // Parse "emitDecoratorMetadata"
             if let Some(&bun_ast::E::JsonValue::Boolean(val)) = emit_decorator_metadata_v {
-                result.emit_decorator_metadata = val;
+                result.emit_decorator_metadata = Some(val);
             }
 
             // Parse "experimentalDecorators"
             if let Some(&bun_ast::E::JsonValue::Boolean(val)) = experimental_decorators_v {
-                result.experimental_decorators = val;
+                result.experimental_decorators = Some(val);
             }
 
             // Parse "useDefineForClassFields"

@@ -1506,7 +1506,36 @@ describe("bundler", () => {
       run: { stdout: "12" },
     });
 
+    itBundled("jsx/FastRefreshRegistersFoldedConditions", {
+      files: {
+        "/index.tsx": /* js */ `
+          const globals: any = globalThis;
+          globals.$RefreshSig$ = () => (t: unknown) => t;
+          globals.$RefreshReg$ = () => {};
+          function useThing() { return 1; }
+          export const Conditional = process.env.NODE_ENV !== "production" ? () => null : () => 1;
+          export const Function = true ? function () { return null; } : null;
+          export const And = true && (() => null);
+          export const Or = false || (() => null);
+          export const Nullish = null ?? (() => null);
+          export const Hook = true ? () => useThing() : null;
+          export const lower = true ? () => null : null;
+          export const Value = true ? 1 : null;
+          console.log("ok");
+        `,
+      },
+      backend: "cli",
+      reactFastRefresh: true,
+      onAfterBundle(api) {
+        const registered = [...api.readFile("out.js").matchAll(/:(\w+)"\);/g)].map(m => m[1]);
+        expect(registered).toEqual(["Conditional", "Function", "And", "Or", "Nullish", "Hook"]);
+      },
+      run: { stdout: "ok" },
+    });
+
     for (const [value, registers] of [
+      ["true ? () => null : Plain", true],
+      ["true ? 1 : Plain", false],
       ["memo(() => null)", true],
       ["React.memo(Plain)", true],
       ["memo(forwardRef(() => null))", true],

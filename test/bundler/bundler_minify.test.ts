@@ -32,6 +32,7 @@ describe("minified syntax", () => {
         ["x = (null?.a).b", "x=(void 0).b;"],
       ],
       JSXSpread: [["x = <a b {...null} {...{ c }} {...d} />", `x=h("a",{b:!0,c,...d});`]],
+      IndexedArray: [["x([0, class extends a {}][1])", "x(class extends a{});"]],
       FoldAfterInlining: [
         ["x = () => { let dev = false; return dev ? a() : b() }", "x=()=>b();"],
         ["x = () => { let dev = true; if (!dev) a() }", "x=()=>{};"],

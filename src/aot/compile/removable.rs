@@ -244,6 +244,14 @@ impl<'a, 's> Removable<'a, 's> {
         answer
     }
 
+    /// `void` leaves out a read of a name that has no value yet, but not a class that extends it.
+    fn heritage<T>(&self, ask: impl FnOnce() -> T) -> T {
+        let before = self.is_below_void.replace(false);
+        let answer = ask();
+        self.is_below_void.set(before);
+        answer
+    }
+
     fn may_run_before(&self, modules: &ModuleGraph, file: FileId, exporter: FileId) -> bool {
         let (importer, exporter) = (ModuleRef::File(file), ModuleRef::File(exporter));
         if self.is_below_void.get() {
@@ -379,15 +387,16 @@ impl<'a, 's> Removable<'a, 's> {
         if node.flags.contains(Flags::AMBIENT) {
             return Some(checks);
         }
+        let is_heritage_valid = self.heritage(|| self.has_valid_heritage(class));
         if self.has_decorator(node.modifiers)
             || !node.other_extends.is_empty()
-            || !self.with_value_taken(self.has_valid_heritage(class), || {
-                self.expression(node.extends)
+            || !self.heritage(|| {
+                self.with_value_taken(is_heritage_valid, || self.expression(node.extends))
             })
         {
             return None;
         }
-        checks.heritage = !self.has_valid_heritage(class);
+        checks.heritage = !is_heritage_valid;
         for member in node.members.iter() {
             if self.member(member)? {
                 checks.keys.push(member);

@@ -908,7 +908,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 .items
                                 .iter()
                                 .any(|item| matches!(item.data, Data::ESpread(_)))
-                            && p.can_skip_evaluating(&target)
+                            && array
+                                .items
+                                .iter()
+                                .enumerate()
+                                .all(|(i, item)| i == int || p.can_skip_evaluating(item))
                         {
                             Some(*array.items.at(int))
                         } else {

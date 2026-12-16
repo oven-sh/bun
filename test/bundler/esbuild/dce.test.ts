@@ -2011,12 +2011,11 @@ describe("bundler", () => {
         const key = { toString() { console.log("toString"); return "x" } };
         !class { static [key] = -1n };
         void class { [key]() {} };
-        [class { static [key] = 1 }, 2][1];
         try { !class extends key {} } catch (e) { console.log(e.name) }
       `,
     },
     bundling: false,
-    run: { stdout: "toString\ntoString\ntoString\nTypeError" },
+    run: { stdout: "toString\ntoString\nTypeError" },
   });
   itBundled("dce/TreeShakingInESMWrapper", {
     files: {

@@ -4608,7 +4608,8 @@ pub mod bv2_impl {
             if msg.data.location.is_none() {
                 let sources = self.graph.input_files.items_source();
                 let importer = sources.get(record.importer_source_index as usize);
-                msg.data.location = bun_ast::Location::init_or_null(importer, record.range);
+                let log = self.transpiler.log();
+                msg.data.location = log.tracked_range_data(importer, record.range, b"").location;
             }
             if msg.kind == bun_ast::Kind::Err {
                 self.log_for_resolution_failures(

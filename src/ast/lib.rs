@@ -1311,7 +1311,12 @@ impl Log {
     /// [`range_data`], but with the line/column computed through this log's
     /// [`LineColumnTracker`] so successive diagnostics against the same
     /// source resume the previous scan instead of restarting from byte 0.
-    fn tracked_range_data(&self, source: Option<&Source>, r: Range, text: impl IntoText) -> Data {
+    pub fn tracked_range_data(
+        &self,
+        source: Option<&Source>,
+        r: Range,
+        text: impl IntoText,
+    ) -> Data {
         let location = if source.is_some() {
             self.line_column_tracker.with_taken(|tracker| {
                 Location::init_or_null_tracked(source, r, tracker.get_or_insert_default())

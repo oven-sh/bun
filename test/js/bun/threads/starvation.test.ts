@@ -70,6 +70,25 @@ test.concurrent.skipIf(isWindows)("waiting Threads leave the program its file de
   ).toEqual(done);
 });
 
+test.concurrent.skipIf(isWindows)("an overdue Thread starts with no file descriptor for a spare VM", async () => {
+  const source = `
+    const { closeSync, openSync } = require("fs");
+    const [state, descriptors] = [{ step: 0 }, []];
+    const spinner = new Thread(() => { for (Atomics.store(state, "step", 1); Atomics.load(state, "step") < 2; ); });
+    while (!Atomics.load(state, "step")) Bun.sleepSync(1);
+    try {
+      for (;;) descriptors.push(openSync("/dev/null"));
+    } catch (error) {
+      console.log(error.code);
+    }
+    new Thread(() => Atomics.store(state, "step", 2));
+    spinner.join();
+    for (const descriptor of descriptors) closeSync(descriptor);`;
+  const cmd = ["sh", "-c", `ulimit -n 200 && exec "$@"`, "sh", bunExe(), "--useJSThreads", "-e", source];
+  const env = { WTF_numberOfProcessorCores: "1", BUN_JSC_jsThreadsKeptApart: "16", BUN_JSC_jsThreadTimeSlice: "1000" };
+  expect(await run(cmd, env)).toEqual({ ...done, stdout: "EMFILE\n" });
+});
+
 const countIn = (log: string, what: string) =>
   Number(
     log

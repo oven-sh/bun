@@ -1,3 +1,4 @@
+// Flags: --development
 // Attributes in their rarer forms.
 // @ts-expect-error
 console.log(<a key="first" b key="last" />);

@@ -42,7 +42,6 @@ const skipped: Record<string, string> = {
 };
 
 const untypedJsxRuntime = "TS7016: react/jsx-runtime, which an element stands for, has no type declarations";
-const undeclaredIntrinsicElements = "TS7026: nothing declares JSX.IntrinsicElements";
 const fastRefresh = "bundler > a hook call in a method, with React Fast Refresh";
 const preservedJsx = "an executable cannot preserve JSX";
 const classFields = "tsconfig compilerOptions.useDefineForClassFields";
@@ -95,8 +94,6 @@ const expectedFailures: Record<string, Record<string, string>> = {
   "test/bundler/bundler_jsx.test.ts": {
     "bundler > jsx/AutomaticFragmentNamedImportDev": untypedJsxRuntime,
     "bundler > jsx/AutomaticLocalShadowDev": untypedJsxRuntime,
-    "bundler > autoImportTreeShaking > jsx/AutoImportDroppedWhenJsxUnusedBundledCjs": undeclaredIntrinsicElements,
-    "bundler > autoImportTreeShaking > jsx/AutoImportKeptWhenJsxUsedBundledCjs": undeclaredIntrinsicElements,
     "bundler > preserve > jsx/PreserveTagsKeepTheirMeaning-api/index.tsx": preservedJsx,
     "bundler > preserve > jsx/PreserveTagsKeepTheirMeaning-api-splitting/index.tsx": preservedJsx,
     "bundler > preserve > jsx/PreserveTagsKeepTheirMeaning-cli/index.tsx": preservedJsx,

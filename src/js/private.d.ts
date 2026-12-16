@@ -2793,6 +2793,7 @@ declare namespace $Bindgen {
   interface QuicEndpoint {
     /** With `state`: memory that the native side writes. */
     readonly stats: ArrayBuffer;
+    readonly statsByteOffset: number;
     readonly state: ArrayBuffer;
     listen(options: object): void;
     /** `undefined`: the endpoint is closed. */

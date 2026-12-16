@@ -657,6 +657,7 @@ export const notCalled: Record<string, string> = {
   "native:Bindgen:node_util_binding.bind.ts:extractedSplitNewLinesFastPathStringsOnly":
     ofOneModule("internal/util/inspect"),
   "native:Bindgen:node_util_binding.bind.ts:internalErrorEntries": ofOneModule("node:util"),
+  "native:Bindgen:node_util_binding.bind.ts:moduleToForkInExecutable": ofOneModule("node:child_process"),
   "native:NewCppFunction:BunCompiledModules.cpp:jsFunctionCallOwnFunctionsWithoutParameters": ofOneModule(
     "ahead-of-time/internal/primordials",
   ),

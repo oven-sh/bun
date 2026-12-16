@@ -1369,7 +1369,7 @@ Breaks lines soon after they reach this many bytes, for tools that struggle with
 
 ### absPaths
 
-Where to use absolute instead of relative paths: `"code"` for the file names in the generated code, and `"metafile"` for the inputs and outputs in the metafile. The CLI flag is `--abs-paths=code,metafile`.
+Where to use absolute instead of relative paths: `"code"` for the file names in the generated code, and `"metafile"` for the inputs and outputs in the metafile. The CLI flag is `--abs-paths=code,metafile`. `--aot` does not support `"metafile"`.
 
 ### drop
 
@@ -2078,6 +2078,7 @@ interface BuildConfig {
    *   For example, `"MY_PUBLIC_*"` will only include env vars starting with "MY_PUBLIC_"
    */
   env?: "inline" | "disable" | `${string}*`;
+  development?: boolean;
   minify?:
     | boolean
     | {

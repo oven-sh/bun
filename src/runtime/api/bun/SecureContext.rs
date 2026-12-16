@@ -165,7 +165,7 @@ impl SecureContext {
         let mut key = MallocPem::default();
         let mut cert = MallocPem::default();
         let mut ca = MallocPem::default();
-        let mut err_reason: *const core::ffi::c_char = core::ptr::null();
+        let mut err_reason = None;
         // SAFETY: the buffers are live for the call.
         let ok = unsafe {
             c::us_ssl_parse_pkcs12(
@@ -180,22 +180,14 @@ impl SecureContext {
                 &raw mut cert.len,
                 &raw mut ca.ptr,
                 &raw mut ca.len,
-                &raw mut err_reason,
+                &mut err_reason,
             )
         };
         if ok == 0 {
-            let reason = if err_reason.is_null() {
-                ""
-            } else {
-                // SAFETY: the helper sets a static NUL-terminated tag on failure.
-                unsafe { core::ffi::CStr::from_ptr(err_reason) }
-                    .to_str()
-                    .unwrap_or("")
-            };
-            let message = match reason {
-                "key" => "Unable to load private key from PFX data",
-                "cert" => "Unable to load certificate from PFX data",
-                "mac" => "PFX MAC verification failed - is the passphrase correct?",
+            let message = match err_reason.map(|reason| reason.to_cstr().to_bytes()) {
+                Some(b"key") => "Unable to load private key from PFX data",
+                Some(b"cert") => "Unable to load certificate from PFX data",
+                Some(b"mac") => "PFX MAC verification failed - is the passphrase correct?",
                 _ => "Unable to load PFX certificate",
             };
             return Err(global.throw(format_args!("{message}")));

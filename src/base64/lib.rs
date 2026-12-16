@@ -1,6 +1,6 @@
 #![feature(core_io_borrowed_buf)]
 
-use bun_core::vec::BorrowedBuf;
+use bun_core::vec::{BorrowedBuf, BorrowedCursor, append_with};
 pub use bun_simdutf_sys::simdutf::base64::Alphabet;
 use bun_simdutf_sys::simdutf::{self, SIMDUTFResult};
 
@@ -25,29 +25,31 @@ static MIXED_DECODER: zig_base64::Base64DecoderWithIgnore = {
 };
 
 pub fn decode(destination: &mut [u8], source: &[u8]) -> SIMDUTFResult {
-    let result = simdutf::base64::decode(source, destination, Alphabet::Standard);
+    let mut destination = BorrowedBuf::from(destination);
+    let status = match decode_buf(destination.unfilled(), source) {
+        Ok(()) => simdutf::Status::SUCCESS,
+        Err(_) => simdutf::Status::INVALID_BASE64_CHARACTER,
+    };
+    SIMDUTFResult {
+        count: destination.len(),
+        status,
+    }
+}
+
+fn decode_buf(
+    mut destination: BorrowedCursor<'_, u8>,
+    source: &[u8],
+) -> Result<(), zig_base64::Error> {
+    let result = simdutf::base64::decode(source, destination.reborrow(), Alphabet::Standard);
 
     if !result.is_successful() {
         // The input does not follow the WHATWG forgiving-base64 specification
         // https://infra.spec.whatwg.org/#forgiving-base64-decode
         // https://github.com/nodejs/node/blob/2eff28fb7a93d3f672f80b582f664a7c701569fb/src/string_bytes.cc#L359
-        let mut wrote: usize = 0;
-        if MIXED_DECODER
-            .decode(destination, source, &mut wrote)
-            .is_err()
-        {
-            return SIMDUTFResult {
-                count: wrote,
-                status: simdutf::Status::INVALID_BASE64_CHARACTER,
-            };
-        }
-        return SIMDUTFResult {
-            count: wrote,
-            status: simdutf::Status::SUCCESS,
-        };
+        return MIXED_DECODER.decode(destination, source);
     }
 
-    result
+    Ok(())
 }
 
 /// Destination size that lets [`decode_lenient`] decode an input of
@@ -69,20 +71,34 @@ pub const fn decode_lenient_len(source_len: usize) -> usize {
 ///
 /// Returns the number of bytes written to `destination`.
 pub fn decode_lenient(destination: &mut [u8], source: &[u8], alphabet: Alphabet) -> usize {
+    let mut destination = BorrowedBuf::from(destination);
     // Fast path: the common case is strictly valid base64 for the requested
     // alphabet (possibly with whitespace and padding), which simdutf decodes
     // with its fastest kernel. This is the same first attempt Node.js makes.
-    let strict = simdutf::base64::decode(source, destination, alphabet);
-    if strict.is_successful() {
-        return strict.count;
+    if !simdutf::base64::decode(source, destination.unfilled(), alphabet).is_successful() {
+        decode_lenient_fallback(destination.unfilled(), source);
     }
+    destination.len()
+}
 
+/// [`decode_lenient`] for memory that can be uninitialized.
+pub fn decode_lenient_buf(
+    mut destination: BorrowedCursor<'_, u8>,
+    source: &[u8],
+    alphabet: Alphabet,
+) {
+    if !simdutf::base64::decode(source, destination.reborrow(), alphabet).is_successful() {
+        decode_lenient_fallback(destination, source);
+    }
+}
+
+fn decode_lenient_fallback(mut destination: BorrowedCursor<'_, u8>, source: &[u8]) {
     // simdutf only honors the accept-garbage stop-at-'=' rule when the
     // destination can hold the worst-case decode; with a smaller destination
     // (e.g. `buf.write` into a short buffer) it switches to a chunked strategy
     // that keeps decoding past the '='. Apply the rule up front in that case
     // so both strategies agree.
-    let source = if destination.len() < decode_lenient_len(source.len()) {
+    let source = if destination.capacity() < decode_lenient_len(source.len()) {
         match bun_core::strings::index_of_char_usize(source, b'=') {
             Some(index) => &source[..index],
             None => source,
@@ -91,16 +107,13 @@ pub fn decode_lenient(destination: &mut [u8], source: &[u8], alphabet: Alphabet)
         source
     };
 
-    let result = simdutf::base64::decode_lenient(source, destination);
-    if result.is_successful() {
-        return result.count;
+    if simdutf::base64::decode_lenient(source, destination.reborrow()).is_successful() {
+        return;
     }
 
     // The decoded data does not fit in `destination`: fall back to the scalar
     // decoder, which fills `destination` and stops.
-    let mut wrote: usize = 0;
-    let _ = MIXED_DECODER.decode(destination, source, &mut wrote);
-    wrote
+    let _ = MIXED_DECODER.decode(destination, source);
 }
 
 #[derive(thiserror::Error, strum::IntoStaticStr, Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,25 +125,21 @@ pub enum DecodeAllocError {
 pub fn decode_alloc(input: &[u8]) -> Result<Vec<u8>, DecodeAllocError> {
     let len = decode_len(input);
     let mut dest: Vec<u8> = Vec::with_capacity(len);
-    // SAFETY: both decoders behind `decode` only write the destination, never read it.
-    let destination = unsafe { bun_core::vec::spare_bytes_mut(&mut dest) };
-    let result = decode(&mut destination[..len], input);
-    if !result.is_successful() {
-        return Err(DecodeAllocError::DecodingFailed);
-    }
-    // SAFETY: on success the decoder wrote the first `result.count` (<= `len`) bytes of the spare.
-    unsafe { bun_core::vec::commit_spare(&mut dest, result.count) };
+    append_with(&mut dest, len, |spare| decode_buf(spare, input))
+        .map_err(|_| DecodeAllocError::DecodingFailed)?;
     Ok(dest)
 }
 
 /// https://infra.spec.whatwg.org/#forgiving-base64-decode, without [`decode`]'s lenient fallback.
 pub fn decode_forgiving_alloc(input: &[u8]) -> Result<Vec<u8>, DecodeAllocError> {
-    let mut dest = vec![0u8; decode_lenient_len(input.len())];
-    let result = simdutf::base64::decode(input, &mut dest, Alphabet::Standard);
+    let len = decode_lenient_len(input.len());
+    let mut dest = Vec::with_capacity(len);
+    let result = append_with(&mut dest, len, |spare| {
+        simdutf::base64::decode(input, spare, Alphabet::Standard)
+    });
     if !result.is_successful() {
         return Err(DecodeAllocError::DecodingFailed);
     }
-    dest.truncate(result.count);
     Ok(dest)
 }
 
@@ -140,7 +149,7 @@ pub use bun_core::base64::encode;
 pub fn encode_append(out: &mut Vec<u8>, source: &[u8]) -> usize {
     let len = simdutf::base64::encode_len(source.len(), Alphabet::Standard);
     out.reserve(len);
-    bun_core::vec::append_with(out, len, |spare| {
+    append_with(out, len, |spare| {
         simdutf::base64::encode(source, spare, Alphabet::Standard)
     });
     len
@@ -432,6 +441,8 @@ pub mod vlq {
 }
 
 pub mod zig_base64 {
+    use bun_core::vec::BorrowedCursor;
+
     #[derive(thiserror::Error, strum::IntoStaticStr, Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Error {
         #[error("InvalidCharacter")]
@@ -706,19 +717,14 @@ pub mod zig_base64 {
         /// Invalid characters that are not ignored result in Error::InvalidCharacter.
         /// Invalid padding results in Error::InvalidPadding.
         /// Decoding more data than can fit in dest results in Error::NoSpaceLeft. See also ::calc_size_upper_bound.
-        /// Returns the number of bytes written to dest.
         pub(crate) fn decode(
             &self,
-            dest: &mut [u8],
+            mut dest: BorrowedCursor<'_, u8>,
             source: &[u8],
-            wrote: &mut usize,
         ) -> Result<(), Error> {
             let decoder = &self.decoder;
             let mut acc: u16 = 0;
             let mut acc_len: u8 = 0;
-            // `*wrote` is mutated directly (rather than once before return)
-            // so it is always current on every return path.
-            *wrote = 0;
             let mut leftover_idx: Option<usize> = None;
 
             for (src_idx, &c) in source.iter().enumerate() {
@@ -741,12 +747,11 @@ pub mod zig_base64 {
                 acc = (acc << 6) + (d as u16);
                 acc_len += 6;
                 if acc_len >= 8 {
-                    if *wrote == dest.len() {
+                    if dest.capacity() == 0 {
                         return Err(Error::NoSpaceLeft);
                     }
                     acc_len -= 8;
-                    dest[*wrote] = (acc >> acc_len) as u8;
-                    *wrote += 1;
+                    dest.append(&[(acc >> acc_len) as u8]);
                 }
             }
             if acc_len > 4 || (acc & ((1u16 << acc_len) - 1)) != 0 {
@@ -786,6 +791,7 @@ pub mod zig_base64 {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use bun_core::vec::BorrowedBuf;
 
         #[test]
         fn test_base64() {
@@ -901,25 +907,22 @@ pub mod zig_base64 {
             {
                 let decoder_ignore_nothing = standard_base64_decoder_with_ignore(b"");
                 let mut buffer = [0u8; 0x100];
-                let decoded = &mut buffer[..];
-                let mut written: usize = 0;
+                let mut decoded = BorrowedBuf::from(&mut buffer[..]);
                 decoder_ignore_nothing
-                    .decode(decoded, expected_with_ignore, &mut written)
+                    .decode(decoded.unfilled(), expected_with_ignore)
                     .unwrap();
-                assert!(written <= decoded.len());
-                assert_eq!(expected_decoded, &decoded[0..written]);
+                assert_eq!(expected_decoded, decoded.filled());
             }
         }
 
         fn test_decode_ignore_space(expected_decoded: &[u8], encoded: &[u8]) {
             let decoder_ignore_space = standard_base64_decoder_with_ignore(b" ");
             let mut buffer = [0u8; 0x100];
-            let decoded = &mut buffer[..];
-            let mut written: usize = 0;
+            let mut decoded = BorrowedBuf::from(&mut buffer[..]);
             decoder_ignore_space
-                .decode(decoded, encoded, &mut written)
+                .decode(decoded.unfilled(), encoded)
                 .unwrap();
-            assert_eq!(expected_decoded, &decoded[0..written]);
+            assert_eq!(expected_decoded, decoded.filled());
         }
 
         /// `expected_with_ignore` is the error the standard-alphabet
@@ -944,8 +947,8 @@ pub mod zig_base64 {
                 Err(err) => assert_eq!(err, expected_err),
             }
 
-            let mut written: usize = 0;
-            let result = decoder_ignore_space.decode(&mut buffer[..], encoded, &mut written);
+            let mut decoded = BorrowedBuf::from(&mut buffer[..]);
+            let result = decoder_ignore_space.decode(decoded.unfilled(), encoded);
             match expected_with_ignore {
                 Some(expected) => assert_eq!(result.unwrap_err(), expected),
                 None => assert!(result.is_ok()),
@@ -956,9 +959,8 @@ pub mod zig_base64 {
             let decoder_ignore_space = standard_base64_decoder_with_ignore(b" ");
             let mut buffer = [0u8; 0x100];
             let size = codecs.decoder.calc_size_for_slice(encoded).unwrap() - 1;
-            let decoded = &mut buffer[0..size];
-            let mut written: usize = 0;
-            match decoder_ignore_space.decode(decoded, encoded, &mut written) {
+            let mut decoded = BorrowedBuf::from(&mut buffer[0..size]);
+            match decoder_ignore_space.decode(decoded.unfilled(), encoded) {
                 Ok(_) => panic!("ExpectedError"),
                 Err(err) => assert_eq!(err, Error::NoSpaceLeft),
             }

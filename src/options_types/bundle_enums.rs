@@ -68,7 +68,7 @@ bun_core::comptime_string_map! {
     };
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub struct WindowsOptions {
     pub hide_console: bool,
     pub icon: Option<Box<[u8]>>,
@@ -98,6 +98,28 @@ pub enum ForceNodeEnv {
     Unspecified,
     Development,
     Production,
+}
+
+impl ForceNodeEnv {
+    pub fn value(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Unspecified => None,
+            Self::Development => Some(b"development"),
+            Self::Production => Some(b"production"),
+        }
+    }
+}
+
+/// The mode that a build asks for.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub enum RequestedNodeEnv {
+    #[default]
+    Unspecified,
+    Development,
+    Production,
+    /// Unless `process.env.NODE_ENV` is defined as `"development"`.
+    ProductionByDefault,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]

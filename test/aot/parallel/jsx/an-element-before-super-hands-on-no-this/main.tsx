@@ -1,3 +1,4 @@
+// Flags: --development
 // jsxDEV gets no `this` in the constructor of a derived class, where reading it can throw.
 class Base {
   constructor(...elements: string[]) {

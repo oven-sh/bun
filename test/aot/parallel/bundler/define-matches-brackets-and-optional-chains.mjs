@@ -1,4 +1,4 @@
-// Flags: --define=a.b.c="abc" --define=a["x-y"]=1n --define=a.é=2 --define=a.max=Math.max --define=a.held=held.inner --define=import.meta.env.MODE="mode"
+// Flags: --define=a.b.c="abc" --define=a["x-y"]=1n --define=a.é=2 --define=a.max=Math.max --define=a.held=held.inner --define=import.meta.env.MODE="mode" --development
 // Reference: bun build --compile
 // A key is matched however its links are written, and the chain goes on behind it.
 globalThis.held = { inner: { name: "inner", self() { return this.name; } } };

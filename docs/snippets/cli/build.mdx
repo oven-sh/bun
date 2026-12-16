@@ -10,6 +10,10 @@ bun build <entry points>
   Set <code>NODE_ENV=production</code> and enable minification
 </ParamField>
 
+<ParamField path="--development" type="boolean">
+  Set <code>NODE_ENV=development</code>
+</ParamField>
+
 <ParamField path="--tsconfig-raw" type="string">
   Use this JSON in place of every <code>tsconfig.json</code>. Paths in it are relative to the working directory.{" "}
   <code>--check</code> and <code>--dts</code> do not read it, and <code>--aot</code> does not support it
@@ -87,7 +91,7 @@ bun build <entry points>
 
 <ParamField path="--legal-comments" type="string">
   Where to put license comments. One of <code>none</code>, <code>inline</code>, <code>eof</code>, <code>linked</code>,
-  or <code>external</code>
+  or <code>external</code>. <code>--compile</code> does not support the last two
 </ParamField>
 
 <ParamField path="--line-limit" type="number">
@@ -95,7 +99,8 @@ bun build <entry points>
 </ParamField>
 
 <ParamField path="--abs-paths" type="string">
-  Where to use absolute paths. A comma-separated list of <code>code</code>, <code>log</code>, and <code>metafile</code>
+  Where to use absolute paths. A comma-separated list of <code>code</code>, <code>log</code>, and <code>metafile</code>.{" "}
+  <code>--aot</code> does not support <code>metafile</code>
 </ParamField>
 
 <ParamField path="--format" type="string" default="esm">
@@ -310,6 +315,11 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
   <code>[native code]</code>
 </ParamField>
 
+<ParamField path="--no-compile-runtime" type="boolean">
+  With <code>--aot</code>: write the compiled program without the Bun runtime. The same <code>bun</code> runs it with{" "}
+  <code>--aot-program-file</code>
+</ParamField>
+
 <ParamField path="--compile-inspector" type="boolean">
   With <code>--aot</code>: let a debugger attach to the executable. Makes it larger and slower
 </ParamField>
@@ -337,7 +347,7 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
 
 <ParamField path="--compile-in-place" type="boolean">
   With <code>--aot</code>: keep modules at their paths on disk and load anything that wasn't compiled from there. The
-  executable only runs on the machine that built it
+  executable only runs on the machine that built it, and reads <code>.env</code> and <code>bunfig.toml</code>
 </ParamField>
 
 <ParamField path="--obfuscate" type="boolean">
@@ -361,7 +371,7 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
 </ParamField>
 
 <ParamField path="--compile-autoload-dotenv" type="boolean" default="true">
-  Enable autoloading of <code>.env</code> files in the standalone executable
+  Enable autoloading of <code>.env</code> files in the standalone executable. Off by default with <code>--aot</code>
 </ParamField>
 
 <ParamField path="--no-compile-autoload-dotenv" type="boolean">
@@ -369,7 +379,8 @@ Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-typ
 </ParamField>
 
 <ParamField path="--compile-autoload-bunfig" type="boolean" default="true">
-  Enable autoloading of <code>bunfig.toml</code> in the standalone executable
+  Enable autoloading of <code>bunfig.toml</code> in the standalone executable. Off by default with <code>--aot</code> or{" "}
+  <code>--trim</code>
 </ParamField>
 
 <ParamField path="--no-compile-autoload-bunfig" type="boolean">

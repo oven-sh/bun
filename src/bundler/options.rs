@@ -745,7 +745,7 @@ pub(crate) fn defines_from_transform_options(
         define.insert(&[b"window"], DefineData::default());
     }
 
-    let (behavior, env_defines) = match (env_loader, framework_env) {
+    let (behavior, mut env_defines) = match (env_loader, framework_env) {
         (
             Some(env),
             Some(Env {
@@ -795,6 +795,9 @@ pub(crate) fn defines_from_transform_options(
         let flags = DefineFlags::ONLY_MATCHES_PLAIN_DOT;
         raw_defines.insert(b"process.env.NODE_ENV", (&quoted_node_env, flags));
         raw_defines.insert(b"process.env.BUN_ENV", (&quoted_node_env, flags));
+        if framework_env.is_some_and(|env| env.node_env != ForceNodeEnv::Unspecified) {
+            env_defines.retain(|&(name, _)| !matches!(name, b"NODE_ENV" | b"BUN_ENV"));
+        }
 
         // Automatically set `process.browser` to `true` for browsers and false for node+js
         // This enables some extra dead code elimination
@@ -1336,7 +1339,7 @@ pub struct BundleOptions<'a> {
 // bun_options_types; re-exported here so `options::ForceNodeEnv` call sites in
 // bundle_v2.rs / transpiler.rs are unchanged.
 pub use bun_options_types::ForceNodeEnv;
-pub use bun_options_types::bundle_enums::TreeShaking;
+pub use bun_options_types::bundle_enums::{RequestedNodeEnv, TreeShaking};
 
 /// Manual deep clone for `MacroRemap` (= `StringArrayHashMap<StringArrayHashMap<Box<[u8]>>>`).
 /// The inner map's `clone()` is an inherent fallible method (not `impl Clone`),
@@ -1621,7 +1624,8 @@ impl<'a> BundleOptions<'a> {
         if self.defines_loaded {
             return Ok(());
         }
-        let node_env: Option<&[u8]> = match loader_.and_then(DotEnv::Loader::get_node_env) {
+        let node_env = (self.env.node_env.value()).or_else(|| loader_?.get_node_env());
+        let node_env: Option<&[u8]> = match node_env {
             None if self.is_test() => Some(b"test"),
             None if self.production => Some(b"production"),
             node_env => node_env,
@@ -2026,6 +2030,9 @@ pub struct Env {
 
     /// If true, disable loading of default .env files (from --no-env-file flag or bunfig)
     pub disable_default_env_files: bool,
+
+    /// The mode of a build, which goes before `NODE_ENV` of the process and of `.env` files.
+    pub node_env: ForceNodeEnv,
 }
 
 impl Default for Env {
@@ -2035,6 +2042,7 @@ impl Default for Env {
             prefix: Box::default(),
             files: Box::default(),
             disable_default_env_files: false,
+            node_env: ForceNodeEnv::Unspecified,
         }
     }
 }

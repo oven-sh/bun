@@ -13,8 +13,8 @@ use bun_js_parser::lower::defer_requires::is_in_known_package;
 use bun_resolver::fs as Fs;
 use bun_resolver::{self as resolver, Resolver};
 
-use crate::no_bundle;
-use crate::{defines, options};
+use crate::options::{self, RequestedNodeEnv};
+use crate::{defines, no_bundle};
 
 /// Keyed by source path hash.
 pub(crate) type ResolveResults = HashMap<u64, ()>;
@@ -378,6 +378,57 @@ impl<'a> Transpiler<'a> {
         Err(crate::Error::ResolveMessage)
     }
 
+    pub fn set_node_env(&mut self, requested: RequestedNodeEnv) {
+        self.options.env.node_env = match requested {
+            RequestedNodeEnv::Unspecified => options::ForceNodeEnv::Unspecified,
+            RequestedNodeEnv::Development => options::ForceNodeEnv::Development,
+            RequestedNodeEnv::Production => options::ForceNodeEnv::Production,
+            RequestedNodeEnv::ProductionByDefault => match self.defined_node_env() {
+                Some(it) if it.eql_comptime(b"development") => options::ForceNodeEnv::Development,
+                _ => options::ForceNodeEnv::Production,
+            },
+        };
+    }
+
+    /// Of several spellings of the key, the one that `defines_from_transform_options` keeps.
+    fn text_of_defined_node_env(&self) -> Option<&[u8]> {
+        let define = self.options.transform_options.define.as_ref()?;
+        (define.keys.iter().zip(&define.values))
+            .filter(|(key, _)| {
+                defines::parse_global_name(key)
+                    .is_some_and(|it| defines::are_parts_equal(&it, defines::NODE_ENV))
+            })
+            .max_by_key(|&(key, _)| key)
+            .map(|(_, text)| &**text)
+    }
+
+    fn defined_node_env(&self) -> Option<bun_ast::StoreRef<bun_ast::E::String>> {
+        let text = self.text_of_defined_node_env()?;
+        // `configure_defines` reports what is wrong with the text.
+        let log = bun_ast::Log::init();
+        let data = defines::parse_define_expr(text, &log, self.arena).ok()?;
+        match data.expr? {
+            defines::DefineExpr::Constant(value) => value.e_string(),
+            _ => None,
+        }
+    }
+
+    /// For a process that has loaded no `.env` file yet: the mode also chooses those.
+    pub fn set_node_env_of_process(&mut self, requested: RequestedNodeEnv) {
+        self.set_node_env(requested);
+        if let Some(value) = self.options.env.node_env.value() {
+            let env = self.env_mut();
+            env.load_process();
+            env.map.put(b"NODE_ENV", value);
+            env.map.put(b"BUN_ENV", value);
+        }
+    }
+
+    /// Whether this is a production build, as opposed to `NODE_ENV=production` in the process.
+    pub fn builds_for_production(&self) -> bool {
+        self.options.production && self.options.env.node_env != options::ForceNodeEnv::Unspecified
+    }
+
     /// Load env files and build `options.define`. Idempotent — a no-op once
     /// `options.defines_loaded` is set.
     pub fn configure_defines(&mut self) -> crate::Result<()> {
@@ -393,26 +444,18 @@ impl<'a> Transpiler<'a> {
         self.run_env_loader(self.options.env.disable_default_env_files)?;
 
         let env_loader = self.env_mut();
-        let mut mode = match env_loader.is_production() {
-            true => options::ForceNodeEnv::Production,
-            false => options::ForceNodeEnv::Unspecified,
+        let mut mode = match self.options.env.node_env {
+            options::ForceNodeEnv::Unspecified if env_loader.is_production() => {
+                options::ForceNodeEnv::Production
+            }
+            mode => mode,
         };
 
         // `load_defines` injects a default `process.env.NODE_ENV`; sample the
         // explicit sources first so that default isn't mistaken for user intent
         // and `force_node_env` stays `Unspecified` (tsconfig jsx stays in control).
-        let had_explicit_node_env = env_loader.get_node_env().is_some()
-            || self
-                .options
-                .transform_options
-                .define
-                .as_ref()
-                .is_some_and(|m| {
-                    m.keys
-                        .iter()
-                        .filter_map(|key| defines::parse_global_name(key))
-                        .any(|key| defines::are_parts_equal(&key, defines::NODE_ENV))
-                });
+        let had_explicit_node_env =
+            env_loader.get_node_env().is_some() || self.text_of_defined_node_env().is_some();
 
         // `parse_env_json` needs a thread-local AST store to build
         // `E::String` nodes in. That work

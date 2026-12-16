@@ -119,6 +119,7 @@ function itBundledDevAndProd(
   itBundled(id + "Dev", {
     ...rest,
     todo: rest.todo || devTodo,
+    development: true,
     env: {
       NODE_ENV: "development",
     },
@@ -291,6 +292,7 @@ describe("bundler", () => {
     },
     external: ["react", "react/*"],
     minifyIdentifiers: true,
+    development: true,
     env: {
       NODE_ENV: "development",
     },
@@ -334,6 +336,7 @@ describe("bundler", () => {
     expect(logs.length).toBe(100);
   });
   itBundled("jsx/DevSelfBeforeSuper", {
+    development: true,
     files: {
       "/index.jsx": /* js */ `
         class Base {
@@ -437,6 +440,7 @@ describe("bundler", () => {
     },
   });
   itBundled("jsx/PragmaAtEndOfLineInBlockComment", {
+    development: true,
     files: {
       "/index.js": `import "./classic.jsx"; import "./automatic.jsx";`,
       "/classic.jsx": /* js */ `
@@ -707,6 +711,7 @@ describe("bundler", () => {
   });
 
   itBundled("jsx/jsxImportSource pragma works", {
+    development: true,
     files: {
       "/index.jsx": /* jsx */ `
       // @jsxImportSource hello
@@ -925,6 +930,8 @@ describe("bundler", () => {
   describe("jsxSideEffects", () => {
     itBundled("jsx/sideEffectsIsTheOnlyFlag", {
       backend: "cli",
+      // Only --aot builds for production by default.
+      development: !!process.env.BUN_BUNDLER_TEST_AOT,
       files: {
         "/index.jsx": `<unused />;`,
         "/node_modules/react/jsx-dev-runtime.js": `export const jsxDEV = tag => console.log(tag);`,
@@ -997,6 +1004,7 @@ describe("bundler", () => {
 
     // Test automatic JSX runtime with side effects
     itBundled("jsx/sideEffectsDefaultAutomatic", {
+      development: true,
       files: {
         "/index.jsx": /* jsx */ `console.log(<a></a>); console.log(<></>);`,
         ...helpers,
@@ -1033,6 +1041,7 @@ describe("bundler", () => {
     });
 
     itBundled("jsx/sideEffectsTrueAutomatic", {
+      development: true,
       files: {
         "/index.jsx": /* jsx */ `console.log(<a></a>); console.log(<></>);`,
         ...helpers,
@@ -1206,6 +1215,7 @@ describe("bundler", () => {
 
     // Test tsconfig.json parsing for jsxSideEffects option
     itBundled("jsx/sideEffectsDefaultTsconfig", {
+      development: true,
       files: {
         "/index.jsx": /* jsx */ `console.log(<a></a>); console.log(<></>);`,
         "/tsconfig.json": /* json */ `{"compilerOptions": {}}`,
@@ -1240,6 +1250,7 @@ describe("bundler", () => {
     });
 
     itBundled("jsx/sideEffectsTrueTsconfig", {
+      development: true,
       files: {
         "/index.jsx": /* jsx */ `console.log(<a></a>); console.log(<></>);`,
         "/tsconfig.json": /* json */ `{"compilerOptions": {}}`,
@@ -1304,6 +1315,7 @@ describe("bundler", () => {
     });
 
     itBundled("jsx/sideEffectsTrueTsconfigAutomatic", {
+      development: true,
       files: {
         "/index.jsx": /* jsx */ `console.log(<a></a>); console.log(<></>);`,
         "/tsconfig.json": /* json */ `{"compilerOptions": {"jsx": "react-jsx"}}`,

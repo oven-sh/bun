@@ -389,7 +389,22 @@ impl BinaryExpressionVisitor {
                 if let Some(dot) = e_.left.data.e_dot() {
                     if let Some(obj) = dot.target.data.e_object() {
                         if obj.properties.len_u32() == 0 {
-                            if dot.name != b"__proto__" {
+                            // A new object already has these, from `Object.prototype`
+                            if !matches!(
+                                &*dot.name,
+                                b"__defineGetter__"
+                                    | b"__defineSetter__"
+                                    | b"__lookupGetter__"
+                                    | b"__lookupSetter__"
+                                    | b"__proto__"
+                                    | b"constructor"
+                                    | b"hasOwnProperty"
+                                    | b"isPrototypeOf"
+                                    | b"propertyIsEnumerable"
+                                    | b"toLocaleString"
+                                    | b"toString"
+                                    | b"valueOf"
+                            ) {
                                 return e_.right;
                             }
                         }

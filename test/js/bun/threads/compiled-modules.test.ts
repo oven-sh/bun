@@ -1830,6 +1830,70 @@ test.concurrent(
   120_000,
 );
 
+const awaiting = Array.from({ length: 12 }, (_, index) => `./awaits${index}.mjs`);
+const defersBetween = `import defer * as it from "./between.mjs"; export { it };`;
+const restOfRoot = `import "./slow.mjs"; export var value = Number("1");`;
+
+test.concurrent.each<[name: string, files: Record<string, string>]>([
+  ["an import", {}],
+  [
+    "the use of a deferred namespace",
+    { "late.mjs": `import defer * as it from "./importer.mjs"; export var copy = it.copy;` },
+  ],
+  [
+    "an import of a cycle whose member has had its turn",
+    { "root.mjs": `import "./member.mjs"; ${restOfRoot}`, "member.mjs": `import "./root.mjs"; ${defersBetween}` },
+  ],
+])(
+  "a mock releases what another thread's import defer has evaluated, before %s",
+  async (_, files) => {
+    const awaits = `import { x } from "./mocked.mjs"; globalThis.x = x; await inAwaits();`;
+    using tests = tempDir("threads-deferred-mock", {
+      "helpers.cjs": helpers,
+      "main.test.mjs": `
+        import { heapStats } from "bun:jsc";
+        import { expect, test, vi } from "bun:test";
+        import { letOthersBlock, signal, until } from "./helpers.cjs";
+        test("load", async () => {
+          let started = 0;
+          const [gate, allAwait] = [Promise.withResolvers(), Promise.withResolvers()];
+          globalThis.inAwaits = () => (++started === ${awaiting.length} && allAwait.resolve(), gate.promise);
+          globalThis.inSlow = () => (signal("slow"), until("asks"), letOthersBlock());
+          const importAll = () => Promise.all([${awaiting.map(path => `import("${path}")`)}]).then(() => {});
+          const nextTask = () => new Promise(setImmediate);
+
+          vi.doMock("./mocked.mjs", () => ({ x: -1 }));
+          const first = importAll();
+          await allAwait.promise;
+          await nextTask();
+          const thread = new Thread(async () => (await import("./root.mjs")).value);
+          await new Thread(() => until("slow")).asyncJoin();
+          gate.resolve();
+          await first;
+          for (let x = 0; x < 3; x++) {
+            vi.doMock("./mocked.mjs", () => ({ x }));
+            await importAll();
+            await nextTask();
+            Bun.gc(true);
+          }
+          signal("asks");
+          expect([(await import("./late.mjs")).copy, await thread.asyncJoin(), started]).toEqual([1, 1, ${4 * awaiting.length}]);
+          expect(heapStats().protectedObjectTypeCounts).not.toHaveProperty("CompiledModuleRecord");
+        }, 60_000);`,
+      ...Object.fromEntries(awaiting.map(path => [path, awaits])),
+      "mocked.mjs": `export var x = Number("1");`,
+      "between.mjs": awaiting.map(path => `import "${path}";`).join(""),
+      "root.mjs": defersBetween + restOfRoot,
+      "slow.mjs": `inSlow(); export {};`,
+      "importer.mjs": `import { value } from "./root.mjs"; export var copy = value;`,
+      "late.mjs": `import * as it from "./importer.mjs"; export var copy = it.copy;`,
+      ...files,
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot")).toMatchObject(endOfCompiledTestRun(1));
+  },
+  120_000,
+);
+
 const behindAwait = {
   "helpers.cjs": helpers,
   "gate.mjs": `export const gate = Promise.withResolvers();

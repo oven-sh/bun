@@ -1208,9 +1208,7 @@ devTest("sloppy-only syntax in a file for the browser is a build error", {
   },
   async test(dev) {
     await using c = await dev.client("/", {
-      errors: [
-        "sloppy.cjs:2:1: error: With statements cannot be used in strict mode",
-      ],
+      errors: ["sloppy.cjs:2:1: error: With statements cannot be used in strict mode"],
     });
   },
 });

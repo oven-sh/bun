@@ -4996,10 +4996,7 @@ describe("bundler", () => {
   const inESMOutput = "cannot be used with the ESM output format due to strict mode";
   // ESM output with no `import` and no `export` statement also loads as a script. It refuses what it
   // refused before the linker checked a chunk, and builds with the rest.
-  const refusedByESMOutputThatLoadsAsAScript = [
-    'Assignments to "eval"',
-    'Assignments to "arguments"',
-  ];
+  const refusedByESMOutputThatLoadsAsAScript = ['Assignments to "eval"', 'Assignments to "arguments"'];
   type ChunkKind = {
     name: string;
     /** The end of each error, or `false` for a chunk that is sloppy mode code. */

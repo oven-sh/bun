@@ -396,15 +396,15 @@ TypeError: null is not an object (evaluating 'null.c')   --no-compile-function-s
 
 These differences are rare, and most of them come without a warning.
 
-| In your program                                           | `bun run`                               | An executable                        |
-| --------------------------------------------------------- | --------------------------------------- | ------------------------------------ |
-| Reading a `const` before its declaration runs             | Can return the value                    | Throws a `ReferenceError`            |
-| `fn.caller` and `fn.arguments`, outside strict mode       | The caller and the arguments            | `null`                               |
-| `if (x) function f() {}`, in strict mode                  | A syntax error                          | Runs                                 |
-| Two functions with one name at the top of an ES module    | A syntax error                          | Runs. The second one wins            |
-| `useDefineForClassFields`                                 | From the working directory's `tsconfig` | From the `tsconfig` nearest the file |
-| `require("./notes.txt")`                                  | An object with the text as `default`    | The text                             |
-| `import()` in an ES module that `require()` loads         | Runs during the `require()`             | Runs after it returns, as in Node.js |
+| In your program                                        | `bun run`                               | An executable                        |
+| ------------------------------------------------------ | --------------------------------------- | ------------------------------------ |
+| Reading a `const` before its declaration runs          | Can return the value                    | Throws a `ReferenceError`            |
+| `fn.caller` and `fn.arguments`, outside strict mode    | The caller and the arguments            | `null`                               |
+| `if (x) function f() {}`, in strict mode               | A syntax error                          | Runs                                 |
+| Two functions with one name at the top of an ES module | A syntax error                          | Runs. The second one wins            |
+| `useDefineForClassFields`                              | From the working directory's `tsconfig` | From the `tsconfig` nearest the file |
+| `require("./notes.txt")`                               | An object with the text as `default`    | The text                             |
+| `import()` in an ES module that `require()` loads      | Runs during the `require()`             | Runs after it returns, as in Node.js |
 
 ## Not supported
 

@@ -1842,7 +1842,9 @@ describe.concurrent("--no-bundle with entry points that are copied", () => {
     });
     const source = oldSource(String(dir));
 
-    expect(await build(String(dir), ["./src/a.js", "./src/s.css", "./src/x.wasm", "--outdir", "src", "--allow-overwrite"])).toEqual({
+    expect(
+      await build(String(dir), ["./src/a.js", "./src/s.css", "./src/x.wasm", "--outdir", "src", "--allow-overwrite"]),
+    ).toEqual({
       stdout:
         "Transpiled file in {time}ms\n\n  a.js    20 bytes  (chunk)\n  s.css   21 bytes  (chunk)\n  x.wasm  11 bytes  (asset)\n\n",
       stderr: "",

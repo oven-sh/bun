@@ -885,10 +885,7 @@ describe("css parser", () => {
     ],
     ["a, b, a, .a { top: 0 }", "a,b,.a{top:0}"],
     ["a { top: 0; & { left: 0; b { top: 1px } } }", "a{top:0}a{left:0}a b{top:1px}"],
-    [
-      "a { color: red; & { color: lab(50% 40 59) } }",
-      "a{color:red}a{color:lab(50% 40 59)}",
-    ],
+    ["a { color: red; & { color: lab(50% 40 59) } }", "a{color:red}a{color:lab(50% 40 59)}"],
     ["a { &, & { & { top: 0 } & {} } } b { & { c {} } }", "a{top:0}"],
     ["@layer a { @media print { a {} } @supports (top: 0) {} }", "@layer a;"],
     ["@layer a { @media not all { b { top: 0 } } c { @layer {} } }", "@layer a;"],

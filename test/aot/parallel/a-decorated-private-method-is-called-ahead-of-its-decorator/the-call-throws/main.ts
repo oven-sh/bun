@@ -54,6 +54,22 @@ class Optional {
 }
 attempt("behind Optional");
 
+let calls: (() => unknown)[];
+function aheadOfEach(method: any, context: { name: string | symbol }) {
+  for (call of calls) ahead(method, context);
+}
+class Receivers {
+  static [((calls = [
+    () => (Receivers as any).#method(argument("cast")),
+    () => [Receivers][0].#method(argument("element")),
+  ]),
+  "first")] = 1;
+  @aheadOfEach static #method(of: string) {
+    return `method of ${of}`;
+  }
+}
+for (call of calls) attempt("behind Receivers");
+
 class Tagged {
   static [((call = () => Tagged.#tag`of ${argument("tag")}`), "first")] = 1;
   @ahead static #tag(strings: TemplateStringsArray, of: string) {

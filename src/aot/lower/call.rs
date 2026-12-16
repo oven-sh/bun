@@ -208,6 +208,25 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             None => self.file.find_callee_by_signature(call),
         };
         let mut callee = self.lower_callee(site.callee, exit, expected);
+        // The calls that `maybe_lower_private_call` of the parser rewrites.
+        if let Some((object, MemberKey::PrivateName(_))) = hir.member_key(inner)
+            && matches!(
+                (site.chain, hir[inner].kind),
+                (
+                    Chain::No,
+                    ExprKind::Dot {
+                        chain: Chain::No,
+                        ..
+                    }
+                )
+            )
+            && matches!(
+                hir[hir.skip_type_assertions(object)].kind,
+                ExprKind::This | ExprKind::Ident(_)
+            )
+        {
+            callee.function = self.emit_test_of_decorated_method(inner, callee.function);
+        }
         callee.function = self.leave_chain_if_nullish(site, callee.function, exit);
         let arguments = match self.lower_arguments_behind_parameters(site) {
             Some(arguments) => arguments,

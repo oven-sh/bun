@@ -376,8 +376,7 @@ fn latin1_to_utf8_chunks(text: &[u8], update: &mut dyn FnMut(&[u8])) {
 fn utf16_to_utf8_chunks(mut text: &[u16], update: &mut dyn FnMut(&[u8])) {
     let mut buf = [MaybeUninit::uninit(); MAX_UTF8_BYTES_PER_UTF16_UNIT * CHUNK_UNITS];
     while !text.is_empty() {
-        let chunk;
-        (chunk, text) = split_first_utf16_chunk(text);
+        let chunk = take_utf16_chunk(&mut text);
         let mut utf8 = BorrowedBuf::from(&mut buf[..]);
         let chunk = WithUtf8Len::utf16_worst_case(chunk, utf8.capacity());
         utf16_to_utf8(chunk.unwrap(), utf8.unfilled());
@@ -385,15 +384,15 @@ fn utf16_to_utf8_chunks(mut text: &[u16], update: &mut dyn FnMut(&[u8])) {
     }
 }
 
-/// Never between the halves of a surrogate pair.
-fn split_first_utf16_chunk(text: &[u16]) -> (&[u16], &[u16]) {
-    match text.split_at_checked(CHUNK_UNITS) {
-        Some(([.., last], [_, ..])) if strings::u16_is_lead(*last) => {
-            text.split_at(CHUNK_UNITS - 1)
-        }
-        Some(parts) => parts,
-        None => (text, &[]),
-    }
+/// Does not end between the halves of a surrogate pair.
+fn take_utf16_chunk<'a>(text: &mut &'a [u16]) -> &'a [u16] {
+    let len = match text.split_at_checked(CHUNK_UNITS) {
+        Some(([.., last], [_, ..])) if strings::u16_is_lead(*last) => CHUNK_UNITS - 1,
+        _ => text.len().min(CHUNK_UNITS),
+    };
+    let chunk;
+    (chunk, *text) = text.split_at(len);
+    chunk
 }
 
 /// `strings::write_utf16_as_utf8` is slower at unpaired surrogates in text that is not short.
@@ -408,8 +407,7 @@ fn ill_formed_utf16_to_utf8(mut text: &[u16], mut utf8: BorrowedCursor<'_, u8>) 
     let mut buf = [MaybeUninit::uninit(); CHUNK_UNITS];
     let used = text.len().min(CHUNK_UNITS);
     while !text.is_empty() {
-        let chunk;
-        (chunk, text) = split_first_utf16_chunk(text);
+        let chunk = take_utf16_chunk(&mut text);
         let mut well_formed = BorrowedBuf::from(&mut buf[..]);
         simdutf::convert::utf16::to::well_formed_le(chunk, well_formed.unfilled());
         let chunk = WithUtf8Len::utf16_worst_case(well_formed.filled(), utf8.capacity())

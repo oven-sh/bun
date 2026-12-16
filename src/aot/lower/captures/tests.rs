@@ -13,7 +13,7 @@ use crate::compile::testing::{
 use crate::ir::FunctionKey;
 use crate::ir::generated::LayoutKind;
 use crate::lower::scope::{
-    BindingRef, Initialization, ScopeSlot, WalkedFunction, WalkedFunctionId,
+    BindingRef, Initialization, Made, ScopeSlot, WalkedFunction, WalkedFunctionId,
 };
 use crate::statistics::LimitValues;
 
@@ -49,8 +49,7 @@ impl Fixture {
                 creator: None,
                 created_at: 0,
                 hoisted_to: None,
-                is_made_late: false,
-                is_only_called_directly: false,
+                made: Made::WhereDeclared,
                 is_laid_in_literal: false,
             }],
             bindings: Vec::new(),
@@ -68,8 +67,7 @@ impl Fixture {
             creator: Some(creator),
             created_at,
             hoisted_to: None,
-            is_made_late: false,
-            is_only_called_directly: false,
+            made: Made::WhereDeclared,
             is_laid_in_literal: false,
         });
         WalkedFunctionId(index)
@@ -444,6 +442,32 @@ fn limit_of_one_function_leaves_others() {
     let plan = fixture.solve(3);
     assert_eq!(captures_of(&plan, over_limit), [ENVIRONMENT]);
     assert_eq!(captures_of(&plan, other), [Capture::Value(bindings[0])]);
+}
+
+#[test]
+fn caller_over_the_limit_takes_the_scope_of_a_callee_that_comes_late() {
+    for is_immutable in [true, false] {
+        let mut fixture = Fixture::new();
+        let constants = add_root_constants(&mut fixture, 5);
+        let outer = fixture.add_function(ROOT, 9);
+        let near = fixture.add_symbol(outer, ScopeId(7), is_immutable, initialized_at(10));
+        let callee = fixture.add_function(outer, 20);
+        fixture.uses.push((callee, near));
+        let mut callees = vec![callee];
+        for constant in constants {
+            let other = fixture.add_function(outer, 20);
+            fixture.uses.push((other, constant));
+            callees.push(other);
+        }
+        let hub = fixture.add_function(outer, 20);
+        for callee in callees {
+            fixture.references.push((hub, callee));
+        }
+        let plan = fixture.solve(3);
+        let captured = [ENVIRONMENT, Capture::Environment(ScopeId(7))];
+        assert_eq!(captures_of(&plan, hub), captured, "{is_immutable}");
+        assert!(plan.fields.contains(&near), "{is_immutable}");
+    }
 }
 
 #[test]

@@ -24,10 +24,8 @@ async function buildAndHash(folder: string, ...command: string[]) {
   built(build);
   return {
     sha256: new Bun.CryptoHasher("sha256").update(readFileSync(app)).digest("hex"),
-    // A time is padded to a fixed width. The closing text tells the lines, which must be the same, and how fast they were compiled, which needn't.
-    output: (build.stdout + build.stderr)
-      .replace(/ *\[[\d.]+ ?m?s\]/g, "[time]")
-      .replace(/( lines?) in [\d.]+ s \([\d,]+ lines\/s\)/g, "$1 in [time]"),
+    // The times are padded to one width.
+    output: (build.stdout + build.stderr).replace(/ *\[[\d.]+ ?m?s\]/g, "[time]"),
   };
 }
 
@@ -91,6 +89,8 @@ const other = process.platform === "linux" ? "bun-darwin-x64" : "bun-linux-x64";
 const invalidExplain = (value: string) =>
   `Invalid value for --explain: "${value}". Must be one of text, json, guards, guards-json, trim, allocations, forms, statistics`;
 const aotCrossCompile = "--aot can't cross-compile. It only builds for the platform it runs on";
+const needsRuntime = (option: string, noRuntime = "--no-compile-runtime") =>
+  `Cannot use ${option} with ${noRuntime}, which writes no executable`;
 
 const rejected: [string[], string][] = [
   [["build", "--aot"], "--aot requires --compile"],
@@ -98,8 +98,18 @@ const rejected: [string[], string][] = [
   [["build", "--compile", "--explain"], "--explain requires --aot"],
   [["build", "--compile", "--aot-huge-heap"], "--aot-huge-heap requires --aot"],
   [["build", "--compile", "--compile-in-place"], "--compile-in-place requires --aot"],
+  [["build", "--compile", "--no-compile-function-source"], "--no-compile-function-source requires --aot"],
+  [["compile", "--no-aot", "--no-compile-function-source"], "--no-compile-function-source requires --aot"],
+  [["build", "--compile", "--no-compile-runtime"], "--no-compile-runtime requires --aot"],
   [["compile", "--no-aot", "--explain=guards"], "--explain requires --aot"],
+  [["compile", "--no-aot", "--no-compile-runtime"], "--no-compile-runtime requires --aot"],
+  [["compile", "--no-compile-runtime", "--trim"], needsRuntime("--trim")],
+  [["compile", "--no-compile-runtime", "--trim-locales=en"], needsRuntime("--trim-locales")],
+  [["compile", "--no-compile-runtime", "--compile-executable-path=bun"], needsRuntime("--compile-executable-path")],
+  [["compile", "--no-compile-runtime", "--aot-symbols"], needsRuntime("--aot-symbols")],
   [["compile", "--aot", "--no-aot"], "Cannot use both --aot and --no-aot"],
+  [["compile", "--development", "--production"], "--development cannot be used with --production"],
+  [["build", "--development", "--app"], "--development cannot be used with --app"],
   [["build", "--compile", "--aot", `--target=${other}`], aotCrossCompile],
   [
     ["compile", `--target=${other}`],
@@ -107,7 +117,7 @@ const rejected: [string[], string][] = [
   ],
   [
     ["compile", "--aot-type-errors=warn"],
-    "unknown flag --aot-type-errors. The --aot flags for this command are --aot, --aot-allow-code-from-disk, --aot-huge-heap",
+    "unknown flag --aot-type-errors. The --aot flags for this command are --aot, --aot-allow-code-from-disk, --aot-harden, --aot-huge-heap, --aot-order, --aot-record-order",
   ],
   [["compile", "--explain=nonsense"], invalidExplain("nonsense")],
   [["compile", "--explain=json", "--explain=allocation"], invalidExplain("allocation")],
@@ -116,11 +126,36 @@ const rejected: [string[], string][] = [
 ];
 
 const publicFlags: Record<string, string[]> = {
-  "": ["--aot", "--aot-allow-code-from-disk"],
+  "": ["--aot", "--aot-allow-code-from-disk", "--aot-program-file"],
   run: ["--aot", "--aot-allow-code-from-disk"],
   test: ["--aot"],
-  build: ["--aot", "--aot-allow-code-from-disk", "--aot-harden", "--aot-huge-heap"],
-  compile: ["--aot", "--no-aot", "--aot-allow-code-from-disk", "--aot-harden", "--aot-huge-heap"],
+  build: [
+    "--aot",
+    "--aot-allow-code-from-disk",
+    "--aot-harden",
+    "--aot-huge-heap",
+    "--aot-order",
+    "--aot-program-file",
+    "--aot-record-order",
+  ],
+  compile: [
+    "--aot",
+    "--no-aot",
+    "--aot-allow-code-from-disk",
+    "--aot-harden",
+    "--aot-huge-heap",
+    "--aot-order",
+    "--aot-program-file",
+    "--aot-record-order",
+  ],
+};
+
+const experimentalFlags: Record<string, string[]> = {
+  "": ["--aot-program-file", "--aot"],
+  run: ["--aot"],
+  test: [],
+  build: ["--aot", "--trim", "--app"],
+  compile: ["--aot", "--trim", "--app"],
 };
 
 describe.concurrent("bun compile", () => {
@@ -193,6 +228,31 @@ describe.concurrent("bun compile", () => {
     buildLimit,
   );
 
+  test(
+    "the name of an installed executable writes what the path of its file writes",
+    () =>
+      slot(async () => {
+        using dir = tempDir("compile-installed-executable", {
+          "node_modules/tool/package.json": JSON.stringify({ name: "tool", main: "index.js", bin: "cli.js" }),
+          "node_modules/tool/index.js": `exports.answer = 42;\n`,
+          "node_modules/tool/cli.js": `#!/usr/bin/env node\nconsole.log(require("./index.js").answer);\n`,
+        });
+        const folder = String(dir);
+        const byName = await buildAndHash(folder, "compile", "tool");
+        const note = /^ +note  tool is node_modules.tool.cli\.js, from the package tool\n/m;
+        expect(byName.output).toMatch(note);
+        expect({ ...byName, output: byName.output.replace(note, "") }).toEqual(
+          await buildAndHash(folder, "compile", "node_modules/tool/cli.js"),
+        );
+        expect(await spawned([executable(folder, "app")], "/", interpreterForbidden)).toMatchObject({
+          stdout: "42\n",
+          exitCode: 0,
+          signal: null,
+        });
+      }),
+    buildLimit,
+  );
+
   test("an entry point pattern without a match is an error", async () => {
     using dir = tempDir("compile-pattern-without-match", program);
     const folder = String(dir);
@@ -217,6 +277,53 @@ describe.concurrent("bun compile", () => {
         const app = executable(folder, "app");
         expect(hasCompiledProgram(app)).toBe(true);
         expect(await spawned([app], folder, env)).toMatchObject({ stdout: "2,4,6 \n", exitCode: 0, signal: null });
+      }),
+    buildLimit,
+  );
+
+  test.skipIf(isWindows).each(["compile", "build --compile --aot"])(
+    "bun %s: a backslash escapes in a pattern of [bundle] entryPoints",
+    command =>
+      slot(async () => {
+        using dir = tempDir("compile-bunfig-entry-pattern", {
+          "pages/[id]/app.js": `console.log("[id]");`,
+          "pages/i/app.js": `console.log("i");`,
+          "bunfig.toml": `[bundle]\nentryPoints = ['pages/\\[id\\]/*.js']\n`,
+        });
+        const folder = String(dir);
+        expect(await bun(folder, ...command.split(" "), "--outfile", "out")).toMatchObject({ exitCode: 0 });
+        expect(await spawned([executable(folder, "out")], folder, env)).toMatchObject({
+          stdout: "[id]\n",
+          exitCode: 0,
+        });
+      }),
+    buildLimit,
+  );
+
+  test.skipIf(isWindows).each(["data/", "<dir>/"])(
+    "finds the files of --asset %s beside the program",
+    asset =>
+      slot(async () => {
+        using dir = tempDir("compile-asset-trailing-slash", {
+          "app/cli.js": `console.log(require("fs").readFileSync(import.meta.dir + "/data/x.txt", "utf8"));`,
+          "app/data/x.txt": "x",
+        });
+        const folder = join(String(dir), "app");
+        const build = await bun(
+          folder,
+          "compile",
+          "cli.js",
+          "--asset",
+          asset.replace("<dir>", folder),
+          "--outfile",
+          "../out",
+        );
+        expect(build.stderr).not.toContain("warn");
+        rmSync(folder, { recursive: true });
+        expect(await spawned([executable(String(dir), "out")], String(dir), env)).toMatchObject({
+          stdout: "x\n",
+          exitCode: 0,
+        });
       }),
     buildLimit,
   );
@@ -314,7 +421,16 @@ describe.concurrent("bun compile", () => {
     using dir = tempDir("compile-rejected-api", {
       ...unbuildable,
       "reject.ts": `const requests = [
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", explain: "guards" } },
   { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aotExplain: "guards" } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aot: true, explain: "new", aotExplain: "earlier" } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aotAllowCodeFromDisk: true } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", allowCodeFromDisk: true } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", functionSource: false } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", runtime: false } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aot: true, runtime: false, trim: true } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aot: true, runtime: false, executablePath: process.execPath } },
+  { entrypoints: ["./wrong.ts"], compile: { outfile: "./out", aot: true, runtime: false, windows: { title: "x" } } },
   { entrypoints: ["./wrong.ts"], compile: { aot: true, target: ${JSON.stringify(other)}, outfile: "./out" } },
 ];
 for (const request of requests) {
@@ -331,7 +447,17 @@ for (const request of requests) {
     const ran = await bun(folder, "reject.ts");
     expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({
       stdout:
-        "compile.aotExplain requires compile.aot: true\n" +
+        "compile.explain requires compile.aot: true\n" +
+        "compile.explain requires compile.aot: true\n" +
+        invalidExplain("new").replace("--explain", "compile.explain") +
+        "\n" +
+        "compile.aotAllowCodeFromDisk requires compile.aot: true\n" +
+        "compile.aotAllowCodeFromDisk requires compile.aot: true\n" +
+        "compile.functionSource: false requires compile.aot: true\n" +
+        "compile.runtime: false requires compile.aot: true\n" +
+        ["compile.trim", "compile.executablePath", "compile.windows"]
+          .map(option => needsRuntime(option, "compile.runtime: false") + "\n")
+          .join("") +
         "compile.aot can't cross-compile. It only builds for the platform it runs on\n",
       exitCode: 0,
     });
@@ -406,12 +532,48 @@ if (process.argv[2] === "first") {
     expect(help).not.toContain("--trim-without");
 
     if (command === "build" || command === "compile") {
-      for (const flag of ["--trim", "--explain", "--compile-in-place", "--no-compile-function-source"]) {
+      for (const flag of [
+        "--trim",
+        "--explain",
+        "--compile-in-place",
+        "--no-compile-function-source",
+        "--no-compile-runtime",
+      ]) {
         expect(help).toContain(flag);
       }
+      // An eval() that the build didn't find throws with and without this flag.
+      expect(/--no-compile-function-source +(.*)/.exec(help)?.[1]).toBe(
+        "With --aot: don't embed function source code. fn.toString() returns [native code]",
+      );
     }
     if (command === "build") {
       expect(help).not.toContain("--no-script");
     }
+    const experimental = [...help.matchAll(/^ +(--[a-z-]+)\S* +\(EXPERIMENTAL\) /gm)].map(match => match[1]);
+    expect(experimental).toEqual(experimentalFlags[command]);
+  });
+
+  test.each([
+    ["compile", ["compile"]],
+    ["build", ["build", "compile"]],
+    ["run", ["run"]],
+    ["test", ["test", "run"]],
+  ])("--help has every flag that docs/snippets/cli/%s.mdx lists", async (page, commands) => {
+    using dir = tempDir("compile-help-and-docs", {});
+    const takesValue = new Map<string, boolean>();
+    for (const command of commands) {
+      const { stdout, stderr } = await bun(String(dir), command, "--help");
+      for (const [, flag, value] of (stdout + stderr).matchAll(/^ +(?:-\w, )?(--[\w.-]+)(=<val>)? {2,}/gm))
+        takesValue.set(flag, value !== undefined);
+    }
+    const text = readFileSync(join(import.meta.dir, "../../../docs/snippets/cli", page + ".mdx"), "utf8");
+    const listed = [...text.matchAll(/<ParamField path="([^"]+)" type="(\w+)"/g)].flatMap(([, path, type]) =>
+      path
+        .split(/[,/ ]+/)
+        .filter(flag => flag.startsWith("--"))
+        .map(flag => ({ flag, takesValue: type !== "boolean" })),
+    );
+    expect(listed.length).toBeGreaterThan(10);
+    expect(listed.filter(({ flag, takesValue: expected }) => takesValue.get(flag) !== expected)).toEqual([]);
   });
 });

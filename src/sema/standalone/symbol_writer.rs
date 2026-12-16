@@ -11,6 +11,7 @@ use super::services::symbol_at_location::{Declaration, Found, SymbolFinder, Unde
 use super::visit_node::VisitedNode;
 use super::*;
 use crate::bind::{Decl, FnOwner, ScopeId};
+use crate::resolve::basename;
 
 /// `typeWriterResult`
 pub struct SymbolAtLocation {
@@ -116,7 +117,7 @@ impl<'c, 'p, 's> SymbolWriter<'c, 'p, 's> {
                 let (starts_with_global_this, mut chain) =
                     self.c.lookup_symbol_chain_for_symbol_to_string(
                         *module,
-                        true,
+                        EndOfChain::No,
                         Enclosing::at_scope(self.file, scope),
                     );
                 // `hasNonGlobalAugmentationExternalModuleSymbol`: a JSON file isn't an external
@@ -259,9 +260,17 @@ impl<'c, 'p, 's> SymbolWriter<'c, 'p, 's> {
                 self.declarations_of_member(*file, Decl::Property(*property))
             }
             PropSource::Symbol(symbol) => self.declarations_of_symbol(*symbol),
-            PropSource::Intersected(_, parts)
-            | PropSource::Copy(_, parts, _)
-            | PropSource::ReverseMapped(_, parts) => {
+            PropSource::Intersected(_, parts) => {
+                let mut declarations = Vec::new();
+                for part in parts.iter() {
+                    append_if_unique(
+                        &mut declarations,
+                        self.declarations_of_property(part, depth),
+                    );
+                }
+                declarations
+            }
+            PropSource::Copy(_, parts, _) | PropSource::ReverseMapped(_, parts) => {
                 let mut declarations = Vec::new();
                 for part in parts.iter() {
                     declarations.extend(self.declarations_of_property(part, depth));
@@ -317,7 +326,7 @@ impl<'c, 'p, 's> SymbolWriter<'c, 'p, 's> {
     /// `Decl(a.ts, 3, 11)`
     fn push_declaration(&mut self, text: &mut String, file: FileId, declaration: Declaration) {
         let path = self.c.files().module(file).file_name();
-        let file_name = &crate::messages::text(bun_paths::basename_posix(path));
+        let file_name = &crate::messages::text(basename(path));
         text.push_str("Decl(");
         text.push_str(file_name);
         // `isDefaultLibraryFile`
@@ -393,7 +402,7 @@ impl<'c, 'p, 's> SymbolWriter<'c, 'p, 's> {
         } else {
             self.c.lookup_symbol_chain_for_symbol_to_string(
                 symbol,
-                false,
+                EndOfChain::Yes,
                 Enclosing::at_scope(self.file, at),
             )
         };
@@ -480,28 +489,16 @@ impl<'c, 'p, 's> SymbolWriter<'c, 'p, 's> {
         at: ScopeId,
     ) -> (String, Vec<(FileId, Declaration)>) {
         let mut declarations = Vec::new();
-        let mut first_value_declaration = None;
-        let mut has_non_uniform_value_declaration = false;
         for prop in props {
             let own = self.declarations_of_property(prop, 0);
-            match (first_value_declaration, own.first()) {
-                (None, Some(&first)) => first_value_declaration = Some(first),
-                (Some(known), Some(&first)) if known != first => {
-                    has_non_uniform_value_declaration = true;
-                }
-                _ => {}
-            }
-            declarations.extend(own);
+            append_if_unique(&mut declarations, own);
         }
         let Some(first) = props.first() else {
             return (String::new(), declarations);
         };
         let name = crate::messages::text(&self.c.prop_to_string(first));
-        let parent = if has_non_uniform_value_declaration {
-            None
-        } else {
-            self.parent_of_property(first)
-        };
+        let declared = Checker::prop_with_shared_value_declaration(props.iter().copied());
+        let parent = declared.and_then(|declared| self.parent_of_property(declared));
         (self.qualified_by_parent(parent, name, at), declarations)
     }
 
@@ -520,7 +517,7 @@ impl<'c, 'p, 's> SymbolWriter<'c, 'p, 's> {
                 let (starts_with_global_this, chain) =
                     self.c.lookup_symbol_chain_for_symbol_to_string(
                         parent,
-                        true,
+                        EndOfChain::No,
                         Enclosing::at_scope(self.file, at),
                     );
                 if chain.is_empty() {
@@ -575,6 +572,18 @@ impl<'c, 'p, 's> SymbolWriter<'c, 'p, 's> {
     }
 }
 
+/// `core.AppendIfUnique` for each of `more`.
+fn append_if_unique(
+    declarations: &mut Vec<(FileId, Declaration)>,
+    more: Vec<(FileId, Declaration)>,
+) {
+    for declaration in more {
+        if !declarations.contains(&declaration) {
+            declarations.push(declaration);
+        }
+    }
+}
+
 /// `print::push_access`
 fn push_access(text: &mut String, name: &str, is_enum_member: bool) {
     let mut access = Vec::new();
@@ -595,18 +604,17 @@ fn utf16_length(byte: u8) -> usize {
 impl<'p, 's> Checker<'p, 's> {
     /// `lookupSymbolChain` as `symbolToExpression` calls it for `symbolToStringEx(symbol, enclosingDeclaration, SymbolFlagsNone,
     /// ..)`, without `yieldModuleSymbol`. Returns whether the chain starts with `globalThis`, and the rest of the chain.
-    /// `is_parent` means `symbol` is the parent of a symbol that isn't in any symbol table, so `endOfChain` is false and the
-    /// meaning is `SymbolFlagsNamespace`. The chain is then empty if `symbol` has no printable name.
+    /// `EndOfChain::No` means `symbol` is the parent of a symbol that isn't in any symbol table, so the meaning is
+    /// `SymbolFlagsNamespace`. The chain is then empty if `symbol` has no printable name.
     pub(super) fn lookup_symbol_chain_for_symbol_to_string(
         &mut self,
         symbol: Sym,
-        is_parent: bool,
+        end_of_chain: EndOfChain,
         at: Enclosing,
     ) -> (bool, Vec<Sym>) {
-        let (meaning, end_of_chain) = if is_parent {
-            (Meaning::Namespace, EndOfChain::No)
-        } else {
-            (Meaning::None, EndOfChain::Yes)
+        let meaning = match end_of_chain {
+            EndOfChain::No => Meaning::Namespace,
+            EndOfChain::Yes => Meaning::None,
         };
         let mut chain =
             self.symbol_chain_ex(symbol, at, meaning, YieldModuleSymbol::No, end_of_chain);

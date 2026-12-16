@@ -12,7 +12,7 @@ use bun_core::{Global, Output};
 use bun_install::PackageManager;
 use bun_js_printer as js_printer;
 use bun_parsers::json;
-use bun_paths as path;
+use bun_paths::Path;
 
 pub(crate) struct PmPkgCommand;
 
@@ -94,17 +94,13 @@ impl PmPkgCommand {
     }
 
     fn print_help() {
-        #[allow(clippy::disallowed_methods)]
-        // help-text const contains <tag> markup that must be tag-walked
-        Output::prettyln(format_args!(
-            "{}",
-            const_format::concatcp!(
-                "<r><b>bun pm pkg<r> <d>v",
-                Global::package_json_version_with_sha,
-                "<r>"
-            )
-        ));
-        const HELP_TEXT: &str = r#"  Manage data in package.json
+        bun_core::prettyln!(
+            "<r><b>bun pm pkg<r> <d>v{}<r>",
+            Global::package_json_version_with_sha
+        );
+        let help = bun_core::pretty_str!(
+            stdout,
+            r#"  Manage data in package.json
 
 <b>Subcommands<r>:
   <cyan>get<r> <blue>[key ...]<r>          Get values from package.json
@@ -126,32 +122,18 @@ impl PmPkgCommand {
   <d>$<r> <b><green>bun pm pkg<r> <cyan>fix<r>
 
 <b>More info<r>: <magenta>https://bun.com/docs/cli/pm#pkg<r>
-"#;
-        #[allow(clippy::disallowed_methods)]
-        // help-text const contains <tag> markup and literal JSON braces
-        Output::pretty(format_args!("{}", HELP_TEXT));
+"#
+        );
+        Output::print(format_args!("{help}"));
         Output::flush();
     }
 
     fn find_package_json(cwd: &[u8]) -> Box<[u8]> {
-        let mut path_buf = bun_paths::path_buffer_pool::get();
-        let mut current_dir = cwd;
-
-        loop {
-            let pkg_path = path::resolve_path::join_abs_string_buf_z::<path::platform::Auto>(
-                current_dir,
-                &mut path_buf,
-                &[b"package.json"],
-            );
-            if bun_sys::exists_z(pkg_path) {
-                return Box::<[u8]>::from(pkg_path.as_bytes());
+        for dir in bun_paths::ancestors(cwd) {
+            let pkg_path = Path::from_parts(&[dir, b"package.json"]);
+            if bun_sys::exists_z(&pkg_path) {
+                return pkg_path.as_bytes().into();
             }
-
-            let parent = path::resolve_path::dirname::<path::platform::Auto>(current_dir);
-            if strings::eql(parent, current_dir) {
-                break;
-            }
-            current_dir = parent;
         }
 
         Output::err_generic("No package.json found", ());
@@ -173,8 +155,7 @@ impl PmPkgCommand {
         };
 
         let source = Source::init_path_string(&path[..], &contents[..]);
-        // SAFETY: CLI dispatch is single-threaded; no other borrow of `ctx.log` is live.
-        let log: &mut Log = unsafe { ctx.log_mut() };
+        let log = ctx.log;
         let result = match json::parse_package_json_utf8_with_opts(
             json::JSONOptions {
                 json_warn_duplicate_keys: false,
@@ -242,7 +223,7 @@ impl PmPkgCommand {
                             cli_arena().alloc_slice_copy(replaced.as_bytes())
                         }
                     };
-                    object.put(cli_arena(), label, *value)?;
+                    object.put(cli_arena(), label, *value);
                 }
                 Expr::init(object, Loc::EMPTY)
             }
@@ -261,7 +242,10 @@ impl PmPkgCommand {
     ) -> Result<(), Error> {
         if args.is_empty() {
             Output::err_generic(
-                "<blue>bun pm pkg set<r> expects a key=value pair of args",
+                bun_core::pretty_str!(
+                    stderr,
+                    "<blue>bun pm pkg set<r> expects a key=value pair of args"
+                ),
                 (),
             );
             Global::exit(1);
@@ -308,7 +292,10 @@ impl PmPkgCommand {
         cwd: &[u8],
     ) -> Result<(), Error> {
         if args.is_empty() {
-            Output::err_generic("<blue>bun pm pkg <b>delete<r> expects key args", ());
+            Output::err_generic(
+                bun_core::pretty_str!(stderr, "<blue>bun pm pkg <b>delete<r> expects key args"),
+                (),
+            );
             Global::exit(1);
         }
 
@@ -353,17 +340,13 @@ impl PmPkgCommand {
                     continue;
                 };
                 let bin_path = str.slice8();
-                let mut pkg_dir = path::resolve_path::dirname::<path::platform::Auto>(&pkg.path);
-                if pkg_dir.is_empty() {
-                    pkg_dir = cwd;
-                }
-                let mut buf = bun_paths::path_buffer_pool::get();
-                // A path that's too long can't exist.
-                let full_path = path::resolve_path::join_abs_string_buf_z_checked::<
-                    path::platform::Auto,
-                >(pkg_dir, &mut buf[..], &[bin_path]);
+                let pkg_dir = bun_paths::dirname(&pkg.path).unwrap_or(cwd);
 
-                if !full_path.is_some_and(bun_sys::exists_z) {
+                let target = bun_paths::from_portable(bin_path);
+                let mut full_path = Path::resolve(&[pkg_dir, &target]);
+                full_path.copy_trailing_sep_from(bin_path);
+
+                if !bun_sys::exists_z(&full_path) {
                     bun_core::warn!(
                         "No bin file found at {}",
                         bun_core::fmt::EscapeControlChars(bstr::BStr::new(bin_path))
@@ -414,7 +397,8 @@ impl PmPkgCommand {
         if path.iter().any(|segment| segment.is_append()) {
             return Err(crate::Error::InvalidPath);
         }
-        Self::query_in(root, &path, key, &mut Vec::new(), false, out)
+        Self::query_in(root, &path, key, &mut Vec::new(), false, out);
+        Ok(())
     }
 
     /// `label` is the path walked so far. Once an array was `expanded`, the value is labeled with
@@ -426,10 +410,10 @@ impl PmPkgCommand {
         label: &mut Vec<u8>,
         expanded: bool,
         out: &mut StringArrayHashMap<Expr>,
-    ) -> Result<(), Error> {
+    ) {
         let [segment, rest @ ..] = path else {
-            out.put(if expanded { label.as_slice() } else { key }, value)?;
-            return Ok(());
+            out.put(if expanded { label.as_slice() } else { key }, value);
+            return;
         };
         let label_len = label.len();
         match &value.data {
@@ -437,13 +421,13 @@ impl PmPkgCommand {
                 Some(index) => {
                     if let Some(item) = array.items.slice().get(index) {
                         let _ = write!(label, "[{index}]");
-                        Self::query_in(*item, rest, key, label, expanded, out)?;
+                        Self::query_in(*item, rest, key, label, expanded, out);
                     }
                 }
                 None => {
                     for (index, item) in array.items.slice().iter().enumerate() {
                         let _ = write!(label, "[{index}]");
-                        Self::query_in(*item, path, key, label, true, out)?;
+                        Self::query_in(*item, path, key, label, true, out);
                         label.truncate(label_len);
                     }
                 }
@@ -459,13 +443,12 @@ impl PmPkgCommand {
                     if segment.bracketed {
                         label.push(b']');
                     }
-                    Self::query_in(next, rest, key, label, expanded, out)?;
+                    Self::query_in(next, rest, key, label, expanded, out);
                 }
             }
             _ => {}
         }
         label.truncate(label_len);
-        Ok(())
     }
 
     /// `[...]` holds one literal name, dots included. `E::Object::put` keeps the slices of `key`.
@@ -507,7 +490,8 @@ impl PmPkgCommand {
         }
 
         let expr = Self::parse_value(key, value, parse_json);
-        Self::set_in_container(root, b"package.json", key, &path, expr)
+        Self::set_in_container(root, b"package.json", key, &path, expr);
+        Ok(())
     }
 
     /// Like in npm, only the final segment may replace a value. Any other value in the way is an
@@ -518,9 +502,9 @@ impl PmPkgCommand {
         key: &[u8],
         path: &[Segment<'_>],
         value: Expr,
-    ) -> Result<(), Error> {
+    ) {
         let [segment, rest @ ..] = path else {
-            return Ok(());
+            return;
         };
         let slot_name = &key[..segment.end];
 
@@ -549,11 +533,11 @@ impl PmPkgCommand {
                 }
             };
             if index == len {
-                array.push(cli_arena(), Expr::init(E::Null {}, Loc::EMPTY))?;
+                array.push(cli_arena(), Expr::init(E::Null {}, Loc::EMPTY));
             }
             let Some(next) = rest.first() else {
                 array.items[index] = value;
-                return Ok(());
+                return;
             };
             let mut child = Self::child_container(Some(array.items[index]), *next, key, slot_name);
             array.items[index] = child;
@@ -573,11 +557,11 @@ impl PmPkgCommand {
             .e_object_mut()
             .expect("set_value checks the root and child_container only returns arrays or objects");
         let Some(next) = rest.first() else {
-            object.put(cli_arena(), name, value)?;
-            return Ok(());
+            object.put(cli_arena(), name, value);
+            return;
         };
         let mut child = Self::child_container(object.get(name), *next, key, slot_name);
-        object.put(cli_arena(), name, child)?;
+        object.put(cli_arena(), name, child);
         Self::set_in_container(&mut child, slot_name, key, rest, value)
     }
 
@@ -611,16 +595,17 @@ impl PmPkgCommand {
 
         let source = Source::init_path_string(key, data);
         let mut log = Log::init();
-        match json::parse_utf8_impl::<true>(&source, &mut log, cli_arena()) {
+        match json::parse_utf8_impl::<true>(&source, &log, cli_arena()) {
             Ok(expr) if Self::has_only_json_literals(expr, data) => expr,
             _ => {
                 let reason: &[u8] = log
                     .msgs
+                    .get_mut()
                     .iter()
                     .find(|msg| msg.kind == bun_ast::Kind::Err)
                     .map_or(b"Syntax Error", |msg| &msg.data.text);
                 Output::err_generic(
-                    "Invalid JSON value for <b>\"{s}\"<r>: {s}",
+                    bun_core::pretty_str!(stderr, "Invalid JSON value for <b>\"{s}\"<r>: {s}"),
                     (bstr::BStr::new(key), bstr::BStr::new(reason)),
                 );
                 bun_core::note!(
@@ -742,9 +727,9 @@ impl PmPkgCommand {
 
         let content = writer.ctx.written_without_trailing_zero();
         if dry_run {
-            let _ = Output::writer().write_all(content);
+            Output::writer().write_all(content);
             if !preserve_newline {
-                let _ = Output::writer().write_all(b"\n");
+                Output::writer().write_all(b"\n");
             }
             Output::flush();
             return;

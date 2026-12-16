@@ -5,7 +5,7 @@ use bun_core::lexer::end_of_run;
 use bun_core::{Output, Timespec, TimespecMockMode};
 use bun_core::strings;
 use bun_jsc::event_loop::TopLevelWaitError;
-use bun_jsc::virtual_machine::{VirtualMachine, runtime_hooks};
+use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine, runtime_hooks};
 use bun_jsc::{
     JSInternalPromise, JSPromise, JSValue, JsError, JsResult,
     StringJsc as _, Strong, bun_string_jsc, js_promise,
@@ -87,8 +87,12 @@ pub(crate) struct Environment {
     comment: Option<Result<TestEnvironment, Box<[u8]>>>,
     options: Option<Box<[u8]>>,
     project: TestEnvironment,
-    is_entered: bool,
-    teardown: Option<Strong>,
+    stage: Stage,
+}
+
+enum Stage {
+    Fresh,
+    Entered { teardown: Option<Strong> },
 }
 
 impl Environment {
@@ -107,8 +111,7 @@ impl Environment {
                 .filter(|text| !text.is_empty())
                 .map(Box::from),
             project,
-            is_entered: false,
-            teardown: None,
+            stage: Stage::Fresh,
         }
     }
 
@@ -120,16 +123,17 @@ impl Environment {
         }
     }
 
-    pub(crate) fn load_entry_point(
+    pub(crate) fn load_entry_point<'a>(
         &mut self,
-        vm: &mut VirtualMachine,
+        vm: &'a VirtualMachine,
         path: &[u8],
-    ) -> crate::Result<*mut JSInternalPromise> {
-        if !core::mem::replace(&mut self.is_entered, true) {
+    ) -> crate::Result<&'a JSInternalPromise> {
+        if let Stage::Fresh = self.stage {
+            self.stage = Stage::Entered { teardown: None };
             if let Some(rejected) = self.enter(vm, path)? {
                 return Ok(rejected);
             }
-        } else if let Some(function) = &self.teardown {
+        } else if let Stage::Entered { teardown: Some(function) } = &self.stage {
             // --rerun-each loads the file again. It only needs a new environment if the window was closed.
             let is_closed = match function
                 .get()
@@ -150,11 +154,11 @@ impl Environment {
 
     /// An unsupported pragma only warns, so files with pragmas that older `bun test` versions ignored keep running.
     #[optimize(size)]
-    fn enter(
+    fn enter<'a>(
         &mut self,
-        vm: &mut VirtualMachine,
+        vm: &'a VirtualMachine,
         path: &[u8],
-    ) -> crate::Result<Option<*mut JSInternalPromise>> {
+    ) -> crate::Result<Option<&'a JSInternalPromise>> {
         let kind = match &self.comment {
             None => self.project,
             Some(Ok(kind)) => *kind,
@@ -174,8 +178,8 @@ impl Environment {
         };
 
         // Without --isolate preloads run only once, so run them in the project's environment, not the first file's.
-        if !vm.test_isolation_enabled
-            && !vm.preload.is_empty()
+        if !vm.test_isolation_enabled.get()
+            && !vm.preload.get().is_empty()
             && (kind != self.project || self.options.is_some())
         {
             let project = match setup(vm, self.project, None, path, false) {
@@ -183,42 +187,44 @@ impl Environment {
                 Err(err) => return rejected(vm, err).map(Some),
             };
             vm.set_main(Some(path));
-            let _ = vm.ensure_debugger(true);
-            let hooks = runtime_hooks().expect("RuntimeHooks not installed");
-            // SAFETY: `vm` is the live per-thread VM.
-            let rejected_preload = unsafe { (hooks.load_preloads)(vm) }?;
+            vm.ensure_debugger(true);
+            let hooks = runtime_hooks();
+            let load = (hooks.load_preloads)(vm, bun_jsc::virtual_machine::AfterPreloads::Nothing)?;
+            let load = vm.wait_for_test_runner_load(path).unwrap_or(load);
             if let Some(project) = project {
                 teardown(vm, &project);
             }
-            if !rejected_preload.is_null() {
-                return Ok(Some(rejected_preload));
+            if load.status() == js_promise::Status::Rejected {
+                return Ok(Some(load));
             }
         }
 
         let options = self.options.as_deref();
-        self.teardown = match setup(vm, kind, options, path, self.comment.is_some()) {
-            Ok(teardown) => teardown,
+        self.stage = match setup(vm, kind, options, path, self.comment.is_some()) {
+            Ok(teardown) => Stage::Entered { teardown },
             Err(err) => return rejected(vm, err).map(Some),
         };
         Ok(None)
     }
 
     #[optimize(size)]
-    pub(crate) fn teardown(&mut self, vm: &mut VirtualMachine) {
-        if let Some(function) = self.teardown.take() {
+    pub(crate) fn teardown(&mut self, vm: &VirtualMachine) {
+        if let Stage::Entered { teardown: function } = &mut self.stage
+            && let Some(function) = function.take()
+        {
             teardown(vm, &function);
         }
     }
 }
 
 pub(crate) fn is_in_preload() -> bool {
-    VirtualMachine::get().is_in_preload
+    VirtualMachine::get().is_in_preload.get()
 }
 
-fn rejected(vm: &VirtualMachine, err: JsError) -> crate::Result<*mut JSInternalPromise> {
+fn rejected(vm: &VirtualMachine, err: JsError) -> crate::Result<&JSInternalPromise> {
     let promise = JSPromise::rejected_promise_with_caught_exception(vm.global(), err)?;
     promise.set_handled();
-    Ok(std::ptr::from_mut(promise))
+    Ok(promise)
 }
 
 /// The reporter prints the file name lazily, so force it out before printing a warning about the file.
@@ -236,9 +242,8 @@ fn setup(
     path: &[u8],
     is_from_comment: bool,
 ) -> JsResult<Option<Strong>> {
-    let is_left =
-        Jest::runner().is_some_and(|runner| core::mem::take(&mut runner.environment_is_left));
-    if kind == TestEnvironment::Node && !is_left && !vm.test_isolation_state.shares_global {
+    let is_left = Jest::runner().is_some_and(|runner| runner.environment_is_left.take());
+    if kind == TestEnvironment::Node && !is_left && !vm.test_isolation_state.shares_global.get() {
         return Ok(None);
     }
     let global = vm.global();
@@ -252,9 +257,9 @@ fn setup(
                 None => JSValue::UNDEFINED,
             },
             bun_string_jsc::create_utf8_for_js(global, path)?,
-            JSValue::from(!vm.test_isolation_enabled),
+            JSValue::from(!vm.test_isolation_enabled.get()),
             JSValue::from(is_from_comment),
-            JSValue::from(vm.test_isolation_state.shares_global),
+            JSValue::from(vm.test_isolation_state.shares_global.get()),
         ],
     )?;
     if teardown.is_string() {
@@ -269,7 +274,7 @@ fn setup(
 }
 
 #[optimize(size)]
-fn teardown(vm: &mut VirtualMachine, function: &Strong) {
+fn teardown(vm: &VirtualMachine, function: &Strong) {
     let global = vm.global();
     let error = match function
         .get()
@@ -278,7 +283,7 @@ fn teardown(vm: &mut VirtualMachine, function: &Strong) {
         Ok(result) => {
             let Some(promise) = result.as_any_promise() else {
                 if let (true, Some(runner)) = (result == JSValue::TRUE, Jest::runner()) {
-                    runner.environment_is_left = true;
+                    runner.environment_is_left.set(true);
                 }
                 return;
             };
@@ -287,7 +292,7 @@ fn teardown(vm: &mut VirtualMachine, function: &Strong) {
             // Same time limit as a hook. No timer is armed for it, so it's only checked when the event loop wakes up.
             let timeout = Jest::runner().map_or(0, |runner| runner.default_timeout_ms);
             let deadline = Timespec::ms_from_now(TimespecMockMode::ForceRealTime, timeout.into());
-            let waited = vm.event_loop_ref().wait_at_top_level(|| {
+            let waited = vm.event_loop().wait_at_top_level(|| {
                 promise.status() != js_promise::Status::Pending
                     || (timeout != 0
                         && Timespec::now(TimespecMockMode::ForceRealTime).greater(&deadline))
@@ -308,5 +313,5 @@ fn teardown(vm: &mut VirtualMachine, function: &Strong) {
         }
         Err(err) => global.take_exception(err),
     };
-    let _ = vm.uncaught_exception(global, error, false);
+    let _ = vm.uncaught_exception(global, error, ErrorOrigin::UncaughtException);
 }

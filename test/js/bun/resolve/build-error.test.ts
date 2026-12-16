@@ -140,6 +140,100 @@ test.concurrent(
   },
 );
 
+// An import statement makes a file an ES module. A file for several module systems also asks for `typeof module`.
+const guarded = `import { sep } from "node:path";
+if (typeof module === "object" && module.exports) module.exports = { sep };
+function browserify() {
+  exports.sep = sep;
+}
+console.log(typeof module, typeof exports, typeof require, typeof sep);
+`;
+test.concurrent.each(["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"])(
+  "an import statement next to typeof module makes a .%s file an ES module on every path",
+  async extension => {
+    const file = `./guarded.${extension}`;
+    using dir = tempDir("build-error-guarded", {
+      [file]: guarded,
+      "imports.mjs": `await import("${file}");`,
+      "requires.cjs": `require("${file}");`,
+      [`guarded.test.${extension}`]: `${guarded}test("loads", () => {});\n`,
+    });
+    const commands = [[file], ["imports.mjs"], ["requires.cjs"], ["test", `./guarded.test.${extension}`]];
+    const runs = await Promise.all(
+      commands.map(async args => {
+        await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout: stdout.split("\n").at(-2), stderr: exitCode ? stderr : "", exitCode };
+      }),
+    );
+    const loads = { stdout: "undefined undefined function string", stderr: "", exitCode: 0 };
+    expect(runs).toEqual(commands.map(() => loads));
+  },
+);
+
+// `require()` of a WebAssembly file gives its path. What stands in for `import source` in a CommonJS file is `import.source()`.
+test.concurrent("the note for a source phase import next to module.exports names import.source()", async () => {
+  using dir = tempDir("build-error-mixed-source-phase", {
+    "mixed.js": `import source mod from "./add.wasm";\nmodule.exports = { mod };`,
+    "mixed.cjs": `import source mod from "./add.wasm";\nexports.mod = mod;`,
+    "deferred.js": `import defer * as ns from "./dep.js";\nmodule.exports = { ns };`,
+    "main.js": `
+      const out = {};
+      const notes = e => e.notes.map(note => note.message);
+      for (const file of ["./mixed.js", "./mixed.cjs", "./deferred.js"]) {
+        try {
+          await import(file);
+        } catch (e) {
+          out["import " + file] = notes(e);
+        }
+        try {
+          require(file);
+        } catch (e) {
+          out["require " + file] = notes(e);
+        }
+      }
+      console.log(JSON.stringify(out));
+    `,
+  });
+
+  const spawn = (entry: string) => Bun.spawn({ cmd: [bunExe(), entry], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+  await using proc = spawn("main.js");
+  await using js = spawn("mixed.js");
+  await using cjs = spawn("mixed.cjs");
+
+  const [stdout, stderr, exitCode, jsStderr, jsExitCode, cjsStderr, cjsExitCode] = await Promise.all([
+    proc.stdout.text(),
+    proc.stderr.text(),
+    proc.exited,
+    js.stderr.text(),
+    js.exited,
+    cjs.stderr.text(),
+    cjs.exited,
+  ]);
+
+  const source = 'Try import.source("./add.wasm") instead';
+  const deferred = 'Try require("./dep.js") instead';
+  const becauseOfModule = "This file is CommonJS because 'module' was used";
+  const becauseOfExports = "This file is CommonJS because 'exports' was used";
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toEqual({
+    "import ./mixed.js": [source, becauseOfModule],
+    "require ./mixed.js": [source, becauseOfModule],
+    "import ./mixed.cjs": [source, becauseOfExports],
+    "require ./mixed.cjs": [source, becauseOfExports],
+    "import ./deferred.js": [deferred, becauseOfModule],
+    "require ./deferred.js": [deferred, becauseOfModule],
+  });
+  for (const entryStderr of [jsStderr, cjsStderr]) {
+    expect(entryStderr).toContain("error: Cannot use import statement with CommonJS-only features");
+    expect(entryStderr).toContain(`note: ${source}`);
+    expect(entryStderr).not.toContain("Try require(");
+  }
+  expect(exitCode).toBe(0);
+  expect(jsExitCode).toBe(1);
+  expect(cjsExitCode).toBe(1);
+});
+
 test("import whose transpile log holds a resolve error rejects with a ResolveMessage next to the BuildMessage", async () => {
   // A macro import that cannot be resolved is logged by the resolver while the
   // file is being transpiled, so process_fetch_log sees one Resolve-metadata
@@ -177,7 +271,7 @@ test("import whose transpile log holds a resolve error rejects with a ResolveMes
     },
     {
       name: "BuildMessage",
-      message: '"MacroNotFound" error in macro',
+      message: "The macro failed: MacroNotFound",
     },
   ]);
 });

@@ -1,7 +1,6 @@
 use std::io::Write as _;
 
 use bun_alloc::Arena;
-use bun_ast::Log;
 use bun_core::String as BunString;
 use bun_core::output::{ColorDepth, Source as OutputSource};
 use bun_css::values::color::RGBA;
@@ -23,10 +22,10 @@ fn color_int_from_js(
     input: JSValue,
     property: &'static str,
 ) -> JsResult<u8> {
-    if input.is_empty() || input.is_undefined() || !input.is_number() {
+    let Some(number) = input.get_number() else {
         return Err(global.throw_invalid_argument_type("color", property, "integer"));
-    }
-    Ok(clamp_to_u8(input.as_number()))
+    };
+    Ok(clamp_to_u8(number))
 }
 
 /// `list` is an array, a typed array or an `ArrayBuffer`.
@@ -60,6 +59,8 @@ fn rgba_from_channels(channels: &ColorChannels) -> RGBA {
 pub(crate) mod ansi256 {
     use std::io::Write as _;
 
+    use bun_core::LosslessFrom;
+
     const Q2C: [u32; 6] = [0x00, 0x5f, 0x87, 0xaf, 0xd7, 0xff];
 
     fn sqdist(r_: u32, g_: u32, b_: u32, r: u32, g: u32, b: u32) -> u32 {
@@ -81,11 +82,11 @@ pub(crate) mod ansi256 {
 
     fn get(r: u32, g: u32, b: u32) -> u32 {
         let qr = to_6_cube(r);
-        let cr = Q2C[usize::try_from(qr).expect("int cast")];
+        let cr = Q2C[usize::lossless_from(qr)];
         let qg = to_6_cube(g);
-        let cg = Q2C[usize::try_from(qg).expect("int cast")];
+        let cg = Q2C[usize::lossless_from(qg)];
         let qb = to_6_cube(b);
-        let cb = Q2C[usize::try_from(qb).expect("int cast")];
+        let cb = Q2C[usize::lossless_from(qb)];
 
         if cr == r && cg == g && cb == b {
             return 16u32
@@ -184,9 +185,7 @@ pub(crate) fn color<'a>(
     use bun_css::CssColor;
     use bun_css::values::color::{Colorspace as _, HSL, LAB, SRGB};
 
-    let log = Log::init();
-
-    let parsed_color: css::CssColorParseResult = match input {
+    let parsed_color: Option<CssColor> = match input {
         ColorInput::Missing => {
             return Err(cx
                 .global()
@@ -208,23 +207,23 @@ pub(crate) fn color<'a>(
                 255
             };
 
-            Ok(CssColor::Rgba(RGBA {
+            Some(CssColor::Rgba(RGBA {
                 alpha,
                 red,
                 green,
                 blue,
             }))
         }
-        ColorInput::List(list) => Ok(CssColor::Rgba(rgba_from_list(cx.global(), list.to_js())?)),
+        ColorInput::List(list) => Some(CssColor::Rgba(rgba_from_list(cx.global(), list.to_js())?)),
         ColorInput::Buffer(buffer) => {
             let (global, buffer) = (cx.global(), buffer.to_js());
-            Ok(CssColor::Rgba(if buffer.js_type() == JSType::DataView {
+            Some(CssColor::Rgba(if buffer.js_type() == JSType::DataView {
                 rgba_from_channels(&ColorChannels::from_js(global, buffer)?)
             } else {
                 rgba_from_list(global, buffer)?
             }))
         }
-        ColorInput::Channels(channels) => Ok(CssColor::Rgba(rgba_from_channels(&channels))),
+        ColorInput::Channels(channels) => Some(CssColor::Rgba(rgba_from_channels(&channels))),
         ColorInput::Text(text) => {
             // MimallocArena::new() calls mi_heap_new(), so defer creation to the
             // paths that actually allocate.
@@ -236,27 +235,14 @@ pub(crate) fn color<'a>(
                 css::css_parser::ParserOpts::CLIP_COLORS,
                 None,
             );
-            CssColor::parse(&mut parser)
+            CssColor::parse(&mut parser).ok()
         }
     };
     let heap = &cx.heap;
 
     match parsed_color {
-        Err(err) => {
-            if log.msgs.is_empty() {
-                return Ok(None);
-            }
-
-            let kind_name = match err.basic().kind {
-                css::BasicParseErrorKind::unexpected_token(_) => "unexpected_token",
-                css::BasicParseErrorKind::end_of_input => "end_of_input",
-                css::BasicParseErrorKind::at_rule_invalid(_) => "at_rule_invalid",
-                css::BasicParseErrorKind::at_rule_body_invalid => "at_rule_body_invalid",
-                css::BasicParseErrorKind::qualified_rule_invalid => "qualified_rule_invalid",
-            };
-            return Err(heap.error(format_args!("color() failed to parse {}", kind_name)));
-        }
-        Ok(result) => {
+        None => Ok(None),
+        Some(result) => {
             let format: OutputColorFormat = if output_format == OutputColorFormat::Ansi {
                 match OutputSource::color_depth() {
                     // No color terminal, therefore return an empty string

@@ -1,7 +1,7 @@
 use bun_ast::{Kind, Log};
 
 use super::super::Diagnostics;
-use super::super::engine_records::internal_error_text;
+use super::super::engine_records::{internal_error_text, package_with_slow_code};
 use super::{describe, kinds_and_texts, text, written};
 use crate::diagnostic_codes::Code;
 use crate::engine::{
@@ -38,7 +38,8 @@ fn texts() -> SourceTexts {
             "/p/node_modules/b/b.js",
             "dependency;\n",
             ModuleOrigin::Dependency,
-        ),
+        )
+        .map(|source| source.with_package_name(Some(Box::from(*b"b")))),
         source("node:http", "runtime;\n", ModuleOrigin::Runtime),
     ])
 }
@@ -143,9 +144,26 @@ fn engine_warning_prints_number_and_compiled_line() {
         describe(&log),
         [format!("/p/a.ts:2:1 Warn TS{number}: runs slowly")]
     );
-    let location = log.msgs[0].data.location.as_ref().expect("a location");
+    let msgs = log.msgs.take();
+    let location = msgs[0].data.location.as_ref().expect("a location");
     assert_eq!(location.line_text.as_deref(), Some(&b"second;"[..]));
-    assert_eq!((log.errors, log.warnings), (0, 1));
+    assert_eq!((log.errors.get(), log.warnings.get()), (0, 1));
+}
+
+#[test]
+fn slow_code_is_counted_only_in_packages() {
+    let slow = UserDiagnosticKind::RegExpPatternNotConstant;
+    let texts = texts();
+    let package_of = |kind, location| {
+        let record = user_diagnostic(kind, location);
+        package_with_slow_code(&record, &texts).map(<[u8]>::to_vec)
+    };
+    assert_eq!(package_of(slow, at(DEPENDENCY, 0)), Some(b"b".to_vec()));
+    assert_eq!(package_of(slow, at(PROGRAM, 0)), None);
+    assert_eq!(package_of(slow, at(RUNTIME, 0)), None);
+    assert_eq!(package_of(slow, NO_LOCATION), None);
+    assert_eq!(package_of(WARNING, at(DEPENDENCY, 0)), None);
+    assert_eq!(package_of(ERROR, at(DEPENDENCY, 0)), None);
 }
 
 #[test]
@@ -176,8 +194,9 @@ fn engine_error_in_dependency_stops_build() {
 fn engine_record_without_location_has_none() {
     let log = written_record(ERROR, NO_LOCATION);
     assert_eq!(log.msgs.len(), 1);
-    assert_eq!(log.msgs[0].kind, Kind::Err);
-    assert!(log.msgs[0].data.location.is_none());
+    let msgs = log.msgs.take();
+    assert_eq!(msgs[0].kind, Kind::Err);
+    assert!(msgs[0].data.location.is_none());
 }
 
 #[test]
@@ -259,14 +278,14 @@ fn empty_engine_text_uses_template_of_kind() {
 fn equal_engine_records_print_once() {
     let record = user_diagnostic(WARNING, at(PROGRAM, 7));
     let log = written(add_all(&[(record, "runs slowly"), (record, "runs slowly")]));
-    assert_eq!((log.msgs.len(), log.warnings), (1, 1));
+    assert_eq!((log.msgs.len(), log.warnings.get()), (1, 1));
 
     let elsewhere = user_diagnostic(WARNING, at(PROGRAM, 0));
     let log = written(add_all(&[
         (record, "runs slowly"),
         (elsewhere, "runs slowly"),
     ]));
-    assert_eq!((log.msgs.len(), log.warnings), (2, 2));
+    assert_eq!((log.msgs.len(), log.warnings.get()), (2, 2));
 }
 
 #[test]
@@ -299,9 +318,10 @@ fn warning_at_witness_prints_number_arguments_and_compiled_line() {
     let sentence = sentence_of(code, arguments);
     assert!(sentence.contains("./worker.ts"));
     assert_eq!(describe(&log), [format!("/p/a.ts:2:1 Warn {sentence}")]);
-    let location = log.msgs[0].data.location.as_ref().expect("a location");
+    let msgs = log.msgs.take();
+    let location = msgs[0].data.location.as_ref().expect("a location");
     assert_eq!(location.line_text.as_deref(), Some(&b"second;"[..]));
-    assert_eq!((log.errors, log.warnings), (0, 1));
+    assert_eq!((log.errors.get(), log.warnings.get()), (0, 1));
 }
 
 #[test]
@@ -314,7 +334,8 @@ fn warning_at_witness_without_location_has_none() {
         kinds_and_texts(&log),
         [(Kind::Warn, sentence_of(code, &[]))]
     );
-    assert!(log.msgs[0].data.location.is_none());
+    let msgs = log.msgs.take();
+    assert!(msgs[0].data.location.is_none());
 }
 
 #[test]
@@ -327,7 +348,8 @@ fn warning_at_witness_in_runtime_module_is_printed() {
         kinds_and_texts(&log),
         [(Kind::Warn, sentence_of(code, &[]))]
     );
-    let location = log.msgs[0].data.location.as_ref().expect("a location");
+    let msgs = log.msgs.take();
+    let location = msgs[0].data.location.as_ref().expect("a location");
     assert_eq!(location.line_text.as_deref(), Some(&b"runtime;"[..]));
 }
 
@@ -339,13 +361,14 @@ fn warning_at_witness_in_module_without_source_has_no_location() {
         kinds_and_texts(&log),
         [(Kind::Warn, sentence_of(code, &[]))]
     );
-    assert!(log.msgs[0].data.location.is_none());
+    let msgs = log.msgs.take();
+    assert!(msgs[0].data.location.is_none());
 }
 
 #[test]
 fn worker_start_of_no_place_warns_nobody() {
     let mut diagnostics = Diagnostics::new();
-    diagnostics.add_worker_start_without_name(&witness(NO_LOCATION), &texts());
+    diagnostics.add_worker_start_without_name(&witness(NO_LOCATION), b"", &texts());
     assert!(written(diagnostics).msgs.is_empty());
 }
 
@@ -356,8 +379,8 @@ fn worker_start_at_place_warns_there() {
         ..witness(at(PROGRAM, 7))
     };
     let mut diagnostics = Diagnostics::new();
-    diagnostics.add_worker_start_without_name(&seen, &texts());
-    let sentence = sentence_of(Code::WorkerStartedFromUnknownValue, &[]);
+    diagnostics.add_worker_start_without_name(&seen, b"", &texts());
+    let sentence = sentence_of(Code::WorkerStartedFromUnknownValue, &[b""]);
     assert_eq!(
         describe(&written(diagnostics)),
         [format!("/p/a.ts:2:1 Warn {sentence}")]

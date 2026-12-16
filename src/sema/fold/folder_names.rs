@@ -1,38 +1,37 @@
 use super::evaluate::Value;
 use super::folder::{Effects, Folded, Folder};
 use super::inputs::{
-    DefinePath, DefineRoot, DefineValue, LinkForm, PathState, RuntimeValueKind, StoredByMocks,
+    DefineRoot, DefineValue, LinkForm, PathState, RuntimeValueKind, StoredByMocks,
 };
 use super::run_order::RunOrder;
 use super::{Constant, Decision, FoldedValue};
 use crate::atom::{Atom, known};
 use crate::bind::{
-    Binding, BindingInitializer, BindingKind, CommonJsVariable, Decl, ScopeKind, SymbolId,
+    Binding, BindingInitializer, BindingKind, CommonJsVariable, Decl, PatParent, ScopeKind,
+    SymbolId,
 };
-use crate::hir::{Chain, ExprId, ExprKind, ImportId, MemberKey, NodeData, UnOp};
+use crate::hir::{
+    Chain, ExprFlags, ExprId, ExprKind, Flags, FnId, ImportId, MemberKey, NodeData, UnOp,
+};
 use crate::hir_from_data::DataValue;
 use crate::import_sites::is_in_with_scope;
 use crate::module_format::settled_main_module_operand;
+use bun_sort::SortByNumber;
 use std::cell::Cell;
 
 impl<'s> Folder<'_, 's> {
     pub(super) fn fold_ident(&mut self, e: ExprId, name: Atom) -> Folded {
         let binding = self.bound.binding(e);
-        let is_bound_through_name_in_place = self.is_bound_through_name_in_place(binding, name);
-        if is_bound_through_name_in_place
-            && let Some(root) = self.inputs.root(DefineRoot::Global(name))
-            && let Some(DefineValue::GlobalPath(path @ &[_, _, ..])) = self.inputs.value_of(root)
-        {
-            return self.decide(e, Decision::GlobalPath(path));
-        }
         match binding {
             Binding::Free
             | Binding::CommonJs(
                 CommonJsVariable::Require | CommonJsVariable::Filename | CommonJsVariable::Dirname,
-            ) if self.is_define_root(e) && !is_bound_through_name_in_place => {
+            ) if self.is_define_root(e) => {
                 let root = self.inputs.root(DefineRoot::Global(name));
+                let root = root.filter(|_| self.may_be_replaced(e, name));
                 let state = root.map(|root| PathState {
                     has_dynamic_root: !self.has_static_lookup(e),
+                    is_left_by_parser: self.hir.is_replaced_by_parser(e),
                     ..root
                 });
                 match self.try_decide_define(e, state) {
@@ -46,13 +45,23 @@ impl<'s> Folder<'_, 's> {
         }
     }
 
+    fn may_be_replaced(&self, e: ExprId, name: Atom) -> bool {
+        !self.hir.is_in_known_evaluation(self.hir[e].pos)
+            || (matches!(name, known::undefined | known::NaN | known::Infinity)
+                && self.has_static_lookup(e))
+    }
+
     fn fold_symbol_read(&mut self, e: ExprId, symbol: SymbolId) -> Folded {
         let kind = self.bound.binding_kind(symbol);
         if kind == BindingKind::Import {
-            if self.is_process_import(symbol) && self.is_define_root(e) {
+            if self.is_process_import(symbol)
+                && self.is_define_root(e)
+                && !self.hir.is_in_known_evaluation(self.hir[e].pos)
+            {
                 let root = DefineRoot::Global(self.atoms.intern(b"process"));
                 let state = self.inputs.root(root).map(|root| PathState {
                     has_optional_link: true,
+                    is_left_by_parser: true,
                     has_dynamic_root: !self.has_static_lookup(e),
                     ..root
                 });
@@ -62,26 +71,74 @@ impl<'s> Folder<'_, 's> {
                 return folded;
             }
         }
+        if kind == BindingKind::Parameter
+            && self.names_of_undefined().binary_search(&symbol).is_ok()
+            && self.has_static_lookup(e)
+            && !self.is_assignment_target(e)
+            && !self.is_delete_operand(e)
+        {
+            self.mark_folded_by_build_alone(e);
+            return self.decide(e, Decision::Constant(Constant::Undefined));
+        }
         match self.fold_enum_member_named(e, symbol) {
             Some(folded) => folded,
             None => self.fold_const_read(e, symbol, kind),
         }
     }
 
-    fn is_bound_through_name_in_place(&self, binding: Binding, name: Atom) -> bool {
-        let written = DefinePath {
-            root: DefineRoot::Global(name),
-            members: &[],
+    /// Parameters that no argument is passed for.
+    fn names_of_undefined(&self) -> &[SymbolId] {
+        self.names_of_undefined.get_or_init(|| {
+            let (hir, bound) = (self.hir, self.bound);
+            let mut names: Vec<SymbolId> = Vec::new();
+            for function in (0..hir.fns.len() as u32).map(FnId) {
+                let call = bound.get_immediately_invoked_function_expression(hir, function);
+                if call.is_some_and(|call| hir[call].args.len() < hir[function].params.len()) {
+                    let parameters = hir[function].params.iter();
+                    let symbols = parameters
+                        .filter_map(|it| bound.declared_symbol(Decl::Param(hir[it].pat)).some());
+                    names.extend(symbols.filter(|&it| self.is_parameter_without_argument(it)));
+                }
+            }
+            names.sort_numbers();
+            names
+        })
+    }
+
+    /// The only call of the function stands where the function is written, and passes fewer arguments.
+    fn is_parameter_without_argument(&self, symbol: SymbolId) -> bool {
+        let (hir, bound) = (self.hir, self.bound);
+        let &[Decl::Param(pattern)] = bound.symbol(symbol).decls else {
+            return false;
         };
-        let mut names_in_place = self.inputs.names_in_place.iter();
-        if !names_in_place.any(|it| it.path == written) {
+        let PatParent::Param(parameter) = bound.pat_parent[pattern.idx()] else {
+            return false;
+        };
+        let function = bound.param_fn[parameter.idx()];
+        let record = hir[parameter];
+        if record.default.is_some()
+            || record.flags.contains(Flags::REST)
+            || !bound.is_called_only_where_written(hir, function)
+            || !bound.is_stable_binding(symbol)
+        {
             return false;
         }
-        match binding {
-            Binding::Free => false,
-            Binding::Symbol(symbol) => self.bound.symbol(symbol).name != name,
-            Binding::Arguments(_) | Binding::CommonJs(_) => true,
-        }
+        let call = bound.get_immediately_invoked_function_expression(hir, function);
+        let Some(call) = call.map(|call| hir[call]) else {
+            return false;
+        };
+        let is_spread = |argument: ExprId| matches!(hir[argument].kind, ExprKind::Spread(_));
+        let Some(index) = hir[function].params.iter().position(|it| it == parameter) else {
+            return false;
+        };
+        let mut parameters_in_front = hir[function].params.iter().take(index);
+        call.chain == Chain::No
+            && !hir.ids(call.args).any(is_spread)
+            && call.args.len() <= index
+            && parameters_in_front.all(|it| {
+                let name = bound.declared_symbol(Decl::Param(hir[it].pat));
+                hir[it].default.is_none() && name.some().is_some()
+            })
     }
 
     fn is_process_import(&self, symbol: SymbolId) -> bool {
@@ -105,6 +162,17 @@ impl<'s> Folder<'_, 's> {
     pub(super) fn fold_member(&mut self, e: ExprId, chain: Chain) -> Folded {
         let hir = self.hir;
         let Some((obj, MemberKey::Name(name))) = hir.member_key(e) else {
+            if let Some((obj, _)) = hir.member_key(e)
+                && let Some(&state) = self.path_states.get(&obj).filter(|it| it.is_dropped)
+            {
+                self.path_states.insert(
+                    e,
+                    PathState {
+                        node: None,
+                        ..state
+                    },
+                );
+            }
             return self.fold_read_out_of_literal(e, chain);
         };
         let is_in_chain = chain != Chain::No;
@@ -113,9 +181,17 @@ impl<'s> Folder<'_, 's> {
             is_index: hir.is_written_in_brackets(e) && !self.is_hot_of_import_meta(obj),
         };
         let object_state = self.path_states.get(&obj);
-        let object_state =
-            object_state.filter(|_| hir.is_name_resolved_by_transpiler(e, self.atoms.bytes(name)));
-        let state = object_state.and_then(|&state| self.inputs.child(state, name, form));
+        let is_computed = matches!(hir[e].kind, ExprKind::Index { index, .. } if hir.expr_flags(index).contains(ExprFlags::PASSED_LITERAL));
+        let written = if is_computed { Atom::NONE } else { name };
+        let state = object_state.and_then(|&state| self.inputs.child(state, written, form));
+        // `console.log.bind(console)` binds a function that does nothing.
+        if object_state.is_some_and(|it| it.is_dropped && !it.is_left_by_parser)
+            && state.is_none()
+            && self.is_called(e)
+        {
+            let bind = &[known::Function, known::prototype, known::bind];
+            return self.decide(e, Decision::GlobalPath(bind));
+        }
         if state.is_some()
             && let Some(folded) = self.try_decide_define(e, state)
         {
@@ -149,6 +225,17 @@ impl<'s> Folder<'_, 's> {
                 self.decide(e, Decision::Constant(Constant::Boolean(is_main)))
             }
             Some(_) | None => self.fold_read_out_of_literal(e, chain),
+        }
+    }
+
+    pub(super) fn may_read_main_of_import_meta(&self, meta: ExprId) -> bool {
+        let meta = self.find_outermost_cast(meta);
+        let member = self
+            .parent_expr(meta)
+            .and_then(|parent| self.hir.member_key(parent));
+        match member {
+            Some((object, MemberKey::Name(name))) if object == meta => name == known::main,
+            Some(_) | None => true,
         }
     }
 
@@ -200,7 +287,13 @@ impl<'s> Folder<'_, 's> {
     }
 
     pub(super) fn fold_import_meta(&mut self, e: ExprId) -> Folded {
-        let state = self.inputs.root(DefineRoot::ImportMeta);
+        let state = self
+            .inputs
+            .root(DefineRoot::ImportMeta)
+            .map(|root| PathState {
+                is_left_by_parser: self.hir.is_replaced_by_parser(e),
+                ..root
+            });
         self.try_decide_define(e, state).unwrap_or(Folded::UNKNOWN)
     }
 
@@ -227,7 +320,7 @@ impl<'s> Folder<'_, 's> {
         kind: BindingKind,
     ) -> Option<ExprId> {
         let init = self.find_initializer_of_stable_binding(symbol)?;
-        if init >= ident || !self.has_static_lookup(ident) {
+        if !self.hir.ends_before(init, ident) || !self.has_static_lookup(ident) {
             return None;
         }
         let is_read_behind = kind != BindingKind::Var || self.is_read_behind(ident, init);
@@ -265,7 +358,7 @@ impl<'s> Folder<'_, 's> {
         }
     }
 
-    fn is_exported_variable(&self, symbol: SymbolId) -> bool {
+    pub(super) fn is_exported_variable(&self, symbol: SymbolId) -> bool {
         let (hir, bound) = (self.hir, self.bound);
         let variables = self.exported_variables.get_or_init(|| {
             let exports = bound.table(bound.symbol(bound.file_symbol).exports);
@@ -282,7 +375,7 @@ impl<'s> Folder<'_, 's> {
                     _ => None,
                 })
                 .collect();
-            variables.sort_unstable();
+            variables.sort_numbers();
             variables
         });
         variables.binary_search(&symbol).is_ok()
@@ -295,6 +388,7 @@ impl<'s> Folder<'_, 's> {
             && self.is_folded_by_bun_run(init)
             && self.is_in_constant_prefix(init)
             && !self.is_in_enum_beside(ident, init)
+            && !self.is_in_later_case(ident, init)
     }
 
     fn is_inlined_by_plain_bun(&self, ident: ExprId, symbol: SymbolId, init: ExprId) -> bool {
@@ -326,7 +420,68 @@ impl<'s> Folder<'_, 's> {
         kind == BindingKind::Const && initializer.is_some_and(|it| self.is_read_behind(read, it))
     }
 
+    fn note_constant_read(&mut self, ident: ExprId, symbol: SymbolId) {
+        let Some(init) = self.find_initializer_of_stable_binding(symbol) else {
+            return;
+        };
+        if !self.hir.ends_before(init, ident)
+            || !self.has_static_lookup(ident)
+            || self.is_assignment_target(ident)
+            || (self.is_stored_by_mocks(symbol)
+                && !self.is_inlined_by_plain_bun(ident, symbol, init))
+        {
+            return;
+        }
+        let Some(constant) = self.find_constant_of_initializer(init) else {
+            return;
+        };
+        let order = self.run_order.get_or_init(|| RunOrder::new(self.hir));
+        if order.is_initialized_at(self.hir, self.bound, ident, init) {
+            self.constant_reads.push((ident, constant));
+            self.initialized_reads.insert(ident.idx());
+        }
+    }
+
+    fn find_constant_of_initializer(&self, init: ExprId) -> Option<Constant> {
+        if let FoldedValue::Constant(constant) = self.folded_value(init) {
+            return Some(constant);
+        }
+        let folded = self.folded(init).value;
+        match folded {
+            Value::Known(number)
+                if folded.is_number() && self.computes_with_initialized_reads(init) =>
+            {
+                Some(self.evaluator.to_constant(number))
+            }
+            _ => None,
+        }
+    }
+
+    fn computes_with_initialized_reads(&self, mut e: ExprId) -> bool {
+        loop {
+            e = self.hir.skip_type_assertions(e);
+            match self.hir[e].kind {
+                ExprKind::Number(_) => return true,
+                ExprKind::Ident(_) => return self.initialized_reads.contains(e.idx()),
+                ExprKind::Unary {
+                    op: UnOp::Plus | UnOp::Minus | UnOp::BitNot,
+                    operand,
+                } => e = operand,
+                ExprKind::Binary { left, right, .. } => {
+                    if !self.computes_with_initialized_reads(right) {
+                        return false;
+                    }
+                    e = left;
+                }
+                _ => return false,
+            }
+        }
+    }
+
     fn fold_const_read(&mut self, ident: ExprId, symbol: SymbolId, kind: BindingKind) -> Folded {
+        if let BindingKind::Const | BindingKind::Let | BindingKind::Var = kind {
+            self.note_constant_read(ident, symbol);
+        }
         let init = match kind {
             BindingKind::Const | BindingKind::Let | BindingKind::Var => {
                 self.find_only_initializer(ident, symbol, kind)
@@ -336,6 +491,12 @@ impl<'s> Folder<'_, 's> {
         let Some(init) = init else {
             return Folded::UNKNOWN;
         };
+        if kind == BindingKind::Let
+            && !self.is_assignment_target(ident)
+            && let FoldedValue::Constant(constant) = self.folded_value(init)
+        {
+            self.constants_of_lets.push((ident, constant));
+        }
         let is_const = kind == BindingKind::Const;
         let is_inlined = self.is_inlined_by_bun_run(ident, symbol, init);
         if !is_inlined {
@@ -355,7 +516,7 @@ impl<'s> Folder<'_, 's> {
                 self.copy_condition(ident, init);
                 let effects = match is_const {
                     true if self.note_constant_of_enum_member(ident, init) => {
-                        Effects::LeftOutByBunRun
+                        self.folded(init).effects
                     }
                     true => Effects::DeadZoneCheck,
                     false => Effects::Unknown,
@@ -374,9 +535,13 @@ impl<'s> Folder<'_, 's> {
         let state = state?;
         self.path_states.insert(e, state);
         let value = self.inputs.value_of(state)?;
-        let is_renamed_identifier = matches!(self.hir[e].kind, ExprKind::Ident(_))
-            && matches!(value, DefineValue::GlobalPath(_));
-        if !is_renamed_identifier && self.is_assignment_target(e) {
+        if !matches!(value, DefineValue::GlobalPath(_)) && self.is_assignment_target(e) {
+            return None;
+        }
+        if (state.has_optional_link || state.ends_with_index)
+            && !matches!(value, DefineValue::RuntimeValue(_))
+            && self.is_delete_operand(e)
+        {
             return None;
         }
         let constant_globals = [known::undefined, known::NaN, known::Infinity];
@@ -387,6 +552,12 @@ impl<'s> Folder<'_, 's> {
         }
         Some(match value {
             DefineValue::Constant(constant) => self.decide(e, Decision::Constant(constant)),
+            DefineValue::GlobalPath([_])
+                if self.is_delete_operand(e)
+                    && self.bound.runtime.binding_of_defined_path(e) != Binding::Free =>
+            {
+                self.decide(e, Decision::Constant(Constant::Number(0.0)))
+            }
             DefineValue::GlobalPath(path) => self.decide(e, Decision::GlobalPath(path)),
             DefineValue::Data(data) => {
                 if let DataValue::Array(_) | DataValue::Object(_) = data {
@@ -451,6 +622,12 @@ impl<'s> Folder<'_, 's> {
     pub(super) fn is_assignment_target(&self, e: ExprId) -> bool {
         let target = self.find_outermost_cast(e);
         self.bound.get_assignment_target(self.hir, target).is_some()
+    }
+
+    fn is_called(&self, e: ExprId) -> bool {
+        let callee = self.find_outermost_cast(e);
+        let parent_kind = self.parent_expr(callee).map(|parent| self.hir[parent].kind);
+        matches!(parent_kind, Some(ExprKind::Call(call)) if self.hir[call].callee == callee)
     }
 
     pub(super) fn is_delete_operand(&self, e: ExprId) -> bool {

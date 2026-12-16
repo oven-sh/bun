@@ -1,18 +1,18 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunExe, tempDir } from "harness";
-import { readdirSync, readFileSync, realpathSync, statSync, utimesSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync } from "node:fs";
 import { join, relative } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 import {
   type EngineFunctions,
   findModuleHeldInPart,
+  functionFiles,
   functionIds,
   helperModules,
   locate,
   moduleList,
   sourceFiles,
   specifierOf,
-  typesOnlySchemas,
 } from "../../src/codegen/builtins-manifest-model";
 import { run } from "../aot/harness/run";
 
@@ -72,7 +72,14 @@ function createFixture(engine: EngineFunctions = engineFunctions) {
     manifest: file("builtins.manifest"),
     archive: file("builtin_sources.bin"),
     engineFlag: `--engine-functions=${file("aot_engine_functions.json")}`,
-    nameFlags: [`--bundled-helpers=${file("runtime.out.js")}`, `--evaluated-modules=${file("evaluated_modules.bin")}`],
+    otherFlags: [
+      `--manifest=${file("builtins.manifest")}`,
+      `--archive=${file("builtin_sources.bin")}`,
+      "--platform=linux",
+      "--arch=x64",
+      `--bundled-helpers=${file("runtime.out.js")}`,
+      `--evaluated-modules=${file("evaluated_modules.bin")}`,
+    ],
     [Symbol.dispose]: () => dir[Symbol.dispose](),
   };
 }
@@ -99,12 +106,8 @@ describe("builtins-manifest.ts", () => {
 
   beforeAll(async () => {
     fixture = createFixture();
-    const { manifest, archive, engineFlag, nameFlags } = fixture;
-    const runs = await Promise.all([
-      bun("run", script, "--debug=OFF", manifest, archive, engineFlag, ...nameFlags),
-      bun("run", script, "--debug=ON", fixture.file("debug.manifest"), engineFlag, ...nameFlags),
-    ]);
-    runs.forEach(expectSuccess);
+    const { manifest, engineFlag, otherFlags } = fixture;
+    expectSuccess(await bun("run", script, engineFlag, ...otherFlags));
     const lines = readFileSync(manifest, "utf8").trimEnd().split("\n");
     records = lines.map(line => line.split("\t"));
   }, generatorTimeout);
@@ -136,12 +139,13 @@ describe("builtins-manifest.ts", () => {
     expect(() => zstdDecompressSync(frames.get("node/os.ts")!.frame)).toThrow();
   });
 
-  test("the defines do not depend on --debug", () => {
+  test("the defines are those of a release build for the target", () => {
     expect(records).toContainEqual(["define", "IS_BUN_DEVELOPMENT", "false"]);
     expect(records).toContainEqual(["define", "process.env.NODE_ENV", '"production"']);
     const defines = records.filter(([kind]) => kind === "define");
     for (const [, , json] of defines) expect(() => JSON.parse(json)).not.toThrow();
-    expect(readFileSync(fixture.file("debug.manifest"), "utf8")).toBe(readFileSync(fixture.manifest, "utf8"));
+    expect(records).toContainEqual(["define", "process.platform", '"linux"']);
+    expect(records).toContainEqual(["define", "process.arch", '"x64"']);
   });
 
   test("the names that mean what Bun began with are listed, the classes also as members of globalThis", () => {
@@ -208,9 +212,11 @@ describe("builtins-manifest.ts", () => {
     expect(names.filter(name => name.startsWith("ahead-of-time/"))).toEqual([]);
     for (const name of textsForTheCompiler) {
       expect(read(name)).toBe(readFileSync(join(root, "src", "js", "ahead-of-time", name), "utf8"));
-      expect(read(name)).not.toBe(readFileSync(join(root, "src", "js", name), "utf8"));
+      // A module of compiled programs alone has no first text.
+      const first = join(root, "src", "js", name);
+      if (existsSync(first)) expect(read(name)).not.toBe(readFileSync(first, "utf8"));
     }
-    expect(read("node/path.ts")).toBe(readFileSync(join(root, "src", "js", "node", "path.ts"), "utf8"));
+    expect(read("node/os.ts")).toBe(readFileSync(join(root, "src", "js", "node", "os.ts"), "utf8"));
     const tsconfig = JSON.parse(read("tsconfig.json"));
     expect(Object.keys(tsconfig)).toEqual(["compilerOptions"]);
     expect(tsconfig.compilerOptions).toMatchObject({ experimentalDecorators: true, baseUrl: ".", composite: false });
@@ -219,9 +225,9 @@ describe("builtins-manifest.ts", () => {
   test(
     "a second run writes neither file again",
     async () => {
-      const { manifest, archive, engineFlag, nameFlags } = fixture;
+      const { manifest, archive, engineFlag, otherFlags } = fixture;
       for (const file of [manifest, archive]) utimesSync(file, 1, 1);
-      expectSuccess(await bun("run", script, "--debug=OFF", manifest, archive, engineFlag, ...nameFlags));
+      expectSuccess(await bun("run", script, engineFlag, ...otherFlags));
       expect([manifest, archive].map(file => statSync(file).mtimeMs)).toEqual([1000, 1000]);
     },
     generatorTimeout,
@@ -233,7 +239,7 @@ describe("builtins-manifest.ts", () => {
     flags: "engineFlag"[];
     message: string;
   }[] = [
-    { name: "no --engine-functions", flags: [], message: "--engine-functions=<aot_engine_functions.json>" },
+    { name: "no --engine-functions", flags: [], message: "--engine-functions=<path> is missing" },
     {
       name: "a function of a file that holds no functions",
       engine: { ...engineFunctions, functions: [{ id: 7, file: "notes.txt", name: "first", exportName: "first" }] },
@@ -252,9 +258,7 @@ describe("builtins-manifest.ts", () => {
       `fails with ${name}`,
       async () => {
         using broken = createFixture(engine);
-        const { manifest, archive, nameFlags } = broken;
-        const given = [...flags.map(flag => broken[flag]), ...nameFlags];
-        const result = await bun("run", script, "--debug=OFF", manifest, archive, ...given);
+        const result = await bun("run", script, ...flags.map(flag => broken[flag]), ...broken.otherFlags);
         expect(result.stderr).toContain(message);
         expect(result.exitCode).toBe(1);
       },
@@ -275,16 +279,16 @@ describe("builtins-manifest-model.ts", () => {
     "a types-only schema gets no native call id",
     async () => {
       const model = JSON.stringify(join(root, "src", "codegen", "builtins-manifest-model.ts"));
-      const nativeCallIds = async (...argv: string[]): Promise<(number | null)[]> => {
+      const nativeCallIds = async (...typesOnly: string[]): Promise<(number | null)[]> => {
         const result = await bun(
           "-e",
-          `import { nativeCalls, typesOnlySchemas } from ${model};
-           console.log(JSON.stringify(nativeCalls(typesOnlySchemas(${JSON.stringify(argv)})).map(call => call.id)));`,
+          `import { nativeCalls } from ${model};
+           console.log(JSON.stringify(nativeCalls(new Set(${JSON.stringify(typesOnly)})).map(call => call.id)));`,
         );
         expectSuccess(result);
         return JSON.parse(result.stdout);
       };
-      const [all, compiled] = await Promise.all([nativeCallIds(), nativeCallIds("--types-only=bindgen_test.bind.ts")]);
+      const [all, compiled] = await Promise.all([nativeCallIds(), nativeCallIds("bindgen_test.bind.ts")]);
       const numbered = compiled.filter(id => id !== null);
       expect(all).toEqual(Array.from(all, (_, id) => id));
       expect(compiled.length).toBe(all.length);
@@ -294,13 +298,6 @@ describe("builtins-manifest-model.ts", () => {
     },
     generatorTimeout,
   );
-
-  test("typesOnlySchemas reads the list of the flag", () => {
-    const schemas = typesOnlySchemas(["--debug=ON", "--types-only=a.bind.ts,b.bind.ts"]);
-    expect(schemas).toEqual(new Set(["a.bind.ts", "b.bind.ts"]));
-    expect(typesOnlySchemas(["--types-only="])).toEqual(new Set());
-    expect(typesOnlySchemas([])).toEqual(new Set());
-  });
 
   test("specifierOf", () => {
     expect(specifierOf("node/fs.promises.ts")).toBe("node:fs/promises");
@@ -327,9 +324,9 @@ describe("builtins-manifest-model.ts", () => {
     // The model starts from its own folder, which is the real one where `src` is a link.
     const sources = realpathSync(join(root, "src", "js"));
     for (const file of textsForTheCompiler) {
-      expect(moduleList).toContain(file);
+      expect(file.startsWith("builtins/") ? functionFiles : moduleList).toContain(file);
       expect(locate(file)).toBe(join(sources, "ahead-of-time", file));
     }
-    expect(locate("node/path.ts")).toBe(join(sources, "node", "path.ts"));
+    expect(locate("node/os.ts")).toBe(join(sources, "node", "os.ts"));
   });
 });

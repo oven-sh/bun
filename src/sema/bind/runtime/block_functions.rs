@@ -5,7 +5,7 @@ use super::declaration_kinds::{
 };
 use super::declarations::{Declarations, append_symbol, is_var_scope};
 use super::lookup::COMMONJS_VARIABLES;
-use super::{AnnexBFunction, BindingKind};
+use super::{AnnexBFunction, Binding, BindingKind, CodeUnit};
 use crate::atom::known;
 use crate::bind::{
     BoundBuilder, ClassOwner, Decl, FnOwner, ScopeId, ScopeKind, SymFlags, SymbolId,
@@ -62,17 +62,25 @@ impl Declarations<'_, '_> {
                 .intersects(Flags::ASYNC | Flags::GENERATOR);
             if is_plain
                 && self.is_sloppy(scope)
-                && let Some(var_symbol) = self.find_annex_b_var(f, start)
+                && let Some(target) = self.find_annex_b_target(f, start)
             {
-                record_binding_kind(self.bound, var_symbol, BindingKind::Var);
-                insert_bit(
-                    &mut self.bound.runtime.variables_stored_by_functions_of_blocks,
-                    var_symbol.idx(),
-                );
+                let (var_symbol, arguments_of) = match target {
+                    Binding::Symbol(symbol) => (symbol, None),
+                    Binding::Arguments(unit) => (block_symbol, Some(unit)),
+                    Binding::CommonJs(_) | Binding::Free => continue,
+                };
+                if arguments_of.is_none() {
+                    record_binding_kind(self.bound, var_symbol, BindingKind::Var);
+                    insert_bit(
+                        &mut self.bound.runtime.variables_stored_by_functions_of_blocks,
+                        var_symbol.idx(),
+                    );
+                }
                 let hoisted = AnnexBFunction {
                     function: f,
                     block_symbol,
                     var_symbol,
+                    arguments_of,
                 };
                 self.bound
                     .runtime
@@ -132,19 +140,26 @@ impl Declarations<'_, '_> {
             })
     }
 
-    fn holds_arguments_object(&self, scope: ScopeId, declared: Option<SymbolId>) -> bool {
+    fn find_owner_of_arguments(
+        &self,
+        scope: ScopeId,
+        declared: Option<SymbolId>,
+    ) -> Option<CodeUnit> {
         let (hir, bound) = (self.hir, &*self.bound);
-        let has_arguments = match bound.scopes[scope.idx()].kind {
-            ScopeKind::File => true,
-            ScopeKind::Fn(function) => bound.has_arguments(hir, function),
-            _ => false,
+        let owner = match bound.scopes[scope.idx()].kind {
+            ScopeKind::File => CodeUnit::File,
+            ScopeKind::Fn(function) if bound.has_arguments(hir, function) => {
+                CodeUnit::Function(function)
+            }
+            _ => return None,
         };
         let is_var = |&decl: &Decl| declaration_kind(hir, bound, decl) == DeclarationKind::Var;
-        has_arguments
-            && declared.is_none_or(|symbol| bound.symbols[symbol.idx()].decls.iter().all(is_var))
+        declared
+            .is_none_or(|symbol| bound.symbols[symbol.idx()].decls.iter().all(is_var))
+            .then_some(owner)
     }
 
-    fn find_annex_b_var(&mut self, f: FnId, start: ScopeId) -> Option<SymbolId> {
+    fn find_annex_b_target(&mut self, f: FnId, start: ScopeId) -> Option<Binding> {
         let name = self.hir[f].name;
         let mut scope = start;
         while !is_var_scope(self.bound.scopes.get(scope.idx())?.kind) {
@@ -160,18 +175,20 @@ impl Declarations<'_, '_> {
             && parameters.any(|parameter| parameter.name() == name);
         let declared = self.visible_binding(scope, name);
         let symbol = declared.map(|(symbol, _)| symbol);
-        if name == known::arguments && self.holds_arguments_object(scope, symbol) {
-            return None;
+        if name == known::arguments
+            && let Some(owner) = self.find_owner_of_arguments(scope, symbol)
+        {
+            return Some(Binding::Arguments(owner));
         }
         if let Some(symbol) = symbol {
             return (!is_wrapper_parameter && !self.blocks_annex_b_var(symbol))
-                .then(|| self.bound.export_symbol_of_value_symbol_if_exported(symbol));
+                .then(|| Binding::Symbol(self.bound.exported_value(symbol)));
         }
         let (decl, kind) = (Decl::Fn(f), DeclarationKind::Var);
         let flags = SymFlags::FUNCTION_SCOPED_VARIABLE;
         let declaration = Declaration { decl, kind };
         let variable = self.append_binding(scope, name, flags, BindingKind::Var, declaration);
-        (!is_wrapper_parameter).then_some(variable)
+        (!is_wrapper_parameter).then_some(Binding::Symbol(variable))
     }
 
     pub(super) fn create_class_bindings(&mut self) {

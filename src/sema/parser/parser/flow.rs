@@ -7,7 +7,7 @@
 //! | --- | --- |
 //! | `mixed`, `empty`, `*` | `Ref` with that name |
 //! | `boolean`, `bool` | `Ref` with the name `boolean`, because Prettier prints `bool` as `boolean` |
-//! | `?T` | `JSDoc { Nullable, is_postfix: false }` |
+//! | `?T` | `JSDoc { Nullable, Prefix }` |
 //! | `T?.[K]` | `IndexedAccess`. The token after `T` is the `?.` |
 //! | `renders T`, `renders? T`, `renders* T` | `Unique(T)`, which starts with the operator |
 //! | `A => B`, `(A, b: B, ...C) => D` | `Fn`. A parameter without a name has no `pat` |
@@ -47,7 +47,7 @@
 
 use super::runtime_syntax::Prologue;
 use super::stmt::Start;
-use super::{Parser, ctx, take_span};
+use super::{Parser, PartOf, ctx, take_span};
 use crate::token::T;
 use bun_sema::atom::{Atom, known};
 use bun_sema::hir::*;
@@ -88,7 +88,7 @@ fn record_property(
     }
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     // ───────────────────────────── tokens ─────────────────────────────
 
     /// True if the token is the name `word`, which isn't a TypeScript keyword.
@@ -263,8 +263,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             anchor,
             start,
             text_start: start,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         });
         self.finish_type(TypeNodeKind::Fn(func), start)
     }
@@ -367,7 +366,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let kind = TypeNodeKind::JSDoc {
             ty,
             kind: JSDocTypeKind::Nullable,
-            is_postfix: false,
+            fixity: Fixity::Prefix,
         };
         self.finish_type(kind, start)
     }
@@ -442,7 +441,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 return self.finish_type(TypeNodeKind::Keyof(operand), start);
             }
             T::Infer => return self.flow_infer_type(),
-            T::Identifier if self.is_word(b"renders") => return self.flow_renders_type(false),
+            T::Identifier if self.is_word(b"renders") => {
+                return self.flow_renders_type(PartOf::Type);
+            }
             T::Identifier if self.is_word(b"component") => return self.flow_component_type(),
             T::Identifier
                 if self.is_word(b"hook") && matches!(self.peek(), T::OpenParen | T::LessThan) =>
@@ -458,9 +459,8 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         self.token_type(TypeNodeKind::Keyword(keyword))
     }
 
-    /// `renders T`, `renders? T`, `renders* T`. `is_of_declaration` is set after the parameters of a component
-    /// declaration, where `T` can be a union.
-    fn flow_renders_type(&mut self, is_of_declaration: bool) -> TypeNodeId {
+    /// `renders T`, `renders? T`, `renders* T`. After the parameters of a component declaration, `T` can be a union.
+    fn flow_renders_type(&mut self, part_of: PartOf) -> TypeNodeId {
         let start = self.pos();
         let has_mark = self.is_directly_followed_by(b'?') || self.is_directly_followed_by(b'*');
         self.next();
@@ -470,9 +470,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             }
             self.next();
         }
-        let operand = match is_of_declaration {
-            true => self.flow_type(),
-            false => self.flow_prefix_type(),
+        let operand = match part_of {
+            PartOf::Declaration => self.flow_type(),
+            PartOf::Type => self.flow_prefix_type(),
         };
         self.finish_type(TypeNodeKind::Unique(operand), start)
     }
@@ -595,7 +595,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         is_in_new: bool,
     ) -> Option<IdList<TypeNodeId>> {
         // flow-parser treats `async<T>(` as the start of an arrow function, and this isn't one.
-        if !self.options.dialect.babel
+        if !self.options.dialect.is_babel()
             && let Some(&Expr {
                 kind: ExprKind::Ident(name),
                 end,
@@ -812,7 +812,11 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     fn flow_tuple_element(&mut self) {
         let start = self.pos();
         let has_dots = self.eat(T::DotDotDot);
-        let (mut name, mut optional, mut ty) = (Atom::NONE, false, TypeNodeId::NONE);
+        let (mut name, mut ty) = (Atom::NONE, TypeNodeId::NONE);
+        let mut form = match has_dots {
+            true => TupleElemForm::Rest,
+            false => TupleElemForm::Required,
+        };
         if !has_dots {
             let is_variance =
                 matches!(self.token(), T::Plus | T::Minus) || self.is_at_variance_keyword();
@@ -822,9 +826,11 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
         if self.is_at_label() {
             (name, ..) = self.word();
-            optional = self.eat(T::Question);
-            if optional && has_dots {
-                self.fail();
+            if self.eat(T::Question) {
+                match has_dots {
+                    true => self.fail(),
+                    false => form = TupleElemForm::Optional,
+                }
             }
             self.expect(T::Colon);
         }
@@ -837,9 +843,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             written: ty,
             member_type: TupleMemberType::Plain,
             name,
-            optional,
-            rest: has_dots,
-            has_dots,
+            form,
             start,
             end: self.prev_end(),
         });
@@ -939,8 +943,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             anchor,
             start,
             text_start: start,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         })
     }
 
@@ -1016,11 +1019,13 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     fn flow_object_type_member_rest(&mut self, body: Body, start: Start, member: &mut Member) {
         if self.eat(T::DotDotDot) {
             member.flags |= Flags::REST;
-            // A bare `...` means there can be more properties.
-            if !matches!(
-                self.token(),
-                T::Comma | T::Semicolon | T::CloseBrace | T::Bar
-            ) {
+            // A bare `...` means there can be more properties. A `|` after it is the start of `|}`, or of a union.
+            let is_bare = match self.token() {
+                T::Comma | T::Semicolon | T::CloseBrace => true,
+                T::Bar => self.peek() == T::CloseBrace,
+                _ => false,
+            };
+            if !is_bare {
                 member.ty = self.flow_type();
             }
             return;
@@ -1143,8 +1148,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             anchor: bracket,
             start: start.pos,
             text_start: start.pos,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         });
     }
 
@@ -1155,20 +1159,20 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let constraint = self.flow_type();
         let param_end = self.prev_end();
         self.expect(T::CloseBracket);
-        let (mut optional, mut is_optional_with_plus) = (MappedModifier::None, false);
+        let mut question_token = MappedToken::None;
         match self.token() {
-            T::Question => optional = MappedModifier::Add,
+            T::Question => question_token = MappedToken::Bare,
             T::Plus => {
                 self.next();
-                (optional, is_optional_with_plus) = (MappedModifier::Add, true);
+                question_token = MappedToken::Plus;
             }
             T::Minus => {
                 self.next();
-                optional = MappedModifier::Remove;
+                question_token = MappedToken::Minus;
             }
             _ => {}
         }
-        if optional != MappedModifier::None {
+        if question_token != MappedToken::None {
             self.expect(T::Question);
         }
         self.expect(T::Colon);
@@ -1187,10 +1191,8 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             param,
             name_ty: TypeNodeId::NONE,
             ty,
-            readonly: MappedModifier::None,
-            optional,
-            is_readonly_with_plus: false,
-            is_optional_with_plus,
+            readonly_token: MappedToken::None,
+            question_token,
             members: Span::EMPTY,
         });
         self.finish_type(TypeNodeKind::Mapped(mapped), start)
@@ -1552,8 +1554,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             anchor,
             start: start.pos,
             text_start: start.pos,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         });
         let modifiers = self.take_modifiers(base);
         self.add_stmt(StmtKind::Fn(func), start, modifiers)
@@ -1654,7 +1655,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             false => self.flow_component_parameters(),
         };
         let ret = match self.is_word(b"renders") {
-            true => self.flow_renders_type(true),
+            true => self.flow_renders_type(PartOf::Declaration),
             false => TypeNodeId::NONE,
         };
         let context = match flags.contains(Flags::ASYNC) {
@@ -1670,7 +1671,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             }
         };
         let retained_flags = Flags::AMBIENT | Flags::EXPORT | Flags::DEFAULT | Flags::ASYNC;
-        let is_strict = self.is_strict_body(body);
+        let strictness = self.strictness_of_body(body);
         let func = self.f.add_fn(Func {
             kind: FnKind::Decl,
             flags: flags & retained_flags,
@@ -1684,8 +1685,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             anchor,
             start: start.pos,
             text_start: start.pos,
-            is_strict,
-            is_strict_by_syntax: is_strict,
+            strictness,
         });
         if matches!(body, FnBody::Block(_)) {
             self.f.body_starts.push((func, open));
@@ -1770,7 +1770,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let anchor = self.pos();
         let params = self.flow_component_type_parameters();
         let ret = match self.is_word(b"renders") {
-            true => self.flow_renders_type(false),
+            true => self.flow_renders_type(PartOf::Type),
             false => TypeNodeId::NONE,
         };
         let func = self.f.add_fn(Func {
@@ -1786,8 +1786,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             anchor,
             start,
             text_start: start,
-            is_strict: false,
-            is_strict_by_syntax: false,
+            strictness: Strictness::Sloppy,
         });
         self.finish_type(TypeNodeKind::Fn(func), start)
     }

@@ -58,15 +58,18 @@ export function hold() { return holder; }
 export declare function probe(): Shop.Gadget;
 ";
 
+/// `stop` is inherited so that it follows `[key]`: a late-bound name is listed after the other declared members.
 const GADGET: &str = "import { holder } from \"./holder\";
 const key: typeof holder.key = holder.key;
 declare global {
     interface Symbol {}
     namespace Shop {
-        interface Gadget {
+        interface Stoppable {
+            stop: boolean;
+        }
+        interface Gadget extends Stoppable {
             start(): number;
             [key]?: string;
-            stop: boolean;
         }
     }
 }
@@ -117,6 +120,7 @@ fn visit_user(threads: usize, asked: usize) -> Vec<Visit> {
             checked_elsewhere: &[],
             builtin_types: &BuiltinTypeSymbols::compute(all, &[], Box::new(|| &[])),
             named_values: &NoNamedValues,
+            alias_mentions: None,
             max_inference_nodes: 4096,
             limits: Default::default(),
         };
@@ -138,11 +142,20 @@ fn visit_user(threads: usize, asked: usize) -> Vec<Visit> {
             if file == user {
                 let visit = checker.with_queries(file, &inputs, |queries| {
                     let gadget = queries.return_type(FnId(0)).unwrap();
-                    let members = queries.listed_members(gadget).unwrap();
+                    let members = queries.listed_members(gadget);
                     if takes_turns {
                         turns.reach(HAS_LISTED);
                         turns.wait_for(HAS_COMMITTED);
                     }
+                    let members = match members {
+                        Ok(members) => members,
+                        Err(reason) => {
+                            return Visit {
+                                types: vec![format!("{reason:?}")],
+                                is_discarded: queries.is_discarded(),
+                            };
+                        }
+                    };
                     for other in 1..=OTHER_TYPES {
                         let other = queries.return_type(FnId(other)).unwrap();
                         queries.listed_members(other).unwrap();
@@ -169,7 +182,7 @@ fn visit_user(threads: usize, asked: usize) -> Vec<Visit> {
             request,
             &decided,
             files_to_lower,
-            &lower,
+            &|checker, file, _| lower(checker, file),
             &|file, _| {
                 if file == holder {
                     turns.reach(HAS_COMMITTED);

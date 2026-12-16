@@ -1,4 +1,3 @@
-use crate::Command;
 use crate::cli::package_manager_command::PackageManagerCommand;
 use bun_core::{Global, Output};
 use bun_install::PackageManager;
@@ -7,11 +6,7 @@ use bun_install::package_manager::security_scanner;
 pub(crate) struct ScanCommand;
 
 impl ScanCommand {
-    pub(crate) fn exec_with_manager(
-        ctx: Command::Context,
-        manager: &mut PackageManager,
-        original_cwd: &[u8],
-    ) -> crate::Result<()> {
+    pub(crate) fn exec_with_manager(manager: &mut PackageManager, original_cwd: &[u8]) {
         if manager.options.security_scanner.is_none() {
             bun_core::pretty_errorln!("<r><red>error<r>: no security scanner configured");
             bun_core::pretty!(
@@ -39,11 +34,16 @@ impl ScanCommand {
         );
 
         let security_scan_results =
-            match security_scanner::perform_security_scan_for_all(manager, &mut *ctx, original_cwd)
-            {
+            match security_scanner::perform_security_scan_for_all(manager, original_cwd) {
                 Ok(v) => v,
                 Err(e) => {
-                    Output::err_generic("Could not perform security scan (<d>{s}<r>)", (e.name(),));
+                    Output::err_generic(
+                        bun_core::pretty_str!(
+                            stderr,
+                            "Could not perform security scan (<d>{s}<r>)"
+                        ),
+                        (e.name(),),
+                    );
                     Global::exit(1);
                 }
             };

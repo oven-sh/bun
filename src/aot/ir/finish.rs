@@ -1,12 +1,13 @@
 #[cfg(test)]
 mod tests;
 
+use bun_sort::SortByNumber;
 use core::cell::Cell;
 use core::ops::Range;
 
 use super::body::FieldWord;
 use super::builder::{
-    BuilderScratch, ENTRY_BLOCK, FunctionBuilder, IS_PARAMETER, MAX_SPARE_BLOCKS,
+    BuilderScratch, ENTRY_BLOCK, FunctionBuilder, HandlerRole, IS_PARAMETER, MAX_SPARE_BLOCKS,
     MAX_SPARE_FIELD_WORDS, MAX_SPARE_VALUES, NO_VALUE, PendingBlock, PendingTarget,
     PendingTerminator, PendingValue, PushedWords, push_words, recycle_vector,
 };
@@ -16,6 +17,7 @@ use super::generated::{
     WRITTEN_POSITION_IS_FOR_CALLERS, visit_terminator_fields, visit_value_fields,
 };
 use super::ids::{BlockId, Id, TypeId, ValueId, optional_id_from_word};
+use super::ssa::SsaState;
 
 const MARKS: u32 =
     WRITTEN_POSITION_FOLLOWS | STANDS_IN_TAIL_POSITION | WRITTEN_POSITION_IS_FOR_CALLERS;
@@ -30,13 +32,26 @@ pub(super) struct FinishScratch {
     incoming: Vec<u32>,
     goes_on_in_target: Vec<bool>,
     places: Vec<u32>,
-    is_passed_by: Vec<bool>,
+    last_passed_by: Vec<Option<BlockId>>,
 }
 
 #[derive(Default)]
 struct BodySize {
     value_count: u32,
     word_count: usize,
+}
+
+enum PassedBy {
+    No,
+    /// The blocks passed by have no handler, and no other block goes to them any more.
+    ByEveryEdge,
+    BySomeEdges,
+}
+
+struct UnchangedParameter {
+    header: BlockId,
+    parameter: ValueId,
+    value: ValueId,
 }
 
 #[derive(Copy, Clone)]
@@ -46,15 +61,17 @@ struct PendingLists<'a> {
 }
 
 impl FunctionBuilder {
-    pub fn finish(self) -> (Function, BuilderScratch) {
+    pub fn finish(mut self) -> (Function, BuilderScratch) {
+        self.order_late_parameters_as_declared();
         let FunctionBuilder {
             mut function,
             words: pending_words,
             values,
             mut blocks,
             mut targets,
-            listed_values,
+            mut listed_values,
             ssa,
+            targets_by_block,
             finish_scratch: mut scratch,
             ..
         } = self;
@@ -62,7 +79,9 @@ impl FunctionBuilder {
             (0..blocks.len()).all(|index| ssa.is_sealed(BlockId::new(index))),
             "an unsealed block has parameters without arguments"
         );
-        for (narrowed, block) in ssa.unread_names() {
+        let mut unread: Vec<(ValueId, BlockId)> = ssa.unread_names().collect();
+        unread.sort_by_number(|(narrowed, _)| narrowed.index());
+        for (narrowed, block) in unread {
             let pending = &mut blocks[block.index()];
             if pending.first_value != narrowed.to_word() {
                 continue;
@@ -75,6 +94,8 @@ impl FunctionBuilder {
             pending.value_count -= 1;
             pending.value_word_count -= removed.word_count;
         }
+        let unchanged =
+            remove_unchanged_loop_parameters(&ssa, &mut blocks, &mut targets, &mut listed_values);
         let lists = PendingLists {
             values: &listed_values,
             words: &pending_words,
@@ -91,6 +112,7 @@ impl FunctionBuilder {
             targets: &targets,
             block_numbers: &scratch.block_numbers,
             goes_on_in_target: &scratch.goes_on_in_target,
+            unchanged: &unchanged,
             numbers: &mut scratch.numbers,
             next_number: 0,
             value_count,
@@ -115,10 +137,76 @@ impl FunctionBuilder {
             targets: recycle_vector(targets, MAX_SPARE_BLOCKS),
             listed_values: recycle_vector(listed_values, MAX_SPARE_VALUES),
             ssa: ssa.recycle(),
+            targets_by_block: targets_by_block.recycle(),
             finish: scratch.recycle(),
         };
         (function, scratch)
     }
+}
+
+fn remove_unchanged_loop_parameters(
+    ssa: &SsaState,
+    blocks: &mut [PendingBlock],
+    targets: &mut [PendingTarget],
+    listed_values: &mut [ValueId],
+) -> Vec<UnchangedParameter> {
+    let mut unchanged = Vec::new();
+    let mut edges: Vec<(BlockId, usize)> = Vec::new();
+    for terminator in blocks.iter().filter_map(|block| block.terminator.as_ref()) {
+        for place in terminator.targets.start as usize..terminator.targets.end as usize {
+            let header = targets[place].block;
+            let block = &blocks[header.index()];
+            let has_parameters = !block.variable_parameters.is_empty();
+            if ssa.is_loop_header(header) && has_parameters && block.value_count != 0 {
+                edges.push((header, place));
+            }
+        }
+    }
+    edges.sort_by_number(|(header, _)| header.index());
+    let mut known_count = None;
+    while known_count != Some(unchanged.len()) {
+        known_count = Some(unchanged.len());
+        for edges in edges.chunk_by(|(first, _), (second, _)| first == second) {
+            let header = edges[0].0;
+            let parameters = &mut blocks[header.index()].variable_parameters;
+            for index in (0..parameters.len()).rev() {
+                let parameter = parameters.items(listed_values)[index];
+                let arguments = edges.iter().map(|&(_, place)| {
+                    let arguments = targets[place].variable_arguments.items(listed_values);
+                    find_unchanged_value(&unchanged, arguments[index])
+                });
+                let Some(value) = find_only_value(arguments, parameter) else {
+                    continue;
+                };
+                parameters.remove(listed_values, index);
+                for &(_, place) in edges {
+                    (targets[place].variable_arguments).remove(listed_values, index);
+                }
+                unchanged.push(UnchangedParameter {
+                    header,
+                    parameter,
+                    value,
+                });
+            }
+        }
+    }
+    unchanged
+}
+
+fn find_unchanged_value(unchanged: &[UnchangedParameter], mut value: ValueId) -> ValueId {
+    while let Some(it) = unchanged.iter().find(|it| it.parameter == value) {
+        value = it.value;
+    }
+    value
+}
+
+fn find_only_value(
+    arguments: impl Iterator<Item = ValueId>,
+    parameter: ValueId,
+) -> Option<ValueId> {
+    let mut others = arguments.filter(|&argument| argument != parameter);
+    let value = others.next()?;
+    others.all(|other| other == value).then_some(value)
 }
 
 #[inline]
@@ -140,12 +228,12 @@ fn first_target_of<'a>(block: &PendingBlock, targets: &'a [PendingTarget]) -> &'
 
 #[inline]
 fn successor_count(block: &PendingBlock) -> usize {
-    terminator_of(block).targets.len() + usize::from(block.handler.is_some())
+    terminator_of(block).targets.len() + usize::from(block.covering.is_some())
 }
 
 #[inline]
 fn successor(block: &PendingBlock, targets: &[PendingTarget], index: usize) -> BlockId {
-    let handler = block.handler.as_ref();
+    let handler = block.handler_edge();
     let target = targets_of(block, targets).get(index).or(handler);
     target.expect("an index below the successor count").block
 }
@@ -159,7 +247,7 @@ fn for_each_successor(
     for target in targets_of(block, targets) {
         visit(target.block);
     }
-    if let Some(handler) = &block.handler {
+    if let Some(handler) = block.handler_edge() {
         visit(handler.block);
     }
 }
@@ -234,7 +322,7 @@ fn argument_count(target: &PendingTarget) -> usize {
 
 #[inline]
 fn has_same_handler(first: &PendingBlock, second: &PendingBlock, lists: PendingLists<'_>) -> bool {
-    match (&first.handler, &second.handler) {
+    match (first.handler_edge(), second.handler_edge()) {
         (None, None) => true,
         (Some(first), Some(second)) => is_same_handler_edge(first, second, lists),
         (None, Some(_)) | (Some(_), None) => false,
@@ -266,7 +354,7 @@ fn target_length(target: &PendingTarget) -> usize {
 #[inline]
 fn block_length(block: &PendingBlock, targets: &[PendingTarget]) -> usize {
     let terminator = terminator_of(block);
-    let mut targets_length = block.handler.as_ref().map_or(0, target_length);
+    let mut targets_length = block.handler_edge().map_or(0, target_length);
     for target in targets_of(block, targets) {
         targets_length += target_length(target);
     }
@@ -293,32 +381,13 @@ fn number_of(numbers: &[u32], value_count: u32, pending: ValueId) -> u32 {
 fn add_block(block: &mut PendingBlock, targets: &[PendingTarget]) -> u32 {
     let terminator = &mut block.terminator;
     terminator.get_or_insert_with(PendingTerminator::unreachable);
-    let mut targets = targets_of(block, targets).iter().chain(&block.handler);
+    let handler = block.handler_edge();
+    let mut targets = targets_of(block, targets).iter().chain(handler);
     debug_assert!(
         targets.all(|target| target.block != ENTRY_BLOCK),
         "no edge targets block 0"
     );
     successor_count(block) as u32
-}
-
-#[inline]
-fn find_last_passed_by(
-    is_passed_by: &[bool],
-    blocks: &[PendingBlock],
-    targets: &[PendingTarget],
-    block: BlockId,
-) -> Option<BlockId> {
-    if !is_passed_by[block.index()] {
-        return None;
-    }
-    let mut last = block;
-    loop {
-        let target = first_target_of(&blocks[last.index()], targets).block;
-        if !is_passed_by[target.index()] {
-            return Some(last);
-        }
-        last = target;
-    }
 }
 
 impl FinishScratch {
@@ -330,8 +399,13 @@ impl FinishScratch {
         lists: PendingLists<'_>,
     ) -> BodySize {
         self.reach_blocks(blocks, targets);
-        if self.pass_by_blocks(blocks, targets, lists) {
-            self.reach_blocks(blocks, targets);
+        match self.pass_by_blocks(blocks, targets, lists) {
+            PassedBy::No => {}
+            PassedBy::ByEveryEdge => {
+                let last_passed_by = &self.last_passed_by;
+                (self.order).retain(|block| last_passed_by[block.index()].is_none());
+            }
+            PassedBy::BySomeEdges => self.reach_blocks(blocks, targets),
         }
         let size = self.join_blocks(blocks, targets, values, lists);
 
@@ -372,16 +446,16 @@ impl FinishScratch {
         blocks: &[PendingBlock],
         targets: &mut [PendingTarget],
         lists: PendingLists<'_>,
-    ) -> bool {
+    ) -> PassedBy {
         let FinishScratch {
             order,
             incoming,
             places,
-            is_passed_by,
+            last_passed_by,
             ..
         } = self;
         if order.len() == 1 {
-            return false;
+            return PassedBy::No;
         }
         places.clear();
         places.resize(blocks.len(), 0);
@@ -400,9 +474,10 @@ impl FinishScratch {
                 }
             });
         }
-        is_passed_by.clear();
-        is_passed_by.resize(blocks.len(), false);
+        last_passed_by.clear();
+        last_passed_by.resize(blocks.len(), None);
         let mut is_any_passed_by = false;
+        let mut is_any_handled = false;
         for id in order.iter().rev() {
             if *id == ENTRY_BLOCK {
                 continue;
@@ -413,14 +488,13 @@ impl FinishScratch {
                 continue;
             };
             if block.value_count != 0
-                || block.role != BlockRole::Ordinary
-                || block.subject.is_some()
+                || block.landing.is_some()
                 || places[target.block.index()] <= places[id.index()]
                 || !has_same_handler(block, &blocks[target.block.index()], lists)
             {
                 continue;
             }
-            let last = find_last_passed_by(is_passed_by, blocks, targets, target.block);
+            let last = last_passed_by[target.block.index()];
             let target = match last {
                 Some(last) => first_target_of(&blocks[last.index()], targets),
                 None => target,
@@ -430,23 +504,24 @@ impl FinishScratch {
                 continue;
             }
             if parameter_count(block) != 0
-                && (block.handler.is_some()
+                && (block.covering.is_some()
                     || edges_down_to_target < 2
                     || hands_on_parameter(block, target, lists))
             {
                 continue;
             }
-            is_passed_by[id.index()] = true;
+            last_passed_by[id.index()] = Some(last.unwrap_or(*id));
             is_any_passed_by = true;
+            is_any_handled |= block.covering.is_some();
         }
         incoming.clear();
         if !is_any_passed_by {
-            return false;
+            return PassedBy::No;
         }
 
         let end_of = |targets: &[PendingTarget], place: u32| {
             let block = targets[place as usize].block;
-            match find_last_passed_by(is_passed_by, blocks, targets, block) {
+            match last_passed_by[block.index()] {
                 Some(last) => first_target_of(&blocks[last.index()], targets).block,
                 None => block,
             }
@@ -456,7 +531,9 @@ impl FinishScratch {
         let mut is_any_moved = false;
         for id in order.iter() {
             let own = terminator_of(&blocks[id.index()]).targets.clone();
-            if !(own.clone()).any(|place| is_passed_by[targets[place as usize].block.index()]) {
+            if !(own.clone())
+                .any(|place| last_passed_by[targets[place as usize].block.index()].is_some())
+            {
                 continue;
             }
             for place in own.clone() {
@@ -464,10 +541,11 @@ impl FinishScratch {
             }
             for place in own.clone() {
                 let passed = targets[place as usize].block;
-                let Some(last) = find_last_passed_by(is_passed_by, blocks, targets, passed) else {
+                let Some(last) = last_passed_by[passed.index()] else {
                     continue;
                 };
                 let moved = first_target_of(&blocks[last.index()], targets).clone();
+                debug_assert!(last_passed_by[moved.block.index()].is_none());
                 if edges_that_end_at[moved.block.index()] > 1 {
                     continue;
                 }
@@ -479,7 +557,25 @@ impl FinishScratch {
             }
         }
         edges_that_end_at.clear();
-        is_any_moved
+        if !is_any_moved {
+            return PassedBy::No;
+        }
+        if is_any_handled {
+            return PassedBy::BySomeEdges;
+        }
+        for id in order.iter() {
+            if last_passed_by[id.index()].is_some() {
+                continue;
+            }
+            let mut is_any_entered = false;
+            for_each_successor(&blocks[id.index()], targets, |target| {
+                is_any_entered |= last_passed_by[target.index()].is_some();
+            });
+            if is_any_entered {
+                return PassedBy::BySomeEdges;
+            }
+        }
+        PassedBy::ByEveryEdge
     }
 
     fn join_blocks(
@@ -514,8 +610,7 @@ impl FinishScratch {
             };
             let next = &blocks[target.block.index()];
             if incoming[target.block.index()] != 1
-                || next.role != BlockRole::Ordinary
-                || next.subject.is_some()
+                || next.landing.is_some()
                 || !has_same_handler(block, next, lists)
                 || has_declared_parameter(next, lists.values, values)
             {
@@ -527,7 +622,7 @@ impl FinishScratch {
             size.value_count -= parameter_count(next) as u32;
             size.word_count -= BlockHead::WORDS
                 + parameter_count(next) * ParameterHead::WORDS
-                + next.handler.as_ref().map_or(0, target_length)
+                + next.handler_edge().map_or(0, target_length)
                 + TerminatorHead::WORDS
                 + terminator.fields.len()
                 + target_length(target);
@@ -548,7 +643,7 @@ impl FinishScratch {
             incoming: recycle_vector(self.incoming, MAX_SPARE_BLOCKS),
             goes_on_in_target: recycle_vector(self.goes_on_in_target, MAX_SPARE_BLOCKS),
             places: recycle_vector(self.places, MAX_SPARE_BLOCKS),
-            is_passed_by: recycle_vector(self.is_passed_by, MAX_SPARE_BLOCKS),
+            last_passed_by: recycle_vector(self.last_passed_by, MAX_SPARE_BLOCKS),
         }
     }
 }
@@ -560,6 +655,7 @@ struct Encoder<'a> {
     targets: &'a [PendingTarget],
     block_numbers: &'a [Option<BlockId>],
     goes_on_in_target: &'a [bool],
+    unchanged: &'a [UnchangedParameter],
     numbers: &'a mut [u32],
     next_number: u32,
     value_count: u32,
@@ -587,18 +683,25 @@ impl Encoder<'_> {
             frequency = frequency.max(self.blocks[part.index()].frequency);
             joined = self.find_joined_block(part);
         }
-        let subject = block
-            .subject
+        let (role, subject) = match block.landing.map(|landing| landing.role) {
+            None => (BlockRole::Ordinary, None),
+            Some(HandlerRole::Catch) => (BlockRole::CatchHandler, None),
+            Some(HandlerRole::Cleanup) => (BlockRole::CleanupHandler, None),
+            Some(HandlerRole::IterationCleanup(it)) => (BlockRole::IterationCleanup, Some(it)),
+            Some(HandlerRole::DisposalCleanup(it)) => (BlockRole::DisposalCleanup, Some(it)),
+        };
+        let subject = subject
             .map(|pending| ValueId::from_word(number_of(self.numbers, self.value_count, pending)));
         let head = BlockHead {
             parameter_count: parameter_count(block) as u32,
             value_count,
-            role: block.role,
+            role,
             subject,
-            has_handler: block.handler.is_some(),
+            has_handler: block.covering.is_some(),
             frequency,
         };
         head.append_to(&mut PushedWords(&mut self.words));
+        self.number_unchanged_parameters(id);
         for list in parameter_lists(block, self.lists.values) {
             for &parameter in list {
                 self.number_value(parameter);
@@ -606,7 +709,7 @@ impl Encoder<'_> {
                 ParameterHead { ty }.append_to(&mut PushedWords(&mut self.words));
             }
         }
-        if let Some(handler) = &block.handler {
+        if let Some(handler) = block.handler_edge() {
             self.encode_target(handler);
         }
         let mut part = block;
@@ -625,9 +728,19 @@ impl Encoder<'_> {
                     self.numbers[parameter.index()] = number;
                 }
             }
+            self.number_unchanged_parameters(following);
             joined = self.find_joined_block(following);
         }
         self.encode_terminator(part);
+    }
+
+    #[inline]
+    fn number_unchanged_parameters(&mut self, header: BlockId) {
+        let unchanged = self.unchanged;
+        for it in unchanged.iter().filter(|it| it.header == header) {
+            let number = number_of(self.numbers, self.value_count, it.value);
+            self.numbers[it.parameter.index()] = number;
+        }
     }
 
     #[inline]
@@ -666,23 +779,32 @@ impl Encoder<'_> {
     }
 
     #[inline]
-    fn encode_value(&mut self, id: ValueId, written: Range<usize>) {
+    fn encode_value(&mut self, id: ValueId, mut written: Range<usize>) {
         debug_assert!(
             self.values[id.index()].next != IS_PARAMETER,
             "a block lists no parameter as a value"
         );
         self.number_value(id);
         let head = self.words[written.start];
-        debug_assert_eq!(
-            head & MARKS & !STANDS_IN_TAIL_POSITION,
-            0,
-            "no word for a written position follows the fields"
-        );
+        if head & WRITTEN_POSITION_FOLLOWS != 0 {
+            written.end -= 1;
+        }
         let opcode = Opcode::ALL.get((head & !MARKS) as usize).copied();
         let opcode = opcode.expect("an operation begins with its opcode");
-        self.number_operands(written, |words, visit| {
-            visit_value_fields(opcode, words, ValueHead::WORDS, visit)
-        });
+        let operands = self.operands_in(written);
+        let end = visit_value_fields(
+            opcode,
+            operands.words,
+            ValueHead::WORDS,
+            &mut |field, at| {
+                operands.number(field, at);
+            },
+        );
+        debug_assert_eq!(
+            end,
+            Some(operands.words.len()),
+            "the fields have their wire form"
+        );
     }
 
     #[inline]
@@ -699,9 +821,15 @@ impl Encoder<'_> {
             let start = self.words.len();
             let fields = words_in(self.lists.words, &terminator.fields);
             push_words(&mut self.words, fields);
-            self.number_operands(start..self.words.len(), |words, visit| {
-                visit_terminator_fields(kind, words, 0, visit)
+            let operands = self.operands_in(start..self.words.len());
+            let end = visit_terminator_fields(kind, operands.words, 0, &mut |field, at| {
+                operands.number(field, at);
             });
+            debug_assert_eq!(
+                end,
+                Some(operands.words.len()),
+                "the fields have their wire form"
+            );
         }
         for target in targets_of(block, self.targets) {
             self.encode_target(target);
@@ -741,21 +869,31 @@ impl Encoder<'_> {
     }
 
     #[inline]
-    fn number_operands(
-        &mut self,
-        written: Range<usize>,
-        visit_fields: impl FnOnce(&[Cell<u32>], &mut dyn FnMut(FieldWord, usize)) -> Option<usize>,
-    ) {
-        let (numbers, value_count) = (&*self.numbers, self.value_count);
-        let cells = Cell::from_mut(&mut self.words[written]).as_slice_of_cells();
-        let end = visit_fields(cells, &mut |field: FieldWord, at: usize| match field {
+    fn operands_in(&mut self, written: Range<usize>) -> Operands<'_> {
+        Operands {
+            numbers: self.numbers,
+            value_count: self.value_count,
+            words: Cell::from_mut(&mut self.words[written]).as_slice_of_cells(),
+        }
+    }
+}
+
+struct Operands<'a> {
+    numbers: &'a [u32],
+    value_count: u32,
+    words: &'a [Cell<u32>],
+}
+
+impl Operands<'_> {
+    #[inline(always)]
+    fn number(&self, field: FieldWord, at: usize) {
+        match field {
             FieldWord::Operand => {
-                let cell = &cells[at];
-                let pending = ValueId::from_word(cell.get());
-                cell.set(number_of(numbers, value_count, pending));
+                let word = &self.words[at];
+                let pending = ValueId::from_word(word.get());
+                word.set(number_of(self.numbers, self.value_count, pending));
             }
             FieldWord::Reference(_) => {}
-        });
-        debug_assert_eq!(end, Some(cells.len()), "the fields have their wire form");
+        }
     }
 }

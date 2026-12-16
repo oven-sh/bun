@@ -196,7 +196,7 @@ describe("ChildProcess spawn bad stdio", () => {
       let cmd =
         target === "sleep"
           ? // The process can exit before returning which breaks tests.
-            ((target = ""), `${bunExe()} -e "setTimeout(() => {}, 100)"`)
+            ((target = ""), `${bunExe()} -e "process.stdin.resume()"`)
           : `${bunExe()} ${path.join(import.meta.dir, "spawned-child.js")}`;
       if (target) cmd += " " + target;
       const child = exec(cmd, options, async (err, stdout, stderr) => {
@@ -252,8 +252,8 @@ describe("child_process cwd", () => {
   // - optionally whether the trimmed stdout result matches expectData
   function testCwd(options, { expectPidType, expectCode = 0, expectData }, done = () => {}) {
     const createDone = createDoneDotAll(done);
-    const { mustCall } = createCallCheckCtx(createDone(1500));
-    const exitDone = createDone(5000);
+    const { mustCall } = createCallCheckCtx(createDone());
+    const exitDone = createDone();
 
     const child = spawn(...common.pwdCommand, { stdio: ["inherit", "pipe", "inherit"], ...options });
 
@@ -341,7 +341,7 @@ describe("child_process cwd", () => {
         expectCode: 0,
         expectData: platformTmpDir,
       },
-      createDone(1500),
+      createDone(),
     );
     const shouldExistDir = isWindows ? "C:\\Windows\\System32" : "/dev";
     testCwd(
@@ -351,7 +351,7 @@ describe("child_process cwd", () => {
         expectCode: 0,
         expectData: shouldExistDir,
       },
-      createDone(1500),
+      createDone(),
     );
     testCwd(
       { cwd: Bun.pathToFileURL(tmpdir.path) },
@@ -360,16 +360,16 @@ describe("child_process cwd", () => {
         expectCode: 0,
         expectData: platformTmpDir,
       },
-      createDone(1500),
+      createDone(),
     );
   });
 
   it("shouldn't try to chdir to an invalid cwd", done => {
     const createDone = createDoneDotAll(done);
     // Spawn() shouldn't try to chdir() to invalid arg, so this should just work
-    testCwd({ cwd: "" }, { expectPidType: "number" }, createDone(1500));
-    testCwd({ cwd: undefined }, { expectPidType: "number" }, createDone(1500));
-    testCwd({ cwd: null }, { expectPidType: "number" }, createDone(1500));
+    testCwd({ cwd: "" }, { expectPidType: "number" }, createDone());
+    testCwd({ cwd: undefined }, { expectPidType: "number" }, createDone());
+    testCwd({ cwd: null }, { expectPidType: "number" }, createDone());
   });
 });
 

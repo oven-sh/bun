@@ -10,7 +10,11 @@ use bun_lint::types::utils::{
     get_declaration, is_nullable_type, is_type_flag_set,
 };
 use bun_lint::types::{IdSet, Signature, SyntaxKind, TsNode, Type, TypeFlags};
-use bun_lint::utils::ast_utils::is_member_expression;
+use bun_lint::utils::ast_utils::{
+    TokenOrText, UNARY_PRECEDENCE, can_tokens_be_adjacent, get_binary_operator_precedence, get_precedence,
+    is_member_expression, is_start_of_expression_statement, needs_preceding_semicolon, semicolon_in_place_of_type,
+};
+use bun_lint::utils::estree_compat::get_node_by_range_index;
 use bun_lint::utils::ts_utils::{
     is_start_of_arrow_function_body_needing_parentheses,
     is_start_of_expression_statement_needing_parentheses,
@@ -130,10 +134,10 @@ fn is_implicitly_narrowed_literal_declaration(assertion: Assertion) -> bool {
             member.kind() == MemberKind::Property
                 && member.flags().contains(Flags::READONLY)
                 && !member.is_signature()
-                && match assertion.node.file().language().is_oxlint {
+                && match assertion.node.file().language().tool() {
                     // A `PropertyDeclaration`, even with `accessor` or `abstract`, is its initializer's parent.
-                    true => member.init() == Some(assertion.node),
-                    false => {
+                    Tool::Oxlint => member.init() == Some(assertion.node),
+                    Tool::Eslint => {
                         !member.flags().intersects(Flags::ACCESSOR | Flags::ABSTRACT)
                             && !member.decorators().any(|decorator| decorator == assertion.node)
                     }
@@ -176,15 +180,15 @@ fn is_type_unchanged<'a>(
     if uncast == cast {
         return true;
     }
-    let is_oxlint = expression.file().language().is_oxlint;
+    let tool = expression.file().language().tool();
     // tsgolint's `utils.IsTypeFlagSet` checks the type's own flags. typescript-eslint's `isTypeFlagSet` also checks a
     // union's constituents.
-    let has_flags = |ty: Type<'a>, flags: TypeFlags| match is_oxlint {
-        true => ty.has_flags(flags),
-        false => is_type_flag_set(ty, flags),
+    let has_flags = |ty: Type<'a>, flags: TypeFlags| match tool {
+        Tool::Oxlint => ty.has_flags(flags),
+        Tool::Eslint => is_type_flag_set(ty, flags),
     };
     // Extra checks in tsgolint 7.0. A numeric enum and `number` are assignable to each other but aren't the same.
-    if is_oxlint
+    if tool == Tool::Oxlint
         && (tsgolint_has_enum_type(uncast)
             || tsgolint_has_enum_type(cast)
             || is_type_parameter(uncast) && tsgolint_is_receiver_of_write_access(expression))
@@ -229,10 +233,10 @@ fn is_type_unchanged<'a>(
                 .iter()
                 .find(|part| *part != uncast)
                 .is_some_and(|other_part| is_empty_object_type(other_part) && !contains_type_variable(other_part))
-            && uncast.get_base_constraint_of_type().is_some_and(|constraint| match is_oxlint {
+            && uncast.get_base_constraint_of_type().is_some_and(|constraint| match tool {
                 // The checker's `isNullableType` goes by type facts, so `any`, `unknown` and `void` aren't nullable.
-                true => !is_type_flag_set(constraint, TypeFlags::NULL | TypeFlags::UNDEFINED),
-                false => !is_nullable_type(constraint),
+                Tool::Oxlint => !is_type_flag_set(constraint, TypeFlags::NULL | TypeFlags::UNDEFINED),
+                Tool::Eslint => !is_nullable_type(constraint),
             });
     }
     // The properties come last, because each one is looked up in every constituent of a union.
@@ -290,7 +294,7 @@ fn type_contains<'a>(ty: Type<'a>, predicate: fn(Type<'a>) -> bool, visited: &mu
             return Some(true);
         }
     }
-    let is_oxlint = ty.file().language().is_oxlint;
+    let is_oxlint = ty.file().language().is_oxlint();
     for signature in ty.get_call_signatures() {
         // A signature's instantiation inside that signature's own parameters or return type. tsgolint assumes that the
         // type is infinite and may contain what we're looking for. All instantiations share one declaration.
@@ -420,7 +424,7 @@ fn is_double_assertion_unnecessary<'a>(
     }
     let contextual_type = contextual_type?;
     // tsgolint keeps a double assertion between two type parameters if the first isn't constrained to the second.
-    if cast_type.file().language().is_oxlint
+    if cast_type.file().language().is_oxlint()
         && original_type != cast_type
         && is_type_parameter(original_type)
         && is_type_parameter(cast_type)
@@ -561,15 +565,15 @@ fn is_property_in_problematic_context(assertion: Assertion) -> bool {
     let object_parent = object_expr.parent();
     // tsgolint 7.0 also skips one that gets its context from another assertion: `{ a: "b" as C } as D`.
     let is_assertion = |node: Node| matches!(node, Node::Expr(e) if matches!(e.tag(), ExprTag::As | ExprTag::AsConst));
-    let is_oxlint = node.file().language().is_oxlint;
+    let tool = node.file().language().tool();
     // Between the call and the `satisfies` ESLint has a `ChainExpression` around `f?.({})`, tsgolint a
     // `ParenthesizedExpression` around `(f({}))`.
-    let is_child_of_satisfies = |call: Expr| match is_oxlint {
-        true => !call.is_parenthesized() && is_satisfies(call.parent()),
-        false => !call.is_chain_root() && is_satisfies(call.parent()),
+    let is_child_of_satisfies = |call: Expr| match tool {
+        Tool::Oxlint => !call.is_parenthesized() && is_satisfies(call.parent()),
+        Tool::Eslint => !call.is_chain_root() && is_satisfies(call.parent()),
     };
     is_satisfies(object_parent)
-        || is_oxlint && is_assertion(object_parent)
+        || tool == Tool::Oxlint && is_assertion(object_parent)
         || matches!(object_parent, Node::Expr(call) if call.tag() == ExprTag::Call && is_child_of_satisfies(call))
 }
 
@@ -601,7 +605,7 @@ fn is_in_generic_context(node: Expr) -> bool {
             // For tsgolint a method isn't a function expression, so it keeps looking further out.
             Node::Func(func)
                 if !matches!(func.kind(), FnKind::Arrow | FnKind::Expr | FnKind::Decl)
-                    && node.file().language().is_oxlint => {}
+                    && node.file().language().is_oxlint() => {}
             Node::Func(func) if func.has_body() && func.kind() != FnKind::StaticBlock => {
                 if seen_function || !matches!(func.body(), FnBody::Expr(_)) {
                     return false;
@@ -846,7 +850,7 @@ fn should_skip_contextual_type_fallback<'a>(
     (uncast_type, cast_type): (Type<'a>, Type<'a>),
 ) -> bool {
     let Assertion { node, expression, .. } = assertion;
-    if node.file().language().is_oxlint && tsgolint_is_in_narrowing_assignment(node, uncast_type, cast_type) {
+    if node.file().language().is_oxlint() && tsgolint_is_in_narrowing_assignment(node, uncast_type, cast_type) {
         return true;
     }
     if cast_is_any {
@@ -859,7 +863,7 @@ fn should_skip_contextual_type_fallback<'a>(
         );
         return is_in_logical_expression
             || is_in_generic_context(node)
-            || node.file().language().is_oxlint && is_property_in_problematic_context(assertion);
+            || node.file().language().is_oxlint() && is_property_in_problematic_context(assertion);
     }
     // A template with expressions can be widened to `string` even if the contextual type still accepts it.
     if is_template_literal_with_expressions(expression)
@@ -870,7 +874,7 @@ fn should_skip_contextual_type_fallback<'a>(
         || is_assignment_in_non_statement_context(node)
         || is_right_hand_side_of_logical_assignment(node)
         || is_argument_to_overloaded_function(assertion)
-        || node.file().language().is_oxlint && tsgolint_is_property_in_inferred_callback_return(node)
+        || node.file().language().is_oxlint() && tsgolint_is_property_in_inferred_callback_return(node)
     {
         return true;
     }
@@ -880,19 +884,19 @@ fn should_skip_contextual_type_fallback<'a>(
 }
 
 fn get_uncast_type(expression: Expr<'_>) -> Type<'_> {
-    let is_oxlint = expression.file().language().is_oxlint;
+    let tool = expression.file().language().tool();
     // For an IIFE, the function's return type. ESLint has a `ChainExpression` around an optional call, tsgolint
     // doesn't.
     if let ExprKind::Call(call) = expression.kind()
-        && (is_oxlint || !expression.is_chain_root())
+        && (tool == Tool::Oxlint || !expression.is_chain_root())
         && let Some(callee) = call.callee().as_fn()
         && let Some(signature) = call.callee().ty().get_call_signatures().first()
     {
         let return_type = signature.get_return_type();
         // tsgolint's `utils.IsTypeFlagSet` checks the type's own flags, so a union with `undefined` is left as is.
-        let is_undefined = match is_oxlint {
-            true => return_type.has_flags(TypeFlags::UNDEFINED),
-            false => is_type_flag_set(return_type, TypeFlags::UNDEFINED),
+        let is_undefined = match tool {
+            Tool::Oxlint => return_type.has_flags(TypeFlags::UNDEFINED),
+            Tool::Eslint => is_type_flag_set(return_type, TypeFlags::UNDEFINED),
         };
         // The type inferred for `() => {}` should be `void`.
         if callee.return_type().is_none() && is_undefined {
@@ -901,7 +905,7 @@ fn get_uncast_type(expression: Expr<'_>) -> Type<'_> {
         return return_type;
     }
     // tsgolint 7.0: a call's type arguments aren't inferred from the asserted type.
-    if is_oxlint {
+    if tool == Tool::Oxlint {
         let (mut call, mut awaits) = (expression, 0);
         while let ExprKind::Await(argument) = call.kind() {
             (call, awaits) = (argument, awaits + 1);
@@ -938,7 +942,7 @@ impl<'a> Visitor<'a> for InferringCallFinder {
         if self.hidden == 0
             && !self.is_found
             && let Node::Expr(e) = node
-            && infers_type_arguments(e) == Some(true)
+            && type_arguments_of(e) == TypeArguments::Inferred
         {
             // If its type is the same without a contextual type, the assertion doesn't affect it.
             self.is_found = e.context_free_type_of_freshly_resolved_call() != e.ty();
@@ -950,23 +954,35 @@ impl<'a> Visitor<'a> for InferringCallFinder {
     }
 }
 
-/// True if the call, `new` or tagged template `node` has its type arguments inferred. `None` if it's none of these, or
-/// if the signature it resolves to has no declaration.
-fn infers_type_arguments(node: Expr) -> Option<bool> {
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum TypeArguments {
+    Inferred,
+    /// They're written out, or there are no type parameters.
+    NotInferred,
+    /// It isn't a call, a `new` or a tagged template, or the signature it resolves to has no declaration.
+    Unknown,
+}
+
+fn type_arguments_of(node: Expr) -> TypeArguments {
     let (ExprKind::Call(call) | ExprKind::New(call) | ExprKind::TaggedTemplate(call)) = node.kind() else {
-        return None;
+        return TypeArguments::Unknown;
     };
     if !call.type_args().is_empty() {
-        return Some(false);
+        return TypeArguments::NotInferred;
     }
-    let declaration = node.resolved_signature()?.declaration()?;
+    let Some(declaration) = node.resolved_signature().and_then(|it| it.declaration()) else {
+        return TypeArguments::Unknown;
+    };
     // A constructor signature's type parameters are the class's.
     let generic = match declaration.kind() {
         SyntaxKind::Constructor => declaration.parent(),
         _ => Some(declaration),
     };
     let mut parts = generic.into_iter().flat_map(TsNode::children);
-    Some(parts.any(|it| it.kind() == SyntaxKind::TypeParameter))
+    match parts.any(|it| it.kind() == SyntaxKind::TypeParameter) {
+        true => TypeArguments::Inferred,
+        false => TypeArguments::NotInferred,
+    }
 }
 
 /// `Array.from(a.querySelectorAll("b")) as C[]`: the asserted type also becomes the inner call's contextual type,
@@ -980,12 +996,12 @@ fn asserted_type_reaches_call_in_arguments(expression: Expr) -> bool {
         return false;
     };
     // Without type parameters to infer, an argument's contextual type doesn't depend on the assertion.
-    let infers = infers_type_arguments(call);
-    if infers == Some(false) {
+    let type_arguments = type_arguments_of(call);
+    if type_arguments == TypeArguments::NotInferred {
         return false;
     }
     // Arguments can be matched to parameters if nothing is spread.
-    let is_by_index = infers.is_some()
+    let is_by_index = type_arguments == TypeArguments::Inferred
         && !matches!(call.kind(), ExprKind::TaggedTemplate(_))
         && !it.args().iter().any(|argument| argument.tag() == ExprTag::Spread);
     let mut calls = InferringCallFinder::default();
@@ -996,6 +1012,146 @@ fn asserted_type_reaches_call_in_arguments(expression: Expr) -> bool {
         }
     }
     calls.is_found
+}
+
+/// `a + b as T * c` is `(a + b) * c` without the assertion `node`, and `-a as T ** b` is `(-a) ** b`.
+fn operand_needs_parentheses(node: Expr, mut operand: Expr) -> bool {
+    // The fix of an assertion in the operand can be applied together with the one of `node`.
+    while !operand.is_parenthesized()
+        && !operand.is_angle_bracket_assertion()
+        && let ExprKind::As { expr, .. } | ExprKind::AsConst(expr) | ExprKind::Satisfies { expr, .. } = operand.kind()
+    {
+        operand = expr;
+    }
+    if node.is_parenthesized() || operand.is_parenthesized() {
+        return false;
+    }
+    let Node::Expr(parent) = node.parent() else {
+        return false;
+    };
+    let ExprKind::Binary { op, left, .. } = parent.kind() else {
+        return false;
+    };
+    let precedence = match operand.is_angle_bracket_assertion() {
+        true => UNARY_PRECEDENCE,
+        false => get_operand_precedence(operand),
+    };
+    // The left side of `**` is an update expression.
+    let is_lower = precedence < get_precedence(parent) || op == BinOp::Pow && precedence <= UNARY_PRECEDENCE;
+    left == node && is_lower || would_compare_type_arguments(node, operand)
+}
+
+/// `f<A> as T + b` would be `(f < A) > +b` without the assertion `node`.
+fn would_compare_type_arguments(node: Expr, operand: Expr) -> bool {
+    use BinOp::{Add, EqEq, EqEqEq, Ge, Gt, Lt, Shr, Sub, UShr};
+    let Node::Expr(parent) = node.parent() else {
+        return false;
+    };
+    let ExprKind::Binary { op, left, .. } = parent.kind() else {
+        return false;
+    };
+    let file = node.file();
+    let is_before_operator = match op {
+        Add | Sub | Lt | Gt | Ge | Shr | UShr => true,
+        // `>==` is read as `>=` and `=`.
+        EqEq | EqEqEq => file.token_after(node).is_some_and(|it| it.start() == node.span().end),
+        _ => false,
+    };
+    left == node
+        && is_before_operator
+        && !node.is_parenthesized()
+        && operand.tag() != ExprTag::Jsx
+        && file.last_token(operand).is_some_and(|it| it.text().ends_with(b">"))
+}
+
+/// [`get_precedence`], with one for `a!` and `f<T>` too.
+fn get_operand_precedence(operand: Expr) -> i32 {
+    match operand.kind() {
+        ExprKind::NonNull(_) | ExprKind::Instantiation { .. } => get_precedence(operand).max(UNARY_PRECEDENCE + 1),
+        _ => get_precedence(operand),
+    }
+}
+
+fn is_as_or_satisfies(e: Expr) -> bool {
+    matches!(e.kind(), ExprKind::As { .. } | ExprKind::AsConst(_) | ExprKind::Satisfies { .. })
+        && !e.is_angle_bracket_assertion()
+}
+
+/// True for `a as T ** b`, whose `as` would take `c % a` in `c % a as T ** b`.
+fn starts_with_operand_of_as(mut operand: Expr) -> bool {
+    while let ExprKind::Binary { left, .. } = operand.kind()
+        && !left.is_parenthesized()
+    {
+        operand = left;
+    }
+    is_as_or_satisfies(operand)
+}
+
+/// True for `a ^ b as T`, whose type would be `T | c` in `a ^ b as T | c`.
+fn ends_with_type(mut operand: Expr) -> bool {
+    while let ExprKind::Binary { right, .. } = operand.kind()
+        && !right.is_parenthesized()
+    {
+        operand = right;
+    }
+    is_as_or_satisfies(operand)
+}
+
+/// True if `operand`, which is in parentheses, has to stay in them in the place of `node`.
+fn parentheses_are_needed(node: Expr, operand: Expr) -> bool {
+    let highest = match node.parent() {
+        _ if node.is_parenthesized() => return false,
+        Node::Expr(parent) => match parent.kind() {
+            ExprKind::Binary { op: BinOp::Pow, .. }
+            | ExprKind::Unary { .. }
+            | ExprKind::Await(_)
+            | ExprKind::As { .. }
+            | ExprKind::AsConst(_)
+            | ExprKind::Satisfies { .. } => UNARY_PRECEDENCE,
+            // `a && b ?? c` is a syntax error.
+            ExprKind::Binary { op: BinOp::Nullish, .. } => get_binary_operator_precedence(BinOp::And),
+            ExprKind::Binary { .. } | ExprKind::Cond { .. } => get_precedence(parent),
+            _ => get_binary_operator_precedence(BinOp::Comma),
+        },
+        _ => get_binary_operator_precedence(BinOp::Comma),
+    };
+    get_operand_precedence(operand) <= highest
+        || would_compare_type_arguments(node, operand)
+        || starts_with_operand_of_as(operand) && get_binary_operator_precedence(BinOp::Lt) <= highest
+        || ends_with_type(operand) && matches!(node.parent(), Node::Expr(it) if it.tag() == ExprTag::Binary)
+}
+
+/// True if `first`, at the start of `node`, would continue the token before it: `-` and `-a`, `typeof` and `a`.
+fn joins_token_before<'a>(node: Expr<'a>, first: impl Into<TokenOrText<'a>>) -> bool {
+    let before = node.file().token_before(node);
+    before.is_some_and(|it| it.end() == node.span().start && !can_tokens_be_adjacent(it, first))
+}
+
+/// What to write before the operand of `node` to put it in parentheses.
+fn opening_parenthesis(node: Expr) -> &'static str {
+    let needs_semicolon = || needs_preceding_semicolon(node) || follows_assertion(node);
+    match is_start_of_expression_statement(node) && needs_semicolon() {
+        true => ";(",
+        false => "(",
+    }
+}
+
+/// True if the token before `node` ends an `a as T`, whose fix can be applied together with the one of `node` and doesn't
+/// add a `;` itself.
+fn follows_assertion(node: Expr) -> bool {
+    let file = node.file();
+    file.token_before(node).is_some_and(|before| {
+        let at = get_node_by_range_index(file, before.start());
+        // The type in `a as (T)` ends before the `)`.
+        std::iter::once(at)
+            .chain(at.ancestors())
+            .take_while(|it| it.span().end <= before.end())
+            .any(|it| {
+                matches!(it, Node::Expr(e) if matches!(e.tag(), ExprTag::As | ExprTag::AsConst)
+                    && e.span().end == before.end()
+                    && semicolon_in_place_of_type(e).is_empty())
+            })
+    })
 }
 
 fn fix_assertion<'a>(fixer: Fixer<'a>, assertion: Assertion<'a>) -> Option<Vec<Fix>> {
@@ -1016,7 +1172,8 @@ fn fix_assertion<'a>(fixer: Fixer<'a>, assertion: Assertion<'a>) -> Option<Vec<F
         // can be mistaken for a block or a declaration.
         let first_operand_token = file.token_after(closing_angle_bracket)?;
         let needs_parens = is_start_of_expression_statement_needing_parentheses(node, &first_operand_token)
-            || is_start_of_arrow_function_body_needing_parentheses(node, &first_operand_token);
+            || is_start_of_arrow_function_body_needing_parentheses(node, &first_operand_token)
+            || joins_token_before(node, first_operand_token);
         let remove = fixer.remove(Span::new(opening_angle_bracket.start(), closing_angle_bracket.end()));
         return Some(match needs_parens {
             true => vec![fixer.insert_before(node, "("), remove, fixer.insert_after(node, ")")],
@@ -1025,7 +1182,18 @@ fn fix_assertion<'a>(fixer: Fixer<'a>, assertion: Assertion<'a>) -> Option<Vec<F
     }
     let as_token = file.tokens_after(expression).find(|it| it.kind() == TokenKind::Identifier && it.is("as"))?;
     let token_before_as = file.tokens_before(as_token).with_comments().next()?;
-    Some(vec![fixer.remove(Span::new(token_before_as.end(), node.span().end))])
+    let remove = fixer.replace(
+        Span::new(token_before_as.end(), node.span().end),
+        semicolon_in_place_of_type(node),
+    );
+    Some(match operand_needs_parentheses(node, expression) {
+        true => vec![
+            fixer.insert_before(expression, opening_parenthesis(node)),
+            fixer.insert_after(expression, ")"),
+            remove,
+        ],
+        false => vec![remove],
+    })
 }
 
 /// `node` is the range of a `TSNonNullExpression`, which ends with its `!`.
@@ -1059,11 +1227,11 @@ impl NoUnnecessaryTypeAssertion {
         if cast_type.is_unresolved() || uncast_type.is_unresolved() {
             return;
         }
-        if cx.language().is_oxlint && asserted_type_reaches_call_in_arguments(expression) {
+        if cx.language().is_oxlint() && asserted_type_reaches_call_in_arguments(expression) {
             return;
         }
         // If an identifier with a conditional type has its constraint as its type, tsgolint uses the declared type.
-        if cx.language().is_oxlint
+        if cx.language().is_oxlint()
             && uncast_type == cast_type
             && expression.tag() == ExprTag::Ident
             && let Some(symbol_type) = expression.ts_symbol().map(|symbol| symbol.get_type())
@@ -1078,7 +1246,7 @@ impl NoUnnecessaryTypeAssertion {
         if would_same_type_be_inferred
             && is_type_unchanged(type_annotation, expression, uncast_type, cast_type)
         {
-            if !cx.language().is_oxlint && is_generic_call_with_inferred_type_arguments(expression) {
+            if !cx.language().is_oxlint() && is_generic_call_with_inferred_type_arguments(expression) {
                 cx.report(node, CONTEXTUALLY_INFERRED_TYPE_ARGUMENTS);
             } else {
                 cx.report(node, UNNECESSARY_ASSERTION).fix(|fixer| fix_assertion(fixer, assertion));
@@ -1089,7 +1257,7 @@ impl NoUnnecessaryTypeAssertion {
         let cast_is_any = is_type_flag_set(cast_type, TypeFlags::ANY) && !has_parent_to_skip(node);
         let types = (uncast_type, cast_type);
         let skips_contextual_type = should_skip_contextual_type_fallback(assertion, cast_is_any, types)
-            || cx.language().is_oxlint
+            || cx.language().is_oxlint()
                 && !cast_is_any
                 && tsgolint_is_nested_in_array_literal_argument_to_generic_call(node);
         let contextual_type = match skips_contextual_type {
@@ -1127,9 +1295,21 @@ impl NoUnnecessaryTypeAssertion {
                     node.parent(),
                     Node::Func(func) if matches!(func.body(), FnBody::Expr(body) if body == node)
                 );
-                match original_expr.tag() == ExprTag::Object && is_body_of_arrow_function {
-                    true => fixer.replace(node, [&b"("[..], text, b")"].concat()),
-                    false => fixer.replace(node, text),
+                // In `-<T>(a + b as U)` and `(a + b as T) as U as T` the parentheses are around the inner assertion.
+                let is_grouped = node.is_angle_bracket_assertion()
+                    || std::iter::successors(Some(assertion.expression), |it| as_assertion(*it).map(|it| it.expression))
+                        .any(|it| it.is_parenthesized());
+                let needs_parens = original_expr.tag() == ExprTag::Object && is_body_of_arrow_function
+                    || is_grouped && parentheses_are_needed(node, original_expr)
+                    || operand_needs_parentheses(node, original_expr)
+                    || joins_token_before(node, text);
+                let semicolon = semicolon_in_place_of_type(node).as_bytes();
+                match needs_parens {
+                    true => fixer.replace(
+                        node,
+                        [opening_parenthesis(node).as_bytes(), text, b")", semicolon].concat(),
+                    ),
+                    false => fixer.replace(node, [text, semicolon].concat()),
                 }
             });
         }

@@ -10,6 +10,15 @@ bun build <entry points>
   Set <code>NODE_ENV=production</code> and enable minification
 </ParamField>
 
+<ParamField path="--development" type="boolean">
+  Set <code>NODE_ENV=development</code>
+</ParamField>
+
+<ParamField path="--tsconfig-raw" type="string">
+  Use this JSON in place of every <code>tsconfig.json</code>. Paths in it are relative to the working directory.{" "}
+  <code>--check</code> and <code>--dts</code> do not read it, and <code>--aot</code> does not support it
+</ParamField>
+
 <ParamField path="--bytecode" type="boolean">
   Use a bytecode cache when compiling
 </ParamField>
@@ -21,6 +30,11 @@ bun build <entry points>
 
 <ParamField path="--no-optimize-bytecode" type="boolean">
   With <code>--bytecode</code>: skip the build-time bytecode optimization passes
+</ParamField>
+
+<ParamField path="--bytecode-order" type="string">
+  With <code>--compile --bytecode</code>: lay the bytecode out by the order files that a run of the executable wrote
+  with <code>BUN_BYTECODE_ORDER_OUT</code>. Comma-separated or repeated, most important first
 </ParamField>
 
 <ParamField path="--target" type="string" default="browser">
@@ -56,7 +70,12 @@ bun build <entry points>
 
 <ParamField path="--sourcemap" type="string" default="none">
   Generate source maps. One of <code>linked</code>, <code>inline</code>, <code>external</code>, or <code>none</code>.
-  With <code>--aot</code>, only <code>external</code> has an effect: it's the same as <code>--obfuscate</code>
+  With <code>--aot</code>, only <code>external</code> has an effect. It does what <code>--obfuscate</code> does, but
+  functions and classes keep their <code>name</code>
+</ParamField>
+
+<ParamField path="--input-sourcemaps" type="boolean">
+  Follow the sourcemaps of input files back to their original sources
 </ParamField>
 
 <ParamField path="--banner" type="string">
@@ -65,6 +84,24 @@ bun build <entry points>
 
 <ParamField path="--footer" type="string">
   Add a footer to the output (e.g. <code>// built with bun!</code>)
+</ParamField>
+
+<ParamField path="--allow-overwrite" type="boolean">
+  Allow output files to overwrite input files
+</ParamField>
+
+<ParamField path="--legal-comments" type="string">
+  Where to put license comments. One of <code>none</code>, <code>inline</code>, <code>eof</code>, <code>linked</code>,
+  or <code>external</code>. <code>--compile</code> does not support the last two
+</ParamField>
+
+<ParamField path="--line-limit" type="number">
+  Break lines soon after they reach this many bytes
+</ParamField>
+
+<ParamField path="--abs-paths" type="string">
+  Where to use absolute paths. A comma-separated list of <code>code</code>, <code>log</code>, and <code>metafile</code>.{" "}
+  <code>--aot</code> does not support <code>metafile</code>
 </ParamField>
 
 <ParamField path="--format" type="string" default="esm">
@@ -127,6 +164,10 @@ bun build <entry points>
   How to treat dependencies: <code>external</code> or <code>bundle</code>
 </ParamField>
 
+<ParamField path="--preserve-symlinks" type="boolean">
+  Resolve the imports of a symlinked file from where the link is
+</ParamField>
+
 <ParamField path="--no-bundle" type="boolean">
   Transpile only — do not bundle. Bun transpiles each entry point on its own and does not bundle the modules it imports.
   Imports that remain in the output keep their specifiers as written. In a TypeScript file, Bun removes imported names
@@ -148,6 +189,15 @@ bun build <entry points>
 
 ### Minification & Optimization
 
+<ParamField path="--tree-shaking" type="string">
+  Remove unused top-level code: <code>true</code> or <code>false</code>. Defaults to <code>true</code> unless{" "}
+  <code>--no-bundle</code> is used
+</ParamField>
+
+<ParamField path="--drop-labels" type="string">
+  Remove statements with these labels, e.g. <code>--drop-labels=DEV,TEST</code>
+</ParamField>
+
 <ParamField path="--emit-dce-annotations" type="boolean" default="true">
   Re-emit Dead Code Elimination annotations. Disabled when <code>--minify-whitespace</code> is used
 </ParamField>
@@ -158,7 +208,7 @@ bun build <entry points>
 </ParamField>
 
 <ParamField path="--minify" type="boolean">
-  Enable all minification options
+  Minify syntax, whitespace and identifiers
 </ParamField>
 
 <ParamField path="--minify-syntax" type="boolean">
@@ -173,14 +223,50 @@ bun build <entry points>
   Minify variable and function identifiers
 </ParamField>
 
+<ParamField path="--minify-restructure" type="boolean">
+  Also rewrite branches, loops and calls. Changes what <code>fn.toString()</code> returns. Not part of{" "}
+  <code>--minify</code>
+</ParamField>
+
 <ParamField path="--keep-names" type="boolean">
   Preserve original function and class names when minifying
+</ParamField>
+
+### Libraries
+
+```bash
+bun build --library [flags] [entry points]
+```
+
+Builds [a package to publish](/compiler/libraries#publish-a-package-with-its-types). Without an entry point, it builds the TypeScript files that `"exports"` in `package.json` points to. `dependencies` stay imports, and `devDependencies` are bundled. To pass the flag to a `"build"` script instead, use `bun run build --library`.
+
+<ParamField path="--library" type="boolean">
+  Build a package to publish: JavaScript, <code>.d.ts</code> files and a <code>package.json</code>. Implies{" "}
+  <code>--dts</code>. Cannot be used with <code>--compile</code>, <code>--bytecode</code> or <code>--no-bundle</code>
+</ParamField>
+
+<ParamField path="--outdir" type="string" default="dist">
+  With <code>--library</code>: the folder to write the package to. It cannot be the project's own folder
+</ParamField>
+
+<ParamField path="--target" type="string" default="node">
+  With <code>--library</code>: <code>node</code>, <code>browser</code> or <code>bun</code>
+</ParamField>
+
+<ParamField path="--format" type="string" default="esm">
+  With <code>--library</code>: <code>esm</code> or <code>cjs</code>. A <code>cjs</code> package has no{" "}
+  <code>.aot.ts</code> files
 </ParamField>
 
 ### Development Features
 
 <ParamField path="--check" type="boolean">
   Type check the entry points and everything they import. Nothing is bundled if there are type errors
+</ParamField>
+
+<ParamField path="--runExternalCode" type="boolean">
+  With <code>--check</code>: run the programs from <code>node_modules</code> that <code>contentMappers</code> in
+  tsconfig.json lists. See <a href="/runtime/check#vue-svelte-astro-and-other-file-types">content mappers</a>
 </ParamField>
 
 <ParamField path="--dts" type="boolean">
@@ -222,8 +308,8 @@ bun build <entry points>
 </ParamField>
 
 <ParamField path="--aot" type="boolean">
-  Compile JavaScript and TypeScript to machine code at build time. Requires <code>--compile</code>. Implies{" "}
-  <code>--format=esm</code>
+  Compile JavaScript and TypeScript to machine code at build time. Requires <code>--compile</code>.{" "}
+  <code>--format</code> has no effect with it, and it cannot be combined with <code>--bytecode</code>. Experimental
 </ParamField>
 
 <ParamField path="--explain" type="string">
@@ -238,7 +324,12 @@ bun build <entry points>
 
 <ParamField path="--no-compile-function-source" type="boolean">
   With <code>--aot</code>: don't embed function source code. <code>fn.toString()</code> returns{" "}
-  <code>[native code]</code>, and the executable only runs code that was compiled into it
+  <code>[native code]</code>
+</ParamField>
+
+<ParamField path="--no-compile-runtime" type="boolean">
+  With <code>--aot</code>: write the compiled program without the Bun runtime. The same <code>bun</code> runs it with{" "}
+  <code>--aot-program-file</code>
 </ParamField>
 
 <ParamField path="--compile-inspector" type="boolean">
@@ -246,32 +337,40 @@ bun build <entry points>
 </ParamField>
 
 <ParamField path="--aot-allow-code-from-disk" type="boolean">
-  With <code>--aot</code>: let <code>import()</code> and <code>require()</code> load code that isn't in the executable
-  from disk at run time. Makes it larger and slower
+  With <code>--aot</code>: let <code>import()</code>, <code>require()</code> and <code>new Worker()</code> load code
+  that isn't in the executable from disk at run time. Makes it larger and slower
+</ParamField>
+
+<ParamField path="--aot-order" type="string">
+  With <code>--aot</code>: lay the executable out by the order file that runs of it wrote (
+  <code>--aot-record-order</code>), so that it starts faster from a cold disk. Takes a list of files, most important
+  first
+</ParamField>
+
+<ParamField path="--aot-record-order" type="boolean">
+  With <code>--aot</code>: build an executable that writes an order file when it runs with{" "}
+  <code>BUN_AOT_ORDER_OUT</code>
 </ParamField>
 
 <ParamField path="--aot-harden" type="string">
   With <code>--aot</code>: make a bug in the compiler harder to turn into a memory bug. Takes a list of{" "}
-  <code>proof-checks</code> and <code>ignore-told-ranges</code>. The executable runs slower
+  <code>proof-checks</code> and <code>bounds-checks</code>. The executable runs slower
 </ParamField>
 
 <ParamField path="--compile-in-place" type="boolean">
   With <code>--aot</code>: keep modules at their paths on disk and load anything that wasn't compiled from there. The
-  executable only runs on the machine that built it
+  executable only runs on the machine that built it, and reads <code>.env</code> and <code>bunfig.toml</code>
 </ParamField>
 
 <ParamField path="--obfuscate" type="boolean">
   With <code>--aot</code>: strip function names and source locations from the executable and write them to{" "}
-  <code>&lt;outfile&gt;.map</code>. The source text of functions goes too, as with{" "}
-  <code>--no-compile-function-source</code>: a library that reads <code>fn.toString()</code> gets{" "}
-  <code>[native code]</code>. The path of a module stays only where your code can read it, such as through{" "}
-  <code>import.meta.path</code>, and the other modules don't show up when your code lists the folders inside the
-  executable. The <code>name</code> of every function and class is empty. <code>--sourcemap=external</code> does the
-  same and leaves <code>name</code> alone
+  <code>&lt;outfile&gt;.map</code>. The <code>name</code> of every function and class is empty, and{" "}
+  <code>fn.toString()</code> returns <code>[native code]</code>
 </ParamField>
 
 <ParamField path="--trim" type="boolean">
-  Remove the Bun and Node.js APIs your code never calls from the executable. Requires <code>--compile</code>
+  Remove the Bun and Node.js APIs your code never calls from the executable. Requires <code>--compile</code>.
+  Experimental
 </ParamField>
 
 <ParamField path="--trim-locales" type="string">
@@ -284,7 +383,7 @@ bun build <entry points>
 </ParamField>
 
 <ParamField path="--compile-autoload-dotenv" type="boolean" default="true">
-  Enable autoloading of <code>.env</code> files in the standalone executable
+  Enable autoloading of <code>.env</code> files in the standalone executable. Off by default with <code>--aot</code>
 </ParamField>
 
 <ParamField path="--no-compile-autoload-dotenv" type="boolean">
@@ -292,7 +391,8 @@ bun build <entry points>
 </ParamField>
 
 <ParamField path="--compile-autoload-bunfig" type="boolean" default="true">
-  Enable autoloading of <code>bunfig.toml</code> in the standalone executable
+  Enable autoloading of <code>bunfig.toml</code> in the standalone executable. Off by default with <code>--aot</code> or{" "}
+  <code>--trim</code>
 </ParamField>
 
 <ParamField path="--no-compile-autoload-bunfig" type="boolean">

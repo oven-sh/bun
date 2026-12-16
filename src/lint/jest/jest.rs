@@ -24,6 +24,7 @@ use bun_lint_oxlint::codegen::Codegen;
 use bun_lint_oxlint::hash_order::UnresolvedOrder;
 use bun_lint_oxlint::import::{common_js_require, import_entries};
 use bun_lint_oxlint::regex_flags::rust_regex;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::cell::OnceCell;
 
@@ -38,7 +39,7 @@ pub(crate) struct Ctx<'a, 'r> {
 /// Call this before reporting from a rule that oxlint runs on Jest calls. See [`File::jest_calls_in_oxlint_order`].
 #[inline]
 pub(crate) fn note_turns<'a>(file: &'a File<'a>, runner: Runner) {
-    if file.language().is_oxlint {
+    if file.language().is_oxlint() {
         file.jest_calls_in_oxlint_order(|| OxlintOrder::turns(file, runner));
     }
 }
@@ -318,10 +319,25 @@ struct PerRunner {
 
 /// The runners whose tables of valid calls apply.
 #[derive(Copy, Clone)]
-struct Frameworks {
-    is_jest: bool,
-    is_vitest: bool,
-    is_bun: bool,
+enum Frameworks {
+    Bun,
+    JestOrVitest { is_jest: bool, is_vitest: bool },
+}
+
+impl Frameworks {
+    fn is_bun(self) -> bool {
+        matches!(self, Frameworks::Bun)
+    }
+
+    fn is_vitest(self) -> bool {
+        matches!(
+            self,
+            Frameworks::JestOrVitest {
+                is_vitest: true,
+                ..
+            }
+        )
+    }
 }
 
 #[derive(Default)]
@@ -444,11 +460,12 @@ impl PerFile {
     }
 
     fn frameworks(&self, runner: Runner) -> Frameworks {
-        let is_bun = runner == Runner::Bun;
-        Frameworks {
-            is_jest: self.is_jest && !is_bun,
-            is_vitest: self.is_vitest && !is_bun,
-            is_bun,
+        match runner {
+            Runner::Bun => Frameworks::Bun,
+            Runner::Jest | Runner::Vitest => Frameworks::JestOrVitest {
+                is_jest: self.is_jest,
+                is_vitest: self.is_vitest,
+            },
         }
     }
 }
@@ -470,7 +487,7 @@ fn is_jest_or_vitest<'a>(file: &'a File<'a>) -> bool {
 
 /// `ctx.frameworks().is_vitest()`: the file imports something from Vitest. Its name doesn't matter.
 pub(crate) fn is_vitest<'a>(file: &'a File<'a>, runner: Runner) -> bool {
-    per_file(file).is_some_and(|it| it.frameworks(runner).is_vitest)
+    per_file(file).is_some_and(|it| it.frameworks(runner).is_vitest())
 }
 
 /// `ctx.frameworks().is_test()`: in other files oxlint doesn't call `run_on_jest_node`. `runner` is the rule's
@@ -614,15 +631,17 @@ fn collect_possible_jest_call_node<'a>(
 ) -> PossibleJestNodes {
     let mut found = PossibleJestNodes::default();
     let frameworks = per_file.frameworks(runner);
-    let imports_tests = frameworks.is_bun || mentions_any(file, &SOURCE_BITS);
+    let imports_tests = frameworks.is_bun() || mentions_any(file, &SOURCE_BITS);
     for (import_index, entry) in import_entries(file)
         .take_while(|_| imports_tests)
         .enumerate()
     {
         let source = entry.declaration.spec().bytes();
-        if match frameworks.is_bun {
-            true => source != BUN_TEST,
-            false => source != b"@jest/globals" && !is_vitest_import_source(source),
+        if match frameworks {
+            Frameworks::Bun => source != BUN_TEST,
+            Frameworks::JestOrVitest { .. } => {
+                source != b"@jest/globals" && !is_vitest_import_source(source)
+            }
         } {
             continue;
         }
@@ -640,7 +659,7 @@ fn collect_possible_jest_call_node<'a>(
         references.for_each(|it| found.add_calls_of(it, original, import_index as u32, frameworks));
     }
     for property in top_level_requires_of_bun_test(file)
-        .take_while(|_| frameworks.is_bun)
+        .take_while(|_| frameworks.is_bun())
         .filter_map(|it| match it.kind() {
             PatKind::Object(properties) => Some(properties),
             _ => None,
@@ -661,7 +680,7 @@ fn collect_possible_jest_call_node<'a>(
         parent_expression(*e).is_some_and(|it| {
             matches!(it.tag(), ExprTag::Call | ExprTag::TaggedTemplate) || is_member(it)
         }) && e.symbol().is_none()
-            && (!frameworks.is_bun || e.as_ident().is_some_and(|it| it.is_any(&BUN_GLOBALS)))
+            && (!frameworks.is_bun() || e.as_ident().is_some_and(|it| it.is_any(&BUN_GLOBALS)))
     };
     (per_file.named_like_jest(file).iter())
         .map(|id| Expr::from_raw(file, *id))
@@ -670,7 +689,7 @@ fn collect_possible_jest_call_node<'a>(
     // A test file has hundreds of calls, so sort plain integer keys instead of calling a comparator.
     let keys = found.calls.iter().enumerate();
     let mut keys: Vec<u128> = keys.map(|(at, it)| it.span.sort_key(0, at)).collect();
-    keys.sort();
+    keys.sort_numbers();
     let mut order: Vec<u32> = keys.iter().map(|&key| key as u32).collect();
     utils::sort::apply_permutation_in_place(&mut found.calls, &mut order);
     found
@@ -810,7 +829,7 @@ impl PossibleJestNodes {
                 // name.
                 ExprTag::Index
                     if parent.object() != Some(at)
-                        && !frameworks.is_bun
+                        && !frameworks.is_bun()
                         && original as usize >= self.originals.len() =>
                 {
                     let first = first_identifier_of_chain(parent);
@@ -885,20 +904,31 @@ pub(crate) struct ParsedExpectFnCall<'a> {
     pub(crate) head: KnownMemberExpressionProperty<'a>,
     /// The arguments of the parsed call: the `2` of `expect(1).toBe(2)`, the `1` of `expect(1)`.
     pub(crate) args: List<'a, Expr<'a>>,
-    /// The indices in `members` of `not`, `resolves` and `rejects`.
-    pub(crate) modifier_indices: SmallVec<[usize; 2]>,
-    /// The index in `members` of the `toBe`.
-    pub(crate) matcher_index: Option<usize>,
-    pub(crate) expect_error: Option<ExpectError>,
+    indices: Result<MemberIndices, ExpectError>,
     /// The `1` of `expect(1).toBe(2)`.
     pub(crate) expect_arguments: Option<List<'a, Expr<'a>>>,
-    /// The `2` of `expect(1).toBe(2)`. `None` for `expect(1)`.
-    pub(crate) matcher_arguments: Option<List<'a, Expr<'a>>>,
+}
+
+/// Indices in [`ParsedExpectFnCall::members`].
+struct MemberIndices {
+    /// `not`, `resolves` and `rejects`
+    modifiers: SmallVec<[usize; 2]>,
+    /// The `toBe`.
+    matcher: usize,
 }
 
 impl<'a> ParsedExpectFnCall<'a> {
     pub(crate) fn matcher(&self) -> Option<&KnownMemberExpressionProperty<'a>> {
-        self.members.get(self.matcher_index?)
+        self.members.get(self.indices.as_ref().ok()?.matcher)
+    }
+
+    /// The `2` of `expect(1).toBe(2)`. `None` for `expect(1)`.
+    pub(crate) fn matcher_arguments(&self) -> Option<List<'a, Expr<'a>>> {
+        self.indices.is_ok().then_some(self.args)
+    }
+
+    pub(crate) fn expect_error(&self) -> Option<ExpectError> {
+        self.indices.as_ref().err().copied()
     }
 
     /// Returns the name and the closing text for a fix that reprints `expect(a)`. oxlint's fixes always print `expect`
@@ -918,9 +948,8 @@ impl<'a> ParsedExpectFnCall<'a> {
 
     /// In source order.
     pub(crate) fn modifiers(&self) -> impl Iterator<Item = &KnownMemberExpressionProperty<'a>> {
-        self.modifier_indices
-            .iter()
-            .filter_map(|i| self.members.get(*i))
+        let modifiers = self.indices.as_ref().map_or(&[][..], |it| &it.modifiers);
+        modifiers.iter().filter_map(|i| self.members.get(*i))
     }
 }
 
@@ -944,8 +973,8 @@ pub(crate) struct KnownMemberExpressionProperty<'a> {
     pub(crate) element: MemberExpressionElement<'a>,
     /// For a member's name, the `Dot` or the `Index`.
     pub(crate) parent: Option<Expr<'a>>,
-    pub(crate) parent_kind: Option<KnownMemberExpressionParentKind>,
-    pub(crate) grandparent_kind: Option<KnownMemberExpressionParentKind>,
+    /// What comes next in the chain: oxlint's `parent_kind` for the identifier, `grandparent_kind` for a member.
+    pub(crate) followed_by: KnownMemberExpressionParentKind,
     /// The span of the name, including its quotes.
     pub(crate) span: Span,
 }
@@ -999,8 +1028,7 @@ fn get_node_chain(
 ) -> Option<(KnownMemberExpressionProperty<'_>, Members<'_>)> {
     use KnownMemberExpressionParentKind::{Call, Member, TaggedTemplate};
     let mut chain = Members::new();
-    let (mut at, mut parent) = (callee, None);
-    let (mut parent_kind, mut grandparent_kind) = (Some(Call), None);
+    let (mut at, mut parent, mut followed_by) = (callee, None, Call);
     loop {
         if at.is_parenthesized() {
             return None;
@@ -1010,8 +1038,7 @@ fn get_node_chain(
                 let head = KnownMemberExpressionProperty {
                     element: MemberExpressionElement::Expression(at),
                     parent,
-                    parent_kind,
-                    grandparent_kind,
+                    followed_by,
                     span: at.span(),
                 };
                 chain.reverse();
@@ -1023,8 +1050,7 @@ fn get_node_chain(
                     chain.push(KnownMemberExpressionProperty {
                         element: MemberExpressionElement::IdentName(name),
                         parent: Some(at),
-                        parent_kind: Some(Member),
-                        grandparent_kind: parent_kind,
+                        followed_by,
                         span: name.span(),
                     });
                 }
@@ -1036,8 +1062,7 @@ fn get_node_chain(
                     chain.push(KnownMemberExpressionProperty {
                         element: MemberExpressionElement::Expression(index),
                         parent: Some(at),
-                        parent_kind: Some(Member),
-                        grandparent_kind: parent_kind,
+                        followed_by,
                         span,
                     });
                 } else if requires_static_names {
@@ -1049,7 +1074,7 @@ fn get_node_chain(
             ExprTag::TaggedTemplate => (at.as_tagged_template()?.callee(), TaggedTemplate),
             _ => return None,
         };
-        (parent, grandparent_kind, parent_kind) = (Some(at), parent_kind, Some(kind));
+        (parent, followed_by) = (Some(at), kind);
         at = next;
     }
 }
@@ -1082,15 +1107,14 @@ fn is_valid_call(
     name: &[u8],
     members: &[KnownMemberExpressionProperty],
 ) -> bool {
-    let Frameworks {
-        is_jest,
-        is_vitest,
-        is_bun,
-    } = frameworks;
-    !is_jest && !is_vitest && !is_bun
-        || is_jest && is_valid_jest_call(name, members)
-        || is_vitest && is_valid_vitest_call(name, members)
-        || is_bun && is_valid_bun_call(name, members)
+    match frameworks {
+        Frameworks::Bun => is_valid_bun_call(name, members),
+        Frameworks::JestOrVitest { is_jest, is_vitest } => {
+            !is_jest && !is_vitest
+                || is_jest && is_valid_jest_call(name, members)
+                || is_vitest && is_valid_vitest_call(name, members)
+        }
+    }
 }
 
 /// Parses the call `call_expr`. The parent checks use `possible_jest_node`'s node, because some rules pass a node other
@@ -1128,8 +1152,7 @@ pub(crate) fn parse_jest_fn_call_in<'a>(
             let head = KnownMemberExpressionProperty {
                 element: MemberExpressionElement::Expression(callee),
                 parent: None,
-                parent_kind: Some(KnownMemberExpressionParentKind::Call),
-                grandparent_kind: None,
+                followed_by: KnownMemberExpressionParentKind::Call,
                 span: callee.span(),
             };
             let members = Members::new();
@@ -1196,7 +1219,7 @@ pub(crate) fn parse_jest_fn_call_in<'a>(
     }
 
     // All links but the last have to be members: nothing before the last is called.
-    if !members.is_empty() && head.parent_kind != Some(KnownMemberExpressionParentKind::Member) {
+    if !members.is_empty() && head.followed_by != KnownMemberExpressionParentKind::Member {
         return None;
     }
 
@@ -1204,7 +1227,7 @@ pub(crate) fn parse_jest_fn_call_in<'a>(
         if !is_valid_call(frameworks, name, &members) {
             return None;
         }
-        if frameworks.is_vitest
+        if frameworks.is_vitest()
             && members.iter().find_map(KnownMemberExpressionProperty::name)
                 == Some(b"extend".as_slice())
         {
@@ -1232,34 +1255,24 @@ fn parse_jest_expect_fn_call<'a>(
     kind: JestFnKind,
     runner: Runner,
 ) -> Option<ParsedJestFnCall<'a>> {
-    let (modifier_indices, matcher_index, mut expect_error) =
-        match find_modifiers_and_matcher(&members, runner) {
-            Ok((modifiers, matcher)) => (modifiers, Some(matcher), None),
-            Err(error) => (SmallVec::new(), None, Some(error)),
-        };
-
-    // For an invalid chain, only the topmost call is reported.
-    if expect_error.is_some() && !is_top_most_call_expr(node) {
-        return None;
-    }
-    if expect_error == Some(ExpectError::MatcherNotFound)
-        && parent_expression(node).is_some_and(is_member)
-    {
-        expect_error = Some(ExpectError::MatcherNotCalled);
-    }
+    let indices = match find_modifiers_and_matcher(&members, runner) {
+        // For an invalid chain, only the topmost call is reported.
+        Err(_) if !is_top_most_call_expr(node) => return None,
+        Err(ExpectError::MatcherNotFound) if parent_expression(node).is_some_and(is_member) => {
+            Err(ExpectError::MatcherNotCalled)
+        }
+        found => found,
+    };
 
     let parsed_expect_fn = ParsedExpectFnCall {
         kind,
         expect_arguments: head.parent.and_then(Expr::as_call).map(Call::args),
-        matcher_arguments: matcher_index.map(|_| call_expr.args()),
         head,
         members,
         name,
         local,
         args: call_expr.args(),
-        matcher_index,
-        modifier_indices,
-        expect_error,
+        indices,
     };
     Some(match kind {
         JestFnKind::ExpectTypeOf => ParsedJestFnCall::ExpectTypeOf(parsed_expect_fn),
@@ -1267,17 +1280,18 @@ fn parse_jest_expect_fn_call<'a>(
     })
 }
 
-/// Returns the indices of the modifiers and of the matcher.
 fn find_modifiers_and_matcher(
     members: &[KnownMemberExpressionProperty],
     runner: Runner,
-) -> Result<(SmallVec<[usize; 2]>, usize), ExpectError> {
-    use KnownMemberExpressionParentKind::{Call, Member};
+) -> Result<MemberIndices, ExpectError> {
     let mut modifiers = SmallVec::<[usize; 2]>::new();
     for (index, member) in members.iter().enumerate() {
         // The member that's called is the matcher, and it ends the chain.
-        if member.parent_kind == Some(Member) && member.grandparent_kind == Some(Call) {
-            return Ok((modifiers, index));
+        if member.followed_by == KnownMemberExpressionParentKind::Call {
+            return Ok(MemberIndices {
+                modifiers,
+                matcher: index,
+            });
         }
         let is_known = match modifiers.first().and_then(|first| members.get(*first)) {
             // Bun allows them in any order, and more than once. The last two are properties of `expect` itself:
@@ -1360,12 +1374,15 @@ fn is_valid_vitest_call(name: &[u8], members: &[KnownMemberExpressionProperty]) 
             .iter()
             .filter_map(KnownMemberExpressionProperty::name)
     };
-    // With `is_test`, the chain can start with `extend`. Unless `is_bench`, it can end with `each` or `for`.
-    let (valid, is_bench, is_test): (&[&str], bool, bool) = match name {
+    // A test's chain can start with `extend`. Any chain but a benchmark's can end with `each` or `for`.
+    let (valid, kind): (&[&str], JestGeneralFnKind) = match name {
         b"afterAll" | b"afterEach" | b"beforeAll" | b"beforeEach" => {
             return modifiers().next().is_none();
         }
-        b"bench" => (&["only", "runIf", "skip", "skipIf", "todo"], true, false),
+        b"bench" => (
+            &["only", "runIf", "skip", "skipIf", "todo"],
+            JestGeneralFnKind::Bench,
+        ),
         b"describe" | b"suite" => (
             &[
                 "concurrent",
@@ -1377,8 +1394,7 @@ fn is_valid_vitest_call(name: &[u8], members: &[KnownMemberExpressionProperty]) 
                 "skipIf",
                 "todo",
             ],
-            false,
-            false,
+            JestGeneralFnKind::Describe,
         ),
         b"it" | b"test" => (
             &[
@@ -1391,16 +1407,15 @@ fn is_valid_vitest_call(name: &[u8], members: &[KnownMemberExpressionProperty]) 
                 "skipIf",
                 "todo",
             ],
-            false,
-            true,
+            JestGeneralFnKind::Test,
         ),
         _ => return false,
     };
     let last = modifiers().count().wrapping_sub(1);
     let mut seen = 0u32;
     modifiers().enumerate().all(|(i, modifier)| match modifier {
-        b"each" | b"for" if !is_bench => i == last,
-        b"extend" if is_test => i == 0,
+        b"each" | b"for" if kind != JestGeneralFnKind::Bench => i == last,
+        b"extend" if kind == JestGeneralFnKind::Test => i == 0,
         // No modifier may appear twice.
         _ => valid
             .iter()

@@ -18,7 +18,7 @@ pub(super) fn lower_delete(
         Decision::Constant(_) | Decision::Data(_) | Decision::DeferredData => {
             return lowering.builder.boolean(true);
         }
-        Decision::GlobalPath(path) => return lowering.delete_global_path(target, path),
+        Decision::GlobalPath(path) => return lowering.delete_global_path(path),
         Decision::Unknown => {}
     }
     if matches!(hir[target].kind, ExprKind::Ident(_)) {
@@ -43,8 +43,8 @@ pub(super) fn lower_delete(
 }
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
-    fn delete_global_path(&mut self, target: ExprId, path: &[Atom]) -> ValueId {
-        let last = self.lower_global_path_holder(target, path);
+    fn delete_global_path(&mut self, path: &[Atom]) -> ValueId {
+        let last = self.lower_global_path_holder(path);
         let Some(holder) = last.holder else {
             return self.emit_free_name_delete(last.name);
         };
@@ -53,13 +53,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     fn delete_super_member(&mut self, key: MemberKey) -> ValueId {
+        self.get_this();
         match key {
             MemberKey::Computed(computed) => {
                 self.lower_expression(computed);
             }
             MemberKey::Name(_) | MemberKey::PrivateName(_) => {}
         }
-        self.get_this();
         self.emit_throw_runtime_error(RuntimeErrorKind::DeleteSuperProperty, None);
         self.builder.boolean(true)
     }
@@ -80,6 +80,6 @@ fn delete_member(
         MemberKey::Name(_) | MemberKey::Computed(_) => lowering.lower_member_key(key),
         MemberKey::PrivateName(_) => return lowering.builder.boolean(true),
     };
-    lowering.report_at_member(access);
+    lowering.report_at_deletion(access);
     lowering.emit_delete(base, name)
 }

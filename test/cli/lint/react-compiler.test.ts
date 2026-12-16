@@ -217,6 +217,13 @@ describe.concurrent(`bun lint: the React Compiler rules match oxlint ${expected.
     expect(exit).toBe(1);
   });
 
+  test("a condition over constant numbers is folded to what it is for oxlint", async () => {
+    const { diagnostics, exit } = await report(small.folds);
+    expect(diagnostics).toEqual(expected.reports.folds.diagnostics);
+    expect(Object.keys(diagnostics).sort()).toEqual(["nan.jsx", "power.jsx", "wraps.jsx", "zeros.jsx"]);
+    expect(exit).toBe(1);
+  });
+
   test("each write to a captured variable is reported at its own location", async () => {
     const { diagnostics, exit } = await report(small.writes);
     expect(diagnostics).toEqual(expected.reports.writes.diagnostics);

@@ -1,5 +1,6 @@
 use super::code_load::{AddFile, CodeEntry, LoadKey, ModuleSlots};
 use super::*;
+use crate::resolve::CaseSensitivity;
 
 impl CodeEntry<'_, '_> {
     fn has_code(&self) -> bool {
@@ -43,8 +44,7 @@ impl<'s, 'r> CodeFiles<'s, 'r> {
             if entry.is_types_root() {
                 let task = SubTask {
                     file,
-                    increases_depth: false,
-                    is_elided_on_depth: false,
+                    step: DepthStep::Level,
                     package: None,
                 };
                 tables.queued.push((task, entry.package_depth));
@@ -66,10 +66,7 @@ impl<'s, 'r> CodeFiles<'s, 'r> {
                     .push((resolution.spec, resolution.mode, target));
                 let task = SubTask {
                     file: target,
-                    increases_depth: resolution.increases_depth,
-                    is_elided_on_depth: resolution.increases_depth
-                        && is_javascript_file(tables.host, path)
-                        && strings::contains(path, b"/node_modules/"),
+                    step: DepthStep::of_import(tables.host, path, resolution.increases_depth),
                     package: tables.found.package_of_task(target, resolution.package_id),
                 };
                 tables.queued.push((task, entry.package_depth));
@@ -174,7 +171,7 @@ impl<'s, 'r> CodeFiles<'s, 'r> {
         tables.modules.push(None);
         tables.depths.push(u32::MAX);
         tables.found.files.push(FoundFile {
-            path: file_path(path, self.is_case_sensitive, arena),
+            path: file_path(path, self.case_sensitivity, arena),
             is_lib: false,
             package: None,
             first: id,
@@ -197,26 +194,29 @@ impl<'s, 'r> CodeFiles<'s, 'r> {
     }
 
     fn seed_type_files(&self, ahead: &Prefetch<'s, 'r>, found: &Found<'s>) {
-        let mut code_paths: Vec<&'r [u8]> = Vec::new();
+        let code_paths = self.entries.iter().filter_map(|entry| {
+            let file = entry.file?;
+            let is_code = entry.has_code() && entry.key.loader == HostLoader::default();
+            is_code.then_some((file, entry.key.path))
+        });
+        // Where case counts, a path that is spelled otherwise is another file's, so the list of what is loaded tells.
         let mut registered_paths: FxHashSet<&'s [u8]> = FxHashSet::default();
-        for entry in &self.entries {
-            if let Some(file) = entry.file
-                && entry.has_code()
-                && entry.key.loader == HostLoader::default()
-            {
-                code_paths.push(entry.key.path);
-                registered_paths.insert(found.files[file.idx()].path.text);
-            }
+        if self.case_sensitivity == CaseSensitivity::Insensitive {
+            registered_paths.extend(
+                code_paths
+                    .clone()
+                    .map(|it| found.files[it.0.idx()].path.text),
+            );
         }
         let is_code_path = |path: &[u8]| {
-            if self.is_case_sensitive {
-                return registered_paths.contains(path);
+            if self.case_sensitivity == CaseSensitivity::Sensitive {
+                return false;
             }
             let mut buffer = path_buffer_pool::get();
-            let text = to_path_in(path, false, &mut buffer[..]);
+            let text = to_path_in(path, CaseSensitivity::Insensitive, &mut buffer[..]);
             registered_paths.contains(&text[..])
         };
-        ahead.skip_code_files(&is_code_path, &code_paths);
+        ahead.skip_code_files(&is_code_path, code_paths.map(|it| it.1), self.entries.len());
         for entry in &self.entries {
             if !entry.has_code() {
                 ahead.add_seed(entry.key.path, false);
@@ -231,32 +231,39 @@ impl<'s, 'r> CodeFiles<'s, 'r> {
 }
 
 impl<'r> Prefetch<'_, 'r> {
-    fn skip_code_files(&self, is_code_path: &dyn Fn(&[u8]) -> bool, code_paths: &[&'r [u8]]) {
+    fn skip_code_files(
+        &self,
+        is_code_path: &dyn Fn(&[u8]) -> bool,
+        code_paths: impl Iterator<Item = &'r [u8]>,
+        most_paths: usize,
+    ) {
         let mut state = self.state.lock();
-        for &path in code_paths {
-            let next = state.seen.len() as u32;
-            state.seen.entry(path).or_insert(next);
+        let state = &mut *state;
+        state.seen.reserve(most_paths);
+        for path in code_paths {
+            let next = state.unread.len() as u32;
+            let number = *state.seen.entry(path).or_insert(next);
+            if number == next {
+                state.unread.push(None);
+            } else if state.unread[number as usize].take().is_some() {
+                state.unread_count -= 1;
+            }
         }
-        state.to_read.retain(|file| !is_code_path(file.path));
+        for unread in &mut state.unread {
+            if unread.is_some_and(|file| is_code_path(file.path)) {
+                *unread = None;
+                state.unread_count -= 1;
+            }
+        }
     }
 
     pub(super) fn add_seed(&self, path: &'r [u8], is_lib: bool) {
         let mut state = self.state.lock();
-        let next = state.seen.len() as u32;
-        if *state.seen.entry(path).or_insert(next) == next {
-            let seed = ToLoad {
-                path,
-                is_lib,
-                package: None,
-            };
-            match is_lib {
-                true => state.to_read.push_front(seed),
-                false => state.to_read.push_back(seed),
-            }
-            if state.expects_seeds {
-                self.has_to_read.notify_one();
-                self.has_work.notify_one();
-            }
+        let before = state.unread.len();
+        state.read_next(path, is_lib, None);
+        if state.unread.len() > before && state.expects_seeds {
+            self.has_to_read.notify_one();
+            self.has_work.notify_one();
         }
     }
 }

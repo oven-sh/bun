@@ -40,6 +40,13 @@ pub(super) struct Declaration {
 }
 
 impl Declaration {
+    pub(super) fn is_import(&self) -> bool {
+        matches!(
+            self.kind,
+            DeclarationKind::Import | DeclarationKind::ImportEquals
+        )
+    }
+
     pub(super) fn new(hir: &File<'_>, bound: &BoundBuilder, decl: Decl) -> Declaration {
         Declaration {
             decl,
@@ -119,7 +126,7 @@ fn exports_type(hir: &File<'_>, bound: &BoundBuilder, statement: StmtId) -> bool
         return false;
     };
     let scope = bound.stmt_scope[statement.idx()];
-    if hir.is_js || scope.is_none() {
+    if hir.is_js() || scope.is_none() {
         return false;
     }
     let locals = bound.scopes[bound.container_scope(scope).idx()].locals;

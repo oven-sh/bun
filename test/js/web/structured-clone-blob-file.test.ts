@@ -464,7 +464,7 @@ describe("structuredClone with Blob and File", () => {
       // A crafted Blob wire image whose File store path contains an interior
       // NUL must be rejected as a JS error at deserialize time; it must never
       // reach the syscall layer where the C-string view would truncate (and
-      // debug builds abort in ZStr::as_cstr). Build the image by round-tripping
+      // debug builds abort in `c_path`). Build the image by round-tripping
       // a real file-backed blob and overwriting the path bytes, so the outer
       // serializer framing and the Blob record layout stay whatever the current
       // build emits.
@@ -607,9 +607,7 @@ describe("structuredClone with Blob and File", () => {
     // The File-store variant of the Blob record carries a raw fd on the wire.
     // `Bun.file(fd)` enforces `0 <= fd <= i32::MAX`; the deserializer must
     // apply the same range so a crafted record cannot materialize a Blob over
-    // an fd that no JS could construct. On posix, fd == -1 reaches the
-    // `raw != -1` assert in `Fd::as_borrowed_fd` and aborts the process at
-    // the first `.size` / body-mixin touch.
+    // an fd that no JS could construct.
     describe.skipIf(isWindows)("crafted File blob fd (posix)", () => {
       // Robustness against header/framing changes: serialize a file-backed
       // blob over a distinctive sentinel fd, locate its 4-byte image in the

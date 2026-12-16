@@ -6,7 +6,6 @@
 //!
 //! One thing can't be detected here: serde_json doesn't treat `1.0` as an integer.
 
-use super::oxlint_fields::OPTIONS;
 use super::rust_regex;
 use crate::options::Json;
 use bun_core::strings;
@@ -71,10 +70,17 @@ enum Type {
     FunctionNames(Vec<u8>),
 }
 
+/// Whether a map that the struct is read from has to have the field.
+#[derive(PartialEq, Eq)]
+enum Presence {
+    Optional,
+    Required,
+}
+
 struct Field {
     name: &'static [u8],
     ty: Type,
-    is_required: bool,
+    presence: Presence,
     /// It's a field of a struct that's flattened into this one.
     is_flattened: bool,
     /// A sequence that the struct is read from has to have an element for it.
@@ -94,9 +100,14 @@ struct Struct {
     has_flattened: bool,
 }
 
-/// The text after `key` and a space in the table.
+/// The text after `key` and a space in `oxlint_fields.txt`. It has a line per oxlint rule that takes options: the rule as
+/// `oxlint_rule_key` writes it, a space, and the shape of its options. `generate-oxlint-fields.mjs` documents the notation.
+/// An oxlint rule that isn't listed takes no options. Release builds embed the file compressed and inflate it on first use.
 fn row(key: &[u8]) -> Option<&'static [u8]> {
-    let table = OPTIONS.as_bytes();
+    let table = bun_zstd::embed_compressed!(
+        "src/lint/linter/config/oxlint_fields.txt",
+        include_bytes!("oxlint_fields.txt")
+    );
     let start = [b"\n", key, b" "].concat();
     let rest = table.get(strings::index_of(table, &start)? + start.len()..)?;
     rest.get(..strings::index_of_char_usize(rest, b'\n')?)
@@ -198,14 +209,14 @@ impl Reader<'_> {
                     let mut field = Field {
                         name: self.until(b"!^+@$:"),
                         ty: Type::Any,
-                        is_required: false,
+                        presence: Presence::Optional,
                         is_flattened: false,
                         is_needed_in_sequence: false,
                         alias_of: 0,
                     };
                     loop {
                         match self.next() {
-                            b'!' => field.is_required = true,
+                            b'!' => field.presence = Presence::Required,
                             b'^' => field.is_flattened = true,
                             b'+' => field.is_needed_in_sequence = true,
                             b'@' => field.alias_of -= 1,
@@ -360,15 +371,22 @@ fn write_string(out: &mut Vec<u8>, text: &[u8]) {
     out.push(b'"');
 }
 
-/// `is_spaced` puts spaces where `serde_json::to_string_pretty` has line breaks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// `serde_json::to_string`
+    Compact,
+    /// `serde_json::to_string_pretty`, with spaces for its line breaks.
+    Pretty,
+}
+
 #[optimize(size)]
-fn write_value(out: &mut Vec<u8>, value: &Json, is_spaced: bool) {
+fn write_value(out: &mut Vec<u8>, value: &Json, layout: Layout) {
     if !bun_core::StackCheck::init().is_safe_to_recurse() {
         return;
     }
-    let (open, comma, colon): (&[u8], &[u8], &[u8]) = match is_spaced {
-        true => (b" ", b", ", b": "),
-        false => (b"", b",", b":"),
+    let (open, comma, colon): (&[u8], &[u8], &[u8]) = match layout {
+        Layout::Pretty => (b" ", b", ", b": "),
+        Layout::Compact => (b"", b",", b":"),
     };
     match value {
         Json::Null => out.extend_from_slice(b"null"),
@@ -382,7 +400,7 @@ fn write_value(out: &mut Vec<u8>, value: &Json, is_spaced: bool) {
             out.push(b'[');
             for (at, item) in items.iter().enumerate() {
                 out.extend_from_slice(if at == 0 { open } else { comma });
-                write_value(out, item, is_spaced);
+                write_value(out, item, layout);
             }
             out.extend_from_slice(open);
             out.push(b']');
@@ -393,7 +411,7 @@ fn write_value(out: &mut Vec<u8>, value: &Json, is_spaced: bool) {
                 out.extend_from_slice(if at == 0 { open } else { comma });
                 write_string(out, key);
                 out.extend_from_slice(colon);
-                write_value(out, item, is_spaced);
+                write_value(out, item, layout);
             }
             out.extend_from_slice(open);
             out.push(b'}');
@@ -406,7 +424,7 @@ fn write_value(out: &mut Vec<u8>, value: &Json, is_spaced: bool) {
 #[optimize(size)]
 fn displayed_value(value: &Json) -> Vec<u8> {
     let mut printed = Vec::new();
-    write_value(&mut printed, value, true);
+    write_value(&mut printed, value, Layout::Pretty);
     let Ok(text) = std::str::from_utf8(&printed) else {
         return printed;
     };
@@ -417,7 +435,7 @@ fn displayed_value(value: &Json) -> Vec<u8> {
 /// `value` as serde_json prints it on one line.
 pub(super) fn compact(value: &Json) -> Vec<u8> {
     let mut printed = Vec::new();
-    write_value(&mut printed, value, false);
+    write_value(&mut printed, value, Layout::Compact);
     printed
 }
 
@@ -557,7 +575,7 @@ fn check_struct(it: &Struct, value: &Json) -> Checked {
         return Err([b"unknown field `", &key[..], b"`"].concat());
     }
     let mut fields = it.fields.iter().enumerate();
-    match fields.find(|(at, field)| field.is_required && !seen.contains(at)) {
+    match fields.find(|(at, field)| field.presence == Presence::Required && !seen.contains(at)) {
         Some((_, field)) => Err([b"missing field `", field.name, b"`"].concat()),
         None => Ok(()),
     }

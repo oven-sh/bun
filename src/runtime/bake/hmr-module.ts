@@ -8,13 +8,19 @@
 // This was done to make incremental updates as isolated as possible.
 import {
   __callDispose,
+  __decorateElement,
+  __decoratorMetadata,
+  __decoratorStart,
   __EARLY_RETURN_SENTINEL,
   __legacyDecorateClassTS,
   __legacyDecorateParamTS,
   __legacyMetadataTS,
   __MEMO_CACHE_SENTINEL,
   __name,
+  __privateAdd,
+  __privateGet,
   __rawTemplate,
+  __runInitializers,
   __using,
 } from "../../runtime.bun";
 // This import is different based on client vs server side.
@@ -36,6 +42,25 @@ let refreshRuntime: any;
  * in Mozilla Firefox in 2025. Bun lazily evaluates it, so a SyntaxError gets
  * thrown upon first usage. */
 let lazyDynamicImportWithOptions: null | Function = null;
+
+/** `import source x from "./a.wasm"` is lowered to a default import of the module "bun:source:a.wasm". */
+const sourceIdPrefix = "bun:source:";
+/** Keyed by the Id of a WebAssembly file, or by a URL that is not in the bundle. */
+const moduleSources = new Map<Id, ModuleSource>();
+
+/** https://webassembly.github.io/esm-integration/js-api/#parse-a-webassembly-module */
+const wasmCompileOptions = { builtins: ["js-string"], importedStringConstants: "wasm:js/string-constants" };
+
+interface ModuleSource {
+  /** What the bundle held for the Id when the source was made. */
+  unloaded: UnloadedModule | undefined;
+  /** Hot updates wait for it. They do not wait for a source that only `import.source()` has asked for. */
+  blocksUpdates?: boolean;
+  /** Client. Never rejects. */
+  pending?: Promise<void>;
+  module?: WebAssembly.Module;
+  failure?: unknown;
+}
 
 const enum State {
   Pending,
@@ -103,6 +128,8 @@ export class HMRModule {
   /** For ESM, this is the converted CJS exports.
    *  For CJS, this is the `module` object. */
   cjs: CJSModule | any | null;
+  /** Set by a file with the `binary` loader. Its indices are not exports. */
+  declare bytes?: Uint8Array;
   /** When a module fails to load, trying to load it again
    *  should throw the same error */
   failure: unknown = null;
@@ -129,13 +156,7 @@ export class HMRModule {
   constructor(id: Id, isCommonJS: boolean) {
     this.id = id;
     this.esm = !isCommonJS;
-    this.cjs = isCommonJS
-      ? {
-          id,
-          exports: {},
-          require: this.require.bind(this),
-        }
-      : null;
+    this.cjs = isCommonJS ? createCJSModule(this) : null;
   }
 
   // Module Ids are pre-resolved by the bundler
@@ -156,7 +177,9 @@ export class HMRModule {
   }
 
   /** Lowered from `.e_import` (import(id)) */
-  dynamicImport(id: Id, opts?: ImportCallOptions) {
+  dynamicImport(id: Id, opts?: ImportCallOptions): Promise<any> {
+    const compiling = waitForSourcesOf(id);
+    if (compiling) return compiling.then(() => this.dynamicImport(id, opts));
     const found = loadModuleAsync(id, true, this);
     if (found) {
       if ((found as HMRModule).id === id) return Promise.resolve(getEsmExports(found as HMRModule));
@@ -165,6 +188,19 @@ export class HMRModule {
     return opts
       ? (lazyDynamicImportWithOptions ??= new Function("specifier, opts", "import(specifier, opts)"))(id, opts)
       : import(id);
+  }
+
+  /** Lowered from `import.source(id)` */
+  async importSource(specifier: unknown, opts?: unknown, importUnbundled?: (id: Id, opts: unknown) => unknown) {
+    let id = `${specifier}`;
+    // A plain import of the file gives its URL.
+    for (const file of registry.keys()) {
+      if (urlOfWasmFile(file) === id) id = file;
+    }
+    if (importUnbundled && !urlOfWasmFile(id)) return importUnbundled(id, opts);
+    if (moduleSources.get(id)?.failure) moduleSources.delete(id);
+    for (let pending; (pending = ensureModuleSource(id).pending);) await pending;
+    return (await loadModuleAsync(sourceIdPrefix + id, false, this)).exports.default;
   }
 
   reactRefreshAccept() {
@@ -295,6 +331,43 @@ HMRModule.prototype.indirectHot = new Proxy({}, {
   },
 });
 
+function createCJSModule(mod: HMRModule): CJSModule {
+  return {
+    id: mod.id,
+    exports: {},
+    require: mod.require.bind(mod),
+  };
+}
+
+/** Makes the record of a module that is about to load, or gives the one it has the new format, and adds the importer. */
+function prepareModule(mod: HMRModule | undefined, id: Id, isCommonJS: boolean, importer: HMRModule | null): HMRModule {
+  if (!mod) {
+    mod = new HMRModule(id, isCommonJS);
+    registry.set(id, mod);
+  } else if (mod.esm === isCommonJS) {
+    mod.esm = !isCommonJS;
+    mod.cjs = isCommonJS ? createCJSModule(mod) : null;
+    mod.exports = null;
+  }
+  if (importer) {
+    mod.importers.add(importer);
+  }
+  return mod;
+}
+
+function assertUnloadedESM(unloaded: UnloadedESM) {
+  DEBUG.ASSERT(Array.isArray(unloaded[ESMProps.imports]));
+  DEBUG.ASSERT(Array.isArray(unloaded[ESMProps.exports]));
+  DEBUG.ASSERT(Array.isArray(unloaded[ESMProps.stars]));
+  DEBUG.ASSERT(typeof unloaded[ESMProps.load] === "function");
+  DEBUG.ASSERT(typeof unloaded[ESMProps.isAsync] === "boolean");
+}
+
+function finishESMExports(mod: HMRModule, exportsBefore: any) {
+  if (mod.exports === exportsBefore) mod.exports = {};
+  mod.cjs = null;
+}
+
 // TODO: This function is currently recursive.
 export function loadModuleSync(id: Id, isUserDynamic: boolean, importer: HMRModule | null): HMRModule {
   // First, try and re-use an existing module.
@@ -316,21 +389,7 @@ export function loadModuleSync(id: Id, isUserDynamic: boolean, importer: HMRModu
 
   if (typeof loadOrEsmModule === "function") {
     // CommonJS
-    if (!mod) {
-      mod = new HMRModule(id, true);
-      registry.set(id, mod);
-    } else if (mod.esm) {
-      mod.esm = false;
-      mod.cjs = {
-        id,
-        exports: {},
-        require: mod.require.bind(mod),
-      };
-      mod.exports = null;
-    }
-    if (importer) {
-      mod.importers.add(importer);
-    }
+    mod = prepareModule(mod, id, true, importer);
     try {
       const cjs = mod.cjs;
       loadOrEsmModule(mod, cjs, cjs.exports);
@@ -339,36 +398,16 @@ export function loadModuleSync(id: Id, isUserDynamic: boolean, importer: HMRModu
       mod.cjs.exports = {};
       throw e;
     }
+    mod.exports = null; // the ES view of the `module.exports` of an earlier run
     mod.state = State.Loaded;
   } else {
     // ESM
-    if (IS_BUN_DEVELOPMENT) {
-      try {
-        DEBUG.ASSERT(Array.isArray(loadOrEsmModule[ESMProps.imports]));
-        DEBUG.ASSERT(Array.isArray(loadOrEsmModule[ESMProps.exports]));
-        DEBUG.ASSERT(Array.isArray(loadOrEsmModule[ESMProps.stars]));
-        DEBUG.ASSERT(typeof loadOrEsmModule[ESMProps.load] === "function");
-        DEBUG.ASSERT(typeof loadOrEsmModule[ESMProps.isAsync] === "boolean");
-      } catch (e) {
-        console.warn(id, loadOrEsmModule);
-        throw e;
-      }
-    }
+    if (IS_BUN_DEVELOPMENT) assertUnloadedESM(loadOrEsmModule);
     const { [ESMProps.imports]: deps, [ESMProps.load]: load, [ESMProps.isAsync]: isAsync } = loadOrEsmModule;
     if (isAsync) {
       throw new AsyncImportError(id);
     }
-    if (!mod) {
-      mod = new HMRModule(id, false);
-      registry.set(id, mod);
-    } else if (!mod.esm) {
-      mod.esm = true;
-      mod.cjs = null;
-      mod.exports = null;
-    }
-    if (importer) {
-      mod.importers.add(importer);
-    }
+    mod = prepareModule(mod, id, false, importer);
 
     let depsList: HMRModule[];
     try {
@@ -388,8 +427,7 @@ export function loadModuleSync(id: Id, isUserDynamic: boolean, importer: HMRModu
       throw e;
     }
     mod.imports = depsList;
-    if (mod.exports === exportsBefore) mod.exports = {};
-    mod.cjs = null;
+    finishESMExports(mod, exportsBefore);
     mod.state = State.Loaded;
   }
 
@@ -429,21 +467,7 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
 
   if (typeof loadOrEsmModule === "function") {
     // CommonJS
-    if (!mod) {
-      mod = new HMRModule(id, true);
-      registry.set(id, mod);
-    } else if (mod.esm) {
-      mod.esm = false;
-      mod.cjs = {
-        id,
-        exports: {},
-        require: mod.require.bind(mod),
-      };
-      mod.exports = null;
-    }
-    if (importer) {
-      mod.importers.add(importer);
-    }
+    mod = prepareModule(mod, id, true, importer);
     try {
       const cjs = mod.cjs;
       loadOrEsmModule(mod, cjs, cjs.exports);
@@ -452,35 +476,15 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
       mod.cjs.exports = {};
       throw e;
     }
+    mod.exports = null; // the ES view of the `module.exports` of an earlier run
     mod.state = State.Loaded;
     return mod;
   } else {
     // ESM
-    if (IS_BUN_DEVELOPMENT) {
-      try {
-        DEBUG.ASSERT(Array.isArray(loadOrEsmModule[0]));
-        DEBUG.ASSERT(Array.isArray(loadOrEsmModule[1]));
-        DEBUG.ASSERT(Array.isArray(loadOrEsmModule[2]));
-        DEBUG.ASSERT(typeof loadOrEsmModule[3] === "function");
-        DEBUG.ASSERT(typeof loadOrEsmModule[4] === "boolean");
-      } catch (e) {
-        console.warn(id, loadOrEsmModule);
-        throw e;
-      }
-    }
-    const [deps /* exports */ /* stars */, , , load /* isAsync */] = loadOrEsmModule;
+    if (IS_BUN_DEVELOPMENT) assertUnloadedESM(loadOrEsmModule);
+    const { [ESMProps.imports]: deps, [ESMProps.load]: load } = loadOrEsmModule;
 
-    if (!mod) {
-      mod = new HMRModule(id, false);
-      registry.set(id, mod);
-    } else if (!mod.esm) {
-      mod.esm = true;
-      mod.exports = null;
-      mod.cjs = null;
-    }
-    if (importer) {
-      mod.importers.add(importer);
-    }
+    mod = prepareModule(mod, id, false, importer);
 
     let list: (HMRModule | Promise<HMRModule>)[], isAsync: boolean;
     try {
@@ -525,8 +529,7 @@ function finishLoadModuleAsync(mod: HMRModule, load: UnloadedESM[3], modules: HM
       return p.then(
         () => {
           mod.state = State.Loaded;
-          if (mod.exports === exportsBefore) mod.exports = {};
-          mod.cjs = null;
+          finishESMExports(mod, exportsBefore);
           if (shouldPatchImporters) patchImporters(mod);
           return mod;
         },
@@ -537,8 +540,7 @@ function finishLoadModuleAsync(mod: HMRModule, load: UnloadedESM[3], modules: HM
         },
       );
     }
-    if (mod.exports === exportsBefore) mod.exports = {};
-    mod.cjs = null;
+    finishESMExports(mod, exportsBefore);
     if (shouldPatchImporters) patchImporters(mod);
     mod.state = State.Loaded;
     return mod;
@@ -593,7 +595,111 @@ function parseEsmDependencies<T extends GenericModuleLoader<any>>(
 }
 
 function getEsmExports(m: HMRModule) {
-  return m.esm ? m.exports : (m.exports ??= toESM(m.cjs.exports));
+  return m.esm ? m.exports : (m.exports ??= toESM(m));
+}
+
+/** What the module of a WebAssembly file has. On the server it has one of the last two. */
+interface WasmFile {
+  wasmUrl?: string;
+  wasmPath?: string;
+  wasmBase64?: string;
+}
+
+function urlOfWasmFile(id: Id) {
+  return (unloadedModuleRegistry[id] as WasmFile | undefined)?.wasmUrl;
+}
+
+/** Starts to compile the current contents of `id`, and defines the module that exports the result. */
+function ensureModuleSource(id: Id): ModuleSource {
+  const unloaded: UnloadedModule | undefined = unloadedModuleRegistry[id];
+  const existing = moduleSources.get(id);
+  if (existing && existing.unloaded === unloaded) return existing;
+
+  const source: ModuleSource = { unloaded };
+  moduleSources.set(id, source);
+  const load = (mod: HMRModule): any => {
+    if (!source.module) throw source.failure ?? new Error(`Cannot load the source of "${id}" while it is compiled.`);
+    mod.exports = { default: source.module };
+  };
+  // In a production build for the browser it has a top-level await.
+  unloadedModuleRegistry[sourceIdPrefix + id] = [[], ["default"], [], load, side === "client"];
+  const previous = registry.get(sourceIdPrefix + id);
+  if (previous?.state === State.Error) previous.state = State.Stale;
+
+  try {
+    const isInBundle = unloaded || id.endsWith(".css");
+    const isUrl = side === "client" && !isInBundle && /^(\.{0,2}\/|(https?|data|blob):)/.test(id);
+    const url = isUrl ? id : urlOfWasmFile(id);
+    if (url === undefined) {
+      throw Object.assign(new SyntaxError(`Source phase import object is not defined for module '${id}'`), {
+        code: "ERR_SOURCE_PHASE_NOT_DEFINED",
+      });
+    }
+    if (side === "server") {
+      const { wasmPath, wasmBase64 } = unloaded as WasmFile;
+      const bytes = wasmPath
+        ? import.meta.require("node:fs").readFileSync(wasmPath)
+        : Buffer.from(wasmBase64!, "base64");
+      source.module = new WebAssembly.Module(bytes, wasmCompileOptions);
+    } else {
+      source.pending = fetchModuleSource(url)
+        .then(
+          module => (source.module = module),
+          error => (source.failure = error),
+        )
+        .then(() => (source.pending = undefined));
+    }
+  } catch (error) {
+    source.failure = error;
+  }
+  return source;
+}
+
+async function fetchModuleSource(url: string) {
+  const response = await fetch(url);
+  if (!response.ok) throw new TypeError(`Failed to fetch WebAssembly module "${url}": ${response.status}`);
+  return WebAssembly.compile(await response.arrayBuffer(), wasmCompileOptions);
+}
+
+/**
+ * Starts to compile what `modules` import with `import source`. Loading a module does not wait, so its caller has to.
+ * The source of a file that changed is added to `modules`.
+ */
+export function compileModuleSources(modules: Record<Id, UnloadedModule>) {
+  for (const [id, unloaded] of Object.entries(modules)) {
+    if (moduleSources.has(id) && urlOfWasmFile(id)) {
+      ensureModuleSource(id).blocksUpdates = true;
+      modules[sourceIdPrefix + id] = unloadedModuleRegistry[sourceIdPrefix + id];
+    }
+    for (const dep of staticImportsOf(unloaded)) {
+      if (dep.startsWith(sourceIdPrefix)) ensureModuleSource(dep.slice(sourceIdPrefix.length)).blocksUpdates = true;
+    }
+  }
+}
+
+function* staticImportsOf(unloaded: UnloadedModule | undefined) {
+  if (!Array.isArray(unloaded)) return;
+  const deps = unloaded[ESMProps.imports];
+  for (let i = 0; i < deps.length; i += 2 + (deps[i + 1] as number)) yield deps[i] as Id;
+}
+
+/** Returns a promise if `root` imports, through statements alone, a source that is not compiled yet. */
+export function waitForSourcesOf(root: Id): Promise<void> | undefined {
+  if (![...moduleSources.values()].some(source => source.pending)) return;
+  const ids = new Set([root]);
+  for (const id of ids) {
+    for (const dep of staticImportsOf(unloadedModuleRegistry[id])) {
+      const pending = dep.startsWith(sourceIdPrefix) && moduleSources.get(dep.slice(sourceIdPrefix.length))?.pending;
+      if (pending) return pending.then(() => waitForSourcesOf(root));
+      ids.add(dep);
+    }
+  }
+}
+
+function waitForModuleSources(): Promise<void> | undefined {
+  for (const { pending, blocksUpdates } of moduleSources.values()) {
+    if (pending && blocksUpdates) return pending.then(waitForModuleSources);
+  }
 }
 
 type HotAcceptFunction = (esmExports?: any | void) => void;
@@ -614,25 +720,30 @@ type HMREvent =
   | "bun:ws:disconnect"
   | "bun:ws:connect";
 
-/** Called when modules are replaced. */
-export async function replaceModules(modules: Record<Id, UnloadedModule>, sourceMapId?: SourceMapURL) {
-  Object.assign(unloadedModuleRegistry, modules);
+interface HotUpdate {
+  toReload: Set<HMRModule>;
+  toAccept: { cb: HotAccept; key: Id }[];
+  toDispose: Set<HMRModule>;
+  /** Updated modules with a path to a root that nothing on it accepts. */
+  failures: Set<Id> | null;
+}
 
-  emitEvent("bun:beforeUpdate", null);
+/** `import.meta.hot.accept` names the source of a file by that file. */
+function acceptedIdOf(id: Id): Id {
+  return id.startsWith(sourceIdPrefix) ? id.slice(sourceIdPrefix.length) : id;
+}
 
-  type ToAccept = {
-    cb: HotAccept;
-    key: Id;
-  };
+/** Also moves the source map of each updated module to `sourceMapId`, and lets modules that have `data` accept. */
+function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: SourceMapURL | undefined): HotUpdate {
   const toReload = new Set<HMRModule>();
-  const toAccept: ToAccept[] = [];
+  const toAccept: HotUpdate["toAccept"] = [];
   let failures: Set<Id> | null = null;
-  const toDispose: HMRModule[] = [];
+  const toDispose = new Set<HMRModule>();
 
   // Discover all HMR boundaries
   outer: for (const key of Object.keys(modules)) {
     // Unref old source maps, and track new ones
-    if (side === "client") {
+    if (side === "client" && !key.startsWith(sourceIdPrefix)) {
       DEBUG.ASSERT(sourceMapId);
       const existingSourceMapId = registrySourceMapIds.get(key);
       if (existingSourceMapId) derefMapping(existingSourceMapId);
@@ -659,7 +770,7 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
         visited.add(mod);
         hadSelfAccept = false;
         if (mod.onDispose) {
-          toDispose.push(mod);
+          toDispose.add(mod);
         }
       }
       // Modules that mutate data are implied to handle updates via reusing their `data` property
@@ -669,7 +780,7 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
         visited.add(mod);
         hadSelfAccept = false;
         if (mod.onDispose) {
-          toDispose.push(mod);
+          toDispose.add(mod);
         }
       }
 
@@ -681,7 +792,7 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
       }
 
       for (const importer of mod.importers) {
-        const cb = importer.depAccepts?.[key];
+        const cb = importer.depAccepts?.[acceptedIdOf(key)];
         if (cb) {
           toAccept.push({ cb, key });
         } else if (hadSelfAccept) {
@@ -693,76 +804,94 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
     }
   }
 
-  // If roots were hit, print a nice message before reloading.
-  if (failures) {
-    let message =
-      "[Bun] Hot update was not accepted because it or its importers do not call `import.meta.hot.accept`. To prevent full page reloads, call `import.meta.hot.accept` in one of the following files to handle the update:\n\n";
+  return { toReload, toAccept, toDispose, failures };
+}
 
-    // For each failed boundary, re-compute the path to the root.
-    for (const boundary of failures) {
-      const path: Id[] = [];
-      let current = registry.get(boundary)!;
-      DEBUG.ASSERT(!boundary.endsWith(".html")); // caller should have already reloaded
-      DEBUG.ASSERT(current);
-      DEBUG.ASSERT(current.selfAccept === null);
-      if (current.importers.size === 0) {
-        message += `Module "${boundary}" is a root module that does not self-accept.\n`;
-        continue;
-      }
-      outer: while (current.importers.size > 0) {
-        path.push(current.id);
-        inner: for (const importer of current.importers) {
-          if (importer.selfAccept) continue inner;
-          if (importer.depAccepts?.[boundary]) continue inner;
-          current = importer;
-          continue outer;
-        }
-        DEBUG.ASSERT(false);
-        break;
-      }
-      path.push(current.id);
-      DEBUG.ASSERT(path.length > 0);
-      message += `Module "${boundary}" is not accepted by ${path[1]}${path.length > 1 ? "," : "."}\n`;
-      for (let i = 2, len = path.length; i < len; i++) {
-        const isLast = i === len - 1;
-        message += `${isLast ? "└" : "├"} imported by "${path[i]}"${isLast ? "." : ","}\n`;
-      }
-    }
-    message = message.trim();
-    if (side === "client") {
-      sessionStorage?.setItem?.(
-        "bun:hmr:message",
-        JSON.stringify?.({
-          message,
-          kind: "warn",
-        }),
-      );
-      fullReload();
-    } else {
-      console.warn(message);
+/** `module` and the importers above it, up to one that nothing imports. Importers can form a circle. */
+function pathToRoot(module: HMRModule): Id[] {
+  const visited = new Set([module]);
+  const path = [module];
+  const toVisit = [module.importers.values()];
+  while (path.length > 0) {
+    if (path[path.length - 1].importers.size === 0) return path.map(mod => mod.id);
+    const { done, value: importer } = toVisit[toVisit.length - 1].next();
+    if (done) {
+      path.pop();
+      toVisit.pop();
+    } else if (!visited.has(importer) && !importer.selfAccept && !importer.depAccepts?.[acceptedIdOf(module.id)]) {
+      visited.add(importer);
+      path.push(importer);
+      toVisit.push(importer.importers.values());
     }
   }
+  return [module.id];
+}
 
-  // Dispose all modules
-  if (toDispose.length > 0) {
-    const disposePromises: Promise<void>[] = [];
-    for (const mod of toDispose) {
-      mod.state = State.Stale;
-      for (const fn of mod.onDispose!) {
+/** Says why an update was not accepted. In the browser it reloads the page, which then prints the message. */
+function reportFailures(failures: Set<Id>) {
+  let message =
+    "[Bun] Hot update was not accepted because it or its importers do not call `import.meta.hot.accept`. To prevent full page reloads, call `import.meta.hot.accept` in one of the following files to handle the update:\n\n";
+
+  // For each failed boundary, re-compute the path to the root.
+  for (const boundary of failures) {
+    DEBUG.ASSERT(!boundary.endsWith(".html")); // caller should have already reloaded
+    const module = registry.get(boundary)!;
+    DEBUG.ASSERT(module);
+    DEBUG.ASSERT(module.selfAccept === null);
+    if (module.importers.size === 0) {
+      message += `Module "${boundary}" is a root module that does not self-accept.\n`;
+      continue;
+    }
+    const path = pathToRoot(module);
+    message += `Module "${boundary}" is not accepted by ${path[1]}${path.length > 1 ? "," : "."}\n`;
+    for (let i = 2, len = path.length; i < len; i++) {
+      const isLast = i === len - 1;
+      message += `${isLast ? "└" : "├"} imported by "${path[i]}"${isLast ? "." : ","}\n`;
+    }
+  }
+  message = message.trim();
+  if (side === "client") {
+    sessionStorage?.setItem?.(
+      "bun:hmr:message",
+      JSON.stringify?.({
+        message,
+        kind: "warn",
+      }),
+    );
+    fullReload();
+  } else {
+    console.warn(message);
+  }
+}
+
+/** Returns the promises that the dispose callbacks returned. */
+function disposeModules(toDispose: Set<HMRModule>): Promise<void>[] {
+  const disposePromises: Promise<void>[] = [];
+  for (const mod of toDispose) {
+    mod.state = State.Stale;
+    for (const fn of mod.onDispose!) {
+      try {
         const p = fn(mod.data);
         if (p && p instanceof Promise) {
           disposePromises.push(p);
         }
+      } catch (e) {
+        if (side === "client") throw e;
+        disposePromises.push(Promise.reject(e));
       }
-      mod.onDispose = null;
     }
-    if (disposePromises.length > 0) {
-      await Promise.all(disposePromises);
-    }
+    mod.onDispose = null;
   }
+  return disposePromises;
+}
 
-  // Reload all modules
+/** Returns a promise for each module that still loads, or that threw. */
+function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
   const promises: Promise<HMRModule>[] = [];
+  // An importer may come before the source that it instantiates.
+  for (const mod of toReload) {
+    if (mod.id.startsWith(sourceIdPrefix)) mod.state = State.Stale;
+  }
   for (const mod of toReload) {
     mod.state = State.Stale;
     const selfAccept = mod.selfAccept;
@@ -793,6 +922,36 @@ export async function replaceModules(modules: Record<Id, UnloadedModule>, source
       );
     }
   }
+  return promises;
+}
+
+/** Called when modules are replaced. */
+export async function replaceModules(modules: Record<Id, UnloadedModule>, sourceMapId?: SourceMapURL) {
+  Object.assign(unloadedModuleRegistry, modules);
+
+  compileModuleSources(modules);
+  const compiling = waitForModuleSources();
+  if (compiling) await compiling;
+
+  emitEvent("bun:beforeUpdate", null);
+
+  const { toReload, toAccept, toDispose, failures } = findBoundaries(modules, sourceMapId);
+
+  // If roots were hit, print a nice message before reloading.
+  if (failures) reportFailures(failures);
+
+  const disposePromises = disposeModules(toDispose);
+  if (disposePromises.length > 0) {
+    if (side === "client") {
+      await Promise.all(disposePromises); // the page reloads if one rejects
+    } else {
+      for (const result of await Promise.allSettled(disposePromises)) {
+        if (result.status === "rejected") console.error(result.reason);
+      }
+    }
+  }
+
+  const promises = reloadModules(toReload);
   if (promises.length > 0) {
     await Promise.all(promises);
   }
@@ -829,7 +988,7 @@ function patchImporters(mod: HMRModule) {
 function createAcceptArray(modules: string[], key: Id) {
   const arr = new Array(modules.length);
   arr.fill(undefined);
-  const i = modules.indexOf(key);
+  const i = modules.indexOf(acceptedIdOf(key));
   DEBUG.ASSERT(i !== -1);
   arr[i] = getEsmExports(registry.get(key)!);
   return arr;
@@ -879,6 +1038,7 @@ class AsyncImportError extends Error {
 
 /** See `runtime.js`'s `__toCommonJS`. This omits the cache. */
 function toCommonJS(from: any) {
+  if (from && Object.prototype.hasOwnProperty.call(from, "module.exports")) return from["module.exports"];
   var desc,
     entry = Object.defineProperty({}, "__esModule", { value: true });
   if ((from && typeof from === "object") || typeof from === "function")
@@ -893,9 +1053,9 @@ function toCommonJS(from: any) {
   return entry;
 }
 
-function toESM(mod: any) {
+function toESM({ cjs: { exports: mod }, bytes }: HMRModule) {
   const to = Object.defineProperty(Object.create(null), "default", { value: mod, enumerable: true });
-  if ((mod && typeof mod === "object") || typeof mod === "function")
+  if ((mod && typeof mod === "object" && mod !== bytes) || typeof mod === "function")
     for (let key of Object.getOwnPropertyNames(mod))
       if (!Object.prototype.hasOwnProperty.call(to, key))
         Object.defineProperty(to, key, {
@@ -969,6 +1129,12 @@ registerSynthetic("bun:wrap", {
   __legacyDecorateClassTS,
   __legacyDecorateParamTS,
   __legacyMetadataTS,
+  __decoratorStart,
+  __decorateElement,
+  __decoratorMetadata,
+  __runInitializers,
+  __privateAdd,
+  __privateGet,
   __using,
   __callDispose,
   __rawTemplate,

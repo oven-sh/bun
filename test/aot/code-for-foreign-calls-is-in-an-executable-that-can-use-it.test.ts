@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { canTrim } from "../bundler/compile-trim-features";
 import { findImage, imageFlag, imageHeader } from "./cli/compiled-image";
 import { built, spawned } from "./harness/commands";
+import "./harness/real-executables";
 import { copyWithoutDebugInformation, withoutDebugInformation } from "./harness/without-debug-information";
 import { describe, test } from "./supported";
 

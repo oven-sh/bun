@@ -82,53 +82,52 @@ console.log("keys " + Object.keys(new Everything<number>(1, new Dog())).join("")
 
 // GENERATED: nameOf Everything method later computed
 // CHECK-LABEL: function {{*}}name="nameOf"
-// CHECK: module=[[m_0]] position={{*}} text={{*}} flags=[IsChecked, HasExplicitName] length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=undefined|null|string flags=[OmitsNull, OmitsUndefined]}] {
+// CHECK: module=[[m_0]] position={{*}} sourceRange={{*}} flags=[IsChecked, HasExplicitName] length=1 thisType={type=anything} parameters=[{type=anything}] results=[{type=undefined|null|string flags=[OmitsNull, OmitsUndefined]}] {
 // CHECK-NEXT: b0(v0: anything):
-// CHECK-NEXT: v1 = Builtin builtin=ArrayIsArray
-// CHECK-NEXT: v2 = TypeTest v0 testedType=Array
-// CHECK-NEXT: Branch v2 -> taken b1(| 0), notTaken b2(| 0)
-// CHECK-NEXT: b1(v3):
-// CHECK-NEXT: Jump -> next b3(v3)
-// CHECK-NEXT: b2(v4):
-// CHECK-NEXT: v5 = NarrowByTest v0, v4
-// CHECK-NEXT: v6 = Builtin builtin=Array
-// CHECK-NEXT: v7 = Builtin builtin=ArrayIsArray
-// CHECK-NEXT: v8 = Call v7, v6, v5 calleeName="Array.isArray"
-// CHECK-NEXT: v9 = Convert v8 declared={type=boolean} illTypedCause=DeclarationWithoutBody
-// CHECK-NEXT: v10 = ToBoolean v9
-// CHECK-NEXT: Branch v10 -> taken b3(v4), notTaken b4(| 0)
-// CHECK-NEXT: b3(v11):
-// CHECK-NEXT: v12 = NarrowByTest v0, v11
-// CHECK-NEXT: v13 = String string="["
-// CHECK-NEXT: v14 = PropGet v12 key="map"
-// CHECK-NEXT: v15 = GetModuleVariable variable=[[g_1]]
-// CHECK-NEXT: v16 = Call v14, v12, v15 calleeKey="map" calleeName="value.map"
-// CHECK-NEXT: v17 = Convert v16 declared={type=undefined|null|Array<undefined|null|string> flags=[OmitsNull, OmitsUndefined]} illTypedCause=FromLooseType
-// CHECK-NEXT: v18 = PropGet v17 key="join"
-// CHECK-NEXT: v19 = String string=" "
-// CHECK-NEXT: v20 = Call v18, v17, v19 calleeKey="join" calleeName="join"
-// CHECK-NEXT: v21 = Convert v20 declared={type=undefined|null|string flags=[OmitsNull, OmitsUndefined]} illTypedCause=DeclarationWithoutBody
-// CHECK-NEXT: v22 = Add v13, v21
-// CHECK-NEXT: v23 = String string="]"
-// CHECK-NEXT: v24 = Add v22, v23
-// CHECK-NEXT: v25 = Convert v24 declared={type=undefined|null|string flags=[OmitsNull, OmitsUndefined]}
-// CHECK-NEXT: Return v25
-// CHECK-NEXT: b4(v26):
-// CHECK-NEXT: v27 = TypeTest v5 testedType=function
-// CHECK-NEXT: Branch v27 -> taken b5(| 0), notTaken b6(| 0)
-// CHECK-NEXT: b5(v28):
-// CHECK-NEXT: v29 = NarrowByTest v0, v28
-// CHECK-NEXT: v30 = PropGet v29 key="name"
-// CHECK-NEXT: v31 = Convert v30 declared={type=undefined|null|string flags=[OmitsNull, OmitsUndefined]}
-// CHECK-NEXT: Return v31
-// CHECK-NEXT: b6(v32):
-// CHECK-NEXT: v33 = NarrowByTest v0, v32
-// CHECK-NEXT: v34 = Builtin builtin=String
-// CHECK-NEXT: v35 = Call v34, -, v33 calleeName="String"
-// CHECK-NEXT: ReturnCall v35 casts=[{declared={type=undefined|null|string flags=[OmitsNull, OmitsUndefined]}}, {declared={type=undefined|null|string flags=[OmitsNull, OmitsUndefined]}}]
+// CHECK-NEXT: v1 = TypeTest v0 testedType=Array
+// CHECK-NEXT: Branch v1 -> taken b1(| 0), notTaken b2(| 0)
+// CHECK-NEXT: b1(v2):
+// CHECK-NEXT: Jump -> next b3(v2)
+// CHECK-NEXT: b2(v3):
+// CHECK-NEXT: v4 = NarrowByTest v0, v3
+// CHECK-NEXT: v5 = Builtin builtin=Array
+// CHECK-NEXT: v6 = Builtin builtin=ArrayIsArray
+// CHECK-NEXT: v7 = Call v6, v5, v4 calleeName="Array.isArray"
+// CHECK-NEXT: v8 = Convert v7 declared={type=boolean} illTypedCause=DeclarationWithoutBody
+// CHECK-NEXT: v9 = ToBoolean v8
+// CHECK-NEXT: Branch v9 -> taken b3(v3), notTaken b4(| 0)
+// CHECK-NEXT: b3(v10):
+// CHECK-NEXT: v11 = NarrowByTest v0, v10
+// CHECK-NEXT: v12 = String string="["
+// CHECK-NEXT: v13 = PropGet v11 key="map"
+// CHECK-NEXT: v14 = GetModuleVariable variable=[[g_1]]
+// CHECK-NEXT: v15 = Call v13, v11, v14 calleeKey="map" calleeName="value.map"
+// CHECK-NEXT: v16 = Convert v15 declared={type=undefined|null|Array<undefined|null|string> flags=[OmitsNull, OmitsUndefined]} illTypedCause=FromLooseType
+// CHECK-NEXT: v17 = PropGet v16 key="join"
+// CHECK-NEXT: v18 = String string=" "
+// CHECK-NEXT: v19 = Call v17, v16, v18 calleeKey="join" calleeName="join"
+// CHECK-NEXT: v20 = Convert v19 declared={type=undefined|null|string flags=[OmitsNull, OmitsUndefined]} illTypedCause=DeclarationWithoutBody
+// CHECK-NEXT: v21 = Add v12, v20
+// CHECK-NEXT: v22 = String string="]"
+// CHECK-NEXT: v23 = Add v21, v22
+// CHECK-NEXT: v24 = Convert v23 declared={type=undefined|null|string flags=[OmitsNull, OmitsUndefined]}
+// CHECK-NEXT: Return v24
+// CHECK-NEXT: b4(v25):
+// CHECK-NEXT: v26 = TypeTest v4 testedType=function
+// CHECK-NEXT: Branch v26 -> taken b5(| 0), notTaken b6(| 0)
+// CHECK-NEXT: b5(v27):
+// CHECK-NEXT: v28 = NarrowByTest v0, v27
+// CHECK-NEXT: v29 = PropGet v28 key="name"
+// CHECK-NEXT: v30 = Convert v29 declared={type=undefined|null|string flags=[OmitsNull, OmitsUndefined]}
+// CHECK-NEXT: Return v30
+// CHECK-NEXT: b6(v31):
+// CHECK-NEXT: v32 = NarrowByTest v0, v31
+// CHECK-NEXT: v33 = Builtin builtin=String
+// CHECK-NEXT: v34 = Call v33, -, v32 calleeName="String"
+// CHECK-NEXT: ReturnCall v34 casts=[{declared={type=undefined|null|string flags=[OmitsNull, OmitsUndefined]}}, {declared={type=undefined|null|string flags=[OmitsNull, OmitsUndefined]}}]
 // CHECK-NEXT: }
 // CHECK-LABEL: function {{*}}name="Everything"
-// CHECK: module=[[m_0]] position={{*}} text={{*}} kind=BaseConstructor flags=[HasNewTarget, IsChecked, HasExplicitName] length=3 thisType={type=anything} parameters=[{type=number}, {type=undefined|null|boolean|number|string|symbol|bigint|[[L_2]] flags=[OmitsNull, OmitsUndefined]}, {type=undefined|null|string flags=[OmitsNull]}] results=[{type=object flags=[IsFromCompiler]}] {
+// CHECK: module=[[m_0]] position={{*}} sourceRange={{*}} kind=BaseConstructor flags=[HasNewTarget, IsChecked, HasExplicitName] length=3 thisType={type=anything} parameters=[{type=number}, {type=undefined|null|boolean|number|string|symbol|bigint|[[L_2]] flags=[OmitsNull, OmitsUndefined]}, {type=undefined|null|string flags=[OmitsNull]}] results=[{type=object flags=[IsFromCompiler]}] {
 // CHECK-NEXT: b0(v0: anything, v1: number, v2: undefined|null|boolean|number|string|symbol|bigint|[[L_2]], v3: undefined|null|string):
 // CHECK-NEXT: v4 = GetConstructPrototype v0 layout=[[L_3]]
 // CHECK-NEXT: v5 = NewObject v4 layout=[[L_3]]
@@ -209,28 +208,23 @@ console.log("keys " + Object.keys(new Everything<number>(1, new Dog())).join("")
 // CHECK-NEXT: v80 = Convert v79 declared={type=5}
 // CHECK-NEXT: PropSet v6, v80 key="w"
 // CHECK-NEXT: v82 = Undefined
-// CHECK-NEXT: v83 = TypeTest v82 testedType=object
-// CHECK-NEXT: Branch v83 -> taken b1(| 0), notTaken b2(v6)
-// CHECK-NEXT: b1(v84):
-// CHECK-NEXT: Jump -> next b2(v84)
-// CHECK-NEXT: b2(v85):
-// CHECK-NEXT: Return v85
+// CHECK-NEXT: Return v6
 // CHECK-NEXT: }
 // CHECK-LABEL: function {{*}}name="method"
-// CHECK: module=[[m_0]] position={{*}} text={{*}} kind=Method flags=[HasRestParameter, IsChecked, HasExplicitName] length=2 thisType={type=anything} parameters=[{type=undefined|null|string flags=[OmitsNull, OmitsUndefined]}, {type=undefined|null|[[L_6]] flags=[OmitsNull, OmitsUndefined]}, {type=Array<number> flags=[IsFromCompiler, OmitsNull, OmitsUndefined]}] results=[{type=boolean}] {
+// CHECK: module=[[m_0]] position={{*}} sourceRange={{*}} kind=Method flags=[HasRestParameter, IsChecked, HasExplicitName] length=2 thisType={type=anything} parameters=[{type=undefined|null|string flags=[OmitsNull, OmitsUndefined]}, {type=undefined|null|[[L_6]] flags=[OmitsNull, OmitsUndefined]}, {type=Array<number> flags=[IsFromCompiler, OmitsNull, OmitsUndefined]}] results=[{type=boolean}] {
 // CHECK-NEXT: b0(v0: undefined|null|string, v1: undefined|null|[[L_6]], v2: Array<number>):
 // CHECK-NEXT: v3 = Boolean boolean=true
 // CHECK-NEXT: v4 = Convert v3 declared={type=boolean}
 // CHECK-NEXT: Return v4
 // CHECK-NEXT: }
 // CHECK-LABEL: function {{*}}name="later"
-// CHECK: module=[[m_0]] position={{*}} text={{*}} kind=Method flags=[IsAsync, HasThis, IsChecked, HasExplicitName] thisType={type=[[L_3]]} results=[{type=undefined|null|Promise flags=[IsExpected, OmitsNull, OmitsUndefined]}] {
+// CHECK: module=[[m_0]] position={{*}} sourceRange={{*}} kind=Method flags=[IsAsync, HasThis, IsChecked, HasExplicitName] thisType={type=[[L_3]]} results=[{type=undefined|null|Promise flags=[IsExpected, OmitsNull, OmitsUndefined]}] {
 // CHECK-NEXT: b0(v0: [[L_3]]):
 // CHECK-NEXT: v1 = Undefined
 // CHECK-NEXT: Return v1
 // CHECK-NEXT: }
 // CHECK-LABEL: function {{*}}name="computed"
-// CHECK: module=[[m_0]] position={{*}} text={{*}} kind=Getter flags=[IsChecked, HasExplicitName] thisType={type=anything} results=[{type=number}] {
+// CHECK: module=[[m_0]] position={{*}} sourceRange={{*}} kind=Getter flags=[IsChecked, HasExplicitName] thisType={type=anything} results=[{type=number}] {
 // CHECK-NEXT: b0():
 // CHECK-NEXT: v0 = Integer integer=1
 // CHECK-NEXT: v1 = Convert v0 declared={type=number}

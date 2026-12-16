@@ -210,8 +210,9 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
     /// `read_library`.
     fn with_text<R>(&self, file: FileId, then: impl FnOnce(&[u8]) -> R) -> Option<R> {
         let module = self.c.files().module(file);
-        if !module.hir.text.is_empty() {
-            return Some(then(&module.hir.text));
+        let text = &self.c.hir(file).text;
+        if !text.is_empty() {
+            return Some(then(text));
         }
         let (mut then, mut result) = (Some(then), None);
         (self.read_library?)(module.file_name(), &mut |text| {
@@ -222,8 +223,20 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         result
     }
 
-    /// `last(node.jsDoc)`
     fn tags_attached_to(&self, file: FileId, node: Node, text: &[u8]) -> Option<Tags> {
+        let comment = self.comment_attached_to(file, node, text)?;
+        Some(parse_tags(text, comment.start, comment.end, &|| {
+            self.c.is_stack_low()
+        }))
+    }
+
+    /// `last(node.jsDoc)`
+    pub(super) fn comment_attached_to(
+        &self,
+        file: FileId,
+        node: Node,
+        text: &[u8],
+    ) -> Option<std::ops::Range<usize>> {
         let hir = self.c.hir(file);
         let kind = hir.kind(node);
         if !can_have_js_doc(kind) {
@@ -257,8 +270,10 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
             let comment = text.get(range.0..range.1).unwrap_or_default();
             comment.starts_with(b"/**") && comment.get(3) != Some(&b'/')
         };
-        let &(start, end) = ranges.iter().rfind(is_js_doc)?;
-        Some(parse_tags(text, start, end, &|| self.c.is_stack_low()))
+        ranges
+            .iter()
+            .rfind(is_js_doc)
+            .map(|&(start, end)| start..end)
     }
 
     /// `getNextJSDocCommentLocation`
@@ -481,10 +496,7 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
         let name = self
             .valid(declaration)
             .map_or(Atom::NONE, |(hir, at)| hir.text(hir.name(at)));
-        let name: &[u8] = match name {
-            Atom::NONE => b"",
-            name => self.c.atoms().bytes(name),
-        };
+        let name = self.c.atoms().bytes(name);
         let reason = self
             .js_doc_tags_of_declarations(&[declaration], name, 0)
             .deprecated?;

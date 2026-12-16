@@ -534,8 +534,8 @@ pub(super) fn find_reloadable_files(
 ) -> Vec<bool> {
     let files = input.files;
     let mut is_reloadable = vec![false; files.modules.len()];
-    // The engine releases and links instances with no regard for the loads of other threads.
-    if !input.runner_starts_entry_points || input.may_use_threads {
+    // The engine starts no thread in a program that has reloadable files.
+    if !input.runner_starts_entry_points || input.asks_for_threads {
         return is_reloadable;
     }
     let is_program = |file: &&FileId| input.sources.kind(**file) == SourceKind::Program;
@@ -549,7 +549,8 @@ pub(super) fn find_reloadable_files(
         }
         return is_reloadable;
     };
-    if named.is_empty() && absent.is_empty() && test_files_that_ask_loader.is_empty() {
+    let mocks_nothing = named.is_empty() && absent.is_empty();
+    if mocks_nothing && (test_files_that_ask_loader.is_empty() || input.may_use_threads) {
         return is_reloadable;
     }
     let mut importers: Vec<(FileId, FileId)> = Vec::new();

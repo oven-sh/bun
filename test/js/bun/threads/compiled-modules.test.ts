@@ -943,7 +943,9 @@ test.serial(
       "sync.test.js": testFile(`() => (until("all", 4), { value: "mock" })`),
       "async.test.js": testFile(`async () => (until("all", 4), await new Promise(setImmediate), { value: "mock" })`),
     });
-    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--isolate")).toMatchObject(endOfCompiledTestRun(2));
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--useJSThreads", "--isolate")).toMatchObject(
+      endOfCompiledTestRun(2),
+    );
   },
   120_000,
 );
@@ -1274,7 +1276,8 @@ test.serial.each(["without", "after"])(
       files[`b${round}.mjs`] = `export * from "./a${round}.mjs"; ${exportsFrom(40)}`;
     }
     using own = tempDir("threads-compiled-test-run-imports", files);
-    expect(await run(bunExe(), "test", `--cwd=${own}`, "--aot")).toMatchObject(endOfCompiledTestRun(1));
+    const flags = when === "after" ? ["--useJSThreads"] : [];
+    expect(await run(bunExe(), "test", `--cwd=${own}`, "--aot", ...flags)).toMatchObject(endOfCompiledTestRun(1));
   },
   120_000,
 );
@@ -1344,7 +1347,8 @@ test.serial.each([
       "original.mjs": `export const EOL = "original";`,
       "other.mjs": `export const EOL = "replaced";`,
     });
-    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--preload=./preload.js")).toMatchObject(
+    const flags = preload.includes("mock.module") ? ["--useJSThreads"] : [];
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", ...flags, "--preload=./preload.js")).toMatchObject(
       endOfCompiledTestRun(1),
     );
   },
@@ -1381,7 +1385,9 @@ test.serial(
       "main-asks.test.js": testFile("thread", "here"),
       "threads.test.js": testFile("thread", "thread"),
     });
-    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--isolate")).toMatchObject(endOfCompiledTestRun(3));
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--useJSThreads", "--isolate")).toMatchObject(
+      endOfCompiledTestRun(3),
+    );
   },
   120_000,
 );
@@ -1891,7 +1897,9 @@ test.concurrent.each<[name: string, files: Record<string, string>]>([
       "late.mjs": `import * as it from "./importer.mjs"; export var copy = it.copy;`,
       ...files,
     });
-    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot")).toMatchObject(endOfCompiledTestRun(1));
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--useJSThreads")).toMatchObject(
+      endOfCompiledTestRun(1),
+    );
   },
   120_000,
 );
@@ -1951,37 +1959,73 @@ test.concurrent.each([
       "b.mjs": b,
       "mocked.mjs": `export var x = Number("1");`,
     });
-    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot")).toMatchObject(endOfCompiledTestRun(1));
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--useJSThreads")).toMatchObject(
+      endOfCompiledTestRun(1),
+    );
   },
   120_000,
 );
 
-test.concurrent.each([
-  ["keeps its run if threads are on", "start", 2],
-  ["runs again if only unused code names Thread", "other", 3],
+const needsFlag = `TypeError: Cannot start a thread, because this test run can mock modules. Run "bun test --aot --useJSThreads"`;
+const startsThread = `export function start() { try { return new Thread(() => "started").join(); } catch (error) { return String(error); } }`;
+const startsInWorker = {
+  "start.mjs": `export const start = () => new Promise((onmessage, onerror) => Object.assign(new Worker(new URL("./worker.mjs", import.meta.url)), { onmessage, onerror })).then(it => it.data);`,
+  "worker.mjs": `${startsThread} postMessage(start());`,
+};
+const modelsOfForum = {
+  "models.mjs": `export class Thread { title = "a model"; }`,
+  "start.mjs": `import * as models from "./models.mjs"; Object.assign(globalThis, models); export const start = () => new Thread().title;`,
+};
+
+test.concurrent.each<[name: string, flags: string[], files: Record<string, string>, started: string, copy: number]>([
+  ["refuses to start a thread", [], {}, needsFlag, 3],
+  ["refuses to start a thread under --isolate", ["--isolate"], {}, needsFlag, 3],
+  ["refuses to start a thread in a Worker", [], startsInWorker, needsFlag, 3],
+  ["starts threads and runs importers once with --useJSThreads", ["--useJSThreads"], {}, "started", 2],
+  ["runs importers again if Thread is a global model of the program", [], modelsOfForum, "a model", 3],
 ])(
-  "the compiled importer of a mock %s",
-  async (_, name, copy) => {
+  "a compiled test run with module mocks %s",
+  async (_, flags, files, started, copy) => {
     using tests = tempDir("threads-compiled-mock-importer", {
       "main.test.mjs": `
         import { expect, test, vi } from "bun:test";
-        import { ${name} } from "package";
+        import { start } from "./start.mjs";
         test("mock", async () => {
-          ${name}();
-          const seen = [];
+          const seen = [await start()];
           for (const x of [2, 3]) {
             vi.doMock("./mocked.mjs", () => ({ x }));
             const it = await import("./importer.mjs");
             seen.push([it.copy, it.get()]);
           }
-          expect(seen).toEqual([[2, 2], [${copy}, 3]]);
-        });`,
+          expect(seen).toEqual([${JSON.stringify(started)}, [2, 2], [${copy}, 3]]);
+        }, 60_000);`,
       "importer.mjs": `import { x } from "./mocked.mjs"; export const copy = x, get = () => x;`,
       "mocked.mjs": `export var x = Number("1");`,
-      "node_modules/package/package.json": `{ "type": "module", "sideEffects": false }`,
-      "node_modules/package/index.js": `export function start() { new Thread(() => {}).join(); } export function other() {}`,
+      "start.mjs": startsThread,
+      ...files,
     });
-    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot")).toMatchObject(endOfCompiledTestRun(1));
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", ...flags)).toMatchObject(endOfCompiledTestRun(1));
+  },
+  120_000,
+);
+
+test.concurrent(
+  "a compiled test run that spies and resets modules starts threads without a flag",
+  async () => {
+    const file = `
+      import { expect, test, vi } from "bun:test";
+      import * as it from "./start.mjs";
+      test("start", async () => {
+        vi.spyOn(it, "start");
+        vi.resetModules();
+        expect([it.start(), (await import("./start.mjs")).start()]).toEqual(["started", "started"]);
+      }, 60_000);`;
+    using tests = tempDir("threads-compiled-no-mocks", {
+      "a.test.mjs": file,
+      "b.test.mjs": file,
+      "start.mjs": startsThread,
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot")).toMatchObject(endOfCompiledTestRun(2));
   },
   120_000,
 );
@@ -2016,7 +2060,9 @@ test.concurrent(
       "importer.mjs": `import { x } from "./mocked.mjs"; export var copy = x; inBody();`,
       "mocked.mjs": `export var x = Number("1");`,
     });
-    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot")).toMatchObject(endOfCompiledTestRun(1));
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--useJSThreads")).toMatchObject(
+      endOfCompiledTestRun(1),
+    );
   },
   120_000,
 );

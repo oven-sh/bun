@@ -646,7 +646,13 @@ In a compiled program, a thread's `require()` of a file whose cycle is still loa
 
 ### Module mocks under `bun test --aot`
 
-If any file of a `bun test --aot` run turns threads on, compiled files [don't run again](/compiler/debugging#module-mocks) when a mock that they import starts or ends. Their imports follow the mock, but they keep the values that their top-level code computed, also in later test files. Bun lists those files at the end of the run.
+If any file of the run can mock a module, pass `--useJSThreads`. Without it, `new Thread()` can throw a `TypeError` that asks for the flag. Using `vi` or `jest` as a value, as in `globalThis.jest = jest`, counts as mocking. Mock functions, `spyOn()` and `resetModules()` don't.
+
+```bash terminal icon="terminal"
+bun test --aot --useJSThreads
+```
+
+With that flag, compiled files [don't run again](/compiler/debugging#module-mocks) when a mock that they import starts or ends. Their imports follow the mock, but they keep the values that their top-level code computed, also in later test files. Bun lists those files at the end of the run.
 
 To run them again, use `--isolate` between test files and `vi.resetModules()` within one, or run the tests that use `Thread` with a separate command.
 

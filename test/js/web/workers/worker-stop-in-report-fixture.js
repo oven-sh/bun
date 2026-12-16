@@ -1,6 +1,6 @@
 // Host of the tests of a stop while a worker reports its uncaught value (worker.test.ts). It starts the worker of
-// every row at once and prints, for each, the 'error' events its parent got, its exit code, and the script of the
-// value that ran after the hook of the row.
+// every row at once and prints, for each, the 'error' events its parent got (and the name and code of the last
+// error), its exit code, and the script of the value that ran after the hook of the row.
 //
 // The node:worker_threads rows run the same under Node:
 //   node worker-stop-in-report-fixture.js <an empty directory> '<the rows as JSON>'
@@ -16,9 +16,10 @@ function report(row, index) {
   const ranFile = path.join(directory, index + ".ran");
   const env = { ...process.env, ROW: JSON.stringify(row), RAN: ranFile };
   let errorEvents = 0;
+  let error;
   const done = code => {
     const ran = fs.existsSync(ranFile) ? fs.readFileSync(ranFile, "utf8").trim().split("\n") : [];
-    resolve({ errorEvents, code, ran });
+    resolve({ errorEvents, code, ran, errorName: error?.name, errorCode: error?.code });
   };
   if (row[0] === "web") {
     const worker = new Worker(file, { env });
@@ -30,7 +31,10 @@ function report(row, index) {
     worker.addEventListener("close", event => done(event.code));
   } else {
     const worker = new worker_threads.Worker(file, { env });
-    worker.on("error", () => errorEvents++);
+    worker.on("error", value => {
+      errorEvents++;
+      error = value;
+    });
     worker.on("message", () => worker.terminate());
     worker.on("exit", done);
   }

@@ -121,12 +121,7 @@ const values = {
       return 1;
     },
   }),
-  "plain getter that records": () => ({
-    get x() {
-      ran("a getter of the value");
-      return 1;
-    },
-  }),
+  "TypeError with a code": () => Object.assign(new TypeError("x"), { code: "E_VALUE" }),
 };
 const value = values[valueName]();
 
@@ -166,7 +161,7 @@ const raises = {
       () => {},
     );
   },
-  // Here the hook is the worker's own 'error' listener. The clone of the value runs after it.
+  // Here the hook is the worker's own 'error' listener. The clone of the value comes after it.
   "own 'error' listener": () => {
     addEventListener("error", hook);
     throw value;

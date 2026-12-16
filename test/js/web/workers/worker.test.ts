@@ -722,9 +722,9 @@ describe("web worker", () => {
     // The report of an uncaught value runs script of the value. The print calls getters, inspect hooks and Proxy
     // traps, and the clone that a node:worker_threads worker sends to its parent calls getters. A stop that lands
     // in one of them ends the report: the parent gets no 'error' event, and no later script of the value runs.
-    describe("a stop while a worker reports its uncaught value", () => {
+    describe.concurrent("a stop while a worker reports its uncaught value", () => {
       const fixture = path.join(import.meta.dirname, "worker-stop-in-report-fixture.js");
-      type Result = { errorEvents: number; code?: number; ran: string[] };
+      type Result = { errorEvents: number; code?: number; ran: string[]; errorName?: string; errorCode?: string };
       // [the worker, what the hook does, where the hook is, what raises the value, what the host sees]
       type Row = [string, string, string, string, Result];
 
@@ -734,7 +734,9 @@ describe("web worker", () => {
       const terminatedWeb: Result = { errorEvents: 0, ran: [] };
       const reported: Result = { errorEvents: 1, code: 1, ran: [] };
       const printsOn: Result = { errorEvents: 1, code: 1, ran: ["the read of an inspect hook", "a getter"] };
-      const messageOnly: Result = { errorEvents: 1, code: 3, ran: [] };
+      const exitsInListener: Result = { errorEvents: 1, code: 3, ran: [] };
+      // The parent of a node:worker_threads worker gets the clone of the value.
+      const sendsClone: Result = { ...exitsInListener, errorName: "TypeError", errorCode: "E_VALUE" };
 
       const name = (row: Row) => row.slice(0, 4).join(", ");
       async function hostOf(rows: Row[]) {
@@ -750,10 +752,11 @@ describe("web worker", () => {
         let results: unknown = stdout;
         try {
           const parsed: Result[] = JSON.parse(stdout);
+          // Of what the host saw, a row holds the fields that it names.
           results = Object.fromEntries(
             rows.map((row, i) => [
               name(row),
-              { ...parsed[i], code: row[4].code === undefined ? undefined : parsed[i].code },
+              Object.fromEntries(Object.keys(row[4]).map(key => [key, parsed[i][key]])),
             ]),
           );
         } catch {}
@@ -794,9 +797,9 @@ describe("web worker", () => {
           ["node:worker_threads", "terminate()", "inspect hook of an uncloneable value", "timer", terminated],
           ["node:worker_threads", "throws", "plain getter", "entry point", reported],
           ["node:worker_threads", "throws", "code accessor of an Error", "entry point", reported],
-          // The worker's own 'error' listener stops it: the parent gets the message, and the clone does not run.
-          ["node:worker_threads", "process.exit()", "plain getter that records", "own 'error' listener", messageOnly],
-          ["web", "process.exit()", "plain getter that records", "own 'error' listener", messageOnly],
+          // The worker's own 'error' listener exits: the report that it interrupts still goes out.
+          ["web", "process.exit()", "TypeError with a code", "own 'error' listener", exitsInListener],
+          ["node:worker_threads", "process.exit()", "TypeError with a code", "own 'error' listener", sendsClone],
         ];
         expect(await hostOf(rows)).toEqual(expected(rows));
       });

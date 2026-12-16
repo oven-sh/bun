@@ -9,13 +9,11 @@ mod reports;
 mod stored_strings;
 mod trimming;
 
-use core::ptr::NonNull;
 use core::time::Duration;
 
 use bun_aot::report::ReportMessage;
 use bun_bundler::aot::PluginSetup;
 use bun_bundler::bundle_v2::FileMap;
-use bun_bundler::linker_context_mod::EventLoop;
 use bun_bundler::options::OutputFile;
 use bun_bundler::transpiler::Transpiler;
 use bun_exe_format::identity::IdentityError;
@@ -32,11 +30,11 @@ pub(crate) use self::build::{check_entry_points_are_kept, compile_to_executable}
 pub(crate) use self::command::compile_from_context;
 pub(crate) use self::configuration::DEFAULT_LIBRARY_OUTDIR;
 pub(crate) use self::library::{
-    TypedOutputs, add_declaration_files, add_package_files, add_typed_files, configure_library,
-    is_declaration_file, is_typed_file,
+    TypedOutputs, add_declaration_files, add_package_files, add_typed_files,
+    check_names_of_entry_points, configure_library,
 };
 pub(crate) use self::printing::{
-    exit_with_failure, print_error_and_notes, print_failure, print_log, print_report_log,
+    exit_with_failure, print_error_and_notes, print_failure, print_log, print_report_messages,
     time_since_start, write_trimmed_size,
 };
 pub(crate) use self::stored_strings::print_stored_strings_and_exit;
@@ -77,8 +75,8 @@ pub(crate) enum CompileProduct<'r> {
 pub(crate) struct BundlerInputs<'a> {
     pub(crate) transpiler: &'a mut Transpiler<'a>,
     pub(crate) arena: &'a bun_alloc::Arena,
-    pub(crate) event_loop: EventLoop,
-    pub(crate) worker_pool: Option<NonNull<bun_threading::ThreadPool>>,
+    pub(crate) event_loop: &'a bun_event_loop::AnyEventLoop,
+    pub(crate) worker_pool: Option<&'a bun_threading::ThreadPool>,
     pub(crate) plugins: Option<PluginSetup<'a>>,
     pub(crate) file_map: Option<&'a FileMap>,
 }
@@ -87,8 +85,7 @@ pub(crate) struct ExecutableSettings<'r> {
     pub(crate) target: &'r CompileTarget,
     pub(crate) executable_path: Option<&'r [u8]>,
     pub(crate) root_dir: Fd,
-    /// The transpiler holds the same pointer and reads through it while the build runs. As with
-    /// `CompileRequest::log`, whoever needs the loader makes a reference for that use alone.
+    /// Aliases `Transpiler::env`, which is read while the build runs. Dereference it for each use.
     pub(crate) env: *mut bun_dotenv::Loader,
     pub(crate) windows: &'r WindowsOptions,
     pub(crate) exec_argv: &'r [u8],
@@ -107,9 +104,7 @@ pub(crate) struct CompileRequest<'r, 'a> {
     pub(crate) entry_points: &'r [&'r [u8]],
     pub(crate) bundler: Option<BundlerInputs<'a>>,
     pub(crate) executable: ExecutableSettings<'r>,
-    /// The transpiler holds the same pointer, and its resolver and bundler write through it while
-    /// the build runs. Whoever writes here makes a reference for that write alone.
-    pub(crate) log: *mut bun_ast::Log,
+    pub(crate) log: &'a bun_ast::Log,
 }
 
 pub(crate) struct CompileOutcome {
@@ -131,6 +126,8 @@ pub(crate) struct CompileOutcome {
     pub(crate) unverified_dependency_file_count: u64,
     /// `Compilation::names_added_to_builtins`
     pub(crate) names_added_to_builtins: Vec<(u32, Vec<u8>)>,
+    /// `Compilation::importers`
+    pub(crate) importers: Vec<(Vec<u8>, Vec<u8>)>,
     /// `nano_timestamp()` at the call of the compiler.
     pub(crate) compiler_called_at: i128,
     pub(crate) load_time: Duration,

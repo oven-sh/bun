@@ -68,7 +68,7 @@ fn enclosing_class<'a>(symbol: Symbol<'a>, from: Scope<'a>) -> Option<Class<'a>>
 }
 
 fn has_file_arguments<'a>(file: &'a File<'a>) -> bool {
-    file.language().is_oxlint && source_type(file) == SourceType::CommonJs
+    file.language().is_oxlint() && source_type(file) == SourceType::CommonJs
 }
 
 impl<'a> Variable<'a> {

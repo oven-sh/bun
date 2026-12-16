@@ -4,7 +4,7 @@
 
 #include "BunClientData.h"
 #include "InternalModuleRegistry.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/AOTRealmStartup.h>
 

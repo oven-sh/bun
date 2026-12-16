@@ -4,7 +4,7 @@ import { bunEnv, bunExe, isPosix, tempDir } from "harness";
 import { createTestBuilder } from "./test_builder";
 const TestBuilder = createTestBuilder(import.meta.path);
 
-describe.if(isPosix)("IOWriter epipe", () => {
+describe("IOWriter epipe", () => {
   TestBuilder.command`yes | head`
     .exitCode(0)
     .stdout("y\ny\ny\ny\ny\ny\ny\ny\ny\ny\n")
@@ -50,7 +50,8 @@ describe.concurrent("a pipeline stage whose reader exits without reading", () =>
          try {
            writeSync(1, "still has a reader\\n");
          } catch (e) {
-           if (e.code === "EPIPE") break;
+           // ECONNRESET: it was closed during this write, with an earlier one unread.
+           if (e.code === "EPIPE" || e.code === "ECONNRESET") break;
            if (e.code !== "EAGAIN") throw e;
          }
          await Bun.sleep(1);

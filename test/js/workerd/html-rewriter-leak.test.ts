@@ -1600,12 +1600,15 @@ test.concurrent("a parked rewrite that dies with its handler promise does not re
       const encoder = new TextEncoder();
       const tick = () => new Promise(resolve => setImmediate(resolve));
       let cancelled = 0;
+      const inputs = [];
       for (let i = 0; i < N; i++) {
         let controller;
         const input = new ReadableStream({
           start: c => void (controller = c),
-          cancel: () => void cancelled++,
+          // An input that nothing refers to can still be named by a stale word in a live native frame.
+          cancel: () => void (inputs[i].deref() || cancelled++),
         });
+        inputs.push(new WeakRef(input));
         // Nothing keeps the Response, the input or the handler's promise.
         new HTMLRewriter().on("p", { element: () => new Promise(() => {}) }).transform(new Response(input));
         controller.enqueue(encoder.encode("<p>x</p>"));

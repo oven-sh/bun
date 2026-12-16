@@ -55,10 +55,7 @@
  * ----------------------------
  * Objects that implement visitOutputConstraints() need this constraint. In Bun, these include:
  *
- * - EventTarget & EventEmitter: Dynamic event listener references
- * - MessagePort & MessageChannel: Cross-context messaging with transferable objects
- * - PerformanceObserver: Dynamic observer callbacks
- * - CustomEvent, MessageEvent, ErrorEvent: Event objects with mutable properties
+ * - EventEmitter: Dynamic event listener references
  * - SQLStatement: Prepared statements with dynamic bindings
  * - JSMockFunction: Test mocking with dynamic behavior
  * - Various WebCore types we inherit

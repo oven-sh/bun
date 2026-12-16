@@ -17,6 +17,7 @@
 #include <JavaScriptCore/Options.h>
 #include <JavaScriptCore/StackFrame.h>
 #include <JavaScriptCore/UnlinkedCodeBlock.h>
+#include <wtf/SmallSet.h>
 
 using namespace JSC;
 
@@ -74,8 +75,9 @@ static NEVER_INLINE void collectAsyncStackFramesFromPromiseWithCompiledCode(JSC:
         return nullptr;
     };
 
+    WTF::SmallSet<JSC::JSCell*> visited;
     JSC::JSCell* asyncFunction = getAwaitingAsyncFunction(promise);
-    while (asyncFunction && results.size() < maxStackSize) {
+    while (asyncFunction && results.size() < maxStackSize && visited.add(asyncFunction).isNewEntry) {
         JSC::Interpreter::appendAsyncStackFrame(vm, owner, results, asyncFunction);
         asyncFunction = JSC::Interpreter::appendDirectAsyncCallers(vm, owner, results, asyncFunction, maxStackSize);
         if (!asyncFunction)
@@ -213,8 +215,9 @@ static void collectAsyncStackFramesFromPromise(JSC::VM& vm, JSC::JSCell* owner, 
         }
     };
 
+    WTF::SmallSet<JSC::JSCell*> visited;
     JSC::JSAsyncFunctionGenerator* gen = getAwaitingGenerator(promise);
-    while (gen && results.size() < maxStackSize) {
+    while (gen && results.size() < maxStackSize && visited.add(gen).isNewEntry) {
         appendFrame(gen);
         JSC::JSPromise* returnPromise = nullptr;
         if (!dynamicCastValue(gen->context(), &returnPromise))
@@ -223,9 +226,24 @@ static void collectAsyncStackFramesFromPromise(JSC::VM& vm, JSC::JSCell* owner, 
     }
 }
 
-extern "C" void Bun__attachAsyncStackFromPromise(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue errorValue, JSC::JSPromise* promise)
+static bool setAsyncStackFrames(JSC::JSGlobalObject* globalObject, JSC::ErrorInstance* instance, JSC::JSPromise* promise)
 {
     auto& vm = JSC::getVM(globalObject);
+    size_t limit = globalObject->stackTraceLimit().value_or(10);
+    if (!limit)
+        return false;
+
+    WTF::Vector<JSC::StackFrame> frames;
+    collectAsyncStackFramesFromPromise(vm, instance, promise, frames, limit);
+    if (frames.isEmpty())
+        return false;
+
+    instance->setStackFrames(vm, WTF::move(frames));
+    return true;
+}
+
+extern "C" void Bun__attachAsyncStackFromPromise(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue errorValue, JSC::JSPromise* promise)
+{
     auto* instance = dynamicDowncast<JSC::ErrorInstance>(JSC::JSValue::decode(errorValue));
     if (!instance || !promise)
         return;
@@ -237,17 +255,14 @@ extern "C" void Bun__attachAsyncStackFromPromise(JSC::JSGlobalObject* globalObje
     // would desync m_stackTrace from the cached property.
     if (instance->hasMaterializedErrorInfo())
         return;
-    if (auto* existing = instance->stackTrace(); existing && !existing->isEmpty())
+    if (auto* existing = instance->stackTrace(); existing && existing->containsIf([](auto& frame) { return frame.hasLineAndColumnInfo() || frame.isWasmFrame(); }))
         return;
 
-    size_t limit = globalObject->stackTraceLimit().value_or(10);
-    if (!limit)
-        return;
+    setAsyncStackFrames(globalObject, instance, promise);
+}
 
-    WTF::Vector<JSC::StackFrame> frames;
-    collectAsyncStackFramesFromPromise(vm, instance, promise, frames, limit);
-    if (frames.isEmpty())
-        return;
-
-    instance->setStackFrames(vm, WTF::move(frames));
+extern "C" bool Bun__preferAsyncStackFromPromise(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue errorValue, JSC::JSPromise* promise)
+{
+    auto* instance = dynamicDowncast<JSC::ErrorInstance>(JSC::JSValue::decode(errorValue));
+    return instance && !instance->hasMaterializedErrorInfo() && setAsyncStackFrames(globalObject, instance, promise);
 }

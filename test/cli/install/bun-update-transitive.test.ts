@@ -2921,6 +2921,8 @@ test.concurrent.each<[number, string[]]>([
 test.concurrent("a registry that does not answer at all fails `bun outdated`", async () => {
   using server = await serveRegistry(TAGGED_FREE);
   const dir = await staleDirectLeaf(server);
+  // A connection that the server has closed keeps its port from the registries of the other tests.
+  await (await fetch(new URL("leaf", server.url))).arrayBuffer();
   server.stop(true);
   const { stdout, stderr, exitCode } = await run(dir, "outdated");
   expectHeaderOnly(stdout, "outdated");

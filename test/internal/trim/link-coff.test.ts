@@ -1,6 +1,6 @@
 import { trimExecutable } from "bun:internal-for-testing";
 import { expect, setDefaultTimeout, test } from "bun:test";
-import { tempDir } from "harness";
+import { isCI, tempDir } from "harness";
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BuildError } from "../../../scripts/build/error.ts";
@@ -13,12 +13,11 @@ import {
 import { CoffObject, IMAGE_COMDAT_SELECT_ASSOCIATIVE } from "../../../scripts/build/trim/coff-objects.ts";
 import { readEntryPoints } from "../../../scripts/build/trim/entry-points.ts";
 import { nodeAt } from "../../../scripts/build/trim/graph.ts";
-import { itemsOf } from "../../../scripts/build/trim/icu-data.ts";
 import { createLinker, parseArguments } from "../../../scripts/build/trim/link.ts";
 import { peImage } from "../../../scripts/build/trim/linked-image.ts";
 import { coff } from "../../../scripts/build/trim/linker-coff.ts";
 import { foldedEntryPointsHeading } from "../../../scripts/build/trim/report.ts";
-import { packageOf } from "../icu-data-package.ts";
+import { packageOf, removedItemsOf } from "../icu-data-package.ts";
 import {
   arm64SkipReason,
   baseRelocationDirectory,
@@ -45,7 +44,6 @@ import {
   plainLink,
   pointerRelocationType,
   printfLibrary,
-  readPe,
   recordRelocationTypes,
   rustc,
   sources,
@@ -58,6 +56,7 @@ import {
   type LinkOptions,
   type Machine,
 } from "./link-coff-support.ts";
+import { readPe } from "./pe-file.ts";
 import {
   buildGuardCrate,
   builtinEnteringOtherObjects,
@@ -93,7 +92,8 @@ import {
   writeLinkInputs,
 } from "./toy-program.ts";
 
-setDefaultTimeout(60_000);
+// CI has a limit of its own.
+if (!isCI) setDefaultTimeout(60_000);
 
 const testFile = "link-coff.test.ts";
 if (linkSkipReason !== undefined) skipNotice(testFile, linkSkipReason);
@@ -915,9 +915,9 @@ describeLink("ICU's data package", () => {
       { firstItem: 2, itemCount: 1, features: featuresOfClass("collation-root") },
       { firstItem: 3, itemCount: 1, features: featuresOfClass("converter") },
     ]);
-    const names = itemsOf(peImage(trimmedExecutable).bytes(start, end - start)!).map(({ name }) => name);
-    expect(names).not.toContain("coll/de.res");
-    expect(names).toContain("coll/root.res");
+    const removed = removedItemsOf(peImage(trimmedExecutable).bytes(start, end - start)!);
+    expect(removed).toContain("coll/de.res");
+    expect(removed).not.toContain("coll/root.res");
     expectCleanRuns(program);
   });
 });

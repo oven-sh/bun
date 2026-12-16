@@ -507,9 +507,14 @@ JSUint8Array* JSX509Certificate::computeRaw(ncrypto::X509View view, JSGlobalObje
 
     BUF_MEM* bptr = bio;
 
+#if BUSE(HARDENED_MALLOC)
+    // A copy: the buffer of the BIO is BoringSSL's, and scripts read and write only what was allocated as bytes.
+    RELEASE_AND_RETURN(scope, Bun::createBuffer(globalObject, std::span(reinterpret_cast<const uint8_t*>(bptr->data), bptr->length)));
+#else
     // The ArrayBuffer aliases the BIO's internal buffer, so its destructor task owns the BIO.
     Ref<JSC::ArrayBuffer> buffer = JSC::ArrayBuffer::createFromBytes(std::span(reinterpret_cast<uint8_t*>(bptr->data), bptr->length), createSharedTask<void(void*)>([bio = WTF::move(bio)](void*) {}));
     RELEASE_AND_RETURN(scope, Bun::createBuffer(globalObject, WTF::move(buffer)));
+#endif
 }
 
 bool JSX509Certificate::computeIsCA(ncrypto::X509View view, JSGlobalObject* globalObject)
@@ -559,7 +564,7 @@ bool JSX509Certificate::checkIP(JSGlobalObject* globalObject, WTF::StringView ip
 
     // utf8() asserts on failure. A string too long to convert isn't an IP address, and neither is one with a NUL,
     // where the C string that checkIp() takes would end.
-    auto ipUtf8 = ip.tryGetUTF8();
+    auto ipUtf8 = tryMakeUTF8CString(ip);
     auto result = ipUtf8 && !ip.contains(u'\0') ? view().checkIp(ipUtf8->legacyCStringPointer(), 0) : ncrypto::X509View::CheckMatch::INVALID_NAME;
     return handleMatchResult(globalObject, scope, result);
 }

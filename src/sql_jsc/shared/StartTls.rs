@@ -37,7 +37,7 @@ pub(crate) fn start_tls<T: SocketOwner<false, Handle = AnySocket<'static>> + Soc
         .adopt_tls(owner, ssl_ctx, tls_config.sni())
         .ok_or(StartTlsError::Failed)?;
     if verifies_certificate(tls_config, ssl_mode) {
-        raw.set_inline_reject();
+        uws::SocketTLS::from(raw).set_inline_reject();
     }
     raw.start_tls_handshake();
     Ok(())

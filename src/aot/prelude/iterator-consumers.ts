@@ -134,6 +134,8 @@ export function appendIterable(target: unknown[], items: unknown): void {
       $arrayPush(target, value);
     }
   }
+  if (next === undefined) $throwTypeError("undefined is not a function");
+  if (next === null) $throwTypeError("null is not a function");
   for (;;) {
     const item: unknown = $call(next, iterator);
     if (!$isObject(item)) $throwTypeError("Iterator result interface is not an object");
@@ -170,6 +172,17 @@ export function takeFromIterable(items: unknown, count: number): unknown[] {
 $visibility = "Private";
 export function appendGenerator(target: unknown[], items: Generator<unknown>): void {
   for (const value of items) $arrayPush(target, value);
+}
+
+$visibility = "Private";
+export function splitIterable(taken: unknown[], rest: unknown[], items: Iterable<unknown>, count: number): void {
+  let index = 0;
+  for (const value of items) {
+    if (index !== count) {
+      index++;
+      $arrayPush(taken, value);
+    } else $arrayPush(rest, value);
+  }
 }
 
 declare function $isArrayIterator(value: unknown): boolean;
@@ -228,12 +241,12 @@ function stepOverText(steps: StepsOverText): unknown {
   const position = at | 0;
   const length = text.length;
   if (position >= length) return $collectionIteratorClosedMark();
-  const first = text.charCodeAt(position);
+  const first = (text as any).$charCodeAt(position);
   if (first >= 0xd800 && first <= 0xdbff && position + 1 < length) {
-    const second = text.charCodeAt(position + 1);
+    const second = (text as any).$charCodeAt(position + 1);
     if (second >= 0xdc00 && second <= 0xdfff) {
       steps.$nextPosition = position + 2;
-      return text.substring(position, position + 2);
+      return (text as any).$substr(position, 2);
     }
   }
   steps.$nextPosition = position + 1;
@@ -311,6 +324,13 @@ export function stepIterator(iterator: unknown, next: unknown): unknown {
   return result.done ? $collectionIteratorClosedMark() : result.value;
 }
 
+// As stepIterator(), for a loop whose pattern takes what is handed out apart at once. The entries of a Map all come in one array.
+$visibility = "Private";
+export function stepIteratorForPattern(iterator: unknown, next: unknown): unknown {
+  if ($isMapIterator(iterator) && next === $mapIteratorProtoNext) return $stepNativeIterator(iterator);
+  return stepIterator(iterator, next);
+}
+
 // WHICH WAY AN ITERATOR IS STEPPED IS SETTLED WHERE THE LOOP OPENS IT: `next` is read once, there, and the kind of a cell never changes. So a loop asks once and hands the answer to each step.
 // Undefined: the loop calls `next` itself. True: the loop steps the iterator of a set, which hands out its elements. False: `next` is that of generators. Else `next` is the own method of an iterator of the engine, or of what openIterator() has made of a text, as in stepIterator().
 $visibility = "Private";
@@ -362,7 +382,7 @@ export function stepIteratorInWay(iterator: unknown, way: unknown): unknown {
 }
 
 declare function $isRegExpStringIterator(value: unknown): boolean;
-declare function $stepMatchIterator(iterator: unknown): unknown;
+declare function $stepNativeIterator(iterator: unknown): unknown;
 declare const $regExpStringIteratorProtoNext: unknown;
 
 // `for (const match of s.matchAll(regExp))`, where the engine knows nothing of one of the two: as `next` of the iterator does it, but nobody sees the object that a call of it would answer with.
@@ -379,7 +399,7 @@ export function stepMatchesInWay(iterator: unknown, way: unknown): unknown {
 
 function stepMatches(iterator: unknown): unknown {
   if (!$isRegExpStringIterator(iterator)) return $collectionIteratorClosedMark();
-  const match = $stepMatchIterator(iterator);
+  const match = $stepNativeIterator(iterator);
   return match === null ? $collectionIteratorClosedMark() : match;
 }
 

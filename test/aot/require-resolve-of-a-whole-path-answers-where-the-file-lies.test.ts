@@ -14,6 +14,10 @@ const files = {
   "note.txt": "note\n",
   "no-ending": "no ending\n",
   "worker.js": `postMessage("worker");\n`,
+  "square.js": `exports.square = n => n * n;\n`,
+  "body.js": "return 7;\n",
+  "torn.js": "function (\n",
+  "cube.js": `exports.cube = n => n * exports.square(n);\n`,
 };
 
 const prelude = `const fs = require("node:fs");
@@ -61,6 +65,27 @@ const cases: Record<string, Case> = {
       `${prelude}var wrap = (run, module) => () => (module || run((module = { exports: {} }).exports, module), module.exports);\nvar part = wrap(exports => {\n  exports.where = require.resolve(${at("part.cjs")});\n});\nread(part().where);\n`,
     prints: at => `${JSON.parse(at("part.cjs"))} ${files["part.cjs"].trim()}\n`,
   },
+  "a function is made of what lies there, as in a bundle": {
+    main: "main.mjs",
+    text: at =>
+      `var __require = import.meta.require;
+var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
+var require_made = __commonJS(function (exports) {
+  var fs = __require("fs");
+  exports.FILES = [__require.resolve(${at("square.js")}), __require.resolve(${at("cube.js")})];
+  new Function("exports", exports.FILES.map(file => fs.readFileSync(file, "utf8")).join("\\n"))(exports);
+});
+var made = require_made();
+console.log(made.square(7), made.cube(3), made.FILES.length);\n`,
+    prints: () => "49 27 2\n",
+  },
+  "a text that is no program": {
+    main: "main.cjs",
+    text: at =>
+      `${prelude}read(require.resolve(${at("body.js")}));\nread(require.resolve(${at("torn.js")}));\nconsole.log(new Function(fs.readFileSync(require.resolve(${at("body.js")}), "utf8"))());\n`,
+    prints: at =>
+      `${JSON.parse(at("body.js"))} ${files["body.js"].trim()}\n${JSON.parse(at("torn.js"))} ${files["torn.js"].trim()}\n7\n`,
+  },
   "what it answers is loaded": {
     main: "main.cjs",
     text: at =>
@@ -103,4 +128,23 @@ test.concurrent.each(Object.keys(cases))("%s", async name => {
     const compiled = await run([executable], folder, bunEnv);
     expect({ stdout: compiled.stdout, exitCode: compiled.exitCode }).toEqual({ stdout: prints(at), exitCode: 0 });
   }
+});
+
+test("a function is made of what lies there at the run", async () => {
+  using outside = tempDir("aot-function-of-a-whole-path-outside", { "part.js": "return 'as built';" });
+  const part = join(String(outside), "part.js");
+  using sources = tempDir("aot-function-of-a-whole-path", {
+    "main.cjs": `const fs = require("fs");\nconsole.log(new Function("n", fs.readFileSync(require.resolve(${JSON.stringify(part)}), "utf8"))(1));\n`,
+  });
+  const executable = join(String(sources), isWindows ? "program.exe" : "program");
+  const built = await run(
+    [bunExe(), "build", "--compile", "--aot", "main.cjs", "--outfile", executable],
+    String(sources),
+  );
+  expect(built.exitCode).toBe(0);
+  const first = await run([executable], String(sources), bunEnv);
+  expect({ stdout: first.stdout, exitCode: first.exitCode }).toEqual({ stdout: "as built\n", exitCode: 0 });
+  await Bun.write(part, "return 'as it lies there';");
+  const second = await run([executable], String(sources), bunEnv);
+  expect({ stdout: second.stdout, exitCode: second.exitCode }).toEqual({ stdout: "as it lies there\n", exitCode: 0 });
 });

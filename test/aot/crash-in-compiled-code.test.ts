@@ -3,7 +3,7 @@
 // the executable gets a load from a low address written over its code.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isLinux, isMacOS, isWindows, tempDir } from "harness";
-import { chmodSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { locksEnvironment } from "./hardened";
 import { without } from "./harness/capabilities";
@@ -147,8 +147,9 @@ class Executable {
   writeWithFaultAt(addresses: number | number[], path: string, fault = loadFromLowAddress) {
     const planted = Buffer.from(this.bytes);
     for (const address of [addresses].flat()) fault.copy(planted, this.offsetOf(address));
-    writeFileSync(path, planted);
-    chmodSync(path, 0o755);
+    // Linux 6.18 refuses to write to the executable of a process with threads for some milliseconds after its end.
+    rmSync(path, { force: true });
+    writeFileSync(path, planted, { mode: 0o755 });
   }
 }
 
@@ -264,7 +265,7 @@ describe.skipIf(!isLinux || process.arch !== "x64" || isASAN)("a planted fault",
 });
 
 // Its program crashes by bun:internal-for-testing, which a locked environment opens to no compiled code.
-describe.skipIf(isWindows || isASAN || !without("a locked environment"))(
+describe.skipIf(isWindows || isASAN || !without("locked environment"))(
   "a crash in what a compiled function calls",
   () => {
     const program = `import { read } from "bun:ffi";
@@ -539,7 +540,7 @@ console.log(below());
 );
 
 // A hardened build runs no compiled code but an executable's own, so it has no such test run.
-test.skipIf(!isLinux || isASAN || !without("a hardened build"))(
+test.skipIf(!isLinux || isASAN || !without("hardened build"))(
   "in a test run: the frames of the test file and of what it imports, in their order",
   async () => {
     using dir = tempDir("aot-crash-in-a-test-run", filesOfTestRun);

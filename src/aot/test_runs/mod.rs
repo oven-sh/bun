@@ -181,6 +181,8 @@ pub(crate) enum WhoseFile {
 pub(crate) struct RunContents {
     pub whose: Vec<WhoseFile>,
     pub rejects_uncompiled_code: Vec<bool>,
+    /// `WhoseFiles::importers`
+    pub importers: Vec<(Vec<u8>, Vec<u8>)>,
     pub spies_under_any_name: bool,
     pub names_spied: Vec<Atom>,
     pub modules_replaced_in_text: Vec<Atom>,
@@ -230,7 +232,12 @@ impl RunContents {
 
     pub(crate) fn plan_of_files(&self) -> TestRunPlan {
         let whose = self.whose.iter();
+        let mut is_test_file = vec![false; self.whose.len()];
+        for file in &self.test_files {
+            is_test_file[file.idx()] = true;
+        }
         TestRunPlan {
+            is_test_file,
             has_read_only_builtins: whose.map(|&it| it == WhoseFile::OfProduct).collect(),
             rejects_uncompiled_code: self.rejects_uncompiled_code.clone(),
             ..TestRunPlan::default()
@@ -460,15 +467,21 @@ pub(crate) fn list_names_that_tests_may_add(
 
 pub(crate) fn collect_run_contents(
     input: RunInput<'_, '_>,
-    (whose, rejects_uncompiled_code): (Vec<WhoseFile>, Vec<bool>),
+    whose_files: files_of_run::WhoseFiles,
 ) -> RunContents {
     let started = Instant::now();
+    let files_of_run::WhoseFiles {
+        whose,
+        rejects_uncompiled_code,
+        importers,
+    } = whose_files;
     let (files, atoms) = (input.files, &input.files.atoms);
     let texts_written = settle_texts_written(&input, &whose);
     let listed = find_files_listed_by_runner(&input);
     let mut run = RunContents {
         whose,
         rejects_uncompiled_code,
+        importers,
         members_written_as_reads: list_members_written_as_reads(input.replaced_builtins),
         preloads: listed.preloads,
         loads: collect_loads_of_run(files, input.options),
@@ -587,6 +600,7 @@ pub(crate) fn collect_run_contents(
 
 #[derive(Default)]
 pub(crate) struct TestRunPlan {
+    pub is_test_file: Vec<bool>,
     pub has_read_only_builtins: Vec<bool>,
     pub rejects_uncompiled_code: Vec<bool>,
     pub is_changed_on_disk_by_run: Vec<bool>,

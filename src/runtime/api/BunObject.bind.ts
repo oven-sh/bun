@@ -171,6 +171,8 @@ export const sleepSync = b.fn({
   args: { milliseconds: b.f64 },
   capability: "heap",
   throws: true,
+  reads: ["TypedArrayElements", "ExternalState"],
+  writes: ["TypedArrayElements", "ExternalState"],
 });
 
 /** The table of what is not an object is `""`. */

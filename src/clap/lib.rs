@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![warn(unused_must_use)]
 use bun_core::{self, Output};
 
@@ -313,7 +314,7 @@ impl Diagnostic {
     /// in `.text.unlikely`, away from the cold-start working set.
     #[cold]
     #[inline(never)]
-    pub fn report<W>(&self, _stream: W, err: crate::Error) -> crate::Result<()> {
+    pub fn report<W>(&self, _stream: W, err: crate::Error) {
         let mut name_buf = [0u8; 1024];
         let name: &[u8] = if let Some(s) = self.short {
             name_buf[0] = b'-';
@@ -345,20 +346,14 @@ impl Diagnostic {
             }
         }
         bun_core::Output::flush();
-        Ok(())
     }
 }
 
 #[derive(Clone, Copy)]
 pub struct Help {
-    /// The description text exactly as written in the param spec — may still
-    /// contain `<tag>` colour markup. Source for the ANSI form built lazily
-    /// by [`pretty_help_desc`] on the `bun --help` colour path.
+    /// The description, with its `<tag>` markup as ANSI escapes.
     pub msg: &'static [u8],
-    /// `msg` with `<tag>` colour markup stripped — the non-TTY / piped help form.
-    /// Precomputed at compile time by `parse_param!` (the strip is the only
-    /// transform that needs to be ready without a TTY); the ANSI-coloured form is
-    /// derived from `msg` on demand instead of being baked into rodata.
+    /// The description without colour.
     pub msg_plain: &'static [u8],
     pub value: &'static [u8],
 }
@@ -452,25 +447,11 @@ fn get_help_simple(param: &Param<Help>) -> &'static [u8] {
     param.id.msg
 }
 
-/// The param description with `<tag>` colour markup resolved — ANSI escapes when
-/// stdout is a colour-capable TTY, stripped otherwise.
-///
-/// The tag-stripped form ([`Help::msg_plain`]) is precomputed in rodata; the
-/// ANSI form is *not* — it is rewritten from [`Help::msg`] here, only when colour
-/// output is actually requested. That `<tag>`→ANSI rewrite only ever runs on
-/// `bun --help` / `bun run --help`; `--print` and ordinary runs never reach this
-/// path, so they pay neither the per-invocation reparse nor the extra rodata a
-/// baked-in `msg_ansi` array would cost on every flag and subcommand. (The
-/// colour case is rare enough that doing the rewrite
-/// lazily at runtime is the better trade for binary size.)
-#[cold]
-#[inline(never)]
-#[allow(clippy::disallowed_methods)] // template is a runtime help-string parameter
-fn pretty_help_desc(param: &Param<Help>) -> std::borrow::Cow<'static, [u8]> {
+fn pretty_help_desc(param: &Param<Help>) -> &'static [u8] {
     if Output::enable_ansi_colors_stdout() {
-        std::borrow::Cow::Owned(bun_core::output::pretty_fmt_runtime(param.id.msg, true))
+        param.id.msg
     } else {
-        std::borrow::Cow::Borrowed(param.id.msg_plain)
+        param.id.msg_plain
     }
 }
 
@@ -579,7 +560,7 @@ where
 
 #[cold]
 #[inline(never)]
-pub(crate) fn simple_print_param(param: &Param<Help>) -> crate::Result<()> {
+pub(crate) fn simple_print_param(param: &Param<Help>) {
     bun_core::pretty!("\n");
     if let Some(s) = param.names.short {
         if param.takes_value != Values::None && param.names.long.is_none() {
@@ -605,7 +586,6 @@ pub(crate) fn simple_print_param(param: &Param<Help>) -> crate::Result<()> {
     } else {
         bun_core::pretty!("    ");
     }
-    Ok(())
 }
 
 /// Display width of a single param's flag column: `--long` plus the literal
@@ -658,15 +638,12 @@ pub fn simple_help(params: &[Param<Help>]) {
         let num_spaces_after = max_spacing - total_len;
         let spaces_after = vec![b' '; num_spaces_after];
 
-        simple_print_param(param).expect("unreachable");
-        // `pretty_help_desc` resolves the `<tag>` markup
-        // (ANSI on a colour TTY, stripped otherwise) so `--help` output is
-        // tag-clean regardless of which helper a command uses.
+        simple_print_param(param);
         let desc = pretty_help_desc(param);
         bun_core::pretty!(
             "  {}  {}",
             bstr::BStr::new(&spaces_after),
-            bstr::BStr::new(desc.as_ref()),
+            bstr::BStr::new(desc),
         );
     }
 }
@@ -690,18 +667,16 @@ pub fn simple_help_bun_top_level(params: &[Param<Help>]) {
         if !(param.names.short.is_none() && param.names.long.is_none()) {
             let desc_text = get_help_simple(param);
             if !desc_text.is_empty() {
-                simple_print_param(param).expect("unreachable");
+                simple_print_param(param);
 
                 let total_len = param_display_width(param);
                 let num_spaces_after = MAX_SPACING - total_len;
 
-                // `pretty_help_desc`
-                // resolves the markup (ANSI on a colour TTY, stripped otherwise).
                 let desc = pretty_help_desc(param);
                 bun_core::pretty!(
                     "{}{}",
                     bstr::BStr::new(&SPACE_BUF[0..num_spaces_after]),
-                    bstr::BStr::new(desc.as_ref()),
+                    bstr::BStr::new(desc),
                 );
             }
         }
@@ -941,7 +916,7 @@ mod tests {
         &[parse_param!("-c, --config <STR>  Config")],
         &[parse_param!("--define <K=V>...   Define")],
     );
-    static CT_TABLE: &ConvertedTable = comptime_table!(CT_PARAMS);
+    static CT_TABLE: &ConvertedTable = comptime_table!(CT_PARAMS, cold);
     const CT_HELP_IDX: usize = comptime::find_param_index(CT_TABLE.converted, b"--help");
     const CT_CONFIG_IDX: usize = comptime::find_param_index(CT_TABLE.converted, b"-c");
 

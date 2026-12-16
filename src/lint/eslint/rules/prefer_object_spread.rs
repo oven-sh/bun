@@ -199,18 +199,18 @@ impl Rule for PreferObjectSpread {
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
-        match file.language().is_oxlint {
-            true => On::new().method_calls(&["assign"]),
-            false => On::new().exprs(&[ExprTag::Call]).finish(),
+        match file.language().tool() {
+            Tool::Oxlint => On::new().method_calls(&["assign"]),
+            Tool::Eslint => On::new().exprs(&[ExprTag::Call]).finish(),
         }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<bool> {
-        (file.has_exprs([ExprTag::Call]) && (!file.language().is_oxlint || file.mentions("assign"))).then_some(false)
+        (file.has_exprs([ExprTag::Call]) && (!file.language().is_oxlint() || file.mentions("assign"))).then_some(false)
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             if let Some(call) = e.as_call()
                 && let Some(message) = oxlint_message_for(call)
             {

@@ -45,13 +45,13 @@ pub enum OutputFileListError {
 }
 
 impl OutputFileList {
-    pub(crate) fn init(c: &LinkerContext, chunks: &[Chunk]) -> Result<Self, crate::Error> {
+    pub(crate) fn init(c: &LinkerContext, chunks: &[Chunk]) -> Self {
         let (length, supplementary_file_count) =
             OutputFileList::calculate_output_file_list_capacity(c, chunks);
         let mut output_files: Vec<options::OutputFile> = Vec::with_capacity(length as usize);
         output_files.resize_with(length as usize, OutputFile::zero_value);
 
-        Ok(Self {
+        Self {
             output_files,
             index_for_chunk: 0,
             index_for_sourcemaps_and_bytecode: if supplementary_file_count == 0 {
@@ -62,7 +62,7 @@ impl OutputFileList {
             additional_output_files_start: u32::try_from(chunks.len()).expect("int cast")
                 + supplementary_file_count,
             total_insertions: 0,
-        })
+        }
     }
 
     pub(crate) fn take(&mut self) -> Vec<options::OutputFile> {
@@ -97,11 +97,7 @@ impl OutputFileList {
             'brk: {
                 let mut count: usize = 0;
                 for chunk in chunks {
-                    if chunk
-                        .content
-                        .sourcemap(c.options.source_maps)
-                        .has_external_files()
-                    {
+                    if chunk.content.sourcemap(&c.options).has_external_files() {
                         count += 1;
                     }
                 }
@@ -206,8 +202,9 @@ impl OutputFileList {
     }
 
     fn index_for_sourcemap_or_bytecode(&mut self) -> Option<u32> {
-        let result = self.index_for_sourcemaps_and_bytecode?;
-        *self.index_for_sourcemaps_and_bytecode.as_mut().unwrap() += 1;
+        let index = self.index_for_sourcemaps_and_bytecode.as_mut()?;
+        let result = *index;
+        *index += 1;
         Some(result)
     }
 }

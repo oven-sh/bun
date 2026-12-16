@@ -1,0 +1,12 @@
+--- a/src/liblsquic/lsquic_full_conn_ietf.c
++++ b/src/liblsquic/lsquic_full_conn_ietf.c
+@@ -6830,6 +6830,9 @@ process_handshake_done_frame (struct ietf_full_conn *conn,
+         return 0;
+     }
+ 
++    /* bun: same order as in process_ack() */
++    if (!(conn->ifc_flags & IFC_IGNORE_INIT))
++        ignore_init(conn);
+     handshake_confirmed(conn);
+ 
+     return parsed_len;

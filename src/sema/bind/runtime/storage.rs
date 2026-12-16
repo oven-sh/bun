@@ -114,11 +114,19 @@ macro_rules! define_tables {
     };
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Default)]
+pub(in crate::bind) enum ModuleGoal {
+    #[default]
+    Script,
+    /// Every scope is strict.
+    Module,
+    ModuleWithSloppyFunctions,
+}
+
 define_tables! {
     pub struct RuntimeTablesIn<S> {
         values {
-            is_module: bool,
-            are_all_scopes_strict: bool,
+            goal: ModuleGoal,
             depends_on_sloppy_mode: bool,
             file_uses_arguments: bool,
             import_meta_may_be_modified: bool,
@@ -210,6 +218,7 @@ define_tables! {
             evaluated_idents: S::List<u64>,
             eval_visible_symbols: S::List<u64>,
             idents_behind_eval_variables: S::List<u64>,
+            symbols_named_by_exports: S::Few<u64>,
             store_targets: S::List<u64>,
         }
     }
@@ -229,6 +238,9 @@ define_tables! {
 
 define_tables! {
     pub(in crate::bind) struct BindingStabilitiesIn<S> {
+        sorted {
+            initialized_first: S::Few<SymbolId> = |&symbol| symbol,
+        }
         lists {
             stabilities: S::List<BindingStability>,
             initializers: S::List<Option<Decl>>,

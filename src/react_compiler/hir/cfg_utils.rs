@@ -33,20 +33,27 @@ fn postorder(hir: &HIR) -> Result<Postorder, crate::diagnostics::CompilerDiagnos
     let mut used_fallthroughs: IdBitSet<BlockId> = IdBitSet::new();
     let mut postorder: Vec<BlockId> = Vec::with_capacity(hir.blocks.len());
 
+    /// The way from the entry.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Path {
+        SuccessorsOnly,
+        WithFallthrough,
+    }
     enum Step {
-        Enter(BlockId, bool),
+        Enter(BlockId, Path),
         Exit(BlockId),
     }
     let mut stack = Vec::with_capacity(32);
-    stack.push(Step::Enter(hir.entry, true));
+    stack.push(Step::Enter(hir.entry, Path::SuccessorsOnly));
     while let Some(step) = stack.pop() {
-        let (block_id, is_used) = match step {
-            Step::Enter(block_id, is_used) => (block_id, is_used),
+        let (block_id, path) = match step {
+            Step::Enter(block_id, path) => (block_id, path),
             Step::Exit(block_id) => {
                 postorder.push(block_id);
                 continue;
             }
         };
+        let is_used = path == Path::SuccessorsOnly;
         let was_used = used.contains(block_id);
         let was_visited = !visited.insert(block_id);
         if is_used {
@@ -71,7 +78,7 @@ fn postorder(hir: &HIR) -> Result<Postorder, crate::diagnostics::CompilerDiagnos
         // Visit successors in reverse order so that when we reverse the
         // postorder list, sibling edges come out in program order.
         for successor in each_terminal_successor(&block.terminal) {
-            stack.push(Step::Enter(successor, is_used));
+            stack.push(Step::Enter(successor, path));
         }
 
         // Visit fallthrough first (marking as not-yet-used) to ensure its
@@ -80,7 +87,7 @@ fn postorder(hir: &HIR) -> Result<Postorder, crate::diagnostics::CompilerDiagnos
             if is_used {
                 used_fallthroughs.insert(ft);
             }
-            stack.push(Step::Enter(ft, false));
+            stack.push(Step::Enter(ft, Path::WithFallthrough));
         }
     }
 

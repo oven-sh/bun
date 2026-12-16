@@ -8,13 +8,19 @@
 // This was done to make incremental updates as isolated as possible.
 import {
   __callDispose,
+  __decorateElement,
+  __decoratorMetadata,
+  __decoratorStart,
   __EARLY_RETURN_SENTINEL,
   __legacyDecorateClassTS,
   __legacyDecorateParamTS,
   __legacyMetadataTS,
   __MEMO_CACHE_SENTINEL,
   __name,
+  __privateAdd,
+  __privateGet,
   __rawTemplate,
+  __runInitializers,
   __using,
 } from "../../runtime.bun";
 // This import is different based on client vs server side.
@@ -879,6 +885,7 @@ class AsyncImportError extends Error {
 
 /** See `runtime.js`'s `__toCommonJS`. This omits the cache. */
 function toCommonJS(from: any) {
+  if (from && Object.prototype.hasOwnProperty.call(from, "module.exports")) return from["module.exports"];
   var desc,
     entry = Object.defineProperty({}, "__esModule", { value: true });
   if ((from && typeof from === "object") || typeof from === "function")
@@ -969,6 +976,12 @@ registerSynthetic("bun:wrap", {
   __legacyDecorateClassTS,
   __legacyDecorateParamTS,
   __legacyMetadataTS,
+  __decoratorStart,
+  __decorateElement,
+  __decoratorMetadata,
+  __runInitializers,
+  __privateAdd,
+  __privateGet,
   __using,
   __callDispose,
   __rawTemplate,

@@ -138,6 +138,20 @@ devAndProductionTest("inline script and styles appear", {
   },
 });
 // TODO: revive production
+devTest("standard decorators runtime import", {
+  files: {
+    "index.html": emptyHtmlFile({ styles: [], scripts: ["index.js"] }),
+    "index.js": `
+      const double = () => ({ init: value => value * 2 });
+      class A { @double accessor a = 1; }
+      console.log("a = " + new A().a);
+    `,
+  },
+  async test(dev) {
+    await using c = await dev.client("/");
+    await c.expectMessage("a = 2");
+  },
+});
 devTest("using runtime import", {
   files: {
     "index.html": emptyHtmlFile({
@@ -264,12 +278,8 @@ devTest("hmr handles rapid consecutive edits", {
     //
     // Writing IDENTICAL content N times forces same-sourceMapId duplicates
     // on every platform. Use synchronous writeFileSync so truncate + write
-    // + close happen back-to-back on the calling thread; the previous
-    // `Bun.write` here is two separate async libuv ops on Windows with a
-    // JS-thread round-trip in between, giving the bundler a multi-ms window
-    // to read 0 bytes. writeFileSync shrinks that window to microseconds —
-    // usually enough, but the residual race is why allowUnlimitedReloads is
-    // set above.
+    // + close happen back-to-back on the calling thread. The bundler can still
+    // read 0 bytes in between, which is why allowUnlimitedReloads is set above.
     const target = dev.join("index.ts");
     const rapidContent = hmrSelfAcceptingModule("render rapid");
     for (let i = 0; i < 10; i++) {

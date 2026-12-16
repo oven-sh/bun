@@ -26,11 +26,14 @@ use crate::check::print::to_valid_utf8;
 use crate::check::relate::{RecursionId, Relation};
 use crate::check::shared_indexes::{ReadsOfFields, SharedIndexes};
 use crate::check::{Checker, ContextFlags, Requested, WORK_TRAP_DISARMED};
-use crate::hir::{self, EnumMemberId, ExprId, ExprKind, FnId, ParamId, PatId, TypeNodeId};
+use crate::hir::{
+    self, ClassSide, EnumMemberId, ExprId, ExprKind, FnId, ParamId, PatId, TypeNodeId,
+};
 use crate::program::{FileId, FileRole, Files, Sym};
 use crate::session::Arena;
 use crate::types::{EnumValue, SigId, TypeData, TypeId, tf};
 use crate::util::{FxHashMap, FxHashSet};
+use bun_sort::SortByNumber;
 use smallvec::{SmallVec, smallvec};
 use std::cell::RefCell;
 use std::hash::Hash;
@@ -67,8 +70,7 @@ pub struct Queries<'c, 'p, 's> {
     has_met_inferred_member: bool,
     flow_analysis_was_disabled: Vec<FileId>,
     had_run_out_of_stack: bool,
-    pub(super) infers_nothing_from_use: bool,
-    answers_nothing: bool,
+    pub(super) answers_nothing: bool,
     pub(super) lacks_stack: bool,
 }
 
@@ -212,7 +214,6 @@ impl<'p, 's> Checker<'p, 's> {
             has_met_inferred_member: false,
             flow_analysis_was_disabled,
             had_run_out_of_stack,
-            infers_nothing_from_use: false,
             answers_nothing: false,
             lacks_stack: false,
         };
@@ -246,8 +247,8 @@ impl Drop for Queries<'_, '_, '_> {
         self.c.ran_out_of_stack.set(self.had_run_out_of_stack);
         self.c.rechecked_exprs.clear();
         self.c.rechecked_members.clear();
-        self.c.rejected_expressions.clear();
-        self.c.work_trap = WORK_TRAP_DISARMED;
+        self.c.forget_rejected();
+        self.c.task.work_trap.set(WORK_TRAP_DISARMED);
     }
 }
 
@@ -273,7 +274,6 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
 
     pub fn answer_nothing_from_now_on(&mut self) {
         self.answers_nothing = true;
-        self.infers_nothing_from_use = true;
     }
 
     pub fn answers_only_what_is_known(&self) -> bool {
@@ -281,9 +281,24 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     }
 
     #[inline]
-    fn forget_what_a_question_leaves(&mut self) {
-        self.c.rejected_expressions.clear();
-        self.c.work_trap = WORK_TRAP_DISARMED;
+    fn forget_what_a_question_leaves(&mut self) -> bool {
+        // Nothing has been rejected if the trap isn't set. This is called several times for each question.
+        let is_trapped = self.c.task.work_trap.get() != WORK_TRAP_DISARMED;
+        let ends_visit = is_trapped && self.disarm_unless_discarded();
+        debug_assert!(!self.c.has_rejected());
+        ends_visit
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn disarm_unless_discarded(&mut self) -> bool {
+        self.c.forget_rejected();
+        if self.c.was_discarded() {
+            self.answer_nothing_from_now_on();
+            return true;
+        }
+        self.c.task.work_trap.set(WORK_TRAP_DISARMED);
+        false
     }
 
     #[inline(never)]
@@ -320,14 +335,16 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         if self.c.leaves_depth_limit_unreported && self.c.instantiation_limit_hits != limit_hits {
             self.unstable_answers += 1;
         }
-        self.forget_what_a_question_leaves();
+        let ends_visit = self.forget_what_a_question_leaves();
         let ran_out_of_stack = (self.c.ran_out_of_stack).replace(had_run_out_of_stack);
         self.lacks_stack |= ran_out_of_stack;
         let is_flow_analysis_disabled = !self.c.flow_analysis_disabled.is_empty();
         if is_flow_analysis_disabled || !self.flow_analysis_disabled_around.is_empty() {
             self.put_flow_analysis_disabled_back();
         }
-        if ran_out_of_stack {
+        if ends_visit {
+            Some(GaveUp::Unresolved)
+        } else if ran_out_of_stack {
             Some(GaveUp::OutOfStack)
         } else if is_flow_analysis_disabled {
             Some(GaveUp::FlowAnalysisDisabled)
@@ -449,7 +466,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     fn note_answer_is_known(&mut self) {
         match self.depth {
             0 => self.statistics.asked += 1,
-            _ => self.forget_what_a_question_leaves(),
+            _ => {
+                self.forget_what_a_question_leaves();
+            }
         }
     }
 
@@ -508,7 +527,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let answer = self.ask(compute);
         if self.unstable_answers == unstable_answers {
             match answer {
-                Ok(known) => *slot(self.kept.type_to_change(row)) = Some(known),
+                Ok(known) => *slot(self.kept.type_at(row)) = Some(known),
                 Err(reason) => drop(self.memo.gave_up.insert((ty, question), reason)),
             }
         }
@@ -533,7 +552,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let answer = self.ask(compute);
         if self.unstable_answers == unstable_answers {
             match answer {
-                Ok(known) => *slot(self.kept.object_to_change(row)) = Some(known),
+                Ok(known) => *slot(self.kept.object_at(row)) = Some(known),
                 Err(reason) => drop(self.memo.gave_up.insert((ty, question), reason)),
             }
         }
@@ -552,7 +571,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     ) {
         if self.unstable_answers == unstable_answers {
             let row = self.kept.type_row(ty);
-            self.kept.type_to_change(row).identity = Some(identity);
+            self.kept.type_at(row).identity = Some(identity);
         }
     }
 
@@ -577,7 +596,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             return false;
         }
         let row = self.kept.type_row(ty);
-        self.kept.type_to_change(row).facts |= (1 | u8::from(holds) << 1) << (fact as u8 * 2);
+        self.kept.type_at(row).facts |= (1 | u8::from(holds) << 1) << (fact as u8 * 2);
         true
     }
 
@@ -1067,7 +1086,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
 
     pub fn constant_enum_access(&mut self, access: ExprId) -> Result<Option<EnumValue>, GaveUp> {
         self.ask_expression(access, |queries| {
-            queries.compute_constant_enum_access(access)
+            Ok(queries.compute_constant_enum_access(access))
         })
     }
 
@@ -1128,7 +1147,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             return Ok(TypeId::ANY);
         }
         let position = match member.source {
-            ClassMemberSource::ThisStore(store) => self.hir()[store].pos,
+            ClassMemberSource::ThisStore { store, .. } => self.hir()[store].pos,
             ClassMemberSource::Member(node) => self.hir()[node].name_pos,
             ClassMemberSource::ParameterProperty(_)
             | ClassMemberSource::PrototypeStore(_)
@@ -1182,22 +1201,22 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         &mut self,
         shape: &ClassShape<'_>,
         member: &ClassMember,
-    ) -> CheckedType {
+    ) -> TypeId {
         match (self.can_ask_about_field(shape, member), member.name) {
             (true, MemberName::String(field)) => {
                 let found = self.typed_arrays_in_fields().get(&field).copied().flatten();
-                Ok(found.unwrap_or(TypeId::ANY))
+                found.unwrap_or(TypeId::ANY)
             }
-            _ => Ok(TypeId::ANY),
+            _ => TypeId::ANY,
         }
     }
 
     fn can_ask_about_field(&self, shape: &ClassShape<'_>, member: &ClassMember) -> bool {
         let is_stored = matches!(
             member.source,
-            ClassMemberSource::ThisStore(_) | ClassMemberSource::Member(_)
+            ClassMemberSource::ThisStore { .. } | ClassMemberSource::Member(_)
         );
-        is_stored && !member.is_static && shape.declaration.file() == self.file
+        is_stored && member.side == ClassSide::Instance && shape.declaration.file() == self.file
     }
 
     pub fn uses_say_what_read_is(&mut self, pattern: PatId, is_element: bool) -> bool {
@@ -1443,7 +1462,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             let members = self.shape_of(class).map_or(&[][..], |shape| shape.members);
             for entry in members
                 .iter()
-                .filter(|entry| !entry.is_static && is_accessor(entry.kind))
+                .filter(|entry| entry.side == ClassSide::Instance && is_accessor(entry.kind))
             {
                 has_accessor = true;
                 self.memo.names_of_accessors.insert(entry.name);
@@ -1483,7 +1502,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             return Some(false);
         }
         let file = self.c.hir(shape.declaration.file());
-        let named = |entry: &&ClassMember| !entry.is_static && entry.name == name;
+        let named = |entry: &&ClassMember| entry.side == ClassSide::Instance && entry.name == name;
         for entry in shape.members.iter().filter(named) {
             match (entry.kind, entry.source) {
                 (kind, _) if is_accessor(kind) => {
@@ -1495,7 +1514,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                     if file[node]
                         .flags
                         .intersects(hir::Flags::AMBIENT | hir::Flags::ABSTRACT) => {}
-                (ObjectMemberKind::Field, ClassMemberSource::ThisStore(_)) => {}
+                (ObjectMemberKind::Field, ClassMemberSource::ThisStore { .. }) => {}
                 _ => return Some(false),
             }
         }
@@ -1528,10 +1547,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                     ..above
                 });
             let members = self.shape_of(class).map_or(&[][..], |shape| shape.members);
-            for entry in members
-                .iter()
-                .filter(|entry| !entry.is_static && entry.kind == ObjectMemberKind::Field)
-            {
+            for entry in members.iter().filter(|entry| {
+                entry.side == ClassSide::Instance && entry.kind == ObjectMemberKind::Field
+            }) {
                 let has_form = entry.form != MemberForm::default();
                 place.has_form |= has_form;
                 let highest = self
@@ -1566,7 +1584,8 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             _ => return None,
         };
         if let ClassDeclaration::Function(function) = shape.declaration {
-            let is_that_name = |entry: &&ClassMember| !entry.is_static && entry.name == name;
+            let is_that_name =
+                |entry: &&ClassMember| entry.side == ClassSide::Instance && entry.name == name;
             let own = shape.members.iter().find(is_that_name);
             if own.is_some_and(|entry| !self.passes_this_on_in_front_of(function, entry.source)) {
                 return None;
@@ -1590,7 +1609,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             if found.is_none() {
                 let members = self.shape_of(class).map_or(&[][..], |shape| shape.members);
                 let makes_that_field = |entry: &&ClassMember| {
-                    !entry.is_static
+                    entry.side == ClassSide::Instance
                         && entry.kind == ObjectMemberKind::Field
                         && entry.name == name
                         && entry.is_made_at_birth
@@ -1629,7 +1648,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             };
             let members = self.shape_of(class).map_or(&[][..], |shape| shape.members);
             let named = members.iter().find(|entry| {
-                !entry.is_static && entry.kind == ObjectMemberKind::Field && entry.name == name
+                entry.side == ClassSide::Instance
+                    && entry.kind == ObjectMemberKind::Field
+                    && entry.name == name
             });
             if let Some(entry) = named {
                 found = Some((class, entry.types));
@@ -1785,7 +1806,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         if self.unstable_answers == unstable_answers {
             match answer {
                 Ok(known) if !has_inferred_member => {
-                    self.kept.object_to_change(row).members = Some(known);
+                    self.kept.object_at(row).members = Some(known);
                 }
                 Ok(_) | Err(_) => drop(self.memo.members.insert(object_type, answer)),
             }
@@ -1800,7 +1821,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     ) -> Result<(Vec<MemberTypedOtherwise>, Option<MethodsAbove>), GaveUp> {
         let unstable_answers = self.unstable_answers;
         let by_names =
-            self.ask(|queries| queries.compute_members_typed_otherwise(object_type, base));
+            self.ask(|queries| Ok(queries.compute_members_typed_otherwise(object_type, base)));
         if let Some((found, methods)) = by_names? {
             return Ok((
                 found,
@@ -1878,7 +1899,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     }
 
     pub fn creation_places(&mut self, object_type: TypeId) -> Vec<u32> {
-        let places = self.ask(|queries| queries.compute_creation_places(object_type));
+        let places = self.ask(|queries| Ok(queries.compute_creation_places(object_type)));
         places.unwrap_or_default()
     }
 
@@ -2029,7 +2050,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             .iter()
             .map(|&side| self.c.recursion_identity_of_family(side));
         let mut families: SmallVec<[RecursionId; 2]> = families.collect();
-        families.sort_unstable();
+        families.sort_numbers();
         families.dedup();
         families
     }

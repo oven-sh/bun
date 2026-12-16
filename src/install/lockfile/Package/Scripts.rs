@@ -97,12 +97,6 @@ impl Scripts {
         scripts
     }
 
-    pub(crate) fn count(&self, buf: &[u8], builder: &mut LockfileStringBuilder<'_>) {
-        for hook in self.hooks() {
-            builder.count(hook.slice(buf));
-        }
-    }
-
     pub(crate) fn has_any(&self) -> bool {
         for hook in self.hooks() {
             if !hook.is_empty() {
@@ -130,30 +124,25 @@ impl Scripts {
         lockfile_buf: &[u8],
         resolution_tag: ResolutionTag,
         add_node_gyp_rebuild_script: bool,
-    ) -> (i8, u8, [Option<Box<[u8]>>; SCRIPT_NAMES_LEN]) {
-        let mut script_index: u8 = 0;
-        let mut first_script_index: i8 = -1;
+    ) -> (Option<usize>, u8, [Option<Box<[u8]>>; SCRIPT_NAMES_LEN]) {
+        let mut script_index: usize = 0;
+        let mut first_script_index: Option<usize> = None;
         let mut scripts: [Option<Box<[u8]>>; 6] = [const { None }; 6];
         let mut counter: u8 = 0;
 
         if add_node_gyp_rebuild_script {
             {
                 script_index += 1;
-                if first_script_index == -1 {
-                    first_script_index = i8::try_from(script_index).expect("int cast");
-                }
-                scripts[script_index as usize] =
-                    Some(Box::<[u8]>::from(b"node-gyp rebuild".as_slice()));
+                first_script_index.get_or_insert(script_index);
+                scripts[script_index] = Some(Box::<[u8]>::from(b"node-gyp rebuild".as_slice()));
                 script_index += 1;
                 counter += 1;
             }
 
             // missing install and preinstall, only need to check postinstall
             if !self.postinstall.is_empty() {
-                if first_script_index == -1 {
-                    first_script_index = i8::try_from(script_index).expect("int cast");
-                }
-                scripts[script_index as usize] =
+                first_script_index.get_or_insert(script_index);
+                scripts[script_index] =
                     Some(Box::<[u8]>::from(self.postinstall.slice(lockfile_buf)));
                 counter += 1;
             }
@@ -163,11 +152,8 @@ impl Scripts {
 
             for script in install_scripts {
                 if !script.is_empty() {
-                    if first_script_index == -1 {
-                        first_script_index = i8::try_from(script_index).expect("int cast");
-                    }
-                    scripts[script_index as usize] =
-                        Some(Box::<[u8]>::from(script.slice(lockfile_buf)));
+                    first_script_index.get_or_insert(script_index);
+                    scripts[script_index] = Some(Box::<[u8]>::from(script.slice(lockfile_buf)));
                     counter += 1;
                 }
                 script_index += 1;
@@ -180,11 +166,8 @@ impl Scripts {
 
                 for script in prepare_scripts {
                     if !script.is_empty() {
-                        if first_script_index == -1 {
-                            first_script_index = i8::try_from(script_index).expect("int cast");
-                        }
-                        scripts[script_index as usize] =
-                            Some(Box::<[u8]>::from(script.slice(lockfile_buf)));
+                        first_script_index.get_or_insert(script_index);
+                        scripts[script_index] = Some(Box::<[u8]>::from(script.slice(lockfile_buf)));
                         counter += 1;
                     }
                     script_index += 1;
@@ -193,10 +176,8 @@ impl Scripts {
             ResolutionTag::Workspace => {
                 script_index += 1;
                 if !self.prepare.is_empty() {
-                    if first_script_index == -1 {
-                        first_script_index = i8::try_from(script_index).expect("int cast");
-                    }
-                    scripts[script_index as usize] =
+                    first_script_index.get_or_insert(script_index);
+                    scripts[script_index] =
                         Some(Box::<[u8]>::from(self.prepare.slice(lockfile_buf)));
                     counter += 1;
                 }
@@ -217,7 +198,7 @@ impl Scripts {
     ) -> Option<List> {
         let (first_index, total, scripts) =
             self.get_script_entries(lockfile_buf, resolution_tag, add_node_gyp_rebuild_script);
-        if first_index != -1 {
+        if let Some(first_index) = first_index {
             #[cfg(windows)]
             let mut cwd_buf = bun_paths::path_buffer_pool::get();
 
@@ -240,7 +221,7 @@ impl Scripts {
 
             return Some(List {
                 items: scripts,
-                first_index: u8::try_from(first_index).expect("int cast"),
+                first_index,
                 total,
                 is_dependency: !matches!(
                     resolution_tag,
@@ -254,26 +235,6 @@ impl Scripts {
         }
 
         None
-    }
-
-    // Generic over `bun_semver::StringBuilder`
-    // so both `lockfile_real::StringBuilder` and `bun_semver::semver_string::Builder`
-    // are accepted (both impl the trait).
-    pub(crate) fn parse_count<B: bun_semver::StringBuilder>(builder: &mut B, json: Expr) {
-        if let Some(scripts_prop) = json.as_property(b"scripts") {
-            if scripts_prop.expr.is_object() {
-                for script_name in LockfileScripts::NAMES {
-                    if let Some(script) = scripts_prop.expr.get(script_name.as_bytes()) {
-                        // The JSON parser
-                        // produces UTF-8 `EString`s, so the alloc-free literal accessor
-                        // is sufficient here.
-                        if let Some(input) = script.as_utf8_string_literal() {
-                            builder.count(input);
-                        }
-                    }
-                }
-            }
-        }
     }
 
     pub(crate) fn parse_alloc<B: bun_semver::StringBuilder>(
@@ -299,7 +260,7 @@ impl Scripts {
     /// that would run.
     pub fn get_list(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         folder_path: &[u8],
         folder_name: &[u8],
         resolution: &Resolution,
@@ -330,7 +291,7 @@ impl Scripts {
     pub(crate) fn fill_from_package_json(
         &mut self,
         string_builder: &mut LockfileStringBuilder<'_>,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         folder_path: &[u8],
     ) -> Result<bool, crate::Error> {
         let json_path = Path::from_parts(&[folder_path, b"package.json"]);
@@ -341,8 +302,6 @@ impl Scripts {
         let parsed = bun_json::ParsedJson::parse_package_json(&json_src, log)?;
         let json: Expr = parsed.root;
 
-        Scripts::parse_count(string_builder, json);
-        string_builder.allocate()?;
         self.parse_alloc(string_builder, json);
         self.filled = true;
         Ok(gypfile_from_json(json))
@@ -350,7 +309,7 @@ impl Scripts {
 
     pub(crate) fn create_from_package_json(
         &mut self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         folder_path: &[u8],
         folder_name: &[u8],
         resolution_tag: ResolutionTag,
@@ -387,9 +346,9 @@ fn read_gypfile(package_dir: &[u8]) -> bool {
         return true;
     };
     let json_src = bun_ast::Source::init_path_string(path.as_bytes(), json_buf.as_slice());
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
     initialize_store();
-    bun_json::ParsedJson::parse_package_json(&json_src, &mut log)
+    bun_json::ParsedJson::parse_package_json(&json_src, &log)
         .map_or(true, |parsed| gypfile_from_json(parsed.root))
 }
 
@@ -408,7 +367,7 @@ pub enum PrintFormat {
 #[derive(Clone)]
 pub struct List {
     pub items: [Option<Box<[u8]>>; SCRIPT_NAMES_LEN],
-    pub(crate) first_index: u8,
+    pub(crate) first_index: usize,
     pub total: u8,
     /// True if these aren't the project's or a workspace's own scripts.
     pub(crate) is_dependency: bool,
@@ -468,7 +427,7 @@ impl List {
     // No manual deinit: `Box<[u8]>` fields drop automatically.
 
     pub(crate) fn append_to_lockfile(&self, lockfile: &mut Lockfile) {
-        for (i, maybe_script) in self.items.iter().enumerate() {
+        for (maybe_script, hook) in self.items.iter().zip(lockfile.scripts.hooks_mut()) {
             if let Some(script) = maybe_script {
                 bun_output::scoped_log!(
                     Lockfile,
@@ -477,10 +436,7 @@ impl List {
                     BStr::new(&self.package_name),
                     BStr::new(self.cwd.as_bytes()),
                 );
-                lockfile
-                    .scripts
-                    .hook_mut(i)
-                    .push(script.to_vec().into_boxed_slice());
+                hook.push(script.to_vec().into_boxed_slice());
             }
         }
     }

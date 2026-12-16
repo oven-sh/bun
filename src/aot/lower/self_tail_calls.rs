@@ -6,6 +6,7 @@ use bun_sema::hir::{
     PatKind, StmtKind, VarKind,
 };
 use bun_sema::import_sites::is_exported;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 use crate::ir::{BlockId, LocalVariable, PositionFlags, ValueId};
@@ -268,7 +269,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let written = hir[function];
         let top = bound.fns[function.idx()].scope;
         let is_plain = matches!(written.kind, FnKind::Decl | FnKind::Expr | FnKind::Arrow)
-            && written.is_strict
+            && written.is_strict()
             && !written.flags.intersects(Flags::ASYNC | Flags::GENERATOR)
             && (has_simple_parameter_list(hir, function) || has_names_with_defaults(hir, function));
         if !is_plain || self.file.scopes.has_environment(top) {
@@ -300,7 +301,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         calls.retain(|&mut call| {
             matches!(hir[call].kind, ExprKind::Call(site) if self.is_call_of(function, &hir[site]))
         });
-        calls.sort_unstable();
+        calls.sort_numbers();
         let mut computes_argument = false;
         let mut passes_quotient = false;
         for &call in &calls {

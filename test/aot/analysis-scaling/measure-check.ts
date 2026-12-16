@@ -1,8 +1,16 @@
+import { dlopen, ptr } from "bun:ffi";
 import { bunEnv, bunExe } from "harness";
 import { join } from "path";
 import { declare } from "../harness/capabilities";
-import { memoryLimit } from "../harness/memory-limit";
-import { measureHere, notCounted, openInstructionCounter, sayOnce, type Measured } from "./measure-here";
+import { endAtMemoryLimit, memoryLimit } from "../harness/memory-limit";
+import {
+  measureHere,
+  notCounted,
+  openInstructionCounter,
+  runOnceUnmeasured,
+  sayOnce,
+  type Measured,
+} from "./measure-here";
 
 export { openInstructionCounter } from "./measure-here";
 
@@ -52,13 +60,73 @@ export async function measureCommand(
   killAfter = killAfterMilliseconds,
   env: Record<string, string | undefined> = bunEnv,
   expectedExitCode = 0,
-): Promise<{ instructions?: number; stdout: string; stderr: string }> {
-  const { instructions, stdout, stderr } = accepted(
-    command,
-    expectedExitCode,
-    await measureHere(cwd, command, killAfter, env),
-  );
-  return { instructions, stdout, stderr };
+): Promise<Pick<Measured, "instructions" | "processorMicroseconds" | "stdout" | "stderr">> {
+  const run = await measureHere(cwd, command, killAfter, env);
+  const { instructions, stdout, stderr } = accepted(command, expectedExitCode, run);
+  return { instructions, processorMicroseconds: run.processorMicroseconds, stdout, stderr };
+}
+
+/** What `/usr/bin/time -l` prints at the end of a process, so far. A thread's part is added when it leaves its processor, so none may be running. */
+function instructionsOnMacOS(pid: number) {
+  const { proc_pidinfo, proc_pid_rusage } = dlopen("/usr/lib/libSystem.B.dylib", {
+    proc_pidinfo: { args: ["i32", "i32", "u64", "ptr", "i32"], returns: "i32" },
+    proc_pid_rusage: { args: ["i32", "i32", "ptr"], returns: "i32" },
+  }).symbols;
+  const PROC_PIDTASKINFO = 4,
+    pti_numrunning = 22,
+    RUSAGE_INFO_V4 = 4,
+    ri_instructions = 31;
+  const task = new Int32Array(24);
+  const usage = new BigUint64Array(37);
+  return async () => {
+    while (proc_pidinfo(pid, PROC_PIDTASKINFO, 0n, ptr(task), task.byteLength) > 0 && task[pti_numrunning] > 0)
+      await Bun.sleep(1);
+    return proc_pid_rusage(pid, RUSAGE_INFO_V4, ptr(usage)) === 0 ? Number(usage[ri_instructions]) : undefined;
+  };
+}
+
+/** As `measureCommand`, from the first line that the command prints to the second. It reads a byte after each. Throws where nothing counts. */
+export async function measureBetweenLines(cwd: string, command: string[], killAfter = killAfterMilliseconds) {
+  const isDarwin = process.platform === "darwin";
+  if (isDarwin) await runOnceUnmeasured(cwd, command, killAfter, bunEnv);
+  await using child = Bun.spawn({
+    cmd: isDarwin ? command : ["/bin/sh", "-c", 'read line; exec "$0" "$@"', ...command],
+    cwd,
+    env: bunEnv,
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: killAfter,
+    killSignal: "SIGKILL",
+  });
+  using held = endAtMemoryLimit(child);
+  const close = isDarwin ? undefined : openInstructionCounter(child.pid);
+  using _ = { [Symbol.dispose]: () => close?.() };
+  const readNow = isDarwin ? instructionsOnMacOS(child.pid) : close?.readNow;
+  // A child that is gone is reported below, by how it ended.
+  const goOn = async () => void (child.stdin.write("\n"), await child.stdin.flush());
+  if (!isDarwin) await goOn();
+  const stderr = child.stderr.text();
+  const readings: (number | undefined)[] = [];
+  let stdout = "";
+  for await (const chunk of child.stdout.pipeThrough(new TextDecoderStream())) {
+    stdout += chunk;
+    if (!chunk.endsWith("\n")) continue;
+    readings.push(await readNow?.());
+    await goOn().catch(() => {});
+  }
+  accepted(command, 0, {
+    peakBytes: 0,
+    stdout,
+    stderr: await stderr,
+    exitCode: await child.exited,
+    signalCode: child.signalCode,
+    exceededMemoryLimit: held.exceeded,
+  });
+  const [first, second] = readings;
+  if (readings.length !== 2 || stdout.split("\n").length !== 3 || !first || !second)
+    throw new Error(`${command.join(" ")}: counted ${readings.join(", ")} at the lines of\n${stdout}`);
+  return second - first;
 }
 
 /**
@@ -106,10 +174,10 @@ export async function measureLeast(cwd: string, args: string[], runs: number): P
   };
 }
 
-declare("a counter of instructions", () =>
+declare("instruction counter", () =>
   countsInstructions()
     ? undefined
     : process.platform === "darwin"
-      ? "/usr/bin/time -l counts no instructions here"
-      : "perf_event_open() hands out no counter here",
+      ? "/usr/bin/time -l reports 0 instructions retired (macOS in a virtual machine has no hardware counters)"
+      : "perf_event_open() could not open an instruction counter",
 );

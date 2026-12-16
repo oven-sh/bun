@@ -1,0 +1,20 @@
+# f1 = sum
+# -- source: rows-of-json-are-not-taken-for-a-literal-in-typescript.ts
+# declare function print(...values: unknown[]): void;
+# interface Row { id: number; price: number; qty: number }
+# const text = JSON.stringify([1, 4].map((id) => ({ id, price: id + 1, qty: id + 2 })));
+# const rows: any = JSON.parse(text);
+# const others: any = JSON.parse('[{"qty":"2","price":3,"id":1},{"id":"x"}]');
+# function sum(list: Row[]) { let total = 0; for (const row of list) total += row.id + row.price * row.qty; return total; }
+# let out = "";
+# for (let k = 0; k < 3; k++) out += sum(rows) + ";" + sum(others) + ";";
+# print(out);
+# -- end of source
+# The literal's objects stay with compiled code, so the rows have not their layout, whatever the list is declared as.
+# RUN: walk f1 mechanisms=all
+# CHECK-LABEL: code f1
+# CHECK-NOT: ShapeTest {{*}}layouts=[L
+# CHECK: receiverIsNoObjectOfCompiledCode
+# RUN(ANSWERS): run-in-shell
+# ANSWERS: 41;7xNaN;41;7xNaN;41;7xNaN;
+# ANSWERS-NEXT: exited with 0

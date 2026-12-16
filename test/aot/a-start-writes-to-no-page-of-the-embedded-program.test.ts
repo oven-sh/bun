@@ -41,8 +41,13 @@ function onMacOS() {
     proc_pidinfo: { args: ["i32", "i32", "u64", "ptr", "i32"], returns: "i32" },
   });
   const size = new BigUint64Array(1);
-  const start = Number(symbols.getsegmentdata(symbols._NSGetMachExecuteHeader(), Buffer.from("__BUN\\0"), ptr(size)));
-  const end = start + Number(size[0]);
+  let start = 0, end = 0;
+  for (const name of ["__BUN", "__BUN_CODE", "__BUN_DATA"]) {
+    const segment = Number(symbols.getsegmentdata(symbols._NSGetMachExecuteHeader(), Buffer.from(name + "\\0"), ptr(size)));
+    if (!segment) continue;
+    start ||= segment;
+    end = segment + Number(size[0]);
+  }
   const regionInfo = 7, offsetOfPagesDirtied = 48, offsetOfPrivatePagesResident = 64, offsetOfAddress = 80, offsetOfSize = 88;
   const bytes = new Uint8Array(96);
   const info = new DataView(bytes.buffer);
@@ -66,19 +71,23 @@ function onWindows() {
   const base = Number(symbols.GetModuleHandleW(null));
   const headers = base + read.u32(base, 0x3c);
   const sections = headers + 24 + read.u16(headers, 20);
+  const isEmbedded = new Set([".bun", ".bundata", ".buncode"]);
+  let own = 0, found = false;
   for (let index = 0; index < read.u16(headers, 6); index++) {
     const section = sections + index * 40;
-    if (read.u32(section, 0) !== 0x6e75622e || read.u32(section, 4)) continue;
+    let name = "";
+    for (let at = 0; at < 8 && read.u8(section, at); at++) name += String.fromCharCode(read.u8(section, at));
+    if (!isEmbedded.has(name)) continue;
+    found = true;
     const numberOfPages = Math.ceil(read.u32(section, 8) / 4096);
     const pages = new BigUint64Array(numberOfPages * 2);
     for (let page = 0; page < numberOfPages; page++) pages[page * 2] = BigInt(base + read.u32(section, 12) + page * 4096);
     if (!symbols.K32QueryWorkingSetEx(symbols.GetCurrentProcess(), ptr(pages), pages.byteLength)) throw new Error("QueryWorkingSetEx failed");
     const isValid = 1n, isShared = 1n << 15n;
-    let own = 0;
     for (let page = 0; page < numberOfPages; page++) if (pages[page * 2 + 1] & isValid && !(pages[page * 2 + 1] & isShared)) own++;
-    return own;
   }
-  throw new Error("no section holds the embedded program");
+  if (!found) throw new Error("no section holds the embedded program");
+  return own;
 }
 
 const texts = ["one", "two", "three"].map(text => text.toUpperCase());

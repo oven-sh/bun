@@ -14,6 +14,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use bun_core::{String as BunString, StringView};
 use bun_io::KeepAlive;
 use bun_io::js_vm_ctx;
+use bun_options_types::schema::api::TransformOptions;
+use std::sync::Arc;
 
 use crate::virtual_machine::{VirtualMachine, runtime_hooks};
 use crate::{self as jsc, JSGlobalObject, ZigException};
@@ -154,7 +156,7 @@ impl Default for Debugger {
 // in-param C++ only reads. Remaining args are by-value scalars.
 unsafe extern "C" {
     safe fn Bun__createJSDebugger(global: &JSGlobalObject) -> u32;
-    safe fn Bun__ensureDebugger(ctx_id: u32, wait: bool);
+    safe fn Bun__ensureDebugger(global: &JSGlobalObject, wait: bool);
     safe fn Bun__startJSDebuggerThread(
         global: &JSGlobalObject,
         ctx_id: u32,
@@ -173,8 +175,8 @@ static HAS_CREATED_DEBUGGER: AtomicBool = AtomicBool::new(false);
 struct DebuggerThreadInit {
     debuggee: crate::VmHandle,
     ctx_id: u32,
-    is_connect: bool,
-    is_node_inspector: bool,
+    mode: Mode,
+    protocol: Protocol,
     from_env: &'static [u8],
     path_or_port: Option<&'static [u8]>,
 }
@@ -201,10 +203,7 @@ impl Debugger {
         if !dbg.must_block_until_connected.get() {
             return;
         }
-        let (ctx_id, wait) = (
-            dbg.script_execution_context_id.get(),
-            dbg.wait_for_connection.get(),
-        );
+        let wait = dbg.wait_for_connection.get();
         // Reset `must_block_until_connected` on every exit path.
         scopeguard::defer! { dbg.must_block_until_connected.set(false); }
 
@@ -228,7 +227,7 @@ impl Debugger {
             );
         }
 
-        Bun__ensureDebugger(ctx_id, wait != Wait::Off);
+        Bun__ensureDebugger(this.global(), wait != Wait::Off);
 
         // Sleep up to 30ms for automatic inspection.
         const WAIT_FOR_CONNECTION_DELAY_MS: i64 = 30;
@@ -240,35 +239,6 @@ impl Debugger {
             // Placeholder — never read on the `.forever` path.
             bun_core::Timespec { sec: 0, nsec: 0 }
         };
-
-        #[cfg(windows)]
-        {
-            // Arm a one-shot libuv timer that unrefs `poll_ref` after the
-            // delay (Windows lacks a working `tickWithTimeout`). TODO: remove
-            // this when tickWithTimeout actually works properly on Windows.
-            use bun_sys::windows::libuv as uv;
-            if wait == Wait::Shortly {
-                let uv_loop = this.uv_loop();
-                // SAFETY: `uv_loop` is a live initialized `uv_loop_t`.
-                unsafe { uv::uv_update_time(uv_loop) };
-                let mut timer = uv::Owned::<uv::Timer>::zeroed();
-                timer.init(uv_loop);
-
-                extern "C" fn on_debugger_timer(handle: *mut uv::Timer) {
-                    if let Some(d) = VirtualMachine::get().debugger.get() {
-                        d.poll_ref.unref(js_vm_ctx());
-                    }
-                    // SAFETY: the timer given up below, which fires once.
-                    drop(unsafe { uv::Owned::from_raw(handle) });
-                }
-                timer.start(
-                    WAIT_FOR_CONNECTION_DELAY_MS as u64,
-                    0,
-                    Some(on_debugger_timer),
-                );
-                let _ = timer.into_raw();
-            }
-        }
 
         while dbg.wait_for_connection.get() != Wait::Off {
             this.event_loop().tick();
@@ -287,16 +257,14 @@ impl Debugger {
                 }
                 Wait::Shortly => {
                     // Handle .incrementRefConcurrently
-                    #[cfg(unix)]
-                    {
-                        let pending_unref = this.take_pending_unref();
-                        if pending_unref > 0 {
-                            this.uws_loop().unref_count(pending_unref);
-                        }
+                    let pending_unref = this.take_pending_unref();
+                    if pending_unref > 0 {
+                        this.uws_loop().unref_count(pending_unref);
                     }
 
-                    this.uws_loop()
-                        .tick_with_timeout(Some(&deadline), bun_uws::NOW_NS_UNKNOWN);
+                    let now = bun_core::Timespec::now(bun_core::TimespecMockMode::ForceRealTime);
+                    let timeout = deadline.duration(&now.min_ignore_epoch(deadline));
+                    this.uws_loop().tick_with_timeout(Some(&timeout), now.ns());
 
                     if bun_core::Environment::ENABLE_LOGS {
                         bun_core::scoped_log!(
@@ -319,22 +287,28 @@ impl Debugger {
         }
     }
 
-    /// `Debugger.create(vm, global)` — first-time debugger setup: create the
+    /// First-time debugger setup: create the
     /// JSC inspector context, spawn the debugger VM thread, and arm the
     /// keep-alive on the parent loop.
-    pub fn create(this: &VirtualMachine, global_object: &JSGlobalObject) -> crate::CrateResult<()> {
+    pub fn create(
+        &self,
+        vm: &VirtualMachine,
+        global_object: &JSGlobalObject,
+    ) -> crate::CrateResult<()> {
         bun_removable_features::call_removable!(
             Inspector,
             Abort,
             Debugger::create_debugger,
-            this,
+            self,
+            vm,
             global_object
         )
     }
 
     #[inline(never)]
     fn create_debugger(
-        this: &VirtualMachine,
+        &self,
+        vm: &VirtualMachine,
         global_object: &JSGlobalObject,
     ) -> crate::CrateResult<()> {
         bun_core::scoped_log!(debugger, "create");
@@ -346,24 +320,24 @@ impl Debugger {
         // the exported `Bun__*Agent*` symbols, so no explicit keep-alive
         // references are needed.
 
-        let dbg = (this.debugger.get()).expect("Debugger::create: vm.debugger is None");
-        dbg.script_execution_context_id
+        self.script_execution_context_id
             .set(Bun__createJSDebugger(global_object));
 
-        if !this.has_started_debugger.get() {
-            this.has_started_debugger.set(true);
+        if !vm.has_started_debugger.get() {
+            vm.has_started_debugger.set(true);
             // Everything the debugger thread needs from this VM, copied here;
             // it reaches back only through the (uncounted) handle to wake us.
             // That includes the environment: the debugger VM builds its
             // `process.env` from this copy, not from this thread's loader.
-            let env_map = this.env_loader().map.clone_with_allocator()?;
+            let env_map = vm.env_loader().map.clone_with_allocator();
+            let cli_args = Arc::clone(vm.transpiler.get().options.cli_args());
             let init = DebuggerThreadInit {
-                debuggee: this.handle(),
-                ctx_id: dbg.script_execution_context_id.get(),
-                is_connect: dbg.mode == Mode::Connect,
-                is_node_inspector: dbg.protocol == Protocol::NodeInspector,
-                from_env: dbg.from_environment_variable,
-                path_or_port: dbg.path_or_port,
+                debuggee: vm.handle(),
+                ctx_id: self.script_execution_context_id.get(),
+                mode: self.mode,
+                protocol: self.protocol,
+                from_env: self.from_environment_variable,
+                path_or_port: self.path_or_port,
             };
             // Rust's `std::thread` default stack (2 MiB) is too small to run
             // a full `VirtualMachine::init` + JS module load on this thread,
@@ -371,15 +345,18 @@ impl Debugger {
             std::thread::Builder::new()
                 .name("Debugger".to_string())
                 .stack_size(16 * 1024 * 1024)
-                .spawn(move || Debugger::start_js_debugger_thread(env_map, init))
+                .spawn(move || {
+                    bun_ast::Log::default().with_static(|log| {
+                        Debugger::start_js_debugger_thread(log, env_map, cli_args, init)
+                    })
+                })
                 .map_err(|_| crate::CrateError::ThreadSpawnFailed)?;
             // The `JoinHandle` is dropped here, detaching the thread.
         }
-        this.event_loop().ensure_waker();
 
-        if dbg.wait_for_connection.get() != Wait::Off {
-            dbg.poll_ref.ref_(js_vm_ctx());
-            dbg.must_block_until_connected.set(true);
+        if self.wait_for_connection.get() != Wait::Off {
+            self.poll_ref.ref_(js_vm_ctx());
+            self.must_block_until_connected.set(true);
         }
         Ok(())
     }
@@ -392,7 +369,12 @@ impl Debugger {
     /// its environment setup: `Transpiler::configure_defines` is not run here.
     /// It would reload the `.env` files and JSON-parse `NODE_ENV`, and its
     /// failure (say a stray `\r` in `NODE_ENV`) would abort the debuggee.
-    fn start_js_debugger_thread(env_map: bun_dotenv::Map, init: DebuggerThreadInit) {
+    fn start_js_debugger_thread(
+        log: &'static bun_ast::Log,
+        env_map: bun_dotenv::Map,
+        cli_args: Arc<TransformOptions>,
+        init: DebuggerThreadInit,
+    ) -> ! {
         // This thread serves the inspector up to (and during) `process.exit()`,
         // so it's never joined and its VM is never torn down.
         bun_core::asan::disable_leak_checks_on_current_thread();
@@ -400,16 +382,15 @@ impl Debugger {
         bun_core::scoped_log!(debugger, "startJSDebuggerThread");
         jsc::mark_binding();
 
-        let mut log = bun_ast::Log::default();
         let mut env_loader = bun_dotenv::Loader::init_with_map(env_map);
         let options = crate::virtual_machine::InitOptions {
+            cli_args: Some(cli_args),
             env_loader: Some(core::ptr::NonNull::from(&mut env_loader)),
-            is_main_thread: false,
+            thread: crate::virtual_machine::VmThread::Auxiliary,
             ..Default::default()
         };
-        let vm = VirtualMachine::init(&raw mut log, options)
+        let vm = VirtualMachine::init(log, options)
             .unwrap_or_else(|_| panic!("Failed to create Debugger VM"));
-        vm.event_loop().ensure_waker();
 
         vm.run_with_api_lock(|| Debugger::start(init))
     }
@@ -425,8 +406,8 @@ impl Debugger {
         let DebuggerThreadInit {
             debuggee,
             ctx_id,
-            is_connect,
-            is_node_inspector,
+            mode,
+            protocol,
             from_env,
             path_or_port,
         } = init;
@@ -434,23 +415,28 @@ impl Debugger {
         if !from_env.is_empty() {
             let url = StringView::borrow_utf8(from_env);
             let _scope = this.enter_event_loop_scope();
-            Bun__startJSDebuggerThread(global, ctx_id, &url, 1, is_connect, false);
+            Bun__startJSDebuggerThread(global, ctx_id, &url, 1, mode == Mode::Connect, false);
         }
 
         if let Some(path_or_port) = path_or_port {
             let url = StringView::borrow_utf8(path_or_port);
             let _scope = this.enter_event_loop_scope();
-            Bun__startJSDebuggerThread(global, ctx_id, &url, 0, is_connect, is_node_inspector);
+            Bun__startJSDebuggerThread(
+                global,
+                ctx_id,
+                &url,
+                0,
+                mode == Mode::Connect,
+                protocol == Protocol::NodeInspector,
+            );
         }
 
         let _ = this.global().handle_rejected_promises();
 
-        if let Some(log) = this.log_ref() {
-            if !log.msgs.is_empty() {
-                let _ = log.print(bun_core::Output::error_writer());
-                bun_core::pretty_errorln!("\n");
-                bun_core::Output::flush();
-            }
+        if !this.log.msgs.is_empty() {
+            let _ = this.log.print(bun_core::Output::error_writer());
+            bun_core::pretty_errorln!("\n");
+            bun_core::Output::flush();
         }
 
         bun_core::scoped_log!(debugger, "wake");
@@ -458,9 +444,6 @@ impl Debugger {
         bun_threading::Futex::wake(&FUTEX_ATOMIC, 1);
 
         debuggee.wake();
-        // `vm.event_loop` may have flipped between `regular_event_loop` and
-        // `macro_event_loop` inside the re-entrant JS above;
-        // `event_loop()` re-reads the slot.
         this.event_loop().tick();
         debuggee.wake();
 
@@ -480,7 +463,7 @@ impl Debugger {
 /// `BUN_INSPECT`, or a previous `inspector.open()`), when called off the main
 /// thread, or when the debugger thread could not be started.
 // HOST_EXPORT(Debugger__startNodeInspectorServer, c)
-pub fn start_node_inspector_server(url: &mut BunString, wait_for_connection: bool) -> bool {
+pub fn start_node_inspector_server(url: &mut BunString) -> bool {
     let this: &VirtualMachine = VirtualMachine::get();
     if !this.is_main_thread.get() {
         return false;
@@ -494,11 +477,6 @@ pub fn start_node_inspector_server(url: &mut BunString, wait_for_connection: boo
     let url_bytes: &'static [u8] = Box::leak(url.to_owned_slice().into_boxed_slice());
     let dbg: &'static Debugger = Box::leak(Box::new(Debugger {
         path_or_port: Some(url_bytes),
-        wait_for_connection: Cell::new(if wait_for_connection {
-            Wait::Forever
-        } else {
-            Wait::Off
-        }),
         protocol: Protocol::NodeInspector,
         ..Default::default()
     }));
@@ -518,55 +496,17 @@ pub fn start_node_inspector_server(url: &mut BunString, wait_for_connection: boo
         opts.debugger = true;
     });
 
-    if Debugger::create(this, this.global()).is_err() {
+    if dbg.create(this, this.global()).is_err() {
         this.debugger.set(None);
         return false;
     }
 
     // Install Bun's controller before any yield can let a client
-    // connectFrontend() to JSC's default one; the waiting path's later call
-    // from wait_for_debugger_if_necessary is then a bunControllerInstalled
-    // no-op that only handles the block.
-    Bun__ensureDebugger(dbg.script_execution_context_id.get(), false);
+    // connectFrontend() to JSC's default one.
+    Bun__ensureDebugger(this.global(), false);
+    bun_analytics::features::debugger.fetch_add(1, Ordering::Relaxed);
 
     true
-}
-
-/// `inspector.open(port, host, true)` / `inspector.waitForDebugger()` — block,
-/// ticking the event loop, until a frontend connects to the inspector.
-// HOST_EXPORT(Debugger__waitForNodeInspectorConnection, c)
-pub fn wait_for_node_inspector_connection() {
-    // Node blocks on every waitForDebugger() call for a fresh
-    // Runtime.runIfWaitingForDebugger, even if a frontend already resolved a
-    // previous wait — see test-inspector-wait-for-connection.js.
-    let this = VirtualMachine::get();
-    {
-        let Some(dbg) = this.debugger.get() else {
-            return;
-        };
-        if dbg.wait_for_connection.get() == Wait::Off {
-            // Mirror `create()`: the ref pairs with the unref in `did_connect`.
-            dbg.wait_for_connection.set(Wait::Forever);
-            dbg.poll_ref.ref_(js_vm_ctx());
-        }
-        dbg.must_block_until_connected.set(true);
-    }
-    Debugger::wait_for_debugger_if_necessary(this);
-}
-
-/// The debugger thread reported that `Bun.serve` failed (e.g. EADDRINUSE) —
-/// undo `create()`'s `poll_ref.ref_()` so the process can exit. Without this
-/// the ref leaks and the event loop never drains.
-// HOST_EXPORT(Debugger__abandonNodeInspectorWait, c)
-pub fn abandon_node_inspector_wait() {
-    let Some(dbg) = VirtualMachine::get().debugger.get() else {
-        return;
-    };
-    if dbg.wait_for_connection.get() != Wait::Off {
-        dbg.wait_for_connection.set(Wait::Off);
-        dbg.must_block_until_connected.set(false);
-        dbg.poll_ref.unref(js_vm_ctx());
-    }
 }
 
 // HOST_EXPORT(Debugger__didConnect, c)
@@ -588,7 +528,7 @@ pub fn did_connect() {
 
 #[derive(Debug, Default, Copy, Clone)]
 pub struct AsyncTaskTracker {
-    pub id: u64,
+    id: u64,
 }
 
 impl AsyncTaskTracker {
@@ -704,7 +644,7 @@ pub struct TestReporterAgent {
     handle: Cell<*const TestReporterHandle>,
     /// Shared `describe`/`test` ID counter for both the live
     /// (`ScopeFunctions::call`) and retroactive reporting paths.
-    pub next_test_id: Cell<i32>,
+    next_test_id: Cell<i32>,
 }
 
 /// this enum is kept in sync with c++ InspectorTestReporterAgent.cpp `enum class BunTestStatus`
@@ -810,14 +750,8 @@ pub unsafe fn test_reporter_agent_enable(agent: &TestReporterHandle) {
         // LAYERING: `retroactivelyReportDiscoveredTests` reaches into
         // the test runner (`bun_test.DescribeScope`), which lives in `bun_runtime::test_runner`
         // — a forward-dep cycle. Dispatched through [`RuntimeHooks`].
-        if let Some(hooks) = runtime_hooks() {
-            dbg.test_reporter_agent.next_test_id.set(
-                (hooks.retroactively_report_discovered_tests)(
-                    agent,
-                    dbg.test_reporter_agent.next_test_id.get(),
-                ),
-            );
-        }
+        let report = runtime_hooks().retroactively_report_discovered_tests;
+        (dbg.test_reporter_agent.next_test_id).update(|next_test_id| report(agent, next_test_id));
     }
 }
 
@@ -831,43 +765,41 @@ pub fn test_reporter_agent_disable(_agent: *mut TestReporterHandle) {
 
 impl TestReporterAgent {
     #[inline]
-    fn handle(&self) -> &TestReporterHandle {
+    fn handle(&self) -> Option<&TestReporterHandle> {
         // SAFETY: contract of `test_reporter_agent_enable`.
-        unsafe { self.handle.get().as_ref() }.expect("the agent is enabled")
+        unsafe { self.handle.get().as_ref() }
     }
 
-    /// Caller must ensure that it is enabled first.
-    ///
-    /// Since we may have to call .deinit on the name string.
+    /// Returns the ID of the test, or `None` if the agent is disabled.
     ///
     /// The test's location is that of the caller of the host function that is running.
     pub fn report_test_found(
         &self,
-        test_id: i32,
-        name: &BunString,
+        name: &[u8],
         item_type: TestType,
         parent_id: i32,
-    ) {
+    ) -> Option<i32> {
+        let handle = self.handle()?;
         bun_core::scoped_log!(TestReporterAgent, "reportTestFound");
-        self.handle()
-            .report_test_found(test_id, name, item_type, parent_id);
+        let test_id = self.next_test_id.get() + 1;
+        self.next_test_id.set(test_id);
+        let name = StringView::from_bytes(name);
+        handle.report_test_found(test_id, &name, item_type, parent_id);
+        Some(test_id)
     }
 
-    /// Caller must ensure that it is enabled first.
     pub fn report_test_start(&self, test_id: i32) {
-        bun_core::scoped_log!(TestReporterAgent, "reportTestStart");
-        self.handle().report_test_start(test_id);
+        if let Some(handle) = self.handle() {
+            bun_core::scoped_log!(TestReporterAgent, "reportTestStart");
+            handle.report_test_start(test_id);
+        }
     }
 
-    /// Caller must ensure that it is enabled first.
     pub fn report_test_end(&self, test_id: i32, bun_test_status: TestStatus, elapsed: f64) {
-        bun_core::scoped_log!(TestReporterAgent, "reportTestEnd");
-        self.handle()
-            .report_test_end(test_id, bun_test_status, elapsed);
-    }
-
-    pub fn is_enabled(&self) -> bool {
-        !self.handle.get().is_null()
+        if let Some(handle) = self.handle() {
+            bun_core::scoped_log!(TestReporterAgent, "reportTestEnd");
+            handle.report_test_end(test_id, bun_test_status, elapsed);
+        }
     }
 }
 

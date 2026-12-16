@@ -1677,10 +1677,10 @@ pub fn become_watcher_manager() -> ! {
     }
 
     use core::sync::atomic::{AtomicBool, Ordering};
-    /// A child ends with this process, so the first Ctrl+C is left to one that runs.
-    static LEAVES_CTRL_C: AtomicBool = AtomicBool::new(false);
+    /// The child is killed when this process exits, so the first Ctrl+C is ignored while a child runs.
+    static IGNORE_NEXT_CTRL_C: AtomicBool = AtomicBool::new(false);
     extern "system" fn on_control(kind: DWORD) -> BOOL {
-        (kind == CTRL_C_EVENT && LEAVES_CTRL_C.swap(false, Ordering::Relaxed)).into()
+        (kind == CTRL_C_EVENT && IGNORE_NEXT_CTRL_C.swap(false, Ordering::Relaxed)).into()
     }
     let _ = SetConsoleCtrlHandler(Some(on_control), TRUE);
 
@@ -1695,7 +1695,7 @@ pub fn become_watcher_manager() -> ! {
             bun_core::Output::flush();
             bun_core::Global::exit(1);
         });
-        LEAVES_CTRL_C.store(true, Ordering::Relaxed);
+        IGNORE_NEXT_CTRL_C.store(true, Ordering::Relaxed);
         if kernel32::WaitForSingleObject(child.as_raw_handle(), win32::INFINITE)
             == externs::WAIT_FAILED
         {
@@ -1716,7 +1716,7 @@ pub fn become_watcher_manager() -> ! {
 
         // magic exit code to indicate that the child process should be re-spawned
         if exit_code == WATCHER_RELOAD_EXIT {
-            LEAVES_CTRL_C.store(false, Ordering::Relaxed);
+            IGNORE_NEXT_CTRL_C.store(false, Ordering::Relaxed);
             continue;
         } else {
             bun_core::Global::exit(exit_code);

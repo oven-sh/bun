@@ -407,7 +407,7 @@ const measuredNumber = {
   implementation: b.hostCall,
 } satisfies b.GetterField;
 
-const nameOfBlob = {
+const blobNameProperty = {
   getter: b.union(b.string, b.null, b.instance("String")),
   capability: "heap",
   throws: true,
@@ -435,7 +435,7 @@ const membersOfBlob = {
   lastModified: measuredNumber,
   // The setter keeps undefined, null, a string or a String object and ignores any other value.
   name: {
-    ...nameOfBlob,
+    ...blobNameProperty,
     setter: {
       value: b.any,
       capability: "js",
@@ -584,7 +584,7 @@ export default b.declarations(
     lockedMembers: ["prototype"],
     proto: {
       lastModified: measuredNumber,
-      name: nameOfBlob,
+      name: blobNameProperty,
       "@@toStringTag": b.property(b.enumeration(["File"])),
     },
   }),

@@ -88,7 +88,7 @@ pub enum EntryKind {
     ArrowReturnType,
     /// Write `b';'` at `lo` (span is 1 byte). Emitted for the ASI hazards a
     /// blanked span cannot express (swc's class-member overwrites).
-    SemiOverwrite,
+    InsertSemicolon,
     /// Unsupported syntax: error unless the span is contained in an erased
     /// (blanked) region — containment models swc's "ambient subtrees are
     /// never visited" behavior.
@@ -224,7 +224,7 @@ impl Strip<'_> {
     }
 
     /// Whether the statement at `lo` is all of the body of an `if`, an `else` or a loop.
-    fn is_body_of_statement(&self, lo: u32) -> bool {
+    fn is_statement_body(&self, lo: u32) -> bool {
         let mut before = self.tokens[..self.next_token_index(lo)].iter().rev();
         match before.next().map(|it| it.token) {
             Some(T::TElse | T::TDo) => true,
@@ -247,9 +247,9 @@ impl Strip<'_> {
         }
     }
 
-    /// Whether the last token of the span that is kept closes parentheses around all that is before it.
-    fn ends_by_leaving_parentheses(&self, lo: u32, hi: u32, blanks: &[(u32, u32)]) -> bool {
-        let (mut depth, mut lowest, mut did_leave) = (0, 0, false);
+    /// Whether the span's last kept token is a `)` that encloses everything before it in the span.
+    fn ends_with_outer_close_paren(&self, lo: u32, hi: u32, blanks: &[(u32, u32)]) -> bool {
+        let (mut depth, mut lowest, mut closes_outer) = (0, 0, false);
         for token in &self.tokens[self.next_token_index(lo)..self.next_token_index(hi)] {
             if (blanks.iter()).any(|&(lo, hi)| lo <= token.start && token.start < hi) {
                 continue;
@@ -259,10 +259,10 @@ impl Strip<'_> {
                 T::TCloseParen => depth -= 1,
                 _ => {}
             }
-            did_leave = depth < lowest;
+            closes_outer = depth < lowest;
             lowest = lowest.min(depth);
         }
-        did_leave
+        closes_outer
     }
 
     /// Port of swc `TsStrip::fix_asi_in_expr` for `as` / `satisfies` spans.
@@ -354,7 +354,7 @@ pub fn apply(
     for e in entries {
         match e.kind {
             EntryKind::Unsupported(UnsupportedKind::BinaryGrouping)
-                if strip.ends_by_leaving_parentheses(e.lo, e.hi, &blanks) => {}
+                if strip.ends_with_outer_close_paren(e.lo, e.hi, &blanks) => {}
             EntryKind::Unsupported(kind) => {
                 consider(StripError {
                     kind,
@@ -386,7 +386,7 @@ pub fn apply(
                 if contained {
                     continue;
                 }
-                if strip.is_body_of_statement(e.lo) {
+                if strip.is_statement_body(e.lo) {
                     strip.overwrites.push((e.lo, b';'));
                 } else {
                     strip.fix_asi(e.lo, hi);
@@ -454,7 +454,7 @@ pub fn apply(
                     strip.overwrites.push((e.lo, b'('));
                 }
             }
-            EntryKind::SemiOverwrite => strip.overwrites.push((e.lo, b';')),
+            EntryKind::InsertSemicolon => strip.overwrites.push((e.lo, b';')),
             EntryKind::Unsupported(_) => {}
         }
     }
@@ -505,7 +505,7 @@ pub fn apply(
 }
 
 /// The tokens of a source that has parsed, so scanning it does not fail.
-pub(crate) fn tokens_of(
+pub(crate) fn tokenize(
     source: &bun_ast::Source<'_>,
     mut rescans: &[u32],
     arena: &bun_alloc::Arena,

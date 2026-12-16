@@ -30,7 +30,7 @@ const construct = (options: ReturnType<typeof init>, expected?: string[]) => ({
   passStructure: true,
   fresh: true,
 });
-const missingAsNode = { webIDL: false, checksTermination: true } as const;
+const nodeArgumentChecks = { webIDL: false, checksTermination: true } as const;
 const initArguments = { type: b.string.atom, bubbles: flag, cancelable: flag };
 const phases = {
   NONE: { constant: 0 },
@@ -48,7 +48,7 @@ export const Event = b.class({
   jsType: "WebCore::JSEventType",
   outlivesFeature: true,
   nodeInvalidThis: true,
-  construct: { ...construct(EventInit, ["object"]), ...missingAsNode },
+  construct: { ...construct(EventInit, ["object"]), ...nodeArgumentChecks },
   internalFields: { type: b.string.atom, target: b.any, currentTarget: b.any },
   // Node.js has it on the prototype only. The standard has it on the instance only.
   own: { isTrusted: { getter: b.bool, pure: true, alsoOnPrototype: true } },
@@ -69,7 +69,7 @@ export const Event = b.class({
     stopPropagation: {},
     stopImmediatePropagation: {},
     preventDefault: {},
-    initEvent: { args: initArguments, requiredArguments: 1, capability: "heap", passThis: true, ...missingAsNode },
+    initEvent: { args: initArguments, requiredArguments: 1, capability: "heap", passThis: true, ...nodeArgumentChecks },
     ...phases,
   },
   static: phases,
@@ -82,7 +82,7 @@ export const CustomEvent = b.class({
   webIDL: true,
   outlivesFeature: true,
   nodeInvalidThis: true,
-  construct: { ...construct(CustomEventInit, ["object"]), ...missingAsNode },
+  construct: { ...construct(CustomEventInit, ["object"]), ...nodeArgumentChecks },
   internalFields: { detail: b.any },
   proto: {
     detail: { internalField: "detail" },
@@ -92,7 +92,7 @@ export const CustomEvent = b.class({
       length: 1,
       capability: "heap",
       passThis: true,
-      ...missingAsNode,
+      ...nodeArgumentChecks,
     },
   },
 });

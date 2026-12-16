@@ -114,14 +114,14 @@ extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__ExposeNodeModuleGlobals(Zig::Global
     struct Entry {
         ASCIILiteral name;
         JSC::EncodedJSValue (JIT_OPERATION_ATTRIBUTES* getter)(JSC::JSGlobalObject*, JSC::EncodedJSValue, JSC::PropertyName);
-        bool isOfBun;
+        bool isBunOnly;
     };
 #define EXPOSED_BUILTIN_ENTRY(id, field) { #id##_s, ExposeNodeModuleGlobalGetters::id, std::string_view(#field).contains("Registry::Bun") },
     static const Entry entries[] = { FOREACH_EXPOSED_BUILTIN_IMR(EXPOSED_BUILTIN_ENTRY) };
 #undef EXPOSED_BUILTIN_ENTRY
     // Accessors, as in Node.js: who lists, describes or seals the globals loads no module.
     for (auto& entry : entries) {
-        if (Bun__pretendsToBeNode ? entry.isOfBun : entry.name == "repl"_s)
+        if (Bun__pretendsToBeNode ? entry.isBunOnly : entry.name == "repl"_s)
             continue;
         globalObject->putDirectCustomAccessor(
             vm,

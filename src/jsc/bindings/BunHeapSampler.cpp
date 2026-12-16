@@ -25,20 +25,20 @@ public:
     HeapSampler(VM& vm, size_t interval, unsigned stackDepth)
         : GCActivityCallback(vm.heap, Synchronousness::Async)
         , m_vm(vm)
-        , m_replaced(vm.heap.edenActivityCallback())
+        , m_previousCallback(vm.heap.edenActivityCallback())
         , m_interval(interval)
         , m_stackDepth(stackDepth)
     {
         m_nodes.append({ .name = "(root)"_s });
-        setEnabled(m_replaced && m_replaced->isEnabled());
+        setEnabled(m_previousCallback && m_previousCallback->isEnabled());
     }
 
     void uninstall()
     {
         cancel();
-        if (m_replaced)
-            m_replaced->setEnabled(isEnabled());
-        m_vm.heap.setEdenActivityCallback(WTF::move(m_replaced));
+        if (m_previousCallback)
+            m_previousCallback->setEnabled(isEnabled());
+        m_vm.heap.setEdenActivityCallback(WTF::move(m_previousCallback));
     }
 
     String toJSON() const
@@ -54,7 +54,7 @@ public:
 
         // Not recursive: `stackDepth` is the caller's choice.
         Vector<std::pair<unsigned, size_t>> path;
-        appendUpToChildren(json, 0);
+        appendNodeHeader(json, 0);
         path.append({ 0, 0 });
         while (!path.isEmpty()) {
             auto& [node, nextChild] = path.last();
@@ -66,7 +66,7 @@ public:
             if (nextChild)
                 json.append(',');
             unsigned child = m_nodes[node].children[nextChild++];
-            appendUpToChildren(json, child);
+            appendNodeHeader(json, child);
             path.append({ child, 0 });
         }
         json.append('}');
@@ -157,9 +157,9 @@ private:
 
         unsigned node = 0;
         for (auto* executable : stack | std::views::reverse)
-            node = childFor(node, executable);
+            node = findOrCreateChild(node, executable);
         if (stack.isEmpty())
-            node = childFor(node, nullptr);
+            node = findOrCreateChild(node, nullptr);
 
         m_nodes[node].selfSize += size;
         m_nodes[node].selfCount++;
@@ -167,7 +167,7 @@ private:
             m_samples.append({ size, node });
     }
 
-    unsigned childFor(unsigned parent, ScriptExecutable* executable)
+    unsigned findOrCreateChild(unsigned parent, ScriptExecutable* executable)
     {
         JSC::SourceProvider* provider = executable ? executable->source().provider() : nullptr;
         unsigned startOffset = executable ? executable->source().startOffset() : 0;
@@ -188,7 +188,7 @@ private:
         return child;
     }
 
-    void appendUpToChildren(StringBuilder& json, unsigned index) const
+    void appendNodeHeader(StringBuilder& json, unsigned index) const
     {
         auto& node = m_nodes[index];
         String url = emptyString();
@@ -209,7 +209,7 @@ private:
     }
 
     VM& m_vm;
-    RefPtr<GCActivityCallback> m_replaced;
+    RefPtr<GCActivityCallback> m_previousCallback;
     size_t m_interval;
     unsigned m_stackDepth;
     size_t m_bytesThisCycle { 0 };
@@ -218,14 +218,14 @@ private:
     Vector<Sample> m_samples;
 };
 
-static HeapSampler* samplerOf(VM& vm)
+static HeapSampler* activeHeapSampler(VM& vm)
 {
     return WebCore::clientData(vm)->isSamplingHeap ? static_cast<HeapSampler*>(vm.heap.edenActivityCallback()) : nullptr;
 }
 
 bool startSamplingHeap(VM& vm, size_t intervalBytes, unsigned stackDepth)
 {
-    if (samplerOf(vm))
+    if (activeHeapSampler(vm))
         return false;
     JSLockHolder lock(vm);
     vm.heap.setEdenActivityCallback(adoptRef(new HeapSampler(vm, intervalBytes, stackDepth)));
@@ -236,14 +236,14 @@ bool startSamplingHeap(VM& vm, size_t intervalBytes, unsigned stackDepth)
 String samplingHeapProfile(VM& vm)
 {
     JSLockHolder lock(vm);
-    auto* sampler = samplerOf(vm);
+    auto* sampler = activeHeapSampler(vm);
     return sampler ? sampler->toJSON() : String();
 }
 
 void stopSamplingHeap(VM& vm)
 {
     JSLockHolder lock(vm);
-    if (RefPtr sampler = samplerOf(vm)) {
+    if (RefPtr sampler = activeHeapSampler(vm)) {
         WebCore::clientData(vm)->isSamplingHeap = false;
         sampler->uninstall();
     }

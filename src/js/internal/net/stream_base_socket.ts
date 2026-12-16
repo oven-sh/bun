@@ -94,7 +94,7 @@ function detach(socket: any, handle: any) {
   socket._sockname = null;
 }
 
-function nameOf(handle: any, method: string) {
+function getSocketName(handle: any, method: string) {
   const out = {};
   return typeof handle?.[method] === "function" && handle[method](out) === 0 ? out : undefined;
 }
@@ -210,16 +210,16 @@ const methods = {
   },
 
   _getpeername(this: any) {
-    return (this._peername ??= nameOf(this._handle, "getpeername")) ?? {};
+    return (this._peername ??= getSocketName(this._handle, "getpeername")) ?? {};
   },
 
   _getsockname(this: any) {
-    return (this._sockname ??= nameOf(this._handle, "getsockname")) ?? {};
+    return (this._sockname ??= getSocketName(this._handle, "getsockname")) ?? {};
   },
 
   // Over a handle of Bun's.
   connect(this: any, ...args: unknown[]) {
-    leaveStreamBase(this);
+    removeStreamBaseMethods(this);
     const handle = this._handle;
     if (handle) {
       detach(this, handle);
@@ -265,10 +265,10 @@ function adoptStreamBase(socket: any, handle: any, options: any) {
   }
 }
 
-function leaveStreamBase(socket: any) {
+function removeStreamBaseMethods(socket: any) {
   for (const name of [...Reflect.ownKeys(methods), "bytesRead", "_bytesDispatched"]) {
     if (socket[name] === methods[name] || !(name in methods)) delete socket[name];
   }
 }
 
-export default { adoptStreamBase, leaveStreamBase };
+export default { adoptStreamBase, removeStreamBaseMethods };

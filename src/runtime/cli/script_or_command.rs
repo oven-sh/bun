@@ -431,29 +431,29 @@ fn has_script(name: &[u8], path: &[u8], contents: &[u8]) -> Result<bool, Unparsa
     }
 }
 
-pub(super) enum NoScripts {
+pub(super) enum ScriptsError {
     Unparsable,
-    RootIsNoObject,
-    NoField,
+    RootNotObject,
+    MissingField,
 }
 
 /// The names and the texts, in the order of the file.
-pub(super) fn scripts_of(
+pub(super) fn parse_scripts(
     path: &[u8],
     contents: &[u8],
-) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, NoScripts> {
+) -> Result<Vec<(Box<[u8]>, Box<[u8]>)>, ScriptsError> {
     bun_ast::initialize_store();
     let source = bun_ast::Source::init_path_string(path, contents);
     let (log, bump) = (bun_ast::Log::init(), bun_alloc::Arena::new());
     let json = bun_parsers::json::parse_package_json_utf8(&source, &log, &bump)
-        .map_err(|_| NoScripts::Unparsable)?;
+        .map_err(|_| ScriptsError::Unparsable)?;
     if !json.is_object() {
-        return Err(NoScripts::RootIsNoObject);
+        return Err(ScriptsError::RootNotObject);
     }
     let Some(bun_ast::ExprData::EObject(scripts)) =
         json.as_property(b"scripts").map(|it| it.expr.data)
     else {
-        return Err(NoScripts::NoField);
+        return Err(ScriptsError::MissingField);
     };
     let text = |it: Option<bun_ast::Expr>| Some(Box::from(it?.as_utf8_string_literal()?));
     let scripts = scripts.properties.iter();

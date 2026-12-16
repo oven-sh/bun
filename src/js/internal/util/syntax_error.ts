@@ -68,11 +68,11 @@ function rewordSyntaxError(error: Error) {
   }
 }
 
-const commonJSGlobalIsMissing = new RegExp("^(require|module|exports|__filename|__dirname) is not defined$");
+const missingCommonJSGlobalPattern = new RegExp("^(require|module|exports|__filename|__dirname) is not defined$");
 
 /** What the message becomes if `error` is a module's use of a global of CommonJS. */
-function messageInModuleScope(error: unknown) {
-  if (!(error instanceof ReferenceError && commonJSGlobalIsMissing.test(error.message))) return undefined;
+function getModuleScopeErrorMessage(error: unknown) {
+  if (!(error instanceof ReferenceError && missingCommonJSGlobalPattern.test(error.message))) return undefined;
   const { message } = error;
   return `${message} in ES module scope${message.startsWith("require ") ? ", you can use import instead" : ""}`;
 }
@@ -108,7 +108,7 @@ function hasDirectEval() {
 }
 
 /** For a script that runs in the global scope. Node.js has none of these globals, so the names are the script's to declare. */
-function compileAroundGlobalsOfBun<Script>(source: string, name: string, compile: (source: string) => Script) {
+function compileShadowingBunGlobals<Script>(source: string, name: string, compile: (source: string) => Script) {
   const script = compile(source);
   for (const global of ["onmessage", "onerror"]) {
     if (declares(source, global, compile)) delete globalThis[global];
@@ -133,4 +133,4 @@ function compileAroundGlobalsOfBun<Script>(source: string, name: string, compile
   );
 }
 
-export default { compileAroundGlobalsOfBun, messageInModuleScope, rewordSyntaxError };
+export default { compileShadowingBunGlobals, getModuleScopeErrorMessage, rewordSyntaxError };

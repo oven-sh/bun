@@ -30,7 +30,7 @@ fn throw_node_error(global: &JSGlobalObject, error: &NodeError, specifier: &[u8]
     };
     let value = global.err(code, format_args!("{}", error.message)).to_js();
     let specifier = bun_core::StringView::borrow_utf8(specifier);
-    match crate::resolve_message::put_details_of_node_error(value, global, error, &specifier) {
+    match crate::resolve_message::put_node_error_details(value, global, error, &specifier) {
         Ok(()) => global.throw_value(value),
         Err(thrown) => thrown,
     }
@@ -51,7 +51,7 @@ pub(crate) fn package_scope(cx: &mut JsScope<'_>, file: &[u8]) -> JsResult<JSVal
     JSValue::create_array_from_slice(global, &[path, module_type])
 }
 
-pub(crate) fn key_of_builtin_module(cx: &mut JsScope<'_>, specifier: &[u8]) -> JsResult<JSValue> {
+pub(crate) fn builtin_module_key(cx: &mut JsScope<'_>, specifier: &[u8]) -> JsResult<JSValue> {
     match crate::module_loader::bun_aliases_get(specifier) {
         Some(alias) => create_utf8_for_js(cx.global(), alias.path.as_bytes()),
         None => Ok(JSValue::UNDEFINED),

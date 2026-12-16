@@ -73,7 +73,7 @@ struct ProcessReportRequest {
     // Empty: the report holds the current stack.
     JSValue error {};
     uint32_t threadId { 0 };
-    bool isOfWorker { false };
+    bool isWorkerReport { false };
 };
 
 String diagnosticFilename(Zig::GlobalObject*, ASCIILiteral prefix, ASCIILiteral extension);
@@ -108,10 +108,10 @@ class Process : public WebCore::JSEventEmitter {
     WriteBarrier<Unknown> m_uncaughtExceptionCaptureCallback;
     WriteBarrier<JSC::JSArray> m_auxiliaryCaptureCallbacks;
     WriteBarrier<Unknown> m_domainErrorHandler;
-    WriteBarrier<Unknown> m_domainWouldClaim;
+    WriteBarrier<Unknown> m_domainWouldHandleError;
     WriteBarrier<Unknown> m_domainRejectionHandler;
-    JSC::Weak<JSC::Exception> m_lastThrowOfCallback;
-    JSC::Weak<JSC::JSCell> m_asyncContextOfLastThrow;
+    JSC::Weak<JSC::Exception> m_lastCallbackException;
+    JSC::Weak<JSC::JSCell> m_lastThrowAsyncContext;
     WriteBarrier<JSObject> m_nextTickFunction;
     // https://github.com/nodejs/node/blob/2eff28fb7a93d3f672f80b582f664a7c701569fb/lib/internal/bootstrap/switches/does_own_process_state.js#L113-L116
     WriteBarrier<JSString> m_cachedCwd;
@@ -153,12 +153,12 @@ public:
     // What the console writes to: `console._stdout` or `console._stderr`, else the stream of the process.
     JSObject* stdioWriteStream(JSC::VM&, int fd);
     // Script has neither read nor replaced `process.stdout` (or `process.stderr`) and the streams of the console.
-    bool isStdioStreamUnseen(JSC::VM&, int fd);
+    bool isStdioStreamUntouched(JSC::VM&, int fd);
     // Whether what the console writes to fd itself lands where and when it would through `process.stdout` or `process.stderr`.
     bool isStdioStreamPristineAndIdle(JSC::VM&, int fd);
     WriteBarrier<Unknown> m_stdioSink[2];
-    // What internal/console/global answered.
-    WriteBarrier<JSObject> m_methodsOfNodeConsole;
+    // The result of internal/console/global.
+    WriteBarrier<JSObject> m_nodeConsoleMethods;
     bool m_nodeConsoleHasOpenGroup { false };
     Process(JSC::Structure* structure, WebCore::JSDOMGlobalObject& globalObject, Ref<WebCore::EventEmitter>&& impl)
         : Base(structure, globalObject, WTF::move(impl))
@@ -272,17 +272,17 @@ public:
         return m_uncaughtExceptionCaptureCallback.get();
     }
 
-    void noteAsyncContextOfThrow(JSC::Exception*, JSC::JSValue context);
-    JSC::JSValue takeAsyncContextOfThrow(JSC::JSValue thrown);
+    void recordThrowAsyncContext(JSC::Exception*, JSC::JSValue context);
+    JSC::JSValue takeThrowAsyncContext(JSC::JSValue thrown);
 
-    void setDomainHandlers(JSC::JSValue errorHandler, JSC::JSValue wouldClaim, JSC::JSValue rejectionHandler)
+    void setDomainHandlers(JSC::JSValue errorHandler, JSC::JSValue wouldHandleError, JSC::JSValue rejectionHandler)
     {
         m_domainErrorHandler.set(vm(), this, errorHandler);
-        m_domainWouldClaim.set(vm(), this, wouldClaim);
+        m_domainWouldHandleError.set(vm(), this, wouldHandleError);
         m_domainRejectionHandler.set(vm(), this, rejectionHandler);
     }
     JSC::JSValue getDomainErrorHandler() { return m_domainErrorHandler.get(); }
-    JSC::JSValue getDomainWouldClaim() { return m_domainWouldClaim.get(); }
+    JSC::JSValue getDomainWouldHandleError() { return m_domainWouldHandleError.get(); }
     JSC::JSValue getDomainRejectionHandler() { return m_domainRejectionHandler.get(); }
 
     inline void setRunsWhenProcessExits(JSC::JSObject* function)
@@ -305,7 +305,7 @@ public:
 JSC_DECLARE_HOST_FUNCTION(Process_functionDlopen);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionSetDomainErrorHandler);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionAbortsOnUncaughtException);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionEntriesOfWeakMap);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionGetWeakMapEntries);
 
 // Routes its argument onto the uncaught-exception path. Used, via $newCppFunction, by the
 // node-style callback shims in src/js.
@@ -320,7 +320,7 @@ JSC_DECLARE_HOST_FUNCTION(jsFunctionRunWhenProcessExits);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionMakeProcessInheritFrom);
 
 // `${process.env[name]}`. Null if the value is falsy. Undefined if process.env stands for the environment of the process.
-JSC_DECLARE_HOST_FUNCTION(jsFunctionGetEnvUnlessOfProcess);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionGetEnvOverride);
 
 // process.cwd() as a JSString, cached on the process object until it changes.
 JSC::JSValue getCachedCwd(JSC::JSGlobalObject*);

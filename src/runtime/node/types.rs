@@ -897,32 +897,26 @@ impl PathLikeExt for PathLike<'_> {
         use jsc::JSType;
         let path = match arg.js_type() {
             JSType::Uint8Array | JSType::DataView | JSType::ArrayBuffer => {
-                let mut buffer = if arguments.will_be_async() {
-                    PinnedArrayBuffer::root(ctx, arg)
-                } else {
-                    PinnedArrayBuffer::pin(ctx, arg)
-                }
-                .ok_or_else(|| ctx.throw_out_of_memory())?;
-                // The path is read after this call returns. By then a later argument's getter can
-                // shrink the buffer or grow its `WebAssembly.Memory`, which frees the pages.
-                // The path that is used has to be the one that the permission model checks.
-                let copies = (cfg!(windows) && will_be_async) || crate::permission::is_enabled();
-                let is_ok = if copies && buffer.slice().len() < MAX_PATH_BYTES {
-                    buffer.snapshot(ctx)
-                } else if will_be_async {
-                    buffer.copy_if_freeable_while_pinned(ctx)
-                } else {
-                    buffer.copy_for_call_if_freeable_while_pinned()
+                let buffer = arg.as_array_buffer(ctx).unwrap_or_default();
+                // JS can rewrite or free the bytes once they are checked. A path that is too long is not opened.
+                let copy = match buffer.byte_len < MAX_PATH_BYTES {
+                    true => buffer.try_copy_bytes(),
+                    false => Some(Vec::new()),
                 };
-                if !is_ok {
-                    return Err(ctx.throw_out_of_memory());
-                }
-                Valid::path_buffer(buffer.slice(), ctx)?;
-                Valid::path_null_bytes(buffer.slice(), ctx)?;
+                let copy = copy.ok_or_else(|| ctx.throw_out_of_memory())?;
+                let bytes = match copy.is_empty() {
+                    true => buffer.byte_slice(),
+                    false => &copy,
+                };
+                Valid::path_buffer(bytes, ctx)?;
+                Valid::path_null_bytes(bytes, ctx)?;
                 arguments.eat();
-                match find_path_meant(buffer.slice(), relative_paths) {
-                    Some(path) => path,
-                    None => PathLike::Buffer(buffer),
+                if let Some(path) = find_path_meant(bytes, relative_paths) {
+                    path
+                } else if let Some(err) = Valid::path_too_long(bytes) {
+                    return Valid::throw_or_defer_path_error(err, ctx, arguments).map(Some);
+                } else {
+                    PathLike::owned(copy)
                 }
             }
 
@@ -1105,7 +1099,6 @@ impl Valid {
         Some(system_error)
     }
 
-    /// Sync bindings throw; async ones get it as their `deferred_error` and a placeholder path.
     #[inline]
     pub(crate) fn path_length(
         path: PathLike<'static>,
@@ -1124,10 +1117,18 @@ impl Valid {
         ctx: &JSGlobalObject,
         arguments: &mut ArgumentsSlice,
     ) -> JsResult<PathLike<'static>> {
-        let Some(err) = Self::path_too_long(path.slice()) else {
-            return Ok(path);
-        };
-        drop(path);
+        match Self::path_too_long(path.slice()) {
+            Some(err) => Self::throw_or_defer_path_error(err, ctx, arguments),
+            None => Ok(path),
+        }
+    }
+
+    /// Sync bindings throw; async ones get it as their `deferred_error` and a placeholder path.
+    fn throw_or_defer_path_error(
+        err: bun_sys::SystemError,
+        ctx: &JSGlobalObject,
+        arguments: &mut ArgumentsSlice,
+    ) -> JsResult<PathLike<'static>> {
         let jsc::CallKind::Async { deferred_error } = &mut arguments.call else {
             return Err(ctx.throw_value(err.to_error_instance(ctx)));
         };

@@ -192,19 +192,19 @@ macro_rules! parse_params {
 /// What Node does with a long flag.
 #[derive(Clone, Copy)]
 pub struct NodeFlags {
-    /// For one that is no param.
+    /// Whether a flag that is not a declared param takes a value.
     pub takes_value: fn(&[u8]) -> bool,
     /// For a param without a value, in `--flag=value`.
     pub unexpected_value: fn(&[u8]) -> UnexpectedValue,
     /// `_` in its name also stands for `-`.
-    pub reads_underscores: bool,
+    pub accepts_underscores: bool,
 }
 
 pub enum UnexpectedValue {
-    IsIgnored,
-    IsRefused,
-    /// It is read as a flag that is no param.
-    SkipsFlag,
+    Ignore,
+    Reject,
+    /// The flag is treated as an undeclared one.
+    SkipFlag,
 }
 
 /// The names a `Param` can have.

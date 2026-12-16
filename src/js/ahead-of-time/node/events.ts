@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/events.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 aef3fae06e44cbeabd2c7610b570b9fafd8648901d11a45ce38e882f882c8b1c.
+// Written against that file with the SHA-256 812c9c64a7b398e9e9b9732db646774b91ef6dc768f2b7f34f4faeedab19fe04.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Reimplementation of https://nodejs.org/api/events.html
@@ -1194,8 +1194,8 @@ const getEventListenersForEventTarget: (target: unknown, type: unknown) => $Node
   "getEventListeners",
 );
 
-const getMaxListenersOfEventTarget = $bindgen("EventTarget.bind.ts", "getMaxListeners");
-const setMaxListenersOfEventTarget = $bindgen("EventTarget.bind.ts", "setMaxListeners");
+const getEventTargetMaxListeners = $bindgen("EventTarget.bind.ts", "getMaxListeners");
+const setEventTargetMaxListeners = $bindgen("EventTarget.bind.ts", "setMaxListeners");
 
 function getEventListeners(emitter: EmitterOrTarget, type: $Node.EventName) {
   if ($isCallable(emitter?.listeners)) {
@@ -1210,12 +1210,12 @@ function setMaxListeners(n = defaultMaxListeners, ...eventTargets: EmitterOrTarg
   validateNumber(n, "setMaxListeners", 0);
   if (eventTargets.length === 0) {
     defaultMaxListeners = n;
-    setMaxListenersOfEventTarget(undefined, n);
+    setEventTargetMaxListeners(undefined, n);
   } else {
     for (let i = 0; i < eventTargets.length; i++) {
       const target = eventTargets[i];
       if (types.isEventTarget(target)) {
-        setMaxListenersOfEventTarget(target, n);
+        setEventTargetMaxListeners(target, n);
       } else if (typeof target.setMaxListeners === "function") {
         target.setMaxListeners(n);
       } else {
@@ -1297,7 +1297,7 @@ function getMaxListeners(emitterOrTarget: EmitterOrTarget) {
   if (typeof emitterOrTarget?.getMaxListeners === "function") {
     return _getMaxListeners(emitterOrTarget);
   } else if (types.isEventTarget(emitterOrTarget)) {
-    return getMaxListenersOfEventTarget(emitterOrTarget);
+    return getEventTargetMaxListeners(emitterOrTarget);
   }
   throw $ERR_INVALID_ARG_TYPE("emitter", ["EventEmitter", "EventTarget"], emitterOrTarget);
 }
@@ -1339,7 +1339,7 @@ function lazyLoadAsyncResource() {
   }
 }
 
-function noAsyncResource() {
+function noAsyncResourceError() {
   return new TypeError("Cannot read private member #asyncResource from an object whose class did not declare it");
 }
 
@@ -1370,22 +1370,22 @@ class EventEmitterAsyncResource extends (EventEmitter as $Node.EventEmitterConst
   }
 
   get asyncId() {
-    if (!(#asyncResource in this)) throw noAsyncResource();
+    if (!(#asyncResource in this)) throw noAsyncResourceError();
     return this.#asyncResource.asyncId();
   }
 
   get triggerAsyncId() {
-    if (!(#asyncResource in this)) throw noAsyncResource();
+    if (!(#asyncResource in this)) throw noAsyncResourceError();
     return this.#asyncResource.triggerAsyncId();
   }
 
   get asyncResource() {
-    if (!(#asyncResource in this)) throw noAsyncResource();
+    if (!(#asyncResource in this)) throw noAsyncResourceError();
     return this.#asyncResource;
   }
 
   emit(event: $Node.EventName, ...args: unknown[]): boolean {
-    if (!(#asyncResource in this)) throw noAsyncResource();
+    if (!(#asyncResource in this)) throw noAsyncResourceError();
     const asyncResource = this.#asyncResource;
     // The base EventEmitter picks its emit variant by stamping an own property;
     // that own property is deleted in the constructor above, so pick per-call
@@ -1405,7 +1405,7 @@ class EventEmitterAsyncResource extends (EventEmitter as $Node.EventEmitterConst
   }
 
   emitDestroy() {
-    if (!(#asyncResource in this)) throw noAsyncResource();
+    if (!(#asyncResource in this)) throw noAsyncResourceError();
     this.#asyncResource.emitDestroy();
   }
 }
@@ -1432,7 +1432,7 @@ Object.defineProperties(EventEmitter, {
     set: (arg: number) => {
       validateNumber(arg, "defaultMaxListeners", 0);
       defaultMaxListeners = arg;
-      setMaxListenersOfEventTarget(undefined, arg);
+      setEventTargetMaxListeners(undefined, arg);
     },
   },
   kMaxEventTargetListeners: {
@@ -1471,7 +1471,7 @@ Object.assign(EventEmitter, {
 // native methods stay earlier in the chain and keep winning lookups.
 // Compiled ahead of time, a native function does the same three steps: the compiler gives up on `process`, and keeps all that it can do,
 // where a statement asks what stands above it. A test that has replaced a built-in could tell the two apart.
-if (IS_COMPILED_AHEAD_OF_TIME && !CAN_REPLACE_BUILT_INS) {
+if (IS_COMPILED_AHEAD_OF_TIME && !CAN_REPLACE_PROTOTYPE_FUNCTIONS) {
   // From here on an accessor that a program lays on this prototype answers the names that `process` lacks, with `process` as `this`.
   // Where the program asks for such a name the compiler is told that `process` goes out of its sight; the native function does not look at it.
   const processIfReachable = PROCESS_REACHES_CODE_ON_ITS_PROTOTYPES ? process : undefined;

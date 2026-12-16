@@ -31,39 +31,39 @@ const signal = { key: "signal", converter: createInterfaceConverter("AbortSignal
 
 type Converter = import("internal/webidl").Converter;
 
-function ofArgument(context: string, convert: Converter) {
+function createArgumentConverter(context: string, convert: Converter) {
   const options = { __proto__: null, context };
   return value => convert(value, options);
 }
 
-function ofOptions(members: Parameters<typeof createDictionaryConverter>[0]) {
-  return ofArgument("options", createDictionaryConverter(members));
+function createOptionsConverter(members: Parameters<typeof createDictionaryConverter>[0]) {
+  return createArgumentConverter("options", createDictionaryConverter(members));
 }
 
-const SignalOptions = ofOptions([signal]);
-const BufferedOptions = ofOptions([backpressure, budget, signal]);
+const SignalOptions = createOptionsConverter([signal]);
+const BufferedOptions = createOptionsConverter([backpressure, budget, signal]);
 const DuplexDirectionOptions = createDictionaryConverter([
   { key: "backpressure", converter: BackpressurePolicy },
   budget,
 ]);
 
 const converters = {
-  WriterChunk: ofArgument("chunk", WriterChunk),
-  WriterChunkSequence: ofArgument("chunks", createSequenceConverter(WriterChunk)),
+  WriterChunk: createArgumentConverter("chunk", WriterChunk),
+  WriterChunkSequence: createArgumentConverter("chunks", createSequenceConverter(WriterChunk)),
   WriteOptions: SignalOptions,
   PullOptions: SignalOptions,
   MergeOptions: SignalOptions,
   PushStreamOptions: BufferedOptions,
   BroadcastOptions: BufferedOptions,
   ShareOptions: BufferedOptions,
-  ShareSyncOptions: ofOptions([backpressure, budget]),
-  PipeToOptions: ofOptions([preventClose, preventFail, signal]),
-  PipeToSyncOptions: ofOptions([failOnIncompleteClose, preventClose, preventFail]),
-  ConsumeOptions: ofOptions([limit, signal]),
-  ConsumeSyncOptions: ofOptions([limit]),
-  TextConsumeOptions: ofOptions([limit, signal, encoding]),
-  TextConsumeSyncOptions: ofOptions([limit, encoding]),
-  DuplexOptions: ofOptions([
+  ShareSyncOptions: createOptionsConverter([backpressure, budget]),
+  PipeToOptions: createOptionsConverter([preventClose, preventFail, signal]),
+  PipeToSyncOptions: createOptionsConverter([failOnIncompleteClose, preventClose, preventFail]),
+  ConsumeOptions: createOptionsConverter([limit, signal]),
+  ConsumeSyncOptions: createOptionsConverter([limit]),
+  TextConsumeOptions: createOptionsConverter([limit, signal, encoding]),
+  TextConsumeSyncOptions: createOptionsConverter([limit, encoding]),
+  DuplexOptions: createOptionsConverter([
     { key: "a", converter: DuplexDirectionOptions },
     { key: "b", converter: DuplexDirectionOptions },
     backpressure,

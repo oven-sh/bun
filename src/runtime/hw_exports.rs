@@ -165,49 +165,49 @@ fn is_main(this: &VirtualMachine, specifier: JSValue) -> bool {
 
 /// A handler gets what the CommonJS entry point threw ahead of the ticks and microtasks it queued, as in
 /// Node. False: the file keeps its error, and the promise of the entry point rejects with it.
-// HOST_EXPORT(Bun__VM__reportThrowOfCommonJSEntryPoint, c)
-pub(crate) fn report_throw_of_commonjs_entry_point(
+// HOST_EXPORT(Bun__VM__reportCommonJSEntryPointException, c)
+pub(crate) fn report_commonjs_entry_point_exception(
     this: &VirtualMachine,
     specifier: JSValue,
     exception: JSValue,
 ) -> bool {
     this.entry_point_result.is_running_as_cjs.get()
         && is_main(this, specifier)
-        && report_throw_of_entry_point(this, exception)
+        && report_entry_point_exception(this, exception)
 }
 
-// HOST_EXPORT(Bun__VM__reportThrowOfCompiledEntryPoint, c)
-pub(crate) fn report_throw_of_entry_point(this: &VirtualMachine, exception: JSValue) -> bool {
+// HOST_EXPORT(Bun__VM__reportCompiledEntryPointException, c)
+pub(crate) fn report_entry_point_exception(this: &VirtualMachine, exception: JSValue) -> bool {
     let global = this.global();
     // A worker without one stops here, ahead of them too, and so does `node`.
     if bun_jsc::virtual_machine::isBunTest.load(core::sync::atomic::Ordering::Relaxed)
         || (this.worker_ref().is_none()
-            && !this.uncaught_exception_exits_like_node()
+            && !this.should_exit_like_node()
             && !this.has_uncaught_exception_handler(global, true))
     {
         return false;
     }
     if crate::cli::node_options::is_node() {
-        let _ = this.uncaught_exception_of_entry_point(global, exception);
+        let _ = this.entry_point_uncaught_exception(global, exception);
         return true;
     }
     let result = &this.entry_point_result;
-    result.throw_being_reported.set(Some(exception));
-    let handled = this.uncaught_exception_of_entry_point(global, exception);
-    result.throw_being_reported.set(None);
-    result.throw_was_handled.set(Some(handled));
+    result.exception_being_reported.set(Some(exception));
+    let handled = this.entry_point_uncaught_exception(global, exception);
+    result.exception_being_reported.set(None);
+    result.was_exception_handled.set(Some(handled));
     this.pending_internal_promise_reported_at
         .set(this.hot_reload_counter.get());
     false
 }
 
-/// The loader learns of the error behind the handler, which may require the entry point.
-// HOST_EXPORT(Bun__VM__throwOfEntryPointBeingReported, c)
-pub(crate) fn throw_of_entry_point_being_reported(
+/// The loader learns of the error only after the handler, which may require the entry point.
+// HOST_EXPORT(Bun__VM__inFlightEntryPointException, c)
+pub(crate) fn in_flight_entry_point_exception(
     this: &VirtualMachine,
     specifier: JSValue,
 ) -> JSValue {
-    match this.entry_point_result.throw_being_reported.get() {
+    match this.entry_point_result.exception_being_reported.get() {
         Some(exception) if is_main(this, specifier) => exception,
         _ => JSValue::ZERO,
     }

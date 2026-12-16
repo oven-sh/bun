@@ -1373,19 +1373,19 @@ console.log("survived", require("./late.js"));`,
         const first = getSourceMapsSupport();
         const again = getSourceMapsSupport() === first;
         try { setSourceMapsSupport("no"); } catch {}
-        const afterARefusedSet = getSourceMapsSupport() === first;
+        const afterRejectedSet = getSourceMapsSupport() === first;
         setSourceMapsSupport(false);
-        const afterASetToTheSameValues = getSourceMapsSupport() === first;
+        const afterRedundantSet = getSourceMapsSupport() === first;
         const second = getSourceMapsSupport();
         process.setSourceMapsEnabled(false);
         const afterProcessSetSourceMapsEnabled = getSourceMapsSupport() === second;
-        console.log(JSON.stringify({ again, afterARefusedSet, afterASetToTheSameValues, afterProcessSetSourceMapsEnabled }));
+        console.log(JSON.stringify({ again, afterRejectedSet, afterRedundantSet, afterProcessSetSourceMapsEnabled }));
       `;
       expect(await bunRun(["-e", script])).toSpawn(
         JSON.stringify({
           again: true,
-          afterARefusedSet: true,
-          afterASetToTheSameValues: false,
+          afterRejectedSet: true,
+          afterRedundantSet: false,
           afterProcessSetSourceMapsEnabled: false,
         }),
       );

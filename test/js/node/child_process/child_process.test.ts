@@ -5,6 +5,8 @@ import {
   bunEnv,
   bunExe,
   bunRun,
+  isASAN,
+  isDebug,
   isLinux,
   isMacOS,
   isPosix,
@@ -1405,6 +1407,27 @@ describe("spawn()", () => {
     });
   });
 });
+
+// What fails is an assertion.
+it.skipIf(isWindows || !(isASAN || isDebug))(
+  "a listener can exit while the end of a pipe is being reported",
+  async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const child = require("child_process").spawn("cat", { stdio: ["pipe", "pipe", "ignore"] });
+       child.stdout.once("data", () => child.stdin.end()).on("close", () => process.exit(7));
+       child.stdin.write("x");`,
+      ],
+      env: { ...bunEnv, BUN_DESTRUCT_VM_ON_EXIT: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "", stderr: "", exitCode: 7 });
+  },
+);
 
 describe("execFile()", () => {
   it("should execute a file", async () => {

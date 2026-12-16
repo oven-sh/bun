@@ -146,7 +146,7 @@ const VFS_FD_MASK = 0x40000000;
 const ObjectPrototype = Object.prototype;
 const ObjectHasOwn = Object.hasOwn;
 /** `options[name]` as native code reads it. */
-function optionOf(options: any, name: string): any {
+function readOption(options: any, name: string): any {
   const value = options?.[name];
   return value !== undefined && value === ObjectPrototype[name] && !ObjectHasOwn(options, name) ? undefined : value;
 }
@@ -547,7 +547,7 @@ const loaded = { __proto__: null } as unknown as {
 };
 
 /** A thread has one CPU profiler. */
-const cpuProfiler = { __proto__: null, isOfV8: false };
+const cpuProfiler = { __proto__: null, isUsedByNodeV8: false };
 
 /** A worker has something to do to node:fs, and many a worker never loads it. */
 const fsModule = { __proto__: null } as { isLoaded?: boolean; onLoad?(fs: $BunModules["node:fs"]): void };
@@ -594,7 +594,7 @@ export default {
   kCustomPromisifyArgsSymbol,
   kEmptyObject,
   VFS_FD_MASK,
-  optionOf,
+  readOption,
   kInternalSendOptions,
 
   originals,

@@ -1,4 +1,5 @@
 use core::cell::Cell;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bun_core::{ZBox, ZStr, strings};
@@ -19,6 +20,7 @@ use crate::shell::interpreter::{
 use crate::shell::yield_::Yield;
 
 const USAGE: &[u8] = b"usage: rm [-f | -i] [-dIPRrvWx] file ...\n       unlink [--] file\n";
+const ROOT_RULE: &str = "the root and what is directly in it may not be removed";
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Opts {
@@ -109,6 +111,12 @@ fn on_shell_rm_task_done(interp: &mut Interpreter, mut task: Box<ShellRmTask>) -
     let cmd = task.cmd;
     let task_err = task.err.get_mut().take();
     let operand = task.operand.as_bytes();
+    if let Some(rule) = task.refusal.get() {
+        let operand = bstr::BStr::new(operand);
+        let err = Kind::Rm.message(format_args!("\"{operand}\": {rule}\n"));
+        drop(task);
+        return Batch::report(interp, cmd, Some(err), Vec::new());
+    }
     let (is_recursive, was_on_disk) = (task.opts.recursive, task.was_on_disk);
     let cwd = Builtin::shell(interp, cmd).cwd();
     let find_folder = || find_embedded_shell_folder(cwd, operand).filter(|_| !is_recursive);
@@ -200,6 +208,8 @@ pub(crate) struct ShellRmTask {
     /// First error hit by any worker thread. Mutex-wrapped so [`handle_err`]
     /// can take `&self` without an interior `&mut` cast.
     pub(crate) err: bun_threading::Guarded<Option<bun_sys::Error>>,
+    /// The rule that the operand breaks. As in POSIX, the other operands go on, so it is not an `err`.
+    refusal: OnceLock<&'static str>,
     pub(crate) join_style: JoinStyle,
     was_on_disk: bool,
     pub task: ShellTask,
@@ -241,6 +251,7 @@ impl ShellRmTask {
             error_signal,
             running,
             err: bun_threading::Guarded::new(None),
+            refusal: OnceLock::new(),
             join_style: JoinStyle::from_path(root_path),
             was_on_disk: !root_path.is_empty() && is_on_disk_at(cwd, root_path),
             task: ShellTask::new(interp),
@@ -304,6 +315,90 @@ impl ShellRmTask {
         path.to_zbox()
     }
 
+    fn refuse(&self, rule: &'static str) {
+        self.refusal.get_or_init(|| rule);
+    }
+
+    fn refuse_dot_or_dot_dot(&self, dir_task: &DirTask, path: &ZStr) -> Maybe<()> {
+        // No system unlinks these names. The error tells `-f` whether the parent is there.
+        if let Err(e) = bun_sys::unlinkat(self.cwd, path)
+            && !matches!(e.get_errno(), E::EISDIR | E::EPERM | E::EINVAL)
+        {
+            return self.forgive(dir_task, path, &e);
+        }
+        self.refuse("\".\" and \"..\" may not be removed");
+        Ok(())
+    }
+
+    /// The walk normalizes paths, but after a symlink `..` is the parent of its target. Windows resolves `..` in the text.
+    fn normalizes_to_another_dir(&self, operand: &[u8]) -> bool {
+        let is_dot_dot = |path: &&[u8]| bun_paths::basename(path) == b"..";
+        let Some(up) = bun_paths::ancestors(operand).find(is_dot_dot) else {
+            return false;
+        };
+        let is_link = |path: &[u8]| {
+            bun_sys::lstatat(self.cwd, &Path::from(path))
+                .is_ok_and(|stat| bun_sys::S::ISLNK(stat.st_mode as _))
+        };
+        let mut steps_up = 0usize;
+        let has_dot_dot_after_link = bun_paths::ancestors(up).any(|path| {
+            match bun_paths::basename(path) {
+                b".." => steps_up += 1,
+                b"." | b"" => {}
+                _ if steps_up == 0 => {}
+                _ => {
+                    steps_up -= 1;
+                    return is_link(path);
+                }
+            }
+            false
+        });
+        // A filesystem without inode numbers reports `st_ino == 0`.
+        let id = |path: Path| {
+            let stat = bun_sys::fstatat(self.cwd, &path).ok()?;
+            (stat.st_ino != 0).then_some((stat.st_dev, stat.st_ino))
+        };
+        let has_same_id =
+            |path| id(Path::from(path)).is_some_and(|it| id(Path::join(&[path])) == Some(it));
+        // Two bind mounts of a directory have one id, but can have different mounts below them.
+        let real_path = |path: Path| {
+            let flags = bun_sys::O::DIRECTORY | bun_sys::O::RDONLY;
+            let dir = File::from_fd(shell_openat(self.cwd, &path, flags, 0).ok()?);
+            let mut buf = bun_paths::path_buffer_pool::get();
+            Some(bun_sys::get_fd_path(dir.fd(), &mut buf).ok()?.to_vec())
+        };
+        let is_same_dir = |path| {
+            has_same_id(path)
+                && real_path(Path::from(path))
+                    .is_some_and(|it| real_path(Path::join(&[path])) == Some(it))
+        };
+        has_dot_dot_after_link && !is_same_dir(up) && !is_same_dir(operand)
+    }
+
+    /// What can't be compared is passed over: a sandbox can deny a stat, and a filesystem can lack inode numbers.
+    fn is_root(&self, stat: Maybe<bun_sys::Stat>) -> bool {
+        let id = |stat: Maybe<bun_sys::Stat>| {
+            let stat = stat.ok().filter(|stat| stat.st_ino != 0)?;
+            Some((stat.st_dev, stat.st_ino))
+        };
+        id(stat).is_some_and(|it| id(bun_sys::fstatat(self.cwd, &Path::from(b"/"))) == Some(it))
+    }
+
+    /// The rule of [`start`] for an operand whose text hides the root behind a symlink or a bind mount.
+    fn is_in_root(&self, operand: &[u8]) -> bool {
+        let parent = bun_paths::dirname(operand).filter(|parent| !parent.is_empty());
+        self.is_root(bun_sys::fstatat(
+            self.cwd,
+            &Path::from(parent.unwrap_or(b".")),
+        ))
+    }
+
+    /// That rule for the opened operand, which can be a bind mount, or a symlink with a trailing slash.
+    fn is_root_or_in_root(&self, dir: &File) -> bool {
+        self.is_root(bun_sys::fstatat(dir.fd(), &Path::from(b"..")))
+            || self.is_root(bun_sys::fstat(dir.fd()))
+    }
+
     /// Removes what takes no walk. `Some` is the directory to walk.
     fn remove_or_open(&self, dir_task: &DirTask, path: &ZStr) -> Maybe<Option<File>> {
         let is_operand = matches!(dir_task.kind(), DirTaskKind::Root(_));
@@ -314,6 +409,14 @@ impl ShellRmTask {
         }
         if names_two_files(path) {
             return Err(bun_sys::Error::from_code(E::EINVAL, bun_sys::Tag::unlink).with_path(path));
+        }
+        let removes_dirs = self.opts.recursive || self.opts.remove_empty_dirs;
+        if is_operand && removes_dirs && matches!(bun_paths::basename(path), b"." | b"..") {
+            return self.refuse_dot_or_dot_dot(dir_task, path).map(|()| None);
+        }
+        if cfg!(unix) && is_operand && self.is_in_root(path) {
+            self.refuse(ROOT_RULE);
+            return Ok(None);
         }
         if is_operand && let Unlinked::Done = self.remove_entry_file(dir_task, path)? {
             return Ok(None);
@@ -337,6 +440,17 @@ impl ShellRmTask {
             return Err(bun_sys::Error::from_code(E::EISDIR, bun_sys::Tag::TODO).with_path(path));
         }
 
+        // Before the open, which fails if another operand has removed the link meanwhile.
+        if cfg!(unix) && is_operand && self.normalizes_to_another_dir(path) {
+            // An empty directory takes no walk.
+            match bun_sys::rmdirat(self.cwd, path) {
+                Ok(()) => self.verbose_deleted(dir_task, path),
+                Err(e) if e.get_errno() == E::ENOENT => self.forgive(dir_task, path, &e)?,
+                Err(_) => self.refuse("\"..\" after a symbolic link is not supported"),
+            }
+            return Ok(None);
+        }
+
         // The entry was classified as a directory before this open (readdir
         // type, or unlinkat returning EISDIR/EPERM). NOFOLLOW keeps a symlink
         // swapped in between classification and open from redirecting the
@@ -358,6 +472,12 @@ impl ShellRmTask {
             return Ok(None);
         };
 
+        let is_operand = matches!(dir_task.kind(), DirTaskKind::Root(_));
+        if cfg!(unix) && is_operand && self.is_root_or_in_root(&dir) {
+            self.refuse(ROOT_RULE);
+            return Ok(None);
+        }
+
         if self.is_stopped() {
             return Ok(None);
         }
@@ -366,6 +486,8 @@ impl ShellRmTask {
         let mut i: usize = 0;
         let loop_result: Maybe<()> = loop {
             let current = match iterator.next() {
+                // Another operand has removed the directory.
+                Err(e) if e.get_errno() == E::ENOENT && self.opts.force => break Ok(()),
                 Err(e) => break Err(e.with_path(path)),
                 Ok(None) => break Ok(()),
                 Ok(Some(ent)) => ent,

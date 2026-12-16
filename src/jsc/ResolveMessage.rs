@@ -77,7 +77,7 @@ fn esm_package_name(specifier: &[u8]) -> &[u8] {
     &specifier[..end]
 }
 
-pub(crate) fn put_details_of_node_error(
+pub(crate) fn put_node_error_details(
     object: JSValue,
     global: &JSGlobalObject,
     error: &NodeError,
@@ -303,19 +303,19 @@ impl ResolveMessage {
         };
         let value = resolve_error.to_js(global);
         if bun_core::node_module_flags::pretends_to_be_node() {
-            crate::cpp::Bun__captureFramesOfResolveMessage(global, value);
+            crate::cpp::Bun__captureResolveMessageFrames(global, value);
         }
         value
     }
 
-    /// Keeps its own message if `error` has none.
-    pub(crate) fn take_over(
+    /// Applies the code, message and details of `error`. The existing message is kept if that of `error` is empty.
+    pub(crate) fn set_node_error(
         this_value: JSValue,
         global: &JSGlobalObject,
         error: NodeError,
         specifier: &bun_core::String,
     ) -> JsResult<()> {
-        put_details_of_node_error(this_value, global, &error, specifier)?;
+        put_node_error_details(this_value, global, &error, specifier)?;
         if let Some(this) = this_value.as_class_ref::<ResolveMessage>() {
             let message = match error.message.is_empty() {
                 true => Box::from(&*this.get_message()),

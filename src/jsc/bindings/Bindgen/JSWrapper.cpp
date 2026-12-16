@@ -36,9 +36,10 @@ bool JSErrorWrapper::captureStack(VM& vm, bool isConstructing)
 
 void JSErrorWrapper::addStackHeader(const String& header)
 {
-    String stack = tryMakeString(header, m_stackString);
+    RareData& rareData = ensureRareData();
+    String stack = tryMakeString(header, rareData.stackString);
     Locker locker { cellLock() };
-    m_stackString = stack.isNull() ? header : stack;
+    rareData.stackString = stack.isNull() ? header : stack;
     m_stackStringIsFramesOnly = false;
 }
 

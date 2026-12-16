@@ -95,7 +95,7 @@ function returnCallSites(_error, callSites) {
 }
 
 /** The frame that called the caller of `callee`. */
-function getCallSiteAbove(callee) {
+function getCallerCallSite(callee) {
   const target = {};
   const { prepareStackTrace, stackTraceLimit } = Error;
   try {
@@ -115,7 +115,7 @@ function getCallSiteAbove(callee) {
 }
 
 function getCallerLocation() {
-  const callSite = getCallSiteAbove(getCallerLocation);
+  const callSite = getCallerCallSite(getCallerLocation);
   const file = callSite?.getFileName();
   if (!file) return undefined;
   return [callSite.getLineNumber(), callSite.getColumnNumber(), file];

@@ -14,7 +14,7 @@ using Bindgen::Generated::JSDOMException;
 using Bindgen::Generated::JSQuotaExceededError;
 
 // Runs at the end of a collection too, so it allocates no cell.
-static String ownStringOr(const JSObject* object, PropertyName name, JSString* otherwise)
+static String getOwnStringWithFallback(const JSObject* object, PropertyName name, JSString* otherwise)
 {
     unsigned attributes;
     if (PropertyOffset offset = object->structure()->getConcurrently(name.uid(), attributes); isValidOffset(offset)) {
@@ -26,12 +26,12 @@ static String ownStringOr(const JSObject* object, PropertyName name, JSString* o
 
 static String nameForDisplay(const JSDOMException* exception)
 {
-    return ownStringOr(exception, exception->vm().propertyNames->name, exception->m_name.get());
+    return getOwnStringWithFallback(exception, exception->vm().propertyNames->name, exception->m_name.get());
 }
 
 static String messageForDisplay(const JSDOMException* exception)
 {
-    return ownStringOr(exception, exception->vm().propertyNames->message, exception->m_message.get());
+    return getOwnStringWithFallback(exception, exception->vm().propertyNames->message, exception->m_message.get());
 }
 
 static String stackHeader(const JSDOMException* exception)
@@ -70,7 +70,7 @@ String sanitizedErrorMessage(JSGlobalObject* globalObject, ErrorInstance* error)
     return error->sanitizedMessageString(globalObject);
 }
 
-void reconcileStacksOfDOMExceptionsAtGCEnd(VM& vm, CollectionScope collectionScope)
+void reconcileDOMExceptionStacksAtGCEnd(VM& vm, CollectionScope collectionScope)
 {
     auto& subspaces = WebCore::clientData(vm)->heapData().subspaces().m_subspaceForBindgenClass;
     for (auto* subspace : { subspaces[JSDOMException::classIndex], subspaces[JSQuotaExceededError::classIndex] }) {

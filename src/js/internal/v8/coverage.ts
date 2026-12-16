@@ -18,15 +18,15 @@ let directory: string | undefined;
 let isCollecting = false;
 let sourceMapCache: object | undefined;
 
-const sourcesOfModules = new Map<string, string>();
+const moduleSources = new Map<string, string>();
 let beforeEnd: (() => void) | undefined;
 
 /** For a module whose source is not what its file holds. */
-function setSourceOfModule(key: string, source: string) {
-  sourcesOfModules.$set(key, source);
+function setModuleSource(key: string, source: string) {
+  moduleSources.$set(key, source);
 }
 
-function beforeCoverageEnds(callback: () => void) {
+function onBeforeCoverageEnd(callback: () => void) {
   beforeEnd = callback;
 }
 
@@ -48,23 +48,23 @@ function splitQuery(path: string) {
   return index === -1 ? [path, ""] : [path.slice(0, index), path.slice(index)];
 }
 
-const kBuiltin = new RegExp("^(?:bun|internal|node):");
-const kEval = new RegExp("(?:^|[\\\\/])(\\[(?:eval1?|stdin)\\])$");
+const kBuiltinURLPattern = new RegExp("^(?:bun|internal|node):");
+const kEvalNamePattern = new RegExp("(?:^|[\\\\/])(\\[(?:eval1?|stdin)\\])$");
 
 function describeScript(url: string, isTranspiled: boolean, source: string) {
-  if (kBuiltin.test(url)) return;
-  const nameOfEval = kEval.exec(url)?.[1];
-  if (nameOfEval !== undefined) return [nameOfEval, isTranspiled ? (process as any)._eval : source];
+  if (kBuiltinURLPattern.test(url)) return;
+  const evalName = kEvalNamePattern.exec(url)?.[1];
+  if (evalName !== undefined) return [evalName, isTranspiled ? (process as any)._eval : source];
   if (isAbsolute(url)) {
     const { 0: path, 1: query } = isTranspiled ? splitQuery(url) : [url, ""];
     if (isTranspiled) {
       try {
-        source = sourcesOfModules.$get(url) ?? readFileSync(path, "utf8");
+        source = moduleSources.$get(url) ?? readFileSync(path, "utf8");
       } catch {
         return;
       }
       if (source.charCodeAt(0) === 0xfeff) source = source.slice(1);
-      sourcesOfModules.$set(url, source);
+      moduleSources.$set(url, source);
     }
     url = pathToFileURL(path).href + query;
   }
@@ -110,9 +110,9 @@ function endCoverage() {
 }
 
 export default {
-  beforeCoverageEnds,
+  onBeforeCoverageEnd,
   endCoverage,
-  setSourceOfModule,
+  setModuleSource,
   setupCoverageHooks,
   startCoverage,
   takeCoverage,

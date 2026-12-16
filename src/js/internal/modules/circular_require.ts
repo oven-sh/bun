@@ -22,13 +22,13 @@ const CircularRequirePrototypeWarningProxy = new Proxy({}, {
   },
 } as ProxyHandler<object>);
 
-function warnAboutMissingProperties(exports) {
+function installCircularRequireWarning(exports) {
   if (!exports.__esModule && ObjectIsExtensible(exports))
     ObjectSetPrototypeOf(exports, CircularRequirePrototypeWarningProxy);
 }
 
-function warnsAboutMissingProperties(exports) {
+function hasCircularRequireWarning(exports) {
   return !$isProxyObject(exports) && $getPrototypeOf(exports) === CircularRequirePrototypeWarningProxy;
 }
 
-export default { warnAboutMissingProperties, warnsAboutMissingProperties };
+export default { installCircularRequireWarning, hasCircularRequireWarning };

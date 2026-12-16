@@ -107,6 +107,8 @@ pub(crate) struct NodeHTTPResponse {
     /// view. The cached `pendingWriteBuffer` slot GC-roots the JS cell; for
     /// buffers the underlying ArrayBuffer is additionally `pin()`ed.
     pending_pinned_write_owner: Cell<crate::node::StringOrBuffer<'static>>,
+    /// In the place of a pin, for a view without an ArrayBuffer.
+    pending_pinned_write_hold: Cell<Option<bun_jsc::HeldVector>>,
 
     /// Held while the deferred flush is registered.
     auto_flush_ref: Cell<Option<RefPtr<Self>>>,
@@ -2031,6 +2033,7 @@ impl NodeHTTPResponse {
             if let StringOrBuffer::Buffer(bytes) = &owner {
                 bytes.unpin();
             }
+            self.pending_pinned_write_hold.set(None);
             drop(owner);
             let this_value = if js_this.is_empty() {
                 self.get_this_value()
@@ -2418,7 +2421,11 @@ impl NodeHTTPResponse {
                         ab.unpin();
                         None
                     }
-                    Some(ab) => Some(ab.pinned),
+                    Some(ab) => {
+                        let hold = bun_jsc::HeldVector::new_if_unpinned(&ab);
+                        self.pending_pinned_write_hold.set(hold);
+                        Some(ab.pinned)
+                    }
                     None => Some(false),
                 },
                 None => Some(false),
@@ -2616,7 +2623,7 @@ impl NodeHTTPResponse {
     }
 
     /// The whole response went through the socket's own `write()`.
-    pub(crate) fn end_written_elsewhere(&self, cx: &mut JsScope<'_>) {
+    pub(crate) fn end_after_raw_write(&self, cx: &mut JsScope<'_>) {
         if self.is_requested_completed_or_ended() || self.is_socket_closed_or_closing() {
             return;
         }
@@ -2850,11 +2857,8 @@ fn expects_continue(value: &[u8]) -> bool {
 /// The bytes for `raw_request_headers`, and what the dispatcher asks of them.
 fn capture_headers(request: &bun_http1::request::Request<'_>) -> (CapturedHeaders, Dispatch) {
     let mut bits = Dispatch::empty();
-    if request.has_in_connection_or_proxy_connection(b"close") || request.ends_connection() {
+    if request.asks_to_close() || request.ends_connection() {
         bits |= Dispatch::CONNECTION_CLOSE;
-    }
-    if request.has_in_connection_or_proxy_connection(b"upgrade") {
-        bits |= Dispatch::CONNECTION_UPGRADE;
     }
     let mut captured = CapturedHeaders::with_room_for(request.fields());
     for Field { name, value } in request.fields() {
@@ -2874,6 +2878,12 @@ fn capture_headers(request: &bun_http1::request::Request<'_>) -> (CapturedHeader
         } else if name.eq_ignore_ascii_case(b"transfer-encoding") {
             bits |= Dispatch::HAS_TRANSFER_ENCODING;
         }
+    }
+    // Only read together with HAS_UPGRADE.
+    if bits.contains(Dispatch::HAS_UPGRADE)
+        && request.has_in_connection_or_proxy_connection(b"upgrade")
+    {
+        bits |= Dispatch::CONNECTION_UPGRADE;
     }
     (captured, bits)
 }
@@ -2943,6 +2953,7 @@ pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
         bytes_written: Cell::new(0),
         pending_pinned_write_len: Cell::new(0),
         pending_pinned_write_owner: Cell::new(crate::node::StringOrBuffer::EMPTY),
+        pending_pinned_write_hold: Cell::new(None),
         auto_flush_ref: Cell::new(None),
         held: JsCell::new(None),
     });

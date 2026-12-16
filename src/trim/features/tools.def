@@ -19,6 +19,9 @@ feature Fmt "bun fmt"
 feature LintModuleLoading "the module loading of bun lint and bun fmt"
   entered-from command-line
 
+feature LintJavaScript "the JavaScript plugins of bun lint and bun fmt"
+  entered-from command-line
+
 feature Check "bun check, and type checking in bun build and Bun.build"
   entered-from command-line
   minimum 7000000

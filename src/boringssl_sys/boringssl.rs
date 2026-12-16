@@ -962,6 +962,8 @@ pub const BIO_TYPE_SOURCE_SINK: c_int = 0x0400;
 // ═══════════════════════════════════════════════════════════════════════════
 
 bun_opaque::opaque_handle! {
+    /// `struct ssl_method_st` (`typedef ... SSL_METHOD`).
+    pub struct SSL_METHOD;
     /// `struct x509_store_st` (`typedef ... X509_STORE`).
     pub struct X509_STORE;
     /// `struct x509_store_ctx_st` (`typedef ... X509_STORE_CTX`).
@@ -983,8 +985,12 @@ pub type pem_password_cb = unsafe extern "C" fn(*mut c_char, c_int, c_int, *mut 
 
 unsafe extern "C" {
     // ── SSL_CTX ──────────────────────────────────────────────────────────
+    pub safe fn TLS_method() -> *const SSL_METHOD;
+    pub fn SSL_CTX_new(method: *const SSL_METHOD) -> Option<OwnedSslCtx>;
     fn SSL_CTX_free(ctx: *mut SSL_CTX);
     pub safe fn SSL_CTX_get_verify_mode(ctx: &SSL_CTX) -> c_int;
+    /// SAFETY: `ctx` is not shared yet.
+    pub fn SSL_CTX_set_cipher_list(ctx: &SSL_CTX, list: CStrRef<'_>) -> c_int;
     /// Refuses a `sid_ctx_len` over 32 before it reads.
     fn SSL_CTX_set_session_id_context(
         ctx: &SSL_CTX,
@@ -1249,7 +1255,10 @@ bun_opaque::opaque_handle! {
     pub struct SSL_SESSION;
 }
 
-/// `TLS1_3_VERSION` (`openssl/tls1.h`).
+// `openssl/ssl.h`
+pub const TLS1_VERSION: u16 = 0x0301;
+pub const TLS1_1_VERSION: u16 = 0x0302;
+pub const TLS1_2_VERSION: u16 = 0x0303;
 pub const TLS1_3_VERSION: u16 = 0x0304;
 
 unsafe extern "C" {

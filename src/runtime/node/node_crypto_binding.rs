@@ -237,7 +237,7 @@ fn schedule(
 ) {
     let global = cx.global();
     let callback =
-        (cx.vm()).callback_of_async_hooks_request(AsyncHooksEvent::RandomBytesRequest, callback);
+        (cx.vm()).async_hooks_request_callback(AsyncHooksEvent::RandomBytesRequest, callback);
     Job::<RandomFillJob>::schedule(
         cx,
         job,
@@ -963,7 +963,7 @@ pub(crate) fn scrypt<'a>(
     }
     let (buf, bytes) = ArrayBuffer::alloc::<{ JSType::ArrayBuffer }>(global, params.keylen)?;
     let callback =
-        (cx.vm()).callback_of_async_hooks_request(AsyncHooksEvent::ScryptRequest, callback.to_js());
+        (cx.vm()).async_hooks_request_callback(AsyncHooksEvent::ScryptRequest, callback.to_js());
     Job::<ScryptJob>::schedule(
         &cx,
         ScryptJob {
@@ -1160,7 +1160,7 @@ pub(crate) fn argon2<'a>(
     let cx = cx.js_thread();
     let global = cx.global();
     let callback =
-        (cx.vm()).callback_of_async_hooks_request(AsyncHooksEvent::Argon2Request, callback.to_js());
+        (cx.vm()).async_hooks_request_callback(AsyncHooksEvent::Argon2Request, callback.to_js());
     Job::<Argon2<Vec<u8>>>::schedule(
         &cx,
         Argon2::new(

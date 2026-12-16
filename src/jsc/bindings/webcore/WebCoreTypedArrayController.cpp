@@ -27,6 +27,7 @@
 
 #include "WebCoreTypedArrayController.h"
 
+#include "HeldVectors.h"
 #include "JSDOMConvertBufferSource.h"
 
 #include <JavaScriptCore/ArrayBuffer.h>
@@ -41,7 +42,10 @@ WebCoreTypedArrayController::WebCoreTypedArrayController(bool allowAtomicsWait)
 {
 }
 
-WebCoreTypedArrayController::~WebCoreTypedArrayController() = default;
+WebCoreTypedArrayController::~WebCoreTypedArrayController()
+{
+    Bun::HeldVectors::didDestroyVM();
+}
 
 JSC::JSArrayBuffer* WebCoreTypedArrayController::toJS(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSGlobalObject* globalObject, JSC::ArrayBuffer& buffer)
 {
@@ -51,6 +55,8 @@ JSC::JSArrayBuffer* WebCoreTypedArrayController::toJS(JSC::JSGlobalObject* lexic
 void WebCoreTypedArrayController::registerWrapper(JSC::JSGlobalObject*, JSC::ArrayBuffer& native, JSC::JSArrayBuffer& wrapper)
 {
     native.m_wrapper = JSC::Weak<JSC::JSArrayBuffer>(&wrapper, &m_owner);
+    // transfer(), a transfer list and napi_detach_arraybuffer() all take a wrapper.
+    Bun::HeldVectors::willBeDetachable(native);
 }
 
 bool WebCoreTypedArrayController::isAtomicsWaitAllowedOnCurrentThread()

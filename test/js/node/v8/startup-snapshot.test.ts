@@ -645,6 +645,29 @@ describe("a file that is not what the builder wrote", () => {
     });
   });
 
+  test.concurrent.each([
+    ["shadows", "context", "a function of node:async_hooks lacks the async context of its module"],
+    ["sets", "hasConstructorRun", `it cannot change the variable "asyncContext" of a built-in module`],
+  ])("is refused when it %s the async context of node:async_hooks", async (_, variable, reason) => {
+    const builder = `const { AsyncLocalStorage } = require("async_hooks"); new AsyncLocalStorage(); const call = AsyncLocalStorage.snapshot();`;
+    using dir = tempDir("snapshot", { "builder.js": withMain(builder, `return call(() => 1)`) });
+    await buildWithBun(String(dir));
+    const { blob, header, body } = readBlob(String(dir));
+    expect(await load(String(dir), "b.blob", blob)).toMatchObject({ stdout: "1", exitCode: 0 });
+
+    const stringRecord = (text: string) => Buffer.from([1, text.length << 1, ...Buffer.from(text)]);
+    const start = blob.indexOf(stringRecord(variable));
+    expect(start).toBeGreaterThan(body);
+    const end = start + stringRecord(variable).length;
+    const changed = Buffer.concat([blob.subarray(0, start), stringRecord("asyncContext"), blob.subarray(end)]);
+    changed.writeBigUInt64LE(BigInt(changed.length - body), header);
+    changed.writeBigUInt64LE(Bun.hash.xxHash3(changed.subarray(body)), header + 8);
+    expect(await load(String(dir), "c.blob", changed)).toMatchObject({
+      stderr: `Failed to load the startup snapshot: ${reason}.`,
+      exitCode: 14,
+    });
+  });
+
   test.concurrent("runs without a code cache that is not for its text", async () => {
     using dir = tempDir("snapshot", { "builder.js": withMain(`const value = () => "before";`, `return value()`) });
     await buildWithBun(String(dir));

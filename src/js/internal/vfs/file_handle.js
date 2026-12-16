@@ -11,7 +11,7 @@ const {
 
 const { createEBADF } = require("internal/vfs/errors");
 const { stringToFlags, toUnixTimestamp } = require("internal/vfs/util");
-const { parseFileMode } = require("internal/validators");
+const { parseFileMode } = require("internal/fs/validators");
 
 const kPath = Symbol("kPath");
 const kFlags = Symbol("kFlags");

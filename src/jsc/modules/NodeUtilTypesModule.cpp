@@ -360,7 +360,7 @@ static bool nonIndexObjectSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedA
 }
 
 // Empty for a hole.
-static ALWAYS_INLINE JSValue elementUnlessHole(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, JSC::JSObject* array, uint64_t index)
+static ALWAYS_INLINE JSValue getElementOrEmpty(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, JSC::JSObject* array, uint64_t index)
 {
     if (JSValue element = array->tryGetIndexQuickly(index)) [[likely]]
         return element;
@@ -373,7 +373,7 @@ static ALWAYS_INLINE JSValue elementUnlessHole(JSC::JSGlobalObject* globalObject
     return isOwn ? element : JSValue();
 }
 
-static void collectElementsFrom(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, JSC::JSObject* array, uint64_t start, JSC::MarkedArgumentBuffer& elements)
+static void collectRemainingElements(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, JSC::JSObject* array, uint64_t start, JSC::MarkedArgumentBuffer& elements)
 {
     JSC::PropertyNameArrayBuilder names(globalObject->vm(), JSC::PropertyNameMode::Strings, JSC::PrivateSymbolMode::Exclude);
     array->methodTable()->getOwnPropertyNames(array, globalObject, names, JSC::DontEnumPropertiesMode::Exclude);
@@ -392,10 +392,10 @@ static void collectElementsFrom(JSC::JSGlobalObject* globalObject, JSC::ThrowSco
 static bool sparseArraySubsequence(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBuffer& gcBuffer, CycleState& cycles, JSC::ThrowScope& scope, JSC::JSObject* actualObject, uint64_t actualStart, JSC::JSObject* expectedObject, uint64_t expectedStart)
 {
     JSC::MarkedArgumentBuffer actual;
-    collectElementsFrom(globalObject, scope, actualObject, actualStart, actual);
+    collectRemainingElements(globalObject, scope, actualObject, actualStart, actual);
     RETURN_IF_EXCEPTION(scope, false);
     JSC::MarkedArgumentBuffer expected;
-    collectElementsFrom(globalObject, scope, expectedObject, expectedStart, expected);
+    collectRemainingElements(globalObject, scope, expectedObject, expectedStart, expected);
     RETURN_IF_EXCEPTION(scope, false);
 
     size_t actualPos = 0;
@@ -427,11 +427,11 @@ static bool arraySubsequence(JSC::JSGlobalObject* globalObject, JSC::MarkedArgum
     uint64_t actualPos = 0;
     for (uint64_t i = 0; i < expectedLength; i++) {
         const uint64_t lastCandidate = actualLength - expectedLength + i;
-        JSValue expectedElement = elementUnlessHole(globalObject, scope, expectedObject, i);
+        JSValue expectedElement = getElementOrEmpty(globalObject, scope, expectedObject, i);
         RETURN_IF_EXCEPTION(scope, false);
         bool matched = false;
         while (actualPos <= lastCandidate) {
-            JSValue actualElement = elementUnlessHole(globalObject, scope, actualObject, actualPos);
+            JSValue actualElement = getElementOrEmpty(globalObject, scope, actualObject, actualPos);
             RETURN_IF_EXCEPTION(scope, false);
             if (!actualElement || !expectedElement)
                 return sparseArraySubsequence(globalObject, gcBuffer, cycles, scope, actualObject, actualPos, expectedObject, i);
@@ -461,7 +461,7 @@ public:
         while (m_firstUnused < m_isUsed.size() && m_isUsed[m_firstUnused])
             m_firstUnused++;
     }
-    template<typename Matches> bool useFirst(JSC::ThrowScope& scope, Matches matches)
+    template<typename Matches> bool consumeFirstMatch(JSC::ThrowScope& scope, Matches matches)
     {
         for (size_t i = m_firstUnused; i < m_isUsed.size(); i++) {
             if (m_isUsed[i])
@@ -494,7 +494,7 @@ static bool mapSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBuff
     Candidates candidates;
     JSValue key, value;
     auto expectedIter = JSC::JSMapIterator::create(vm, globalObject->mapIteratorStructure(), expectedMap, JSC::IterationKind::Entries);
-    WTF::HashMap<JSC::JSCell*, size_t> indexOfKey;
+    WTF::HashMap<JSC::JSCell*, size_t> indexByKey;
     while (expectedIter->nextKeyValue(globalObject, key, value)) {
         JSValue actualValue = actualMap->get(globalObject, key);
         RETURN_IF_EXCEPTION(scope, false);
@@ -509,22 +509,22 @@ static bool mapSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBuff
         }
 
         if (!std::exchange(isListed, true)) {
-            JSValue actualKey, valueOfKey;
+            JSValue actualKey, entryValue;
             auto actualIter = JSC::JSMapIterator::create(vm, globalObject->mapIteratorStructure(), actualMap, JSC::IterationKind::Entries);
-            while (actualIter->nextKeyValue(globalObject, actualKey, valueOfKey)) {
+            while (actualIter->nextKeyValue(globalObject, actualKey, entryValue)) {
                 if (!actualKey.isObject())
                     continue;
                 entries.appendWithCrashOnOverflow(actualKey);
-                entries.appendWithCrashOnOverflow(valueOfKey);
+                entries.appendWithCrashOnOverflow(entryValue);
                 candidates.append();
             }
         }
         if (has) {
-            if (indexOfKey.isEmpty()) {
+            if (indexByKey.isEmpty()) {
                 for (size_t i = 0; i < entries.size(); i += 2)
-                    indexOfKey.add(entries.at(i).asCell(), i / 2);
+                    indexByKey.add(entries.at(i).asCell(), i / 2);
             }
-            if (auto found = indexOfKey.find(key.asCell()); found != indexOfKey.end() && !candidates.isUsed(found->value)) {
+            if (auto found = indexByKey.find(key.asCell()); found != indexByKey.end() && !candidates.isUsed(found->value)) {
                 size_t index = found->value;
                 bool equal = compareBranch(globalObject, gcBuffer, cycles, scope, actualValue, value);
                 RETURN_IF_EXCEPTION(scope, false);
@@ -534,7 +534,7 @@ static bool mapSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBuff
                 }
             }
         }
-        bool matched = candidates.useFirst(scope, [&](size_t i) {
+        bool matched = candidates.consumeFirstMatch(scope, [&](size_t i) {
             // Found to differ above.
             if (entries.at(i * 2) == key)
                 return false;
@@ -559,14 +559,14 @@ static bool setSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBuff
     JSC::JSSet* expectedSet = uncheckedDowncast<JSC::JSSet>(expected.asCell());
 
     JSC::MarkedArgumentBuffer expectedObjects;
-    size_t leadingObjectsInBoth = 0;
+    size_t commonLeadingObjectCount = 0;
     JSValue item;
     auto expectedIter = JSC::JSSetIterator::create(vm, globalObject->setIteratorStructure(), expectedSet, JSC::IterationKind::Keys);
     auto sameOrderIter = JSC::JSSetIterator::create(vm, globalObject->setIteratorStructure(), actualSet, JSC::IterationKind::Keys);
     bool isInSameOrder = true;
     while ((item = expectedIter->nextWithAdvance(vm))) {
         if (isInSameOrder && (isInSameOrder = sameOrderIter->nextWithAdvance(vm) == item)) {
-            leadingObjectsInBoth += item.isObject();
+            commonLeadingObjectCount += item.isObject();
             continue;
         }
         if (item.isObject()) {
@@ -587,15 +587,15 @@ static bool setSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedArgumentBuff
     while (actualIter->next(globalObject, item)) {
         if (!item.isObject())
             continue;
-        if (leadingObjectsInBoth) {
-            leadingObjectsInBoth--;
+        if (commonLeadingObjectCount) {
+            commonLeadingObjectCount--;
             continue;
         }
         actualObjects.appendWithCrashOnOverflow(item);
         candidates.append();
     }
     for (size_t i = 0; i < expectedObjects.size(); i++) {
-        bool matched = candidates.useFirst(scope, [&](size_t candidate) {
+        bool matched = candidates.consumeFirstMatch(scope, [&](size_t candidate) {
             return compareBranch(globalObject, gcBuffer, cycles, scope, actualObjects.at(candidate), expectedObjects.at(i));
         });
         RETURN_IF_EXCEPTION(scope, false);

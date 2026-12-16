@@ -291,8 +291,8 @@ function packCertificateCompression(algorithms) {
 }
 
 // Reads each option by name, as Node does, so an inherited one, a getter and a non-enumerable one count. A spread would drop them.
-function readSecureContextOptions(options, isOfServer = false) {
-  const { optionOf } = require("internal/shared");
+function readSecureContextOptions(options, isServerContext = false) {
+  const { readOption } = require("internal/shared");
   return {
     __proto__: null,
     pfx: options.pfx,
@@ -304,33 +304,35 @@ function readSecureContextOptions(options, isOfServer = false) {
     minVersion: options.minVersion,
     maxVersion: options.maxVersion,
     secureProtocol: options.secureProtocol,
-    crl: isOfServer ? options.crl : optionOf(options, "crl"),
-    sigalgs: isOfServer ? options.sigalgs : optionOf(options, "sigalgs"),
+    crl: isServerContext ? options.crl : readOption(options, "crl"),
+    sigalgs: isServerContext ? options.sigalgs : readOption(options, "sigalgs"),
     ciphers: options.ciphers,
     ecdhCurve: options.ecdhCurve,
     dhparam: options.dhparam,
     honorCipherOrder: options.honorCipherOrder,
-    secureOptions: isOfServer ? options.secureOptions : optionOf(options, "secureOptions"),
-    sessionIdContext: optionOf(options, "sessionIdContext"),
+    secureOptions: isServerContext ? options.secureOptions : readOption(options, "secureOptions"),
+    sessionIdContext: readOption(options, "sessionIdContext"),
     sessionTimeout: options.sessionTimeout,
     ticketKeys: options.ticketKeys,
     privateKeyIdentifier: options.privateKeyIdentifier,
     privateKeyEngine: options.privateKeyEngine,
-    allowPartialTrustChain: isOfServer ? options.allowPartialTrustChain : optionOf(options, "allowPartialTrustChain"),
-    certificateCompression: optionOf(options, "certificateCompression"),
-    singleUse: optionOf(options, "singleUse"),
+    allowPartialTrustChain: isServerContext
+      ? options.allowPartialTrustChain
+      : readOption(options, "allowPartialTrustChain"),
+    certificateCompression: readOption(options, "certificateCompression"),
+    singleUse: readOption(options, "singleUse"),
     // Not in Node: what else the native parser takes. ALPNProtocols belongs to the socket, not to the context.
     servername: options.servername,
-    serverName: optionOf(options, "serverName"),
-    keyFile: optionOf(options, "keyFile"),
-    certFile: optionOf(options, "certFile"),
-    caFile: optionOf(options, "caFile"),
-    dhParamsFile: optionOf(options, "dhParamsFile"),
-    lowMemoryMode: optionOf(options, "lowMemoryMode"),
+    serverName: readOption(options, "serverName"),
+    keyFile: readOption(options, "keyFile"),
+    certFile: readOption(options, "certFile"),
+    caFile: readOption(options, "caFile"),
+    dhParamsFile: readOption(options, "dhParamsFile"),
+    lowMemoryMode: readOption(options, "lowMemoryMode"),
     requestCert: options.requestCert,
     rejectUnauthorized: options.rejectUnauthorized,
-    clientRenegotiationLimit: optionOf(options, "clientRenegotiationLimit"),
-    clientRenegotiationWindow: optionOf(options, "clientRenegotiationWindow"),
+    clientRenegotiationLimit: readOption(options, "clientRenegotiationLimit"),
+    clientRenegotiationWindow: readOption(options, "clientRenegotiationWindow"),
   };
 }
 
@@ -674,11 +676,11 @@ function validatePsk(psk: ArrayBufferView) {
 }
 
 function readPskOptions(options: Record<string, any>, isTLSServer: boolean): $Node.PskOptions | undefined {
-  const { optionOf } = require("internal/shared");
-  const callback = optionOf(options, "pskCallback");
+  const { readOption } = require("internal/shared");
+  const callback = readOption(options, "pskCallback");
   if (callback) validateFunction(maskPsk(callback), isTLSServer ? "options.pskCallback" : "pskCallback");
   else if (!isTLSServer) return;
-  const identityHint = optionOf(options, "pskIdentityHint") || "";
+  const identityHint = readOption(options, "pskIdentityHint") || "";
   validateString(identityHint, "options.pskIdentityHint");
   if (callback) return { callback, identityHint };
 }

@@ -110,17 +110,17 @@ pub(crate) struct Parsed {
     pub unhandled: Vec<Box<[u8]>>,
     pub error: Option<Vec<u8>>,
     /// Bun's own flags, each followed by its value.
-    pub of_bun: Vec<Box<[u8]>>,
-    /// How many words are flags, their values or the `--` after them.
+    pub bun_args: Vec<Box<[u8]>>,
+    /// How many args are flags, their values or the `--` after them.
     pub consumed: usize,
 }
 
 /// `ParseNodeOptionsEnvVar`
 #[optimize(size)]
 pub(crate) fn split_environment_variable(text: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
-    let mut words: Vec<Vec<u8>> = Vec::new();
+    let mut args: Vec<Vec<u8>> = Vec::new();
     let mut is_in_string = false;
-    let mut starts_word = true;
+    let mut starts_arg = true;
     let mut bytes = text.iter().copied();
     while let Some(mut byte) = bytes.next() {
         if byte == b'\\' && is_in_string {
@@ -128,46 +128,46 @@ pub(crate) fn split_environment_variable(text: &[u8]) -> Result<Vec<Vec<u8>>, &'
                 .next()
                 .ok_or("invalid value for NODE_OPTIONS (invalid escape)\n")?;
         } else if byte == b' ' && !is_in_string {
-            starts_word = true;
+            starts_arg = true;
             continue;
         } else if byte == b'"' {
             is_in_string = !is_in_string;
             continue;
         }
-        match words.last_mut() {
-            Some(word) if !starts_word => word.push(byte),
+        match args.last_mut() {
+            Some(arg) if !starts_arg => arg.push(byte),
             _ => {
-                words.push(vec![byte]);
-                starts_word = false;
+                args.push(vec![byte]);
+                starts_arg = false;
             }
         }
     }
     if is_in_string {
         return Err("invalid value for NODE_OPTIONS (unterminated string)\n");
     }
-    Ok(words)
+    Ok(args)
 }
 
-fn bun_param(word: &[u8]) -> Option<&'static bun_clap::Param<usize>> {
-    AUTO_TABLE.params().iter().find(|param| match word {
+fn bun_param(arg: &[u8]) -> Option<&'static bun_clap::Param<usize>> {
+    AUTO_TABLE.params().iter().find(|param| match arg {
         [b'-', b'-', long @ ..] => param.names.long == Some(long),
         [b'-', short] => param.names.short == Some(*short),
         _ => false,
     })
 }
 
-fn bun_param_takes_next_word(word: &[u8]) -> Option<bool> {
+fn bun_param_takes_next_arg(arg: &[u8]) -> Option<bool> {
     use bun_clap::Values;
-    let word = NODE_SHORT_ALIASES
+    let arg = NODE_SHORT_ALIASES
         .iter()
-        .find_map(|(from, to)| (*from == word).then_some(*to))
-        .unwrap_or(word);
-    bun_param(word).map(|param| matches!(param.takes_value, Values::One | Values::Many))
+        .find_map(|(from, to)| (*from == arg).then_some(*to))
+        .unwrap_or(arg);
+    bun_param(arg).map(|param| matches!(param.takes_value, Values::One | Values::Many))
 }
 
-/// Whether Node has the option that `word` names, and Bun's own parser has not.
-pub(crate) fn is_flag_of_node_alone(word: &[u8]) -> bool {
-    let name = without_value(word);
+/// Whether `arg` is a Node option that Bun's own parser does not know.
+pub(crate) fn is_node_only_flag(arg: &[u8]) -> bool {
+    let name = without_value(arg);
     if !name.starts_with(b"--") || bun_param(name).is_some() {
         return false;
     }
@@ -179,7 +179,7 @@ pub(crate) fn is_flag_of_node_alone(word: &[u8]) -> bool {
 }
 
 /// Flags that mean something else to `bun` than to `node`.
-fn is_buns_own(name: &[u8], value: Option<&[u8]>) -> bool {
+fn is_bun_specific_flag(name: &[u8], value: Option<&[u8]>) -> bool {
     if is_node() {
         return false;
     }
@@ -197,21 +197,21 @@ fn maps_extension_to_loader(value: &[u8]) -> bool {
         && !strings::contains_char(value, b'/')
 }
 
-/// Also through the `node` that `--bun` or a Docker image of Bun puts on the `PATH`.
-fn runs_among_processes_of_bun() -> bool {
+/// Whether this runs as `bun`, or as the `node` shim that `--bun` or a Docker image of Bun puts on the `PATH`.
+fn is_bun_or_node_shim() -> bool {
     !is_node()
         || (exec_path().and_then(bun_paths::dirname))
             .is_some_and(|directory| bun_paths::basename(directory).starts_with(b"bun-node"))
 }
 
 fn was_given_to_process(name: &[u8]) -> bool {
-    let of_environment = (env_var::NODE_OPTIONS.get())
+    let from_environment = (env_var::NODE_OPTIONS.get())
         .and_then(|text| split_environment_variable(text).ok())
         .unwrap_or_default();
     let exec_argv = process_exec_argv();
-    (of_environment.iter().map(Vec::as_slice))
+    (from_environment.iter().map(Vec::as_slice))
         .chain(exec_argv.iter().copied())
-        .any(|word| matches!(normalize(word).strip_prefix(name), Some([] | [b'=', ..])))
+        .any(|arg| matches!(normalize(arg).strip_prefix(name), Some([] | [b'=', ..])))
 }
 
 /// Next.js puts `process.execArgv` into `NODE_OPTIONS`, and writes `-b` as `--b`. `resolved` is the
@@ -220,34 +220,34 @@ fn may_come_from_exec_argv(written: &[u8], resolved: &[u8], source: Source) -> b
     let written = normalize(written);
     // `-e=code`
     if let [b'-', short, _, ..] = *written
-        && bun_param_takes_next_word(&[b'-', short]) == Some(true)
-        && runs_among_processes_of_bun()
+        && bun_param_takes_next_arg(&[b'-', short]) == Some(true)
+        && is_bun_or_node_shim()
     {
         return true;
     }
-    let is_buns = bun_param_takes_next_word(&written).is_some()
+    let is_bun_flag = bun_param_takes_next_arg(&written).is_some()
         && !matches!(resolved, b"--help" | b"--version");
     let option = find(resolved);
-    if is_buns && option.is_none() {
+    if is_bun_flag && option.is_none() {
         return true;
     }
-    runs_among_processes_of_bun()
-        && (is_buns && !option.is_some_and(NodeOption::is_allowed_in_environment)
+    is_bun_or_node_shim()
+        && (is_bun_flag && !option.is_some_and(NodeOption::is_allowed_in_environment)
             || resolved == b"--env-file-if-exists"
             || source == Source::WorkerEnvironment
                 && (written.len() <= b"--b".len() || was_given_to_process(&written)))
 }
 
-/// `new Worker(file, { execArgv: process.execArgv })`: what belongs to the process holds already.
-fn repeats_exec_argv_of_process(word: &[u8], source: Source) -> bool {
+/// `new Worker(file, { execArgv: process.execArgv })`: process-wide flags already apply.
+fn repeats_process_exec_argv(arg: &[u8], source: Source) -> bool {
     source == Source::WorkerExecArgv
-        && !normalize(word).starts_with(b"--disallow-code-generation-from-strings")
-        && runs_among_processes_of_bun()
-        && process_exec_argv().contains(&word)
+        && !normalize(arg).starts_with(b"--disallow-code-generation-from-strings")
+        && is_bun_or_node_shim()
+        && process_exec_argv().contains(&arg)
 }
 
-pub(crate) fn without_value(word: &[u8]) -> &[u8] {
-    strings::index_of_char_usize(word, b'=').map_or(word, |end| &word[..end])
+pub(crate) fn without_value(arg: &[u8]) -> &[u8] {
+    strings::index_of_char_usize(arg, b'=').map_or(arg, |end| &arg[..end])
 }
 
 pub(crate) fn normalize(name: &[u8]) -> Vec<u8> {
@@ -263,11 +263,11 @@ pub(crate) fn normalize(name: &[u8]) -> Vec<u8> {
 /// Whether `--name`, given without its dashes and without `=`, is an option of Node whose value
 /// is the next argument.
 pub(crate) fn long_flag_takes_value(name: &[u8]) -> bool {
-    call_removable!(NodeOptions, ReturnDefault, takes_value_by_table, name)
+    call_removable!(NodeOptions, ReturnDefault, node_option_takes_value, name)
 }
 
 #[inline(never)]
-fn takes_value_by_table(name: &[u8]) -> bool {
+fn node_option_takes_value(name: &[u8]) -> bool {
     let name = normalize(&[b"--", name].concat());
     if config_file::is_bare_flag(&name) {
         return false;
@@ -283,11 +283,11 @@ fn takes_value_by_table(name: &[u8]) -> bool {
 
 /// Node ignores the value of its booleans. The flags that Bun 1.4 knew by this spelling go on refusing one.
 #[optimize(size)]
-fn unexpected_value_of_long_flag(name: &[u8]) -> bun_clap::UnexpectedValue {
-    use bun_clap::UnexpectedValue::{IsIgnored, IsRefused, SkipsFlag};
+fn unexpected_value_policy(name: &[u8]) -> bun_clap::UnexpectedValue {
+    use bun_clap::UnexpectedValue::{Ignore, Reject, SkipFlag};
     let dashed = normalize(name);
     match &*dashed {
-        b"abort-on-uncaught-exception" | b"jitless" => SkipsFlag,
+        b"abort-on-uncaught-exception" | b"jitless" => SkipFlag,
         b"enable-source-maps"
         | b"entry-url"
         | b"experimental-dtls"
@@ -297,34 +297,34 @@ fn unexpected_value_of_long_flag(name: &[u8]) -> bun_clap::UnexpectedValue {
         | b"frozen-intrinsics"
         | b"permission"
         | b"permission-audit"
-        | b"trace-sync-io" => IsIgnored,
+        | b"trace-sync-io" => Ignore,
         it if it.starts_with(b"allow-")
             || it.starts_with(b"report-")
             || it.ends_with(b"require-module") =>
         {
-            IsIgnored
+            Ignore
         }
-        it if it == name => IsRefused,
-        it if call_removable!(NodeOptions, ReturnDefault, is_boolean_by_table, it) => IsIgnored,
-        _ => SkipsFlag,
+        it if it == name => Reject,
+        it if call_removable!(NodeOptions, ReturnDefault, is_boolean_node_option, it) => Ignore,
+        _ => SkipFlag,
     }
 }
 
 #[inline(never)]
-fn is_boolean_by_table(name: &[u8]) -> bool {
+fn is_boolean_node_option(name: &[u8]) -> bool {
     let positive = name.strip_prefix(b"no-").unwrap_or(name);
     find(&[b"--", positive].concat()).is_some_and(|option| option.kind == Kind::Boolean)
 }
 
 pub(crate) const FLAGS: bun_clap::NodeFlags = bun_clap::NodeFlags {
     takes_value: long_flag_takes_value,
-    unexpected_value: unexpected_value_of_long_flag,
-    reads_underscores: true,
+    unexpected_value: unexpected_value_policy,
+    accepts_underscores: true,
 };
 
-/// The other one of `x` and `no-x`, if `--name` has the last word.
+/// The opposite flag (`x` for `no-x`, and the reverse), if `--name` overrides it.
 #[cold]
-pub(crate) fn overruled_by(name: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn overridden_flag(name: &[u8]) -> Option<Vec<u8>> {
     removable_body!(NodeOptions, ReturnDefault, {
         let name = normalize(&[b"--", name].concat());
         let (positive, opposite) = match name.strip_prefix(b"--no-") {
@@ -337,18 +337,18 @@ pub(crate) fn overruled_by(name: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
-/// Whether the argument after `word` is its value.
-pub(crate) fn takes_next_word(word: &[u8], next: Option<&[u8]>) -> bool {
-    if matches!(word, b"-p" | b"--print") && matches!(next, Some(b"-e" | b"--eval")) {
+/// Whether the argument after `arg` is its value.
+pub(crate) fn takes_next_arg(arg: &[u8], next: Option<&[u8]>) -> bool {
+    if matches!(arg, b"-p" | b"--print") && matches!(next, Some(b"-e" | b"--eval")) {
         return false;
     }
-    if let Some(takes) = bun_param_takes_next_word(word) {
+    if let Some(takes) = bun_param_takes_next_arg(arg) {
         return takes;
     }
-    match word.strip_prefix(b"--") {
+    match arg.strip_prefix(b"--") {
         Some(name) if !strings::contains_char(name, b'=') => {
             if strings::contains_char(name, b'_')
-                && let Some(takes) = bun_param_takes_next_word(&normalize(word))
+                && let Some(takes) = bun_param_takes_next_arg(&normalize(arg))
             {
                 return takes;
             }
@@ -358,44 +358,44 @@ pub(crate) fn takes_next_word(word: &[u8], next: Option<&[u8]>) -> bool {
     }
 }
 
-/// The words of `argv` that `process.execArgv` lists.
-pub(crate) fn exec_argv_words<'a>(argv: &[&'a [u8]]) -> Vec<&'a [u8]> {
+/// The args of `argv` that `process.execArgv` lists.
+pub(crate) fn collect_exec_argv<'a>(argv: &[&'a [u8]]) -> Vec<&'a [u8]> {
     split_argv(argv).0
 }
 
 /// The flags, whether `run` stands among them, and what follows.
 pub(crate) fn split_argv<'a, 'b>(argv: &'b [&'a [u8]]) -> (Vec<&'a [u8]>, bool, &'b [&'a [u8]]) {
     if is_node() {
-        let words = argv.get(1..).unwrap_or_default();
+        let args = argv.get(1..).unwrap_or_default();
         let consumed =
-            removable_body_behind_value!(Tools, { parse(words, Source::CommandLine).consumed });
-        let (flags, rest) = words.split_at(consumed);
+            removable_body_behind_value!(Tools, { parse(args, Source::CommandLine).consumed });
+        let (flags, rest) = args.split_at(consumed);
         let ([flags @ .., b"--"] | flags) = flags;
         return (flags.to_vec(), false, rest);
     }
-    let mut words = Vec::new();
+    let mut args = Vec::new();
     let mut seen_run = false;
     let mut index = 1;
-    while let Some(&word) = argv.get(index) {
-        if word == b"--" {
+    while let Some(&arg) = argv.get(index) {
+        if arg == b"--" {
             break;
         }
-        if word.starts_with(b"-") && word != b"-" {
-            words.push(word);
-            if takes_next_word(word, argv.get(index + 1).copied())
+        if arg.starts_with(b"-") && arg != b"-" {
+            args.push(arg);
+            if takes_next_arg(arg, argv.get(index + 1).copied())
                 && let Some(&value) = argv.get(index + 1)
             {
-                words.push(value);
+                args.push(value);
                 index += 1;
             }
-        } else if !seen_run && word == b"run" {
+        } else if !seen_run && arg == b"run" {
             seen_run = true;
         } else {
             break;
         }
         index += 1;
     }
-    (words, seen_run, argv.get(index..).unwrap_or_default())
+    (args, seen_run, argv.get(index..).unwrap_or_default())
 }
 
 #[optimize(size)]
@@ -403,28 +403,35 @@ fn message(parts: &[&[u8]]) -> Option<Vec<u8>> {
     Some(parts.concat())
 }
 
+/// Earlier versions of Node have these. To skip one like other unknown options is to run without it.
+pub(crate) const REMOVED_RESTRICTIONS: [&[u8]; 3] = [
+    b"experimental-permission",
+    b"experimental-policy",
+    b"policy-integrity",
+];
+
 /// `OptionsParser::Parse`
-pub(crate) fn parse(words: &[&[u8]], source: Source) -> Parsed {
-    parse_words(words, source, false)
+pub(crate) fn parse(args: &[&[u8]], source: Source) -> Parsed {
+    parse_args(args, source, false)
 }
 
 /// Next to `--test` and `--bench`, which are Node's, every flag means what it means to Node.
 #[optimize(size)]
-fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> Parsed {
-    let mut skipped_buns_own = false;
+fn parse_args(args: &[&[u8]], source: Source, mut runs_node_runner: bool) -> Parsed {
+    let mut skipped_bun_specific_flag = false;
     let is_environment = matches!(source, Source::Environment | Source::WorkerEnvironment);
     let knows_process_options =
         !matches!(source, Source::WorkerEnvironment | Source::WorkerExecArgv);
     let has_bun_flags = matches!(source, Source::CommandLine | Source::WorkerExecArgv);
     let skips_unknown = source == Source::Environment;
-    // Without quotes around it, the code of `-e` goes on for an unknown number of words.
-    let mut may_be_code = false;
+    // Without quotes around it, the code of `-e` goes on for an unknown number of args.
+    let mut may_be_eval_code = false;
 
     let mut parsed = Parsed::default();
-    let mut remaining: std::collections::VecDeque<&[u8]> = words.iter().copied().collect();
+    let mut remaining: std::collections::VecDeque<&[u8]> = args.iter().copied().collect();
 
-    while let Some(&word) = remaining.front() {
-        let is_flag = word.len() > 1 && word[0] == b'-';
+    while let Some(&arg) = remaining.front() {
+        let is_flag = arg.len() > 1 && arg[0] == b'-';
         if !is_flag && !is_environment {
             break;
         }
@@ -432,8 +439,8 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
         if !is_flag {
             continue;
         }
-        if word == b"--" {
-            if may_be_code {
+        if arg == b"--" {
+            if may_be_eval_code {
                 continue;
             }
             if is_environment {
@@ -442,20 +449,20 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
             break;
         }
 
-        let is_long = word[1] == b'-';
-        let (written_name, mut attached) = match strings::index_of_char_usize(word, b'=') {
-            Some(index) if is_long => (&word[..index], Some(&word[index + 1..])),
-            _ => (word, None),
+        let is_long = arg[1] == b'-';
+        let (written_name, mut attached) = match strings::index_of_char_usize(arg, b'=') {
+            Some(index) if is_long => (&arg[..index], Some(&arg[index + 1..])),
+            _ => (arg, None),
         };
-        let original_name = &word[..written_name.len() + usize::from(attached.is_some())];
+        let original_name = &arg[..written_name.len() + usize::from(attached.is_some())];
         let mut name = normalize(written_name);
         runs_node_runner |= matches!(&*name, b"--test" | b"--bench");
 
         if has_bun_flags {
-            if !is_long && word.len() > 2 && word != b"-pe" && !is_node() {
+            if !is_long && arg.len() > 2 && arg != b"-pe" && !is_node() {
                 // `-e=code`, `-rfile`
-                let value = word[2..].strip_prefix(b"=").unwrap_or_else(|| &word[2..]);
-                match word[1] {
+                let value = arg[2..].strip_prefix(b"=").unwrap_or_else(|| &arg[2..]);
+                match arg[1] {
                     b'e' | b'r' | b'C' => {
                         name.truncate(2);
                         attached = Some(value);
@@ -464,7 +471,7 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
                         remaining.push_front(value);
                         name = b"-pe".to_vec();
                     }
-                    _ if (bun_param(&word[..2]))
+                    _ if (bun_param(&arg[..2]))
                         .is_some_and(|param| param.takes_value != bun_clap::Values::None) =>
                     {
                         continue;
@@ -475,14 +482,14 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
             if name == b"--preload" {
                 name = b"--require".to_vec();
             }
-            if matches!(&*name, b"--test" | b"--bench") && skipped_buns_own {
-                return parse_words(words, source, true);
+            if matches!(&*name, b"--test" | b"--bench") && skipped_bun_specific_flag {
+                return parse_args(args, source, true);
             }
             if !runs_node_runner
-                && is_buns_own(&name, attached.or_else(|| remaining.front().copied()))
+                && is_bun_specific_flag(&name, attached.or_else(|| remaining.front().copied()))
             {
-                skipped_buns_own = true;
-                if attached.is_none() && bun_param_takes_next_word(&name) == Some(true) {
+                skipped_bun_specific_flag = true;
+                if attached.is_none() && bun_param_takes_next_arg(&name) == Some(true) {
                     remaining.pop_front();
                 }
                 continue;
@@ -492,7 +499,7 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
             && name == b"--loader"
             && (attached.or_else(|| remaining.front().copied()))
                 .is_some_and(maps_extension_to_loader)
-            && runs_among_processes_of_bun()
+            && is_bun_or_node_shim()
         {
             continue;
         }
@@ -527,17 +534,21 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
         let found = find(&name)
             .filter(|option| knows_process_options || option.flags & table::PROCESS == 0);
         if is_environment && !found.is_some_and(NodeOption::is_allowed_in_environment) {
-            may_be_code |= matches!(
+            may_be_eval_code |= matches!(
                 written_name,
                 b"--eval" | b"--print" | b"--e" | b"--p" | [b'-', b'e' | b'p', ..]
-            ) && runs_among_processes_of_bun();
-            if may_be_code || may_come_from_exec_argv(written_name, &name, source) {
-                if attached.is_none() && takes_next_word(written_name, remaining.front().copied()) {
+            ) && is_bun_or_node_shim();
+            if may_be_eval_code || may_come_from_exec_argv(written_name, &name, source) {
+                if attached.is_none() && takes_next_arg(written_name, remaining.front().copied()) {
                     remaining.pop_front();
                 }
                 continue;
             }
-            if found.is_none() && skips_unknown && name.iter().all(u8::is_ascii_graphic) {
+            if found.is_none()
+                && skips_unknown
+                && name.iter().all(u8::is_ascii_graphic)
+                && !(is_node() && REMOVED_RESTRICTIONS.contains(&&name[2..]))
+            {
                 if attached.is_none() && remaining.front().is_some_and(|next| next[0] != b'-') {
                     remaining.pop_front();
                 }
@@ -553,12 +564,12 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
             && !name.starts_with(b"--max-")
             && name != b"--disallow-code-generation-from-strings"
         {
-            if knows_process_options && !runs_among_processes_of_bun() {
-                parsed.error = message(&[b"bad option: ", word]);
+            if knows_process_options && !is_bun_or_node_shim() {
+                parsed.error = message(&[b"bad option: ", arg]);
                 break;
             }
-            if !repeats_exec_argv_of_process(word, source) {
-                parsed.unhandled.push(word.into());
+            if !repeats_process_exec_argv(arg, source) {
+                parsed.unhandled.push(arg.into());
             }
             continue;
         }
@@ -580,37 +591,39 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
 
         let Some(option) = found else {
             let bun_takes_value = (has_bun_flags && find(&name).is_none())
-                .then(|| bun_param_takes_next_word(written_name))
+                .then(|| bun_param_takes_next_arg(written_name))
                 .flatten();
             match bun_takes_value {
                 Some(takes_value) => {
-                    parsed.of_bun.push(word.into());
+                    parsed.bun_args.push(arg.into());
                     if takes_value && attached.is_none() {
-                        parsed.of_bun.extend(remaining.pop_front().map(Into::into));
+                        parsed
+                            .bun_args
+                            .extend(remaining.pop_front().map(Into::into));
                     }
                 }
-                None if repeats_exec_argv_of_process(word, source) => {
-                    if takes_next_word(word, remaining.front().copied()) {
+                None if repeats_process_exec_argv(arg, source) => {
+                    if takes_next_arg(arg, remaining.front().copied()) {
                         remaining.pop_front();
                     }
                 }
-                None => parsed.unhandled.push(word.into()),
+                None => parsed.unhandled.push(arg.into()),
             }
             continue;
         };
 
         if is_negation && !matches!(option.kind, Kind::Boolean | Kind::V8Option) {
             // `--no-experimental-fetch` and its kin were booleans in earlier versions.
-            if option.kind == Kind::NoOp && (skips_unknown || runs_among_processes_of_bun()) {
+            if option.kind == Kind::NoOp && (skips_unknown || is_bun_or_node_shim()) {
                 continue;
             }
             // `--no-env-file`
             if has_bun_flags && bun_param(&normalize(written_name)).is_some() {
-                parsed.of_bun.push(word.into());
+                parsed.bun_args.push(arg.into());
                 continue;
             }
             parsed.error = message(&[
-                word,
+                arg,
                 b" is an invalid negation because it is not a boolean option",
             ]);
             break;
@@ -626,7 +639,7 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
                         Some(&b""[..])
                     } else if source == Source::CommandLine
                         && !is_node()
-                        && bun_param_takes_next_word(written_name) == Some(true)
+                        && bun_param_takes_next_arg(written_name) == Some(true)
                     {
                         remaining.pop_front()
                     } else {
@@ -655,8 +668,8 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
             }
             Value::Text(value.into())
         } else if option.kind == Kind::V8Option {
-            if !repeats_exec_argv_of_process(word, source) {
-                parsed.unhandled.push(word.into());
+            if !repeats_process_exec_argv(arg, source) {
+                parsed.unhandled.push(arg.into());
             }
             match attached {
                 Some(value) => Value::Text(value.into()),
@@ -665,8 +678,8 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
         } else {
             Value::Bool(!is_negation)
         };
-        if option.name == "--stack-trace-limit" && !repeats_exec_argv_of_process(word, source) {
-            parsed.unhandled.push(word.into());
+        if option.name == "--stack-trace-limit" && !repeats_process_exec_argv(arg, source) {
+            parsed.unhandled.push(arg.into());
         }
         parsed.settings.push(Setting {
             option,
@@ -674,7 +687,7 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
             implied: false,
         });
     }
-    parsed.consumed = words.len().saturating_sub(remaining.len());
+    parsed.consumed = args.len().saturating_sub(remaining.len());
     parsed
 }
 
@@ -738,12 +751,12 @@ static IGNORES_ENVIRONMENT: AtomicBool = AtomicBool::new(false);
 static ARGV: OnceLock<&'static [&'static bun_core::ZStr]> = OnceLock::new();
 /// From `NODE_OPTIONS` and from the config file.
 static PRESET: OnceLock<Vec<Setting>> = OnceLock::new();
-static PRESET_WORDS: OnceLock<Vec<Box<[u8]>>> = OnceLock::new();
-static PRESET_WORD_SLICES: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
+static PRESET_ARGS: OnceLock<Vec<Box<[u8]>>> = OnceLock::new();
+static PRESET_ARG_SLICES: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
 
 /// A compiled executable is not configured through Node's environment variable or files, and its
 /// arguments are the program's. `argv` has its name, the embedded flags and `BUN_OPTIONS`.
-pub(crate) fn read_only(argv: &'static [&'static bun_core::ZStr]) {
+pub(crate) fn set_standalone_argv(argv: &'static [&'static bun_core::ZStr]) {
     IGNORES_ENVIRONMENT.store(true, Ordering::Relaxed);
     let _ = ARGV.set(argv);
 }
@@ -756,28 +769,28 @@ fn process_argv() -> Vec<&'static [u8]> {
                 Some(_) => &[],
                 None => bun_core::argv().as_slice(),
             });
-    argv.iter().map(|word| word.as_bytes()).collect()
+    argv.iter().map(|arg| arg.as_bytes()).collect()
 }
 
 fn process_exec_argv() -> Vec<&'static [u8]> {
-    exec_argv_words(&process_argv())
+    collect_exec_argv(&process_argv())
 }
 
-/// Reads `NODE_OPTIONS` and the files the command line names, unless the process `only_launches`
-/// others. Returns the flags to parse before those of the command line, each one word.
+/// Reads `NODE_OPTIONS` and the files the command line names, unless `is_launcher_only`.
+/// Returns the flags to parse before those of the command line, one argument each.
 #[inline]
-pub(crate) fn load(only_launches: impl FnOnce() -> bool) -> &'static [&'static [u8]] {
+pub(crate) fn load(is_launcher_only: impl FnOnce() -> bool) -> &'static [&'static [u8]] {
     let argv = bun_core::argv().as_slice();
     let _ = ARGV.set(argv);
     if IGNORES_ENVIRONMENT.load(Ordering::Relaxed) {
         return &[];
     }
     let variable = env_var::NODE_OPTIONS.get();
-    let names_file = argv.iter().skip(1).any(|word| {
-        let word = word.as_bytes();
-        word.starts_with(b"--env-file") || config_file::is_flag(word)
+    let has_file_flag = argv.iter().skip(1).any(|arg| {
+        let arg = arg.as_bytes();
+        arg.starts_with(b"--env-file") || config_file::is_flag(arg)
     });
-    if (variable.is_none() && !names_file) || only_launches() {
+    if (variable.is_none() && !has_file_flag) || is_launcher_only() {
         return &[];
     }
     load_preset(variable)
@@ -785,8 +798,8 @@ pub(crate) fn load(only_launches: impl FnOnce() -> bool) -> &'static [&'static [
 
 /// What the files of `--env-file` and `--env-file-if-exists` define, by Node's rules.
 #[optimize(size)]
-fn env_files_of_node(exec_argv: &[&[u8]]) -> &'static [(Box<[u8]>, Box<[u8]>)] {
-    ENV_FILES_OF_NODE.get_or_init(|| {
+fn node_env_file_vars(exec_argv: &[&[u8]]) -> &'static [(Box<[u8]>, Box<[u8]>)] {
+    NODE_ENV_FILE_VARS.get_or_init(|| {
         let mut loader = bun_dotenv::env_loader::Loader::init();
         let mut has_error = false;
         for setting in parse(exec_argv, Source::CommandLine).settings {
@@ -824,19 +837,19 @@ fn env_files_of_node(exec_argv: &[&[u8]]) -> &'static [(Box<[u8]>, Box<[u8]>)] {
     })
 }
 
-static ENV_FILES_OF_NODE: OnceLock<Vec<(Box<[u8]>, Box<[u8]>)>> = OnceLock::new();
+static NODE_ENV_FILE_VARS: OnceLock<Vec<(Box<[u8]>, Box<[u8]>)>> = OnceLock::new();
 
 #[optimize(size)]
-pub(crate) fn apply_env_files_of_node(loader: &mut bun_dotenv::env_loader::Loader) {
-    for (name, value) in ENV_FILES_OF_NODE.get().into_iter().flatten() {
+pub(crate) fn apply_node_env_files(loader: &mut bun_dotenv::env_loader::Loader) {
+    for (name, value) in NODE_ENV_FILE_VARS.get().into_iter().flatten() {
         loader.map.put_default(name, value);
     }
 }
 
 #[optimize(size)]
-fn node_options_of_env_files(exec_argv: &[&[u8]]) -> Option<Vec<u8>> {
+fn node_options_from_env_files(exec_argv: &[&[u8]]) -> Option<Vec<u8>> {
     if is_node() {
-        return (env_files_of_node(exec_argv).iter())
+        return (node_env_file_vars(exec_argv).iter())
             .find_map(|(name, value)| (**name == *b"NODE_OPTIONS").then(|| value.to_vec()));
     }
     let mut found = None;
@@ -867,56 +880,56 @@ fn load_preset(variable: Option<&[u8]>) -> &'static [&'static [u8]] {
     removable_definition!(Tools, load_preset);
     let exec_argv = process_exec_argv();
     if is_node() {
-        env_files_of_node(&exec_argv);
+        node_env_file_vars(&exec_argv);
     }
     let config = config_file::load(&exec_argv);
 
     let split = |text: &[u8]| {
         split_environment_variable(text).unwrap_or_else(|error| exit_with_error(error.as_bytes()))
     };
-    let mut words = split(&config.node_options);
-    let of_environment = variable.map(<[u8]>::to_vec);
-    if let Some(text) = of_environment.or_else(|| node_options_of_env_files(&exec_argv)) {
+    let mut args = split(&config.node_options);
+    let from_environment = variable.map(<[u8]>::to_vec);
+    if let Some(text) = from_environment.or_else(|| node_options_from_env_files(&exec_argv)) {
         let more = split(&text);
         let mut more: Vec<&[u8]> = more.iter().map(Vec::as_slice).collect();
         // Next.js puts the `process.execArgv` of `bun --watch` here, for children that have to end.
-        // A `--watch-path` without a value stays to be reported: `without` would drop the flag after it.
-        if runs_among_processes_of_bun() && parse(&more, Source::Environment).error.is_none() {
-            more = super::watch_mode::without(&more, &["--watch"], &["--watch-path"]);
+        // A `--watch-path` without a value stays to be reported: `without_flags` would drop the flag after it.
+        if is_bun_or_node_shim() && parse(&more, Source::Environment).error.is_none() {
+            more = super::watch_mode::without_flags(&more, &["--watch"], &["--watch-path"]);
         }
-        words.extend(more.into_iter().map(<[u8]>::to_vec));
+        args.extend(more.into_iter().map(<[u8]>::to_vec));
     }
 
     let mut preset = Vec::new();
-    for (words, source) in [
-        (&words, Source::Environment),
+    for (args, source) in [
+        (&args, Source::Environment),
         (&config.namespace_flags, Source::ConfigFile),
     ] {
-        let words: Vec<&[u8]> = words.iter().map(Vec::as_slice).collect();
-        let parsed = parse(&words, source);
+        let args: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
+        let parsed = parse(&args, source);
         if let Some(error) = parsed.error {
             exit_with_error(&error);
         }
         preset.extend(parsed.settings);
     }
 
-    let words = PRESET_WORDS.get_or_init(|| as_words(&preset));
+    let args = PRESET_ARGS.get_or_init(|| to_args(&preset));
     let _ = PRESET.set(preset);
-    let words = PRESET_WORD_SLICES.get_or_init(|| words.iter().map(|word| &**word).collect());
-    if words.iter().any(|word| bun_core::is_bootstrap_flag(word)) {
+    let args = PRESET_ARG_SLICES.get_or_init(|| args.iter().map(|arg| &**arg).collect());
+    if args.iter().any(|arg| bun_core::is_bootstrap_flag(arg)) {
         bun_core::set_has_preset_bootstrap_flag();
     }
-    words
+    args
 }
 
-static LINK_NAMED_NODE: OnceLock<Box<[u8]>> = OnceLock::new();
+static NODE_SYMLINK: OnceLock<Box<[u8]>> = OnceLock::new();
 
 /// Looks for the symbolic link that the process was started through. On Windows the link is a hard
 /// one, which the path of the executable names already.
 #[cfg(not(windows))]
 #[inline(never)]
 #[optimize(size)]
-pub(crate) fn find_link_named_node() {
+pub(crate) fn find_node_symlink() {
     let (Some(argv0), Ok(executable)) = (bun_core::argv().get(0), bun_core::self_exe_path()) else {
         return;
     };
@@ -933,21 +946,21 @@ pub(crate) fn find_link_named_node() {
     if let (Ok(a), Ok(b)) = (bun_sys::stat(&link), bun_sys::stat(executable))
         && (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
     {
-        let _ = LINK_NAMED_NODE.set(link.as_bytes().into());
+        let _ = NODE_SYMLINK.set(link.as_bytes().into());
     }
 }
 
-pub(crate) fn is_link_named_node(path: &[u8]) -> bool {
-    LINK_NAMED_NODE.get().is_some_and(|link| **link == *path)
+pub(crate) fn is_node_symlink(path: &[u8]) -> bool {
+    NODE_SYMLINK.get().is_some_and(|link| **link == *path)
 }
 
 /// `process.execPath`
 pub(crate) fn exec_path() -> Option<&'static [u8]> {
-    (LINK_NAMED_NODE.get().map(|link| &**link))
+    (NODE_SYMLINK.get().map(|link| &**link))
         .or_else(|| Some(bun_core::self_exe_path().ok()?.as_bytes()))
 }
 
-const SELECT_WHAT_RUNS: &[&[u8]] = &[
+const RUN_MODE_FLAGS: &[&[u8]] = &[
     b"--check",
     b"--eval",
     b"--help",
@@ -956,29 +969,29 @@ const SELECT_WHAT_RUNS: &[&[u8]] = &[
     b"--version",
 ];
 
-/// The first word after the flags, unless a flag makes it something else than the file to run.
-pub(crate) fn script_among<'a>(words: &[&'a [u8]]) -> Option<&'a [u8]> {
-    let first = *words.first()?;
+/// The first arg after the flags, unless a flag makes it something else than the file to run.
+pub(crate) fn find_script_arg<'a>(args: &[&'a [u8]]) -> Option<&'a [u8]> {
+    let first = *args.first()?;
     if !first.starts_with(b"-") {
         return Some(first);
     }
-    let parsed = parse(words, Source::CommandLine);
+    let parsed = parse(args, Source::CommandLine);
     let is_argument = parsed.settings.iter().any(|setting| {
-        SELECT_WHAT_RUNS.contains(&setting.option.name.as_bytes())
+        RUN_MODE_FLAGS.contains(&setting.option.name.as_bytes())
             || matches!(
                 setting.option.name,
                 "--test" | "--bench" | "--run" | "--vfs-load"
             )
     });
-    if is_argument || parsed.error.is_some() || words[..parsed.consumed].ends_with(&[b"--"]) {
+    if is_argument || parsed.error.is_some() || args[..parsed.consumed].ends_with(&[b"--"]) {
         return None;
     }
-    words.get(parsed.consumed).copied()
+    args.get(parsed.consumed).copied()
 }
 
 /// Whether V8 takes the flag, which is then not a mistake.
-fn is_v8_flag(word: &[u8]) -> bool {
-    let name = word.strip_prefix(b"-").unwrap_or(word);
+fn is_v8_flag(arg: &[u8]) -> bool {
+    let name = arg.strip_prefix(b"-").unwrap_or(arg);
     let name = without_value(name.strip_prefix(b"-").unwrap_or(name));
     let name = &normalize(&[b"--", name].concat())[2..];
     let positive = (name.strip_prefix(b"no-")).or_else(|| name.strip_prefix(b"no"));
@@ -986,7 +999,7 @@ fn is_v8_flag(word: &[u8]) -> bool {
         .any(|flag| !flag.is_empty() && (flag == name || Some(flag) == positive))
 }
 
-pub(crate) struct CommandLineOfNode {
+pub(crate) struct NodeCommandLine {
     /// Those of [`load`] and those of the command line, for Bun's own parser.
     pub flags: &'static [&'static [u8]],
     /// The script and its arguments.
@@ -995,49 +1008,46 @@ pub(crate) struct CommandLineOfNode {
 
 /// Reads the command line the way `node` does.
 #[inline(never)]
-pub(crate) fn load_as_node() -> CommandLineOfNode {
+pub(crate) fn load_as_node() -> NodeCommandLine {
     removable_definition!(Tools, load_as_node);
     let preset = load(|| false);
-    let words: Vec<&'static [u8]> = bun_core::argv().iter().skip(1).collect();
-    let owned = |words: &[&[u8]]| words.iter().map(|&word| word.into()).collect();
-    if preset.is_empty() && !words.first().is_some_and(|word| word.starts_with(b"-")) {
-        return CommandLineOfNode {
+    let args: Vec<&'static [u8]> = bun_core::argv().iter().skip(1).collect();
+    let owned = |args: &[&[u8]]| args.iter().map(|&arg| arg.into()).collect();
+    if preset.is_empty() && !args.first().is_some_and(|arg| arg.starts_with(b"-")) {
+        return NodeCommandLine {
             flags: &[],
-            rest: owned(&words),
+            rest: owned(&args),
         };
     }
 
-    let parsed = parse(&words, Source::CommandLine);
+    let parsed = parse(&args, Source::CommandLine);
     if let Some(error) = parsed.error {
         exit_with_error(&error);
     }
     check_command_line();
-    let of_bun_options = &words[..bun_core::bun_options_argc().min(words.len())];
-    crate::permission::refuse_flag_among_quotes(
-        (of_bun_options.iter()).filter_map(|word| word.strip_prefix(b"--")),
-    );
-    let is_known = |word: &[u8]| {
-        let name = without_value(word);
-        is_v8_flag(word) || find(&normalize(name)).is_some() || of_bun_options.contains(&word)
+    let bun_options_args = &args[..bun_core::bun_options_argc().min(args.len())];
+    let is_known = |arg: &[u8]| {
+        let name = without_value(arg);
+        is_v8_flag(arg) || find(&normalize(name)).is_some() || bun_options_args.contains(&arg)
     };
     let mut bad = (parsed.unhandled.iter())
-        .filter(|word| !is_known(word))
+        .filter(|arg| !is_known(arg))
         .peekable();
     if bad.peek().is_some() {
-        bad.for_each(|word| print_error(&[b"bad option: ", &**word].concat()));
+        bad.for_each(|arg| print_error(&[b"bad option: ", &**arg].concat()));
         Global::exit(9);
     }
 
     let mut flags = preset.to_vec();
     flags.extend(
-        (parsed.of_bun.into_iter())
-            .chain(words_without(&parsed.settings, SELECT_WHAT_RUNS))
-            .filter(|word| !word.starts_with(b"--env-file="))
-            .map(|word| super::cli_dupe(&word)),
+        (parsed.bun_args.into_iter())
+            .chain(to_args_excluding(&parsed.settings, RUN_MODE_FLAGS))
+            .filter(|arg| !arg.starts_with(b"--env-file="))
+            .map(|arg| super::cli_dupe(&arg)),
     );
-    CommandLineOfNode {
+    NodeCommandLine {
         flags: super::cli_arena().alloc_slice_copy(&flags),
-        rest: owned(&words[parsed.consumed..]),
+        rest: owned(&args[parsed.consumed..]),
     }
 }
 
@@ -1063,20 +1073,20 @@ complete -o filenames -o nospace -o bashdefault -F _node_complete node node_g",
     )
 }
 
-pub(crate) fn as_words(settings: &[Setting]) -> Vec<Box<[u8]>> {
+pub(crate) fn to_args(settings: &[Setting]) -> Vec<Box<[u8]>> {
     // The processes a watched program starts inherit its environment.
-    words_without(settings, &[b"--watch"])
+    to_args_excluding(settings, &[b"--watch"])
 }
 
 #[optimize(size)]
-fn words_without(settings: &[Setting], left_out: &[&[u8]]) -> Vec<Box<[u8]>> {
-    let mut words = Vec::with_capacity(settings.len());
+fn to_args_excluding(settings: &[Setting], excluded: &[&[u8]]) -> Vec<Box<[u8]>> {
+    let mut args = Vec::with_capacity(settings.len());
     for setting in settings {
         let name = setting.option.name.as_bytes();
-        if setting.implied || !name.starts_with(b"--") || left_out.contains(&name) {
+        if setting.implied || !name.starts_with(b"--") || excluded.contains(&name) {
             continue;
         }
-        words.push(
+        args.push(
             match &setting.value {
                 Value::Bool(true) => name.to_vec(),
                 Value::Bool(false) => [b"--no-", &name[2..]].concat(),
@@ -1085,12 +1095,12 @@ fn words_without(settings: &[Setting], left_out: &[&[u8]]) -> Vec<Box<[u8]>> {
             .into_boxed_slice(),
         );
     }
-    words
+    args
 }
 
-/// [`as_words`] leaves the flag out.
-pub(crate) fn preset_asks_to_watch() -> bool {
-    !preset().is_empty() && flag_of_process("--watch") == Flag::On
+/// [`to_args`] leaves the flag out.
+pub(crate) fn preset_enables_watch() -> bool {
+    !preset().is_empty() && process_flag("--watch") == Flag::On
 }
 
 #[cold]
@@ -1111,15 +1121,15 @@ pub(crate) fn add_optional_env_files(env_files: &mut Vec<Box<[u8]>>) {
 }
 
 #[cold]
-pub(crate) fn only_node_asks_to_watch() -> bool {
+pub(crate) fn has_node_only_watch_flag() -> bool {
     removable_body!(NodeOptions, ReturnDefault, {
-        needs_watch_mode_of_node() || process().flag("--watch-preserve-output")
+        needs_node_watch_mode() || process().flag("--watch-preserve-output")
     })
 }
 
 /// A process that starts itself again knows no `--watch-path`, and would hand a config file that asks to watch to its children.
 #[cold]
-pub(crate) fn needs_watch_mode_of_node() -> bool {
+pub(crate) fn needs_node_watch_mode() -> bool {
     removable_body!(NodeOptions, ReturnDefault, {
         Options(preset()).flag("--watch") || process().list("--watch-path").next().is_some()
     })
@@ -1137,12 +1147,12 @@ pub(crate) fn is_snapshot_blob_for_this_process() -> bool {
 #[cold]
 #[inline(never)]
 pub(crate) fn check_command_line() {
-    call_removable!(NodeOptions, ReturnDefault, check_flags_of_node);
+    call_removable!(NodeOptions, ReturnDefault, check_node_flags);
 }
 
 #[inline(never)]
 #[optimize(size)]
-fn check_flags_of_node() {
+fn check_node_flags() {
     if let Some(error) = parse(&process_exec_argv(), Source::CommandLine).error {
         exit_with_error(&error);
     }
@@ -1203,16 +1213,16 @@ pub(crate) fn set_ca_store_from_flags(has_flag: impl Fn(&'static [u8]) -> bool) 
 /// `CheckOptions`, for the options that Bun's own parser does not know.
 #[optimize(size)]
 fn check_values(options: Options<'_>) -> Option<Vec<u8>> {
-    let is_none_of = |name: &'static str, allowed: &[&[u8]]| {
+    let has_invalid_value = |name: &'static str, allowed: &[&[u8]]| {
         (options.text(name)).is_some_and(|value| !allowed.contains(&value))
     };
     if let Some(error) = check_process_timeout(options) {
         return Some(error);
     }
-    if is_none_of("--use-largepages", &[b"off", b"on", b"silent"]) {
+    if has_invalid_value("--use-largepages", &[b"off", b"on", b"silent"]) {
         return message(&[b"invalid value for --use-largepages"]);
     }
-    if is_none_of("--disable-proto", &[b"delete", b"throw"]) {
+    if has_invalid_value("--disable-proto", &[b"delete", b"throw"]) {
         return message(&[b"invalid mode passed to --disable-proto"]);
     }
     if let Some(value) = options.text("--max-old-space-size-percentage") {
@@ -1231,7 +1241,7 @@ fn check_values(options: Options<'_>) -> Option<Vec<u8>> {
         b"commonjs-typescript",
         b"module-typescript",
     ];
-    if is_none_of("--input-type", &input_types) {
+    if has_invalid_value("--input-type", &input_types) {
         return message(&[
             b"--input-type must be \"module\",\"commonjs\", \"module-typescript\" or \"commonjs-typescript\"",
         ]);
@@ -1239,7 +1249,7 @@ fn check_values(options: Options<'_>) -> Option<Vec<u8>> {
     if (options.text("--heapsnapshot-near-heap-limit")).is_some_and(|it| it.starts_with(b"-")) {
         return message(&[b"--heapsnapshot-near-heap-limit must not be negative"]);
     }
-    if is_none_of("--trace-require-module", &[b"all", b"no-node-modules"]) {
+    if has_invalid_value("--trace-require-module", &[b"all", b"no-node-modules"]) {
         return message(&[b"invalid value for --trace-require-module"]);
     }
     if let Some(error) = check_runner_values(options) {
@@ -1261,7 +1271,7 @@ fn check_values(options: Options<'_>) -> Option<Vec<u8>> {
         b"warn",
         b"none",
     ];
-    if is_node() && is_none_of("--unhandled-rejections", &modes) {
+    if is_node() && has_invalid_value("--unhandled-rejections", &modes) {
         return message(&[b"invalid value for --unhandled-rejections"]);
     }
     if (is_node() && options.flag("--debug")) || options.flag("--debug-brk") {
@@ -1279,7 +1289,7 @@ fn check_values(options: Options<'_>) -> Option<Vec<u8>> {
 
 /// `ParseDurationMilliseconds`
 #[optimize(size)]
-pub(crate) fn duration_in_milliseconds(text: &[u8]) -> Option<u64> {
+pub(crate) fn parse_duration_ms(text: &[u8]) -> Option<u64> {
     let digits = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
     let multiplier: u64 = match &text[digits..] {
         b"ms" => 1,
@@ -1298,7 +1308,7 @@ fn check_process_timeout(options: Options<'_>) -> Option<Vec<u8>> {
         return (options.flag("--report-on-process-timeout"))
             .then(|| b"--report-on-process-timeout must be used with --process-timeout".to_vec());
     };
-    if duration_in_milliseconds(value).is_none() {
+    if parse_duration_ms(value).is_none() {
         return message(&[
             b"invalid value for --process-timeout: '",
             value,
@@ -1335,7 +1345,7 @@ fn check_process_timeout(options: Options<'_>) -> Option<Vec<u8>> {
 
 #[optimize(size)]
 fn check_runner_values(options: Options<'_>) -> Option<&'static str> {
-    let is_isolation =
+    let is_valid_isolation =
         |name: &'static str| matches!(options.text(name), None | Some(b"none" | b"process"));
     let (test, bench) = (options.flag("--test"), options.flag("--bench"));
     let check = options.flag("--check");
@@ -1348,7 +1358,7 @@ fn check_runner_values(options: Options<'_>) -> Option<&'static str> {
             "either --bench or --test can be used, not both",
         ),
         (
-            bench && !is_isolation("--bench-isolation"),
+            bench && !is_valid_isolation("--bench-isolation"),
             "invalid value for --bench-isolation",
         ),
         (
@@ -1372,7 +1382,7 @@ fn check_runner_values(options: Options<'_>) -> Option<&'static str> {
             "either --bench or --watch can be used, not both",
         ),
         (
-            test && !is_isolation("--test-isolation"),
+            test && !is_valid_isolation("--test-isolation"),
             "invalid value for --test-isolation",
         ),
         (
@@ -1407,8 +1417,8 @@ fn preset() -> &'static [Setting] {
     PRESET.get().map(Vec::as_slice).unwrap_or_default()
 }
 
-pub(crate) fn preset_words() -> &'static [&'static [u8]] {
-    (PRESET_WORD_SLICES.get().map(Vec::as_slice)).unwrap_or_default()
+pub(crate) fn preset_args() -> &'static [&'static [u8]] {
+    (PRESET_ARG_SLICES.get().map(Vec::as_slice)).unwrap_or_default()
 }
 
 /// What holds in a Worker whose `NODE_OPTIONS` or `execArgv` replace those of the process.
@@ -1419,13 +1429,13 @@ pub(crate) fn worker_settings(
 ) -> Vec<Setting> {
     let (preset, command_line) = process_settings().split_at(preset().len());
     let mut settings = Vec::new();
-    for (of_process, own) in [(preset, environment), (command_line, exec_argv)] {
+    for (inherited, own) in [(preset, environment), (command_line, exec_argv)] {
         let is_kept = |it: &&Setting| {
             own.is_none()
                 || it.option.flags & (table::PROCESS | table::PERMISSION) != 0
                 || it.option.name.starts_with("--report-exclude-")
         };
-        settings.extend(of_process.iter().filter(is_kept).cloned());
+        settings.extend(inherited.iter().filter(is_kept).cloned());
         let own = own.into_iter().flatten();
         settings.extend(own.filter(|it| it.option.flags & table::PERMISSION == 0));
     }
@@ -1450,8 +1460,8 @@ fn settings_after_command() -> Vec<Setting> {
         return Vec::new();
     };
     let mut settings = Vec::new();
-    for (index, &word) in rest.iter().enumerate().take_while(|(_, it)| **it != b"--") {
-        let name = &*normalize(without_value(word));
+    for (index, &arg) in rest.iter().enumerate().take_while(|(_, it)| **it != b"--") {
+        let name = &*normalize(without_value(arg));
         let negated = name.strip_prefix(b"--no-").map(|it| [b"--", it].concat());
         let positive = negated.as_deref().unwrap_or(name);
         if !is_node()
@@ -1459,9 +1469,9 @@ fn settings_after_command() -> Vec<Setting> {
             && !matches!(positive, b"--watch" | b"--eval" | b"--print" | b"--preload")
             && (bun_param(name).is_some() || bun_param(positive).is_some())
         {
-            let len = 1 + usize::from(takes_next_word(word, rest.get(index + 1).copied()));
-            let words = rest.get(index..index + len).unwrap_or_default();
-            settings.extend(parse(words, Source::CommandLine).settings);
+            let len = 1 + usize::from(takes_next_arg(arg, rest.get(index + 1).copied()));
+            let args = rest.get(index..index + len).unwrap_or_default();
+            settings.extend(parse(args, Source::CommandLine).settings);
         }
     }
     settings
@@ -1484,6 +1494,36 @@ pub(crate) const TLS_VERSIONS: [&str; 6] = [
     "--tls-max-v1.3",
 ];
 
+/// The minimum and the maximum, 0 without a flag. The widest bound wins, and one on the command line takes the
+/// place of the one in `NODE_OPTIONS`.
+#[optimize(size)]
+pub(crate) fn tls_versions(
+    is_enabled: &dyn Fn(&'static str) -> bool,
+    is_on_command_line: &dyn Fn(&'static str) -> bool,
+) -> [u16; 2] {
+    use bun_boringssl_sys::{TLS1_1_VERSION, TLS1_2_VERSION, TLS1_3_VERSION, TLS1_VERSION};
+    let [min0, min1, min2, min3, max2, max3] = TLS_VERSIONS;
+    let minimums = [
+        (min0, TLS1_VERSION),
+        (min1, TLS1_1_VERSION),
+        (min2, TLS1_2_VERSION),
+        (min3, TLS1_3_VERSION),
+    ];
+    let maximums = [(max3, TLS1_3_VERSION), (max2, TLS1_2_VERSION)];
+    [&minimums[..], &maximums].map(|flags| {
+        let mut given = flags.iter().filter(|it| is_enabled(it.0));
+        let from_command_line = given.clone().find(|it| is_on_command_line(it.0));
+        (from_command_line.or_else(|| given.next())).map_or(0, |it| it.1)
+    })
+}
+
+#[cold]
+pub(crate) fn is_on_command_line(name: &'static str) -> bool {
+    removable_body!(NodeOptions, ReturnDefault, {
+        Options(&process_settings()[preset().len()..]).flag(name)
+    })
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Flag {
     On,
@@ -1493,7 +1533,7 @@ pub(crate) enum Flag {
     Removed,
 }
 
-pub(crate) fn flag_of_process(name: &'static str) -> Flag {
+pub(crate) fn process_flag(name: &'static str) -> Flag {
     removable_body!(NodeOptions, ReturnDefault, {
         if process().flag(name) {
             Flag::On
@@ -1503,7 +1543,7 @@ pub(crate) fn flag_of_process(name: &'static str) -> Flag {
     })
 }
 
-pub(crate) fn text_of_process(name: &'static str) -> Option<&'static [u8]> {
+pub(crate) fn process_flag_value(name: &'static str) -> Option<&'static [u8]> {
     removable_body!(NodeOptions, ReturnDefault, { process().text(name) })
 }
 

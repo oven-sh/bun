@@ -212,10 +212,10 @@ bool isNativeSetter(JSCell* cell)
         "jsWatchCollectedResources"_s,
         "setConnectResultOrder"_s,
         "setDefaultCA"_s,
+        "setEventTargetMaxListeners"_s,
         "setHasOpenGroup"_s,
         "setLocalAddress"_s,
         "setMaxHTTPHeaderSize"_s,
-        "setMaxListenersOfEventTarget"_s,
         "setResourceTimingBufferSize"_s,
         "setServers"_s,
         "setTLSDefaultCiphers"_s,
@@ -258,16 +258,23 @@ bool canReplaceInBuiltinModule(JSValue old, JSValue value)
     }
 }
 
+bool isInAsyncHooksModule(FunctionExecutable* executable)
+{
+    return isInBuiltinCode(executable) && executable->sourceURL() == "node:async_hooks"_s;
+}
+
 bool readsInternalFieldsOfVariables(JSCell* cell)
 {
     auto* function = dynamicDowncast<JSFunction>(cell);
     if (!function || function->isHostFunction() || !isInBuiltinCode(function->jsExecutable()))
         return false;
     StringView text = function->jsExecutable()->topLevelExecutable()->source().view();
+    bool isAsyncHooks = isInAsyncHooksModule(function->jsExecutable());
     for (auto call : { "@getInternalField("_s, "@putInternalField("_s }) {
         for (size_t at = text.find(call); at != notFound; at = text.find(call, at)) {
             at += call.length();
-            if (at < text.length() && text[at] != '@')
+            StringView argument = text.substring(at, text.find(',', at) - at);
+            if (!argument.startsWith('@') && !(isAsyncHooks && argument == asyncContextVariableName))
                 return true;
         }
     }
@@ -422,6 +429,12 @@ static Variable findStatically(JSScope* scope, UniquedStringImpl* name)
             break;
     }
     return {};
+}
+
+JSLexicalEnvironment* findAsyncContextScope(Zig::GlobalObject* globalObject, JSScope* scope)
+{
+    auto variable = findStatically(scope, Identifier::fromString(globalObject->vm(), asyncContextVariableName).impl());
+    return variable.value == globalObject->m_asyncContextData.get() ? variable.scope : nullptr;
 }
 
 ASCIILiteral findBrokenAssumption(VM& vm, FunctionExecutable* executable, uint8_t arrowVariables, JSScope* scope)

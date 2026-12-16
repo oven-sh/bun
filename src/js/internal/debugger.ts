@@ -150,19 +150,19 @@ export default function (
   isAutomatic: boolean,
   urlIsServer: boolean,
   isNodeInspector: boolean,
-  reportNodeInspectorServerStartedFor: (
+  reportContextInspectorServerStarted: (
     executionContextId: number,
     url: string,
     controlCallback?: (message: string) => void,
     error?: string,
   ) => void,
   enableNodeCDP: boolean,
-  isWaitingForDebuggerFor: (executionContextId: number) => boolean,
-  isAcceptingConnectionsFor: (executionContextId: number) => boolean,
-  willBreakOnStartFor: (executionContextId: number) => boolean,
+  isContextWaitingForDebugger: (executionContextId: number) => boolean,
+  isContextAcceptingConnections: (executionContextId: number) => boolean,
+  willContextBreakOnStart: (executionContextId: number) => boolean,
 ): void {
-  const reportNodeInspectorServerStarted = reportNodeInspectorServerStartedFor.bind(undefined, executionContextId);
-  const isWaitingForDebugger = isWaitingForDebuggerFor.bind(undefined, executionContextId);
+  const reportNodeInspectorServerStarted = reportContextInspectorServerStarted.bind(undefined, executionContextId);
+  const isWaitingForDebugger = isContextWaitingForDebugger.bind(undefined, executionContextId);
   const createDebugger = (url: string, isNodeInspector: boolean, enableNodeCDP: boolean) =>
     new Debugger(
       executionContextId,
@@ -173,8 +173,8 @@ export default function (
       isNodeInspector,
       enableNodeCDP,
       isWaitingForDebugger,
-      isAcceptingConnectionsFor.bind(undefined, executionContextId),
-      willBreakOnStartFor.bind(undefined, executionContextId),
+      isContextAcceptingConnections.bind(undefined, executionContextId),
+      willContextBreakOnStart.bind(undefined, executionContextId),
     );
   if (urlIsServer) {
     connectToUnixServer(executionContextId, url, createBackend, send, close);
@@ -315,7 +315,7 @@ export default function (
   // Print the URL for --inspect (not for editor extensions), *before*
   // reportNodeInspectorServerStarted releases the inspected thread: Node's
   // banner precedes script output and stderr-scraping tools rely on that order.
-  if (!isAutomatic && publishesUidTo("stderr")) {
+  if (!isAutomatic && isUidPublishDestination("stderr")) {
     const debugUrl = debug.url;
     if (debugUrl) {
       const { protocol, href, host, pathname } = debugUrl;
@@ -369,7 +369,7 @@ export default function (
   }
 }
 
-function publishesUidTo(destination: string): boolean {
+function isUidPublishDestination(destination: string): boolean {
   return require("internal/options").getOptionValue("--inspect-publish-uid").split(",").includes(destination);
 }
 
@@ -402,7 +402,6 @@ class Debugger {
   // /json discovery endpoints are served.
   #nodeInspector = false;
   #executionContextId: number;
-  #openedBySignal = false;
   #cdpPathname?: string;
   #cdpHost?: string;
   #enableNodeCDP = false;
@@ -473,13 +472,9 @@ class Debugger {
     }
 
     this.#url = parseUrl(url);
-    if (isNodeInspector) {
-      this.#openedBySignal = this.#url.hash !== "";
-      this.#url.hash = "";
-    }
     if (enableNodeCDP && !url.includes("/")) {
-      const { getOptionValue, getOptionWords } = require("internal/options");
-      if (getOptionWords().some(word => word.startsWith("--inspect-port") || word.startsWith("--debug-port"))) {
+      const { getOptionValue, getOptionArgs } = require("internal/options");
+      if (getOptionArgs().some(arg => arg.startsWith("--inspect-port") || arg.startsWith("--debug-port"))) {
         // The last of it and `--inspect=` wins.
         this.#url.port = `${getOptionValue("--inspect-port").port}`;
       }
@@ -523,13 +518,13 @@ class Debugger {
   // --inspect lists its target on loopback, and elsewhere with --inspect-publish-uid or, as `node`, to this machine.
   #publishesUid(peer: string | undefined): boolean {
     return (
-      publishesUidTo("http") &&
+      isUidPublishDestination("http") &&
       (this.#nodeInspector ||
         require("internal/net/loopback").isLoopback(this.#url!.hostname) ||
-        (this.#answersAsNode() && isAddressOfThisMachine(peer)) ||
+        (this.#answersAsNode() && isLocalAddress(peer)) ||
         require("internal/options")
-          .getOptionWords()
-          .some(word => word.startsWith("--inspect-publish-uid")))
+          .getOptionArgs()
+          .some(arg => arg.startsWith("--inspect-publish-uid")))
     );
   }
 
@@ -540,13 +535,13 @@ class Debugger {
       const serve = (hostname: string, port: string | number): $Node.NativeHTTPServer =>
         Bun.serve({ hostname, port, fetch: this.#fetch.bind(this), websocket: this.#websocket });
       // Node's clients expect 127.0.0.1, and `localhost` may resolve to either loopback address.
-      const bothLoopbacks = this.#enableNodeCDP && hostname === defaultHostname;
+      const listensOnBothLoopbacks = this.#enableNodeCDP && hostname === defaultHostname;
       // empty port from new URL("ws://host/") -> let the OS pick a free port instead of falling back to Bun.serve's default 3000
-      const server = serve(bothLoopbacks ? "127.0.0.1" : hostname, port || 0);
+      const server = serve(listensOnBothLoopbacks ? "127.0.0.1" : hostname, port || 0);
 
       this.#server = server;
       this.#url!.port = `${server.port}`;
-      if (bothLoopbacks) {
+      if (listensOnBothLoopbacks) {
         this.#cdpHost = `127.0.0.1:${server.port}`;
         try {
           this.#loopbackServer = serve("::1", server.port!);
@@ -668,7 +663,13 @@ class Debugger {
 
   #fetch(request: Request, server: $Node.NativeHTTPServer): Response | undefined {
     const { method, url, headers } = request;
-    const { pathname } = new URL(url);
+    // Without a usable Host, it is only the path.
+    const pathname = URL.parse(url)?.pathname;
+    if (pathname === undefined) {
+      return new Response(null, {
+        status: 400, // Bad Request
+      });
+    }
 
     if (method !== "GET") {
       return new Response(null, {
@@ -698,11 +699,9 @@ class Debugger {
         // vscode-js-debug) to find the WebSocket URL. Served whenever a
         // CDP endpoint exists, as Node does.
         if ((this.#nodeInspector || this.#cdpPathname) && this.#publishesUid(server.requestIP(request)?.address)) {
-          if ((this.#cdpPathname || this.#openedBySignal) && !mayListTarget(headers, this.#url!.hostname)) {
-            return new Response(null, {
-              status: 403, // Forbidden
-            });
-          }
+          // What a page embeds (script, image, frame) comes without an Origin.
+          const site = headers.get("Sec-Fetch-Site");
+          if (site && site !== "none") return new Response(null, { status: 403 });
           return Response.json(this.#nodeInspectorTargets(headers.get("Host")));
         }
         break;
@@ -772,7 +771,6 @@ class Debugger {
         this.#willBreakOnStart,
         this.#executionContextId,
       );
-      if (isCDP) adapter.emulateThrowOnSideEffect();
       if (require("internal/options").getOptionValue("--experimental-worker-inspection")) {
         adapter.reportWorkersAsTargets();
       }
@@ -1074,16 +1072,17 @@ function isHostAllowed(host: string | null, expectedHostname: string): boolean {
   } catch {
     return false;
   }
-  if (hostname === expectedHostname || hostname === "localhost" || hostname === "localhost6") {
+  if (hostname === expectedHostname || hostname === "localhost") {
     return true;
   }
+  // The unspecified addresses may lead to another host first: https://github.com/nodejs/node/blob/v26.12.1/src/inspector_socket.cc#L170-L240
   if (hostname.startsWith("[") && hostname.endsWith("]")) {
-    return true;
+    return !/^\[::(ffff:[\da-f]{1,2}:[\da-f]+)?]$/.test(hostname);
   }
-  return /^\d{1,3}(\.\d{1,3}){3}$/.test(hostname);
+  return /^(?!0\.)\d{1,3}(\.\d{1,3}){3}$/.test(hostname);
 }
 
-function isAddressOfThisMachine(address: string | undefined): boolean {
+function isLocalAddress(address: string | undefined): boolean {
   if (!address) {
     return false;
   }
@@ -1093,25 +1092,6 @@ function isAddressOfThisMachine(address: string | undefined): boolean {
     Object.values(require("node:os").networkInterfaces()).some(entries =>
       entries!.some(entry => entry.address === address),
     )
-  );
-}
-
-// The list of --inspect holds the path of its CDP endpoint.
-// https://github.com/nodejs/node/blob/v26.12.1/src/inspector_socket.cc#L170-L240
-function mayListTarget(headers: Headers, expectedHostname: string): boolean {
-  const site = headers.get("Sec-Fetch-Site");
-  if (site && site !== "none") {
-    return false;
-  }
-  const host = headers.get("Host");
-  if (!host) {
-    return true;
-  }
-  const { hostname } = new URL(`ws://${host}`);
-  return (
-    hostname === expectedHostname ||
-    hostname === "localhost" ||
-    /^(?!0\.)\d{1,3}(\.\d{1,3}){3}$|^\[(?!::])/.test(hostname)
   );
 }
 

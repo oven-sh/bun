@@ -372,7 +372,7 @@ describe("execArgv option", async () => {
   });
 
   // A Worker of this process: its execArgv stands in for the flags of the process.
-  function answerOf(source: string, execArgv: string[]) {
+  function getWorkerMessage(source: string, execArgv: string[]) {
     const { promise, resolve, reject } = Promise.withResolvers<unknown>();
     const worker = new Worker(source, { eval: true, execArgv });
     worker.once("message", resolve);
@@ -394,7 +394,7 @@ describe("execArgv option", async () => {
     "takes %s, which is an option of Bun",
     async (...words) => {
       const source = `require("node:worker_threads").parentPort.postMessage(process.sourceMapsEnabled);`;
-      expect(await answerOf(source, [...words, "--enable-source-maps"])).toBe(true);
+      expect(await getWorkerMessage(source, [...words, "--enable-source-maps"])).toBe(true);
     },
   );
 
@@ -479,7 +479,7 @@ describe("--enable-source-maps in a Worker", () => {
       seen.flagAfterImport = await ask(report, { execArgv: ["--import", resolve("import.mjs"), "--enable-source-maps"] });
       seen.flagAfterConditions = await ask(report, { execArgv: ["--conditions", "development", "--enable-source-maps"] });
       seen.flagAfterConditionsWithEquals = await ask(report, { execArgv: ["--conditions=development", "--enable-source-maps"] });
-      seen.execArgvOfParent = await ask(report, { execArgv: process.execArgv });
+      seen.parentExecArgv = await ask(report, { execArgv: process.execArgv });
       seen.requireWithoutFlag = await ask(report, { execArgv: ["--require", resolve("preload.js")] });
       seen.flagAfterDoubleDash = await ask(report, { execArgv: ["--", "--enable-source-maps"] });
       seen.flagAfterPositional = await ask(report, { execArgv: ["script.js", "--enable-source-maps"] });
@@ -518,7 +518,7 @@ describe("--enable-source-maps in a Worker", () => {
         flagAfterImport: on,
         flagAfterConditions: on,
         flagAfterConditionsWithEquals: on,
-        execArgvOfParent: initial,
+        parentExecArgv: initial,
         requireWithoutFlag: off,
         // What follows "--" or a positional is not an option.
         flagAfterDoubleDash: off,

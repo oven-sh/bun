@@ -74,13 +74,13 @@ extern "C" JSC::EncodedJSValue JSC__JSValue__callCustomInspectFunction(
     auto callData = JSC::getCallData(functionToCall);
     MarkedArgumentBuffer arguments;
     arguments.append(jsNumber(depth));
-    bool needsNoInspect = WebCore::isInspectFunctionOfBuffer(functionToCall);
-    if (auto* object = needsNoInspect ? nullptr : thisValue.getObject()) {
-        JSValue ofClass = object->getIfPropertyExists(globalObject, WebCore::builtinNames(vm).inspectWithoutUtilPrivateName());
+    bool canSkipUtilInspect = WebCore::isInspectFunctionOfBuffer(functionToCall);
+    if (auto* object = canSkipUtilInspect ? nullptr : thisValue.getObject()) {
+        JSValue utilFreeInspect = object->getIfPropertyExists(globalObject, WebCore::builtinNames(vm).inspectWithoutUtilPrivateName());
         RETURN_IF_EXCEPTION(scope, {});
-        needsNoInspect = ofClass == functionToCall;
+        canSkipUtilInspect = utilFreeInspect == functionToCall;
     }
-    if (needsNoInspect) {
+    if (canSkipUtilInspect) {
         // The one of Buffer reads `showHidden` of the second operand.
         arguments.append(constructEmptyObject(globalObject));
     } else {
@@ -98,20 +98,20 @@ extern "C" JSC::EncodedJSValue JSC__JSValue__callCustomInspectFunction(
 }
 
 // After a tail call, the frame below a function is at the call of the function that made it.
-static bool isAtCallOf(StackVisitor& visitor, JSFunction* function)
+static bool isCallingFunction(StackVisitor& visitor, JSFunction* function)
 {
     CodeBlock* codeBlock = visitor->codeBlock();
     BytecodeIndex bytecodeIndex = visitor->bytecodeIndex();
     if (!visitor->isInlinedDFGFrame() && !JITCode::isOptimizingJIT(codeBlock->jitType())) {
         VirtualRegister callee;
-        auto keepFirst = [&](VirtualRegister used) {
+        auto recordFirstUse = [&](VirtualRegister used) {
             if (!callee.isValid())
                 callee = used;
         };
         auto bitVector = [&](unsigned index) -> const BitVector& {
             return codeBlock->bitVector(index);
         };
-        computeUsesForBytecodeIndexImpl(codeBlock->instructionAt(bytecodeIndex), bytecodeIndex.checkpoint(), keepFirst, bitVector);
+        computeUsesForBytecodeIndexImpl(codeBlock->instructionAt(bytecodeIndex), bytecodeIndex.checkpoint(), recordFirstUse, bitVector);
         return callee.isValid() && visitor->callFrame()->r(callee).jsValue() == function;
     }
 
@@ -129,7 +129,7 @@ static bool isAtCallOf(StackVisitor& visitor, JSFunction* function)
 
 // (fn) => the text that the engine has of the script that called the running function `fn`
 // [url, isInFile, line, column, lineText, columnInLineText], as of a frame in internal/process/fatal_exception.
-JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionSourceOfCallTo, __attribute__((minsize)), (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionGetCallerSource, __attribute__((minsize)), (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -144,7 +144,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionSourceOfCallTo, __attribute__
             return IterationStatus::Continue;
         }
         CodeBlock* candidate = visitor->isNativeCalleeFrame() ? nullptr : visitor->codeBlock();
-        if (candidate && !candidate->unlinkedCodeBlock()->isBuiltinFunction() && (!Options::useTailCalls() || isAtCallOf(visitor, uncheckedDowncast<JSFunction>(function)))) {
+        if (candidate && !candidate->unlinkedCodeBlock()->isBuiltinFunction() && (!Options::useTailCalls() || isCallingFunction(visitor, uncheckedDowncast<JSFunction>(function)))) {
             codeBlock = candidate;
             bytecodeIndex = visitor->bytecodeIndex();
             url = Zig::sourceURL(visitor);
@@ -159,15 +159,15 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionSourceOfCallTo, __attribute__
     ZigStackFrame remapped;
     remapped.position = position;
     remapped.source_url = Bun::toStringRef(url);
-    bool isAsWritten = url.isEmpty() || isOfNodeVM(codeBlock) || url != provider->sourceURL();
-    if (!isAsWritten)
+    bool isOriginalSource = url.isEmpty() || isNodeVMCode(codeBlock) || url != provider->sourceURL();
+    if (!isOriginalSource)
         Bun__remapStackFramePositions(bunVM(globalObject), &remapped, 1, BunPositionSpace::Original);
-    bool wasMoved = remapped.position.line_zero_based != position.line_zero_based || remapped.position.column_zero_based != position.column_zero_based;
-    auto [text, column] = lineOfSourceAt(codeBlock, position);
+    bool didPositionChange = remapped.position.line_zero_based != position.line_zero_based || remapped.position.column_zero_based != position.column_zero_based;
+    auto [text, column] = sourceLineAt(codeBlock, position);
 
     MarkedArgumentBuffer values;
-    values.append(isAsWritten ? jsUndefined() : jsString(vm, remapped.source_url.toWTFString()));
-    values.append(jsBoolean(!isAsWritten && (wasMoved || provider->provenance() == SourceProvenance::Static)));
+    values.append(isOriginalSource ? jsUndefined() : jsString(vm, remapped.source_url.toWTFString()));
+    values.append(jsBoolean(!isOriginalSource && (didPositionChange || provider->provenance() == SourceProvenance::Static)));
     values.append(jsNumber(remapped.position.line().oneBasedInt()));
     values.append(jsNumber(remapped.position.column().oneBasedInt()));
     values.append(jsString(vm, text.toString()));

@@ -481,6 +481,17 @@ impl HasDebugLogs for Resolver<'_> {
     }
 }
 
+/// The module of `CompiledProgram::entry_point_from_working_directory`.
+pub fn entry_point_from_working_directory(
+    graph: &'static dyn StandaloneModuleGraph,
+    specifier: &[u8],
+) -> Option<&'static [u8]> {
+    let public_root = graph.base_public_path_with_default_suffix();
+    let program = graph.compiled_program()?;
+    let entry_point = program.entry_point_from_working_directory(public_root, specifier)?;
+    Some(entry_point.module_path)
+}
+
 impl<'a> Resolver<'a> {
     /// Per-worker constructor — replaces the bundler's prior bitwise
     /// copy-from-`from` for the resolver
@@ -688,6 +699,7 @@ impl<'a> Resolver<'a> {
         // this, we could implement point 1
         if self.standalone_module_graph.is_some()
             || bun_removable_features::is_removed(bun_removable_features::Feature::Install)
+            || !bun_core::env_var::is_trusted()
         {
             return false;
         }
@@ -1027,6 +1039,7 @@ impl<'a> Resolver<'a> {
         let graph = (self.standalone_module_graph).filter(|graph| {
             graph.compiled_program().is_some()
                 && ::bun_options_types::standalone_path::is_bun_standalone_file_path(folder)
+                && bun_core::env_var::is_trusted()
         });
         let Some(graph) = graph else {
             return std::borrow::Cow::Borrowed(folder);
@@ -1079,11 +1092,7 @@ impl<'a> Resolver<'a> {
         &self,
         specifier: &[u8],
     ) -> Option<&'static [u8]> {
-        let graph = self.standalone_module_graph?;
-        let public_root = graph.base_public_path_with_default_suffix();
-        let program = graph.compiled_program()?;
-        let entry_point = program.entry_point_from_working_directory(public_root, specifier)?;
-        Some(entry_point.module_path)
+        entry_point_from_working_directory(self.standalone_module_graph?, specifier)
     }
 
     /// What an executable compiled in place holds under the path that `specifier` names from `source_dir`: a compiled module, then a file that `--asset` gave it.
@@ -1365,6 +1374,9 @@ impl<'a> Resolver<'a> {
         let source_dir_with_drive;
         let importer_directory: Vec<u8>;
         let mut looks_beside_source = false;
+        let avoids_working_directory = !bun_core::env_var::is_trusted()
+            && this.custom_dir_paths.is_none()
+            && !bun_paths::is_absolute(import_path);
         let source_dir_normalized: &[u8] = 'brk: {
             if let Some(graph) = this.standalone_module_graph {
                 let specifier_is_embedded_path =
@@ -1390,6 +1402,7 @@ impl<'a> Resolver<'a> {
                     || ::bun_options_types::standalone_path::is_bun_standalone_file_path(source_dir)
                 {
                     if specifier_is_embedded_path
+                        || avoids_working_directory
                         || this.looks_in_executable_alone(source_dir, import_path)
                     {
                         return ResultUnion::NotFound;
@@ -1411,6 +1424,10 @@ impl<'a> Resolver<'a> {
                     }
                     break 'brk top_level_dir;
                 }
+            }
+
+            if avoids_working_directory && !bun_paths::is_absolute(source_dir) {
+                return ResultUnion::NotFound;
             }
 
             // Fail now if there is no directory to resolve in. This can happen for
@@ -1863,7 +1880,10 @@ impl<'a> Resolver<'a> {
             }
 
             // First, check path overrides from the nearest enclosing TypeScript "tsconfig.json" file
-            if let Ok(Some(dir_info)) = self.dir_info_cached(source_dir) {
+            // For an entry point, a preload or a Worker, that is the file in the working directory.
+            if bun_core::env_var::is_trusted()
+                && let Ok(Some(dir_info)) = self.dir_info_cached(source_dir)
+            {
                 if let Some(tsconfig) = self.enclosing_tsconfig_json(dir_info) {
                     if tsconfig.paths.count() > 0 {
                         let mut res = MatchResult::default();
@@ -3944,6 +3964,9 @@ impl<'a> Resolver<'a> {
         file: &[u8],
         dirname_fd: FD,
     ) -> crate::CrateResult<Option<Box<TSConfigJSON>>> {
+        if strings::contains_char(file, 0) {
+            return Err(crate::Error::Sys(bun_errno::SystemErrno::ENOENT));
+        }
         // Since tsconfig.json is cached permanently, in our DirEntries cache
         // we must use the global allocator
         let contents = crate::cache::Fs::read_file_and_close(file, dirname_fd)?;
@@ -4137,6 +4160,12 @@ impl<'a> Resolver<'a> {
         input_path: &[u8],
         top_result: allocators::OnceResult<DirInfo::DirInfo>,
     ) -> crate::CrateResult<Option<DirInfoRef>> {
+        // It can come from a package.json or a tsconfig.json, and `open()` would stop there.
+        if strings::contains_char(input_path, 0) {
+            self.dir_cache.mark_not_found(&top_result);
+            return Ok(None);
+        }
+
         let dir_info_uncached_path_buf = bufs!(dir_info_uncached_path);
 
         let mut i: usize = 1;
@@ -4779,7 +4808,7 @@ impl<'a> Resolver<'a> {
             if !matches!(status, MatchStatus::NotFound)
                 || !strings::contains_char(&esm_resolution.path, b':')
             {
-                this.findings.import_names_a_package = true;
+                this.findings.import_targets_package = true;
                 return status;
             }
             esm_resolution.status = crate::package_json::Status::InvalidPackageTarget;
@@ -5625,9 +5654,7 @@ impl<'a> Resolver<'a> {
             // Start watching it automatically,
             if let Some(watcher) = this.watcher.as_ref() {
                 if let Some(dir) = dir_entry.get().dir() {
-                    bun_removable_features::removable_body_of_either!(HotReload, Bundler, {
-                        watcher.on_maybe_watch_directory(dir)
-                    });
+                    watch_directory(watcher, dir);
                 }
             }
         }
@@ -6047,7 +6074,9 @@ impl<'a> Resolver<'a> {
         if self.opts.tsconfig_override_json.is_none() {
             let mut path = bun_paths::Path::from(path);
             // As for `tsc -p`, and for the type check.
-            if bun_sys::directory_exists_at(FD::cwd(), &path).unwrap_or(false) {
+            if !strings::contains_char(path.as_bytes(), 0)
+                && bun_sys::directory_exists_at(FD::cwd(), &path).unwrap_or(false)
+            {
                 path.resolve_in_place(&[b"tsconfig.json"]);
             }
             let loaded = self.load_tsconfig(&path, FD::INVALID).ok().flatten();
@@ -6285,4 +6314,12 @@ pub(crate) fn rewritten_file_extensions(
         b".cjs" => &[b".cts"],
         _ => &[],
     }
+}
+
+// Only the code of these features sets `Resolver::watcher`.
+#[inline(never)]
+fn watch_directory(watcher: &bun_watcher::Watcher, directory: &'static [u8]) {
+    bun_removable_features::removable_definition!(HotReload, watch_directory);
+    bun_removable_features::removable_definition!(Bundler, watch_directory);
+    watcher.on_maybe_watch_directory(directory);
 }

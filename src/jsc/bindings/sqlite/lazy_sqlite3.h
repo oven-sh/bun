@@ -360,6 +360,20 @@ inline const char* sqlite3_lib_path = "/usr/lib/libsqlite3.dylib";
 inline const char* sqlite3_lib_path = "libsqlite3.so.0";
 #endif
 
+#if !OS(WINDOWS)
+extern "C" bool Bun__canLoadLibrary(const char*);
+
+inline const char* sqliteLibraryToLoad()
+{
+#if OS(DARWIN)
+    // Only the default name can be refused here: setCustomSQLite() has checked its own.
+    if (!Bun__canLoadLibrary(sqlite3_lib_path)) [[unlikely]]
+        return "/usr/lib/libsqlite3.dylib";
+#endif
+    return sqlite3_lib_path;
+}
+#endif
+
 inline HMODULE sqlite3_handle = nullptr;
 inline WTF::Lock sqlite3_handle_lock;
 // True after dlsym found sqlite3session_create — Apple's system libsqlite3
@@ -384,7 +398,7 @@ inline int lazyLoadSQLiteUnlocked(WTF::String* errorMessage = nullptr)
 #if OS(WINDOWS)
     sqlite3_handle = LoadLibraryA(sqlite3_lib_path);
 #else
-    sqlite3_handle = dlopen(sqlite3_lib_path, RTLD_LAZY);
+    sqlite3_handle = dlopen(sqliteLibraryToLoad(), RTLD_LAZY);
 #endif
 
     if (!sqlite3_handle) {

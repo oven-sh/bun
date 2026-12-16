@@ -1,3 +1,4 @@
+#![feature(core_io_borrowed_buf)]
 #![allow(non_camel_case_types)]
 
 use core::cell::Cell;
@@ -7,6 +8,7 @@ use core::ptr::NonNull;
 
 use bun_boringssl_sys::{SSL, SSL_CTX, TlsRole};
 use bun_core::ffi::FfiSlice;
+use bun_core::vec::BorrowedCursor;
 use bun_core::{CStrRef, strings};
 use bun_sys::net::{sockaddr_in, sockaddr_in6};
 use bun_sys::posix::AF;
@@ -647,10 +649,14 @@ impl Stream {
     pub fn id(&self) -> u64 {
         lsquic_stream_id(self)
     }
-    pub fn read(&self, buf: &mut [u8]) -> isize {
-        // SAFETY: lsquic writes at most `buf.len()` bytes, during the call.
+    pub fn read(&self, mut buf: BorrowedCursor<'_, u8>) -> isize {
+        // SAFETY: lsquic writes at most `buf.capacity()` bytes, during the call, and returns how many.
         // Unchecked invariant: the caller is not in a callback that the import's comment forbids.
-        unsafe { lsquic_stream_read(self, buf.as_mut_ptr().cast(), buf.len()) }
+        unsafe {
+            let read = lsquic_stream_read(self, buf.as_mut().as_mut_ptr().cast(), buf.capacity());
+            buf.advance(read.max(0) as usize);
+            read
+        }
     }
     pub fn write(&self, buf: &[u8]) -> isize {
         // SAFETY: lsquic copies what it accepts from `buf`. Unchecked invariant: as in `read`.
@@ -755,7 +761,7 @@ impl Stream {
 
 impl HeaderSet {
     /// h3 permits bytes that are not valid UTF-8, so the JS boundary picks the
-    /// encoding (latin1, as node does for HTTP headers).
+    /// encoding (latin1, as node does for HTTP headers). A name ends in `+`, or in `-` if the field is over a limit.
     pub fn pairs(&self) -> Vec<Vec<u8>> {
         let mut len: usize = 0;
         let p = us_nq_hset_pairs(self, &mut len);

@@ -7,6 +7,8 @@ use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc};
 use bun_uws as uws;
 use bun_uws::TlsRole;
 
+use super::endpoint::{QUIC_VERSION_1, QUIC_VERSION_2};
+
 pub(super) struct TlsConfig {
     pub role: TlsRole,
     pub alpn: Vec<u8>,
@@ -57,21 +59,6 @@ fn collect_pem(global: &JSGlobalObject, value: JSValue) -> JsResult<Vec<Vec<u8>>
         out.extend(value_to_bytes(global, value)?);
     }
     Ok(out)
-}
-
-/// Returns each CRL of a PEM as its own entry, because `us_ssl_ctx_build_raw` reads one CRL per entry.
-fn split_crls(mut pem: &[u8]) -> Vec<SensitiveCString> {
-    const BEGIN: &[u8] = b"-----BEGIN X509 CRL-----";
-    let mut crls = Vec::new();
-    let mut after_begin = bun_core::strings::index_of(pem, BEGIN).map_or(0, |at| at + 1);
-    while let Some(next) = bun_core::strings::index_of(&pem[after_begin..], BEGIN) {
-        let (crl, rest) = pem.split_at(after_begin + next);
-        crls.push(SensitiveCString::new(crl));
-        pem = rest;
-        after_begin = 1;
-    }
-    crls.push(SensitiveCString::new(pem));
-    crls
 }
 
 fn c_strings(pems: &[Vec<u8>]) -> impl Iterator<Item = SensitiveCString> {
@@ -170,7 +157,7 @@ impl TlsConfig {
         if let Some(v) = tls.get(global, "crl")? {
             config.crl_pem = collect_pem(global, v)?
                 .iter()
-                .flat_map(|pem| split_crls(pem))
+                .map(|pem| crate::socket::ssl_config::crl_to_c_string(pem))
                 .collect();
         }
         if let Some(v) = tls.get(global, "verifyPeerStrict")? {
@@ -398,8 +385,11 @@ impl TlsContext {
             }
             if config.role == TlsRole::Server {
                 if config.verify_client {
-                    // SSL_VERIFY_PEER alone matches Node's TLS 1.3 semantics (see QuicSession::maybe_report_handshake).
-                    ssl::SSL_CTX_set_verify(ctx, ssl::SSL_VERIFY_PEER, None);
+                    ssl::SSL_CTX_set_verify(
+                        ctx,
+                        ssl::SSL_VERIFY_PEER | ssl::SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+                        None,
+                    );
                 }
                 if !config.alpn.is_empty() {
                     let alpn = Box::new(config.alpn.clone());
@@ -460,15 +450,9 @@ impl TlsContext {
         self.ctx.as_ptr()
     }
 
-    /// Whether a client with the same options got `ticket`: lsquic's version tag, format version and length, then the session.
-    pub(super) fn can_resume(&self, ticket: &[u8]) -> bool {
-        let Some((head, rest)) = ticket.split_first_chunk::<12>() else {
-            return false;
-        };
-        let len = u32::from_be_bytes([head[8], head[9], head[10], head[11]]);
-        let session = rest
-            .get(..len as usize)
-            .and_then(ssl::OwnedSslSession::from_der);
+    /// Whether a client with the same options got `ticket`.
+    pub(super) fn can_resume(&self, ticket: &SessionTicket<'_>) -> bool {
+        let session = ssl::OwnedSslSession::from_der(ticket.tls_session);
         ssl::ERR_clear_error();
         match &self.side {
             Side::Server { .. } => false,
@@ -477,6 +461,83 @@ impl TlsContext {
             }
         }
     }
+}
+
+/// lsquic's `SESS_RESUME_VERSION`.
+const TICKET_FORMAT_VERSION: u32 = 1;
+/// RFC 9000 §18.2.
+const TRANSPORT_PARAM_ID_INITIAL_MAX_STREAMS_UNI: u64 = 0x09;
+/// The control stream and the two QPACK streams (RFC 9114 §6.2).
+const MIN_HTTP3_UNIDIRECTIONAL_STREAMS: u64 = 3;
+
+/// What `iquic_ssl_sess_to_resume_info` in lsquic_enc_sess_ietf.c writes.
+pub(super) struct SessionTicket<'a> {
+    tls_session: &'a [u8],
+    transport_params: &'a [u8],
+}
+
+impl<'a> SessionTicket<'a> {
+    pub(super) fn parse(mut blob: &'a [u8]) -> Option<Self> {
+        let quic_version = take_u32_be(&mut blob)?;
+        let format_version = take_u32_be(&mut blob)?;
+        let tls_session = take_length_prefixed(&mut blob)?;
+        let transport_params = take_length_prefixed(&mut blob)?;
+        let is_supported = matches!(quic_version, QUIC_VERSION_1 | QUIC_VERSION_2)
+            && format_version == TICKET_FORMAT_VERSION
+            && blob.is_empty();
+        is_supported.then_some(Self {
+            tls_session,
+            transport_params,
+        })
+    }
+
+    pub(super) fn has_enough_streams_for_http3(&self) -> bool {
+        self.initial_max_streams_uni()
+            .is_some_and(|max_streams| max_streams >= MIN_HTTP3_UNIDIRECTIONAL_STREAMS)
+    }
+
+    /// `None` unless the parameters are well-formed and have it exactly once.
+    fn initial_max_streams_uni(&self) -> Option<u64> {
+        let mut unread_params = self.transport_params;
+        let mut max_streams = None;
+        while !unread_params.is_empty() {
+            let param_id = take_varint(&mut unread_params)?;
+            let value_len = usize::try_from(take_varint(&mut unread_params)?).ok()?;
+            let mut value = unread_params.split_off(..value_len)?;
+            if param_id == TRANSPORT_PARAM_ID_INITIAL_MAX_STREAMS_UNI {
+                let is_duplicate = max_streams.is_some();
+                max_streams = Some(take_varint(&mut value)?);
+                if is_duplicate || !value.is_empty() {
+                    return None;
+                }
+            }
+        }
+        max_streams
+    }
+}
+
+fn take_u32_be(bytes: &mut &[u8]) -> Option<u32> {
+    let (number, rest) = bytes.split_first_chunk()?;
+    *bytes = rest;
+    Some(u32::from_be_bytes(*number))
+}
+
+fn take_length_prefixed<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let len = take_u32_be(bytes)?;
+    bytes.split_off(..len as usize)
+}
+
+/// RFC 9000 §16: the top two bits of the first byte are the log2 of the encoded length.
+fn take_varint(bytes: &mut &[u8]) -> Option<u64> {
+    const LENGTH_SHIFT: u8 = 6;
+    const VALUE_MASK: u8 = (1 << LENGTH_SHIFT) - 1;
+    let first_byte = *bytes.split_off_first()?;
+    let encoded_len = 1usize << (first_byte >> LENGTH_SHIFT);
+    let mut value = u64::from(first_byte & VALUE_MASK);
+    for &byte in bytes.split_off(..encoded_len - 1)? {
+        value = (value << u8::BITS) | u64::from(byte);
+    }
+    Some(value)
 }
 
 pub(super) fn negotiated_alpn(ssl: &ssl::SSL) -> Option<Vec<u8>> {

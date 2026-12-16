@@ -198,4 +198,21 @@ extern "C" EncodedJSValue JSC__JSTypedArray__copy(JSArrayBufferView* source, JSG
     return createTypedArray(globalObject, source->type(), [&] { return std::as_const(*source).span(); });
 }
 
+extern "C" ArrayBuffer* JSC__ArrayBuffer__createUndetachable(JSGlobalObject* globalObject, size_t length)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    auto buffer = ArrayBuffer::tryCreate(length, 1);
+    if (!buffer) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return nullptr;
+    }
+    buffer->pinAndLock();
+    return buffer.leakRef();
+}
+
+extern "C" EncodedJSValue JSC__ArrayBuffer__toJS(ArrayBuffer* buffer, JSGlobalObject* globalObject)
+{
+    return JSValue::encode(WebCore::toJS(globalObject, globalObject, *buffer));
+}
+
 }

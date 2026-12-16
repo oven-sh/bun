@@ -1235,13 +1235,13 @@ static EncodedJSValue defaultTeeChunkStepsMicrotask(JSGlobalObject* globalObject
     teeState->m_readAgain1 = false;
     auto* controller1 = teeBranchDefaultController(teeState->branch1());
     auto* controller2 = teeBranchDefaultController(teeState->branch2());
-    JSValue chunkOfBranch2 = chunk;
+    JSValue branch2Chunk = chunk;
     if (teeState->m_structuredCloneForBranch2 && !teeState->m_canceled2)
-        chunkOfBranch2 = structuredCloneChunk(globalObject, chunk);
+        branch2Chunk = structuredCloneChunk(globalObject, chunk);
     if (!scope.exception() && !teeState->m_canceled1 && controller1)
         readableStreamDefaultControllerEnqueue(globalObject, controller1, chunk);
     if (!scope.exception() && !teeState->m_canceled2 && controller2)
-        readableStreamDefaultControllerEnqueue(globalObject, controller2, chunkOfBranch2);
+        readableStreamDefaultControllerEnqueue(globalObject, controller2, branch2Chunk);
     if (JSC::Exception* exception = scope.exception()) [[unlikely]] {
         TRY_CLEAR_EXCEPTION(scope, {});
         RELEASE_AND_RETURN(scope, teeAbortWithError(globalObject, teeState, controller1, controller2, exception->value(), readableStreamDefaultControllerError));

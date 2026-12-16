@@ -549,6 +549,11 @@ private:
                 if (next->type() == LexicalEnvironmentType && !m_tables.contains(uncheckedDowncast<JSLexicalEnvironment>(next)->symbolTable()))
                     return fail();
             }
+            if (isInAsyncHooksModule(executable)) {
+                auto* owner = findAsyncContextScope(globalObject, scope);
+                if (!owner || m_tables.contains(owner->symbolTable()))
+                    return fail("a function of node:async_hooks lacks the async context of its module"_s);
+            }
         }
         if (!haveSameLayout(known->value.firstScope, scope))
             return fail();
@@ -1354,7 +1359,7 @@ private:
             Identifier key = readKey();
             JSValue value = readValue();
             if (auto* environment = dynamicDowncast<JSLexicalEnvironment>(object); environment && !hasFailed()) {
-                if (m_lockedScopes.contains(environment) || !canReplaceInBuiltinModule(variable(environment, key), value))
+                if (m_lockedScopes.contains(environment) || key == asyncContextVariableName || !canReplaceInBuiltinModule(variable(environment, key), value))
                     return void(fail(makeString("it cannot change the variable \""_s, key.string(), "\" of a built-in module"_s)));
                 return setVariable(environment, key, value);
             }

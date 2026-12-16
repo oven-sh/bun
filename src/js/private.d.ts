@@ -1441,6 +1441,7 @@ interface $BunModules {
   "internal/fs/file_handles": $ModuleValue<typeof import("./internal/fs/file_handles")>;
   "internal/fs/glob": $ModuleValue<typeof import("./internal/fs/glob")>;
   "internal/fs/streams": $ModuleValue<typeof import("./internal/fs/streams")>;
+  "internal/fs/validators": $ModuleValue<typeof import("./internal/fs/validators")>;
   "internal/fs/watch": $ModuleValue<typeof import("./internal/fs/watch")>;
   "internal/fs/watchfile": $ModuleValue<typeof import("./internal/fs/watchfile")>;
   "internal/html": $ModuleValue<typeof import("./internal/html")>;
@@ -2466,7 +2467,7 @@ declare namespace $Node {
     pause(): boolean;
     resume(): boolean;
     joinNextChunk(): undefined;
-    endWrittenElsewhere(): undefined;
+    endAfterRawWrite(): undefined;
     notifyWhenReadParsed(): boolean;
     setTrailers(trailers: string): void;
     /** The turn of a pipelined response: it takes the connection and sends what it held. False if it can't be sent. */
@@ -2806,6 +2807,7 @@ declare namespace $Bindgen {
   interface QuicEndpoint {
     /** With `state`: memory that the native side writes. */
     readonly stats: ArrayBuffer;
+    readonly statsByteOffset: number;
     readonly state: ArrayBuffer;
     listen(options: object): void;
     /** `undefined`: the endpoint is closed. */

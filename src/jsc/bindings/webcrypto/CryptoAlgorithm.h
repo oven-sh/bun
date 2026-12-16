@@ -61,7 +61,7 @@ public:
     using VectorCallback = Function<void(Vector<uint8_t>&&)>;
     using ExceptionCallback = Function<void(ExceptionCode, const String&)>;
     // For an ExceptionCallback: the BoringSSL error of the job that failed on the work pool, or 0.
-    static uint32_t takeErrorOfJob();
+    static uint32_t takeWorkPoolJobError();
     using KeyDataCallback = Function<void(CryptoKeyFormat, KeyData&&)>;
     // sharedKey, ciphertext
     using VectorPairCallback = Function<void(Vector<uint8_t>&&, Vector<uint8_t>&&)>;

@@ -8,6 +8,7 @@ import { X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import http2 from "node:http2";
+import https from "node:https";
 import net, { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { Duplex, duplexPair } from "node:stream";
@@ -1758,6 +1759,110 @@ it("rejects an unparseable crl with Node's error shape", () => {
     code: "ERR_CRYPTO_OPERATION_FAILED",
     message: "Failed to parse CRL",
     hasOpensslErrorStack: false,
+  });
+});
+
+describe("a crl with several lists", () => {
+  const path = (name: string) => join(import.meta.dir, "..", "test", "fixtures", "keys", name);
+  const read = (name: string) => readFileSync(path(name), "utf8");
+  // ca2 issued agent3. Only the newer list revokes it.
+  const [older, newer] = [read("ca2-crl.pem"), read("ca2-crl-agent3.pem")];
+  const agent3 = { key: read("agent3-key.pem"), cert: read("agent3-cert.pem") };
+  const ca = read("ca2-cert.pem");
+  const respond = () => new Response("accepted");
+
+  async function asClient<T>(connect: (port: number) => Promise<T>) {
+    using server = Bun.serve({ port: 0, hostname: "127.0.0.1", tls: agent3, fetch: respond });
+    return await connect(server.port!);
+  }
+  const present = (port: number) =>
+    fetch(`https://127.0.0.1:${port}`, { tls: { ...agent3, rejectUnauthorized: false }, keepalive: false }).then(
+      response => response.text(),
+      () => "refused",
+    );
+  const asksForCertificate = { key: agent1Key, cert: agent1Cert, ca, requestCert: true, rejectUnauthorized: true };
+
+  const entryPoints: Record<string, (crl: any) => Promise<string>> = {
+    "tls.connect": crl =>
+      asClient(async port => {
+        const socket = tls.connect({ port, host: "127.0.0.1", servername: "agent3", ca, crl });
+        return once(socket, "secureConnect").then(
+          () => (socket.destroy(), "accepted"),
+          () => "refused",
+        );
+      }),
+    "fetch": crl =>
+      asClient(port =>
+        fetch(`https://127.0.0.1:${port}`, { tls: { ca, crl, serverName: "agent3" }, keepalive: false }).then(
+          response => response.text(),
+          () => "refused",
+        ),
+      ),
+    "Bun.connect": crl =>
+      asClient(async port => {
+        const { promise, resolve } = Promise.withResolvers<string>();
+        using _ = await Bun.connect({
+          port,
+          hostname: "127.0.0.1",
+          tls: { ca, crl, serverName: "agent3" },
+          socket: { data() {}, handshake: socket => resolve(socket.authorized ? "accepted" : "refused") },
+        });
+        return await promise;
+      }),
+    "https.createServer": async crl => {
+      await using server = https.createServer({ ...asksForCertificate, crl }, (_, res) => res.end("accepted"));
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      return await present((server.address() as AddressInfo).port);
+    },
+    "http2.createSecureServer": async crl => {
+      const options = { ...asksForCertificate, crl, allowHTTP1: true };
+      await using server = http2.createSecureServer(options, (_, res) => res.end("accepted"));
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      return await present((server.address() as AddressInfo).port);
+    },
+    "Bun.serve": async crl => {
+      using server = Bun.serve({ port: 0, hostname: "127.0.0.1", tls: { ...asksForCertificate, crl }, fetch: respond });
+      return await present(server.port!);
+    },
+  };
+
+  it.each(
+    Object.keys(entryPoints).flatMap(name => [
+      [name, "all of them", older, older + newer],
+      [name, "one behind a null byte", older + "\0", older + "\0" + newer],
+    ]),
+  )("%s applies %s", async (name, _, first, both) => {
+    using dir = tempDir("crl-bundle", { "crl.pem": both });
+    const verdicts: string[] = [];
+    for (const crl of [
+      first,
+      both,
+      Buffer.from(both),
+      [first, both],
+      "# text\n" + first + ca + newer,
+      Bun.file(join(String(dir), "crl.pem")),
+    ]) {
+      verdicts.push(await entryPoints[name](crl));
+    }
+    expect(verdicts).toEqual(["accepted", ...Array(5).fill("refused")]);
+  });
+
+  it("an empty file is refused", () => {
+    using dir = tempDir("empty-crl", { "crl.pem": "" });
+    const options = { crl: Bun.file(join(String(dir), "crl.pem")) };
+    expect(() => Bun.serve({ port: 0, tls: options, fetch: () => new Response() }).stop()).toThrow(
+      "TLSOptions.crl is an empty file",
+    );
+  });
+
+  it.each([
+    ["is cut", newer.slice(0, 200)],
+    ["does not parse", newer.replace("-----\nMII", "-----\nAAA")],
+    ["starts with a byte order mark", "\ufeff" + newer],
+  ])("is refused if the second one %s", (_, second) => {
+    expect(() => tls.createSecureContext({ crl: older + second })).toThrow(
+      expect.objectContaining({ code: "ERR_CRYPTO_OPERATION_FAILED" }),
+    );
   });
 });
 

@@ -74,8 +74,8 @@ pub(crate) enum Failure {
     PortIsGone,
     PortIsSource,
     InvalidTransferable,
-    NestedListedTwice,
-    NotForVmContext,
+    DuplicateNestedTransferable,
+    VmContextUnavailable,
 }
 
 impl From<JsError> for Failure {
@@ -111,7 +111,7 @@ impl<'a> IntoError<'a> for Failure {
             Self::BufferOfWasmMemory => {
                 return heap.type_error(format_args!("Cannot transfer a WebAssembly.Memory"));
             }
-            Self::NotForVmContext => return not_for_vm_context(heap),
+            Self::VmContextUnavailable => return vm_context_unavailable_error(heap),
             Self::DataClone => "",
             Self::Uncloneable => "Cannot clone object of unsupported type.",
             Self::Untransferable => "Cannot transfer object of unsupported type.",
@@ -127,14 +127,14 @@ impl<'a> IntoError<'a> for Failure {
             Self::PortIsGone => "MessagePort in transfer list is already detached",
             Self::PortIsSource => "Transfer list contains source port",
             Self::InvalidTransferable => "Found invalid value in transferList.",
-            Self::NestedListedTwice => "The transfer list is invalid.",
+            Self::DuplicateNestedTransferable => "The transfer list is invalid.",
         };
         heap.dom_exception(DOMExceptionCode::DataCloneError, format_args!("{message}"))
     }
 }
 
 /// `error_with_code` makes its errors in the realm of the thread.
-fn not_for_vm_context<'a>(heap: &JsHeap<'a>) -> Error<'a> {
+fn vm_context_unavailable_error<'a>(heap: &JsHeap<'a>) -> Error<'a> {
     let error = heap.create_error(format_args!(
         "A message object could not be deserialized successfully in the target vm.Context"
     ));

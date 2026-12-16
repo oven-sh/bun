@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/path.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9c73c0f678bade8e64fb2056937dea00f66098d4f890fddea07ebc5a7410c40b.
+// Written against that file with the SHA-256 d881c04319b95c6763166569270f31c307d87d0190e7c7ad8ea294d7e4019d0b.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:path"
@@ -64,7 +64,7 @@ const driveCwd = $bindgen("node_path.bind.ts", "driveCwd");
 const removedInitialCwd = $bindgen("node_path.bind.ts", "removedInitialCwd");
 const toForeignCwd = $bindgen("node_path.bind.ts", "toForeignCwd");
 // On Windows `process.env` is a proxy, which slows down every compiled program whose library code names it.
-const getEnvUnlessOfProcess = $newCppFunction("BunProcess.cpp", "jsFunctionGetEnvUnlessOfProcess", 1);
+const getEnvOverride = $newCppFunction("BunProcess.cpp", "jsFunctionGetEnvOverride", 1);
 
 const isWindows = process.platform === "win32";
 
@@ -103,7 +103,7 @@ function processCwd() {
   return removedInitialCwd() ?? process.cwd();
 }
 
-function meansCwd(paths: string[]): boolean {
+function resolvesToCwd(paths: string[]): boolean {
   return paths.length === 0 || (paths.length === 1 && (paths[0] === "" || paths[0] === "."));
 }
 
@@ -114,7 +114,7 @@ function formatExt(ext: any) {
 const ObjectPrototype = $getPrototypeOf({})!;
 
 /** `object[name]`, unless it is inherited from `Object.prototype`. A proxy answers for itself. */
-function memberOf(object: any, name: string) {
+function getUnpollutedProperty(object: any, name: string) {
   let holder = object;
   while (holder !== null && !$isProxyObject(holder) && !$Object.$getOwnPropertyDescriptor(holder, name)) {
     holder = $getPrototypeOf(holder);
@@ -137,11 +137,11 @@ function _format(sep: string, pathObject: any) {
       "ext" in ObjectPrototype)
   ) {
     pathObject = {
-      dir: memberOf(pathObject, "dir"),
-      root: memberOf(pathObject, "root"),
-      base: memberOf(pathObject, "base"),
-      name: memberOf(pathObject, "name"),
-      ext: memberOf(pathObject, "ext"),
+      dir: getUnpollutedProperty(pathObject, "dir"),
+      root: getUnpollutedProperty(pathObject, "root"),
+      base: getUnpollutedProperty(pathObject, "base"),
+      name: getUnpollutedProperty(pathObject, "name"),
+      ext: getUnpollutedProperty(pathObject, "ext"),
     };
   }
   const dir = pathObject.dir || pathObject.root;
@@ -156,7 +156,7 @@ function resolveWin32WithProcessCwd(paths: string[]): string {
   const cwdString = coerceToString(cwd);
   const code = cwdString.$charCodeAt(0);
   const startsWithSep = code === CHAR_FORWARD_SLASH || code === CHAR_BACKWARD_SLASH;
-  if (!(paths.length === 0 || (startsWithSep && meansCwd(paths)))) {
+  if (!(paths.length === 0 || (startsWithSep && resolvesToCwd(paths)))) {
     return resolveWithCwdWin32.$apply(undefined, prepend(cwdString, paths));
   }
   return isWindows ? cwd : toForeignCwd(cwdString);
@@ -167,7 +167,7 @@ const ASCII_FROM_UPPERCASE_A = "ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmno
 
 function resolveWin32WithDriveCwd(paths: string[], letter: number): string {
   const device = `${ASCII_FROM_UPPERCASE_A[letter - CHAR_UPPERCASE_A]}:`;
-  const fromEnv = getEnvUnlessOfProcess(`=${device}`);
+  const fromEnv = getEnvOverride(`=${device}`);
   const cwd = (fromEnv === undefined ? driveCwd(letter) : fromEnv) ?? processCwd();
   return resolveWithCwdWin32.$apply(undefined, prepend(cwd === undefined ? `${device}\\` : coerceToString(cwd), paths));
 }
@@ -265,7 +265,7 @@ function posixCwd() {
 /** `this` is the number that `tryResolvePosix` returned. */
 function finishResolvePosix(this: number, ...paths: any[]): string {
   if (this >= 0) throw $ERR_INVALID_ARG_TYPE(`paths[${this}]`, "string", paths[this]);
-  if (meansCwd(paths)) {
+  if (resolvesToCwd(paths)) {
     const cwd = posixCwd();
     if (coerceToString(cwd).$charCodeAt(0) === CHAR_FORWARD_SLASH) return cwd;
   }

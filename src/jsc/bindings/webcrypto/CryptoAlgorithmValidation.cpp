@@ -36,7 +36,7 @@ struct Usages {
 
 }
 
-static Family familyOf(Identifier identifier)
+static Family algorithmFamily(Identifier identifier)
 {
     switch (identifier) {
     case Identifier::RSASSA_PKCS1_v1_5:
@@ -73,7 +73,7 @@ static Family familyOf(Identifier identifier)
     }
 }
 
-static Usages usagesOf(Identifier identifier)
+static Usages supportedUsages(Identifier identifier)
 {
     switch (identifier) {
     case Identifier::RSA_OAEP:
@@ -109,7 +109,7 @@ static Usages usagesOf(Identifier identifier)
     }
 }
 
-static String nameOf(Identifier identifier)
+static String algorithmDisplayName(Identifier identifier)
 {
     return CryptoAlgorithmRegistry::singleton().name(identifier);
 }
@@ -152,12 +152,12 @@ static Result allowedUsages(Identifier identifier, CryptoKeyUsageBitmap usages, 
 {
     if (!(usages & ~allowed))
         return std::nullopt;
-    return Exception { SyntaxError, makeString("Unsupported key usage for "_s, familyOf(identifier) == Family::KDF ? "a "_s : ""_s, nameOf(identifier), " key"_s) };
+    return Exception { SyntaxError, makeString("Unsupported key usage for "_s, algorithmFamily(identifier) == Family::KDF ? "a "_s : ""_s, algorithmDisplayName(identifier), " key"_s) };
 }
 
 Result keyUsages(Identifier identifier, CryptoKeyType type, CryptoKeyUsageBitmap usages)
 {
-    auto allowed = usagesOf(identifier);
+    auto allowed = supportedUsages(identifier);
     return allowedUsages(identifier, usages, type == CryptoKeyType::Public ? allowed.publicKey : allowed.privateOrSecretKey);
 }
 
@@ -196,7 +196,7 @@ Result cipherParameters(const CryptoAlgorithmParameters& parameters)
                 tagLengthIsValid |= aead->tagLength == tagLength;
         }
         if (!tagLengthIsValid)
-            return Exception { OperationError, makeString(aead->tagLength, " is not a valid "_s, nameOf(parameters.identifier), " tag length"_s) };
+            return Exception { OperationError, makeString(aead->tagLength, " is not a valid "_s, algorithmDisplayName(parameters.identifier), " tag length"_s) };
     }
     return std::nullopt;
 }
@@ -334,7 +334,7 @@ Result signOrVerify(const CryptoAlgorithmParameters& parameters, const CryptoKey
 
 Result generateKey(const CryptoAlgorithmParameters& parameters, CryptoKeyUsageBitmap usages)
 {
-    auto allowed = usagesOf(parameters.identifier);
+    auto allowed = supportedUsages(parameters.identifier);
     if (auto error = allowedUsages(parameters.identifier, usages, allowed.publicKey | allowed.privateOrSecretKey))
         return error;
     if (auto error = generateParameters(parameters))
@@ -348,7 +348,7 @@ static Result jwkMembers(Identifier identifier, const JsonWebKey& jwk, bool extr
 {
     ASCIILiteral kty = "oct"_s;
     bool isComplete = !jwk.k.isNull();
-    switch (familyOf(identifier)) {
+    switch (algorithmFamily(identifier)) {
     case Family::RSA:
         kty = "RSA"_s;
         isComplete = !jwk.n.isNull() && !jwk.e.isNull()
@@ -375,7 +375,7 @@ static Result jwkMembers(Identifier identifier, const JsonWebKey& jwk, bool extr
         return Exception { DataError, "Invalid JWK \"kty\" Parameter"_s };
     if (!isComplete)
         return Exception { DataError, "Invalid keyData"_s };
-    auto use = usagesOf(identifier).privateOrSecretKey & CryptoKeyUsageSign ? "sig"_s : "enc"_s;
+    auto use = supportedUsages(identifier).privateOrSecretKey & CryptoKeyUsageSign ? "sig"_s : "enc"_s;
     if (usages && !jwk.use.isNull() && jwk.use != use)
         return Exception { DataError, "Invalid JWK \"use\" Parameter"_s };
     if (jwk.hasDuplicateKeyOps)
@@ -390,12 +390,12 @@ static Result jwkMembers(Identifier identifier, const JsonWebKey& jwk, bool extr
 Result importKey(Format& format, const KeyData& data, const CryptoAlgorithmParameters& parameters, bool extractable, CryptoKeyUsageBitmap usages)
 {
     auto identifier = parameters.identifier;
-    auto family = familyOf(identifier);
+    auto family = algorithmFamily(identifier);
     if (auto error = importParameters(parameters))
         return error;
 
     auto unsupported = [&] {
-        return Exception { NotSupportedError, makeString("Unable to import "_s, nameOf(identifier), " using "_s, formatName(format), " format"_s) };
+        return Exception { NotSupportedError, makeString("Unable to import "_s, algorithmDisplayName(identifier), " using "_s, formatName(format), " format"_s) };
     };
     auto* jwk = std::get_if<JsonWebKey>(&data);
 
@@ -404,7 +404,7 @@ Result importKey(Format& format, const KeyData& data, const CryptoAlgorithmParam
         if (format == Format::RawSecret)
             format = Format::Raw;
         if (extractable)
-            return Exception { SyntaxError, makeString(nameOf(identifier), " keys are not extractable"_s) };
+            return Exception { SyntaxError, makeString(algorithmDisplayName(identifier), " keys are not extractable"_s) };
         if (auto error = keyUsages(identifier, CryptoKeyType::Secret, usages))
             return error;
         if (format != Format::Raw)
@@ -466,9 +466,9 @@ Result importKey(Format& format, const KeyData& data, const CryptoAlgorithmParam
 Result exportKey(Format& format, const CryptoKey& key)
 {
     auto identifier = key.algorithmIdentifier();
-    auto family = familyOf(identifier);
+    auto family = algorithmFamily(identifier);
     if (family == Family::KDF || family == Family::Other)
-        return Exception { NotSupportedError, makeString(nameOf(identifier), " key export is not supported"_s) };
+        return Exception { NotSupportedError, makeString(algorithmDisplayName(identifier), " key export is not supported"_s) };
     if (!key.extractable())
         return Exception { InvalidAccessError, "key is not extractable"_s };
 
@@ -505,7 +505,7 @@ Result exportKey(Format& format, const CryptoKey& key)
             return keyType(key, CryptoKeyType::Public);
         break;
     }
-    return Exception { NotSupportedError, makeString("Unable to export "_s, nameOf(identifier), ' ', typeName(key.type()), " key using "_s, formatName(format), " format"_s) };
+    return Exception { NotSupportedError, makeString("Unable to export "_s, algorithmDisplayName(identifier), ' ', typeName(key.type()), " key using "_s, formatName(format), " format"_s) };
 }
 
 } // namespace WebCore::CryptoAlgorithmValidation

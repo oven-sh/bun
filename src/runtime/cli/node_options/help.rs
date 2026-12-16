@@ -22,7 +22,7 @@ fn styled(styles: &[(u8, u8)], text: &str) -> String {
 const BOLD: (u8, u8) = (1, 22);
 
 #[optimize(size)]
-fn argument_of(kind: Kind) -> Option<&'static str> {
+fn value_placeholder(kind: Kind) -> Option<&'static str> {
     match kind {
         Kind::HostPort => Some("[host:]port"),
         Kind::Integer | Kind::UInteger | Kind::String | Kind::StringList => Some("..."),
@@ -31,7 +31,7 @@ fn argument_of(kind: Kind) -> Option<&'static str> {
 }
 
 #[optimize(size)]
-fn shown_name(option: &NodeOption) -> String {
+fn display_name(option: &NodeOption) -> String {
     match option.default_is_true() {
         true => format!("--no-{}", &option.name[2..]),
         false => option.name.to_owned(),
@@ -39,16 +39,16 @@ fn shown_name(option: &NodeOption) -> String {
 }
 
 #[optimize(size)]
-fn row_of(option: &NodeOption) -> (String, String) {
-    let mut name = shown_name(option);
-    if let Some(argument) = argument_of(option.kind) {
+fn option_row(option: &NodeOption) -> (String, String) {
+    let mut name = display_name(option);
+    if let Some(argument) = value_placeholder(option.kind) {
         name = format!("{name}={argument}");
     }
     for (from, to) in ALIASES {
         if *to == [option.name] {
             name = format!("{from}, {name}");
         }
-        let argument = find(to[0].as_bytes()).map_or(Some("..."), |it| argument_of(it.kind));
+        let argument = find(to[0].as_bytes()).map_or(Some("..."), |it| value_placeholder(it.kind));
         match (from.strip_prefix(option.name), argument) {
             (Some("="), Some(argument)) => name = format!("{name}[={argument}]"),
             (Some(" <arg>"), Some(argument)) => name = format!("{name} [{argument}]"),
@@ -112,7 +112,7 @@ pub(crate) fn print_help() {
     let (first_column, second_column) = (width * 40 / 100, width * 57 / 100);
 
     let mut options: Vec<_> = OPTIONS.iter().filter(|it| !it.help.is_empty()).collect();
-    options.shared_sort_by_cached_key(|option| shown_name(option));
+    options.shared_sort_by_cached_key(|option| display_name(option));
     let row = |(name, help): &(&str, &str)| (name.to_string(), help.to_string());
     let dashes = [
         (
@@ -124,7 +124,7 @@ pub(crate) fn print_help() {
     let options = dashes
         .iter()
         .map(row)
-        .chain(options.into_iter().map(row_of));
+        .chain(options.into_iter().map(option_row));
     let variables = ENVIRONMENT_VARIABLES.iter().map(row);
 
     let usage = "Usage: node [options] [ script.js ] [arguments]

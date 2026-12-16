@@ -105,11 +105,11 @@ fn read_filename<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, Bun
             return Err((cx.throw_invalid_arg_type(c"filename", expected, value)).into());
         }
     };
-    refuse_text_if_strict(&cx.heap, &filename)?;
+    check_code_generation_allowed(&cx.heap, &filename)?;
     Ok(filename)
 }
 
-fn refuse_text_if_strict<'a>(heap: &JsHeap<'a>, filename: &BunString) -> Result<'a, ()> {
+fn check_code_generation_allowed<'a>(heap: &JsHeap<'a>, filename: &BunString) -> Result<'a, ()> {
     // `eval: true` of node:worker_threads arrives as a blob: URL.
     if (filename.starts_with_ascii(b"data:") || filename.starts_with_ascii(b"blob:"))
         && bun_core::code_generation_from_strings_by_flags() == CodeGenerationFromStrings::Strict
@@ -635,7 +635,7 @@ impl Worker {
 
     /// For `--experimental-web-worker`. It has no thread, and gets `error` in a task.
     pub(super) fn without_script<'a>(heap: &JsHeap<'a>, url: &BunString) -> Result<'a, Object<'a>> {
-        refuse_text_if_strict(heap, url)?;
+        check_code_generation_allowed(heap, url)?;
         let message =
             BunString::create_format(format_args!("Failed to fetch the worker script: {url}"));
         let (context, vm) = (WeakDomContext::current(heap), VirtualMachine::get());
@@ -684,9 +684,9 @@ impl Worker {
             None => Ok(false),
         };
         let is_module_hooks_thread = is_marked(BuiltinName::isModuleHooksThread)?;
-        let fetches_its_script = is_marked(BuiltinName::webWorkerURL)?;
+        let is_experimental_web_worker = is_marked(BuiltinName::webWorkerURL)?;
         let hooks = runtime_hooks();
-        (hooks.check_permission_to_start_worker)(cx.global())?;
+        (hooks.check_worker_permission)(cx.global())?;
         let (mut requested, structure, env, data) = MarkedList::scope(|list| {
             let mut requested = match options.downcast() {
                 Some(options) => Requested::read(cx, options, kind, list)?,
@@ -732,7 +732,7 @@ impl Worker {
             cx.heap.check_termination()?;
             requested.options.kind = kind;
             requested.options.is_module_hooks_thread = is_module_hooks_thread;
-            requested.options.fetches_its_script = fetches_its_script;
+            requested.options.is_experimental_web_worker = is_experimental_web_worker;
             let plan = web_worker::Plan {
                 id,
                 specifier: &specifier,

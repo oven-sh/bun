@@ -170,8 +170,8 @@ unsafe extern "C" {
     safe fn BunDebugger__didFailToListen() -> bool;
     safe fn BunDebugger__notifyWaitingForDebugger(ctx_id: u32);
     safe fn BunDebugger__waitForDebuggerToDisconnect(global: &JSGlobalObject);
-    safe fn BunDebugger__howWorkerStarts(is_asked_to_wait: bool) -> WorkerStart;
-    safe fn BunDebugger__workerStarts(
+    safe fn BunDebugger__workerStartMode(wait_requested: bool) -> WorkerStart;
+    safe fn BunDebugger__willStartWorker(
         global: &JSGlobalObject,
         path: &BunString,
         name: Option<&bun_core::WTFStringImplStruct>,
@@ -350,8 +350,11 @@ impl Debugger {
 
     /// No frontend can ever connect to an `--inspect` server that could not bind its address.
     #[inline(never)]
-    pub fn give_up_if_not_listening() {
-        bun_removable_features::removable_definition!(Inspector, Self::give_up_if_not_listening);
+    pub fn abandon_wait_if_not_listening() {
+        bun_removable_features::removable_definition!(
+            Inspector,
+            Self::abandon_wait_if_not_listening
+        );
         if BunDebugger__didFailToListen() {
             abandon_node_inspector_wait();
             debug_end();
@@ -382,7 +385,7 @@ impl Debugger {
         &self,
         vm: &VirtualMachine,
         global_object: &JSGlobalObject,
-        url_of_worker: Option<Vec<u8>>,
+        worker_url: Option<Vec<u8>>,
     ) -> crate::CrateResult<()> {
         bun_core::scoped_log!(debugger, "create");
         jsc::mark_binding();
@@ -407,7 +410,7 @@ impl Debugger {
         let clear_on_error = scopeguard::guard(ctx_id, clear_waiting_context);
 
         let path_or_port =
-            (url_of_worker.map(Cow::Owned)).or_else(|| self.path_or_port.map(Cow::Borrowed));
+            (worker_url.map(Cow::Owned)).or_else(|| self.path_or_port.map(Cow::Borrowed));
         let mut has_thread = HAS_DEBUGGER_THREAD.lock();
         if *has_thread {
             Debugger::wait_for_thread_startup();
@@ -575,7 +578,7 @@ pub fn start_node_inspector_server(url: &mut BunString) -> bool {
     let this: &VirtualMachine = VirtualMachine::get();
     if this.worker_ref().is_some() {
         if this.debugger.get().is_none() {
-            give_debugger_to_worker(this, Debugger::default());
+            set_worker_debugger(this, Debugger::default());
         }
         let url = Some(url.to_owned_slice());
         let dbg = this.debugger.get();
@@ -598,7 +601,7 @@ pub fn start_node_inspector_server(url: &mut BunString) -> bool {
             ..Default::default()
         }));
         this.debugger.set(Some(dbg));
-        transpile_for_debugger(this);
+        configure_transpiler_for_debugger(this);
         if dbg.create(this, this.global()).is_err() {
             this.debugger.set(None);
             return false;
@@ -614,8 +617,8 @@ pub fn start_node_inspector_server(url: &mut BunString) -> bool {
 }
 
 /// The mappings of a module that Bun transpiled, or an empty string. `source` gets the text they lead to.
-// HOST_EXPORT(Debugger__mappingsOfLoadedModule, c)
-pub fn mappings_of_loaded_module(path: &BunString, source: &mut BunString) -> BunString {
+// HOST_EXPORT(Debugger__loadedModuleMappings, c)
+pub fn loaded_module_mappings(path: &BunString, source: &mut BunString) -> BunString {
     let this = VirtualMachine::get();
     let path = path.to_utf8();
     let Some(map) = (this.source_mappings.get(&path)).filter(|map| !map.is_external()) else {
@@ -636,9 +639,9 @@ pub fn mappings_of_loaded_module(path: &BunString, source: &mut BunString) -> Bu
 /// Left in place after inspector.close(): the debugger thread persists for
 /// reopen, so modules loaded between close() and a later open() must still
 /// have unminified positions.
-fn transpile_for_debugger(vm: &VirtualMachine) {
+fn configure_transpiler_for_debugger(vm: &VirtualMachine) {
     crate::runtime_transpiler_cache::IS_DISABLED.store(true, Ordering::Relaxed);
-    vm.transpiler.with_mut(|transpiler| {
+    vm.transpiler.configure(|transpiler| {
         let opts = &mut transpiler.options;
         opts.minify_identifiers = false;
         opts.minify_syntax = false;
@@ -647,8 +650,8 @@ fn transpile_for_debugger(vm: &VirtualMachine) {
     });
 }
 
-fn give_debugger_to_worker(vm: &VirtualMachine, dbg: Debugger) {
-    let dbg = vm.debugger_of_worker.get_or_init(|| {
+fn set_worker_debugger(vm: &VirtualMachine, dbg: Debugger) {
+    let dbg = vm.worker_debugger.get_or_init(|| {
         Box::new(Debugger {
             protocol: Protocol::NodeInspector,
             ..dbg
@@ -657,7 +660,7 @@ fn give_debugger_to_worker(vm: &VirtualMachine, dbg: Debugger) {
     // SAFETY: the box is dropped with `vm`, the only way to this reference.
     vm.debugger
         .set(Some(unsafe { &*core::ptr::from_ref(&**dbg) }));
-    transpile_for_debugger(vm);
+    configure_transpiler_for_debugger(vm);
 }
 
 /// `WorkerStart` in BunDebugger.cpp
@@ -677,18 +680,24 @@ pub(crate) fn worker_will_load_entry_point(
     worker: &crate::web_worker::WebWorker,
     path: &[u8],
 ) {
-    use bun_core::WTFStringImplExt as _;
-    if bun_removable_features::is_removed(bun_removable_features::Feature::Inspector) {
-        return;
+    // `call_removable!` would make every Worker keep the inspector under `--trim`.
+    if !bun_removable_features::is_removed(bun_removable_features::Feature::Inspector) {
+        announce_worker(vm, worker, path);
     }
+}
+
+#[inline(never)]
+fn announce_worker(vm: &VirtualMachine, worker: &crate::web_worker::WebWorker, path: &[u8]) {
+    use bun_core::WTFStringImplExt as _;
+    bun_removable_features::removable_definition!(Inspector, announce_worker);
     let (ctx_id, options) = (worker.execution_context_id(), &worker.options);
-    let is_asked_to_wait = options.exec_argv.iter().flatten().any(|word| {
+    let wait_requested = options.exec_argv.iter().flatten().any(|word| {
         let word = word.to_utf8();
         let rest = (word.slice().strip_prefix(b"--inspect-brk"))
             .or_else(|| word.slice().strip_prefix(b"--inspect-wait"));
         matches!(rest, Some([] | [b'=', ..]))
     });
-    let start = BunDebugger__howWorkerStarts(is_asked_to_wait);
+    let start = BunDebugger__workerStartMode(wait_requested);
     let (start, path) = match options.eval_mode {
         true => (start.min(WorkerStart::Waits), &b""[..]),
         false => (start, path),
@@ -703,7 +712,7 @@ pub(crate) fn worker_will_load_entry_point(
             set_breakpoint_on_first_line: breaks,
             ..Default::default()
         };
-        give_debugger_to_worker(vm, dbg);
+        set_worker_debugger(vm, dbg);
     }
     if waits {
         WAITING_FOR_DEBUGGER.lock().push(ctx_id);
@@ -712,7 +721,7 @@ pub(crate) fn worker_will_load_entry_point(
         BREAKING_ON_START.lock().push(ctx_id);
     }
     let name = options.name.as_deref();
-    BunDebugger__workerStarts(vm.global(), &StringView::from_bytes(path), name, waits);
+    BunDebugger__willStartWorker(vm.global(), &StringView::from_bytes(path), name, waits);
     if waits {
         clear_waiting_context(ctx_id);
     }
@@ -791,8 +800,8 @@ fn wait_for_frontends(vm: &VirtualMachine) {
     }
 }
 
-// HOST_EXPORT(Debugger__clearDebugEnd, c)
-pub fn clear_debug_end() {
+// HOST_EXPORT(Debugger__clearDebugEnded, c)
+pub fn clear_debug_ended() {
     if let Some(dbg) = VirtualMachine::get().debugger.get() {
         dbg.debug_ended.set(false);
     }

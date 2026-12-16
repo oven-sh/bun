@@ -8,7 +8,7 @@
 //   inside                    testaot same-bytes-alone: each of them among all the others, and again on a thread that has seen nothing else
 //   alone | another caller    somebody else calls the shared helpers too, and no function of the features that call them changes
 //   alone | padded            the main file holds ten thousand more functions, and no function of another file changes a byte
-//   inside | padded           the same in the large program, where the sets of layouts are long
+//   inside | padded           the same in the large program, where the sets of layouts are long. Both halves have many strings (manyStrings)
 //   inside | other layouts    its main file makes a thousand records under names of their own, and no function of the feature changes an operation
 //   a reader | beside names   a file that it never names mentions more names than the table of lookups has columns: the reader's names keep theirs
 //   alone | another limit     the control: one constant of the feature is changed, and the comparison must report it
@@ -105,6 +105,11 @@ padded = padded + pad${index}(2);
   return `\nimport { text } from "./router";\nlet padded = 0;\nconst kept = Array.of(text(404, "not found"));\n${functions.join("")}console.log(padded + kept[0].status);\n`;
 }
 
+// The one total that an emitter reads by design: on ARM64 a program with fewer than 65,536 strings, keys and functions together loads the number of a string
+// or a function with one instruction, and a larger one with two (maxStringsAndFunctionsOfSmallProgram). `alone` is far below that with or without the
+// padding. The padding can carry `inside` across it, so there both halves have these strings and start above it.
+const manyStrings = `\nconsole.log([${Array.from({ length: 2 ** 16 }, (_, index) => `"s${index}"`).join(", ")}]);\n`;
+
 // Each record has a name that nothing else has, so no set of layouts that another file mentions gains a member, and the plan has a thousand more to number.
 function recordsOfTheirOwn(dress: Dress) {
   const number = dress === "typed" ? ": number" : "";
@@ -185,7 +190,9 @@ const sources = {
       text.replace("  return /^-?", "  for (let turn = 0; turn < 1; turn++);\n  return /^-?"),
     ),
   padded: (dress: Dress) => withChange(dress, "main", text => text + padding(dress)),
-  "inside, padded": (dress: Dress) => withChange(dress, "main", text => text + padding(dress), featuresInside),
+  "inside, many strings": (dress: Dress) => withChange(dress, "main", text => text + manyStrings, featuresInside),
+  "inside, many strings, padded": (dress: Dress) =>
+    withChange(dress, "main", text => text + manyStrings + padding(dress), featuresInside),
   "inside, other layouts": (dress: Dress) =>
     withChange(dress, "main", text => text + recordsOfTheirOwn(dress), featuresInside),
   // The number keeps its two digits, so every function keeps its position.
@@ -415,7 +422,8 @@ for (const dress of Object.keys(extensions) as Dress[]) {
 
     declared(
       "the same padding changes no byte where the sets of layouts are long",
-      async () => expectSameCode(await both(dress, "inside", "inside, padded"), [feature], "bytes"),
+      async () =>
+        expectSameCode(await both(dress, "inside, many strings", "inside, many strings, padded"), [feature], "bytes"),
       timeLimit,
     );
 

@@ -37,6 +37,30 @@ export const isRoot = process.getuid?.() === 0;
  * fit in one, which code taking a path from the user has to report rather than overflow the buffer.
  */
 export const MAX_PATH_BYTES = isWindows ? 32767 * 3 + 1 : isLinux || isAndroid ? 4096 : 1024;
+/** macOS does not count a change to a group that the caller is in as setgid (`leave_sugid_clear` in XNU's kern_exec.c). */
+const secondGroup = isMacOS ? undefined : process.getgroups?.().find(group => group !== process.getgid!());
+/** A group that this user can give to a file, and that is not the group of this process. */
+const otherGroup = isRoot ? 65534 : secondGroup;
+/** Whether `makeSetgid()` has an effect: not without a second group, on a `nosuid` mount or under `no_new_privs`. */
+export function canMakeSetgid(): boolean {
+  const systemId = which("id");
+  if (otherGroup === undefined || !systemId) return false;
+  using dir = tempDir("setgid-probe", {});
+  const id = join(String(dir), "id");
+  try {
+    fs.copyFileSync(systemId, id);
+    makeSetgid(id);
+    return spawnSync({ cmd: [id, "-g"] }).stdout.toString() === otherGroup + "\n";
+  } catch {
+    // A user namespace can list a group that it does not map.
+    return false;
+  }
+}
+/** The program at `path` then runs with a group that whoever starts it does not run with. */
+export function makeSetgid(path: string) {
+  fs.chownSync(path, process.getuid!(), otherGroup!);
+  fs.chmodSync(path, 0o2755);
+}
 export const isIntelMacOS = isMacOS && process.arch === "x64";
 export const isArm64 = process.arch === "arm64";
 export const isDebug = Bun.version.includes("debug");
@@ -1027,6 +1051,24 @@ export async function expectToEndAtThrow(
     exitCode,
     signalCode: null,
   });
+}
+
+/**
+ * Runs `script` with a one-page `WebAssembly.Memory` as `memory`. `grow()` frees its block and gives that to others, which
+ * fill it with "A".
+ */
+export function bunRunWithWasmMemory(script: string, env?: Record<string, string>) {
+  const preamble = `
+    const newMemory = () => new WebAssembly.Memory({ initial: 1, maximum: 9 });
+    const memory = newMemory();
+    const claimed = [];
+    function grow() {
+      memory.grow(2);
+      for (let i = 0; i < 4; i++) claimed.push(new Uint8Array(newMemory().buffer).fill(0x41));
+    }
+  `;
+  // Without fast memory, `grow()` moves the block on every platform.
+  return bunRun(["-e", preamble + script], { BUN_JSC_useWasmFastMemory: "0", ...env });
 }
 
 export function bunTest(file: string, env?: Record<string, string>) {

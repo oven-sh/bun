@@ -26,7 +26,7 @@ const kMaxLength = $requireMap.$get("buffer")?.exports.kMaxLength ?? BufferModul
 
 const { Transform, finished } = require("node:stream");
 const owner_symbol = Symbol("owner_symbol");
-const { asyncWrap, optionOf } = require("internal/shared");
+const { asyncWrap, readOption } = require("internal/shared");
 const {
   checkRangesOrGetDefault,
   clampZlibChunkSize,
@@ -96,7 +96,9 @@ function isForHandleAlone(opts: ZlibOptions | undefined) {
     }
   }
   return (
-    opts.flush === undefined && opts.finishFlush === undefined && optionOf(opts, "rejectGarbageAfterEnd") === undefined
+    opts.flush === undefined &&
+    opts.finishFlush === undefined &&
+    readOption(opts, "rejectGarbageAfterEnd") === undefined
   );
 }
 
@@ -385,7 +387,7 @@ function ZlibBase(
     finishFlush = checkRangesOrGetDefault(opts.finishFlush, "options.finishFlush", FLUSH_BOUND[flushBoundIdx][0], FLUSH_BOUND[flushBoundIdx][1], finishFlush);
     // prettier-ignore
     maxOutputLength = checkRangesOrGetDefault(opts.maxOutputLength, "options.maxOutputLength", 1, kMaxLength, kMaxLength);
-    const rejectGarbageAfterEnd = optionOf(opts, "rejectGarbageAfterEnd");
+    const rejectGarbageAfterEnd = readOption(opts, "rejectGarbageAfterEnd");
     if (rejectGarbageAfterEnd !== undefined) validateBoolean(rejectGarbageAfterEnd, "options.rejectGarbageAfterEnd");
 
     // The native handle takes only buffers: https://github.com/nodejs/node/blob/v26.12.1/lib/zlib.js#L277-L284
@@ -418,7 +420,7 @@ function ZlibBase(
   this._maxOutputLength = maxOutputLength;
 
   // As in Node.js, this can read the copy from above (own enumerable keys only): https://github.com/nodejs/node/blob/v26.12.1/lib/zlib.js#L305
-  if (optionOf(opts, "rejectGarbageAfterEnd") === true) this._rejectGarbageAfterEnd = true;
+  if (readOption(opts, "rejectGarbageAfterEnd") === true) this._rejectGarbageAfterEnd = true;
 }
 $toClass(ZlibBase, "ZlibBase", Transform);
 ZlibBase.prototype[kFlushBound] = FLUSH_BOUND[FLUSH_BOUND_IDX_NORMAL];
@@ -906,7 +908,7 @@ function initZlib(
     writeState,
     processCallback,
     dictionary,
-    optionOf(opts, "rejectGarbageAfterEnd") === true,
+    readOption(opts, "rejectGarbageAfterEnd") === true,
   );
 
   if (stream) {
@@ -1170,7 +1172,7 @@ function initZstd(handle: $Bindgen.NativeZstd, opts: ZlibOptions | undefined, mo
     writeState,
     processCallback,
     dictionary,
-    optionOf(opts, "rejectGarbageAfterEnd") === true,
+    readOption(opts, "rejectGarbageAfterEnd") === true,
   );
 }
 

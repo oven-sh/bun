@@ -138,7 +138,7 @@ const extractedSplitNewLinesFastPathStringsOnly: (value: string) => string[] | u
   "extractedSplitNewLinesFastPathStringsOnly",
 );
 const getDuplicateErrorFrameRanges = $bindgen("node_util_binding.bind.ts", "getDuplicateErrorFrameRanges");
-const sizeOfBlobToShow = $bindgen("node_util_binding.bind.ts", "sizeOfBlobToShow");
+const getBlobDisplaySize = $bindgen("node_util_binding.bind.ts", "getBlobDisplaySize");
 
 const isAsyncFunction = (v: unknown) =>
   typeof v === "function" && StringPrototypeStartsWith.$call(FunctionPrototypeToString.$call(v), "async");
@@ -1404,7 +1404,7 @@ function formatEventObject(ctx: Context, value, recurseTimes: number, tag: strin
   } else if (tag === "Blob" || tag === "File") {
     if ((isTooDeep && tag === "File") || !$inheritsBlob(value)) return;
     if (isTooDeep) return ctx.stylize("[Blob]", "special");
-    const size = sizeOfBlobToShow(value);
+    const size = getBlobDisplaySize(value);
     const type = readNativeGetter(value, "type");
     shown =
       tag === "Blob"
@@ -1445,7 +1445,7 @@ function formatEventObject(ctx: Context, value, recurseTimes: number, tag: strin
 }
 
 const startedAsNode: boolean = $bindgen("node_options_binding.bind.ts", "startedAsNode")();
-const kShownLikeNode = new SafeSet(["BuildMessage", "FormData", "Request", "ResolveMessage", "Response"]);
+const kInspectLikeNodeTags = new SafeSet(["BuildMessage", "FormData", "Request", "ResolveMessage", "Response"]);
 
 function formatRaw(ctx: Context, value, recurseTimes: number, typedArray?: boolean): string {
   let keys!: Key[];
@@ -1476,7 +1476,7 @@ function formatRaw(ctx: Context, value, recurseTimes: number, typedArray?: boole
   ) {
     tag = "";
   }
-  if (!IS_COMPILED_AHEAD_OF_TIME && startedAsNode && ctx.customInspect && kShownLikeNode.has(tag)) {
+  if (!IS_COMPILED_AHEAD_OF_TIME && startedAsNode && ctx.customInspect && kInspectLikeNodeTags.has(tag)) {
     const text = require("internal/util/inspect_like_node")(value, tag, getUserOptions(ctx, false));
     if (text !== undefined) {
       return StringPrototypeReplaceAll.$call(text, "\n", `\n${StringPrototypeRepeat.$call(" ", ctx.indentationLvl)}`);
@@ -2566,7 +2566,7 @@ function formatTypedArray(value, length: number, ctx: Context, _ignored: object,
     numericSeparator: boolean,
   ) => string;
   const { stylize, numericSeparator } = ctx;
-  for (let i = 0; i < maxLength; ++i) {
+  for (let i = 0; i < output.length; ++i) {
     output[i] = elementFormatter(stylize, value[i], numericSeparator);
   }
   if (remaining > 0) {

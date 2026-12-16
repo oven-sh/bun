@@ -19,7 +19,7 @@
 
 namespace Bun::CipherModes {
 
-template<typename State> static State& stateOf(EVP_CIPHER_CTX* ctx) { return *static_cast<State*>(ctx->cipher_data); }
+template<typename State> static State& cipherState(EVP_CIPHER_CTX* ctx) { return *static_cast<State*>(ctx->cipher_data); }
 
 // Bits of EVP_CIPHER::flags that BoringSSL does not use.
 constexpr uint32_t ctsFlag = 1 << 24;
@@ -93,14 +93,14 @@ struct Ccm {
 
 static int ccmInit(EVP_CIPHER_CTX* ctx, const uint8_t* key, const uint8_t* iv, int)
 {
-    auto& ccm = stateOf<Ccm>(ctx);
+    auto& ccm = cipherState<Ccm>(ctx);
     memcpy(ccm.nonce, iv, ccm.nonceLength);
     return setAesKey(ctx, key, true, ccm.key);
 }
 
 static int ccmControl(EVP_CIPHER_CTX* ctx, int type, int length, void* data)
 {
-    auto& ccm = stateOf<Ccm>(ctx);
+    auto& ccm = cipherState<Ccm>(ctx);
     switch (type) {
     case EVP_CTRL_INIT:
         ccm = { .nonceLength = 7, .tagLength = 12 };
@@ -131,7 +131,7 @@ static int ccmControl(EVP_CIPHER_CTX* ctx, int type, int length, void* data)
 
 bool setCcmMessageLength(EVP_CIPHER_CTX* ctx, size_t length)
 {
-    auto& ccm = stateOf<Ccm>(ctx);
+    auto& ccm = cipherState<Ccm>(ctx);
     if (ccm.hasMessage)
         return false;
     ccm.messageLength = length;
@@ -142,7 +142,7 @@ bool setCcmMessageLength(EVP_CIPHER_CTX* ctx, size_t length)
 
 static int ccmUpdateAad(EVP_CIPHER_CTX* ctx, const uint8_t* in, size_t length)
 {
-    auto& ccm = stateOf<Ccm>(ctx);
+    auto& ccm = cipherState<Ccm>(ctx);
     if (!length)
         return 1;
     if (!ccm.hasMessageLength || length > UINT32_MAX)
@@ -169,7 +169,7 @@ static int ccmUpdateAad(EVP_CIPHER_CTX* ctx, const uint8_t* in, size_t length)
 
 static std::optional<size_t> ccmCipher(EVP_CIPHER_CTX* ctx, std::span<uint8_t> out, std::span<const uint8_t> in)
 {
-    auto& ccm = stateOf<Ccm>(ctx);
+    auto& ccm = cipherState<Ccm>(ctx);
     if (ctx->encrypt && ccm.hasTag && !ccm.hasFailed && in.empty())
         return 0;
     if (!ccm.hasMessageLength)
@@ -214,7 +214,7 @@ static std::optional<size_t> ccmCipher(EVP_CIPHER_CTX* ctx, std::span<uint8_t> o
 // Only when encrypting.
 static int ccmFinal(EVP_CIPHER_CTX* ctx)
 {
-    auto& ccm = stateOf<Ccm>(ctx);
+    auto& ccm = cipherState<Ccm>(ctx);
     return ccm.hasTag ? !ccm.hasFailed : ccmCipher(ctx, {}, {}).has_value();
 }
 
@@ -246,7 +246,7 @@ struct ChaChaPoly {
 
 static int chachaPolyInit(EVP_CIPHER_CTX* ctx, const uint8_t* key, const uint8_t* iv, int)
 {
-    auto& state = stateOf<ChaChaPoly>(ctx);
+    auto& state = cipherState<ChaChaPoly>(ctx);
     memcpy(state.key, key, sizeof(state.key));
     memcpy(state.nonce, iv, sizeof(state.nonce));
     uint8_t macKey[32] = {};
@@ -258,7 +258,7 @@ static int chachaPolyInit(EVP_CIPHER_CTX* ctx, const uint8_t* key, const uint8_t
 
 static int chachaPolyControl(EVP_CIPHER_CTX* ctx, int type, int length, void* data)
 {
-    auto& state = stateOf<ChaChaPoly>(ctx);
+    auto& state = cipherState<ChaChaPoly>(ctx);
     switch (type) {
     case EVP_CTRL_INIT:
         state = { .tagLength = 16 };
@@ -286,7 +286,7 @@ static int chachaPolyControl(EVP_CIPHER_CTX* ctx, int type, int length, void* da
 
 static int chachaPolyUpdateAad(EVP_CIPHER_CTX* ctx, const uint8_t* in, size_t length)
 {
-    auto& state = stateOf<ChaChaPoly>(ctx);
+    auto& state = cipherState<ChaChaPoly>(ctx);
     if (state.textLength)
         return !length;
     CRYPTO_poly1305_update(&state.mac, in, length);
@@ -296,7 +296,7 @@ static int chachaPolyUpdateAad(EVP_CIPHER_CTX* ctx, const uint8_t* in, size_t le
 
 static int chachaPolyUpdate(EVP_CIPHER_CTX* ctx, uint8_t* out, const uint8_t* in, size_t length)
 {
-    auto& state = stateOf<ChaChaPoly>(ctx);
+    auto& state = cipherState<ChaChaPoly>(ctx);
     // The block counter has 32 bits, and block 0 is the key of the MAC.
     constexpr uint64_t maxTextLength = (uint64_t { 1 } << 38) - 64;
     if (length > maxTextLength - state.textLength)
@@ -325,7 +325,7 @@ static int chachaPolyUpdate(EVP_CIPHER_CTX* ctx, uint8_t* out, const uint8_t* in
 
 static int chachaPolyFinal(EVP_CIPHER_CTX* ctx)
 {
-    auto& state = stateOf<ChaChaPoly>(ctx);
+    auto& state = cipherState<ChaChaPoly>(ctx);
     state.finishAad();
     state.pad(state.textLength);
     uint8_t lengths[16];
@@ -354,18 +354,18 @@ struct Cts {
 
 static int ctsInit(EVP_CIPHER_CTX* ctx, const uint8_t* key, const uint8_t* iv, int encrypts)
 {
-    auto& cts = stateOf<Cts>(ctx);
+    auto& cts = cipherState<Cts>(ctx);
     memcpy(cts.iv, iv, sizeof(cts.iv));
     return setAesKey(ctx, key, encrypts, cts.key);
 }
 
 bool isCts(const EVP_CIPHER* cipher) { return cipher->flags & ctsFlag; }
 
-void setCtsMode(EVP_CIPHER_CTX* ctx, CtsMode mode) { stateOf<Cts>(ctx).mode = mode; }
+void setCtsMode(EVP_CIPHER_CTX* ctx, CtsMode mode) { cipherState<Cts>(ctx).mode = mode; }
 
 static std::optional<size_t> ctsCipher(EVP_CIPHER_CTX* ctx, std::span<uint8_t> out, std::span<const uint8_t> in)
 {
-    auto& cts = stateOf<Cts>(ctx);
+    auto& cts = cipherState<Cts>(ctx);
     if (in.size() < 16)
         return std::nullopt;
     if (in.size() == 16) {
@@ -377,20 +377,20 @@ static std::optional<size_t> ctsCipher(EVP_CIPHER_CTX* ctx, std::span<uint8_t> o
     size_t partial = (in.size() - 1) % 16 + 1;
     size_t head = in.size() - partial - 16;
     bool isSwapped = cts.mode == CtsMode::CS3 || (cts.mode == CtsMode::CS2 && partial != 16);
-    size_t truncatedAt = head + (isSwapped ? 16 : 0);
-    size_t lastAt = head + (isSwapped ? 0 : partial);
+    size_t truncatedBlockOffset = head + (isSwapped ? 16 : 0);
+    size_t lastBlockOffset = head + (isSwapped ? 0 : partial);
 
     uint8_t tail[32] = {};
     AES_cbc_encrypt(in.data(), out.data(), head, &cts.key, cts.iv, ctx->encrypt);
     if (ctx->encrypt) {
         memcpy(tail, &in[head], 16 + partial);
         AES_cbc_encrypt(tail, tail, 32, &cts.key, cts.iv, AES_ENCRYPT);
-        memcpy(&out[truncatedAt], tail, partial);
-        memcpy(&out[lastAt], tail + 16, 16);
+        memcpy(&out[truncatedBlockOffset], tail, partial);
+        memcpy(&out[lastBlockOffset], tail + 16, 16);
     } else {
-        memcpy(tail + 16, &in[lastAt], 16);
+        memcpy(tail + 16, &in[lastBlockOffset], 16);
         AES_decrypt(tail + 16, tail, &cts.key);
-        memcpy(tail, &in[truncatedAt], partial);
+        memcpy(tail, &in[truncatedBlockOffset], partial);
         AES_cbc_encrypt(tail, tail, 32, &cts.key, cts.iv, AES_DECRYPT);
         memcpy(&out[head], tail, 16 + partial);
     }
@@ -408,7 +408,7 @@ struct AesWrap {
 
 static int aesWrapInit(EVP_CIPHER_CTX* ctx, const uint8_t* key, const uint8_t* iv, int encrypts)
 {
-    auto& wrap = stateOf<AesWrap>(ctx);
+    auto& wrap = cipherState<AesWrap>(ctx);
     bool isForward = !!encrypts != !!(ctx->cipher->flags & inverseFlag);
     memcpy(wrap.iv, iv, ctx->cipher->iv_len);
     wrap.block = isForward ? AES_encrypt : AES_decrypt;
@@ -427,16 +427,16 @@ static void aesWrapRounds(const AesWrap& wrap, std::span<uint8_t> data, bool wra
     for (uint64_t i = 0; i < 6 * blocks; ++i) {
         uint64_t step = wraps ? i + 1 : 6 * blocks - i;
         uint8_t* block = &data[8 * (1 + (step - 1) % blocks)];
-        auto mixInStep = [&] {
+        auto xorStepCounter = [&] {
             for (size_t j = 0; j < 8; ++j)
                 buffer[7 - j] ^= static_cast<uint8_t>(step >> (8 * j));
         };
         memcpy(buffer + 8, block, 8);
         if (!wraps)
-            mixInStep();
+            xorStepCounter();
         wrap.block(buffer, buffer, &wrap.key);
         if (wraps)
-            mixInStep();
+            xorStepCounter();
         memcpy(block, buffer + 8, 8);
     }
     memcpy(data.data(), buffer, 8);
@@ -445,7 +445,7 @@ static void aesWrapRounds(const AesWrap& wrap, std::span<uint8_t> data, bool wra
 
 static std::optional<size_t> aesWrapWithBoringSSL(EVP_CIPHER_CTX* ctx, std::span<uint8_t> out, std::span<const uint8_t> in)
 {
-    auto& wrap = stateOf<AesWrap>(ctx);
+    auto& wrap = cipherState<AesWrap>(ctx);
     size_t length = 0;
     bool isValid;
     if (ctx->cipher->flags & paddedFlag)
@@ -464,7 +464,7 @@ static std::optional<size_t> aesWrapWithBoringSSL(EVP_CIPHER_CTX* ctx, std::span
 
 static std::optional<size_t> aesWrapCipher(EVP_CIPHER_CTX* ctx, std::span<uint8_t> out, std::span<const uint8_t> in)
 {
-    auto& wrap = stateOf<AesWrap>(ctx);
+    auto& wrap = cipherState<AesWrap>(ctx);
     bool isPadded = ctx->cipher->flags & paddedFlag;
     // BoringSSL has neither the inverse cipher nor an IV for padding other than the RFC's.
     constexpr uint8_t paddingIv[] = { 0xa6, 0x59, 0x59, 0xa6 };
@@ -529,14 +529,14 @@ struct DesWrap {
 static int desWrapInit(EVP_CIPHER_CTX* ctx, const uint8_t* key, const uint8_t*, int)
 {
     for (size_t i = 0; i < 3; ++i)
-        DES_set_key(reinterpret_cast<const DES_cblock*>(key + 8 * i), &stateOf<DesWrap>(ctx).keys[i]);
+        DES_set_key(reinterpret_cast<const DES_cblock*>(key + 8 * i), &cipherState<DesWrap>(ctx).keys[i]);
     return 1;
 }
 
 static std::optional<size_t> desWrapCipher(EVP_CIPHER_CTX* ctx, std::span<uint8_t> out, std::span<const uint8_t> in)
 {
     static const uint8_t outerIv[8] = { 0x4a, 0xdd, 0xa2, 0x2c, 0x79, 0xe8, 0x21, 0x05 };
-    auto& wrap = stateOf<DesWrap>(ctx);
+    auto& wrap = cipherState<DesWrap>(ctx);
     uint8_t digest[SHA_DIGEST_LENGTH];
     if (in.size() % 8)
         return std::nullopt;
@@ -640,7 +640,7 @@ const EVP_CIPHER* fromNid(int nid)
     return nid == NID_undef || found == std::end(allNames) ? nullptr : found->cipher;
 }
 
-const char* nameOf(const EVP_CIPHER* cipher)
+const char* customCipherName(const EVP_CIPHER* cipher)
 {
     auto* found = std::ranges::find(allNames, cipher, &Name::cipher);
     return found == std::end(allNames) ? nullptr : found->name;

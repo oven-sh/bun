@@ -1,7 +1,7 @@
 // What util.inspect() shows of native classes whose members are accessors. Bun's own console knows them by type.
 const { formatWithOptions, inspect } = require("internal/util/inspect");
 
-const membersOf = {
+const membersByTag = {
   __proto__: null,
   Response: ["status", "statusText", "headers", "body", "bodyUsed", "ok", "redirected", "type", "url"],
   // prettier-ignore
@@ -11,7 +11,7 @@ const membersOf = {
   ],
 };
 
-function entriesOf(formData: Iterable<[string, unknown]>) {
+function formDataToObject(formData: Iterable<[string, unknown]>) {
   const shown: any = { __proto__: null };
   for (const [name, value] of formData) {
     if (!shown[name]) shown[name] = value;
@@ -42,11 +42,11 @@ function inspectLikeNode(value: any, tag: string, options: any): string | undefi
   try {
     if (tag === "ResolveMessage" || tag === "BuildMessage") return inspect(asError(value, tag), options);
     if (tag === "FormData") {
-      const text = formatWithOptions(options, entriesOf(value));
+      const text = formatWithOptions(options, formDataToObject(value));
       return `FormData ${text.slice(text.indexOf("]") + 2)}`;
     }
     const shown = {};
-    for (const name of membersOf[tag]) if (name in value) shown[name] = value[name];
+    for (const name of membersByTag[tag]) if (name in value) shown[name] = value[name];
     return `${tag} ${formatWithOptions({ ...options, depth: options.depth ?? 2 }, shown)}`;
   } catch {
     // The prototype itself, or an object that only has the tag.

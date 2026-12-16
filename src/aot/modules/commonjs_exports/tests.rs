@@ -151,7 +151,9 @@ fn describe_stored(input: &CommonJsInput<'_, '_, '_>, file: FileId, stored: Stor
         StoredName::Getter { name, .. } => {
             format!("hidden get {}{if_skippable}", text_of(bind, name))
         }
-        StoredName::AllOf { site, .. } => match &input.scans.of(file).sites[site as usize] {
+        StoredName::AllOf { site, .. } => match &input.scans.of(file).sites
+            [site.expect("the file requires the module") as usize]
+        {
             ScannedSite::Module(module) => {
                 format!(
                     "all of {}{if_skippable}",
@@ -1729,6 +1731,46 @@ console.log(require_a().a);";
         shapes_of_inner_modules(of_enclosing_function),
         [Shape::Value]
     );
+}
+
+const HELPERS_OF_TYPESCRIPT_AS_BUN_PRINTS_THEM: &str = "  var __createBinding = exports && exports.__createBinding || (Object.create ? function(o, m, k, k2) {
+    if (k2 === undefined)
+      k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || (\"get\" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() {
+        return m[k];
+      } };
+    }
+    Object.defineProperty(o, k2, desc);
+  } : function(o, m, k, k2) {
+    if (k2 === undefined)
+      k2 = k;
+    o[k2] = m[k];
+  });
+  var __exportStar = exports && exports.__exportStar || function(m, exports2) {
+    for (var p in m)
+      if (p !== \"default\" && !Object.prototype.hasOwnProperty.call(exports2, p))
+        __createBinding(exports2, m, p);
+  };
+";
+
+#[test]
+fn a_star_in_a_callback_brings_the_names_of_another_callback() {
+    for (ahead, shape) in [("", Shape::Names), ("  hook(exports);\n", Shape::Value)] {
+        let body = format!(
+            "var require_b = __commonJS(function(exports) {{
+  Object.defineProperty(exports, '__esModule', {{ value: true }});
+  exports.b = 1;
+}});
+var require_a = __commonJS(function(exports) {{
+{ahead}{HELPERS_OF_TYPESCRIPT_AS_BUN_PRINTS_THEM}  Object.defineProperty(exports, '__esModule', {{ value: true }});
+  __exportStar(require_b(), exports);
+}});
+console.log(require_a().b);"
+        );
+        assert_eq!(shapes_of_inner_modules(&body)[1], shape, "{ahead}");
+    }
 }
 
 fn shapes_of_bodies(helpers: &str, body: &str) -> Vec<Shape> {

@@ -51,7 +51,7 @@ pub(crate) fn worker_option_string(imp: &bun_core::SharedString) -> bun_core::St
     }
 }
 
-pub(crate) fn worker_option_words(options: &[bun_core::SharedString]) -> Vec<Vec<u8>> {
+pub(crate) fn worker_option_args(options: &[bun_core::SharedString]) -> Vec<Vec<u8>> {
     (options.iter())
         .map(|word| worker_option_string(word).to_owned_slice())
         .collect()
@@ -205,7 +205,6 @@ static Bun__version_with_sha: &[u8; VERSION_WITH_SHA_Z.len()] =
 static Bun__version_sha: &[u8; VERSION_SHA_Z.len()] = VERSION_SHA_Z.as_bytes().as_array().unwrap();
 
 mod _impl {
-    use bun_core::env_var;
     use bun_core::{EncodedSlice, String as BunString, strings};
     use bun_jsc::bun_string_jsc;
     use bun_jsc::{
@@ -290,11 +289,11 @@ mod _impl {
         if let Some(worker) = vm.worker_ref() {
             // was explicitly overridden for the worker?
             if let Some(exec_argv) = worker.exec_argv() {
-                let words = super::worker_option_words(exec_argv);
+                let words = super::worker_option_args(exec_argv);
                 let mut end = 0;
                 while let Some(word) = words.get(end).filter(|word| &word[..] != b"--") {
                     let next = words.get(end + 1).map(Vec::as_slice);
-                    end += 1 + usize::from(crate::cli::node_options::takes_next_word(word, next));
+                    end += 1 + usize::from(crate::cli::node_options::takes_next_arg(word, next));
                 }
                 let exec_argv = &exec_argv[..end.min(exec_argv.len())];
                 let array =
@@ -322,41 +321,22 @@ mod _impl {
         }
 
         // For compiled/standalone executables, execArgv should contain compile_exec_argv and BUN_OPTIONS.
-        // Use append_options_env for BUN_OPTIONS to correctly handle quoted values.
         if let Some(graph) = vm
             .standalone_module_graph
             .filter(|_| !crate::cli::run_compiled::runs_compiled_code())
         {
-            let compile_exec_argv = graph.compile_exec_argv;
-            let bun_options_argc = bun_core::bun_options_argc();
-            if !compile_exec_argv.is_empty() || bun_options_argc > 0 {
-                let mut args = Vec::<BunString>::new();
-
-                // Process BUN_OPTIONS first using append_options_env for proper quote handling.
-                // append_options_env inserts starting at index 1, so we need a placeholder.
-                if bun_options_argc > 0 {
-                    if let Some(opts) = env_var::BUN_OPTIONS.get() {
-                        args.push(BunString::EMPTY); // placeholder for insert-at-1
-                        bun_core::append_options_env::<BunString>(opts, &mut args);
-                        let _ = args.remove(0); // remove placeholder
-                    }
-                }
-
-                if !compile_exec_argv.is_empty() {
-                    for token in strings::tokenize_any(compile_exec_argv, b" \t\n\r") {
-                        args.push(BunString::clone_utf8(token));
-                    }
-                }
-
-                return bun_string_jsc::to_js_array(global_object, &args);
-            }
-            return JSValue::create_empty_array(global_object, 0);
+            let words = crate::cli::startup_options::standalone_exec_argv(graph.compile_exec_argv);
+            let args: Vec<_> = words
+                .iter()
+                .map(|word| BunString::clone_utf8(word))
+                .collect();
+            return bun_string_jsc::to_js_array(global_object, &args);
         }
 
         // we re-parse the process argv to extract execArgv, since this is a very uncommon operation
         // it isn't worth doing this as a part of the CLI
         let argv: Vec<&[u8]> = bun_core::argv().iter().collect();
-        let args: Vec<BunString> = crate::cli::node_options::exec_argv_words(&argv)
+        let args: Vec<BunString> = crate::cli::node_options::collect_exec_argv(&argv)
             .into_iter()
             // `child_process.fork` passes these on as arguments. There this flag counts, so it has to have counted here.
             .filter(|arg| {

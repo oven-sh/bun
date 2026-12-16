@@ -307,7 +307,7 @@ impl Lookup {
                 if !bun_paths::is_absolute(name) {
                     return None;
                 }
-                break 'bytes crate::read_file_that_a_map_names(name)?;
+                break 'bytes crate::read_referenced_file(name)?;
             }
 
             // Standalone module graph source maps are stored (in memory) compressed.
@@ -341,7 +341,7 @@ impl Lookup {
             let name: &[u8] = &source_map.external_source_names[index];
 
             let path = path_of_source(base_filename, name);
-            crate::read_file_that_a_map_names(&path)?
+            crate::read_referenced_file(&path)?
         };
 
         Some(Utf8Bytes::Owned(bytes))
@@ -594,7 +594,7 @@ pub fn parse(
         original.columns = Ordinal::from_zero_based(original_column);
         remain = &remain[original_column_delta.start..];
 
-        let mut name_index_of_segment = -1;
+        let mut segment_name_index = -1;
         if remain.len() > 0 {
             match remain[0] {
                 b',' => {
@@ -621,7 +621,7 @@ pub fn parse(
 
                     if options.allow_names {
                         name_index = name_index.wrapping_add(name_index_delta.value);
-                        name_index_of_segment = name_index;
+                        segment_name_index = name_index;
                         if !has_names {
                             if mapping.ensure_with_names().is_err() {
                                 return Err(ParseFail {
@@ -656,7 +656,7 @@ pub fn parse(
                 generated,
                 original,
                 source_index,
-                name_index: name_index_of_segment,
+                name_index: segment_name_index,
             })
             .expect("OOM");
     }

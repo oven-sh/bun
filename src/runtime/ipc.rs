@@ -97,7 +97,7 @@ enum IncomingBuffer {
 impl IncomingBuffer {
     fn init(mode: Mode) -> IncomingBuffer {
         match mode {
-            Mode::Advanced | Mode::V8 | Mode::V8BetweenBuns => {
+            Mode::Advanced | Mode::V8 | Mode::V8WithBunHostObjects => {
                 IncomingBuffer::Advanced(StreamBuffer::default())
             }
             Mode::Json => IncomingBuffer::Json(JSONLineBuffer::new(json::max_line_len())),
@@ -422,10 +422,10 @@ mod v8 {
         global: &JSGlobalObject,
         value: JSValue,
         is_internal: IsInternal,
-        is_to_bun: bool,
+        peer_is_bun: bool,
     ) -> Result<usize, IPCSerializationError> {
         if is_internal == IsInternal::External {
-            let framed = bun_jsc::cpp::IPCSerializeV8(global, value, is_to_bun)?
+            let framed = bun_jsc::cpp::IPCSerializeV8(global, value, peer_is_bun)?
                 .as_array_buffer(global)
                 .ok_or(IPCSerializationError::SerializationFailed)?;
             let framed = framed.byte_slice();
@@ -598,7 +598,7 @@ impl Framing {
     /// Of a mode other than `Json`.
     fn binary(mode: Mode) -> Self {
         match mode {
-            Mode::V8 | Mode::V8BetweenBuns => Self::V8,
+            Mode::V8 | Mode::V8WithBunHostObjects => Self::V8,
             Mode::Advanced | Mode::Json => Self::Advanced,
         }
     }
@@ -626,7 +626,7 @@ fn decode_ipc_message(
 pub(crate) fn get_version_packet(mode: Mode) -> &'static [u8] {
     match mode {
         Mode::Advanced => advanced::get_version_packet(),
-        Mode::V8 | Mode::V8BetweenBuns => &[],
+        Mode::V8 | Mode::V8WithBunHostObjects => &[],
         Mode::Json => json::get_version_packet(),
     }
 }
@@ -643,7 +643,7 @@ pub(crate) fn serialize(
     match mode {
         Mode::Advanced => advanced::serialize(writer, global, value, is_internal),
         Mode::V8 => v8::serialize(writer, global, value, is_internal, false),
-        Mode::V8BetweenBuns => v8::serialize(writer, global, value, is_internal, true),
+        Mode::V8WithBunHostObjects => v8::serialize(writer, global, value, is_internal, true),
         Mode::Json => json::serialize(writer, global, value, is_internal),
     }
 }
@@ -651,7 +651,7 @@ pub(crate) fn serialize(
 pub(crate) fn get_ack_packet(mode: Mode) -> &'static [u8] {
     match mode {
         Mode::Advanced => advanced::get_ack_packet(),
-        Mode::V8 | Mode::V8BetweenBuns => v8::get_ack_packet(),
+        Mode::V8 | Mode::V8WithBunHostObjects => v8::get_ack_packet(),
         Mode::Json => json::get_ack_packet(),
     }
 }
@@ -659,7 +659,7 @@ pub(crate) fn get_ack_packet(mode: Mode) -> &'static [u8] {
 pub(crate) fn get_nack_packet(mode: Mode) -> &'static [u8] {
     match mode {
         Mode::Advanced => advanced::get_nack_packet(),
-        Mode::V8 | Mode::V8BetweenBuns => v8::get_nack_packet(),
+        Mode::V8 | Mode::V8WithBunHostObjects => v8::get_nack_packet(),
         Mode::Json => json::get_nack_packet(),
     }
 }

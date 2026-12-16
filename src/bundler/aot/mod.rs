@@ -82,6 +82,8 @@ pub struct AotBuild {
     pub names_plugin: bool,
     /// `Compilation::names_added_to_builtins`
     pub names_added_to_builtins: Vec<(u32, Vec<u8>)>,
+    /// `Compilation::importers`
+    pub importers: Vec<(Vec<u8>, Vec<u8>)>,
     /// `Resolver::find_further_package_names`
     pub further_package_names: Vec<FurtherPackageName>,
     /// `CompiledProgram::refused_data`
@@ -95,8 +97,8 @@ pub struct AotBuild {
     pub engine: EngineResult,
     /// `Compilation::starts_workers_from_unseen_code`
     pub starts_workers_from_unseen_code: bool,
-    /// `UsedFeatures::of_modules_in_image`
-    pub features_of_modules: bun_removable_features::FeatureSet,
+    /// `UsedFeatures::linked_module_features`
+    pub linked_module_features: bun_removable_features::FeatureSet,
     pub entry_points: Vec<AotEntryPoint>,
     pub root_directory: Vec<u8>,
     /// The names of packages that lead to entry points. The positions are those in `entry_points`.

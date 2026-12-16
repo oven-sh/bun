@@ -89,7 +89,7 @@ export const createUnbufferedMeasure = b.fn({
 });
 
 /** In the order of `Attribute` in PerformanceResourceTiming.rs. */
-const attributesOfResource = [
+const resourceAttributes = [
   "initiatorType",
   "nextHopProtocol",
   "workerStart",
@@ -122,7 +122,7 @@ export const PerformanceResourceTiming = b.class({
   nodeInvalidThis: true,
   construct: "illegal",
   proto: {
-    ...each(attributesOfResource, { getter: b.any, ...readsClone }),
+    ...each(resourceAttributes, { getter: b.any, ...readsClone }),
     toJSON: { returns: b.any, checksTermination: true, rustName: "to_json", ...readsClone },
   },
 });

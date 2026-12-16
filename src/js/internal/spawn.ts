@@ -10,7 +10,7 @@ const kBunEnv = Symbol("bunEnv");
 
 // Bun.spawn() reports the low byte of an exit code, which has 32 bits on Windows.
 // Bun.spawnSync() makes /dev/null of a "pipe" for stdin.
-function asOfChildProcess<T extends object>(options: T): T {
+function markAsChildProcessOptions<T extends object>(options: T): T {
   $putByIdDirectPrivate(options as any, "internal", true);
   return options;
 }
@@ -28,7 +28,7 @@ function parseEnvPairs(envPairs: string[] | undefined): Record<string, string> |
 }
 
 // Windows can only end a process. https://github.com/nodejs/node/blob/v26.12.1/src/process_wrap.cc#L366-L371
-function toSignalOfPlatform(signal: number | undefined) {
+function toPlatformSignal(signal: number | undefined) {
   if (process.platform !== "win32" || !signal) return signal;
   const { SIGINT, SIGKILL, SIGQUIT, SIGTERM } = $processBindingConstants.os.signals;
   return signal === SIGTERM || signal === SIGINT || signal === SIGQUIT ? signal : SIGKILL;
@@ -67,7 +67,7 @@ function spawnSync(options) {
       stdout?: Buffer | number | null;
       stderr?: Buffer | number | null;
     } = Bun.spawnSync(
-      asOfChildProcess({
+      markAsChildProcessOptions({
         // Bun.spawn() expects cmd[0] to be the command to run, and argv0 to replace the first arg when running the command.
         cmd: [options.file, ...ArrayPrototypeSlice.$call(options.args, 1)],
         env: options[kBunEnv] || parseEnvPairs(options.envPairs) || process.env,
@@ -81,7 +81,7 @@ function spawnSync(options) {
         windowsHide: options.windowsHide,
         argv0: options.args[0],
         timeout: options.timeout,
-        killSignal: toSignalOfPlatform(options.killSignal),
+        killSignal: toPlatformSignal(options.killSignal),
         maxBuffer: options.maxBuffer,
       }),
     );
@@ -119,4 +119,4 @@ function spawnSync(options) {
   return result;
 }
 
-export default { kBunEnv, asOfChildProcess, parseEnvPairs, spawnSync, toSignalOfPlatform };
+export default { kBunEnv, markAsChildProcessOptions, parseEnvPairs, spawnSync, toPlatformSignal };

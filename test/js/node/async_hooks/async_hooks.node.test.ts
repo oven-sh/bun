@@ -132,7 +132,7 @@ test("createHook() leaves the order of a socket's events as it is", async () => 
     const { createHook, executionAsyncId } = require("async_hooks");
     const { once } = require("events");
     const net = require("net");
-    async function orderOfEnd(isInRequest) {
+    async function getEndEventOrder(isInRequest) {
       const order = [];
       const socket = net.connect(server.address().port, "127.0.0.1").resume();
       await once(socket, "connect");
@@ -143,10 +143,10 @@ test("createHook() leaves the order of a socket's events as it is", async () => 
       return order;
     }
     const server = net.createServer(socket => socket.resume()).listen(0, "127.0.0.1", async () => {
-      console.log(...(await orderOfEnd(() => false)));
+      console.log(...(await getEndEventOrder(() => false)));
       const requests = new Set();
       createHook({ init: (id, type) => type === "SHUTDOWNWRAP" && requests.add(id) }).enable();
-      console.log(...(await orderOfEnd(() => requests.has(executionAsyncId()))));
+      console.log(...(await getEndEventOrder(() => requests.has(executionAsyncId()))));
       server.close();
     });`;
   expect(await bunRun(["-e", source])).toSpawn("prefinish false finish immediate\nprefinish true finish immediate");

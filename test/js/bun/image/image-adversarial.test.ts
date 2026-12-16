@@ -10,7 +10,20 @@
 // Kept in its own file so the happy-path image.test.ts stays readable.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, emptyProcessMaxRSS, gcTick, isASAN, isDebug, rss, runFixtureMaxRSS, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRunWithWasmMemory,
+  emptyProcessMaxRSS,
+  gcTick,
+  isASAN,
+  isDebug,
+  isWindows,
+  rss,
+  runFixtureMaxRSS,
+  tempDir,
+} from "harness";
+import { mkfifo } from "mkfifo";
 import { join } from "node:path";
 import zlib from "node:zlib";
 import { linesAtATime } from "./png-golden/check";
@@ -1252,6 +1265,50 @@ describe("hostile option objects", () => {
     // After resolve the pin is released; now transfer() actually detaches.
     a.buffer.transfer();
     expect(a.byteLength).toBe(0);
+  });
+
+  test.concurrent.skipIf(isWindows)("the data in a view without an ArrayBuffer outlives a transfer", async () => {
+    using dir = tempDir("image-held-data", {});
+    const fifos = ["1", "2"].map(name => join(String(dir), name));
+    fifos.forEach(fifo => mkfifo(fifo));
+    const script = `
+      const png = Buffer.from("${Buffer.from(tinyPng).toString("base64")}", "base64");
+      const view = new Uint8Array(32768);
+      view.set(png);
+      // Both threads of the pool read a FIFO until its writer closes. It opens once the reader is there.
+      const fs = require("node:fs");
+      const writers = ${JSON.stringify(fifos)}.map(name => (fs.readFile(name, () => {}), fs.openSync(name, "w")));
+      const pending = new Bun.Image(view).png().bytes();
+      view.buffer.transfer(0);
+      const others = Array.from({ length: 512 }, () => new Uint8Array(32768).fill(0x53));
+      writers.forEach(fd => fs.closeSync(fd));
+      console.log(view.length, others.length, Buffer.from(await pending).equals(await new Bun.Image(png).png().bytes()));
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0 512 true\n", stderr: "", exitCode: 0 });
+  });
+
+  test.concurrent.skipIf(isWindows)("a view of a WebAssembly.Memory that grows before the worker decodes", async () => {
+    using dir = tempDir("image-wasm-grow", {});
+    const fifos = ["1", "2"].map(name => join(String(dir), name));
+    fifos.forEach(fifo => mkfifo(fifo));
+    const script = `
+      const png = Buffer.from("${Buffer.from(tinyPng).toString("base64")}", "base64");
+      new Uint8Array(memory.buffer).set(png);
+      // Both threads of the pool read a FIFO until its writer closes. It opens once the reader is there.
+      const fs = require("node:fs");
+      const writers = ${JSON.stringify(fifos)}.map(name => (fs.readFile(name, () => {}), fs.openSync(name, "w")));
+      const pending = new Bun.Image(new Uint8Array(memory.buffer, 0, png.length)).png().bytes();
+      grow();
+      writers.forEach(fd => fs.closeSync(fd));
+      console.log(Buffer.from(await pending).equals(await new Bun.Image(png).png().bytes()));
+    `;
+    expect(await bunRunWithWasmMemory(script, { UV_THREADPOOL_SIZE: "2" })).toSpawn("true");
   });
 
   test("SharedArrayBuffer input is refused (cross-thread mutation surface)", () => {

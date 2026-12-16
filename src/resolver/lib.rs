@@ -776,6 +776,9 @@ pub mod fs {
 
         /// `open(path, O_DIRECTORY)`.
         pub(crate) fn open_dir(&self, unsafe_dir_string: &[u8]) -> crate::CrateResult<Fd> {
+            if bun_core::strings::contains_char(unsafe_dir_string, 0) {
+                return Err(crate::Error::Sys(bun_errno::SystemErrno::ENOENT));
+            }
             #[cfg(windows)]
             {
                 // NtCreateFile with FILE_DIRECTORY_FILE/FILE_LIST_DIRECTORY so

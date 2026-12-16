@@ -210,6 +210,35 @@ console.log(
 );
 `;
 
+test("inspector.open() keeps /json/list from what a page embeds", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const inspector = require("node:inspector");
+       inspector.open(0, "127.0.0.1");
+       const { host } = new URL(inspector.url());
+       const statuses = [];
+       for (const path of ["/json", "/json/list"])
+         for (const headers of [
+           { "Sec-Fetch-Site": "cross-site" },
+           { "Sec-Fetch-Site": "same-site" },
+           { "Sec-Fetch-Site": "same-origin" },
+           { "Sec-Fetch-Site": "none" },
+           {},
+         ])
+           statuses.push((await fetch("http://" + host + path, { headers })).status);
+       inspector.close();
+       console.log(statuses.join());`,
+    ],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stdout).toBe("403,403,403,200,200,403,403,403,200,200\n");
+  expect(exitCode).toBe(0);
+});
+
 test("inspector.open() serves the DevTools protocol and /json discovery endpoints", async () => {
   using dir = tempDir("inspector-open", {
     "fixture.mjs": openInspectorFixture,
@@ -1837,4 +1866,34 @@ test("a WebSocket client gets the Network domain with --experimental-network-ins
   expect(await promise).toEqual(["Network.requestWillBeSent", "Network.responseReceived", "Network.loadingFinished"]);
   ws.close();
   proc.kill();
+});
+
+test("throwOnSideEffect reads a path and runs nothing else", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const inspector = require("node:inspector");
+inspector.open(0, "127.0.0.1");
+globalThis.calls = { count: 0, list: [7] };
+const ws = new WebSocket(inspector.url());
+const expressions = ["calls.list[0]", "calls.count++", "calls.list.pop()", "fresh = 1"];
+const ask = () =>
+  ws.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression: expressions.shift(), throwOnSideEffect: true } }));
+ws.onopen = ask;
+ws.onmessage = ({ data }) => {
+  const { result } = JSON.parse(data).result;
+  console.log(result.value ?? result.description.split("\\n")[0]);
+  if (expressions.length) return ask();
+  console.log(JSON.stringify(calls), typeof fresh);
+  ws.close();
+};`,
+    ],
+    env: bunEnv,
+    stderr: "ignore",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  const refused = "EvalError: Possible side-effect in debug-evaluate";
+  expect(stdout.trim().split("\n")).toEqual(["7", refused, refused, refused, '{"count":0,"list":[7]} undefined']);
+  expect(exitCode).toBe(0);
 });

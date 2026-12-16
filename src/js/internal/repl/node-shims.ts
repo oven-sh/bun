@@ -217,7 +217,7 @@ function getBuiltinLibs(): string[] {
 const isExposedModuleGlobal = $newCppFunction("NodeVM.cpp", "jsFunctionIsExposedModuleGlobal", 1);
 
 /** A global of `-e` that `addBuiltinLibsToObject` defines too. */
-function isBuiltinLibOfEval(name: string): boolean {
+function isEvalBuiltinLibGlobal(name: string): boolean {
   return isExposedModuleGlobal(name) && getBuiltinLibs().includes(name);
 }
 
@@ -227,7 +227,7 @@ function addBuiltinLibsToObject(object: object, _dummy?: string) {
   // (avoids ENOENT from process.cwd() in a deleted working directory).
   const builtinRequire = Module.createRequire(process.execPath);
   getBuiltinLibs().forEach(name => {
-    if (object === globalThis && isBuiltinLibOfEval(name)) delete object[name];
+    if (object === globalThis && isEvalBuiltinLibGlobal(name)) delete object[name];
     // Node filters slash-modules here (not in getBuiltinLibs), so
     // repl.builtinModules and require-completion still offer them.
     if (StringPrototypeIncludes(name, "/") || Object.hasOwn(object, name)) {
@@ -384,7 +384,7 @@ export default {
   // internal/modules/helpers
   addBuiltinLibsToObject,
   getBuiltinLibs,
-  isBuiltinLibOfEval,
+  isEvalBuiltinLibGlobal,
   makeRequireFunction,
   markAsSideEffectFree,
   sideEffectFreeGetters,

@@ -18,3 +18,13 @@ export const getCertificateCompressionAlgorithms = b.fn({
   returns: b.array(b.string.utf8),
   rustPath: "crate::socket::cert_compression::algorithms",
 });
+export const getDefaultMinVersion = b.fn({
+  returns: b.string.utf8,
+  capability: "heap",
+  rustPath: "crate::node::node_options_binding::default_tls_min_version",
+});
+export const getDefaultMaxVersion = b.fn({
+  returns: b.string.utf8,
+  capability: "heap",
+  rustPath: "crate::node::node_options_binding::default_tls_max_version",
+});

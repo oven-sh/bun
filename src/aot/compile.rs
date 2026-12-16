@@ -107,7 +107,9 @@ pub struct Compilation {
     #[cfg(not(test))]
     pub(crate) names_added_to_builtins: Vec<(u32, Vec<u8>)>,
     #[cfg(not(test))]
-    pub(crate) features_of_modules: bun_trim::FeatureSet,
+    pub(crate) linked_module_features: bun_trim::FeatureSet,
+    #[cfg(not(test))]
+    pub(crate) importers: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
@@ -182,6 +184,7 @@ pub(crate) struct Build<'a> {
     /// Those of them that failed to load, and what failed. Sorted.
     refused_guessed_files: Vec<(FileId, Vec<u8>)>,
     pub(crate) started_workers: StartedWorkers,
+    importers: Vec<(Vec<u8>, Vec<u8>)>,
     pub(crate) stays_in_compiled_files: bool,
     keeps_library_code_without_names: bool,
     hands_code_over_beside_program: bool,
@@ -211,7 +214,9 @@ pub(crate) struct LoadedBuild<'b, 's> {
     pub code_loaded_at_run_time: CodeLoadedAtRunTime,
     pub keeps_library_code_without_names: bool,
     pub holds_what_unseen_code_finds: bool,
+    pub may_ask_module_loader: bool,
     pub holds_it_for_uses_of_files_alone: bool,
+    pub is_held_only_for_loads_by_unknown_names: bool,
     pub finish_asset_reads: &'b dyn Fn(),
     pub known_library_regions: &'b dyn Fn() -> Option<KnownRegions>,
 }
@@ -432,9 +437,9 @@ pub fn compile(
     #[cfg(not(test))]
     let names_added_to_builtins = collect_names_added_to_builtins(&output.program);
     #[cfg(not(test))]
-    let features_of_modules = {
+    let linked_module_features = {
         let modules = output.program.modules.iter();
-        engine::features_of_modules(modules.filter_map(|module| module.runtime_module))
+        engine::linked_module_features(modules.filter_map(|module| module.runtime_module))
     };
     let (bytes, mut output) = match build.emit(output) {
         Ok(emitted) => emitted,
@@ -456,6 +461,8 @@ pub fn compile(
     let is_internal_error = build.diagnostics.has_internal_errors();
     #[cfg(not(test))]
     let started_workers = core::mem::take(&mut build.started_workers);
+    #[cfg(not(test))]
+    let importers = core::mem::take(&mut build.importers);
     build.clock.add_to(&mut build.statistics);
     build.diagnostics.has_run_to_end = !has_errors;
     build.diagnostics.write_to(log);
@@ -473,7 +480,9 @@ pub fn compile(
         #[cfg(not(test))]
         names_added_to_builtins,
         #[cfg(not(test))]
-        features_of_modules,
+        linked_module_features,
+        #[cfg(not(test))]
+        importers,
     };
     match has_errors {
         false => Ok(compilation),
@@ -539,6 +548,7 @@ impl<'a> Build<'a> {
             files_of_guesses: Vec::new(),
             refused_guessed_files: Vec::new(),
             started_workers: StartedWorkers::default(),
+            importers: Vec::new(),
             stays_in_compiled_files: false,
             keeps_library_code_without_names: false,
             hands_code_over_beside_program: false,
@@ -547,18 +557,31 @@ impl<'a> Build<'a> {
 
     fn run_front_end(&mut self) -> Result<FrontEndOutput, Stage> {
         let mut steps_behind_link = None;
-        let output = self.load_in_new_sessions(AssetReads::FinishedLater, &mut |build, loaded| {
-            build.keeps_library_code_without_names = loaded.keeps_library_code_without_names;
-            let bound = build.bind_modules(&loaded);
-            build.stop_if_errors(Stage::BindModules)?;
-            let units = build.check_and_lower(&loaded, &bound);
-            (loaded.finish_asset_reads)();
-            build.diagnostics.add_load_messages(loaded.messages);
-            build.stop_if_errors(Stage::Lower)?;
-            let output = build.link(loaded, bound, units);
-            steps_behind_link = Some(crate::statistics::StepClock::new(Stage::LinkAndEmit));
-            output
-        });
+        let output =
+            self.load_in_new_sessions(AssetReads::FinishedLater, &mut |build, mut loaded| {
+                let bound = build.bind_modules(&loaded);
+                if loaded.is_held_only_for_loads_by_unknown_names
+                    && bound
+                        .projects
+                        .application
+                        .left_out
+                        .holds_every_load_by_unknown_name
+                    && !build.options.load.runs_tests()
+                    && !build.options.aot.runs_in_place
+                {
+                    loaded.keeps_library_code_without_names = false;
+                    loaded.holds_it_for_uses_of_files_alone = true;
+                }
+                build.keeps_library_code_without_names = loaded.keeps_library_code_without_names;
+                build.stop_if_errors(Stage::BindModules)?;
+                let units = build.check_and_lower(&loaded, &bound);
+                (loaded.finish_asset_reads)();
+                build.diagnostics.add_load_messages(loaded.messages);
+                build.stop_if_errors(Stage::Lower)?;
+                let output = build.link(loaded, bound, units);
+                steps_behind_link = Some(crate::statistics::StepClock::new(Stage::LinkAndEmit));
+                output
+            });
         drop_thread_caches(self.caches);
         if let Some(steps) = &mut steps_behind_link {
             steps.end("what the load drops behind the link");

@@ -1853,7 +1853,7 @@ function updateOptionsBuffer(options) {
 const debug: ((...args: unknown[]) => void) | undefined = process.env.NODE_DEBUG
   ? require("internal/util/debuglog").debuglog("http2")
   : undefined;
-const debugsNative = /http2/i.test(process.env.NODE_DEBUG_NATIVE ?? "");
+const isNativeDebugEnabled = /http2/i.test(process.env.NODE_DEBUG_NATIVE ?? "");
 let debugIds: WeakMap<object, number> | undefined;
 let lastDebugId = 0;
 
@@ -2376,7 +2376,7 @@ function closeStreamOnce(stream: Http2Stream, endWritable = false) {
   const status = stream[bunHTTP2StreamStatus];
   if ((status & StreamState.Closed) !== 0) return false;
   stream[bunHTTP2StreamStatus] = status | StreamState.Closed;
-  if (debugsNative) debugNativeStream(stream, `closed with code ${stream.rstCode ?? 0}`);
+  if (isNativeDebugEnabled) debugNativeStream(stream, `closed with code ${stream.rstCode ?? 0}`);
   if (stream[kPush]) (stream[bunHTTP2Session] as ClientHttp2Session)[kOpenPushes]--;
   if (stream[kTimeout]) clearTimeout(stream[kTimeout]);
   stream[kTimeout] = null;
@@ -2424,13 +2424,13 @@ function rstNextTick(session: Http2Session, id: number, rstCode: number) {
 function streamOnPause(this: Http2Stream) {
   const session = this[bunHTTP2Session];
   const id = this.id;
-  if (debugsNative) debugNativeStream(this, "reading stopped");
+  if (isNativeDebugEnabled) debugNativeStream(this, "reading stopped");
   if (session && id) session[bunHTTP2Native]?.setStreamReading(id, false);
 }
 function streamOnResume(this: Http2Stream) {
   const session = this[bunHTTP2Session];
   const id = this.id;
-  if (debugsNative) debugNativeStream(this, "reading starting");
+  if (isNativeDebugEnabled) debugNativeStream(this, "reading starting");
   if (session && id) session[bunHTTP2Native]?.setStreamReading(id, true);
 }
 // A close() on a stream that has not been submitted yet (no id): the RST_STREAM has to follow the
@@ -2829,7 +2829,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
     // push(null)) and a throwing listener would otherwise skip the clear and
     // leave a retained stream pinning the store.
     this[bunHTTP2AsyncContextFrame] = undefined;
-    if (debugsNative) debugNativeStream(this, "tearing down stream");
+    if (isNativeDebugEnabled) debugNativeStream(this, "tearing down stream");
     if (this[kQueuedRequest] !== undefined) this[bunHTTP2Session]?.[kRemoveQueuedRequest](this);
     this.push(null);
     // `destroyed` is already set, so end() skips _final and the peer gets RST_STREAM instead of END_STREAM.
@@ -4403,7 +4403,7 @@ class ServerHttp2Session extends Http2Session {
     },
     streamData(self: ServerHttp2Session, stream: ServerHttp2Stream, data: Buffer) {
       if (!self || typeof stream !== "object" || !data) return;
-      if (debugsNative) debugNativeSession(self, `handling data frame for stream ${stream.id}`);
+      if (isNativeDebugEnabled) debugNativeSession(self, `handling data frame for stream ${stream.id}`);
       pushToStream(stream, data);
     },
     streamHeaders(
@@ -4788,7 +4788,7 @@ class ServerHttp2Session extends Http2Session {
     this.#localSettings = initialLocalSettings(nativeSettings);
     updateOptionsBuffer(nativeSettings);
     debug?.("Http2Session %s: created", sessionName(this.type));
-    if (debugsNative) debugNativeSession(this, "session created");
+    if (isNativeDebugEnabled) debugNativeSession(this, "session created");
     this.#parser = new H2FrameParser({
       native: nativeSocket,
       context: this,
@@ -5452,7 +5452,7 @@ class ClientHttp2Session extends Http2Session {
     }),
     streamData: withStreamFrame((self: ClientHttp2Session, stream: ClientHttp2Stream, data: Buffer) => {
       if (!self || typeof stream !== "object" || !data) return;
-      if (debugsNative) debugNativeSession(self, `handling data frame for stream ${stream.id}`);
+      if (isNativeDebugEnabled) debugNativeSession(self, `handling data frame for stream ${stream.id}`);
       pushToStream(stream, data);
     }),
     streamHeaders: withStreamFrame(
@@ -6032,7 +6032,7 @@ class ClientHttp2Session extends Http2Session {
       // #onConnect attaches the native socket; frames written before that (the preface) queue.
       updateOptionsBuffer(nativeSettings);
       debug?.("Http2Session %s: created", sessionName(this.type));
-      if (debugsNative) debugNativeSession(this, "session created");
+      if (isNativeDebugEnabled) debugNativeSession(this, "session created");
       this.#parser = new H2FrameParser({
         context: this,
         settings: nativeSettings,

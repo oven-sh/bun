@@ -17,18 +17,18 @@ use bun_watcher::{Kind, Op, OwnedWatcher, WatchItemColumns as _, Watcher};
 use super::command::ContextData;
 use super::node_options;
 
-/// For the rest of the files of one save.
-const SETTLE: Duration = Duration::from_millis(5);
+/// Waits for the other files of the same save.
+const DEBOUNCE: Duration = Duration::from_millis(5);
 /// For a file that was truncated or removed in order to be written again.
-const SETTLE_EMPTY: Duration = Duration::from_millis(200);
+const EMPTY_FILE_DEBOUNCE: Duration = Duration::from_millis(200);
 /// From the last report. Files that keep changing must not keep a short program from ever finishing.
-const TIME_TO_FINISH: Duration = Duration::from_millis(300);
-/// The same while a thread starts, and the longest that a change waits for the program.
-const TIME_TO_START: Duration = Duration::from_millis(1000);
-/// In its place once a thread ends.
-const TIME_TO_END: Duration = Duration::from_millis(3000);
-const REPORT_GRACE_AFTER: Duration = Duration::from_millis(500);
-const KILL_AFTER: Duration = Duration::from_millis(2000);
+const FINISH_TIMEOUT: Duration = Duration::from_millis(300);
+/// Replaces `FINISH_TIMEOUT` while a thread starts. Also the limit on how long a restart is delayed.
+const THREAD_START_TIMEOUT: Duration = Duration::from_millis(1000);
+/// Replaces `THREAD_START_TIMEOUT` once a thread is exiting.
+const THREAD_EXIT_TIMEOUT: Duration = Duration::from_millis(3000);
+const TERMINATION_NOTICE_DELAY: Duration = Duration::from_millis(500);
+const KILL_TIMEOUT: Duration = Duration::from_millis(2000);
 
 const BLUE: &str = "\x1b[34m";
 const GREEN: &str = "\x1b[32m";
@@ -54,8 +54,8 @@ enum Event {
     Signal(SignalCode, i32),
 }
 
-/// The program that was started last.
-static PROGRAM: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+/// The pid of the most recently started child.
+static CHILD_PID: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
 
 struct Forwarder(Sender<Event>);
 
@@ -114,7 +114,7 @@ fn start_watcher(
 }
 
 #[optimize(size)]
-fn holds(parent: &[u8], path: &[u8]) -> bool {
+fn contains_path(parent: &[u8], path: &[u8]) -> bool {
     bun_paths::is_parent_or_equal(parent, path) != ParentEqual::Unrelated
 }
 
@@ -133,7 +133,7 @@ struct Supervisor {
     environment: Vec<ZBox>,
     /// Above the standard three, in rising order. The program gets them under the same numbers.
     inherited_fds: Vec<usize>,
-    shown_command: Vec<u8>,
+    display_command: Vec<u8>,
     kill_signal: SignalCode,
     keeps_screen: bool,
     run: u32,
@@ -158,7 +158,7 @@ fn start(ctx: &ContextData, entry_point: Option<&[u8]>) {
     let supervisor = Supervisor::new(ctx, entry_point);
     forward_signals(
         supervisor.sender.clone(),
-        options.inspects_on_signal || options.drops_inspector_signal,
+        options.starts_inspector_on_signal || options.is_sigusr1_disabled,
     );
     supervisor.supervise();
 }
@@ -189,26 +189,26 @@ fn check_options(has_file: bool) {
     }
 }
 
-/// Leaves out the flags in `alone`, and those in `with_value` with their values.
+/// Leaves out the flags in `boolean_flags`, and those in `value_flags` with their values.
 #[optimize(size)]
-pub(crate) fn without<'a>(
-    words: &[&'a [u8]],
-    alone: &[&str],
-    with_value: &[&str],
+pub(crate) fn without_flags<'a>(
+    args: &[&'a [u8]],
+    boolean_flags: &[&str],
+    value_flags: &[&str],
 ) -> Vec<&'a [u8]> {
-    let mut kept = Vec::with_capacity(words.len());
-    let mut words = words.iter().copied();
-    while let Some(word) = words.next() {
-        // A word of BUN_OPTIONS can hold a flag, spaces and a value in quotes.
-        let end = strings::index_of_any(word, b"= ");
-        let name = node_options::normalize(&word[..end.unwrap_or(word.len())]);
-        let is_among = |names: &[&str]| names.iter().any(|it| it.as_bytes() == name);
-        if is_among(with_value) {
+    let mut kept = Vec::with_capacity(args.len());
+    let mut args = args.iter().copied();
+    while let Some(arg) = args.next() {
+        // An argument in BUN_OPTIONS can hold a flag, spaces and a value in quotes.
+        let end = strings::index_of_any(arg, b"= ");
+        let name = node_options::normalize(&arg[..end.unwrap_or(arg.len())]);
+        let is_listed = |names: &[&str]| names.iter().any(|it| it.as_bytes() == name);
+        if is_listed(value_flags) {
             if end.is_none() {
-                words.next();
+                args.next();
             }
-        } else if !is_among(alone) {
-            kept.push(word);
+        } else if !is_listed(boolean_flags) {
+            kept.push(arg);
         }
     }
     kept
@@ -216,21 +216,21 @@ pub(crate) fn without<'a>(
 
 #[optimize(size)]
 fn node_options_for_child(text: &[u8]) -> Vec<u8> {
-    let words = node_options::split_environment_variable(text).unwrap_or_default();
-    let words: Vec<&[u8]> = words.iter().map(Vec::as_slice).collect();
-    let words = without(
-        &words,
+    let args = node_options::split_environment_variable(text).unwrap_or_default();
+    let args: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
+    let args = without_flags(
+        &args,
         &["--watch", "--watch-preserve-output"],
         &["--watch-path", "--watch-kill-signal"],
     );
-    let quoted = words.into_iter().map(|word| {
-        if strings::index_of_any(word, b" \"").is_none() {
-            return word.to_vec();
+    let quoted = args.into_iter().map(|arg| {
+        if strings::index_of_any(arg, b" \"").is_none() {
+            return arg.to_vec();
         }
-        let word = strings::replace_owned(word, b"\\", b"\\\\");
+        let arg = strings::replace_owned(arg, b"\\", b"\\\\");
         [
             b"\"",
-            &strings::replace_owned(&word, b"\"", b"\\\"")[..],
+            &strings::replace_owned(&arg, b"\"", b"\\\"")[..],
             b"\"",
         ]
         .concat()
@@ -240,26 +240,26 @@ fn node_options_for_child(text: &[u8]) -> Vec<u8> {
 
 #[optimize(size)]
 fn bun_options_for_child(text: &[u8]) -> Vec<u8> {
-    let words: Vec<&[u8]> = strings::tokenize_any(text, b" \t\r\n").collect();
+    let tokens: Vec<&[u8]> = strings::tokenize_any(text, b" \t\r\n").collect();
     let mut kept = Vec::new();
     let mut start = 0;
-    // A word ends at a space outside of quotes.
+    // An argument ends at a space outside of quotes.
     let mut quote = None;
-    for (index, word) in words.iter().enumerate() {
-        for &byte in *word {
+    for (index, token) in tokens.iter().enumerate() {
+        for &byte in *token {
             match quote {
                 None if matches!(byte, b'"' | b'\'') => quote = Some(byte),
                 Some(open) if open == byte => quote = None,
                 _ => {}
             }
         }
-        if quote.is_none() || index + 1 == words.len() {
-            kept.push(words[start..=index].join(&b' '));
+        if quote.is_none() || index + 1 == tokens.len() {
+            kept.push(tokens[start..=index].join(&b' '));
             start = index + 1;
         }
     }
     let kept: Vec<&[u8]> = kept.iter().map(Vec::as_slice).collect();
-    without(&kept, &["--watch"], &["--watch-path", "--cwd"]).join(&b' ')
+    without_flags(&kept, &["--watch"], &["--watch-path", "--cwd"]).join(&b' ')
 }
 
 /// To call before this process opens anything that it keeps.
@@ -323,7 +323,7 @@ fn inspect(text: &[u8]) -> Vec<u8> {
 }
 
 #[optimize(size)]
-fn say(color: &str, text: core::fmt::Arguments<'_>) {
+fn print_status(color: &str, text: core::fmt::Arguments<'_>) {
     match Output::enable_ansi_colors_stderr() {
         true => Output::print(format_args!("{color}{text}\x1b[39m\n")),
         false => Output::print(format_args!("{text}\n")),
@@ -352,12 +352,12 @@ mod program_signals {
     /// In the foreground of a terminal, a `kill()` is handed on this much later.
     const WINDOW: Duration = Duration::from_millis(200);
 
-    static LAST: Guarded<Option<Instant>> = Guarded::new(None);
-    static NEXT_IS_OWN: AtomicBool = AtomicBool::new(false);
+    static LAST_SIGNAL_TIME: Guarded<Option<Instant>> = Guarded::new(None);
+    static EXPECTS_OWN_SIGNAL: AtomicBool = AtomicBool::new(false);
 
     #[optimize(size)]
     pub(super) fn observe(pid: libc::pid_t) {
-        NEXT_IS_OWN.store(false, Ordering::Relaxed);
+        EXPECTS_OWN_SIGNAL.store(false, Ordering::Relaxed);
         let Ok(queue) = bun_sys::kqueue().map(File::from_fd) else {
             return;
         };
@@ -374,8 +374,10 @@ mod program_signals {
             let mut events: [libc::kevent; 1] = bun_core::ffi::zeroed();
             while let Ok(1) = bun_sys::kevent_wait(queue.fd(), &mut events, None) {
                 let notes = events[0].fflags;
-                if notes & libc::NOTE_SIGNAL != 0 && !NEXT_IS_OWN.swap(false, Ordering::Relaxed) {
-                    *LAST.lock() = Some(Instant::now());
+                if notes & libc::NOTE_SIGNAL != 0
+                    && !EXPECTS_OWN_SIGNAL.swap(false, Ordering::Relaxed)
+                {
+                    *LAST_SIGNAL_TIME.lock() = Some(Instant::now());
                 }
                 if notes & libc::NOTE_EXIT != 0 {
                     break;
@@ -385,12 +387,12 @@ mod program_signals {
     }
 
     pub(super) fn will_send() {
-        NEXT_IS_OWN.store(true, Ordering::Relaxed);
+        EXPECTS_OWN_SIGNAL.store(true, Ordering::Relaxed);
     }
 
     /// Whether the terminal has sent the program the SIGINT that this process just got.
     #[optimize(size)]
-    pub(super) fn got_control_c() -> bool {
+    pub(super) fn received_ctrl_c() -> bool {
         let flags = O::RDONLY | O::NONBLOCK | O::NOCTTY | O::CLOEXEC;
         let is_in_foreground = File::open(bun_core::zstr!("/dev/tty"), flags, 0)
             // SAFETY: these only ask the kernel.
@@ -399,11 +401,15 @@ mod program_signals {
             return false;
         }
         let asked = Instant::now();
-        while LAST.lock().take().is_none_or(|at| at + WINDOW < asked) {
+        while LAST_SIGNAL_TIME
+            .lock()
+            .take()
+            .is_none_or(|at| at + WINDOW < asked)
+        {
             if asked.elapsed() >= WINDOW {
                 return false;
             }
-            std::thread::sleep(super::SETTLE);
+            std::thread::sleep(super::DEBOUNCE);
         }
         true
     }
@@ -424,7 +430,7 @@ fn forward_signals(sender: Sender<Event>, ignores_inspector_signal: bool) {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let may_be_from_terminal = _info.si_code == libc::SI_KERNEL;
         let program = match may_be_from_terminal {
-            true => PROGRAM.load(Ordering::Relaxed),
+            true => CHILD_PID.load(Ordering::Relaxed),
             false => 0,
         };
         let [a, b, c, d] = program.to_ne_bytes();
@@ -460,7 +466,7 @@ fn forward_signals(sender: Sender<Event>, ignores_inspector_signal: bool) {
     if let Some(parent) = bun_io::parent_death_watchdog::ppid_to_watch() {
         spawn_thread(move || {
             while std::os::unix::process::parent_id() == parent as u32 {
-                std::thread::sleep(SETTLE_EMPTY);
+                std::thread::sleep(EMPTY_FILE_DEBOUNCE);
             }
             bun_io::parent_death_watchdog::on_parent_exit();
         });
@@ -472,11 +478,11 @@ fn forward_signals(sender: Sender<Event>, ignores_inspector_signal: bool) {
 fn forward_signals(sender: Sender<Event>, _ignores_inspector_signal: bool) {
     use bun_sys::windows as w;
     static SENDER: std::sync::OnceLock<Sender<Event>> = std::sync::OnceLock::new();
-    extern "system" fn on_control(kind: w::DWORD) -> w::BOOL {
+    extern "system" fn on_console_ctrl(kind: w::DWORD) -> w::BOOL {
         match SENDER.get() {
             Some(sender) if kind == w::CTRL_C_EVENT => {
                 // Only the first is left to the program. The next one ends it.
-                let program = PROGRAM.swap(0, core::sync::atomic::Ordering::Relaxed);
+                let program = CHILD_PID.swap(0, core::sync::atomic::Ordering::Relaxed);
                 let _ = sender.send(Event::Signal(SignalCode::SIGINT, program));
                 w::TRUE
             }
@@ -484,7 +490,7 @@ fn forward_signals(sender: Sender<Event>, _ignores_inspector_signal: bool) {
         }
     }
     let _ = SENDER.set(sender);
-    let _ = w::SetConsoleCtrlHandler(Some(on_control), w::TRUE);
+    let _ = w::SetConsoleCtrlHandler(Some(on_console_ctrl), w::TRUE);
 }
 
 /// Leaves the child to [`reap`], so that its pid stays its own while [`kill`] may use it.
@@ -518,7 +524,7 @@ fn kill(child: &SpawnResult, signal: SignalCode) {
 }
 
 #[cfg(windows)]
-fn handle_of(child: &SpawnResult) -> &std::os::windows::io::OwnedHandle {
+fn process_handle(child: &SpawnResult) -> &std::os::windows::io::OwnedHandle {
     child.handle.as_ref().expect("set by spawn_process")
 }
 
@@ -527,7 +533,7 @@ fn handle_of(child: &SpawnResult) -> &std::os::windows::io::OwnedHandle {
 fn report_exit(child: &SpawnResult, sender: Sender<Event>) {
     use bun_sys::windows as w;
     use std::os::windows::io::AsRawHandle as _;
-    let handle = handle_of(child).try_clone();
+    let handle = process_handle(child).try_clone();
     spawn_thread(move || {
         if let Ok(handle) = handle {
             w::kernel32::WaitForSingleObject(handle.as_raw_handle(), w::INFINITE);
@@ -539,13 +545,13 @@ fn report_exit(child: &SpawnResult, sender: Sender<Event>) {
 #[cfg(windows)]
 fn reap(child: &SpawnResult) -> Option<u32> {
     use std::os::windows::io::AsRawHandle as _;
-    bun_sys::windows::process::exit_code(handle_of(child).as_raw_handle()).ok()
+    bun_sys::windows::process::exit_code(process_handle(child).as_raw_handle()).ok()
 }
 
 #[cfg(windows)]
 fn kill(child: &SpawnResult, signal: SignalCode) {
     use std::os::windows::io::AsRawHandle as _;
-    let _ = bun_sys::windows::process::kill(handle_of(child).as_raw_handle(), signal as _);
+    let _ = bun_sys::windows::process::kill(process_handle(child).as_raw_handle(), signal as _);
 }
 
 impl Supervisor {
@@ -576,20 +582,20 @@ impl Supervisor {
         let (flags, seen_run, typed) = node_options::split_argv(&argv);
         let flags = flags.get(bun_core::bun_options_argc()..);
         // This process has changed its directory, which the child inherits.
-        let with_value = ["--watch-path", "--cwd"];
-        let flags = without(flags.unwrap_or_default(), &["--watch"], &with_value);
+        let value_flags = ["--watch-path", "--cwd"];
+        let flags = without_flags(flags.unwrap_or_default(), &["--watch"], &value_flags);
         // The file can ask to watch, so the child gets what else it says.
         let config_file = [
             "--config-file",
             "--experimental-config-file",
             "--experimental-default-config-file",
         ];
-        let mut typed_flags = without(&flags, &config_file, &[]);
-        let mut flags = match typed_flags.len() == flags.len() {
+        let mut cli_flags = without_flags(&flags, &config_file, &[]);
+        let mut flags = match cli_flags.len() == flags.len() {
             true => Vec::new(),
-            false => without(node_options::preset_words(), &[], &with_value),
+            false => without_flags(node_options::preset_args(), &[], &value_flags),
         };
-        flags.append(&mut typed_flags);
+        flags.append(&mut cli_flags);
         let rest = match entry_point {
             Some(_) => typed,
             None => &command[..],
@@ -633,7 +639,7 @@ impl Supervisor {
             argv: argv.map(ZBox::from_bytes).collect(),
             environment: environment_for_child(inherited_fds.last().map_or(3, |fd| fd + 1)),
             inherited_fds,
-            shown_command: inspect(&command.join(&b' ')),
+            display_command: inspect(&command.join(&b' ')),
             kill_signal,
             keeps_screen: ctx.debug.no_clear_screen
                 || options.flag("--watch-preserve-output")
@@ -662,12 +668,12 @@ impl Supervisor {
             let trigger = self.wait_for_change();
             self.clear_screen();
             let trigger = inspect(&trigger);
-            say(
+            print_status(
                 BLUE,
                 format_args!("Change detected in {}", BStr::new(&trigger)),
             );
-            let command = BStr::new(&self.shown_command);
-            say(GREEN, format_args!("Restarting {command}"));
+            let command = BStr::new(&self.display_command);
+            print_status(GREEN, format_args!("Restarting {command}"));
             self.stop();
         }
     }
@@ -686,7 +692,7 @@ impl Supervisor {
             self.stamps.clear();
         }
         for index in 0..self.stamps.count() {
-            if self.stamps.values()[index].lacks_content() {
+            if self.stamps.values()[index].needs_content_hash() {
                 self.stamps.values_mut()[index] = Stamp::of(&self.stamps.keys()[index]);
             }
         }
@@ -724,7 +730,7 @@ impl Supervisor {
         let child = bun_spawn::spawn_process_z(&options, &argv, Some(CStrList::new(&environment)))
             .unwrap_or_else(|error| fail(error.name().as_bytes()))
             .unwrap_or_else(|error| fail(error.name()));
-        PROGRAM.store(child.pid, core::sync::atomic::Ordering::Relaxed);
+        CHILD_PID.store(child.pid, core::sync::atomic::Ordering::Relaxed);
         #[cfg(target_os = "macos")]
         program_signals::observe(child.pid);
 
@@ -760,27 +766,27 @@ impl Supervisor {
         let mut pending: Option<(Box<[u8]>, Instant)> = None;
         let mut first_change = None;
         let mut last_report = Instant::now();
-        let (mut unsettled_threads, mut longest) = (1, TIME_TO_START);
+        let (mut unsettled_threads, mut max_wait) = (1, THREAD_START_TIMEOUT);
         loop {
             let deadline = pending.as_ref().zip(first_change);
             let deadline = deadline.map(|(&(_, settled), first_change)| {
                 let time = match (&self.child, unsettled_threads) {
                     (None, _) => return settled,
-                    (_, ..=0) => TIME_TO_FINISH,
-                    _ => longest,
+                    (_, ..=0) => FINISH_TIMEOUT,
+                    _ => max_wait,
                 };
-                settled.max((last_report + time).min(first_change + longest))
+                settled.max((last_report + time).min(first_change + max_wait))
             });
             let Some(event) = self.next_event(deadline) else {
                 break;
             };
             let changed = match event {
                 Event::Touched { path, is_unwatched } => {
-                    self.did_touch(&path, is_unwatched, pending.is_some())
+                    self.on_touched(&path, is_unwatched, pending.is_some())
                 }
                 Event::Reported { run, path, stamp } if run == self.run => {
                     last_report = Instant::now();
-                    self.did_report(path, stamp)
+                    self.on_reported(path, stamp)
                 }
                 Event::Noticed { run, notice } if run == self.run => {
                     last_report = Instant::now();
@@ -789,7 +795,7 @@ impl Supervisor {
                         Notice::Starting => unsettled_threads += 1,
                         Notice::Ending => {
                             unsettled_threads += 1;
-                            longest = TIME_TO_END;
+                            max_wait = THREAD_EXIT_TIMEOUT;
                         }
                         Notice::Settled => unsettled_threads -= 1,
                     }
@@ -802,8 +808,8 @@ impl Supervisor {
                         Some(0) => (BLUE, "Completed"),
                         _ => (RED, "Failed"),
                     };
-                    let command = BStr::new(&self.shown_command);
-                    say(
+                    let command = BStr::new(&self.display_command);
+                    print_status(
                         color,
                         format_args!(
                             "{verb} running {command}. Waiting for file changes before restarting..."
@@ -811,13 +817,13 @@ impl Supervisor {
                     );
                     None
                 }
-                Event::Signal(signal, sent_to) => self.exit_on(signal, sent_to),
+                Event::Signal(signal, signaled_pid) => self.exit_on_signal(signal, signaled_pid),
             };
             if let Some((path, stamp)) = changed {
                 let wait = if stamp.is_empty() {
-                    SETTLE_EMPTY
+                    EMPTY_FILE_DEBOUNCE
                 } else {
-                    SETTLE
+                    DEBOUNCE
                 };
                 first_change.get_or_insert_with(Instant::now);
                 pending = Some((path, Instant::now() + wait));
@@ -829,7 +835,7 @@ impl Supervisor {
     }
 
     #[optimize(size)]
-    fn did_report(&mut self, path: Box<[u8]>, mut stamp: Stamp) -> Option<(Box<[u8]>, Stamp)> {
+    fn on_reported(&mut self, path: Box<[u8]>, mut stamp: Stamp) -> Option<(Box<[u8]>, Stamp)> {
         if !self.watched_paths.is_empty() || self.stamps.contains(&path) {
             return None;
         }
@@ -841,7 +847,7 @@ impl Supervisor {
 
     /// One change can come as several events, also after the restart. Only a new stamp counts.
     #[optimize(size)]
-    fn did_touch(
+    fn on_touched(
         &mut self,
         touched: &[u8],
         is_unwatched: bool,
@@ -850,7 +856,7 @@ impl Supervisor {
         let mut changed = None;
         for index in 0..self.stamps.count() {
             let path = &self.stamps.keys()[index];
-            if !holds(touched, path) {
+            if !contains_path(touched, path) {
                 continue;
             }
             let mut now = self.stamps.values()[index];
@@ -863,14 +869,18 @@ impl Supervisor {
             }
             self.stamps.values_mut()[index] = now;
         }
-        if self.watched_paths.iter().any(|it| holds(it, touched)) {
+        if self
+            .watched_paths
+            .iter()
+            .any(|it| contains_path(it, touched))
+        {
             self.watch_tree(touched);
             if !self.stamps.contains(touched) {
                 let mut now = Stamp::default();
                 now.update(touched, false);
                 self.stamps.put(touched, now);
                 // A directory that only has to be watched anew has named what changed in it.
-                if !is_unwatched || !NAMES_CHANGED_FILES {
+                if !is_unwatched || !EVENTS_INCLUDE_FILE_NAME {
                     changed = changed.or_else(|| Some((touched.into(), now)));
                 }
             }
@@ -891,7 +901,8 @@ impl Supervisor {
             watchers[0].add_file_by_path_slow(path);
         } else if bun_watcher::WATCHES_BY_PATH
             && self.watched_paths.is_empty()
-            && let Some(watcher) = (watchers.iter()).find(|it| holds(it.top_level_dir(), path))
+            && let Some(watcher) =
+                (watchers.iter()).find(|it| contains_path(it.top_level_dir(), path))
         {
             // The event of a directory does not name the file, so BUN_WATCHER_TRACE could not either.
             watcher.add_file_by_path_slow(path);
@@ -903,9 +914,10 @@ impl Supervisor {
         let mut directory = Path::from(directory);
         directory.push_trailing_sep();
         let mut watchers = self.watchers.borrow_mut();
-        let seen_by = (watchers.iter())
-            .position(|it| !bun_watcher::WATCHES_BY_PATH || holds(it.top_level_dir(), &directory));
-        if seen_by.is_none() {
+        let watcher_index = (watchers.iter()).position(|it| {
+            !bun_watcher::WATCHES_BY_PATH || contains_path(it.top_level_dir(), &directory)
+        });
+        if watcher_index.is_none() {
             let is_volume = bun_paths::ancestors(&directory).nth(1).is_none();
             if is_volume || !bun_sys::exists(&directory) {
                 return Err(SystemErrno::ENOENT.into());
@@ -913,7 +925,7 @@ impl Supervisor {
             let root = Box::leak(directory.as_bytes().into());
             watchers.push(start_watcher(&self.sender, root)?);
         }
-        watchers[seen_by.unwrap_or(watchers.len() - 1)]
+        watchers[watcher_index.unwrap_or(watchers.len() - 1)]
             .add_directory(&directory, Watcher::get_hash(&directory))
             .map_err(|error| error.to_zig_err())?;
         Ok(())
@@ -955,12 +967,12 @@ impl Supervisor {
                     kind => kind,
                 };
                 if kind != bun_sys::EntryKind::Directory {
-                    if !NAMES_CHANGED_FILES {
+                    if !EVENTS_INCLUDE_FILE_NAME {
                         self.watch_file(&path);
                         let stamp = Stamp::of(&path);
                         self.stamps.get_or_put_value(&path, stamp);
                     }
-                } else if NAMES_CHANGED_FILES || name != b"node_modules" {
+                } else if EVENTS_INCLUDE_FILE_NAME || name != b"node_modules" {
                     directories.push(path);
                 }
             }
@@ -975,20 +987,20 @@ impl Supervisor {
         };
         kill(child, self.kill_signal);
         let started = Instant::now();
-        if self.wait_for_exit(Some(started + REPORT_GRACE_AFTER)) {
+        if self.wait_for_exit(Some(started + TERMINATION_NOTICE_DELAY)) {
             return;
         }
-        say(BLUE, format_args!("Waiting for graceful termination..."));
+        print_status(BLUE, format_args!("Waiting for graceful termination..."));
         // `node` waits for ever for a program whose listener of the kill signal does not exit.
-        if !self.wait_for_exit((!node_options::is_node()).then_some(started + KILL_AFTER)) {
+        if !self.wait_for_exit((!node_options::is_node()).then_some(started + KILL_TIMEOUT)) {
             if let Some(child) = &self.child {
                 kill(child, SignalCode::SIGKILL);
             }
             self.wait_for_exit(None);
         }
         self.clear_screen();
-        let command = BStr::new(&self.shown_command);
-        say(GREEN, format_args!("Gracefully restarted {command}"));
+        let command = BStr::new(&self.display_command);
+        print_status(GREEN, format_args!("Gracefully restarted {command}"));
     }
 
     #[optimize(size)]
@@ -999,9 +1011,9 @@ impl Supervisor {
                     self.exit_code = self.child.take().as_ref().and_then(reap);
                     return true;
                 }
-                Event::Signal(signal, sent_to) => self.exit_on(signal, sent_to),
+                Event::Signal(signal, signaled_pid) => self.exit_on_signal(signal, signaled_pid),
                 Event::Touched { path, is_unwatched } => {
-                    self.did_touch(&path, is_unwatched, true);
+                    self.on_touched(&path, is_unwatched, true);
                 }
                 Event::Reported { .. } | Event::Noticed { .. } => {}
             }
@@ -1010,18 +1022,18 @@ impl Supervisor {
     }
 
     #[optimize(size)]
-    fn exit_on(&mut self, signal: SignalCode, sent_to: i32) -> ! {
+    fn exit_on_signal(&mut self, signal: SignalCode, signaled_pid: i32) -> ! {
         if let Some(child) = &self.child {
             // The console sends Ctrl+C to each of its processes. kill() would end the program without running its listeners.
             #[cfg(windows)]
-            let has_it = child.pid == sent_to;
+            let already_signaled = child.pid == signaled_pid;
             // SAFETY: these only ask the kernel. The terminal signals a process group, which the program can have left.
             #[cfg(unix)]
-            let has_it =
-                child.pid == sent_to && unsafe { libc::getpgid(child.pid) == libc::getpgrp() };
+            let already_signaled =
+                child.pid == signaled_pid && unsafe { libc::getpgid(child.pid) == libc::getpgrp() };
             #[cfg(target_os = "macos")]
-            let has_it = has_it && program_signals::got_control_c();
-            if !has_it {
+            let already_signaled = already_signaled && program_signals::received_ctrl_c();
+            if !already_signaled {
                 kill(child, signal);
             }
             self.wait_for_exit(None);
@@ -1031,4 +1043,4 @@ impl Supervisor {
 }
 
 /// Elsewhere an event names the watched directory only.
-const NAMES_CHANGED_FILES: bool = cfg!(any(target_os = "linux", target_os = "android"));
+const EVENTS_INCLUDE_FILE_NAME: bool = cfg!(any(target_os = "linux", target_os = "android"));

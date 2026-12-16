@@ -19,7 +19,7 @@ import {
 export type { ModuleTextRange, RemovableRange } from "./types.ts";
 
 // Protects the size of the trim table. The longest runs win.
-export const maxCuttableRanges = 2048;
+export const maxCuttableRanges = 8192;
 // Protects the size of the trim table. The largest ranges win.
 export const maxFillOnlyRanges = 16384;
 

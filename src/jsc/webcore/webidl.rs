@@ -10,7 +10,7 @@ use bun_core::{EncodedSlice, WTFString};
 use bun_sort::{SortByText as _, TextPart};
 
 use crate::bindgen::{Callable, DirectValue, JsHeap, JsLocal, JsScope, OrdinaryElements, Result};
-use crate::js_final_object::{OtherProperties, OwnProperty};
+use crate::js_final_object::{OtherProperties, OwnProperty, StringFields};
 use crate::js_object::{Identifier, Writable};
 use crate::{
     ErrorCode, JSArray, JSCompiledObject, JSFinalObject, JSObject, JSString, JsResult, MarkedList,
@@ -242,6 +242,11 @@ pub fn convert_record<'a>(
     }
 
     if let Some(object) = record.downcast::<JSCompiledObject>() {
+        let mut fields = StringFields::new();
+        if object.list_string_fields(&mut fields) {
+            return (fields.iter())
+                .try_for_each(|it| entry(cx, &it.to_identifier(), Some(it.value.as_value())));
+        }
         let is_done = MarkedList::scope(|values| {
             let refuse = OtherProperties::Refuse;
             let fields = object.with_enumerable_fields(&cx.heap, values, refuse, hold_names);

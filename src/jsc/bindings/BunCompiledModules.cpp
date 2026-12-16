@@ -23,6 +23,7 @@
 #if ENABLE(AOT)
 #include "RemovableFeatures.h"
 
+#include <JavaScriptCore/AOTHost.h>
 #include <JavaScriptCore/AOTImage.h>
 #include <JavaScriptCore/AOTPropertyWalk.h>
 #endif
@@ -965,7 +966,7 @@ bool requireCompiledModule(Zig::GlobalObject* globalObject, JSCommonJSModule* ta
         BunString pathOfForm = Bun::toString(path);
         JSValue refused = hasImportAttributes ? JSValue() : JSValue::decode(Bun__compiledProgramErrorOfRefusedData(globalObject, &pathOfForm));
         if (refused) {
-            nameRequiredJSONFileInError(vm, refused, path);
+            addJSONFilePathToError(vm, refused, path);
             throwException(globalObject, scope, refused);
         }
         return false;
@@ -2016,7 +2017,7 @@ static JSValue createLoadError(JSGlobalObject* realm, const String& path)
     // The engine parses the text of a JSON file next, and what that throws stays thrown.
     if (source.result.value.tag == SyntheticModuleType::JSONForObjectLoader) {
         auto scope = DECLARE_THROW_SCOPE(realm->vm());
-        JSC::JSONParseWithException(realm, source.result.value.source_code.toWTFString(BunString::NonNull));
+        JSC::callRemovable<JSC::RemovableFeature::JSONParse, JSC::RemovedFeatureStub::Throw, JSC::JSONParseWithException>(realm, source.result.value.source_code.toWTFString(BunString::NonNull));
         RELEASE_AND_RETURN(scope, JSValue());
     }
     return {};
@@ -2733,6 +2734,11 @@ extern "C" void Bun__AOT__releasePagesForNewThread(void* pages) { JSC::AOT::rele
 extern "C" void Bun__AOT__adoptPagesForNewThread(void* pages) { JSC::AOT::adoptPagesForNewThread(pages); }
 extern "C" void Bun__AOT__releaseUnusedPagesOfThread() { JSC::AOT::releaseUnusedPagesOfThread(); }
 extern "C" void Bun__AOT__didStartThread() { JSC::AOT::didStartThread(nullptr); }
+
+extern "C" bool Bun__AOT__tryThrowWithoutError(JSC::JSGlobalObject* globalObject)
+{
+    return JSC::AOT::tryThrowWithoutError(globalObject);
+}
 
 extern "C" bool Bun__AOT__entryPointIsCommonJS(JSC::JSGlobalObject* globalObject)
 {

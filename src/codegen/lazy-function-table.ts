@@ -279,13 +279,13 @@ export function findLazyFunctions(source: string): LazyFunctionTable | null {
   const isPunctuator = (index: number, text: string) =>
     tokens[index].kind === "punctuator" && tokens[index].text === text;
 
-  function noteOutside(first: number, last: number) {
+  function recordOuterReferences(first: number, last: number) {
     for (let index = first; index <= last; index++)
       if (isVariableReference(tokens, index) && !namesOutside.has(tokens[index].text))
         namesOutside.set(tokens[index].text, tokens[index].start);
   }
 
-  function endOfArrowExpression(arrow: number) {
+  function findArrowExpressionEnd(arrow: number) {
     let end = arrow + 1;
     while (!closesBracket(tokens[end]) && tokens[end].text !== "," && tokens[end].text !== ";")
       end = opensBracket(tokens[end]) ? match[end] + 1 : end + 1;
@@ -300,7 +300,7 @@ export function findLazyFunctions(source: string): LazyFunctionTable | null {
       while (!isPunctuator(index, "{") && !isPunctuator(index, "=>"))
         index = opensBracket(tokens[index]) ? match[index] + 1 : index + 1;
       if (isPunctuator(index, "=>") && isPunctuator(index + 1, "{")) index++;
-      index = isPunctuator(index, "{") ? match[index] : endOfArrowExpression(index);
+      index = isPunctuator(index, "{") ? match[index] : findArrowExpressionEnd(index);
     }
     return false;
   }
@@ -318,7 +318,7 @@ export function findLazyFunctions(source: string): LazyFunctionTable | null {
     if (tokens[open].text !== "{") throw new Error(`expected a body at ${tokens[open].start}`);
     const close = match[open];
     if (isInArrowFunction || tokens[close].start - tokens[parametersOpen].start <= 16) {
-      noteOutside(parametersOpen, close);
+      recordOuterReferences(parametersOpen, close);
       return close;
     }
 
@@ -373,11 +373,11 @@ export function findLazyFunctions(source: string): LazyFunctionTable | null {
     if (isPunctuator(index, "*")) ((prefix += "*"), index++);
     if (!prefix && (isModifier("get") || isModifier("set"))) index++;
     const name = index;
-    if (isPunctuator(index, "[")) noteOutside(index, (index = match[index]));
+    if (isPunctuator(index, "[")) recordOuterReferences(index, (index = match[index]));
     return { prefix, name, next: index + 1 };
   }
 
-  function endOfMember(index: number, close: number, separator: string) {
+  function findMemberEnd(index: number, close: number, separator: string) {
     while (index < close && !isPunctuator(index, separator))
       index = opensBracket(tokens[index]) ? match[index] + 1 : index + 1;
     return index;
@@ -387,7 +387,7 @@ export function findLazyFunctions(source: string): LazyFunctionTable | null {
     const close = match[open];
     for (let index = open + 1; index < close; index++) {
       if (isPunctuator(index, "...")) {
-        visitCode(index, (index = endOfMember(index, close, ",")));
+        visitCode(index, (index = findMemberEnd(index, close, ",")));
         continue;
       }
       const { prefix, name, next } = readMemberHead(index);
@@ -395,7 +395,7 @@ export function findLazyFunctions(source: string): LazyFunctionTable | null {
         index = visitFunction(next, LazyFunctionKind.Method, prefix, null) + 1;
         continue;
       }
-      index = endOfMember(next, close, ",");
+      index = findMemberEnd(next, close, ",");
       visitCode(isPunctuator(next, ":") ? next : name, index);
     }
   }
@@ -405,18 +405,18 @@ export function findLazyFunctions(source: string): LazyFunctionTable | null {
     const className = tokens[keyword + 1].kind === "identifier" ? tokens[keyword + 1] : null;
     const isDerived = tokens[keyword + (className ? 2 : 1)].text === "extends";
     const first = functions.length;
-    noteOutside(keyword, open);
+    recordOuterReferences(keyword, open);
     for (let index = open + 1; index < close; index++) {
       if (isPunctuator(index, ";")) continue;
       const isStatic = tokens[index].text === "static" && !tokensAfterMemberName.has(tokens[index + 1].text);
       if (isStatic) index++;
       if (isStatic && isPunctuator(index, "{")) {
-        noteOutside(index, (index = match[index]));
+        recordOuterReferences(index, (index = match[index]));
         continue;
       }
       const { prefix, name, next } = readMemberHead(index);
       if (!isPunctuator(next, "(")) {
-        noteOutside(next, (index = endOfMember(next, close, ";")));
+        recordOuterReferences(next, (index = findMemberEnd(next, close, ";")));
         continue;
       }
       const isConstructor = !isStatic && /^["']?constructor["']?$/.test(tokens[name].text);
@@ -442,14 +442,14 @@ export function findLazyFunctions(source: string): LazyFunctionTable | null {
       const token = tokens[index];
 
       if (isPunctuator(index, "=>") && tokens[index + 1].text !== "{")
-        arrowBodyEnd = Math.max(arrowBodyEnd, endOfArrowExpression(index));
+        arrowBodyEnd = Math.max(arrowBodyEnd, findArrowExpressionEnd(index));
       const isInArrowFunction = index <= arrowBodyEnd;
 
       if (isPunctuator(index, "(")) {
         const isLoopHead = tokens[index - 1].text === "for" || tokens[index - 1].text === "await";
         const isArrowParameters = tokens[match[index] + 1].text === "=>";
         if (isLoopHead || isArrowParameters) {
-          noteOutside(index, (index = match[index]));
+          recordOuterReferences(index, (index = match[index]));
           continue;
         }
       }
@@ -459,10 +459,10 @@ export function findLazyFunctions(source: string): LazyFunctionTable | null {
         let open = index;
         while (tokens[open].text !== "{" && tokens[open].kind !== "templateHead")
           open = opensBracket(tokens[open]) ? match[open] + 1 : open + 1;
-        if (isInArrowFunction || tokens[open].kind === "templateHead") noteOutside(index, match[open]);
+        if (isInArrowFunction || tokens[open].kind === "templateHead") recordOuterReferences(index, match[open]);
         else if (isClassKeyword) visitClass(index, open);
         else if (tokensBeforeObjectLiteral.has(tokens[index - 1].text)) visitObjectLiteral(open);
-        else noteOutside(index, match[open]);
+        else recordOuterReferences(index, match[open]);
         index = match[open];
         continue;
       }
@@ -476,7 +476,7 @@ export function findLazyFunctions(source: string): LazyFunctionTable | null {
         const previous = tokens[index - (isAsync ? 2 : 1)];
         const isDeclaration =
           previous.text === ";" || previous.text === "}" || previous.text === "{" || previous.kind === "string";
-        if (name && isDeclaration) noteOutside(cursor - 1, cursor - 1);
+        if (name && isDeclaration) recordOuterReferences(cursor - 1, cursor - 1);
         index = visitFunction(
           cursor,
           LazyFunctionKind.Function,
@@ -487,7 +487,7 @@ export function findLazyFunctions(source: string): LazyFunctionTable | null {
         continue;
       }
 
-      noteOutside(index, index);
+      recordOuterReferences(index, index);
     }
   }
 

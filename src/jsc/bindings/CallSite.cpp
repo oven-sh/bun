@@ -104,7 +104,7 @@ void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encountere
                 m_functionName.set(vm, this, m_displayName.get());
         } else if (!names.sourceURL.isNull()) {
             m_sourceURL.set(vm, this, jsString(vm, names.sourceURL));
-            m_hasNamedItsSource = true;
+            m_hasExplicitSourceURL = true;
         }
         if (names.promiseIndex) {
             m_functionName.set(vm, this, m_methodName.get());
@@ -165,7 +165,7 @@ JSValue createNativeFrameForTesting(Zig::GlobalObject* globalObject)
     return JSC::JSFunction::create(vm, globalObject, 1, "nativeFrameForTesting"_s, nativeFrameForTesting, ImplementationVisibility::Public);
 }
 
-void CallSite::formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WTF::StringBuilder& sb, bool namesAnonymousFunctions)
+void CallSite::formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WTF::StringBuilder& sb, bool shouldNameAnonymousFunctions)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue thisValue = jsUndefined();
@@ -183,7 +183,7 @@ void CallSite::formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WT
         functionName = myFunctionName->getString(globalObject);
         RETURN_IF_EXCEPTION(scope, );
     } else if (m_flags & (static_cast<unsigned int>(Flags::IsFunction) | static_cast<unsigned int>(Flags::IsEval))) {
-        if (namesAnonymousFunctions || isConstructor() || isNative() || thisValue.isObject())
+        if (shouldNameAnonymousFunctions || isConstructor() || isNative() || thisValue.isObject())
             functionName = "<anonymous>"_s;
     }
 
@@ -226,7 +226,7 @@ void CallSite::formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WT
         sb.append(functionName);
     }
 
-    if (isNative() && !m_hasNamedItsSource) {
+    if (isNative() && !m_hasExplicitSourceURL) {
         if (functionName.length() > 0) {
             sb.append(" ("_s);
         }

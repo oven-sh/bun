@@ -3600,6 +3600,13 @@ test.skipIf(isWindows)("a SIGINT interrupts only the innermost of nested breakOn
   expect(exitCode).toBe(0);
 });
 
+test("Script.prototype has no values of a script", () => {
+  const names = ["sourceMapURL", "cachedData", "cachedDataProduced", "cachedDataRejected"];
+  const read = (name: string) => runInNewContext("proto[name]", { proto: Script.prototype, name }, { timeout: 2000 });
+  expect(names.map(read)).toEqual(Array(4).fill(undefined));
+  expect(() => Script.prototype.runInThisContext()).toThrow("must be a Script");
+});
+
 test("Script methods called without a receiver throw the same error as .call(undefined)", () => {
   for (const name of ["runInThisContext", "runInContext", "createCachedData"] as const) {
     // A bare call to a captured variable passes its scope object as `this`.
@@ -3933,6 +3940,24 @@ test.concurrent("a FinalizationRegistry cleanup job is dropped when its context 
     stderr: "",
     exitCode: 0,
   });
+});
+
+test.concurrent("WebAssembly.compile settles in a context that only its pending work leads to", async () => {
+  const fixture = /* js */ `
+    import vm from "node:vm";
+    import { fullGC } from "bun:jsc";
+
+    const bytes = new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0]);
+    let settled = 0;
+    process.on("exit", () => console.log({ settled }));
+    for (let i = 0; i < 8; i++) {
+      vm.runInNewContext("WebAssembly.compile(bytes).then(WebAssembly.instantiate)", { bytes }).then(() => settled++);
+      fullGC();
+    }
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", fixture], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "{\n  settled: 8,\n}\n", stderr: "", exitCode: 0 });
 });
 
 test.concurrent("Atomics.notify does not wake the Atomics.waitAsync of a context that died", async () => {

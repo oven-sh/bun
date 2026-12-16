@@ -1,4 +1,5 @@
 #include "root.h"
+#include "RemovableFeatures.h"
 
 #include "headers-handwritten.h"
 #include "CodeGenerationFromStrings.h"
@@ -44,6 +45,7 @@
 #include "InternalModuleRegistryConstants.h"
 #include "IsolatedModuleCache.h"
 #include "ModuleGraph.h"
+#include "ErrorCode.h"
 #include "../modules/_NativeModule.h"
 
 #include "JSCommonJSExtensions.h"
@@ -65,10 +67,10 @@ static JSC::JSValue parseJSONModule(JSC::JSGlobalObject* globalObject, const WTF
         throwSyntaxError(globalObject, scope, "Unexpected end of JSON input"_s);
         return {};
     }
-    return JSC::JSONParseWithException(globalObject, source);
+    return JSC::callRemovable<JSC::RemovableFeature::JSONParse, JSC::RemovedFeatureStub::Throw, JSC::JSONParseWithException>(globalObject, source);
 }
 
-void nameRequiredJSONFileInError(JSC::VM& vm, JSC::JSValue thrown, const WTF::String& path)
+void addJSONFilePathToError(JSC::VM& vm, JSC::JSValue thrown, const WTF::String& path)
 {
     auto* error = dynamicDowncast<JSC::ErrorInstance>(thrown);
     if (!error)
@@ -869,7 +871,7 @@ static JSValue requireFromIsolatedModuleCache(Zig::GlobalObject* globalObject, J
     return jsNumber(-1);
 }
 
-extern "C" JSC::EncodedJSValue Bun__VM__throwOfEntryPointBeingReported(void*, JSC::EncodedJSValue specifier);
+extern "C" JSC::EncodedJSValue Bun__VM__inFlightEntryPointException(void*, JSC::EncodedJSValue specifier);
 
 static bool hasAlreadyLoadedESMVersionSoWeShouldntTranspileItTwice(JSC::VM& vm, JSC::JSModuleLoader* loader, const String& specifier)
 {
@@ -966,8 +968,8 @@ JSValue fetchCommonJSModule(
         JSValue loaded = loadRequireWithHooks(globalObject, specifierValue, false);
         RETURN_IF_EXCEPTION(scope, {});
         if (loaded) {
-            EnsureStillAliveScope keepsSource(loaded);
-            CodeString code = codeOfLoadResult(globalObject, loaded);
+            EnsureStillAliveScope keepSourceAlive(loaded);
+            CodeString code = getLoadResultCode(globalObject, loaded);
             RETURN_IF_EXCEPTION(scope, {});
             return fetchCommonJSModuleNonBuiltin<false>(bunVM, vm, globalObject, &specifier, specifierValue, referrer, typeAttribute, res, target, specifierWtfString, BunLoaderTypeNone, scope, &code);
         }
@@ -1023,7 +1025,7 @@ JSValue fetchCommonJSModule(
         RELEASE_AND_RETURN(scope, jsNumber(-1));
     }
 
-    if (JSValue thrown = JSValue::decode(Bun__VM__throwOfEntryPointBeingReported(bunVM, JSValue::encode(specifierValue)))) [[unlikely]] {
+    if (JSValue thrown = JSValue::decode(Bun__VM__inFlightEntryPointException(bunVM, JSValue::encode(specifierValue)))) [[unlikely]] {
         scope.throwException(globalObject, uncheckedDowncast<JSC::Exception>(thrown.asCell()));
         return {};
     }
@@ -1060,7 +1062,7 @@ JSValue fetchCommonJSModuleNonBuiltin(
         JSValue loaded = loadRequireWithHooks(globalObject, specifierValue, true);
         RETURN_IF_EXCEPTION(scope, {});
         if (loaded) {
-            codeFromHooks = codeOfLoadResult(globalObject, loaded);
+            codeFromHooks = getLoadResultCode(globalObject, loaded);
             RETURN_IF_EXCEPTION(scope, {});
             pluginContents = &codeFromHooks;
         }
@@ -1110,7 +1112,7 @@ JSValue fetchCommonJSModuleNonBuiltin(
         WTF::String jsonSource = res->result.value.source_code.toWTFString(BunString::NonNull);
         JSC::JSValue value = parseJSONModule(globalObject, jsonSource);
         if (auto* exception = scope.exception()) [[unlikely]] {
-            nameRequiredJSONFileInError(vm, exception->value(), specifierWtfString);
+            addJSONFilePathToError(vm, exception->value(), specifierWtfString);
             return {};
         }
 
@@ -1522,7 +1524,7 @@ static JSValue fetchESMSourceCode(
         RELEASE_AND_RETURN(scope, reject(exception));
     }
 
-    const auto sourceCodeOfValue = [&](JSC::JSValue value) {
+    const auto sourceCodeForValue = [&](JSC::JSValue value) {
         // What the hooks of node:module load as JSON has no named exports.
         if (globalObject->moduleHooks() && (pluginContents ? pluginContents->isFromModuleHooks && pluginContents->loader == BunLoaderTypeJSON : !value.isObject())) [[unlikely]]
             return createJSValueExportDefaultOnlySourceCode(globalObject, value, specifier->toWTFString());
@@ -1552,7 +1554,7 @@ static JSValue fetchESMSourceCode(
         }
 
         // JSON can become strings, null, numbers, booleans so we must handle "export default 123"
-        RELEASE_AND_RETURN(scope, rejectOrResolve(sourceCodeOfValue(value)));
+        RELEASE_AND_RETURN(scope, rejectOrResolve(sourceCodeForValue(value)));
     }
     // TOML and JSONC may go through here
     else if (res->result.value.tag == SyntheticModuleType::ExportsObject) {
@@ -1562,7 +1564,7 @@ static JSValue fetchESMSourceCode(
         }
 
         // JSON can become strings, null, numbers, booleans so we must handle "export default 123"
-        RELEASE_AND_RETURN(scope, rejectOrResolve(sourceCodeOfValue(value)));
+        RELEASE_AND_RETURN(scope, rejectOrResolve(sourceCodeForValue(value)));
     } else if (res->result.value.tag == SyntheticModuleType::ExportDefaultObject) {
         JSC::JSValue value = JSC::JSValue::decode(res->result.value.jsvalue_for_export);
         if (!value) {
@@ -1601,8 +1603,8 @@ static JSValue fetchESMSourceCodeFromLoadHooks(Zig::GlobalObject* globalObject, 
             RELEASE_AND_RETURN(scope, resolvedInternalPromise(globalObject, source));
         return source;
     }
-    EnsureStillAliveScope keepsSource(loadHooksResult);
-    CodeString code = codeOfLoadResult(globalObject, loadHooksResult);
+    EnsureStillAliveScope keepSourceAlive(loadHooksResult);
+    CodeString code = getLoadResultCode(globalObject, loadHooksResult);
     RETURN_IF_EXCEPTION(scope, {});
     RELEASE_AND_RETURN(scope, fetchESMSourceCode<allowPromise>(globalObject, graph, specifierJS, res, specifier, referrer, typeAttribute, false, &code));
 }

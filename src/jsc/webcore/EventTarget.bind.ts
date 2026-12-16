@@ -24,7 +24,7 @@ export const ListenerToAdd = b.union({ undefined: b.undefined, null: b.null, obj
 export const OptionsToRemove = b.union({ options: EventListenerOptions, capture: b.bool.loose });
 export const OptionsToAdd = b.union({ options: AddEventListenerOptions, capture: b.bool.loose });
 
-const missingAsNode = { webIDL: false, checksTermination: true } as const;
+const nodeArgumentChecks = { webIDL: false, checksTermination: true } as const;
 const eventHandler = { getter: b.any, capability: "heap", throws: true, passThis: true, setter: true } as const;
 
 export const EventTarget = b.class({
@@ -48,7 +48,7 @@ export const EventTarget = b.class({
       args: { type: b.string.atom, listener: ListenerToAdd, options: OptionsToAdd },
       expected: { listener: ["EventListener"] },
       requiredArguments: 2,
-      ...missingAsNode,
+      ...nodeArgumentChecks,
       length: 2,
       passThis: true,
       standInForThis: "global_scope_exposed_as",
@@ -58,7 +58,7 @@ export const EventTarget = b.class({
       args: { type: b.string.atom, listener: b.object.nullable, options: OptionsToRemove },
       expected: { listener: ["EventListener"] },
       requiredArguments: 2,
-      ...missingAsNode,
+      ...nodeArgumentChecks,
       length: 2,
       capability: "heap",
       passThis: true,
@@ -69,7 +69,7 @@ export const EventTarget = b.class({
       expected: { event: ["Event"] },
       returns: b.bool,
       requiredArguments: 1,
-      ...missingAsNode,
+      ...nodeArgumentChecks,
       passThis: true,
       standInForThis: "global_scope_exposed_as",
       ...js,
@@ -188,7 +188,7 @@ export const getMaxListeners = b.fn({
 /** Without a target it sets the default. */
 export const setMaxListeners = b.fn({
   // A startup snapshot knows it by this name.
-  name: "setMaxListenersOfEventTarget",
+  name: "setEventTargetMaxListeners",
   args: { target: b.any, count: b.f64 },
   uses: { target: table.inspected },
   writes: ["ExternalState"],

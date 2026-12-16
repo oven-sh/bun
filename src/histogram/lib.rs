@@ -346,15 +346,15 @@ impl Histogram {
         n.copied().unwrap_or(0)
     }
 
-    /// The counts up to `step`, `2 * step` and so on. See [`Self::buckets_up_to`].
+    /// The counts up to `step`, `2 * step` and so on. See [`Self::buckets_by_level`].
     pub fn linear_buckets(&self, step: u64) -> impl Iterator<Item = (u64, u64)> {
-        self.buckets_up_to(step, move |level| level.saturating_add(step))
+        self.buckets_by_level(step, move |level| level.saturating_add(step))
     }
 
     /// The counts up to `first`, `first * base` and so on, with the integer part of `base`.
     pub fn log_buckets(&self, first: u64, base: f64) -> impl Iterator<Item = (u64, u64)> {
         let base = base as u64;
-        self.buckets_up_to(first, move |level| {
+        self.buckets_by_level(first, move |level| {
             if base < 2 {
                 u64::MAX
             } else {
@@ -365,7 +365,7 @@ impl Histogram {
 
     /// For every level until all values are counted: the lowest value of its slot, and how many values are in the
     /// slots from the previous level up to that one.
-    fn buckets_up_to(
+    fn buckets_by_level(
         &self,
         first: u64,
         next: impl Fn(u64) -> u64,

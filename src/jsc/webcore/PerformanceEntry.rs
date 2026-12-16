@@ -75,7 +75,7 @@ fn clone_detail<'a>(cx: &mut JsScope<'a>, detail: JsLocal<'a>) -> Result<'a, Det
 }
 
 /// What is no number is taken if it converts to one, and has Node's error if not.
-fn start_time_of_mark<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, f64> {
+fn mark_start_time<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, f64> {
     if value.is_undefined() {
         return Ok(Performance::now());
     }
@@ -106,7 +106,7 @@ impl PerformanceEntry {
         name: Name<'a>,
         options: &PerformanceMarkOptions<'a>,
     ) -> Result<'a, Rc<Self>> {
-        let time = start_time_of_mark(cx, options.start_time)?;
+        let time = mark_start_time(cx, options.start_time)?;
         if time < 0.0 {
             return Err(type_error(&cx.heap));
         }

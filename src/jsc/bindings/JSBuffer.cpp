@@ -596,7 +596,7 @@ extern "C" JSC::EncodedJSValue JSBuffer__bufferFromLength(JSC::JSGlobalObject* l
     return JSC::JSValue::encode(JSBuffer__bufferFromLengthAsArray(lexicalGlobalObject, length));
 }
 
-static size_t offsetOfAlignedByte(const void* start, size_t alignment)
+static size_t paddingForAlignment(const void* start, size_t alignment)
 {
     return -reinterpret_cast<uintptr_t>(start) & (alignment - 1);
 }
@@ -638,7 +638,7 @@ static NEVER_INLINE JSC::EncodedJSValue allocAlignedBuffer(JSC::JSGlobalObject* 
             throwOutOfMemoryError(lexicalGlobalObject, scope);
             return {};
         }
-        offset = offsetOfAlignedByte(memory->data(), alignment);
+        offset = paddingForAlignment(memory->data(), alignment);
     } else {
         auto& pool = globalObject->alignedBufferPool;
         size_t used = roundUpToMultipleOf(alignment, pool.used);
@@ -653,7 +653,7 @@ static NEVER_INLINE JSC::EncodedJSValue allocAlignedBuffer(JSC::JSGlobalObject* 
             used = 0;
         }
         memory = pool.memory;
-        offset = offsetOfAlignedByte(memory->data(), poolAlignment) + used;
+        offset = paddingForAlignment(memory->data(), poolAlignment) + used;
         pool.used = roundUpToMultipleOf<8>(used + length);
     }
     RELEASE_AND_RETURN(scope, JSValue::encode(JSC::JSUint8Array::create(lexicalGlobalObject, globalObject->JSBufferSubclassStructure(), WTF::move(memory), offset, length)));
@@ -2470,7 +2470,7 @@ static ALWAYS_INLINE JSC::EncodedJSValue createBufferOverView(JSC::JSGlobalObjec
 }
 
 // What `readFile` answers for its `buffer` option: `Buffer.from(view.buffer, view.byteOffset, view.byteLength).subarray(0, length)`.
-extern "C" JSC::EncodedJSValue JSBuffer__prefixOfView(JSC::JSGlobalObject* lexicalGlobalObject, JSC::EncodedJSValue encodedView, size_t length)
+extern "C" JSC::EncodedJSValue JSBuffer__fromViewPrefix(JSC::JSGlobalObject* lexicalGlobalObject, JSC::EncodedJSValue encodedView, size_t length)
 {
     auto* view = uncheckedDowncast<JSC::JSArrayBufferView>(JSC::JSValue::decode(encodedView));
     return createBufferOverView(lexicalGlobalObject, view, view->byteOffset(), length);
@@ -3048,7 +3048,7 @@ JSC_DEFINE_HOST_FUNCTION(jsBufferPrototypeFunction_fill, (JSGlobalObject * lexic
     return IDLOperation<JSArrayBufferView>::call<jsBufferPrototypeFunction_fillBody>(*lexicalGlobalObject, *callFrame, "fill");
 }
 
-static JSC::EncodedJSValue throwReceiverOfSearchIsNotBuffer(JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame, ASCIILiteral name)
+static JSC::EncodedJSValue throwInvalidSearchReceiver(JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame, ASCIILiteral name)
 {
     auto scope = DECLARE_THROW_SCOPE(lexicalGlobalObject->vm());
     // Under `new`, the slot of the receiver holds new.target.
@@ -3060,14 +3060,14 @@ static JSC::EncodedJSValue throwReceiverOfSearchIsNotBuffer(JSGlobalObject* lexi
 JSC_DEFINE_HOST_FUNCTION(jsBufferPrototypeFunction_includes, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     if (!callFrame->thisValue().inherits<JSUint8Array>()) [[unlikely]]
-        return throwReceiverOfSearchIsNotBuffer(lexicalGlobalObject, callFrame, "includes"_s);
+        return throwInvalidSearchReceiver(lexicalGlobalObject, callFrame, "includes"_s);
     return IDLOperation<JSArrayBufferView>::call<jsBufferPrototypeFunction_includesBody>(*lexicalGlobalObject, *callFrame, "includes");
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsBufferPrototypeFunction_indexOf, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     if (!callFrame->thisValue().inherits<JSUint8Array>()) [[unlikely]]
-        return throwReceiverOfSearchIsNotBuffer(lexicalGlobalObject, callFrame, "indexOf"_s);
+        return throwInvalidSearchReceiver(lexicalGlobalObject, callFrame, "indexOf"_s);
     return IDLOperation<JSArrayBufferView>::call<jsBufferPrototypeFunction_indexOfBody>(*lexicalGlobalObject, *callFrame, "indexOf");
 }
 
@@ -3085,7 +3085,7 @@ bool isInspectFunctionOfBuffer(JSValue value)
 JSC_DEFINE_HOST_FUNCTION(jsBufferPrototypeFunction_lastIndexOf, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     if (!callFrame->thisValue().inherits<JSUint8Array>()) [[unlikely]]
-        return throwReceiverOfSearchIsNotBuffer(lexicalGlobalObject, callFrame, "lastIndexOf"_s);
+        return throwInvalidSearchReceiver(lexicalGlobalObject, callFrame, "lastIndexOf"_s);
     return IDLOperation<JSArrayBufferView>::call<jsBufferPrototypeFunction_lastIndexOfBody>(*lexicalGlobalObject, *callFrame, "lastIndexOf");
 }
 
@@ -4247,10 +4247,10 @@ static NEVER_INLINE void warnIfUserCodeCallsConstructor(Zig::GlobalObject* globa
 {
     auto& vm = globalObject->vm();
     if (vm.hasCompiledCode()) {
-        globalObject->remainingChecksOfBufferConstructorCaller = 0;
+        globalObject->remainingBufferDeprecationChecks = 0;
         return;
     }
-    globalObject->remainingChecksOfBufferConstructorCaller--;
+    globalObject->remainingBufferDeprecationChecks--;
 
     bool shouldWarn = false;
     JSC::StackVisitor::visit(callFrame, vm, [&](JSC::StackVisitor& visitor) {
@@ -4269,7 +4269,7 @@ static NEVER_INLINE void warnIfUserCodeCallsConstructor(Zig::GlobalObject* globa
     });
     if (!shouldWarn)
         return;
-    globalObject->remainingChecksOfBufferConstructorCaller = 0;
+    globalObject->remainingBufferDeprecationChecks = 0;
     Bun::Process::emitWarning(globalObject,
         jsString(vm, String("Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead."_s)),
         jsString(vm, String("DeprecationWarning"_s)), jsString(vm, String("DEP0005"_s)), jsUndefined());
@@ -4279,7 +4279,7 @@ static NEVER_INLINE JSC::EncodedJSValue createBufferAfterDeprecationCheck(JSC::J
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    if (globalObject->remainingChecksOfBufferConstructorCaller) {
+    if (globalObject->remainingBufferDeprecationChecks) {
         warnIfUserCodeCallsConstructor(globalObject, callFrame);
         RETURN_IF_EXCEPTION(scope, {});
     }
@@ -4289,7 +4289,7 @@ static NEVER_INLINE JSC::EncodedJSValue createBufferAfterDeprecationCheck(JSC::J
 // Both ways end in a tail call, so that it saves no registers.
 static ALWAYS_INLINE JSC::EncodedJSValue createBufferForConstructor(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, JSValue newTarget)
 {
-    if (lexicalGlobalObject->classInfo() == Zig::GlobalObject::info() && !uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject)->remainingChecksOfBufferConstructorCaller) [[likely]]
+    if (lexicalGlobalObject->classInfo() == Zig::GlobalObject::info() && !uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject)->remainingBufferDeprecationChecks) [[likely]]
         return createJSBufferFromJS(lexicalGlobalObject, newTarget, ArgList(callFrame));
     return createBufferAfterDeprecationCheck(lexicalGlobalObject, callFrame, newTarget);
 }

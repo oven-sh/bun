@@ -624,14 +624,14 @@ describe("transpiler cache", () => {
 
       removeCache();
       expect(run(["--enable-source-maps"])).toEqual(original);
-      const writtenWithTheSwitch = entries();
-      expect(writtenWithTheSwitch).toHaveLength(1);
+      const entriesWithSourceMaps = entries();
+      expect(entriesWithSourceMaps).toHaveLength(1);
       expect([run(["--enable-source-maps"]), run([]), run(["--enable-source-maps"])]).toEqual([
         original,
         loaded,
         original,
       ]);
-      expect(entries()).toEqual(writtenWithTheSwitch);
+      expect(entries()).toEqual(entriesWithSourceMaps);
     },
   );
 });

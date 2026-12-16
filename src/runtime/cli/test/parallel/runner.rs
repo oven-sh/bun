@@ -392,15 +392,18 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
     if let Some(flag) = bun_core::Global::ca_store_flag() {
         argv.push(flag.as_bytes());
     }
-    argv.flag("--no-use-system-ca", bun_core::Global::refuses_system_ca());
+    argv.flag(
+        "--no-use-system-ca",
+        bun_core::Global::is_system_ca_disabled(),
+    );
     for name in node_options::TLS_VERSIONS {
-        let word = match node_options::flag_of_process(name) {
+        let word = match node_options::process_flag(name) {
             node_options::Flag::On => name.to_owned(),
             _ => format!("--no-{}", &name[2..]),
         };
-        let is_it =
+        let matches_flag =
             |arg| node_options::normalize(node_options::without_value(arg)) == word.as_bytes();
-        argv.flag(&word, bun_core::argv().iter().any(is_it));
+        argv.flag(&word, bun_core::argv().iter().any(matches_flag));
     }
     argv.flag(
         "--no-macros",

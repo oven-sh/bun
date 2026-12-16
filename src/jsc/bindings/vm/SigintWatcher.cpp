@@ -133,8 +133,8 @@ bool SigintWatcher::stop()
         return false;
     uninstallIfUnused(m_startCount - 1);
     m_startCount--;
-    bool wasNotDispatched = !m_installed && m_waiting.exchange(false);
-    return m_hasPendingSignal.exchange(false) || wasNotDispatched;
+    bool hadUndispatchedSignal = !m_installed && m_waiting.exchange(false);
+    return m_hasPendingSignal.exchange(false) || hadUndispatchedSignal;
 }
 
 void SigintWatcher::signalReceived()

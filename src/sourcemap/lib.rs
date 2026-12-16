@@ -521,7 +521,7 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
                 load_path.extend_from_slice(b".map");
                 let load_path: &bun_core::ZStr = &load_path;
 
-                let Some(data) = read_file_that_a_map_names(load_path.as_bytes()) else {
+                let Some(data) = read_referenced_file(load_path.as_bytes()) else {
                     break 'try_external;
                 };
 
@@ -851,8 +851,8 @@ pub(crate) fn parse_url(
     parse_json(json_bytes, hint, ParsePolicy::Bun)
 }
 
-/// What the regular file at `path` has in it. A source map names the file, so it can be a FIFO, a device, or a path with a NUL from a `%00`.
-pub fn read_file_that_a_map_names(path: &[u8]) -> Option<Vec<u8>> {
+/// The contents of `path`, if it is a regular file. A source map names the file, so it can be a FIFO, a device, or a path with a NUL from a `%00`.
+pub fn read_referenced_file(path: &[u8]) -> Option<Vec<u8>> {
     if bun_core::strings::contains_char(path, 0) {
         return None;
     }
@@ -869,7 +869,7 @@ pub fn read_file_that_a_map_names(path: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The JSON of a `data:` URL as Node.js takes it (`sourceMapFromDataUrl`): the media type is `application/json` in those letters, the data is base64 if the last parameter says so, and it ends at a second comma, so JSON with a comma in it is cut there.
-pub fn json_of_data_url_for_node<'a>(
+pub fn node_data_url_json<'a>(
     arena: &'a bun_alloc::Arena,
     url: &'a [u8],
 ) -> crate::Result<&'a [u8]> {

@@ -3828,7 +3828,7 @@ mod windows_impl {
         Ok(())
     }
     /// As libuv's `uv_chdir`: `SetCurrentDirectoryW` does not update the variable `=C:`, where `C:a` starts.
-    pub fn save_working_directory_of_drive() {
+    pub fn save_drive_working_directory() {
         const COLON: u16 = b':' as u16;
         let mut cwd = bun_paths::w_path_buffer_pool::get();
         if let Ok(len) = w::GetCurrentDirectoryW(&mut cwd[..])
@@ -7428,6 +7428,51 @@ pub mod net {
                 )
             };
             (rc == 0).then_some(kind)
+        }
+
+        /// The effective user and group with which a process made `fd` and its peer with `socketpair()`.
+        pub fn socketpair_creator_ids(fd: Fd) -> Option<(libc::uid_t, libc::gid_t)> {
+            use std::os::fd::FromRawFd;
+            // A datagram socket can connect again and still has the credentials of its first peer.
+            if socket_type(fd)? != libc::SOCK_STREAM {
+                return None;
+            }
+            // SAFETY: an open socket, which is not closed here.
+            let stream = core::mem::ManuallyDrop::new(unsafe {
+                std::os::unix::net::UnixStream::from_raw_fd(fd.native())
+            });
+            // Anybody can connect to the socket of a service, and then has a stream with the credentials of the service.
+            if !stream.local_addr().ok()?.is_unnamed() || !stream.peer_addr().ok()?.is_unnamed() {
+                return None;
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            {
+                let mut peer = libc::ucred {
+                    pid: 0,
+                    uid: 0,
+                    gid: 0,
+                };
+                let mut len = size_of::<libc::ucred>() as socklen_t;
+                let (level, name) = (libc::SOL_SOCKET, libc::SO_PEERCRED);
+                // SAFETY: SO_PEERCRED writes at most `len` bytes into `peer`.
+                let rc = unsafe {
+                    libc::getsockopt(
+                        fd.native(),
+                        level,
+                        name,
+                        (&raw mut peer).cast(),
+                        &raw mut len,
+                    )
+                };
+                (rc == 0).then_some((peer.uid, peer.gid))
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            {
+                let (mut uid, mut gid) = (0, 0);
+                // SAFETY: valid out-pointers.
+                let rc = unsafe { libc::getpeereid(fd.native(), &raw mut uid, &raw mut gid) };
+                (rc == 0).then_some((uid, gid))
+            }
         }
 
         pub fn is_connected(fd: Fd) -> bool {

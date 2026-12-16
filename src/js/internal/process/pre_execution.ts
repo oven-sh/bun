@@ -251,12 +251,14 @@ function installExitTracing(): void {
 
 function installSyncIOTracing(): void {
   const milestone = $bindgen("node_timing.bind.ts", "milestone");
+  const kMilestoneLoopStart = 4;
+  const kMilestoneLoopExit = 5;
   let depth = 0;
   function trace(exports: object, name: string, isSync?: (args: unknown[]) => boolean) {
     const original = exports[name];
     const traced = {
       [name](...args: unknown[]) {
-        const isLooping = milestone(4) !== -1 && milestone(5) === -1;
+        const isLooping = milestone(kMilestoneLoopStart) !== -1 && milestone(kMilestoneLoopExit) === -1;
         if (depth === 0 && isLooping && (isSync === undefined || isSync(args))) {
           let out = `(node:${process.pid}) WARNING: Detected use of sync API\n`;
           const stack = new Error().stack!.split("\n");
@@ -320,8 +322,8 @@ function applyReportOptions(getOptionValue) {
 }
 
 {
-  const { getOptionValue, getOptionWords } = require("internal/options");
-  const execArgv: string[] = getOptionWords();
+  const { getOptionValue, getOptionArgs } = require("internal/options");
+  const execArgv: string[] = getOptionArgs();
   let catString: string | null = null;
   let filePattern: string | null = null;
   let stackTraceLimit: string | null = null;
@@ -452,7 +454,7 @@ function applyReportOptions(getOptionValue) {
     it => !it.includes(":") || it.includes("/") || it.includes("\\"),
   );
   if (moduleHooks.length > 0 && !require("node:worker_threads").isInternalThread) {
-    require("internal/modules/hooks").registerLoadersOfCommandLine(moduleHooks);
+    require("internal/modules/hooks").registerCommandLineLoaders(moduleHooks);
   }
   if ((getOptionValue("--test") || getOptionValue("--bench")) && Bun.isMainThread) require("internal/test_runner/main");
 }

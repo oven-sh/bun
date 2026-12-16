@@ -1,6 +1,39 @@
-use super::head::{split_run, stray_cr_in_trailers};
+use super::head::stray_cr_in_trailers;
 use super::{Body, RequestError, RequestParser};
-use crate::byte_sets::ABOVE_SPACE;
+use crate::byte_sets::{CONTENT, QUOTED_TEXT, TOKEN};
+
+/// What the next byte of the extensions of a chunk belongs to (RFC 9112 §7.1.1), with the states of llhttp.
+#[derive(Clone, Copy)]
+pub(super) enum Extension {
+    Start,
+    Name,
+    Value,
+    Quoted,
+    Escaped,
+    AfterQuoted,
+}
+
+impl Extension {
+    fn after(self, byte: u8) -> Option<Self> {
+        use Extension::*;
+        Some(match (self, byte) {
+            (Start | Name | Value | AfterQuoted, b';') => Start,
+            (Start | Name, b'=') => Value,
+            (Start | Name, _) if TOKEN.contains(byte) => Name,
+            (Value, b'"') => Quoted,
+            (Value, _) if TOKEN.contains(byte) => Value,
+            (Quoted, b'"') => AfterQuoted,
+            (Quoted, b'\\') => Escaped,
+            (Quoted, _) if QUOTED_TEXT.contains(byte) => Quoted,
+            (Escaped, _) if CONTENT.contains(byte) => Quoted,
+            _ => return None,
+        })
+    }
+
+    fn can_end(self) -> bool {
+        matches!(self, Self::Name | Self::Value | Self::AfterQuoted)
+    }
+}
 
 impl RequestParser {
     pub(super) fn start_chunk(&mut self) {
@@ -83,13 +116,20 @@ impl RequestParser {
                 input = rest;
             }
             if let [b';', ..] = input {
-                self.body = Body::ChunkExtension;
+                (self.body, self.extension) = (Body::ChunkExtension, Extension::Start);
             }
         }
         if self.body == Body::ChunkExtension {
-            let extension;
-            (extension, input) = split_run(input, &ABOVE_SPACE);
-            self.extension_len += extension.len();
+            while let [byte, rest @ ..] = input
+                && let Some(next) = self.extension.after(*byte)
+            {
+                (self.extension, input) = (next, rest);
+                self.extension_len += 1;
+            }
+            if !input.is_empty() && !self.extension.can_end() {
+                self.body = INVALID;
+                return input;
+            }
         }
         if self.body != Body::ChunkSizeLf {
             (self.body, input) = match input {

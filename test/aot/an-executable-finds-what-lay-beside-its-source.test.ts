@@ -1,7 +1,7 @@
 // `__dirname` and `__filename` hold the folder of the build, as with `bun build --compile`. Where that folder is on the machine, a program finds there what `bun build --compile` finds.
 // Where it is not, on the machine that the executable is shipped to, what the executable holds answers under those paths: its modules, and what --asset embedded.
 import { expect } from "bun:test";
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { built, spawned, withoutDebugInformation } from "./harness/commands";
@@ -37,6 +37,13 @@ const page = path.join(__dirname, "public", "index.html");
     fs.readSync(descriptor, bytes, 0, 8, 0);
     fs.closeSync(descriptor);
     return bytes.toString();
+  });
+  if (process.platform !== "win32") await show("path_open of node:wasi", () => {
+    const wasi = new (require("node:wasi").WASI)({ version: "preview1", preopens: { "/": path.dirname(page) } });
+    wasi.setMemory(new WebAssembly.Memory({ initial: 1 }));
+    const length = Buffer.from(wasi.memory.buffer).write("sub/deep.txt", 64);
+    const { path_open, path_filestat_get, fd_readdir } = wasi.wasiImport;
+    return path_open(3, 1, 64, length, 0, 2n, 2n, 0, 8) || path_filestat_get(3, 1, 64, length, 256) || fd_readdir(3, 256, 256, 0n, 8);
   });
   await show("createReadStream", () => new Promise((resolve, reject) => {
     let text = "";
@@ -96,7 +103,8 @@ describe("compile/aot/an executable finds what lay beside its source", () => {
 
   const linesOf = async (name: string) => {
     const run = await spawned([executable(name)], elsewhere, bunEnv);
-    expect({ stderr: run.stderr, exitCode: run.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const stderr = run.stderr.replace(/^\(node:\d+\) ExperimentalWarning: WASI .*\n\(Use .*\n/, "");
+    expect({ stderr, exitCode: run.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     return run.stdout.trim().split("\n");
   };
 
@@ -105,6 +113,7 @@ describe("compile/aot/an executable finds what lay beside its source", () => {
     expect(compiled).toEqual(bundled);
     expect(compiled).toContain("__dirname: the-folder-of-the-build");
     expect(compiled).toContain("a file that nobody embedded: not embedded");
+    if (!isWindows) expect(compiled).toContain("path_open of node:wasi: 0");
     expect(compiled.filter(line => line.includes("throws"))).toEqual([]);
   });
 
@@ -118,7 +127,11 @@ describe("compile/aot/an executable finds what lay beside its source", () => {
           line.startsWith("a file that nobody embedded:") ? "a file that nobody embedded: throws ENOENT" : line,
         ),
       );
+      if (isWindows) return;
+      symlinkSync(elsewhere, source);
+      expect(await linesOf("compiled")).toContain("path_open of node:wasi: 0");
     } finally {
+      rmSync(source, { force: true });
       renameSync(away, source);
     }
   });

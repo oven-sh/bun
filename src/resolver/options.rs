@@ -240,10 +240,10 @@ impl BundleOptions {
 
     /// Neither `.mjs` nor `.cjs`.
     #[inline(never)]
-    pub fn require_adds_extensions_like_node(&mut self) {
+    pub fn restrict_require_extensions_to_node(&mut self) {
         bun_removable_features::removable_definition!(
             RuntimeTranspiler,
-            Self::require_adds_extensions_like_node
+            Self::restrict_require_extensions_to_node
         );
         let order = &mut self.extension_order;
         for list in [&mut order.default.default, &mut order.node_modules.default] {
@@ -254,11 +254,8 @@ impl BundleOptions {
     }
 
     #[inline(never)]
-    pub fn require_prefers_extensions_of_node(&mut self) {
-        bun_removable_features::removable_definition!(
-            Tools,
-            Self::require_prefers_extensions_of_node
-        );
+    pub fn prefer_node_require_extensions(&mut self) {
+        bun_removable_features::removable_definition!(Tools, Self::prefer_node_require_extensions);
         let order = &mut self.extension_order;
         for list in [&mut order.default.default, &mut order.node_modules.default] {
             bun_sort::SortByNumber::sort_by_number(&mut **list, |it| {

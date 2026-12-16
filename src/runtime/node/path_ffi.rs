@@ -47,7 +47,7 @@ unsafe extern "C" {
     safe fn Bun__Process__cachedCwdUnlessReplaced(global: &JSGlobalObject) -> JSValue;
     safe fn Bun__Process__callCwd(global: &JSGlobalObject) -> JSValue;
     safe fn Process__getCachedCwd(global: &JSGlobalObject) -> JSValue;
-    safe fn Bun__Process__isEnvOfProcess(global: &JSGlobalObject) -> bool;
+    safe fn Bun__Process__usesOSEnv(global: &JSGlobalObject) -> bool;
     safe fn Bun__Process__getDriveCwdFromEnv(global: &JSGlobalObject, letter: u8) -> JSValue;
 }
 
@@ -116,7 +116,7 @@ pub(super) fn call_original_cwd<'a>(cx: &mut JsScope<'a>) -> bindgen::Result<'a,
 
 /// Whether `process.env` is neither replaced nor the copy that a Worker has.
 pub(super) fn is_env_of_process(cx: &mut JsScope<'_>) -> bool {
-    Bun__Process__isEnvOfProcess(cx.global())
+    Bun__Process__usesOSEnv(cx.global())
 }
 
 /// ``process.env[`=${letter}:`]``

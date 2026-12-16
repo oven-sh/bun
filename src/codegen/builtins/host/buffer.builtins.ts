@@ -277,7 +277,7 @@ export default b.declarations(
   b.constructionOfFunction("Buffer.alloc", allocated),
   b.constructionOfFunction("Buffer.allocUnsafe", uninitialized),
   b.constructionOfFunction("Buffer.allocUnsafeSlow", uninitialized),
-  // new.target is no view, so throwReceiverOfSearchIsNotBuffer() describes it.
+  // new.target is no view, so throwInvalidSearchReceiver() describes it.
   ["includes", "indexOf", "lastIndexOf"]
     .flatMap(name =>
       b.constructionOfFunction(`Buffer.prototype.${name}`, {

@@ -57,7 +57,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionMarkTransferMode, (JSGlobalObject * globalObj
 }
 
 // (stream, readable, writable)
-JSC_DEFINE_HOST_FUNCTION(jsFunctionSetSidesOfTransferredTransformStream, (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(jsFunctionSetTransformStreamSides, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     auto* stream = dynamicDowncast<JSTransformStream>(callFrame->argument(0));
     auto* readable = dynamicDowncast<JSReadableStream>(callFrame->argument(1));
@@ -91,10 +91,10 @@ static String messageForUncloneableValue(JSGlobalObject& globalObject, JSValue v
     static constexpr auto unsupportedTypeMessage = "Cannot clone object of unsupported type."_s;
     auto& vm = globalObject.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto couldNotBeCloned = [](auto... description) { return Zig::joinedOr(unsupportedTypeMessage, description..., " could not be cloned."_s); };
+    auto makeCloneErrorMessage = [](auto... description) { return Zig::makeStringWithFallback(unsupportedTypeMessage, description..., " could not be cloned."_s); };
 
     if (value.isSymbol())
-        return couldNotBeCloned(asSymbol(value)->tryGetDescriptiveString().value_or("Symbol()"_s));
+        return makeCloneErrorMessage(asSymbol(value)->tryGetDescriptiveString().value_or("Symbol()"_s));
 
     JSObject* object = asObject(value);
     if (object->isCallable()) {
@@ -105,7 +105,7 @@ static String messageForUncloneableValue(JSGlobalObject& globalObject, JSValue v
             RETURN_IF_EXCEPTION(scope, {});
             String text = source->value(&globalObject);
             RETURN_IF_EXCEPTION(scope, {});
-            return couldNotBeCloned(text);
+            return makeCloneErrorMessage(text);
         }
 #if ENABLE(AOT)
         if (isCompiledCalleeType(object->type())) {
@@ -113,10 +113,10 @@ static String messageForUncloneableValue(JSGlobalObject& globalObject, JSValue v
             RETURN_IF_EXCEPTION(scope, {});
             String text = source.toWTFString(&globalObject);
             RETURN_IF_EXCEPTION(scope, {});
-            return couldNotBeCloned(text);
+            return makeCloneErrorMessage(text);
         }
 #endif
-        return couldNotBeCloned("function "_s, getCalculatedDisplayName(vm, object), "() { [native code] }"_s);
+        return makeCloneErrorMessage("function "_s, getCalculatedDisplayName(vm, object), "() { [native code] }"_s);
     }
 
     switch (object->type()) {
@@ -126,7 +126,7 @@ static String messageForUncloneableValue(JSGlobalObject& globalObject, JSValue v
     case DirectArgumentsType:
     case ScopedArgumentsType:
     case ClonedArgumentsType:
-        return couldNotBeCloned("#<Object>"_s);
+        return makeCloneErrorMessage("#<Object>"_s);
     default:
         break;
     }
@@ -136,9 +136,9 @@ static String messageForUncloneableValue(JSGlobalObject& globalObject, JSValue v
     String tag = tagValue.isString() ? tagValue.toWTFString(&globalObject) : "Object"_s;
     RETURN_IF_EXCEPTION(scope, {});
 
-    bool isOfEngine = (object->type() != ObjectType && object->type() <= LastJSCObjectType) || object->inherits<SymbolObject>()
+    bool isEngineObject = (object->type() != ObjectType && object->type() <= LastJSCObjectType) || object->inherits<SymbolObject>()
         || tag.startsWith("Intl."_s) || tag.startsWith("Temporal."_s) || tag.startsWith("WebAssembly."_s) || tag == "WeakRef"_s || tag == "FinalizationRegistry"_s;
-    if (!isOfEngine)
+    if (!isEngineObject)
         return unsupportedTypeMessage;
 
     JSValue toString = dataPropertyWithoutSideEffects(globalObject, *object, vm.propertyNames->toString);
@@ -148,10 +148,10 @@ static String messageForUncloneableValue(JSGlobalObject& globalObject, JSValue v
         RETURN_IF_EXCEPTION(scope, {});
         if (constructor.isCallable() && constructor != realm->objectConstructor()) {
             if (String name = getCalculatedDisplayName(vm, asObject(constructor)); !name.isEmpty())
-                return couldNotBeCloned("#<"_s, name, '>');
+                return makeCloneErrorMessage("#<"_s, name, '>');
         }
     }
-    return couldNotBeCloned("[object "_s, tag, ']');
+    return makeCloneErrorMessage("[object "_s, tag, ']');
 }
 
 extern "C" JSString* JSC__JSValue__describeAsUncloneable(EncodedJSValue value, JSGlobalObject* globalObject)

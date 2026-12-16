@@ -20,7 +20,7 @@ impl MessageChannel {
         js::set_port2(this, heap, second);
         for port in [first, second] {
             let event = AsyncHooksEvent::MessagePortInit;
-            (port.payload_guard()).tell_async_hooks(heap, event, port.to_js());
+            (port.payload_guard()).notify_async_hooks(heap, event, port.to_js());
         }
         heap.check_termination()?;
         Ok(this)

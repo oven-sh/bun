@@ -4,7 +4,7 @@ import { chmodSync, copyFileSync, linkSync, readFileSync, symlinkSync } from "fs
 import { connect, type AddressInfo } from "net";
 import { join, sep } from "path";
 import { createServer } from "tls";
-import { bunEnv, bunExe, fakeNodeRun, isWindows, tempDir, tls } from "../../harness";
+import { bunEnv, bunExe, fakeNodeRun, isLinux, isWindows, tempDir, tls } from "../../harness";
 
 describe("fake node cli", () => {
   test("the node cli actually works", () => {
@@ -144,6 +144,244 @@ describe("fake node cli", () => {
     expect({ stdout: result.stdout.toString(), stderr: result.stderr.toString() }).toEqual({ stdout, stderr: "" });
     expect(result.success).toBe(true);
   });
+});
+
+describe.concurrent("a restriction of Node.js that Bun does not have", () => {
+  async function run(args: string[], env: Record<string, string | undefined> = {}) {
+    using dir = tempDir("restrictions", {
+      "ran.test.js": `console.log("ran");`,
+      "certs/ca.pem": tls.cert,
+      "package.json": JSON.stringify({ scripts: { show: "echo $NODE_OPTIONS" } }),
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      cwd: String(dir),
+      env: { ...bunEnv, ...env },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+  const refused = (flag: string) => ({
+    stdout: "",
+    stderr: `error: Bun does not support ${flag}\nnote: the program would run without this restriction\n`,
+    exitCode: 1,
+  });
+  const ran = { stdout: "ran\n", stderr: "", exitCode: 0 };
+  const asNode = ["--silent", "--bun", "node"];
+
+  test.each([
+    "--experimental-permission",
+    "--experimental_permission",
+    "--experimental-policy=policy.json",
+    "--policy-integrity=sha384-x",
+    "--enable-fips",
+    "--force-fips",
+    "--force_fips",
+  ])("%s is refused", async flag => {
+    expect(await run([flag, "ran.test.js"])).toEqual(refused(flag.split("=")[0].replace("_", "-")));
+  });
+
+  test.each([
+    "run --enable-fips ran.test.js",
+    "--enable-fips run ran.test.js",
+    "--silent --bun node --enable-fips ran.test.js",
+    "test --enable-fips",
+    "build --enable-fips ran.test.js",
+    "exec --enable-fips pwd",
+    "repl --enable-fips -e 1",
+    "--enable-fips -p 1",
+    "--no-enable-fips --enable-fips ran.test.js",
+  ])("bun %s", async command => {
+    expect(await run(command.split(" "))).toEqual(refused("--enable-fips"));
+  });
+
+  test("in BUN_OPTIONS", async () => {
+    expect(await run(["ran.test.js"], { BUN_OPTIONS: "--force-fips" })).toEqual(refused("--force-fips"));
+  });
+
+  test.each([`--no-warnings "--force-fips"`, `--force"-fips"`])(
+    "in the NODE_OPTIONS %j of `node`",
+    async NODE_OPTIONS => {
+      expect(await run([...asNode, "ran.test.js"], { NODE_OPTIONS })).toEqual(refused("--force-fips"));
+    },
+  );
+
+  test.each(["--experimental-permission", "--experimental-policy=policy.json", "--policy-integrity=sha384-x"])(
+    "%s is not skipped as an unknown option in the NODE_OPTIONS of `node`",
+    async NODE_OPTIONS => {
+      expect(await run([...asNode, "ran.test.js"], { NODE_OPTIONS })).toEqual({
+        stdout: "",
+        stderr: expect.stringContaining(NODE_OPTIONS.replace(/=.*/, "=") + " is not allowed in NODE_OPTIONS"),
+        exitCode: 9,
+      });
+    },
+  );
+
+  test("--no-enable-fips takes the flag back", async () => {
+    expect(await run([...asNode, "--no-enable-fips", "ran.test.js"], { NODE_OPTIONS: "--enable-fips" })).toEqual(ran);
+  });
+
+  test("`bun` refuses the flag on its command line, and leaves the one in NODE_OPTIONS to Node.js", async () => {
+    const env = { NODE_OPTIONS: "--enable-fips" };
+    expect(await Promise.all([run(["ran.test.js"], env), run(["--enable-fips", "ran.test.js"], env)])).toEqual([
+      ran,
+      refused("--enable-fips"),
+    ]);
+  });
+
+  test("a cipher list in NODE_OPTIONS that selects nothing stops `node`, and `bun` warns", async () => {
+    const env = { NODE_OPTIONS: "--tls-cipher-list=x" };
+    const invalid = { stdout: "", stderr: expect.stringContaining("Invalid value for --tls-cipher-list"), exitCode: 1 };
+    expect(
+      await Promise.all([
+        run([...asNode, "ran.test.js"], env),
+        run(["--tls-cipher-list=y", "ran.test.js"], env),
+        run(["ran.test.js"], env),
+      ]),
+    ).toEqual([
+      invalid,
+      invalid,
+      { ...ran, stderr: "warn: the --tls-cipher-list of NODE_OPTIONS has no effect in Bun\n" },
+    ]);
+  });
+
+  test.each([`--title=--force-fips`, `--title "a \\" --force-fips"`])(
+    "a value in the NODE_OPTIONS %j is no flag",
+    async NODE_OPTIONS => {
+      expect(await run([...asNode, "ran.test.js"], { NODE_OPTIONS })).toEqual(ran);
+    },
+  );
+
+  test.each([
+    [`--no-warnings\t--force-fips`, "--no-warnings\t--force-fips is not allowed in NODE_OPTIONS"],
+    [`--title="x --force-fips`, "invalid value for NODE_OPTIONS (unterminated string)"],
+  ])("the NODE_OPTIONS %j are split like in Node.js", async (NODE_OPTIONS, error) => {
+    expect(await run([...asNode, "ran.test.js"], { NODE_OPTIONS })).toEqual({
+      stdout: "",
+      stderr: expect.stringContaining(error),
+      exitCode: 9,
+    });
+  });
+
+  const dlopen = `try { process.dlopen({ exports: {} }, "/none.node"); } catch (e) { e.code }`;
+  const applied = [
+    ["--tls-min-v1.3", "tls.DEFAULT_MIN_VERSION", "TLSv1.3"],
+    ["--tls-cipher-list=AES128-SHA", `tls.DEFAULT_CIPHERS.split(":").slice(3).join()`, "AES128-SHA"],
+    ["--no-addons", dlopen, "ERR_DLOPEN_DISABLED"],
+    ["--disallow-code-generation-from-strings", `try { eval("1") } catch (e) { e.name }`, "EvalError"],
+  ];
+  test.each(applied)("%s in the NODE_OPTIONS of `node` applies", async (NODE_OPTIONS, script, expected) => {
+    const result = await run([...asNode, "-p", script], { NODE_OPTIONS });
+    expect(result).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
+  });
+
+  test.each(applied)("%s applies with underscores", async (flag, script, expected) => {
+    const spelled = flag.replace(/(?<=^--[^=]+)-/g, "_");
+    expect(await run([spelled, "-p", script])).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
+  });
+
+  // Only the system store of Linux has every file of $SSL_CERT_DIR.
+  describe.skipIf(!isLinux)("the CA store", () => {
+    const store = `const ids = tls.getCACertificates("default").map(pem => new crypto.X509Certificate(pem).fingerprint);
+      !ids.length ? "openssl" : ids.includes(new crypto.X509Certificate(fs.readFileSync("certs/ca.pem")).fingerprint) ? "system" : "bundled"`;
+    test.each([
+      ["--use-openssl-ca", [], "openssl"],
+      ["--use_openssl_ca", ["--use-openssl-ca"], "openssl"],
+      ["--use-system-ca", [], "system"],
+      ["--use-bundled-ca", [], "bundled"],
+      ["--use-bundled-ca", ["--use-system-ca"], "system"],
+      ["--use-system-ca --no-use-system-ca", [], "bundled"],
+      ["--use-system-ca", ["--no-use-system-ca"], "bundled"],
+      ["--use-system-ca", ["--no_use_system_ca"], "bundled"],
+      ["--use-openssl-ca --no_use_openssl_ca", [], "bundled"],
+      ["", ["--use-bundled-ca", "--use-system-ca"], "system"],
+      ["", ["--use-system-ca", "--no-use-system-ca", "--use-bundled-ca"], "bundled"],
+      ["", ["--use-openssl-ca", "--no_use_openssl_ca"], "bundled"],
+      ["", ["--use-system-ca", "--no-use-openssl-ca"], "system"],
+    ])("of `node` with the NODE_OPTIONS %j and %j is %s", async (NODE_OPTIONS, flags, expected) => {
+      const env = {
+        NODE_OPTIONS,
+        SSL_CERT_DIR: "certs",
+        NODE_EXTRA_CA_CERTS: undefined,
+        NODE_USE_SYSTEM_CA: undefined,
+      };
+      const result = await run([...asNode, ...flags, "-p", store], env);
+      expect(result).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
+    });
+  });
+
+  test("--use-openssl-ca in the NODE_OPTIONS of `node` refuses another CA store", async () => {
+    expect(await run([...asNode, "--use-bundled-ca", "ran.test.js"], { NODE_OPTIONS: "--use-openssl-ca" })).toEqual({
+      stdout: "",
+      stderr: expect.stringContaining("either --use-openssl-ca or --use-bundled-ca can be used, not both"),
+      exitCode: 9,
+    });
+  });
+
+  test("in NODE_OPTIONS, is passed on to a script", async () => {
+    const result = await run(["--silent", "run", "show"], { NODE_OPTIONS: "--force-fips" });
+    expect(result).toEqual({ stdout: "--force-fips\n", stderr: "", exitCode: 0 });
+  });
+
+  test.each(["ran.test.js --force-fips", "run ran.test.js --force-fips", "--force-fipsy ran.test.js"])(
+    "is not in bun %s",
+    async command => {
+      expect(await run(command.split(" "))).toEqual({ stdout: "ran\n", stderr: "", exitCode: 0 });
+    },
+  );
+
+  test("--secure-heap=0 asks for nothing", async () => {
+    expect(await run(["--secure-heap=0", "ran.test.js"])).toEqual(ran);
+  });
+
+  test("--secure-heap says that it does nothing", async () => {
+    expect(await run(["--secure-heap=4096", "ran.test.js"])).toEqual({
+      ...ran,
+      stderr: "warn: --secure-heap has no effect in Bun\n",
+    });
+  });
+
+  test.each([
+    "--permission",
+    "--force-fips",
+    "--experimental-policy=x",
+    "--tls-cipher-list=x",
+    "--use-openssl-ca",
+    "--zero-fill-buffers",
+  ])("%s in the execArgv of a Worker", async flag => {
+    const script = `try { new worker_threads.Worker("./ran.test.js", { execArgv: ["${flag}"] }); } catch (e) { console.log(e.code); }`;
+    expect(await run(["-e", script])).toEqual({ stdout: "ERR_WORKER_INVALID_EXEC_ARGV\n", stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    ["--no-addons", `process.dlopen({ exports: {} }, "/none.node")`, "ERR_DLOPEN_DISABLED"],
+    ["--no-ffi-cc", `require("bun:ffi").cc({ source: "none.c" })`, "ERR_FFI_CC_DISABLED"],
+  ])("%s after the value of another flag in the execArgv of a Worker", async (flag, load, code) => {
+    const worker = `try { ${load}; } catch (e) { console.log(e.code); }`;
+    const options = { eval: true, execArgv: ["--require", "node:fs", flag] };
+    const script = `new worker_threads.Worker(${JSON.stringify(worker)}, ${JSON.stringify(options)})`;
+    expect(await run(["-e", script])).toEqual({ stdout: code + "\n", stderr: "", exitCode: 0 });
+  });
+
+  test.each([
+    ["--no_addons", `process.dlopen({ exports: {} }, "/none.node")`, "ERR_DLOPEN_DISABLED"],
+    ["--no-addons=true", `process.dlopen({ exports: {} }, "/none.node")`, "ERR_DLOPEN_DISABLED"],
+    ["--no-ffi-cc=true", `require("bun:ffi").cc({ source: "none.c" })`, "ERR_FFI_CC_DISABLED"],
+  ])("%s in the execArgv of a Worker applies", async (flag, load, code) => {
+    const worker = `try { ${load}; } catch (e) { console.log(e.code); }`;
+    const options = { eval: true, execArgv: [flag] };
+    const script = `new worker_threads.Worker(${JSON.stringify(worker)}, ${JSON.stringify(options)})`;
+    expect(await run(["-e", script])).toEqual({ stdout: code + "\n", stderr: "", exitCode: 0 });
+  });
+
+  test.each(["--use-openssl-ca", "--zero-fill-buffers", "--tls-cipher-list=ECDHE-RSA-AES128-GCM-SHA256"])(
+    "a Worker can repeat the restriction %s of its process",
+    async flag => {
+      const script = `new worker_threads.Worker("./ran.test.js", { execArgv: ["${flag}"] })`;
+      expect(await run([flag, "-e", script])).toEqual({ stdout: "ran\n", stderr: "", exitCode: 0 });
+    },
+  );
 });
 
 test.concurrent.each([
@@ -922,13 +1160,13 @@ throw error;`,
         function make(which) {
           ${[...letters].map(it => `if (which === "${it}") return class { field = assert.ok(!"${it}"); };`).join("\n")}
         }
-        function quotedBy(which) {
+        function getQuotedErrorText(which) {
           try { new (make(which))(); } catch (error) { return error.message.split('"')[1]; }
         }
         (async () => {
           let quoted = "";
           for (const which of "${letters}") {
-            quoted += quotedBy(which);
+            quoted += getQuotedErrorText(which);
             Bun.gc(true);
             Bun.shrink();
             await new Promise(setImmediate);
@@ -1197,6 +1435,25 @@ throw error;`,
       },
     });
     expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["undefined\nobject\n", 0]);
+  });
+
+  test("the transpiler cache of plain bun goes by the type of the package", async () => {
+    const text = `console.log(${sloppyThis}); //` + Buffer.alloc(64 * 1024, "x");
+    using dir = tempDir("as-bun-cache", {
+      "module/package.json": `{ "type": "module" }`,
+      "module/a.js": text,
+      "commonjs/package.json": `{ "type": "commonjs" }`,
+      "commonjs/a.js": text,
+    });
+    const env = {
+      ...bunEnv,
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: `${dir}/cache`,
+      BUN_DEBUG_ENABLE_RESTORE_FROM_TRANSPILER_CACHE: "1",
+    };
+    for (const [type, stdout] of Object.entries({ module: "undefined\n", commonjs: "object\n" })) {
+      await using proc = Bun.spawn({ cmd: [bunExe(), `${type}/a.js`], cwd: String(dir), env });
+      expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual([stdout, 0]);
+    }
   });
 
   describe("modules", () => {

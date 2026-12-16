@@ -184,7 +184,7 @@ function filterExecArgv(arg, i, arr) {
   );
 }
 
-function asOperand(name) {
+function escapeLeadingDash(name) {
   return name[0] === "-" ? `./${name}` : name;
 }
 
@@ -264,7 +264,7 @@ function getRunArgs(
   if (path === kIsolatedProcessName) {
     ArrayPrototypePush(runArgs, "--test");
     ArrayPrototypePush(runArgs, "--test-isolation=none");
-    ArrayPrototypePushApply(runArgs, ArrayPrototypeMap(hasFiles ? testFiles : (globPatterns ?? []), asOperand));
+    ArrayPrototypePushApply(runArgs, ArrayPrototypeMap(hasFiles ? testFiles : (globPatterns ?? []), escapeLeadingDash));
   } else {
     ArrayPrototypePush(runArgs, isAbsolute(path) || path[0] === "." ? path : `.${sep}${path}`);
   }

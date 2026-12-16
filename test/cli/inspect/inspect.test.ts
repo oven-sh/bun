@@ -374,6 +374,26 @@ describe("http metadata endpoint", () => {
     expect(named.status).toBe(400);
   });
 
+  test("answers 400 to the Host that can lead elsewhere", async () => {
+    const { port } = await spawnInspectee();
+    const statuses: Record<string, number> = {
+      "[::1]": 200,
+      "localhost6": 400,
+      "0.0.0.0": 400,
+      "0.1.2.3": 400,
+      "[::]": 400,
+      "[::ffff:0.0.0.0]": 400,
+      "[::ffff:0.1.2.3]": 400,
+      "rebound.example@127.0.0.1": 400,
+    };
+    const seen: Record<string, number> = {};
+    for (const host in statuses) {
+      const headers = { "Host": `${host}:${port}` };
+      seen[host] = (await fetch(`http://127.0.0.1:${port}/json/version`, { headers })).status;
+    }
+    expect(seen).toEqual(statuses);
+  });
+
   test("serves /json/version only to allowed web origins", async () => {
     const { port } = await spawnInspectee();
     const endpoint = `http://127.0.0.1:${port}/json/version`;

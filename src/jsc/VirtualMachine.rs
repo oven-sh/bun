@@ -22,6 +22,7 @@ use crate::bun_string_jsc;
 use crate::counters::Counters;
 use crate::event_loop::EventLoop;
 use crate::generated_bindgen::dom_context::cpp_DomContext;
+use crate::lazy_transpiler::LazyTranspiler;
 use crate::module_loader::{self as ModuleLoader, FetchFlags};
 use crate::node_timing::{Milestone, NodeTiming};
 use crate::rare_data::RareData;
@@ -90,10 +91,10 @@ pub struct EntryPointResult {
     pub evaluated_as_cjs: Cell<bool>,
     pub is_running_as_cjs: Cell<bool>,
     /// What the CommonJS entry point threw, while a handler has it. The caller's frame keeps it alive.
-    pub throw_being_reported: Cell<Option<JSValue>>,
+    pub exception_being_reported: Cell<Option<JSValue>>,
     /// Whether a handler took that throw, until the promise of the entry point rejects with it.
-    pub throw_was_handled: Cell<Option<bool>>,
-    pub throw_was_reported: Cell<bool>,
+    pub was_exception_handled: Cell<Option<bool>>,
+    pub was_exception_reported: Cell<bool>,
 }
 
 /// Downstream-compat alias: lib.rs previously exposed `virtual_machine::InitOptions`.
@@ -239,7 +240,7 @@ pub struct VirtualMachine {
     pub global: EnginePtr<JSGlobalObject>,
     // allocator dropped per §Allocators (global mimalloc)
     // LIFETIME-ERASED: `Transpiler<'a>` borrows the VM's arena, and the VM cannot carry `<'a>`.
-    pub transpiler: JsCell<Transpiler<'static>>,
+    pub transpiler: LazyTranspiler,
     /// `None` when hot reload is disabled.
     pub bun_watcher: JsCell<Option<bun_watcher::OwnedWatcher>>,
     pub(crate) console: Box<crate::console_object::ConsoleObject>,
@@ -366,8 +367,8 @@ pub struct VirtualMachine {
     pub origin_timer: std::time::Instant,
     pub(crate) origin_timestamp: u64,
     pub node_timing: NodeTiming,
-    /// Records of collections wait for `EventLoop::tick_immediate_tasks` to give them to `node:perf_hooks`. `GCPerformanceEntries` (C++) keeps it.
-    pub(crate) gc_performance_entries_wait: Cell<bool>,
+    /// GC entries are queued for `EventLoop::tick_immediate_tasks` to deliver to `node:perf_hooks`. Set by `GCPerformanceEntries` (C++).
+    pub(crate) has_pending_gc_performance_entries: Cell<bool>,
     /// For fake timers: override performance.now() with a specific value (in nanoseconds).
     pub overridden_performance_now: Cell<Option<u64>>,
     /// For fake timers: the wall-clock time (ms since the Unix epoch) that the
@@ -408,8 +409,8 @@ pub struct VirtualMachine {
     /// An unhandled report prints and returns; it does not end the process. Set by the interactive
     /// `bun repl` and by `bun build --app`, where a report from one page must not stop the build.
     pub suppress_fatal_uncaught: Cell<bool>,
-    exits_like_node: Cell<bool>,
-    reports_rejection: Cell<bool>,
+    is_exiting_like_node: Cell<bool>,
+    is_reporting_rejection: Cell<bool>,
     /// Set while `expect(fn).toThrow()` reads what `fn` rejects: that goes to its hook and does
     /// not end the process. `UnhandledRejectionScope::apply` puts it back.
     pub unhandled_rejections_quiet: Cell<bool>,
@@ -441,7 +442,7 @@ pub struct VirtualMachine {
     pub hot_reload_counter: Cell<u32>,
 
     pub debugger: Cell<Option<&'static crate::debugger::Debugger>>,
-    pub(crate) debugger_of_worker: core::cell::OnceCell<Box<crate::debugger::Debugger>>,
+    pub(crate) worker_debugger: core::cell::OnceCell<Box<crate::debugger::Debugger>>,
     pub(crate) has_started_debugger: Cell<bool>,
 
     pub is_inside_deferred_task_queue: core::cell::Cell<bool>,
@@ -579,8 +580,10 @@ unsafe extern "C" {
         is_esm: bool,
     ) -> JSValue;
     safe fn Bun__hasAuxiliaryCaptureCallbacks(global: &JSGlobalObject) -> bool;
-    safe fn Bun__hasUncaughtExceptionHandler(global: &JSGlobalObject, at_entry_point: bool)
-    -> bool;
+    safe fn Bun__hasUncaughtExceptionHandler(
+        global: &JSGlobalObject,
+        is_entry_point_error: bool,
+    ) -> bool;
     safe fn Bun__handleUnhandledRejection(
         global: &JSGlobalObject,
         reason: JSValue,
@@ -758,7 +761,7 @@ enum Unhandled {
     /// Print it and return to the caller.
     KeepAlive,
     /// Print it and return to the caller. The run ends once the caller is done.
-    ExitAfterCaller,
+    DeferredExit,
 }
 
 pub struct UnhandledRejectionScope {
@@ -910,9 +913,7 @@ impl ExitHandler {
     pub(crate) extern "C" fn Bun__VM__entryRootKey(
         vm: &VirtualMachine,
     ) -> bun_core::StringView<'_> {
-        if !vm.transpiler.get().options.disable_transpilation
-            && vm.main_entry_point.get() == MainEntryPoint::File
-        {
+        if !vm.disables_transpilation() && vm.main_entry_point.get() == MainEntryPoint::File {
             bun_core::StringView::static_(MAIN_FILE_NAME)
         } else {
             // With no entry module there is no root, and no key matches.
@@ -924,7 +925,7 @@ impl ExitHandler {
     pub(crate) extern "C" fn Bun__VM__shouldLookForServer(vm: &VirtualMachine) -> bool {
         vm.main_entry_point.get() == MainEntryPoint::Compiled
             && !vm.did_look_for_server.get()
-            && !vm.transpiler.get().options.disable_transpilation
+            && !vm.disables_transpilation()
     }
 
     #[unsafe(no_mangle)]
@@ -995,14 +996,14 @@ impl ExitHandler {
 }
 
 unsafe extern "C" {
-    safe fn Bun__errorOfMain(global: &JSGlobalObject, main: &StringView<'_>) -> JSValue;
-    safe fn Bun__exceptionThatThrew(global: &JSGlobalObject, value: JSValue) -> JSValue;
+    safe fn Bun__entryPointError(global: &JSGlobalObject, main: &StringView<'_>) -> JSValue;
+    safe fn Bun__exceptionForThrownValue(global: &JSGlobalObject, value: JSValue) -> JSValue;
     safe fn Bun__locateFatalException(
         global: &JSGlobalObject,
         err: JSValue,
         is_rejection: bool,
     ) -> JSValue;
-    safe fn Bun__buildErrorAsSyntaxError(global: &JSGlobalObject, error: JSValue) -> JSValue;
+    safe fn Bun__syntaxErrorFromBuildError(global: &JSGlobalObject, error: JSValue) -> JSValue;
     safe fn Bun__printFatalException(
         global: &JSGlobalObject,
         err: JSValue,
@@ -1515,8 +1516,10 @@ impl VirtualMachine {
 
     /// Call it after the transpile jobs have ended: their copies of the transpiler hold no count.
     fn stop_watcher(&self) {
-        if self.bun_watcher.take().is_some() {
-            self.transpiler.with_mut(|t| t.resolver.watcher = None);
+        if self.bun_watcher.take().is_some() && self.transpiler.get_if_made().is_some() {
+            bun_removable_features::removable_body!(FileResolution, ReturnDefault, {
+                self.transpiler.with_mut(|t| t.resolver.watcher = None);
+            });
         }
     }
 
@@ -1539,7 +1542,15 @@ impl VirtualMachine {
     /// `vm.transpiler.env`, which lasts at least as long as the VM.
     #[inline]
     pub fn env_loader(&self) -> &'static bun_dotenv::Loader {
-        self.transpiler.get().env()
+        self.transpiler.env()
+    }
+
+    /// `BUN_DISABLE_TRANSPILER`
+    pub(crate) fn disables_transpilation(&self) -> bool {
+        // `boot_standalone` makes the transpiler at once when it is set.
+        self.transpiler
+            .get_if_made()
+            .is_some_and(|t| t.options.disable_transpilation)
     }
 
     /// The process-lifetime resolver `FileSystem` singleton.
@@ -1957,7 +1968,7 @@ impl VirtualMachine {
 
     /// The report of a caller that is in the middle of something it has to finish: a hook that
     /// SQLite calls during a statement. The event loop stops at the end of its turn.
-    pub fn uncaught_exception_exit_after_caller(
+    pub fn uncaught_exception_deferred_exit(
         &self,
         global_object: &JSGlobalObject,
         err: JSValue,
@@ -1966,7 +1977,7 @@ impl VirtualMachine {
             global_object,
             err,
             ErrorOrigin::UncaughtException,
-            Unhandled::ExitAfterCaller,
+            Unhandled::DeferredExit,
         )
     }
 
@@ -2004,9 +2015,9 @@ impl VirtualMachine {
         crate::cpp::Bun__emitAsyncHooksEvent(self.global(), event as u8, value, second)
     }
 
-    /// `callback`, to call in the resource of `wrap`.
+    /// `callback`, wrapped to run in the async resource of `wrap` if hooks track it.
     #[inline]
-    pub fn callback_in_async_hooks_wrap(&self, wrap: JSValue, callback: JSValue) -> JSValue {
+    pub fn async_hooks_wrap_callback(&self, wrap: JSValue, callback: JSValue) -> JSValue {
         let tracked =
             self.emit_async_hooks_event_with(AsyncHooksEvent::WrapCallback, wrap, callback);
         if tracked.is_empty() {
@@ -2018,7 +2029,7 @@ impl VirtualMachine {
 
     /// The callback to keep for the `*Request` that starts now.
     #[inline]
-    pub fn callback_of_async_hooks_request(
+    pub fn async_hooks_request_callback(
         &self,
         request: AsyncHooksEvent,
         callback: JSValue,
@@ -2035,20 +2046,20 @@ impl VirtualMachine {
     pub fn has_uncaught_exception_handler(
         &self,
         global_object: &JSGlobalObject,
-        at_entry_point: bool,
+        is_entry_point_error: bool,
     ) -> bool {
-        Bun__hasUncaughtExceptionHandler(global_object, at_entry_point)
+        Bun__hasUncaughtExceptionHandler(global_object, is_entry_point_error)
     }
 
     /// What the entry point itself threw. A CommonJS entry runs synchronously in Node, so its throw
     /// is an uncaughtException; only an ESM entry reports the origin "unhandledRejection".
-    pub fn uncaught_exception_of_entry_point(
+    pub fn entry_point_uncaught_exception(
         &self,
         global_object: &JSGlobalObject,
         err: JSValue,
     ) -> bool {
-        self.entry_point_result.throw_was_reported.set(true);
-        if let Some(handled) = self.entry_point_result.throw_was_handled.take() {
+        self.entry_point_result.was_exception_reported.set(true);
+        if let Some(handled) = self.entry_point_result.was_exception_handled.take() {
             return handled;
         }
         let origin = if self.entry_point_is_commonjs() {
@@ -2056,7 +2067,7 @@ impl VirtualMachine {
         } else {
             UncaughtExceptionOrigin::EntryPointRejection
         };
-        self.uncaught_exception_from(global_object, err, origin, Unhandled::ExitAfterCaller)
+        self.uncaught_exception_from(global_object, err, origin, Unhandled::DeferredExit)
     }
 
     fn uncaught_exception_from(
@@ -2068,7 +2079,7 @@ impl VirtualMachine {
     ) -> bool {
         // The VM forgets it when a listener runs.
         let thrown = if pretends_to_be_node() {
-            Bun__exceptionThatThrew(global_object, err)
+            Bun__exceptionForThrownValue(global_object, err)
         } else {
             err
         };
@@ -2143,12 +2154,12 @@ impl VirtualMachine {
                 // normal path; process_exit() RETURNS on a worker, so the
                 // main-thread process_exit(7)+panic below would crash.
                 self.exit_handler.exit_code.set(1);
-                self.entry_point_result.throw_was_reported.set(true);
+                self.entry_point_result.was_exception_reported.set(true);
                 (self.on_unhandled_rejection.get())(self, global_object, err);
                 return false;
             }
             // Node drops what a listener of 'exit' throws on the way out.
-            if self.exits_like_node.get() {
+            if self.is_exiting_like_node.get() {
                 return true;
             }
             self.run_error_handler(err, None);
@@ -2169,7 +2180,7 @@ impl VirtualMachine {
         let (err, thrown) = if substitute.is_empty() {
             (err, thrown)
         } else {
-            self.entry_point_result.throw_was_reported.set(true);
+            self.entry_point_result.was_exception_reported.set(true);
             (substitute, substitute)
         };
         if handled && origin == UncaughtExceptionOrigin::Exception {
@@ -2197,23 +2208,22 @@ impl VirtualMachine {
                 (hooks.process_exit)(global_object, 1);
                 panic!("made it past process.exit()");
             }
-            self.reports_rejection.set(is_rejection);
-            let is_of_entry_point = matches!(
+            self.is_reporting_rejection.set(is_rejection);
+            let is_from_entry_point = matches!(
                 origin,
                 UncaughtExceptionOrigin::EntryPointException
                     | UncaughtExceptionOrigin::EntryPointRejection
             );
-            if (unhandled == Unhandled::Exit || is_of_entry_point)
-                && self.uncaught_exception_exits_like_node()
+            if (unhandled == Unhandled::Exit || is_from_entry_point) && self.should_exit_like_node()
             {
                 self.exit_like_node(global_object, err, thrown);
             }
-            if unhandled == Unhandled::Exit && self.unhandled_report_ends_the_run() {
+            if unhandled == Unhandled::Exit && self.is_unhandled_error_fatal() {
                 self.print_fatal_report(global_object, err);
                 drop(handling);
                 self.exit_after_fatal_report(global_object);
             }
-            if !self.run_goes_on_after_report(unhandled) {
+            if !self.should_continue_after_report(unhandled) {
                 self.unhandled_error_counter.update(|n| n + 1);
             }
             self.exit_handler.exit_code.set(1);
@@ -2224,20 +2234,20 @@ impl VirtualMachine {
 
     /// Only the VM of the main run ends the process. The field, not `is_main_thread()`: a macro VM
     /// on the bundler thread and the debugger's VM have no worker either.
-    fn unhandled_report_ends_the_run(&self) -> bool {
+    fn is_unhandled_error_fatal(&self) -> bool {
         !self.suppress_fatal_uncaught.get()
             && !self.unhandled_rejections_quiet.get()
             && self.is_main_thread.get()
             && self.hot_reload.get() == HotReload::None
     }
 
-    pub fn uncaught_exception_exits_like_node(&self) -> bool {
-        pretends_to_be_node() && self.unhandled_report_ends_the_run()
+    pub fn should_exit_like_node(&self) -> bool {
+        pretends_to_be_node() && self.is_unhandled_error_fatal()
     }
 
     /// `unhandled_error_counter` says that the run ended on an error: the loop stops and
     /// 'beforeExit' is skipped. A report that the main run goes on after does not count.
-    fn run_goes_on_after_report(&self, unhandled: Unhandled) -> bool {
+    fn should_continue_after_report(&self, unhandled: Unhandled) -> bool {
         (unhandled == Unhandled::KeepAlive || self.suppress_fatal_uncaught.get())
             && self.is_main_thread.get()
             && self.hot_reload.get() == HotReload::None
@@ -2246,23 +2256,23 @@ impl VirtualMachine {
     fn print_fatal_report(&self, global_object: &JSGlobalObject, err: JSValue) {
         self.unhandled_error_counter.update(|n| n + 1);
         self.exit_handler.exit_code.set(1);
-        if let Some(first) = self.unreported_throw_of_entry_point(err) {
+        if let Some(first) = self.unreported_entry_point_error(err) {
             (self.on_unhandled_rejection.get())(self, global_object, first);
         }
         (self.on_unhandled_rejection.get())(self, global_object, err);
         Self::print_version_after_fatal_report();
     }
 
-    /// For a run that `fatal` ends before whoever loads the entry point gets to look.
-    pub(crate) fn unreported_throw_of_entry_point(&self, fatal: JSValue) -> Option<JSValue> {
+    /// The entry point's own error, if `fatal` ends the process before the loader of the entry point has reported it.
+    pub(crate) fn unreported_entry_point_error(&self, fatal: JSValue) -> Option<JSValue> {
         let load = self.pending_internal_promise()?;
         let can_be_caught = self.is_in_preload.get() || self.has_patched_run_main.get();
         let error = match load.status() {
-            _ if self.entry_point_result.throw_was_reported.get() => return None,
+            _ if self.entry_point_result.was_exception_reported.get() => return None,
             crate::js_promise::Status::Rejected => load.result(self.jsc_vm()),
             crate::js_promise::Status::Fulfilled => return None,
             _ if can_be_caught => return None,
-            _ => Bun__errorOfMain(self.global(), &StringView::borrow_utf8(self.main()?)),
+            _ => Bun__entryPointError(self.global(), &StringView::borrow_utf8(self.main()?)),
         };
         (!error.is_empty() && error != fatal.to_error().unwrap_or(fatal)).then_some(error)
     }
@@ -2274,12 +2284,12 @@ impl VirtualMachine {
         bun_removable_features::removable_definition!(Tools, Self::exit_like_node);
         let hooks = runtime_hooks();
         let location =
-            Bun__locateFatalException(global_object, thrown, self.reports_rejection.get());
+            Bun__locateFatalException(global_object, thrown, self.is_reporting_rejection.get());
         self.unhandled_error_counter.update(|n| n + 1);
         self.exit_handler.exit_code.set(1);
-        self.exits_like_node.set(true);
+        self.is_exiting_like_node.set(true);
         ExitHandler::dispatch_on_exit(self);
-        if let Some(first) = self.unreported_throw_of_entry_point(err) {
+        if let Some(first) = self.unreported_entry_point_error(err) {
             self.print_error_like_node(first);
         }
         Bun__printFatalException(global_object, err, location);
@@ -2293,7 +2303,7 @@ impl VirtualMachine {
     pub fn print_error_like_node(&self, err: JSValue) -> bool {
         bun_removable_features::removable_definition!(Tools, Self::print_error_like_node);
         let global = self.global();
-        let location = Bun__locateFatalException(global, err, self.reports_rejection.get());
+        let location = Bun__locateFatalException(global, err, self.is_reporting_rejection.get());
         Bun__printFatalException(global, err, location)
     }
 
@@ -2415,7 +2425,7 @@ impl VirtualMachine {
         V8_COVERAGE_WAS_STARTED.store(true, core::sync::atomic::Ordering::Relaxed);
         crate::runtime_transpiler_cache::IS_DISABLED
             .store(true, core::sync::atomic::Ordering::Relaxed);
-        self.transpiler.with_mut(|transpiler| {
+        self.transpiler.configure(|transpiler| {
             let options = &mut transpiler.options;
             options.code_coverage = true;
             options.minify_syntax = false;
@@ -2955,9 +2965,11 @@ pub struct WorkerLimits {
     /// `--use-system-ca`, `--no-use-system-ca` or `NODE_USE_SYSTEM_CA=1`. `None` for the store of the process.
     pub uses_system_ca: Option<bool>,
     /// `--no-addons`
-    pub refuses_addons: bool,
+    pub disallows_addons: bool,
     /// `--frozen-intrinsics`
     pub freezes_intrinsics: bool,
+    /// `--tls-min-v*` and `--tls-max-v*`, 0 without. `None` if it has the options of the process.
+    pub tls_versions: Option<[u16; 2]>,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -2994,7 +3006,7 @@ pub struct RuntimeHooks {
     /// Applies `tsconfig.json`, configures the debugger and creates `bun_runtime`'s state. Runs before the VM exists.
     pub init_runtime_state: fn(
         handle: crate::VmHandle,
-        transpiler: &mut Transpiler<'static>,
+        transpiler: &LazyTranspiler,
         opts: &InitOptions,
     ) -> (RuntimeState, Option<&'static crate::debugger::Debugger>),
     /// Frees the `RuntimeState` and clears the high tier's thread-local.
@@ -3088,9 +3100,9 @@ pub struct RuntimeHooks {
     pub check_node_worker_options:
         fn(node_options: Option<&[u8]>, exec_argv: &[bun_core::SharedString]) -> Option<Vec<u8>>,
     /// `--permission`: throws unless a Worker may be started.
-    pub check_permission_to_start_worker: fn(global: &JSGlobalObject) -> JsResult<()>,
-    pub gate_builtins_of_worker: fn(vm: &VirtualMachine),
-    pub limits_of_worker: fn(
+    pub check_worker_permission: fn(global: &JSGlobalObject) -> JsResult<()>,
+    pub apply_worker_builtin_gates: fn(vm: &VirtualMachine),
+    pub worker_limits: fn(
         node_options: Option<&[u8]>,
         exec_argv: Option<&[bun_core::SharedString]>,
     ) -> WorkerLimits,
@@ -3294,27 +3306,54 @@ impl VirtualMachine {
         let enable_source_maps = args.enable_source_maps;
         args.target = Some(bun_options_types::schema::api::Target::Bun);
         let env_loader = opts.env_loader.map(NonNull::as_ptr);
-        let mut transpiler = Transpiler::init(heap, log, args, env_loader).inspect_err(|_| {
+        // Options that can be wrong are reported before the program runs.
+        let defers_transpiler = !matches!(opts.thread, VmThread::Auxiliary)
+            && opts.graph.is_some_and(|graph| {
+                graph
+                    .compiled_program()
+                    .is_some_and(|program| !program.allows_code_from_disk)
+            })
+            && args.define.is_none()
+            && args.loaders.is_none()
+            && args.drop.is_empty()
+            && args.env_files.is_empty();
+        let transpiler = if defers_transpiler {
+            LazyTranspiler::deferred(heap, log, args, opts.cli_args.clone(), env_loader)
+        } else {
+            bun_removable_features::call_removable_or!(
+                FileResolution,
+                ReturnDefault,
+                // What the options configure is never used.
+                { LazyTranspiler::deferred(heap, log, args, opts.cli_args.clone(), env_loader) },
+                LazyTranspiler::new,
+                heap,
+                log,
+                args,
+                env_loader,
+            )
+        };
+        let transpiler = transpiler.inspect_err(|_| {
             bun_ast::expr::data::Store::deinit();
             bun_ast::stmt::data::Store::deinit();
         })?;
-        transpiler.options.cli_args = opts.cli_args.take();
-        transpiler.options.emit_dce_annotations = false;
-        transpiler.options.global_cache = opts.global_cache;
-        transpiler.resolver.opts.global_cache = opts.global_cache;
-        transpiler.resolver.package_manager_log = is_main_thread.then_some(log);
-        transpiler.resolver.opts.preserve_symlinks = preserve_symlinks;
-        transpiler.resolver.prefer_module_field = false;
-        transpiler.resolver.is_for_runtime = true;
-        if bun_core::node_module_flags::RequireModule::LikeNode.is_set() {
-            transpiler.resolver.opts.require_adds_extensions_like_node();
-        }
-        if pretends_to_be_node() {
-            transpiler
-                .resolver
-                .opts
-                .require_prefers_extensions_of_node();
-        }
+        let cli_args = opts.cli_args.take();
+        let global_cache = opts.global_cache;
+        transpiler.configure(move |t| {
+            t.options.cli_args = cli_args;
+            t.options.emit_dce_annotations = false;
+            t.options.global_cache = global_cache;
+            t.resolver.opts.global_cache = global_cache;
+            t.resolver.package_manager_log = is_main_thread.then_some(log);
+            t.resolver.opts.preserve_symlinks = preserve_symlinks;
+            t.resolver.prefer_module_field = false;
+            t.resolver.is_for_runtime = true;
+            if bun_core::node_module_flags::RequireModule::LikeNode.is_set() {
+                t.resolver.opts.restrict_require_extensions_to_node();
+            }
+            if pretends_to_be_node() {
+                t.resolver.opts.prefer_node_require_extensions();
+            }
+        });
 
         let this = bun_core::heap::into_raw_nn(Box::<VirtualMachine>::new_uninit())
             .cast::<VirtualMachine>();
@@ -3322,7 +3361,7 @@ impl VirtualMachine {
         let node_start = origin_timer.elapsed();
         let hooks = runtime_hooks();
         let (runtime_state, debugger) =
-            (hooks.init_runtime_state)(handle.clone(), &mut transpiler, &opts);
+            (hooks.init_runtime_state)(handle.clone(), &transpiler, &opts);
         let uws_loop = uws::Loop::get();
         let mut event_loop = EventLoop::new(this, uws_loop);
         let _ = (event_loop.tasks.get_mut()).ensure_unused_capacity(64);
@@ -3392,7 +3431,7 @@ impl VirtualMachine {
             origin_timer,
             origin_timestamp,
             node_timing: NodeTiming::new(loop_utilization),
-            gc_performance_entries_wait: Cell::new(false),
+            has_pending_gc_performance_entries: Cell::new(false),
             overridden_performance_now: Cell::new(None),
             overridden_time_origin: Cell::new(None),
             event_loop,
@@ -3415,8 +3454,8 @@ impl VirtualMachine {
             emits_async_hooks_events: Cell::new(false),
             exit_on_uncaught_exception: Cell::new(false),
             suppress_fatal_uncaught: Cell::new(false),
-            exits_like_node: Cell::new(false),
-            reports_rejection: Cell::new(false),
+            is_exiting_like_node: Cell::new(false),
+            is_reporting_rejection: Cell::new(false),
             unhandled_rejections_quiet: Cell::new(false),
             hot_run_failed: Cell::new(false),
             timers_ran_after_error: Cell::new(false),
@@ -3432,7 +3471,7 @@ impl VirtualMachine {
             pending_ipc: Cell::new(None),
             hot_reload_counter: Cell::new(0),
             debugger: Cell::new(debugger),
-            debugger_of_worker: core::cell::OnceCell::new(),
+            worker_debugger: core::cell::OnceCell::new(),
             has_started_debugger: Cell::new(false),
             is_inside_deferred_task_queue: Cell::new(false),
             suppress_microtask_drain: Cell::new(false),
@@ -3454,7 +3493,7 @@ impl VirtualMachine {
             test_isolation_state: Default::default(),
             _pin: core::marker::PhantomPinned,
             // Last, so that it is copied into the allocation without a temporary.
-            transpiler: JsCell::new(transpiler),
+            transpiler,
         };
         // SAFETY: a fresh allocation for a `VirtualMachine`, which lasts as `get` says.
         let vm: &'static VirtualMachine = unsafe {
@@ -3556,7 +3595,7 @@ impl VirtualMachine {
     /// (needs `Timer::All` for the poll timeout).
     #[inline]
     pub fn auto_tick(&self) {
-        self.count_loop_iteration_of_wait();
+        self.count_loop_iteration_while_waiting();
         (runtime_hooks().auto_tick)(self);
     }
 
@@ -3588,7 +3627,7 @@ impl VirtualMachine {
         bun_sys::permission::finish_startup();
         self.ensure_debugger(true);
         if pretends_to_be_node() {
-            crate::cpp::Bun__enumerateGlobalsLikeNode(self.global());
+            crate::cpp::Bun__applyNodeGlobalEnumerability(self.global());
         }
         {
             use bun_core::node_module_flags::{HAS_LOCAL_STORAGE_FILE, WEB_STORAGE};
@@ -3700,7 +3739,7 @@ impl VirtualMachine {
                 .map_err(|_| crate::CrateError::ServerEntryPointGenerate)?;
         }
 
-        if !self.transpiler.get().options.disable_transpilation && !self.preload.get().is_empty() {
+        if !self.disables_transpilation() && !self.preload.get().is_empty() {
             return (runtime_hooks().load_preloads)(self, AfterPreloads::Main);
         }
         self.load_main()
@@ -3838,7 +3877,7 @@ impl VirtualMachine {
                     // Ahead of the ticks and jobs that the script queued.
                     self.entry_point_result.evaluated_as_cjs.set(true);
                     let exception = global.take_exception(err);
-                    let _ = self.uncaught_exception_of_entry_point(global, exception);
+                    let _ = self.entry_point_uncaught_exception(global, exception);
                     self.drain_microtasks();
                     crate::JSPromise::resolved_promise(global, JSValue::UNDEFINED)
                 }
@@ -3861,7 +3900,7 @@ impl VirtualMachine {
         let promise = if let Some(builtin) = builtin {
             // The built-in module is the main module, so what it imports loads as the imports of a
             // main module do (`has_loaded`): a file of an unknown type is a file, not a script.
-            if !self.transpiler.get().options.disable_transpilation {
+            if !self.disables_transpilation() {
                 self.has_loaded.set(true);
             }
             let promise = jsc::from_js_host_call_generic(global, || {
@@ -3881,14 +3920,14 @@ impl VirtualMachine {
             }
             promise
         } else if self.main_entry_point.get() != MainEntryPoint::File
-            && !self.transpiler.get().options.disable_transpilation
+            && !self.disables_transpilation()
         {
             // The path is the key of the module: there is nothing to resolve.
             let main = (self.main()).expect("the entry point has a path");
             let main_str = bun_core::StringView::from_bytes(main);
             jsc::JSModuleLoader::load_and_evaluate_module(global, &main_str)
                 .ok_or(crate::CrateError::JSError)?
-        } else if !self.transpiler.get().options.disable_transpilation {
+        } else if !self.disables_transpilation() {
             let name = bun_core::StringView::borrow_utf8(MAIN_FILE_NAME);
             jsc::JSModuleLoader::load_and_evaluate_module(global, &name)
                 .ok_or(crate::CrateError::JSError)?
@@ -3950,17 +3989,17 @@ impl VirtualMachine {
                     && self.unhandled_error_counter.get() == 0
             };
             self.event_loop().tick();
-            let mut went_on = false;
+            let mut did_continue = false;
             while (self.event_loop().wait_until(|| is_over() || has_drained())).is_ok()
                 && !is_over()
             {
                 self.on_before_exit();
                 self.drained_before_entry_settled.set(true);
                 // A signal can still settle it.
-                went_on = !is_over();
-                self.exit_on_uncaught_exception.set(!went_on);
+                did_continue = !is_over();
+                self.exit_on_uncaught_exception.set(!did_continue);
             }
-            if went_on {
+            if did_continue {
                 self.drained_before_entry_settled.set(false);
             }
         }
@@ -4039,7 +4078,7 @@ pub fn process_fetch_log(
         }
     };
     if pretends_to_be_node() {
-        return Bun__buildErrorAsSyntaxError(global_this, error);
+        return Bun__syntaxErrorFromBuildError(global_this, error);
     }
     error
 }
@@ -4177,14 +4216,14 @@ pub enum IpcMode {
     /// What "advanced" means to node.js and `node:child_process`: V8's format, behind its length.
     V8,
     /// `V8`, with host objects that only Bun reads.
-    V8BetweenBuns,
+    V8WithBunHostObjects,
 }
 
 bun_core::comptime_string_map! {
     static IPC_MODE_MAP: IpcMode = {
         b"advanced" => IpcMode::Advanced,
         b"v8" => IpcMode::V8,
-        b"v8-between-buns" => IpcMode::V8BetweenBuns,
+        b"v8-between-buns" => IpcMode::V8WithBunHostObjects,
         b"json" => IpcMode::Json,
     };
 }
@@ -4207,9 +4246,9 @@ pub struct PendingIpc {
     pub mode: IpcMode,
 }
 
-/// What Node.js, where `import` reads its specifier as a URL, says about one that was not found.
+/// Node.js's error for an unresolved `import` specifier, which Node.js parses as a URL.
 #[cold]
-fn explain_failure_of_url(specifier: &[u8], importer: &[u8]) -> Option<NodeError> {
+fn explain_url_failure(specifier: &[u8], importer: &[u8]) -> Option<NodeError> {
     use bun_core::strings;
     let is_path = !bun_resolver::is_package_path(specifier);
     let is_url = strings::contains(specifier, b"://")
@@ -4383,7 +4422,7 @@ fn normalize_specifier_for_resolution<'a>(
 /// `C:\a` for `\\?\C:\a`, whose `?` starts no query.
 #[cfg(windows)]
 #[cold]
-fn without_namespace(text: &[u8]) -> Option<bun_core::String> {
+fn without_nt_prefix(text: &[u8]) -> Option<bun_core::String> {
     if !text.starts_with(br"\\?\") {
         return None;
     }
@@ -4421,9 +4460,7 @@ impl VirtualMachine {
     #[unsafe(export_name = "Bun__VM__allowAddons")]
     pub(crate) extern "C" fn allow_addons(this: &VirtualMachine) -> bool {
         this.transpiler
-            .get()
-            .options
-            .transform_options
+            .transform_options()
             .allow_addons
             .unwrap_or(true)
     }
@@ -4507,7 +4544,7 @@ impl VirtualMachine {
 
     /// Whether `bun:ffi` `cc()` is allowed (`--no-ffi-cc` and `--no-addons` disable it).
     pub fn allow_ffi_cc(&self) -> bool {
-        let opts = &self.transpiler.get().options.transform_options;
+        let opts = self.transpiler.transform_options();
         opts.allow_ffi_cc.unwrap_or(true) && opts.allow_addons.unwrap_or(true)
     }
 
@@ -4524,9 +4561,7 @@ impl VirtualMachine {
     ) -> bun_options_types::schema::api::UnhandledRejections {
         use bun_options_types::schema::api::UnhandledRejections;
         self.transpiler
-            .get()
-            .options
-            .transform_options
+            .transform_options()
             .unhandled_rejections
             .unwrap_or(UnhandledRejections::Bun)
     }
@@ -4536,15 +4571,14 @@ impl VirtualMachine {
         if let Some(v) = self.default_tls_reject_unauthorized.get() {
             return v;
         }
-        self.transpiler
-            .get()
-            .env_mut()
-            .get_tls_reject_unauthorized()
+        self.env_loader().get_tls_reject_unauthorized()
     }
 
-    /// The TLS 1.2 list assigned through `tls.DEFAULT_CIPHERS`, `None` when never assigned.
+    /// The TLS 1.2 list assigned through `tls.DEFAULT_CIPHERS`, or else that of `--tls-cipher-list`.
     pub(crate) fn tls_default_ciphers(&self) -> Option<&[u8]> {
-        self.rare_data.get()?.tls_default_ciphers()
+        (self.rare_data.get())
+            .and_then(|rare| rare.tls_default_ciphers())
+            .or_else(|| bun_core::Global::TLS_CIPHER_LIST.get().map(|list| &**list))
     }
 
     /// Returns the `tls.setDefaultCACertificates()` list, or `None` if it was never called.
@@ -4557,17 +4591,22 @@ impl VirtualMachine {
             && self.rare_data().tls_default_ca().is_none()
         {
             self.rare_data()
-                .set_tls_default_ca(crate::rare_data::default_ca_of_worker(uses_system));
+                .set_tls_default_ca(crate::rare_data::worker_default_ca(uses_system));
         }
         self.rare_data.get()?.tls_default_ca()
     }
 
-    /// Fills what `given` leaves out from `NODE_TLS_REJECT_UNAUTHORIZED` (clients only), `tls.DEFAULT_CIPHERS` and `tls.setDefaultCACertificates()`.
+    pub fn worker_tls_versions(&self) -> Option<[u16; 2]> {
+        self.worker_ref()?.limits.tls_versions
+    }
+
+    /// Fills what `given` leaves out from the flags of a Worker, `NODE_TLS_REJECT_UNAUTHORIZED` (clients only), `tls.DEFAULT_CIPHERS` and `tls.setDefaultCACertificates()`.
     pub fn tls_config(
         &self,
-        given: bun_http::ssl_config::Builder,
+        mut given: bun_http::ssl_config::Builder,
         role: TlsRole,
     ) -> bun_http::ssl_config::SSLConfig {
+        given.fill_versions(self.worker_tls_versions().unwrap_or_default());
         let reject_unauthorized = given
             .reject_unauthorized
             .unwrap_or_else(|| role == TlsRole::Server || self.get_tls_reject_unauthorized());
@@ -4585,9 +4624,11 @@ impl VirtualMachine {
             .map_or(0, |rare| rare.tls_defaults_version.get())
     }
 
-    /// Returns true if `tls.DEFAULT_CIPHERS` or `tls.setDefaultCACertificates()` overrides what a client with no TLS options uses.
+    /// Returns true if a flag, `tls.DEFAULT_CIPHERS` or `tls.setDefaultCACertificates()` overrides what a client with no TLS options uses.
     pub fn tls_client_defaults_set(&self) -> bool {
-        self.tls_default_ciphers().is_some() || self.tls_default_ca().is_some()
+        self.tls_default_ciphers().is_some()
+            || self.tls_default_ca().is_some()
+            || (self.worker_tls_versions()).is_some_and(|it| it != [0; 2])
     }
 
     /// Registers a spawned subprocess with the auto-killer.
@@ -4633,7 +4674,7 @@ impl VirtualMachine {
 
     /// Applies env-derived runtime settings and adopts `NODE_CHANNEL_FD` for IPC.
     pub fn load_extra_env(&self) {
-        let map = &self.transpiler.get().env().map;
+        let map = &self.env_loader().map;
 
         if map.get(b"BUN_SHOW_BUN_STACKFRAMES").is_some() {
             self.hide_bun_stackframes.set(false);
@@ -4651,7 +4692,7 @@ impl VirtualMachine {
             if let Some(fd_s) = bun_core::env_var::NODE_CHANNEL_FD.get() {
                 let mode = match bun_core::env_var::NODE_CHANNEL_SERIALIZATION_MODE.get() {
                     Some(b"advanced") => match bun_core::env_var::BUN_CHANNEL_V8.get() {
-                        Some(b"2") => IpcMode::V8BetweenBuns,
+                        Some(b"2") => IpcMode::V8WithBunHostObjects,
                         Some(_) => IpcMode::V8,
                         None => IpcMode::Advanced,
                     },
@@ -4681,7 +4722,9 @@ impl VirtualMachine {
 
         // Node.js checks if this is set to "1" and no other value
         if let Some(value) = map.get(b"NODE_PRESERVE_SYMLINKS") {
-            (self.transpiler).with_mut(|t| t.resolver.opts.preserve_symlinks = value == b"1");
+            let preserve_symlinks = value == b"1";
+            (self.transpiler)
+                .configure(move |t| t.resolver.opts.preserve_symlinks = preserve_symlinks);
         }
 
         if let Some(gc_level) = map.get(b"BUN_GARBAGE_COLLECTOR_LEVEL") {
@@ -4832,7 +4875,7 @@ impl VirtualMachine {
                     drain(self);
                     return;
                 }
-                if unhandled == Unhandled::Exit && self.unhandled_report_ends_the_run() {
+                if unhandled == Unhandled::Exit && self.is_unhandled_error_fatal() {
                     self.print_fatal_report(global_object, reason);
                     self.exit_after_fatal_report(global_object);
                 }
@@ -4891,7 +4934,7 @@ impl VirtualMachine {
                 return;
             }
         }
-        if !self.run_goes_on_after_report(unhandled) {
+        if !self.should_continue_after_report(unhandled) {
             self.unhandled_error_counter.update(|n| n + 1);
         }
         (self.on_unhandled_rejection.get())(self, global_object, reason);
@@ -5136,7 +5179,7 @@ impl VirtualMachine {
         };
         let vm = Self::init(log, init_opts)?;
         vm.transpiler
-            .with_mut(|t| t.resolver.standalone_module_graph = Some(graph));
+            .configure(move |t| t.resolver.standalone_module_graph = Some(graph));
         vm.let_heap_take_initial_module_graph(graph);
         IS_SMOL_MODE.store(opts.smol, core::sync::atomic::Ordering::Relaxed);
         Ok(vm)
@@ -5192,7 +5235,7 @@ impl VirtualMachine {
             vm.handle.arm_test_gate();
         }
         vm.hot_reload.set(worker.hot_reload());
-        vm.transpiler.with_mut(|t| {
+        vm.transpiler.configure(move |t| {
             // Without it `/$bunfs/...` specifiers resolve against the real filesystem.
             t.resolver.standalone_module_graph = graph.map(|graph| graph as _);
             if graph.is_none() {
@@ -5344,12 +5387,12 @@ impl VirtualMachine {
             return Err(crate::CrateError::ModuleNotFound);
         }
 
-        let preserves_symlinks_of_main = (source == MAIN_FILE_NAME
-            && self.main() == Some(specifier))
-        .then(|| {
-            node_module_flags::PRESERVE_SYMLINKS_MAIN.load(core::sync::atomic::Ordering::Relaxed)
-        });
-        if preserves_symlinks_of_main == Some(true)
+        let preserves_main_symlinks = (source == MAIN_FILE_NAME && self.main() == Some(specifier))
+            .then(|| {
+                node_module_flags::PRESERVE_SYMLINKS_MAIN
+                    .load(core::sync::atomic::Ordering::Relaxed)
+            });
+        if preserves_main_symlinks == Some(true)
             && bun_sys::stat(&bun_core::ZBox::from_bytes(specifier))
                 .is_ok_and(|stat| !bun_sys::S::ISDIR(stat.st_mode as _))
         {
@@ -5399,7 +5442,7 @@ impl VirtualMachine {
             match self.transpiler.with_mut(|t| {
                 let preserve_symlinks = t.resolver.opts.preserve_symlinks;
                 t.resolver.opts.preserve_symlinks =
-                    preserves_symlinks_of_main.unwrap_or(preserve_symlinks);
+                    preserves_main_symlinks.unwrap_or(preserve_symlinks);
                 let result = t.resolver.resolve_and_auto_install(
                     source_to_use,
                     normalized_specifier,
@@ -5571,7 +5614,7 @@ impl VirtualMachine {
             source,
             query_string,
             mode,
-            global.bun_vm().transpiler.get().resolver.opts.global_cache,
+            None,
         )
     }
 
@@ -5610,9 +5653,9 @@ impl VirtualMachine {
                     Some(Err(error)) => return Ok(Some(Err(error))),
                 });
         let global_cache = if is_own {
-            bun_resolver::GlobalCache::disable
+            Some(bun_resolver::GlobalCache::disable)
         } else {
-            global.bun_vm().transpiler.get().resolver.opts.global_cache
+            None
         };
         let resolved = Self::resolve_without_on_resolve::<IS_A_FILE_PATH>(
             global,
@@ -5638,7 +5681,8 @@ impl VirtualMachine {
         source: &bun_core::String,
         query_string: Option<&mut bun_core::String>,
         mode: ResolveMode,
-        global_cache: bun_resolver::GlobalCache,
+        // `None` is what the options say.
+        global_cache: Option<bun_resolver::GlobalCache>,
     ) -> JsResult<Result<bun_core::String, JSValue>> {
         const MAX_LEN: usize = (bun_paths::MAX_PATH_BYTES as f64 * 1.5) as usize;
         // `data:` URLs carry the module source inline and never touch the
@@ -5665,9 +5709,6 @@ impl VirtualMachine {
             )));
         }
 
-        let mut result = ResolveFunctionResult::default();
-        let jsc_vm = global.bun_vm();
-
         // Bare/`node:` builtins: answer from the alias table before paying for UTF-8 copies and the resolver.
         // (Alias names are ASCII, so the Latin-1 bytes are the UTF-8 bytes whenever they can match.)
         if specifier.is_8bit() {
@@ -5691,8 +5732,8 @@ impl VirtualMachine {
 
         #[cfg(windows)]
         if specifier_utf8.starts_with(br"\\?\") || source_utf8.starts_with(br"\\?\") {
-            let plain_specifier = without_namespace(&specifier_utf8);
-            let plain_source = without_namespace(&source_utf8);
+            let plain_specifier = without_nt_prefix(&specifier_utf8);
+            let plain_source = without_nt_prefix(&source_utf8);
             if plain_specifier.is_some() || plain_source.is_some() {
                 return Self::resolve_without_on_resolve::<IS_A_FILE_PATH>(
                     global,
@@ -5765,6 +5806,46 @@ impl VirtualMachine {
             );
         }
 
+        bun_removable_features::call_removable_or!(
+            FileResolution,
+            Throw,
+            {
+                unsafe extern "C" {
+                    safe fn Bun__throwForRemovedFeature(
+                        global: &JSGlobalObject,
+                        feature: u16,
+                    ) -> JSValue;
+                }
+                let feature = bun_removable_features::Feature::FileResolution;
+                Bun__throwForRemovedFeature(global, feature.index());
+                Err(crate::JsError::Thrown)
+            },
+            Self::resolve_with_resolver,
+            global,
+            specifier_utf8.slice(),
+            source_utf8.slice(),
+            query_string,
+            mode,
+            global_cache,
+            IS_A_FILE_PATH,
+        )
+    }
+
+    #[inline(never)]
+    fn resolve_with_resolver(
+        global: &JSGlobalObject,
+        specifier: &[u8],
+        source: &[u8],
+        query_string: Option<&mut bun_core::String>,
+        mode: ResolveMode,
+        global_cache: Option<bun_resolver::GlobalCache>,
+        is_a_file_path: bool,
+    ) -> JsResult<Result<bun_core::String, JSValue>> {
+        let mut result = ResolveFunctionResult::default();
+        let jsc_vm = global.bun_vm();
+        let global_cache =
+            global_cache.unwrap_or_else(|| jsc_vm.transpiler.get().resolver.opts.global_cache);
+
         // Swap in a fresh log so resolver errors don't pollute the VM's main log.
         let log = jsc_vm.log.set_for_scope(bun_ast::Log::default());
 
@@ -5773,19 +5854,19 @@ impl VirtualMachine {
             t.resolver.findings = Default::default();
         });
         if mode == ResolveMode::Esm {
-            let is_from_disk = jsc_vm.is_code_from_disk(source_utf8.slice());
+            let is_from_disk = jsc_vm.is_code_from_disk(source);
             (jsc_vm.transpiler).with_mut(|t| t.resolver.resolves_for_code_from_disk = is_from_disk);
         }
         let mut resolve_result = jsc_vm._resolve(
             &mut result,
-            specifier_utf8.slice(),
-            normalize_source(source_utf8.slice()),
+            specifier,
+            normalize_source(source),
             if mode.is_esm() {
                 ModuleSystem::Esm
             } else {
                 ModuleSystem::CommonJs
             },
-            IS_A_FILE_PATH,
+            is_a_file_path,
             global_cache,
         );
         if mode == ResolveMode::Esm {
@@ -5809,16 +5890,11 @@ impl VirtualMachine {
             let mut msg = match resolve_msg_index {
                 Some(i) => msgs[i].clone(),
                 None => {
-                    let printed = crate::ResolveMessage::fmt(
-                        specifier_utf8.slice(),
-                        source_utf8.slice(),
-                        err,
-                        import_kind,
-                    );
+                    let printed = crate::ResolveMessage::fmt(specifier, source, err, import_kind);
                     bun_ast::Msg {
                         data: bun_ast::range_data(None, bun_ast::Range::NONE, printed.clone()),
                         metadata: bun_ast::Metadata::Resolve(bun_ast::MetadataResolve {
-                            specifier: bun_ast::BabyString::r#in(&printed, specifier_utf8.slice()),
+                            specifier: bun_ast::BabyString::r#in(&printed, specifier),
                             import_kind,
                             err: bun_ast::Error::ModuleNotFound,
                         }),
@@ -5838,13 +5914,13 @@ impl VirtualMachine {
                 notes.push(logged.data.clone());
             }
             // The message is that of `bun run`, which finds the file beside the importer. What helps here is another thing.
-            let importer = normalize_source(source_utf8.slice());
-            let folder = match IS_A_FILE_PATH {
+            let importer = normalize_source(source);
+            let folder = match is_a_file_path {
                 true => bun_resolver::fs::PathName::init(importer).dir_with_trailing_slash(),
                 false => importer,
             };
             let resolver = &jsc_vm.transpiler.get().resolver;
-            if resolver.looks_in_executable_alone(folder, specifier_utf8.slice()) {
+            if resolver.looks_in_executable_alone(folder, specifier) {
                 notes.push(bun_ast::Data {
                     text: std::borrow::Cow::Borrowed(
                         b"it isn't in this executable, and a relative path is only looked up there. To embed a file, import it by a constant path or pass it to bun compile as another entry point. For a data file you can also write its folder or its extension in the path, as in \"./data/\" + name or name + \".json\". An absolute path loads a data file from disk.",
@@ -5853,11 +5929,11 @@ impl VirtualMachine {
                 });
             }
             msg.notes = notes.into_boxed_slice();
-            let is_entry_url = source_utf8.slice() == MAIN_FILE_NAME
+            let is_entry_url = source == MAIN_FILE_NAME
                 && bun_core::node_module_flags::ENTRY_URL
                     .load(core::sync::atomic::Ordering::Relaxed);
             use bun_resolver::package_json::Status;
-            let node_may_know_more = IS_A_FILE_PATH
+            let may_have_node_error = is_a_file_path
                 && err.name() == "ModuleNotFound"
                 && jsc_vm.standalone_module_graph.is_none()
                 && resolver.custom_dir_paths.is_none()
@@ -5876,39 +5952,47 @@ impl VirtualMachine {
                         | Status::PackageResolve
                         | Status::ModuleNotFound
                         | Status::UnsupportedDirectoryImport => return None,
-                        _ if specifier_utf8.starts_with(b"#") => "ERR_PACKAGE_IMPORT_NOT_DEFINED",
+                        _ if specifier.starts_with(b"#") => "ERR_PACKAGE_IMPORT_NOT_DEFINED",
                         _ => "ERR_PACKAGE_PATH_NOT_EXPORTED",
                     })
                 });
-            let as_url = (node_may_know_more && mode.is_esm())
-                .then(|| explain_failure_of_url(&specifier_utf8, importer))
+            let url_error = (may_have_node_error && mode.is_esm())
+                .then(|| explain_url_failure(specifier, importer))
                 .flatten();
             let discarded = jsc_vm.log.set_for_scope(bun_ast::Log::default());
-            let node_error = match as_url {
+            let node_error = match url_error {
                 Some(error) => Some(error),
-                _ if node_may_know_more => jsc_vm.transpiler.with_mut(|t| {
+                _ if may_have_node_error => jsc_vm.transpiler.with_mut(|t| {
                     let importer = bun_resolver::node_error::Importer {
                         path: importer,
                         is_esm: mode.is_esm(),
                     };
-                    t.resolver.explain_failure(&specifier_utf8, importer)
+                    t.resolver.explain_failure(specifier, importer)
                 }),
                 _ if is_entry_url => {
-                    let path = normalize_specifier_for_resolution(&specifier_utf8, &mut &b""[..]);
+                    let path = normalize_specifier_for_resolution(specifier, &mut &b""[..]);
                     Some(NodeError::missing_file(path, jsc_vm.top_level_dir()))
                 }
                 _ => refusal.map(|code| NodeError::new(code, String::new())),
             };
             drop(discarded);
-            if IS_A_FILE_PATH && bun_watcher::dependencies::is_reporting() {
-                crate::hot_reloader::report_missing_dependency(specifier, source);
+            if is_a_file_path && bun_watcher::dependencies::is_reporting() {
+                crate::hot_reloader::report_missing_dependency(
+                    &bun_core::String::clone_utf8(specifier),
+                    &bun_core::String::clone_utf8(source),
+                );
             }
-            let error = crate::ResolveMessage::create(global, &msg, source_utf8.slice());
+            let error = crate::ResolveMessage::create(global, &msg, source);
             // Bun does import folders.
             if let Some(node_error) = node_error
                 .filter(|it| it.code != "ERR_UNSUPPORTED_DIR_IMPORT" || pretends_to_be_node())
             {
-                crate::ResolveMessage::take_over(error, global, node_error, specifier)?;
+                crate::ResolveMessage::set_node_error(
+                    error,
+                    global,
+                    node_error,
+                    &bun_core::String::clone_utf8(specifier),
+                )?;
             }
             return Ok(Err(error));
         }
@@ -6009,8 +6093,9 @@ impl VirtualMachine {
 
     #[unsafe(export_name = "Bun__VM__hasGlobalsOfVitest")]
     pub extern "C" fn has_globals_of_vitest(&self) -> bool {
-        let options = &self.transpiler.get().options;
-        options.vitest_globals || options.test_file_imports_vitest
+        (self.transpiler.get_if_made()).is_some_and(|transpiler| {
+            transpiler.options.vitest_globals || transpiler.options.test_file_imports_vitest
+        })
     }
 
     /// Resets entry-point state and re-loads `entry_path` for the test runner, returning the load promise.
@@ -6042,7 +6127,7 @@ impl VirtualMachine {
             crate::cpp::Bun__preExecutionBootstrap(self.global());
         }
 
-        if !self.transpiler.get().options.disable_transpilation {
+        if !self.disables_transpilation() {
             return (runtime_hooks().load_preloads)(self, AfterPreloads::TestFile);
         }
         self.load_test_file()
@@ -6173,7 +6258,7 @@ impl VirtualMachine {
             }
         };
         #[cfg(windows)]
-        bun_sys::save_working_directory_of_drive();
+        bun_sys::save_drive_working_directory();
         cwd.push_trailing_sep();
         fs.set_top_level_dir(Self::intern_cwd(fs, &cwd));
         Ok(())
@@ -6335,7 +6420,7 @@ impl VirtualMachine {
         self.entry_point_result.value.clear();
         self.entry_point_result.cjs_set_value.set(false);
         self.entry_point_result.evaluated_as_cjs.set(false);
-        self.entry_point_result.throw_was_handled.set(None);
+        self.entry_point_result.was_exception_handled.set(None);
         self.set_pending_internal_promise(None);
         self.has_patched_run_main.set(false);
         self.has_module_hooks.set(false);
@@ -6346,7 +6431,7 @@ impl VirtualMachine {
         if shares_global {
             self.undo_process_env_side_effects();
             self.undo_synthetic_allocation_limit();
-            self.undo_source_maps_support();
+            self.reset_source_maps_support();
             return;
         }
 
@@ -6359,14 +6444,14 @@ impl VirtualMachine {
 
         self.undo_process_env_side_effects();
         self.undo_synthetic_allocation_limit();
-        self.undo_source_maps_support();
+        self.reset_source_maps_support();
     }
 
     /// The switch is on the VM, which outlives the file: put the startup value back so a file's setting stays with it.
-    fn undo_source_maps_support(&self) {
+    fn reset_source_maps_support(&self) {
         self.source_mappings
             .set_source_maps_support(SourceMapsSupport::all(
-                (self.transpiler.get().options.transform_options).enable_source_maps,
+                self.transpiler.transform_options().enable_source_maps,
             ));
     }
 
@@ -6405,7 +6490,9 @@ impl VirtualMachine {
         self.restore_test_time_zone();
         if let Some(snapshot) = self.test_isolation_state.proxy_env.get() {
             let mut slots = self.proxy_env_storage.lock();
-            slots.restore(&mut self.transpiler.get().env_mut().map, snapshot);
+            // SAFETY: `restore` reaches the loader's map through this reference alone.
+            let env = unsafe { self.transpiler.env_mut() };
+            slots.restore(&mut env.map, snapshot);
         }
     }
 
@@ -6655,6 +6742,7 @@ impl VirtualMachine {
             return Ok(());
         }
         let dir = VirtualMachine::get().top_level_dir();
+        let mut has_frame_of_throw = false;
 
         for frame in stack {
             let file_slice = frame.source_url.to_utf8();
@@ -6683,6 +6771,10 @@ impl VirtualMachine {
                         write!(writer, bun_core::pretty_fmt!($fmt, false) $(, $arg)*)
                     }
                 };
+            }
+            if frame.is_of_throw && !has_frame_of_throw {
+                has_frame_of_throw = true;
+                pretty_write!("<r>    <d>thrown from:<r>\n")?;
             }
             if has_name && !frame.position.is_invalid() {
                 pretty_write!(
@@ -6762,7 +6854,7 @@ impl VirtualMachine {
                 if let Some(map) = &lookup.source_map
                     && map.has_resolved_source_names
                 {
-                    frame.by_own_source_map = true;
+                    frame.uses_own_source_map = true;
                     if let Some(name) = map.mappings.get_name(lookup.mapping.name_index) {
                         frame.function_name = bun_core::String::clone_utf8(name).into();
                     }
@@ -6883,13 +6975,7 @@ impl VirtualMachine {
         let mut top_frame_is_builtin = false;
         if self.hide_bun_stackframes.get() {
             for (i, frame) in frames.iter().enumerate() {
-                if frame.is_in_builtin_module()
-                    || frame.source_url.is_empty()
-                    || frame.source_url.eq_ascii(b"native")
-                    || frame.source_url.eq_ascii(b"unknown")
-                    || frame.source_url.eq_ascii(b"[unknown]")
-                    || frame.source_url.starts_with_ascii(b"[source:")
-                {
+                if !frame.has_source() {
                     top_frame_is_builtin = true;
                     continue;
                 }
@@ -7373,7 +7459,7 @@ impl VirtualMachine {
                 let mut top_frame: Option<&crate::ZigStackFrame<'_>> = frames.first();
                 if self.hide_bun_stackframes.get() {
                     for frame in frames {
-                        if frame.position.is_invalid() || frame.is_in_builtin_module() {
+                        if frame.position.is_invalid() || !frame.has_source() {
                             continue;
                         }
                         top_frame = Some(frame);
@@ -8004,20 +8090,31 @@ struct OnResolveScope<'a> {
 
 impl<'a> OnResolveScope<'a> {
     fn enter(vm: &'a VirtualMachine) -> Self {
-        vm.transpiler.with_mut(|t| Self {
+        let was_in_on_resolve = vm.is_in_on_resolve.replace(true);
+        let (custom_dir_paths, resolves_for_code_from_disk) = match vm.transpiler.get_if_made() {
+            Some(_) => vm.transpiler.with_mut(|t| {
+                (
+                    t.resolver.custom_dir_paths.take(),
+                    core::mem::take(&mut t.resolver.resolves_for_code_from_disk),
+                )
+            }),
+            None => (None, false),
+        };
+        Self {
             vm,
-            was_in_on_resolve: vm.is_in_on_resolve.replace(true),
-            custom_dir_paths: t.resolver.custom_dir_paths.take(),
-            resolves_for_code_from_disk: core::mem::take(
-                &mut t.resolver.resolves_for_code_from_disk,
-            ),
-        })
+            was_in_on_resolve,
+            custom_dir_paths,
+            resolves_for_code_from_disk,
+        }
     }
 }
 
 impl Drop for OnResolveScope<'_> {
     fn drop(&mut self) {
         self.vm.is_in_on_resolve.set(self.was_in_on_resolve);
+        if self.vm.transpiler.get_if_made().is_none() {
+            return;
+        }
         self.vm.transpiler.with_mut(|t| {
             t.resolver.custom_dir_paths = self.custom_dir_paths;
             t.resolver.resolves_for_code_from_disk = self.resolves_for_code_from_disk;

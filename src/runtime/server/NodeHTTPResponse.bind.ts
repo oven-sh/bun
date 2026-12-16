@@ -44,7 +44,7 @@ export const NodeHTTPResponse = b.class({
       returns: b.any.returning("number", "undefined"),
       passThis: true,
     },
-    endWrittenElsewhere: { capability: "js" },
+    endAfterRawWrite: { capability: "js" },
     finished: { getter: b.bool, pure: true },
     flags: { getter: b.i32, pure: true },
     flushHeaders: {},

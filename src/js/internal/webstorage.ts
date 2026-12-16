@@ -173,10 +173,10 @@ class Items {
   }
 }
 
-const itemsOfStorage = new WeakMap<object, Items>();
+const itemsByStorage = new WeakMap<object, Items>();
 
-function itemsOf(storage: unknown) {
-  const items = itemsOfStorage.get(storage as object);
+function getItems(storage: unknown) {
+  const items = itemsByStorage.get(storage as object);
   if (items === undefined) throw new TypeError("Illegal invocation");
   return items;
 }
@@ -214,47 +214,47 @@ class Storage {
     if (arguments[0] !== kConstructorKey) throw codedError(Error, "ERR_ILLEGAL_CONSTRUCTOR", "Illegal constructor");
     const items = new Items(arguments[1]);
     const storage = new Proxy(this, namedProperties(items));
-    itemsOfStorage.set(storage, items);
-    itemsOfStorage.set(this, items);
+    itemsByStorage.set(storage, items);
+    itemsByStorage.set(this, items);
     return storage as Storage;
   }
 
   get length() {
-    return itemsOf(this).length();
+    return getItems(this).length();
   }
 
   clear() {
-    itemsOf(this).clear();
+    getItems(this).clear();
   }
 
   getItem(key) {
-    const items = itemsOf(this);
+    const items = getItems(this);
     requireArguments("getItem", arguments.length, 1);
     return items.load(`${key}`);
   }
 
   key(index) {
-    const items = itemsOf(this);
+    const items = getItems(this);
     requireArguments("key", arguments.length, 1);
     index = +index | 0;
     return index < 0 ? null : items.keyAt(index);
   }
 
   removeItem(key) {
-    const items = itemsOf(this);
+    const items = getItems(this);
     requireArguments("removeItem", arguments.length, 1);
     items.remove(`${key}`);
   }
 
   setItem(key, value) {
-    const items = itemsOf(this);
+    const items = getItems(this);
     requireArguments("setItem", arguments.length, 2);
     items.store(`${key}`, value);
   }
 
   // inspect() looks at the target of a proxy.
   [Symbol.for("nodejs.util.inspect.custom")]() {
-    const items = itemsOfStorage.get(this);
+    const items = itemsByStorage.get(this);
     if (items === undefined) return this;
     const shown = new ShownStorage();
     for (const key of items.keys()) {
@@ -319,7 +319,7 @@ let hasWarned = false;
 
 export default {
   Storage,
-  itemsOf,
+  getItems,
   get localStorage() {
     if (localStorage !== undefined) return localStorage;
     const location = getOptionValue("--localstorage-file");

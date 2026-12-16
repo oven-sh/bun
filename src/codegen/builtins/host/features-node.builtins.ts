@@ -30,12 +30,22 @@ export default b.declarations(
   ),
 
   extendAll(
-    ["NodeVm", "RuntimeTranspiler", "Macros", "Buffer", "RegExp", "BuiltinSourceText"],
+    ["NodeVm", "RuntimeTranspiler", "Macros", "Buffer", "RegExp", "BuiltinSourceText", "Profilers"],
     ...nativeBindings("Cpp", "NodeVM.cpp", "Bun::createNodeVMBinding"),
   ),
   extendAll(["NodeVm"], "node:vm"),
 
   extendAll(["DataFileLoaders"], "node:module._load"),
+  extendAll(
+    ["FileResolution"],
+    "node:module._resolveFilename",
+    "%ImportMeta%.resolve",
+    "%ImportMeta%.resolveSync",
+    "%ModuleRequire%.resolve",
+    "%ModuleRequirePrototype%.resolve",
+    "Bun.resolve",
+    "Bun.resolveSync",
+  ),
 
   extendAll(
     ["NodeZlib"],
@@ -54,7 +64,7 @@ export default b.declarations(
     ...nativeBindings("Bindgen", "node_zlib_binding.bind.ts", "NativeZstd"),
   ),
   extendAll(
-    ["NodeZlibZip", "LibdeflateCompressor", "ZstdCompressor", "Buffer"],
+    ["NodeZlibZip", "LibdeflateCompressor", "ZstdCompressor", "Buffer", "Date"],
     "%ZipEncoder%",
     "%ZipIndex%",
     "%ZipMember%",
@@ -167,6 +177,7 @@ export default b.declarations(
       "openSync",
       "readFileSync",
       "readdirSync",
+      "realPathBinding",
       "statSync",
       "unlinkSync",
     ),
@@ -296,7 +307,7 @@ export default b.declarations(
       "Bindgen",
       "node_util_binding.bind.ts",
       "assertEncodingValid",
-      "bodyOfDataURL",
+      "bodyFromDataURL",
       "diffNumbers",
       "ecanceledErrorCode",
       "enobufsErrorCode",
@@ -305,11 +316,11 @@ export default b.declarations(
       "getDuplicateErrorFrameRanges",
       "internalErrorEntries",
       "internalErrorName",
-      "mimeTypeOfDataURL",
+      "mimeTypeFromDataURL",
       "moduleToForkInExecutable",
       "normalizeEncoding",
       "parseEnv",
-      "sizeOfBlobToShow",
+      "getBlobDisplaySize",
       "uvTranslateSysError",
     ),
     ...nativeBindings(
@@ -322,7 +333,7 @@ export default b.declarations(
     ),
     ...nativeBindings("NewCppFunction", "NodeUtilTypesModule.cpp", "jsFunctionIsError"),
     ...nativeBindings("NewCppFunction", "UtilInspect.cpp", "jsFunctionGetOwnNonIndexProperties"),
-    ...nativeBindings("NewCppFunction", "UtilInspect.cpp", "jsFunctionSourceOfCallTo"),
+    ...nativeBindings("NewCppFunction", "UtilInspect.cpp", "jsFunctionGetCallerSource"),
   ),
 
   extendAll(["NodeSmallModules"], "node:util/types", "node:constants"),
@@ -366,7 +377,7 @@ export default b.declarations(
     ...nativeBindings(
       "Bindgen",
       "resolver_jsc.bind.ts",
-      "keyOfBuiltinModule",
+      "builtinModuleKey",
       "packageJSONPath",
       "packageScope",
       "resolveInPackageJSON",
@@ -375,8 +386,8 @@ export default b.declarations(
       "NewCppFunction",
       "ModuleHooks.cpp",
       "Bun::jsFunctionAbandonImport",
-      "Bun::jsFunctionClaimOfPlugins",
-      "Bun::jsFunctionDefaultLoaderOfPath",
+      "Bun::jsFunctionGetPluginClaim",
+      "Bun::jsFunctionDefaultLoaderForPath",
       "Bun::jsFunctionFetchModuleAfterLoadHooks",
       "Bun::jsFunctionHasImportSuffix",
       "Bun::jsFunctionImportModuleByKey",
@@ -407,7 +418,7 @@ export default b.declarations(
       "allowedEnvironmentFlags",
       "getOptionValue",
       "optionTable",
-      "presetWords",
+      "presetArgs",
     ),
     ...nativeBindings("Bindgen", "permission.bind.ts", "accessError", "drop", "has"),
   ),
@@ -463,7 +474,7 @@ export default b.declarations(
       "removeUnmanagedFd",
       "workerWithoutScript",
     ),
-    ...nativeBindings("Bindgen", "node_util_binding.bind.ts", "resolveWorkerURL", "scriptOfURL"),
+    ...nativeBindings("Bindgen", "node_util_binding.bind.ts", "resolveWorkerURL", "scriptFromURL"),
   ),
   extendAll(
     ["MessageChannel", "StructuredClone"],
@@ -472,7 +483,7 @@ export default b.declarations(
   extendAll(
     ["ProcessInformation"],
     ...nativeBindings("Bindgen", "node_process.bind.ts", "activeResourceCount"),
-    ...nativeBindings("NewCppFunction", "BunProcess.cpp", "jsFunctionEntriesOfWeakMap"),
+    ...nativeBindings("NewCppFunction", "BunProcess.cpp", "jsFunctionGetWeakMapEntries"),
   ),
   extendAll(
     ["PerformanceTimeline"],
@@ -480,7 +491,7 @@ export default b.declarations(
     ...nativeBindings("NewCppFunction", "GCPerformanceEntries.cpp", "jsFunctionSetGCPerformanceEntryListener"),
   ),
   extendAll(["SourceMaps"], ...nativeBindings("Bindgen", "sourcemap.bind.ts", "ownSourceMap", "readSourceMap")),
-  extendAll(["NodePath"], ...nativeBindings("NewCppFunction", "BunProcess.cpp", "jsFunctionGetEnvUnlessOfProcess")),
+  extendAll(["NodePath"], ...nativeBindings("NewCppFunction", "BunProcess.cpp", "jsFunctionGetEnvOverride")),
   extendAll(
     ["WebStreams", "StructuredClone"],
     ...nativeBindings("NewCppFunction", "streams/JSReadableStream.cpp", "jsFunctionReadableStreamTee"),
@@ -505,7 +516,7 @@ export default b.declarations(
       "NewCppFunction",
       "StructuredCloneBinding.cpp",
       "jsFunctionMarkTransferMode",
-      "jsFunctionSetSidesOfTransferredTransformStream",
+      "jsFunctionSetTransformStreamSides",
     ),
   ),
   extendAll(["AbortSignal"], ...nativeBindings("Bindgen", "EventTarget.bind.ts", "abortWithReason")),

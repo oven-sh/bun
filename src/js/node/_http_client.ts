@@ -11,7 +11,7 @@ const {
   startPerf,
   stopPerf,
   builtinChannel,
-  optionOf,
+  readOption,
 } = require("internal/shared");
 const kClientRequestStatistics = Symbol("ClientRequestStatistics");
 const {
@@ -385,7 +385,7 @@ function ClientRequest(input?, options?, cb?): void {
   // The same mark keeps what this request's key established out of the Agent's pools and sessions.
   // The Agent spreads its options over the request's, so only a callback that a spread copies replaces this one.
   if (
-    optionOf(options, "pskCallback") &&
+    readOption(options, "pskCallback") &&
     protocol === "https:" &&
     !ObjectPrototypePropertyIsEnumerable.$call(this.agent?.options ?? kEmptyObject, "pskCallback")
   ) {

@@ -222,7 +222,8 @@ fn default_lets_nothing_be_removed() {
         starts_workers_from_unseen_code: true,
         names_bun_build: false,
         can_reach_test_runner: true,
-        of_modules_in_image: FeatureSet::EMPTY,
+        linked_module_features: FeatureSet::EMPTY,
+        builtin_functions: Vec::new(),
     };
     assert_eq!(features_of(&[use_of_word(ABSENT_WORD)]), expected);
 }
@@ -320,16 +321,17 @@ fn no_record_gives_empty_list_and_no_cause() {
         starts_workers_from_unseen_code: true,
         names_bun_build: false,
         can_reach_test_runner: false,
-        of_modules_in_image: FeatureSet::EMPTY,
+        linked_module_features: FeatureSet::EMPTY,
+        builtin_functions: Vec::new(),
     };
     assert_eq!(features_of(&[]), expected);
 }
 
 #[test]
-fn each_feature_that_leaves_with_its_module_has_one() {
+fn every_module_owned_feature_has_a_module() {
     assert_eq!(
-        features_of_modules(RuntimeModule::ALL),
-        Feature::all_that_leave_with_their_module()
+        linked_module_features(RuntimeModule::ALL),
+        Feature::all_owned_by_builtin_modules()
     );
 }
 
@@ -380,7 +382,8 @@ fn bun_build_is_named_where_it_is_seen_asked_for_more_than_a_bundle() {
     let asked = features_of(&[bundling(), checking()]);
     assert!(asked.names_bun_build);
     assert!(asked.uses(Feature::Bundler));
-    assert!(!asked.uses(Feature::Check));
+    assert!(asked.names(Feature::Check));
+    assert!(!features_of(&[bundling()]).uses(Feature::Check));
     let inspected = features_of(&[use_of(Feature::Bundler), use_of(Feature::Check)]);
     assert!(!inspected.names_bun_build);
     assert!(inspected.names(Feature::Bundler));
@@ -436,7 +439,8 @@ fn result_with_image_gives_its_records() {
         starts_workers_from_unseen_code: true,
         names_bun_build: false,
         can_reach_test_runner: true,
-        of_modules_in_image: FeatureSet::EMPTY,
+        linked_module_features: FeatureSet::EMPTY,
+        builtin_functions: Vec::new(),
     };
     assert_eq!(used_features_of_result(b"image"), expected);
 }

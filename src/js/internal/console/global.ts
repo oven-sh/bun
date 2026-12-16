@@ -1,7 +1,7 @@
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/console/global.js
 const isInspectable = $newCppFunction("BunDebugger.cpp", "jsFunction_isInspectable", 0);
 const { InspectorConsoleMethod, inspectorConsoleCall } = require("internal/inspector/console_call");
-const { optionOf } = require("internal/shared");
+const { readOption } = require("internal/shared");
 
 const { captureStackTrace } = Error;
 const replaceAll: (this: string, from: string, to: string) => string = String.prototype.replaceAll;
@@ -31,7 +31,7 @@ function wrap(name: string, method: Function) {
 /** Gives `console` the state of a `Console`, and answers the methods for it. */
 function bindGlobalConsole(
   globalConsole: any,
-  isUnseenStreamTTY: (fd: number) => boolean | undefined,
+  isUntouchedStreamTTY: (fd: number) => boolean | undefined,
   tryPrintLine: (fd: number, text: string) => boolean,
   setHasOpenGroup: (value: boolean) => void,
 ) {
@@ -55,11 +55,11 @@ function bindGlobalConsole(
   const withoutColors = { __proto__: null };
   console[symbols.kGetInspectOptions] = (fd: number) => (hasColors(fd) ? withColors : withoutColors);
   function hasColors(fd: number) {
-    if (optionOf(Bun.env, "FORCE_COLOR") !== undefined) return Bun.enableANSIColors;
-    const isTTY = isUnseenStreamTTY(fd);
+    if (readOption(Bun.env, "FORCE_COLOR") !== undefined) return Bun.enableANSIColors;
+    const isTTY = isUntouchedStreamTTY(fd);
     if (isTTY !== undefined) return isTTY && require("internal/tty").getColorDepth(process.env) > 2;
     const stream = fd === 1 ? console._stdout : console._stderr;
-    return optionOf(stream, "isTTY") && (typeof stream.getColorDepth !== "function" || stream.getColorDepth() > 2);
+    return readOption(stream, "isTTY") && (typeof stream.getColorDepth !== "function" || stream.getColorDepth() > 2);
   }
 
   const kGroupIndent = Object.getOwnPropertySymbols(console).find(key => key.description === "kGroupIndent")!;

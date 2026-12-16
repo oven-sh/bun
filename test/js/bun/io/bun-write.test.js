@@ -994,9 +994,7 @@ int posix_fadvise(int fd, off_t offset, off_t len, int advice) {
   });
 
   // `resp.body` materialises the body as a native ByteStream; once the
-  // transfer finishes the FetchTasklet is freed, but the body's PendingValue
-  // kept `task` / `on_start_buffering` pointing at the freed tasklet, and
-  // `Bun.write(path, resp)` then called `on_start_buffering(task)`.
+  // transfer finishes the FetchTasklet is freed, so `body_source` must be cleared.
   it.skipIf(!isASAN).each([
     ["getReader().read() then releaseLock()", "const rd = resp.body.getReader(); await rd.read(); rd.releaseLock();"],
     ["resp.body getter", "resp.body;"],

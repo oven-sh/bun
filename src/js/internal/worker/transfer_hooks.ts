@@ -27,7 +27,7 @@ function load(id: string) {
   throw new TypeError(`Missing internal module '${id}'`);
 }
 
-function serializeWith(object, method) {
+function serializeWithMethod(object, method) {
   const result = $isCallable(method) ? method.$call(object) : undefined;
   if (!$isObject(result)) throw new DOMException("Cannot clone object of unsupported type.", "DataCloneError");
   const socket = result[kOwnedSocket];
@@ -45,10 +45,10 @@ export default {
     return $isCallable(method) ? method.$call(object) : undefined;
   },
   transfer(object) {
-    return serializeWith(object, object[kTransfer]);
+    return serializeWithMethod(object, object[kTransfer]);
   },
   clone(object) {
-    return serializeWith(object, object[kClone]);
+    return serializeWithMethod(object, object[kClone]);
   },
   create(deserializeInfo: string) {
     const { 0: id, 1: name } = deserializeInfo.split(":", 2);

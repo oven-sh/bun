@@ -236,7 +236,7 @@ function loadImpl(): Loaded {
   // run only after loadImpl completes.
   _loaded = { REPL_MODE_SLOPPY, REPL_MODE_STRICT, Recoverable } as Loaded;
 
-  const { makeRequireFunction, addBuiltinLibsToObject, isBuiltinLibOfEval, markAsSideEffectFree } = require("internal/repl/node-shims");
+  const { makeRequireFunction, addBuiltinLibsToObject, isEvalBuiltinLibGlobal, markAsSideEffectFree } = require("internal/repl/node-shims");
   // Lazy: acorn's ~122 KB source parses on first property access, not on
   // require('node:repl'); don't destructure at module scope.
   const acorn = require("internal/repl/acorn");
@@ -1267,7 +1267,7 @@ function loadImpl(): Loaded {
         this[kContextId] = context = vm.createContext(vm.constants.DONT_CONTEXTIFY);
         ArrayPrototypeForEach(ObjectGetOwnPropertyNames(globalThis), name => {
           // Only set properties that do not already exist as a global builtin.
-          if (!getGlobalBuiltins().has(name) && !isBuiltinLibOfEval(name)) {
+          if (!getGlobalBuiltins().has(name) && !isEvalBuiltinLibGlobal(name)) {
             ObjectDefineProperty(context, name, {
               __proto__: null,
               ...ObjectGetOwnPropertyDescriptor(globalThis, name),

@@ -166,7 +166,9 @@ const websocketMask: Route[] = [
   [view => require("node:http").websocketMask(eight(), view, eight(), 0, 8), () => new Uint8Array(4)],
   [view => require("node:http").websocketMask(eight(), eight().subarray(0, 4), view, 0, 8)],
 ];
-const fillRandom: Route[] = [[view => new (require("node:wasi").WASI)({ version: "preview1" }).bindings.randomFillSync(view)]];
+const fillRandom: Route[] = [
+  [view => new (require("node:wasi").WASI)({ version: "preview1" }).bindings.randomFillSync(view)],
+];
 const routes: Record<string, Route[]> = {
   "native:Bindgen:Crypto.bind.ts:timingSafeEqual": timingSafeEqual,
   "%NativeFunctions%.CryptoBindTsTimingSafeEqual": timingSafeEqual,
@@ -259,8 +261,10 @@ for (const name of ["MD4", "MD5", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512"
 }
 
 const byZip = "internal/zip has asked the view for its buffer by then, or has made it itself";
-const inHandshake = "node:tls calls it in a later turn, on a connection; it takes its bytes as importRecordable does";
-const byDTLS = "only node:dtls holds it, which a compiled program cannot load; it takes its bytes as %SecureContext%.prototype.setTicketKeys does";
+const handshakeOnlyReason =
+  "node:tls calls it in a later turn, on a connection; it takes its bytes as importRecordable does";
+const dtlsOnlyReason =
+  "only node:dtls holds it, which a compiled program cannot load; it takes its bytes as %SecureContext%.prototype.setTicketKeys does";
 const notCalled: Record<string, string> = {
   "%TypedArray%": "it throws whatever it is handed",
   "%LinkTimeConstant:isTypedArrayOutOfBounds%": "no name of a program leads to it",
@@ -275,19 +279,20 @@ const notCalled: Record<string, string> = {
   "%ZipWriter%.prototype.finish": byZip,
   "%ZipWriter%.prototype.pass": byZip,
   "%ZipEncoder%.prototype.push": "internal/zip calls it in a later tick, when the view has been weighed",
-  "native:Bindgen:socket_body.bind.ts:answerTLSCallback": inHandshake,
-  "%NativeFunctions%.Socket_bodyBindTsAnswerTLSCallback": inHandshake,
-  "native:Bindgen:socket_body.bind.ts:writeBypassingTLS": inHandshake,
-  "%NativeFunctions%.Socket_bodyBindTsWriteBypassingTLS": inHandshake,
-  "%DTLSContext%.prototype.setALPN": byDTLS,
-  "%DTLSContext%.prototype.setPSK": byDTLS,
-  "%DTLSContext%.prototype.setTicketKeys": byDTLS,
-  "%DTLSSessionHandle%.prototype.exportKeyingMaterial": byDTLS,
-  "%DTLSSessionHandle%.prototype.send": byDTLS,
+  "native:Bindgen:socket_body.bind.ts:answerTLSCallback": handshakeOnlyReason,
+  "%NativeFunctions%.Socket_bodyBindTsAnswerTLSCallback": handshakeOnlyReason,
+  "native:Bindgen:socket_body.bind.ts:writeBypassingTLS": handshakeOnlyReason,
+  "%NativeFunctions%.Socket_bodyBindTsWriteBypassingTLS": handshakeOnlyReason,
+  "%DTLSContext%.prototype.setALPN": dtlsOnlyReason,
+  "%DTLSContext%.prototype.setPSK": dtlsOnlyReason,
+  "%DTLSContext%.prototype.setTicketKeys": dtlsOnlyReason,
+  "%DTLSSessionHandle%.prototype.exportKeyingMaterial": dtlsOnlyReason,
+  "%DTLSSessionHandle%.prototype.send": dtlsOnlyReason,
   "Atomics.wait": "it asks for shared memory, which never lies in the cell",
   "Atomics.waitAsync": "it asks for shared memory, which never lies in the cell",
 };
-const isForTestsOfBunAlone = (path: string) => /(ArchiveInternals|InternalSourceMap|[Bb]un_string_jsc|[Dd]ecodeURIComponentSIMD)/.test(path);
+const isForTestsOfBunAlone = (path: string) =>
+  /(ArchiveInternals|InternalSourceMap|[Bb]un_string_jsc|[Dd]ecodeURIComponentSIMD)/.test(path);
 
 function callWith(entry: Listed, row: Row, taker: Operand, view: ArrayBufferView): boolean {
   const callee = reach(entry.token) as any;

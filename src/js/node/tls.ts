@@ -6,7 +6,7 @@ const EventEmitter = require("node:events");
 const addServerName = $bindgen("Listener.bind.ts", "addServerName");
 const setListenerSecureContext = $bindgen("Listener.bind.ts", "setSecureContext");
 const firstFlightBeforeFin = $bindgen("socket_body.bind.ts", "firstFlightBeforeFin");
-const { throwNotImplemented, kEmptyObject, kInternalAssertionSuffix, optionOf } = require("internal/shared");
+const { throwNotImplemented, kEmptyObject, kInternalAssertionSuffix, readOption } = require("internal/shared");
 const { idnaToASCII } = require("internal/url");
 const {
   throwOnInvalidTLSArray,
@@ -620,7 +620,7 @@ function TLSSocket(socket?, options?) {
     }
   }
 
-  const enableTrace = optionOf(options, "enableTrace");
+  const enableTrace = readOption(options, "enableTrace");
   if (enableTrace != null) validateBoolean(enableTrace, "options.enableTrace");
   else if (traceTls && !tlsTracingWarned) {
     tlsTracingWarned = true;
@@ -1045,7 +1045,7 @@ function Server(options, secureConnectionListener): void {
   }
   if (options != null) {
     takeServerCallbacks(this, options);
-    const enableTrace = optionOf(options, "enableTrace");
+    const enableTrace = readOption(options, "enableTrace");
     if (enableTrace != null) this[kEnableTrace] = enableTrace;
   }
   const psk = options != null ? readPskOptions(options, true) : undefined;
@@ -1277,39 +1277,13 @@ function createServer(options, connectionListener) {
 }
 let DEFAULT_ECDH_CURVE = "auto";
 // https://github.com/Jarred-Sumner/uSockets/blob/fafc241e8664243fc0c51d69684d5d02b9805134/src/crypto/openssl.cpp#L519-L523
-let DEFAULT_MIN_VERSION = "TLSv1.2",
-  DEFAULT_MAX_VERSION = "TLSv1.3";
-let hasAssignedDefaultCiphers = false;
+let DEFAULT_MIN_VERSION = $bindgen("node_tls_binding.bind.ts", "getDefaultMinVersion")(),
+  DEFAULT_MAX_VERSION = $bindgen("node_tls_binding.bind.ts", "getDefaultMaxVersion")();
 let traceTls = false;
 let tlsTracingWarned = false;
 
-// Node seeds the protocol-version defaults from its --tls-min-vX.Y /
-// --tls-max-vX.Y CLI flags; the equivalent flags reach us through
-// process.execArgv. The lowest requested minimum and the highest requested
-// maximum win when several are passed, matching node_options precedence.
 {
-  const execArgv = require("internal/options").getOptionNames();
-  const ofCommandLine = execArgv.slice(execArgv.length - process.execArgv.length);
-  // `bun test --tls-min-v1.3` is not in process.execArgv.
-  for (const bound of ["min-v1.0", "min-v1.1", "min-v1.2", "min-v1.3", "max-v1.2", "max-v1.3"]) {
-    const flag = `--tls-${bound}`;
-    const isOn = require("internal/options").getOptionValue(flag) === true;
-    if (isOn && !execArgv.includes(flag)) ofCommandLine.push(flag);
-    else if (!isOn && !ofCommandLine.includes(flag)) execArgv.push(`--no-tls-${bound}`);
-  }
-  // A bound on the command line takes the place of the one in NODE_OPTIONS.
-  const hasFlag = (flag: string) => {
-    const family = flag.slice(0, "--tls-min-".length);
-    const words = ofCommandLine.some(word => word.startsWith(family)) ? ofCommandLine : execArgv;
-    return words.lastIndexOf(flag) > words.lastIndexOf(`--no-${flag.slice(2)}`);
-  };
   traceTls = require("internal/options").getOptionValue("--trace-tls") === true;
-  if (hasFlag("--tls-min-v1.0")) DEFAULT_MIN_VERSION = "TLSv1";
-  else if (hasFlag("--tls-min-v1.1")) DEFAULT_MIN_VERSION = "TLSv1.1";
-  else if (hasFlag("--tls-min-v1.2")) DEFAULT_MIN_VERSION = "TLSv1.2";
-  else if (hasFlag("--tls-min-v1.3")) DEFAULT_MIN_VERSION = "TLSv1.3";
-  if (hasFlag("--tls-max-v1.3")) DEFAULT_MAX_VERSION = "TLSv1.3";
-  else if (hasFlag("--tls-max-v1.2")) DEFAULT_MAX_VERSION = "TLSv1.2";
 
   const types: string[] = getDefaultCACertificateTypes();
   if (ArrayPrototypeIncludes.$call(types, "bundled")) {
@@ -1595,9 +1569,9 @@ function getCACertificates(type = "default") {
 }
 
 function getDefaultCiphers() {
-  if (!hasAssignedDefaultCiphers) return $processBindingConstants.crypto.defaultCoreCipherList;
-  // TLS_ will always be present until SSL_CTX_set_cipher_list is supported see default_ciphers.h
   const ciphers = getTLSDefaultCiphers();
+  if (ciphers === null) return $processBindingConstants.crypto.defaultCoreCipherList;
+  // TLS_ will always be present until SSL_CTX_set_cipher_list is supported see default_ciphers.h
   return `TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256${ciphers ? ":" + ciphers : ""}`;
 }
 
@@ -1621,7 +1595,6 @@ const tlsExports = {
       newNativeSecureContext({ ciphers: value });
     }
     setTLSDefaultCiphers(value);
-    hasAssignedDefaultCiphers = true;
   },
   get DEFAULT_ECDH_CURVE() {
     return DEFAULT_ECDH_CURVE;

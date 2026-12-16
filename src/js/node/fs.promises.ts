@@ -9,12 +9,11 @@ const {
   validateAbortSignal,
   validateEncoding,
   validateOneOf,
-  warnOnNonPortableTemplate,
 } = require("internal/validators");
 
-const { asyncWrap: asyncResources, optionOf } = require("internal/shared");
-// An async function that awaits has a frame in the stack of the error.
-const isInStackTraces: boolean = $bindgen("node_options_binding.bind.ts", "startedAsNode")();
+const { asyncWrap: asyncResources, readOption } = require("internal/shared");
+// Only an async function that awaits appears in the error's stack trace.
+const keepsAsyncStackFrames: boolean = $bindgen("node_options_binding.bind.ts", "startedAsNode")();
 
 const constants = $processBindingConstants.fs;
 
@@ -67,11 +66,11 @@ async function* watch(
     maxQueue = 2048,
     overflow = "ignore",
   } = {
-    persistent: optionOf(options, "persistent"),
-    recursive: optionOf(options, "recursive"),
-    encoding: optionOf(options, "encoding"),
-    maxQueue: optionOf(options, "maxQueue"),
-    overflow: optionOf(options, "overflow"),
+    persistent: readOption(options, "persistent"),
+    recursive: readOption(options, "recursive"),
+    encoding: readOption(options, "encoding"),
+    maxQueue: readOption(options, "maxQueue"),
+    overflow: readOption(options, "overflow"),
   };
   const { signal, ignore } = options;
 
@@ -294,7 +293,7 @@ function readFileFrom(fdOrPath, options) {
   return request(_readFile(fdOrPath, options));
 }
 
-async function readFileInNextTurn(fileHandleOrFd, isHandle: boolean, options) {
+async function readFileAfterImmediate(fileHandleOrFd, isHandle: boolean, options) {
   await new Promise(resolve => setImmediate(resolve));
   return isHandle ? withHandle(readFileFrom, fileHandleOrFd, [options]) : readFileFrom(fileHandleOrFd, options);
 }
@@ -331,12 +330,12 @@ async function raceWithSignal<T>(signal: AbortSignal, start: () => Promise<T>) {
   return await Promise.race([operation, promise]);
 }
 
-function statWrap<F extends (target: any, options?: any) => Promise<unknown>>(fn: F, name: string): F {
+function wrapStat<F extends (target: any, options?: any) => Promise<unknown>>(fn: F, name: string): F {
   return asyncWrap(
     function (target, options) {
       if (options === undefined) return fn.$call(fs, target);
       validateObject(options, "options");
-      const signal = optionOf(options, "signal");
+      const signal = readOption(options, "signal");
       if (signal === undefined) return fn.$call(fs, target, options);
       return raceWithSignal(signal, () => fn.$call(fs, target, options));
     } as F,
@@ -344,9 +343,9 @@ function statWrap<F extends (target: any, options?: any) => Promise<unknown>>(fn
   );
 }
 
-const namesResourceOfLstat =
+const lstatNeedsNamespacedResource =
   process.platform === "win32" && !IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")();
-const lstatNamingResource = async function (path, options?) {
+const lstatWithNamespacedResource = async function (path, options?) {
   try {
     return await fs.lstat(path, options);
   } catch (error: any) {
@@ -377,7 +376,7 @@ const exports = {
   chmod: asyncWrap(fs.chmod, "chmod"),
   fchmod: asyncWrap(fs.fchmod, "fchmod"),
   fchown: asyncWrap(fs.fchown, "fchown"),
-  fstat: statWrap(fs.fstat, "fstat"),
+  fstat: wrapStat(fs.fstat, "fstat"),
   fsync: asyncWrap(fs.fsync, "fsync"),
   fdatasync: asyncWrap(fs.fdatasync, "fdatasync"),
   ftruncate: asyncWrap(fs.ftruncate, "ftruncate"),
@@ -391,14 +390,14 @@ const exports = {
         },
   lchown: asyncWrap(fs.lchown, "lchown"),
   link: asyncWrap(fs.link, "link"),
-  lstat: statWrap(namesResourceOfLstat ? lstatNamingResource : fs.lstat, "lstat"),
+  lstat: wrapStat(lstatNeedsNamespacedResource ? lstatWithNamespacedResource : fs.lstat, "lstat"),
   mkdir: asyncWrap(fs.mkdir, "mkdir"),
   mkdtemp: async function mkdtemp(prefix, options?) {
-    warnOnNonPortableTemplate(prefix);
+    require("internal/fs/validators").warnOnNonPortableTemplate(prefix);
     return request(fs.mkdtemp(prefix, options));
   } as typeof fs.mkdtemp,
   mkdtempDisposable: async function mkdtempDisposable(prefix, options) {
-    warnOnNonPortableTemplate(prefix);
+    require("internal/fs/validators").warnOnNonPortableTemplate(prefix);
     const path = await fs.mkdtemp(prefix, options);
     // Stash the full path in case of process.chdir()
     const fullPath = $bindgen("node_path.bind.ts", "resolveWithRealCwd")(path);
@@ -423,7 +422,7 @@ const exports = {
     const isHandle = fileHandleOrFdOrPath?.[kFd] !== undefined;
     if ((isHandle || typeof fileHandleOrFdOrPath === "number") && options?.signal?.aborted === false) {
       // Node asks for the size first, so what aborts in this turn of the event loop comes before the read.
-      return readFileInNextTurn(fileHandleOrFdOrPath, isHandle, options);
+      return readFileAfterImmediate(fileHandleOrFdOrPath, isHandle, options);
     }
     if (isHandle) return withHandle(readFileFrom, fileHandleOrFdOrPath, [options]);
     return readFileFrom(fileHandleOrFdOrPath, options);
@@ -436,7 +435,7 @@ const exports = {
   readlink: asyncWrap(fs.readlink, "readlink"),
   realpath: asyncWrap(fs.realpathNative, "realpath"),
   rename: asyncWrap(fs.rename, "rename"),
-  stat: statWrap(fs.stat, "stat"),
+  stat: wrapStat(fs.stat, "stat"),
   symlink: asyncWrap(fs.symlink, "symlink"),
   truncate: asyncWrap(fs.truncate, "truncate"),
   unlink: asyncWrap(fs.unlink, "unlink"),
@@ -473,7 +472,7 @@ const exports = {
       try {
         return await request(fs.rm(path, options));
       } catch (err: any) {
-        if (retries >= (optionOf(options, "maxRetries") ?? 0) || !rmRetryErrorCodes.includes(err?.code)) throw err;
+        if (retries >= (readOption(options, "maxRetries") ?? 0) || !rmRetryErrorCodes.includes(err?.code)) throw err;
       }
       const { promise, resolve } = Promise.withResolvers<void>();
       setTimeout(resolve, ++retries * (options!.retryDelay ?? 100));
@@ -526,7 +525,7 @@ async function closeFileHandle(fd: number) {
 // TODO: remove this in favor of just returning js functions that don't check `this`
 function asyncWrap<F extends (...args: any[]) => Promise<unknown>>(fn: F, name: string): F;
 function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
-  const wrapped = isInStackTraces
+  const wrapped = keepsAsyncStackFrames
     ? async function (...args: unknown[]) {
         return await request(fn.$apply(fs, args));
       }
@@ -1209,7 +1208,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       let endingCleanup = false;
       let errored = false;
       // Not in Node. The position has moved past the bytes of a failed write, so a later write would leave a hole.
-      let failedWrite: { reason: unknown; failsEnd: boolean } | undefined;
+      let failedWrite: { reason: unknown; rejectsEnd: boolean } | undefined;
       let error: unknown;
       let asyncPending = 0;
       let released = false;
@@ -1333,7 +1332,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
             if (errored) return;
             closing = false;
             closed = true;
-            if (failedWrite?.failsEnd) pendingEnd!.reject(failedWrite.reason);
+            if (failedWrite?.rejectsEnd) pendingEnd!.reject(failedWrite.reason);
             else pendingEnd!.resolve(totalBytesWritten);
             pendingEnd = null;
           },
@@ -1363,7 +1362,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
           return start();
         });
         writeQueue = operation.$then(ignoreWriteQueueResult, reason => {
-          if (started || pos >= 0) failedWrite ??= { reason, failsEnd: !closing };
+          if (started || pos >= 0) failedWrite ??= { reason, rejectsEnd: !closing };
         });
         return operation;
       }
@@ -1421,7 +1420,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         }
       }
 
-      function refuseWrite(signal: AbortSignal | undefined) {
+      function getWriteRejection(signal: AbortSignal | undefined) {
         if (errored) return Promise.$reject(error);
         if (failedWrite) return Promise.$reject(failedWrite.reason);
         if (closed) return Promise.$reject($ERR_INVALID_STATE_TypeError("The writer is closed"));
@@ -1435,7 +1434,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         write(chunk, options = kEmptyObject) {
           chunk = toWriterUint8Array(chunk);
           const signal = getWriterSignal(options);
-          const refusal = refuseWrite(signal);
+          const refusal = getWriteRejection(signal);
           if (refusal) return refusal;
           const length = chunk.byteLength;
           if (bytesRemaining >= 0 && length > bytesRemaining) {
@@ -1451,7 +1450,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         writev(chunks, options = kEmptyObject) {
           chunks = convertChunks(chunks);
           const signal = getWriterSignal(options);
-          const refusal = refuseWrite(signal);
+          const refusal = getWriteRejection(signal);
           if (refusal) return refusal;
           let totalSize = 0;
           for (let i = 0; i < chunks.length; i++) {
@@ -1554,7 +1553,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
             return Promise.$reject(error);
           }
           if (closed) {
-            return failedWrite?.failsEnd ? Promise.$reject(failedWrite.reason) : Promise.$resolve(totalBytesWritten);
+            return failedWrite?.rejectsEnd ? Promise.$reject(failedWrite.reason) : Promise.$resolve(totalBytesWritten);
           }
           if (closing) {
             return pendingEnd!.promise;
@@ -1764,7 +1763,7 @@ async function writeFileAsyncIterator(fdOrPath, iterable, optionsOrEncoding, fla
   let signal: AbortSignal | null = null;
   if (typeof optionsOrEncoding === "object") {
     encoding = optionsOrEncoding?.encoding ?? (encoding || "utf8");
-    flag = optionOf(optionsOrEncoding, "flag") || flag || "w";
+    flag = readOption(optionsOrEncoding, "flag") || flag || "w";
     mode = optionsOrEncoding?.mode ?? (mode || 0o666);
     signal = optionsOrEncoding?.signal ?? null;
     if (signal?.aborted) {

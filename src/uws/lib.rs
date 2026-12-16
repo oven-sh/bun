@@ -3,7 +3,7 @@
 #![warn(unused_must_use)]
 use core::ffi::c_void;
 
-use bun_core::{CStrRef, ZStr};
+use bun_core::CStrRef;
 
 // ──────────────────────────────────────────────────────────────────────────
 // Thin re-exports from uws_sys / runtime
@@ -87,16 +87,6 @@ extern "C" fn BUN__warn__extra_ca_load_failed(filename: CStrRef<'_>, error_msg: 
 }
 
 pub use bun_uws_sys::LIBUS_SOCKET_DESCRIPTOR;
-
-mod c {
-    unsafe extern "C" {
-        pub(crate) safe fn us_get_default_ciphers() -> bun_core::CStrRef<'static>;
-    }
-}
-
-pub fn get_default_ciphers() -> &'static ZStr {
-    ZStr::from_cstr(c::us_get_default_ciphers().to_cstr())
-}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // ssl_wrapper
@@ -854,10 +844,8 @@ pub mod ssl_wrapper {
                 HandshakeOutcome::InlineRejected | HandshakeOutcome::HandshakeError(None) => {
                     (false, self.verify_error())
                 }
-                // The callback below copies `reason` before this borrow ends.
                 HandshakeOutcome::HandshakeError(Some(reason)) => {
-                    // SAFETY: `reason` is NUL-terminated and outlives the report.
-                    (false, unsafe { us_ssl_protocol_error(reason.as_ptr()) })
+                    (false, us_ssl_protocol_error(reason.into()))
                 }
                 // node:tls reads a failure with no error after end() as its own close.
                 HandshakeOutcome::Aborted => (false, us_bun_verify_error_t::default()),
@@ -893,7 +881,7 @@ pub mod ssl_wrapper {
         }
 
         /// The SSL's X509 verdict. Shutdown state does not change it.
-        fn verify_error(&self) -> us_bun_verify_error_t {
+        fn verify_error(&self) -> us_bun_verify_error_t<'static> {
             match self.ssl_ref() {
                 Some(ssl) => us_ssl_socket_verify_error_from_ssl(ssl),
                 None => us_bun_verify_error_t::default(),

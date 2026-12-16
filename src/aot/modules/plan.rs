@@ -1278,11 +1278,25 @@ impl ModuleGraph {
 
     /// `limit` of `__export(lib, { limit: () => limit }); lib.limit`: the variables of the file that members name.
     pub fn bindings_read_as_members(&self, file: FileId) -> impl Iterator<Item = SymbolId> + '_ {
-        let members = self.row(file).fixed_members.iter();
-        members.filter_map(move |&(_, (_, member))| match member {
+        let row = self.row(file);
+        let members = row.fixed_members.iter();
+        let members = members.filter_map(move |&(_, (_, member))| match member {
             Member::Binding(symbol) if symbol.file == file => Some(symbol.id),
             _ => None,
-        })
+        });
+        let spread = row.namespaces_spread.iter().flat_map(|it| &it.1);
+        members.chain(spread.map(|it| it.1))
+    }
+
+    /// The `{ ...lib }` of `__export(lib, { limit: () => limit })`: the names and the variables behind their getters.
+    pub fn names_of_namespace_spread(
+        &self,
+        file: FileId,
+        spread: ExprId,
+    ) -> Option<&[(Atom, SymbolId)]> {
+        let spreads = &self.row(file).namespaces_spread;
+        let place = spreads.binary_search_by_key(&spread, |it| it.0).ok()?;
+        (self.runs_body_once(ModuleRef::File(file))).then_some(&spreads[place].1[..])
     }
 
     fn stores_what_variable_holds(
@@ -1625,10 +1639,24 @@ impl ModuleGraph {
             ModuleRef::Facade(_) | ModuleRef::Check(_) => true,
             ModuleRef::Inner { file, callback } => {
                 let inner = self.wrapped().of_callback(file, callback);
-                inner.is_some_and(|inner| inner.caches_evaluation_error)
+                inner.is_some_and(|inner| {
+                    inner.caches_evaluation_error || self.is_never_required_behind_throw(module)
+                })
             }
             ModuleRef::Runtime(_) | ModuleRef::External { .. } => false,
         }
+    }
+
+    /// Every call that evaluates the wrapped module stands in the top-level code of a body, where nothing catches what the module throws.
+    fn is_never_required_behind_throw(&self, module: ModuleRef) -> bool {
+        let ModuleRef::Inner { file, .. } = module else {
+            return false;
+        };
+        !self.runs_tests()
+            && !self.may_be_reevaluated(file)
+            && !self
+                .plan
+                .has(&self.plan.order.is_required_at_any_time, module)
     }
 
     pub fn find_commonjs_main(&self, entry_points: &[EntryPoint]) -> Option<FileId> {

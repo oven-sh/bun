@@ -323,7 +323,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         while p.lexer.token != T::TCloseBrace {
             let mut alias = p.parse_clause_alias(b"export")?;
             let mut alias_loc = p.lexer.loc();
-            let spec_lo_for_strip = alias_loc.start as u32;
+            let strip_spec_lo = alias_loc.start as u32;
             let mut erased_spec_lo: Option<u32> = None;
 
             let name = LocRef {
@@ -364,7 +364,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 // "export { type as as 'foo' }"
                                 let _ = p.parse_clause_alias(b"export").unwrap_or(b"");
                                 had_type_only_exports = true;
-                                erased_spec_lo = Some(spec_lo_for_strip);
+                                erased_spec_lo = Some(strip_spec_lo);
                                 p.lexer.next()?;
                             } else {
                                 // "export { type as as }"
@@ -390,7 +390,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             });
                         } else {
                             had_type_only_exports = true;
-                            erased_spec_lo = Some(spec_lo_for_strip);
+                            erased_spec_lo = Some(strip_spec_lo);
                         }
                     } else {
                         // The name can actually be a keyword if we're really an "export from"
@@ -424,7 +424,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
 
                         had_type_only_exports = true;
-                        erased_spec_lo = Some(spec_lo_for_strip);
+                        erased_spec_lo = Some(strip_spec_lo);
                     }
                 } else {
                     if p.lexer.is_contextual_keyword(b"as") {

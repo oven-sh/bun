@@ -181,7 +181,7 @@ test("readFile fills the view under `buffer` of its options, answers a Buffer ov
     await read(options);
     expect(receivers, name).toEqual([options, 11]);
 
-    const optionsOf = (row: Overload) =>
+    const findOptionsParameter = (row: Overload) =>
       row.parameters.find(({ operand }) =>
         typeof operand === "string"
           ? false
@@ -192,10 +192,10 @@ test("readFile fills the view under `buffer` of its options, answers a Buffer ov
     const paths = [`%NodeJSFS%.prototype.${name}`];
     if (name === "readFileSync") paths.push("native:Bindgen:node_fs_binding.bind.ts:readFileSync");
     for (const path of paths) {
-      const rows = rowsOf(path).filter(row => takesAnObject(optionsOf(row)));
+      const rows = rowsOf(path).filter(row => takesAnObject(findOptionsParameter(row)));
       expect(rows, path).not.toBeEmpty();
       for (const row of rows) {
-        const bag = optionsOf(row);
+        const bag = findOptionsParameter(row);
         expect(bag.namedMembers, path).toContain("buffer");
         const kept = (row.transfers as { from: Place & { path?: unknown[] }; to: Place }[]).filter(
           ({ from, to }) => from.place === "Member" && from.path?.join() === "buffer" && to.place === "NativeMemory",

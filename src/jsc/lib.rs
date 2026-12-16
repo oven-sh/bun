@@ -193,7 +193,7 @@ pub use self::js_value::{
 // and is wired into `event_loop::tick` directly at link time. No fn-pointer
 // hook is re-exported from the crate root.
 pub use self::array_buffer::{
-    ArrayBuffer, BinaryType, JSCArrayBuffer, PinnedArrayBuffer, TypedArrayType,
+    ArrayBuffer, BinaryType, HeldVector, JSCArrayBuffer, PinnedArrayBuffer, TypedArrayType,
 };
 pub use self::console_object as ConsoleObject;
 pub use self::console_object::Formatter;
@@ -1210,6 +1210,8 @@ pub use self::saved_source_map as SavedSourceMap;
 // ──────────────────────────────────────────────────────────────────────────
 #[path = "VirtualMachine.rs"]
 pub mod virtual_machine;
+
+pub mod lazy_transpiler;
 #[path = "VmHandle.rs"]
 pub mod vm_handle;
 pub use self::virtual_machine as VirtualMachine;

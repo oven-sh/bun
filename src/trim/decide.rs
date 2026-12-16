@@ -3,6 +3,8 @@ use std::collections::VecDeque;
 
 use bun_removable_features::{EnteredFrom, Feature, FeatureSet, TrimFeature};
 
+use bun_options_types::trim::TrimRequest;
+
 use crate::model::{
     Decision, EdgeStrength, FeatureEdges, OptionRequirement, RetainReason, Retained, TrimInput,
     UnseenCodeCause, UsedFeatures,
@@ -38,6 +40,28 @@ const TEST_RUNNER_RETAINED_BY_NAME: Feature = Feature::Test;
 
 // A path that is computed at run time may name a data file on disk: JSON, TOML, text.
 const LOADS_FILES_FROM_DISK: Feature = Feature::DataFileLoaders;
+
+// What is made with the first is guarded by the second as well, where the trim table has no edge that says so.
+pub const NEEDED_ALONG_WITH: [(Feature, Feature); 13] = [
+    // The engine parses the JSON files itself.
+    (LOADS_FILES_FROM_DISK, Feature::JsonParse),
+    // What names a module at run time may name one that has to be looked for.
+    (LOADS_FILES_FROM_DISK, Feature::FileResolution),
+    (Feature::RuntimeTranspiler, Feature::FileResolution),
+    (Feature::Interpreter, Feature::FileResolution),
+    (Feature::Plugin, Feature::FileResolution),
+    (Feature::Test, Feature::FileResolution),
+    // A module that was missing when the program was built is looked for when it runs, and the resolver makes the error.
+    (Feature::ModuleFailureOperations, Feature::FileResolution),
+    // What runs from its text calls functions that the compiler has not seen it call.
+    (Feature::Interpreter, Feature::BuiltinFunctions),
+    (Feature::BuiltinSourceText, Feature::BuiltinFunctions),
+    // These hand out a Date.
+    (Feature::Cookie, Feature::Date),
+    (Feature::Cron, Feature::Date),
+    (Feature::S3Client, Feature::Date),
+    (Feature::Test, Feature::Date),
+];
 
 // It may also name a file with code, which is transpiled and interpreted. Of Bun's APIs such a file finds what the program uses, like evaluated text.
 const RUNS_FILES_FROM_DISK: [Feature; 4] = [
@@ -93,14 +117,15 @@ impl RetainedFeatures {
 pub fn decide(input: &TrimInput<'_>, edges: &FeatureEdges) -> Decision {
     let request = input.request;
     let requirements = collect_requirements(input.settings);
+    let removed = features_that_request_removes(request);
     let mut retained = compute_seed(input, &requirements, edges);
     retain_what_allowed_builtins_need(&mut retained, edges);
     if !request.removes_unused {
         retain_all_a_program_can_enter(&mut retained, input);
     }
-    close(&mut retained, edges);
-    retain_what_its_executables_enter(&mut retained);
-    close(&mut retained, edges);
+    close(&mut retained, edges, &removed);
+    retain_what_its_executables_enter(&mut retained, &removed);
+    close(&mut retained, edges, &removed);
 
     let mut unretained = FeatureSet::EMPTY;
     if request.removes_unused || input.is_program_compiled() {
@@ -130,6 +155,14 @@ pub fn decide(input: &TrimInput<'_>, edges: &FeatureEdges) -> Decision {
         retained: collect_retained(&present, retained.reasons),
         requirements,
     }
+}
+
+fn features_that_request_removes(request: &TrimRequest) -> FeatureSet {
+    let mut removed = FeatureSet::from_features(&request.remove_internal);
+    for name in &request.remove {
+        removed.union_with(&name.features());
+    }
+    removed
 }
 
 fn compute_seed(
@@ -216,8 +249,8 @@ fn can_enter_test_runner(used: &UsedFeatures) -> bool {
         || used.can_start_worker_from_unseen_code()
 }
 
-fn retain_what_its_executables_enter(retained: &mut RetainedFeatures) {
-    if retained.set.contains(Feature::AotCompiler) {
+fn retain_what_its_executables_enter(retained: &mut RetainedFeatures, removed: &FeatureSet) {
+    if retained.set.contains(Feature::AotCompiler) && !removed.contains(Feature::AotCompiler) {
         let reason = RetainReason::NeededBy {
             feature: Feature::AotCompiler,
             strength: EdgeStrength::RecoverableGuard,
@@ -248,9 +281,9 @@ fn retain_all_a_program_can_enter(retained: &mut RetainedFeatures, input: &TrimI
         features.subtract(&Feature::all_entered_from(EnteredFrom::CompiledCode));
         if !builds_executables && !can_enter_test_runner(input.used) {
             features.subtract(&FeatureSet::from_features(&[Feature::Test]));
-            // What could load any module by name could load "bun:test" too.
-            features.subtract(&Feature::all_that_leave_with_their_module());
-            features.union_with(&input.used.of_modules_in_image);
+            // A program that can load arbitrary modules by name can also load "bun:test", so it does not get here.
+            features.subtract(&Feature::all_owned_by_builtin_modules());
+            features.union_with(&input.used.linked_module_features);
         }
     }
     retained.insert_set(&features, RetainReason::NotRequested);
@@ -314,9 +347,13 @@ fn language_features() -> FeatureSet {
     features
 }
 
-fn close(retained: &mut RetainedFeatures, edges: &FeatureEdges) {
+// A feature that is removed by request needs nothing: its code is gone.
+fn close(retained: &mut RetainedFeatures, edges: &FeatureEdges, removed: &FeatureSet) {
     let mut worklist: VecDeque<Feature> = retained.set.iter().collect();
     while let Some(feature) = worklist.pop_front() {
+        if removed.contains(feature) {
+            continue;
+        }
         for edge in edges.leaving(feature) {
             if !edge.is_followed && edge.to != RETAINED_BY_EVERY_EDGE {
                 continue;
@@ -327,6 +364,18 @@ fn close(retained: &mut RetainedFeatures, edges: &FeatureEdges) {
             };
             if retained.insert(edge.to, reason) {
                 worklist.push_back(edge.to);
+            }
+        }
+        for (_, needed) in NEEDED_ALONG_WITH
+            .iter()
+            .filter(|(first, _)| *first == feature)
+        {
+            let reason = RetainReason::NeededBy {
+                feature,
+                strength: EdgeStrength::AbortingGuard,
+            };
+            if retained.insert(*needed, reason) {
+                worklist.push_back(*needed);
             }
         }
     }
@@ -351,7 +400,6 @@ fn collect_retained(present: &FeatureSet, mut reasons: Vec<Retained>) -> Vec<Ret
 
 #[cfg(test)]
 mod tests {
-    use bun_options_types::trim::TrimRequest;
     use bun_removable_features::{Removal, RuntimeRequirement, features_running_uncompiled_code};
 
     use super::*;
@@ -506,7 +554,7 @@ mod tests {
 
     #[test]
     fn close_terminates_on_cycle() {
-        let [first, second] = [Feature::ALL[0], Feature::ALL[1]];
+        let [first, second] = [Feature::RegExp, Feature::DataView];
         let mut retained = RetainedFeatures {
             set: FeatureSet::EMPTY,
             reasons: Vec::new(),
@@ -515,6 +563,7 @@ mod tests {
         close(
             &mut retained,
             &references(&[(first, second), (second, first)]),
+            &FeatureSet::EMPTY,
         );
         assert_eq!(retained.set, FeatureSet::from_features(&[first, second]));
         assert_eq!(retained.reasons.len(), 2);
@@ -607,7 +656,10 @@ mod tests {
         }
         let kept_of_host = FeatureSet::from_features(&ALWAYS_ENTERED);
         for &feature in Feature::ALL {
-            if !feature.is_engine() && !kept_of_host.contains(feature) {
+            let is_needed = NEEDED_ALONG_WITH
+                .iter()
+                .any(|&(_, needed)| needed == feature);
+            if !feature.is_engine() && !kept_of_host.contains(feature) && !is_needed {
                 assert!(decision.unused.contains(feature), "{feature:?}");
             }
         }
@@ -689,6 +741,7 @@ mod tests {
         let expected = decide_request(&used, &removing_unused()).unused;
         assert_eq!(by_name.unused, expected);
         assert!(!by_name.unused.contains(Feature::DataFileLoaders));
+        assert!(!by_name.unused.contains(Feature::JsonParse));
         assert!(by_name.unused.contains(Feature::RuntimeTranspiler));
         assert!(by_name.unused.contains(Feature::Interpreter));
     }
@@ -939,9 +992,9 @@ mod tests {
     }
 
     #[test]
-    fn feature_of_a_module_stays_where_program_can_load_it() {
+    fn module_owned_feature_is_kept_if_module_is_reachable() {
         let whole = TrimRequest::default();
-        for feature in Feature::all_that_leave_with_their_module().iter() {
+        for feature in Feature::all_owned_by_builtin_modules().iter() {
             let keeps =
                 |used: UsedFeatures| !decide_request(&used, &whole).unused.contains(feature);
             assert!(!keeps(using(&[])), "{feature:?}");
@@ -957,7 +1010,7 @@ mod tests {
                 assert!(keeps(UsedFeatures::with_cause(cause)), "{cause:?}");
             }
             assert!(keeps(UsedFeatures {
-                of_modules_in_image: FeatureSet::from_features(&[feature]),
+                linked_module_features: FeatureSet::from_features(&[feature]),
                 ..using(&[])
             }));
             let option = decide_with_option(RuntimeRequirement::RuntimeCode, &whole);
@@ -1138,6 +1191,34 @@ mod tests {
         let by_name = decide_request(&used, &request);
         assert_eq!(by_name.unretained, by_use.unretained);
         assert!(by_name.unused.contains(Feature::Sql));
+    }
+
+    #[test]
+    fn removed_feature_keeps_nothing() {
+        let requirements = references(&[(Feature::Sql, Feature::Glob)]);
+        let used = using(&[Feature::Sql]);
+        let without_sql = [
+            TrimRequest {
+                remove_internal: vec![Feature::Sql],
+                ..removing_unused()
+            },
+            TrimRequest {
+                remove: vec![TrimFeature::Sql],
+                ..removing_unused()
+            },
+        ];
+        for request in without_sql {
+            let decision = decide_with_edges(&used, &request, &requirements);
+            assert!(decision.unused.contains(Feature::Sql));
+            assert_eq!(decision.removal_of(Feature::Glob), Removal::Unused);
+        }
+        let used = using(&[Feature::Sql, Feature::Glob]);
+        let request = TrimRequest {
+            remove_internal: vec![Feature::Sql],
+            ..removing_unused()
+        };
+        let decision = decide_with_edges(&used, &request, &requirements);
+        assert_eq!(decision.removal_of(Feature::Glob), Removal::Present);
     }
 
     #[test]

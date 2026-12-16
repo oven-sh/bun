@@ -193,7 +193,7 @@ type Object<'a> = JsWrapper<'a, AbortSignalRef>;
 static OVERRIDES: Overrides = Overrides {
     did_change_listeners: Some(did_change_listeners),
     default_max_listeners: DefaultMaxListeners::Unlimited,
-    has_name_in_brackets: true,
+    has_bracketed_name: true,
     ..Overrides::NONE
 };
 
@@ -382,7 +382,7 @@ impl AbortSignal {
     }
 
     /// So that it can be made again, too, when the JS object of this signal has been collected.
-    fn share_default_reason_of(&self, source: &AbortSignal) {
+    fn inherit_default_reason(&self, source: &AbortSignal) {
         let reason = source.default_reason.get();
         (self.default_reason).set(reason.filter(|it| !matches!(it, DefaultReason::Native(_))));
     }
@@ -537,7 +537,7 @@ impl AbortSignal {
             let dependents = this.links.get().map(|it| it.dependents.take());
             let dependents: Vec<_> = (dependents.into_iter().flat_map(Ordered::into_values))
                 .filter_map(|it| it.upgrade())
-                .inspect(|it| it.share_default_reason_of(self))
+                .inspect(|it| it.inherit_default_reason(self))
                 .map(|it| Aborting::start(AbortSignalRef(it), &cx.heap, reason, objects))
                 .collect();
             let mut result = this.run_steps(cx, reason, so_far);
@@ -836,7 +836,7 @@ impl AbortSignalRef {
             let object = signal.object_in(&cx.heap);
             if let Some(aborted) = sources().find(|it| it.aborted()) {
                 let reason = aborted.reason(&cx.heap);
-                signal.share_default_reason_of(&aborted);
+                signal.inherit_default_reason(&aborted);
                 signal.abort_with(cx, reason).map_err(Stopped::from)?;
                 return Ok(object);
             }

@@ -1722,6 +1722,52 @@ describe("a handshake in flight", () => {
   );
 });
 
+test("a long header for a destroyed session gets no stateless reset", async () => {
+  const accepted = Promise.withResolvers<any>();
+  await using server = await listen(session => accepted.resolve(session), {
+    sni: { "*": { keys: [key], certs: [cert] } },
+    alpn: ["quic-test"],
+  });
+  const { port } = server.address!;
+  let clientPort = 0;
+  let lastFlight = Buffer.alloc(0);
+  let relaying = true;
+  const relay = await Bun.udpSocket({
+    hostname: "127.0.0.1",
+    socket: {
+      data(socket, packet, from) {
+        if (!relaying) return;
+        if (from !== port) {
+          clientPort = from;
+          if (packet[0] & 0x80) lastFlight = Buffer.from(packet);
+        }
+        socket.send(packet, from === port ? clientPort : port, "127.0.0.1");
+      },
+    },
+  });
+  try {
+    const client = await connect(`127.0.0.1:${relay.port}`, { alpn: "quic-test", verifyPeer: "manual" });
+    const session = await accepted.promise;
+    await session.opened;
+    relaying = false;
+    client.destroy();
+    session.destroy();
+    await Promise.all([client.closed, session.closed]);
+
+    const resets: bigint[] = [];
+    const cid = lastFlight.subarray(6, 6 + lastFlight[5]);
+    for (const datagram of [lastFlight, Buffer.concat([Buffer.from([0x40]), cid, Buffer.alloc(55)])]) {
+      const received = server.stats.packetsReceived;
+      relay.send(datagram, port, "127.0.0.1");
+      while (server.stats.packetsReceived === received) await new Promise(resolve => setImmediate(resolve));
+      resets.push(server.stats.statelessResetCount);
+    }
+    expect(resets).toEqual([0n, 1n]);
+  } finally {
+    relay.close();
+  }
+});
+
 // lsquic queues a stateless reset for retry when its send would block.
 describe("endpoint.close() with an unsent stateless reset", () => {
   test.skipIf(!isASAN || !isLinux)(
@@ -1794,4 +1840,32 @@ describe("endpoint.close() with an unsent stateless reset", () => {
     // LeakSanitizer needs more than the default 5 s on a debug build.
     60_000,
   );
+});
+
+test("a Proxy can keep the names that native code asks it for", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "--expose-internals",
+      "--experimental-quic",
+      "--no-warnings",
+      "-e",
+      `const names = [];
+       const get = (_, name) => (names.push(name) < 3 ? () => {} : undefined);
+       try {
+         require("internal/test/binding").internalBinding("quic").setCallbacks(new Proxy({}, { get }));
+       } catch (error) {
+         console.log(error.code, names.join());
+       }`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "ERR_MISSING_ARGS onEndpointClose,onSessionApplication,onSessionClose\n",
+    stderr: "",
+    exitCode: 0,
+  });
 });

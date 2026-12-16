@@ -15,7 +15,7 @@ use super::event_target::{EventTarget, Slot};
 use super::ordered::Ordered;
 use super::performance_entry::{self as entry, Name, PerformanceEntry};
 use super::performance_observer::{self as observer, PerformanceObserver};
-use super::performance_resource_timing::{FetchTimes, Marked};
+use super::performance_resource_timing::{FetchTimes, MarkResourceTimingArgs};
 use super::transfer_list::type_error;
 use crate::bindgen::{
     Error, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result, StrongWrapper, to_js,
@@ -197,7 +197,7 @@ fn no_such_mark<'a>(cx: &mut JsScope<'a>, name: Name<'a>) -> JsResult<Error<'a>>
 
 /// `performance.nodeTiming` has it, or -1.
 #[cold]
-fn time_of_milestone(name: Name<'_>) -> Option<f64> {
+fn milestone_time(name: Name<'_>) -> Option<f64> {
     let name = bun_core::String::from_wtf(name.to_atom());
     let (milestone, _) = [
         (Milestone::NodeStart, "nodeStart"),
@@ -265,8 +265,8 @@ impl Performance {
         let resources = self.resources.buffer.borrow();
         f(match kind {
             None => {
-                let of_user = merge(marks.entries(name), measures.entries(name));
-                merge(of_user, resources.entries(name))
+                let user_entries = merge(marks.entries(name), measures.entries(name));
+                merge(user_entries, resources.entries(name))
             }
             Some(EntryType::Mark) => marks.entries(name),
             Some(EntryType::Measure) => measures.entries(name),
@@ -320,7 +320,7 @@ impl Performance {
             MarkOrTime::Mark(name) => name,
         };
         let time = (self.marks.borrow().named(name).last()).map(|it| it.entry.get_start_time());
-        match time.or_else(|| time_of_milestone(name)) {
+        match time.or_else(|| milestone_time(name)) {
             Some(time) => Ok(time),
             None => Err(no_such_mark(cx, name)?),
         }
@@ -574,7 +574,7 @@ impl Performance {
         status: JsLocal<'a>,
         delivery_type: JsLocal<'a>,
     ) -> Result<'a, entry::Object<'a>> {
-        let marked = Marked {
+        let marked = MarkResourceTimingArgs {
             timing,
             url,
             initiator_type,

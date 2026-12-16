@@ -2163,7 +2163,7 @@ function write_(
     len ??= typeof chunk === "string" ? Buffer.byteLength(chunk, encoding) : chunk.byteLength;
     // After an uncork() too many the count is below zero, which in Node holds every later chunk back until end().
     if (msg[kCorked] > 0) {
-      chunksHeldBy(msg).push(chunk, encoding, callback);
+      ensureChunkedBuffer(msg).push(chunk, encoding, callback);
       msg[kChunkedLength] += len!;
       ret = msg.writableLength < msg.writableHighWaterMark;
     } else {
@@ -2182,9 +2182,9 @@ function write_(
   return ret;
 }
 
-function chunksHeldBy(msg: $Node.OutgoingMessage) {
+function ensureChunkedBuffer(msg: $Node.OutgoingMessage) {
   let held = msg[kChunkedBuffer];
-  // Every response of the native server begins with one shared empty list. Whoever holds chunks back lays a list of the response's own first.
+  // Responses of the native server start out sharing one empty array; allocate a private one before the first push.
   if (held === http.responseRoad.noChunks) {
     ("unlikely");
     (msg.$exchange?.response ?? msg)[kChunkedBuffer] = held = [];

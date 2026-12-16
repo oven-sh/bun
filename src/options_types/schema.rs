@@ -87,8 +87,8 @@ pub mod api {
         pub target: Option<Target>,
         /// env_files
         pub env_files: Vec<Box<[u8]>>,
-        /// `env_files` do not take the place of the default files.
-        pub env_files_add_to_defaults: bool,
+        /// `env_files` are loaded in addition to the default files.
+        pub env_files_extend_defaults: bool,
         /// disable_default_env_files
         pub disable_default_env_files: bool,
         /// extension_order

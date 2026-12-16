@@ -4,8 +4,8 @@
 // The array identity must stay stable: the nextTick closure captures it once at setup.
 const tickInitHooks: Array<(asyncId: number, type: string, triggerAsyncId: number, resource: object) => void> = [];
 
-const running: { tickToRun: ((tock: any) => any) | undefined; lastAsyncId: number } = {
-  tickToRun: undefined,
+const running: { prepareTick: ((tock: any) => any) | undefined; lastAsyncId: number } = {
+  prepareTick: undefined,
   lastAsyncId: 1,
 };
 

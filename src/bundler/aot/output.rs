@@ -98,7 +98,7 @@ pub(crate) fn finish_build(
         engine,
         summary,
         starts_workers_from_unseen_code,
-        features_of_modules,
+        linked_module_features,
         names_of_worker_files: _,
         names_followed: _,
         names_plugin,
@@ -108,6 +108,7 @@ pub(crate) fn finish_build(
         program_files: _,
         prefixed_forms: _,
         names_added_to_builtins,
+        importers,
     } = compilation;
     let ProgramSummary {
         entry_points: entry_paths,
@@ -122,7 +123,7 @@ pub(crate) fn finish_build(
         output_files,
         engine,
         starts_workers_from_unseen_code,
-        features_of_modules,
+        linked_module_features,
         entry_points,
         root_directory: Vec::new(),
         root_folders_spelled,
@@ -130,6 +131,7 @@ pub(crate) fn finish_build(
         holds_source_paths,
         names_plugin,
         names_added_to_builtins,
+        importers,
         further_package_names: Vec::new(),
         refused_data: Vec::new(),
         files_for_file_system: Default::default(),

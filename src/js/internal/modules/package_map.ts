@@ -7,7 +7,7 @@ const { getImportConditions, getRequireConditions, resolveInPackageJSON } = requ
 interface PackageMap {
   path: string;
   packages: Map<string, { path: string; dependencies: Map<string, string> }>;
-  keyOfPath: Map<string, string>;
+  keysByPath: Map<string, string>;
 }
 let packageMap: PackageMap | undefined;
 
@@ -33,7 +33,7 @@ function loadPackageMap(path: string): PackageMap {
   }
   if (!data.packages || typeof data.packages !== "object") throw invalidPackageMap(path, 'missing "packages" object');
 
-  const map: PackageMap = { path, packages: new Map(), keyOfPath: new Map() };
+  const map: PackageMap = { path, packages: new Map(), keysByPath: new Map() };
   const baseURL = pathToFileURL(path);
   for (const [key, { url, dependencies }] of Object.entries<any>(data.packages)) {
     if (url === "") throw invalidPackageMap(path, `package "${key}" has an empty "url" field`);
@@ -59,7 +59,7 @@ function loadPackageMap(path: string): PackageMap {
     } catch (cause) {
       throw invalidPackageMap(path, `package "${key}" has invalid file url "${url}"`, cause);
     }
-    const other = map.keyOfPath.get(packagePath);
+    const other = map.keysByPath.get(packagePath);
     if (other !== undefined) {
       throw invalidPackageMap(
         path,
@@ -67,7 +67,7 @@ function loadPackageMap(path: string): PackageMap {
       );
     }
     map.packages.set(key, { path: packagePath, dependencies: new Map(Object.entries(dependencies ?? {})) });
-    map.keyOfPath.set(packagePath, key);
+    map.keysByPath.set(packagePath, key);
   }
   return map;
 }
@@ -76,15 +76,15 @@ function getPackageMap(path: string) {
   if (packageMap !== undefined) return packageMap;
   process.emitWarning("Package maps is an experimental feature and might change at any time", "ExperimentalWarning");
   // What is left in use if the file is broken.
-  packageMap = { path, packages: new Map(), keyOfPath: new Map() };
+  packageMap = { path, packages: new Map(), keysByPath: new Map() };
   return (packageMap = loadPackageMap(path));
 }
 
 /** --experimental-package-map: the path that Bun's resolver takes in the place of a bare specifier. */
 function resolveWithPackageMap(mapPath: string, specifier: string, referrer: string, isESM: boolean): string {
-  const { path, packages, keyOfPath } = getPackageMap(mapPath);
+  const { path, packages, keysByPath } = getPackageMap(mapPath);
   let directory = resolve(referrer);
-  while (!keyOfPath.has(directory)) {
+  while (!keysByPath.has(directory)) {
     if (dirname(directory) === directory) {
       throw $ERR_PACKAGE_MAP_EXTERNAL_FILE(
         `Cannot resolve "${specifier}" from "${referrer}": file is not within any package defined in ${path}`,
@@ -94,7 +94,7 @@ function resolveWithPackageMap(mapPath: string, specifier: string, referrer: str
   }
   const packageName = specifier.split("/", specifier[0] === "@" ? 2 : 1).join("/");
   const subpath = "." + specifier.slice(packageName.length);
-  const key = packages.get(keyOfPath.get(directory)!)!.dependencies.get(packageName);
+  const key = packages.get(keysByPath.get(directory)!)!.dependencies.get(packageName);
   if (key === undefined) {
     if (isESM) throw $ERR_MODULE_NOT_FOUND(`Cannot find package '${specifier}' imported from ${referrer}`);
     const error: any = new Error(`Cannot find module '${specifier}'\nRequire stack:\n- ${referrer}`);

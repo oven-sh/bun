@@ -43,7 +43,7 @@ pub(crate) fn throw_err_invalid_arg_type(
     )
 }
 
-fn kind_of_name(name: &str) -> &'static str {
+fn argument_or_property(name: &str) -> &'static str {
     match bun_core::strings::contains_char(name.as_bytes(), b'.') {
         true => "property",
         false => "argument",
@@ -63,7 +63,7 @@ pub(crate) fn invalid_arg_type(
             global_this,
             format_args!(
                 "The \"{name}\" {} must be {expected}. Received {received}",
-                kind_of_name(name)
+                argument_or_property(name)
             ),
         ),
         Err(err) => err,
@@ -83,7 +83,7 @@ pub(crate) fn invalid_arg_value(
             global_this,
             format_args!(
                 "The {} '{name}' {reason}. Received {received}",
-                kind_of_name(name)
+                argument_or_property(name)
             ),
         ),
         Err(err) => err,
@@ -91,12 +91,12 @@ pub(crate) fn invalid_arg_value(
 }
 
 /// `validateArray(value, name)`, then `value.length`.
-pub(crate) fn length_of_array(
+pub(crate) fn validated_array_length(
     global_this: &JSGlobalObject,
     value: JSValue,
     name: &str,
 ) -> JsResult<u32> {
-    if !value.is_array_or_proxy_of_one() {
+    if !value.is_array_or_array_proxy() {
         return Err(invalid_arg_type(
             global_this,
             name,

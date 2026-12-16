@@ -9,34 +9,34 @@ const { extname, isAbsolute } = require("node:path");
 const {
   conditionsForResolver,
   defaultLoad,
-  defaultLoaderOfPath,
+  defaultLoaderForPath,
   defaultResolve,
   detectModuleFormat,
-  formatsOfText,
+  textFormats,
   formatsWithoutSource,
   getCWDURL,
   getFormat,
   getImportConditions,
   getRequireConditions,
   getSource,
-  hasFormatOfBun,
+  hasBunFormat,
   isBuiltin,
-  isBuiltinOfBun,
+  isBunBuiltin,
   isBuiltinURL,
   isExistingBuiltinURL,
-  isLeftToBun,
-  isLeftToPlugins,
-  isOfPlugin,
+  defaultsToBunLoader,
+  requiresPluginLoader,
+  isPluginModule,
   keyToURL,
   loaderNames,
-  loadsAsByDefault,
+  isDefaultLoadContext,
   mayBeLoadedByPlugin,
-  packageTypeOf,
+  getPackageType,
   resolveWithPlugins,
   stringify,
-  throwIfWithoutDrive,
+  throwIfDriveless,
   throwUnknownModuleFormat,
-  urlOfResolved,
+  resolvedKeyToURL,
   urlToKey,
   withoutQuery,
 } = require("internal/modules/defaults");
@@ -102,14 +102,14 @@ const resolveHooks: ModuleHooks[] = [];
 const loadHooks: ModuleHooks[] = [];
 /** Blocks on the thread of the module.register() hooks. */
 let hooksThread: AsyncHooks | undefined;
-/** Set on that thread, whose own imports go through the hooks registered so far. Answers promises. */
-let hooksOfThisThread: AsyncHooks | undefined;
+/** Set on the hooks thread, whose own imports go through the hooks registered so far. Its methods return promises. */
+let inThreadHooks: AsyncHooks | undefined;
 
 /** Set while a virtual file system is mounted (internal/vfs/loader). It takes the place of the default steps. */
 let virtualFiles: any;
 
 function hasUserHooks() {
-  return resolveHooks.length || loadHooks.length || hooksThread || hooksOfThisThread;
+  return resolveHooks.length || loadHooks.length || hooksThread || inThreadHooks;
 }
 
 function didChangeHooks() {
@@ -259,38 +259,38 @@ function assertSource(source, allowString: boolean) {
   );
 }
 
-function code(source: Code["source"], loader: number, moduleType = ModuleType.Detect): Code {
+function createCode(source: Code["source"], loader: number, moduleType = ModuleType.Detect): Code {
   return { source, loader, moduleType };
 }
 
 // For the line that `node` shows above an uncaught exception.
-const textsOfHooks =
+const hookSourcesByPath =
   !IS_COMPILED_AHEAD_OF_TIME && require("internal/options").startedAsNode()
-    ? require("internal/process/fatal_exception").textsOfHooks
+    ? require("internal/process/fatal_exception").hookSourcesByPath
     : undefined;
 
-function javaScriptCode(key: string, source, isTypeScript: boolean, moduleType: ModuleType) {
+function createJavaScriptCode(key: string, source, isTypeScript: boolean, moduleType: ModuleType) {
   assertSource(source, true);
-  const loaderOfPath = defaultLoaderOfPath(withoutQuery(key), false);
-  const hasJSX = loaderOfPath === Loader.TSX || (loaderOfPath === Loader.JSX && !isTypeScript);
+  const pathLoader = defaultLoaderForPath(withoutQuery(key), false);
+  const hasJSX = pathLoader === Loader.TSX || (pathLoader === Loader.JSX && !isTypeScript);
   const loader = isTypeScript ? (hasJSX ? Loader.TSX : Loader.TS) : hasJSX ? Loader.JSX : Loader.JS;
   source = stringify(source);
-  textsOfHooks?.set(withoutQuery(key), source);
-  if (process.env.NODE_V8_COVERAGE) require("internal/v8/coverage").setSourceOfModule(key, source);
-  return code(source, loader, moduleType);
+  hookSourcesByPath?.set(withoutQuery(key), source);
+  if (process.env.NODE_V8_COVERAGE) require("internal/v8/coverage").setModuleSource(key, source);
+  return createCode(source, loader, moduleType);
 }
 
 // A hook that gives no source leaves the file to the loader of require(), which tells for itself what is in it.
-function codeOfRequiredFile(key: string, url: string) {
+function loadRequiredFileCode(key: string, url: string) {
   if (mayBeLoadedByPlugin(key) && key === urlToKey(url)) return undefined;
-  throwIfWithoutDrive(url);
+  throwIfDriveless(url);
   const source = readFileSync(new URL(url));
   const path = withoutQuery(key);
-  let loader = defaultLoaderOfPath(path, false);
+  let loader = defaultLoaderForPath(path, false);
   if (loader < Loader.JSX || loader > Loader.TSX) loader = Loader.JS;
   const isCommonJS =
     path.endsWith(".cjs") || path.endsWith(".cts") || detectModuleFormat(source, loader) === "commonjs";
-  return javaScriptCode(key, source, loader >= Loader.TS, isCommonJS ? ModuleType.CommonJS : ModuleType.ESM);
+  return createJavaScriptCode(key, source, loader >= Loader.TS, isCommonJS ? ModuleType.CommonJS : ModuleType.ESM);
 }
 
 function translate(key: string, url: string, { format, source, isDefault }: Loaded): Code | undefined {
@@ -298,48 +298,50 @@ function translate(key: string, url: string, { format, source, isDefault }: Load
     if (!isExistingBuiltinURL(url)) throw $ERR_UNKNOWN_BUILTIN_MODULE(`No such built-in module: ${url}`);
     return undefined;
   }
-  if (isDefault) return format === "bun" ? undefined : void throwIfWithoutDrive(url);
+  if (isDefault) return format === "bun" ? undefined : void throwIfDriveless(url);
   switch (format) {
     case "module":
-      return javaScriptCode(key, source, false, ModuleType.ESM);
+      return createJavaScriptCode(key, source, false, ModuleType.ESM);
     case "module-typescript":
-      return javaScriptCode(key, source, true, ModuleType.ESM);
+      return createJavaScriptCode(key, source, true, ModuleType.ESM);
     case "commonjs":
-      return source == null ? codeOfRequiredFile(key, url) : javaScriptCode(key, source, false, ModuleType.CommonJS);
+      return source == null
+        ? loadRequiredFileCode(key, url)
+        : createJavaScriptCode(key, source, false, ModuleType.CommonJS);
     case "commonjs-typescript":
-      return javaScriptCode(key, source, true, ModuleType.CommonJS);
+      return createJavaScriptCode(key, source, true, ModuleType.CommonJS);
     case "typescript":
-      return javaScriptCode(key, source, true, ModuleType.Detect);
+      return createJavaScriptCode(key, source, true, ModuleType.Detect);
     case "json": {
       assertSource(source, true);
       const text = stringify(source);
-      return code(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text, Loader.JSON);
+      return createCode(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text, Loader.JSON);
     }
     case "wasm":
       assertSource(source, false);
-      return code(
+      return createCode(
         isArrayBufferView(source)
           ? new Uint8Array(source.buffer, source.byteOffset, source.byteLength)
           : new Uint8Array(source as ArrayBuffer),
         Loader.Wasm,
       );
     case "addon":
-      return code(`process.dlopen(module, __filename);`, Loader.JS, ModuleType.CommonJS);
+      return createCode(`process.dlopen(module, __filename);`, Loader.JS, ModuleType.CommonJS);
   }
   if (formatsWithoutSource.has(format)) return undefined;
-  if (!formatsOfText.has(format)) throwUnknownModuleFormat(url, format);
+  if (!textFormats.has(format)) throwUnknownModuleFormat(url, format);
   assertSource(source, true);
-  return code(stringify(source), loaderNames.indexOf(format));
+  return createCode(stringify(source), loaderNames.indexOf(format));
 }
 
 // What the resolve hooks have said about a module, until it is loaded.
 const resolutions = new Map<string, Resolution>();
-function remember(resolution: Resolution, type = "") {
+function storeResolution(resolution: Resolution, type = "") {
   const key = urlToKey(resolution.url);
   resolutions.set(`${type}\0${key}`, resolution);
   return key;
 }
-function recall(key: string, type = ""): Resolution {
+function takeResolution(key: string, type = ""): Resolution {
   const resolution = resolutions.get(`${type}\0${key}`);
   if (resolution === undefined) return { url: keyToURL(key) };
   resolutions.delete(`${type}\0${key}`);
@@ -357,7 +359,7 @@ function resolveImportSync(specifier: string, parentURL, importAttributes, isImp
         defaultResolve(specifier, context, isImportCall)
       );
     }
-    if (!virtualFiles?.concernsImport(specifier, context.parentURL)) {
+    if (!virtualFiles?.handlesImport(specifier, context.parentURL)) {
       return defaultResolve(specifier, context, isImportCall);
     }
     const url = virtualFiles.resolveImport(specifier, context.parentURL, context.conditions);
@@ -365,12 +367,13 @@ function resolveImportSync(specifier: string, parentURL, importAttributes, isImp
   });
 }
 
-function loadOnThreadOfHooks(url: string, context): Loaded {
+function loadOnHooksThread(url: string, context): Loaded {
   try {
     return hooksThread!.load(url, context);
   } catch (error: any) {
-    if ((error?.code !== "ENOENT" && error?.code !== "ERR_UNKNOWN_FILE_EXTENSION") || !isLeftToPlugins(url))
+    if ((error?.code !== "ENOENT" && error?.code !== "ERR_UNKNOWN_FILE_EXTENSION") || !requiresPluginLoader(url)) {
       throw error;
+    }
     return { format: "bun", source: null, isDefault: true };
   }
 }
@@ -382,22 +385,22 @@ function loadImportSync(url: string, format, importAttributes): Loaded {
     importAttributes,
     getImportConditions(),
     (url, context) =>
-      hooksThread && !isOfPlugin(url)
-        ? loadOnThreadOfHooks(url, loadHooks.length ? context : { format, importAttributes })
+      hooksThread && !isPluginModule(url)
+        ? loadOnHooksThread(url, loadHooks.length ? context : { format, importAttributes })
         : {
             ...defaultLoad(url, context, false),
-            isDefault: !virtualFiles?.ownsURL(url) && loadsAsByDefault(url, context),
+            isDefault: !virtualFiles?.ownsURL(url) && isDefaultLoadContext(url, context),
           },
     validateLoadSloppy,
   );
 }
 
 const neverSettlingKey = "bun:never-settles";
-function isNeverSettling(error) {
+function isNeverSettledError(error) {
   return error?.code === "ERR_ASYNC_LOADER_REQUEST_NEVER_SETTLED";
 }
 
-function isTextOfCommandLine(key: string) {
+function isEvalOrStdinKey(key: string) {
   return key.endsWith("[eval]") || key.endsWith("[stdin]");
 }
 function isInternalKey(key: string) {
@@ -408,13 +411,13 @@ function isInternalKey(key: string) {
     key.startsWith("macro:") ||
     key.startsWith("/bun-vfs$$/node_modules/") ||
     key.startsWith("\0") ||
-    isTextOfCommandLine(key)
+    isEvalOrStdinKey(key)
   );
 }
 
 // The engine resolves synchronously, so the thread of the hooks resolves the imports of a module before it hands it over.
-const resolvedAhead = new Map<string, { resolution?: Resolution; error?: unknown }>();
-async function resolveImportsAhead(key: string, url: string, { format, source }: Loaded) {
+const preResolvedImports = new Map<string, { resolution?: Resolution; error?: unknown }>();
+async function preResolveImports(key: string, url: string, { format, source }: Loaded) {
   if (format !== "module" && format !== "module-typescript") return;
   let imports: Bun.Import[];
   try {
@@ -425,9 +428,9 @@ async function resolveImportsAhead(key: string, url: string, { format, source }:
   for (const { kind, path } of imports) {
     if (kind !== "import-statement") continue;
     try {
-      resolvedAhead.set(`${key}\0${path}`, { resolution: await hooksOfThisThread!.resolve(path, url, {}) });
+      preResolvedImports.set(`${key}\0${path}`, { resolution: await inThreadHooks!.resolve(path, url, {}) });
     } catch (error) {
-      resolvedAhead.set(`${key}\0${path}`, { error });
+      preResolvedImports.set(`${key}\0${path}`, { error });
     }
   }
 }
@@ -435,62 +438,62 @@ async function resolveImportsAhead(key: string, url: string, { format, source }:
 function resolveImport(specifier: string, referrer: string, attributes, mayWait: boolean) {
   if (typeof specifier !== "string" || isInternalKey(specifier)) return undefined;
 
-  if (hooksOfThisThread) {
-    const ahead = resolvedAhead.get(`${referrer}\0${specifier}`);
-    if (ahead === undefined) return undefined;
-    if (ahead.resolution === undefined) throw ahead.error;
+  if (inThreadHooks) {
+    const preResolved = preResolvedImports.get(`${referrer}\0${specifier}`);
+    if (preResolved === undefined) return undefined;
+    if (preResolved.resolution === undefined) throw preResolved.error;
     const { type } = attributes;
     // The format is that of an import without attributes.
-    return remember(type === undefined ? ahead.resolution : { url: ahead.resolution.url }, type);
+    return storeResolution(type === undefined ? preResolved.resolution : { url: preResolved.resolution.url }, type);
   }
 
   let parentURL: string | undefined;
   if (referrer.startsWith("macro:")) return undefined;
   if (referrer === "bun:main") {
     if (!isAbsolute(specifier) || !(hasUserHooks() || virtualFiles.ownsPath(specifier))) return undefined;
-    if (mainIsRequired(specifier)) return resolveMainAsRequired(specifier);
+    if (shouldRequireMain(specifier)) return resolveMainAsRequired(specifier);
     specifier = pathToFileURL(specifier).href;
   } else {
     parentURL = referrer === "" ? getCWDURL() : keyToURL(referrer);
     if (!URL.canParse(parentURL!)) return undefined;
-    if (!hasUserHooks() && !virtualFiles.concernsImport(specifier, parentURL)) return undefined;
+    if (!hasUserHooks() && !virtualFiles.handlesImport(specifier, parentURL)) return undefined;
   }
   try {
-    return remember(resolveImportSync(specifier, parentURL, attributes), attributes.type);
+    return storeResolution(resolveImportSync(specifier, parentURL, attributes), attributes.type);
   } catch (error) {
-    if (mayWait && isNeverSettling(error)) return neverSettlingKey;
+    if (mayWait && isNeverSettledError(error)) return neverSettlingKey;
     throw error;
   }
 }
 
-function importOnThreadOfHooks(specifier: string, parentURL: string, attributes, phase?: number) {
-  return hooksOfThisThread!
+function importOnHooksThread(specifier: string, parentURL: string, attributes, phase?: number) {
+  return inThreadHooks!
     .resolve(specifier, parentURL, attributes)
-    .then(resolution => importModuleByKey(remember(resolution, attributes.type), attributes, phase));
+    .then(resolution => importModuleByKey(storeResolution(resolution, attributes.type), attributes, phase));
 }
 
 function resolveImportCall(specifier: string, referrer: string, attributes, phase: number) {
   if (isInternalKey(specifier)) return undefined;
   const parentURL = referrer === "." ? getCWDURL() : keyToURL(referrer);
   if (!URL.canParse(parentURL)) return undefined;
-  if (!hasUserHooks() && !virtualFiles.concernsImport(specifier, parentURL)) return undefined;
-  if (hooksOfThisThread) return importOnThreadOfHooks(specifier, parentURL, attributes, phase);
+  if (!hasUserHooks() && !virtualFiles.handlesImport(specifier, parentURL)) return undefined;
+  if (inThreadHooks) return importOnHooksThread(specifier, parentURL, attributes, phase);
   try {
     const { type: requestedType } = attributes;
     const resolution = resolveImportSync(specifier, parentURL, attributes, true);
-    if (!resolution.importAttributes) return remember(resolution, requestedType);
+    if (!resolution.importAttributes) return storeResolution(resolution, requestedType);
     const { type } = resolution.importAttributes as { type?: string };
-    const key = remember(resolution, type);
+    const key = storeResolution(resolution, type);
     return type === requestedType ? key : importModuleByKey(key, type === undefined ? {} : { type }, phase);
   } catch (error) {
-    if (isNeverSettling(error)) return abandonImport();
+    if (isNeverSettledError(error)) return abandonImport();
     throw error;
   }
 }
 
 function resolveImportMeta(specifier: string, parentURL: string) {
-  if (hooksOfThisThread) return undefined;
-  if (!hasUserHooks() && !virtualFiles.concernsImport(specifier, parentURL)) return undefined;
+  if (inThreadHooks) return undefined;
+  if (!hasUserHooks() && !virtualFiles.handlesImport(specifier, parentURL)) return undefined;
   try {
     const { url } = resolveImportSync(specifier, parentURL, { __proto__: null });
     return url.startsWith("bun:") ? urlToKey(url) : url;
@@ -504,28 +507,28 @@ function resolveImportMeta(specifier: string, parentURL: string) {
 }
 
 // CommonJS whose source came from a module.register() hook. Its require() goes through those hooks too.
-const customizedByHooksThread = new Set<string>();
+const specialRequireModules = new Set<string>();
 
 function translateImport(key: string, url: string, loaded: Loaded) {
   const { format } = loaded;
   if (format == null) return throwUnknownModuleFormat(url, format);
-  if (hooksThread && loaded.source != null && format.startsWith("commonjs")) customizedByHooksThread.add(key);
+  if (hooksThread && loaded.source != null && format.startsWith("commonjs")) specialRequireModules.add(key);
   return translate(key, url, loaded);
 }
 
 function loadImport(key: string, attributes, mayWait: boolean) {
   if (key === neverSettlingKey) return abandonImport();
-  if (isInternalKey(key) || (hooksOfThisThread && key === Bun.main)) return undefined;
+  if (isInternalKey(key) || (inThreadHooks && key === Bun.main)) return undefined;
   if (key === requiredMain) return loadRequire(key, false);
   if (virtualFiles?.ownsPath(key)) virtualFiles.didLoad(key);
-  else if (!hasUserHooks()) return void recall(key, attributes.type);
-  const { url, format, importAttributes = attributes } = recall(key, attributes.type);
+  else if (!hasUserHooks()) return void takeResolution(key, attributes.type);
+  const { url, format, importAttributes = attributes } = takeResolution(key, attributes.type);
   if (!URL.canParse(url)) return undefined;
 
-  if (hooksOfThisThread) {
+  if (inThreadHooks) {
     if (!mayWait) return undefined;
-    return hooksOfThisThread.load(url, { format, importAttributes }).then(async loaded => {
-      await resolveImportsAhead(key, url, loaded);
+    return inThreadHooks.load(url, { format, importAttributes }).then(async loaded => {
+      await preResolveImports(key, url, loaded);
       return fetchModuleAfterLoadHooks(key, attributes.type, translateImport(key, url, loaded));
     });
   }
@@ -533,7 +536,7 @@ function loadImport(key: string, attributes, mayWait: boolean) {
   try {
     return translateImport(key, url, loadImportSync(url, format, importAttributes));
   } catch (error) {
-    if (mayWait && isNeverSettling(error)) return abandonImport();
+    if (mayWait && isNeverSettledError(error)) return abandonImport();
     throw error;
   }
 }
@@ -541,7 +544,7 @@ function loadImport(key: string, attributes, mayWait: boolean) {
 // #endregion
 // #region require
 
-function formatOfRequiredFile(filename: string) {
+function getRequiredFileFormat(filename: string) {
   switch (extname(filename)) {
     case ".cjs":
       return "commonjs";
@@ -554,19 +557,19 @@ function formatOfRequiredFile(filename: string) {
     case ".json":
       return "json";
     case ".ts": {
-      const type = packageTypeOf(filename);
+      const type = getPackageType(filename);
       return type ? `${type}-typescript` : "typescript";
     }
     case ".js":
     case "":
-      return isAbsolute(filename) ? packageTypeOf(filename) : undefined;
+      return isAbsolute(filename) ? getPackageType(filename) : undefined;
   }
 }
 
 function loadRequiredWithHooks(url: string, format, defaultFormat): Loaded {
   function defaultStep(urlFromHook: string, { format }) {
     let source: string | null = null;
-    if (hasFormatOfBun(urlFromHook) || (format === defaultFormat && isLeftToBun(urlFromHook, undefined))) {
+    if (hasBunFormat(urlFromHook) || (format === defaultFormat && defaultsToBunLoader(urlFromHook, undefined))) {
       return { source, format: "bun", isDefault: true };
     }
     switch (format) {
@@ -582,7 +585,7 @@ function loadRequiredWithHooks(url: string, format, defaultFormat): Loaded {
           source = stringify(getSource(new URL(urlFromHook)));
           break;
         }
-        throwIfWithoutDrive(urlFromHook);
+        throwIfDriveless(urlFromHook);
         const path = withoutQuery(urlToKey(urlFromHook));
         source = virtualFiles?.readSource(path) ?? readFileSync(path, "utf8");
         break;
@@ -600,10 +603,10 @@ function loadRequiredWithHooks(url: string, format, defaultFormat): Loaded {
   return loaded;
 }
 
-// What has been loaded in the course of resolving it.
-const loadedAhead = new Map<string, Code | undefined>();
+// Modules that were loaded while they were being resolved, by key.
+const preloadedCode = new Map<string, Code | undefined>();
 
-function resolveRequireOfCustomized(args: unknown[]) {
+function resolveSpecialRequire(args: unknown[]) {
   let specifier = args[0] as string;
   const parentURL = keyToURL(args[1] as string);
   const isRequireResolve = args[3];
@@ -615,10 +618,10 @@ function resolveRequireOfCustomized(args: unknown[]) {
     specifier = keyToURL(path);
   }
   if (isRequireResolve) {
-    if (URL.canParse(specifier) && isOfPlugin(specifier)) return urlToKey(specifier);
+    if (URL.canParse(specifier) && isPluginModule(specifier)) return urlToKey(specifier);
     const resolution =
       hooksThread!.resolve(specifier, parentURL, importAttributes) ?? defaultResolve(specifier, { parentURL });
-    throwIfWithoutDrive(resolution.url);
+    throwIfDriveless(resolution.url);
     return urlToKey(resolution.url);
   }
 
@@ -629,27 +632,27 @@ function resolveRequireOfCustomized(args: unknown[]) {
   const loaded = loadImportSync(url, resolution.format, resolution.importAttributes ?? importAttributes);
   if (loaded.format === "wasm" && !loaded.isDefault) throwUnknownModuleFormat(url, "wasm");
   const result = translateImport(key, url, loaded);
-  if (loaded.format !== "builtin") loadedAhead.set(key, result);
+  if (loaded.format !== "builtin") preloadedCode.set(key, result);
   return key;
 }
 
-let callerOfSpecialRequire: string | undefined;
+let specialRequireCaller: string | undefined;
 
 /** It has no `cache`, `extensions` and `resolve.paths`: loadCJSModuleWithSpecialRequire() of esm/translators.js */
-function specialRequire(requireOfModule: NodeJS.Require, filename: string) {
-  if (!customizedByHooksThread.has(filename)) return undefined;
-  const resolveOfModule = requireOfModule.resolve;
-  function callAsSpecial(target, specifier) {
-    callerOfSpecialRequire = filename;
+function specialRequire(moduleRequire: NodeJS.Require, filename: string) {
+  if (!specialRequireModules.has(filename)) return undefined;
+  const moduleResolve = moduleRequire.resolve;
+  function callAsSpecialRequire(target, specifier) {
+    specialRequireCaller = filename;
     try {
       return target(specifier);
     } finally {
-      callerOfSpecialRequire = undefined;
+      specialRequireCaller = undefined;
     }
   }
   const functions = {
-    require: specifier => callAsSpecial(requireOfModule, specifier),
-    resolve: specifier => callAsSpecial(resolveOfModule, specifier),
+    require: specifier => callAsSpecialRequire(moduleRequire, specifier),
+    resolve: specifier => callAsSpecialRequire(moduleResolve, specifier),
   };
   return Object.assign(functions.require, { resolve: functions.resolve, main: process.mainModule });
 }
@@ -663,40 +666,42 @@ function resolveRequireWithSyncHooks(args: unknown[]): string {
     undefined,
     conditions,
     (specifier: string, context) => {
-      const conditionsOfHook = conditionsForResolver(context.conditions, conditions);
+      const hookConditions = conditionsForResolver(context.conditions, conditions);
       if (specifier.startsWith("bun:")) specifier = urlToKey(specifier);
-      const namesBuiltin = !isRequireResolve && specifier.startsWith("node:");
-      if (namesBuiltin && !isExistingBuiltinURL(specifier)) {
+      const isBuiltinSpecifier = !isRequireResolve && specifier.startsWith("node:");
+      if (isBuiltinSpecifier && !isExistingBuiltinURL(specifier)) {
         throw $ERR_UNKNOWN_BUILTIN_MODULE(`No such built-in module: ${specifier}`);
       }
-      if (virtualFiles?.concernsRequire(specifier, parentFilename, paths)) {
+      if (virtualFiles?.handlesRequire(specifier, parentFilename, paths)) {
         const path = virtualFiles.resolveRequire(specifier, parentFilename, paths, parent, context.conditions);
         return { __proto__: null, url: keyToURL(path), format: undefined };
       }
       const key = resolveRequireWithoutHooks(
         specifier,
-        parentFilename ?? process.cwd() + "/[require]",
+        parentFilename ?? require("internal/options").importBaseDirectory() + "/[require]",
         false,
         isRequireResolve,
         paths,
         parent,
         options,
-        conditionsOfHook,
+        hookConditions,
       );
-      if (namesBuiltin && key === urlToKey(specifier)) return { __proto__: null, url: specifier, format: "builtin" };
-      return { __proto__: null, url: urlOfResolved(specifier, `${key}`), format: undefined };
+      if (isBuiltinSpecifier && key === urlToKey(specifier))
+        return { __proto__: null, url: specifier, format: "builtin" };
+      return { __proto__: null, url: resolvedKeyToURL(specifier, `${key}`), format: undefined };
     },
   );
 
   let { url } = resolution;
-  if (isBuiltin(url) || isBuiltinOfBun(url)) url = keyToURL(url);
+  if (isBuiltin(url) || isBunBuiltin(url)) url = keyToURL(url);
   if (!isExistingBuiltinURL(url)) {
-    throwIfWithoutDrive(url);
-    return isRequireResolve ? urlToKey(url) : remember(resolution);
+    throwIfDriveless(url);
+    return isRequireResolve ? urlToKey(url) : storeResolution(resolution);
   }
 
   // The name of a builtin module in require.cache has no prefix, if it can do without.
-  const name = url.startsWith("node:") && isBuiltin(url.slice(5)) ? url.slice(5) : urlToKey(url);
+  const unprefixed = url.slice("node:".length);
+  const name = url.startsWith("node:") && isBuiltin(unprefixed) ? unprefixed : urlToKey(url);
   if (isRequireResolve) return request === url ? url : name;
   if (request !== url && $requireMap.$has(name)) return name;
   if (loadHooks.length) {
@@ -704,8 +709,8 @@ function resolveRequireWithSyncHooks(args: unknown[]): string {
     const loaded = loadRequiredWithHooks(url, resolution.format || defaultFormat, defaultFormat);
     if (loaded.format && loaded.format !== "builtin" && loaded.format !== "bun") {
       // require() takes a key that starts with "node:" for the builtin module.
-      const key = name.startsWith("node:") ? name.slice(5) : name;
-      loadedAhead.set(key, translate(key, url, loaded));
+      const key = name.startsWith("node:") ? name.slice("node:".length) : name;
+      preloadedCode.set(key, translate(key, url, loaded));
       $requireMap.$delete(key);
       return key;
     }
@@ -715,45 +720,45 @@ function resolveRequireWithSyncHooks(args: unknown[]): string {
 
 function resolveRequire(...args: unknown[]) {
   if (typeof args[0] !== "string" || args[0] === "" || args[2] || isInternalKey(args[0])) return undefined;
-  if (callerOfSpecialRequire !== undefined && callerOfSpecialRequire === args[1]) {
-    callerOfSpecialRequire = undefined;
-    return resolveRequireOfCustomized(args);
+  if (specialRequireCaller !== undefined && specialRequireCaller === args[1]) {
+    specialRequireCaller = undefined;
+    return resolveSpecialRequire(args);
   }
-  if (!resolveHooks.length && !loadHooks.length && !virtualFiles?.concernsRequire(args[0], args[1], args[4])) {
+  if (!resolveHooks.length && !loadHooks.length && !virtualFiles?.handlesRequire(args[0], args[1], args[4])) {
     return undefined;
   }
   return resolveRequireWithSyncHooks(args);
 }
 
 function loadRequire(key: string, isExtension: boolean) {
-  if (loadedAhead.has(key)) {
-    const result = loadedAhead.get(key);
-    loadedAhead.delete(key);
+  if (preloadedCode.has(key)) {
+    const result = preloadedCode.get(key);
+    preloadedCode.delete(key);
     return result;
   }
-  if (isInternalKey(key) || isBuiltin(key) || isBuiltinOfBun(key)) return undefined;
-  const { url, format } = recall(key);
+  if (isInternalKey(key) || isBuiltin(key) || isBunBuiltin(key)) return undefined;
+  const { url, format } = takeResolution(key);
   const isVirtual = virtualFiles?.ownsPath(key);
   if (isVirtual) virtualFiles.didLoad(key);
   if (format === undefined) {
     if (!loadHooks.length && !isVirtual) return undefined;
-    if (!isExtension && defaultLoaderOfPath(key, true) === Loader.CustomExtension) return undefined;
+    if (!isExtension && defaultLoaderForPath(key, true) === Loader.CustomExtension) return undefined;
   }
   if (format === "addon") return translate(key, url, { format });
 
-  const defaultFormat = formatOfRequiredFile(withoutQuery(key));
+  const defaultFormat = getRequiredFileFormat(withoutQuery(key));
   const loaded = loadRequiredWithHooks(url, format ?? defaultFormat, defaultFormat);
   if (loaded.isDefault) return undefined;
   if ((format ?? defaultFormat) === "json") loaded.format = "json";
-  if (loaded.format == null) return javaScriptCode(key, loaded.source, false, ModuleType.Detect);
+  if (loaded.format == null) return createJavaScriptCode(key, loaded.source, false, ModuleType.Detect);
   return translate(key, url, loaded);
 }
 
 // Bun imports the entry point. Hooks see it required where Node.js requires it.
 let requiredMain: string | undefined;
-function mainIsRequired(path: string) {
+function shouldRequireMain(path: string) {
   if (hooksThread || require("internal/options").getOptionValue("--import").length > 0) return false;
-  return !formatOfRequiredFile(path)?.startsWith("module") && !path.endsWith(".wasm");
+  return !getRequiredFileFormat(path)?.startsWith("module") && !path.endsWith(".wasm");
 }
 function resolveMainAsRequired(path: string) {
   return (requiredMain = resolveRequireWithSyncHooks([path, undefined, false, false]));
@@ -792,8 +797,8 @@ function register(specifier, parentURL, options) {
     options = parentURL;
     parentURL = options.parentURL;
   }
-  if (!hooksThread && !hooksOfThisThread) startHooksThread([]);
-  (hooksThread ?? hooksOfThisThread)!.register(
+  if (!hooksThread && !inThreadHooks) startHooksThread([]);
+  (hooksThread ?? inThreadHooks)!.register(
     `${specifier}`,
     `${parentURL ?? "data:"}`,
     options?.data,
@@ -801,7 +806,7 @@ function register(specifier, parentURL, options) {
   );
 }
 
-function registerLoadersOfCommandLine(loaders: string[]) {
+function registerCommandLineLoaders(loaders: string[]) {
   if (Bun.isMainThread) {
     const readableURIEncode = (string: string) =>
       encodeURIComponent(string).replaceAll("'", "%27").replaceAll("%22", '"').replaceAll("%2F", "/");
@@ -827,9 +832,9 @@ function registerLoadersOfCommandLine(loaders: string[]) {
 }
 
 function becomeHooksThread(hooks: AsyncHooks) {
-  hooksOfThisThread = hooks;
+  inThreadHooks = hooks;
   didChangeHooks();
-  return importOnThreadOfHooks;
+  return importOnHooksThread;
 }
 
 export default {
@@ -837,7 +842,7 @@ export default {
   didReplaceStat,
   register,
   registerHooks,
-  registerLoadersOfCommandLine,
+  registerCommandLineLoaders,
   resolveImportSync,
   setVirtualFiles,
 };

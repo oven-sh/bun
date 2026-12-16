@@ -19,14 +19,11 @@ pub(super) enum Framing {
 
 #[derive(Default)]
 struct TransferEncoding {
-    has_value: bool,
-    follows_content_length: bool,
-    /// The last coding is `chunked`.
+    has_empty_field: bool,
+    /// The last element, which is empty after a comma, is `chunked`.
     is_chunked: bool,
     has_more_after_chunked: bool,
     has_many_codings: bool,
-    /// The last element, which is empty after a comma, is `chunked`.
-    ends_in_chunked: bool,
 }
 
 impl TransferEncoding {
@@ -35,30 +32,21 @@ impl TransferEncoding {
             return None;
         }
         let mut found = None;
-        let (mut has_coding, mut has_content_length) = (false, false);
-        for field in request.fields() {
-            has_content_length |= eql_ignoring_case(field.name, b"content-length");
-            if !eql_ignoring_case(field.name, b"transfer-encoding") {
-                continue;
-            }
+        let mut has_coding = false;
+        let mut follows_chunked = false;
+        for value in request.values(b"transfer-encoding") {
             let this = found.get_or_insert_with(Self::default);
-            this.follows_content_length |= has_content_length;
-            this.has_more_after_chunked |= this.is_chunked;
-            let mut list = (!field.value.is_empty()).then_some(field.value);
+            this.has_empty_field |= value.is_empty();
+            let mut list = Some(value);
             while let Some(elements) = list {
                 let (element, rest) = elements.split_at(NOT_COMMA.short_prefix_len(elements));
                 list = rest.strip_prefix(b",");
-                let coding = strings::trim(element, BLANKS);
-                this.has_value = true;
-                this.ends_in_chunked = eql_ignoring_case(coding, b"chunked");
-                if !coding.is_empty() {
-                    this.has_more_after_chunked |= this.is_chunked;
-                    this.has_many_codings |= has_coding;
-                    this.is_chunked = this.ends_in_chunked;
-                    has_coding = true;
-                }
-                // llhttp rejects a comma after `chunked`, even with nothing behind it.
-                this.has_more_after_chunked |= this.is_chunked && list.is_some();
+                let coding = strings::trim_right(strings::trim_left(element, BLANKS), b" ");
+                this.has_more_after_chunked |= follows_chunked;
+                follows_chunked = eql_ignoring_case(strings::trim(element, BLANKS), b"chunked");
+                this.is_chunked = eql_ignoring_case(coding, b"chunked");
+                this.has_many_codings |= has_coding && !coding.is_empty();
+                has_coding |= !coding.is_empty();
             }
         }
         found
@@ -66,14 +54,12 @@ impl TransferEncoding {
 }
 
 impl<'a> Request<'a> {
-    /// The value that all `Content-Length` fields have.
+    /// The value of the only `Content-Length` field.
     pub(super) fn content_length_field(&self) -> Result<Option<&'a [u8]>, RequestError> {
         let mut values = self.values(b"content-length");
         match values.next() {
             Some([]) => Err(RequestError::EmptyContentLength),
-            Some(first) if values.any(|other| other != first) => {
-                Err(RequestError::DuplicateContentLength)
-            }
+            Some(_) if values.next().is_some() => Err(RequestError::DuplicateContentLength),
             first => Ok(first),
         }
     }
@@ -83,20 +69,13 @@ impl<'a> Request<'a> {
         has_content_length: bool,
         options: &RequestOptions,
     ) -> Result<Framing, RequestError> {
-        let Some(mut encoding) = TransferEncoding::of(self) else {
+        let Some(encoding) = TransferEncoding::of(self) else {
             return Ok(Framing::ContentLength);
         };
         let is_lenient = options.has_lenient_transfer_encoding;
-        // llhttp takes an empty field for none, but rejects one after `Content-Length` by its name.
-        if IS_NODE && !encoding.has_value && (!encoding.follows_content_length || is_lenient) {
-            return Ok(Framing::ContentLength);
-        }
-        if is_lenient {
-            encoding.has_more_after_chunked = false;
-            encoding.is_chunked = encoding.ends_in_chunked;
-        }
         if has_content_length
-            || encoding.has_more_after_chunked
+            || encoding.has_empty_field
+            || encoding.has_more_after_chunked && !is_lenient
             || !IS_NODE && (self.is_http_1_0() || encoding.has_many_codings || !encoding.is_chunked)
         {
             return Err(RequestError::InvalidTransferEncoding);

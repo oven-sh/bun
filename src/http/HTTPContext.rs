@@ -5,7 +5,7 @@ use core::ptr::NonNull;
 use std::sync::Arc;
 
 use crate::http_thread::InitOpts as HTTPThreadInitOpts;
-use crate::internal_state::TransportEnd;
+use crate::internal_state::{TransportEnd, WaitingFor};
 use crate::request_trace::Endpoints;
 use crate::ssl_config::{self, SSLConfig};
 use crate::{
@@ -1341,6 +1341,10 @@ impl<const SSL: bool> Handler<SSL> {
                     client.state.request_stage,
                     HTTPStage::Pending | HTTPStage::Opened
                 ) {
+                    return Continue(());
+                }
+                // An approval names only the request: a second one would release its next hop.
+                if client.state.flags.waiting_for == Some(WaitingFor::CertCheck) {
                     return Continue(());
                 }
                 if rejects_unauthorized || client.wants_server_identity_check() {

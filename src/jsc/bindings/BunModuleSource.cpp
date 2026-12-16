@@ -76,7 +76,7 @@ JSObject* moduleLoaderModuleSource(JSGlobalObject* globalObject, JSModuleLoader*
         return source.getObject();
     }
     if (Bun__pretendsToBeNode && record && !record->hasLiveExports() && !key.isSymbol() && isModuleOfLoader(loader, key, record)) {
-        JSObject* source = moduleSourceOfWrappedWasm(defaultGlobalObject(globalObject), key.string(), record);
+        JSObject* source = wrappedWasmModuleSource(defaultGlobalObject(globalObject), key.string(), record);
         RETURN_IF_EXCEPTION(scope, nullptr);
         if (source)
             return source;

@@ -1,7 +1,7 @@
 use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::call_frame::ArgumentsSlice;
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSGlobalObject, JSPromise, JSValue, JsCell, JsResult, SysErrorJsc as _};
+use bun_jsc::{JSGlobalObject, JSPromise, JSValue, JsCell, JsError, JsResult, SysErrorJsc as _};
 use bun_removable_features::removable_body_behind_value;
 use bun_sys::Maybe;
 use bun_sys_jsc::SystemErrorJsc as _;
@@ -20,6 +20,11 @@ use crate::permission;
 // `async_::*` aliases) and reused here via the `node_fs_bindings!` macro at
 // the bottom of this file.
 
+unsafe extern "C" {
+    /// Only ever true in a compiled program.
+    safe fn Bun__AOT__tryThrowWithoutError(global: &JSGlobalObject) -> bool;
+}
+
 /// Returns bindings to call jsc.Node.fs.NodeFS.<function>.
 /// Async calls use a thread pool.
 
@@ -36,7 +41,9 @@ fn run_sync_with<R: FsReturn, A: FsArgument + 'static>(
     move_waiting_descriptors();
     let mut result = if permission::is_enabled() {
         removable_body_behind_value!(Tools, {
-            run_if_granted(global, &Denials::of(function, &args), || dispatch(&args))
+            run_if_granted(global, &Denials::for_call(function, &args), || {
+                dispatch(&args)
+            })
         })?
     } else {
         dispatch(&args)
@@ -47,8 +54,9 @@ fn run_sync_with<R: FsReturn, A: FsArgument + 'static>(
         result = dispatch(&args);
     }
     match result {
+        Err(_) if Bun__AOT__tryThrowWithoutError(global) => Err(JsError::Thrown),
         Err(err) => Err(global.throw_value(err.to_js(global))),
-        Ok(res) => res.fs_to_js_for(global, &args),
+        Ok(res) => res.fs_to_js_with_args(global, &args),
     }
 }
 
@@ -59,7 +67,7 @@ fn run_if_granted<T>(
     denials: &Denials,
     run: impl FnOnce() -> T,
 ) -> JsResult<T> {
-    let result = (!denials.stop_the_call()).then(run);
+    let result = (!denials.blocks_call()).then(run);
     denials.throw(global)?;
     Ok(result.expect("a denial that stops the call throws"))
 }
@@ -133,7 +141,10 @@ enum AsyncArm {
     Callback,
 }
 
+// `run_async` is compiled once for each operation, so what doesn't depend on the operation is not inlined into it.
+
 /// The arguments of the operation, and the callback for [`AsyncArm::Callback`].
+#[inline(never)]
 fn split_callback<'a>(
     global: &JSGlobalObject,
     args: &'a [JsLocal<'_>],
@@ -171,7 +182,7 @@ fn run_async<A: FsArgument + 'static>(
         ParsedAsyncArgs::Rejected(error) => return reject_before_schedule(global, callback, error),
     };
     if permission::is_enabled()
-        && let Some(error) = Denials::of::<A>(function, &args).report(global)?
+        && let Some(error) = Denials::for_call::<A>(function, &args).report(global)?
     {
         if callback.is_some() && is_checked_before_scheduling(function) {
             return Err(global.throw_value(error));
@@ -179,8 +190,13 @@ fn run_async<A: FsArgument + 'static>(
         return reject_before_schedule(global, callback, error);
     }
     let vm: &VirtualMachine = global.bun_vm();
-    move_waiting_descriptors();
+    move_waiting_descriptors_of_process();
     Ok(schedule(&cx, args, vm, callback))
+}
+
+#[inline(never)]
+fn move_waiting_descriptors_of_process() {
+    move_waiting_descriptors();
 }
 
 enum ParsedAsyncArgs<A> {
@@ -196,7 +212,14 @@ fn parse_async_args<A: FsArgument>(
 ) -> JsResult<ParsedAsyncArgs<A>> {
     let vm: &VirtualMachine = global.bun_vm();
     let mut slice = ArgumentsSlice::init(vm, arguments);
-    let args = A::from_js_async(global, &mut slice)?;
+    let args = match A::from_js_async(global, &mut slice) {
+        Ok(args) => args,
+        Err(error) => {
+            drop_arguments(slice);
+            return Err(error);
+        }
+    };
+    let error = take_deferred_error(global, slice);
 
     if A::HAVE_ABORT_SIGNAL {
         if let Some(abort_error) = args
@@ -206,16 +229,29 @@ fn parse_async_args<A: FsArgument>(
             return Ok(ParsedAsyncArgs::Rejected(abort_error));
         }
     }
-    if let bun_jsc::CallKind::Async {
-        deferred_error: Some(err),
-    } = slice.call
-    {
-        return Ok(ParsedAsyncArgs::Rejected((*err).to_error_instance(global)));
+    if let Some(error) = error {
+        return Ok(ParsedAsyncArgs::Rejected(error));
     }
     Ok(ParsedAsyncArgs::Args(args))
 }
 
+#[inline(never)]
+fn take_deferred_error(global: &JSGlobalObject, slice: ArgumentsSlice<'_>) -> Option<JSValue> {
+    match slice.call {
+        bun_jsc::CallKind::Async {
+            deferred_error: Some(err),
+        } => Some((*err).to_error_instance(global)),
+        _ => None,
+    }
+}
+
+#[inline(never)]
+fn drop_arguments(slice: ArgumentsSlice<'_>) {
+    drop(slice);
+}
+
 /// An error found before scheduling.
+#[inline(never)]
 fn reject_before_schedule(
     global: &JSGlobalObject,
     callback: Option<JSValue>,
@@ -270,7 +306,7 @@ impl Binding {
             ParsedAsyncArgs::Rejected(error) => return reject_before_schedule(global, None, error),
         };
         if permission::is_enabled()
-            && let Some(error) = Denials::of_cp(&cp_args).report(global)?
+            && let Some(error) = Denials::for_cp(&cp_args).report(global)?
         {
             return reject_before_schedule(global, None, error);
         }
@@ -290,7 +326,7 @@ impl Binding {
         // R-2: blocking syscall — `&mut NodeFS` scoped to the call, no JS re-entry.
         let cp = || self.node_fs.with_mut(|nfs| nfs.cp(&cp_args, Flavor::Sync));
         let result = if permission::is_enabled() {
-            run_if_granted(global, &Denials::of_cp(&cp_args), cp)?
+            run_if_granted(global, &Denials::for_cp(&cp_args), cp)?
         } else {
             cp()
         };
@@ -329,7 +365,7 @@ impl Binding {
                 return reject_before_schedule(global, callback, error);
             }
         };
-        if let Some(error) = Denials::to_read(&rd_args.path).report(global)? {
+        if let Some(error) = Denials::for_read(&rd_args.path).report(global)? {
             return reject_before_schedule(global, callback, error);
         }
         let vm: &VirtualMachine = global.bun_vm();
@@ -352,7 +388,7 @@ impl Binding {
         let mut slice = ArgumentsSlice::init(cx.vm(), JsLocal::to_js_slice(args));
 
         let watch_args = fs::Watcher::Arguments::from_js(&cx, &mut slice)?;
-        Denials::to_read(&watch_args.path).throw(global)?;
+        Denials::for_read(&watch_args.path).throw(global)?;
 
         // R-2: `NodeFS::watch` only reads `self.vm` (no scratch-buffer write);
         // scoped via `with_mut` so the borrow cannot outlive the call.
@@ -375,7 +411,7 @@ impl Binding {
         let mut slice = ArgumentsSlice::init(cx.vm(), JsLocal::to_js_slice(args));
 
         let wf_args = fs::StatWatcher::Arguments::from_js(&cx, &mut slice)?;
-        Denials::to_read(&wf_args.path).throw(cx.global())?;
+        Denials::for_read(&wf_args.path).throw(cx.global())?;
 
         Ok(wf_args.create_stat_watcher())
     }
@@ -474,9 +510,18 @@ impl Binding {
 }
 
 pub(crate) fn binding<'a>(cx: &mut JsScope<'a>) -> JsWrapper<'a, Binding> {
+    new_binding(cx, false)
+}
+
+pub(crate) fn real_path_binding<'a>(cx: &mut JsScope<'a>) -> JsWrapper<'a, Binding> {
+    new_binding(cx, true)
+}
+
+fn new_binding<'a>(cx: &mut JsScope<'a>, takes_real_paths: bool) -> JsWrapper<'a, Binding> {
     let wrapper = Binding {
         node_fs: JsCell::new(NodeFS {
             vm: Some(cx.global().bun_vm()),
+            takes_real_paths,
             ..Default::default()
         }),
     }

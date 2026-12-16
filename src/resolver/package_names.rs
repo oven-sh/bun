@@ -10,7 +10,7 @@ use bun_paths::{Path, is_sep, to_portable};
 
 use crate::compiled_program::{
     AliasKind, ENDS_SEARCH, LEADS_OUTSIDE, LEADS_OUTSIDE_AS_FOLDER, LoadKind, PathKind,
-    REASONS_OF_REFUSAL, compare_source_paths, public_path_from_root,
+    REFUSAL_SUFFIXES, compare_source_paths, public_path_from_root,
 };
 use crate::package_json::Package;
 use crate::resolver::{Resolver, TSConfigRef, rewritten_file_extensions};
@@ -51,7 +51,8 @@ pub struct PathAlias {
     pub kind: AliasKind,
 }
 
-/// A name that code from disk may ask for and that leads to a file of the program, which need not be an entry point: public paths.
+/// A name that leads to a file of the program, which need not be an entry point: public paths. Code from disk may ask for it, or
+/// the program for a folder by a path that it makes as it runs.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FurtherPackageName {
     pub path: Vec<u8>,
@@ -324,6 +325,56 @@ impl Resolver<'_> {
         }
         names.shared_sort_by(|a, b| a.path.cmp(&b.path));
         names.dedup_by(|later, earlier| later.path == earlier.path);
+        names
+    }
+
+    /// The folders of the program whose package.json names their main file.
+    pub fn find_main_files_of_folders(
+        &mut self,
+        files: &[BuildPaths<'_>],
+    ) -> Vec<FurtherPackageName> {
+        let mut folders: Vec<BuildPaths<'_>> = files
+            .iter()
+            .filter_map(|file| {
+                Some(BuildPaths {
+                    source_path: parent(file.source_path)?,
+                    public_path: parent(file.public_path)?,
+                })
+            })
+            .flat_map(with_folders_above)
+            .filter(|folder| !is_inside_node_modules(folder.source_path))
+            .collect();
+        folders.shared_sort();
+        folders.dedup();
+
+        // A name that leads nowhere is no error of the build.
+        let _unread_log = self.log.set_for_scope(Log::default());
+        let mut this = self.preferring_main_field();
+        let this = &mut *this;
+        let mut names = Vec::new();
+        for folder in folders {
+            let names_main_file = this
+                .read_dir_info_ignore_error(folder.source_path)
+                .and_then(|directory| directory.package_json)
+                .is_some_and(|manifest| manifest.main_fields.count() > 0);
+            if !names_main_file {
+                continue;
+            }
+            let mut find = |kind: ImportKind| {
+                let file = this.find_entry_point_named(folder.source_path, b"./", kind, files)?;
+                Some(files[file as usize].public_path.to_vec())
+            };
+            let required = find(ImportKind::Require);
+            let imported = find(ImportKind::Dynamic);
+            if required.is_some() || imported.is_some() {
+                names.push(FurtherPackageName {
+                    path: to_portable(&[folder.public_path, b"/"].concat()).into_owned(),
+                    required,
+                    imported,
+                    hides_other_paths: false,
+                });
+            }
+        }
         names
     }
 
@@ -835,7 +886,7 @@ impl Resolver<'_> {
                 continue;
             };
             let place = public_path_from_root(root.public_path, levels_above_root, &relative);
-            let reason = REASONS_OF_REFUSAL.iter().find(|it| it.1 == name.reason);
+            let reason = REFUSAL_SUFFIXES.iter().find(|it| it.1 == name.reason);
             for mark in core::iter::once(&b""[..]).chain(reason.map(|it| it.0)) {
                 names.push(PackageName {
                     public_path: to_portable(

@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN } from "harness";
+import { bunEnv, bunExe, isASAN, isWindows, tempDir } from "harness";
+import { mkfifo } from "mkfifo";
 import { once } from "node:events";
+import { join } from "node:path";
 import { addAbortSignal } from "node:stream";
 import type { ReadableStreamDefaultReader } from "node:stream/web";
 import zlib from "node:zlib";
@@ -1614,3 +1616,32 @@ test.skipIf(!isASAN)(
   },
   30_000,
 );
+
+test.concurrent.skipIf(isWindows)("the data in a view without an ArrayBuffer outlives a transfer", async () => {
+  using dir = tempDir("compression-held-data", {});
+  const fifos = ["1", "2"].map(name => join(String(dir), name));
+  fifos.forEach(fifo => mkfifo(fifo));
+  const script = `
+    // Both threads of the pool read a FIFO until its writer closes. It opens once the reader is there.
+    const fs = require("node:fs"), size = 2 ** 20;
+    const writers = ${JSON.stringify(fifos)}.map(name => (fs.readFile(name, () => {}), fs.openSync(name, "w")));
+    const { readable, writable } = new CompressionStream("gzip");
+    const output = new Response(readable).bytes(), writer = writable.getWriter();
+    const view = new Uint8Array(size).fill(0x41);
+    writer.write(view);
+    // The stream hands the chunk to the pool in a microtask.
+    await new Promise(setImmediate);
+    view.buffer.transfer(0);
+    const others = Array.from({ length: 16 }, () => new Uint8Array(size).fill(0x53));
+    writers.forEach(fd => fs.closeSync(fd));
+    await writer.close();
+    console.log(view.length, others.length, Buffer.alloc(size, 0x41).equals(Bun.gunzipSync(await output)));
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", script],
+    env: { ...bunEnv, UV_THREADPOOL_SIZE: "2" },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0 16 true\n", stderr: "", exitCode: 0 });
+});

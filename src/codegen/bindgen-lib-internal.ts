@@ -4224,8 +4224,9 @@ export class ClassType extends NamedType {
     this.structForCppSubclass = options.structForCppSubclass && memberRustName(options.structForCppSubclass);
     assert(!options.errorData || (!this.base && !options.jsType), "errorData: the class has no extends and no jsType");
     this.errorData = options.errorData ?? this.base?.errorData ?? false;
-    const defaultOfWebIDL = this.errorData ? "JSC::ErrorInstanceType" : "JSC::ObjectType";
-    this.jsType = options.jsType ?? this.base?.jsType ?? (this.webIDL ? defaultOfWebIDL : "WebCore::JSDOMWrapperType");
+    const webIDLDefaultType = this.errorData ? "JSC::ErrorInstanceType" : "JSC::ObjectType";
+    this.jsType =
+      options.jsType ?? this.base?.jsType ?? (this.webIDL ? webIDLDefaultType : "WebCore::JSDOMWrapperType");
     assert(this.jsType in cellsOfJSType, `jsType: one of ${Object.keys(cellsOfJSType).join(", ")}`);
     assert(
       options.jsType !== "WebCore::JSEventType" || options.rustPath === "crate::webcore::Event",

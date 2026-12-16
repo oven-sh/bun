@@ -3,10 +3,10 @@ const EventEmitter = require("node:events");
 const { asyncWrap, kHandle, builtinChannel, ErrnoException, reportUncaughtException } = require("internal/shared");
 const {
   kBunEnv,
-  asOfChildProcess,
+  markAsChildProcessOptions,
   parseEnvPairs,
-  spawnSync: spawnOfBinding,
-  toSignalOfPlatform,
+  spawnSync: originalBindingSpawn,
+  toPlatformSignal,
 } = require("internal/spawn");
 const activeResources = IS_COMPILED_AHEAD_OF_TIME ? undefined : require("internal/process/active_resources");
 const {
@@ -178,7 +178,7 @@ function spawn(file, args, options) {
 
   $debug("spawn", options);
   options[kFromNode] = true;
-  if (child.spawn !== spawnOfChildProcess) exposeEnvPairs(options);
+  if (child.spawn !== originalChildProcessSpawn) exposeEnvPairs(options);
   child.spawn(options);
 
   const timeout = options.timeout;
@@ -594,7 +594,7 @@ function spawnSync(file, args, options?): SpawnSyncResult {
   }
 
   const binding = require("internal/spawn_sync");
-  if (binding.spawn !== spawnOfBinding) exposeEnvPairs(options);
+  if (binding.spawn !== originalBindingSpawn) exposeEnvPairs(options);
   const result: SpawnSyncResult = binding.spawn(options);
 
   const { output, error } = result;
@@ -626,8 +626,8 @@ function bunToBindingStdio(item, index: number): { type: string; fd?: number; in
   return { __proto__: null, type: item ?? "ignore" } as any;
 }
 
-// Each with its value.
-function permissionFlags(flags: readonly string[]) {
+// Returns the permission flags, each joined to its value as `--flag=value`.
+function extractPermissionFlags(flags: readonly string[]) {
   const found: string[] = [];
   for (let i = 0; i < flags.length; i++) {
     let flag = `${flags[i]}`;
@@ -638,8 +638,8 @@ function permissionFlags(flags: readonly string[]) {
   return found;
 }
 
-function permissionFlagsIn(variable: string | undefined) {
-  return permissionFlags(StringPrototypeSplit.$call(`${variable}`, " "));
+function parsePermissionFlags(variable: string | undefined) {
+  return extractPermissionFlags(StringPrototypeSplit.$call(`${variable}`, " "));
 }
 
 function enforcesPermissions(flags: readonly string[]) {
@@ -648,24 +648,24 @@ function enforcesPermissions(flags: readonly string[]) {
   return false;
 }
 
-function isStricter(asked: readonly string[], given: readonly string[]) {
-  if (!enforcesPermissions(asked)) return false;
-  for (let i = 0; i < given.length; i++) if (!ArrayPrototypeIncludes.$call(asked, given[i])) return true;
-  for (let i = 0; i < asked.length; i++) {
-    if (!ArrayPrototypeIncludes.$call(given, asked[i]) && !StringPrototypeStartsWith.$call(asked[i], "--allow"))
+function isStricter(requested: readonly string[], given: readonly string[]) {
+  if (!enforcesPermissions(requested)) return false;
+  for (let i = 0; i < given.length; i++) if (!ArrayPrototypeIncludes.$call(requested, given[i])) return true;
+  for (let i = 0; i < requested.length; i++) {
+    if (!ArrayPrototypeIncludes.$call(given, requested[i]) && !StringPrototypeStartsWith.$call(requested[i], "--allow"))
       return true;
   }
   return false;
 }
 
 // A module of this executable gets its permissions from the executable and from BUN_OPTIONS, and from nothing else.
-function asksForFewerPermissions(execArgv: readonly string[], env) {
-  const asked = permissionFlags(execArgv);
+function requestsStricterPermissions(execArgv: readonly string[], env) {
+  const requested = extractPermissionFlags(execArgv);
   return (
-    isStricter(asked, process.permission ? permissionFlags(process.execArgv) : []) ||
-    isStricter(permissionFlagsIn(env.NODE_OPTIONS), permissionFlagsIn(process.env.NODE_OPTIONS)) ||
-    (enforcesPermissions(asked) &&
-      isStricter(permissionFlagsIn(process.env.BUN_OPTIONS), permissionFlagsIn(env.BUN_OPTIONS)))
+    isStricter(requested, process.permission ? extractPermissionFlags(process.execArgv) : []) ||
+    isStricter(parsePermissionFlags(env.NODE_OPTIONS), parsePermissionFlags(process.env.NODE_OPTIONS)) ||
+    (enforcesPermissions(requested) &&
+      isStricter(parsePermissionFlags(process.env.BUN_OPTIONS), parsePermissionFlags(env.BUN_OPTIONS)))
   );
 }
 
@@ -834,7 +834,7 @@ function fork(modulePath, args: string[] | Record<string, unknown> | null = [], 
       : undefined;
   if (ownModule) {
     // An executable reads no options from its command line, so the child would run without the restrictions.
-    if (asksForFewerPermissions(execArgv, env)) {
+    if (requestsStricterPermissions(execArgv, env)) {
       throw $ERR_INVALID_ARG_VALUE("options.execArgv", execArgv, "cannot restrict a module of this executable");
     }
     args = ["--bun-fork=" + ownModule, ...(args as string[])];
@@ -1231,13 +1231,13 @@ class ChildProcess extends EventEmitter {
 
       if (stdout === undefined) {
         this.#stdout = this.#getBunSpawnIo(1, true);
-      } else if (stdout && this.#stdioOptions[1] === "pipe" && isLeftToFlush(stdout)) {
+      } else if (stdout && this.#stdioOptions[1] === "pipe" && needsFlush(stdout)) {
         stdout.resume?.();
       }
 
       if (stderr === undefined) {
         this.#stderr = this.#getBunSpawnIo(2, true);
-      } else if (stderr && this.#stdioOptions[2] === "pipe" && isLeftToFlush(stderr)) {
+      } else if (stderr && this.#stdioOptions[2] === "pipe" && needsFlush(stderr)) {
         stderr.resume?.();
       }
     }
@@ -1542,7 +1542,7 @@ class ChildProcess extends EventEmitter {
       const env = options[kBunEnv] || parseEnvPairs(options.envPairs) || process.env;
       const spawnargs = options.args ?? [];
       this.#handle = Bun.spawn(
-        asOfChildProcess({
+        markAsChildProcessOptions({
           cmd: [options.file, ...Array.prototype.slice.$call(spawnargs, 1)],
           stdio: bunStdio,
           cwd: options.cwd || undefined,
@@ -1580,7 +1580,7 @@ class ChildProcess extends EventEmitter {
           onDisconnect: has_ipc ? ok => this.#onDisconnect(ok) : undefined,
           serialization:
             serialization === "advanced"
-              ? advancedFormatOf(this.spawnfile!, env.PATH, options.cwd || undefined)
+              ? detectSerializationFormat(this.spawnfile!, env.PATH, options.cwd || undefined)
               : serialization,
           argv0: spawnargs[0],
           windowsHide: !!options.windowsHide,
@@ -1757,7 +1757,7 @@ class ChildProcess extends EventEmitter {
       }
 
       try {
-        handle.kill(signal === getSignals().SIGWINCH ? signal : toSignalOfPlatform(signal));
+        handle.kill(signal === getSignals().SIGWINCH ? signal : toPlatformSignal(signal));
         this.killed = true;
         return true;
       } catch (e: any) {
@@ -1848,7 +1848,7 @@ class ChildProcess extends EventEmitter {
 //------------------------------------------------------------------------------
 // Section 4. ChildProcess helpers
 //------------------------------------------------------------------------------
-const spawnOfChildProcess = ChildProcess.prototype.spawn;
+const originalChildProcessSpawn = ChildProcess.prototype.spawn;
 
 const nodeToBunLookup = {
   ignore: null,
@@ -1941,7 +1941,7 @@ function readOutputPipe(this: { _handle: OutputPipe }, size: number) {
 }
 
 // Any other program may be an older Bun, or compiled with one, which only reads Bun's format.
-function advancedFormatOf(file: string, PATH: string | undefined, cwd: string | undefined) {
+function detectSerializationFormat(file: string, PATH: string | undefined, cwd: string | undefined) {
   if (file === process.execPath) return "v8-between-buns";
   if (/(?:^|[\\/])node(?:js)?(?:\.exe)?$/i.exec(file) === null) return "advanced";
   try {
@@ -1958,7 +1958,7 @@ function isRunning(child: ChildProcess) {
   return child.exitCode === null && child.signalCode === null;
 }
 
-function isLeftToFlush(stream) {
+function needsFlush(stream) {
   return !stream.destroyed && stream.readable && !stream[kIsUsedAsStdio];
 }
 

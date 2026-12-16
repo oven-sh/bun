@@ -588,7 +588,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
     }
 
     #[cold]
-    fn data_of_transferables(&mut self, received: &Received<'_, 'a>) -> Result<()> {
+    fn transferables_data(&mut self, received: &Received<'_, 'a>) -> Result<()> {
         for _ in 0..received.count() {
             self.suspend_at_depth = MAX_NESTED_CALLS;
             received.data.push(self.root()?);
@@ -600,7 +600,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
     fn run(&mut self) -> Result<JsLocal<'a>> {
         let result = self.root()?;
         if let Receiver::WithTransferables(received) = self.receiver() {
-            self.data_of_transferables(received)?;
+            self.transferables_data(received)?;
         }
         for &(number, length) in &self.scratch.late_lengths {
             let array = self.made(number).fresh::<JSArray>().unwrap();
@@ -1725,7 +1725,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
             | tag::KEY_OBJECT
                 if matches!(self.receiver(), Receiver::VmContext) =>
             {
-                return Err(Failure::NotForVmContext);
+                return Err(Failure::VmContextUnavailable);
             }
             tag::DOM_EXCEPTION => {
                 let (message, name) = (self.string()?, self.string()?);
@@ -1739,7 +1739,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
                 let Receiver::WithTransferables(received) = self.receiver() else {
                     return Err(Failure::Invalid);
                 };
-                let object = received.refer_to(self.input.u32()? as usize);
+                let object = received.mark_referenced(self.input.u32()? as usize);
                 object.ok_or(Failure::Invalid)?
             }
             tag::ERROR => {
@@ -1870,7 +1870,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
                 return memory.map(JsLocal::as_value).ok_or(Failure::Invalid);
             }
             Some(Attachment::Native(_)) if is_for_vm_context => {
-                return Err(Failure::NotForVmContext);
+                return Err(Failure::VmContextUnavailable);
             }
             Some(Attachment::Native(shared)) => shared.to_js(heap.default_realm()),
             _ => return Err(Failure::Invalid),

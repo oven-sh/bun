@@ -197,6 +197,9 @@ export const lstatSyncUnchecked = b.fn({
   length: 2,
 });
 
+/** For paths that `realpath` has returned: the calls that `node:wasi` makes follow no symbolic link that has appeared since. Windows follows it. */
+export const realPathBinding = b.value({ returns: NodeJSFS, capability: "js" });
+
 /** `fs.createReadStream` / `fs.createWriteStream`'s `windowsHandle`. Windows only. */
 export const windowsHandleToFd = b.fn({ args: { handle: b.any }, returns: b.i32, capability: "js", throws: true });
 

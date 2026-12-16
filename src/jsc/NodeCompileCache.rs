@@ -292,7 +292,7 @@ pub enum EnableResult {
     Failed { message: String },
     Enabled { directory: Vec<u8> },
     AlreadyEnabled { directory: Option<Vec<u8>> },
-    Disabled,
+    Disabled { message: &'static str },
 }
 
 #[inline]
@@ -363,7 +363,9 @@ pub fn enable(
         cclog!("[compile cache] Disabled by NODE_DISABLE_COMPILE_CACHE.\n");
         // A previously-uninitialized state stays off.
         let _ = ENABLED.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
-        return EnableResult::Disabled;
+        return EnableResult::Disabled {
+            message: "Disabled by NODE_DISABLE_COMPILE_CACHE",
+        };
     }
 
     if is_enabled() {
@@ -423,6 +425,12 @@ fn enable_with_dir(dir: &[u8], portable: bool, read_only: bool) -> EnableResult 
 }
 
 fn try_enable_with_dir(dir: &[u8], portable: bool, read_only: bool) -> EnableResult {
+    // The folder has to belong to the real user, who could put bytecode there.
+    if !env_var::is_trusted() {
+        return EnableResult::Disabled {
+            message: "Disabled under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set",
+        };
+    }
     let tag = version_tag(portable);
     let path_too_long = || EnableResult::Failed {
         message: "Cannot create cache directory: path too long".to_string(),
@@ -1281,10 +1289,8 @@ pub extern "C" fn Bun__NodeCompileCache__enable(
             }
             STATUS_ALREADY_ENABLED
         }
-        EnableResult::Disabled => {
-            out_message.write(BunString::clone_utf8(
-                b"Disabled by NODE_DISABLE_COMPILE_CACHE",
-            ));
+        EnableResult::Disabled { message } => {
+            out_message.write(BunString::clone_utf8(message.as_bytes()));
             STATUS_DISABLED
         }
     }

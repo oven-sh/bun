@@ -1,4 +1,4 @@
-import { deserialize, edenGC, heapStats, jscDescribeArray, serialize } from "bun:jsc";
+import { deserialize, edenGC, heapStats, jscDescribe, jscDescribeArray, serialize } from "bun:jsc";
 import { openSync, readFileSync } from "fs";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir, tls } from "harness";
 import {
@@ -3025,4 +3025,149 @@ test.concurrent.each([
   await using proc = Bun.spawn({ cmd: [bunExe(), "index.js"], env: bunEnv, cwd: String(dir), stderr: "inherit" });
   expect(await proc.stdout.text()).toBe("true\n");
   expect(await proc.exited).toBe(0);
+});
+
+describe.concurrent("a sparse array", () => {
+  // In a child, which can be killed: a clone that visits every index cannot be interrupted.
+  test.each([
+    ["structuredClone()", `structuredClone`],
+    [
+      "MessagePort.postMessage()",
+      `value => {
+        const { port1, port2 } = new MessageChannel();
+        port1.postMessage(value);
+        return require("worker_threads").receiveMessageOnPort(port2).message;
+      }`,
+    ],
+    [
+      "Worker.postMessage()",
+      `value => new Promise((resolve, reject) => {
+        const worker = new Worker("data:text/javascript,onmessage = event => postMessage(event.data)");
+        worker.onmessage = event => (resolve(event.data), worker.terminate());
+        worker.onerror = reject;
+        worker.postMessage(value);
+      })`,
+    ],
+    ["v8.serialize()", `value => require("v8").deserialize(require("v8").serialize(value))`],
+  ])("takes the time of its elements in %s", async (_, clone) => {
+    const script = `
+      // The serialized form uses the highest indices as tags.
+      const arrays = [4e9, 2 ** 32 - 4, 2 ** 32 - 3, 2 ** 32 - 2].map(index => {
+        const array = ["first"];
+        array[index] = { array };
+        array.name = "named";
+        return array;
+      });
+      arrays.push(Object.assign([], { length: 2 ** 32 - 1 }), Object.assign([], { 7: undefined, length: 4e9 }));
+      const cloned = await (${clone})(arrays);
+      console.log(JSON.stringify(cloned.map(array => [
+        Array.isArray(array) && array.length,
+        ...Object.entries(array).map(([key, value]) => key + "=" + (value?.array === array ? "cycle" : value)),
+      ])));
+      process.exit(0);
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe", timeout: 20_000 });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, signalCode: proc.signalCode }).toEqual({ stderr: "", signalCode: null });
+    expect(JSON.parse(stdout)).toEqual([
+      ...[4e9, 2 ** 32 - 4, 2 ** 32 - 3, 2 ** 32 - 2].map(i => [i + 1, "0=first", `${i}=cycle`, "name=named"]),
+      [2 ** 32 - 1],
+      [4e9, "7=undefined"],
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["errors", `new Error("e")`],
+    ["arrays with a name", `Object.assign([], { name: "named" })`],
+  ])("takes the time of its elements if they are %s", async (_, element) => {
+    const count = isDebug || isASAN ? 10_000 : 100_000;
+    const script = `
+      const array = [];
+      for (let i = 1; i <= ${count}; i++) array[i * 40_000] = ${element};
+      console.log(Object.keys(structuredClone(array)).length);
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "pipe", timeout: 20_000 });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, signalCode: proc.signalCode }).toEqual({
+      stdout: `${count}\n`,
+      stderr: "",
+      signalCode: null,
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  test("has a clone without a slot for each index", () => {
+    const array: unknown[] = [];
+    array[1e7] = 1;
+    const cloned = structuredClone(array);
+    expect(jscDescribe(cloned)).toContain("ArrayWithArrayStorage");
+    expect({ length: cloned.length, entries: Object.entries(cloned) }).toEqual({
+      length: 1e7 + 1,
+      entries: [["10000000", 1]],
+    });
+  });
+
+  test("has its getters called in order, and what they delete or throw counts", () => {
+    const array: any = [];
+    const calls: string[] = [];
+    const getter = (key: string, get: () => unknown) =>
+      Object.defineProperty(array, key, { enumerable: true, configurable: true, get: () => (calls.push(key), get()) });
+    getter("name", () => "named");
+    getter("300000", () => "last");
+    getter("200000", () => "deleted");
+    getter("100000", () => delete array[200000]);
+    expect(Object.entries(structuredClone(array))).toEqual([
+      ["100000", true],
+      ["300000", "last"],
+      ["name", "named"],
+    ]);
+    expect(calls).toEqual(["100000", "300000", "name"]);
+
+    const error = new RangeError("from a getter");
+    getter("300000", () => {
+      throw error;
+    });
+    expect(() => structuredClone(array)).toThrow(error);
+  });
+
+  describe.each([
+    ["structuredClone()", structuredClone],
+    ["serialize()", (value: unknown) => deserialize(serialize(value))],
+  ])("keeps an element that is deleted and put back before %s reaches it", (_, clone) => {
+    const calling = (get: () => unknown) => Object.defineProperty({}, "a", { get, enumerable: true });
+
+    test("when another is deleted in its place", () => {
+      const array: unknown[] = [];
+      for (let i = 1; i <= 100; i++) array[i * 1e6] = i;
+      array[1e6] = calling(() => delete array[80e6]);
+      array[50e6] = calling(() => ((array[80e6] = "back"), delete array[90e6]));
+      const cloned = clone(array);
+      expect(cloned[80e6]).toBe("back");
+      expect(Object.keys(cloned)).toEqual(Object.keys(array));
+    });
+
+    test("when it has left the vector for a hash table of the same size", () => {
+      const array: unknown[] = [0, , , 3];
+      for (let i = 1; i <= 100; i++) array[i * 1e6] = i;
+      array[0] = calling(() => {
+        delete array[3];
+        Object.defineProperty(array, 0, { writable: false });
+        array[3] = "back";
+        delete array[80e6];
+        delete array[90e6];
+      });
+      const cloned = clone(array);
+      expect(cloned[3]).toBe("back");
+      expect(Object.keys(cloned)).toEqual(Object.keys(array));
+    });
+  });
+
+  test.each([2, 64, 100_000])("is not what an array with room for its elements becomes, at one in %d", step => {
+    const array = new Array(200_000);
+    for (let i = 0; i < array.length; i += step) array[i] = i;
+    const cloned = structuredClone(array);
+    expect(jscDescribe(cloned)).toContain("ArrayWithInt32");
+    expect(Object.keys(cloned).length).toBe(array.length / step);
+  });
 });

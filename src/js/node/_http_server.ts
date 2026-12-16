@@ -39,7 +39,7 @@ const {
   kInternalSendOptions,
   isStoppedModuleGraphRunning,
   builtinChannel,
-  optionOf,
+  readOption,
 } = require("internal/shared");
 const { asyncWrap } = require("internal/shared");
 const activeResources = IS_COMPILED_AHEAD_OF_TIME ? undefined : require("internal/process/active_resources");
@@ -360,7 +360,7 @@ function announceListening(server, isWildcard) {
   const port = handle?.port;
   if (listenEndChannel.hasSubscribers) listenEndChannel.publish({ server });
   // A tick, not a timer, as in node: a timer never fires on its own under jest.useFakeTimers().
-  const nextTick = asyncWrap.hooks?.triggeredBy(server, process.nextTick);
+  const nextTick = asyncWrap.hooks?.bindTriggerResource(server, process.nextTick);
   if (nextTick !== undefined) nextTick(emitListeningNextTick, server, isWildcard ? "localhost" : hostname, port);
   else process.nextTick(emitListeningNextTick, server, isWildcard ? "localhost" : hostname, port);
 }
@@ -709,14 +709,14 @@ Server.prototype.ref = function () {
   if (this._unref && handedOff) for (const socket of handedOff) socket.ref();
   this._unref = false;
   this[serverSymbol]?.ref?.();
-  pipeListenerOf(this)?.ref();
+  getPipeListener(this)?.ref();
   return this;
 };
 
 Server.prototype.unref = function () {
   this._unref = true;
   this[serverSymbol]?.unref?.();
-  pipeListenerOf(this)?.unref();
+  getPipeListener(this)?.unref();
   const handedOff = this[kHandedOffSockets];
   if (handedOff) for (const socket of handedOff) socket.unref();
   return this;
@@ -822,7 +822,7 @@ Server.prototype.close = function (optionalCallback?) {
       clusterHandle.close();
     }
   }
-  const pipeListener = pipeListenerOf(this);
+  const pipeListener = getPipeListener(this);
   if (pipeListener !== undefined) {
     if (typeof optionalCallback === "function") this.once("close", optionalCallback);
     this[kPipeListener] = undefined;
@@ -897,12 +897,12 @@ Server.prototype[Symbol.asyncDispose] = function () {
 };
 
 Server.prototype.address = function () {
-  if (!this[serverSymbol]) return pipeListenerOf(this)?.unix ?? null;
+  if (!this[serverSymbol]) return getPipeListener(this)?.unix ?? null;
   return this[serverSymbol].address;
 };
 
-// What an error prints of listen()'s options. The others can hold a private key.
-function addressOptionsOf(options) {
+// The listen() options that are safe to print in an error. The others can hold a private key.
+function getPrintableListenOptions(options) {
   const shown: Record<string, unknown> = {};
   for (const name of ["fd", "port", "host", "path", "exclusive"]) {
     if (name in options) shown[name] = $isObject(options[name]) ? "(redacted)" : options[name];
@@ -964,9 +964,9 @@ Server.prototype.listen = function () {
     addServerAbortSignalOption(this, options);
     // `fd` wins over the rest: https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2314-L2317
     const { fd: fdOption } = options;
-    const handle = optionOf(options, "_handle") || optionOf(options, "handle") || options;
+    const handle = readOption(options, "_handle") || readOption(options, "handle") || options;
     if (handle[kBoundSocketConsume] !== undefined) bound = handle[kBoundSocketConsume]();
-    else if (handle.fd >= 0) bound = require("internal/net/bound_handle").toListenOn(handle);
+    else if (handle.fd >= 0) bound = require("internal/net/bound_handle").toListenHandle(handle);
     if (process.platform === "win32" && (bound ?? handle).fd === -1) {
       socketPath = require("internal/net/bound_handle").releasePipeName(bound ?? handle);
     }
@@ -980,7 +980,11 @@ Server.prototype.listen = function () {
       fd = fdOption;
     } else {
       if (!("port" in options || "path" in options || $isObject(options.tls) || argc === 0 || $isCallable(arg0))) {
-        throw $ERR_INVALID_ARG_VALUE("options", addressOptionsOf(options), 'must have the property "port" or "path"');
+        throw $ERR_INVALID_ARG_VALUE(
+          "options",
+          getPrintableListenOptions(options),
+          'must have the property "port" or "path"',
+        );
       }
       port = options.port;
       host = options.host;
@@ -1018,7 +1022,7 @@ Server.prototype.listen = function () {
       // Like net.Server.listen(), listening on a `path` ignores `host`.
       host = undefined;
     } else if (fd === undefined) {
-      throw $ERR_INVALID_ARG_VALUE("options", addressOptionsOf(options));
+      throw $ERR_INVALID_ARG_VALUE("options", getPrintableListenOptions(options));
     }
   } catch (error) {
     publishListenError(server, error);
@@ -1190,12 +1194,12 @@ const namedPipeRe = /^[\\/]{2}[.?][\\/]pipe[\\/][^\\/]/;
 
 let hasListenedOnNamedPipe = false;
 
-function pipeListenerOf(server) {
+function getPipeListener(server) {
   return hasListenedOnNamedPipe ? server[kPipeListener] : undefined;
 }
 
 function isListening(server) {
-  return !!server[serverSymbol] || pipeListenerOf(server) !== undefined;
+  return !!server[serverSymbol] || getPipeListener(server) !== undefined;
 }
 
 function serverIsActive(server) {
@@ -1284,7 +1288,7 @@ Server.prototype[kRealListen] = function (
           pipeline.outgoing.push(null);
         }
         const held =
-          !socket[kStopParsingOnCloseListener] && programAwaitsWrite(socket, pipeline)
+          !socket[kStopParsingOnCloseListener] && hasPendingUserWrite(socket, pipeline)
             ? holdRequests(server, socket, connectionState(socket))
             : pipeline?.held;
 
@@ -1514,7 +1518,7 @@ Server.prototype[kRealListen] = function (
         const { hooks } = asyncWrap;
         if (held !== undefined) held.push([AsyncContextFrame.current(), http_req, http_res, expectation]);
         else if (hooks === undefined) emitRequest(server, socket, http_req, http_res, expectation);
-        else hooks.inHTTPConnection(socket, emitRequest, server, socket, http_req, http_res, expectation);
+        else hooks.callInHTTPConnection(socket, emitRequest, server, socket, http_req, http_res, expectation);
 
         if (!hasBody) completeWithoutBody(http_req, socket);
 
@@ -1843,7 +1847,7 @@ function detachFromHttp(socket, req) {
   delete socket._destroy;
   const server = socket.server;
   server[kTrackedConnections].delete(socket);
-  if (optionOf(socket, "encrypted")) socket.allowHalfOpen = server.allowHalfOpen;
+  if (readOption(socket, "encrypted")) socket.allowHalfOpen = server.allowHalfOpen;
   // In Node each socket holds the process itself. Here unref() on the server has always let go of these sockets too.
   server[kHandedOffSockets].add(socket);
   if (server._unref) socket.unref();
@@ -2565,14 +2569,14 @@ function hasBodyHeaders(headers) {
 function parserOnIncoming(server, socket, state, req, keepAlive) {
   // A peer of an HTTPS server, or one that uWS had first, is refused in the same ways as under uWS.
   if (server[tlsSymbol] || socket._parent?._server === server) {
-    if (!state.hadRequest && programAwaitsWrite(socket, state)) holdRequests(server, socket, state);
+    if (!state.hadRequest && hasPendingUserWrite(socket, state)) holdRequests(server, socket, state);
     state.hadRequest = true;
     if (state.held !== undefined) {
       req.upgrade = false;
       if (req.method === "CONNECT") socket.destroy();
     }
     if (socket.writable === false) {
-      if (!state.isRefused) closeBehindRefusal(server, socket, req);
+      if (!state.isRefused) closeAfterRefusal(server, socket, req);
       state.isRefused = true;
       req.upgrade = false;
       req._dump();
@@ -2678,13 +2682,13 @@ function isWriting(socket) {
   return socket.writableLength > 0 && socket.writable && !socket.writableCorked;
 }
 
-let noWriteCallback;
-function programAwaitsWrite(socket, state) {
+let defaultWriteCallback;
+function hasPendingUserWrite(socket, state) {
   if (!isWriting(socket)) return false;
-  noWriteCallback ??= (new (require("internal/streams/writable"))() as any)._writableState.writecb;
+  defaultWriteCallback ??= (new (require("internal/streams/writable"))() as any)._writableState.writecb;
   const { writecb, allNoop } = socket._writableState;
   // `state` comes with a 'drain' listener of ours.
-  return writecb !== noWriteCallback || !allNoop || socket.listenerCount("drain") > (state === undefined ? 0 : 1);
+  return writecb !== defaultWriteCallback || !allNoop || socket.listenerCount("drain") > (state === undefined ? 0 : 1);
 }
 
 // The callback of a write made ahead of the first request runs before that request is emitted.
@@ -2724,14 +2728,14 @@ function releaseRequest(server, socket, state, next) {
         res.end();
       }
     });
-    closeBehindRefusal(server, socket, held[length - 1][1]);
+    closeAfterRefusal(server, socket, held[length - 1][1]);
   }
 }
 
 function emitHeldRequest(server, socket, req, res, expectation) {
   const { hooks } = asyncWrap;
   if (hooks === undefined || socket[kHandle] === undefined) emitRequest(server, socket, req, res, expectation);
-  else hooks.inHTTPConnection(socket, emitRequest, server, socket, req, res, expectation);
+  else hooks.callInHTTPConnection(socket, emitRequest, server, socket, req, res, expectation);
 }
 
 // A body that came while its request waited is read without _read(), so _consuming does not show a reader.
@@ -2745,8 +2749,8 @@ function afterFinish(socket, callback) {
   else socket.once("finish", callback);
 }
 
-// A peer that stays has until the keep-alive timeout, from the end of its upload: a close over that would be a reset, which drops the end of the refusal.
-function closeBehindRefusal(server, socket, req) {
+// Closes one keep-alive timeout after the upload ends: closing mid-upload would send a reset, which can drop the end of the refusal.
+function closeAfterRefusal(server, socket, req) {
   const idleTimeout = keepAliveIdleTimeout(server);
   if (!idleTimeout) return;
   const startTimer = () => {
@@ -2869,7 +2873,7 @@ function attachConnection(server: Server, socket) {
   socket[kHandle] = http;
   http.duplex = socket;
   http.onclose = onConnectionClosed.bind(http, server[kTrackedConnections]);
-  if (optionOf(socket, "encrypted")) {
+  if (readOption(socket, "encrypted")) {
     // The native SNI dispatch asks the object in the handle's `data`, which is this socket.
     socket._SNICallback = server._SNICallback;
     socket.resetAndDestroy = resetAndDestroyNotTCP;
@@ -2962,7 +2966,7 @@ function stopParsing(socket) {
   socket.removeListener("resume", nativeSocketOnResume);
   // net.Socket has had a read pending since the accept, so no _read() would lift a pause from before. A full buffer stops the reads now.
   socket._handle?.resume();
-  if (optionOf(socket, "encrypted")) socket.allowHalfOpen = socket.server.allowHalfOpen;
+  if (readOption(socket, "encrypted")) socket.allowHalfOpen = socket.server.allowHalfOpen;
 }
 // Node's parser gets the reads of an unconsumed socket through its 'data' listener. Before the first request, it may not have added that yet.
 function tookReadsFromParser(socket) {
@@ -3001,7 +3005,7 @@ function nativeSocketFinal(this: any, callback) {
     return;
   }
   this._handle?.shutdown();
-  callback = asyncWrap.hooks?.shutdownSocket(this, callback) ?? callback;
+  callback = asyncWrap.hooks?.wrapSocketShutdown(this, callback) ?? callback;
   finishBehindResponses(this, finishAndReadToFin.bind(undefined, this, callback));
 }
 // A pause would hide the peer's FIN. onDataIncomingMessage() decides what becomes of a body that nothing reads.
@@ -3091,7 +3095,7 @@ function onConnectionClosed(this: any, tracked, left, head) {
     } else if (!socket.destroyed) {
       failHeldCallbacks(message, message[kErrored] ?? socket.errored);
     } else {
-      setImmediate(failCallbacksStillHeld, message, socket);
+      setImmediate(failRemainingHeldCallbacks, message, socket);
     }
   }
   if (socket.destroyed || http.closeError) {
@@ -3803,7 +3807,7 @@ Object.defineProperty(ServerResponse.prototype, "writableCorked", {
 });
 
 ServerResponse.prototype.cork = function cork() {
-  const handle = handleToWriteTo(this);
+  const handle = resolveWriteHandle(this);
   if (!handle || holdsOutput(handle)) return OutgoingMessagePrototype.cork.$call(this);
   this.socket?.cork();
 };
@@ -3816,8 +3820,8 @@ ServerResponse.prototype.uncork = function uncork() {
   if (this[kAccountingFlushScheduled] && !socket?.writableCorked) this[kAccountingFlushScheduled] = false;
 };
 
-// The handle writes past socket.write(). Where the program replaced that, the response gives the handle up for Node's way to the socket.
-function handleToWriteTo(res) {
+// The native handle bypasses socket.write(). If the user replaced that method, drop the handle and write through the socket, as Node does.
+function resolveWriteHandle(res) {
   const handle = res[kHandle];
   if (!handle || res._header) return handle;
   const socket = res[kSocket];
@@ -3834,7 +3838,7 @@ function handleToWriteTo(res) {
   return undefined;
 }
 function finishThroughSocket(res, handle) {
-  handle.endWrittenElsewhere();
+  handle.endAfterRawWrite();
   process.nextTick(emitCloseNT, res);
 }
 
@@ -3877,8 +3881,8 @@ function failHeldCallbacks(res, error) {
   failPendingWriteCallbacks(res, error);
   if (res.finished) process.nextTick(flushEndCallbacks, res, error);
 }
-// The 'close' of the response fails them ahead of itself, unless the program took the listeners off the socket.
-function failCallbacksStillHeld(res, socket) {
+// The response normally fails its held callbacks before 'close', unless the user removed the socket's listeners.
+function failRemainingHeldCallbacks(res, socket) {
   if (res[kPendingFinish] !== undefined) failHeldCallbacks(res, res[kErrored] ?? socket.errored);
 }
 
@@ -4027,7 +4031,7 @@ function toOutgoingChunk(res, chunk) {
 }
 
 ServerResponse.prototype.end = function (chunk, encoding, callback) {
-  const handle = handleToWriteTo(this);
+  const handle = resolveWriteHandle(this);
   // A late end() gets the same answer whatever carries the response.
   if (!handle || this.finished) {
     return OutgoingMessagePrototype.end.$call(this, toOutgoingChunk(this, chunk), encoding, callback);
@@ -4191,7 +4195,7 @@ function flushPendingFinish(this: any) {
 }
 
 ServerResponse.prototype.write = function (chunk, encoding, callback) {
-  const handle = handleToWriteTo(this);
+  const handle = resolveWriteHandle(this);
   // So does a late write().
   if (!handle || this.finished || this.destroyed) {
     // Only a server's response takes null and undefined.
@@ -4446,7 +4450,7 @@ function writeHead(self, statusCode, statusMessage, headers, explicit) {
   if (self._header) {
     throw $ERR_HTTP_HEADERS_SENT("writeHead");
   }
-  handleToWriteTo(self);
+  resolveWriteHandle(self);
   _writeHead(statusCode, statusMessage, headers, self, explicit);
 
   // Node.js renders the header block immediately in writeHead(), so mutating
@@ -4536,7 +4540,7 @@ function emitClose(res) {
 }
 
 ServerResponse.prototype.flushHeaders = function () {
-  const handle = handleToWriteTo(this);
+  const handle = resolveWriteHandle(this);
   if (!this._header) {
     if (this._implicitHeader === OriginalImplicitHeadFn) this.writeHead(this.statusCode);
     else this._implicitHeader();

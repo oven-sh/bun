@@ -9,6 +9,6 @@ WTF::String sanitizedErrorName(JSC::JSGlobalObject*, JSC::ErrorInstance*);
 WTF::String sanitizedErrorMessage(JSC::JSGlobalObject*, JSC::ErrorInstance*);
 
 // What the engine does for the errors in its own subspace.
-void reconcileStacksOfDOMExceptionsAtGCEnd(JSC::VM&, JSC::CollectionScope);
+void reconcileDOMExceptionStacksAtGCEnd(JSC::VM&, JSC::CollectionScope);
 
 }

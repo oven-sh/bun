@@ -267,6 +267,26 @@ When deploying to production, we recommend the following:
   </Tab>
 </Tabs>
 
+### In a container
+
+On Linux, an executable needs the C library, the C math library and their loader: `libc.so.6`, `libm.so.6` and `ld-linux-x86-64.so.2` (on arm64, `ld-linux-aarch64.so.1`). Any image based on glibc has them, including the distroless ones without a shell.
+
+```dockerfile title="Dockerfile" icon="docker"
+FROM oven/bun:1 AS build
+WORKDIR /app
+COPY . .
+RUN bun install --frozen-lockfile
+RUN bun build --compile --minify ./src/index.ts --outfile /server
+
+FROM gcr.io/distroless/base-debian12
+COPY --from=build /server /server
+CMD ["/server"]
+```
+
+- `FROM scratch` has no C library. The container ends with `exec /server: no such file or directory`, which is about the loader and not about your file.
+- Alpine Linux uses musl. Build with `--target=bun-linux-x64-musl` or `--target=bun-linux-arm64-musl`.
+- The file system of the container can be read-only. An [N-API addon](#embed-n-api-addons) is written to the folder for temporary files before it's loaded, or loaded from memory if that folder can't be written. If the folder is mounted `noexec`, set `BUN_TMPDIR` to another one.
+
 ### Bytecode compilation
 
 To improve startup time, enable bytecode compilation:
@@ -460,6 +480,25 @@ BUN_OPTIONS="--smol --cpu-prof-md" ./myapp
 ```
 
 An executable built with `bun compile` only takes `--inspect` if you built it with [`--compile-inspector`](/compiler/debugging).
+
+### setuid, setgid and file capabilities
+
+When Bun or an executable runs with privileges that the person who started it doesn't have, it doesn't trust that person's environment and working directory. That means setuid, setgid and file capabilities. `cap_net_bind_service` alone doesn't count, and neither does an SELinux or AppArmor transition.
+
+- It removes these variables from the environment, also for child processes: `BUN_*`, `NODE_*`, `npm_config_*`, `YARN_*`, `GIT_*`, `BASH*`, `ENV`, `SHELLOPTS`, `PYTHON*`, `PERL*`, `RUBY*`, `GEM_*`, `GEMRC`, `BUNDLE_*`, `JAVA_*`, `_JAVA_*`, `JDK_*`, `CLASSPATH`, `LUA_*`, `PHP*`, `DOTNET_*`, `DENO_*`, `CURL_*`, `REQUESTS_CA_BUNDLE`, `KRB5*`, `GSS*`, `SASL_*`, `LDAP*`, `LD_*`, `DYLD_*`, `SSL_CERT_*`, `OPENSSL_*`, `TLS_*`, `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `TMPDIR`, `TMP`, `TEMP`, `AWS_*`, `S3_*`, `REDIS_URL`, `VALKEY_URL`, `DATABASE*`, `PG*`, `POSTGRES*`, `MYSQL*`, `MARIADB*`, `SQLITE*`, `XDG_*`, `SHELL`, `EDITOR`, `VISUAL`, `PAGER`, `BROWSER` and the variables of the engine, the allocators and the DNS resolver. It also removes the variables with which common command-line tools load code or configuration, such as `CC`, `MAKEFLAGS`, `CARGO*`, `GOFLAGS`, `DOCKER_*`, `KUBECONFIG`, `CLOUDSDK_*`, `COREPACK_*`, `GNUPGHOME` and `HGRCPATH`. It keeps `NODE_ENV`, `BUN_ENV`, `NODE_NO_WARNINGS`, `NODE_DISABLE_COLORS` and the variables of `child_process.fork()`.
+- It doesn't load `bunfig.toml` or `.env` files unless a flag names the file. It takes no JSX or decorator settings from the working directory's `tsconfig.json`, and no `tsconfig.json` remaps an absolute path.
+- It doesn't auto-install packages or keep a transpiler or compile cache.
+- In the flags of an executable, such as those of `--compile-exec-argv`, a relative `--preload`, `--require`, `--import`, `--experimental-loader`, `--experimental-package-map`, `--config`, `--env-file`, `--env-file-if-exists`, `--tsconfig-override`, `--allow-fs-read`, `--allow-fs-write`, `--localstorage-file`, `--redirect-warnings` or `--tls-keylog` is an error, and so is a profile, a trace, a report or a heap snapshot without an absolute path. So are `--test`, `--bench`, and `--inspect`, `--inspect-wait` and `--inspect-brk` with any address.
+- An executable loads a module or a library that isn't embedded only by an absolute path or from the system's library folders. On macOS, the path of a library must always be absolute. `cc()` of `bun:ffi` throws.
+- With setgid or capabilities, new files still belong to the person who started the program. An embedded `.node` file or shared library loads from memory on Linux, without the libraries beside it, and doesn't load on macOS and FreeBSD. A library in a `node:vfs` file system doesn't load.
+- The `bun` CLI prints a warning, and the commands of the package manager exit with an error.
+- With `child_process.fork()`, `node:cluster` or the `ipc` option of `Bun.spawn()`, it starts only if the parent runs with the same effective user and group, or if root starts it without another `uid`. File capabilities don't change the user and group, so with them alone, treat the parent's messages as untrusted input.
+- An executable always starts at its entry point. With [`BUN_BE_BUN=1`](#act-as-the-bun-cli), it exits with an error, and so does the child of `fork()` with another module. To run an embedded module, use a [`Worker`](/runtime/workers).
+- All of this except the first point also holds for a Bun that your program starts, even after `process.setuid(0)`. To let that Bun trust its working directory, set `BUN_UNTRUSTED_CALLER` to an empty string in its `env`.
+- `BUN_UNTRUSTED_CALLER` is the `uid:gid` of that person, or `unknown` if there is not exactly one. With any value but an empty string or its own real and effective ids, Bun doesn't trust the working directory.
+- On macOS, a Bun that only inherits its effective ids relies on that variable.
+
+Your program must still treat `PATH`, `HOME`, `PORT`, its arguments, relative paths, inherited file descriptors and every other variable as untrusted input. No list covers every program, so give child processes an `env` of your own.
 
 ---
 

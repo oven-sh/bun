@@ -25,9 +25,9 @@ import { globAllSources } from "../../../scripts/glob-sources.ts";
 const root = path.resolve(import.meta.dir, "..", "..", "..");
 const INVENTORY = import.meta.dir + "/keep-alive-report.inventory.json";
 
-const RUST =
+const RUST_CALL_PATTERN =
   /\b(?:uncaught_exception_keep_alive|unhandled_rejection_keep_alive|run_callback_keep_alive|report_error_or_terminate_keep_alive)\b/;
-const CXX = /\b(?:Bun__reportError|Bun__exitAfterCallerOnUncaughtError)\b/;
+const CXX = /\b(?:Bun__reportError|Bun__reportErrorWithDeferredExit)\b/;
 const JS = /(?<![\w$])reportError\b/;
 
 type Inventory = Record<string, number>;
@@ -50,7 +50,7 @@ async function scan(abs: string, re: RegExp, isDeclaration: (line: string) => bo
 
 const sources = globAllSources();
 for (const abs of sources.rust.filter(p => p.endsWith(".rs"))) {
-  await scan(abs, RUST, line => /\bfn\s+\w+_keep_alive\s*\(/.test(line));
+  await scan(abs, RUST_CALL_PATTERN, line => /\bfn\s+\w+_keep_alive\s*\(/.test(line));
 }
 for (const abs of sources.cxx.filter(p => p.endsWith(".cpp"))) {
   await scan(abs, CXX, line => /^\s*extern\b/.test(line));

@@ -37,6 +37,7 @@ pub struct Request<'a> {
     pub(super) content_length: Option<u64>,
     pub(super) has_transfer_encoding: bool,
     pub(super) ends_connection: bool,
+    pub(super) asks_to_close: bool,
 }
 
 pub(super) enum Stop {
@@ -107,7 +108,13 @@ impl<'a> Request<'a> {
                 [_, _, ..] => return Err(RequestError::LfExpected.into()),
                 _ => return Err(Stop::Short),
             };
-            let value = strings::trim_right(value, BLANKS);
+            let value = match value {
+                // For llhttp, and so for a proxy that uses it, `chunked` before a tab is not `chunked`.
+                [.., b' ' | b'\t'] if eql_ignoring_case(name, b"transfer-encoding") => {
+                    strings::trim_right(value, b" ")
+                }
+                _ => strings::trim_right(value, BLANKS),
+            };
             fields.unfilled().append(&[Field { name, value }]);
             names.add(name);
         };
@@ -123,6 +130,7 @@ impl<'a> Request<'a> {
             content_length: None,
             has_transfer_encoding: false,
             ends_connection: false,
+            asks_to_close: false,
         };
         Ok((request, bytes.len() - rest.len()))
     }
@@ -177,6 +185,11 @@ impl<'a> Request<'a> {
     /// Its framing leaves no room for another request (RFC 9112 §6.3).
     pub fn ends_connection(&self) -> bool {
         self.ends_connection
+    }
+
+    /// Whether `Connection` holds `close`. For node:http, `Proxy-Connection` counts too.
+    pub fn asks_to_close(&self) -> bool {
+        self.asks_to_close
     }
 
     #[inline]

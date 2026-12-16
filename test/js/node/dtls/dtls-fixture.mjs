@@ -169,7 +169,7 @@ async function serverEventsWithEarlyMessage(serverOptions, clientOptions) {
   return { log, reused, received: session.stats.messagesReceived };
 }
 
-async function sessionFrom(server, options) {
+async function getClientSession(server, options) {
   await using client = connect(host, server.address.port, options);
   await client.opened;
   return client.session;
@@ -276,7 +276,7 @@ export const cases = {
     socket.send(second.fill(0xff, 5, 11), server.address.port, host);
     assert.strictEqual((await failed.promise).code, "ERR_INVALID_STATE");
     socket.close();
-    await sessionFrom(server, trusting);
+    await getClientSession(server, trusting);
   },
 
   async "a ClientHello in several datagrams"() {
@@ -359,7 +359,7 @@ export const cases = {
     const shared = { ...mutual, ciphers, ticketKeys: randomBytes(80), sessionIdContext: "shared" };
     {
       await using strict = serve(() => {}, shared);
-      const session = await sessionFrom(strict, { ...trusting, ...agent1 });
+      const session = await getClientSession(strict, { ...trusting, ...agent1 });
       assert.deepStrictEqual(await serverEventsWithEarlyMessage(shared, { ...agent1, session }), {
         log: ["handshake", "message early"],
         reused: true,
@@ -368,7 +368,7 @@ export const cases = {
     }
     for (const issuer of [{ rejectUnauthorized: false }, { requestCert: false }, { ca: ca2 }]) {
       await using lenient = serve(() => {}, { ...shared, ...issuer });
-      const session = await sessionFrom(lenient, { ...trusting, ...agent3 });
+      const session = await getClientSession(lenient, { ...trusting, ...agent3 });
       const { log, received } = await serverEventsWithEarlyMessage(shared, { ...agent3, session });
       assert.strictEqual(log.length, 1);
       assert.match(log[0], /certificate verify failed/);
@@ -383,7 +383,7 @@ export const cases = {
     ]) {
       const early = appendToFinished(false, "early");
       await using server = serve(session => (session.onkeylog = early.onkeylog), { ciphers });
-      const session = await sessionFrom(server, { ca: ca2, rejectUnauthorized: false });
+      const session = await getClientSession(server, { ca: ca2, rejectUnauthorized: false });
       using path = await relay(server, early.edit);
       const client = connect(host, path.port, { ca: ca2, rejectUnauthorized, session });
       const log = events(client);
@@ -397,7 +397,7 @@ export const cases = {
 
   async "a client does not resume what it verified against other certificates"() {
     await using server = serve(() => {});
-    const session = await sessionFrom(server, trusting);
+    const session = await getClientSession(server, trusting);
     {
       await using client = connect(host, server.address.port, { ...trusting, session });
       await client.opened;
@@ -412,7 +412,7 @@ export const cases = {
     let selected = under(ca1);
     await using server = serve(() => {}, { requestCert: true, sni: () => selected });
     const options = { ...trusting, ...agent1 };
-    const session = await sessionFrom(server, options);
+    const session = await getClientSession(server, options);
     {
       await using client = connect(host, server.address.port, { ...options, session });
       await client.opened;
@@ -427,14 +427,14 @@ export const cases = {
     const options = { psk: { identity: "a", key } };
     await using first = listen(() => {}, { ...shared, psk: { a: key } });
     await using second = listen(() => {}, { ...shared, psk: { b: key } });
-    const session = await sessionFrom(first, options);
+    const session = await getClientSession(first, options);
     await assert.rejects(connect(host, second.address.port, { ...options, session }).opened, /unknown psk identity/);
   },
 
   async "a date is the authorizationError only if nothing else is wrong"() {
     const [leaf, root, valid, expired] = ["leaf.pem", "root.pem", "int-valid.pem", "int-expired.pem"].map(dated);
     const [future, oldRoot] = ["int-future.pem", "root-expired.pem"].map(dated);
-    for (const [cert, ca, servername, ofServer, ofClient = ofServer] of [
+    for (const [cert, ca, servername, serverExpected, clientExpected = serverExpected] of [
       [leaf + valid, root, "localhost", undefined],
       [leaf + expired, root, "localhost", "CERT_HAS_EXPIRED"],
       [leaf + future, root, "localhost", "CERT_NOT_YET_VALID"],
@@ -454,7 +454,7 @@ export const cases = {
       await client.opened;
       assert.deepStrictEqual(
         [client.authorizationError, (await seen.promise).authorizationError],
-        [ofServer, ofClient],
+        [serverExpected, clientExpected],
       );
     }
   },
@@ -523,7 +523,7 @@ export const cases = {
     const options = { rejectUnauthorized: false };
     await using first = serve(() => {});
     await using second = serve(() => {}, agent3);
-    const session = await sessionFrom(first, options);
+    const session = await getClientSession(first, options);
     for (const [server, reused, subject] of [
       [first, true, /CN=agent1/],
       [second, false, /CN=agent3/],
@@ -542,7 +542,7 @@ export const cases = {
   async "a flight that is larger than a record, with any mtu"() {
     for (const mtu of [16397, 16600, 65535]) {
       await using server = serve(() => {}, { cert: agent1.cert + ca1.repeat(24), mtu });
-      await sessionFrom(server, { ...trusting, handshakeTimeout: 900 });
+      await getClientSession(server, { ...trusting, handshakeTimeout: 900 });
     }
   },
 
@@ -651,7 +651,7 @@ export const cases = {
         }),
       );
       await using server = listen(() => {}, { secureContext, host, port: 0 });
-      await sessionFrom(server, options);
+      await getClientSession(server, options);
       graph.dispose();
       await assert.rejects(connect(host, server.address.port, options).opened);
       assert.strictEqual(calls, 1);
@@ -712,7 +712,7 @@ export const cases = {
     const reported = Promise.withResolvers();
     server.onerror = reported.resolve;
     faults.set({ syscall: "recvmsg", action: "errno", errno: "ENOMEM" });
-    const next = sessionFrom(server, trusting);
+    const next = getClientSession(server, trusting);
     assert.match((await reported.promise).message, /not enough memory/);
     await next;
   },
@@ -824,7 +824,7 @@ export const cases = {
 
   async "a session that is refused is not printed"() {
     await using server = serve(() => {});
-    const saved = await sessionFrom(server, trusting);
+    const saved = await getClientSession(server, trusting);
     const hostStart = saved.indexOf("agent1");
     const withLongerHost = Buffer.from(saved);
     withLongerHost.writeUInt16BE(saved.length - hostStart, hostStart - 2);
@@ -865,12 +865,12 @@ export const cases = {
     const runs = [];
     for (const side of ["server", "client"]) {
       for (const where of [...listeners, "psk", ...(side === "server" ? ["onsession", "sni"] : [])]) {
-        for (const action of actions) runs.push(endFrom(side, where, action));
+        for (const action of actions) runs.push(endSessionFromSide(side, where, action));
       }
     }
     await Promise.all(runs);
 
-    async function endFrom(side, where, action) {
+    async function endSessionFromSide(side, where, action) {
       const ended = Promise.withResolvers();
       const sessions = {};
       let afterwards = 0;
@@ -901,10 +901,18 @@ export const cases = {
         }),
       );
       await ended.promise;
-      const ender = sessions[side];
-      assert.deepStrictEqual([ender.destroyed, ender.authorized, ender.cipher], [true, false, undefined]);
-      assert.throws(() => ender.send("late"), { code: "ERR_INVALID_STATE" });
-      await Promise.allSettled([ender.opened, ender.closed, sessions.client.close(), sessions.client.endpoint.closed]);
+      const endingSession = sessions[side];
+      assert.deepStrictEqual(
+        [endingSession.destroyed, endingSession.authorized, endingSession.cipher],
+        [true, false, undefined],
+      );
+      assert.throws(() => endingSession.send("late"), { code: "ERR_INVALID_STATE" });
+      await Promise.allSettled([
+        endingSession.opened,
+        endingSession.closed,
+        sessions.client.close(),
+        sessions.client.endpoint.closed,
+      ]);
       assert.strictEqual(afterwards, 0);
     }
   },
@@ -945,7 +953,7 @@ export const cases = {
     client.send("x");
     await client.close();
     await assert.rejects(connect(host, server.address.port, { ca: ca2 }).opened);
-    await sessionFrom(server, trusting);
+    await getClientSession(server, trusting);
     assert.deepStrictEqual(caught, [
       ...["onsession", "onhandshake", "onmessage"],
       ...["onsession", "onerror"],
@@ -968,7 +976,7 @@ export const cases = {
 
   async "an IPv4 peer of a socket that is bound to ::"() {
     await using server = serve(() => {});
-    await sessionFrom(server, { ...trusting, bindHost: "::" });
+    await getClientSession(server, { ...trusting, bindHost: "::" });
   },
 
   async "events keep the async context of listen() and connect()"() {

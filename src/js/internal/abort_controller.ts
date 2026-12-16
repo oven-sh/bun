@@ -4,7 +4,7 @@ const { SafeWeakMap } = require("internal/primordials");
 
 const deserializeInfo = "internal/abort_controller:ClonedAbortSignal";
 const channels = new SafeWeakMap() as WeakMap<AbortSignal, MessageChannel>;
-const controllersOfClones = new SafeWeakMap() as WeakMap<AbortSignal, AbortController>;
+const cloneControllers = new SafeWeakMap() as WeakMap<AbortSignal, AbortController>;
 
 const methods = {
   [kTransfer](this: AbortSignal) {
@@ -34,8 +34,8 @@ const methods = {
   },
 
   [kDeserialize](this: AbortSignal, { aborted, reason, port }) {
-    const controller = controllersOfClones.get(this)!;
-    controllersOfClones.delete(this);
+    const controller = cloneControllers.get(this)!;
+    cloneControllers.delete(this);
     if (aborted) {
       controller.abort(reason);
       return;
@@ -71,7 +71,7 @@ function transferableAbortController() {
 
 function ClonedAbortSignal() {
   const controller = transferableAbortController();
-  controllersOfClones.set(controller.signal, controller);
+  cloneControllers.set(controller.signal, controller);
   return controller.signal;
 }
 ClonedAbortSignal.prototype = AbortSignal.prototype;

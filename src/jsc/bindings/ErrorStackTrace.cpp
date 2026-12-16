@@ -121,7 +121,7 @@ JSCStackTrace JSCStackTrace::fromExisting(JSC::VM& vm, const WTF::Vector<JSC::St
 
     newFrames.reserveInitialCapacity(frameCount);
     for (size_t i = 0; i < frameCount; i++) {
-        if (JSC::Options::useReceiverInStackTrace() && isLeftOutByV8(vm, existingFrames, i)) [[unlikely]]
+        if (JSC::Options::useReceiverInStackTrace() && isFrameOmittedByV8(vm, existingFrames, i)) [[unlikely]]
             continue;
         if (!isImplementationVisibilityPrivate(existingFrames.at(i))) {
             newFrames.constructAndAppend(vm, existingFrames.at(i));
@@ -147,7 +147,7 @@ static bool severalEntriesResumedAsyncFunctions(JSC::VM& vm)
     return false;
 }
 
-static bool isBodyOf(JSC::JSCell* callee, JSValue);
+static bool isGeneratorOrAsyncBody(JSC::JSCell* callee, JSValue);
 
 void JSCStackTrace::getFramesForCaller(JSC::VM& vm, JSC::CallFrame* callFrame, JSC::JSCell* owner, JSC::JSValue caller, WTF::Vector<JSC::StackFrame>& stackTrace, size_t stackTraceLimit)
 {
@@ -189,7 +189,7 @@ void JSCStackTrace::getFramesForCaller(JSC::VM& vm, JSC::CallFrame* callFrame, J
                 return true;
         }
 #endif
-        if (JSC::Options::useReceiverInStackTrace() && frame.callee() && isBodyOf(frame.callee(), caller)) [[unlikely]]
+        if (JSC::Options::useReceiverInStackTrace() && frame.callee() && isGeneratorOrAsyncBody(frame.callee(), caller)) [[unlikely]]
             return true;
         if (!nameOfCaller)
             nameOfCaller = Zig::functionName(vm, callerObject);
@@ -702,9 +702,9 @@ String functionName(JSC::VM& vm, JSC::JSObject* object)
         if (function->isBuiltinFunction()) {
             auto parseMode = function->jsExecutable()->parseMode();
             if (parseMode == SourceParseMode::GetterMode)
-                return joinedOr(functionName, "get "_s, functionName);
+                return makeStringWithFallback(functionName, "get "_s, functionName);
             if (parseMode == SourceParseMode::SetterMode)
-                return joinedOr(functionName, "set "_s, functionName);
+                return makeStringWithFallback(functionName, "set "_s, functionName);
         }
     }
 
@@ -741,7 +741,7 @@ static String functionNameOfCompiledFrame(JSC::VM& vm, const JSC::StackFrame& fr
         functionName = sourceURL(vm, frame);
 
     if ((flags && (*flags & static_cast<unsigned int>(FunctionNameFlags::AddNewKeyword))) && frame.isConstructor() && !functionName.isEmpty())
-        return joinedOr(functionName, "new "_s, functionName);
+        return makeStringWithFallback(functionName, "new "_s, functionName);
 
     return functionName;
 }
@@ -799,18 +799,18 @@ String functionName(JSC::VM& vm, const JSC::StackFrame& frame, unsigned int* fla
     }
 
     if ((flags && (*flags & static_cast<unsigned int>(FunctionNameFlags::AddNewKeyword))) && isConstructor && !functionName.isEmpty()) {
-        return joinedOr(functionName, "new "_s, functionName);
+        return makeStringWithFallback(functionName, "new "_s, functionName);
     }
 
     return functionName;
 }
 
 // Bounds the objects, properties and characters that naming one frame looks at.
-static constexpr unsigned maximumStepsPerName = 256;
+static constexpr unsigned maxFrameNameLookupSteps = 256;
 
 static JSC::JSObject* nextInPrototypeChain(JSC::JSObject* object, unsigned& steps)
 {
-    if (object->type() == JSC::ProxyObjectType || ++steps >= maximumStepsPerName)
+    if (object->type() == JSC::ProxyObjectType || ++steps >= maxFrameNameLookupSteps)
         return nullptr;
     return object->getPrototypeDirect().getObject();
 }
@@ -826,7 +826,7 @@ static JSValue dataPropertyWithoutGC(JSC::JSObject* object, JSC::PropertyName na
     return {};
 }
 
-static String typeNameOfReceiver(JSC::VM& vm, JSValue receiver)
+static String receiverTypeName(JSC::VM& vm, JSValue receiver)
 {
     if (receiver.isString())
         return "String"_s;
@@ -864,10 +864,10 @@ static String typeNameOfReceiver(JSC::VM& vm, JSValue receiver)
     return "Object"_s;
 }
 
-// What an async function or a generator does after it has started is a function of its own.
-static NEVER_INLINE bool isBodyOf(JSC::JSCell* callee, JSValue value)
+// JSC compiles the body of an async function or a generator as a separate function.
+static NEVER_INLINE bool isGeneratorOrAsyncBody(JSC::JSCell* callee, JSValue value)
 {
-    BUN_REMOVABLE_DEFINITION(Tools, isBodyOf);
+    BUN_REMOVABLE_DEFINITION(Tools, isGeneratorOrAsyncBody);
     auto* body = dynamicDowncast<JSC::JSFunction>(callee);
     auto* function = value ? dynamicDowncast<JSC::JSFunction>(value) : nullptr;
     if (!body || !function || body->isHostFunction() || function->isHostFunction() || !isGeneratorOrAsyncFunctionBodyParseMode(body->jsExecutable()->parseMode()))
@@ -882,7 +882,7 @@ static NEVER_INLINE bool isBodyOf(JSC::JSCell* callee, JSValue value)
     return false;
 }
 
-static String methodNameOfCallee(JSC::JSObject* receiver, JSC::JSCell* callee, StringView functionName)
+static String calleeMethodName(JSC::JSObject* receiver, JSC::JSCell* callee, StringView functionName)
 {
     if (functionName.startsWith("get "_s) || functionName.startsWith("set "_s))
         functionName = functionName.substring(4);
@@ -892,7 +892,7 @@ static String methodNameOfCallee(JSC::JSObject* receiver, JSC::JSCell* callee, S
             auto* accessor = uncheckedDowncast<JSC::GetterSetter>(value);
             return accessor->getterConcurrently() == callee || accessor->setterConcurrently() == callee;
         }
-        return value == JSValue(callee) || (!(attributes & PropertyAttribute::CustomAccessorOrValue) && isBodyOf(callee, value));
+        return value == JSValue(callee) || (!(attributes & PropertyAttribute::CustomAccessorOrValue) && isGeneratorOrAsyncBody(callee, value));
     };
     unsigned steps = 0;
     if (RefPtr key = functionName.toExistingAtomString().releaseImpl()) {
@@ -907,7 +907,7 @@ static String methodNameOfCallee(JSC::JSObject* receiver, JSC::JSCell* callee, S
     bool isAmbiguous = false;
     for (JSC::JSObject* object = receiver; object && !isAmbiguous; object = nextInPrototypeChain(object, steps)) {
         object->structure()->forEachPropertyConcurrently([&](const PropertyTableEntry& entry) {
-            if (++steps >= maximumStepsPerName)
+            if (++steps >= maxFrameNameLookupSteps)
                 return false;
             if (entry.key()->isSymbol() || (entry.attributes() & PropertyAttribute::DontEnum) || !holdsCallee(object, entry.offset(), entry.attributes()))
                 return true;
@@ -935,7 +935,7 @@ static String inferredName(JSC::FunctionExecutable* executable)
 {
     StringView source = executable->source().provider()->source();
     unsigned end = executable->functionStart();
-    unsigned lowest = end - std::min(end, maximumStepsPerName);
+    unsigned lowest = end - std::min(end, maxFrameNameLookupSteps);
     auto skipSpaces = [&] {
         while (end > lowest && isASCIIWhitespace(source[end - 1]))
             end--;
@@ -964,9 +964,9 @@ static bool isRequire(JSC::JSCell* callee)
     return function->nativeFunction() == JSC::toTagged(Bun::jsFunctionRequireCommonJS) || function->nativeFunction() == JSC::toTagged(Bun::jsFunctionRequireNativeModule);
 }
 
-NEVER_INLINE bool isLeftOutByV8(JSC::VM& vm, const WTF::Vector<JSC::StackFrame>& frames, size_t index)
+NEVER_INLINE bool isFrameOmittedByV8(JSC::VM& vm, const WTF::Vector<JSC::StackFrame>& frames, size_t index)
 {
-    BUN_REMOVABLE_DEFINITION(Tools, isLeftOutByV8);
+    BUN_REMOVABLE_DEFINITION(Tools, isFrameOmittedByV8);
     auto& frame = frames[index];
     // hideFromStack(), which is hideStackFrames() in Node.js.
     if (auto* codeBlock = frame.codeBlock())
@@ -979,8 +979,8 @@ NEVER_INLINE bool isLeftOutByV8(JSC::VM& vm, const WTF::Vector<JSC::StackFrame>&
         return false;
     if (caller->instructionAt(frames[index + 1].bytecodeIndex())->opcodeID() == op_call_direct_eval)
         return functionName(vm, frame, nullptr) == "eval"_s;
-    bool isBindingOfNodeVM = frame.callee()->inherits<Bun::NodeVMScriptConstructor>() || functionName(vm, frame, nullptr).startsWith("runIn"_s);
-    return isBindingOfNodeVM && sourceURL(vm, frames[index + 1]) == "node:vm"_s;
+    bool isNodeVMBinding = frame.callee()->inherits<Bun::NodeVMScriptConstructor>() || functionName(vm, frame, nullptr).startsWith("runIn"_s);
+    return isNodeVMBinding && sourceURL(vm, frames[index + 1]) == "node:vm"_s;
 }
 
 static bool endsWithWord(StringView name, StringView word)
@@ -1026,7 +1026,7 @@ NEVER_INLINE FrameNames frameNames(JSC::VM& vm, const JSC::StackFrame& frame)
 
     if (auto* provider = codeBlock ? codeBlock->source().provider() : nullptr; provider && !provider->evalOrigin().isNull() && provider->sourceURLDirective().isEmpty()) {
         names.evalOrigin = provider->evalOrigin();
-        names.sourceURL = joinedOr(names.evalOrigin, names.evalOrigin, ", <anonymous>"_s);
+        names.sourceURL = makeStringWithFallback(names.evalOrigin, names.evalOrigin, ", <anonymous>"_s);
         if (name.isEmpty() || name == "anonymous"_s)
             name = "eval"_s;
     }
@@ -1034,12 +1034,12 @@ NEVER_INLINE FrameNames frameNames(JSC::VM& vm, const JSC::StackFrame& frame)
         if (name.isEmpty())
             name = inferredName(executable);
         else if ((executable->isGetter() || executable->isSetter()) && !name.contains(' '))
-            name = joinedOr(name, executable->isGetter() ? "get "_s : "set "_s, name);
+            name = makeStringWithFallback(name, executable->isGetter() ? "get "_s : "set "_s, name);
     }
 
     bool isConstructor = codeBlock ? codeBlock->isConstructor() : callee && callee->inherits<JSC::InternalFunction>() && receiver && receiver.isObject() && asObject(receiver)->isCallable();
     if (isConstructor) {
-        names.displayName = joinedOr(name, "new "_s, name.isEmpty() ? "<anonymous>"_s : name);
+        names.displayName = makeStringWithFallback(name, "new "_s, name.isEmpty() ? "<anonymous>"_s : name);
         return names;
     }
     if (flags & FunctionNameFlags::Eval) {
@@ -1051,16 +1051,16 @@ NEVER_INLINE FrameNames frameNames(JSC::VM& vm, const JSC::StackFrame& frame)
         return names;
     }
 
-    names.typeName = typeNameOfReceiver(vm, receiver);
+    names.typeName = receiverTypeName(vm, receiver);
     if (receiver.isObject())
-        names.methodName = names.typeName == "Timeout"_s && !(flags & FunctionNameFlags::Builtin) && codeBlock ? "_onTimeout"_s : methodNameOfCallee(asObject(receiver), callee, name);
+        names.methodName = names.typeName == "Timeout"_s && !(flags & FunctionNameFlags::Builtin) && codeBlock ? "_onTimeout"_s : calleeMethodName(asObject(receiver), callee, name);
     if (name.isEmpty()) {
-        names.displayName = joinedOr(names.typeName, names.typeName, '.', names.methodName.isEmpty() ? "<anonymous>"_s : names.methodName);
+        names.displayName = makeStringWithFallback(names.typeName, names.typeName, '.', names.methodName.isEmpty() ? "<anonymous>"_s : names.methodName);
         return names;
     }
     bool showsType = isIdentifierName(name) && !name.startsWith(names.typeName);
     bool showsMethod = !names.methodName.isEmpty() && !endsWithWord(name, names.methodName);
-    names.displayName = joinedOr(name, showsType ? names.typeName : String(), showsType ? "."_s : ""_s, name, showsMethod ? " [as "_s : ""_s, showsMethod ? names.methodName : String(), showsMethod ? "]"_s : ""_s);
+    names.displayName = makeStringWithFallback(name, showsType ? names.typeName : String(), showsType ? "."_s : ""_s, name, showsMethod ? " [as "_s : ""_s, showsMethod ? names.methodName : String(), showsMethod ? "]"_s : ""_s);
     return names;
 }
 }

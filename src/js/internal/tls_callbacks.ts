@@ -19,6 +19,7 @@ const enum Kind {
 }
 
 const kNewSession = Symbol("newSession");
+const kTicketPartSize = 16;
 
 // The callback that 'resumeSession' and 'OCSPRequest' listeners get.
 function answerOnce(socket, handle, kind: Kind) {
@@ -56,7 +57,7 @@ function requestOCSP(socket, handle, certificate, issuer) {
 }
 
 function isTicketPart(value) {
-  return isArrayBufferView(value) && value.byteLength === 16;
+  return isArrayBufferView(value) && value.byteLength === kTicketPartSize;
 }
 
 // SecureContext::TicketKeyCallback. Without an answer the handshake fails.
@@ -96,10 +97,11 @@ function dispatch(socket, handle, kind: Kind, a?: Uint8Array, b?: Uint8Array) {
         socket.destroy(err);
       }
       break;
-    case Kind.PlaintextWritable:
+    case Kind.PlaintextWritable: {
       const rawHandle = socket._parent?._handle;
       if (rawHandle) require("internal/net/accepted_transport").TCP.resumeWrite(rawHandle);
       break;
+    }
   }
   return false;
 }

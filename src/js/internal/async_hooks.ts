@@ -518,9 +518,9 @@ function completeRequest(this: object) {
   destroyResource(this);
 }
 
-function trackPromiseRequest(promise: Promise<unknown>, isCloseOfFileHandle: boolean) {
+function trackPromiseRequest(promise: Promise<unknown>, isFileHandleClose: boolean) {
   const settle = completeRequest.bind(
-    isCloseOfFileHandle
+    isFileHandleClose
       ? initResource(new FileHandleCloseReq(), "FILEHANDLECLOSEREQ")
       : initResource(new FSReqPromise(), "FSREQPROMISE"),
   );
@@ -534,7 +534,7 @@ function initFileHandle(owner: object): number {
 }
 
 /** What `fn` makes is triggered by the resource of `owner`. */
-function triggeredBy<F extends Function>(owner: object, fn: F): F {
+function bindTriggerResource<F extends Function>(owner: object, fn: F): F {
   return function (...args: unknown[]) {
     return defaultTriggerAsyncIdScope(owner[async_id_symbol], fn, ...args);
   } as unknown as F;
@@ -580,7 +580,7 @@ function startHandshake(handle: any) {
   if (wrap !== undefined) makeCallback(wrap, onhandshakestart, wrap, []);
 }
 
-function inSocket(handler: Function) {
+function wrapSocketHandler(handler: Function) {
   return function (this: unknown, handle: any) {
     return makeCallback(handle[kTLSWrap] ?? handle, handler, this, arguments);
   };
@@ -593,9 +593,9 @@ function trackSocketHandlers(handlers: any) {
   if (tracked === undefined) {
     tracked = {
       ...handlers,
-      data: inSocket(handlers.data),
-      end: inSocket(handlers.end),
-      handshake: inSocket(handlers.handshake),
+      data: wrapSocketHandler(handlers.data),
+      end: wrapSocketHandler(handlers.end),
+      handshake: wrapSocketHandler(handlers.handshake),
       close(handle: any) {
         const socket = handle.data;
         // The read that ends the stream.
@@ -609,7 +609,7 @@ function trackSocketHandlers(handlers: any) {
   return tracked;
 }
 
-function connectSocket(handle: any, req: any, options: any) {
+function trackSocketConnect(handle: any, req: any, options: any) {
   options.socket = trackSocketHandlers(options.socket);
   if (options.fd !== undefined) return;
   const type = handle[kIsPipe] ? "PIPECONNECTWRAP" : "TCPCONNECTWRAP";
@@ -621,12 +621,12 @@ function connectSocket(handle: any, req: any, options: any) {
   req.oncomplete = wrapRequest(type, afterConnect, req, handle[async_id_symbol]);
 }
 
-function writeSocket<F extends Function>(socket: object, callback: F): F {
+function wrapSocketWrite<F extends Function>(socket: object, callback: F): F {
   return wrapRequest("WRITEWRAP", callback, undefined, socket[async_id_symbol]);
 }
 
 /** `callback` runs when it does without hooks. They hear of it in the next turn of the loop, where Node's request completes. */
-function shutdownSocket(socket: object, callback: Function) {
+function wrapSocketShutdown(socket: object, callback: Function) {
   const request = initResource({ oncomplete: callback }, "SHUTDOWNWRAP", socket[async_id_symbol]);
   return () => {
     scheduleUntracked(setImmediate, completeRequest.bind(request));
@@ -697,7 +697,7 @@ function initHTTPConnection(socket: object) {
   socket[kHTTPParser] = initResource({ type, socket }, type, getOrSetAsyncId(socket));
 }
 
-function inHTTPConnection(socket: object, callback: Function, ...args: unknown[]) {
+function callInHTTPConnection(socket: object, callback: Function, ...args: unknown[]) {
   if (socket[kHTTPParser] === undefined) initHTTPConnection(socket);
   callInResource(socket[kHTTPParser], callback, undefined, args);
 }
@@ -713,7 +713,7 @@ function initTick(asyncId: number, type: string, _triggerAsyncId: number, tock: 
   emitInit(asyncId, type, triggerAsyncId, tock);
 }
 
-function tickToRun(tock: { frame: unknown }) {
+function prepareTick(tock: { frame: unknown }) {
   return tock[async_id_symbol] === undefined ? tock : { callback: runTick, args: [tock], frame: tock.frame };
 }
 
@@ -805,7 +805,7 @@ const enum AsyncHooksEvent {
   RejectionAfter,
   ManyResourcesCollected,
   ScriptStart,
-  ScriptCutShort,
+  ScriptTerminated,
 }
 
 // The immediates up to this id are those of the turn of the loop that runs now.
@@ -832,7 +832,7 @@ const signalWraps = new Map<number, object>();
 
 const portWraps = new (require("internal/primordials").SafeWeakMap)() as WeakMap<object, { destroyed: boolean }>;
 
-function onNativeEvent(event: AsyncHooksEvent, value: any, second: any) {
+function onNativeEvent(event: AsyncHooksEvent, value: any, extra: any) {
   switch (event) {
     case AsyncHooksEvent.TimeoutInit:
       initResource(value, "Timeout");
@@ -850,7 +850,7 @@ function onNativeEvent(event: AsyncHooksEvent, value: any, second: any) {
     case AsyncHooksEvent.TimeoutBefore:
       return emitBeforeTimer(value);
     case AsyncHooksEvent.TimerAfter:
-      if (second) emitAfterUntrackedTimer(value);
+      if (extra) emitAfterUntrackedTimer(value);
       else if (stackLength > 0) emitAfter(value[async_id_symbol]);
       if (value[async_local_storage_context_symbol] !== undefined && value._destroyed) removeStores(value);
       break;
@@ -907,12 +907,12 @@ function onNativeEvent(event: AsyncHooksEvent, value: any, second: any) {
         value,
         event === AsyncHooksEvent.HTTPIncomingMessageInit ? "HTTPINCOMINGMESSAGE" : "HTTPCLIENTREQUEST",
         undefined,
-        $isObject(second) ? second : value,
+        $isObject(extra) ? extra : value,
       );
       break;
     case AsyncHooksEvent.WrapCallback:
       return function (this: unknown) {
-        return callInResource(value, second, this, arguments);
+        return callInResource(value, extra, this, arguments);
       };
     case AsyncHooksEvent.WrapDestroy:
       destroyResource(value);
@@ -975,7 +975,7 @@ function onNativeEvent(event: AsyncHooksEvent, value: any, second: any) {
       break;
     case AsyncHooksEvent.ScriptStart:
       return stackLength;
-    case AsyncHooksEvent.ScriptCutShort:
+    case AsyncHooksEvent.ScriptTerminated:
       // No `finally` block of the script has run.
       while (stackLength > (value ?? stackLengthAtActivation)) popAsyncContext(currentExecutionAsyncId);
       // `value` is missing if the script has activated this.
@@ -1005,7 +1005,7 @@ function activate() {
   const tickRing = require("internal/process/tick_ring");
   queue.ring.pushWithInitHooks = tickRing.pushWithInitHooks;
   if (IS_COMPILED_AHEAD_OF_TIME) queue.whileHooked.push = tickRing.pushInsideNextTick;
-  asyncHooksTick.running.tickToRun = tickToRun;
+  asyncHooksTick.running.prepareTick = prepareTick;
   $arrayPush(asyncHooksTick.tickInitHooks, initTick);
 }
 
@@ -1051,21 +1051,21 @@ const hooks = {
   wrapRequest,
   trackPromiseRequest,
   initFileHandle,
-  triggeredBy,
+  bindTriggerResource,
   initSocket,
   attachSocket,
   initServer,
   acceptSocket,
   trackSocketHandlers,
-  connectSocket,
-  writeSocket,
-  shutdownSocket,
+  trackSocketConnect,
+  wrapSocketWrite,
+  wrapSocketShutdown,
   destroySocket,
   closeSocket,
   releaseSocket,
   resetSocket,
   initHTTPConnection,
-  inHTTPConnection,
+  callInHTTPConnection,
   destroyHTTPConnection,
   kNoPromiseHook,
   updatePromiseHookMode,

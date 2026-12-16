@@ -20,12 +20,12 @@ const NAMESPACES: [(&[u8], u8); 4] = [
     (b"watch", table::WATCH),
 ];
 
-pub(super) fn is_bare_flag(word: &[u8]) -> bool {
-    FLAGS.contains(&word)
+pub(super) fn is_bare_flag(arg: &[u8]) -> bool {
+    FLAGS.contains(&arg)
 }
 
-pub(super) fn is_flag(word: &[u8]) -> bool {
-    (FLAGS.iter()).any(|flag| matches!(word.strip_prefix(*flag), Some([] | [b'=', ..])))
+pub(super) fn is_flag(arg: &[u8]) -> bool {
+    (FLAGS.iter()).any(|flag| matches!(arg.strip_prefix(*flag), Some([] | [b'=', ..])))
 }
 
 #[derive(Default)]
@@ -47,18 +47,18 @@ macro_rules! invalid {
 #[optimize(size)]
 pub(super) fn load(exec_argv: &[&[u8]]) -> Config {
     let mut path = None;
-    let mut words = exec_argv.iter().copied().peekable();
-    while let Some(word) = words.next() {
-        if is_bare_flag(word) {
+    let mut args = exec_argv.iter().copied().peekable();
+    while let Some(arg) = args.next() {
+        if is_bare_flag(arg) {
             path = Some(DEFAULT_NAME);
-        } else if is_flag(word) {
-            if word.starts_with(DEFAULT_FLAG) {
+        } else if is_flag(arg) {
+            if arg.starts_with(DEFAULT_FLAG) {
                 exit_with_error(b"--experimental-default-config-file does not take an argument");
             }
-            let value = strings::index_of_char_usize(word, b'=').map(|index| &word[index + 1..]);
+            let value = strings::index_of_char_usize(arg, b'=').map(|index| &arg[index + 1..]);
             path = value.filter(|value| !value.is_empty()).or(path);
-        } else if super::takes_next_word(word, words.peek().copied()) {
-            words.next();
+        } else if super::takes_next_arg(arg, args.peek().copied()) {
+            args.next();
         }
     }
     let Some(path) = path else {
@@ -93,7 +93,7 @@ pub(super) fn load(exec_argv: &[&[u8]]) -> Config {
     }
     match super::split_environment_variable(&node_options) {
         Err(error) => exit_with_error(error.as_bytes()),
-        Ok(words) if words.len() != reader.node_options.len() => exit_with_error(
+        Ok(args) if args.len() != reader.node_options.len() => exit_with_error(
             b"The number of NODE_OPTIONS doesn't match the number of flags in the config file",
         ),
         Ok(_) => {}

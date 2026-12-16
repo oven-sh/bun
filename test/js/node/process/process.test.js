@@ -2530,6 +2530,35 @@ console.log(load());
     expect(await bunRun(["-e", script])).toMatchObject({ stdout, exitCode });
   });
 
+  it.each([
+    ["an immediate", `setImmediate(reject)`],
+    [
+      "a socket's listener",
+      `const net = require("net");
+       const server = net.createServer(socket => (socket.destroy(), server.close(), reject()));
+       server.listen(0, "127.0.0.1", () => net.connect(server.address().port, "127.0.0.1").on("error", () => {}));`,
+    ],
+  ])("reports a rejection of %s ahead of a timer that is due", async (_, source) => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `process.on("unhandledRejection", () => console.log("rejection"));
+         function reject() {
+           Promise.reject(new Error("unhandled"));
+           setTimeout(() => console.log("timer"), 1);
+           Bun.sleepSync(5);
+         }
+         ${source}`,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "rejection\ntimer\n", stderr: "", exitCode: 0 });
+  });
+
   it("delivers many unhandledRejections in order, including ones queued from the handler", async () => {
     // Pins the observable behaviour: order is preserved, late .catch()
     // suppresses delivery, and a rejection raised from inside the handler is

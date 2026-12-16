@@ -318,7 +318,7 @@ public:
             reportRejectedPromises();
     }
     void reportRejectedPromises();
-    uint32_t idOfRejectionBeingReported() const { return m_aboutToBeNotifiedRejectedPromises.idBeingReported(); }
+    uint32_t currentRejectionId() const { return m_aboutToBeNotifiedRejectedPromises.currentId(); }
     size_t holdRejectedPromises() { return m_aboutToBeNotifiedRejectedPromises.hold(this); }
     void releaseRejectedPromises(size_t mark) { m_aboutToBeNotifiedRejectedPromises.release(this, mark); }
     ALWAYS_INLINE void* bunVM() const { return m_bunVM; }
@@ -358,19 +358,19 @@ public:
     }
     bool hasHadModuleHooks { false };
     bool isModuleHooksThread { false };
-    bool isShadowRealmLikeNode { false };
+    bool isNodeShadowRealm { false };
     // process.moduleLoadList, once it has been read.
     JSC::Weak<JSC::JSArray> m_moduleLoadList;
     Bun::ParsedModules* parsedModules { nullptr };
     bool hasWarnedAboutModuleParent { false };
-    uint16_t remainingChecksOfBufferConstructorCaller { 10000 };
+    uint16_t remainingBufferDeprecationChecks { 10000 };
     struct {
         RefPtr<JSC::ArrayBuffer> memory;
         size_t used { 0 };
     } alignedBufferPool;
     bool nextResolutionSkipsModuleHooks { false };
     // What `bun:main` imports. Only as `node`.
-    String keyOfEntryPoint;
+    String entryPointKey;
 
     using DiagnosticsHooksArray = std::array<WriteBarrier<JSObject>, static_cast<size_t>(Bun::DiagnosticsHook::Count)>;
     // Null while nobody is subscribed.
@@ -675,14 +675,14 @@ public:
     bool hasOverriddenModuleResolveFilenameFunction = false;
     // De-optimization once `require("module").wrapper` or `require("module").wrap` is written to
     bool hasOverriddenModuleWrapper = false;
-    // The text that each running hook of a module's `_compile` was given, innermost first. The module's own source map is for that text.
-    struct TextGivenToCompileHook {
+    // The source passed to each running `_compile` hook, innermost first. The module's own source map is for that text.
+    struct CompileHookSource {
         JSC::JSCell* module;
         const WTF::String& text;
         const WTF::String& key;
-        TextGivenToCompileHook* outer;
+        CompileHookSource* outer;
     };
-    TextGivenToCompileHook* m_textGivenToCompileHook = nullptr;
+    CompileHookSource* m_compileHookSource = nullptr;
     // By filename, the CommonJS modules that ran while source maps were enabled: findSourceMap() answers for as long as the module lives.
     WTF::HashMap<WTF::String, JSC::Weak<JSC::JSObject>> m_commonJSModulesWithSourceMapsEnabled;
 
@@ -699,8 +699,8 @@ public:
 
     std::unique_ptr<Bun::ModuleGraphState> m_moduleGraphs;
 
-    // What JSC had left to run when the ticks it ran between two microtasks were interrupted (JSNextTickQueue::wasInterrupted).
-    RefPtr<JSC::MicrotaskQueue> m_microtasksBehindInterruptedTicks;
+    // The microtasks still queued when the ticks run between two microtasks were interrupted (JSNextTickQueue::wasInterrupted).
+    RefPtr<JSC::MicrotaskQueue> m_microtasksAfterInterruptedTicks;
 
     // Backs node:v8's GCProfiler. Lazily created on first start(); its
     // destructor detaches from the heap so a worker that exits mid-profile

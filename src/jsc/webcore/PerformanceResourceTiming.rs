@@ -199,7 +199,7 @@ impl FetchTimes {
 }
 
 /// The arguments of `performance.markResourceTiming()`.
-pub(super) struct Marked<'a> {
+pub(super) struct MarkResourceTimingArgs<'a> {
     pub timing: JsLocal<'a>,
     pub url: Name<'a>,
     pub initiator_type: JsLocal<'a>,
@@ -220,7 +220,7 @@ fn member<'a>(
     }
 }
 
-impl<'a> Marked<'a> {
+impl<'a> MarkResourceTimingArgs<'a> {
     pub(super) fn to_entry(&self, cx: &mut JsScope<'a>) -> Result<'a, Rc<PerformanceEntry>> {
         use Attribute as A;
         let cache_mode = self.cache_mode.as_string();

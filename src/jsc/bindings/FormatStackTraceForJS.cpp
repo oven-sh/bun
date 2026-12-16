@@ -394,7 +394,7 @@ WTF::String formatStackTrace(
         }
 #endif
 
-        bool isInNodeVM = isOfNodeVM(frame.codeBlock());
+        bool isInNodeVM = isNodeVMCode(frame.codeBlock());
         if ((Bun__pretendsToBeNode || isInNodeVM) && frame.codeBlock() && frame.hasBytecodeIndex()) [[unlikely]] {
             auto position = getAdjustedPositionForBytecode(frame.codeBlock(), frame.bytecodeIndex());
             originalLineColumns[i] = { static_cast<unsigned>(position.line().oneBasedInt()), static_cast<unsigned>(position.column().oneBasedInt()) };
@@ -416,7 +416,7 @@ WTF::String formatStackTrace(
         bool isDefaultGlobalObjectInAFinalizer = (globalObject && !lexicalGlobalObject && !errorInstance);
         if (isDefinitelyNotRunninginNodeVMGlobalObject || isDefaultGlobalObjectInAFinalizer) {
             // https://github.com/oven-sh/bun/issues/3595
-            if (!sourceURLs[i].isEmpty() && !isOfNodeVMModule(frame.codeBlock())) {
+            if (!sourceURLs[i].isEmpty() && !isNodeVMModuleCode(frame.codeBlock())) {
                 remappedFrame.position.line_zero_based = OrdinalNumber::fromOneBasedInt(originalLineColumns[i].line).zeroBasedInt();
                 remappedFrame.position.column_zero_based = OrdinalNumber::fromOneBasedInt(originalLineColumns[i].column).zeroBasedInt();
                 remappedFrame.source_url = Bun::toStringRef(sourceURLs[i]);
@@ -431,7 +431,7 @@ WTF::String formatStackTrace(
 
     // Pass 2: format. Everything except (display line/col, source_url) is
     // re-derived from `frame`; only the remap output is read from pass 1.
-    JSC::SourceProvider* providerOfSharedURL = nullptr;
+    JSC::SourceProvider* sharedURLProvider = nullptr;
     WTF::String sharedURL;
     for (size_t i = 0; i < framesCount; i++) {
         StackFrame& frame = stackTrace.at(i);
@@ -491,25 +491,25 @@ WTF::String formatStackTrace(
             if (sourceURLForFrame.isEmpty())
                 sourceURLForFrame = "<anonymous>"_s;
             else if (!remappedFrame.remapped || sourceURLForFrame.impl() == sourceURLs[i].impl() || sourceURLForFrame == sourceURLs[i]) {
-                auto providerOf = [&](size_t index) { return index < framesCount && stackTrace.at(index).codeBlock() ? stackTrace.at(index).codeBlock()->source().provider() : nullptr; };
-                auto* provider = providerOf(i);
-                if (provider && provider == providerOfSharedURL)
+                auto providerAt = [&](size_t index) { return index < framesCount && stackTrace.at(index).codeBlock() ? stackTrace.at(index).codeBlock()->source().provider() : nullptr; };
+                auto* provider = providerAt(i);
+                if (provider && provider == sharedURLProvider)
                     sourceURLForFrame = sharedURL;
                 else {
-                    sourceURLForFrame = sourceURLLikeNode(frame, sourceURLForFrame);
-                    if (provider && provider == providerOf(i + 1)) {
-                        providerOfSharedURL = provider;
+                    sourceURLForFrame = nodeStyleSourceURL(frame, sourceURLForFrame);
+                    if (provider && provider == providerAt(i + 1)) {
+                        sharedURLProvider = provider;
                         sharedURL = sourceURLForFrame;
                     }
                 }
             }
-        } else if (isOfNodeVM(frame.codeBlock())) [[unlikely]] {
+        } else if (isNodeVMCode(frame.codeBlock())) [[unlikely]] {
             if (sourceURLForFrame.isEmpty())
                 sourceURLForFrame = "<anonymous>"_s;
         }
 
         if (JSC::Options::useReceiverInStackTrace()) {
-            if (Zig::isLeftOutByV8(vm, stackTrace, i))
+            if (Zig::isFrameOmittedByV8(vm, stackTrace, i))
                 continue;
             auto names = Zig::frameNames(vm, frame);
             if (names.isEngineBuiltin && names.displayName.isEmpty())
@@ -525,7 +525,7 @@ WTF::String formatStackTrace(
                 hasPosition &= !names.isEngineBuiltin;
             }
             if (functionName.isEmpty() && frame.isAsyncFrame())
-                sourceURLForFrame = Zig::joinedOr(sourceURLForFrame, "async "_s, sourceURLForFrame);
+                sourceURLForFrame = Zig::makeStringWithFallback(sourceURLForFrame, "async "_s, sourceURLForFrame);
         }
 
         if (functionName.isEmpty() && !Bun__pretendsToBeNode) {
@@ -535,11 +535,11 @@ WTF::String formatStackTrace(
         }
 
         // A name is found only at the positions of V8.
-        if (Bun__pretendsToBeNode && remappedFrame.by_own_source_map) [[unlikely]] {
+        if (Bun__pretendsToBeNode && remappedFrame.uses_own_source_map) [[unlikely]] {
             bool callerIsInSameFile = i + 1 < framesCount && sourceURLs[i + 1] == sourceURLs[i];
             if (auto name = nameInOwnSourceMap(getBunVM(), frame, sourceURLs[i], callerIsInSameFile ? &remappedFrames[i + 1] : nullptr); !name.isEmpty()) {
                 unsigned prefixLength = functionName.startsWith("new "_s) ? 4 : functionName.find('.') + 1;
-                functionName = Zig::joinedOr(name, StringView(functionName).left(prefixLength), name);
+                functionName = Zig::makeStringWithFallback(name, StringView(functionName).left(prefixLength), name);
             } else if (functionName.isEmpty())
                 functionName = "<anonymous>"_s;
             sourceURLForFrame = remappedFrame.source_url.toWTFString();
@@ -587,7 +587,7 @@ WTF::String formatStackTrace(
 }
 
 // V8 calls the getters and the toString() methods that the sanitized texts pass over.
-static void readHeaderThroughScript(JSC::VM& vm, JSC::JSGlobalObject* globalObject, ErrorInstance* error, String& name, String& message)
+static void readStackHeaderWithScript(JSC::VM& vm, JSC::JSGlobalObject* globalObject, ErrorInstance* error, String& name, String& message)
 {
     if (vm.disallowVMEntryCount || !vm.isSafeToRecurse())
         return;
@@ -626,9 +626,9 @@ static String computeErrorInfoWithoutPrepareStackTrace(
         RETURN_IF_EXCEPTION(scope, {});
         if (Bun__pretendsToBeNode) [[unlikely]] {
             if (lexicalGlobalObject == globalObject && !defaultGlobalObject(vm)->readsStackHeaderWithoutScript)
-                readHeaderThroughScript(vm, lexicalGlobalObject, instance, name, message);
+                readStackHeaderWithScript(vm, lexicalGlobalObject, instance, name, message);
             RETURN_IF_EXCEPTION(scope, {});
-            name = nameWithCodeOfNodeError(vm, instance, name);
+            name = nodeErrorNameWithCode(vm, instance, name);
         }
     } else if (errorInstance && !defaultGlobalObject(vm)->readsStackHeaderWithoutScript) {
         WTF::String ownName = stackTraceHeaderName(vm, lexicalGlobalObject, errorInstance);
@@ -701,7 +701,7 @@ static JSValue computeErrorInfoWithPrepareStackTrace(JSC::VM& vm, Zig::GlobalObj
                 frame.position.column_zero_based = sourcePositions->column.zeroBasedInt();
             }
 
-            if (!sourceURLs[i].isEmpty() && !isOfNodeVMModule(stackFrame.codeBlock())) {
+            if (!sourceURLs[i].isEmpty() && !isNodeVMModuleCode(stackFrame.codeBlock())) {
                 frame.source_url = Bun::toStringRef(sourceURLs[i]);
                 didRemap[i] = true;
                 anyRemap = true;
@@ -720,7 +720,7 @@ static JSValue computeErrorInfoWithPrepareStackTrace(JSC::VM& vm, Zig::GlobalObj
 
         auto* callsite = uncheckedDowncast<CallSite>(callSites.at(i));
 
-        if (!sourceURLForFrame.isEmpty() && !callsite->hasNamedItsSource())
+        if (!sourceURLForFrame.isEmpty() && !callsite->hasExplicitSourceURL())
             callsite->setSourceURL(vm, jsString(vm, sourceURLForFrame));
 
         if (frame.remapped) {
@@ -1049,7 +1049,7 @@ JSC_DEFINE_CUSTOM_SETTER(errorInstanceLazyStackCustomSetter, (JSGlobalObject * g
 
 bool isImportMetaEnvForTests(JSC::JSObject*);
 
-static String headerOfStack(JSGlobalObject* globalObject, JSObject* object)
+static String formatStackHeader(JSGlobalObject* globalObject, JSObject* object)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1063,14 +1063,14 @@ static String headerOfStack(JSGlobalObject* globalObject, JSObject* object)
 }
 
 // V8 reads the name and the message of the object when its stack is first read.
-JSC_DEFINE_CUSTOM_GETTER(capturedStackOfObjectGetter, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, PropertyName))
+JSC_DEFINE_CUSTOM_GETTER(capturedObjectStackGetter, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, PropertyName))
 {
-    BUN_REMOVABLE_DEFINITION(Tools, capturedStackOfObjectGetter);
+    BUN_REMOVABLE_DEFINITION(Tools, capturedObjectStackGetter);
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSObject* object = asObject(JSValue::decode(thisValue));
     JSValue frames = object->getDirect(vm, WebCore::builtinNames(vm).capturedFramesPrivateName());
-    String header = headerOfStack(globalObject, object);
+    String header = formatStackHeader(globalObject, object);
     if (scope.exception()) [[unlikely]] {
         if (!scope.tryClearException())
             return {};
@@ -1084,7 +1084,7 @@ JSC_DEFINE_CUSTOM_GETTER(capturedStackOfObjectGetter, (JSGlobalObject * globalOb
     return JSValue::encode(stack);
 }
 
-__attribute__((minsize)) JSC_DEFINE_CUSTOM_GETTER(stackOfResolveMessageGetter, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, PropertyName name))
+__attribute__((minsize)) JSC_DEFINE_CUSTOM_GETTER(resolveMessageStackGetter, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, PropertyName name))
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1114,15 +1114,15 @@ __attribute__((minsize)) JSC_DEFINE_CUSTOM_GETTER(stackOfResolveMessageGetter, (
     return JSValue::encode(stack);
 }
 
-extern "C" [[ZIG_EXPORT(nothrow)]] NEVER_INLINE void Bun__captureFramesOfResolveMessage(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue encoded)
+extern "C" [[ZIG_EXPORT(nothrow)]] NEVER_INLINE void Bun__captureResolveMessageFrames(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue encoded)
 {
-    BUN_REMOVABLE_DEFINITION(Tools, Bun__captureFramesOfResolveMessage);
+    BUN_REMOVABLE_DEFINITION(Tools, Bun__captureResolveMessageFrames);
     auto& vm = JSC::getVM(globalObject);
     JSObject* object = JSValue::decode(encoded).getObject();
     if (!object || !vm.entryScope)
         return;
     object->putDirect(vm, WebCore::builtinNames(vm).capturedFramesPrivateName(), createError(globalObject, "-"_s));
-    object->putDirectCustomAccessor(vm, vm.propertyNames->stack, CustomGetterSetter::create(vm, stackOfResolveMessageGetter, errorInstanceLazyStackCustomSetter), PropertyAttribute::DontEnum | PropertyAttribute::CustomValue);
+    object->putDirectCustomAccessor(vm, vm.propertyNames->stack, CustomGetterSetter::create(vm, resolveMessageStackGetter, errorInstanceLazyStackCustomSetter), PropertyAttribute::DontEnum | PropertyAttribute::CustomValue);
 }
 
 bool throwIfStackCannotBeDefined(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, JSC::JSObject* object)
@@ -1180,10 +1180,14 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
         return JSC::JSValue::encode(JSC::jsUndefined());
     }
 
+    auto* instance = dynamicDowncast<JSC::ErrorInstance>(errorObject);
+    bool hasReplacedStackTrace = *stackTraceLimit && instance && caller.isObject() && !instance->hasMaterializedErrorInfo() && instance->tryReplaceStackTraceByFramesBelow(vm, caller.getObject(), *stackTraceLimit);
+
     WTF::Vector<JSC::StackFrame> stackTrace;
-    if (*stackTraceLimit)
+    if (*stackTraceLimit && !hasReplacedStackTrace) {
         JSCStackTrace::getFramesForCaller(vm, callFrame, errorObject, caller, stackTrace, *stackTraceLimit);
-    RETURN_IF_EXCEPTION(scope, {});
+        RETURN_IF_EXCEPTION(scope, {});
+    }
 
     // The frame of a function that awaits is not on the machine stack.
     JSC::MarkedArgumentBuffer protectedFrameCells;
@@ -1194,7 +1198,7 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
         return {};
     }
 
-    if (auto* instance = dynamicDowncast<JSC::ErrorInstance>(errorObject)) {
+    if (instance) {
         if (instance->hasMaterializedErrorInfo()) {
             // Error info was already materialized (e.g. .stack was previously accessed).
             // Don't call setStackFrames — it would leave m_errorInfoMaterialized=true with
@@ -1209,7 +1213,8 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
             errorObject->putDirect(vm, vm.propertyNames->stack, result, JSC::PropertyAttribute::DontEnum | 0);
         } else {
             // Not yet materialized — safe to install new frames with a lazy getter.
-            instance->setStackFrames(vm, WTF::move(stackTrace));
+            if (!hasReplacedStackTrace)
+                instance->setStackFrames(vm, WTF::move(stackTrace));
 
             {
                 const auto& propertyName = vm.propertyNames->stack;
@@ -1230,7 +1235,7 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
         OrdinalNumber line;
         OrdinalNumber column;
         String sourceURL;
-        SetForScope withoutScript(globalObject->readsStackHeaderWithoutScript, globalObject->readsStackHeaderWithoutScript || errorObject->globalObject() != lexicalGlobalObject);
+        SetForScope stackHeaderScope(globalObject->readsStackHeaderWithoutScript, globalObject->readsStackHeaderWithoutScript || errorObject->globalObject() != lexicalGlobalObject);
         JSValue result;
         if (defersHeader)
             result = jsString(vm, Bun::formatStackTrace(vm, globalObject, globalObject, "Error"_s, String(), line, column, sourceURL, stackTrace, errorObject, BunPositionSpace::Original));
@@ -1248,8 +1253,8 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
             RETURN_IF_EXCEPTION(scope, {});
         }
         if (defersHeader) [[unlikely]] {
-            constexpr unsigned lengthOfDefaultHeader = "Error"_s.length();
-            JSString* frames = jsSubstring(globalObject, asString(result), lengthOfDefaultHeader, asString(result)->length() - lengthOfDefaultHeader);
+            constexpr unsigned defaultHeaderLength = "Error"_s.length();
+            JSString* frames = jsSubstring(globalObject, asString(result), defaultHeaderLength, asString(result)->length() - defaultHeaderLength);
             RETURN_IF_EXCEPTION(scope, {});
             DeletePropertySlot slot;
             bool isDeleted = JSObject::deleteProperty(errorObject, globalObject, vm.propertyNames->stack, slot);
@@ -1257,7 +1262,7 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
             if (!isDeleted)
                 return JSC::JSValue::encode(JSC::jsUndefined());
             errorObject->putDirect(vm, WebCore::builtinNames(vm).capturedFramesPrivateName(), frames);
-            errorObject->putDirectCustomAccessor(vm, vm.propertyNames->stack, CustomGetterSetter::create(vm, capturedStackOfObjectGetter, errorInstanceLazyStackCustomSetter), PropertyAttribute::DontEnum | PropertyAttribute::CustomValue);
+            errorObject->putDirectCustomAccessor(vm, vm.propertyNames->stack, CustomGetterSetter::create(vm, capturedObjectStackGetter, errorInstanceLazyStackCustomSetter), PropertyAttribute::DontEnum | PropertyAttribute::CustomValue);
         }
     }
 

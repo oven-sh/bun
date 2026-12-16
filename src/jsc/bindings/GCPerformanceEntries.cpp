@@ -11,7 +11,7 @@
 #include <JavaScriptCore/WeakInlines.h>
 
 extern "C" uint64_t Bun__readOriginTimerWithoutFakeTimers(void* bunVM);
-extern "C" void Bun__VM__setGCPerformanceEntriesWait(void* bunVM, bool);
+extern "C" void Bun__VM__setHasPendingGCPerformanceEntries(void* bunVM, bool);
 
 namespace Bun {
 
@@ -24,11 +24,11 @@ static MonotonicTime readPerformanceOrigin(void* bunVM)
     Seconds narrowest = Seconds::infinity();
     for (unsigned attempt = 0; attempt < 32 && narrowest > Seconds::fromNanoseconds(200); ++attempt) {
         auto before = MonotonicTime::now();
-        auto sinceOrigin = Seconds::fromNanoseconds(static_cast<double>(Bun__readOriginTimerWithoutFakeTimers(bunVM)));
+        auto timeSinceOrigin = Seconds::fromNanoseconds(static_cast<double>(Bun__readOriginTimerWithoutFakeTimers(bunVM)));
         auto between = MonotonicTime::now() - before;
         if (between < narrowest) {
             narrowest = between;
-            origin = before + between / 2 - sinceOrigin;
+            origin = before + between / 2 - timeSinceOrigin;
         }
     }
     return origin;
@@ -55,12 +55,12 @@ void GCPerformanceEntries::didFinishCollection(JSContextGroupRef, void* self)
     // JSC's own figures for the collection that has ended: how long its cycle was, and when it ended.
     Seconds cycle = isFullCollection ? heap.lastFullGCLength() : heap.lastEdenGCLength();
     auto start = heap.lastGCBoundaryTime() - cycle;
-    if (start < entries.m_recordsSince)
+    if (start < entries.m_recordingStartTime)
         return;
     // The cycle of a concurrent collection is longer than the time for which it kept the program from running, which JSC does not tell.
     entries.m_records.append({ start, cycle, isFullCollection, isFullCollection && WebCore::clientData(entries.m_vm)->isForcingCollection });
     // No wake: the entry waits for the next turn that the loop makes.
-    Bun__VM__setGCPerformanceEntriesWait(entries.m_bunVM, true);
+    Bun__VM__setHasPendingGCPerformanceEntries(entries.m_bunVM, true);
 }
 
 void GCPerformanceEntries::setRecordsCollections(bool recordsCollections)
@@ -69,7 +69,7 @@ void GCPerformanceEntries::setRecordsCollections(bool recordsCollections)
         return;
     m_recordsCollections = recordsCollections;
     if (recordsCollections) {
-        m_recordsSince = MonotonicTime::now();
+        m_recordingStartTime = MonotonicTime::now();
         m_vm.heap.addGCCompletionCallback(completionCallback());
     } else
         m_vm.heap.removeGCCompletionCallback(completionCallback());
@@ -87,7 +87,7 @@ void GCPerformanceEntries::setListener(JSGlobalObject* realm, JSObject* listener
 void GCPerformanceEntries::discardRecords()
 {
     m_records.clear();
-    Bun__VM__setGCPerformanceEntriesWait(m_bunVM, false);
+    Bun__VM__setHasPendingGCPerformanceEntries(m_bunVM, false);
 }
 
 void GCPerformanceEntries::stop()
@@ -101,7 +101,7 @@ void GCPerformanceEntries::stop()
 void GCPerformanceEntries::callListeners()
 {
     Records records = std::exchange(m_records, {});
-    Bun__VM__setGCPerformanceEntriesWait(m_bunVM, false);
+    Bun__VM__setHasPendingGCPerformanceEntries(m_bunVM, false);
 
     // A listener can end with a call of setListener(), and its realm can be collected.
     MarkedArgumentBuffer listeners;
@@ -143,7 +143,7 @@ void GCPerformanceEntries::callListeners()
             records.removeAt(0, i);
             records.appendVector(m_records);
             m_records = WTF::move(records);
-            Bun__VM__setGCPerformanceEntriesWait(m_bunVM, true);
+            Bun__VM__setHasPendingGCPerformanceEntries(m_bunVM, true);
             return;
         }
     }
@@ -167,7 +167,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionSetGCPerformanceEntryListener, (JSGlobalObjec
 }
 
 // From EventLoop::tick_immediate_tasks (event_loop.rs), which calls it only while records wait.
-extern "C" [[ZIG_EXPORT(check_slow)]] void Bun__GCPerformanceEntries__handOff(Zig::GlobalObject* globalObject)
+extern "C" [[ZIG_EXPORT(check_slow)]] void Bun__GCPerformanceEntries__callListeners(Zig::GlobalObject* globalObject)
 {
     WebCore::clientData(globalObject->vm())->gcPerformanceEntries->callListeners();
 }

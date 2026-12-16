@@ -506,6 +506,7 @@ mod tests {
             ScopeSlot::Class(ClassSlot::StaticField(MemberId(3))),
             ScopeSlot::Class(ClassSlot::PrivateMethod(MemberId(1))),
             ScopeSlot::Class(ClassSlot::DecoratorState),
+            ScopeSlot::Class(ClassSlot::TokenOfMorePrivateNames(MemberId(1))),
         ];
         let mut bindings = vec![
             BindingRef::Symbol(SymbolId(0)),

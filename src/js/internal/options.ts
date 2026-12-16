@@ -1,7 +1,7 @@
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/options.js
 const getOptionValue: (name: string) => any = $bindgen("node_options_binding.bind.ts", "getOptionValue");
 const startedAsNode: () => boolean = $bindgen("node_options_binding.bind.ts", "startedAsNode");
-const presetWords = $bindgen("node_options_binding.bind.ts", "presetWords");
+const presetArgs = $bindgen("node_options_binding.bind.ts", "presetArgs");
 const optionTable = $bindgen("node_options_binding.bind.ts", "optionTable");
 const aliasTable = $bindgen("node_options_binding.bind.ts", "aliasTable");
 
@@ -18,38 +18,43 @@ const types = {
 };
 
 /** `process.execArgv`, after what `NODE_OPTIONS` and the config file hold. Names have `-` where `_` was written. */
-function getOptionWords(): string[] {
-  const words = presetWords();
+function getOptionArgs(): string[] {
+  const args = presetArgs();
   const execArgv = process.execArgv;
   for (let i = 0; i < execArgv.length; i++) {
-    const word = `${execArgv[i]}`;
-    const nameLength = optionName(word).length;
+    const arg = `${execArgv[i]}`;
+    const nameLength = optionName(arg).length;
     $arrayPush(
-      words,
-      word.startsWith("--") ? word.slice(0, nameLength).replaceAll("_", "-") + word.slice(nameLength) : word,
+      args,
+      arg.startsWith("--") ? arg.slice(0, nameLength).replaceAll("_", "-") + arg.slice(nameLength) : arg,
     );
   }
-  return words;
+  return args;
 }
 
-function optionName(word: string): string {
-  const equals = word.indexOf("=");
-  return equals === -1 ? word : word.slice(0, equals);
+function optionName(arg: string): string {
+  const equals = arg.indexOf("=");
+  return equals === -1 ? arg : arg.slice(0, equals);
 }
 
-/** `getOptionWords()` without what follows a `=`, which Node ignores for a boolean. */
+/** `getOptionArgs()` without what follows a `=`, which Node ignores for a boolean. */
 function getOptionNames(): string[] {
-  const words = getOptionWords();
-  for (let i = 0; i < words.length; i++) words[i] = optionName(words[i]);
-  return words;
+  const args = getOptionArgs();
+  for (let i = 0; i < args.length; i++) args[i] = optionName(args[i]);
+  return args;
 }
 
 /** `--preload` is for the main thread. Its modules are among those of `--require`. */
-function withoutPreloadsOfMainThread(preloads: string[]): string[] {
+function withoutMainThreadPreloads(preloads: string[]): string[] {
   const { execArgv } = process;
   return preloads.filter(
     preload => !execArgv.includes(`--preload=${preload}`) && execArgv[execArgv.indexOf(preload) - 1] !== "--preload",
   );
+}
+
+/** Where code without a file imports from. Under setuid, the working directory is the caller's. */
+function importBaseDirectory(): string {
+  return $bindgen("node_options_binding.bind.ts", "trustsWorkingDirectory")() ? process.cwd() : "/";
 }
 
 function getCLIOptionsInfo() {
@@ -101,12 +106,13 @@ function getOptionsAsFlagsFromBinding() {
 
 export default {
   types,
+  importBaseDirectory,
   getCLIOptionsInfo,
   getOptionNames,
   getOptionValue,
-  getOptionWords,
+  getOptionArgs,
   optionName,
   getOptionsAsFlagsFromBinding,
   startedAsNode,
-  withoutPreloadsOfMainThread,
+  withoutMainThreadPreloads,
 };

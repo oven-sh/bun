@@ -198,6 +198,11 @@ bool trustsItsCallers(Edge, JSCell*);
 bool canReplaceInBuiltinModule(JSValue old, JSValue);
 // Then all of its variables are left alone.
 bool readsInternalFieldsOfVariables(JSCell* function);
+// The one exception: node:async_hooks keeps `$asyncContext` in this variable. A snapshot can neither set nor shadow it.
+static constexpr auto asyncContextVariableName = "asyncContext"_s;
+bool isInAsyncHooksModule(FunctionExecutable*);
+// Null unless that name resolves to `$asyncContext`.
+JSLexicalEnvironment* findAsyncContextScope(Zig::GlobalObject*, JSScope*);
 
 // Of src/js/internal/v8/snapshot_natives.ts
 JSValue nativesExport(Zig::GlobalObject*, ASCIILiteral name);

@@ -108,9 +108,9 @@ impl Cidr {
     }
 }
 
-/// How many of the first `most` bytes are `allowed`, unless none is.
-fn length_of_run(text: &[u8], most: usize, allowed: fn(&u8) -> bool) -> Option<usize> {
-    let length = text.iter().take(most).take_while(|byte| allowed(byte));
+/// The length of the leading run of `allowed` bytes, up to `max_len`. `None` if it is empty.
+fn run_length(text: &[u8], max_len: usize, allowed: fn(&u8) -> bool) -> Option<usize> {
+    let length = text.iter().take(max_len).take_while(|byte| allowed(byte));
     Some(length.count()).filter(|length| *length > 0)
 }
 
@@ -118,30 +118,30 @@ fn length_of_run(text: &[u8], most: usize, allowed: fn(&u8) -> bool) -> Option<u
 fn split_address(text: &[u8], family: AddressFamily) -> Option<(&[u8], &[u8])> {
     if family == AddressFamily::Ipv6 {
         let allowed = |byte: &u8| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.');
-        return Some(text.split_at(length_of_run(text, 45, allowed)?));
+        return Some(text.split_at(run_length(text, 45, allowed)?));
     }
-    let mut end = length_of_run(text, 3, u8::is_ascii_digit)?;
+    let mut end = run_length(text, 3, u8::is_ascii_digit)?;
     for _ in 0..3 {
         let part = text[end..].strip_prefix(b".")?;
-        end += 1 + length_of_run(part, 3, u8::is_ascii_digit)?;
+        end += 1 + run_length(part, 3, u8::is_ascii_digit)?;
     }
     Some(text.split_at(end))
 }
 
-enum WrittenRule<'a> {
+enum RuleText<'a> {
     Subnet(&'a [u8], &'a [u8]),
     Address(&'a [u8]),
     Range(&'a [u8], &'a [u8]),
 }
 
-impl<'a> WrittenRule<'a> {
+impl<'a> RuleText<'a> {
     /// The regular expressions of `fromJSON()` in lib/internal/blocklist.js, which match anywhere in the text.
     fn find(text: &'a [u8], family: AddressFamily) -> Option<Self> {
         let (name, prefix_digits): (&[u8], usize) = match family {
             AddressFamily::Ipv6 => (b": IPv6 ", 3),
             AddressFamily::Ipv4 => (b": IPv4 ", 2),
         };
-        let behind = |label: &'static [u8]| {
+        let after_label = |label: &'static [u8]| {
             (0..text.len()).filter_map(move |start| {
                 let (head, rest) = text[start..].split_at_checked(label.len() + name.len())?;
                 let (first, second) = head.split_at(label.len());
@@ -153,14 +153,14 @@ impl<'a> WrittenRule<'a> {
                 split_address(matches.then_some(rest)?, family)
             })
         };
-        let subnet = behind(b"Subnet").find_map(|(network, rest)| {
+        let subnet = after_label(b"Subnet").find_map(|(network, rest)| {
             let prefix = rest.strip_prefix(b"/")?;
-            let digits = length_of_run(prefix, prefix_digits, u8::is_ascii_digit)?;
+            let digits = run_length(prefix, prefix_digits, u8::is_ascii_digit)?;
             Some(Self::Subnet(network, &prefix[..digits]))
         });
-        let address = || Some(Self::Address(behind(b"Address").next()?.0));
+        let address = || Some(Self::Address(after_label(b"Address").next()?.0));
         let range = || {
-            behind(b"Range").find_map(|(start, rest)| {
+            after_label(b"Range").find_map(|(start, rest)| {
                 let (end, _) = split_address(rest.strip_prefix(b"-")?, family)?;
                 Some(Self::Range(start, end))
             })
@@ -248,7 +248,7 @@ impl BlockList {
         family: JsLocal<'_>,
     ) -> JsResult<()> {
         let (global, list, family) = (cx.global(), addresses.to_js(), family.to_js());
-        validators::length_of_array(global, list, "addresses")?;
+        validators::validated_array_length(global, list, "addresses")?;
         if !family.is_undefined() {
             validate_primitive_string(global, family, "family")?;
         }
@@ -276,7 +276,7 @@ impl BlockList {
 
     pub(crate) fn add_cidrs(&self, cx: &mut JsScope<'_>, cidrs: JsLocal<'_>) -> JsResult<()> {
         let (global, list) = (cx.global(), cidrs.to_js());
-        validators::length_of_array(global, list, "cidrs")?;
+        validators::validated_array_length(global, list, "cidrs")?;
         let mut parsed = Vec::new();
         while (parsed.len() as u64) < list.get_length(global)? {
             let cidr = list.get_index(global, parsed.len() as u32)?;
@@ -309,7 +309,7 @@ impl BlockList {
             let expected = "of type string or string[]";
             validators::invalid_arg_type(global, "data", expected, data)
         };
-        if !data.is_array_or_proxy_of_one() {
+        if !data.is_array_or_array_proxy() {
             return Err(refuse());
         }
         let mut texts = Vec::new();
@@ -322,26 +322,26 @@ impl BlockList {
         }
         let to_js = |text: &[u8]| BunString::clone_utf8(text).into_js(global);
         for text in &texts {
-            let find = |family| Some((WrittenRule::find(text, family)?, family));
-            let names_ipv6 = || strings::contains(text, b"IPv6");
+            let find = |family| Some((RuleText::find(text, family)?, family));
+            let mentions_ipv6 = || strings::contains(text, b"IPv6");
             let Some((rule, family)) = find(AddressFamily::Ipv4)
-                .or_else(|| find(names_ipv6().then_some(AddressFamily::Ipv6)?))
+                .or_else(|| find(mentions_ipv6().then_some(AddressFamily::Ipv6)?))
             else {
                 continue;
             };
             let family = family_to_js(global, family);
             match rule {
-                WrittenRule::Subnet(network, prefix) => {
+                RuleText::Subnet(network, prefix) => {
                     let digits = prefix.iter().map(|digit| i32::from(digit - b'0'));
                     let prefix = JSValue::from(digits.fold(0, |sum, digit| 10 * sum + digit));
                     let subnet = subnet_from_js(global, to_js(network)?, prefix, family)?;
                     self.change(|rules| rules.spans.push(subnet));
                 }
-                WrittenRule::Address(address) => {
+                RuleText::Address(address) => {
                     let address = to_js(address)?;
                     self.put_address(sockaddr_from_js(global, address, "address", family)?);
                 }
-                WrittenRule::Range(start, end) => {
+                RuleText::Range(start, end) => {
                     self.put_range(global, to_js(start)?, to_js(end)?, family)?;
                 }
             }

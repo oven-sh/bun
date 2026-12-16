@@ -5,7 +5,7 @@ const toBigInt = BigInt;
 
 type Handle = { readonly destroyed: boolean; stat(index: number): bigint };
 
-function statsClass(className: string, names: string[]) {
+function createStatsClass(className: string, names: string[]) {
   class Stats {
     #handle: Handle;
 
@@ -81,6 +81,6 @@ const sessionStats = [
 ];
 
 export default {
-  DTLSEndpointStats: statsClass("DTLSEndpointStats", endpointStats),
-  DTLSSessionStats: statsClass("DTLSSessionStats", sessionStats),
+  DTLSEndpointStats: createStatsClass("DTLSEndpointStats", endpointStats),
+  DTLSSessionStats: createStatsClass("DTLSSessionStats", sessionStats),
 };

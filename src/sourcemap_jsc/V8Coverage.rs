@@ -12,9 +12,9 @@ thread_local! {
     static REPORTED: RefCell<bun_collections::HashMap<(i32, u32, u32), u32>> = RefCell::default();
 }
 
-/// A place in the text that JSC compiled, and where it is in the text as it is written.
+/// An offset in the text that JSC compiled, and the matching offset in the original source.
 #[derive(Clone, Copy)]
-struct Place {
+struct MappedPosition {
     compiled: u32,
     written: u32,
 }
@@ -23,21 +23,21 @@ struct Script {
     compiled: Vec<u16>,
     written: Vec<u16>,
     /// In the order of the compiled text.
-    places: Vec<Place>,
+    positions: Vec<MappedPosition>,
 }
 
 fn is_space(unit: u16) -> bool {
     matches!(unit, 0x09..=0x0D | 0x20 | 0x2028 | 0x2029)
 }
 
-fn is_of_name(unit: u16) -> bool {
+fn is_identifier_part(unit: u16) -> bool {
     match u8::try_from(unit) {
         Ok(byte) => byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'#' | 0xAA..),
         Err(_) => !is_space(unit),
     }
 }
 
-fn units_of(text: &bun_core::String) -> Vec<u16> {
+fn to_utf16(text: &bun_core::String) -> Vec<u16> {
     if text.is_utf16() {
         text.utf16().to_vec()
     } else {
@@ -110,10 +110,12 @@ fn closing_braces(text: &[u16], mut is_in_template: bool) -> impl Iterator<Item 
 }
 
 impl Script {
-    fn places_in(&self, range: ByteRange) -> &[Place] {
-        let start = self.places.partition_point(|it| it.compiled < range.start);
-        let end = self.places.partition_point(|it| it.compiled < range.end);
-        &self.places[start..end.max(start)]
+    fn positions_in(&self, range: ByteRange) -> &[MappedPosition] {
+        let start = self
+            .positions
+            .partition_point(|it| it.compiled < range.start);
+        let end = self.positions.partition_point(|it| it.compiled < range.end);
+        &self.positions[start..end.max(start)]
     }
 
     fn has_code(&self, range: ByteRange) -> bool {
@@ -140,15 +142,15 @@ impl Script {
     }
 
     /// `None`: the transpiler has made it up.
-    fn as_written(&self, range: ByteRange) -> Option<ByteRange> {
-        let places = self.places_in(range);
-        let first = places.iter().min_by_key(|it| it.written)?;
-        let last = places.iter().max_by_key(|it| it.written)?;
+    fn to_written_range(&self, range: ByteRange) -> Option<ByteRange> {
+        let positions = self.positions_in(range);
+        let first = positions.iter().min_by_key(|it| it.written)?;
+        let last = positions.iter().max_by_key(|it| it.written)?;
 
         let mut start = first.written as usize;
         let head = trim(
             self.compiled
-                .get(range.start as usize..places[0].compiled as usize)?,
+                .get(range.start as usize..positions[0].compiled as usize)?,
         );
         let end_of_head = self.skip_back(start, is_space);
         if !head.is_empty() && self.written[..end_of_head].ends_with(head) {
@@ -156,8 +158,8 @@ impl Script {
         }
 
         let from = last.written as usize;
-        let after = self.places.partition_point(|it| it.compiled < range.end);
-        let next = (self.places[after..].iter())
+        let after = self.positions.partition_point(|it| it.compiled < range.end);
+        let next = (self.positions[after..].iter())
             .map(|it| it.written as usize)
             .find(|&it| it > from);
         let written = &self.written[from..next.unwrap_or(self.written.len())];
@@ -179,10 +181,10 @@ impl Script {
         (start < end).then_some(ByteRange { start, end })
     }
 
-    fn name_of_function(&self, start: usize) -> String {
+    fn function_name(&self, start: usize) -> String {
         let (mut at, mut prefix) = (start, "");
         loop {
-            let end = self.skip(at, is_of_name);
+            let end = self.skip(at, is_identifier_part);
             let next = self.skip(end, |it| is_space(it) || it == u16::from(b'*'));
             let word = String::from_utf16_lossy(&self.written[at..end]);
             let is_before_parameters = self.is_at(next, b'(') || self.is_at(next, b'<');
@@ -202,12 +204,12 @@ impl Script {
             return String::new();
         }
         let end = self.skip_back(operator - 1, is_space);
-        let start = self.skip_back(end, |it| is_of_name(it) || it == u16::from(b'.'));
+        let start = self.skip_back(end, |it| is_identifier_part(it) || it == u16::from(b'.'));
         String::from_utf16_lossy(&self.written[start..end])
     }
 
     /// As in V8, a block is listed only if its count is not that of what it is in, and neighbors of one count are one range.
-    fn ranges_of_blocks(&self, function: &Function, is_script: bool) -> Vec<CountedRange> {
+    fn block_ranges(&self, function: &Function, is_script: bool) -> Vec<CountedRange> {
         let mut listed: Vec<CountedRange> = Vec::new();
         let mut open: Vec<usize> = Vec::new();
         for block in function.blocks.iter().filter(|it| self.has_code(it.range)) {
@@ -235,7 +237,7 @@ impl Script {
         let has_brace = !is_script && self.is_at(end as usize - 1, b'}');
         let end_of_body = end - u32::from(has_brace);
         listed.retain_mut(|block| {
-            let Some(mut written) = self.as_written(block.range) else {
+            let Some(mut written) = self.to_written_range(block.range) else {
                 return false;
             };
             if (self.compiled.get(block.range.start as usize)).is_some_and(|&it| is_space(it)) {
@@ -277,7 +279,7 @@ fn write_functions(script: &Script, functions: &[Function]) -> std::io::Result<V
             .pop_if(|it| it.range.end <= written.range.start)
             .is_some()
         {}
-        let blocks = script.ranges_of_blocks(function, index == 0);
+        let blocks = script.block_ranges(function, index == 0);
         if written.count == 0 && blocks.is_empty() && open.last().is_none_or(|it| it.count == 0) {
             continue;
         }
@@ -285,7 +287,7 @@ fn write_functions(script: &Script, functions: &[Function]) -> std::io::Result<V
 
         let name = match index {
             0 => String::new(),
-            _ => script.name_of_function(written.range.start as usize),
+            _ => script.function_name(written.range.start as usize),
         };
         let comma = if json.is_empty() { "" } else { "," };
         write!(json, r#"{comma}{{"functionName":"{name}","ranges":["#)?;
@@ -325,10 +327,10 @@ fn take_functions(
     });
     blocks.shared_sort_unstable_by_key(outer_first);
 
-    let mut of_jsc: Vec<CountedRange> = (generator.function_blocks.iter())
+    let mut jsc_ranges: Vec<CountedRange> = (generator.function_blocks.iter())
         .filter_map(CountedRange::from_jsc)
         .collect();
-    of_jsc.shared_sort_unstable_by_key(outer_first);
+    jsc_ranges.shared_sort_unstable_by_key(outer_first);
     let mut functions = vec![Function {
         compiled: ByteRange {
             start: 0,
@@ -344,13 +346,13 @@ fn take_functions(
         },
         blocks: Vec::new(),
     }];
-    let first_place = script.places.first().map_or(u32::MAX, |it| it.compiled);
-    for function in of_jsc {
+    let first_place = script.positions.first().map_or(u32::MAX, |it| it.compiled);
+    for function in jsc_ranges {
         // The CommonJS wrapper starts in front of all that is written.
         if function.range.start < first_place {
             continue;
         }
-        let Some(range) = script.as_written(function.range) else {
+        let Some(range) = script.to_written_range(function.range) else {
             continue;
         };
         // JSC does not count calls. The function's first block runs once per call.
@@ -381,7 +383,7 @@ fn take_functions(
     write_functions(script, &functions)
 }
 
-/// The elements of a JSON array, with offsets into `written`. If `compiled` is not transpiled, `written` is the part of it that starts at `length_of_prefix`.
+/// The elements of a JSON array, with offsets into `written`. If `compiled` is not transpiled, `written` is the part of it that starts at `prefix_length`.
 #[unsafe(no_mangle)]
 #[optimize(size)]
 extern "C" fn CodeCoverage__takeV8Functions(
@@ -391,7 +393,7 @@ extern "C" fn CodeCoverage__takeV8Functions(
     compiled: &bun_core::String,
     written: &bun_core::String,
     is_transpiled: bool,
-    length_of_prefix: u32,
+    prefix_length: u32,
 ) -> bun_core::String {
     let mut generator = Generator::default();
     // SAFETY: the callback runs before the call returns.
@@ -409,9 +411,9 @@ extern "C" fn CodeCoverage__takeV8Functions(
     }
 
     let mapping = ByteRangeMapping::compute(compiled, 0, source_id, source_url.clone().into_utf8());
-    let written = units_of(written);
-    let compiled = units_of(compiled);
-    let mut places = Vec::new();
+    let written = to_utf16(written);
+    let compiled = to_utf16(compiled);
+    let mut positions = Vec::new();
     if trim(&compiled).is_empty() {
         // It has no source map.
     } else if is_transpiled {
@@ -427,7 +429,7 @@ extern "C" fn CodeCoverage__takeV8Functions(
             let place = || {
                 let line = usize::try_from(it.original.lines.zero_based()).ok()?;
                 let column = u32::try_from(it.original.columns.zero_based()).ok()?;
-                Some(Place {
+                Some(MappedPosition {
                     compiled: mapping.offset_of(it.generated)?,
                     written: line_starts.get(line)?.checked_add(column)?,
                 })
@@ -437,16 +439,16 @@ extern "C" fn CodeCoverage__takeV8Functions(
                 && (place.written as usize) < written.len()
                 && previous.replace(place.written) != Some(place.written)
             {
-                places.push(place);
+                positions.push(place);
             }
         });
     } else {
-        places.extend(
+        positions.extend(
             (0..)
                 .zip(&written)
                 .filter(|&(_, &unit)| !is_space(unit))
-                .map(|(offset, _)| Place {
-                    compiled: offset + length_of_prefix,
+                .map(|(offset, _)| MappedPosition {
+                    compiled: offset + prefix_length,
                     written: offset,
                 }),
         );
@@ -455,7 +457,7 @@ extern "C" fn CodeCoverage__takeV8Functions(
     let script = Script {
         compiled,
         written,
-        places,
+        positions,
     };
     take_functions(&generator, source_id, &script).map_or(bun_core::String::EMPTY, |json| {
         bun_core::String::clone_utf8(&json)

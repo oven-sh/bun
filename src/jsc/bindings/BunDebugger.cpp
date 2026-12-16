@@ -54,7 +54,7 @@ static void drainInProcessInspectorWhilePaused(Zig::GlobalObject*);
 static void finishDeferredInProcessDetach(Zig::GlobalObject*);
 static void ensureBunInspectorController(Zig::GlobalObject*);
 extern "C" bool WebWorker__parentRequestedStop(void* bunVM);
-extern "C" BunString Debugger__mappingsOfLoadedModule(const BunString* path, BunString* source);
+extern "C" BunString Debugger__loadedModuleMappings(const BunString* path, BunString* source);
 
 class BunInspectorConnection;
 
@@ -79,7 +79,7 @@ static thread_local bool waitingForConnection = false;
 static thread_local bool bunControllerInstalled = false;
 // Context whose inspector stopped taking new CDP clients, or 0 — bounds the exit wait.
 // Node's InspectorIo::StopAcceptingNewConnections: https://github.com/nodejs/node/blob/main/src/inspector_agent.cc
-static std::atomic<uint32_t> notAcceptingConnectionsContext { 0 };
+static std::atomic<uint32_t> closedInspectorContextId { 0 };
 // True once connectFrontend has been called on the Bun controller; the exit path must
 // then leak it (see Bun__InspectorConnection__disconnectAllOnExit) even if all sessions left.
 static thread_local bool bunControllerHasEverConnected = false;
@@ -90,8 +90,8 @@ extern "C" void Debugger__didWaitForDebugger(uint32_t scriptId);
 static constexpr ScriptExecutionContextIdentifier mainThreadContext = 1;
 
 // The last script that node:vm ran in a context of its own.
-static thread_local SourceID lastScriptOfVMContext = 0;
-static thread_local unsigned contextOfLastScript = 0;
+static thread_local SourceID lastVMContextScript = 0;
+static thread_local unsigned lastScriptContextId = 0;
 
 static void sendToFrontends(JSC::JSGlobalObject* globalObject, ASCIILiteral method, Ref<JSON::Object>&& params)
 {
@@ -135,8 +135,8 @@ NEVER_INLINE void inspectorDidCreateVMContext(NodeVMGlobalObject* context)
 NEVER_INLINE void inspectorWillRunInVMContext(NodeVMGlobalObject* context, SourceID script)
 {
     BUN_REMOVABLE_DEFINITION(Inspector, inspectorWillRunInVMContext);
-    lastScriptOfVMContext = script;
-    contextOfLastScript = context->inspectorIdentifier();
+    lastVMContextScript = script;
+    lastScriptContextId = context->inspectorIdentifier();
 }
 
 // From a destructor.
@@ -195,14 +195,14 @@ static String completeEventForCDP(const String& message)
         return message;
     auto event = JSON::Value::parseJSON(message)->asObject();
     auto params = event->getObject("params"_s);
-    if (lastScriptOfVMContext && parseInteger<SourceID>(params->getString("scriptId"_s)) == lastScriptOfVMContext) {
-        params->setInteger("executionContextId"_s, contextOfLastScript);
+    if (lastVMContextScript && parseInteger<SourceID>(params->getString("scriptId"_s)) == lastVMContextScript) {
+        params->setInteger("executionContextId"_s, lastScriptContextId);
     } else if (params->getString("sourceMapURL"_s).isEmpty()) {
         // It was transpiled while no debugger was expected.
         String url = params->getString("url"_s);
         BunString path = Bun::toString(url);
         BunString source = BunStringEmpty;
-        String mappings = OwnedString::adopt(Debugger__mappingsOfLoadedModule(&path, &source)).transferToWTFString();
+        String mappings = OwnedString::adopt(Debugger__loadedModuleMappings(&path, &source)).transferToWTFString();
         if (mappings.isEmpty())
             return message;
         params->setString("mappings"_s, mappings);
@@ -211,8 +211,8 @@ static String completeEventForCDP(const String& message)
     return event->toJSONString();
 }
 
-// JSC reports them to the first frontend that enables the debugger only.
-static void reportScriptsAgain(JSC::JSGlobalObject* globalObject)
+// JSC reports parsed scripts only to the first frontend that enables the debugger.
+static void replayParsedScripts(JSC::JSGlobalObject* globalObject)
 {
     auto& vm = JSC::getVM(globalObject);
     HashSet<Ref<JSC::SourceProvider>> providers;
@@ -251,8 +251,8 @@ static void reportScriptsAgain(JSC::JSGlobalObject* globalObject)
     }
 }
 
-// As with V8's CommandLineAPIScope, the global object has it while the expression runs.
-static JSValue exposeRequireOfConsole(Zig::GlobalObject* globalObject, const String& message)
+// As with V8's CommandLineAPIScope, `require` is on the global object while the expression runs.
+static JSValue exposeConsoleRequire(Zig::GlobalObject* globalObject, const String& message)
 {
     auto& vm = JSC::getVM(globalObject);
     const auto& name = WebCore::builtinNames(vm).requirePublicName();
@@ -274,7 +274,7 @@ static JSValue exposeRequireOfConsole(Zig::GlobalObject* globalObject, const Str
     return require;
 }
 
-static constexpr auto nameOfEvaluation = "__bunInspectorEvaluation"_s;
+static constexpr auto evaluationFunctionName = "__bunInspectorEvaluation"_s;
 
 // Runtime.evaluate and Runtime.callFunctionOn of JSC know one context. They get a call of a function that does the
 // evaluation, and go on with the result. Returns false if it has answered.
@@ -316,7 +316,7 @@ static bool prepareEvaluation(Zig::GlobalObject* globalObject, String& message)
     auto* function = JSNativeStdFunction::create(vm, globalObject, 0, {}, [realm = Strong<JSGlobalObject>(vm, realm), expression, hasCommandLineAPI](JSGlobalObject* lexicalGlobalObject, CallFrame*) {
         auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
         auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-        JSCell::deleteProperty(globalObject, globalObject, Identifier::fromString(globalObject->vm(), nameOfEvaluation));
+        JSCell::deleteProperty(globalObject, globalObject, Identifier::fromString(globalObject->vm(), evaluationFunctionName));
         RETURN_IF_EXCEPTION(scope, encodedJSValue());
         auto* commandLineAPI = hasCommandLineAPI ? dynamicDowncast<JSWithScope>(globalObject->globalScopeExtension()) : nullptr;
         if (commandLineAPI)
@@ -332,8 +332,8 @@ static bool prepareEvaluation(Zig::GlobalObject* globalObject, String& message)
         }
         return JSValue::encode(result);
     });
-    globalObject->putDirect(vm, Identifier::fromString(vm, nameOfEvaluation), function, PropertyAttribute::DontEnum | 0);
-    params->setString(declaration.isNull() ? "expression"_s : "functionDeclaration"_s, makeString(nameOfEvaluation, "()"_s));
+    globalObject->putDirect(vm, Identifier::fromString(vm, evaluationFunctionName), function, PropertyAttribute::DontEnum | 0);
+    params->setString(declaration.isNull() ? "expression"_s : "functionDeclaration"_s, makeString(evaluationFunctionName, "()"_s));
     message = request->toJSONString();
     return true;
 }
@@ -341,10 +341,10 @@ static bool prepareEvaluation(Zig::GlobalObject* globalObject, String& message)
 static void dispatchToInspector(Zig::GlobalObject* globalObject, String&& message)
 {
     auto& vm = JSC::getVM(globalObject);
-    JSValue requireOfConsole = Bun__pretendsToBeNode ? exposeRequireOfConsole(globalObject, message) : JSValue();
-    auto hideRequireOfConsole = makeScopeExit([&] {
+    JSValue consoleRequire = Bun__pretendsToBeNode ? exposeConsoleRequire(globalObject, message) : JSValue();
+    auto hideConsoleRequire = makeScopeExit([&] {
         const auto& name = WebCore::builtinNames(vm).requirePublicName();
-        if (!requireOfConsole || globalObject->getDirect(vm, name) != requireOfConsole) [[likely]]
+        if (!consoleRequire || globalObject->getDirect(vm, name) != consoleRequire) [[likely]]
             return;
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
         JSCell::deleteProperty(globalObject, globalObject, name);
@@ -353,11 +353,11 @@ static void dispatchToInspector(Zig::GlobalObject* globalObject, String&& messag
     bool hasEvaluation = message.contains("\"bunEvaluation\":"_s);
     if (hasEvaluation && !prepareEvaluation(globalObject, message))
         return;
-    auto dropEvaluationThatDidNotRun = makeScopeExit([&] {
+    auto dropUnusedEvaluation = makeScopeExit([&] {
         if (!hasEvaluation) [[likely]]
             return;
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-        JSCell::deleteProperty(globalObject, globalObject, Identifier::fromString(vm, nameOfEvaluation));
+        JSCell::deleteProperty(globalObject, globalObject, Identifier::fromString(vm, evaluationFunctionName));
         (void)scope.tryClearException();
     });
 
@@ -414,7 +414,7 @@ static void dispatchToInspector(Zig::GlobalObject* globalObject, String&& messag
 
     bool hadDebugger = globalObject->debugger();
     if (hadDebugger && message.endsWith("\"method\":\"Debugger.enable\"}"_s))
-        reportScriptsAgain(globalObject);
+        replayParsedScripts(globalObject);
     globalObject->inspectorDebuggable().dispatchMessageFromRemote(WTF::move(message));
     if (auto* debugger = globalObject->debugger(); debugger && !hadDebugger) {
         MarkedArgumentBuffer contexts;
@@ -660,7 +660,7 @@ public:
             // https://chromedevtools.github.io/devtools-protocol/tot/Debugger/#method-evaluateOnCallFrame
             drainInProcessInspectorWhilePaused(global);
             size_t closedCount = 0;
-            size_t bystanderCount = 0;
+            size_t passiveConnectionCount = 0;
             for (auto& connection : connections) {
                 ConnectionStatus status = connection->status.load();
                 if (status == ConnectionStatus::Disconnected || status == ConnectionStatus::Disconnecting) {
@@ -670,13 +670,13 @@ public:
                 connection->receiveMessagesOnInspectorThread(*global->scriptExecutionContext(), global, true);
                 if (isDoneProcessingEvents)
                     break;
-                bystanderCount += !connection->hasEnabledAgent;
+                passiveConnectionCount += !connection->hasEnabledAgent;
             }
 
             if (isDoneProcessingEvents)
                 break;
 
-            if (closedCount + bystanderCount == connections.size() || WebWorker__parentRequestedStop(global->bunVM())) {
+            if (closedCount + passiveConnectionCount == connections.size() || WebWorker__parentRequestedStop(global->bunVM())) {
                 if (global->debugger() && global->debugger()->isPaused()) {
                     global->debugger()->continueProgram();
                 }
@@ -708,7 +708,7 @@ public:
         if (std::exchange(waitingForConnection, true))
             return;
         Debugger__willWaitForDebugger(context.identifier());
-        auto didWait = makeScopeExit([&] {
+        auto stopWaiting = makeScopeExit([&] {
             waitingForConnection = false;
             Debugger__didWaitForDebugger(context.identifier());
         });
@@ -864,8 +864,8 @@ public:
         }
         ScriptExecutionContext::postTaskTo(frontendContextIdentifier, WTF::move(task));
         Locker<Lock> locker(debuggerThreadMessagesLock);
-        if (frontendToInterrupt)
-            frontendToInterrupt->notifyNeedShellTimeoutCheck();
+        if (frontendVMToInterrupt)
+            frontendVMToInterrupt->notifyNeedShellTimeoutCheck();
     }
 
     // The frontend's thread.
@@ -918,7 +918,7 @@ public:
     // 0 for the debugger thread.
     ScriptExecutionContextIdentifier frontendContextIdentifier { 0 };
     // Under debuggerThreadMessagesLock. It gets its messages at the next microtask checkpoint.
-    JSC::VM* frontendToInterrupt { nullptr };
+    JSC::VM* frontendVMToInterrupt { nullptr };
     JSC::Strong<JSC::Unknown> jsBunDebuggerOnMessageFunction {};
 
     std::atomic<ConnectionStatus> status = ConnectionStatus::Pending;
@@ -939,8 +939,8 @@ public:
 
 using Connections = Vector<Ref<BunInspectorConnection>>;
 
-// Those whose frontend is a script of this thread.
-static thread_local Connections* frontendsOfThisThread = nullptr;
+// The connections whose frontend is a script on this thread.
+static thread_local Connections* currentThreadFrontends = nullptr;
 
 struct InspectableWorker {
     ScriptExecutionContextIdentifier context;
@@ -983,9 +983,9 @@ void BunInspectorConnection::closeFrontend()
     jsBunDebuggerOnMessageFunction.clear();
     auto isThis = [&](auto& connection) { return connection.ptr() == this; };
     if (frontendContextIdentifier) {
-        frontendsOfThisThread->removeFirstMatching(isThis);
+        currentThreadFrontends->removeFirstMatching(isThis);
         Locker<Lock> locker(debuggerThreadMessagesLock);
-        frontendToInterrupt = nullptr;
+        frontendVMToInterrupt = nullptr;
     }
     if (!scriptExecutionContextIdentifier) {
         Locker<Lock> locker(inspectorConnectionsLock);
@@ -1002,10 +1002,10 @@ void BunInspectorConnection::closeFrontend()
 void interruptForInspectorMessages(VM& vm)
 {
     JSC__JSGlobalObject__queueMicrotaskCallback(defaultGlobalObject(vm), &vm, [](void* vm) {
-        if (!frontendsOfThisThread)
+        if (!currentThreadFrontends)
             return;
         auto* globalObject = defaultGlobalObject(*static_cast<VM*>(vm));
-        for (auto& connection : Connections { *frontendsOfThisThread })
+        for (auto& connection : Connections { *currentThreadFrontends })
             connection->receiveMessagesOnDebuggerThread(*globalObject->scriptExecutionContext(), globalObject);
     });
 }
@@ -1085,13 +1085,13 @@ static JSC::EncodedJSValue takeBufferedInspectorMessages(JSC::JSGlobalObject* gl
     RELEASE_AND_RETURN(scope, JSValue::encode(JSC::constructArray(globalObject, static_cast<JSC::ArrayAllocationProfile*>(nullptr), args)));
 }
 
-static thread_local InProcessInspectorChannel* inProcessChannelOfThisThread = nullptr;
+static thread_local InProcessInspectorChannel* currentThreadInProcessChannel = nullptr;
 
 static InProcessInspectorChannel& inProcessInspectorChannel()
 {
-    if (!inProcessChannelOfThisThread)
-        inProcessChannelOfThisThread = new InProcessInspectorChannel;
-    return *inProcessChannelOfThisThread;
+    if (!currentThreadInProcessChannel)
+        currentThreadInProcessChannel = new InProcessInspectorChannel;
+    return *currentThreadInProcessChannel;
 }
 
 void InProcessInspectorChannel::drainSynchronously()
@@ -1346,7 +1346,7 @@ extern "C" void BunDebugger__waitForDebuggerToDisconnect(Zig::GlobalObject* glob
     // Stop accepting first, then snapshot — the set must shrink monotonically (same benign
     // in-flight-upgrade race as Node: https://github.com/nodejs/node/blob/main/src/inspector_agent.cc).
     if (isMainThread) {
-        notAcceptingConnectionsContext.store(contextId);
+        closedInspectorContextId.store(contextId);
     } else {
         Locker<Lock> locker(inspectorConnectionsLock);
         workerRegistry().workers.removeFirstMatching([&](auto& worker) { return worker.context == contextId; });
@@ -1357,10 +1357,10 @@ extern "C" void BunDebugger__waitForDebuggerToDisconnect(Zig::GlobalObject* glob
     if (sessions.isEmpty())
         return;
 
-    auto nonePreventsShutdown = [](auto& sessions) {
+    auto canShutDown = [](auto& sessions) {
         return !sessions.containsIf([](auto& connection) { return connection->preventShutdown.load(); });
     };
-    if (isMainThread && !nonePreventsShutdown(sessions)) {
+    if (isMainThread && !canShutDown(sessions)) {
         fputs("Waiting for the debugger to disconnect...\n", stderr);
         fflush(stderr);
     }
@@ -1369,7 +1369,7 @@ extern "C" void BunDebugger__waitForDebuggerToDisconnect(Zig::GlobalObject* glob
         connection->sendMessageToFrontend("{\"method\":\"Bun.waitingForDisconnect\"}"_s);
 
     // No deadline, as in Node's Agent::WaitForDisconnect.
-    serveInspectorUntil(globalObject, nonePreventsShutdown);
+    serveInspectorUntil(globalObject, canShutDown);
 }
 
 // `WorkerStart` in Debugger.rs
@@ -1380,11 +1380,11 @@ enum class WorkerStart : uint8_t {
     WaitsAndBreaks,
 };
 
-extern "C" WorkerStart BunDebugger__howWorkerStarts(bool isAskedToWait)
+extern "C" WorkerStart BunDebugger__workerStartMode(bool waitRequested)
 {
     if (!Bun::isDebuggerAdmitted())
         return WorkerStart::Unobserved;
-    auto start = isAskedToWait ? WorkerStart::Waits : WorkerStart::Unobserved;
+    auto start = waitRequested ? WorkerStart::Waits : WorkerStart::Unobserved;
     Locker<Lock> locker(inspectorConnectionsLock);
     for (auto& watcher : workerRegistry().watchers)
         start = std::max(start, watcher->preventShutdown ? WorkerStart::WaitsAndBreaks : WorkerStart::Observed);
@@ -1392,7 +1392,7 @@ extern "C" WorkerStart BunDebugger__howWorkerStarts(bool isAskedToWait)
 }
 
 // `path` is empty for `eval: true`.
-extern "C" void BunDebugger__workerStarts(Zig::GlobalObject* globalObject, const BunString* path, const StringImpl* name, bool waits)
+extern "C" void BunDebugger__willStartWorker(Zig::GlobalObject* globalObject, const BunString* path, const StringImpl* name, bool waits)
 {
     auto contextId = globalObject->scriptExecutionContext()->identifier();
     String pathString = path->toWTFString();
@@ -1428,9 +1428,9 @@ static Ref<BunInspectorConnection> createConnectionFromThisThread(JSGlobalObject
     auto* context = defaultGlobalObject(globalObject)->scriptExecutionContext();
     if (context->identifier() != debuggerContextIdentifier) {
         connection->frontendContextIdentifier = context->identifier();
-        if (!frontendsOfThisThread)
-            frontendsOfThisThread = new Connections;
-        frontendsOfThisThread->append(connection);
+        if (!currentThreadFrontends)
+            currentThreadFrontends = new Connections;
+        currentThreadFrontends->append(connection);
     }
     return connection;
 }
@@ -1440,17 +1440,17 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionConnectToThread, (JSGlobalObject * globalObje
 {
     ScriptExecutionContextIdentifier inspectedContext = callFrame->uncheckedArgument(0).asUInt32AsAnyInt();
     auto connection = createConnectionFromThisThread(globalObject, inspectedContext, callFrame->uncheckedArgument(1));
-    bool isThere = inspectedContext == mainThreadContext;
-    if (isThere)
-        connection->frontendToInterrupt = &JSC::getVM(globalObject);
+    bool threadExists = inspectedContext == mainThreadContext;
+    if (threadExists)
+        connection->frontendVMToInterrupt = &JSC::getVM(globalObject);
     {
         Locker<Lock> locker(inspectorConnectionsLock);
         auto& connections = ensureInspectorConnections();
-        isThere = isThere || connections.contains(inspectedContext);
-        if (isThere)
+        threadExists = threadExists || connections.contains(inspectedContext);
+        if (threadExists)
             connections.add(inspectedContext, Vector<RefPtr<BunInspectorConnection>, 8>()).iterator->value.append(connection.ptr());
     }
-    if (!isThere) {
+    if (!threadExists) {
         connection->closeFrontend();
         return JSValue::encode(jsUndefined());
     }
@@ -1477,7 +1477,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionWatchWorkers, (JSGlobalObject * globalObject,
     RELEASE_AND_RETURN(scope, JSValue::encode(constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), result)));
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionSetIsWaitedFor, (JSGlobalObject*, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(jsFunctionSetWaitsForFrontend, (JSGlobalObject*, CallFrame* callFrame))
 {
     uncheckedDowncast<JSBunInspectorConnection>(callFrame->thisValue())->connection()->preventShutdown = callFrame->uncheckedArgument(0).asBoolean();
     return JSValue::encode(jsUndefined());
@@ -1576,7 +1576,7 @@ static Ref<NodeInspectorState> nodeInspectorState(ScriptExecutionContextIdentifi
     return nodeInspectorStates().ensure(context, [] { return adoptRef(*new NodeInspectorState); }).iterator->value;
 }
 
-static ScriptExecutionContextIdentifier threadContextOf(JSGlobalObject* globalObject)
+static ScriptExecutionContextIdentifier threadContextIdentifier(JSGlobalObject* globalObject)
 {
     auto* context = defaultGlobalObject(globalObject)->scriptExecutionContext();
     return context->isMainThread() ? mainThreadContext : context->identifier();
@@ -1633,7 +1633,7 @@ extern "C" bool BunDebugger__didFailToListen()
 
 extern "C" bool Debugger__startNodeInspectorServer(BunString* url);
 extern "C" void Debugger__abandonNodeInspectorWait();
-extern "C" void Debugger__clearDebugEnd();
+extern "C" void Debugger__clearDebugEnded();
 
 // Posts a control message to the node-inspector server's debugger thread
 // without checking whether the server is currently listening (the reopen path
@@ -1669,13 +1669,13 @@ static bool postNodeInspectorControlMessage(NodeInspectorState& state, const Str
     return true;
 }
 
-static void acceptConnectionsAgain(JSGlobalObject* globalObject)
+static void resumeAcceptingConnections(JSGlobalObject* globalObject)
 {
-    if (threadContextOf(globalObject) == mainThreadContext)
-        notAcceptingConnectionsContext.store(0);
+    if (threadContextIdentifier(globalObject) == mainThreadContext)
+        closedInspectorContextId.store(0);
 }
 
-static void closeServerOfWorker(ScriptExecutionContextIdentifier context)
+static void closeWorkerInspectorServer(ScriptExecutionContextIdentifier context)
 {
     RefPtr<NodeInspectorState> state;
     {
@@ -1713,7 +1713,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
     String requestedUrl = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
-    Ref protectedState = nodeInspectorState(threadContextOf(globalObject));
+    Ref protectedState = nodeInspectorState(threadContextIdentifier(globalObject));
     auto& state = protectedState.get();
     bool reopen = false;
     {
@@ -1721,8 +1721,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
         if (state.serverStarted && !state.url.isEmpty()) {
             // A node:inspector server is already listening. Bun's _debugEnd leaves the listener
             // up, so an open() after _debugEnd() re-arms the exit handshake and the accept gate.
-            Debugger__clearDebugEnd();
-            acceptConnectionsAgain(globalObject);
+            Debugger__clearDebugEnded();
+            resumeAcceptingConnections(globalObject);
             return JSValue::encode(jsNull());
         }
         if (state.serverStarted && state.controlCallback) {
@@ -1773,8 +1773,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
 
     // Node's stop-accepting flag lives on `io_`, replaced by a new Agent::Start; clear ours only
     // once the new IO actually started. https://github.com/nodejs/node/blob/main/src/inspector_agent.cc
-    Debugger__clearDebugEnd();
-    acceptConnectionsAgain(globalObject);
+    Debugger__clearDebugEnded();
+    resumeAcceptingConnections(globalObject);
 
     // Not through process.stderr: nothing queued there is written while the thread waits for a client.
     if (callFrame->argument(1).isTrue()) {
@@ -1788,7 +1788,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
 JSC_DEFINE_HOST_FUNCTION(jsFunction_waitForNodeInspectorConnection, (JSGlobalObject * globalObject, CallFrame*))
 {
     {
-        Ref state = nodeInspectorState(threadContextOf(globalObject));
+        Ref state = nodeInspectorState(threadContextIdentifier(globalObject));
         Locker<Lock> locker(state->lock);
         if (state->url.isEmpty())
             return JSValue::encode(jsUndefined());
@@ -1799,7 +1799,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_waitForNodeInspectorConnection, (JSGlobalObj
 
 bool isNodeInspectorListening(JSGlobalObject* globalObject)
 {
-    Ref state = nodeInspectorState(threadContextOf(globalObject));
+    Ref state = nodeInspectorState(threadContextIdentifier(globalObject));
     Locker<Lock> locker(state->lock);
     return state->serverStarted && !state->url.isEmpty();
 }
@@ -1810,7 +1810,7 @@ bool isNodeInspectorListening(JSGlobalObject* globalObject)
 JSC_DEFINE_HOST_FUNCTION(jsFunction_getNodeInspectorUrl, (JSGlobalObject * globalObject, CallFrame*))
 {
     auto& vm = JSC::getVM(globalObject);
-    Ref protectedState = nodeInspectorState(threadContextOf(globalObject));
+    Ref protectedState = nodeInspectorState(threadContextIdentifier(globalObject));
     auto& state = protectedState.get();
     String url;
     {
@@ -2058,7 +2058,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_postNodeInspectorControl, (JSGlobalObject * 
     String message = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
-    bool didPost = isNodeInspectorListening(globalObject) && postNodeInspectorControlMessage(nodeInspectorState(threadContextOf(globalObject)), message);
+    bool didPost = isNodeInspectorListening(globalObject) && postNodeInspectorControlMessage(nodeInspectorState(threadContextIdentifier(globalObject)), message);
     return JSValue::encode(jsBoolean(didPost));
 }
 
@@ -2071,7 +2071,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_closeNodeInspector, (JSGlobalObject * global
     // Or during the wait of --inspect-wait.
     Debugger__abandonNodeInspectorWait();
 
-    Ref protectedState = nodeInspectorState(threadContextOf(globalObject));
+    Ref protectedState = nodeInspectorState(threadContextIdentifier(globalObject));
     auto& state = protectedState.get();
     {
         Locker<Lock> locker(state.lock);
@@ -2140,7 +2140,7 @@ JSValue createInspectorThreadsBinding(Zig::GlobalObject* globalObject)
     add("isWaitingForDebugger"_s, jsFunctionIsWaitingForDebugger);
     add("networkResource"_s, jsFunctionNetworkResource);
     add("send"_s, jsFunctionSend);
-    add("setIsWaitedFor"_s, jsFunctionSetIsWaitedFor);
+    add("setWaitsForFrontend"_s, jsFunctionSetWaitsForFrontend);
     add("watchWorkers"_s, jsFunctionWatchWorkers);
     add("willBreakOnStart"_s, jsFunctionWillBreakOnStart);
     return binding;
@@ -2152,7 +2152,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsAcceptingInspectorConnections, (JSGlobalObj
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     uint32_t scriptId = callFrame->argument(0).toUInt32(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    return JSValue::encode(jsBoolean(scriptId == 0 || notAcceptingConnectionsContext.load() != scriptId));
+    return JSValue::encode(jsBoolean(scriptId == 0 || closedInspectorContextId.load() != scriptId));
 }
 
 extern "C" void Bun__startJSDebuggerThread(Zig::GlobalObject* debuggerGlobalObject, ScriptExecutionContextIdentifier scriptId, const BunString* portOrPathString, int isAutomatic, bool isUrlServer, bool isNodeInspector, bool enableNodeCDP)
@@ -2297,7 +2297,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_noteInspectorAsyncTask, (JSGlobalObject * gl
     return JSValue::encode(jsUndefined());
 }
 
-static void replaceOnceConnectedController(Zig::GlobalObject* globalObject)
+static void replaceUsedInspectorController(Zig::GlobalObject* globalObject)
 {
     globalObject->m_inspectorController->globalObjectDestroyed();
 
@@ -2315,7 +2315,7 @@ static void replaceOnceConnectedController(Zig::GlobalObject* globalObject)
 extern "C" NEVER_INLINE void Bun__InspectorConnection__retireForTestIsolation(Zig::GlobalObject* globalObject)
 {
     JSC_BEGIN_REMOVABLE_ENTRY_POINT(Inspector, ReturnDefault, void)
-    auto* channel = inProcessChannelOfThisThread;
+    auto* channel = currentThreadInProcessChannel;
     if (!channel)
         return;
     channel->clear();
@@ -2325,7 +2325,7 @@ extern "C" NEVER_INLINE void Bun__InspectorConnection__retireForTestIsolation(Zi
         detachInProcessFrontend(globalObject, *channel);
     if (globalObject->inspectorController().frontendRouter().hasFrontends() || !std::exchange(bunControllerHasEverConnected, false))
         return;
-    replaceOnceConnectedController(globalObject);
+    replaceUsedInspectorController(globalObject);
     bunControllerInstalled = false;
     alternateAgentsRegistered = false;
     JSC_END_REMOVABLE_ENTRY_POINT
@@ -2339,12 +2339,12 @@ extern "C" NEVER_INLINE void Bun__InspectorConnection__disconnectAllOnExit(Zig::
     Vector<RefPtr<BunInspectorConnection>, 8> toDisconnect;
     auto contextId = globalObject->scriptExecutionContext()->identifier();
     bool isMainThread = globalObject->scriptExecutionContext()->isMainThread();
-    if (frontendsOfThisThread) {
-        for (auto& connection : Connections { *frontendsOfThisThread })
+    if (currentThreadFrontends) {
+        for (auto& connection : Connections { *currentThreadFrontends })
             connection->closeFrontend();
-        delete std::exchange(frontendsOfThisThread, nullptr);
+        delete std::exchange(currentThreadFrontends, nullptr);
     }
-    std::unique_ptr<InProcessInspectorChannel> inProcess { std::exchange(inProcessChannelOfThisThread, nullptr) };
+    std::unique_ptr<InProcessInspectorChannel> inProcess { std::exchange(currentThreadInProcessChannel, nullptr) };
     {
         Locker<Lock> locker(inspectorConnectionsLock);
         if (!isMainThread)
@@ -2363,7 +2363,7 @@ extern "C" NEVER_INLINE void Bun__InspectorConnection__disconnectAllOnExit(Zig::
         }
     }
     if (!isMainThread)
-        closeServerOfWorker(contextId);
+        closeWorkerInspectorServer(contextId);
 
     // A never-connected controller is safe to destroy normally; a once-connected one needs the
     // leak workaround below even if every session has left (CheckedPtr ordering bug, see below).
@@ -2375,7 +2375,7 @@ extern "C" NEVER_INLINE void Bun__InspectorConnection__disconnectAllOnExit(Zig::
     for (auto& connection : toDisconnect)
         globalObject->inspectorDebuggable().disconnect(*connection);
 
-    replaceOnceConnectedController(globalObject);
+    replaceUsedInspectorController(globalObject);
     JSC_END_REMOVABLE_ENTRY_POINT
 }
 }

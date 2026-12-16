@@ -36,7 +36,7 @@ static READ: RwLock<Paths> = RwLock::new(Paths::NONE);
 static WRITE: RwLock<Paths> = RwLock::new(Paths::NONE);
 
 thread_local! {
-    static RUNS_NO_SCRIPT: Cell<bool> = const { Cell::new(false) };
+    static IS_THREAD_EXEMPT: Cell<bool> = const { Cell::new(false) };
 }
 
 #[inline(always)]
@@ -62,7 +62,7 @@ pub fn finish_startup() {
 
 /// For a thread of the runtime's own that scripts cannot give orders to.
 pub fn exempt_this_thread() {
-    RUNS_NO_SCRIPT.set(true);
+    IS_THREAD_EXEMPT.set(true);
 }
 
 /// Until it is dropped, this thread acts for the runtime. No script may run, nor have chosen what is opened.
@@ -70,29 +70,29 @@ pub fn exempt_this_thread() {
 pub struct Exemption(bool, core::marker::PhantomData<*const ()>);
 
 pub fn exempt() -> Exemption {
-    Exemption(RUNS_NO_SCRIPT.replace(true), core::marker::PhantomData)
+    Exemption(IS_THREAD_EXEMPT.replace(true), core::marker::PhantomData)
 }
 
 impl Drop for Exemption {
     fn drop(&mut self) {
-        RUNS_NO_SCRIPT.set(self.0);
+        IS_THREAD_EXEMPT.set(self.0);
     }
 }
 
 struct Paths {
-    is_everything: bool,
+    covers_all: bool,
     /// Absolute. `*` stands for whatever follows.
     patterns: Vec<Vec<u8>>,
 }
 
 impl Paths {
     const NONE: Paths = Paths {
-        is_everything: false,
+        covers_all: false,
         patterns: Vec::new(),
     };
 
     fn covers(&self, path: &[u8]) -> bool {
-        if self.is_everything {
+        if self.covers_all {
             return true;
         }
         if path.is_empty() || self.patterns.is_empty() || strings::contains_char(path, 0) {
@@ -104,7 +104,7 @@ impl Paths {
 }
 
 /// Whether Win32 takes the last name for a device, as it does in every directory unless the path starts with `\\?\`.
-fn names_win32_device(resolved: &[u8]) -> bool {
+fn is_win32_device_path(resolved: &[u8]) -> bool {
     const DEVICES: [&[u8]; 6] = [b"CON", b"PRN", b"AUX", b"NUL", b"CONIN$", b"CONOUT$"];
     let last = strings::split(resolved, b"\\").last().unwrap_or_default();
     let stem = strings::split_any(last, b".:").next();
@@ -130,11 +130,11 @@ fn may_be_short_name(name: &[u8]) -> bool {
 /// Whether what Windows opens for `resolved` starts with `resolved[..star]` too.
 fn keeps_prefix_on_windows(resolved: &[u8], star: usize) -> bool {
     let start = strings::last_index_of_char(&resolved[..star], b'\\').map_or(0, |sep| sep + 1);
-    let mut is_cut_by_star = start < star;
+    let mut is_split_by_wildcard = start < star;
     strings::split(&resolved[start..], b"\\").all(|name| {
         let file = strings::split(name, b":").next().unwrap_or_default();
         // Win32 and some file systems drop the dots and spaces that end a name.
-        let is_respelled = match core::mem::take(&mut is_cut_by_star) {
+        let is_respelled = match core::mem::take(&mut is_split_by_wildcard) {
             true => matches!(file, [.., b'.' | b' ']) || may_be_short_name(file),
             false => !file.is_empty() && file.iter().all(|byte| matches!(byte, b'.' | b' ')),
         };
@@ -183,7 +183,8 @@ pub fn pin(path: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         let needs_namespace = cfg!(windows)
-            && (matches!(path, [b'\\' | b'/', _, b'?', ..]) || names_win32_device(&resolve(path)));
+            && (matches!(path, [b'\\' | b'/', _, b'?', ..])
+                || is_win32_device_path(&resolve(path)));
         if !needs_namespace
             && bun_paths::is_fully_qualified(path)
             && !names.clone().any(|name| name == b"..")
@@ -258,8 +259,8 @@ pub fn grant_path(scope: Scope, path: &[u8]) {
     for paths in paths(scope) {
         let mut paths = paths.write();
         if path == b"*" {
-            paths.is_everything = true;
-        } else if !paths.is_everything {
+            paths.covers_all = true;
+        } else if !paths.covers_all {
             let pattern = pattern_for(path);
             if !paths.patterns.contains(&pattern) {
                 paths.patterns.push(pattern);
@@ -276,7 +277,7 @@ pub fn revoke(scope: Scope, path: &[u8]) {
         let mut paths = paths.write();
         if path.is_empty() {
             *paths = Paths::NONE;
-        } else if !paths.is_everything {
+        } else if !paths.covers_all {
             let pattern = pattern_for(path);
             paths.patterns.retain(|granted| *granted != pattern);
         }
@@ -285,11 +286,11 @@ pub fn revoke(scope: Scope, path: &[u8]) {
 
 /// An empty `path` asks about all paths.
 pub fn is_granted(scope: Scope, path: &[u8]) -> bool {
-    if !is_enabled() || RUNS_NO_SCRIPT.get() {
+    if !is_enabled() || IS_THREAD_EXEMPT.get() {
         return true;
     }
     match scope {
-        Scope::FileSystem => paths(scope).iter().all(|it| it.read().is_everything),
+        Scope::FileSystem => paths(scope).iter().all(|it| it.read().covers_all),
         Scope::FileSystemRead => READ.read().covers(path),
         Scope::FileSystemWrite => WRITE.read().covers(path),
         _ => GRANTED.load(Ordering::Relaxed) & (1 << scope as u8) != 0,
@@ -316,7 +317,7 @@ pub fn refuses(scope: Scope, path: &[u8]) -> bool {
 }
 
 /// `CheckOpenPermissions`
-pub fn scopes_to_open(flags: i32) -> &'static [Scope] {
+pub fn required_open_scopes(flags: i32) -> &'static [Scope] {
     let access = flags & (O::WRONLY | O::RDWR);
     #[cfg(windows)]
     use crate::windows_format::open_flags::TEMPORARY;
@@ -368,13 +369,13 @@ fn is_runtime_file(path: &[u8], scope: Scope) -> bool {
 pub(crate) fn check_open(directory: Fd, path: &[u8], flags: i32) -> Maybe<()> {
     #[cold]
     fn slow(directory: Fd, path: &[u8], flags: i32) -> Maybe<()> {
-        let opens_no_contents =
+        let is_directory_or_path_only =
             flags & (O::DIRECTORY | O::PATH) != 0 && flags & (O::WRONLY | O::RDWR) == O::RDONLY;
-        if opens_no_contents || directory != Fd::cwd() && !bun_paths::is_absolute(path) {
+        if is_directory_or_path_only || directory != Fd::cwd() && !bun_paths::is_absolute(path) {
             return Ok(());
         }
         let is_refused = |&scope: &Scope| !is_runtime_file(path, scope) && refuses(scope, path);
-        if scopes_to_open(flags).iter().any(is_refused) {
+        if required_open_scopes(flags).iter().any(is_refused) {
             return Err(Error::from_code(E::EACCES, Tag::open).with_path(path));
         }
         Ok(())
@@ -389,7 +390,8 @@ pub(crate) fn check_open(directory: Fd, path: &[u8], flags: i32) -> Maybe<()> {
 pub fn refuses_unpinned(scope: Scope, path: &[u8]) -> bool {
     let mut names = (path.split(|&byte| bun_paths::is_sep(byte))).skip_while(|name| *name == b"..");
     let leads_elsewhere = is_enabled()
-        && (names.any(|name| name == b"..") || cfg!(windows) && names_win32_device(&resolve(path)));
+        && (names.any(|name| name == b"..")
+            || cfg!(windows) && is_win32_device_path(&resolve(path)));
     refuses(scope, if leads_elsewhere { b"" } else { path })
 }
 
@@ -460,7 +462,7 @@ extern "C" fn Bun__Permission__refusesNet() -> bool {
 
 /// uSockets asks before it gives a socket a file.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__Permission__refusesToWrite(path: *const u8, len: usize) -> bool {
+unsafe extern "C" fn Bun__Permission__refusesWrite(path: *const u8, len: usize) -> bool {
     // SAFETY: the caller passes a live span.
     let path = unsafe { core::slice::from_raw_parts(path, len) };
     refuses_unpinned(Scope::FileSystemWrite, path)
@@ -468,16 +470,16 @@ unsafe extern "C" fn Bun__Permission__refusesToWrite(path: *const u8, len: usize
 
 #[cfg(test)]
 mod tests {
-    use super::{keeps_prefix_on_windows, names_win32_device};
+    use super::{is_win32_device_path, keeps_prefix_on_windows};
 
     #[test]
     fn finds_win32_devices() {
         for name in ["nul", "Con.txt", "aux .txt", "com1:", "LPT²", "CONOUT$"] {
             let path = format!(r"C:\a\{name}");
-            assert!(names_win32_device(path.as_bytes()), "{path}");
+            assert!(is_win32_device_path(path.as_bytes()), "{path}");
         }
         for path in [r"C:\", r"C:\con\a", r"C:\console", r"C:\com10", r"C:\com"] {
-            assert!(!names_win32_device(path.as_bytes()), "{path}");
+            assert!(!is_win32_device_path(path.as_bytes()), "{path}");
         }
     }
 

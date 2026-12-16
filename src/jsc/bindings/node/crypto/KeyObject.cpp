@@ -1815,7 +1815,7 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
         expectedTypes = "string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, CryptoKey, or URL"_s;
 
     // BoringSSL has no STORE loaders.
-    auto refusesURL = [&](JSValue value) {
+    auto throwIfURL = [&](JSValue value) {
         if (!isPrivateKeyInput || !value.inherits<Bun::Bindgen::Generated::JSURL>())
             return false;
         ERR::CRYPTO_OPERATION_FAILED(scope, globalObject, "Failed to load private key through an OpenSSL STORE loader"_s);
@@ -1921,7 +1921,7 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
         }
     }
 
-    if (refusesURL(keyValue))
+    if (throwIfURL(keyValue))
         return {};
 
     if (JSObject* keyObj = dynamicDowncast<JSObject>(keyValue)) {
@@ -1956,7 +1956,7 @@ KeyObject::PrepareAsymmetricKeyResult KeyObject::prepareAsymmetricKey(JSC::JSGlo
             return { .keyData = handle.data() };
         }
 
-        if (refusesURL(dataValue))
+        if (throwIfURL(dataValue))
             return {};
 
         // Node compares with ===. parseKeyEncoding() below refuses what is not a string.

@@ -16,7 +16,6 @@
 "bool_cluster:src/ast/g.rs" = 1
 "bound_checked_only_in_debug:src/ast/lib.rs" = 1
 "bound_checked_only_in_debug:src/ast/nodes.rs" = 2
-"reimplemented_helper:src/ast/lib.rs" = 1
 "safe_fn_returns_shared_mut:src/ast/nodes.rs" = 1
 
 [bun_brotli]
@@ -96,7 +95,7 @@
 "duplicate_body:src/js_parser/parse/parse_suffix.rs" = 3
 "enum_collapsed_to_bool:src/js_parser/scan/scan_imports.rs" = 1
 "field_valid_only_when:src/js_parser/p.rs" = 1
-"field_valid_only_when:src/js_parser/parser.rs" = 3
+"field_valid_only_when:src/js_parser/parser.rs" = 2
 
 [bun_js_printer]
 "bare_bool_args:src/js_printer/lib.rs" = 1
@@ -105,7 +104,7 @@
 [bun_jsc]
 "defaulted_failure:src/jsc/ConsoleObject.rs" = 4
 "reimplemented_helper:src/jsc/ResolveMessage.rs" = 1
-"unsafe_send_covers_more_than_pointers:src/jsc/webcore_types.rs" = 2
+"unsafe_send_covers_more_than_pointers:src/jsc/webcore_types.rs" = 1
 
 [bun_lint]
 "generic_body_not_generic:src/lint/linter/syntax/typescript_estree.rs" = 1
@@ -157,7 +156,6 @@
 "const_param_copies_code:src/runtime/server/RequestContext.rs" = 1
 "defaulted_failure:src/runtime/test_runner/pretty_format.rs" = 4
 "duplicate_body:src/runtime/api/bun/h2_frame_parser.rs" = 1
-"duplicate_body:src/runtime/node/node_fs.rs" = 1
 "duplicate_body:src/runtime/socket/tls_socket_functions.rs" = 1
 "duplicate_body:src/runtime/socket/uws_jsc.rs" = 1
 "duplicate_body:src/runtime/test_runner/expect/addEqualityTesters.rs" = 1
@@ -166,9 +164,6 @@
 "reimplemented_helper:src/runtime/api/YAMLObject.rs" = 1
 "reimplemented_helper:src/runtime/cli/pm_licenses_command.rs" = 1
 "unchecked_construction:src/runtime/server/server_body.rs" = 5
-
-[bun_s3_signing]
-"const_param_copies_code:src/s3_signing/credentials.rs" = 1
 
 [bun_sema]
 "bool_picks_one_of_two:src/sema/import_sites/jsx.rs" = 1

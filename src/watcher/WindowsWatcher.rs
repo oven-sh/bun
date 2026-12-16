@@ -336,7 +336,7 @@ pub(crate) fn watch_loop_cycle(this: &Watcher, thread: &mut WatcherThread) -> bu
         while let Some(FileEvent { action, filename }) = iter.next(&thread.platform.watcher.buf) {
             eventpath.truncate(root_len);
             eventpath.extend_from_slice(filename);
-            is_traced |= !crate::watcher_trace::is_own_name(bun_paths::basename(&eventpath));
+            is_traced |= !crate::watcher_trace::is_trace_file_name(bun_paths::basename(&eventpath));
 
             bun_core::scoped_log!(
                 watcher,

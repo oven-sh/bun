@@ -17,10 +17,10 @@ namespace Bun {
 using namespace JSC;
 
 // As in V8, the flags are for the whole process and win over the limits of a Worker.
-static size_t maxOldGenerationSizeOfFlags = 0;
-static size_t maxYoungGenerationSizeOfFlags = 0;
+static size_t maxOldGenerationSizeFromFlags = 0;
+static size_t maxYoungGenerationSizeFromFlags = 0;
 
-static size_t bytesOf(double megabytes)
+static size_t megabytesToBytes(double megabytes)
 {
     return megabytes > 0 ? clampTo<size_t>(megabytes * MB, 0, std::numeric_limits<size_t>::max() / 4) : 0;
 }
@@ -29,13 +29,13 @@ extern "C" void Bun__setHeapLimitFlags(double maxOldSpaceSize, double maxOldSpac
 {
     if (maxOldSpaceSizePercentage > 0)
         maxOldSpaceSize = std::floor(WTF::ramSize() / MB * maxOldSpaceSizePercentage / 100);
-    maxYoungGenerationSizeOfFlags = bytesOf(maxSemiSpaceSize * 3);
-    maxOldGenerationSizeOfFlags = bytesOf(maxOldSpaceSize);
-    if (size_t heapSize = bytesOf(maxHeapSize)) {
-        if (!maxOldGenerationSizeOfFlags)
-            maxOldGenerationSizeOfFlags = std::max<size_t>(heapSize - std::min(heapSize, maxYoungGenerationSizeOfFlags), MB);
-        else if (!maxYoungGenerationSizeOfFlags && heapSize > maxOldGenerationSizeOfFlags)
-            maxYoungGenerationSizeOfFlags = heapSize - maxOldGenerationSizeOfFlags;
+    maxYoungGenerationSizeFromFlags = megabytesToBytes(maxSemiSpaceSize * 3);
+    maxOldGenerationSizeFromFlags = megabytesToBytes(maxOldSpaceSize);
+    if (size_t heapSize = megabytesToBytes(maxHeapSize)) {
+        if (!maxOldGenerationSizeFromFlags)
+            maxOldGenerationSizeFromFlags = std::max<size_t>(heapSize - std::min(heapSize, maxYoungGenerationSizeFromFlags), MB);
+        else if (!maxYoungGenerationSizeFromFlags && heapSize > maxOldGenerationSizeFromFlags)
+            maxYoungGenerationSizeFromFlags = heapSize - maxOldGenerationSizeFromFlags;
     }
 }
 
@@ -50,18 +50,18 @@ static NEVER_INLINE void setHeapSizeLimit(VM& vm, size_t maxOldGenerationSize)
     vm.heap.setSizeLimit(maxOldGenerationSize, maxYoungGenerationSize ? maxYoungGenerationSize : std::numeric_limits<size_t>::max(), didReachHeapSizeLimit);
 }
 
-static bool isOutsideHeapOfNode(VM& vm, StringImpl& impl)
+static bool isExternalStringInNode(VM& vm, StringImpl& impl)
 {
     auto& owner = impl.isSubString() ? **reinterpret_cast<StringImpl**>(reinterpret_cast<uint8_t*>(&impl) + StringImpl::headerSize<StringImpl*>()) : impl;
     // Compiled code has the engine decode a Buffer, into a string like any other.
-    return (owner.isExternal() || vm.hasCompiledCode()) && owner.length() > maxLengthOfStringFromBytesInHeap;
+    return (owner.isExternal() || vm.hasCompiledCode()) && owner.length() > externalStringThreshold;
 }
 
 static size_t allowanceForExternalStrings(VM& vm, NOESCAPE const auto& forEachString)
 {
     size_t bytes = 0;
     forEachString([&](HeapCell* cell, HeapCell::Kind) {
-        if (StringImpl* impl = static_cast<JSString*>(cell)->tryGetValueImpl(); impl && isOutsideHeapOfNode(vm, *impl))
+        if (StringImpl* impl = static_cast<JSString*>(cell)->tryGetValueImpl(); impl && isExternalStringInNode(vm, *impl))
             bytes += impl->costDuringGC();
         return IterationStatus::Continue;
     });
@@ -104,7 +104,7 @@ private:
         if (allowance + limitWithoutAllowance / 4 >= state.allowanceForExternalStrings)
             return;
         bool endsExecution = state.endsExecution && !state.heapSnapshot.filesLeft && !state.heapProfile.filesLeft && isNearHeapSizeLimit(m_vm, limitWithoutAllowance + allowance);
-        state.findingOfObserver = endsExecution ? HeapLimitState::Finding::IsAboveLimit : HeapLimitState::Finding::StringsHaveDied;
+        state.observerResult = endsExecution ? HeapLimitState::ObserverResult::AboveLimit : HeapLimitState::ObserverResult::ExternalStringsFreed;
         m_vm.notifyNeedShellTimeoutCheck();
     }
 
@@ -143,16 +143,16 @@ void interruptForHeapSizeLimit(VM& vm)
 {
     if (!vm.isEntered())
         return;
-    switch (WebCore::clientData(vm)->heapLimit.findingOfObserver.exchange(HeapLimitState::Finding::None)) {
-    case HeapLimitState::Finding::None:
+    switch (WebCore::clientData(vm)->heapLimit.observerResult.exchange(HeapLimitState::ObserverResult::None)) {
+    case HeapLimitState::ObserverResult::None:
         return;
-    case HeapLimitState::Finding::StringsHaveDied:
+    case HeapLimitState::ObserverResult::ExternalStringsFreed:
         defaultGlobalObject()->scriptExecutionContext()->postTask([](WebCore::ScriptExecutionContext& context) {
             if (context.globalObject()->vm().heap.sizeLimit())
                 updateAllowance(context.globalObject()->vm());
         });
         return;
-    case HeapLimitState::Finding::IsAboveLimit:
+    case HeapLimitState::ObserverResult::AboveLimit:
         return endExecution(vm);
     }
 }
@@ -188,13 +188,13 @@ __attribute__((minsize)) static void didReachHeapSizeLimit(VM& vm)
 
 void applyResourceLimits(VM& vm, const WorkerResourceLimits& limits)
 {
-    if (size_t stackSize = bytesOf(limits.stackSize)) {
-        constexpr size_t stackBufferSizeOfNode = 192 * KB;
-        vm.setMaxStackUsage(std::max(stackSize, stackBufferSizeOfNode) - stackBufferSizeOfNode + Options::softReservedZoneSize());
+    if (size_t stackSize = megabytesToBytes(limits.stackSize)) {
+        constexpr size_t nodeStackBufferSize = 192 * KB;
+        vm.setMaxStackUsage(std::max(stackSize, nodeStackBufferSize) - nodeStackBufferSize + Options::softReservedZoneSize());
     }
 
-    size_t maxOldGenerationSize = maxOldGenerationSizeOfFlags ? maxOldGenerationSizeOfFlags : bytesOf(limits.maxOldGenerationSize);
-    size_t maxYoungGenerationSize = maxYoungGenerationSizeOfFlags ? maxYoungGenerationSizeOfFlags : bytesOf(limits.maxYoungGenerationSize);
+    size_t maxOldGenerationSize = maxOldGenerationSizeFromFlags ? maxOldGenerationSizeFromFlags : megabytesToBytes(limits.maxOldGenerationSize);
+    size_t maxYoungGenerationSize = maxYoungGenerationSizeFromFlags ? maxYoungGenerationSizeFromFlags : megabytesToBytes(limits.maxYoungGenerationSize);
     if (!maxOldGenerationSize && !maxYoungGenerationSize) [[likely]]
         return;
     WebCore::clientData(vm)->heapLimit.maxYoungGenerationSize = maxYoungGenerationSize;

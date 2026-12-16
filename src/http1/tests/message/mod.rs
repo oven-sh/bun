@@ -877,10 +877,11 @@ mod fields {
             (ALL, b"Transfer-Encoding: \t\n", b"a", EMPTY_CODINGS),
             (STRICT, b"Transfer-Encoding: chunked,", b" a", AFTER_CHUNKED),
             (STRICT, b"Transfer-Encoding: chunked ,", b"", AFTER_CHUNKED),
+            (STRICT, b"Transfer-Encoding: CHUNKED \t", b"", AFTER_CHUNKED),
             (
                 STRICT,
-                b"Transfer-Encoding: a, chunked\t,",
-                b"",
+                b"Transfer-Encoding: a, chunked\t",
+                b",",
                 AFTER_CHUNKED,
             ),
             (
@@ -986,7 +987,8 @@ mod fields {
     fn transfer_codings() {
         for (lenient, value, is_chunked) in [
             (STRICT, &b"chunked"[..], true),
-            (STRICT, b"CHUNKED \t ", true),
+            (STRICT, b"CHUNKED  ", true),
+            (Lenient::TRANSFER_ENCODING, b"CHUNKED \t ", true),
             (STRICT, b"a,chunked", true),
             (STRICT, b"a, \tchunked", true),
             (STRICT, b",,chunked", true),

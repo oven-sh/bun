@@ -629,7 +629,7 @@ static HWY_INLINE bool IsSlashOrColon(uint8_t byte) { return byte == '/' || byte
 
 // `path` has more bytes than `d` has lanes.
 template<uint8_t separator, bool stops_at_slash_or_colon, class D>
-static HWY_INLINE size_t IndexOfUntidySeparatorBy(D d, const uint8_t* HWY_RESTRICT path, size_t len)
+static HWY_INLINE size_t IndexOfUntidySeparatorVectorized(D d, const uint8_t* HWY_RESTRICT path, size_t len)
 {
     const size_t N = hn::Lanes(d);
     // The last block ends with the path, so it may overlap the one before it.
@@ -657,9 +657,9 @@ static HWY_INLINE size_t IndexOfUntidySeparator(const uint8_t* HWY_RESTRICT path
     const hn::CappedTag<uint8_t, 32> d32;
     const hn::CappedTag<uint8_t, 16> d16;
     const hn::CappedTag<uint8_t, 8> d8;
-    if (len > hn::Lanes(d32)) return IndexOfUntidySeparatorBy<separator, stops_at_slash_or_colon>(d32, path, len);
-    if (hn::Lanes(d16) < hn::Lanes(d32) && len > hn::Lanes(d16)) return IndexOfUntidySeparatorBy<separator, stops_at_slash_or_colon>(d16, path, len);
-    if (len > hn::Lanes(d8)) return IndexOfUntidySeparatorBy<separator, stops_at_slash_or_colon>(d8, path, len);
+    if (len > hn::Lanes(d32)) return IndexOfUntidySeparatorVectorized<separator, stops_at_slash_or_colon>(d32, path, len);
+    if (hn::Lanes(d16) < hn::Lanes(d32) && len > hn::Lanes(d16)) return IndexOfUntidySeparatorVectorized<separator, stops_at_slash_or_colon>(d16, path, len);
+    if (len > hn::Lanes(d8)) return IndexOfUntidySeparatorVectorized<separator, stops_at_slash_or_colon>(d8, path, len);
     for (size_t at = 0; at + 1 < len; ++at) {
         if (stops_at_slash_or_colon && IsSlashOrColon(path[at])) return at;
         if (path[at] == separator && IsUntidyPathPartAt<separator>(path, len, at + 1)) return at;

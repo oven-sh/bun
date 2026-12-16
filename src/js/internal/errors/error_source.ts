@@ -1,6 +1,6 @@
 // Ported from Node.js v26.12.1 lib/internal/errors/error_source.js
 const kIdentifierPart = new RegExp("[\\p{ID_Continue}$]", "u");
-const sourceOfCallTo: (
+const getCallerSource: (
   fn: Function,
 ) =>
   | [
@@ -11,7 +11,7 @@ const sourceOfCallTo: (
       lineText: string,
       columnInLineText: number,
     ]
-  | undefined = $newCppFunction("UtilInspect.cpp", "jsFunctionSourceOfCallTo", 1);
+  | undefined = $newCppFunction("UtilInspect.cpp", "jsFunctionGetCallerSource", 1);
 
 function isMemberAccessToken(label: string) {
   return label === "." || label === "?." || label === "[" || label === "]";
@@ -66,19 +66,19 @@ function getFirstExpression(code: string, startColumn: number, followsParenthesi
 }
 
 /** The text of the expression that called the running function `fn`. */
-function getSourceExpressionOfCallTo(fn: Function): string | undefined {
+function getCallerExpressionSource(fn: Function): string | undefined {
   if (IS_COMPILED_AHEAD_OF_TIME) return;
   try {
-    const { 0: url, 1: isInFile, 2: line, 3: column, 4: lineText, 5: columnInLineText } = sourceOfCallTo(fn)!;
+    const { 0: url, 1: isInFile, 2: line, 3: column, 4: lineText, 5: columnInLineText } = getCallerSource(fn)!;
     // The position may be that of the parenthesis.
     let start = columnInLineText - 1;
     while (start > 0 && kIdentifierPart.test(lineText[start - 1])) start--;
     const followsParenthesis = lineText[start] === "(" && lineText[start - 1] === ")";
-    const { lineOf, readSource } = require("internal/process/fatal_exception");
+    const { getSourceLine, readSource } = require("internal/process/fatal_exception");
     const source = url && readSource(url, isInFile);
-    if (source) return getFirstExpression(lineOf(source, line)!, column - 1, followsParenthesis);
+    if (source) return getFirstExpression(getSourceLine(source, line)!, column - 1, followsParenthesis);
     if (!isInFile) return getFirstExpression(lineText, start, followsParenthesis);
   } catch {}
 }
 
-export default { getSourceExpressionOfCallTo };
+export default { getCallerExpressionSource };

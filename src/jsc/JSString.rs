@@ -38,7 +38,7 @@ unsafe extern "C" {
         count: usize,
         substrings: *mut JSValue,
     );
-    fn JSC__JSString__mayHoldLongTextFor(this: &JSString, length: u32) -> bool;
+    fn JSC__JSString__substringMayRetainLargeBase(this: &JSString, length: u32) -> bool;
     fn JSC__JSString__firstCharacters(this: &JSString, characters: *mut u16, capacity: u32);
     safe fn JSC__JSString__addressVersion(this: &JSString) -> u32;
     fn JSC__JSString__leavesOfRope<'a>(
@@ -221,11 +221,11 @@ impl JSString {
         )
     }
 
-    /// Whether `length` characters of this string, which is no rope, are few and may keep many alive.
+    /// Whether a short substring of `length` characters could keep a much larger string alive. `self` is not a rope.
     #[inline(always)]
-    pub(crate) unsafe fn may_hold_long_text_for(&self, length: u32) -> bool {
+    pub(crate) unsafe fn substring_may_retain_large_base(&self, length: u32) -> bool {
         // SAFETY: the caller's.
-        unsafe { JSC__JSString__mayHoldLongTextFor(self, length) }
+        unsafe { JSC__JSString__substringMayRetainLargeBase(self, length) }
     }
 
     /// `length` characters of this string from `offset` on.

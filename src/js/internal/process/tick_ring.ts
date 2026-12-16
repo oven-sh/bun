@@ -169,8 +169,8 @@ let nextTickQueue: any;
 function takeTickObject(tick: Tick): TickObject {
   const tock = tick.shown!;
   tick.shown = undefined;
-  const { tickToRun } = asyncHooksTick.running;
-  return tickToRun === undefined ? tock : tickToRun(tock);
+  const { prepareTick } = asyncHooksTick.running;
+  return prepareTick === undefined ? tock : prepareTick(tock);
 }
 
 function pushTickObject(tock: TickObject): void {

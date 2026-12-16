@@ -8,6 +8,6 @@ export function inspectCustom(this: any, depth: number, options) {
   if (depth < 0) return options.stylize(`[${this.constructor.name}]`, "special");
 
   const inspect = $argument(2) ?? require("internal/shared").loaded.inspect;
-  const depthLeft = options.depth == null ? null : options.depth - 1;
-  return `BlockList ${inspect({ rules: this.rules }, { ...options, depth: depthLeft })}`;
+  const remainingDepth = options.depth == null ? null : options.depth - 1;
+  return `BlockList ${inspect({ rules: this.rules }, { ...options, depth: remainingDepth })}`;
 }

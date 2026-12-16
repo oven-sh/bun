@@ -349,7 +349,7 @@ pub mod c {
             out_cert_len: *mut usize,
             out_ca: *mut *mut core::ffi::c_char,
             out_ca_len: *mut usize,
-            err_reason: *mut *const core::ffi::c_char,
+            err_reason: &mut Option<CStrRef<'static>>,
         ) -> core::ffi::c_int;
     }
 }

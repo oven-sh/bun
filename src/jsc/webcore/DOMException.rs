@@ -25,8 +25,8 @@ pub struct QuotaExceededError {
 type Text<'a> = JsLocal<'a, JSString>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum MadeBy {
-    /// Which is running, and which the stack leaves out.
+enum Creator {
+    /// The JS constructor, whose own frame is omitted from the stack trace.
     Constructor,
     NativeCode,
 }
@@ -84,11 +84,11 @@ impl DOMException {
         heap: &JsHeap<'a>,
         message: Text<'a>,
         name: Text<'a>,
-        made_by: MadeBy,
+        made_by: Creator,
     ) -> JsWrapper<'a, Self> {
         js::set_message(this, heap, message);
         js::set_name(this, heap, name);
-        js::finish(this.to_js(), made_by == MadeBy::Constructor);
+        js::finish(this.to_js(), made_by == Creator::Constructor);
         this
     }
 
@@ -99,7 +99,7 @@ impl DOMException {
         name: Text<'a>,
     ) -> JsWrapper<'a, Self> {
         let this = Self::named(heap, name).into_js(heap);
-        Self::describe(this, heap, message, name, MadeBy::NativeCode)
+        Self::describe(this, heap, message, name, Creator::NativeCode)
     }
 
     /// One that native code throws. An empty `message` is the usual one.
@@ -120,7 +120,7 @@ impl DOMException {
         }
         let name = heap.create_latin1_string(name.as_bytes());
         let this = Self { legacy_code }.into_js(heap);
-        Self::describe(this, heap, message, name, MadeBy::NativeCode)
+        Self::describe(this, heap, message, name, Creator::NativeCode)
     }
 
     /// Of a new one, in the place of the frames that are running. `None` is `undefined`.
@@ -161,7 +161,7 @@ impl DOMException {
         let heap = &cx.heap;
         let message = message.unwrap_or_else(|| heap.empty_string());
         let this = structure.create(heap, Self::named(heap, name));
-        Self::describe(this, heap, message, name, MadeBy::Constructor);
+        Self::describe(this, heap, message, name, Creator::Constructor);
         if let Some(cause) = cause {
             (this.as_value()).define(heap, BuiltinName::cause, cause, Enumerable::No);
         }
@@ -188,10 +188,10 @@ impl QuotaExceededError {
     ) -> JsWrapper<'a, DOMException> {
         let name = heap.create_latin1_string(Self::DESCRIPTION.0.as_bytes());
         let this = js_QuotaExceededError::create(heap, Self::BASE, self);
-        DOMException::describe(this.base(), heap, message, name, MadeBy::NativeCode)
+        DOMException::describe(this.base(), heap, message, name, Creator::NativeCode)
     }
 
-    fn read_amount<'a>(
+    fn read_finite_option<'a>(
         cx: &mut JsScope<'a>,
         options: JsLocal<'a, JSObject>,
         name: &'static str,
@@ -220,8 +220,8 @@ impl QuotaExceededError {
     ) -> Result<'a, JsWrapper<'a, Self>> {
         let mut amounts = Self::default();
         if let Some(options) = options.downcast::<JSObject>() {
-            amounts.quota = Self::read_amount(cx, options, "quota")?;
-            amounts.requested = Self::read_amount(cx, options, "requested")?;
+            amounts.quota = Self::read_finite_option(cx, options, "quota")?;
+            amounts.requested = Self::read_finite_option(cx, options, "requested")?;
         } else if !options.is_undefined_or_null() {
             let (global, options) = (cx.global(), options.to_js());
             let error = global.throw_invalid_argument_type_value("options", "object", options);
@@ -239,7 +239,7 @@ impl QuotaExceededError {
         let message = message.unwrap_or_else(|| heap.empty_string());
         let name = heap.create_latin1_string(Self::DESCRIPTION.0.as_bytes());
         let this = structure.create(heap, (Self::BASE, amounts));
-        DOMException::describe(this.base(), heap, message, name, MadeBy::Constructor);
+        DOMException::describe(this.base(), heap, message, name, Creator::Constructor);
         Ok(this)
     }
 

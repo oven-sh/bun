@@ -60,8 +60,8 @@ export default {
 
   constructors: { Socket: undefined },
   resumeOfSocket: undefined,
-  // node:tls lays them here, so that a program without it does not hold what node:net calls for its sockets alone.
-  partsOfTLS: undefined,
+  // Set by node:tls, so a program that never loads node:tls leaves out the helpers node:net only needs for TLS sockets.
+  tlsHelpers: undefined,
 } as unknown as {
   readonly kAcceptedTLS: unique symbol;
   readonly kArmHandshakeTimeout: unique symbol;
@@ -91,7 +91,7 @@ export default {
   readonly kUpgradeServerTLS: unique symbol;
   readonly constructors: { Socket: $Node.SocketConstructor | undefined };
   resumeOfSocket: unknown;
-  partsOfTLS:
+  tlsHelpers:
     | (Pick<
         $BunModules["internal/tls"],
         | "askPskCallback"

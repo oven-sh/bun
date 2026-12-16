@@ -311,14 +311,14 @@ impl TimeoutObject {
             let has_fired = self.get_destroyed();
             self.start(this, vm);
             if has_fired {
-                Self::did_start_again(this, vm);
+                Self::did_restart(this, vm);
             }
         }
         this
     }
 
     #[inline(never)]
-    fn did_start_again(this: JSValue, vm: &VirtualMachine) {
+    fn did_restart(this: JSValue, vm: &VirtualMachine) {
         Self::map_callback(this, vm, js_timer::with_current_stores);
         vm.emit_async_hooks_event(AsyncHooksEvent::TimeoutInit, this);
     }

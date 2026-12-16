@@ -181,6 +181,14 @@ void JSVMClientData::create(VM* vm, void* bunVM, WorkerKind workerKind)
         })),
         JSC::ConstraintVolatility::GreyedByExecution));
 
+    vm->heap.addMarkingConstraint(makeUnique<JSC::SimpleMarkingConstraint>(
+        "Bdw"_s, "Bun deferred work"_s,
+        MAKE_MARKING_CONSTRAINT_EXECUTOR_PAIR(([clientData](auto& visitor) {
+            JSC::SetRootMarkReasonScope rootScope(visitor, JSC::RootMarkReason::StrongHandles);
+            clientData->deferredWorkTimer.visitRealmsWithImminentWork(visitor);
+        })),
+        JSC::ConstraintVolatility::GreyedByExecution));
+
     vm->m_typedArrayController = adoptRef(new WebCoreTypedArrayController(true));
     clientData->builtinFunctions().exportNames();
 }
@@ -276,7 +284,16 @@ DOMClientIsoSubspaces::~DOMClientIsoSubspaces()
 void JSVMClientData::reconcileWeakReferencesAtGCEnd(JSC::VM& vm, JSC::CollectionScope collectionScope)
 {
     Bun::JSCTaskScheduler::cancelWorkOfDeadRealms(this, vm);
-    Bun::reconcileStacksOfDOMExceptionsAtGCEnd(vm, collectionScope);
+    Bun::reconcileDOMExceptionStacksAtGCEnd(vm, collectionScope);
+    m_cloneStructures.fill({});
+
+    auto clearIfDead = [&](JSC::Structure*& structure) {
+        if (structure && !vm.heap.isMarked(structure))
+            structure = nullptr;
+    };
+    clearIfDead(m_requestHeadersStructures.ofObjectPrototype);
+    for (auto& entry : m_requestHeadersStructures.entries)
+        clearIfDead(entry.structure);
 }
 
 void JSVMClientData::setDecoderStringTable(std::span<const uint8_t> bytes)

@@ -58,15 +58,15 @@ function evalScript(name: string, source: string, print: boolean, mayBeTypeScrip
     });
   const compileScript = (body: string) =>
     body.includes("Bun") || body.includes("onmessage") || body.includes("onerror")
-      ? require("internal/util/syntax_error").compileAroundGlobalsOfBun(body, name, compile)
+      ? require("internal/util/syntax_error").compileShadowingBunGlobals(body, name, compile)
       : compile(body);
 
   let script;
   try {
     script = compileScript(source);
   } catch (originalError: any) {
-    const { evalModule, scriptAfterSyntaxError } = slowPath();
-    script = scriptAfterSyntaxError(originalError, name, source, mayBeTypeScript, compileScript);
+    const { evalModule, recoverFromSyntaxError } = slowPath();
+    script = recoverFromSyntaxError(originalError, name, source, mayBeTypeScript, compileScript);
     if (script === undefined) return evalModule(source, print, mayBeTypeScript);
   }
 

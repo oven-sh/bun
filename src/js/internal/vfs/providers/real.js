@@ -8,7 +8,8 @@ const { VirtualFileHandle } = require("internal/vfs/file_handle");
 const { getOptions } = require("internal/vfs/util");
 const { isIterable } = require("internal/streams/utils");
 const { isArrayBufferView } = require("node:util/types");
-const { getValidatedFsPath, parseFileMode, validateBoolean } = require("internal/validators");
+const { getValidatedFsPath, validateBoolean } = require("internal/validators");
+const { parseFileMode } = require("internal/fs/validators");
 const { createEACCES, createEBADF, createEBUSY, createENOENT } = require("internal/vfs/errors");
 
 const kReadFileUnknownBufferLength = 8192;

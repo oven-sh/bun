@@ -6,7 +6,7 @@ const originalRequire = $cpp("NodeDiagnosticsChannel.cpp", "createOriginalRequir
 const kTraceCategory = "node,node.module_timer";
 
 let channel: Channel | undefined;
-let logsTime = false;
+let isTimerLogEnabled = false;
 let trace: $BunModules["internal/trace_events"]["trace"] | undefined;
 const startTimes = new Map<string, number>();
 
@@ -18,7 +18,7 @@ function requireThroughChannel(parent: JSCommonJSModule, id: string, options: un
 
 function traceRequire(parent: JSCommonJSModule, id: string, options: unknown) {
   if (typeof id !== "string" || id === "") return originalRequire.$call(parent, id, options, traceRequire);
-  if (!logsTime && trace === undefined) return requireThroughChannel(parent, id, options);
+  if (!isTimerLogEnabled && trace === undefined) return requireThroughChannel(parent, id, options);
 
   const logLabel = `[${parent?.id || ""}] [${id}]`;
   const traceLabel = `require('${id}')`;
@@ -31,7 +31,7 @@ function traceRequire(parent: JSCommonJSModule, id: string, options: unknown) {
   try {
     return requireThroughChannel(parent, id, options);
   } finally {
-    if (logsTime) logTime(logLabel);
+    if (isTimerLogEnabled) logTime(logLabel);
     trace?.(101 /* e */, kTraceCategory, traceLabel, 0);
     startTimes.$delete(logLabel);
   }
@@ -46,22 +46,22 @@ function logTime(label: string) {
   process.stderr.write(`MODULE_TIMER ${pid} ${label}: ${time}\n`);
 }
 
-function link() {
-  const isNeeded = channel !== undefined || logsTime || trace !== undefined;
+function updateRequireTracer() {
+  const isNeeded = channel !== undefined || isTimerLogEnabled || trace !== undefined;
   $putByIdDirectPrivate($requireMap, "traceRequire", isNeeded ? traceRequire : undefined);
 }
 
 export default {
   setChannel(value: Channel | undefined) {
     channel = value;
-    link();
+    updateRequireTracer();
   },
   setTrace(value: typeof trace) {
     trace = value;
-    link();
+    updateRequireTracer();
   },
   enableLog() {
-    logsTime = true;
-    link();
+    isTimerLogEnabled = true;
+    updateRequireTracer();
   },
 };

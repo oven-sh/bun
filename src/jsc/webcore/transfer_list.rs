@@ -81,21 +81,21 @@ fn read_iterable<'a>(
     error_for_primitive: fn(&JsHeap<'a>) -> Error<'a>,
     list: List<'_, 'a>,
 ) -> Result<'a, ()> {
-    let error_for_other = |heap: &JsHeap<'a>| not_iterable(heap, name);
-    read_iterable_or(cx, value, &error_for_other, &error_for_primitive, list)
+    let not_iterable_error = |heap: &JsHeap<'a>| not_iterable(heap, name);
+    read_iterable_with_errors(cx, value, &not_iterable_error, &error_for_primitive, list)
 }
 
-fn read_iterable_or<'a>(
+fn read_iterable_with_errors<'a>(
     cx: &mut JsScope<'a>,
     value: JsLocal<'a>,
-    error_for_other: &dyn Fn(&JsHeap<'a>) -> Error<'a>,
+    not_iterable_error: &dyn Fn(&JsHeap<'a>) -> Error<'a>,
     error_for_primitive: &dyn Fn(&JsHeap<'a>) -> Error<'a>,
     list: List<'_, 'a>,
 ) -> Result<'a, ()> {
     if read_plain_array(value, list) {
         return Ok(());
     }
-    let missing = |cx: &JsScope<'a>| error_for_other(&cx.heap);
+    let missing = |cx: &JsScope<'a>| not_iterable_error(&cx.heap);
     let iterable = value.downcast::<JSObject>().ok_or_else(|| missing(cx))?;
     let method = iterable.get(cx, BuiltinName::iterator)?.as_callable();
     let iterator = method.ok_or_else(|| missing(cx))?.call(cx, iterable, &[])?;
@@ -146,7 +146,7 @@ pub(super) fn read_for_structured_clone<'a>(
     if transfer.is_undefined() {
         return Ok(());
     }
-    let error_for_other = |heap: &JsHeap<'a>| {
+    let not_iterable_error = |heap: &JsHeap<'a>| {
         let what = format_args!("transfer in Options cannot be converted to sequence.");
         error(heap, what)
     };
@@ -155,7 +155,13 @@ pub(super) fn read_for_structured_clone<'a>(
         let what = format_args!("transfer in Options[{index}] is not an object.");
         error(heap, what)
     };
-    read_iterable_or(cx, transfer, &error_for_other, &error_for_primitive, list)
+    read_iterable_with_errors(
+        cx,
+        transfer,
+        &not_iterable_error,
+        &error_for_primitive,
+        list,
+    )
 }
 
 /// The second argument of `port.postMessage()`.

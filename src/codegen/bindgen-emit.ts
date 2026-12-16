@@ -1504,7 +1504,7 @@ ${
     ? `    auto* thisObject = ${cppCastThisValue(type, "JSC::JSValue::decode(thisValue)")};
     if (!thisObject) [[unlikely]] {
         auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
-        ${cppThrowAsNode(type)}
+        ${cppThrowNodeInvalidThis(type)}
     }`
     : `    // DOMAttribute: JSC has checked the receiver's ClassInfo.
     auto* thisObject = uncheckedDowncast<${type.cpp}>(JSC::JSValue::decode(thisValue));`
@@ -1538,7 +1538,7 @@ ${getter.isStatic ? cppPrologue : cppSetterPrologue(type, getter)}
 // Compiled code takes the empty value for the sign of an exception.
 const cppThrowIllegalInvocation = `return JSC::throwTypeError(globalObject, scope, "Illegal invocation"_s), JSC::EncodedJSValue {};`;
 
-function cppThrowAsNode(type: ClassType, how: ClassType["nodeInvalidThis"] = type.nodeInvalidThis): string {
+function cppThrowNodeInvalidThis(type: ClassType, how: ClassType["nodeInvalidThis"] = type.nodeInvalidThis): string {
   return how === "illegalInvocation"
     ? cppThrowIllegalInvocation
     : `return Bun::ERR::INVALID_THIS(scope, globalObject, ${asciiLiteral(type.className)});`;
@@ -1547,9 +1547,9 @@ function cppThrowAsNode(type: ClassType, how: ClassType["nodeInvalidThis"] = typ
 function cppReturnForInvalidThis(type: ClassType, fn: FunctionDefinition): string {
   const { invalidThis } = fn.signatures[0] as Method;
   if (invalidThis === "undefined") return "return JSC::JSValue::encode(JSC::jsUndefined());";
-  if (invalidThis === "throwAsNode") return cppThrowAsNode(type, true);
-  if (invalidThis === "illegalInvocation") return cppThrowAsNode(type, invalidThis);
-  if (type.nodeInvalidThis) return cppThrowAsNode(type);
+  if (invalidThis === "throwAsNode") return cppThrowNodeInvalidThis(type, true);
+  if (invalidThis === "illegalInvocation") return cppThrowNodeInvalidThis(type, invalidThis);
+  if (type.nodeInvalidThis) return cppThrowNodeInvalidThis(type);
   return type.webIDL
     ? `return ${cppThrowThisTypeError(type, fn.name)};`
     : `RELEASE_AND_RETURN(scope, Bun::throwInvalidThisCallError(globalObject, callFrame, ${asciiLiteral(type.className)}));`;
@@ -1581,7 +1581,7 @@ ${
         : type.nodeInvalidThis
           ? `    auto* thisObject = ${cppCastThisValue(type, "JSC::JSValue::decode(thisValue)")};
     if (!thisObject) [[unlikely]]
-        ${getter.alsoOnPrototype ? "return JSC::JSValue::encode(JSC::jsBoolean(false));" : cppThrowAsNode(type)}`
+        ${getter.alsoOnPrototype ? "return JSC::JSValue::encode(JSC::jsBoolean(false));" : cppThrowNodeInvalidThis(type)}`
           : `    // DOMAttribute: JSC has checked the receiver's ClassInfo.
     auto* thisObject = uncheckedDowncast<${type.cpp}>(JSC::JSValue::decode(thisValue));`
 }

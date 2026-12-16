@@ -168,7 +168,7 @@ impl DateHeaderTimer {
 /// Samples the event loop for every enabled `monitorEventLoopDelay()` histogram of this thread, with one timer.
 pub(crate) struct EventLoopDelayMonitor {
     enabled: UnsafeCell<Vec<EnabledInterval>>,
-    per_iteration: UnsafeCell<Vec<EnabledIteration>>,
+    per_iteration: UnsafeCell<Vec<IterationSampler>>,
     pub(crate) event_loop_timer: EventLoopTimer,
 }
 
@@ -179,7 +179,7 @@ struct EnabledInterval {
 }
 
 /// https://github.com/nodejs/node/blob/v26.12.1/src/histogram.cc#L2746
-struct EnabledIteration {
+struct IterationSampler {
     interval: std::rc::Weak<Interval>,
     after_poll_ns: u64,
     before_poll_ns: u64,
@@ -201,7 +201,7 @@ impl EventLoopDelayMonitor {
         let now = Timespec::now(TimespecMockMode::ForceRealTime);
         if interval.sample_per_iteration {
             // SAFETY: JS thread; the borrow ends at this statement, which runs no JS.
-            unsafe { &mut *self.per_iteration.get() }.push(EnabledIteration {
+            unsafe { &mut *self.per_iteration.get() }.push(IterationSampler {
                 interval: Rc::downgrade(interval),
                 after_poll_ns: now.ns(),
                 before_poll_ns: now.ns(),

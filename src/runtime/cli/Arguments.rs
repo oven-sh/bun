@@ -41,6 +41,162 @@ fn slice_to_owned(input: &[&[u8]]) -> Vec<Box<[u8]>> {
     input.iter().map(|s| Box::<[u8]>::from(*s)).collect()
 }
 
+#[cold]
+fn require_absolute_path(flag: &[u8], path: Option<&[u8]>, is_needed: bool) {
+    if path.map_or(is_needed, |path| !bun_paths::is_absolute(path)) {
+        Output::err_generic(
+            "the path of {} must be absolute under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set",
+            (BStr::new(flag),),
+        );
+        Global::exit(1);
+    }
+}
+
+#[cold]
+fn reject_untrusted_flag(flag: &[u8]) -> ! {
+    Output::err_generic(
+        "{} can't be used under setuid, setgid and file capabilities, or with BUN_UNTRUSTED_CALLER set",
+        (BStr::new(flag),),
+    );
+    Global::exit(1);
+}
+
+/// `reject_untrusted_paths` for what is read from the table of Node's options.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn reject_untrusted_node_paths() {
+    let options = node_options::process();
+    for flag in [
+        "--allow-fs-read",
+        "--allow-fs-write",
+        "--env-file-if-exists",
+        "--experimental-loader",
+        "--localstorage-file",
+    ] {
+        for path in options.list(flag) {
+            let is_special_value = match flag {
+                "--allow-fs-read" | "--allow-fs-write" => path == b"*",
+                "--localstorage-file" => path == b":memory:",
+                // As in pre_execution.ts, `.ext:loader` is no module.
+                "--experimental-loader" => {
+                    path.starts_with(b"file:///")
+                        || path.starts_with(b"data:")
+                        || (strings::contains_char(path, b':')
+                            && !strings::contains_char(path, b'/')
+                            && !strings::contains_char(path, b'\\'))
+                }
+                _ => false,
+            };
+            if !is_special_value {
+                require_absolute_path(flag.as_bytes(), Some(path), false);
+            }
+        }
+    }
+    let require = |flag: &'static str, is_needed| {
+        require_absolute_path(flag.as_bytes(), options.text(flag), is_needed)
+    };
+    require(
+        "--diagnostic-dir",
+        options.has("--heapsnapshot-signal") || options.has("--heapsnapshot-near-heap-limit"),
+    );
+    let writes_report = [
+        "--report-on-fatalerror",
+        "--report-on-process-timeout",
+        "--report-on-signal",
+        "--report-uncaught-exception",
+    ]
+    .into_iter()
+    .any(|flag| options.flag(flag));
+    require(
+        "--report-dir",
+        match options.text("--report-filename") {
+            Some(b"stdout" | b"stderr") => false,
+            Some(name) => !bun_paths::is_absolute(name),
+            None => writes_report,
+        },
+    );
+    // They run the files that they find in the working directory.
+    for flag in ["--bench", "--test"] {
+        if options.flag(flag) {
+            reject_untrusted_flag(flag.as_bytes());
+        }
+    }
+}
+
+/// A relative path, and the default name of a profile or a trace, leads into the folder of the caller, who can put a
+/// symlink there.
+#[cold]
+fn reject_untrusted_paths(args: &clap::Args<clap::Help>, built_in: &[u8]) {
+    let require = require_absolute_path;
+    let require_option =
+        |flag: &'static [u8], is_needed| require(flag, args.option(flag), is_needed);
+    let is_absolute = |flag: &'static [u8]| args.option(flag).is_some_and(bun_paths::is_absolute);
+    for list in args.options(b"--env-file") {
+        for path in strings::tokenize_any(strings::trim(list, b" "), b",") {
+            require(b"--env-file", Some(path), false);
+        }
+    }
+    require_option(b"--tsconfig-override", false);
+    require_option(b"--redirect-warnings", false);
+    require_option(b"--experimental-package-map", false);
+    require_option(b"--diagnostic-dir", false);
+    let has_diagnostic_dir = is_absolute(b"--diagnostic-dir");
+    let writes_cpu_profile = args.flag(b"--cpu-prof") || args.flag(b"--cpu-prof-md");
+    require_option(
+        b"--cpu-prof-dir",
+        writes_cpu_profile && !has_diagnostic_dir && !is_absolute(b"--cpu-prof-name"),
+    );
+    let writes_heap_profile = args.flag(b"--heap-prof") || args.flag(b"--heap-prof-md");
+    require_option(
+        b"--heap-prof-dir",
+        writes_heap_profile && !has_diagnostic_dir && !is_absolute(b"--heap-prof-name"),
+    );
+    bun_removable_features::call_removable!(
+        NodeOptions,
+        ReturnDefault,
+        reject_untrusted_node_paths
+    );
+
+    // JavaScript reads the rest from all of `process.execArgv`, with `-` for `_` in a name. `args` ends at the first arg
+    // that is not a flag.
+    let mut exec_argv = startup_options::standalone_exec_argv(built_in);
+    for arg in exec_argv.iter_mut().filter(|arg| arg.starts_with(b"--")) {
+        let name = node_options::normalize(node_options::without_value(arg));
+        arg[..name.len()].copy_from_slice(&name);
+    }
+    let (mut writes_trace, mut trace) = (false, None);
+    let mut rest = exec_argv.iter().map(Vec::as_slice);
+    while let Some(arg) = rest.next() {
+        writes_trace |=
+            arg == b"--trace-events-enabled" || arg.starts_with(b"--trace-event-categories");
+        // As in pre_execution.ts, the arg after one of these is its value, also if it looks like a flag.
+        match arg {
+            b"--trace-event-file-pattern" => trace = rest.next().or(trace),
+            b"--trace-event-categories" | b"--stack-trace-limit" => _ = rest.next(),
+            _ => trace = arg.strip_prefix(b"--trace-event-file-pattern=").or(trace),
+        }
+    }
+    require(b"--trace-event-file-pattern", trace, writes_trace);
+    // net.ts skips no arg.
+    let key_log = (0..exec_argv.len()).rev().find_map(|at| {
+        match exec_argv[at].strip_prefix(b"--tls-keylog")? {
+            [] => exec_argv.get(at + 1).map(Vec::as_slice),
+            rest => rest.strip_prefix(b"="),
+        }
+    });
+    require(b"--tls-keylog", key_log, false);
+    // `fork()` hands these flags to any `execPath`, and the caller can reach its inspector.
+    for arg in &exec_argv {
+        if let name
+        @ (b"--inspect" | b"--inspect-wait" | b"--inspect-brk" | b"--inspect-brk-node") =
+            node_options::without_value(arg)
+        {
+            reject_untrusted_flag(name);
+        }
+    }
+}
+
 /// Whether `bun test` takes the argument for a path. One such argument makes paths of all.
 pub(crate) fn reads_as_path_of_tests(argument: &[u8]) -> bool {
     !bun_paths::is_package_path(argument) && !matches!(argument, b"." | b"..")
@@ -392,6 +548,9 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
     parse_param!("--tls-min-v1.3                    Set the default TLS minimum to TLSv1.3"),
     parse_param!("--tls-max-v1.2                    Set the default TLS maximum to TLSv1.2"),
     parse_param!("--tls-max-v1.3                    Set the default TLS maximum to TLSv1.3"),
+    parse_param!(
+        "--tls-cipher-list <STR>           Set the default list of TLS 1.2 ciphers (tls.DEFAULT_CIPHERS)"
+    ),
     parse_param!("--redis-preconnect                Preconnect to $REDIS_URL at startup"),
     parse_param!("--sql-preconnect                  Preconnect to PostgreSQL at startup"),
     parse_param!(
@@ -448,8 +607,6 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
     // node:net reads these two from `process.execArgv`.
     parse_param!("--network-family-autoselection-attempt-timeout <STR>"),
     parse_param!("--tls-keylog <STR>"),
-    // Skipped, with its value.
-    parse_param!("--tls-cipher-list <STR>"),
     // For bun's own use and tests: no help text.
     parse_param!("--debug-aot"),
     parse_param!("--aot-huge-heap"),
@@ -1203,13 +1360,13 @@ static BASE_RUNTIME_TRANSPILER_TABLE: &clap::ConvertedTable =
 fn tag_table(cmd: CommandTag) -> &'static clap::ConvertedTable {
     match cmd {
         CommandTag::AutoCommand => AUTO_TABLE,
-        _ => table_of_named_command(cmd),
+        _ => named_command_table(cmd),
     }
 }
 
 #[inline(never)]
-fn table_of_named_command(cmd: CommandTag) -> &'static clap::ConvertedTable {
-    bun_removable_features::removable_definition!(Tools, table_of_named_command);
+fn named_command_table(cmd: CommandTag) -> &'static clap::ConvertedTable {
+    bun_removable_features::removable_definition!(Tools, named_command_table);
     match cmd {
         CommandTag::RunCommand | CommandTag::RunAsNodeCommand => RUN_TABLE,
         CommandTag::BuildCommand => BUILD_TABLE,
@@ -1269,6 +1426,78 @@ fn replace_pid_placeholder(name: &'static [u8]) -> &'static [u8] {
     out.leak()
 }
 
+/// Restrictions of Node.js that Bun does not have. To skip one like other unknown flags is to run without it.
+/// `env_args` is the start of `unknown` that may be meant for Node.js alone.
+#[cold]
+#[optimize(size)]
+fn reject_unsupported_restrictions(unknown: &[clap::UnknownLongFlag<'static>], env_args: &[&[u8]]) {
+    const NAMES: [&[u8]; 3] = [b"enable-fips", b"force-fips", b"secure-heap"];
+    for name in NAMES.into_iter().chain(node_options::REMOVED_RESTRICTIONS) {
+        let parse_setting = |written: &[u8]| {
+            let written = node_options::normalize(node_options::without_value(written));
+            let positive = written.strip_prefix(b"no-");
+            (positive.unwrap_or(&written) == name).then_some(positive.is_none())
+        };
+        let skipped = (env_args.iter()).filter_map(|arg| parse_setting(arg.get(2..)?));
+        let settings = unknown.iter().filter_map(|flag| parse_setting(flag.name));
+        if settings.skip(skipped.count()).last() != Some(true) {
+            continue;
+        }
+        // It makes an attack harder, and grants or refuses nothing.
+        if name == b"secure-heap" {
+            // `--test` and `--bench` pass the default on to their children.
+            let is_off = bun_removable_features::removable_body!(NodeOptions, ReturnDefault, {
+                matches!(node_options::process().text("--secure-heap"), Some(b"0"))
+            });
+            if !is_off {
+                bun_core::warn!("--secure-heap has no effect in Bun");
+            }
+            continue;
+        }
+        Output::err_generic("Bun does not support --{}", (BStr::new(name),));
+        bun_core::note!("the program would run without this restriction");
+        Global::exit(1);
+    }
+}
+
+/// Every default context is built from the list, and some of them have no way to fail.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn set_tls_cipher_list(written: &[u8], is_from_environment: bool) {
+    use bun_boringssl_sys::{SSL_CTX_new, SSL_CTX_set_cipher_list, TLS_method};
+    // BoringSSL configures no suites of TLS 1.3, and has no security level for 0 and 1 to lower.
+    let names: Vec<&[u8]> = strings::split(written, b":")
+        .filter(|name| !name.starts_with(b"TLS_"))
+        .map(|name| {
+            (name.strip_suffix(b"@SECLEVEL=0"))
+                .or_else(|| name.strip_suffix(b"@SECLEVEL=1"))
+                .unwrap_or(name)
+        })
+        .collect();
+    let list = names.join(&b':');
+    let c_list = bun_core::SensitiveCString::new(&list);
+    bun_boringssl::load();
+    // A context of uSockets would load the CA store, which is read only once.
+    // SAFETY: nothing else has the new context.
+    let matches_any_cipher = unsafe {
+        SSL_CTX_new(TLS_method())
+            .is_some_and(|ctx| SSL_CTX_set_cipher_list(&ctx, c_list.as_cstr().into()) == 1)
+    };
+    bun_boringssl_sys::ERR_clear_error();
+    if matches_any_cipher || names.is_empty() {
+        Global::TLS_CIPHER_LIST.get_or_init(|| list.into());
+    } else if is_from_environment {
+        bun_core::warn!("the --tls-cipher-list of NODE_OPTIONS has no effect in Bun");
+    } else {
+        Output::err_generic(
+            "Invalid value for --tls-cipher-list: \"{}\". It must select a cipher that Bun supports, without a @SECLEVEL above 1",
+            (BStr::new(written),),
+        );
+        Global::exit(1);
+    }
+}
+
 // ─── bunfig loading ──────────────────────────────────────────────────────────
 // their private helpers moved to `bun_bunfig::arguments` so `bun_install` can
 // call them without a tier-6 dependency. Re-export here so existing
@@ -1288,7 +1517,7 @@ pub(crate) const NODE_SHORT_ALIASES: &[(&[u8], &[u8])] = &[
 ];
 
 /// Whether a value of `--loader` is Bun's `.ext:loader` and not a module of hooks.
-pub(crate) fn is_loader_of_extension(value: &[u8]) -> bool {
+pub(crate) fn is_extension_loader_mapping(value: &[u8]) -> bool {
     strings::contains_char(value, b':') && strings::index_of_any(value, b"/\\").is_none()
 }
 
@@ -1324,8 +1553,8 @@ pub(crate) fn disallow_code_generation_from_strings_as_compiled(embedded: &[&bun
 /// Whether this command line starts other processes, or works for a command that runs no program.
 #[cold]
 #[inline(never)]
-fn only_launches(cmd: CommandTag) -> bool {
-    bun_removable_features::removable_definition!(Tools, only_launches);
+fn is_launcher_only(cmd: CommandTag) -> bool {
+    bun_removable_features::removable_definition!(Tools, is_launcher_only);
     use cli::script_or_command::{directory_of_cwd, is_script_or_executable};
     let is_run_command = cmd == CommandTag::RunCommand;
     if !is_run_command && cmd != CommandTag::AutoCommand {
@@ -1392,7 +1621,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     let as_node = (cmd == CommandTag::RunAsNodeCommand).then(node_options::load_as_node);
     let preset_args = match (&as_node, takes_node_options) {
         (Some(command_line), _) => command_line.flags,
-        (None, true) => node_options::load(|| only_launches(cmd)),
+        (None, true) => node_options::load(|| is_launcher_only(cmd)),
         (None, false) => &[],
     };
 
@@ -1418,7 +1647,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                 // These ignore such a flag, and the next argument is theirs.
                 false => clap::NodeFlags {
                     takes_value: |_| false,
-                    reads_underscores: takes_node_options,
+                    accepts_underscores: takes_node_options,
                     ..node_options::FLAGS
                 },
             }),
@@ -1451,11 +1680,12 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
 
     if !unknown_long_flags.is_empty() {
         for flag in unknown_long_flags.iter().filter(|_| takes_node_options) {
-            if let Some(opposite) = node_options::overruled_by(flag.name) {
+            if let Some(opposite) = node_options::overridden_flag(flag.name) {
                 args.clear_flag(&opposite);
             }
         }
-        crate::permission::refuse_flag_among_quotes(unknown_long_flags.iter().map(|it| it.name));
+        let env_args = if as_node.is_some() { &[] } else { preset_args };
+        reject_unsupported_restrictions(&unknown_long_flags, env_args);
         compile_options::reject_unknown_flags(cmd, &unknown_long_flags);
     }
     let has_node_flags = !(unknown_long_flags.is_empty() && preset_args.is_empty());
@@ -1499,7 +1729,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             Global::exit(1);
         }
         #[cfg(windows)]
-        bun_sys::save_working_directory_of_drive();
+        bun_sys::save_drive_working_directory();
         // Store the post-chdir physical path (mirrors process.chdir) so
         // process.cwd(), path.resolve, and the resolver agree on one form.
         let mut phys = bun_paths::path_buffer_pool::get();
@@ -1623,7 +1853,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     let loader_tuple = if matches!(cmd, CommandTag::AutoCommand | CommandTag::RunCommand) {
         // What is not `.ext:loader` is Node's, for `internal/process/pre_execution`.
         let ours: Vec<&[u8]> = (args.options(b"--loader").iter().copied())
-            .filter(|it| is_loader_of_extension(it))
+            .filter(|it| is_extension_loader_mapping(it))
             .collect();
         ctx.runtime_options.has_node_loader = ours.len() < args.options(b"--loader").len()
             || !args.options(b"--experimental-loader").is_empty();
@@ -1663,7 +1893,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         && !args.flag(b"--no-env-file")
         && (unknown_long_flags.iter()).any(|it| it.name == b"env-file-if-exists")
     {
-        opts.env_files_add_to_defaults = opts.env_files.is_empty();
+        opts.env_files_extend_defaults = opts.env_files.is_empty();
         node_options::add_optional_env_files(&mut opts.env_files);
     }
     opts.extension_order = slice_to_owned(args.options(b"--extension-order"));
@@ -1711,18 +1941,18 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         }
     }
 
-    let refuses_system_ca = args.option(b"--no-use-system-ca").is_some()
+    let is_system_ca_disabled = args.option(b"--no-use-system-ca").is_some()
         && !(takes_node_options
             && args.flag(b"--use-system-ca")
-            && node_options::flag_of_process("--use-system-ca") == node_options::Flag::On);
-    let has_flag = |flag| args.flag(flag) && !(refuses_system_ca && flag == b"--use-system-ca");
+            && node_options::process_flag("--use-system-ca") == node_options::Flag::On);
+    let has_flag = |flag| args.flag(flag) && !(is_system_ca_disabled && flag == b"--use-system-ca");
     if takes_node_options {
         node_options::set_ca_store_from_flags(has_flag);
     } else {
         Global::set_ca_store_from_flags(has_flag);
     }
-    if refuses_system_ca {
-        Global::refuse_system_ca();
+    if is_system_ca_disabled {
+        Global::disable_system_ca();
     }
 
     // runtime commands
@@ -1734,7 +1964,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             | CommandTag::RunAsNodeCommand
     ) {
         let has_node_flag = |name: &'static str| {
-            has_node_flags && node_options::flag_of_process(name) == node_options::Flag::On
+            has_node_flags && node_options::process_flag(name) == node_options::Flag::On
         };
         // `--watch-path` implies it.
         let is_watched = env_var::BUN_INTERNAL_WATCHER_PID
@@ -1743,20 +1973,20 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         let watches = args.flag(b"--watch")
             || (cmd != CommandTag::TestCommand
                 && !is_watched
-                && (has_node_flag("--watch") || node_options::preset_asks_to_watch()));
+                && (has_node_flag("--watch") || node_options::preset_enables_watch()));
         let may_be_node = matches!(cmd, CommandTag::AutoCommand | CommandTag::RunAsNodeCommand);
         let runs_tests = may_be_node && (has_node_flag("--test") || has_node_flag("--bench"));
-        let watches_like_node = may_be_node
+        let uses_node_watch_mode = may_be_node
             && watches
             && !runs_tests
             && (cmd == CommandTag::RunAsNodeCommand
-                || (ctx.positionals.is_empty() && node_options::only_node_asks_to_watch()));
-        ctx.runtime_options.watches_like_node = watches_like_node;
-        let node_runner = runs_tests || watches_like_node;
-        ctx.runtime_options.node_runner = node_runner;
+                || (ctx.positionals.is_empty() && node_options::has_node_only_watch_flag()));
+        ctx.runtime_options.uses_node_watch_mode = uses_node_watch_mode;
+        let uses_node_runner = runs_tests || uses_node_watch_mode;
+        ctx.runtime_options.uses_node_runner = uses_node_runner;
         if has_node_flag("--process-timeout") {
             ctx.runtime_options.process_timeout =
-                node_options::text_of_process("--process-timeout");
+                node_options::process_flag_value("--process-timeout");
             bun_core::node_module_flags::Bun__Node__ProcessTimeout
                 .store(true, core::sync::atomic::Ordering::Relaxed);
         }
@@ -1783,7 +2013,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         if has_node_flags {
             use bun_resolve_builtins::Gate;
             for gate in [Gate::Ffi, Gate::Sqlite] {
-                if node_options::flag_of_process(gate.option()) == node_options::Flag::Off {
+                if node_options::process_flag(gate.option()) == node_options::Flag::Off {
                     gate.close();
                 }
             }
@@ -1792,9 +2022,9 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             use bun_core::node_module_flags::{HAS_LOCAL_STORAGE_FILE, WEB_STORAGE};
             use core::sync::atomic::Ordering::Relaxed;
             let has_file =
-                has_node_flags && node_options::text_of_process("--localstorage-file").is_some();
+                has_node_flags && node_options::process_flag_value("--localstorage-file").is_some();
             // On by default in Node.js. Libraries take them for the signs of a browser, so `bun` has to be asked.
-            let is_wanted = has_file
+            let is_requested = has_file
                 || cmd == CommandTag::RunAsNodeCommand
                 || (has_node_flags
                     && bun_removable_features::removable_body!(NodeOptions, ReturnDefault, {
@@ -1803,19 +2033,23 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                             || options.has("--experimental-storage-inspection")
                     }));
             let is_enabled = !has_node_flags
-                || node_options::flag_of_process("--experimental-webstorage")
+                || node_options::process_flag("--experimental-webstorage")
                     != node_options::Flag::Off;
-            WEB_STORAGE.store(is_wanted && is_enabled, Relaxed);
+            WEB_STORAGE.store(is_requested && is_enabled, Relaxed);
             HAS_LOCAL_STORAGE_FILE.store(has_file, Relaxed);
         }
         {
             // The runner loads them itself, once its root test exists.
-            let preloads_of = |name: &'static [u8]| -> &[&'static [u8]] {
-                if node_runner { &[] } else { args.options(name) }
+            let preloads_for_flag = |name: &'static [u8]| -> &[&'static [u8]] {
+                if uses_node_runner {
+                    &[]
+                } else {
+                    args.options(name)
+                }
             };
-            let preloads = preloads_of(b"--preload");
-            let preloads2 = preloads_of(b"--require");
-            let preloads3 = preloads_of(b"--import");
+            let preloads = preloads_for_flag(b"--preload");
+            let preloads2 = preloads_for_flag(b"--require");
+            let preloads3 = preloads_for_flag(b"--import");
             let preload4 = env_var::BUN_INSPECT_PRELOAD.get();
             if may_refuse_options && preload4.is_some() {
                 startup_options::reject_unusable_inspect_preload();
@@ -1849,7 +2083,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
 
         if args.flag(b"--hot") {
             ctx.debug.hot_reload = HotReload::Hot;
-        } else if watches && !node_runner {
+        } else if watches && !uses_node_runner {
             ctx.debug.hot_reload = HotReload::Watch;
 
             // Windows applies this to the watcher child process.
@@ -1861,7 +2095,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         }
         ctx.debug.no_clear_screen =
             args.flag(b"--no-clear-screen") || has_node_flag("--watch-preserve-output");
-        ctx.debug.watch_flag = watches && !node_runner;
+        ctx.debug.watch_flag = watches && !uses_node_runner;
         ctx.debug.watch_kill_signal_arg = args.option(b"--watch-kill-signal").map(Into::into);
 
         if let Some(origin) = args.option(b"--origin") {
@@ -2136,8 +2370,14 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             };
         }
 
+        if !env_var::is_trusted()
+            && let Some(graph) = bun_standalone_graph::Graph::get_ref()
+        {
+            reject_untrusted_paths(&args, graph.compile_exec_argv);
+        }
+
         if (unknown_long_flags.iter())
-            .any(|flag| node_options::overruled_by(flag.name).is_some_and(|it| it == b"inspect"))
+            .any(|flag| node_options::overridden_flag(flag.name).is_some_and(|it| it == b"inspect"))
         {
             ctx.runtime_options.debugger = Debugger::Unspecified;
         }
@@ -2149,10 +2389,10 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
 
         // The processes that run the files are the ones to inspect.
         let isolates = |runner, isolation| {
-            node_options::flag_of_process(runner) == node_options::Flag::On
-                && node_options::text_of_process(isolation) != Some(b"none")
+            node_options::process_flag(runner) == node_options::Flag::On
+                && node_options::process_flag_value(isolation) != Some(b"none")
         };
-        let inspect_port_of_children = (isolates("--test", "--test-isolation")
+        let child_inspect_port = (isolates("--test", "--test-isolation")
             || isolates("--bench", "--bench-isolation"))
         .then(
             || match core::mem::take(&mut ctx.runtime_options.debugger) {
@@ -2163,11 +2403,11 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
 
         let inspect_port =
             (args.option(b"--inspect-port")).or_else(|| args.option(b"--debug-port"));
-        ctx.runtime_options.drops_inspector_signal = has_node_flag("--disable-sigusr1");
-        ctx.runtime_options.inspects_on_signal = (inspect_port.is_some()
+        ctx.runtime_options.is_sigusr1_disabled = has_node_flag("--disable-sigusr1");
+        ctx.runtime_options.starts_inspector_on_signal = (inspect_port.is_some()
             || cmd == CommandTag::RunAsNodeCommand)
-            && inspect_port_of_children.is_none();
-        if let Some(host_port) = inspect_port.or(inspect_port_of_children.as_deref()) {
+            && child_inspect_port.is_none();
+        if let Some(host_port) = inspect_port.or(child_inspect_port.as_deref()) {
             unsafe extern "C" {
                 safe fn Bun__setProcessDebugPort(port: u16);
             }
@@ -2304,32 +2544,31 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             Some(b"on") => {
                 bun_core::pretty_errorln!("--use-largepages is no longer supported.");
             }
-            Some(_) => refuse_value("invalid value for --use-largepages"),
+            Some(_) => exit_with_invalid_value("invalid value for --use-largepages"),
         }
 
         if args.flag(b"--experimental-dtls")
-            && node_options::flag_of_process("--experimental-dtls") != node_options::Flag::Off
+            && node_options::process_flag("--experimental-dtls") != node_options::Flag::Off
         {
             bun_resolve_builtins::Gate::Dtls.open();
         }
         if args.flag(b"--experimental-stream-iter")
-            && node_options::flag_of_process("--experimental-stream-iter")
-                != node_options::Flag::Off
+            && node_options::process_flag("--experimental-stream-iter") != node_options::Flag::Off
         {
             bun_resolve_builtins::Gate::StreamIter.open();
         }
         if args.flag(b"--experimental-vfs")
-            && node_options::flag_of_process("--experimental-vfs") == node_options::Flag::On
+            && node_options::process_flag("--experimental-vfs") == node_options::Flag::On
         {
             bun_resolve_builtins::Gate::Vfs.open();
             if matches!(cmd, CommandTag::AutoCommand | CommandTag::RunAsNodeCommand)
-                && node_options::flag_of_process("[has_eval_string]") == node_options::Flag::Off
+                && node_options::process_flag("[has_eval_string]") == node_options::Flag::Off
             {
-                ctx.runtime_options.vfs_load = node_options::text_of_process("--vfs-load");
+                ctx.runtime_options.vfs_load = node_options::process_flag_value("--vfs-load");
             }
         }
         if args.flag(b"--no-deprecation")
-            && node_options::flag_of_process("--deprecation") != node_options::Flag::On
+            && node_options::process_flag("--deprecation") != node_options::Flag::On
         {
             Bun__Node__ProcessNoDeprecation.store(true, core::sync::atomic::Ordering::Relaxed);
         }
@@ -2340,7 +2579,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             Bun__Node__AbortOnUncaughtException.store(true, core::sync::atomic::Ordering::Relaxed);
         }
         if args.flag(b"--no-warnings")
-            && node_options::flag_of_process("--warnings") != node_options::Flag::On
+            && node_options::process_flag("--warnings") != node_options::Flag::On
         {
             Bun__Node__ProcessNoWarnings.store(true, core::sync::atomic::Ordering::Relaxed);
         }
@@ -2384,6 +2623,34 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                 "<r><red>error<r>: --tls-min-v1.3 sets default TLS minimum to TLSv1.3 and is not compatible with --tls-max-v1.2, which sets default TLS maximum to TLSv1.2; use one or the other, not both"
             );
             Global::exit(1);
+        }
+        let [min, max] = node_options::tls_versions(
+            &|flag| args.flag(flag.as_bytes()),
+            &node_options::is_on_command_line,
+        );
+        Global::Bun__Node__TLSMinVersion.store(min, core::sync::atomic::Ordering::Relaxed);
+        Global::Bun__Node__TLSMaxVersion.store(max, core::sync::atomic::Ordering::Relaxed);
+        if let Some(list) = args.option(b"--tls-cipher-list") {
+            let is_from_environment = cmd != CommandTag::RunAsNodeCommand
+                && !preset_args.is_empty()
+                && !node_options::is_on_command_line("--tls-cipher-list");
+            // Either feature keeps BoringSSL in a trimmed executable.
+            bun_removable_features::call_removable_or!(
+                Tls,
+                ReturnDefault,
+                {
+                    bun_removable_features::call_removable!(
+                        HttpClient,
+                        ReturnDefault,
+                        set_tls_cipher_list,
+                        list,
+                        is_from_environment
+                    )
+                },
+                set_tls_cipher_list,
+                list,
+                is_from_environment
+            );
         }
 
         compile_options::parse_runtime_flags(cmd, &args, ctx);
@@ -2628,7 +2895,7 @@ fn flags_for_test_workers(args: &clap::Args<clap::Help>, flags: &mut Vec<Box<[u8
             b"--no-deprecation" b"--throw-deprecation" b"--trace-deprecation" b"--pending-deprecation"
             b"--no-warnings" b"--trace-warnings" b"--zero-fill-buffers";
         option: b"--console-depth" b"--max-http-header-size" b"--redirect-warnings" b"--title"
-            b"--unhandled-rejections" b"--user-agent";
+            b"--unhandled-rejections" b"--user-agent" b"--tls-cipher-list";
         options: b"--disable-warning";
     }
 }
@@ -3725,7 +3992,7 @@ fn parse_build_command_options(
 }
 
 #[cold]
-fn refuse_value(message: &str) -> ! {
+fn exit_with_invalid_value(message: &str) -> ! {
     let argv0 = bun_core::argv().get(0).unwrap_or(bun_core::zstr!("bun"));
     bun_core::pretty_errorln!("{}: {}", BStr::new(argv0.as_bytes()), message);
     Output::flush();
@@ -3776,7 +4043,7 @@ fn parse_flags_for_uncompiled_code(args: &clap::Args<clap::Help>, cwd: &[u8]) {
         None => {}
         Some(b"all") => Bun__Node__TraceRequireModule.store(1, Relaxed),
         Some(b"no-node-modules") => Bun__Node__TraceRequireModule.store(2, Relaxed),
-        Some(_) => refuse_value("invalid value for --trace-require-module"),
+        Some(_) => exit_with_invalid_value("invalid value for --trace-require-module"),
     }
     match args.option(b"--disable-proto") {
         None => {}
@@ -3799,7 +4066,7 @@ fn parse_flags_for_uncompiled_code(args: &clap::Args<clap::Help>, cwd: &[u8]) {
             b"module" => (InputSystem::Esm, InputLanguage::JavaScript),
             b"commonjs-typescript" => (InputSystem::CommonJs, InputLanguage::TypeScript),
             b"module-typescript" => (InputSystem::Esm, InputLanguage::TypeScript),
-            _ => refuse_value(
+            _ => exit_with_invalid_value(
                 "--input-type must be \"module\",\"commonjs\", \"module-typescript\" or \"commonjs-typescript\"",
             ),
         };
@@ -3820,7 +4087,7 @@ fn is_parent(pid: u64) -> bool {
 #[cold]
 fn report_to_watcher() {
     #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-    bun_io::parent_death_watchdog::end_with_parent();
+    bun_io::parent_death_watchdog::exit_with_parent();
     if let Some(fd) = env_var::BUN_INTERNAL_WATCHER_FD.get()
         && let Ok(fd) = i32::try_from(fd)
     {

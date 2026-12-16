@@ -352,6 +352,7 @@ const calledFunctionsByPath: Readonly<Record<b.BuiltinPath, readonly b.CalledFun
     "prelude/array-sort",
     "toSorted",
     "toSortedByDifference",
+    "toSortedByKeys",
     "toSortedByReversedDifference",
   ).map(called => ({ ...called, when: b.whenCallRunsOtherCode })),
   "Buffer.from": functionsIn("builtins/JSBufferConstructor", "from"),
@@ -399,7 +400,7 @@ const calledFunctionsByPath: Readonly<Record<b.BuiltinPath, readonly b.CalledFun
   "node:module._initPaths": [heldAs(b.functionIn("builtins/NodeModuleObject", "_initPaths"), "node:module._initPaths")],
   "node:module._cache": requireCacheFunctions,
   "node:module._extensions": functionsOfDefaultLoaders,
-  "native:NewCppFunction:BunProcess.cpp:jsFunctionGetEnvUnlessOfProcess": [
+  "native:NewCppFunction:BunProcess.cpp:jsFunctionGetEnvOverride": [
     {
       ...b.functionUsed(
         processInternal("getEnvAsString"),
@@ -482,6 +483,7 @@ const promises = [warningsOfRejections];
 // A test run may run a file from source. Compiled code never calls these functions: the interpreter does. No text can name these entries: the build names them for test runs.
 // The second function calls functions of others, which only code that the build did not see keeps.
 const interpretedFiles = "%InterpretedFiles%";
+const moduleLoaderOfTestRuns = "%ModuleLoaderOfTestRuns%";
 const functionsOfInterpreter = [
   b.functionIn("IteratorHelpers", "performIteration"),
   b.functionIn("DisposableStackPrototype", "getDisposeMethod"),
@@ -686,7 +688,7 @@ const nativeCalls = [
       },
       {
         file: inBindings("NodeRequireModule.cpp"),
-        caller: "willImportWithDefaultLoaderOfVM",
+        caller: "prepareVMDefaultLoaderImport",
         onBehalfOf: ["native:Cpp:NodeVM.cpp:Bun::createNodeVMBinding"],
       },
       { file: inBindings("ProcessBindingUV.cpp"), caller: "jsErrname", onBehalfOf: ["process.binding"] },
@@ -707,7 +709,7 @@ const nativeCalls = [
       },
       {
         file: "src/jsc/webcore/EventTarget.rs",
-        caller: "warn_of_too_many_listeners",
+        caller: "emit_max_listeners_warning",
         onBehalfOf: [
           "EventTarget.prototype.addEventListener",
           "native:Bindgen:EventTarget.bind.ts:addNodeStyleListener",
@@ -886,6 +888,13 @@ export default b.declarations(
   b.namespace(warningsOfRejections, {}, { listsAllMembers: true }),
   b.namespace(interpretedFiles, {}, { callsFunctions: functionsOfInterpreter }),
   b.namespace(interpretedAsyncFiles, {}, { callsFunctions: asyncFunctionsOfInterpreter }),
+  b.namespace(
+    moduleLoaderOfTestRuns,
+    {},
+    {
+      callsFunctions: [...moduleLoaderFunctions, ...functionsIn("builtins/CommonJS", "requireResolve")],
+    },
+  ),
   ...nativeCalls,
   callsOfInspect,
   Object.entries(loadedModulesByPath).flatMap(([path, loads]) => b.extend(path, { loads })),

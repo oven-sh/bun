@@ -140,7 +140,7 @@ extern "C" JSC::JSObject* JSC__JSWeakMap__createEphemeron(JSC::JSGlobalObject* g
     return map;
 }
 
-extern "C" JSC::EncodedJSValue JSC__JSWeakMap__valueOfEphemeron(JSC::JSObject* ephemeron)
+extern "C" JSC::EncodedJSValue JSC__JSWeakMap__ephemeronValue(JSC::JSObject* ephemeron)
 {
     JSC::MarkedArgumentBuffer keyAndValue;
     if (auto* map = dynamicDowncast<JSC::JSWeakMap>(ephemeron))

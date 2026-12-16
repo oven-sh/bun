@@ -349,6 +349,53 @@ pub(crate) fn lower_import_call(
     }
 }
 
+/// What `await import("bun")` gives. Nobody but the await takes the promise, so the object is in no promise.
+/// `await import("node:fs")` gives the namespace that an import statement names, once the module has run.
+pub(crate) fn lower_await_of_import(
+    lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
+    operand: ExprId,
+) -> Option<ValueId> {
+    let hir = lowering.file.hir;
+    let call = hir.skip_type_assertions(operand);
+    let ExprKind::ImportCall { args, .. } = hir[call].kind else {
+        return None;
+    };
+    let position = hir[call].pos;
+    if args.len() != 1
+        || hir.replaces_evaluation(position)
+        || hir.replaced_evaluation(call).is_some()
+    {
+        return None;
+    }
+    let modules = lowering.file.inputs.modules;
+    let site = ImportSiteKind::ImportCall(call);
+    let SiteAnswer::Module(module) = modules.site_answer(lowering.file.file, site) else {
+        return None;
+    };
+    let decisions = lowering.file.decisions();
+    let Some(object) = find_object_replacing_namespace(hir, decisions, args, module) else {
+        let name = hir.skip_type_assertions(hir.id_at(args, 0));
+        let is_of_library = matches!(
+            modules.interop(module).kind,
+            ModuleKind::Runtime | ModuleKind::RuntimeSource
+        );
+        if !is_of_library
+            || modules.runs_tests()
+            || !decisions.is_constant_under_minify_syntax(hir, name)
+        {
+            return None;
+        }
+        lowering.set_position(position);
+        let promise = lowering.emit_import_of_module(args, module, None);
+        lowering.emit_await(promise);
+        return Some(lowering.emit_namespace_asked_by_name(module));
+    };
+    lowering.set_position(position);
+    let nothing = lowering.builder.undefined();
+    lowering.emit_await(nothing);
+    Some(lowering.emit_builtin_import(object, None))
+}
+
 fn lower_written_import(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     call: ExprId,
@@ -2072,10 +2119,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     ) -> ValueId {
         match site.answer {
             SiteAnswer::Module(module) => match site.specifier {
-                ImportSpecifier::Constant(written) if self.is_refused_json(module) => {
-                    self.emit_require_of_refused_json(site, module, written)
+                ImportSpecifier::Constant(written) if self.is_invalid_json_module(module) => {
+                    self.emit_invalid_json_require(site, module, written)
                 }
-                _ => self.emit_require_of_one_module(site, module, self.is_call_in_tail_position),
+                _ => self.emit_single_module_require(site, module, self.is_call_in_tail_position),
             },
             SiteAnswer::Computed(candidates) => {
                 let specifier = specifier.unwrap_or_else(|| self.builder.undefined());
@@ -2101,7 +2148,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
-    fn emit_require_of_one_module(
+    fn emit_single_module_require(
         &mut self,
         site: &AnsweredSite<'_>,
         module: ModuleRef,
@@ -2122,14 +2169,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         required
     }
 
-    fn is_refused_json(&self, module: ModuleRef) -> bool {
+    fn is_invalid_json_module(&self, module: ModuleRef) -> bool {
         let inputs = &self.file.inputs;
         matches!(module, ModuleRef::File(file) if inputs.modules.load_failure(file).is_some()
             && inputs.sources.public_path(file).ends_with(b".json"))
     }
 
     /// require() puts the path in front of the message. The module keeps its error, which import() gets as it is.
-    fn emit_require_of_refused_json(
+    fn emit_invalid_json_require(
         &mut self,
         site: &AnsweredSite<'_>,
         module: ModuleRef,
@@ -2138,7 +2185,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let answer = self.builder.create_variable(None);
         let done = self.create_block();
         let handler = self.begin_handler();
-        let required = self.emit_require_of_one_module(site, module, false);
+        let required = self.emit_single_module_require(site, module, false);
         self.builder.write_variable(answer, required);
         self.end_handler(handler);
         self.jump(done);
@@ -2146,16 +2193,16 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.continue_in(handler.block());
         let thrown = self.builder.catch_value();
         let constructor = self.emit_builtin_itself(BuiltinId::SyntaxError);
-        let is_of_parser = self.builder.instance_of(thrown, constructor);
-        let of_parser = self.create_block();
+        let is_syntax_error = self.builder.instance_of(thrown, constructor);
+        let on_syntax_error = self.create_block();
         let other = self.create_block();
         self.builder
-            .branch(is_of_parser, Edge::to(of_parser), Edge::to(other));
+            .branch(is_syntax_error, Edge::to(on_syntax_error), Edge::to(other));
 
         self.continue_in(other);
         self.builder.throw(thrown);
 
-        self.continue_in(of_parser);
+        self.continue_in(on_syntax_error);
         let path = self.emit_path_in_program(written, None, module, ResolvedForm::Path);
         let colon = self.emit_text(b": ");
         let message = self.file.intern_bytes(b"message");

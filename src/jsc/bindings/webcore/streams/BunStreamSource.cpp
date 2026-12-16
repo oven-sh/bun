@@ -575,8 +575,8 @@ JSPromise* blobByteSourcePull(JSGlobalObject* globalObject, JSReadableByteStream
             ASSERT(!pullArgs.hasOverflowed());
             JSValue result = invokeMethod(vm, globalObject, handle, builtinNames(vm).pullPublicName(), pullArgs);
             RETURN_IF_EXCEPTION(scope, nullptr);
-            if (auto* neverSettles = dynamicDowncast<JSPromise>(result))
-                return neverSettles;
+            if (auto* pendingPromise = dynamicDowncast<JSPromise>(result))
+                return pendingPromise;
             readableByteStreamControllerEnqueue(globalObject, controller, chunk);
             RETURN_IF_EXCEPTION(scope, nullptr);
         } else {

@@ -118,7 +118,7 @@ fn get_argv0(
     };
 
     // The link is in a temporary directory, which may be gone.
-    let actual_argv0: ZBox = if crate::cli::node_options::is_link_named_node(argv0_to_use)
+    let actual_argv0: ZBox = if crate::cli::node_options::is_node_symlink(argv0_to_use)
         && let Ok(executable) = bun_core::self_exe_path()
     {
         ZBox::from_bytes(executable.as_bytes())
@@ -215,11 +215,11 @@ fn get_argv(
         arg_index += 1;
     }
 
-    if crate::cli::node_options::is_link_named_node(argv[0].as_bytes())
+    if crate::cli::node_options::is_node_symlink(argv[0].as_bytes())
         && bun_core::self_exe_path().is_ok_and(|it| it.as_bytes() == argv0_result.argv0.as_bytes())
     {
         let words: Vec<&[u8]> = argv[1..].iter().map(ZBox::as_bytes).collect();
-        if crate::cli::command::names_command(&words, cwd) {
+        if crate::cli::command::is_bun_command(&words, cwd) {
             argv[0] = ZBox::from_bytes(argv0_result.argv0.as_bytes());
         }
     }
@@ -384,7 +384,7 @@ fn spawn_maybe_sync(
     let mut windows_hide: bool = false;
     #[cfg(windows)]
     let mut windows_verbatim_arguments: bool = false;
-    let mut is_of_child_process = false;
+    let mut is_node_child_process = false;
     let mut abort_signal: Option<bun_jsc::AbortSignalRef> = None;
     let mut terminal_info = SpawnedTerminal::default();
     let terminal_slot;
@@ -685,7 +685,7 @@ fn spawn_maybe_sync(
             }
 
             if cfg!(windows) || flavor == Flavor::Sync {
-                is_of_child_process = args
+                is_node_child_process = args
                     .fast_get(cx.global(), bun_jsc::BuiltinName::internal)?
                     .is_some();
             }
@@ -914,13 +914,13 @@ fn spawn_maybe_sync(
 
             env_array.push(Some(CStrRef::from(match ipc_mode {
                 IPC::Mode::Json => c"NODE_CHANNEL_SERIALIZATION_MODE=json",
-                IPC::Mode::Advanced | IPC::Mode::V8 | IPC::Mode::V8BetweenBuns => {
+                IPC::Mode::Advanced | IPC::Mode::V8 | IPC::Mode::V8WithBunHostObjects => {
                     c"NODE_CHANNEL_SERIALIZATION_MODE=advanced"
                 }
             })));
             match ipc_mode {
                 IPC::Mode::V8 => env_array.push(Some(CStrRef::from(c"BUN_CHANNEL_V8=1"))),
-                IPC::Mode::V8BetweenBuns => {
+                IPC::Mode::V8WithBunHostObjects => {
                     env_array.push(Some(CStrRef::from(c"BUN_CHANNEL_V8=2")))
                 }
                 IPC::Mode::Advanced | IPC::Mode::Json => {}
@@ -928,9 +928,9 @@ fn spawn_maybe_sync(
         }
     }
 
-    let stdin_is_pipe_at_its_end = cfg!(unix)
+    let stdin_is_pipe_at_eof = cfg!(unix)
         && flavor == Flavor::Sync
-        && is_of_child_process
+        && is_node_child_process
         && matches!(stdio[0], Stdio::Pipe);
     if flavor == Flavor::Sync {
         for (i, io) in stdio.iter_mut().enumerate() {
@@ -1004,7 +1004,7 @@ fn spawn_maybe_sync(
         uid,
         gid,
         stdin: match stdio[0].as_spawn_option(0) {
-            _ if stdin_is_pipe_at_its_end => SpawnOptionsStdio::Buffer,
+            _ if stdin_is_pipe_at_eof => SpawnOptionsStdio::Buffer,
             stdio::ResultT::Result(opt) => opt,
             stdio::ResultT::Err(e) => return Err(e.throw_js(cx.global())),
         },
@@ -1119,7 +1119,7 @@ fn spawn_maybe_sync(
     // Use the isolated loop for spawnSync operations
     //
     // `to_process_handle` closes what is left in the result.
-    let spawned_stdin = spawned.stdin.take().filter(|_| !stdin_is_pipe_at_its_end);
+    let spawned_stdin = spawned.stdin.take().filter(|_| !stdin_is_pipe_at_eof);
     let spawned_stdout = spawned.stdout.take();
     let spawned_stderr = spawned.stderr.take();
     let mut spawned_extra_pipes = core::mem::take(&mut spawned.extra_pipes);
@@ -1278,7 +1278,7 @@ fn spawn_maybe_sync(
     subprocess.update_flags(|f| {
         f.set(
             Subprocess::Flags::REPORTS_WHOLE_EXIT_CODE,
-            is_of_child_process,
+            is_node_child_process,
         )
     });
 

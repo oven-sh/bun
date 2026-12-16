@@ -124,7 +124,7 @@ impl Histogram {
     #[optimize(size)]
     pub fn export(&self) -> Vec<u8> {
         let has_ewma = self.ewma.alpha > 0.0;
-        let lowest_above_zero = self.counts().find(|&(index, _)| index != 0);
+        let first_nonzero_slot = self.counts().find(|&(index, _)| index != 0);
         let mut out = Vec::new();
         write_head(&mut out, MAP, if has_ewma { 12 } else { 11 });
         write_uint_entry(&mut out, 0, VERSION);
@@ -135,7 +135,7 @@ impl Histogram {
         write_uint_entry(
             &mut out,
             5,
-            lowest_above_zero.map_or(EMPTY_MIN, |(index, _)| self.slot(index).lowest),
+            first_nonzero_slot.map_or(EMPTY_MIN, |(index, _)| self.slot(index).lowest),
         );
         write_uint_entry(&mut out, 6, self.max());
         write_uint_entry(&mut out, 7, self.exported_index_offset as u64);

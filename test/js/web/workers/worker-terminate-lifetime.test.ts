@@ -1686,7 +1686,7 @@ describe.concurrent("a worker that ends in a listener", () => {
     ],
     ["abort()", `const it = new AbortController(), target = it.signal, fire = () => it.abort();`],
   ];
-  const exitOfWorker = (setup: string) => {
+  const runWorkerToExit = (setup: string) => {
     const worker = `
       const ran = require("node:worker_threads").workerData;
       ${setup}
@@ -1722,7 +1722,7 @@ describe.concurrent("a worker that ends in a listener", () => {
   test.each(ways.flatMap(([name, setup]) => places.map(([place, listen]) => [place, name, listen + setup])))(
     "process.exit() in %s ends the script that called %s",
     async (_, __, setup) => {
-      expect(await exitOfWorker(setup)).toEqual({ stdout: "exit 3 1,0,0\n", stderr: "", exitCode: 0 });
+      expect(await runWorkerToExit(setup)).toEqual({ stdout: "exit 3 1,0,0\n", stderr: "", exitCode: 0 });
     },
     timeout,
   );
@@ -1736,7 +1736,7 @@ describe.concurrent("a worker that ends in a listener", () => {
           throw new Error("thrown");
         });
       };`;
-      expect(await exitOfWorker(listen + setup)).toEqual({ stdout: "exit 3 1,1,1\n", stderr: "", exitCode: 0 });
+      expect(await runWorkerToExit(listen + setup)).toEqual({ stdout: "exit 3 1,1,1\n", stderr: "", exitCode: 0 });
     },
     timeout,
   );

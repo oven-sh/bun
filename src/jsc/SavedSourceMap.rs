@@ -190,13 +190,13 @@ impl OwnSourceMap {
         source_handling: SourceMap::SourceContentHandling,
     ) -> Option<SourceMap::mapping::Lookup> {
         // The parse that reads the map for a printed error gives the text of the source as well.
-        let mut text_of_first_parse: Option<(i32, Option<Box<[u8]>>)> = None;
+        let mut first_parse_text: Option<(i32, Option<Box<[u8]>>)> = None;
         let parsed = self
             .parsed
             .get_or_init(|| {
                 let parse = self.parse(source_handling.hint_for(line, column))?;
                 if let Some(mapping) = &parse.mapping {
-                    text_of_first_parse = Some((mapping.source_index, parse.source_contents));
+                    first_parse_text = Some((mapping.source_index, parse.source_contents));
                 }
                 parse.map
             })
@@ -208,7 +208,7 @@ impl OwnSourceMap {
         if name.is_empty() {
             return None;
         }
-        let text = match (source_handling, text_of_first_parse) {
+        let text = match (source_handling, first_parse_text) {
             (SourceMap::SourceContentHandling::NoSourceContents, _) => None,
             (_, Some((index, text))) if index == mapping.source_index => text,
             _ => self.source_text(mapping.source_index),
@@ -274,7 +274,7 @@ impl ChainedSourceMap {
 }
 
 /// Whether `url` is a `file:` URL of a file on this machine. On POSIX one with a host is not, and Node.js refuses it. On Windows it is a UNC path.
-fn names_a_local_file(url: &bun_core::String) -> bool {
+fn is_local_file_url(url: &bun_core::String) -> bool {
     url.starts_with_ascii(b"file:")
         && (cfg!(windows)
             || bun_url::whatwg::Parsed::from_string(url)
@@ -282,7 +282,7 @@ fn names_a_local_file(url: &bun_core::String) -> bool {
 }
 
 /// The file that `url` names beside the module at `module_url`, as its URL and its path. `None`: `url` has a scheme, as a `data:` or an `http:` URL has.
-fn file_of_url(
+fn resolve_file_url(
     module_url: &bun_core::String,
     url: &[u8],
 ) -> Option<(bun_core::String, bun_core::String)> {
@@ -290,7 +290,7 @@ fn file_of_url(
         return None;
     }
     let map_url = bun_url::join(module_url, &StringView::from_bytes(url));
-    if !names_a_local_file(&map_url) {
+    if !is_local_file_url(&map_url) {
         return None;
     }
     let map_path = bun_url::path_from_file_url(&map_url);
@@ -304,21 +304,21 @@ pub fn read_own_source_map(
 ) -> Option<(Vec<u8>, bun_core::String)> {
     if bun_core::strings::has_prefix_case_insensitive(url, b"data:") {
         let arena = bun_alloc::Arena::new();
-        let json = SourceMap::json_of_data_url_for_node(&arena, url).ok()?;
+        let json = SourceMap::node_data_url_json(&arena, url).ok()?;
         return Some((json.to_vec(), module_url));
     }
-    let (map_url, map_path) = file_of_url(&module_url, url)?;
-    let json = SourceMap::read_file_that_a_map_names(map_path.to_utf8().slice())?;
+    let (map_url, map_path) = resolve_file_url(&module_url, url)?;
+    let json = SourceMap::read_referenced_file(map_path.to_utf8().slice())?;
     Some((json, map_url))
 }
 
 /// Gives the file of a module's own source map to the watcher of `--hot` and `--watch`. The map is read once for each load of the module, so a change of that file has to load the module again.
 fn watch_own_source_map(watcher: &Watcher, source: &bun_ast::Source, url: bun_ast::Range) {
-    let Some(url) = url_of_comment(source.contents(), url) else {
+    let Some(url) = comment_url(source.contents(), url) else {
         return;
     };
     let module_url = bun_url::file_url_from_string(&StringView::from_bytes(source.path.text));
-    let Some((_, path)) = file_of_url(&module_url, url) else {
+    let Some((_, path)) = resolve_file_url(&module_url, url) else {
         return;
     };
     let path = path.to_utf8();
@@ -334,7 +334,7 @@ fn shown_source_name(base: &bun_core::String, source: &[u8]) -> Box<[u8]> {
         return Box::from(bun_paths::Path::resolve(&[source]).as_bytes());
     }
     let url = bun_url::join(base, &StringView::from_bytes(source));
-    let shown = if names_a_local_file(&url) {
+    let shown = if is_local_file_url(&url) {
         bun_url::path_from_file_url(&url)
     } else if url.starts_with_ascii(b"file:") {
         return Box::default();
@@ -348,7 +348,7 @@ fn shown_source_name(base: &bun_core::String, source: &[u8]) -> Box<[u8]> {
 }
 
 /// The URL at `url` in `contents`, if V8 takes a URL from the `//# sourceMappingURL=` comment that the lexer found there: only white space follows the URL on its line.
-fn url_of_comment(contents: &[u8], url: bun_ast::Range) -> Option<&[u8]> {
+fn comment_url(contents: &[u8], url: bun_ast::Range) -> Option<&[u8]> {
     let start = usize::try_from(url.loc.start).ok()?;
     let end = start.checked_add(usize::try_from(url.len).ok()?)?;
     let text = contents.get(start..end).filter(|text| !text.is_empty())?;
@@ -365,7 +365,7 @@ pub fn own_source_map_binding(
 ) -> OwnSourceMapBinding {
     let path = source.path.text;
     let is_file = source.path.namespace.is_empty() || source.path.namespace == b"file";
-    let has_url = url_of_comment(source.contents(), url).is_some();
+    let has_url = comment_url(source.contents(), url).is_some();
     if !has_url || !is_file || !bun_paths::is_absolute(path) {
         OwnSourceMapBinding::None
     } else if support.applies_to(path) {
@@ -387,7 +387,7 @@ fn own_source_map_url<'a>(
     if own_source_map_binding(source, url, support, None) != OwnSourceMapBinding::Kept {
         return None;
     }
-    url_of_comment(source.contents(), url)
+    comment_url(source.contents(), url)
 }
 
 /// Thin forwarder to the leaf-crate state in
@@ -550,7 +550,7 @@ impl SavedSourceMap {
 
     /// The own source map that shows a source as `name`. A printed error asks for a top frame that a read of `.stack` or a collection renamed: such a frame no longer says which module it is from.
     pub(crate) fn shown_source(&self, name: &[u8]) -> ShownSource {
-        let mut claimants: Vec<(Arc<ChainedSourceMap>, i32)> = Vec::new();
+        let mut matching_maps: Vec<(Arc<ChainedSourceMap>, i32)> = Vec::new();
         let map = self.map.lock();
         let is_module = map.contains_key(&hash(name));
         for value in map.values() {
@@ -565,16 +565,16 @@ impl SavedSourceMap {
                 _ => None,
             };
             if let Some(index) = index.and_then(|index| i32::try_from(index).ok()) {
-                claimants.push((Arc::clone(chained), index));
+                matching_maps.push((Arc::clone(chained), index));
             }
         }
         drop(map);
 
-        let Some((first, source_index)) = claimants.first() else {
+        let Some((first, source_index)) = matching_maps.first() else {
             return ShownSource::Unclaimed;
         };
         let text = first.own.source_text(*source_index);
-        let same_text = claimants[1..]
+        let same_text = matching_maps[1..]
             .iter()
             .all(|(other, index)| other.own.source_text(*index) == text);
         match first.own.parsed.get() {

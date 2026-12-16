@@ -6,7 +6,7 @@ function isSea() {
   return false;
 }
 
-function notInSea() {
+function notInSeaError() {
   return $ERR_NOT_IN_SINGLE_EXECUTABLE_APPLICATION(
     "Operation cannot be invoked when not in a single-executable application",
   );
@@ -14,7 +14,7 @@ function notInSea() {
 
 function getRawAsset(key: string) {
   validateString(key, "key");
-  throw notInSea();
+  throw notInSeaError();
 }
 
 function getAsset(key: string, encoding?: string) {
@@ -27,7 +27,7 @@ function getAssetAsBlob(key: string, _options?: object) {
 }
 
 function getAssetKeys() {
-  throw notInSea();
+  throw notInSeaError();
 }
 
 export default { isSea, getAsset, getRawAsset, getAssetAsBlob, getAssetKeys };

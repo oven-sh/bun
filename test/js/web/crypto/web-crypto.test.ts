@@ -349,7 +349,7 @@ describe("oversized inputs", () => {
 
   // A copy that is not made cannot run out of memory. VmHWM: on Linux, a child inherits maxRSS from its parent.
   describe.skipIf(!isLinux)("peak memory", () => {
-    async function copiesOfBig(setUp: string, calls: string[]) {
+    async function countLargeCopies(setUp: string, calls: string[]) {
       const script = `
         const { subtle } = crypto;
         const big = Buffer.alloc(32 * 1024 * 1024, "a");
@@ -388,7 +388,7 @@ describe("oversized inputs", () => {
         const namedCurve = big.toString("latin1");
         const pbkdf2 = { name: "PBKDF2", hash: "SHA-256", salt: small, iterations: 1 };
       `;
-      expect(await copiesOfBig(setUp, Object.keys(expected))).toEqual(expected);
+      expect(await countLargeCopies(setUp, Object.keys(expected))).toEqual(expected);
     });
 
     it.concurrent("supports copies no member", async () => {
@@ -407,7 +407,7 @@ describe("oversized inputs", () => {
       const expected = Object.fromEntries(
         Object.entries(algorithms).map(([args, result]) => [`SubtleCrypto.supports(${args})`, { result, copies: 0 }]),
       );
-      expect(await copiesOfBig("", Object.keys(expected))).toEqual(expected);
+      expect(await countLargeCopies("", Object.keys(expected))).toEqual(expected);
     });
 
     it.concurrent("iv is not copied next to an oversized additionalData", async () => {
@@ -431,24 +431,24 @@ describe("oversized inputs", () => {
           process.exit(0);
         }
       `;
-      const results = await copiesOfBig(setUp, Object.keys(expected));
+      const results = await countLargeCopies(setUp, Object.keys(expected));
       if (results !== "SKIP") expect(results).toEqual(expected);
     });
 
     // The answers are those of Node.js.
-    const byAes = "0388dace60b6a392e200916fa2aa8afbeda27b92eb56cbcc";
-    const byChaCha = "9f07e7be5551387a94e270c87588f677b2705e2cbd3f3870";
+    const aesResult = "0388dace60b6a392e200916fa2aa8afbeda27b92eb56cbcc";
+    const chaChaResult = "9f07e7be5551387a94e270c87588f677b2705e2cbd3f3870";
     const wrappedAes = "0388dace60b6a392f328c2b971b2fe78c13033d5daed54787c4c9cbd1a2d7f99";
     it.concurrent.each([
-      ["subtle.encrypt(gcm, aes, small)", byAes],
-      [`subtle.decrypt(gcm, aes, Uint8Array.fromHex("${byAes}"))`, "0000000000000000"],
+      ["subtle.encrypt(gcm, aes, small)", aesResult],
+      [`subtle.decrypt(gcm, aes, Uint8Array.fromHex("${aesResult}"))`, "0000000000000000"],
       ['subtle.wrapKey("raw", aes, aes, gcm)', wrappedAes],
       [
         `subtle.unwrapKey("raw", Uint8Array.fromHex("${wrappedAes}"), aes, gcm, "AES-GCM", true, ["encrypt"]).then(raw)`,
         "00000000000000000000000000000000",
       ],
-      ["subtle.encrypt(poly, chacha, small)", byChaCha],
-      [`subtle.decrypt(poly, chacha, Uint8Array.fromHex("${byChaCha}"))`, "0000000000000000"],
+      ["subtle.encrypt(poly, chacha, small)", chaChaResult],
+      [`subtle.decrypt(poly, chacha, Uint8Array.fromHex("${chaChaResult}"))`, "0000000000000000"],
       ['subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: big, info: small }, hkdf, 64)', "e62e8f8bbbd9db5d"],
       [
         'subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt: big, iterations: 1 }, key, aes.algorithm, true, ["encrypt"]).then(raw)',
@@ -465,7 +465,7 @@ describe("oversized inputs", () => {
         const raw = key => subtle.exportKey("raw", key);
       `;
       const call = `${operation}.then(bytes => new Uint8Array(bytes).toHex())`;
-      expect(await copiesOfBig(setUp, [call])).toEqual({ [call]: { result, copies: 1 } });
+      expect(await countLargeCopies(setUp, [call])).toEqual({ [call]: { result, copies: 1 } });
     });
 
     async function bigHmacKey(operation: string) {
@@ -475,7 +475,7 @@ describe("oversized inputs", () => {
         const aes = await subtle.importKey("raw", new Uint8Array(16), ctr.name, false, ["unwrapKey"]);
       `;
       const call = `${operation}.then(key => subtle.sign("HMAC", key, small)).then(bytes => new Uint8Array(bytes).toHex())`;
-      return (await copiesOfBig(setUp, [call]))[call];
+      return (await countLargeCopies(setUp, [call]))[call];
     }
 
     it.concurrent("importKey copies a raw key once", async () => {
@@ -512,7 +512,7 @@ describe("oversized inputs", () => {
         const bigKey = await subtle.generateKey({ name: "HMAC", hash: "SHA-256", length: (big.length + 1) * 8 }, true, ["sign"]);
         const wrapper = await subtle.importKey("raw", new Uint8Array(16), "AES-KW", false, ["wrapKey"]);
       `;
-      expect(await copiesOfBig(setUp, Object.keys(expected))).toEqual(expected);
+      expect(await countLargeCopies(setUp, Object.keys(expected))).toEqual(expected);
     });
   });
 
@@ -540,9 +540,9 @@ describe("oversized inputs", () => {
     const limit = (isDebug ? 4 : 16) * MiB;
     // With --hardened-malloc=on buffers leave 256 MiB of the limit below, and a kind of memory gets of that only while it
     // has at most 64 MiB (`address_space_left` in src/malloc). So larger copies fail, and small allocations have room.
-    const keepsRoom = hasHardenedMalloc && !isDebug;
-    const bigSize = keepsRoom ? 96 * MiB : 2 * limit;
-    const keySize = (isDebug ? 3 : keepsRoom ? 80 : 24) * MiB;
+    const hasAllocationHeadroom = hasHardenedMalloc && !isDebug;
+    const bigSize = hasAllocationHeadroom ? 96 * MiB : 2 * limit;
+    const keySize = (isDebug ? 3 : hasAllocationHeadroom ? 80 : 24) * MiB;
     // BoringSSL has no numbers of 64 MiB. A copy of this one is of a kind that one of the keys has taken past that.
     const modulusSize = Math.min(keySize, 56 * MiB);
     const script = `
@@ -558,14 +558,14 @@ describe("oversized inputs", () => {
       const rsaKey = await subtle.importKey("jwk", rsaJwk, { name: "RSA-PSS", hash: "SHA-256" }, true, ["verify"]);
       const held = [];
       // A second time for what the allocator gave back during the first.
-      for (let round = 0; round < ${keepsRoom ? 2 : 1}; round++) {
+      for (let round = 0; round < ${hasAllocationHeadroom ? 2 : 1}; round++) {
         Bun.gc(true);
         try {
           while (${!isDebug}) held.push(new ArrayBuffer(${limit}));
         } catch {}
       }
       // Bun's own blocks of bytes lie among the buffers, and the last of those may have left nothing.
-      if (${keepsRoom}) held.pop().transfer(0);
+      if (${hasAllocationHeadroom}) held.pop().transfer(0);
       const results = {};
       for (const call of ${JSON.stringify(Object.keys(expected))})
         results[call] = await Promise.resolve(eval(call)).catch(e => e.name + ": " + e.message);
@@ -2177,7 +2177,7 @@ describe("SubtleCrypto.supports parameter values", () => {
   type AlgorithmObject = { name: string; [member: string]: unknown };
 
   // The property reads of `use(algorithm)`, in order.
-  const readsOf = async (algorithm: AlgorithmObject, use: (algorithm: AlgorithmObject) => unknown) => {
+  const recordPropertyReads = async (algorithm: AlgorithmObject, use: (algorithm: AlgorithmObject) => unknown) => {
     const reads: string[] = [];
     const recorded = new Proxy(algorithm, {
       get(target, key, receiver) {
@@ -2205,21 +2205,21 @@ describe("SubtleCrypto.supports parameter values", () => {
         usages,
       ) as Promise<CryptoKey>;
 
-    const ivOf16 = "OperationError: algorithm.iv must contain exactly 16 bytes";
-    const ivOf12 = "OperationError: algorithm.iv must contain exactly 12 bytes";
-    const counterOf16 = "OperationError: algorithm.counter must contain exactly 16 bytes";
+    const iv16BytesError = "OperationError: algorithm.iv must contain exactly 16 bytes";
+    const iv12BytesError = "OperationError: algorithm.iv must contain exactly 12 bytes";
+    const counter16BytesError = "OperationError: algorithm.counter must contain exactly 16 bytes";
     const counterLength = "OperationError: AES-CTR algorithm.length must be between 1 and 128";
     // The algorithm rejects each of these values before it uses the key or the data.
     const rejected: [label: string, algorithm: AlgorithmObject, error: string][] = [
-      ["AES-CBC with an empty iv", { name: "AES-CBC", iv: bytes(0) }, ivOf16],
-      ["AES-CBC with an 8-byte iv", { name: "AES-CBC", iv: bytes(8) }, ivOf16],
-      ["AES-CBC with a 17-byte iv", { name: "AES-CBC", iv: bytes(17) }, ivOf16],
-      ["AES-CBC with a 32-byte iv of 16 elements", { name: "AES-CBC", iv: new Uint16Array(16) }, ivOf16],
-      ["AES-CFB-8 with an 8-byte iv", { name: "AES-CFB-8", iv: bytes(8) }, ivOf16],
-      ["AES-CFB-8 with a 17-byte iv", { name: "AES-CFB-8", iv: bytes(17) }, ivOf16],
-      ["AES-CTR with an empty counter", { name: "AES-CTR", counter: bytes(0), length: 64 }, counterOf16],
-      ["AES-CTR with an 8-byte counter", { name: "AES-CTR", counter: bytes(8), length: 64 }, counterOf16],
-      ["AES-CTR with a 17-byte counter", { name: "AES-CTR", counter: bytes(17), length: 64 }, counterOf16],
+      ["AES-CBC with an empty iv", { name: "AES-CBC", iv: bytes(0) }, iv16BytesError],
+      ["AES-CBC with an 8-byte iv", { name: "AES-CBC", iv: bytes(8) }, iv16BytesError],
+      ["AES-CBC with a 17-byte iv", { name: "AES-CBC", iv: bytes(17) }, iv16BytesError],
+      ["AES-CBC with a 32-byte iv of 16 elements", { name: "AES-CBC", iv: new Uint16Array(16) }, iv16BytesError],
+      ["AES-CFB-8 with an 8-byte iv", { name: "AES-CFB-8", iv: bytes(8) }, iv16BytesError],
+      ["AES-CFB-8 with a 17-byte iv", { name: "AES-CFB-8", iv: bytes(17) }, iv16BytesError],
+      ["AES-CTR with an empty counter", { name: "AES-CTR", counter: bytes(0), length: 64 }, counter16BytesError],
+      ["AES-CTR with an 8-byte counter", { name: "AES-CTR", counter: bytes(8), length: 64 }, counter16BytesError],
+      ["AES-CTR with a 17-byte counter", { name: "AES-CTR", counter: bytes(17), length: 64 }, counter16BytesError],
       ["AES-CTR with length 0", { name: "AES-CTR", counter: bytes(16), length: 0 }, counterLength],
       ["AES-CTR with length 129", { name: "AES-CTR", counter: bytes(16), length: 129 }, counterLength],
       ...[0, 33, 100].map((tagLength): [string, AlgorithmObject, string] => [
@@ -2232,9 +2232,9 @@ describe("SubtleCrypto.supports parameter values", () => {
         { name: "AES-GCM", iv: bytes(12), tagLength: null },
         "OperationError: 0 is not a valid AES-GCM tag length",
       ],
-      ["ChaCha20-Poly1305 with an empty iv", { name: "ChaCha20-Poly1305", iv: bytes(0) }, ivOf12],
-      ["ChaCha20-Poly1305 with an 8-byte iv", { name: "ChaCha20-Poly1305", iv: bytes(8) }, ivOf12],
-      ["ChaCha20-Poly1305 with a 16-byte iv", { name: "ChaCha20-Poly1305", iv: bytes(16) }, ivOf12],
+      ["ChaCha20-Poly1305 with an empty iv", { name: "ChaCha20-Poly1305", iv: bytes(0) }, iv12BytesError],
+      ["ChaCha20-Poly1305 with an 8-byte iv", { name: "ChaCha20-Poly1305", iv: bytes(8) }, iv12BytesError],
+      ["ChaCha20-Poly1305 with a 16-byte iv", { name: "ChaCha20-Poly1305", iv: bytes(16) }, iv12BytesError],
       ...[0, 64].map((tagLength): [string, AlgorithmObject, string] => [
         `ChaCha20-Poly1305 with tagLength ${tagLength}`,
         { name: "ChaCha20-Poly1305", iv: bytes(12), tagLength },
@@ -2243,7 +2243,7 @@ describe("SubtleCrypto.supports parameter values", () => {
       [
         "ChaCha20-Poly1305 with an 8-byte iv and tagLength 64",
         { name: "ChaCha20-Poly1305", iv: bytes(8), tagLength: 64 },
-        ivOf12,
+        iv12BytesError,
       ],
     ];
 
@@ -2304,10 +2304,10 @@ describe("SubtleCrypto.supports parameter values", () => {
       const algorithm = { name: "AES-GCM", iv: bytes(12), additionalData: bytes(8), tagLength: 33 };
       const reads = ["name", "additionalData", "iv", "tagLength"];
       expect({
-        supportsEncrypt: await readsOf(algorithm, recorded => supports("encrypt", recorded)),
-        encrypt: await readsOf(algorithm, recorded => crypto.subtle.encrypt(recorded, key, bytes(16))),
-        supportsWrapKey: await readsOf(algorithm, recorded => supports("wrapKey", recorded, "AES-GCM")),
-        wrapKey: await readsOf(algorithm, recorded => crypto.subtle.wrapKey("raw", key, key, recorded)),
+        supportsEncrypt: await recordPropertyReads(algorithm, recorded => supports("encrypt", recorded)),
+        encrypt: await recordPropertyReads(algorithm, recorded => crypto.subtle.encrypt(recorded, key, bytes(16))),
+        supportsWrapKey: await recordPropertyReads(algorithm, recorded => supports("wrapKey", recorded, "AES-GCM")),
+        wrapKey: await recordPropertyReads(algorithm, recorded => crypto.subtle.wrapKey("raw", key, key, recorded)),
       }).toEqual({
         supportsEncrypt: reads,
         encrypt: reads,
@@ -2457,14 +2457,14 @@ describe("SubtleCrypto.supports parameter values", () => {
           derived: await outcome(crypto.subtle.deriveKey(ecdh, privateKey, algorithm, true, ["sign"])),
         };
       }
-      const allFour = (answer: boolean) => ({
+      const forAllOperations = (answer: boolean) => ({
         generateKey: answer,
         importKey: answer,
         unwrapKey: answer,
         deriveKey: answer,
       });
       const rejected = (generated: string, imported: string, derived = imported) => ({
-        ...allFour(false),
+        ...forAllOperations(false),
         generated,
         raw: imported,
         jwk: imported,
@@ -2472,7 +2472,7 @@ describe("SubtleCrypto.supports parameter values", () => {
         derived,
       });
       const yes = {
-        ...allFour(true),
+        ...forAllOperations(true),
         generated: "resolved",
         raw: "resolved",
         jwk: "resolved",
@@ -2508,16 +2508,18 @@ describe("SubtleCrypto.supports parameter values", () => {
       const ecReads = ["name", "namedCurve"];
       const hmacReads = ["name", "hash", "length"];
       expect({
-        supportsGenerateAes: await readsOf(aes, recorded => supports("generateKey", recorded)),
-        generateAes: await readsOf(aes, recorded => crypto.subtle.generateKey(recorded, true, ["encrypt"])),
-        supportsGenerateEc: await readsOf(ec, recorded => supports("generateKey", recorded)),
-        generateEc: await readsOf(ec, recorded => crypto.subtle.generateKey(recorded, true, ["sign"])),
-        supportsImportEc: await readsOf(ec, recorded => supports("importKey", recorded)),
-        importEc: await readsOf(ec, recorded => crypto.subtle.importKey("raw", bytes(65), recorded, true, ["verify"])),
-        supportsGenerateHmac: await readsOf(hmac, recorded => supports("generateKey", recorded)),
-        generateHmac: await readsOf(hmac, recorded => crypto.subtle.generateKey(recorded, true, ["sign"])),
-        supportsImportHmac: await readsOf(hmac, recorded => supports("importKey", recorded)),
-        importHmac: await readsOf(hmac, recorded =>
+        supportsGenerateAes: await recordPropertyReads(aes, recorded => supports("generateKey", recorded)),
+        generateAes: await recordPropertyReads(aes, recorded => crypto.subtle.generateKey(recorded, true, ["encrypt"])),
+        supportsGenerateEc: await recordPropertyReads(ec, recorded => supports("generateKey", recorded)),
+        generateEc: await recordPropertyReads(ec, recorded => crypto.subtle.generateKey(recorded, true, ["sign"])),
+        supportsImportEc: await recordPropertyReads(ec, recorded => supports("importKey", recorded)),
+        importEc: await recordPropertyReads(ec, recorded =>
+          crypto.subtle.importKey("raw", bytes(65), recorded, true, ["verify"]),
+        ),
+        supportsGenerateHmac: await recordPropertyReads(hmac, recorded => supports("generateKey", recorded)),
+        generateHmac: await recordPropertyReads(hmac, recorded => crypto.subtle.generateKey(recorded, true, ["sign"])),
+        supportsImportHmac: await recordPropertyReads(hmac, recorded => supports("importKey", recorded)),
+        importHmac: await recordPropertyReads(hmac, recorded =>
           crypto.subtle.importKey("raw", bytes(32), recorded, true, ["sign"]),
         ),
       }).toEqual({

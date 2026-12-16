@@ -15,7 +15,7 @@
 extern "C" bool Bun__VM__shouldLookForServer(void*);
 extern "C" void Bun__VM__didLookForServer(void*);
 extern "C" BunString Bun__VM__entryRootKey(void*);
-extern "C" bool Bun__VM__reportThrowOfCompiledEntryPoint(void*, JSC::EncodedJSValue exception);
+extern "C" bool Bun__VM__reportCompiledEntryPointException(void*, JSC::EncodedJSValue exception);
 
 namespace Bun {
 
@@ -99,7 +99,7 @@ bool isMainModuleImport(JSGlobalObject* lexicalGlobalObject, AOT::ModuleID modul
 
 bool reportThrowOfMainModule(JSGlobalObject* lexicalGlobalObject, JSC::Exception* exception)
 {
-    return Bun__VM__reportThrowOfCompiledEntryPoint(defaultGlobalObject(lexicalGlobalObject)->bunVM(), JSValue::encode(exception));
+    return Bun__VM__reportCompiledEntryPointException(defaultGlobalObject(lexicalGlobalObject)->bunVM(), JSValue::encode(exception));
 }
 
 void didEvaluateMainModule(JSGlobalObject* lexicalGlobalObject, AOT::ModuleID entryPoint)

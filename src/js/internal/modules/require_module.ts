@@ -3,7 +3,7 @@ const { basename, isAbsolute, join, sep, toNamespacedPath } = require("node:path
 const { pathToFileURL } = Bun;
 const defaults = () => require("internal/modules/defaults");
 
-function throwIfJavaScript(filename: string, parentPath: string) {
+function throwRequireESMIfJavaScript(filename: string, parentPath: string) {
   const { compilesAsCommonJS, isJavaScriptLike, packageScope } = defaults();
   if (!isAbsolute(filename) || !isJavaScriptLike(filename)) return;
   let message = `require() of ES Module ${filename}${parentPath ? ` from ${parentPath}` : ""} not supported.`;
@@ -21,7 +21,8 @@ function throwIfJavaScript(filename: string, parentPath: string) {
 }
 
 function throwIfInESMPackage(filename: string, parentPath: string) {
-  if (isAbsolute(filename) && defaults().packageTypeOf(filename) === "module") throwIfJavaScript(filename, parentPath);
+  if (isAbsolute(filename) && defaults().getPackageType(filename) === "module")
+    throwRequireESMIfJavaScript(filename, parentPath);
 }
 
 let hasWarned = false;
@@ -108,9 +109,9 @@ function warnAboutModuleParent() {
   );
 }
 
-function willImportWithDefaultLoaderOfVM(referrer: string) {
+function prepareVMDefaultLoaderImport(referrer: string) {
   require("internal/shared").emitExperimentalWarning("vm.USE_MAIN_CONTEXT_DEFAULT_LOADER");
-  return referrer || pathToFileURL(join(process.cwd(), "[import]")).href;
+  return referrer || pathToFileURL(join(require("internal/options").importBaseDirectory(), "[import]")).href;
 }
 
 const packagesWithInvalidMain = new Set<string>();
@@ -129,8 +130,8 @@ const relativeResolveCache = new Map<unknown, Record<string, string | null>>();
 function load(requireFrom: Function, request: string, parent) {
   if (!parent) return requireFrom.$call(parent, request);
   const parentPath = parent.path;
-  let cacheOfDirectory = relativeResolveCache.$get(parentPath);
-  const filename = cacheOfDirectory?.[request];
+  let directoryCache = relativeResolveCache.$get(parentPath);
+  const filename = directoryCache?.[request];
   if (filename !== undefined) {
     const cached = (parent.$requireMap || $requireMap).$get(filename);
     if (cached !== undefined) {
@@ -138,7 +139,7 @@ function load(requireFrom: Function, request: string, parent) {
       if (children && children.indexOf(cached) === -1) children.push(cached);
       return cached.exports;
     }
-    delete cacheOfDirectory![request];
+    delete directoryCache![request];
   }
 
   const resolved: any = { __proto__: null };
@@ -146,8 +147,8 @@ function load(requireFrom: Function, request: string, parent) {
   const exports = requireFrom.$call(parent, request, resolved);
   const resolvedFilename = resolved.$filename;
   if (isAbsolute(resolvedFilename ?? "")) {
-    if (cacheOfDirectory === undefined) relativeResolveCache.$set(parentPath, (cacheOfDirectory = { __proto__: null }));
-    cacheOfDirectory![request] = resolvedFilename;
+    if (directoryCache === undefined) relativeResolveCache.$set(parentPath, (directoryCache = { __proto__: null }));
+    directoryCache![request] = resolvedFilename;
   }
   return exports;
 }
@@ -156,9 +157,9 @@ export default {
   load,
   throwAsyncModule,
   throwIfInESMPackage,
-  throwIfJavaScript,
+  throwRequireESMIfJavaScript,
   trace,
   warnAboutInvalidMain,
   warnAboutModuleParent,
-  willImportWithDefaultLoaderOfVM,
+  prepareVMDefaultLoaderImport,
 };

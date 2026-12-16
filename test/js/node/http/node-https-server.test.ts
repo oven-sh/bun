@@ -837,6 +837,44 @@ test.concurrent.each(["http", "https"])("an %s server answers after a prepended 
   });
 });
 
+test.concurrent.each([
+  ["request", ""],
+  ["upgrade", "Connection: upgrade\r\nUpgrade: x\r\n"],
+])("a connection that an https server's own listener got late emits no '%s' behind end()", async (event, headers) => {
+  const urls: unknown[] = [];
+  await using server = https.createServer(validCert, req => (urls.push(req.url), req.socket.end()));
+  if (event === "upgrade") server.on("upgrade", (req, socket) => (urls.push(req.url), socket.destroy()));
+  const [own] = server.listeners("connection");
+  server.removeAllListeners("connection").on("connection", socket => setImmediate(() => own.call(server, socket)));
+  const client = tls.connect({ port: await listen(server), host: "127.0.0.1", rejectUnauthorized: false });
+  client.write(`GET /1 HTTP/1.1\r\nHost: x\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n${headers}\r\n`);
+  client.on("error", () => {}).resume();
+  await new Promise(resolve => client.once("close", resolve));
+  expect(urls).toEqual(["/1"]);
+});
+
+test.concurrent.each([
+  ["http", () => http.createServer()],
+  ["https", () => https.createServer(validCert)],
+])(
+  "a connection that an %s server's own listener got late keeps the settings of listen({ tls })",
+  async (_, create) => {
+    await using server = create();
+    const [own] = server.listeners("connection");
+    server.removeAllListeners("connection").on("connection", socket => setImmediate(() => own.call(server, socket)));
+    server.listen({ port: 0, host: "127.0.0.1", tls: { ...validCert, requestCert: true } } as net.ListenOptions);
+    await once(server, "listening");
+    const { port } = server.address() as net.AddressInfo;
+    const client = tls.connect({ port, host: "127.0.0.1", rejectUnauthorized: false }).on("error", () => {});
+    const outcome = await new Promise(resolve => {
+      server.on("secureConnection", socket => resolve((socket.destroy(), "secureConnection")));
+      server.on("clientError", (error: NodeJS.ErrnoException, socket) => resolve((socket.destroy(), error.code)));
+    });
+    client.destroy();
+    expect(outcome).toBe("ERR_SSL_PEER_DID_NOT_RETURN_A_CERTIFICATE");
+  },
+);
+
 test.concurrent("an https server starts no handshake after a prepended 'connection' listener threw", async () => {
   await using proc = Bun.spawn({
     cmd: [

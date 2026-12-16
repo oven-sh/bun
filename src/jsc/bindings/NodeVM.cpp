@@ -15,6 +15,7 @@
 #include "BunDebugger.h"
 #include "ErrorStackFrame.h"
 #include "NodeRealmFlags.h"
+#include "RemovableFeatures.h"
 #include "CodeGenerationFromStrings.h"
 #include "NodeVMScript.h"
 #include "NodeVMModule.h"
@@ -371,20 +372,20 @@ static NEVER_INLINE JSPromise* importModuleWithDefaultLoader(JSGlobalObject* lex
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    URL referrer = willImportWithDefaultLoaderOfVM(globalObject, fetcher ? fetcher->referrerOfDefaultLoader : URL());
+    URL referrer = prepareVMDefaultLoaderImport(globalObject, fetcher ? fetcher->defaultLoaderReferrer : URL());
     RETURN_IF_EXCEPTION(scope, nullptr);
     RELEASE_AND_RETURN(scope, globalObject->moduleLoaderImportModule(globalObject, globalObject->moduleLoader(), moduleName, WTF::move(parameters), fetcher ? SourceOrigin(referrer, *fetcher) : SourceOrigin(referrer), phase));
 }
 
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/modules/helpers.js normalizeReferrerURL()
-void setReferrerOfDefaultLoader(JSGlobalObject* globalObject, NodeVMScriptFetcher& fetcher, const String& filename)
+void setDefaultLoaderReferrer(JSGlobalObject* globalObject, NodeVMScriptFetcher& fetcher, const String& filename)
 {
     if (!isUseMainContextDefaultLoaderConstant(globalObject, fetcher.dynamicImportCallback())) [[likely]]
         return;
     if (isAbsolutePath(filename))
-        fetcher.referrerOfDefaultLoader = WTF::URL::fileURLWithFileSystemPath(filename);
+        fetcher.defaultLoaderReferrer = WTF::URL::fileURLWithFileSystemPath(filename);
     else if (WTF::URL url { filename }; url.isValid())
-        fetcher.referrerOfDefaultLoader = WTF::move(url);
+        fetcher.defaultLoaderReferrer = WTF::move(url);
 }
 
 JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const SourceOrigin& sourceOrigin, JSC::ModulePhase phase)
@@ -672,7 +673,7 @@ JSC::EncodedJSValue createCachedData(JSGlobalObject* globalObject, const JSC::So
 }
 
 // Like Node, skip the decoration for excessively long lines.
-static constexpr unsigned maxLengthOfArrowHeaderLine = 1024;
+static constexpr unsigned maxArrowHeaderLineLength = 1024;
 
 // AppendExceptionLine helpers shared by the runtime (handleException) and
 // compile-time (decorateParseErrorStack) paths — a single implementation of
@@ -694,7 +695,7 @@ static String nthSourceLineForArrowHeader(StringView source, int64_t physicalLin
     StringView lineView = source.substring(lineStart, lineEnd - lineStart);
     if (lineView.endsWith('\r'))
         lineView = lineView.left(lineView.length() - 1);
-    if (lineView.length() > maxLengthOfArrowHeaderLine)
+    if (lineView.length() > maxArrowHeaderLineLength)
         return {};
     return lineView.toString();
 }
@@ -757,10 +758,10 @@ bool handleException(JSGlobalObject* globalObject, VM& vm, NakedPtr<JSC::Excepti
             return true;
         }
 
-        size_t firstFrameOfScript = e_stack.findIf([](auto& frame) {
+        size_t firstScriptFrame = e_stack.findIf([](auto& frame) {
             return frame.codeBlock() && !frame.codeBlock()->unlinkedCodeBlock()->isBuiltinFunction();
         });
-        auto& stack_frame = e_stack[firstFrameOfScript == notFound ? 0 : firstFrameOfScript];
+        auto& stack_frame = e_stack[firstScriptFrame == notFound ? 0 : firstScriptFrame];
         auto source_url = stack_frame.sourceURL(vm);
         if (auto* codeBlock = stack_frame.codeBlock(); codeBlock && source_url.isEmpty() && codeBlock->source().provider())
             source_url = codeBlock->source().provider()->sourceURLDirective();
@@ -776,9 +777,9 @@ bool handleException(JSGlobalObject* globalObject, VM& vm, NakedPtr<JSC::Excepti
         String sourceLineText;
         unsigned caretColumn = 0;
         if (stack_frame.codeBlock() && stack_frame.hasBytecodeIndex()) {
-            auto position = getPositionOfThrowForBytecode(stack_frame.codeBlock(), stack_frame.bytecodeIndex());
+            auto position = getThrowPositionForBytecode(stack_frame.codeBlock(), stack_frame.bytecodeIndex());
             line = position.line().oneBasedInt();
-            if (auto [text, column] = lineOfSourceAt(stack_frame.codeBlock(), position); text.length() <= maxLengthOfArrowHeaderLine) {
+            if (auto [text, column] = sourceLineAt(stack_frame.codeBlock(), position); text.length() <= maxArrowHeaderLineLength) {
                 sourceLineText = text.toString();
                 caretColumn = column;
             }
@@ -1077,7 +1078,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionSetNewContextsHaveGC, (JSC::JSGlobalObject * 
     return JSValue::encode(jsUndefined());
 }
 
-static JSGlobalLexicalEnvironment* globalLexicalEnvironmentOf(JSGlobalObject* globalObject, JSValue context)
+static JSGlobalLexicalEnvironment* contextGlobalLexicalEnvironment(JSGlobalObject* globalObject, JSValue context)
 {
     if (context.isObject()) {
         if (auto* contextGlobalObject = NodeVM::globalObjectOfContextObject(globalObject, asObject(context)))
@@ -1094,7 +1095,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionGlobalLexicalScopeNames, (JSC::JSGlobalObject
 
     Vector<String> names;
     {
-        SymbolTable* symbolTable = globalLexicalEnvironmentOf(globalObject, callFrame->argument(0))->symbolTable();
+        SymbolTable* symbolTable = contextGlobalLexicalEnvironment(globalObject, callFrame->argument(0))->symbolTable();
         ConcurrentJSLocker locker(symbolTable->m_lock);
         for (auto iter = symbolTable->begin(locker), end = symbolTable->end(locker); iter != end; ++iter) {
             if (!iter->key->isSymbol())
@@ -1129,7 +1130,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReadBinding, (JSC::JSGlobalObject * globalObj
     RETURN_IF_EXCEPTION(scope, {});
 
     auto* function = functionWithSource(callFrame->argument(0));
-    JSScope* current = function ? function->scope() : globalLexicalEnvironmentOf(globalObject, callFrame->argument(0));
+    JSScope* current = function ? function->scope() : contextGlobalLexicalEnvironment(globalObject, callFrame->argument(0));
     Kind kind = Dynamic;
     JSValue value = jsUndefined();
     for (; current && !current->isWithScope(); current = current->next()) {
@@ -1292,7 +1293,7 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmWasmCompileDisallowed, (JSC::JSGlobalObject * g
 }
 #endif // ENABLE(WEBASSEMBLY)
 
-static std::atomic<JSC::TaggedNativeFunction> captureStackTraceOfEngine;
+static std::atomic<JSC::TaggedNativeFunction> originalCaptureStackTrace;
 
 JSC_DEFINE_HOST_FUNCTION(jsNodeVmCaptureStackTrace, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
@@ -1302,7 +1303,7 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmCaptureStackTrace, (JSC::JSGlobalObject * globa
         return throwVMTypeError(globalObject, scope, "invalid_argument"_s);
     if (object && throwIfStackCannotBeDefined(globalObject, scope, object)) [[unlikely]]
         return {};
-    RELEASE_AND_RETURN(scope, captureStackTraceOfEngine.load(std::memory_order_relaxed)(globalObject, callFrame));
+    RELEASE_AND_RETURN(scope, originalCaptureStackTrace.load(std::memory_order_relaxed)(globalObject, callFrame));
 }
 
 void NodeVMGlobalObject::finishCreation(JSC::VM& vm)
@@ -1315,7 +1316,7 @@ void NodeVMGlobalObject::finishCreation(JSC::VM& vm)
     if (Bun__pretendsToBeNode) [[unlikely]]
         errorConstructor->putDirectNativeFunction(vm, this, vm.propertyNames->captureStackTrace, 2, errorConstructorFuncCaptureStackTrace, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontEnum | 0);
     else {
-        captureStackTraceOfEngine.store(uncheckedDowncast<JSFunction>(errorConstructor->getDirect(vm, vm.propertyNames->captureStackTrace))->nativeFunction(), std::memory_order_relaxed);
+        originalCaptureStackTrace.store(uncheckedDowncast<JSFunction>(errorConstructor->getDirect(vm, vm.propertyNames->captureStackTrace))->nativeFunction(), std::memory_order_relaxed);
         errorConstructor->putDirectNativeFunction(vm, this, vm.propertyNames->captureStackTrace, 0, jsNodeVmCaptureStackTrace, ImplementationVisibility::Public, NoIntrinsic, PropertyAttribute::DontEnum | 0);
     }
 
@@ -1452,7 +1453,7 @@ static bool isSafeToForwardToContextifiedObject(JSGlobalObject* globalObject, Th
 static String describeProperty(PropertyName propertyName)
 {
     if (propertyName.isSymbol())
-        return Zig::joinedOr("Symbol()"_s, "Symbol("_s, StringView(propertyName.uid()), ')');
+        return Zig::makeStringWithFallback("Symbol()"_s, "Symbol("_s, StringView(propertyName.uid()), ')');
     return propertyName.uid();
 }
 
@@ -1501,9 +1502,9 @@ bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, Propert
         if (!slot.isStrictMode())
             return false;
         if (storesToIdentifier)
-            throwTypeError(globalObject, scope, Zig::joinedOr("Cannot assign to read only property"_s, "Cannot assign to read only property '"_s, describeProperty(propertyName), "' of object '[object Object]'"_s));
+            throwTypeError(globalObject, scope, Zig::makeStringWithFallback("Cannot assign to read only property"_s, "Cannot assign to read only property '"_s, describeProperty(propertyName), "' of object '[object Object]'"_s));
         else
-            throwTypeError(globalObject, scope, Zig::joinedOr("Cannot redefine property"_s, "Cannot redefine property: "_s, describeProperty(propertyName)));
+            throwTypeError(globalObject, scope, Zig::makeStringWithFallback("Cannot redefine property"_s, "Cannot redefine property: "_s, describeProperty(propertyName)));
         return false;
     }
 
@@ -1644,14 +1645,14 @@ bool NodeVMGlobalObject::defineOwnProperty(JSObject* cell, JSGlobalObject* globa
     if (!isSafeToForwardToContextifiedObject(globalObject, scope)) [[unlikely]]
         return false;
 
-    auto defineOn = [&](JSObject* object) {
+    auto defineOnObject = [&](JSObject* object) {
         auto scope = DECLARE_THROW_SCOPE(vm);
         bool hasProperty = object->type() != ProxyObjectType && object->getDirect(vm, propertyName);
-        bool throwsItself = shouldThrow && !hasProperty;
-        bool didDefine = object == cell ? Base::defineOwnProperty(cell, globalObject, propertyName, descriptor, throwsItself) : object->methodTable()->defineOwnProperty(object, globalObject, propertyName, descriptor, throwsItself);
+        bool shouldThrowOnDefine = shouldThrow && !hasProperty;
+        bool didDefine = object == cell ? Base::defineOwnProperty(cell, globalObject, propertyName, descriptor, shouldThrowOnDefine) : object->methodTable()->defineOwnProperty(object, globalObject, propertyName, descriptor, shouldThrowOnDefine);
         RETURN_IF_EXCEPTION(scope, false);
         if (!didDefine && shouldThrow)
-            throwTypeError(globalObject, scope, Zig::joinedOr("Cannot redefine property"_s, "Cannot redefine property: "_s, describeProperty(propertyName)));
+            throwTypeError(globalObject, scope, Zig::makeStringWithFallback("Cannot redefine property"_s, "Cannot redefine property: "_s, describeProperty(propertyName)));
         return didDefine;
     };
 
@@ -1662,14 +1663,14 @@ bool NodeVMGlobalObject::defineOwnProperty(JSObject* cell, JSGlobalObject* globa
     // If the property is set on the global as neither writable nor
     // configurable, don't change it on the global or sandbox.
     if (isDeclaredOnGlobalProxy && (slot.attributes() & PropertyAttribute::ReadOnly) != 0 && (slot.attributes() & PropertyAttribute::DontDelete) != 0) {
-        RELEASE_AND_RETURN(scope, defineOn(cell));
+        RELEASE_AND_RETURN(scope, defineOnObject(cell));
     }
 
     // Dispatch through the method table so exotic sandboxes (e.g. Proxy objects)
     // observe the [[DefineOwnProperty]] exactly once, like V8's contextify
     // PropertyDefinerCallback.
     if (descriptor.isAccessorDescriptor()) {
-        RELEASE_AND_RETURN(scope, defineOn(contextifiedObject));
+        RELEASE_AND_RETURN(scope, defineOnObject(contextifiedObject));
     }
 
     // The lookup above may have filled `slot` as cacheable (e.g. a lazy global
@@ -1682,10 +1683,10 @@ bool NodeVMGlobalObject::defineOwnProperty(JSObject* cell, JSGlobalObject* globa
     RETURN_IF_EXCEPTION(scope, false);
 
     if (isDeclaredOnSandbox && !isDeclaredOnGlobalProxy) {
-        RELEASE_AND_RETURN(scope, defineOn(contextifiedObject));
+        RELEASE_AND_RETURN(scope, defineOnObject(contextifiedObject));
     }
 
-    auto did = defineOn(contextifiedObject);
+    auto did = defineOnObject(contextifiedObject);
     RETURN_IF_EXCEPTION(scope, false);
     if (!did) return false;
 
@@ -1771,7 +1772,7 @@ JSC_DEFINE_HOST_FUNCTION(vmModuleCompileFunction, (JSGlobalObject * globalObject
     RefPtr fetcher(NodeVMScriptFetcher::create(vm, importer, jsUndefined()));
 
     // Create the source origin
-    setReferrerOfDefaultLoader(globalObject, *fetcher, options.filename);
+    setDefaultLoaderReferrer(globalObject, *fetcher, options.filename);
     SourceOrigin sourceOrigin { sourceOriginURL(vm, options.filename), *fetcher };
 
     // Process contextExtensions if they exist
@@ -2045,6 +2046,7 @@ __attribute__((minsize)) JSC::JSValue createNodeVMBinding(Zig::GlobalObject* glo
 
 void configureNodeVM(JSC::VM& vm, Zig::GlobalObject* globalObject)
 {
+    BUN_BEGIN_REMOVABLE_ENTRY_POINT(NodeVm, ReturnDefault, void)
     globalObject->m_nodeVMDontContextify.initLater([](const LazyProperty<JSC::JSGlobalObject, Symbol>::Initializer& init) {
         init.set(JSC::Symbol::createWithDescription(init.vm, "vm_dont_contextify"_s));
     });
@@ -2096,6 +2098,7 @@ void configureNodeVM(JSC::VM& vm, Zig::GlobalObject* globalObject)
             init.setConstructor(constructor);
             BUN_END_REMOVABLE_ENTRY_POINT
         });
+    BUN_END_REMOVABLE_ENTRY_POINT
 }
 
 BaseVMOptions::BaseVMOptions(String filename)

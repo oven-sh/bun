@@ -19,12 +19,13 @@ function isMounted(path) {
   return findVFSOrRoot !== undefined && findVFSOrRoot(withoutQuery(path)) !== null;
 }
 
-function isMadeUp(path) {
+/** Whether `path` exists only according to the replaced Module._stat. */
+function isSyntheticPath(path) {
   return replacedStat !== undefined && statOnDisk(path) < 0 && replacedStat(path) >= 0;
 }
 
 function ownsPath(path) {
-  return typeof path === "string" && isAbsolute(path) && (isMounted(path) || isMadeUp(path));
+  return typeof path === "string" && isAbsolute(path) && (isMounted(path) || isSyntheticPath(path));
 }
 
 function stat(path) {
@@ -62,7 +63,7 @@ function nearestPackage(file) {
 }
 
 function readSource(path) {
-  if (isMadeUp(path)) return require("node:fs").readFileSync(path, "utf8");
+  if (isSyntheticPath(path)) return require("node:fs").readFileSync(path, "utf8");
 }
 
 function ownsURL(url) {
@@ -87,7 +88,7 @@ function isRelative(request) {
   return rest === "" || rest[0] === "/" || (process.platform === "win32" && rest[0] === "\\");
 }
 
-function concernsImport(specifier, parentURL) {
+function handlesImport(specifier, parentURL) {
   if (Module.isBuiltin(specifier)) return false;
   if (ownsURL(parentURL) || ownsURL(specifier) || ownsPath(specifier)) return true;
   return isRelative(specifier) && ownsURL(URL.parse(specifier, parentURL)?.href);
@@ -95,24 +96,24 @@ function concernsImport(specifier, parentURL) {
 
 function resolveImport(specifier, parentURL = pathToFileURL(process.cwd() + "/").href, conditions) {
   const importer = { path: fileURLToPath(parentURL), conditions, isESM: true };
-  const namesFile = isRelative(specifier) || isAbsolute(specifier) || URL.canParse(specifier);
-  const url = namesFile ? new URL(specifier, parentURL) : undefined;
+  const isPathOrURL = isRelative(specifier) || isAbsolute(specifier) || URL.canParse(specifier);
+  const url = isPathOrURL ? new URL(specifier, parentURL) : undefined;
   if (url !== undefined && url.protocol !== "file:") return url;
-  const request = namesFile ? fileURLToPath(url) : specifier;
+  const request = isPathOrURL ? fileURLToPath(url) : specifier;
   const directory = parentURL.endsWith("/") ? importer.path : dirname(importer.path);
-  const filename = find(request, namesFile ? [""] : Module._nodeModulePaths(directory), importer);
+  const filename = find(request, isPathOrURL ? [""] : Module._nodeModulePaths(directory), importer);
   if (filename)
     return new URL(isAbsolute(filename) ? pathToFileURL(filename) + (url ? url.search + url.hash : "") : filename);
   const error = $ERR_MODULE_NOT_FOUND(
-    `Cannot find ${namesFile ? "module" : "package"} '${request}' imported from ${importer.path}`,
+    `Cannot find ${isPathOrURL ? "module" : "package"} '${request}' imported from ${importer.path}`,
   );
-  if (namesFile) error.url = url.href;
+  if (isPathOrURL) error.url = url.href;
   throw error;
 }
 
-function concernsRequire(request, parentFilename, paths) {
+function handlesRequire(request, parentFilename, paths) {
   if (Module.isBuiltin(request)) return false;
-  if (replacedStat !== undefined && leadsToMadeUpFile(request, parentFilename, paths)) return true;
+  if (replacedStat !== undefined && resolvesToSyntheticPath(request, parentFilename, paths)) return true;
   if (isAbsolute(request)) return ownsPath(request);
   if (request.startsWith("file:")) return ownsURL(request);
   if ($isArray(paths)) return paths.some(path => typeof path === "string" && ownsPath(resolve(path)));
@@ -122,10 +123,10 @@ function concernsRequire(request, parentFilename, paths) {
   );
 }
 
-function leadsToMadeUpFile(request, parentFilename, paths) {
+function resolvesToSyntheticPath(request, parentFilename, paths) {
   if (typeof parentFilename !== "string") return false;
   try {
-    return isMadeUp(resolveRequire(request, parentFilename, paths, undefined, ["node", "require"]));
+    return isSyntheticPath(resolveRequire(request, parentFilename, paths, undefined, ["node", "require"]));
   } catch {
     return false;
   }
@@ -135,11 +136,11 @@ function getGlobalPaths() {
   return (process.env.NODE_PATH ?? "").split(delimiter).filter(Boolean);
 }
 
-function lookupPaths(request, parentFilename, parent, pathsOfOptions) {
+function lookupPaths(request, parentFilename, parent, optionPaths) {
   if (isAbsolute(request)) return [""];
-  if (isRelative(request)) return pathsOfOptions ?? [dirname(parentFilename)];
-  if (pathsOfOptions) {
-    return [...new Set(pathsOfOptions.flatMap(path => [...Module._nodeModulePaths(path), ...getGlobalPaths()]))];
+  if (isRelative(request)) return optionPaths ?? [dirname(parentFilename)];
+  if (optionPaths) {
+    return [...new Set(optionPaths.flatMap(path => [...Module._nodeModulePaths(path), ...getGlobalPaths()]))];
   }
   const paths = parent?.paths?.length ? parent.paths : Module._nodeModulePaths(dirname(parentFilename));
   return [...paths, ...getGlobalPaths()];
@@ -147,7 +148,7 @@ function lookupPaths(request, parentFilename, parent, pathsOfOptions) {
 
 function tryFile(path) {
   if (stat(path) !== 0) return;
-  return isMadeUp(path) ? require("node:fs").realpathSync(path) : realpathSync(path);
+  return isSyntheticPath(path) ? require("node:fs").realpathSync(path) : realpathSync(path);
 }
 
 function tryExtensions(basePath, extensions) {
@@ -249,8 +250,8 @@ function packageScope(file) {
 
 const virtualFiles = {
   __proto__: null,
-  concernsImport,
-  concernsRequire,
+  handlesImport,
+  handlesRequire,
   didLoad(key) {
     loadedKeys.add(key);
   },

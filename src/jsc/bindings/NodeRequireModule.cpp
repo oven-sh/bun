@@ -24,7 +24,7 @@ namespace Bun {
 using namespace JSC;
 using Status = CyclicModuleRecord::Status;
 
-static String filenameOf(JSCommonJSModule* module)
+static String moduleFilename(JSCommonJSModule* module)
 {
     auto* filename = module ? dynamicDowncast<JSString>(module->filename()) : nullptr;
     return filename ? filename->tryGetValue().data : String();
@@ -32,7 +32,7 @@ static String filenameOf(JSCommonJSModule* module)
 
 static void callHelper(Zig::GlobalObject* globalObject, ASCIILiteral name, const ArgList& args)
 {
-    callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesRequireModule, name, args);
+    callInternalModuleExport(globalObject, InternalModuleRegistry::InternalModulesRequireModule, name, args);
 }
 
 static void throwRequiredInCycle(Zig::GlobalObject* globalObject, ThrowScope& scope, const String& filename, const String& parentFilename)
@@ -121,8 +121,8 @@ struct GraphWalk {
         return record;
     }
 
-    // Answers the message of the error about a cycle. What else fails here is reported by the load that follows.
-    String visit(JSModuleRecord* record, const String& importOfLoadingModule)
+    // Returns the error message for a cycle. Other failures are reported by the load that follows.
+    String visit(JSModuleRecord* record, const String& pendingCycleMessage)
     {
         auto& vm = globalObject->vm();
         auto scope = DECLARE_THROW_SCOPE(vm);
@@ -159,7 +159,7 @@ struct GraphWalk {
             JSValue required = JSValue::decode(JSC__JSMap__get(requireMap, globalObject, JSValue::encode(jsString(vm, key.string()))));
             RETURN_IF_EXCEPTION(scope, {});
             if (auto* commonJS = dynamicDowncast<JSCommonJSModule>(required); commonJS && commonJS->isExecuting && !hasRun)
-                return importOfLoadingModule.isNull() ? message("CommonJS Module "_s) : importOfLoadingModule;
+                return pendingCycleMessage.isNull() ? message("CommonJS Module "_s) : pendingCycleMessage;
 
             auto* entry = loader->registryEntry(key);
             auto* dependency = entry ? dynamicDowncast<JSModuleRecord>(entry->record()) : nullptr;
@@ -173,7 +173,7 @@ struct GraphWalk {
                 continue;
             if (dependency->status() == Status::Evaluating && !hasRun)
                 return message("Module "_s);
-            String found = visit(dependency, importOfLoadingModule.isNull() && isLoading(entry, dependency) ? message("Module "_s) : importOfLoadingModule);
+            String found = visit(dependency, pendingCycleMessage.isNull() && isLoading(entry, dependency) ? message("Module "_s) : pendingCycleMessage);
             RETURN_IF_EXCEPTION(scope, {});
             if (!found.isNull())
                 return found;
@@ -214,8 +214,8 @@ static void checkGraph(Zig::GlobalObject* globalObject, JSModuleLoader* loader, 
         }
         MarkedArgumentBuffer paths;
         if (requirer) {
-            paths.append(jsString(vm, filenameOf(requirer)));
-            for (auto& path : requirer->filenamesOfParents())
+            paths.append(jsString(vm, moduleFilename(requirer)));
+            for (auto& path : requirer->parentFilenames())
                 paths.append(jsString(vm, path));
         }
         auto* requireStack = constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), paths);
@@ -231,7 +231,7 @@ static void checkGraph(Zig::GlobalObject* globalObject, JSModuleLoader* loader, 
     if (requireModuleMode() != RequireModule::LikeNode)
         return;
     if (root->status() == Status::Evaluating || (!cycle.isNull() && GraphWalk::isLoading(entry, root)))
-        return throwRequiredInCycle(globalObject, scope, key.string(), filenameOf(requirer));
+        return throwRequiredInCycle(globalObject, scope, key.string(), moduleFilename(requirer));
     if (!cycle.isNull())
         throwError(globalObject, scope, ErrorCode::ERR_REQUIRE_CYCLE_MODULE, cycle);
 }
@@ -244,10 +244,10 @@ NEVER_INLINE void willRequireESModule(Zig::GlobalObject* globalObject, JSModuleL
     auto scope = DECLARE_THROW_SCOPE(vm);
     MarkedArgumentBuffer args;
     args.append(jsString(vm, key.string()));
-    args.append(jsString(vm, filenameOf(requirer)));
+    args.append(jsString(vm, moduleFilename(requirer)));
     args.append(jsBoolean(Bun__Node__TraceRequireModule == 2));
     if (requireModuleMode() == RequireModule::Disabled)
-        RELEASE_AND_RETURN(scope, callHelper(globalObject, "throwIfJavaScript"_s, args));
+        RELEASE_AND_RETURN(scope, callHelper(globalObject, "throwRequireESMIfJavaScript"_s, args));
     if (Bun__Node__TraceRequireModule) {
         callHelper(globalObject, "trace"_s, args);
         RETURN_IF_EXCEPTION(scope, );
@@ -258,10 +258,10 @@ NEVER_INLINE void willRequireESModule(Zig::GlobalObject* globalObject, JSModuleL
 
 extern "C" bool Bun__hasChangedRequireExtensions(JSGlobalObject*);
 
-NEVER_INLINE void willRequireWithoutRequireModule(Zig::GlobalObject* globalObject, const String& key, const String& referrer)
+NEVER_INLINE void willRequireWithESMDisabled(Zig::GlobalObject* globalObject, const String& key, const String& referrer)
 {
-    BUN_REMOVABLE_DEFINITION(Tools, willRequireWithoutRequireModule);
-    BUN_REMOVABLE_DEFINITION(RuntimeTranspiler, willRequireWithoutRequireModule);
+    BUN_REMOVABLE_DEFINITION(Tools, willRequireWithESMDisabled);
+    BUN_REMOVABLE_DEFINITION(RuntimeTranspiler, willRequireWithESMDisabled);
     if (!key.endsWith(".js"_s) || globalObject->vm().hasCompiledCode() || globalObject->moduleHooks() || Bun__hasChangedRequireExtensions(globalObject))
         return;
     MarkedArgumentBuffer args;
@@ -297,13 +297,13 @@ NEVER_INLINE void didFindESModuleInRequireCache(Zig::GlobalObject* globalObject,
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* loader = moduleLoaderOf(globalObject, scope, module->moduleGraph());
     RETURN_IF_EXCEPTION(scope, );
-    String filename = filenameOf(module);
+    String filename = moduleFilename(module);
     auto* entry = loader->registryEntry(Identifier::fromString(vm, filename));
     if (auto* record = entry ? dynamicDowncast<JSModuleRecord>(entry->record()) : nullptr; record && record->status() != Status::Evaluated)
-        throwRequiredInCycle(globalObject, scope, filename, filenameOf(module->m_parent.get()));
+        throwRequiredInCycle(globalObject, scope, filename, moduleFilename(module->m_parent.get()));
 }
 
-void warnThatModuleParentIsDeprecated(Zig::GlobalObject* globalObject)
+void emitModuleParentDeprecationWarning(Zig::GlobalObject* globalObject)
 {
     if (!Bun__Node__ProcessPendingDeprecation || globalObject->vm().hasCompiledCode() || std::exchange(globalObject->hasWarnedAboutModuleParent, true)) [[likely]]
         return;
@@ -327,10 +327,10 @@ JSValue loadWithRelativeResolveCache(Zig::GlobalObject* globalObject, JSValue re
     args.append(require);
     args.append(request);
     args.append(parent);
-    return callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesRequireModule, "load"_s, args);
+    return callInternalModuleExport(globalObject, InternalModuleRegistry::InternalModulesRequireModule, "load"_s, args);
 }
 
-URL willImportWithDefaultLoaderOfVM(Zig::GlobalObject* globalObject, const URL& referrer)
+URL prepareVMDefaultLoaderImport(Zig::GlobalObject* globalObject, const URL& referrer)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -344,15 +344,15 @@ URL willImportWithDefaultLoaderOfVM(Zig::GlobalObject* globalObject, const URL& 
     }
     MarkedArgumentBuffer args;
     args.append(jsString(vm, referrer.string()));
-    JSValue result = callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesRequireModule, "willImportWithDefaultLoaderOfVM"_s, args);
+    JSValue result = callInternalModuleExport(globalObject, InternalModuleRegistry::InternalModulesRequireModule, "prepareVMDefaultLoaderImport"_s, args);
     RETURN_IF_EXCEPTION(scope, {});
     String url = result.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     return URL { url };
 }
 
-// A getter under `exports` is asked once a require(), by whoever returns its answer.
-static JSObject* exportsHeldAsValue(VM& vm, JSCommonJSModule* module)
+// Does not call an `exports` getter: that runs once per require(), in the caller that returns its value.
+static JSObject* exportsDataProperty(VM& vm, JSCommonJSModule* module)
 {
     JSValue exports = module->getDirect(vm, WebCore::builtinNames(vm).exportsPublicName());
     return exports && !exports.isGetterSetter() && !exports.isCustomGetterSetter() ? exports.getObject() : nullptr;
@@ -361,26 +361,26 @@ static JSObject* exportsHeldAsValue(VM& vm, JSCommonJSModule* module)
 NEVER_INLINE void didRequireInCycle(Zig::GlobalObject* globalObject, JSCommonJSModule* module)
 {
     BUN_REMOVABLE_DEFINITION(Tools, didRequireInCycle);
-    JSObject* exports = exportsHeldAsValue(globalObject->vm(), module);
+    JSObject* exports = exportsDataProperty(globalObject->vm(), module);
     if (!exports || exports->type() == ProxyObjectType || exports->getPrototypeDirect() != globalObject->objectPrototype())
         return;
     module->wasRequiredInCycle = true;
     MarkedArgumentBuffer args;
     args.append(exports);
-    callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesCircularRequire, "warnAboutMissingProperties"_s, args);
+    callInternalModuleExport(globalObject, InternalModuleRegistry::InternalModulesCircularRequire, "installCircularRequireWarning"_s, args);
 }
 
-NEVER_INLINE void didLoadModuleOfCycle(Zig::GlobalObject* globalObject, JSCommonJSModule* module)
+NEVER_INLINE void didLoadModuleInCycle(Zig::GlobalObject* globalObject, JSCommonJSModule* module)
 {
-    BUN_REMOVABLE_DEFINITION(Tools, didLoadModuleOfCycle);
+    BUN_REMOVABLE_DEFINITION(Tools, didLoadModuleInCycle);
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     module->wasRequiredInCycle = false;
-    JSObject* exports = exportsHeldAsValue(globalObject->vm(), module);
+    JSObject* exports = exportsDataProperty(globalObject->vm(), module);
     if (!exports)
         return;
     MarkedArgumentBuffer args;
     args.append(exports);
-    JSValue warns = callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesCircularRequire, "warnsAboutMissingProperties"_s, args);
+    JSValue warns = callInternalModuleExport(globalObject, InternalModuleRegistry::InternalModulesCircularRequire, "hasCircularRequireWarning"_s, args);
     RETURN_IF_EXCEPTION(scope, );
     // The module may have frozen its exports meanwhile.
     if (warns.isTrue())

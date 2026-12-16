@@ -63,14 +63,14 @@ static bool isExposedInShadowRealm(StringView name)
         || std::ranges::any_of(names, [&](auto exposed) { return name == exposed; });
 }
 
-NEVER_INLINE void restrictShadowRealmLikeNode(Zig::GlobalObject* globalObject)
+NEVER_INLINE void applyNodeShadowRealmRestrictions(Zig::GlobalObject* globalObject)
 {
-    BUN_REMOVABLE_DEFINITION(Tools, restrictShadowRealmLikeNode);
-    BUN_REMOVABLE_DEFINITION(RuntimeTranspiler, restrictShadowRealmLikeNode);
+    BUN_REMOVABLE_DEFINITION(Tools, applyNodeShadowRealmRestrictions);
+    BUN_REMOVABLE_DEFINITION(RuntimeTranspiler, applyNodeShadowRealmRestrictions);
     auto& vm = globalObject->vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-    globalObject->isShadowRealmLikeNode = true;
-    VM::DeletePropertyModeScope ignoresConfigurable(vm, VM::DeletePropertyMode::IgnoreConfigurable);
+    globalObject->isNodeShadowRealm = true;
+    VM::DeletePropertyModeScope deleteModeScope(vm, VM::DeletePropertyMode::IgnoreConfigurable);
     auto remove = [&](ASCIILiteral name) {
         JSCell::deleteProperty(globalObject, globalObject, Identifier::fromString(vm, name));
         CLEAR_IF_EXCEPTION(scope);
@@ -128,8 +128,8 @@ JSC_DEFINE_CUSTOM_SETTER(replaceHiddenGlobal, (JSGlobalObject * lexicalGlobalObj
     return true;
 }
 
-static JSC_DECLARE_CUSTOM_GETTER(reifyNavigatorOfNode);
-JSC_DEFINE_CUSTOM_GETTER(reifyNavigatorOfNode, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue holder, PropertyName name))
+static JSC_DECLARE_CUSTOM_GETTER(reifyNodeNavigator);
+JSC_DEFINE_CUSTOM_GETTER(reifyNodeNavigator, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue holder, PropertyName name))
 {
     auto& vm = lexicalGlobalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -157,16 +157,16 @@ JSC_DEFINE_CUSTOM_SETTER(replaceEnumerableGlobal, (JSGlobalObject * lexicalGloba
 }
 
 // Started as `node`: what for-in and Object.keys() list of the global object, and its tag.
-extern "C" [[ZIG_EXPORT(nothrow)]] NEVER_INLINE void Bun__enumerateGlobalsLikeNode(Zig::GlobalObject* globalObject)
+extern "C" [[ZIG_EXPORT(nothrow)]] NEVER_INLINE void Bun__applyNodeGlobalEnumerability(Zig::GlobalObject* globalObject)
 {
-    BUN_REMOVABLE_DEFINITION(Tools, Bun__enumerateGlobalsLikeNode);
+    BUN_REMOVABLE_DEFINITION(Tools, Bun__applyNodeGlobalEnumerability);
     auto& vm = globalObject->vm();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     if (globalObject->getDirect(vm, vm.propertyNames->toStringTagSymbol))
         return;
     globalObject->putDirect(vm, vm.propertyNames->toStringTagSymbol, jsNontrivialString(vm, "global"_s), PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
 
-    auto hideOwn = [&](const Identifier& name) {
+    auto makeNonEnumerable = [&](const Identifier& name) {
         unsigned attributes;
         JSValue own = globalObject->getDirect(vm, name, attributes);
         if (!own)
@@ -187,15 +187,15 @@ extern "C" [[ZIG_EXPORT(nothrow)]] NEVER_INLINE void Bun__enumerateGlobalsLikeNo
         if (value.attributes() & PropertyAttribute::DontEnum || isEnumerableInNode(value.m_key))
             continue;
         auto name = Identifier::fromString(vm, value.m_key);
-        if (!hideOwn(name))
+        if (!makeNonEnumerable(name))
             globalObject->putDirectCustomAccessor(vm, name, lazy, attributesForStructure(value.attributes()) | PropertyAttribute::DontEnum | PropertyAttribute::CustomValue);
     }
     for (auto name : { "self"_s, "onmessage"_s, "onerror"_s })
-        hideOwn(Identifier::fromString(vm, name));
+        makeNonEnumerable(Identifier::fromString(vm, name));
 
-    if (auto name = Identifier::fromString(vm, "navigator"_s); !globalObject->getDirect(vm, name) && !Bindgen::Generated::JSGlobalScope::isOfExperimentalWebWorker(globalObject)) {
-        globalObject->putDirectCustomAccessor(vm, name, CustomGetterSetter::create(vm, reifyNavigatorOfNode, replaceEnumerableGlobal), PropertyAttribute::CustomValue | 0);
-        globalObject->putDirectCustomAccessor(vm, Identifier::fromString(vm, "Navigator"_s), CustomGetterSetter::create(vm, reifyNavigatorOfNode, replaceHiddenGlobal), PropertyAttribute::DontEnum | PropertyAttribute::CustomValue);
+    if (auto name = Identifier::fromString(vm, "navigator"_s); !globalObject->getDirect(vm, name) && !Bindgen::Generated::JSGlobalScope::isExperimentalWebWorker(globalObject)) {
+        globalObject->putDirectCustomAccessor(vm, name, CustomGetterSetter::create(vm, reifyNodeNavigator, replaceEnumerableGlobal), PropertyAttribute::CustomValue | 0);
+        globalObject->putDirectCustomAccessor(vm, Identifier::fromString(vm, "Navigator"_s), CustomGetterSetter::create(vm, reifyNodeNavigator, replaceHiddenGlobal), PropertyAttribute::DontEnum | PropertyAttribute::CustomValue);
     }
 }
 

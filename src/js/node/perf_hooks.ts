@@ -63,8 +63,13 @@ const loopCounters = $bindgen("node_timing.bind.ts", "loopCounters");
 const loopTimes = $bindgen("node_timing.bind.ts", "loopTimes");
 $bindgen("node_timing.bind.ts", "didLoadPerfHooks")();
 
-const ownGetter = (get: () => unknown, enumerable = true) => ({ __proto__: null, enumerable, configurable: true, get });
-const ownValue = (value: unknown) => ({ __proto__: null, enumerable: true, configurable: true, value });
+const getterDescriptor = (get: () => unknown, enumerable = true) => ({
+  __proto__: null,
+  enumerable,
+  configurable: true,
+  get,
+});
+const valueDescriptor = (value: unknown) => ({ __proto__: null, enumerable: true, configurable: true, value });
 
 function uvMetricsInfo() {
   const counters = loopCounters();
@@ -90,20 +95,20 @@ class PerformanceNodeTiming {
 
   constructor() {
     Object.defineProperties(this, {
-      name: ownValue("node"),
-      entryType: ownValue("node"),
-      startTime: ownValue(0),
-      duration: ownGetter(() => performance.now()),
+      name: valueDescriptor("node"),
+      entryType: valueDescriptor("node"),
+      startTime: valueDescriptor(0),
+      duration: getterDescriptor(() => performance.now()),
       // The indices are those of `Milestone` in src/jsc/node_timing.rs.
-      nodeStart: ownGetter(() => milestone(0)),
-      v8Start: ownGetter(() => milestone(1)),
-      environment: ownGetter(() => milestone(2)),
-      loopStart: ownGetter(() => milestone(4)),
-      loopExit: ownGetter(() => milestone(5)),
-      bootstrapComplete: ownGetter(() => milestone(3)),
-      idleTime: ownGetter(() => loopTimes()?.idle ?? 0),
-      uvMetricsInfo: ownGetter(uvMetricsInfo),
-      uvMetricsInfoBigInt: ownGetter(uvMetricsInfoBigInt, false),
+      nodeStart: getterDescriptor(() => milestone(0)),
+      v8Start: getterDescriptor(() => milestone(1)),
+      environment: getterDescriptor(() => milestone(2)),
+      loopStart: getterDescriptor(() => milestone(4)),
+      loopExit: getterDescriptor(() => milestone(5)),
+      bootstrapComplete: getterDescriptor(() => milestone(3)),
+      idleTime: getterDescriptor(() => loopTimes()?.idle ?? 0),
+      uvMetricsInfo: getterDescriptor(uvMetricsInfo),
+      uvMetricsInfoBigInt: getterDescriptor(uvMetricsInfoBigInt, false),
     });
   }
 
@@ -189,14 +194,14 @@ class PerformanceObserverForNodeTypes extends PerformanceObserver {
       const nodeTypes = requested.filter(type => kNodeEntryTypes.has(type));
       let registration = this[kNodeObserver];
       let webTypes: string[] | undefined;
-      let namesGC = false;
+      let includesGC = false;
       if (nodeTypes.length > 0) {
         webTypes = requested.filter(type => !kNodeEntryTypes.has(type));
-        namesGC = nodeTypes.includes("gc");
-        // The native class knows no 'gc' type. It makes its checks for a request that names 'gc' once, before anything here changes: with the web types of the request, or with the request as it is where it has none.
-        if (namesGC) super.observe(webTypes.length > 0 ? { ...options, entryTypes: webTypes } : options);
+        includesGC = nodeTypes.includes("gc");
+        // The native class has no 'gc' type. Let it validate the request before any state changes: pass only the web types, or the request unchanged if it has none.
+        if (includesGC) super.observe(webTypes.length > 0 ? { ...options, entryTypes: webTypes } : options);
         registration ??= this[kNodeObserver] = new NodeEntryObserver(this[kObserverCallback], this);
-        if (namesGC) require("internal/perf_hooks/gc").observeGC(registration);
+        if (includesGC) require("internal/perf_hooks/gc").observeGC(registration);
       }
       if (registration) {
         if (isTypeMode) {
@@ -225,7 +230,7 @@ class PerformanceObserverForNodeTypes extends PerformanceObserver {
         // A non-empty webTypes set alongside a node type is only possible in
         // entryTypes mode (observe({type}) requests exactly one type), so the
         // forwarded subscription is always an entryTypes one.
-        return namesGC ? undefined : super.observe({ ...options, entryTypes: webTypes });
+        return includesGC ? undefined : super.observe({ ...options, entryTypes: webTypes });
       }
     }
     return super.observe(options);

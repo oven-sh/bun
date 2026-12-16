@@ -85,7 +85,7 @@ static bool call(JSGlobalObject* globalObject, JSValue timerObject, JSValue call
     return hadException;
 }
 
-extern "C" bool Bun__JSTimeout__isCallbackOfProgram(EncodedJSValue callbackValue)
+extern "C" bool Bun__JSTimeout__isUserCallback(EncodedJSValue callbackValue)
 {
     JSValue callback = JSValue::decode(callbackValue);
     if (auto* wrapper = dynamicDowncast<AsyncContextFrame>(callback))

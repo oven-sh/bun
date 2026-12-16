@@ -772,49 +772,62 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
 
     /// Shared ctx→transpiler/resolver option projection used by [`boot`] and
     /// [`boot_standalone`].
-    fn wire_transpiler_from_ctx(b: &mut Transpiler<'_>, ctx: &mut ContextData) {
+    fn transpiler_configuration(ctx: &mut ContextData) -> impl FnOnce(&mut Transpiler<'_>) + use<> {
         use bun_options_types::context::MacroOptions;
         use bun_options_types::offline_mode::OfflineMode;
+        use bun_resolver::package_json::MacroImportReplacementMap;
 
-        b.resolver.install = ctx.install.take();
-        b.resolver.opts.global_cache = ctx.debug.global_cache;
+        let install = ctx.install.take();
+        let global_cache = ctx.debug.global_cache;
         let offline = ctx
             .debug
             .offline_mode_setting
             .unwrap_or(OfflineMode::Online);
-        b.resolver.opts.install_preference = offline;
-        b.options.global_cache = ctx.debug.global_cache;
-        b.options.install_preference = offline;
-        b.resolver.env_loader = ::core::ptr::NonNull::new(b.env);
-        if ctx.runtime_options.eval.reads_configuration {
-            b.resolver.opts.packages_require_like_node();
+        let reads_configuration = ctx.runtime_options.eval.reads_configuration;
+        let minify_identifiers = ctx.bundler_options.minify_identifiers;
+        let minify_whitespace = ctx.bundler_options.minify_whitespace;
+        let ignore_dce_annotations = ctx.bundler_options.ignore_dce_annotations;
+        let no_macros = matches!(ctx.debug.macros, MacroOptions::Disable);
+        // `ContextData::MacroMap` and
+        // `BundleOptions::macro_remap` are both
+        // `ArrayHashMap<Box<[u8]>, ArrayHashMap<Box<[u8]>, Box<[u8]>>>`
+        // but with different hasher contexts (`Auto` vs
+        // `BoxedSliceContext`), so re-seat by iterating instead of move.
+        // Cold path (only hit when bunfig declares `[macros]`).
+        let mut macro_remap: Vec<(Box<[u8]>, MacroImportReplacementMap)> = Vec::new();
+        if let MacroOptions::Map(macros) = &ctx.debug.macros {
+            for (k, v) in macros.iter() {
+                let mut inner = MacroImportReplacementMap::default();
+                for (ik, iv) in v.iter() {
+                    inner.put(ik, iv.clone());
+                }
+                macro_remap.push((k.clone(), inner));
+            }
         }
 
-        b.options.minify_identifiers = ctx.bundler_options.minify_identifiers;
-        b.options.minify_whitespace = ctx.bundler_options.minify_whitespace;
-        b.options.ignore_dce_annotations = ctx.bundler_options.ignore_dce_annotations;
-        // resolver's forward-decl `BundleOptions` does not project
-        // `minify_*` (resolver never reads them).
-
-        match &mut ctx.debug.macros {
-            MacroOptions::Disable => b.options.no_macros = true,
-            MacroOptions::Map(macros) => {
-                // `ContextData::MacroMap` and
-                // `BundleOptions::macro_remap` are both
-                // `ArrayHashMap<Box<[u8]>, ArrayHashMap<Box<[u8]>, Box<[u8]>>>`
-                // but with different hasher contexts (`Auto` vs
-                // `BoxedSliceContext`), so re-seat by iterating instead of move.
-                // Cold path (only hit when bunfig declares `[macros]`).
-                for (k, v) in macros.iter() {
-                    let mut inner =
-                        bun_resolver::package_json::MacroImportReplacementMap::default();
-                    for (ik, iv) in v.iter() {
-                        inner.put(ik, iv.clone());
-                    }
-                    b.options.macro_remap.put(k, inner);
-                }
+        move |b: &mut Transpiler<'_>| {
+            b.resolver.install = install;
+            b.resolver.opts.global_cache = global_cache;
+            b.resolver.opts.install_preference = offline;
+            b.options.global_cache = global_cache;
+            b.options.install_preference = offline;
+            b.resolver.env_loader = ::core::ptr::NonNull::new(b.env);
+            if reads_configuration {
+                b.resolver.opts.packages_require_like_node();
             }
-            MacroOptions::Unspecified => {}
+
+            b.options.minify_identifiers = minify_identifiers;
+            b.options.minify_whitespace = minify_whitespace;
+            b.options.ignore_dce_annotations = ignore_dce_annotations;
+            // resolver's forward-decl `BundleOptions` does not project
+            // `minify_*` (resolver never reads them).
+
+            if no_macros {
+                b.options.no_macros = true;
+            }
+            for (k, inner) in macro_remap {
+                b.options.macro_remap.put(&k, inner);
+            }
         }
     }
 
@@ -910,13 +923,9 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
     /// `bun --watch` is one process, which starts itself again. Only Node's ways to ask for a watch get a second one,
     /// and not where the files to watch are found before there is a program to run.
     #[cold]
-    fn is_watched_from_another_process(
-        ctx: &ContextData,
-        path: &[u8],
-        loader: Option<Loader>,
-    ) -> bool {
+    fn needs_watch_supervisor(ctx: &ContextData, path: &[u8], loader: Option<Loader>) -> bool {
         ctx.debug.hot_reload == cli::command::HotReload::Watch
-            && cli::node_options::needs_watch_mode_of_node()
+            && cli::node_options::needs_node_watch_mode()
             && ctx.runtime_options.eval.script.is_empty()
             && !ctx.runtime_options.check
             && !crate::cli::run_compiled::is_requested(ctx)
@@ -961,7 +970,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
 
         if ctx.debug.watch_flag
             && let BootMain::File { path, loader } = &main
-            && Self::is_watched_from_another_process(ctx, path, *loader)
+            && Self::needs_watch_supervisor(ctx, path, *loader)
         {
             cli::watch_mode::run(ctx, Some(path));
         }
@@ -994,7 +1003,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             };
             let mut entry_points = vec![path];
             entry_points.extend(ctx.preloads.iter().cloned());
-            crate::cli::run_compiled::start(ctx, entry_points, 0);
+            crate::cli::run_compiled::start(ctx, entry_points, 0, &Default::default());
         }
         crate::cli::run_compiled::read_no_environment_file_again(ctx);
 
@@ -1108,7 +1117,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
 
         // ctx → transpiler/resolver option mapping.
         let defines_ok = vm.transpiler.with_mut(|b| {
-            Self::wire_transpiler_from_ctx(b, ctx);
+            Self::transpiler_configuration(ctx)(b);
             b.options.env.behavior = api::DotEnvBehavior::LoadAllWithoutInlining;
             b.configure_defines().is_ok()
         });
@@ -1125,7 +1134,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                         b.options.loaders.put(extension, Loader::Js);
                     }
                 }
-                cli::node_options::apply_env_files_of_node(b.env_mut());
+                cli::node_options::apply_node_env_files(b.env_mut());
             });
         }
 
@@ -1255,16 +1264,16 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         let entry: &'static [u8] = Box::leak(entry_path);
         vm.set_main(Some(entry));
 
-        let defines_ok = vm.transpiler.with_mut(|b| {
-            Self::wire_transpiler_from_ctx(b, ctx);
-
-            // `serve_plugins` / `bunfig_path` (standalone-only).
-            b.options.serve_plugins = ctx.args.serve_plugins.take().map(Vec::into_boxed_slice);
-            b.options.bunfig_path = ::core::mem::take(&mut ctx.args.bunfig_path);
-
+        let configure_from_ctx = Self::transpiler_configuration(ctx);
+        // `serve_plugins` / `bunfig_path` (standalone-only).
+        let serve_plugins = ctx.args.serve_plugins.take().map(Vec::into_boxed_slice);
+        let bunfig_path = ::core::mem::take(&mut ctx.args.bunfig_path);
+        let skips_env_files = graph.flags.contains(GraphFlags::DISABLE_DEFAULT_ENV_FILES);
+        let defines_ok = (vm.transpiler).configure_with_defines(skips_env_files, move |b| {
+            configure_from_ctx(b);
+            b.options.serve_plugins = serve_plugins;
+            b.options.bunfig_path = bunfig_path;
             bun_standalone_graph::StandaloneModuleGraph::apply_standalone_runtime_flags(b, graph);
-
-            b.configure_defines().is_ok()
         });
         if !defines_ok {
             crate::run_main::fail_with_build_error(vm);
@@ -1345,7 +1354,7 @@ fn start_process_timeout(vm: &VirtualMachine, duration: &[u8]) {
             writes_report: bool,
         );
     }
-    let Some(milliseconds) = cli::node_options::duration_in_milliseconds(duration) else {
+    let Some(milliseconds) = cli::node_options::parse_duration_ms(duration) else {
         return;
     };
     let left = milliseconds.saturating_sub(vm.origin_timer.elapsed().as_millis() as u64);
@@ -1514,7 +1523,7 @@ impl Run<'_> {
             crate::dispatch::fold(preconnect());
         }
 
-        if ctx.runtime_options.drops_inspector_signal {
+        if ctx.runtime_options.is_sigusr1_disabled {
             #[cfg(unix)]
             {
                 unsafe extern "C" {
@@ -1522,9 +1531,10 @@ impl Run<'_> {
                 }
                 Bun__dropInspectorSignal();
             }
-        } else if ctx.runtime_options.inspects_on_signal
+        } else if ctx.runtime_options.starts_inspector_on_signal
             && !crate::cli::run_compiled::runs_compiled_code()
             && bun_core::env_var::is_trusted()
+            && bun_core::env_var::node_trusts_environment()
         {
             unsafe extern "C" {
                 safe fn Bun__installInspectorSignalHandler();
@@ -1594,7 +1604,7 @@ impl Run<'_> {
             Some(Ok(promise)) => {
                 if promise.status() == PromiseStatus::Rejected {
                     let result = promise.result(vm.jsc_vm());
-                    let handled = vm.uncaught_exception_of_entry_point(global, result);
+                    let handled = vm.entry_point_uncaught_exception(global, result);
                     promise.set_handled();
                     vm.pending_internal_promise_reported_at
                         .set(vm.hot_reload_counter.get());
@@ -3048,7 +3058,7 @@ impl RunCommand {
             Ordering::Relaxed,
         );
         if let Some(name) = options.text("--run") {
-            return Self::run_task_of_node(ctx, name);
+            return Self::run_node_task(ctx, name);
         }
         if options.flag("--version") {
             Output::println(format_args!(
@@ -3065,7 +3075,7 @@ impl RunCommand {
         Self::exec_startup_snapshot_if_used(ctx, CommandTag::RunAsNodeCommand);
 
         let first = ctx.positionals.first().map_or(&b""[..], |it| it);
-        let names_file = !first.is_empty() && first != b"-";
+        let has_file_arg = !first.is_empty() && first != b"-";
         if first == b"inspect" {
             Self::exec_inspect(ctx);
             return Ok(());
@@ -3074,7 +3084,7 @@ impl RunCommand {
             cli::node_options::print_help();
             Global::exit(0);
         }
-        if ctx.runtime_options.watches_like_node {
+        if ctx.runtime_options.uses_node_watch_mode {
             cli::watch_mode::run(ctx, None);
         }
         let interactive = options.flag("--interactive");
@@ -3085,19 +3095,19 @@ impl RunCommand {
             }
         }
         if options.flag("--check") {
-            let main = match names_file {
+            let main = match has_file_arg {
                 true => NodeMain::Check,
                 false => NodeMain::CheckStdin,
             };
             Self::exec_node_main(ctx, main);
         }
-        if ctx.runtime_options.node_runner {
+        if ctx.runtime_options.uses_node_runner {
             return Self::exec_node_runner(ctx);
         }
         if let Some(source) = ctx.runtime_options.vfs_load {
             return Self::exec_vfs_load(ctx, source);
         }
-        if !names_file {
+        if !has_file_arg {
             if interactive || Output::is_stdin_tty() {
                 ctx.passthrough.splice(..0, ctx.positionals.drain(..));
                 return Self::exec_node_repl(ctx);
@@ -3138,9 +3148,9 @@ impl RunCommand {
     /// `node --run`: https://github.com/nodejs/node/blob/v26.12.1/src/node_task_runner.cc
     #[cold]
     #[optimize(size)]
-    fn run_task_of_node(ctx: &mut ContextData, name: &[u8]) -> crate::Result<()> {
+    fn run_node_task(ctx: &mut ContextData, name: &[u8]) -> crate::Result<()> {
         use bstr::BStr;
-        use cli::script_or_command::NoScripts;
+        use cli::script_or_command::ScriptsError;
         fn fail(exit_code: u32, message: ::core::fmt::Arguments<'_>) -> ! {
             Output::print_error(message);
             Global::exit(exit_code)
@@ -3154,14 +3164,14 @@ impl RunCommand {
             );
         };
         let shown_path = BStr::new(&path);
-        let scripts = match cli::script_or_command::scripts_of(&path, &contents) {
+        let scripts = match cli::script_or_command::parse_scripts(&path, &contents) {
             Ok(scripts) => scripts,
-            Err(NoScripts::Unparsable) => fail(1, format_args!("Can't parse {shown_path}\n")),
-            Err(NoScripts::RootIsNoObject) => fail(
+            Err(ScriptsError::Unparsable) => fail(1, format_args!("Can't parse {shown_path}\n")),
+            Err(ScriptsError::RootNotObject) => fail(
                 1,
                 format_args!("Root value unexpected not an object for {shown_path}\n\n"),
             ),
-            Err(NoScripts::NoField) => fail(
+            Err(ScriptsError::MissingField) => fail(
                 1,
                 format_args!("Can't find \"scripts\" field in {shown_path}\n"),
             ),
@@ -3184,16 +3194,17 @@ impl RunCommand {
         bun_resolver::fs::FileSystem::init(None)?;
         let env: &'static mut DotEnv::Loader = Box::leak(Box::new(DotEnv::Loader::init()));
         env.load_process();
-        cli::node_options::apply_env_files_of_node(env);
+        cli::node_options::apply_node_env_files(env);
         env.map.put(b"NODE_RUN_SCRIPT_NAME", name);
         env.map.put(b"NODE_RUN_PACKAGE_JSON_PATH", &path);
         let mut shell_path = Vec::new();
-        let with_missing = Self::path_for_run(env, b"", Some(&mut shell_path), &cwd, false)?;
+        let path_with_missing_dirs =
+            Self::path_for_run(env, b"", Some(&mut shell_path), &cwd, false)?;
         let bins: Vec<_> = paths::ancestors(&cwd)
             .map(|dir| paths::Path::from_parts(&[dir, b"node_modules/.bin"]))
             .collect();
         let bins_len: usize = bins.iter().map(|bin| bin.len() + 1).sum();
-        let mut search_path = with_missing;
+        let mut search_path = path_with_missing_dirs;
         search_path.truncate(search_path.len() - shell_path.len() - bins_len);
         for bin in &bins {
             if bun_sys::directory_exists_at(Fd::cwd(), bin).unwrap_or(false) {

@@ -18,14 +18,14 @@ struct WorkerResourceLimits {
 };
 
 struct HeapLimitState {
-    // By which the limit of the engine has been raised.
+    // How far the engine's limit has been raised.
     size_t allowanceForExternalStrings { 0 };
-    // The engine does not call back for strings that have died.
+    // The engine has no callback for collected strings.
     std::unique_ptr<JSC::HeapObserver> allowanceObserver;
-    enum class Finding : uint8_t { None,
-        StringsHaveDied,
-        IsAboveLimit };
-    std::atomic<Finding> findingOfObserver { Finding::None };
+    enum class ObserverResult : uint8_t { None,
+        ExternalStringsFreed,
+        AboveLimit };
+    std::atomic<ObserverResult> observerResult { ObserverResult::None };
     size_t maxYoungGenerationSize { 0 };
     // False for a limit that is only there for the diagnostics.
     bool endsExecution { true };

@@ -14,10 +14,17 @@ const {
   validateObject,
   validateString,
 } = require("internal/validators");
-const { emitExperimentalWarning, kEmptyObject, optionOf } = require("internal/shared");
+const { emitExperimentalWarning, kEmptyObject, readOption } = require("internal/shared");
 
 const nodeFsConstants: typeof $processBindingConstants.fs & { O_RSYNC?: number } = $processBindingConstants.fs;
 const fillRandom = $bindgen("CryptoInternals.bind.ts", "fillRandom");
+
+/** The calls of `realPathBinding` that follow no symbolic link. */
+type RealPathFs = Pick<
+  $BunModules["node:fs"],
+  `${"link" | "lstat" | "mkdir" | "open" | "readdir" | "readlink" | "rename" | "rmdir" | "symlink" | "unlink" | "utimes"}Sync`
+>;
+const realPathBinding = $bindgen("node_fs_binding.bind.ts", "realPathBinding") as unknown as RealPathFs;
 
 interface WASIBindings {
   hrtime: () => bigint;
@@ -55,6 +62,7 @@ interface WASIFileDescriptor {
   real: number;
   filetype?: number;
   rights: { base: bigint; inheriting: bigint };
+  /** Without symbolic links when it was opened. The guest can put one in its place, so it is not resolved again. */
   path: string;
   fakePath?: string;
   offset?: bigint;
@@ -429,7 +437,6 @@ const SIGNAL_MAP = {
   [WASI_SIGVTALRM]: "SIGVTALRM",
 };
 
-let fs: $BunModules["node:fs"];
 var warnedAboutSleep = false;
 var SC_OPEN_MAX = 32768;
 
@@ -616,11 +623,6 @@ function getDefaults() {
       __proto__: require("node:path"),
       join: $bindgen("node_path.bind.ts", "joinWithOriginalNormalize"),
       resolve: $bindgen("node_path.bind.ts", "resolveWithRealCwd"),
-      // Both arguments are resolved.
-      relative:
-        process.platform === "win32"
-          ? $bindgen("node_path.bind.ts", "tryRelativeWin32")
-          : $bindgen("node_path.bind.ts", "tryRelativePosix"),
     } as unknown as WASIBindings["path"],
   };
 
@@ -718,9 +720,9 @@ class WASI {
       stdout = 1,
       stderr = 2,
     } = {
-      stdin: optionOf(wasiConfig, "stdin"),
-      stdout: optionOf(wasiConfig, "stdout"),
-      stderr: optionOf(wasiConfig, "stderr"),
+      stdin: readOption(wasiConfig, "stdin"),
+      stdout: readOption(wasiConfig, "stdout"),
+      stderr: readOption(wasiConfig, "stderr"),
     };
     validateInt32(stdin, "options.stdin", 0);
     validateInt32(stdout, "options.stdout", 0);
@@ -738,7 +740,7 @@ class WASI {
     this.view = void 0 as unknown as DataView;
     this.bindings = wasiConfig.bindings || defaultConfig.bindings;
     const bindings = this.bindings;
-    fs = bindings.fs;
+    const fs = bindings.fs;
     this.FD_MAP = /* @__PURE__ */ new Map([
       [
         WASI_STDIN_FILENO,
@@ -780,7 +782,9 @@ class WASI {
     const path = bindings.path;
     for (const [k, v] of preopens) {
       let real: number;
+      let realPath: string;
       try {
+        realPath = fs.realpathSync(v);
         real = fs.openSync(v, nodeFsConstants.O_RDONLY | (nodeFsConstants.O_DIRECTORY || 0));
       } catch (openError: any) {
         for (const [fd, opened] of this.FD_MAP) {
@@ -801,7 +805,7 @@ class WASI {
           inheriting: RIGHTS_DIRECTORY_INHERITING,
         },
         fakePath: k,
-        path: require("node:util/types").isStringObject(v) ? String(v) : v,
+        path: realPath,
       });
     }
     // The buffer that this.view is a view of.
@@ -872,11 +876,71 @@ class WASI {
       }
       return stats;
     };
+    const isContained = (parent: string, child: string) =>
+      child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
+    const isNative = process.platform !== "win32" && fs === require("node:fs");
+    // Every path of the guest is used through this: another thread or process can put a link in it after the check.
+    const realFs: RealPathFs = isNative ? realPathBinding : fs;
+    // A real path need not be UTF-8. As a string it has one character for each byte.
+    const encoding = isNative ? "latin1" : "utf8";
+    const toByteString = (text: string | Buffer) => (isNative ? Buffer.from(text) : text).toString(encoding);
+    const toHostPath = (bytes: string) => (isNative ? Buffer.from(bytes, encoding) : bytes);
+    // How many directories a link climbs. After a name, which can be a link, ".." leads anywhere. The host follows it.
+    const countParentSteps = (target: string) => {
+      const names = target.split(/[\\/]/).filter(name => name !== "" && name !== ".");
+      const count = names.lastIndexOf("..") + 1;
+      return names.slice(0, count).every(name => name === "..") ? count : Infinity;
+    };
+    // A link that climbs out of what is moved leads elsewhere afterwards.
+    const CHECK_MOVE = (source: string | Buffer, destination: string | Buffer) => {
+      const from = source.toString(encoding);
+      if (path.dirname(from) === path.dirname(destination.toString(encoding))) return;
+      const pending: [string, number][] = [[from, -1]];
+      while (pending.length) {
+        const [at, depth] = pending.pop()!;
+        const entry = realFs.lstatSync(toHostPath(at));
+        if (entry.isSymbolicLink() && countParentSteps(realFs.readlinkSync(toHostPath(at))) > Math.max(depth, 0)) {
+          throw new WASIError(WASI_ENOTCAPABLE);
+        }
+        if (!entry.isDirectory()) continue;
+        for (const child of realFs.readdirSync(toHostPath(at), { withFileTypes: true, encoding })) {
+          if (!child.isFile()) pending.push([path.join(at, child.name), depth + 1]);
+        }
+      }
+    };
+    // `verifiedPath` is a path that was found to have no link in it, and so neither has a directory above it.
+    const REAL_PATH = (base: string, resolved: string, verifiedPath?: string): string => {
+      if (verifiedPath !== undefined && isContained(resolved, verifiedPath)) return toByteString(resolved);
+      let real: string;
+      try {
+        // A wrapper of the host can drop the encoding and return a string.
+        real = toByteString(fs.realpathSync(resolved, isNative ? "buffer" : "utf8"));
+      } catch (error) {
+        // Some systems open the file to resolve it. What is no link is where its parent is.
+        if (resolved === base || fs.lstatSync(resolved).isSymbolicLink()) throw error;
+        return REAL_ENTRY(base, resolved);
+      }
+      if (!isContained(toByteString(base), real)) {
+        throw new WASIError(WASI_ENOTCAPABLE);
+      }
+      return real;
+    };
+    // Only the last name can be a link, or be missing.
+    const REAL_ENTRY = (base: string, resolved: string, verifiedPath?: string) =>
+      resolved === base ? toByteString(base) : REAL_CHILD(base, resolved, verifiedPath);
+    // The name of `base` itself is in the directory above, which the guest may not change.
+    const REAL_CHILD = (base: string, resolved: string, verifiedPath?: string) => {
+      if (resolved === base) throw new WASIError(WASI_EINVAL);
+      return path.join(REAL_PATH(base, path.dirname(resolved), verifiedPath), toByteString(path.basename(resolved)));
+    };
     // Resolve a guest-supplied path against the directory backing `stats` and
     // verify the result cannot escape that directory, either lexically
     // ("..", absolute paths) or through a symlink that already exists on the
     // host filesystem.
-    const RESOLVE_PATH = (stats: WASIFileDescriptor, guestPath: string) => {
+    const RESOLVE_PATH = (
+      stats: WASIFileDescriptor,
+      guestPath: string,
+    ): { resolved: string; verifiedPath?: string } => {
       if (!stats.path) {
         throw new WASIError(WASI_EINVAL);
       }
@@ -887,46 +951,28 @@ class WASI {
       while (rel.length !== 0 && (rel.charCodeAt(0) === 47 /* "/" */ || rel.charCodeAt(0) === 92) /* "\\" */) {
         rel = rel.slice(1);
       }
-      const base = path.resolve(stats.path);
+      const base = stats.path;
       const resolved = path.resolve(base, rel);
-      const isContained = (parent: string, child: string) =>
-        child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : parent + path.sep);
       if (!isContained(base, resolved)) {
         throw new WASIError(WASI_ENOTCAPABLE);
       }
       // A symlink that already exists inside the sandbox can still point
       // outside of it. Resolve the closest existing ancestor with realpath
       // and re-check containment.
-      let realBase = base;
-      try {
-        realBase = fs.realpathSync(base);
-      } catch {}
-      let probe = resolved;
-      let suffix = "";
-      for (;;) {
-        let real;
+      for (let probe = resolved; ; probe = path.dirname(probe)) {
         try {
-          real = fs.realpathSync(probe);
-        } catch {
-          // Walk up on any resolution failure (ENOENT/ENOTDIR for
-          // not-yet-created components, but also ELOOP etc.) so `real` is
-          // always a *resolved* ancestor plus an unresolved suffix —
-          // comparing an unresolved path against the resolved preopen
-          // base would spuriously fail whenever the preopen itself
-          // traverses a symlink (e.g. macOS /tmp -> /private/tmp).
-          const parent = path.dirname(probe);
-          if (parent !== probe) {
-            suffix = path.sep + path.basename(probe) + suffix;
-            probe = parent;
-            continue;
-          }
-          real = probe;
+          return { resolved, verifiedPath: REAL_PATH(base, probe) === toByteString(probe) ? probe : undefined };
+        } catch (error) {
+          // Where the system cannot follow the path either.
+          const code = (error as WASICaughtError | null | undefined)?.code;
+          if (probe === base || (code !== "ENOENT" && code !== "ENOTDIR" && code !== "ELOOP")) throw error;
         }
-        if (!isContained(realBase, real + suffix)) {
-          throw new WASIError(WASI_ENOTCAPABLE);
-        }
-        return resolved;
       }
+    };
+    const RESOLVE_ENTRY = (stats: WASIFileDescriptor, guestPath: string, toReal = REAL_ENTRY) => {
+      const { resolved, verifiedPath } = RESOLVE_PATH(stats, guestPath);
+      const real = toReal(stats.path, resolved, verifiedPath);
+      return isNative ? toHostPath(real) : resolved;
     };
     const CPUTIME_START = Bun.nanoseconds();
     const timeOrigin = Math.trunc(performance.timeOrigin * 1e6);
@@ -1275,7 +1321,7 @@ class WASI {
         bufPtr = CHECK_BOUNDS(size, bufPtr, bufLen);
         bufusedPtr = CHECK_BOUNDS(size, bufusedPtr, SIZE_U32);
         const stats = CHECK_FD(fd, WASI_RIGHT_FD_READDIR);
-        const entries = fs.readdirSync(stats.path, { withFileTypes: true });
+        const entries = realFs.readdirSync(RESOLVE_PATH(stats, ".").resolved, { withFileTypes: true });
         const bytes = Buffer.from(this.memory.buffer);
         const startPtr = bufPtr;
         const endPtr = bufPtr + bufLen;
@@ -1288,7 +1334,7 @@ class WASI {
           const entry = entries[i];
           const name = Buffer.from(entry.name);
           // Node leaves d_ino 0, and wasi-libc then calls path_filestat_get for each entry: https://github.com/nodejs/node/blob/v26.3.0/deps/uvwasi/src/uvwasi.c#L1480-L1482
-          const rstats = fs.lstatSync(path.resolve(stats.path, entry.name));
+          const rstats = realFs.lstatSync(path.resolve(stats.path, entry.name));
           this.view.setBigUint64(bufPtr, BigInt(i + 1), true);
           bufPtr += 8;
           this.view.setBigUint64(bufPtr, BigInt(rstats.ino), true);
@@ -1382,7 +1428,7 @@ class WASI {
           return WASI_EINVAL;
         }
         const p: string = Buffer.from(this.memory.buffer, pathPtr, pathLen).toString();
-        fs.mkdirSync(RESOLVE_PATH(stats, p));
+        realFs.mkdirSync(RESOLVE_ENTRY(stats, p));
         return WASI_ESUCCESS;
       }),
       path_filestat_get: wrap((fd: number, flags: number, pathPtr: number, pathLen: number, bufPtr: number) => {
@@ -1395,13 +1441,8 @@ class WASI {
           return WASI_EINVAL;
         }
         const p: string = Buffer.from(this.memory.buffer, pathPtr, pathLen).toString();
-        const resolved = RESOLVE_PATH(stats, p);
-        let rstats: $Node.Stats;
-        if (flags) {
-          rstats = fs.statSync(resolved);
-        } else {
-          rstats = fs.lstatSync(resolved);
-        }
+        const resolved = RESOLVE_ENTRY(stats, p, flags ? REAL_PATH : REAL_ENTRY);
+        const rstats: $Node.Stats = flags && !isNative ? fs.statSync(resolved) : realFs.lstatSync(resolved);
         this.view.setBigUint64(bufPtr, BigInt(rstats.dev), true);
         bufPtr += 8;
         this.view.setBigUint64(bufPtr, BigInt(rstats.ino), true);
@@ -1458,7 +1499,7 @@ class WASI {
             mtim = n;
           }
           const p: string = Buffer.from(this.memory.buffer, pathPtr, pathLen).toString();
-          fs.utimesSync(RESOLVE_PATH(stats, p), new Date(atim), new Date(mtim));
+          realFs.utimesSync(RESOLVE_ENTRY(stats, p, REAL_PATH), new Date(atim), new Date(mtim));
           return WASI_ESUCCESS;
         },
       ),
@@ -1484,7 +1525,10 @@ class WASI {
           }
           const op: string = Buffer.from(this.memory.buffer, oldPath, oldPathLen).toString();
           const np: string = Buffer.from(this.memory.buffer, newPath, newPathLen).toString();
-          fs.linkSync(RESOLVE_PATH(ostats, op), RESOLVE_PATH(nstats, np));
+          const from = RESOLVE_ENTRY(ostats, op);
+          const to = RESOLVE_ENTRY(nstats, np);
+          CHECK_MOVE(from, to);
+          realFs.linkSync(from, to);
           return WASI_ESUCCESS;
         },
       ),
@@ -1571,10 +1615,10 @@ class WASI {
             if (p.startsWith("proc/")) {
               throw new WASIError(WASI_EBADF);
             }
-            const fullUnresolved = RESOLVE_PATH(stats, p);
+            const { resolved: fullUnresolved, verifiedPath } = RESOLVE_PATH(stats, p);
             let full;
             try {
-              full = fs.realpathSync(fullUnresolved);
+              full = verifiedPath === fullUnresolved ? verifiedPath : fs.realpathSync(fullUnresolved);
             } catch (e) {
               if ((e as WASICaughtError | null | undefined)?.code === "ENOENT") {
                 // The final component may legitimately not exist yet (e.g.
@@ -1602,29 +1646,9 @@ class WASI {
                 throw e;
               }
             }
-            // RESOLVE_PATH is a lexical check on the guest-supplied path;
-            // realpathSync above follows symlinks on disk, so a symlink
-            // inside the directory can still point the resolved path
-            // outside of it. Re-check containment before the path is
-            // opened or recorded as a new directory base in FD_MAP. The
-            // resolved path must stay under the directory's lexical
-            // location or its own resolved location (the latter matters
-            // when the preopened directory is itself reached via a
-            // symlink).
-            {
-              const contained = base => {
-                if (full === base) return true;
-                const rel = path.relative(base, full);
-                return rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
-              };
-              const lexicalBase = path.resolve(stats.path);
-              let realBase = lexicalBase;
-              try {
-                realBase = fs.realpathSync(lexicalBase);
-              } catch {}
-              if (!contained(lexicalBase) && !contained(realBase)) {
-                throw new WASIError(WASI_ENOTCAPABLE);
-              }
+            // It becomes the base of a descriptor, and another thread may have moved a link since RESOLVE_PATH.
+            if (!isContained(stats.path, full)) {
+              throw new WASIError(WASI_ENOTCAPABLE);
             }
             // Windows has no O_DIRECTORY.
             if (process.platform === "win32" && (oflags & WASI_O_DIRECTORY) !== 0 && !fs.statSync(full).isDirectory()) {
@@ -1638,9 +1662,9 @@ class WASI {
             }
             let realfd;
             if (!write && isDirectory) {
-              realfd = fs.openSync(full, nodeFsConstants.O_RDONLY);
+              realfd = realFs.openSync(full, nodeFsConstants.O_RDONLY);
             } else {
-              realfd = fs.openSync(full, noflags);
+              realfd = realFs.openSync(full, noflags);
             }
             const newfd = this.getUnusedFileDescriptor();
             this.FD_MAP.set(newfd, {
@@ -1676,8 +1700,8 @@ class WASI {
             return WASI_EINVAL;
           }
           const p: string = Buffer.from(this.memory.buffer, pathPtr, pathLen).toString();
-          const full = RESOLVE_PATH(stats, p);
-          let r = fs.readlinkSync(full);
+          const full = RESOLVE_ENTRY(stats, p);
+          let r = realFs.readlinkSync(full);
           if (process.platform === "win32") r = r.replaceAll("\\", "/");
           const used = Buffer.from(this.memory.buffer).write(r, buf, bufLen);
           this.view.setUint32(bufused, used, true);
@@ -1692,7 +1716,7 @@ class WASI {
           return WASI_EINVAL;
         }
         const p: string = Buffer.from(this.memory.buffer, pathPtr, pathLen).toString();
-        fs.rmdirSync(RESOLVE_PATH(stats, p));
+        realFs.rmdirSync(RESOLVE_ENTRY(stats, p, REAL_CHILD));
         return WASI_ESUCCESS;
       }),
       path_rename: wrap(
@@ -1709,7 +1733,10 @@ class WASI {
           }
           const op: string = Buffer.from(this.memory.buffer, oldPath, oldPathLen).toString();
           const np: string = Buffer.from(this.memory.buffer, newPath, newPathLen).toString();
-          fs.renameSync(RESOLVE_PATH(ostats, op), RESOLVE_PATH(nstats, np));
+          const from = RESOLVE_ENTRY(ostats, op, REAL_CHILD);
+          const to = RESOLVE_ENTRY(nstats, np, REAL_CHILD);
+          CHECK_MOVE(from, to);
+          realFs.renameSync(from, to);
           return WASI_ESUCCESS;
         },
       ),
@@ -1725,7 +1752,16 @@ class WASI {
         }
         const op: string = Buffer.from(this.memory.buffer, oldPath, oldPathLen).toString();
         const np: string = Buffer.from(this.memory.buffer, newPath, newPathLen).toString();
-        fs.symlinkSync(op, RESOLVE_PATH(stats, np));
+        // "C:name" has a root and is not absolute.
+        if (path.parse(op).root) {
+          return WASI_EPERM;
+        }
+        if (countParentSteps(op)) {
+          return WASI_ENOTCAPABLE;
+        }
+        const link = RESOLVE_ENTRY(stats, np);
+        RESOLVE_PATH(stats, path.join(np, "..", op));
+        realFs.symlinkSync(op, link);
         return WASI_ESUCCESS;
       }),
       path_unlink_file: wrap((fd: number, pathPtr: number, pathLen: number) => {
@@ -1736,7 +1772,7 @@ class WASI {
           return WASI_EINVAL;
         }
         const p: string = Buffer.from(this.memory.buffer, pathPtr, pathLen).toString();
-        fs.unlinkSync(RESOLVE_PATH(stats, p));
+        realFs.unlinkSync(RESOLVE_ENTRY(stats, p, REAL_CHILD));
         return WASI_ESUCCESS;
       }),
       poll_oneoff: (sin: number, sout: number, nsubscriptions: number, neventsPtr: number) => {
@@ -1899,7 +1935,7 @@ class WASI {
       };
     }
 
-    let returnOnExit = optionOf(wasiConfig, "returnOnExit");
+    let returnOnExit = readOption(wasiConfig, "returnOnExit");
     if (returnOnExit === undefined) returnOnExit = true;
     validateBoolean(returnOnExit, "options.returnOnExit");
     if (returnOnExit) wasiImport.proc_exit = wasiReturnOnProcExit.bind(this);
@@ -1919,7 +1955,7 @@ class WASI {
   fstatSync(real_fd: number) {
     if (real_fd <= 2) {
       try {
-        return fs.fstatSync(real_fd);
+        return this.bindings.fs.fstatSync(real_fd);
       } catch {
         const now = new Date();
         return {
@@ -1944,7 +1980,7 @@ class WASI {
         };
       }
     }
-    return fs.fstatSync(real_fd);
+    return this.bindings.fs.fstatSync(real_fd);
   }
   shortPause() {
     if (this.sleep == null) return;

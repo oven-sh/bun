@@ -166,7 +166,7 @@ JSValue NodeVMModule::evaluate(JSGlobalObject* globalObject, uint32_t timeout, b
 
     auto run = [&] {
         // Modules that wait here for a top-level await continue the caller, not the loader job on the stack.
-        JSC::ModuleEvaluationAsyncContextScope evaluationOfCaller(vm, JSC::ModuleEvaluationAsyncContextScope::CalledByScript);
+        JSC::ModuleEvaluationAsyncContextScope callerAsyncContextScope(vm, JSC::ModuleEvaluationAsyncContextScope::CalledByScript);
         if (sourceTextThis) {
             status(Status::Evaluating);
             evaluateDependencies(globalObject, record, timeout, breakOnSigint);

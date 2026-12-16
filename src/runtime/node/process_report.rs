@@ -58,7 +58,7 @@ impl Handle {
     }
 
     #[optimize(size)]
-    fn of_socket(socket: &OpenSocket, is_referenced: bool, write_queue_size: u64) -> Self {
+    fn from_socket(socket: &OpenSocket, is_referenced: bool, write_queue_size: u64) -> Self {
         Self {
             is_readable: socket.is_readable,
             is_writable: socket.is_writable,
@@ -108,7 +108,7 @@ fn server<const SSL: bool>(server: &NewServer<SSL>) -> Option<OwnedSocket> {
 }
 
 #[optimize(size)]
-fn channel_to_child(child: &Subprocess) -> Option<OwnedSocket> {
+fn child_ipc_channel(child: &Subprocess) -> Option<OwnedSocket> {
     Some(OwnedSocket {
         fd: child.ipc()?.fd()?.native(),
         is_referenced: child.process.keeps_event_loop_alive(),
@@ -117,18 +117,21 @@ fn channel_to_child(child: &Subprocess) -> Option<OwnedSocket> {
 }
 
 #[optimize(size)]
-fn of<T: JsClass, R>(object: JSValue, describe: impl FnOnce(&T) -> Option<R>) -> Option<R> {
+fn describe_as<T: JsClass, R>(
+    object: JSValue,
+    describe: impl FnOnce(&T) -> Option<R>,
+) -> Option<R> {
     describe(&*object.as_class_ref::<T>()?)
 }
 
 #[optimize(size)]
 fn owned_socket(object: JSValue) -> Option<OwnedSocket> {
-    of::<TCPSocket, _>(object, socket)
-        .or_else(|| of::<TLSSocket, _>(object, socket))
-        .or_else(|| of::<Listener, _>(object, listener))
-        .or_else(|| of::<HTTPServer, _>(object, server))
-        .or_else(|| of::<HTTPSServer, _>(object, server))
-        .or_else(|| of::<Subprocess, _>(object, channel_to_child))
+    describe_as::<TCPSocket, _>(object, socket)
+        .or_else(|| describe_as::<TLSSocket, _>(object, socket))
+        .or_else(|| describe_as::<Listener, _>(object, listener))
+        .or_else(|| describe_as::<HTTPServer, _>(object, server))
+        .or_else(|| describe_as::<HTTPSServer, _>(object, server))
+        .or_else(|| describe_as::<Subprocess, _>(object, child_ipc_channel))
 }
 
 #[optimize(size)]
@@ -158,10 +161,10 @@ fn handle(object: JSValue) -> Option<Handle> {
             ..Handle::new(Kind::FsPoll, watcher, watcher.keeps_event_loop_alive())
         })
     };
-    of(object, udp)
-        .or_else(|| of(object, process))
-        .or_else(|| of(object, fs_event))
-        .or_else(|| of(object, fs_poll))
+    describe_as(object, udp)
+        .or_else(|| describe_as(object, process))
+        .or_else(|| describe_as(object, fs_event))
+        .or_else(|| describe_as(object, fs_poll))
 }
 
 /// # Safety
@@ -194,21 +197,21 @@ unsafe extern "C" fn Bun__describeHandlesForReport(
     let owned: Vec<_> = objects.iter().copied().filter_map(owned_socket).collect();
     vm.uws_loop().for_each_socket(&mut |_, ref socket| {
         report(match owned.iter().find(|owned| owned.fd == socket.fd) {
-            Some(owned) => Handle::of_socket(socket, owned.is_referenced, owned.write_queue_size),
+            Some(owned) => Handle::from_socket(socket, owned.is_referenced, owned.write_queue_size),
             None if socket.kind == SocketKind::SpawnIpc => {
-                Handle::of_socket(socket, vm.channel_ref.is_active(), 0)
+                Handle::from_socket(socket, vm.channel_ref.is_active(), 0)
             }
-            None => Handle::of_socket(socket, true, 0),
+            None => Handle::from_socket(socket, true, 0),
         });
     });
     // All threads share those of fetch().
     if vm.worker_ref().is_none() {
         for (socket, is_in_use) in &bun_http::http_thread::open_sockets() {
-            report(Handle::of_socket(socket, *is_in_use, 0));
+            report(Handle::from_socket(socket, *is_in_use, 0));
         }
     }
 
-    let times = (vm.node_timing.utilization()).idle_and_active(vm.origin_timer);
+    let times = (vm.node_timing.utilization()).idle_and_active_ms(vm.origin_timer);
     report(Handle {
         is_active: vm.is_event_loop_alive(),
         amount: times.map_or(0.0, |(idle, _)| idle / 1e3),

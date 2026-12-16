@@ -118,7 +118,7 @@ where
                 let params = self.params;
                 let dashed_name: Vec<u8>;
                 let mut lookup_name = name;
-                if (self.node_flags).is_some_and(|node| node.reads_underscores)
+                if (self.node_flags).is_some_and(|node| node.accepts_underscores)
                     && strings::contains_char(name, b'_')
                 {
                     dashed_name = (name.iter())
@@ -137,11 +137,11 @@ where
                     {
                         if param.takes_value == clap::Values::None && maybe_value.is_some() {
                             match self.node_flags.map(|node| (node.unexpected_value)(name)) {
-                                Some(clap::UnexpectedValue::IsIgnored) => {
+                                Some(clap::UnexpectedValue::Ignore) => {
                                     return Ok(Some(Arg { param, value: None }));
                                 }
-                                Some(clap::UnexpectedValue::SkipsFlag) => break,
-                                Some(clap::UnexpectedValue::IsRefused) | None => {}
+                                Some(clap::UnexpectedValue::SkipFlag) => break,
+                                Some(clap::UnexpectedValue::Reject) | None => {}
                             }
                             return Err(self.err(arg, None, Some(name), ArgError::DoesntTakeValue));
                         }

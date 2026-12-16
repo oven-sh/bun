@@ -12,7 +12,7 @@ pub(crate) fn milestone(index: u32) -> f64 {
 
 pub(crate) fn loop_times() -> Option<LoopTimes> {
     let vm = VirtualMachine::get();
-    let (idle, active) = (vm.node_timing.utilization()).idle_and_active(vm.origin_timer)?;
+    let (idle, active) = (vm.node_timing.utilization()).idle_and_active_ms(vm.origin_timer)?;
     Some(LoopTimes { idle, active })
 }
 

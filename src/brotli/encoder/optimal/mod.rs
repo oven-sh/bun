@@ -5,6 +5,7 @@ mod model;
 
 use core::cmp::Reverse;
 use core::hint::{black_box, select_unpredictable};
+use core::sync::atomic::AtomicBool;
 
 use bun_highway::brotli::{
     MATCH_RING, Matches, all_above, fill, least_sum, lower, push_front, replace_matches,
@@ -832,38 +833,42 @@ fn prefers_literals(data: &[u8], cost: Cost) -> bool {
 impl Optimal {
     pub(super) fn new() -> Result<Self> {
         const RUN: Run = Run { cost: 0, length: 0 };
-        static EMPTY: Paths = Paths {
-            steps: [Step {
-                last_distances: [0; _],
-                run: RUN,
-                copy_start: 0,
-                word: 0,
-            }; _],
-            starts: [[0; _]; _],
-            matches: [[0; _]; _],
-            tried: [0; _],
-            costs: [0; _],
-            literal_costs: [0; _],
-            summaries: [0; _],
-            batch_cost: 0,
-            best: [RUN; _],
-            words: Words::NONE,
-            literals: [0; _],
-            model: Model::EMPTY,
-            step_count: 0,
-            base: 0,
-            origin: 0,
-            far: 0,
-            furthest: 0,
-            long: (0, Reverse(0)),
-            searched: 0,
-            long_ends: [0; _],
-            extra_margin: 0,
-            lessons: 0,
-        };
+        // Zeros in a `static` that cannot change are bytes of the executable.
+        static EMPTY: (Paths, AtomicBool) = (
+            Paths {
+                steps: [Step {
+                    last_distances: [0; _],
+                    run: RUN,
+                    copy_start: 0,
+                    word: 0,
+                }; _],
+                starts: [[0; _]; _],
+                matches: [[0; _]; _],
+                tried: [0; _],
+                costs: [0; _],
+                literal_costs: [0; _],
+                summaries: [0; _],
+                batch_cost: 0,
+                best: [RUN; _],
+                words: Words::NONE,
+                literals: [0; _],
+                model: Model::EMPTY,
+                step_count: 0,
+                base: 0,
+                origin: 0,
+                far: 0,
+                furthest: 0,
+                long: (0, Reverse(0)),
+                searched: 0,
+                long_ends: [0; _],
+                extra_margin: 0,
+                lessons: 0,
+            },
+            AtomicBool::new(false),
+        );
         Ok(Self {
             finder: Finder::new()?,
-            paths: memory::copied(core::slice::from_ref(&EMPTY))?,
+            paths: memory::copied(core::slice::from_ref(&EMPTY.0))?,
             is_text: true,
         })
     }

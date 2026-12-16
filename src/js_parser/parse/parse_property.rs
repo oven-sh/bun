@@ -346,6 +346,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 p.lexer.token,
                                 T::TOpenBracket
                                     | T::TNumericLiteral
+                                    | T::TBigIntegerLiteral
                                     | T::TStringLiteral
                                     | T::TPrivateIdentifier
                             )
@@ -572,8 +573,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         && js_lexer::keyword(name).is_none();
 
                     if is_shorthand_property {
-                        if (p.fn_or_arrow_data_parse.allow_await != AwaitOrYield::AllowIdent
-                            && name == b"await")
+                        if (p.is_await_reserved() && name == b"await")
                             || (p.fn_or_arrow_data_parse.allow_yield != AwaitOrYield::AllowIdent
                                 && name == b"yield")
                         {
@@ -625,17 +625,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 // `public` in `public [foo]() {}` could splice `[foo]` onto
                 // the previous member; overwrite the modifier start with `;`.
                 if let Some(modifier_lo) = opts.ts_strip_modifier_lo.take() {
-                    let key_is_hazard_word = matches!(
+                    let key_is_hazard_keyword = matches!(
                         &key.data,
                         js_ast::ExprData::EString(str_)
                             if str_.eql_comptime(b"in") || str_.eql_comptime(b"instanceof")
                     );
-                    if (is_computed || opts.is_generator || key_is_hazard_word)
+                    if (is_computed || opts.is_generator || key_is_hazard_keyword)
                         && !opts.is_static()
                         && opts.ts_decorators.is_empty()
                     {
                         p.ts_strip_record_span(
-                            EntryKind::SemiOverwrite,
+                            EntryKind::InsertSemicolon,
                             modifier_lo,
                             modifier_lo + 1,
                         );
@@ -722,7 +722,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     || str_.eql_comptime(b"static")
                                 {
                                     p.ts_strip_record_span(
-                                        EntryKind::SemiOverwrite,
+                                        EntryKind::InsertSemicolon,
                                         colon_lo,
                                         colon_lo + 1,
                                     );
@@ -750,8 +750,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     let old_allow_super_property = p.fn_or_arrow_data_parse.allow_super_property;
                     p.fn_or_arrow_data_parse.is_this_disallowed = false;
                     p.fn_or_arrow_data_parse.allow_super_property = true;
+                    let old_is_field_initializer = core::mem::replace(
+                        &mut p.fn_or_arrow_data_parse.is_field_initializer,
+                        true,
+                    );
 
                     initializer = Some(p.parse_expr(Level::Comma)?);
+
+                    p.fn_or_arrow_data_parse.is_field_initializer = old_is_field_initializer;
 
                     p.fn_or_arrow_data_parse.is_this_disallowed = old_is_this_disallowed;
                     p.fn_or_arrow_data_parse.allow_super_property = old_allow_super_property;

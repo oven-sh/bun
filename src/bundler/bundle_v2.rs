@@ -2101,7 +2101,7 @@ pub mod bv2_impl {
         /// Chooses what each `require.resolve()` of a bundled file prints: the path that it resolved
         /// to, or its specifier.
         ///
-        /// An entry point keeps its specifier, which finds its output. So does a package that the
+        /// An entry point keeps its specifier where that finds its output. So does a package that the
         /// bundle also imports: its path is only good on this machine.
         ///
         /// This must not depend on which file was parsed first. Once a file that only redirects
@@ -2151,13 +2151,29 @@ pub mod bv2_impl {
                 .filter_map(|it| sources.get(it.get() as usize))
                 .map(|source| source.path.text)
                 .collect();
+            let is_executable = self.transpiler.options.compile_mode.is_executable();
+            let specifier_finds_output = |importer: usize, specifier: &[u8]| {
+                if !specifier.starts_with(b".") {
+                    return true;
+                }
+                // The output of any other file can be in another folder than its source.
+                let importer = &sources[importer].path;
+                let folder = importer.name().dir;
+                let is_next_to_outputs = entry_points.contains(importer.text)
+                    || (entry_points.iter()).all(|it| Fs::Path::init(it).name().dir == folder);
+                // An executable also finds an output by the extension of its source.
+                let extension = bun_paths::extension(specifier);
+                is_next_to_outputs
+                    && (is_executable || matches!(extension, b"" | b".js" | b".css" | b".html"))
+            };
             let mut keep_specifier: Vec<(usize, usize)> = Vec::new();
             for (index, records) in import_records.iter().enumerate() {
                 for (i, record) in records.as_slice().iter().enumerate() {
                     if record.kind == ImportKind::RequireResolve
                         && !record.original_path.is_empty()
                         && let Some(target) = target_of(record)
-                        && (entry_points.contains(record.path.text)
+                        && ((entry_points.contains(record.path.text)
+                            && specifier_finds_output(index, record.original_path))
                             || (imported.is_set(target)
                                 && record.path.is_node_module()
                                 && is_package_path(record.original_path)))

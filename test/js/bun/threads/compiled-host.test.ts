@@ -8,9 +8,9 @@ async function run(cwd: unknown, ...cmd: string[]) {
   return { stdout: stdout.trim(), stderr, exitCode };
 }
 
-async function compile(cwd: unknown, main: string) {
+async function compile(cwd: unknown, main: string, ...flags: string[]) {
   const executable = join(String(cwd), isWindows ? "program.exe" : "program");
-  expect(await run(cwd, bunExe(), "compile", main, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  expect(await run(cwd, bunExe(), "compile", main, "--outfile", executable, ...flags)).toMatchObject({ exitCode: 0 });
   return executable;
 }
 
@@ -60,6 +60,6 @@ test("a Worker of a Thread loads no .env file that was written after the start",
       console.log(await ask(), await new Thread(ask).asyncJoin());`,
     "worker.js": `postMessage(String(process.env.WRITTEN_LATE));`,
   });
-  const executable = await compile(dir, "main.js");
+  const executable = await compile(dir, "main.js", "--compile-autoload-dotenv");
   expect(await run(dir, executable)).toEqual({ stdout: "undefined undefined", stderr: "", exitCode: 0 });
 }, 120_000);

@@ -2478,7 +2478,17 @@ impl<'a> Resolver<'a> {
         }
         // A package's own is for its sources, which Bun runs as they are.
         if matches!(tsconfig, TSConfigRef::OfDirectory(it) if it.is_inside_node_modules()) {
-            return !dir_info.flags.contains(DirInfo::Flag::HasPackageSources);
+            // A key for its own name, or for a file of another package, would load a second copy.
+            let is_alias_within = |dir: DirInfoRef| {
+                tsconfig.has_paths_key_for(import_path)
+                    && bun_paths::strip_prefix(found.path_pair.primary.text, dir.abs_path).is_some()
+                    && dir.enclosing_package_json.map(|pkg| &*pkg.name)
+                        != Package::parse_name(import_path)
+            };
+            return !dir_info.flags.contains(DirInfo::Flag::HasPackageSources)
+                && !core::iter::successors(Some(dir_info), |dir| dir.parent)
+                    .find(|dir| dir.tsconfig_json.is_some())
+                    .is_some_and(is_alias_within);
         }
         // With the program's, its dependencies get the same "react" as it does.
         !tsconfig.has_paths_key_for(import_path) && !found.path_pair.primary.is_node_module()

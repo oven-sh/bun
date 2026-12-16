@@ -780,6 +780,22 @@ fn unrelated_items_do_not_change_which_bodies_are_grouped() {
 }
 
 #[test]
+fn a_copy_that_other_crates_can_call_is_not_the_one_to_delete() {
+    let rest = "(x: u32) -> u32 {\n    let a = x.wrapping_mul(3) ^ 1;\n    \
+                let b = a.rotate_left(5) + 1;\n    b / 7 + (a & 3)\n}\n";
+    let lib = format!("fn own{rest}pub fn one{rest}pub fn two{rest}");
+    let root = workspace("exported_copy", &[("src/lib.rs", &lib)]);
+    let stderr = stderr(&cargo_mordant(&root));
+    for (text, count) in [
+        ("as `demo::one`", 2),
+        ("delete this function", 1),
+        ("call the other function from this one", 1),
+    ] {
+        assert_eq!(stderr.matches(text).count(), count, "{stderr}");
+    }
+}
+
+#[test]
 fn list_workspace_lints_prints_one_name_on_each_line() {
     let out = Command::new(CARGO_MORDANT)
         .arg("--list-workspace-lints")
@@ -788,10 +804,13 @@ fn list_workspace_lints_prints_one_name_on_each_line() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "bare_bool_args\nbool_beside_option\nbool_cluster\nbool_named_like_variant\n\
-         bool_picks_one_of_two\nbool_tags_result\nconst_param_copies_code\nderived_field\n\
-         duplicate_body\nenum_collapsed_to_bool\nfield_valid_only_when\n\
-         generic_body_not_generic\noption_bool_as_enum\noptions_as_enum\n\
-         reimplemented_helper\nunused_pub\n"
+         bool_picks_one_of_two\nbool_tags_result\nconst_param_copies_code\n\
+         derived_field\nduplicate_body\n\
+         enum_collapsed_to_bool\nerror_never_returned\n\
+         field_valid_only_when\ngeneric_body_not_generic\n\
+         option_bool_as_enum\noptions_as_enum\n\
+         reimplemented_helper\n\
+         tested_then_unwrapped\nunused_pub\n"
     );
     assert!(out.status.success());
 }
@@ -1922,6 +1941,27 @@ fn facts_leave_constants_that_are_costly_or_never_evaluated() {
                pub struct Never\nwhere\n    for<'a> str: Sized,\n{\n    pub a: str,\n    pub b: u8,\n}\n";
     let root = workspace("world_constants", &[("src/lib.rs", lib)]);
     stderr(&cargo_mordant(&root));
+}
+
+#[test]
+fn error_never_returned_leaves_a_module_that_a_feature_replaces() {
+    let lax = "pub fn check(n: u8) -> Result<u8, u8> { Ok(n) }\n";
+    let main = "#[cfg(not(feature = \"strict\"))]\nmod lax;\n#[cfg(feature = \"strict\")]\nmod strict;\n\
+        mod always;\n#[cfg(not(feature = \"strict\"))]\nuse lax::*;\n#[cfg(feature = \"strict\")]\nuse strict::*;\n\
+        fn main() { let _ = (check(1), inner::check(2), always::check(3)); }\n";
+    let files = [
+        (
+            "Cargo.toml",
+            &*(manifest("twins") + "[features]\nstrict = []\n"),
+        ),
+        ("src/main.rs", main),
+        ("src/lax.rs", &*format!("pub mod inner;\n{lax}")),
+        ("src/lax/inner.rs", lax),
+        ("src/always.rs", lax),
+    ];
+    let stderr = stderr(&cargo_mordant(&layout("module_twins", &files)));
+    let found = stderr.matches("`check` never returns `Err`").count();
+    assert!(found == 1 && stderr.contains("src/always.rs:1"), "{stderr}");
 }
 
 #[test]

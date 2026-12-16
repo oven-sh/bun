@@ -1,0 +1,2 @@
+[bun_resolver]
+"error_never_returned:src/resolver/resolver.rs" = 1

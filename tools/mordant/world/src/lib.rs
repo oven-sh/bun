@@ -24,6 +24,7 @@ mod patterns;
 pub mod print;
 pub mod reentry;
 mod states;
+mod tested;
 mod types;
 pub mod unit;
 mod world;

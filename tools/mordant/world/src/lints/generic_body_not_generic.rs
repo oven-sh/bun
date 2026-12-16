@@ -127,7 +127,8 @@ fn suits_dyn(world: &World, def: Def, body: &Body, name: Sym, asked: &Asked) -> 
         let is_named = |it: &Arg| matches!(*it, Arg::Ty(ty) if names_param(world, ty, name));
         let is_value = |it| names_param(world, world.operand_ty(body, it), name);
         match parent.filter(|&it| world.def(it).kind == DefKind::Trait && is_bounded(args)) {
-            Some(it) => is_fn_trait(world.path(it)) || is_dispatchable(world, *def, it),
+            Some(it) if is_fn_trait(world.path(it)) => true,
+            Some(it) => is_dispatchable(world, *def, it) && !given.iter().skip(1).any(is_value),
             None if !args.iter().any(is_named) => true,
             None => {
                 let is_it = |ty| *world.ty(ty) == TyKind::Param(name);

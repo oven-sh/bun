@@ -1013,7 +1013,7 @@ describe("css modules", () => {
     {
       name: "a view transition name after a bare :global matches its declaration",
       css: `:global .g { view-transition-name: hero } :global .h::view-transition-old(hero) { top: 0 } :global ::view-transition-new(root) { top: 1px }`,
-      out: `.g { view-transition-name: hero_H; } .h::view-transition-old(hero_H) { top: 0; } ::view-transition-new(root_H) { top: 1px; }`,
+      out: `.g { view-transition-name: hero_H; } .h::view-transition-old(hero_H) { top: 0; } ::view-transition-new(root) { top: 1px; }`,
       styles: {},
     },
     {

@@ -648,8 +648,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) after_arrow_body_loc: bun_ast::Loc,
 
     pub(crate) const_values: bun_ast::ast_result::ConstValuesMap,
-    /// What `const_values` lacks because the variable is assigned above its declaration.
-    pub(crate) assigned_macro_results: Vec<(Ref, Expr)>,
+    /// Values that are only inlined into the arguments of a macro, which runs before any assignment does.
+    pub(crate) build_time_values: bun_ast::ast_result::ConstValuesMap,
+    pub(crate) is_in_macro_args: bool,
 
     // These are backed by stack fallback allocators in _parse, and are uninitialized until then.
     pub(crate) binary_expression_stack: ListManaged<'a, BinaryExpressionVisitor>,
@@ -2140,7 +2141,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if self.options.features.inlining
             && self.may_have_const_value.contains(ref_)
-            && let Some(&replacement) = self.const_values.get(&ref_)
+            && let Some(replacement) = self.const_value(ref_)
         {
             if !ident.must_keep_due_to_with_stmt()
                 && !used_as.is_assigned_or_deleted()
@@ -8627,7 +8628,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             relocated_top_level_vars: BumpVec::new_in(arena),
             after_arrow_body_loc: bun_ast::Loc::EMPTY,
             const_values: Default::default(),
-            assigned_macro_results: Vec::new(),
+            build_time_values: Default::default(),
+            is_in_macro_args: false,
             binary_expression_stack: BumpVec::new_in(arena),
             ref_to_ts_namespace_member: Default::default(),
             ts_namespace: RecentlyVisitedTSNamespace {

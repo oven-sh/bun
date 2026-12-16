@@ -1800,18 +1800,17 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if p.react_compiler.is_some() && p.react_compiler_candidate_expr(&expr) == Some(true) {
                 p.react_compiler_in_react_hoc = true;
             }
-            if is_macro_ref && !p.assigned_macro_results.is_empty() {
-                p.visit_macro_args(e_.args.slice_mut());
-            } else {
-                for arg in &mut e_.args.slice_mut()[visited_args..] {
-                    p.visit_expr_as(arg, arg_used_as);
-                    arg_used_as = UsedAs::Value;
-                    p.react_compiler_candidate_name = None;
-                    p.react_compiler_in_react_hoc = false;
-                }
+            let was_in_macro_args = p.is_in_macro_args;
+            p.is_in_macro_args |= is_macro_ref;
+            for arg in &mut e_.args.slice_mut()[visited_args..] {
+                p.visit_expr_as(arg, arg_used_as);
+                arg_used_as = UsedAs::Value;
+                p.react_compiler_candidate_name = None;
+                p.react_compiler_in_react_hoc = false;
             }
 
             // Restore saved state.
+            p.is_in_macro_args = was_in_macro_args;
             p.options.ignore_dce_annotations = old_ce;
             p.should_fold_typescript_constant_expressions =
                 old_should_fold_typescript_constant_expressions;

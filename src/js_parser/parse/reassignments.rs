@@ -52,9 +52,25 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             ExprData::EIdentifier(id) => {
                 let name = self.load_name_from_ref(id.ref_);
                 self.reassignments.names.push(name);
+                if !self.macro_.refs.is_empty() && !self.options.bundle {
+                    self.record_assignment_early(name);
+                }
             }
             ExprData::EArray(_) | ExprData::EObject(_) => self.note_assignment_to_pattern(target),
             _ => {}
+        }
+    }
+
+    /// For `put_const_value`. A bundle inlines anyway, because that decides what goes into it.
+    #[cold]
+    fn record_assignment_early(&mut self, name: &[u8]) {
+        // "(a = 0)" may yet turn out to be a parameter
+        if self.current_scope.kind == bun_ast::scope::Kind::FunctionArgs {
+            return;
+        }
+        let declared = (self.open_scopes()).find_map(|scope| Some(scope.members.get(name)?.ref_));
+        if let Some(ref_) = declared {
+            self.macro_.assigned_below.insert(ref_, ());
         }
     }
 

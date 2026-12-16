@@ -604,31 +604,23 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         j
     }
 
-    /// The result of a macro is inlined for a "let" too. An assignment that comes later is an error.
+    /// The result of a macro is inlined for a "let" too. An assignment that is only found later is an error.
     fn put_const_value(&mut self, ref_: Ref, value: Expr) {
         let symbol = &self.symbols[ref_.inner_index() as usize];
-        if symbol.kind == SymbolKind::Constant || !symbol.has_been_assigned_to() {
+        let is_constant = symbol.kind == SymbolKind::Constant;
+        if !is_constant && symbol.has_been_assigned_to() {
+            self.build_time_values.put(ref_, value);
+        } else if is_constant || !self.macro_.assigned_below.contains_key(&ref_) {
             self.const_values.put(ref_, value);
-        } else {
-            self.assigned_macro_results.push((ref_, value));
         }
         self.may_have_const_value.insert(ref_);
     }
 
-    /// A macro runs before any assignment does.
-    #[cold]
-    pub(crate) fn visit_macro_args(&mut self, args: &mut [Expr]) {
-        let results = core::mem::take(&mut self.assigned_macro_results);
-        for &(ref_, value) in &results {
-            self.const_values.put(ref_, value);
+    pub(crate) fn const_value(&self, ref_: Ref) -> Option<Expr> {
+        match self.const_values.get(&ref_) {
+            None if self.is_in_macro_args => self.build_time_values.get(&ref_).copied(),
+            value => value.copied(),
         }
-        for arg in args {
-            self.visit_expr(arg);
-        }
-        for (ref_, _) in &results {
-            self.const_values.fetch_swap_remove(ref_);
-        }
-        self.assigned_macro_results = results;
     }
 
     /// For the target of an assignment whose reads are inlined.

@@ -6639,8 +6639,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline(never)]
     pub(crate) fn emit_decorator_metadata_for_prop(
         &mut self,
-        class: &G::Class,
         prop: &G::Property,
+        narrowed: Option<(Expr, Expr)>,
         array: &mut BumpVec<'a, Expr>,
         loc: bun_ast::Loc,
     ) {
@@ -6649,11 +6649,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let Some(function) = prop.value.and_then(|value| value.data.e_function()) else {
             // Models that import each other use `declare`, and reading such a name would throw.
             if prop.kind != PropertyKind::Declare || !self.names_a_binding(prop.ts_metadata) {
-                array.extend(match prop.kind {
-                    PropertyKind::Declare if class.extends.is_some() => {
-                        self.narrowed_type_metadata(prop.ts_metadata, loc)
+                array.push(match narrowed {
+                    Some((target, key)) => {
+                        self.narrowed_type_metadata(prop.ts_metadata, target, key)
                     }
-                    _ => Some(self.type_metadata(b"design:type", prop.ts_metadata, loc)),
+                    None => self.type_metadata(b"design:type", prop.ts_metadata, loc),
                 });
             }
             return;
@@ -6687,31 +6687,45 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     /// `Object` for a type that only tsc can resolve would hide the metadata of the field that `declare` narrows.
+    /// `Object` => `Reflect.getMetadata?.("design:type", target, key) ?? Object`
     fn narrowed_type_metadata(
         &mut self,
         ts_metadata: bun_ast::ts::Metadata,
-        loc: bun_ast::Loc,
-    ) -> Option<Expr> {
+        target: Expr,
+        key: Expr,
+    ) -> Expr {
         use bun_ast::ts::Metadata as M;
-        let root = match ts_metadata {
-            M::MObject | M::MNone => return None,
-            M::MIdentifier(ref_) => ref_,
-            M::MDot(refs) => *refs.first()?,
-            _ => return Some(self.type_metadata(b"design:type", ts_metadata, loc)),
+        let (label, loc) = (b"design:type", key.loc);
+        let mut value = self.serialize_metadata(ts_metadata);
+        let object = match (ts_metadata, &mut value.data) {
+            (M::MIdentifier(_) | M::MDot(_), js_ast::ExprData::EIf(e)) => &mut e.yes,
+            (M::MMixed, _) => &mut value,
+            _ => return self.call_metadata(label, value, loc),
         };
-        let test = self.check_if_defined_helper(Expr::init_identifier(root, loc));
-        let items =
-            ExprNodeList::from_slice(&[self.type_metadata(b"design:type", ts_metadata, loc)]);
-        let yes = self.new_expr(E::Array::default(), loc);
-        let no = self.new_expr(
-            E::Array {
-                items,
-                ..Default::default()
-            },
-            loc,
+        let getter = E::Dot {
+            target: Expr::init_identifier(self.find_symbol(loc, b"Reflect").r#ref, loc),
+            name: b"getMetadata".into(),
+            name_loc: loc,
+            ..Default::default()
+        };
+        let args = [
+            self.new_expr(E::EString::from_static(label), loc),
+            target,
+            key,
+        ];
+        let inherited = E::Call {
+            target: self.new_expr(getter, loc),
+            args: ExprNodeList::from_slice(&args),
+            optional_chain: Some(js_ast::OptionalChain::Start),
+            ..Default::default()
+        };
+        let (op, left, right) = (
+            js_ast::OpCode::BinNullishCoalescing,
+            self.new_expr(inherited, loc),
+            *object,
         );
-        let value = self.new_expr(E::If { test, yes, no }, loc);
-        Some(self.new_expr(E::Spread { value }, loc))
+        *object = self.new_expr(E::Binary { op, left, right }, loc);
+        self.call_metadata(label, value, loc)
     }
 
     fn names_a_binding(&self, ts_metadata: bun_ast::ts::Metadata) -> bool {
@@ -6771,7 +6785,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }};
         }
         match ts_metadata {
-            M::MNone | M::MAny | M::MUnknown | M::MObject => ident!(b"Object"),
+            M::MNone | M::MAny | M::MUnknown | M::MObject | M::MMixed => ident!(b"Object"),
             M::MNever | M::MUndefined | M::MNull | M::MVoid => {
                 self.new_expr(E::Undefined {}, bun_ast::Loc::EMPTY)
             }

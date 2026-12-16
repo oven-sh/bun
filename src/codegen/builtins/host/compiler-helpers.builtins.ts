@@ -391,6 +391,7 @@ export default b.declarations(
         ],
       },
       defineMetadata: { key: kept, value: kept },
+      defineNarrowedType: { type: kept },
       createDecoratorMetadata: { base: calledOrChanged },
       setDecoratorMetadata: { target: calledOrChanged, metadata: kept },
       createElement: { kind: kept, name: kept, isStatic: kept, isPrivate: kept },

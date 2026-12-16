@@ -52,11 +52,18 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 {
                     continue;
                 }
-                DesignValue::Type(metadata)
-                    if self.file.hir[member].flags.contains(Flags::AMBIENT)
-                        && !self.file.hir[class].extends.is_none() =>
+                DesignValue::Type(
+                    metadata @ (Metadata::Name(_) | Metadata::QualifiedName(_) | Metadata::Mixed),
+                ) if self.file.hir[member].flags.contains(Flags::AMBIENT)
+                    && !self.file.hir[class].extends.is_none() =>
                 {
-                    decorators.extend(self.emit_narrowed_type_metadata(class, metadata));
+                    let value = self.serialize_metadata(class, metadata);
+                    decorators.push(
+                        self.emit_builtin_call(
+                            BuiltinId::CompilerHelpersDefineNarrowedType,
+                            &[value],
+                        ),
+                    );
                     continue;
                 }
                 DesignValue::Type(metadata) => self.serialize_metadata(class, metadata),
@@ -64,37 +71,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             };
             decorators.push(self.emit_define_metadata(key, value));
         }
-    }
-
-    /// `narrowed_type_metadata` of the parser.
-    fn emit_narrowed_type_metadata(
-        &mut self,
-        class: ClassId,
-        metadata: Metadata,
-    ) -> Option<ValueId> {
-        let define = |this: &mut Self| {
-            let value = this.serialize_metadata(class, metadata);
-            this.emit_define_metadata(DesignKey::Type, value)
-        };
-        let root = match metadata {
-            Metadata::Object | Metadata::None => return None,
-            Metadata::Name(node) | Metadata::QualifiedName(node) => {
-                self.find_type_name_root(node)?
-            }
-            _ => return Some(define(self)),
-        };
-        let is_type = self.create_block();
-        let tested = self.read_metadata_root(root, true);
-        self.branch_if_undefined(tested, is_type);
-        let decorator = define(self);
-        let join = self.create_block();
-        let result = self.builder.add_parameter(join, None);
-        self.jump_with(join, &[decorator]);
-        self.continue_in(is_type);
-        let does_nothing = self.emit_builtin_itself(BuiltinId::FunctionPrototype);
-        self.jump_with(join, &[does_nothing]);
-        self.continue_in(join);
-        Some(result)
     }
 
     pub(super) fn emit_constructor_metadata(

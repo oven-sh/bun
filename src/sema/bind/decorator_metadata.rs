@@ -21,6 +21,8 @@ pub enum Metadata {
     Boolean,
     String,
     Object,
+    /// `MMixed` of the parser.
+    Mixed,
     Number,
     BigInt,
     Symbol,
@@ -115,9 +117,11 @@ impl MetadataGlobal {
 impl Metadata {
     pub fn serialized(self) -> SerializedMetadata {
         match self {
-            Metadata::None | Metadata::Any | Metadata::Unknown | Metadata::Object => {
-                SerializedMetadata::Global(MetadataGlobal::Object)
-            }
+            Metadata::None
+            | Metadata::Any
+            | Metadata::Unknown
+            | Metadata::Object
+            | Metadata::Mixed => SerializedMetadata::Global(MetadataGlobal::Object),
             Metadata::Never | Metadata::Undefined | Metadata::Null | Metadata::Void => {
                 SerializedMetadata::Undefined
             }
@@ -234,6 +238,7 @@ fn finish_merge(hir: &File<'_>, kind: MergeKind, current: &mut Metadata) -> Opti
             (first_name(hir, node) == Some(known::Object)).then_some(Metadata::Object)
         }
         Metadata::Any | Metadata::Object => Some(Metadata::Object),
+        Metadata::Mixed => Some(Metadata::Mixed),
         Metadata::Unknown if kind == MergeKind::Union => Some(Metadata::Object),
         Metadata::Never if kind == MergeKind::Intersection => Some(Metadata::Never),
         Metadata::Unknown | Metadata::Never | Metadata::Null | Metadata::Undefined => {
@@ -259,17 +264,17 @@ fn merge(hir: &File<'_>, kind: MergeKind, result: &mut Metadata, left: Metadata)
                 MergeKind::Intersection => Metadata::Never,
             },
             Metadata::Unknown => match kind {
-                MergeKind::Union => Metadata::Object,
+                MergeKind::Union => Metadata::Mixed,
                 MergeKind::Intersection => left,
             },
-            _ => Metadata::Object,
+            _ => Metadata::Mixed,
         };
         return;
     }
     if let (Metadata::Name(current), Metadata::Name(previous)) = (*result, left)
         && first_name(hir, current) != first_name(hir, previous)
     {
-        *result = Metadata::Object;
+        *result = Metadata::Mixed;
     }
 }
 

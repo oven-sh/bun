@@ -467,7 +467,7 @@ describe("decorator metadata", () => {
     }
     class B extends A {
       @d1 declare alias: Size;
-      @d1 declare union: Size | 0;
+      @d1 declare union: Size | 0 | 1;
       @d1 declare query: typeof size;
       @d1 declare index: A["index"];
       @d1 declare key: keyof { 1: 1 };
@@ -477,8 +477,41 @@ describe("decorator metadata", () => {
     }
 
     const typeOf = (key: string) => Reflect.getMetadata("design:type", B.prototype, key);
-    expect(["alias", "union", "query", "index", "key"].map(typeOf)).toEqual([Number, Number, Number, Number, Number]);
+    expect(["alias", "union"].map(typeOf)).toEqual([Number, Number]);
+    // tsc does not resolve these.
+    expect(["query", "index", "key"].map(typeOf)).toEqual([Object, Object, Object]);
     expect(["object", "text", "date", "locale"].map(typeOf)).toEqual([Object, String, Date, Intl.Locale]);
+  });
+
+  test("a declared field of a derived class is an Object where it is one in tsc", () => {
+    function d1(...args: unknown[]) {}
+    class Empty {}
+    interface Options {}
+    type Size = 10 | 50;
+    const key = Symbol();
+    class A {
+      @d1 any: number;
+      @d1 literal: Empty;
+      @d1 [key]: number;
+      @d1 static size: number;
+    }
+    class B extends A {
+      @d1 declare any: any;
+      @d1 declare object: object;
+      @d1 declare literal: { a: 1 };
+      @d1 declare options: Options;
+      @d1 declare record: Record<string, unknown> | null;
+      @d1 declare union: string | number;
+      @d1 declare dotted: Intl.CollatorOptions;
+      @d1 declare size: Options;
+      @d1 declare [key]: Size;
+      @d1 declare static size: Size;
+    }
+
+    const typeOf = (key: string | symbol) => Reflect.getOwnMetadata("design:type", B.prototype, key);
+    const keys = ["any", "object", "literal", "options", "record", "union", "dotted", "size"];
+    expect(keys.map(typeOf)).toEqual(keys.map(() => Object));
+    expect([typeOf(key), Reflect.getOwnMetadata("design:type", B, "size")]).toEqual([Number, Number]);
   });
 
   test("class with only constructor argument decorators", () => {

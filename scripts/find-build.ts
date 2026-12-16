@@ -176,12 +176,14 @@ function everyAttempt(build: number): Promise<EveryAttempt> {
   return bk("api", `/pipelines/bun/builds/${build}?include_retried_jobs=true`);
 }
 
-// Buildkite's words for a job that its agent ended: `agent_stop` where the agent was told to stop, and exit
-// status -1 with no signal reason where it stopped answering.
+// How a job ended where its agent ended it and no command of the job did, in Buildkite's words. A job whose agent
+// stopped answering has exit status -1 and no signal reason. Each other reason but `cancel` names what the agent
+// did: `agent_stop` where it was told to stop, `process_run_error` where it could not start the command.
 function endedByItsAgent(j: Job): string | undefined {
-  if (j.signal_reason === "agent_stop") return "agent stopped";
-  if (j.exit_status === -1 && (j.signal_reason ?? "none") === "none") return "agent lost";
-  return undefined;
+  const reason = j.signal_reason ?? "none";
+  if (reason === "none") return j.exit_status === -1 ? "agent lost" : undefined;
+  if (reason === "cancel") return undefined;
+  return reason === "agent_stop" ? "agent stopped" : reason.replaceAll("_", " ");
 }
 
 /** How the latest attempt of a job ended, where the job is red and reported nothing. */
@@ -226,7 +228,7 @@ function jobsThatReportedNothing({ jobs, meta_data }: EveryAttempt) {
     if (of) of.earlier.push(j);
     else retried.push(j);
   }
-  return { unreported, retried, latest };
+  return { unreported, retried };
 }
 
 function nameOfJob(j: Job) {
@@ -335,8 +337,14 @@ async function printErrors(
 
   const [[anns, attempts], baseline] = await Promise.all([
     // The request for the jobs begins when the annotations are read. Two `bk` that start at the same moment lost
-    // one of them in 3 of 5 trials where a name is looked up slowly, and the annotations must not be the one.
-    annotations(build).then(async anns => [anns, await everyAttempt(build).catch(() => null)] as const),
+    // one of them in 3 of 5 trials where a name is looked up slowly, and the annotations must not be the one. The
+    // requests of the comparison can start beside it all the same, so it has a second try.
+    annotations(build).then(async anns => {
+      const attempts = await everyAttempt(build)
+        .catch(() => everyAttempt(build))
+        .catch(() => null);
+      return [anns, attempts] as const;
+    }),
     compare ? mergedPRFailingContexts(excludeBranch) : Promise.resolve(null),
   ]);
 
@@ -377,6 +385,8 @@ async function printErrors(
       const [fewest, most] = [tries[0]!, tries.at(-1)!];
       const inTries = most === 1 ? "" : `, in ${fewest === most ? `${most} tries` : `${fewest} to ${most} tries each`}`;
       console.log(`no agent took ${these} before the time in the queue ran out${inTries}`);
+      for (const attempt of jobs.flatMap(({ earlier }) => earlier))
+        console.log(`earlier attempt, ${endedByItsAgent(attempt)}: ${attempt.web_url}`);
     }
     if (ended.some(({ job }) => job.started_at))
       console.log(`\n${c.dim}(bun run ci:logs ${build} saves the log of each failed job that ran)${c.reset}`);

@@ -20,7 +20,9 @@ describe.skipIf(isWindows)("bun run ci:errors with a canned `bk`", () => {
     '    if [ -e "$of_build" ]; then cat "$of_build"; else cat "$FAKE/annotations.json"; fi && touch "$FAKE/annotations-read"',
     "    ;;",
     '  "api /pipelines/bun/builds/"*"?include_retried_jobs=true")',
-    '    [ -e "$FAKE/annotations-read" ] && cat "$FAKE/every-attempt.json"',
+    '    [ -e "$FAKE/annotations-read" ] || exit 1',
+    '    if [ -e "$FAKE/jobs-fail-once" ]; then rm "$FAKE/jobs-fail-once"; exit 1; fi',
+    '    cat "$FAKE/every-attempt.json"',
     "    ;;",
     '  "build list") cat "$FAKE/builds-of-$4.json" ;;',
     "  *)",
@@ -132,12 +134,15 @@ describe.skipIf(isWindows)("bun run ci:errors with a canned `bk`", () => {
     all?: boolean;
     /** Without --no-compare: the branches that `gh` names, each with the error annotations of its last build. */
     merged?: Record<string, object[]> | "gh fails";
+    /** The first request for the jobs fails. */
+    jobsFailOnce?: boolean;
   };
-  async function errorsOf({ jobs, reported = [], annotations = [], all = false, merged }: Answers) {
+  async function errorsOf({ jobs, reported = [], annotations = [], all = false, merged, jobsFailOnce }: Answers) {
     const meta_data = Object.fromEntries([["pr-all-files", "[]"], ...reported.map(id => [`reported-${id}`, "1"])]);
     const branches = Object.entries(typeof merged === "object" ? merged : {});
     using dir = tempDir("find-build", {
       calls: "",
+      ...(jobsFailOnce && { "jobs-fail-once": "" }),
       "annotations.json": JSON.stringify(annotations),
       ...(jobs && { "every-attempt.json": JSON.stringify({ number: build, state: "failed", meta_data, jobs }) }),
       ...(typeof merged === "object" && {
@@ -370,22 +375,31 @@ describe.skipIf(isWindows)("bun run ci:errors with a canned `bk`", () => {
     });
   });
 
-  test.concurrent(
-    "where the jobs cannot be read the annotations are shown, and a line says what is missing",
-    async () => {
-      const missing = "(could not read the jobs of the build: a job that reported nothing is not listed)";
-      expect(await errorsOf({ jobs: null })).toEqual({
-        lines: ["no error annotations", missing],
-        stderr: "",
-        exitCode: 0,
-        calls: twoRequests,
-      });
-      expect((await errorsOf({ jobs: null, annotations: [failing("test/js/a.test.ts")] })).lines).toEqual([
-        ...failingLines("test/js/a.test.ts"),
-        missing,
-      ]);
-    },
-  );
+  test.concurrent("the jobs are asked for twice before a line says that they cannot be read", async () => {
+    const missing = "(could not read the jobs of the build: a job that reported nothing is not listed)";
+    expect(await errorsOf({ jobs: null })).toEqual({
+      lines: ["no error annotations", missing],
+      stderr: "",
+      exitCode: 0,
+      calls: [...twoRequests, twoRequests[1]],
+    });
+    expect((await errorsOf({ jobs: null, annotations: [failing("test/js/a.test.ts")] })).lines).toEqual([
+      ...failingLines("test/js/a.test.ts"),
+      missing,
+    ]);
+    // A request that is lost once, as beside the requests of the comparison, costs nothing but the second one.
+    expect(await errorsOf({ jobs: [lost("lost")], jobsFailOnce: true })).toEqual({
+      lines: [
+        "no error annotations, and 1 failed job that reported nothing:",
+        heading("agent lost"),
+        `-- ${url("lost")}`,
+        logs,
+      ],
+      stderr: "",
+      exitCode: 0,
+      calls: [...twoRequests, twoRequests[1]],
+    });
+  });
 
   test.concurrent("the entries stand between the failing files and the flaky ones", async () => {
     const jobs = [lost("lost"), expired("expired")];
@@ -413,6 +427,32 @@ describe.skipIf(isWindows)("bun run ci:errors with a canned `bk`", () => {
     expect((await errorsOf({ jobs, annotations: [sizes] })).lines).toEqual([
       "no error annotations (1 warning/info; pass --all to show), and 2 failed jobs that reported nothing:",
       ...between,
+    ]);
+  });
+
+  test.concurrent("each reason that Buildkite gives for an agent that ended a job is named in its words", async () => {
+    const jobs = [
+      // The agent could not start the command. Buildkite runs such a job again once.
+      failed("did-not-start", -1, { signal_reason: "process_run_error", ...then("did-not-start-again") }),
+      failed("did-not-start-again", -1, { signal_reason: "process_run_error" }),
+      // The agent refused the job, and the next attempt passed.
+      failed("refused", -1, { signal_reason: "agent_refused", ...then("passed") }),
+      passed("passed"),
+      // Its agent was lost, and no agent took the next attempt.
+      lost("ran", then("expired")),
+      expired("expired", { retries_count: 1 }),
+    ];
+    expect((await errorsOf({ jobs, reported: ["passed"] })).lines).toEqual([
+      "no error annotations, and 2 failed jobs that reported nothing:",
+      heading("process run error"),
+      `-- ${url("did-not-start-again")}`,
+      `earlier attempt, process run error: ${url("did-not-start")}`,
+      `== expired: ${mac} ==`,
+      `-- ${url("expired")}`,
+      "no agent took this job before the time in the queue ran out, in 2 tries",
+      `earlier attempt, agent lost: ${url("ran")}`,
+      logs,
+      "(1 job attempt ended by the agent ran again: 1 agent refused; pass --all to list)",
     ]);
   });
 

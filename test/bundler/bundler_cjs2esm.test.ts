@@ -804,6 +804,20 @@ describe("bundler", () => {
     },
     run: { stdout: "2\nundefined 1" },
   });
+  itBundled("cjs2esm/TypeofModuleInFileWithImport", {
+    files: {
+      "/entry.js": `import * as lib from "./lib.js"; console.log(Object.keys(lib).join())`,
+      "/lib.js": /* js */ `
+        import { seven } from "./dep.js";
+        const isNode = typeof module !== "undefined";
+        function get() { return module.exports.value }
+        module.exports.value = seven;
+        console.log(get());
+      `,
+      "/dep.js": `export const seven = 7`,
+    },
+    run: { stdout: "7\nvalue" },
+  });
   itBundled("cjs2esm/ModuleExportsRenamingNoDeopt", {
     files: {
       "/entry.js": /* js */ `

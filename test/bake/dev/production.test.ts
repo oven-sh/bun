@@ -413,9 +413,10 @@ export default function () {
       env: bunEnv,
       cwd: String(dir),
       stdout: "ignore",
-      stderr: "ignore",
+      stderr: "pipe",
     });
-    expect(await proc.exited).toBe(0);
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(exitCode, stderr).toBe(0);
     const [css] = new Bun.Glob("dist/**/*.css").scanSync({ cwd: String(dir), absolute: true });
     expect(await Bun.file(css).text()).not.toContain("sourceMappingURL");
   });

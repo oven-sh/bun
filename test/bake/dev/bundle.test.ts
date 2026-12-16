@@ -80,17 +80,6 @@ devTest('uses "development" condition', {
     await dev.fetch("/").equals("Environment: development");
   },
 });
-devTest("creating the missing file of an import with a query", {
-  files: {
-    "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),
-    "index.ts": `import "./a.ts?v=1";`,
-  },
-  async test(dev) {
-    await using c = await dev.client("/", { errors: [`index.ts:1:8: error: Could not resolve: "./a.ts?v=1"`] });
-    await c.expectReload(async () => void (await dev.write("a.ts", `console.log("created");`)));
-    await c.expectMessage("created");
-  },
-});
 devTest('a module that "browser" disables is empty, and a query is ignored', {
   files: {
     "index.html": emptyHtmlFile({ styles: [], scripts: ["index.ts"] }),

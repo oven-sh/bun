@@ -101,6 +101,7 @@ impl Checker<'_, '_> {
         }
         let (specifier, options) = (hir.id_at(args, 0), hir.ids(args).nth(1));
         let unsupported = match phase {
+            ImportPhase::Source | ImportPhase::Defer if self.is_in_compile_build(file) => None,
             ImportPhase::Source => (!kind.supports_source_phase_imports()).then_some(18113),
             ImportPhase::Defer => (!kind.supports_deferred_imports()).then_some(18060),
             ImportPhase::Evaluation => (kind == ModuleKind::Es2015).then_some(1323),

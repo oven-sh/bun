@@ -179,6 +179,7 @@ pub(crate) mod inline_runtime;
 pub mod linker;
 #[path = "LinkerGraph.rs"]
 pub mod linker_graph;
+mod source_phase_imports;
 // Moved down to `bun_js_parser::defines_table` so the parser reads its own
 // const without a cross-crate hook. Re-export for existing callers.
 pub use bun_js_parser::defines_table;

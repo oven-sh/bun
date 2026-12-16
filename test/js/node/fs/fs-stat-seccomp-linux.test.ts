@@ -725,4 +725,29 @@ describe("a tracer leaves the path register of a syscall changed, like PRoot", (
     });
     expect(readFileSync(join(String(dir), "to.txt"), "utf8")).toBe("text");
   });
+
+  // PRoot does not translate the path of openat2().
+  it("readFileSync() on a Thread that shares its native thread uses openat()", async () => {
+    using dir = tempDir("path-register-threads", { "text.txt": "text" });
+    const cwd = String(dir);
+    const script = `
+      const { readFileSync, readlinkSync } = require("node:fs"), state = { done: 0 };
+      new Thread(() => {
+        const first = readlinkSync("/proc/thread-self");
+        new Thread(() => {
+          try { console.log(readFileSync("text.txt", "utf8"), readlinkSync("/proc/thread-self") === first); }
+          finally { Atomics.store(state, "done", 1), Atomics.notify(state, "done"); }
+        });
+        Atomics.wait(state, "done", 0);
+      });`;
+    const env = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0", BUN_JSC_jsThreadsKeptApart: "0" };
+    expect(await run(cwd, ["--useJSThreads", "-e", script], ["openat text.txt"], env)).toEqual({
+      stdout: "text true\n",
+      stderr: expect.any(String),
+      missing: [],
+      staleRetries: [],
+      exitCode: 0,
+    });
+    expect(readFileSync(join(cwd, "calls.log"), "utf8").split("\n")).not.toContain("openat2 text.txt");
+  });
 });

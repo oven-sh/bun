@@ -2,18 +2,37 @@
 //! it waits for the server of a FUSE or network file system, and `/proc/kmsg` is a regular file.
 
 use core::mem::MaybeUninit;
+use std::sync::OnceLock;
 
 use bun_core::ZStr;
 
 use crate::linux_syscall::{self, ResolveFlags};
 use crate::posix_impl::linux_statx::{STATX_SIZE, STATX_TYPE, statx};
-use crate::{Fd, File, O, StatFS};
+use crate::{E, Fd, File, O, StatFS};
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct Mount(u64, u32, u32);
 
+fn may_be_traced() -> bool {
+    static ANSWER: OnceLock<bool> = OnceLock::new();
+    if let Some(answer) = ANSWER.get() {
+        return *answer;
+    }
+    let answer = match File::read_from(Fd::cwd(), b"/proc/self/status") {
+        Ok(status) => !bun_core::strings::contains(&status, b"\nTracerPid:\t0\n"),
+        Err(error) if matches!(error.get_errno(), E::ENOENT | E::EACCES | E::EPERM) => true,
+        // Others, like EMFILE, may be temporary.
+        Err(_) => return true,
+    };
+    *ANSWER.get_or_init(|| answer)
+}
+
 /// An `O_PATH` descriptor, if the kernel need not ask the file system.
 pub fn find_in_cache(path: &ZStr) -> Option<File> {
+    // PRoot does not translate the path of `openat2()`, which then finds a file of the host.
+    if may_be_traced() {
+        return None;
+    }
     let flags = O::PATH | O::CLOEXEC;
     let fd = linux_syscall::openat2(Fd::cwd(), path, flags, 0, ResolveFlags::CACHED).ok()?;
     Some(File::from_fd(fd))

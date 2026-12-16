@@ -362,6 +362,7 @@ pub(crate) fn post_process_js_chunk<'r, 'a>(
                 range: bun_ast::Range::NONE,
                 // Remaining fields (`ImportRecord` has no `Default` impl):
                 tag: ImportRecordTag::None,
+                phase: Default::default(),
                 loader: None,
                 source_index: Index::INVALID,
                 original_path: b"",

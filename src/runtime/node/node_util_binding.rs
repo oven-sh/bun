@@ -108,12 +108,13 @@ pub(crate) fn module_to_fork_in_executable(path: &[u8], cwd: Option<&[u8]>) -> O
         .or_else(|| {
             // `{ cwd: __dirname }` is the folder of the sources at the build.
             let (absolute, _) = from_directory_of_child.as_ref()?;
-            if bun_sys::exists(absolute) {
-                return None;
-            }
+            // A file that the executable holds is started there, as from the folder of the build: it may be unable to run the one on disk.
             let program = graph.compiled_program.as_ref();
             if program.is_some_and(|program| program.root_on_build_machine().is_some()) {
                 return bun_jsc::web_worker::find_module_in_executable(vm, absolute);
+            }
+            if bun_sys::exists(absolute) {
+                return None;
             }
             let absolute = bun_paths::to_portable(absolute);
             let end = strings::last_index_of_char(&absolute, b'/')?;

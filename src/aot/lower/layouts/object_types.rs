@@ -1534,7 +1534,23 @@ impl FileLowering<'_, '_, '_, '_> {
         is_listed || added.contains(&(BuiltinId::ObjectPrototype, name))
     }
 
+    pub(in crate::lower) fn find_names_of_namespace_spread(
+        &self,
+        source: ExprId,
+    ) -> Option<Vec<(Atom, SymbolId)>> {
+        let spread = self.hir.skip_type_assertions(source);
+        let modules = self.inputs.modules;
+        let names = modules.names_of_namespace_spread(self.file, spread)?;
+        Some(names.to_vec())
+    }
+
     fn collect_names_copied_from_literal(&mut self, source: ExprId, members: &mut Members) {
+        if let Some(names) = self.find_names_of_namespace_spread(source) {
+            for (name, _) in names {
+                members.push((self.name_key(name), ObjectMemberKind::Field));
+            }
+            return;
+        }
         if let Ok(ty) = self.queries.expression_type(source)
             && matches!(
                 self.queries.object_origin(ty),

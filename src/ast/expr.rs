@@ -51,6 +51,13 @@ impl Expr {
         }
     }
 
+    pub fn is_function_or_class(&self) -> bool {
+        matches!(
+            self.data,
+            Data::EArrow(_) | Data::EFunction(_) | Data::EClass(_)
+        )
+    }
+
     pub fn can_be_inlined_from_property_access(&self) -> bool {
         match self.data {
             // if the array has a spread we must keep it
@@ -1410,6 +1417,10 @@ const _: () = assert!(core::mem::size_of::<StoreRef<E::Binary>>() == core::mem::
 const _: () = assert!(core::mem::size_of::<crate::G::FnBody>() == 16);
 const _: () = assert!(core::mem::size_of::<E::Arrow>() <= 32);
 const _: () = assert!(core::mem::size_of::<crate::S::Block>() == 16);
+// The phase of an import is on its record, or in `import_record_index` for a call without one.
+const _: () = assert!(core::mem::size_of::<E::Import>() == 44);
+const _: () = assert!(core::mem::size_of::<crate::S::Import>() == 48);
+const _: () = assert!(core::mem::size_of::<crate::ImportRecord<'_>>() == 96);
 
 // Field-style accessors (`data.e_string()`, `data.e_object()`). The match arms
 // in this file use these heavily; keeping them as inherent methods avoids

@@ -49,13 +49,7 @@ impl TextEncoderStreamEncoder {
         } else {
             0
         };
-        // In a previous benchmark, counting the length took about as much time as allocating the buffer.
-        //
-        // Benchmark    Time %    CPU (ns)    Iterations    Ratio
-        // 288.00 ms   13.5%    288.00 ms           simdutf::arm64::implementation::convert_latin1_to_utf8(char const*, unsigned long, char*) const
-        // 278.00 ms   13.0%    278.00 ms           simdutf::arm64::implementation::utf8_length_from_latin1(char const*, unsigned long) const
-        //
-        //
+        // Sized for ASCII, so that only the bytes after the ASCII prefix need a length pass.
         buffer
             .try_reserve(input.len() + prepend_replacement_len)
             .map_err(|_| AllocError)?;
@@ -63,29 +57,18 @@ impl TextEncoderStreamEncoder {
             buffer.extend_from_slice(&[0xef, 0xbf, 0xbd]);
         }
 
-        let mut remain = input;
-        while !remain.is_empty() {
-            // SAFETY: copy_latin1_into_utf8 writes initialized bytes into the spare capacity and
-            // returns the number written; fill_spare commits exactly that many.
-            let result = unsafe {
-                bun_core::vec::fill_spare(buffer, 0, |spare| {
-                    let r = strings::copy_latin1_into_utf8(spare, remain);
-                    (r.written, r)
-                })
-            };
-            remain = &remain[result.read..];
-
-            if result.written == 0 && result.read == 0 {
-                buffer.try_reserve(2).map_err(|_| AllocError)?;
-            } else if buffer.len() == buffer.capacity() && !remain.is_empty() {
-                buffer
-                    .try_reserve(remain.len() + 1)
-                    .map_err(|_| AllocError)?;
-            }
+        let ascii_len = bun_core::vec::append_with(buffer, usize::MAX, |spare| {
+            strings::copy_ascii_prefix(spare, input)
+        });
+        if ascii_len < input.len() {
+            let measured = simdutf::WithUtf8Len::latin1(&input[ascii_len..]);
+            buffer
+                .try_reserve(measured.utf8_len())
+                .map_err(|_| AllocError)?;
+            bun_core::vec::append_with(buffer, usize::MAX, |spare| {
+                simdutf::convert::latin1::to::utf8(measured, spare)
+            });
         }
-        debug_assert!(
-            buffer.len() == (simdutf::length::utf8::from::latin1(input) + prepend_replacement_len)
-        );
         Ok(())
     }
 

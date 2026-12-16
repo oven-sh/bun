@@ -294,13 +294,11 @@ extern "C" fn Bun__getDefaultLoader(
             ) => return api::Loader::_none,
             Some(loader) => loader,
             None => {
-                match global
-                    .bun_vm()
-                    .transpiler
-                    .get()
-                    .options
-                    .loader(bun_resolver::fs::PathName::init(filename.slice()).ext)
-                {
+                let ext = bun_resolver::fs::PathName::init(filename.slice()).ext;
+                let loaded_as = (global.bun_vm().transpiler)
+                    .with_loaders(|loaders| loaders.get(ext).copied())
+                    .unwrap_or(Loader::File);
+                match loaded_as {
                     Loader::File | Loader::Bunsh => Loader::Js,
                     loader => loader,
                 }

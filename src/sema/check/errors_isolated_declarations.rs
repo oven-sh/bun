@@ -526,8 +526,16 @@ impl<'p, 's> Checker<'p, 's> {
                 };
             }
             NodeData::Prop(p) => {
-                return (hir[p].kind != PropKind::Spread)
-                    .then(|| self.type_of_literal_prop(file, p));
+                if hir[p].kind == PropKind::Spread {
+                    return None;
+                }
+                // A set accessor has `getWriteTypeOfSymbol`, which is its own type.
+                let typed_by =
+                    match hir[p].kind != PropKind::Setter && bound.literal_has_member_symbols(p) {
+                        true => self.declaration_typing_literal_member(file, p),
+                        false => p,
+                    };
+                return Some(self.type_of_literal_prop(file, typed_by));
             }
             NodeData::Member(m) => return Some(self.iso_type_of_member(file, m)),
             NodeData::Stmt(s) => {
@@ -1586,61 +1594,25 @@ impl<'p, 's> Checker<'p, 's> {
     /// `len(prop.Declarations)`
     fn iso_declaration_count(&mut self, prop: &Prop) -> usize {
         match &prop.source {
+            // A member without a symbol is the one declaration of its property.
             PropSource::Literal(file, p) => {
-                match self.hir(*file).function_of(self.hir(*file).node(*p)).some() {
-                    Some(func) if self.hir(*file)[*p].kind != PropKind::Method => {
-                        let Accessors { getter, setter } = self.iso_accessors(*file, func);
-                        usize::from(getter.is_some()) + usize::from(setter.is_some())
-                    }
-                    _ => 1,
+                match self.bound(*file).literal_has_member_symbols(*p) {
+                    true => (self.declarations_of_member(*file, Decl::Property(*p))).len(),
+                    false => 1,
                 }
             }
             PropSource::Symbol(sym) => self.declarations_of_property(*sym).len(),
-            PropSource::Copy(_, of, _)
-            | PropSource::ReverseMapped(_, of)
-            | PropSource::Intersected(_, of) => {
+            // `createUnionOrIntersectionProperty` adds each declaration of the properties of its members once.
+            PropSource::Intersected(..) => (Self::declared_properties(&[prop], self.arena).iter())
+                .map(|declared| self.iso_declaration_count(declared))
+                .sum(),
+            PropSource::Copy(_, of, _) | PropSource::ReverseMapped(_, of) => {
                 of.iter().map(|p| self.iso_declaration_count(p)).sum()
             }
             PropSource::Mapped(..) => (prop.declared_by_modifiers_property().iter())
                 .map(|p| self.iso_declaration_count(p))
                 .sum(),
             PropSource::Type(_) => 0,
-        }
-    }
-
-    /// `iso_declaration_count`, where an object literal of `file` may assign the name more than once. `counts` has what each
-    /// literal assigns.
-    fn iso_declaration_count_with_repeated(
-        &mut self,
-        prop: &Prop,
-        file: FileId,
-        counts: &mut FxHashMap<ExprId, FxHashMap<Atom, usize>>,
-    ) -> usize {
-        match &prop.source {
-            &PropSource::Literal(of, p)
-                if of == file && self.hir(file)[p].kind == PropKind::Init =>
-            {
-                let literal = self.bound(file).prop_owner[p.idx()];
-                let hir = self.hir(file);
-                let assigned = counts.entry(literal).or_insert_with(|| {
-                    let mut assigned = FxHashMap::default();
-                    if let ExprKind::Object(written) = hir[literal].kind {
-                        for p in written.iter().filter(|&p| hir[p].kind == PropKind::Init) {
-                            if let Some(name) = self.member_name(file, hir[p].key) {
-                                *assigned.entry(name).or_default() += 1;
-                            }
-                        }
-                    }
-                    assigned
-                });
-                assigned.get(&prop.name).copied().unwrap_or(1)
-            }
-            PropSource::Copy(_, of, _)
-            | PropSource::ReverseMapped(_, of)
-            | PropSource::Intersected(_, of) => (of.iter())
-                .map(|p| self.iso_declaration_count_with_repeated(p, file, counts))
-                .sum(),
-            _ => self.iso_declaration_count(prop),
         }
     }
 
@@ -1864,11 +1836,8 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> bool {
         let file = tx.file;
         let hir = self.hir(file);
-        // `getPropertiesOfType`. A literal has a primitive type if the one around it assigns its name again.
-        let ty = match self.flags(ty) & tf::PRIMITIVE != 0 {
-            true => self.apparent_type(ty),
-            false => ty,
-        };
+        // `getPropertiesOfType`
+        let ty = self.reduced_apparent_type_as_object(ty);
         let (props, mapper): (&[Prop], MapperId) = match self.members(ty) {
             Some(members) => (&members.shape().props[..], members.mapper),
             None => (&[], MapperId::IDENTITY),
@@ -1878,21 +1847,8 @@ impl<'p, 's> Checker<'p, 's> {
         for prop in props {
             declared += self.iso_declaration_count(prop);
         }
-        let owners = &self.bound(file).prop_owner;
-        let literal = elements.first().map(|it| owners[it.prop.idx()]);
-        let is_of_another = |prop: &Prop| match prop.source {
-            PropSource::Literal(f, p) => f == file && Some(owners[p.idx()]) != literal,
-            _ => false,
-        };
-        if elements.len() != declared || props.iter().any(is_of_another) {
-            let mut counts = FxHashMap::default();
-            declared = 0;
-            for prop in props {
-                declared += self.iso_declaration_count_with_repeated(prop, file, &mut counts);
-            }
-            if elements.len() != declared {
-                return false;
-            }
+        if elements.len() != declared {
+            return false;
         }
         let silent = EquivalenceOptions {
             is_optional_annotated: false,
@@ -1900,15 +1856,21 @@ impl<'p, 's> Checker<'p, 's> {
         };
         for element in elements {
             let node = hir.node(element.prop);
-            let name = self.member_name(file, hir[element.prop].key);
-            let target = props
-                .iter()
-                .find(|prop| Some(prop.name) == name)
-                .or_else(|| {
-                    props.iter().find(|prop| {
-                        matches!(prop.source, PropSource::Literal(f, p) if f == file && p == element.prop)
-                    })
-                });
+            // `e.Name.Parent.Symbol().Name`
+            let name = self.declared_member_name(file, hir[element.prop].key);
+            let mut target = props.iter().find(|prop| Some(prop.name) == name);
+            if target.is_none() {
+                // `prop.ValueDeclaration.Name() == e.Name`
+                for prop in props {
+                    if let PropSource::Literal(f, p) = prop.source
+                        && f == file
+                        && self.first_declaration_of_literal_member(f, p) == element.prop
+                    {
+                        target = Some(prop);
+                        break;
+                    }
+                }
+            }
             // `e.Optional`: the `?` of a method or a property assignment.
             let question = hir[element.prop].postfix_token;
             let is_optional = matches!(hir[element.prop].kind, PropKind::Method | PropKind::Init)

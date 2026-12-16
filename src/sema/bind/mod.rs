@@ -2635,18 +2635,11 @@ fn bit_of_nested_name(words: usize, name: Atom) -> (usize, u64) {
 }
 
 impl Bound<'_> {
-    /// `symbol.Declarations` of `p`'s symbol. `p` is an object literal member or a JSX attribute.
-    pub fn declarations_of_literal_member(&self, p: PropId) -> SmallVec<[PropId; 2]> {
-        let Some(symbol) = self.property_symbol.get(&Decl::Property(p)) else {
-            return smallvec::smallvec![p];
-        };
-        let declarations = self.symbol(*symbol).decls.iter();
-        declarations
-            .filter_map(|declaration| match *declaration {
-                Decl::Property(p) => Some(p),
-                _ => None,
-            })
-            .collect()
+    /// False if no member of the literal around `p` has a symbol: `bind_literal_member` declares one only under a
+    /// symbol of the literal. `p` is an object literal member or a JSX attribute.
+    #[inline]
+    pub fn literal_has_member_symbols(&self, p: PropId) -> bool {
+        self.symbol_of_expr(self.prop_owner[p.idx()]).is_some()
     }
 
     pub fn first_declaration_of_literal_member(&self, p: PropId) -> PropId {

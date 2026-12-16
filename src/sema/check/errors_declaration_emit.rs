@@ -863,11 +863,12 @@ impl<'p, 's> Checker<'p, 's> {
         #[cfg(feature = "baselines")]
         (self.emit_resolver_links.visibility).extend(&self.questions.visibility);
         self.emit_resolver_links.serialized_types = Default::default();
-        // All these queries run after everything is checked, so a cycle through here isn't reported as an error. With
-        // `noCheck` nothing is checked: they are the first to ask, as in TypeScript, and a cycle is one there too.
+        // All these queries run after everything is checked, so a cycle through here isn't reported as an error. A file
+        // that skips type checking isn't checked: they are the first to ask, as in TypeScript, and a cycle is one there
+        // too.
         let saved = self.relation_too_complex;
         let reported = self.reported.len();
-        let asks_first = files.options.no_check || self.is_asked_before_check();
+        let asks_first = files.skips_type_checking(file) || self.is_asked_before_check();
         if !asks_first {
             self.eager.push(self.stack.len());
         }

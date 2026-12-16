@@ -191,15 +191,30 @@ impl<'p> Printer<'_, 'p, '_> {
                 let is_in_object_literal =
                     owner.is_some() && matches!(self.c.hir(*file)[owner].kind, ExprKind::Object(_));
                 // `prop.ValueDeclaration = member.ValueDeclaration`: the first declaration of the name.
-                let declarations = self
-                    .c
-                    .bound(*file)
-                    .declarations_of_literal_member(*literal_prop);
-                let first = declarations.first().copied().unwrap_or(*literal_prop);
+                let first = self.first_declaration_of_literal_member(*file, *literal_prop);
                 is_in_object_literal.then_some((*file, self.c.hir(*file).node(first)))
             }
             _ => None,
         }
+    }
+
+    /// `getSymbolOfDeclaration(memberDecl).Declarations[0]` for the member `p` of an object literal.
+    pub(super) fn first_declaration_of_literal_member(
+        &mut self,
+        file: FileId,
+        p: PropId,
+    ) -> PropId {
+        if !self.c.bound(file).literal_has_member_symbols(p) {
+            return p;
+        }
+        if let Some((asked, first)) = self.first_declaration_asked
+            && asked == (file, p)
+        {
+            return first;
+        }
+        let first = self.c.first_declaration_of_literal_member(file, p);
+        self.first_declaration_asked = Some(((file, p), first));
+        first
     }
 
     /// `containsNonMissingUndefinedType`

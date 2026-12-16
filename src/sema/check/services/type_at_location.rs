@@ -401,15 +401,8 @@ impl Checker<'_, '_> {
     /// `getTypeOfSymbol(getSymbolOfDeclaration(p))` for `p`, a member of an object literal or a JSX
     /// attribute.
     fn type_of_literal_member_symbol(&mut self, file: FileId, p: PropId) -> TypeId {
-        // `getTypeOfAccessors` takes precedence: the get accessor determines the type of the
-        // property, or else the set accessor. Otherwise
-        // `getTypeOfVariableOrParameterOrPropertyWorker`: `checkPropertyAssignment`,
-        // `checkJsxAttribute` and the like for `symbol.ValueDeclaration`, the first declaration
-        // (`SetValueDeclaration`). None of them widens.
-        let declaration = self
-            .accessor_of_literal(file, p, PropKind::Getter)
-            .or_else(|| self.accessor_of_literal(file, p, PropKind::Setter))
-            .unwrap_or_else(|| self.first_declaration_of_literal_member(file, p));
+        // `checkPropertyAssignment`, `checkJsxAttribute` and the like. None of them widens.
+        let declaration = self.declaration_typing_literal_member(file, p);
         self.get_type_of_literal_member(file, declaration)
     }
 }

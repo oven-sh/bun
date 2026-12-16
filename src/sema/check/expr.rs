@@ -6021,6 +6021,16 @@ impl<'p, 's> Checker<'p, 's> {
             })
     }
 
+    /// The declaration that `getTypeOfSymbol(getSymbolOfDeclaration(memberDecl))` reads for the member `p` of an object
+    /// literal or a JSX attribute. `getTypeOfAccessors` takes precedence: the get accessor determines the type of the
+    /// property, or else the set accessor. Otherwise `getTypeOfVariableOrParameterOrPropertyWorker` reads
+    /// `symbol.ValueDeclaration`, the first declaration (`SetValueDeclaration`).
+    pub(super) fn declaration_typing_literal_member(&mut self, file: FileId, p: PropId) -> PropId {
+        self.accessor_of_literal(file, p, PropKind::Getter)
+            .or_else(|| self.accessor_of_literal(file, p, PropKind::Setter))
+            .unwrap_or_else(|| self.first_declaration_of_literal_member(file, p))
+    }
+
     /// `getSymbolOfDeclaration(memberDecl).Flags` for the member `p` of an object literal.
     pub(super) fn flags_of_literal_member(&mut self, file: FileId, p: PropId) -> SymFlags {
         self.flags_of_declarations_of_member(file, Decl::Property(p))

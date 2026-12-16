@@ -760,6 +760,7 @@ fn call_with_printer<'p>(
             tracker: tracker.map(|tracker| tracker as &mut dyn SymbolTracker<'p>),
             boundaries: Vec::new(),
             suppress_report_inference_fallback: false,
+            first_declaration_asked: None,
             reported_diagnostic: false,
             encountered_error: false,
             tracked_symbols: Vec::new(),
@@ -1331,6 +1332,9 @@ struct Printer<'c, 'p, 's> {
     boundaries: Vec<RecoveryBoundary>,
     /// `suppressReportInferenceFallback`
     suppress_report_inference_fallback: bool,
+    /// The member that `first_declaration_of_literal_member` was last asked about, and its answer. A printed property
+    /// asks up to four times.
+    first_declaration_asked: Option<((FileId, PropId), PropId)>,
     reported_diagnostic: bool,
     encountered_error: bool,
     tracked_symbols: Vec<TrackedSymbolArgs>,
@@ -5186,7 +5190,11 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 }
                 _ => return,
             },
-            PropSource::Literal(file, p) => (*file, self.c.hir(*file)[*p].key),
+            // `propertySymbol.ValueDeclaration`
+            PropSource::Literal(file, p) => {
+                let first = self.first_declaration_of_literal_member(*file, *p);
+                (*file, self.c.hir(*file)[first].key)
+            }
             _ => return,
         };
         // `hasLateBindableName`

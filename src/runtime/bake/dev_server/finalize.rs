@@ -199,7 +199,7 @@ fn leave_out_refused_modules(dev: &mut DevServer) -> bool {
                     dev.vm().print_error_like_object_to_console(exception);
                 }
                 let index = source_map.file_index.get() as usize;
-                dev.graphs.server.stale_files.set(index);
+                dev.graphs.server.mark_stale(index);
             }
         }
     }
@@ -318,9 +318,9 @@ pub(super) fn finalize_bundle(
                 graph,
             );
             match graph {
-                bake::Graph::Client => dev.graphs.insert_failure::<{ Side::Client }>(key, &log)?,
+                bake::Graph::Client => dev.graphs.insert_failure::<{ Side::Client }>(key, &log),
                 bake::Graph::Server | bake::Graph::Ssr => {
-                    dev.graphs.insert_failure::<{ Side::Server }>(key, &log)?
+                    dev.graphs.insert_failure::<{ Side::Server }>(key, &log)
                 }
             }
             continue;
@@ -401,7 +401,7 @@ pub(super) fn finalize_bundle(
             dev.graphs.insert_failure::<{ Side::Client }>(
                 incremental_graph::InsertFailureKey::AbsPath(entry_key, bake::Graph::Client),
                 &log,
-            )?;
+            );
             let file_index = dev
                 .graphs
                 .client
@@ -417,7 +417,6 @@ pub(super) fn finalize_bundle(
             // This lets a server route's trace reach the failed client file.
             if metadata.imported_on_server {
                 dev.graphs
-                    .server
                     .insert_css_file_on_server(&mut ctx, index, entry_key);
             }
             output.intermediate_output = Default::default();
@@ -456,7 +455,7 @@ pub(super) fn finalize_bundle(
             crate::webcore::blob::Any::from_owned_slice(code.buffer.into()),
             &MimeType::CSS,
             h,
-        )?;
+        );
 
         if let Some(map) = &mut dev.has_tailwind_plugin_hack {
             if looks_like_tailwind {
@@ -474,10 +473,8 @@ pub(super) fn finalize_bundle(
 
         // If imported on server, there needs to be a server-side file entry
         // so that edges can be attached.
-        if metadata.imported_on_server {
-            dev.graphs
-                .server
-                .insert_css_file_on_server(&mut ctx, index, key);
+        if metadata.imported_on_server || dev.graphs.failed_on_server(key) {
+            dev.graphs.insert_css_file_on_server(&mut ctx, index, key);
         }
     }
 
@@ -558,8 +555,8 @@ pub(super) fn finalize_bundle(
 
     dev.graphs.incremental_result.had_adjusted_edges = false;
 
-    dev.prepare_and_log_resolution_failures()?;
-    dev.report_html_routes_without_html()?;
+    dev.prepare_and_log_resolution_failures();
+    dev.report_html_routes_without_html();
 
     // Pass 2, update the graph's edges by performing import diffing on each
     // changed file, removing dependencies. This pass also flags what routes
@@ -620,9 +617,6 @@ pub(super) fn finalize_bundle(
         *had_sent_hmr_event = true;
     }
     dev.index_failures()?;
-
-    dev.graphs.client.ensure_stale_bit_capacity(false)?;
-    dev.graphs.server.ensure_stale_bit_capacity(false)?;
 
     dev.generation = dev.generation.wrapping_add(1);
     if Environment::ENABLE_LOGS {

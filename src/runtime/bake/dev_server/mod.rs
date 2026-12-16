@@ -161,6 +161,11 @@ impl IncrementalResult {
         client_components_affected: Vec::new(),
     };
 
+    /// Whether `owner` failed in the current bundle.
+    pub(crate) fn added_failure_for(&self, owner: serialized_failure::Owner) -> bool {
+        (self.failures_added.iter()).any(|failure| failure.get_owner().encode() == owner.encode())
+    }
+
     /// Clears each list retaining capacity, asserts `failures_removed` was
     /// already drained, and intentionally leaves `had_adjusted_edges`
     /// untouched.

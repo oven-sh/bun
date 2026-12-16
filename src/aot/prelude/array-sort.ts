@@ -459,6 +459,7 @@ function takeValuesOrSort<T>(array: T[], comparator: unknown): T[] | undefined {
   const length = array.length;
   if (length < 2) return undefined;
   // A list that threads share never tells its kind. $tryCopyFilledElements() and $tryPutElements() find it out under the lock.
+  // A $getOwn*Index() here or in copySortedNumbers() would make $hasContiguousIndex() false for such a list (AOTWalkSharing.cpp).
   if (isContiguousArray(array) || isDoubleArray(array) || (USES_THREADS && $hasContiguousIndex(array, length - 1))) {
     const from: T[] = $newContiguousArray<T>(length);
     const isCopied: boolean = $tryCopyFilledElements(from, array, length);

@@ -712,6 +712,7 @@ function newAbortedRegistry(): typeof lazyAbortedRegistry {
 
 // Its own function so the listener's scope holds `promise` and not aborted()'s `resource`. Not
 // a bound function: that looks up `bind` on Function.prototype, which user code can replace.
+// The listener holds `registry` because it can outlive its thread, which drops the registry.
 function createAbortedListener(promise: Promise<void>, registry: typeof lazyAbortedRegistry) {
   return () => {
     registry.unregister(promise);

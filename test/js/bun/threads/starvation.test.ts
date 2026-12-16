@@ -323,3 +323,55 @@ describe.each([1, 2])("with %d cores that never run out of short Threads", cores
     expect(time).toBeGreaterThan(90 * slice);
   });
 });
+
+// One at a time, since they keep cores busy.
+describe.each([
+  ["bun --useJSThreads", 1],
+  ["bun --useJSThreads", 2],
+  ["bun compile, Threads move", 2],
+])("too many Threads to keep apart: %s, %d cores", (way, cores) => {
+  const fixture = join(import.meta.dir, "starvation-crowd-fixture.js");
+  const isCompiled = way.startsWith("bun compile");
+  const cmd = isCompiled
+    ? [join(String(dir), isWindows ? "crowd.exe" : "crowd")]
+    : [bunExe(), "--useJSThreads", fixture];
+  const env = {
+    WTF_numberOfProcessorCores: `${cores}`,
+    BUN_JSC_jsThreadsKeptApart: "16",
+    BUN_JSC_jsThreadTimeSlice: "2000",
+    ...(isCompiled && { BUN_JSC_useJSThreadMigration: "1" }),
+  };
+
+  beforeAll(async () => {
+    if (isCompiled)
+      expect(await run([bunExe(), "compile", fixture, "--outfile", cmd[0]])).toMatchObject({ exitCode: 0 });
+  }, 300_000);
+
+  test.skipIf(isCompiled && locksEnvironment).each([
+    ["end", "start a successor", "main"],
+    ["end", "fork and join", "a busy Thread"],
+    ["wait for each other", "start a successor", "main"],
+  ])("Threads that %s start beside Threads that %s, from the queue of %s", async (...args) => {
+    expect(await run([...cmd, ...args], env)).toEqual(done);
+  });
+});
+
+test("jobs that go on in new Threads are only begun as they become overdue", async () => {
+  const source = `
+    const state = { begun: 0 };
+    const start = Date.now();
+    function step() {
+      for (const end = performance.now() + 0.1; performance.now() < end; );
+      if (Atomics.load(state, "begun") < 6) new Thread(step);
+    }
+    function job() {
+      if (Atomics.add(state, "begun", 1) === 5) console.log(String(Date.now() - start));
+      step();
+    }
+    for (let i = 0; i < 100; i++) new Thread(job);`;
+  const env = { WTF_numberOfProcessorCores: "1", BUN_JSC_jsThreadsKeptApart: "0", BUN_JSC_jsThreadTimeSlice: "6000" };
+  const result = await run([bunExe(), "--useJSThreads", "-e", source], env);
+  expect(result).toEqual({ stdout: expect.stringMatching(/^\d+\n$/), stderr: "", exitCode: 0 });
+  // Five take 250 slices, and 50 if each makes room for the next.
+  expect(Number(result.stdout)).toBeGreaterThan((isASAN || isDebug ? 10 : 90) * 6);
+});

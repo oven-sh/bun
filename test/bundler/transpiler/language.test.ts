@@ -148,6 +148,18 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     output: "object",
     runs: ["run"],
   },
+  "module.require through a variable": {
+    file: "entry.js",
+    code: `function f(name) { const m = module; return m.require(name).posix.sep || 0; } console.log(f("node:path"));`,
+    output: "/",
+    runs: ["run", "--minify"],
+  },
+  "module.require through a variable beside a local require": {
+    file: "entry.cjs",
+    code: `function f(require) { const m = module; return m.require("node:path").posix.sep || 0; } console.log(f());`,
+    output: "/",
+    runs: ["run"],
+  },
   "return undefined in an async generator": {
     code: `
       const log = [];

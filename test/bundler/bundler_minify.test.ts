@@ -3064,6 +3064,37 @@ describe("bundler", () => {
     run: { stdout: "build\nbuild\nbuild\nrun\nrun" },
   });
 
+  itMinified("minify/PropertyOfInlinedModuleVariableIsRewritten", {
+    files: {
+      "/entry.js": /* js */ `
+        import { meta } from "./meta.js";
+        import cjs from "./lib.cjs";
+        console.log([...meta, ...cjs].map(f => f()).join());
+      `,
+      "/meta.js": /* js */ `
+        export const meta = [
+          () => { const meta = import.meta; return meta.main === true; },
+          () => { const meta = import.meta; return meta["file"] ?? 0; },
+          () => { const meta = import.meta; const hot = meta.hot; return hot ? 0 : "cold"; },
+        ];
+      `,
+      "/lib.cjs": /* js */ `
+        module.exports = [
+          () => { const m = module; return m.filename || 0; },
+          () => { const m = module; return m.require("./dep.cjs") || 0; },
+          () => { const r = require; return r.resolve("./dep.cjs").endsWith("dep.cjs") || 0; },
+          () => { const r = require; return r.main === module; },
+        ];
+        globalThis.unused = () => { const r = require; return r.resolve("./missing") || 0; };
+      `,
+      "/dep.cjs": `module.exports = "dep"`,
+    },
+    outfile: "/out/entry.js",
+    target: "bun",
+    format: "cjs",
+    run: { stdout: "false,meta.js,cold,lib.cjs,dep,true,false" },
+  });
+
   itMinified("minify/InlinedRequireUnderOperatorIsBundled", {
     files: {
       "/entry.js": /* js */ `

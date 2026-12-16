@@ -5,8 +5,9 @@ use crate::p::P;
 use crate::parser::{Consumer, ExprOut, Ref, TransposeState, UsedAs};
 use crate::scan::scan_side_effects::SideEffects;
 use bun_ast::b::B;
+use bun_ast::simplify::is_optional_chain;
 use bun_ast::symbol::Kind;
-use bun_ast::{AssignTarget, E, Expr, ExprData, G, Loc, OpCode, Stmt, StmtData, flags};
+use bun_ast::{AssignTarget, E, Expr, ExprData, G, Loc, OpCode, Stmt, StmtData, StoreRef, flags};
 use core::ops::ControlFlow::{self, Break, Continue};
 
 /// Each variable is searched for from the start of the statement. After this many operands in all, the search
@@ -194,7 +195,11 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     /// Resolves what was inlined into the start of `expr` while that was not under an operator.
     /// Returns whether anything was: it comes earlier in the source than its parent.
     #[inline(never)]
-    fn resolve_inlined_operand(&mut self, expr: &mut Expr) -> bool {
+    fn resolve_inlined_operand(&mut self, expr: &mut Expr, used_as: UsedAs) -> bool {
+        let operand_used_as = match expr.data {
+            ExprData::ECall(_) => UsedAs::CallTarget,
+            _ => UsedAs::Value,
+        };
         let is_evaluated = |it: &&mut Expr| !it.is_primitive_literal();
         let operand = match &mut expr.data {
             ExprData::EDot(e) => Some(&mut e.target),
@@ -220,9 +225,9 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         // An inlined operator was resolved in its own statement
         let is_inlined = operand.loc.start < expr.loc.start;
         let has_inlined = (is_inlined && is_operator(*operand))
-            || self.resolve_inlined_operand(operand)
+            || self.resolve_inlined_operand(operand, operand_used_as)
             || is_inlined;
-        if has_inlined && let Some(resolved) = self.resolve_after_substitution(*expr) {
+        if has_inlined && let Some(resolved) = self.resolve_after_substitution(*expr, used_as) {
             *expr = resolved;
         }
         has_inlined
@@ -248,10 +253,20 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             || self.symbols[id.ref_.inner_index() as usize].link.get().eql(ref_))
     }
 
-    #[inline(never)]
+    #[inline]
     fn substitute_single_use_symbol_in_expr(
         &mut self,
         expr: &mut Expr,
+        sub: &mut Substitution,
+    ) -> SubstituteStatus {
+        self.substitute_in_expr_as(expr, UsedAs::Value, sub)
+    }
+
+    #[inline(never)]
+    fn substitute_in_expr_as(
+        &mut self,
+        expr: &mut Expr,
+        used_as: UsedAs,
         sub: &mut Substitution,
     ) -> SubstituteStatus {
         if expr.loc.start >= sub.body_start {
@@ -271,7 +286,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         let status = self.substitute_in_operands(expr, sub);
         if status == SUCCESS
             && sub.resolves
-            && let Some(resolved) = self.resolve_after_substitution(*expr)
+            && let Some(resolved) = self.resolve_after_substitution(*expr, used_as)
         {
             *expr = resolved;
         }
@@ -300,23 +315,12 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     }
 
     #[inline(never)]
-    fn resolve_after_substitution(&mut self, expr: Expr) -> Option<Expr> {
-        let name = match expr.data {
-            ExprData::ECall(e) if matches!(e.target.data, ExprData::ERequireCallTarget) => {
-                let state = TransposeState {
-                    was_aliased_require: true,
-                    loc: expr.loc,
-                    ..Default::default()
-                };
-                return match e.args[..] {
-                    [path] if matches!(path.data, ExprData::EString(_) | ExprData::EIf(_)) => {
-                        self.maybe_transpose_if_require(path, &state)
-                    }
-                    _ => None,
-                };
-            }
-            ExprData::EDot(e) => e.name.slice(),
-            ExprData::EIndex(e) => e.index.data.e_string()?.slice(self.arena),
+    fn resolve_after_substitution(&mut self, expr: Expr, used_as: UsedAs) -> Option<Expr> {
+        let loc = expr.loc;
+        let (target, name) = match expr.data {
+            ExprData::ECall(e) => return self.resolve_call_after_substitution(loc, e),
+            ExprData::EDot(e) => (e.target, e.name.slice()),
+            ExprData::EIndex(e) => (e.target, e.index.data.e_string()?.slice(self.arena)),
             ExprData::EImport(e)
                 if self.options.bundle
                     && matches!(e.expr.data, ExprData::EString(_) | ExprData::EIf(_))
@@ -327,16 +331,73 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                     consumer: Consumer::CatchChain,
                     import_options: e.options,
                     import_phase: e.phase_without_record()?,
-                    loc: expr.loc,
+                    loc,
                     ..Default::default()
                 };
                 return self.maybe_transpose_if_import(e.expr, &state);
             }
             _ => return None,
         };
-        let define = self.find_dot_define(expr, name, UsedAs::Value)?;
-        let value = define.data.expr.as_ref()?;
-        Some(self.instantiate_define_expr(expr.loc, value, UsedAs::Value))
+        if let Some(define) = self.find_dot_define(expr, name, UsedAs::Value)
+            && let Some(value) = &define.data.expr
+        {
+            return Some(self.instantiate_define_expr(loc, value, UsedAs::Value));
+        }
+
+        match target.data {
+            ExprData::ERequireCallTarget if name == b"resolve" => {
+                let data = ExprData::ERequireResolveCallTarget;
+                return Some(Expr { data, loc });
+            }
+            _ if is_optional_chain(expr) => return None,
+            // "module.require" would turn into a local that is named "require"
+            _ if name == b"require"
+                && !self.options.bundle
+                && !(self.find_symbol_with_record_usage::<false>(loc, name).r#ref)
+                    .eql(self.require_ref) =>
+            {
+                return None;
+            }
+            ExprData::EImportMeta(_) | ExprData::ERequireCallTarget => {}
+            // The use of "module" stays counted, so that the file stays CommonJS
+            ExprData::EIdentifier(id) if id.ref_.eql(self.module_ref) && name != b"exports" => {
+                self.record_usage(id.ref_)
+            }
+            _ => return None,
+        }
+        let out = &mut ExprOut::default();
+        let value = self.maybe_rewrite_property_access(loc, target, name, loc, used_as, out)?;
+        if matches!(value.data, ExprData::ERequireCallTarget) && self.options.features.allow_runtime
+        {
+            self.record_usage_of_runtime_require();
+        }
+        Some(value)
+    }
+
+    fn resolve_call_after_substitution(
+        &mut self,
+        loc: Loc,
+        call: StoreRef<E::Call>,
+    ) -> Option<Expr> {
+        let is_path = |it: Expr| matches!(it.data, ExprData::EString(_) | ExprData::EIf(_));
+        match (call.target.data, &call.args[..]) {
+            (ExprData::ERequireCallTarget, &[path]) if is_path(path) => {
+                let state = TransposeState {
+                    was_aliased_require: true,
+                    loc,
+                    ..Default::default()
+                };
+                self.maybe_transpose_if_require(path, &state)
+            }
+            (ExprData::ERequireResolveCallTarget, &[path]) if is_path(path) => {
+                // As in a "try", a path that cannot be resolved is left to run time
+                self.fn_or_arrow_data_visit.try_body_count += 1;
+                let resolved = self.maybe_transpose_if_require_resolve(path, call.target);
+                self.fn_or_arrow_data_visit.try_body_count -= 1;
+                resolved
+            }
+            _ => None,
+        }
     }
 
     #[inline(never)]
@@ -414,7 +475,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 self.ignore_usage(sub.ref_);
                 *expr = sub.replacement;
                 if sub.resolves && !is_operator(*expr) {
-                    self.resolve_inlined_operand(expr);
+                    self.resolve_inlined_operand(expr, UsedAs::Value);
                 }
                 return SUCCESS;
             }
@@ -556,7 +617,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                     return FAILURE;
                 }
 
-                self.substitute_single_use_symbol_in_expr(&mut e.target, sub)?;
+                self.substitute_in_expr_as(&mut e.target, UsedAs::CallTarget, sub)?;
                 if sub.replacement_can_be_removed || e.optional_chain.is_none() {
                     for arg in e.args.iter_mut() {
                         self.substitute_single_use_symbol_in_expr(arg, sub)?;
@@ -593,7 +654,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 // Folding it reads every part
                 sub.steps += e.parts().len();
                 if let Some(tag) = &mut e.tag {
-                    self.substitute_single_use_symbol_in_expr(&mut tag.expr, sub)?;
+                    self.substitute_in_expr_as(&mut tag.expr, UsedAs::TemplateTag, sub)?;
                 }
                 for part in e.parts_mut() {
                     self.substitute_single_use_symbol_in_expr(&mut part.value, sub)?;

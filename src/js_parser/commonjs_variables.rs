@@ -1,7 +1,7 @@
 //! What `exports` and `module` refer to in a file.
 
 use bun_ast::symbol::Kind;
-use bun_ast::{Expr, ExprData, OpCode, Range, Ref};
+use bun_ast::{Expr, ExprData, OpCode, Range, Ref, Stmt, StmtData};
 use bun_core::strings;
 
 use crate::p::P;
@@ -21,13 +21,31 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && kind == Kind::Hoisted
             && (strings::contains(self.source.contents(), b"exports")
                 || strings::contains(self.source.contents(), b"module"));
+    }
 
-        // After "var exports = {}" or "var module = {}", "exports" is not "module.exports"
-        if self.is_redeclared(b"exports", self.exports_ref)
+    /// After "var exports = {}" or "var module = {}", "exports" is not "module.exports". `stmts` are not visited yet.
+    pub(crate) fn scan_for_rebound_exports_and_module(&mut self, stmts: &[Stmt]) {
+        if (self.is_redeclared(b"exports", self.exports_ref)
+            && !self.var_exports_keeps_value(stmts))
             || self.is_redeclared(b"module", self.module_ref)
         {
             self.deoptimize_common_js_named_exports();
         }
+    }
+
+    /// Whether the only declaration of the name is "var exports" or "var exports = module.exports".
+    #[cold]
+    fn var_exports_keeps_value(&self, stmts: &[Stmt]) -> bool {
+        let is_module = |expr: Expr| {
+            matches!(expr.data, ExprData::EIdentifier(id)
+            if (self.module_scope().members.get(self.load_name_from_ref(id.ref_))).is_some_and(|it| it.ref_ == self.module_ref))
+        };
+        let keeps_value = |decl: &bun_ast::G::Decl| {
+            matches!(decl.binding.data, bun_ast::b::B::BIdentifier(id) if id.r#ref == self.exports_ref)
+                && decl.value.is_none_or(|it| matches!(it.data, ExprData::EDot(e) if e.name.slice() == b"exports" && is_module(e.target)))
+        };
+        (self.symbols.iter().filter(|it| it.original_name == b"exports")).count() == 1
+            && (stmts.iter()).any(|it| matches!(it.data, StmtData::SLocal(local) if local.decls.iter().any(keeps_value)))
     }
 
     /// Whether the file has a top-level "var" for this parameter of its CommonJS wrapper.

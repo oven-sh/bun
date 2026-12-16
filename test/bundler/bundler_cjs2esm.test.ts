@@ -784,6 +784,26 @@ describe("bundler", () => {
     cjs2esm: true,
     run: { file: "/test.js", stdout: "fetch" },
   });
+  for (const [name, value] of Object.entries({ Bare: ``, OfModule: `= module.exports` })) {
+    itBundled(`cjs2esm/EntryPointRedeclaresExports${name}`, {
+      files: {
+        "/entry.js": `var exports ${value}; exports.a = 1; exports.b = exports.a + 1`,
+      },
+      runtimeFiles: {
+        "/test.js": `import * as out from "./out.js"; console.log(JSON.stringify(out))`,
+      },
+      cjs2esm: true,
+      run: { file: "/test.js", stdout: `{"a":1,"b":2}` },
+    });
+  }
+  itBundled("cjs2esm/RedeclaredExportsIsAnotherObject", {
+    files: {
+      "/entry.js": `import { a } from "./nested.js"; import "./local.js"; console.log(a, Lib.a)`,
+      "/nested.js": `var exports = module.exports; if (globalThis.Object) var exports = globalThis.Lib = {}; exports.a = 1`,
+      "/local.js": `const module = { exports: {} }; var exports = module.exports; exports.a = 2; console.log(module.exports.a)`,
+    },
+    run: { stdout: "2\nundefined 1" },
+  });
   itBundled("cjs2esm/ModuleExportsRenamingNoDeopt", {
     files: {
       "/entry.js": /* js */ `

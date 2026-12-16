@@ -1204,6 +1204,7 @@ impl<'a, 'log> Parser<'a, 'log> {
             // `exports.x = ...` only becomes an ES export as a top-level statement.
             p.deoptimize_common_js_named_exports();
         }
+        p.scan_for_rebound_exports_and_module(stmts);
 
         // Bind symbols in a second pass over the AST. I started off doing this in a
         // single pass, but it turns out it's pretty much impossible to do this

@@ -302,22 +302,4 @@ impl<'arena> BundledAst<'arena> {
             };
         }
     }
-
-    /// Percent-encodes an inlined SVG if that is shorter. Only ASCII reads the same in every encoding of the style sheet.
-    pub(crate) fn shorten_url_for_css(
-        &mut self,
-        bump: &'arena bun_alloc::Arena,
-        source: &bun_ast::Source,
-    ) {
-        let contents: &[u8] = &source.contents;
-        if self.url_for_css.starts_with(b"data:image/svg+xml;")
-            && (contents.iter()).all(|byte| matches!(byte, b' '..=b'~' | b'\t' | b'\n' | b'\r'))
-        {
-            let url = bun_resolver::DataURL::encode_string_as_shortest_data_url(
-                b"image/svg+xml",
-                contents,
-            );
-            self.url_for_css = bump.alloc_slice_copy(&url);
-        }
-    }
 }

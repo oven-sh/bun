@@ -229,7 +229,7 @@ The executable doesn't read `.env` or `bunfig.toml` from the folder it runs in. 
 bun compile ./server.ts --compile-autoload-dotenv --compile-autoload-bunfig
 ```
 
-To read `.env.production`, also set `NODE_ENV=production` when you run it.
+It then reads `.env.production`, or the file that `NODE_ENV` names when you run it.
 
 ## Built-in objects are read-only
 

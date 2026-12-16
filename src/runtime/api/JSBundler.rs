@@ -249,6 +249,8 @@ pub(crate) mod js_bundler {
         pub(crate) windows_copyright: OwnedString,
         pub(crate) outfile: OwnedString,
         pub(crate) assets: Vec<Box<[u8]>>,
+        /// What `Config::node_env` came to.
+        pub(crate) node_env: options::ForceNodeEnv,
         pub(crate) autoload_dotenv: bool,
         pub(crate) autoload_bunfig: bool,
         pub(crate) autoload_tsconfig: bool,
@@ -296,6 +298,7 @@ pub(crate) mod js_bundler {
                 windows_copyright: OwnedString::default(),
                 outfile: OwnedString::default(),
                 assets: Vec::new(),
+                node_env: options::ForceNodeEnv::Unspecified,
                 autoload_dotenv: true,
                 autoload_bunfig: true,
                 autoload_tsconfig: false,

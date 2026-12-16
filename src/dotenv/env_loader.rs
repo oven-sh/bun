@@ -165,6 +165,9 @@ static NODE_PATH_TO_USE_SET_ONCE: bun_core::RwLock<Option<Box<[u8]>>> = bun_core
 // PORTING.md §Concurrency: OnceLock — set once from CLI flag, read many.
 pub static HAS_NO_CLEAR_SCREEN_CLI_FLAG: OnceLock<bool> = OnceLock::new();
 
+/// Set at startup by an executable that was built for production, which sets no `NODE_ENV`: its children would inherit that.
+pub static IS_BUILT_FOR_PRODUCTION: AtomicBool = AtomicBool::new(false);
+
 /// Compares like [`HashTable`] keys, which are ASCII case-insensitive on Windows.
 fn is_ipc_channel_key(key: &[u8]) -> bool {
     const KEYS: [&[u8]; 2] = [b"NODE_CHANNEL_FD", b"NODE_CHANNEL_SERIALIZATION_MODE"];
@@ -227,6 +230,15 @@ impl Loader {
 
     pub fn is_test(&self) -> bool {
         self.get_node_env() == Some(b"test")
+    }
+
+    /// The files that an unset or unknown `NODE_ENV` loads. `is_test` and `is_production` come first.
+    pub fn suffix_by_default(&self) -> DotEnvFileSuffix {
+        match self.get_node_env() {
+            Some(b"development") => DotEnvFileSuffix::Development,
+            _ if IS_BUILT_FOR_PRODUCTION.load(Ordering::Relaxed) => DotEnvFileSuffix::Production,
+            _ => DotEnvFileSuffix::Development,
+        }
     }
 
     pub fn get_node_path(&mut self, fs: &bun_paths::fs::FileSystem) -> Option<Path> {
@@ -669,7 +681,7 @@ impl Loader {
         } else if self.is_production() {
             DotEnvFileSuffix::Production
         } else {
-            DotEnvFileSuffix::Development
+            self.suffix_by_default()
         };
         let env_files: Vec<&[u8]> = env_files.iter().map(|file| &**file).collect();
         self.load(&found, &env_files, suffix, skips_default_files)?;

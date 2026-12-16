@@ -201,6 +201,14 @@ test.concurrent.each([
   ["", [...cli, define("staging")], "staging jsx .env.production default"],
   ["", ["api.ts", "{}"], "production jsx .env.development default"],
   ["test", ["api.ts", "{}"], "production jsx .env.test default"],
+  ["", ["--env-file=other.env", "api.ts", "{}"], "production jsx .env.production default"],
+  // A script that has loaded its own file keeps its values, as on main.
+  ["development", ["api.ts", "{}"], "production jsx .env.development default"],
+  [
+    "production",
+    ["--env-file=other.env", "api.ts", `{ "development": true }`],
+    "development jsxDEV .env.development development",
+  ],
   ["production", ["api.ts", `{ "development": true }`], "development jsxDEV .env.production development"],
   ["", ["api.ts", `{ "jsx": { "development": true } }`], "production jsx .env.development default"],
   [
@@ -221,6 +229,7 @@ console.log(process.env.NODE_ENV, <a />, process.env.PUBLIC_FILE, condition);`,
     ".env.development": "PUBLIC_FILE=.env.development\n",
     ".env.production": "PUBLIC_FILE=.env.production\n",
     ".env.test": "PUBLIC_FILE=.env.test\n",
+    "other.env": "OTHER=1\n",
     "node_modules/conditional/package.json": `{ "exports": { "development": "./development.js", "default": "./default.js" } }`,
     "node_modules/conditional/development.js": `export default "development";`,
     "node_modules/conditional/default.js": `export default "default";`,

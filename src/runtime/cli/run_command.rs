@@ -1190,6 +1190,10 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         // `serve_plugins` / `bunfig_path` (standalone-only).
         let serve_plugins = ctx.args.serve_plugins.take().map(Vec::into_boxed_slice);
         let bunfig_path = ::core::mem::take(&mut ctx.args.bunfig_path);
+        DotEnv::env_loader::IS_BUILT_FOR_PRODUCTION.store(
+            graph.flags.contains(GraphFlags::BUILT_FOR_PRODUCTION),
+            Ordering::Relaxed,
+        );
         let skips_env_files = graph.flags.contains(GraphFlags::DISABLE_DEFAULT_ENV_FILES);
         let defines_ok = (vm.transpiler).configure_with_defines(skips_env_files, move |b| {
             configure_from_ctx(b);

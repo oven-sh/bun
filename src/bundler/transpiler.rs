@@ -651,12 +651,13 @@ impl<'a> Transpiler<'a> {
                 // `--env-file` list is bounded (CLI args), not hot-path.
                 let env_files: Vec<&[u8]> = self.options.env.files.iter().map(|f| &**f).collect();
 
-                let suffix = if self.options.is_test() || env.is_test() {
-                    dot_env::DotEnvFileSuffix::Test
-                } else if self.options.production {
-                    dot_env::DotEnvFileSuffix::Production
-                } else {
-                    dot_env::DotEnvFileSuffix::Development
+                let suffix = match self.options.env.node_env {
+                    _ if self.options.is_test() || env.is_test() => dot_env::DotEnvFileSuffix::Test,
+                    options::ForceNodeEnv::Development => dot_env::DotEnvFileSuffix::Development,
+                    options::ForceNodeEnv::Unspecified if !self.options.production => {
+                        env.suffix_by_default()
+                    }
+                    _ => dot_env::DotEnvFileSuffix::Production,
                 };
                 env.load(&dir, &env_files, suffix, skip_default_env)?;
             }

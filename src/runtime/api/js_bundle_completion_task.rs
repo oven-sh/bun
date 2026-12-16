@@ -516,6 +516,9 @@ impl JSBundleCompletionTask {
         if !compile_options.autoload_package_json {
             flags |= StandaloneFlags::DISABLE_AUTOLOAD_PACKAGE_JSON;
         }
+        if compile_options.node_env == options::ForceNodeEnv::Production {
+            flags |= StandaloneFlags::BUILT_FOR_PRODUCTION;
+        }
 
         let trim_plan = match compile_ahead_of_time::plan_bundle_trimming(
             compile_options,
@@ -865,6 +868,9 @@ impl JSBundleCompletionTask {
         transpiler.options.env.behavior = config.env_behavior;
         transpiler.options.env.prefix = Box::from(config.env_prefix.list.as_slice());
         transpiler.set_node_env(config.node_env);
+        if let Some(compile) = &mut config.compile {
+            compile.node_env = transpiler.options.env.node_env;
+        }
         // `BundleOptions.bundler_feature_flags: Option<Box<StringSet>>` owns
         // its set, so clone rather than alias `config.features`.
         transpiler.options.bundler_feature_flags = Some(Box::new(config.features.clone()?));

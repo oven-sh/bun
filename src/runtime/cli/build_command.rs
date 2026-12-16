@@ -659,6 +659,7 @@ impl BuildCommand {
         let opt_output_format = this_transpiler.options.output_format;
         let opt_source_map = this_transpiler.options.source_map;
         let opt_transform_only = this_transpiler.options.transform_only;
+        let opt_node_env = this_transpiler.options.env.node_env;
         let env_ptr = this_transpiler.env;
 
         let _watcher;
@@ -1015,6 +1016,9 @@ impl BuildCommand {
                     }
                     if !ctx.bundler_options.compile_autoload_package_json {
                         flags |= Flags::DISABLE_AUTOLOAD_PACKAGE_JSON;
+                    }
+                    if opt_node_env == options::ForceNodeEnv::Production {
+                        flags |= Flags::BUILT_FOR_PRODUCTION;
                     }
                     flags
                 };

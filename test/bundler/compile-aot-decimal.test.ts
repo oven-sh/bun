@@ -41,6 +41,19 @@ async function compileAndRun(
   return await spawn([path.join(String(dir), executable)], String(dir), variablesOfRun);
 }
 
+async function writeProgramFileAndRun(
+  build: string[],
+  sources: Record<string, string>,
+  variables: typeof off,
+  ...variablesOfRuns: (typeof off)[]
+) {
+  using dir = tempDir("decimal-executable", sources);
+  const { stderr, exitCode } = await spawn([bunExe(), ...build], String(dir), variables);
+  expect({ stderr: exitCode ? stderr : "", exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  const cmd = [bunExe(), "--aot-program-file", "main.aot"];
+  return await Promise.all(variablesOfRuns.map(variablesOfRun => spawn(cmd, String(dir), variablesOfRun)));
+}
+
 // macOS is slow to start a new executable, also for the files that run beside this one. There what asks the compiler alone
 // runs in place.
 async function runCompiled(sources: Record<string, string>, variables: typeof off, entry = "main.js") {
@@ -419,12 +432,20 @@ describe.concurrent("an executable", () => {
     `,
   };
 
-  test.skipIf(!!unsupported || locksEnvironment).concurrent.each([
+  describe.skipIf(!!unsupported).each([
     ["add the global", off, env, "polyfill false\n"],
     ["take the global away", env, { ...off, BUN_JSC_useDecimal: "0" }, "1.5 true\n"],
-  ])("--aot: the variable of the run does not %s", async (_, variables, variablesOfRun, stdout) => {
-    const result = await compileAndRun(["--aot"], polyfilled, variables, variablesOfRun);
-    expect(result).toEqual({ stdout, stderr: "", exitCode: 0 });
+  ])("the variable of the run does not %s", (_, variables, variablesOfRun, stdout) => {
+    test.skipIf(locksEnvironment)("--aot", async () => {
+      const result = await compileAndRun(["--aot"], polyfilled, variables, variablesOfRun);
+      expect(result).toEqual({ stdout, stderr: "", exitCode: 0 });
+    });
+
+    test.skipIf(isHardened)("--no-compile-runtime", async () => {
+      const build = ["compile", "--no-compile-runtime", "main.js"];
+      const results = await writeProgramFileAndRun(build, polyfilled, variables, variablesOfRun);
+      expect(results).toEqual([{ stdout, stderr: "", exitCode: 0 }]);
+    });
   });
 
   test
@@ -649,23 +670,26 @@ describe.concurrent("literals", () => {
     });
   });
 
-  test.each([[["--format=esm"]], [["--format=cjs"]], [["--minify"]], [["--format=cjs", "--bytecode"]]])(
-    "bun build %j",
-    async flags => {
-      using dir = tempDir("decimal-literal", files);
-      const built = await spawn(
-        [bunExe(), "build", "--target=bun", "--outdir=out", ...flags, "main.js"],
-        String(dir),
-        literals,
-      );
-      expect(built.stderr).toBe("");
-      expect(await spawn([bunExe(), "out/main.js"], String(dir), literals)).toEqual({
-        stdout: printed,
-        stderr: "",
-        exitCode: 0,
-      });
-    },
-  );
+  test.each([
+    [["--format=esm"]],
+    [["--format=cjs"]],
+    [["--minify"]],
+    [["--minify-restructure"]],
+    [["--format=cjs", "--bytecode"]],
+  ])("bun build %j", async flags => {
+    using dir = tempDir("decimal-literal", files);
+    const built = await spawn(
+      [bunExe(), "build", "--target=bun", "--outdir=out", ...flags, "main.js"],
+      String(dir),
+      literals,
+    );
+    expect(built.stderr).toBe("");
+    expect(await spawn([bunExe(), "out/main.js"], String(dir), literals)).toEqual({
+      stdout: printed,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 
   test("an executable has them without the variables", async () => {
     const result = await compileAndRun(["--bytecode", "--format=esm"], files, literals);
@@ -711,6 +735,25 @@ describe.concurrent("literals", () => {
     expect(result).toEqual({ stdout: "1.5\n", stderr: "", exitCode: 0 });
   });
 
+  test.skipIf(!!unsupported || isHardened)("runtime: false keeps them, also for a module that it forks", async () => {
+    const sources = {
+      "build.js": `
+        const compile = { aot: true, runtime: false, outfile: "main.aot" };
+        await Bun.build({ entrypoints: ["./main.js", "./child.js"], compile });
+      `,
+      "main.js": `
+        import { fork } from "node:child_process";
+        fork("./child.js").on("message", it => console.log(String(eval("1.50m")), it));
+      `,
+      "child.js": `process.send(String(eval("2.50m")), () => process.disconnect());`,
+    };
+    const results = await writeProgramFileAndRun(["build.js"], sources, literals, off, {
+      ...off,
+      BUN_JSC_useDecimalLiterals: "0",
+    });
+    expect(results).toEqual(Array(2).fill({ stdout: "1.5 2.5\n", stderr: "", exitCode: 0 }));
+  });
+
   test.skipIf(!!unsupported || !canTrim)("--aot --trim", async () => {
     const sources = { "main.js": `console.log(1234.5m.toLocaleString("en-US"), -0.125m.round(2).toString());` };
     const result = await compileAndRun(["--aot", "--trim"], sources, literals);
@@ -744,7 +787,7 @@ describe.concurrent("literals", () => {
       expect(await spawn([bunExe(), "main.js"], String(dir), literals)).toEqual(expected);
     });
 
-    test.each([[[]], [["--minify"]]])("bun build %j", async flags => {
+    test.each([[[]], [["--minify"]], [["--minify-restructure"]]])("bun build %j", async flags => {
       using dir = tempDir("decimal-literal", sources);
       const built = await spawn([bunExe(), "build", "--outdir=out", ...flags, "main.js"], String(dir), literals);
       expect(built.stderr).toBe("");

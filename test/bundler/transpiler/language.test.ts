@@ -248,6 +248,13 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     output: "number number number number",
     runs: ["run"],
   },
+  "functions in many nested blocks behind a return": {
+    code: `
+      function blocks() { return 1; ${Buffer.alloc(200, "{").toString()} function f() {} ${Buffer.alloc(200, "}").toString()} }
+      function tries() { return 2; ${Array(200).fill("try {").join(" ")} function f() {} ${Array(200).fill("} catch {}").join(" ")} }
+      console.log(blocks(), tries());`,
+    output: "1 2",
+  },
   "a labeled function beside a variable of its name": {
     file: "entry.js",
     code: `early(); var early; label: function early() { console.log("early", typeof early); } label: function late() {} { var late; } var value = 1; label: function value() {} console.log(typeof late, typeof value);`,

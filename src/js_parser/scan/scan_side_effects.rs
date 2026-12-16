@@ -132,13 +132,29 @@ impl SideEffects {
         false
     }
 
+    /// Whether one of the statements must be kept. If so, only those that must be are left in the list.
+    fn trim_stmts_in_dead_control_flow(stmts: &mut bun_ast::StoreSlice<Stmt>, bump: &Bump) -> bool {
+        let list = stmts.slice();
+        let must_be_kept = |stmt: &Stmt| Self::should_keep_stmt_in_dead_control_flow(*stmt, bump);
+        let Some(first) = list.iter().position(must_be_kept) else {
+            return false;
+        };
+        Self::retain_stmts_and_lexical_declarations(stmts, |index, stmt| {
+            index == first || (index > first && must_be_kept(stmt))
+        });
+        true
+    }
+
     /// A `let`, a `const` or a class stays: it keeps a function of its name from being hoisted.
-    fn remove_stmts_in_dead_control_flow(stmts: &mut bun_ast::StoreSlice<Stmt>, bump: &Bump) {
+    fn retain_stmts_and_lexical_declarations(
+        stmts: &mut bun_ast::StoreSlice<Stmt>,
+        is_retained: impl Fn(usize, &Stmt) -> bool,
+    ) {
         let list = stmts.slice_mut();
         let mut kept = 0;
         for index in 0..list.len() {
             let stmt = list[index];
-            if Self::should_keep_stmt_in_dead_control_flow(stmt, bump)
+            if is_retained(index, &stmt)
                 || matches!(stmt.data, StmtData::SLocal(_) | StmtData::SClass(_))
             {
                 list[kept] = stmt;
@@ -214,11 +230,7 @@ impl SideEffects {
             }
 
             StmtData::SBlock(mut block) => {
-                let is_kept = Self::should_keep_stmts_in_dead_control_flow(block.stmts, bump);
-                if is_kept {
-                    Self::remove_stmts_in_dead_control_flow(&mut block.stmts, bump);
-                }
-                is_kept
+                Self::trim_stmts_in_dead_control_flow(&mut block.stmts, bump)
             }
 
             StmtData::STry(mut try_stmt) => {
@@ -228,14 +240,21 @@ impl SideEffects {
                     try_stmt.catch.as_mut().map(|it| &mut it.body),
                     try_stmt.finally.as_mut().map(|it| &mut it.stmts),
                 ];
-                let is_kept = (lists.iter().flatten())
-                    .any(|list| Self::should_keep_stmts_in_dead_control_flow(**list, bump));
-                if is_kept {
-                    for list in lists.iter_mut().flatten() {
-                        Self::remove_stmts_in_dead_control_flow(list, bump);
+                let is_kept = lists.each_mut().map(|list| {
+                    (list.as_mut())
+                        .is_some_and(|list| Self::trim_stmts_in_dead_control_flow(list, bump))
+                });
+                if !is_kept.contains(&true) {
+                    return false;
+                }
+                for (list, is_kept) in lists.into_iter().zip(is_kept) {
+                    if let Some(list) = list
+                        && !is_kept
+                    {
+                        Self::retain_stmts_and_lexical_declarations(list, |_, _| false);
                     }
                 }
-                is_kept
+                true
             }
 
             StmtData::SIf(if_) => {

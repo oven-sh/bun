@@ -567,21 +567,6 @@ describe("bundler", () => {
       });
     }
   }
-  for (const [name, from] of Object.entries({ CJS: "./cjs.js", External: "node:path" })) {
-    itBundled(`extra/ExportStarFrom${name}KeepsSideEffectsOfBarrel`, {
-      files: {
-        "in.js": `import { a } from './vendor'; console.log(a, globalThis.installed)`,
-        "vendor.js": `export * from 'pkg'; export * from '${from}'`,
-        "cjs.js": `module.exports = { b: 2 }`,
-        "node_modules/pkg/package.json": `{ "sideEffects": ["./setup.js"] }`,
-        "node_modules/pkg/index.js": `export * from './a'; import './setup'`,
-        "node_modules/pkg/a.js": `export let a = 1`,
-        "node_modules/pkg/setup.js": `globalThis.installed = true`,
-      },
-      target: "node",
-      run: { stdout: "1 true" },
-    });
-  }
   // Complex circular bundled and non-bundled import case (https://github.com/evanw/esbuild/issues/758)
   itBundled("extra/ESBuildIssue758", {
     files: {

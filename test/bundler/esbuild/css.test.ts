@@ -819,6 +819,7 @@ describe("css parser", () => {
       "@font-feature-values Font One{font-display:swap;@styleset{Width:1 2}@swash{a:1}}",
     ],
     ["@position-try --a { top: anchor(bottom); margin: 0px 0px; }", "@position-try --a{top:anchor(bottom);margin:0}"],
+    ["@position-try --a { place-self: start auto }", "@position-try --a{place-self:start auto}"],
     ["@view-transition { navigation: auto; types: a b; }", "@view-transition{navigation:auto;types:a b}"],
     ["@view-transition{a{b:c}}", "@view-transition{a{b:c}}"],
   ]);

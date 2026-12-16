@@ -28,6 +28,21 @@ import path, { join } from "node:path";
       );
     });
 
+    test("the caret of a warning on a long line is under the excerpt", async () => {
+      const calls = Buffer.alloc(4000, "f();").toString();
+      using dir = tempDir("long-line", { "entry.js": `${calls}A = 1;${calls}` });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "build", "--define=A=0", "entry.js"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "ignore",
+        stderr: "pipe",
+      });
+      const [excerpt, caret] = (await proc.stderr.text()).split("\n");
+      expect([excerpt.indexOf("A"), caret.indexOf("^")]).toEqual([44, 44]);
+      expect(await proc.exited).toBe(0);
+    });
+
     async function testCompile(outfile: string) {
       const { exited } = Bun.spawn({
         cmd: [

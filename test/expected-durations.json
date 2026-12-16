@@ -16,6 +16,22 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "js/bun/threads/compiled-modules-from-disk.test.ts": {
+    "default": 23000,
+    "asan": 102000
+  },
+  "js/bun/threads/compiled-modules-mocks.test.ts": {
+    "default": 13000,
+    "asan": 34000
+  },
+  "js/bun/threads/compiled-modules-test-runs.test.ts": {
+    "default": 12000,
+    "asan": 48000
+  },
+  "js/bun/threads/compiled-modules.test.ts": {
+    "default": 20000,
+    "asan": 56000
+  },
   "aot/what-threads-share-through-callbacks.test.ts": {
     "default": 37000,
     "asan": 148000

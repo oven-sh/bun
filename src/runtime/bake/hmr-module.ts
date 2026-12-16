@@ -728,6 +728,11 @@ interface HotUpdate {
   failures: Set<Id> | null;
 }
 
+/** `import.meta.hot.accept` names the source of a file by that file. */
+function acceptedIdOf(id: Id): Id {
+  return id.startsWith(sourceIdPrefix) ? id.slice(sourceIdPrefix.length) : id;
+}
+
 /** Also moves the source map of each updated module to `sourceMapId`, and lets modules that have `data` accept. */
 function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: SourceMapURL | undefined): HotUpdate {
   const toReload = new Set<HMRModule>();
@@ -787,7 +792,7 @@ function findBoundaries(modules: Record<Id, UnloadedModule>, sourceMapId: Source
       }
 
       for (const importer of mod.importers) {
-        const cb = importer.depAccepts?.[key];
+        const cb = importer.depAccepts?.[acceptedIdOf(key)];
         if (cb) {
           toAccept.push({ cb, key });
         } else if (hadSelfAccept) {
@@ -813,7 +818,7 @@ function pathToRoot(module: HMRModule): Id[] {
     if (done) {
       path.pop();
       toVisit.pop();
-    } else if (!visited.has(importer) && !importer.selfAccept && !importer.depAccepts?.[module.id]) {
+    } else if (!visited.has(importer) && !importer.selfAccept && !importer.depAccepts?.[acceptedIdOf(module.id)]) {
       visited.add(importer);
       path.push(importer);
       toVisit.push(importer.importers.values());
@@ -983,7 +988,7 @@ function patchImporters(mod: HMRModule) {
 function createAcceptArray(modules: string[], key: Id) {
   const arr = new Array(modules.length);
   arr.fill(undefined);
-  const i = modules.indexOf(key);
+  const i = modules.indexOf(acceptedIdOf(key));
   DEBUG.ASSERT(i !== -1);
   arr[i] = getEsmExports(registry.get(key)!);
   return arr;

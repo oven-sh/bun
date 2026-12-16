@@ -2868,6 +2868,21 @@ describe("bundler", () => {
     dce: true,
   });
 
+  itBundled("minify/LiteralIsFoldedAfterInlining", {
+    files: {
+      "/entry.ts": /* ts */ `
+        enum E { S = "s" }
+        export function b(x) { let v = E.S; return x && \`a\${v}\`; }
+        export function c(x) { let v = { y: x }; return v.y + 1; }
+        export function d(x) { let v = { y: x }; return v.y() + 1; }
+      `,
+    },
+    minifySyntax: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").match(/(?<=return ).*(?=;)/g)).toEqual(['x && "as"', "x + 1", "{ y: x }.y() + 1"]);
+    },
+  });
+
   itMinified("minify/InlinedImportPathUnderOperatorIsBundled", {
     files: {
       "/entry.js": /* js */ `

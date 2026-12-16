@@ -372,7 +372,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             {
                 return None;
             }
-            ExprData::EImportMeta(_) | ExprData::ERequireCallTarget => {}
+            ExprData::EImportMeta(_) | ExprData::ERequireCallTarget | ExprData::EObject(_) => {}
             // The use of "module" stays counted, so that the file stays CommonJS
             ExprData::EIdentifier(id) if id.ref_.eql(self.module_ref) && name != b"exports" => {
                 self.record_usage(id.ref_)
@@ -421,7 +421,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
             ExprData::ETemplate(mut e)
                 if e.parts()
                     .iter()
-                    .any(|part| part.value.is_primitive_literal()) =>
+                    .any(|part| part.value.unwrap_inlined().is_primitive_literal()) =>
             {
                 Some(e.fold(self.arena, loc))
             }

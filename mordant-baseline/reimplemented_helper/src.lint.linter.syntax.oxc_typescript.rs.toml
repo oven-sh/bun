@@ -1,0 +1,2 @@
+[bun_lint]
+"reimplemented_helper:src/lint/linter/syntax/oxc_typescript.rs" = 1

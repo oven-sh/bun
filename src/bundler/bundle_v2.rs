@@ -7372,7 +7372,7 @@ pub mod bv2_impl {
                                 is_client != is_browser
                             }
                         } {
-                        Some(result.ast.named_exports.clone().expect("oom"))
+                        Some(result.ast.named_exports.clone())
                     } else {
                         None
                     };

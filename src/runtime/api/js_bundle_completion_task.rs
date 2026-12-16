@@ -197,7 +197,7 @@ impl JSBundleCompletionTask {
             config,
             context,
             // Copy on the JS thread because only the JS thread writes to the VM's loader.
-            env: bun_core::handle_oom(vm.env_loader().clone_loaded()),
+            env: vm.env_loader().clone_loaded(),
             cli_args: Arc::clone(vm.transpiler.get().options.cli_args()),
             log,
             result: Err(bun_bundler::Error::BuildFailed),
@@ -894,7 +894,7 @@ impl JSBundleCompletionTask {
         transpiler.set_node_env(config.node_env);
         // `BundleOptions.bundler_feature_flags: Option<Box<StringSet>>` owns
         // its set, so clone rather than alias `config.features`.
-        transpiler.options.bundler_feature_flags = Some(Box::new(config.features.clone()?));
+        transpiler.options.bundler_feature_flags = Some(Box::new(config.features.clone()));
         if config.force_node_env != options::ForceNodeEnv::Unspecified {
             transpiler.options.force_node_env = config.force_node_env;
         }
@@ -1011,7 +1011,7 @@ impl JSBundleCompletionTask {
                 TypedFiles::Written { drops_source_maps }
             };
             *declarations = Some(DeclarationOutputs {
-                loaders: bun_core::UnwrapOrOom::unwrap_or_oom(transpiler.options.loaders.clone()),
+                loaders: transpiler.options.loaders.clone(),
                 typed_files,
             });
         }

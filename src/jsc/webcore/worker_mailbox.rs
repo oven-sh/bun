@@ -303,8 +303,17 @@ impl Mailbox {
     ) -> Completion {
         message.make_thread_shareable();
         let dispatched = dispatch_error_at_global_scope(cx, &message, error);
+        let vm = VirtualMachine::get();
         let (value, cloned) = match kind {
-            WorkerKind::Node => ThrownValue::new(cx, error),
+            // A listener that stopped the worker leaves the value unread: the parent gets the message alone.
+            WorkerKind::Node if vm.script_allowed() => {
+                let (value, cloned) = ThrownValue::new(cx, error);
+                // As in Node, a stop inside the clone (a getter of the value exits) leaves nothing to report.
+                if !vm.script_allowed() {
+                    return dispatched.and(cloned);
+                }
+                (value, cloned)
+            }
             _ => (None, Ok(())),
         };
         self.report(ErrorReport::Uncaught { message, value });

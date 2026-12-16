@@ -193,7 +193,8 @@ impl JSGlobalObject {
 /// loop-level code reads the gate (`script_allowed`) and speaks `Stopped`; code inside a JS operation
 /// (`JsResult`) only ever sees exceptions. A boundary that entered JS produces `Stopped` when the
 /// exception it takes is the termination (WebCore: `isTerminationException(returned)`) -- and takes it:
-/// nothing stays pending past a landing frame; the stop itself is the closed gate. The opposite crossing
+/// no exception stays pending past a landing frame; the stop itself is the closed gate, and its trap stays
+/// armed until the exit sequence (`Bun::takeTerminationOutsideScript`). The opposite crossing
 /// -- a stop that must become a `JsError` -- is [`Stopped::throw`], never an implicit `From`.
 #[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
 #[error("Stopped")]
@@ -203,7 +204,7 @@ impl Stopped {
     /// Cross into a `JsResult` function. Beneath script (a microtask drain inside a host function),
     /// throw the VM's TerminationException for real — what `VMTraps` does on trap — so JSC unwinds the
     /// script above and `Err(Thrown)` keeps meaning "an exception is pending". Outside script there is
-    /// nothing to unwind: `Terminated`, nothing pending.
+    /// nothing to unwind: `Terminated`, no exception pending.
     #[cold]
     pub fn throw(self, global: &JSGlobalObject) -> crate::JsError {
         if !global.vm().is_entered() {

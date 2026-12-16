@@ -718,6 +718,98 @@ describe("web worker", () => {
       expect(stdout).toBe("PASS\n");
       expect(exitCode).toBe(0);
     });
+
+    // The report of an uncaught value runs script of the value. The print calls getters, inspect hooks and Proxy
+    // traps, and the clone that a node:worker_threads worker sends to its parent calls getters. A stop that lands
+    // in one of them ends the report: the parent gets no 'error' event, and no later script of the value runs.
+    describe("a stop while a worker reports its uncaught value", () => {
+      const fixture = path.join(import.meta.dirname, "worker-stop-in-report-fixture.js");
+      type Result = { errorEvents: number; code?: number; ran: string[] };
+      // [the worker, what the hook does, where the hook is, what raises the value, what the host sees]
+      type Row = [string, string, string, string, Result];
+
+      const exits: Result = { errorEvents: 0, code: 3, ran: [] };
+      const terminated: Result = { errorEvents: 0, code: 1, ran: [] };
+      // Another part of the runtime decides the close code of a web Worker that is terminated.
+      const terminatedWeb: Result = { errorEvents: 0, ran: [] };
+      const reported: Result = { errorEvents: 1, code: 1, ran: [] };
+      const printsOn: Result = { errorEvents: 1, code: 1, ran: ["the read of an inspect hook", "a getter"] };
+      const messageOnly: Result = { errorEvents: 1, code: 3, ran: [] };
+
+      const name = (row: Row) => row.slice(0, 4).join(", ");
+      async function hostOf(rows: Row[]) {
+        using dir = tempDir("worker-stop-in-report", {});
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), fixture, String(dir), JSON.stringify(rows.map(row => row.slice(0, 4)))],
+          env: bunEnv,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        // What a host that failed left on stdout, when it is not the results.
+        let results: unknown = stdout;
+        try {
+          const parsed: Result[] = JSON.parse(stdout);
+          results = Object.fromEntries(
+            rows.map((row, i) => [
+              name(row),
+              { ...parsed[i], code: row[4].code === undefined ? undefined : parsed[i].code },
+            ]),
+          );
+        } catch {}
+        // A Bun.serve() handler's error is printed there, so stderr counts only when the host failed.
+        return { results, exitCode, signalCode: proc.signalCode, stderr: exitCode === 0 ? "" : stderr };
+      }
+      const expected = (rows: Row[]) => ({
+        results: Object.fromEntries(rows.map(row => [name(row), row[4]])),
+        exitCode: 0,
+        signalCode: null,
+        stderr: "",
+      });
+
+      test("ends the report", async () => {
+        const rows: Row[] = [
+          // A web Worker. Bun prints the value for the message of the 'error' event.
+          ["web", "process.exit()", "getter of a property", "entry point", exits],
+          ["web", "process.exit()", "inspect hook of a Map key", "rejection", exits],
+          ["web", "process.exit()", "getter under a Proxy prototype", "timer", exits],
+          ["web", "process.exit()", "inspect hook in a Response body", "entry point", exits],
+          ["web", "process.exit()", "getter in an Error", "timer", exits],
+          ["web", "process.exit()", "getter in an AggregateError member", "rejection", exits],
+          ["web", "process.exit()", "message accessor of an AggregateError member", "entry point", exits],
+          ["web", "process.exit()", "getter in an Error", "microtask", exits],
+          ["web", "process.exit()", "getter in an AggregateError member", "reportError()", exits],
+          ["web", "process.exit()", "getter in an Error", "Bun.serve() handler", exits],
+          ["web", "terminate()", "inspect hook of a property", "entry point", terminatedWeb],
+          ["web", "terminate()", "getter in an AggregateError member", "rejection", terminatedWeb],
+          // A hook that returns does not stop the worker: the print goes on, and the report goes out.
+          ["web", "returns", "getter of a property", "entry point", printsOn],
+          // node:worker_threads. Node v26.3.0 gives the result of each of the next eight rows. It prints a value
+          // only when it cannot clone it, and its clone calls plain getters and the accessors of an Error.
+          ["node:worker_threads", "process.exit()", "inspect hook of an uncloneable value", "entry point", exits],
+          ["node:worker_threads", "process.exit()", "plain getter", "entry point", exits],
+          ["node:worker_threads", "process.exit()", "name accessor of an Error", "entry point", exits],
+          ["node:worker_threads", "process.exit()", "stack accessor of an Error", "entry point", exits],
+          ["node:worker_threads", "terminate()", "getter of a property", "entry point", terminated],
+          ["node:worker_threads", "terminate()", "inspect hook of an uncloneable value", "timer", terminated],
+          ["node:worker_threads", "throws", "plain getter", "entry point", reported],
+          ["node:worker_threads", "throws", "code accessor of an Error", "entry point", reported],
+          // The worker's own 'error' listener stops it: the parent gets the message, and the clone does not run.
+          ["node:worker_threads", "process.exit()", "plain getter that records", "own 'error' listener", messageOnly],
+          ["web", "process.exit()", "plain getter that records", "own 'error' listener", messageOnly],
+        ];
+        expect(await hostOf(rows)).toEqual(expected(rows));
+      });
+
+      // After the stop, the next script of the value never returns. A worker that still enters it never closes.
+      test("ends a report whose next getter never returns", async () => {
+        const rows: Row[] = [
+          ["web", "process.exit()", "getter, then a getter that never returns", "entry point", exits],
+          ["node:worker_threads", "terminate()", "plain getter that never returns", "own 'error' listener", terminated],
+        ];
+        expect(await hostOf(rows)).toEqual(expected(rows));
+      });
+    });
   });
 });
 

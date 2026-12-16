@@ -5120,6 +5120,8 @@ extern "C" void Bun__GlobalObject__clearExceptionsForExit(Zig::GlobalObject* glo
     // the native teardown that follows must not trip over it (Node's EmitProcessExit runs
     // under a TryCatch for the same reason).
     auto& vm = globalObject->vm();
+    // The trap is still armed where native code took the stop (Bun::takeTerminationOutsideScript) or nothing polled it.
+    vm.traps().clearTrap(JSC::VMTraps::NeedTermination);
     vm.clearHasTerminationRequest();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     if (scope.exception())

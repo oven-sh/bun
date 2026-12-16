@@ -929,7 +929,7 @@ impl JSGlobalObject {
             JsError::OutOfMemory => {
                 let _ = self.throw_out_of_memory();
             }
-            // Already taken at the boundary; nothing is pending. Hand back the (inert) termination cell.
+            // Already taken at the boundary; no exception is pending. Hand back the (inert) termination cell.
             JsError::Terminated => return self.vm().termination_exception(),
         }
 

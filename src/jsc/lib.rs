@@ -610,7 +610,7 @@ Warning: options change between releases of Bun and WebKit without notice. This 
 /// Where a TerminationException unwinds past the outermost script frame it is taken off the VM at that
 /// boundary (as WebCore's entry helpers do; JSC resets its own termination state there and expects the
 /// embedder to), execution is already forbidden, and the frames above learn of it as `Terminated`:
-/// nothing pending, stand down ([`Stopped`] at loop level). Loop-level code that learns of a stop from
+/// no exception pending, stand down ([`Stopped`] at loop level). Loop-level code that learns of a stop from
 /// the gate uses [`Stopped::throw`], which only really throws when there is script above to unwind.
 pub use bun_core::JsError;
 /// `bun.JSError!T`. Dropping a `JsResult` leaves a JS exception pending on the

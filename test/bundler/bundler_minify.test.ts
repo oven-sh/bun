@@ -2941,6 +2941,21 @@ describe("bundler", () => {
     dce: true,
   });
 
+  itBundled("minify/UnaryOperatorIsFoldedAfterInlining", {
+    files: {
+      "/entry.js": /* js */ `
+        export function a(x) { let v = !!x.y; return !v; }
+        export function b() { let v = "abc"; return !v; }
+        export function c() { let v = 1; return ~v; }
+        export function d() { let v = require; return typeof v; }
+      `,
+    },
+    minifySyntax: true,
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").match(/(?<=return ).*(?=;)/g)).toEqual(["!x.y", "!1", "-2", '"function"']);
+    },
+  });
+
   itMinified("minify/OptionalCallDoesNotJoinChains", {
     files: {
       "/entry.js": /* js */ `

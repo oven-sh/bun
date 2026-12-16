@@ -919,6 +919,7 @@ describe.concurrent("socket", () => {
                   // A period begins, and a timeout of a second is due at its end, 4 seconds from now.
                   sweepSocketTimers(1);
                   socket.timeout(1);
+                  // No more than the 4 seconds: the clock doesn't go back.
                   advanceSocketSweepClock(4000 - untilDue, false);
                   socket.write("armed");
                 } else {
@@ -928,6 +929,11 @@ describe.concurrent("socket", () => {
                 }
               },
               timeout: () => void events.push("timeout"),
+              // A handler that throws ends the child, which the parent sees as a closed socket.
+              error(socket, error) {
+                console.error(error);
+                process.exit(1);
+              },
             },
           });
           console.log(server.port);
@@ -943,39 +949,47 @@ describe.concurrent("socket", () => {
       reader.releaseLock();
 
       let reply = Promise.withResolvers<string>();
+      // A child that is gone fails the test at once.
+      const childIsGone = (reason: string) => reply.reject(new Error(`the child's socket ${reason}`));
       using client = await connect({
         hostname: "127.0.0.1",
         port,
-        socket: { data: (_, chunk) => reply.resolve(String(chunk)) },
+        socket: {
+          data: (_, chunk) => reply.resolve(String(chunk)),
+          close: () => childIsGone("closed"),
+          error: (_, error) => childIsGone(`failed: ${error}`),
+        },
       });
-      async function send(message: string) {
+      function send(message: string) {
         reply = Promise.withResolvers<string>();
         client.write(message);
-        return await reply.promise;
+        return reply.promise;
       }
 
       let events: string | undefined;
-      // A round counts if the child was stopped well before its timeout was due. A slow machine gets a later timeout.
-      for (let untilDue = 1000; !events && untilDue <= 16_000; untilDue *= 2) {
+      // A round counts if the child was stopped before its timeout was due. A slow machine gets a later timeout.
+      for (const untilDue of [500, 1500]) {
         const armedAfter = performance.now();
         expect(await send(String(untilDue))).toBe("armed");
         const dueBefore = performance.now() + untilDue;
         await Bun.sleep(150);
         process.kill(proc.pid, "SIGSTOP");
-        const stoppedInTime = performance.now() - armedAfter < untilDue / 2;
+        const stoppedInTime = performance.now() - armedAfter < untilDue - 100;
+        let received: Promise<string>;
         try {
-          reply = Promise.withResolvers<string>();
-          client.write("request");
+          received = send("request");
           await Bun.sleep(Math.max(0, dueBefore - performance.now()) + 100);
         } finally {
           process.kill(proc.pid, "SIGCONT");
         }
-        const received = await reply.promise;
-        if (stoppedInTime) events = received;
+        if (stoppedInTime) {
+          events = await received;
+          break;
+        }
+        await received;
       }
       expect(events).toBe(JSON.stringify(["data"]));
     },
-    30_000,
   );
 
   it("Bun.serve answers on connections whose idleTimeout passed while a handler held the loop", async () => {

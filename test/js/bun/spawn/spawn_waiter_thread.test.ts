@@ -1,50 +1,27 @@
 import { spawn } from "bun";
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isWindows } from "harness";
+import { bunEnv, bunExe, isLinux } from "harness";
 import { join } from "path";
 
-async function run(withWaiterThread: boolean) {
-  const proc = spawn({
-    env: {
-      ...bunEnv,
-      ...(withWaiterThread
-        ? { BUN_GARBAGE_COLLECTOR_LEVEL: "1", BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1" }
-        : { WITHOUT_WAITER_THREAD: "1" }),
-    },
+test.concurrent.each([
+  ["without the waiter thread", { WITHOUT_WAITER_THREAD: "1" }],
+  ...(isLinux
+    ? [["with the waiter thread", { BUN_GARBAGE_COLLECTOR_LEVEL: "1", BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1" }]]
+    : []),
+] as [string, Record<string, string>][])("issue #9404 %s", async (_, env) => {
+  await using proc = spawn({
+    env: { ...bunEnv, ...env },
     stderr: "inherit",
-    stdout: "inherit",
+    stdout: "pipe",
     stdin: "ignore",
     cmd: [bunExe(), join(__dirname, "spawn_waiter_thread-fixture.js")],
   });
-
-  setTimeout(
-    () => {
-      proc.kill(process.platform !== "win32" ? "SIGKILL" : undefined);
-    },
-    isWindows ? 5000 : 1000,
-  ).unref();
-
-  await proc.exited;
-
-  const resourceUsage = proc.resourceUsage()!;
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
 
   // Assert we didn't use 100% of CPU time
-  console.log(resourceUsage.cpuTime);
-  expect(resourceUsage?.cpuTime.total).toBeLessThan(750_000n * (isWindows ? 5n : 1n));
-}
-
-test(
-  "issue #9404",
-  async () => {
-    const promises = [run(false)];
-    if (process.platform === "linux") {
-      promises.push(run(true));
-    }
-
-    await Promise.all(promises);
-  },
-  isWindows ? 6_000 : 5_000,
-);
+  expect(JSON.parse(stdout)).toBeLessThan(0.75);
+  expect(exitCode).toBe(0);
+});
 
 // Not everything retries a system call after EINTR: a native addon, bun:ffi, LeakSanitizer when the process exits.
 test.skipIf(!isLinux)("a child that exits does not interrupt a system call of the main thread", async () => {

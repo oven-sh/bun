@@ -104,14 +104,14 @@ struct Seen {
 }
 
 /// True if ESLint calls `startFunction` for `node`, or with `includes_blocks`, `startFunction` or `startBlock`.
-fn is_scope(node: Node<'_>, includes_blocks: bool, is_oxlint: bool) -> bool {
+fn is_scope(node: Node<'_>, includes_blocks: bool, tool: Tool) -> bool {
     match node {
         // A function's body block isn't a node here, so one scope replaces ESLint's two. The outer one is always empty.
         Node::File(_) => true,
         Node::Func(func) => func.has_body(),
         Node::Stmt(statement) => match statement.tag() {
             // ESLint doesn't know about namespaces. oxlint treats a namespace as its own scope, even for `var`.
-            StmtTag::Module => is_oxlint,
+            StmtTag::Module => tool == Tool::Oxlint,
             StmtTag::Block | StmtTag::For | StmtTag::ForIn | StmtTag::ForOf | StmtTag::Switch => includes_blocks,
             _ => false,
         },
@@ -123,7 +123,7 @@ fn is_scope(node: Node<'_>, includes_blocks: bool, is_oxlint: bool) -> bool {
 /// last.
 struct Scopes<'a> {
     includes_blocks: bool,
-    is_oxlint: bool,
+    tool: Tool,
     enclosing_scopes: AncestorMemo<'a, Node<'a>>,
     /// Each with its [`scope_id`] and its [`statements_span`].
     open: Vec<(u64, Span, [Seen; 5])>,
@@ -148,10 +148,10 @@ fn statements_span(scope: Node<'_>) -> Span {
 }
 
 impl<'a> Scopes<'a> {
-    fn new(includes_blocks: bool, is_oxlint: bool) -> Self {
+    fn new(includes_blocks: bool, tool: Tool) -> Self {
         Scopes {
             includes_blocks,
-            is_oxlint,
+            tool,
             enclosing_scopes: AncestorMemo::default(),
             open: Vec::new(),
         }
@@ -160,12 +160,12 @@ impl<'a> Scopes<'a> {
     /// Returns what `statement`'s scope has declared so far, indexed by [`index`]. Statements have to come in order of
     /// their ends, so each comes after the statements nested in it.
     fn seen(&mut self, statement: Stmt<'a>) -> Option<&mut [Seen; 5]> {
-        let (includes_blocks, is_oxlint) = (self.includes_blocks, self.is_oxlint);
+        let (includes_blocks, tool) = (self.includes_blocks, self.tool);
         // The scope is nearly always the statement's parent.
         let parent = statement.parent();
-        let scope = match is_scope(parent, includes_blocks, is_oxlint) {
+        let scope = match is_scope(parent, includes_blocks, tool) {
             true => parent,
-            false => self.enclosing_scopes.find(parent, |_, it| is_scope(it, includes_blocks, is_oxlint).then_some(it))?,
+            false => self.enclosing_scopes.find(parent, |_, it| is_scope(it, includes_blocks, tool).then_some(it))?,
         };
         let number = scope_id(scope);
         if self.open.last().is_none_or(|it| it.0 != number) {
@@ -465,7 +465,7 @@ impl OneVar {
                 return;
             };
             let mut report = cx.report(statement.span_without_export(), message).data("type", kind_text(kind));
-            if cx.language().is_oxlint {
+            if cx.language().is_oxlint() {
                 let is_fixed = || ast_utils::is_statement_list_parent(statement.parent());
                 report = report.help_with(|| name_of_fix("Split variable declarations", is_fixed()));
             }
@@ -524,8 +524,8 @@ impl Rule for OneVar {
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
-        let (mut functions, mut blocks) = (Scopes::new(false, is_oxlint), Scopes::new(true, is_oxlint));
+        let tool = cx.language().tool();
+        let (mut functions, mut blocks) = (Scopes::new(false, tool), Scopes::new(true, tool));
         let mut check = |statement| {
             let Some(declaration) = as_variable_declaration(statement) else {
                 return;

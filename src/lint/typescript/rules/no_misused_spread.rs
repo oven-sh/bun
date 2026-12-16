@@ -143,9 +143,9 @@ fn is_iterable_map(ty: Type) -> bool {
 /// True if the array or object literal is a pattern upstream: ESLint's `ArrayPattern` or `ObjectPattern`, or something
 /// tsgolint's `patternVisitor` visits.
 fn is_pattern(literal: Expr) -> bool {
-    match literal.file().language().is_oxlint {
-        true => is_visited_as_pattern(literal),
-        false => literal.is_assignment_target(),
+    match literal.file().language().tool() {
+        Tool::Oxlint => is_visited_as_pattern(literal),
+        Tool::Eslint => literal.is_assignment_target(),
     }
 }
 
@@ -203,7 +203,7 @@ impl NoMisusedSpread {
             .in_lists
             .get_or_insert_with(ty, || is_string(ty) && !type_matches_some_specifier(ty, &self.allow));
         if is_misused
-            && !(node.file().language().is_oxlint && is_in_unvisited_computed_name(Node::Expr(node)))
+            && !(node.file().language().is_oxlint() && is_in_unvisited_computed_name(Node::Expr(node)))
         {
             cx.report(node, NO_STRING_SPREAD);
         }
@@ -248,7 +248,7 @@ impl NoMisusedSpread {
         let Some(misuse) = misuse else {
             return;
         };
-        if node.file().language().is_oxlint && is_in_unvisited_computed_name(Node::Prop(node)) {
+        if node.file().language().is_oxlint() && is_in_unvisited_computed_name(Node::Prop(node)) {
             return;
         }
         let report = cx.report(
@@ -265,7 +265,7 @@ impl NoMisusedSpread {
         );
         match misuse {
             // tsgolint adds the `await` there too, which doesn't parse.
-            Misuse::Promise if node.file().language().is_oxlint && is_outside_await_context(Node::Prop(node)) => {}
+            Misuse::Promise if node.file().language().is_oxlint() && is_outside_await_context(Node::Prop(node)) => {}
             Misuse::Promise => {
                 report.suggest(ADD_AWAIT, |fixer| match is_higher_precedence_than_await(argument) {
                     true => vec![fixer.insert_before(argument, "await ")],
@@ -278,7 +278,7 @@ impl NoMisusedSpread {
                     let is_only_property = matches!(parent.kind(), ExprKind::Object(properties) if properties.len() == 1);
                     // tsgolint removes the braces and a `,` and leaves everything else in place.
                     let file = fixer.file();
-                    if is_only_property && file.language().is_oxlint {
+                    if is_only_property && file.language().is_oxlint() {
                         let (whole, dots, spread) = (parent.span(), node.span().start, argument.outer_span());
                         let comma = file.token_after(spread).filter(|it| it.is_punctuator(","));
                         return vec![

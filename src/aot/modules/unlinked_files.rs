@@ -1,7 +1,7 @@
 use crate::builtins::table::MemberLookup;
 use crate::builtins::{
-    BuiltinId, BuiltinNames, ImportTargets, Platforms, ResolveInput, ResolvedBuiltins,
-    SourceDialect, named_value_of, prototype_operation_of, resolve_file, table,
+    BuiltinId, BuiltinNames, ImportTargets, LanguageMembers, Platforms, ResolveInput,
+    ResolvedBuiltins, SourceDialect, named_value_of, prototype_operation_of, resolve_file, table,
 };
 use crate::load::host_platform;
 use bun_sema::atom::Atom;
@@ -11,6 +11,7 @@ use bun_sema::bind::{
 use bun_sema::check::aot::{NamedValue, NamedValues, PrototypeOperation};
 use bun_sema::hir::{ExprId, File};
 use bun_sema::program::{FileId, Files};
+use bun_sort::SharedSort;
 
 pub struct UnlinkedFiles<'a, 's> {
     files: &'a Files<'s>,
@@ -33,7 +34,7 @@ impl<'a, 's> UnlinkedFiles<'a, 's> {
             let analysis = files.analysis(file);
             let sites = analysis.import_sites.iter();
             let mut targets: Vec<_> = sites.map(|site| (site.kind, None)).collect();
-            targets.sort_unstable_by_key(|target| target.0);
+            targets.shared_sort_by_key(|target| target.0);
             builtins[file.idx()] = Some(resolve_file(&ResolveInput {
                 hir,
                 bound,
@@ -46,8 +47,7 @@ impl<'a, 's> UnlinkedFiles<'a, 's> {
                 dialect: SourceDialect::Program,
                 replaced: &[],
                 runs_tests: false,
-                holds_language: true,
-                is_text_asked: false,
+                language_members: LanguageMembers::Held,
             }));
         }
         UnlinkedFiles {

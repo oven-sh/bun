@@ -31,7 +31,7 @@ const programs: Record<string, Program> = {
     greeting: { hello: 3 },
   },
   "a parent that gets a message with buffers": {
-    source: `const env = { ...process.env }; delete env.BUN_JSC_crashIfInterpreterIsUsed; const child = Bun.spawn({ cmd: [process.env.PLAIN_BUN, "child.mjs"], env, serialization: "advanced", stdio: ["ignore", "inherit", "inherit"], ipc(message) { console.log("got", message.constructor.name, [...message.bytes].join()); child.disconnect(); } }); console.log(await child.exited);`,
+    source: `const env = { ...process.env }; delete env.BUN_JSC_crashIfInterpreterIsUsed; const got = Promise.withResolvers(); const child = Bun.spawn({ cmd: [process.env.PLAIN_BUN, "child.mjs"], env, serialization: "advanced", stdio: ["ignore", "inherit", "inherit"], ipc(message) { console.log("got", message.constructor.name, [...message.bytes].join()); child.disconnect(); got.resolve(); } }); await got.promise; console.log(await child.exited);`,
     files: { "child.mjs": `process.send({ bytes: new Uint8Array([4, 5]) });` },
   },
 };

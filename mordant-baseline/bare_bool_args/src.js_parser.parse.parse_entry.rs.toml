@@ -1,0 +1,2 @@
+[bun_js_parser]
+"bare_bool_args:src/js_parser/parse/parse_entry.rs" = 1

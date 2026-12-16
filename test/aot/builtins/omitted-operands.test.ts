@@ -22,6 +22,7 @@ test("native code that counts its operands finds as many as are written", async 
     "new WebAssembly.Tag()",
     "Buffer()",
     "new Event()",
+    "Event.prototype.initEvent.call(new Event('a'))",
     "fetch(undefined)",
     "new WebAssembly.Tag(undefined)",
   ];

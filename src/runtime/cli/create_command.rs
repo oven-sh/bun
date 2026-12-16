@@ -7,7 +7,7 @@ use bun_archive::{Archiver, archiver};
 use bun_clap as clap;
 use bun_core::Progress::{NodeId, Progress};
 use bun_core::{Global, Output, pretty_error, pretty_errorln};
-use bun_core::{MutableString, strings};
+use bun_core::{LosslessFrom, MutableString, strings};
 use bun_dotenv as DotEnv;
 use bun_http as HTTP;
 use bun_js_printer as JSPrinter;
@@ -120,7 +120,7 @@ impl CreateOptions {
         ) {
             Ok(a) => a,
             Err(err) => {
-                let _ = diag.report(Output::error_writer(), err);
+                diag.report(Output::error_writer(), err);
                 return Err(err.into());
             }
         };
@@ -226,7 +226,7 @@ fn local_template_conflicts(
         bun_sys::Dir::open(abs_template_path)?,
         SKIP_FILES,
         SKIP_DIRS,
-    )?;
+    );
     let mut conflicts = Vec::new();
     while let Some(entry) = walker.next()? {
         let is_file = entry.kind == bun_sys::FileKind::File;
@@ -302,11 +302,11 @@ impl CreateCommand {
 
         fs::FileSystem::init(None)?;
         let filesystem = fs::FileSystem::get();
-        // Process-lifetime: every mini event loop (the tasks', a Windows spawn's) keeps a pointer to it.
+        // Leaked: `set_instance` stores the pointer for the lifetime of the process.
         let env_loader: &'static mut DotEnv::Loader = Box::leak(Box::new(DotEnv::Loader::init()));
         DotEnv::set_instance(std::ptr::from_mut::<DotEnv::Loader>(env_loader));
 
-        env_loader.load_process()?;
+        env_loader.load_process();
 
         let dirname: &[u8] = &if positionals.len() == 1 {
             bun_paths::basename(template).into()
@@ -460,7 +460,7 @@ impl CreateCommand {
 
                 let package_json_lit: &OSPathSlice = bun_paths::os_path_literal!("package.json");
                 let pluckers: Vec<archiver::Plucker> = if !create_options.skip_package_json {
-                    vec![archiver::Plucker::init(package_json_lit, 2048)?]
+                    vec![archiver::Plucker::init(package_json_lit, 2048)]
                 } else {
                     Vec::new()
                 };
@@ -471,22 +471,10 @@ impl CreateCommand {
                 };
 
                 {
-                    // The overwrite list boxes its keys itself: a view of the path is enough.
-                    struct OverwriteListAppender {
-                        buf: Vec<u8>,
-                    }
-                    impl bun_archive::ArchiveAppender for OverwriteListAppender {
-                        fn append(&mut self, path: &[u8]) -> Result<&[u8], bun_archive::Error> {
-                            self.buf.clear();
-                            self.buf.extend_from_slice(path);
-                            Ok(&self.buf)
-                        }
-                    }
-                    Archiver::get_overwriting_file_list::<OverwriteListAppender, 1>(
+                    Archiver::get_overwriting_file_list::<1>(
                         &tarball_buf_list,
                         destination,
                         &mut archive_context,
-                        &mut OverwriteListAppender { buf: Vec::new() },
                         &mut |path: &[u8]| {
                             template_has_dot_gitignore |= path == b".gitignore";
                             leaves_destination(destination, path, create_options.overwrite)
@@ -529,7 +517,7 @@ impl CreateCommand {
                         progress.root().set_name(b"Updating package.json");
                         progress.refresh();
 
-                        package_json_contents = plucker.contents.clone()?;
+                        package_json_contents = plucker.contents.clone();
                         package_json_file = Some(file);
                     }
                 }
@@ -547,9 +535,9 @@ impl CreateCommand {
                         progress.refresh();
 
                         pretty_errorln!(
-                            "<r><red>{}<r>: opening dir {}",
-                            bstr::BStr::new(err.name()),
+                            "<r><red>error<r><d>:<r> could not open the template folder {}: {}",
                             bstr::BStr::new(template),
+                            bstr::BStr::new(err.name()),
                         );
                         Global::exit(1);
                     }
@@ -585,9 +573,9 @@ impl CreateCommand {
                         progress.refresh();
 
                         pretty_errorln!(
-                            "<r><red>{}<r>: creating dir {}",
-                            bstr::BStr::new(err.name()),
+                            "<r><red>error<r><d>:<r> could not create the folder {}: {}",
                             bstr::BStr::new(destination),
+                            bstr::BStr::new(err.name()),
                         );
                         Global::exit(1);
                     }
@@ -597,7 +585,7 @@ impl CreateCommand {
                     bun_sys::Fd::from_std_dir(&template_dir),
                     SKIP_FILES,
                     SKIP_DIRS,
-                )?;
+                );
 
                 file_copier_copy(
                     &destination_dir,
@@ -634,7 +622,7 @@ impl CreateCommand {
 
                                         package_json_file = None;
                                         pretty_errorln!(
-                                            "Error reading package.json: <r><red>{}",
+                                            "<r><red>error<r><d>:<r> could not read package.json: {}",
                                             bstr::BStr::new(err.name()),
                                         );
                                         break 'read_package_json;
@@ -655,8 +643,7 @@ impl CreateCommand {
                             }
                         };
 
-                        package_json_contents =
-                            MutableString::init(usize::try_from(size).expect("int cast"))?;
+                        package_json_contents = MutableString::init(usize::lossless_from(size));
                         // Set len to capacity so the buffer is readable.
                         let cap = package_json_contents.list.capacity();
                         package_json_contents.list.resize(cap, 0);
@@ -672,7 +659,7 @@ impl CreateCommand {
                             progress.refresh();
 
                             pretty_errorln!(
-                                "Error reading package.json: <r><red>{}",
+                                "<r><red>error<r><d>:<r> could not read package.json: {}",
                                 bstr::BStr::new(err.name()),
                             );
                             break 'read_package_json;
@@ -719,7 +706,7 @@ impl CreateCommand {
                 ) && err.get_errno() != bun_sys::E::ENOENT
                 {
                     pretty_errorln!(
-                        "<r><red>{}<r>: renaming gitignore to .gitignore",
+                        "<r><red>error<r><d>:<r> could not rename gitignore to .gitignore: {}",
                         bstr::BStr::new(err.name()),
                     );
                     Global::exit(1);
@@ -745,8 +732,7 @@ impl CreateCommand {
                     package_json_contents.list.as_slice(),
                 );
 
-                // SAFETY: single-threaded CLI dispatch; no other borrow of `Cli::LOG_` is live in this scope.
-                let log: &mut bun_ast::Log = unsafe { ctx.log_mut() };
+                let log = ctx.log;
                 let bump: &'static bun_alloc::Arena = crate::cli::cli_arena();
                 let parsed = match JSON::parse_package_json_utf8_with_opts(
                     JSON::JSONOptions {
@@ -759,20 +745,20 @@ impl CreateCommand {
                 ) {
                     Ok(r) => r,
                     Err(_) => {
-                        if log.errors > 0 {
+                        if log.has_errors() {
                             let _ = log.print(Output::error_writer());
                         }
                         break 'process_package_json;
                     }
                 };
                 let indentation = parsed.indentation;
-                let mut package_json_expr = parsed.root;
+                let package_json_expr = parsed.root;
 
-                if package_json_expr.data.e_object().is_none() {
+                let Some(mut root_object) = package_json_expr.data.e_object() else {
                     break 'process_package_json;
-                }
+                };
 
-                if log.errors > 0 {
+                if log.has_errors() {
                     let _ = log.print(Output::error_writer());
 
                     break 'process_package_json;
@@ -794,21 +780,13 @@ impl CreateCommand {
                     }
                 }
 
-                package_json_expr
-                    .data
-                    .e_object_mut()
-                    .expect("infallible: variant checked")
-                    .is_single_line = false;
+                root_object.is_single_line = false;
 
                 {
                     use bun_ast::ExprData as LExprData;
                     let mut i: usize = 0;
                     let mut property_i: usize = 0;
-                    let props = &mut package_json_expr
-                        .data
-                        .e_object_mut()
-                        .expect("infallible: variant checked")
-                        .properties;
+                    let props = &mut root_object.properties;
                     while i < props.len_u32() as usize {
                         let key_expr = props.slice()[i].key.unwrap();
                         let key = key_expr
@@ -930,7 +908,10 @@ impl CreateCommand {
                         ..Default::default()
                     },
                 ) {
-                    bun_core::pretty_errorln!("package.json failed to write due to error {}", err,);
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> could not write package.json: {}",
+                        err,
+                    );
                     break 'process_package_json;
                 }
                 let written = package_json_writer.ctx.get_written();
@@ -938,7 +919,7 @@ impl CreateCommand {
                     bun_sys::ftruncate(package_json_file.handle, written.len() as i64)
                 }) {
                     bun_core::pretty_errorln!(
-                        "package.json failed to write due to error {}",
+                        "<r><red>error<r><d>:<r> could not write package.json: {}",
                         bstr::BStr::new(err.name()),
                     );
                 }
@@ -957,7 +938,7 @@ impl CreateCommand {
                     ctx,
                     env_loader,
                     filesystem.top_level_dir(),
-                )?);
+                ));
 
         // `--no-install` skips the tasks too. No dependencies skips only `bun install`.
         let run_tasks = !create_options.skip_install
@@ -980,10 +961,10 @@ impl CreateCommand {
         if run_tasks {
             // `bun` in a task is this bun, as it is for the install below.
             let path = RunCommand::path_for_run(env_loader, b"", None, destination, true)?;
-            env_loader.map.put(b"PATH", &path)?;
+            env_loader.map.put(b"PATH", &path);
             env_loader
                 .map
-                .put(b"npm_package_name", bun_paths::basename(destination))?;
+                .put(b"npm_package_name", bun_paths::basename(destination));
 
             for task in &preinstall_tasks {
                 exec_task(ctx, task, b"preinstall", destination, env_loader)?;
@@ -1012,14 +993,6 @@ impl CreateCommand {
                 stderr: spawn_sync::SyncStdio::Inherit,
                 stdout: spawn_sync::SyncStdio::Inherit,
                 stdin: spawn_sync::SyncStdio::Inherit,
-                // Default would zero `loop_` → UB.
-                #[cfg(windows)]
-                windows: spawn_sync::WindowsOptions {
-                    loop_: bun_event_loop::EventLoopHandle::init_mini(
-                        bun_event_loop::MiniEventLoop::init_global(None),
-                    ),
-                    ..Default::default()
-                },
                 ..Default::default()
             });
 
@@ -1124,14 +1097,6 @@ impl CreateCommand {
                     stdin: spawn_sync::SyncStdio::Inherit,
                     stdout: spawn_sync::SyncStdio::Inherit,
                     stderr: spawn_sync::SyncStdio::Inherit,
-                    // `bun.spawnSync` on Windows requires a live `loop_` — supply it.
-                    #[cfg(windows)]
-                    windows: spawn_sync::WindowsOptions {
-                        loop_: bun_event_loop::EventLoopHandle::init_mini(
-                            bun_event_loop::MiniEventLoop::init_global(None),
-                        ),
-                        ..Default::default()
-                    },
                     ..Default::default()
                 })?;
             }
@@ -1154,7 +1119,7 @@ impl CreateCommand {
 
         let mut env_loader = DotEnv::Loader::init();
 
-        env_loader.load_process()?;
+        env_loader.load_process();
 
         let positional = positionals[0];
         let join = |parts: &[&[u8]]| {
@@ -1265,43 +1230,42 @@ fn file_copier_copy(
         {
             use bun_sys::windows::Win32ErrorExt as _;
 
-            if entry.kind != bun_sys::FileKind::File && entry.kind != bun_sys::FileKind::Directory {
-                continue;
-            }
+            let is_directory = match entry.kind {
+                bun_sys::FileKind::Directory => true,
+                bun_sys::FileKind::File => false,
+                _ => continue,
+            };
 
             let dst: &bun_core::WStr = &destination.push_scoped(entry.path);
             let src: &bun_core::WStr = &template.push_scoped(entry.path);
 
-            match entry.kind {
-                bun_sys::FileKind::Directory => {
-                    if bun_sys::windows::CreateDirectoryExW(src, dst).is_err() {
-                        let _ = bun_sys::make_path::make_path(destination_dir_, entry.path);
-                    }
+            if is_directory {
+                if bun_sys::windows::CreateDirectoryExW(src, dst).is_err() {
+                    let _ = bun_sys::make_path::make_path(destination_dir_, entry.path);
                 }
-                bun_sys::FileKind::File => {
-                    scopeguard::defer! { progress.complete_one(NodeId::Root) }
-                    let mut result = bun_sys::windows::CopyFileW(src, dst, false);
-                    if result.is_err()
-                        && let Some(entry_dirname) = bun_paths::dirname(entry.path)
-                    {
-                        let _ = bun_sys::make_path::make_path(destination_dir_, entry_dirname);
-                        result = bun_sys::windows::CopyFileW(src, dst, false);
-                    }
-                    if let Err(err) = result {
-                        Output::err(
-                            err.to_system_errno(),
-                            "failed to copy file {}",
-                            format_args!(
-                                "{}",
-                                bun_core::fmt::fmt_os_path(entry.path, Default::default())
-                            ),
-                        );
-                        progress.end();
-                        progress.refresh();
-                        Global::crash();
-                    }
-                }
-                _ => unreachable!(),
+                continue;
+            }
+
+            scopeguard::defer! { progress.complete_one(NodeId::Root) }
+            let mut result = bun_sys::windows::CopyFileW(src, dst, false);
+            if result.is_err()
+                && let Some(entry_dirname) = bun_paths::dirname(entry.path)
+            {
+                let _ = bun_sys::make_path::make_path(destination_dir_, entry_dirname);
+                result = bun_sys::windows::CopyFileW(src, dst, false);
+            }
+            if let Err(err) = result {
+                Output::err(
+                    err.to_e(),
+                    "failed to copy file {}",
+                    format_args!(
+                        "{}",
+                        bun_core::fmt::fmt_os_path(entry.path, Default::default())
+                    ),
+                );
+                progress.end();
+                progress.refresh();
+                Global::crash();
             }
 
             continue;
@@ -1360,41 +1324,20 @@ fn exit_copy_failed(err: bun_sys::Error, path: &[u8], progress: &Progress) -> ! 
     Global::crash();
 }
 
-struct Analyzer<'a> {
-    overwrite: bool,
-    entry_point: &'a [u8],
-    progress: &'a Progress,
-}
-
-impl bun_bundler::bundle_v2::OnDependenciesAnalyze for Analyzer<'_> {
-    fn on_analyze(
-        &mut self,
-        result: &mut bun_bundler::bundle_v2::DependenciesScannerResult<'_, '_>,
-    ) -> Result<(), bun_bundler::Error> {
-        self.progress.end();
-
-        SourceFileProjectGenerator::generate(self.overwrite, self.entry_point, result)
-            .map_err(Into::into)
-    }
-}
-
 fn run_on_entry_point(
     ctx: Command::Context<'_>,
     overwrite: bool,
     entry_point: &[u8],
     progress: &Progress,
 ) -> crate::Result<()> {
-    let mut analyzer = Analyzer {
-        overwrite,
-        entry_point,
-        progress,
-    };
-
-    let mut fetcher = bun_bundler::bundle_v2::DependenciesScanner {
-        analyzer: &mut analyzer,
+    let fetcher = crate::cli::build_command::DependenciesScanner {
+        analyze: &mut |_, result| {
+            progress.end();
+            SourceFileProjectGenerator::generate(overwrite, entry_point, result).map_err(Into::into)
+        },
         entry_points: vec![Box::<[u8]>::from(entry_point)].into_boxed_slice(),
     };
-    crate::cli::build_command::BuildCommand::exec(ctx, Some(&mut fetcher))
+    crate::cli::build_command::BuildCommand::exec(ctx, Some(fetcher))
 }
 
 pub(crate) struct Example {
@@ -1452,7 +1395,7 @@ impl Example {
         env_loader: &mut DotEnv::Loader,
         filesystem: &fs::FileSystem,
     ) -> crate::Result<Vec<Example>> {
-        let mut examples = Example::fetch_all(ctx, env_loader, progress.as_deref_mut())?;
+        let mut examples = Example::fetch_all(ctx, env_loader, progress.as_deref_mut());
         if let Some(progress) = progress {
             progress.end();
         }
@@ -1474,7 +1417,7 @@ impl Example {
             let mut iter = bun_sys::dir_iterator::iterate(folder.fd());
 
             while let Ok(Some(entry)) = iter.next() {
-                if entry.kind != bun_sys::FileKind::Directory
+                if entry.kind() != bun_sys::FileKind::Directory
                     || SKIP_DIRS.contains(&entry.name.slice())
                 {
                     continue;
@@ -1483,7 +1426,7 @@ impl Example {
                 let entry_name = entry.name.slice_u8();
                 let path = Path::from_parts(&[entry_name, b"package.json"]);
 
-                if bun_sys::faccessat(folder, &path).unwrap_or(false) {
+                if bun_sys::faccessat(folder, &path) {
                     examples.push(Example {
                         name: filesystem.filename_store.append_slice(entry_name)?,
                         description: b"",
@@ -1508,18 +1451,15 @@ impl Example {
             repository = &repository[0..i];
         }
 
-        let name = format_args!(
+        let mut name = Vec::new();
+        let _ = bun_core::write_pretty!(
+            name,
+            Output::enable_ansi_colors_stderr(),
             "<d>[github] <b>GET<r> <blue>{}/{}<r>",
             bstr::BStr::new(owner),
-            bstr::BStr::new(repository),
+            bstr::BStr::new(repository)
         );
-        refresher
-            .root()
-            .set_name(&if Output::enable_ansi_colors_stdout() {
-                Output::pretty_fmt::<true>(name)
-            } else {
-                Output::pretty_fmt::<false>(name)
-            });
+        refresher.root().set_name(&name);
         refresher.refresh();
 
         let mut github_api_domain: &[u8] = b"api.github.com";
@@ -1573,7 +1513,6 @@ impl Example {
             })?;
         }
 
-        let http_proxy = env_loader.get_http_proxy_for(&api_url);
         let mut mutable = MutableString::default();
 
         let mut async_http = HTTP::AsyncHTTP::init_sync(
@@ -1582,7 +1521,6 @@ impl Example {
             header_entries,
             headers_buf,
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
@@ -1655,17 +1593,12 @@ impl Example {
             &url_buf[..written]
         });
 
-        let mut http_proxy: Option<URL<'static>> = env_loader
-            .get_http_proxy_for(&api_url)
-            .map(|u| URL::parse_single_reader(crate::cli::cli_dupe(u.href)));
-
         let mut async_http = HTTP::AsyncHTTP::init_sync(
             HTTP::Method::GET,
             api_url,
             Default::default(),
             b"",
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
@@ -1687,8 +1620,7 @@ impl Example {
         refresher.refresh();
         bun_ast::initialize_store();
         let source = bun_ast::Source::init_path_string(b"package.json", mutable.list.as_slice());
-        // SAFETY: single-threaded CLI dispatch; no other borrow of `Cli::LOG_` is live in this scope.
-        let log = unsafe { ctx.log_mut() };
+        let log = ctx.log;
         let bump: &'static bun_alloc::Arena = crate::cli::cli_arena();
         let expr = match JSON::parse_utf8(&source, log, bump) {
             Ok(e) => e,
@@ -1696,16 +1628,19 @@ impl Example {
                 refresher.end();
                 refresher.refresh();
 
-                if log.errors > 0 {
+                if log.has_errors() {
                     let _ = log.print(Output::error_writer());
                 } else {
-                    bun_core::pretty_errorln!("Error parsing package: <r><red>{}<r>", err.name(),);
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> could not parse the package manifest: {}",
+                        err.name(),
+                    );
                 }
                 Global::exit(1);
             }
         };
 
-        if log.errors > 0 {
+        if log.has_errors() {
             refresher.end();
             refresher.refresh();
 
@@ -1723,7 +1658,7 @@ impl Example {
             refresher.refresh();
 
             bun_core::pretty_errorln!(
-                "package.json is missing tarball url. This is an internal error!",
+                "<r><red>error<r><d>:<r> the package manifest has no tarball URL. This is a bug in Bun",
             );
             Global::exit(1);
         };
@@ -1736,10 +1671,6 @@ impl Example {
 
         let parsed_tarball_url = URL::parse(tarball_url);
 
-        http_proxy = env_loader
-            .get_http_proxy_for(&parsed_tarball_url)
-            .map(|u| URL::parse_single_reader(crate::cli::cli_dupe(u.href)));
-
         refresher.maybe_refresh();
 
         let mut async_http = HTTP::AsyncHTTP::init_sync(
@@ -1748,7 +1679,6 @@ impl Example {
             Default::default(),
             b"",
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
@@ -1763,7 +1693,7 @@ impl Example {
             refresher.end();
             refresher.refresh();
             bun_core::pretty_errorln!(
-                "Error fetching tarball: <r><red>{}<r>",
+                "<r><red>error<r><d>:<r> could not download the template: {}",
                 response.status_code(),
             );
             Global::exit(1);
@@ -1778,10 +1708,8 @@ impl Example {
         ctx: &Command::Context,
         env_loader: &mut DotEnv::Loader,
         progress: Option<&mut Progress>,
-    ) -> crate::Result<Vec<Example>> {
+    ) -> Vec<Example> {
         let url = URL::parse(Self::EXAMPLES_URL);
-        let http_proxy = env_loader.get_http_proxy_for(&url);
-
         // Never freed because the returned `Example` names borrow from the body.
         let mutable: &'static mut MutableString =
             crate::cli::cli_arena().alloc(MutableString::default());
@@ -1796,7 +1724,6 @@ impl Example {
             Default::default(),
             b"",
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
@@ -1811,21 +1738,22 @@ impl Example {
             Err(err) => {
                 if err.name() == "EAGAIN" {
                     bun_core::pretty_errorln!(
-                        "Request timed out while trying to fetch examples list. Please try again",
+                        "<r><red>error<r><d>:<r> the request for the list of templates timed out",
                     );
                 } else {
                     bun_core::pretty_errorln!(
-                        "<r><red>{}<r> while trying to fetch examples list. Please try again",
+                        "<r><red>error<r><d>:<r> could not fetch the list of templates: {}",
                         err.name(),
                     );
                 }
+                bun_core::note!("Try again");
                 Global::exit(1);
             }
         };
 
         if response.status_code() != 200 {
             bun_core::pretty_errorln!(
-                "<r><red>{} {}<r> fetching examples :( ",
+                "<r><red>error<r><d>:<r> could not fetch the list of templates: the server answered with status {}: {}",
                 response.status_code(),
                 bun_core::fmt::escape_control_chars_multiline(mutable.list.as_slice()),
             );
@@ -1836,21 +1764,23 @@ impl Example {
         let source = bun_ast::Source::init_path_string(b"examples.json", mutable.list.as_slice());
         // Process-lifetime: the examples borrow from it.
         let bump: &'static bun_alloc::Arena = crate::cli::cli_arena();
-        // SAFETY: single-threaded CLI dispatch; no other borrow of `Cli::LOG_` is live in this scope.
-        let log = unsafe { ctx.log_mut() };
+        let log = ctx.log;
         let examples_object = match JSON::parse_utf8(&source, log, bump) {
             Ok(e) => e,
             Err(err) => {
-                if log.errors > 0 {
+                if log.has_errors() {
                     let _ = log.print(Output::error_writer());
                 } else {
-                    bun_core::pretty_errorln!("Error parsing examples: <r><red>{}<r>", err.name(),);
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> could not parse the list of templates: {}",
+                        err.name(),
+                    );
                 }
                 Global::exit(1);
             }
         };
 
-        if log.errors > 0 {
+        if log.has_errors() {
             let _ = log.print(Output::error_writer());
             Global::exit(1);
         }
@@ -1878,11 +1808,11 @@ impl Example {
                         .unwrap_or(b""),
                 }
             };
-            return Ok(object.properties.slice().iter().map(to_example).collect());
+            return object.properties.slice().iter().map(to_example).collect();
         }
 
         bun_core::pretty_errorln!(
-            "Corrupt examples data: expected object but received {}",
+            "<r><red>error<r><d>:<r> the list of templates is malformed: expected an object but received {}",
             examples_object.data.tag_name(),
         );
         Global::exit(1);
@@ -1897,7 +1827,7 @@ impl CreateListExamplesCommand {
         let filesystem = fs::FileSystem::get();
         let mut env_loader = DotEnv::Loader::init();
 
-        env_loader.load_process()?;
+        env_loader.load_process();
 
         let mut progress = Progress::default();
         progress.supports_ansi_escape_codes = Output::enable_ansi_colors_stderr();
@@ -1939,10 +1869,6 @@ impl GitHandler {
         let git_start = bun_core::time::nano_timestamp();
 
         // The git CLI: libgit2 took three times as long for this.
-        #[cfg(windows)]
-        let win_loop = bun_event_loop::EventLoopHandle::init_mini(
-            bun_event_loop::MiniEventLoop::init_global(None),
-        );
         if let Some(git) = which(path, destination, b"git") {
             let git: &[u8] = git.as_bytes();
 
@@ -1950,7 +1876,7 @@ impl GitHandler {
                 bun_core::pretty_errorln!("git backend: {}", bstr::BStr::new(git));
             }
 
-            let env = DotEnv::Map::for_git_child()?.to_envp();
+            let env = DotEnv::Map::for_git_child().to_envp();
             use spawn_sync::SyncStdio::{self, Buffer, Ignore, Inherit};
             let spawn = |args: &[&[u8]], output: SyncStdio| -> crate::Result<spawn_sync::Result> {
                 Ok(spawn_sync::spawn(&spawn_sync::Options {
@@ -1963,11 +1889,6 @@ impl GitHandler {
                     stdin: Inherit,
                     stdout: output,
                     stderr: output,
-                    #[cfg(windows)]
-                    windows: spawn_sync::WindowsOptions {
-                        loop_: win_loop,
-                        ..Default::default()
-                    },
                     ..Default::default()
                 })??)
             };

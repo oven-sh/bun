@@ -1,6 +1,6 @@
 //! Evaluates calls of the functions in upstream's `callAllowed`.
 
-use super::builtins::{Builtin, Member, get_member, set_property};
+use super::builtins::{Builtin, Member, ObjectBuilder, get_member};
 use super::js_number::{parse_float, parse_int, to_int32, to_radix_string, to_uint32};
 use super::js_string;
 use super::static_value::{
@@ -9,6 +9,7 @@ use super::static_value::{
 };
 use crate::regex::{Ignore, Mode, Options, escape_source, validate_pattern};
 use crate::utils::text;
+use bun_ast::math::libm_pow;
 use bun_core::fmt::{FormatDouble, hex_byte_upper};
 use bun_core::strings;
 use std::borrow::Cow;
@@ -690,7 +691,7 @@ fn array_method<'a>(
     if matches!(
         name,
         b"every" | b"some" | b"filter" | b"find" | b"findIndex"
-    ) && !matches!(first, StaticValue::Builtin(builtin) if builtin.is_callable())
+    ) && !first.is_callable()
     {
         return Err(Stop::Abort);
     }
@@ -869,14 +870,6 @@ fn set_method<'a>(
     }
 }
 
-/// `base ** exponent`
-pub(super) fn pow(base: f64, exponent: f64) -> f64 {
-    if exponent.is_nan() || (base.abs() == 1.0 && exponent.is_infinite()) {
-        return f64::NAN;
-    }
-    base.powf(exponent)
-}
-
 /// The nearest number with 11 significant bits and a 5-bit exponent.
 fn round_to_half_precision(x: f64) -> f64 {
     if !x.is_finite() || x == 0.0 {
@@ -964,7 +957,7 @@ fn math<'a>(name: &str, args: Args<'_, 'a>) -> Eval<StaticValue<'a>> {
                 min
             }
         }),
-        "pow" => pow(x, y),
+        "pow" => libm_pow(x, y),
         "round" => {
             let floor = x.floor();
             (if x - floor >= 0.5 { floor + 1.0 } else { floor }).copysign(x)
@@ -1060,18 +1053,14 @@ fn unescape(units: &[u16]) -> Vec<u16> {
     unescaped
 }
 
-/// `Object.assign(properties, value)`
-pub(super) fn assign<'a>(
-    properties: &mut Vec<(PropertyKey<'a>, StaticValue<'a>)>,
-    value: &StaticValue<'a>,
-) -> Eval<()> {
+/// `Object.assign(object, value)`
+pub(super) fn assign<'a>(object: &mut ObjectBuilder<'a>, value: &StaticValue<'a>) -> Eval<()> {
     if value.is_nullish() {
         return Ok(());
     }
     if let StaticValue::Object(source) = value {
-        return (source.iter())
-            .try_for_each(|(key, value)| set_property(properties, key.clone(), value.clone()));
+        return (source.iter()).try_for_each(|(key, value)| object.set(key.clone(), value.clone()));
     }
     (own_enumerable(value)?.into_iter())
-        .try_for_each(|(key, value)| set_property(properties, PropertyKey::String(key), value))
+        .try_for_each(|(key, value)| object.set(PropertyKey::String(key), value))
 }

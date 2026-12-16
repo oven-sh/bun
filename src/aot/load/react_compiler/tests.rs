@@ -18,7 +18,7 @@ use bun_sema::module_format::{DeclaredModuleType, ModuleFormat};
 use bun_sema::program::{FileId, Files};
 use bun_sema::resolve::{JsxSettings, TranspileSettings};
 use bun_sema::session::Session;
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
 use super::*;
 use crate::compile::LoadedProject;
@@ -420,7 +420,8 @@ fn with_workbench<R>(text: &str, then: impl for<'s> FnOnce(&mut Workbench<'s>) -
         script_kind: None,
         experimental_decorators: false,
         every_file_is_a_module: true,
-        reads_jsdoc: true,
+        jsdoc: JsDocComments::Read,
+        accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };
     let mut tree = parse_for_compile(arena, &parse_options, text.as_bytes(), &atoms);

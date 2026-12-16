@@ -1,4 +1,5 @@
 import * as b from "../../codegen/bindgen-lib.ts";
+import { URL } from "../../jsc/webcore/DOMURL.bind.ts";
 
 export default b.module({ rustPath: "crate::api::cron" });
 
@@ -30,7 +31,7 @@ export const CronOptions = b.dictionary(
   { allowArray: true, reportedAs: "Bun.cron: options" },
 );
 
-export const CronPath = b.union({ text: b.string.utf8, url: b.url });
+export const CronPath = b.union({ text: b.string.utf8, url: b.instance(() => URL) });
 
 const signature = { export: "Bun__Cron__cron", feature: "Cron", capability: "js", throws: true } as const;
 

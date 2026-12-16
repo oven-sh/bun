@@ -12,7 +12,7 @@
 //!       → `src/jsc/resolver_jsc.rs`
 //!   - `Zig__GlobalObject__getBodyStreamOrBytesForWasmStreaming`
 //!       → `src/runtime/webcore/wasm_streaming.rs`
-//!   - `Bun__Chrome__autoDetect` / `Bun__Chrome__ensure`
+//!   - `Bun__Chrome__ensure`
 //!       → `src/runtime/webview/ChromeProcess.rs`
 
 use bun_jsc::bindgen::{JsLocal, JsScope};
@@ -48,25 +48,17 @@ pub(crate) fn log_unhandled_exception(exception: JSValue) {
     VirtualMachine::get().run_error_handler(exception, None);
 }
 
-/// `export fn Bun__remapStackFramePositions(vm, frames, frames_count)` —
+/// `export fn Bun__remapStackFramePositions(vm, frames, frames_len)` —
 /// **may run on the heap-collector thread** (see oven-sh/bun#17087); the
 /// underlying method serializes on `remap_stack_frames_mutex`.
-///
-/// # Safety
-/// `frames` must point to a live array of `frames_count` `ZigStackFrame`s.
 // HOST_EXPORT(Bun__remapStackFramePositions, c)
-pub(crate) fn remap_stack_frame_positions(
-    vm: &VirtualMachine,
-    frames: *mut ZigStackFrame<'_>,
-    frames_count: usize,
-) {
+pub(crate) fn remap_stack_frame_positions(vm: &VirtualMachine, frames: &mut [ZigStackFrame<'_>]) {
     // The collector thread is not otherwise a Bun thread: give it the per-thread output source a source-map warning writes
     // through and the stack bound the map parser's recursion guard reads (idempotent), and flush what it wrote, since
     // nothing else on that thread will.
     let on_js_thread = VirtualMachine::is_loaded();
     bun_core::output::Source::configure_thread();
-    // SAFETY: `frames[..frames_count]` is a live C++ array that only this call touches.
-    vm.remap_stack_frame_positions(unsafe { bun_core::ffi::slice_mut(frames, frames_count) });
+    vm.remap_stack_frame_positions(frames);
     if !on_js_thread {
         bun_core::output::flush();
     }
@@ -84,7 +76,7 @@ pub(crate) fn set_override_module_run_main(vm: &VirtualMachine, is_patched: bool
 // HOST_EXPORT(Bun__VirtualMachine__setOverrideModuleRunMainPromise, c)
 pub(crate) fn set_override_module_run_main_promise(
     vm: &VirtualMachine,
-    promise: *mut JSInternalPromise,
+    promise: &JSInternalPromise,
 ) {
     if vm.pending_internal_promise().is_none() {
         vm.set_pending_internal_promise(Some(promise));
@@ -96,21 +88,15 @@ pub(crate) fn set_override_module_run_main_promise(
 pub(crate) fn set_entry_point_eval_result_esm(this: &VirtualMachine, result: JSValue) {
     // allow esm evaluate to set value multiple times
     if !this.entry_point_result.cjs_set_value.get() {
-        let global = this.global();
-        this.entry_point_result
-            .value
-            .with_mut(|strong| strong.set(global, result));
+        this.entry_point_result.value.set(this.global(), result);
     }
 }
 
 /// Exported as `Bun__VM__setEntryPointEvalResultCJS`.
 // HOST_EXPORT(Bun__VM__setEntryPointEvalResultCJS, c)
 pub(crate) fn set_entry_point_eval_result_cjs(this: &VirtualMachine, value: JSValue) {
-    if !this.entry_point_result.value.get().has() {
-        let global = this.global();
-        this.entry_point_result
-            .value
-            .with_mut(|strong| strong.set(global, value));
+    if !this.entry_point_result.value.has() {
+        this.entry_point_result.value.set(this.global(), value);
         this.entry_point_result.cjs_set_value.set(true);
     }
 }
@@ -160,7 +146,7 @@ pub(crate) fn close_child_ipc(global: &JSGlobalObject) {
 
 // ─── sql_jsc bridge — `bun_sql_jsc::jsc::SqlRuntimeHooks` vtable ─────────────
 //
-// `bun_sql_jsc` cannot name `RuntimeState` / `socket::SSLConfigFromJs`
+// `bun_sql_jsc` cannot name `RuntimeState` / `socket::ssl_config::ParsedTls`
 // (this crate depends on it). Instead of Rust→Rust
 // `extern "C"` re-decls (which let the two sides silently disagree on pointee
 // layout), the low tier defines [`bun_sql_jsc::jsc::SqlRuntimeHooks`] and this
@@ -171,20 +157,17 @@ pub(crate) fn close_child_ipc(global: &JSGlobalObject) {
 mod sql_hooks {
     use super::*;
     use bun_sql_jsc::jsc::SqlRuntimeHooks;
+    use bun_uws::TlsRole;
 
-    fn ssl_ctx_get_or_create(
-        opts: &bun_uws::us_bun_socket_context_options_t,
-        err: &mut bun_uws::create_bun_socket_error_t,
-    ) -> Option<bun_boringssl_sys::OwnedSslCtx> {
-        crate::jsc_hooks::ssl_ctx_cache().get_or_create_opts(opts, err)
-    }
     fn ssl_config_from_js(
         global: &JSGlobalObject,
         value: JSValue,
     ) -> Option<Box<crate::socket::SSLConfig>> {
-        use crate::socket::SSLConfigFromJs;
-        match crate::socket::SSLConfig::from_js(global.bun_vm_ref(), global, value, false) {
-            Ok(config) => config.map(Box::new),
+        use crate::socket::ssl_config::ParsedTls;
+        let vm = global.bun_vm_ref();
+        match ParsedTls::from_js(vm, global, value, TlsRole::Client) {
+            // `sslmode` already asked for TLS, so `tls: {}` is `tls: true`.
+            Ok(parsed) => Some(Box::new(parsed.or_defaults(vm))),
             Err(bun_jsc::JsError::OutOfMemory) => {
                 let _ = global.throw_out_of_memory();
                 None
@@ -193,11 +176,9 @@ mod sql_hooks {
         }
     }
 
-    /// Declared `extern "Rust"` in `bun_sql_jsc::jsc`; link-time resolved.
-    #[unsafe(no_mangle)]
+    #[bun_core::define_linked(bun_sql_jsc)]
     static __BUN_SQL_RUNTIME_HOOKS: SqlRuntimeHooks = SqlRuntimeHooks {
         sql_rare: crate::jsc_hooks::sql_rare,
-        ssl_ctx_get_or_create,
         ssl_config_from_js,
     };
 }
@@ -216,17 +197,6 @@ pub(crate) fn on_resolve_entry_point_result(cx: &mut JsScope<'_>, result: JsLoca
     bun_core::Global::exit(u32::from(global.bun_vm().exit_handler.exit_code.get()));
 }
 
-pub(crate) fn on_reject_entry_point_result(cx: &mut JsScope<'_>, result: JsLocal<'_>) {
-    let global = cx.global();
-    let result = result.to_js();
-    bun_jsc::ConsoleObject::message_with_type_and_level(
-        bun_jsc::ConsoleObject::MessageType::Log,
-        bun_jsc::ConsoleObject::MessageLevel::Log,
-        global,
-        &[result],
-    );
-    bun_core::Global::exit(u32::from(global.bun_vm().exit_handler.exit_code.get()));
+pub(crate) fn on_reject_entry_point_result(cx: &mut JsScope<'_>, reason: JsLocal<'_>) {
+    on_resolve_entry_point_result(cx, reason);
 }
-
-// `Bun__Chrome__autoDetect` / `Bun__Chrome__ensure` — exported from
-// `crate::webview::chrome_process` (mod webview is declared in lib.rs).

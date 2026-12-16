@@ -1,5 +1,6 @@
 use crate::error::TrimRequestError;
 use crate::model::{IcuLanguage, LocaleGroup, UsedLocales, WantedLocaleGroups};
+use bun_sort::SharedSort;
 
 pub(crate) fn resolve_wanted_groups(
     used: &UsedLocales,
@@ -30,7 +31,7 @@ pub(crate) fn resolve_wanted_groups(
         }
     }
 
-    groups.sort_unstable();
+    groups.shared_sort();
     groups.dedup();
     Ok(WantedLocaleGroups::Listed(groups))
 }

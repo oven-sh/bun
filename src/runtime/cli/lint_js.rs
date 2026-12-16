@@ -16,18 +16,19 @@
 //!
 //! The program is `bun_lint::js_plugin::program()`: the body of a function that receives the native functions of
 //! src/jsc/bindings/Lint*.cpp and returns the function that [`ThreadVm::call`] calls. Those native functions query Rust
-//! through [`Bun__Lint__ask`].
+//! through [`ask`].
 
 use core::cell::{Cell, RefCell};
 use core::ptr::NonNull;
 
 use bun_collections::HashMap;
-use bun_core::strings;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, Strong, virtual_machine::VirtualMachine};
 use bun_lint_driver::js_plugin::{
     Demand, Engine, HEAVY, Serve, Vm, Work, can_be_answered_ahead, drop_spare_lists,
     has_long_answer, is_last_call, is_same_for_all_files, program, rules_in_message,
 };
+use bun_options_types::schema::api::TransformOptions;
+use bun_removable_features::call_removable;
 use bun_threading::{Condition, Guarded};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -48,7 +49,7 @@ pub(crate) struct LintVm {
     handle: Strong,
     /// Set while `handle` runs.
     call: Cell<Option<NonNull<Call<'static, 'static>>>>,
-    /// The answers to [`Bun__Lint__ask`] during this call.
+    /// The answers to [`ask`] during this call.
     answers: RefCell<KeptAnswers>,
     /// See [`Bun__Lint__collectBetweenFiles`]
     allocated: Cell<u64>,
@@ -117,14 +118,6 @@ impl Drop for CallGuard<'_> {
 }
 
 unsafe extern "C" {
-    fn Bun__REPL__evaluate(
-        global: *const JSGlobalObject,
-        source: *const u8,
-        source_len: usize,
-        filename: *const u8,
-        filename_len: usize,
-        exception: *mut JSValue,
-    ) -> JSValue;
     /// src/jsc/bindings/LintNodes.cpp
     safe fn Bun__Lint__nodeFunctions(global: &JSGlobalObject) -> JSValue;
     /// src/jsc/bindings/LintHost.cpp. Drops every span that native code holds.
@@ -149,7 +142,7 @@ fn message_of(global: &JSGlobalObject, error: JSValue) -> Vec<u8> {
 
 /// Bytes that don't change or move until the current call is over.
 #[repr(C)]
-struct LintSpan {
+pub(crate) struct LintSpan {
     ptr: *const u8,
     len: usize,
 }
@@ -198,18 +191,12 @@ fn ask_and_keep(kind: u32, details: &[u8]) -> Option<LintSpan> {
 /// Answers the program's queries, for src/jsc/bindings/LintHost.h, without a copy. `details` are bytes, so a kind can
 /// take raw numbers. Every answer is kept until the call is over, so this is for tables, not for one small query per
 /// node. Returns null if no file is being linted.
-#[unsafe(no_mangle)]
-extern "C" fn Bun__Lint__ask(
+// HOST_EXPORT(Bun__Lint__ask, c)
+pub(crate) fn ask(
     _global: &JSGlobalObject,
     kind: u32,
-    details: *const u8,
-    details_len: usize,
-) -> LintSpan {
-    let details = match details.is_null() {
-        true => &[][..],
-        // SAFETY: the caller owns them and keeps them alive until this returns.
-        false => unsafe { core::slice::from_raw_parts(details, details_len) },
-    };
+    details: &[u8],
+) -> crate::cli::lint_js::LintSpan {
     ask_and_keep(kind, details).unwrap_or(LintSpan {
         ptr: core::ptr::null(),
         len: 0,
@@ -230,18 +217,7 @@ fn start_program(vm: &VirtualMachine) -> Result<LintVm, Vec<u8>> {
     source.extend_from_slice(b"\n})");
     let name = b"bun-lint-plugins.js";
     let mut exception = JSValue::UNDEFINED;
-    // SAFETY: `global` belongs to this thread's VM, whose lock is held, and the slices and `exception` outlive the
-    // call.
-    let program = unsafe {
-        Bun__REPL__evaluate(
-            global,
-            source.as_ptr(),
-            source.len(),
-            name.as_ptr(),
-            name.len(),
-            &raw mut exception,
-        )
-    };
+    let program = jsc::cpp::Bun__REPL__evaluate(global, &source, name, &mut exception);
     if !exception.is_undefined() {
         return Err(message_of(global, exception));
     }
@@ -263,8 +239,12 @@ fn start_program(vm: &VirtualMachine) -> Result<LintVm, Vec<u8>> {
     }
 }
 
-/// Creates a VM for this thread. `log` outlives it.
-fn start_vm(log: *mut bun_ast::Log) -> Result<(), Vec<u8>> {
+/// Creates a VM for this thread.
+#[inline(never)]
+fn start_vm(
+    log: &'static bun_ast::Log,
+    cli_args: Option<&Arc<TransformOptions>>,
+) -> Result<(), Vec<u8>> {
     bun_core::scoped_log!(lint_js, "a VM begins");
     let failed = |what: &str| {
         [
@@ -277,8 +257,9 @@ fn start_vm(log: *mut bun_ast::Log) -> Result<(), Vec<u8>> {
     static ARGV: std::sync::LazyLock<Vec<Box<[u8]>>> =
         std::sync::LazyLock::new(|| bun_core::argv().iter().skip(1).map(Box::from).collect());
     let options = jsc::VirtualMachineInitOptions {
+        cli_args: cli_args.cloned(),
         argv: &ARGV,
-        is_main_thread: false,
+        thread: jsc::virtual_machine::VmThread::Auxiliary,
         ..Default::default()
     };
     let vm = VirtualMachine::init(log, options).map_err(|error| failed(error.name()))?;
@@ -296,7 +277,6 @@ fn start_vm(log: *mut bun_ast::Log) -> Result<(), Vec<u8>> {
         })
         .map_err(|error| failed(error.name()))?;
     vm.load_extra_env();
-    vm.event_loop().ensure_waker();
     Ok(())
 }
 
@@ -325,11 +305,14 @@ impl Vm for ThreadVm {
             let mut call = Call { content, serve };
             state.call.set(Some(NonNull::from(&mut call).cast()));
             let _call_guard = CallGuard(state, global);
-            let _scope = vm.enter_event_loop_scope();
             let kind = JSValue::js_number_from_int32(kind as i32);
-            let mut returned = (state.handle.get().call(global, JSValue::UNDEFINED, &[kind]))
-                .map_err(|error| message_of(global, global.take_exception(error)))?;
-            if let Some(promise) = returned.as_any_promise() {
+            let result = {
+                let _scope = vm.enter_event_loop_scope();
+                (state.handle.get().call(global, JSValue::UNDEFINED, &[kind]))
+                    .map_err(|error| message_of(global, global.take_exception(error)))?
+            };
+            let mut returned = result;
+            if let Some(promise) = result.as_any_promise() {
                 // Like `wait_for_promise`, but gives up on a promise that nothing can settle anymore. Node.js exits in
                 // that case.
                 while promise.status() == jsc::js_promise::Status::Pending {
@@ -360,51 +343,6 @@ impl Vm for ThreadVm {
     }
 }
 
-/// Parses one line of `/proc/self/cgroup` into (group, mount point, name of the limit file). That file exists in the
-/// group's directory and in every directory above it. A cgroup v2 line looks like `0::/a/b`, a v1 line like
-/// `9:memory:/a/b`.
-#[cfg_attr(not(any(target_os = "linux", test)), expect(dead_code))]
-fn parse_cgroup_line(line: &[u8]) -> Option<(&[u8], &'static [u8], &'static [u8])> {
-    let (_, rest) = strings::split_once_char(line, b':')?;
-    let (controllers, group) = strings::split_once_char(rest, b':')?;
-    if controllers.is_empty() {
-        return Some((group, b"/sys/fs/cgroup", b"memory.max"));
-    }
-    (strings::split(controllers, b",").any(|it| it == b"memory")).then_some((
-        group,
-        b"/sys/fs/cgroup/memory",
-        b"memory.limit_in_bytes",
-    ))
-}
-
-/// Parses a limit file. `max` means no limit.
-fn parse_limit(text: &[u8]) -> Option<usize> {
-    core::str::from_utf8(text.trim_ascii()).ok()?.parse().ok()
-}
-
-/// The lowest memory limit among this process's control groups. That's how a container limits it.
-#[cfg(target_os = "linux")]
-fn cgroup_memory_limit() -> Option<usize> {
-    use bun_sys::{Fd, File};
-    let groups = File::read_from(Fd::cwd(), b"/proc/self/cgroup").ok()?;
-    let limits = strings::split(&groups, b"\n")
-        .filter_map(parse_cgroup_line)
-        .flat_map(|(group, root, file)| {
-            let above = core::iter::successors(Some(group), |it| {
-                Some(&it[..strings::last_index_of_char(it, b'/')?])
-            });
-            above.filter_map(move |it| {
-                parse_limit(&File::read_from(Fd::cwd(), &[root, it, b"/", file].concat()).ok()?)
-            })
-        });
-    limits.min()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn cgroup_memory_limit() -> Option<usize> {
-    None
-}
-
 /// The memory budget for all VMs together: half of what's available on the machine or in the container. A linter
 /// shouldn't take over the machine.
 fn memory_for_engines() -> usize {
@@ -425,15 +363,12 @@ fn memory_for_engines() -> usize {
 }
 
 fn memory_override_for_tests() -> Option<usize> {
-    bun_core::getenv_z(bun_core::zstr!("BUN_LINT_MEMORY")).and_then(parse_limit)
+    bun_core::getenv_z(bun_core::zstr!("BUN_LINT_MEMORY")).and_then(bun_sys::memory_limit::parse)
 }
 
 /// Total memory of the machine or the container. Tests override it with `BUN_LINT_MEMORY`.
 pub(super) fn memory() -> usize {
-    memory_override_for_tests().unwrap_or_else(|| {
-        let machine = bun_core::get_total_memory_size();
-        cgroup_memory_limit().map_or(machine, |it| it.min(machine))
-    })
+    memory_override_for_tests().unwrap_or_else(bun_sys::memory_limit::of_machine_or_container)
 }
 
 /// Runs the `exit` handlers of this thread's VM, if it has one. Also frees the VM if `frees` or
@@ -463,6 +398,7 @@ struct Start {
     /// The same if no VM has much to do
     is_short: AtomicBool,
     memory: std::sync::OnceLock<usize>,
+    cli_args: std::sync::OnceLock<Arc<TransformOptions>>,
 }
 
 impl Start {
@@ -472,7 +408,7 @@ impl Start {
     }
 
     /// As [`start_vm`].
-    fn start_vm(&self, log: *mut bun_ast::Log) -> Result<(), Vec<u8>> {
+    fn start_vm(&self, log: &'static bun_ast::Log) -> Result<(), Vec<u8>> {
         let mut first = None;
         self.initialize.call_once(|| {
             // A no-op if a regular expression in a config has already started JSC (`bun_yarr`).
@@ -481,14 +417,18 @@ impl Start {
                 true => jsc::expect_few_lint_vms(),
                 false => jsc::expect_vm_per_thread(self.is_short.load(Ordering::Relaxed)),
             }
-            // The first VM also creates process-wide singletons like `FileSystem::instance()`, which isn't safe from
+            // The first VM also initializes process-wide singletons like `FileSystem`, which isn't safe from
             // several threads at once. So the others wait here until it's up.
-            first = Some(start_vm(log).and_then(|()| {
+            let started =
+                call_removable!(LintJavaScript, Abort, start_vm, log, self.cli_args.get());
+            first = Some(started.and_then(|()| {
                 let vm = VirtualMachine::get();
                 vm.run_with_api_lock(|| program_of(vm).map(|_| ()))
             }));
         });
-        first.unwrap_or_else(|| start_vm(log))
+        first.unwrap_or_else(|| {
+            call_removable!(LintJavaScript, Abort, start_vm, log, self.cli_args.get())
+        })
     }
 
     /// [`Engine::expect`]
@@ -792,6 +732,18 @@ impl Shared {
     }
 }
 
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+enum Activity {
+    #[default]
+    Working,
+    /// A call of `with_vm_here` is on its stack.
+    InVmCall,
+    /// It's waiting for work.
+    Idle,
+    /// It has run the `exit` handlers, or freed its VM.
+    Gone,
+}
+
 /// A thread with a VM.
 #[derive(Default)]
 struct Member {
@@ -801,14 +753,9 @@ struct Member {
     failure: Option<Vec<u8>>,
     /// How many calls its VM has answered.
     calls: u8,
-    /// A call of `with_vm_here` is on its stack.
-    is_in_use: bool,
-    /// It's waiting for work.
-    is_idle: bool,
+    activity: Activity,
     /// It frees its VM once it's done with its file, and takes no more work.
     is_freed: bool,
-    /// It has run the `exit` handlers, or freed its VM.
-    is_gone: bool,
     /// [`Shared::number`] of the last work that it has finished its part of.
     done_with: u64,
     /// The same for the last work that it has started helpers for, and how many of them are at it.
@@ -924,7 +871,8 @@ impl Crew {
     /// `Err` if a thread couldn't be started.
     fn start_more(crew: &Arc<Crew>, state: &mut CrewState) -> Result<(), Vec<u8>> {
         loop {
-            let free = |it: &&Member| !it.is_freed && (it.is_idle || it.is_starting());
+            let free =
+                |it: &&Member| !it.is_freed && (it.activity == Activity::Idle || it.is_starting());
             let light = state.posted.iter().filter(|it| it.size < HEAVY).count();
             // SAFETY: read from `shared` under the lock.
             let has_files = (state.shared).is_some_and(|it| unsafe { it.work() }.needs_realms());
@@ -945,7 +893,10 @@ impl Crew {
             // thread creates its own VM and is done with it before `end_all` returns.
             std::thread::Builder::new()
                 .stack_size(bun_sema_driver::WORKER_STACK_SIZE as usize)
-                .spawn(move || Crew::run_member(&for_thread, at))
+                .spawn(move || {
+                    bun_ast::Log::default()
+                        .with_static(|log| Crew::run_member(&for_thread, at, log))
+                })
                 .map_err(|_| b"Could not start a thread for the plugins.".to_vec())?;
             if state.all.is_empty() {
                 state.memory.begin(crew.demand.left());
@@ -991,7 +942,8 @@ impl Crew {
                 return Next::End { frees };
             }
             // Heavy jobs go to the first member. It leaves the other jobs alone as long as another member is free.
-            let others_are_free = (state.all.iter().skip(1)).any(|it| it.is_idle && !it.is_freed);
+            let others_are_free =
+                (state.all.iter().skip(1)).any(|it| it.activity == Activity::Idle && !it.is_freed);
             let found = match at {
                 0 => (state.posted.iter().position(|it| it.size >= HEAVY))
                     .or_else(|| state.posted.front().filter(|_| !others_are_free).map(|_| 0)),
@@ -1024,19 +976,20 @@ impl Crew {
                 Some(shared) => return Next::Light(shared),
                 None => {}
             }
-            state.all[at].is_idle = state.all[at].helpers == 0;
+            if state.all[at].helpers == 0 {
+                state.all[at].activity = Activity::Idle;
+            }
             self.is_posted.wait_guarded(&mut state);
-            state.all[at].is_idle = false;
+            state.all[at].activity = Activity::Working;
         }
     }
 
     /// The thread function of the member `at`. The thread is never joined: once it's done with its VM it waits until
     /// the process exits.
-    fn run_member(crew: &Arc<Crew>, at: usize) -> ! {
+    fn run_member(crew: &Arc<Crew>, at: usize, log: &'static bun_ast::Log) -> ! {
         name_this_thread(at);
         bun_sema_driver::run_regions_inline_on_this_thread();
-        let mut log = bun_ast::Log::default();
-        let failure = crew.start.start_vm(&raw mut log).err();
+        let failure = crew.start.start_vm(log).err();
         {
             let mut state = crew.state.lock();
             state.all[at].thread = Some(std::thread::current().id());
@@ -1080,15 +1033,15 @@ impl Crew {
                 }
                 Next::End { frees } => {
                     end_vm(frees);
-                    crew.state.lock().all[at].is_gone = true;
+                    crew.state.lock().all[at].activity = Activity::Gone;
                     crew.is_over.notify_all();
                     break;
                 }
             }
         }
-        // This frame never returns, and a VM that `end_vm` kept still points at `log`.
+        // This frame never returns, and a VM that `end_vm` did not free still borrows the log.
         if !VirtualMachine::is_loaded() {
-            drop(log);
+            log.clear_and_free();
         }
         wait_for_exit()
     }
@@ -1235,8 +1188,8 @@ impl Crew {
     fn with_vm_of(crew: &Arc<Crew>, at: usize, size: usize, then: &mut dyn FnMut(&mut dyn Vm)) {
         let (is_outermost, failure) = {
             let member = &mut crew.state.lock().all[at];
-            let was_in_use = core::mem::replace(&mut member.is_in_use, true);
-            (!was_in_use, member.failure.clone())
+            let before = core::mem::replace(&mut member.activity, Activity::InVmCall);
+            (before != Activity::InVmCall, member.failure.clone())
         };
         then(&mut Own { crew, at, failure });
         if !is_outermost {
@@ -1244,7 +1197,7 @@ impl Crew {
         }
         collect_between_files();
         let mut state = crew.state.lock();
-        state.all[at].is_in_use = false;
+        state.all[at].activity = Activity::Working;
         Crew::note_file(crew, &mut state, at, size);
     }
 
@@ -1256,7 +1209,10 @@ impl Crew {
         if at != 0
             && state.memory.is_too_much(planned)
             && vms.count - state.heavy_vms() > 1
-            && !state.all.iter().any(|it| it.is_freed && !it.is_gone)
+            && !state
+                .all
+                .iter()
+                .any(|it| it.is_freed && it.activity != Activity::Gone)
         {
             state.memory.freed_at = state.memory.files_done;
             state.all[at].is_freed = true;
@@ -1336,7 +1292,7 @@ impl Crew {
         for at in 0..state.all.len() {
             state.ends = Some(at);
             self.is_posted.notify_all();
-            while !state.all[at].is_gone {
+            while state.all[at].activity != Activity::Gone {
                 self.is_over.wait_guarded(&mut state);
             }
         }
@@ -1348,6 +1304,11 @@ impl Crew {
 pub(crate) struct Engines(Arc<Crew>);
 
 impl Engines {
+    /// Call it before a VM starts.
+    pub(crate) fn set_cli_args(&self, args: TransformOptions) {
+        let _ = self.0.start.cli_args.set(Arc::new(args));
+    }
+
     /// Runs the `exit` handlers of every VM. Nothing is being linted anymore.
     pub(crate) fn end_all(&self) {
         self.0.end_all();
@@ -1432,36 +1393,5 @@ impl Engine for Engines {
 
     fn expect(&self, files: usize, size: u64, most: usize) {
         self.0.start.expect(&self.0.demand, files, size, most);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{parse_cgroup_line, parse_limit};
-
-    #[test]
-    fn parses_cgroup_lines() {
-        let unified = (
-            &b"/a/b.scope"[..],
-            &b"/sys/fs/cgroup"[..],
-            &b"memory.max"[..],
-        );
-        assert_eq!(parse_cgroup_line(b"0::/a/b.scope"), Some(unified));
-        let own = (
-            &b"/docker/1"[..],
-            &b"/sys/fs/cgroup/memory"[..],
-            &b"memory.limit_in_bytes"[..],
-        );
-        assert_eq!(parse_cgroup_line(b"9:memory:/docker/1"), Some(own));
-        assert_eq!(parse_cgroup_line(b"4:cpu,memory:/docker/1"), Some(own));
-        assert_eq!(parse_cgroup_line(b"1:name=systemd:/"), None);
-        assert_eq!(parse_cgroup_line(b""), None);
-    }
-
-    #[test]
-    fn parses_limit_file() {
-        assert_eq!(parse_limit(b"629145600\n"), Some(629_145_600));
-        assert_eq!(parse_limit(b"max\n"), None);
-        assert_eq!(parse_limit(b""), None);
     }
 }

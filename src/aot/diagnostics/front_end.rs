@@ -1,5 +1,5 @@
 use bun_ast::Kind;
-use bun_core::fmt::QuotedFormatter;
+use bun_core::fmt::{QuotedFormatter, escape_control_chars};
 use bun_sema::atom::Interner;
 use bun_sema::check::aot::{Effect, FileOrigin};
 use bun_sema::fold::{FoldError, FoldErrorKind};
@@ -11,9 +11,11 @@ use bun_sema::program::FileId;
 use bun_sema::resolve::CodeFailure;
 use bun_sema_driver::format::plural;
 use bun_sema_driver::host::to_native;
-use bun_sema_driver::{BuildDiagnostic, EntryPointFailure, Incomplete, LoadFailure, log_message};
+use bun_sema_driver::{
+    BuildDiagnostic, EntryPointFailure, Incomplete, IncompleteBecause, LoadFailure, log_message,
+};
+use bun_sort::SharedSort;
 
-use super::engine_records::package_name_in;
 use super::sink::{append_location, to_driver_diagnostic, to_log_message};
 use super::{
     Diagnostic, Diagnostics, ProgramView, Severity, Span, SpanLocator, new_driver_diagnostic,
@@ -22,6 +24,7 @@ use crate::builtins::table;
 use crate::diagnostic_codes::Code;
 use crate::emit::EmitError;
 use crate::link::LinkError;
+use crate::load::installed_packages::InstalledPackages;
 use crate::load::sources::parsed_source;
 use crate::module_keys::type_attribute_of;
 use crate::modules::{FailureEffect, ModuleFailureKind, ModuleGraph, ModuleRef};
@@ -42,18 +45,26 @@ impl Diagnostics {
     }
 
     /// One warning for each package. Returns the number of files that have an error.
-    pub(crate) fn add_dependency_type_errors(&mut self, errors: &[BuildDiagnostic]) -> usize {
-        let mut places: Vec<(&[u8], &[u8])> = errors
+    pub(crate) fn add_dependency_type_errors(
+        &mut self,
+        errors: &[BuildDiagnostic],
+        packages: &InstalledPackages<'_>,
+    ) -> usize {
+        let mut places: Vec<(Box<[u8]>, &[u8])> = errors
             .iter()
             .map(|reported| {
                 let path = &reported.diagnostic.path[..];
-                (package_name_in(path).unwrap_or(path), path)
+                let package = (packages.name_of_package_with(path))
+                    .or_else(|| packages.name_of_linked_package_with(path));
+                let shown_path = || escape_control_chars(to_native(path)).to_string();
+                let package = package.unwrap_or_else(|| shown_path().into_bytes().into());
+                (package, path)
             })
             .collect();
-        places.sort_unstable();
+        places.shared_sort();
         for of_package in places.chunk_by(|left, right| left.0 == right.0) {
             let count = plural(of_package.len(), b"type error", b"type errors");
-            let arguments = [of_package[0].0, &count[..]];
+            let arguments = [&of_package[0].0[..], &count[..]];
             let code = Code::DependencyHasTypeErrors;
             self.add(None, Diagnostic::new(code, None, &arguments));
         }
@@ -215,23 +226,31 @@ impl Diagnostics {
         const DEEPEST_THAT_MUST_BE_WALKED: u32 = 2000;
         for file in incomplete {
             let path = to_native(&file.path);
-            if file.is_nested_too_deeply || file.deepest_nesting > DEEPEST_THAT_MUST_BE_WALKED {
-                let diagnostic = Diagnostic::new(Code::FileNestedTooDeeply, None, &[path]);
-                match file.nested_too_deeply_at {
-                    Some((line, column)) => {
-                        let mut reported = to_driver_diagnostic(None, &diagnostic);
-                        reported.path.clone_from(&file.path);
-                        reported.has_undefined_range = false;
-                        (reported.line, reported.column) = (line, column);
-                        (reported.end_line, reported.end_column) = (line, column);
-                        let message = to_log_message(&reported, Severity::Error);
-                        self.add_message(diagnostic.code.number(), message);
-                    }
-                    None => self.add(None, diagnostic),
+            let at = match file.because {
+                IncompleteBecause::NestedTooDeeply { at } => at,
+                IncompleteBecause::OutOfStack { deepest_nesting }
+                    if deepest_nesting > DEEPEST_THAT_MUST_BE_WALKED =>
+                {
+                    None
                 }
-            } else {
-                let message = file.message(path);
-                self.report_internal_error(Stage::Check, message);
+                IncompleteBecause::OutOfStack { .. } => {
+                    let message = file.message(path);
+                    self.report_internal_error(Stage::Check, message);
+                    continue;
+                }
+            };
+            let diagnostic = Diagnostic::new(Code::FileNestedTooDeeply, None, &[path]);
+            match at {
+                Some((line, column)) => {
+                    let mut reported = to_driver_diagnostic(None, &diagnostic);
+                    reported.path.clone_from(&file.path);
+                    reported.has_undefined_range = false;
+                    (reported.line, reported.column) = (line, column);
+                    (reported.end_line, reported.end_column) = (line, column);
+                    let message = to_log_message(&reported, Severity::Error);
+                    self.add_message(diagnostic.code.number(), message);
+                }
+                None => self.add(None, diagnostic),
             }
         }
     }
@@ -348,7 +367,7 @@ fn commonjs_notes(
     quoted_specifier: &[u8],
     evidence: CommonJsEvidence,
 ) -> Vec<Diagnostic> {
-    let reasons: [(CommonJsEvidence, Code, &[&[u8]]); 3] = [
+    let reasons: [(CommonJsEvidence, Code, &[&[u8]]); 4] = [
         (
             CommonJsEvidence::MODULE,
             Code::CommonJsBecauseModule,
@@ -358,6 +377,11 @@ fn commonjs_notes(
             CommonJsEvidence::EXPORTS,
             Code::CommonJsBecauseExports,
             &[b"exports"],
+        ),
+        (
+            CommonJsEvidence::TOP_LEVEL_RETURN,
+            Code::CommonJsBecauseReturn,
+            &[],
         ),
         (
             CommonJsEvidence::WITH_STATEMENT,

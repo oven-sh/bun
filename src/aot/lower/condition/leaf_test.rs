@@ -3,13 +3,14 @@ use bun_sema::bind::{BindingInitializer, BindingKind, SymbolId};
 use bun_sema::fold::Constant;
 use bun_sema::hir::{BinOp, CallId, Chain, ExprId, ExprKind, UnOp};
 use bun_sema::module_format::main_module_operand;
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
 use crate::builtins::id::BuiltinId;
 use crate::builtins::{Intrinsic, Resolved};
 use crate::ir::{TypeId, TypeTable};
-use crate::lower::expression::{find_constant, is_decided};
-use crate::lower::operator::{OperatorClass, classify_operator};
+use crate::lower::expression::{find_constant, is_decided, is_written_as_boolean};
+use crate::lower::operator::{EqualityKind, OperatorClass, classify_operator};
 use crate::lower::{FileLowering, FunctionLowering, scope};
 
 #[derive(Copy, Clone, Debug)]
@@ -34,6 +35,13 @@ pub(super) enum LeafTest {
         left: ExprId,
         right: ExprId,
     },
+}
+
+#[derive(Copy, Clone)]
+enum LocalTest {
+    Truthiness(SymbolId),
+    TypeofObject(SymbolId),
+    Other,
 }
 
 #[derive(Copy, Clone)]
@@ -68,10 +76,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             {
                 LeafTest::Truthiness
             }
-            OperatorClass::Equality {
-                is_loose,
-                is_negated,
-            } => self.classify_equality(op, is_loose, is_negated, left, right),
+            OperatorClass::Equality { kind, is_negated } => {
+                self.classify_equality(op, kind, is_negated, left, right)
+            }
             OperatorClass::Ordering => self
                 .classify_typeof_order(op, left, right)
                 .unwrap_or(LeafTest::Comparison { op, left, right }),
@@ -138,7 +145,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     fn classify_equality(
         &self,
         op: BinOp,
-        is_loose: bool,
+        kind: EqualityKind,
         is_negated: bool,
         left: ExprId,
         right: ExprId,
@@ -159,7 +166,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             });
         }
         for (side, other) in sides {
-            let Some(tested) = file.find_nullish_type(side, is_loose) else {
+            let Some(tested) = file.find_nullish_type(side, kind) else {
                 continue;
             };
             if find_constant(file, other).is_none() {
@@ -172,6 +179,94 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
         }
         LeafTest::Comparison { op, left, right }
+    }
+
+    pub(in crate::lower) fn find_locals_tested_as_objects_later(
+        &self,
+        op: BinOp,
+        operands: &[ExprId],
+    ) -> SmallVec<[Option<SymbolId>; 8]> {
+        let mut found: SmallVec<[Option<SymbolId>; 8]> = SmallVec::from_elem(None, operands.len());
+        if self.file.counted_places.is_some() {
+            return found;
+        }
+        let mut objects: FxHashSet<SymbolId> = FxHashSet::default();
+        for (at, &operand) in operands.iter().enumerate().rev() {
+            match self.find_local_test(op, operand) {
+                Some(LocalTest::TypeofObject(local)) => {
+                    objects.insert(local);
+                }
+                Some(LocalTest::Truthiness(local)) => {
+                    found[at] = Some(local).filter(|local| objects.contains(local));
+                }
+                Some(LocalTest::Other) => {}
+                None => objects.clear(),
+            }
+        }
+        found
+    }
+
+    pub(in crate::lower) fn is_boolean_chain_with_object_test(&self, expression: ExprId) -> bool {
+        let file = &*self.file;
+        let ExprKind::Binary {
+            op: op @ (BinOp::And | BinOp::Or),
+            ..
+        } = file.hir[expression].kind
+        else {
+            return false;
+        };
+        if file.is_statically_resolved(expression) {
+            return false;
+        }
+        let operands = file.collect_logical_operands(expression, op);
+        (operands.iter()).all(|&operand| {
+            let operand = file.skip_type_syntax(operand);
+            is_written_as_boolean(file.hir[operand].kind)
+        }) && (self
+            .find_locals_tested_as_objects_later(op, &operands)
+            .iter())
+        .any(Option::is_some)
+    }
+
+    fn find_local_test(&self, op: BinOp, operand: ExprId) -> Option<LocalTest> {
+        let file = &*self.file;
+        let mut is_negated = op == BinOp::Or;
+        let mut tested = file.skip_type_syntax(operand);
+        loop {
+            if file.decisions().is_truthy_without_effects(tested)
+                || file.is_statically_resolved(tested)
+            {
+                return None;
+            }
+            let ExprKind::Unary {
+                op: UnOp::Not,
+                operand,
+            } = file.hir[tested].kind
+            else {
+                break;
+            };
+            is_negated = !is_negated;
+            tested = file.skip_type_syntax(operand);
+        }
+        let (subject, is_object_test, is_truth_test) = match self.classify_test(tested) {
+            LeafTest::Truthiness => (tested, false, !is_negated),
+            LeafTest::TypeofObject {
+                operand,
+                is_negated: is_type_negated,
+            } => (operand, is_negated == is_type_negated, false),
+            LeafTest::Type { operand, .. } => (operand, false, false),
+            LeafTest::IsArray { .. } | LeafTest::Comparison { .. } => return None,
+        };
+        let subject = file.skip_type_syntax(subject);
+        let ExprKind::Ident(_) = file.hir[subject].kind else {
+            return None;
+        };
+        let local = scope::find_tested_local(self, subject)?;
+        Some(match (is_object_test, is_truth_test) {
+            (true, _) => LocalTest::TypeofObject(local),
+            (_, true) => LocalTest::Truthiness(local),
+            _ => LocalTest::Other,
+        })
     }
 
     pub(in crate::lower) fn find_typeof_operand(&self, side: ExprId) -> Option<ExprId> {
@@ -203,7 +298,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             | BindingKind::Let
             | BindingKind::Parameter
             | BindingKind::SimpleCatchParameter => true,
-            BindingKind::Var => self.typeof_variables.contains(&symbol),
+            BindingKind::Var => self.place_of_kept_typeof(symbol).is_some(),
             _ => false,
         };
         (has_no_value_before && bound.is_stable_binding(symbol)).then_some(symbol)
@@ -225,8 +320,51 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         else {
             return None;
         };
-        self.find_unchanging_local(file.skip_type_syntax(operand))
-            .map(|_| initializer)
+        let is_kept_of_now = (self.typeof_variables.iter())
+            .any(|kept| kept.symbol == kind && kept.is_operand_unchanged);
+        (is_kept_of_now
+            || self
+                .find_unchanging_local(file.skip_type_syntax(operand))
+                .is_some_and(|operand| self.had_its_value_before(operand, kind)))
+        .then_some(initializer)
+    }
+
+    fn place_of_kept_typeof(&self, symbol: SymbolId) -> Option<usize> {
+        (self.typeof_variables.iter()).position(|kept| kept.symbol == symbol)
+    }
+
+    fn had_its_value_before(&self, operand: SymbolId, kept: SymbolId) -> bool {
+        self.file.bound.binding_kind(operand) != BindingKind::Var
+            || (self.place_of_kept_typeof(operand))
+                .zip(self.place_of_kept_typeof(kept))
+                .is_some_and(|(operand, kept)| operand < kept)
+    }
+
+    /// A test in front of which the operands of kept `typeof`s are compared with what they were.
+    pub(super) fn classify_test_here(&mut self, expression: ExprId) -> LeafTest {
+        let sides = match self.file.hir[expression].kind {
+            ExprKind::Binary { left, right, .. } if !self.typeof_variables.is_empty() => {
+                [left, right].map(|side| scope::find_tested_local(self, side))
+            }
+            _ => return self.classify_test(expression),
+        };
+        for at in 0..self.typeof_variables.len() {
+            let kept = self.typeof_variables[at];
+            let Some((operand, value)) = kept.assigned_operand else {
+                continue;
+            };
+            if !sides.contains(&Some(kept.symbol)) {
+                continue;
+            }
+            let now = self.read_local(operand);
+            let is_unchanged = self.builder.value_behind_tests(now) == value;
+            self.typeof_variables[at].is_operand_unchanged = is_unchanged;
+        }
+        let test = self.classify_test(expression);
+        for kept in &mut self.typeof_variables {
+            kept.is_operand_unchanged = false;
+        }
+        test
     }
 }
 
@@ -246,9 +384,11 @@ fn typeof_test(operand: ExprId, name: Atom, is_negated: bool) -> Option<LeafTest
 }
 
 impl FileLowering<'_, '_, '_, '_> {
-    fn find_nullish_type(&self, side: ExprId, is_loose: bool) -> Option<TypeId> {
+    fn find_nullish_type(&self, side: ExprId, kind: EqualityKind) -> Option<TypeId> {
         match find_constant(self, side)? {
-            Constant::Null | Constant::Undefined if is_loose => Some(TypeTable::NULLISH),
+            Constant::Null | Constant::Undefined if kind == EqualityKind::Loose => {
+                Some(TypeTable::NULLISH)
+            }
             Constant::Null => Some(TypeTable::NULL),
             Constant::Undefined => Some(TypeTable::UNDEFINED),
             Constant::Boolean(_)

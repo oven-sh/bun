@@ -11,6 +11,8 @@ import {
   tempDir,
   tls,
 } from "harness";
+import { once } from "node:events";
+import { type AddressInfo, connect, createServer } from "node:net";
 import { join } from "node:path";
 import { installEnv, TestRegistry } from "registry";
 import { resolveBulkAdvisoryFixture } from "./registry/fixtures/audit/audit-fixtures";
@@ -212,12 +214,22 @@ function writeBunfig(
   );
 }
 
-// A URL nothing listens on any more, for connection-refused cases.
-async function deadRegistryHref() {
-  const server = Bun.serve({ port: 0, fetch: () => new Response() });
-  const href = server.url.href;
-  await server.stop(true);
-  return href;
+// A URL nothing listens on any more, for connection-refused cases. A connection that stays open keeps its port from
+// the registries of the other tests.
+async function deadRegistry() {
+  const server = createServer().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address() as AddressInfo;
+  const holder = connect(port, "127.0.0.1");
+  const [[accepted]] = await Promise.all([once(server, "connection"), once(holder, "connect")]);
+  server.close();
+  return {
+    href: `http://127.0.0.1:${port}/`,
+    [Symbol.dispose]() {
+      holder.destroy();
+      accepted.destroy();
+    },
+  };
 }
 
 async function setup(
@@ -1473,7 +1485,8 @@ describe("`bun audit` report", () => {
     await using server = startRegistry({});
     using dir = await setup(server, { name: "foo", dependencies: { "a-dep": "1.0.2" } });
     const lockBefore = await lock(dir);
-    await writeBunfig(dir, await deadRegistryHref());
+    using dead = await deadRegistry();
+    await writeBunfig(dir, dead.href);
 
     const report = await audit(dir);
     expect(report.stderr).toStartWith("error: ");
@@ -1496,7 +1509,8 @@ describe("`bun audit` report", () => {
       {},
       { types: scoped.url.href },
     );
-    const dead = await deadRegistryHref();
+    using registry = await deadRegistry();
+    const dead = registry.href;
     await writeBunfig(dir, server, { types: dead });
 
     const report = await audit(dir);

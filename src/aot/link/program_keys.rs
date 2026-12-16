@@ -10,7 +10,7 @@ use bun_ast::Loader;
 use bun_sema::atom::{Atom, Interner};
 use bun_sema::check::aot::{ClassDeclaration, FunctionRef, ObjectOrigin, TypeIdentity};
 use bun_sema::hir::FnId;
-use bun_sort_by_number::number_of_pair;
+use bun_sort::number_of_pair;
 use core::cmp::Ordering;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -211,13 +211,7 @@ pub fn compare_program_modules(
     b: ProgramModule,
     atoms: &Interner<'_>,
 ) -> Ordering {
-    use ProgramModule::{External, Runtime};
-    match (order_in_file(a), order_in_file(b)) {
-        (Some(a), Some(b)) => return a.cmp(&b),
-        (Some(_), None) => return Ordering::Less,
-        (None, Some(_)) => return Ordering::Greater,
-        (None, None) => {}
-    }
+    use ProgramModule::{Check, External, Facade, File, Inner, Runtime};
     match (a, b) {
         (Runtime(a), Runtime(b)) => a.cmp(&b),
         (
@@ -235,9 +229,13 @@ pub fn compare_program_modules(
             .cmp(&b_importer)
             .then_with(|| atoms.bytes(a_specifier).cmp(atoms.bytes(b_specifier)))
             .then_with(|| a_type.map(|it| it as u8).cmp(&b_type.map(|it| it as u8))),
-        (Runtime(_), _) => Ordering::Less,
-        (_, Runtime(_)) => Ordering::Greater,
-        _ => unreachable!("a module that has its text in a file is ordered by the file"),
+        (External { .. }, _) => Ordering::Greater,
+        (_, External { .. }) => Ordering::Less,
+        (Runtime(_), _) => Ordering::Greater,
+        (_, Runtime(_)) => Ordering::Less,
+        (File(_) | Inner { .. } | Facade(_) | Check(_), _) => {
+            order_in_file(a).cmp(&order_in_file(b))
+        }
     }
 }
 
@@ -256,8 +254,7 @@ pub(super) fn compare_program_variable_keys(
     atoms: &Interner<'_>,
 ) -> Ordering {
     use ProgramVariableKey as Key;
-    let by_variant = order_of_variant(a).cmp(&order_of_variant(b));
-    by_variant.then_with(|| match (a, b) {
+    match (a, b) {
         (Key::Declared(a), Key::Declared(b)) => a.cmp(&b),
         (
             Key::SyntheticExport {
@@ -281,8 +278,14 @@ pub(super) fn compare_program_variable_keys(
         ) => compare_program_modules(a_module, b_module, atoms)
             .then_with(|| atoms.bytes(a_name).cmp(atoms.bytes(b_name))),
         (Key::MockOfRuntimeModule(a), Key::MockOfRuntimeModule(b)) => a.cmp(&b),
-        _ => unreachable!("keys of two variants are ordered by the variant"),
-    })
+        (
+            Key::Declared(_)
+            | Key::SyntheticExport { .. }
+            | Key::Copy { .. }
+            | Key::MockOfRuntimeModule(_),
+            _,
+        ) => order_of_variant(a).cmp(&order_of_variant(b)),
+    }
 }
 
 #[inline]
@@ -317,6 +320,7 @@ impl OrderedKey for ProgramFunctionKey {
                 getter,
             } => return join_rank(self.project, 15, [file.0, helper.0, getter.0]),
             FunctionKey::PrototypeMaker(it) => (16, it.file, it.id.0),
+            FunctionKey::ExportSetter { file, call } => (17, file, call.0),
         };
         join_rank(self.project, variant, [file.0, second, 0])
     }
@@ -354,6 +358,9 @@ impl OrderedKey for ProgramLayoutKey {
             LayoutKey::Container(it) => (0x600, [it.file.0, it.id.0, 0]),
             LayoutKey::Environment { file, environment } => (0x700, [file.0, environment, 0]),
             LayoutKey::ModuleInstance(file) => (0x800, [file.0, 0, 0]),
+            LayoutKey::MorePrivateNames { class, first } => {
+                (0x900, [class.file.0, class.class.0, first.0])
+            }
         };
         join_rank(self.project, variant, words)
     }

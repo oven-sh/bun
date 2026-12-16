@@ -31,6 +31,7 @@ pub(crate) struct ProgramFacts {
     pub can_be_cluster_worker: bool,
     pub can_replace_builtins: bool,
     pub can_replace_builtin_functions: bool,
+    pub can_replace_prototype_functions: bool,
     pub process_reaches_code_on_its_prototypes: bool,
     pub warnings_load_events: bool,
     pub can_load_node_path: bool,
@@ -140,6 +141,10 @@ pub(crate) fn create_runtime_fold_inputs<'s>(
         define_fact(
             b"CAN_REPLACE_BUILT_IN_FUNCTIONS",
             facts.can_replace_builtin_functions,
+        ),
+        define_fact(
+            b"CAN_REPLACE_PROTOTYPE_FUNCTIONS",
+            facts.can_replace_prototype_functions,
         ),
         define_fact(
             b"PROCESS_REACHES_CODE_ON_ITS_PROTOTYPES",
@@ -267,7 +272,7 @@ mod tests {
     use bun_sema::module_format::DeclaredModuleType;
     use bun_sema::program::{FileId, Files};
     use bun_sema::session::Session;
-    use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+    use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
     use super::*;
     use crate::builtins::RuntimeModule;
@@ -302,6 +307,7 @@ mod tests {
         can_be_cluster_worker: false,
         can_replace_builtins: false,
         can_replace_builtin_functions: false,
+        can_replace_prototype_functions: false,
         process_reaches_code_on_its_prototypes: false,
         warnings_load_events: false,
         can_load_node_path: false,
@@ -346,7 +352,8 @@ mod tests {
             script_kind: None,
             experimental_decorators: false,
             every_file_is_a_module: false,
-            reads_jsdoc: false,
+            jsdoc: JsDocComments::Ignored,
+            accepts_legacy_octal: false,
             ignores_pure_comments: false,
         };
         let mut hir = parse_for_compile(arena, &parse_options, source.as_bytes(), atoms);
@@ -515,6 +522,17 @@ mod tests {
             "if (CAN_REPLACE_BUILT_IN_FUNCTIONS) import('./calls');",
             |can_replace_builtin_functions| ProgramFacts {
                 can_replace_builtin_functions,
+                ..NO_FACTS
+            },
+        );
+    }
+
+    #[test]
+    fn build_decides_whether_runtime_sources_call_prototype_functions() {
+        assert_fact_decides_import(
+            "if (CAN_REPLACE_PROTOTYPE_FUNCTIONS) import('./calls');",
+            |can_replace_prototype_functions| ProgramFacts {
+                can_replace_prototype_functions,
                 ..NO_FACTS
             },
         );
@@ -942,7 +960,7 @@ mod tests {
                     "if (config['flat']) import('./other');",
                     sites_behind_brackets,
                 ),
-                ("tools['trace'](import('./other'));", sites_behind_brackets),
+                ("tools['trace'](import('./other'));", 0),
                 ("if (config?.flat) import('./other');", 1),
             ] {
                 assert_eq!(

@@ -89,7 +89,9 @@ describe.skipIf(isWindows)("a test run compiles what the executable compiles", (
   let both: ReturnType<typeof buildBoth> | undefined;
   const title = "though a call through a namespace object reaches an export that nobody knows";
   // The start of each file, and the function that makes the call by one byte or one instruction.
-  const differsToday = (row: string) => /:0  Body |:37 parse Body /.test(row);
+  // And the function that reads a constant of its file: in a test run every file is listed in require.cache, where it may be found
+  // while the files that it imports have not run, so that the constant keeps its test for the dead zone there.
+  const differsToday = (row: string) => /:0  Body |:37 parse Body | other Body /.test(row);
   // In an executable the body of a file that the run time starts has no entry by value of its own: the word of its closure holds the number of its start.
   // In a test run this CommonJS file still has that entry, of 10 bytes.
   const isEntryOfStart = (row: string) => /:0  GenericCallEntry /.test(row);
@@ -113,7 +115,7 @@ describe.skipIf(isWindows)("a test run compiles what the executable compiles", (
   });
 
   // `failing`: it turns red the day the two agree. Then the two cases are one again.
-  test.failing(`${title}: 4 of the executable's 8 rows differ, none may`, async () => {
+  test.failing(`${title}: 5 of the executable's 9 rows differ, none may`, async () => {
     const { executable, testRun } = await (both ??= buildBoth());
     expect(testRun).toEqual(executable);
   });

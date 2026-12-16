@@ -6,6 +6,7 @@ import { unsupported } from "../aot/harness/compiler";
 import { run } from "../aot/harness/run";
 import { sharedBuilds, sizeOf, type Build } from "../aot/harness/shared-builds";
 import { copyWithoutDebugInformation as executablePath } from "../aot/harness/without-debug-information";
+import { expectFunctionTableWithout, isCutOrFilled, readPe } from "../internal/trim/pe-file";
 import { canTrim, featureNamed, followedRequirements, probeTrim, textOf, trimFeatures } from "./compile-trim-features";
 
 type Compile = Exclude<Bun.BuildConfig["compile"], boolean | string | undefined>;
@@ -277,10 +278,26 @@ test("--trim-without suggests a name that it takes", async () => {
       },
     );
 
+    test.skipIf(!isWindows || (isAot && !!unsupported))(
+      `${how}: the table by which Windows unwinds the stack lists the functions that are left`,
+      async () => {
+        const bun = readPe(executablePath ?? bunExe());
+        for (const more of isAot ? [[], ["--trim"]] : [["--trim"]]) {
+          const hello = readPe((await build("hello.ts", ...flags, ...more)).file);
+          const { before, after } = expectFunctionTableWithout(hello, bun, (address, isCode) =>
+            isCutOrFilled(hello, bun, address, isCode),
+          );
+          expect(after).toBeLessThan(before * 0.9);
+        }
+      },
+    );
+
     test.skipIf(isWindows || (isAot && !!unsupported))(
       `${how}: using a removed feature ends the program even when file descriptor 2 takes no more bytes`,
       async () => {
         const hello = await build("hello.ts", ...flags, "--trim");
+        // Where macOS scans a new executable, the first start waits behind those of the other tests.
+        expect(await run([hello.executable], folder)).toEqual(saysHello);
         const pipe = join(folder, isAot ? "pipe-aot" : "pipe");
         expect(Bun.spawnSync(["mkfifo", pipe]).exitCode).toBe(0);
         const readerThatNeverReads = openSync(pipe, constants.O_RDWR | constants.O_NONBLOCK);

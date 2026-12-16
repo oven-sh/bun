@@ -55,6 +55,8 @@ function play(way, deed) {
     log = [];
     let turn = 0;
     let entered = () => {};
+    // The server closes the connection behind a listener that threw. A request that is still unread then makes it a reset.
+    let isClosing = false;
     const server = http.createServer((req, res) => {
       const mine = ++turn;
       entered();
@@ -67,6 +69,7 @@ function play(way, deed) {
         });
       } catch (error) {
         log.push(`${mine} throws ${error.name}`);
+        isClosing = true;
         setImmediate(() => req.socket.destroy());
       }
     });
@@ -100,13 +103,14 @@ function play(way, deed) {
         log.push(`${asked} ${read()}`);
         answered = asked;
         wire = "";
+        if (isClosing) return;
         if (asked < 3) setImmediate(ask);
         else client.destroy();
       });
       client.on("error", error => log.push(`client ${error.code}`));
       client.on("close", () => {
         if (wire) log.push(`${asked} cut off behind ${read()}`);
-        else if (asked < 3) log.push(`${asked} nothing`);
+        else if (asked < 3 && answered < asked) log.push(`${asked} nothing`);
         // The server has closed once its side of the connection has: what that brings is told too.
         const late = setTimeout(() => server.closeAllConnections(), 300);
         server.close(() => {

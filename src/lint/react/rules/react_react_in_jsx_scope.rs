@@ -23,12 +23,16 @@ impl<'a> Pragma<'a> {
         scope.resolve_name(self.name).is_some_and(|it| it.declarations().next().is_some())
     }
 
-    fn is_in_scope_of(&self, node: Node<'a>, is_oxlint: bool) -> bool {
+    fn is_in_scope_of(&self, node: Node<'a>, tool: Tool) -> bool {
         if !self.is_mentioned {
             return false;
         }
         // oxlint resolves the name from the node's scope.
-        if is_oxlint { self.is_declared_in(node.scope()) } else { get_variable_from_context(node, self.name).is_some() }
+        if tool == Tool::Oxlint {
+            self.is_declared_in(node.scope())
+        } else {
+            get_variable_from_context(node, self.name).is_some()
+        }
     }
 }
 
@@ -42,7 +46,7 @@ impl Rule for ReactInJsxScope {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Pragma<'a>> {
-        let is_oxlint = file.language().is_oxlint;
+        let is_oxlint = file.language().is_oxlint();
         if (is_oxlint && !is_jsx(file)) || !file.has_exprs([ExprTag::Jsx]) {
             return None;
         }
@@ -63,12 +67,12 @@ impl Rule for ReactInJsxScope {
         let ExprKind::Jsx(jsx) = e.kind() else {
             return;
         };
-        let (is_oxlint, name) = (cx.language().is_oxlint, cx.state.name);
-        if cx.state.is_in_scope_of(Node::Expr(e), is_oxlint) {
+        let (tool, name) = (cx.language().tool(), cx.state.name);
+        if cx.state.is_in_scope_of(Node::Expr(e), tool) {
             return;
         }
         // oxlint reports at the element's name.
-        if is_oxlint {
+        if tool == Tool::Oxlint {
             cx.report(jsx.tag().map_or_else(|| jsx.opening_span(), Expr::span), REACT_IN_JSX_SCOPE);
         } else {
             cx.report(jsx.opening_span(), NOT_IN_SCOPE).data("name", name);

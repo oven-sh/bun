@@ -20,12 +20,16 @@ use crate::generated_bindgen::diff_object::{
 
 trait JsUnit: Unit {
     fn of(string: &String) -> Cow<'_, [Self]>;
+    fn extend(out: &mut Vec<Self>, string: &String, range: Range<usize>);
     /// `operation`, which is ASCII, and then `text`. If there is no memory, a string that throws when it is converted.
     fn line(operation: u8, text: &[Self]) -> String;
 }
 impl JsUnit for u8 {
     fn of(string: &String) -> Cow<'_, [u8]> {
         Cow::Borrowed(string.latin1())
+    }
+    fn extend(out: &mut Vec<u8>, string: &String, range: Range<usize>) {
+        out.extend_from_slice(&string.latin1()[range]);
     }
     fn line(operation: u8, text: &[u8]) -> String {
         let (line, units) = String::create_uninitialized_latin1(1 + text.len());
@@ -42,6 +46,12 @@ impl JsUnit for u16 {
             Cow::Borrowed(string.utf16())
         } else {
             Cow::Owned(string.latin1().iter().map(|&unit| unit.into()).collect())
+        }
+    }
+    fn extend(out: &mut Vec<u16>, string: &String, range: Range<usize>) {
+        match units(string) {
+            CodeUnits::U8(latin1) => out.extend(latin1[range].iter().map(|&unit| u16::from(unit))),
+            CodeUnits::U16(utf16) => out.extend_from_slice(&utf16[range]),
         }
     }
     fn line(operation: u8, text: &[u16]) -> String {
@@ -72,6 +82,14 @@ macro_rules! by_width {
             $function::<u8>($($argument),*)
         }
     };
+}
+
+fn units(string: &String) -> CodeUnits<'_> {
+    if string.is_utf16() {
+        CodeUnits::U16(string.utf16())
+    } else {
+        CodeUnits::U8(string.latin1())
+    }
 }
 
 fn clone_units<T: Unit>(units: &[T]) -> String {
@@ -172,7 +190,7 @@ struct Compare {
 }
 
 impl Compare {
-    fn diff<T: Unit>(self, split: Split, a: &[T], b: &[T]) -> Option<Vec<Edit>> {
+    fn diff(self, split: Split, a: CodeUnits<'_>, b: CodeUnits<'_>) -> Option<Vec<Edit>> {
         diff_text_ignoring(split, a, b, self.ignore, self.max_edits)
     }
 }
@@ -234,16 +252,14 @@ fn without_cr(texts: [&String; 2]) -> Option<Box<[String; 2]>> {
 }
 
 #[inline(never)]
-fn text_runs<T: JsUnit>(
-    split: Split,
-    old: &String,
-    new: &String,
-    compare: Compare,
-) -> Option<Vec<Run>> {
-    let (a, b) = (T::of(old), T::of(new));
-    let edits = compare.diff(split, &a, &b)?;
-    let kept_at_end = |from| split.count(&b[from..]);
-    Some(runs(edits.into_iter(), b.len(), kept_at_end))
+fn text_runs(split: Split, old: &String, new: &String, compare: Compare) -> Option<Vec<Run>> {
+    let b = units(new);
+    let edits = compare.diff(split, units(old), b)?;
+    let kept_at_end = |from| match b {
+        CodeUnits::U8(b) => split.count(&b[from..]),
+        CodeUnits::U16(b) => split.count(&b[from..]),
+    };
+    Some(runs(edits.into_iter(), new.length(), kept_at_end))
 }
 
 #[inline(always)]
@@ -253,7 +269,7 @@ fn changes<'s>(
     compare: Compare,
 ) -> Option<impl Iterator<Item = Change> + use<'s>> {
     let [old, new] = texts.get();
-    let runs = by_width!([old, new], text_runs(split, old, new, compare));
+    let runs = text_runs(split, old, new, compare);
     let change = move |Run { kind, range, count }| Change {
         value: texts.get()[usize::from(kind != Kind::Removed)].shared_substring(range),
         added: kind == Kind::Added,
@@ -310,10 +326,9 @@ impl ValueIds {
         array: JSValue,
         copy: &mut MarkedArgumentBuffer,
     ) -> JsResult<Vec<u32>> {
-        let Some(map) = JSMap::from_js(self.map) else {
+        let Some(map) = JSMap::from_js(&self.map) else {
             return Err(global.throw_out_of_memory());
         };
-        let map = JSMap::opaque_mut(map.as_ptr());
         let mut elements = JSArrayIterator::init(array, global)?;
         if elements.len > MAX_COPY_LENGTH {
             return Err(global.throw_out_of_memory());
@@ -325,11 +340,11 @@ impl ValueIds {
                 return Err(global.throw_out_of_memory());
             }
             // To a `Map`, NaN is the same as NaN.
-            let is_nan = element.is_number() && element.as_number().is_nan();
+            let is_nan = element.get_number().is_some_and(f64::is_nan);
             if !is_nan {
                 let known = map.get(global, element)?;
-                if known.is_number() {
-                    ids.push(known.as_number() as u32);
+                if let Some(id) = known.get_number() {
+                    ids.push(id as u32);
                     continue;
                 }
                 map.set(global, element, JSValue::js_number(self.distinct.into()))?;
@@ -404,17 +419,15 @@ fn hunk_with<L>(hunk: patch::PatchHunk<L>, line: impl FnMut(L) -> String) -> Hun
     }
 }
 
-fn hunks_of<T: JsUnit>(
-    old: &String,
-    new: &String,
-    context: usize,
-    compare: Compare,
-) -> Option<Vec<Hunk>> {
-    let (a, b) = (T::of(old), T::of(new));
-    let edits = compare.diff(Split::Lines, &a, &b)?;
-    let hunks = patch::hunks(&a, &b, &edits, context).map(|hunk| {
+fn hunks_of(old: &String, new: &String, context: usize, compare: Compare) -> Option<Vec<Hunk>> {
+    let (a, b) = (units(old), units(new));
+    let edits = compare.diff(Split::Lines, a, b)?;
+    let hunks = patch::hunks(a, b, &edits, context).map(|hunk| {
         hunk_with(hunk, |line| match line {
-            patch::Line::Text(operation, text) => T::line(operation, text),
+            patch::Line::Text(operation, range) => match if operation == b'-' { a } else { b } {
+                CodeUnits::U8(text) => u8::line(operation, &text[range]),
+                CodeUnits::U16(text) => u16::line(operation, &text[range]),
+            },
             patch::Line::NoNewline => String::clone_latin1(patch::NO_NEWLINE),
         })
     });
@@ -431,7 +444,7 @@ pub(crate) fn hunks<'a>(
     let compare = compare_lines!(heap, options);
     let texts = Texts::new(heap, [old, new], options.strip_trailing_cr)?;
     let [old, new] = texts.get();
-    Ok(by_width!([old, new], hunks_of(old, new, context, compare)))
+    Ok(hunks_of(old, new, context, compare))
 }
 
 struct FileHeader<'a> {
@@ -447,8 +460,8 @@ fn format_patch<T: JsUnit>(
     context: usize,
     compare: Compare,
 ) -> Option<String> {
-    let (a, b) = (T::of(old), T::of(new));
-    let edits = compare.diff(Split::Lines, &a, &b)?;
+    let (a, b) = (units(old), units(new));
+    let edits = compare.diff(Split::Lines, a, b)?;
     let mut out = Vec::new();
     // As `diff -u`: no differences, no output.
     if !edits.is_empty() {
@@ -456,8 +469,10 @@ fn format_patch<T: JsUnit>(
             patch::write_file_header(&mut out, file.marker, file.name, &T::of(file.header));
         }
     }
-    for hunk in patch::hunks(&a, &b, &edits, context) {
-        patch::write_hunk(&mut out, &hunk);
+    for hunk in patch::hunks(a, b, &edits, context) {
+        patch::write_hunk(&mut out, hunk, |out, operation, range| {
+            T::extend(out, if operation == b'-' { old } else { new }, range);
+        });
     }
     Some(clone_units(&out))
 }
@@ -562,21 +577,25 @@ pub(crate) fn parse_patch<'a>(
     let name = |name: Option<patch::Name>| name.map(|name| String::clone_utf16(&name));
     let flag = |is_set: bool| is_set.then_some(true);
     let hunk = move |hunk| hunk_with(hunk, |line| text.shared_substring(line));
-    Ok(files.into_iter().map(move |file| FilePatch {
-        index: name(file.index),
-        old_file_name: name(file.old_file_name),
-        old_header: name(file.old_header),
-        new_file_name: name(file.new_file_name),
-        new_header: name(file.new_header),
-        old_mode: name(file.old_mode),
-        new_mode: name(file.new_mode),
-        is_git: flag(file.is_git),
-        is_rename: flag(file.is_rename),
-        is_copy: flag(file.is_copy),
-        is_create: flag(file.is_create),
-        is_delete: flag(file.is_delete),
-        is_binary: flag(file.is_binary),
-        hunks: file.hunks.into_iter().map(&hunk).collect(),
+    Ok(files.into_iter().map(move |file| {
+        let is_git = file.git.is_some();
+        let git = file.git.unwrap_or_default();
+        FilePatch {
+            index: name(file.index),
+            old_file_name: name(file.old_file_name),
+            old_header: name(file.old_header),
+            new_file_name: name(file.new_file_name),
+            new_header: name(file.new_header),
+            old_mode: name(git.old_mode),
+            new_mode: name(git.new_mode),
+            is_git: flag(is_git),
+            is_rename: flag(git.is_rename),
+            is_copy: flag(git.is_copy),
+            is_create: flag(git.is_create),
+            is_delete: flag(git.is_delete),
+            is_binary: flag(git.is_binary),
+            hunks: file.hunks.into_iter().map(&hunk).collect(),
+        }
     }))
 }
 
@@ -585,7 +604,9 @@ fn apply<'a, T: JsUnit>(
     source: &String,
     hunks: &[patch::HunkToApply<'_, T>],
 ) -> bindgen::Result<'a, String> {
-    match patch::apply(&T::of(source), hunks) {
+    // A widened source is freed before the result is copied.
+    let patched = patch::apply(&T::of(source), hunks);
+    match patched {
         Ok(patched) => Ok(clone_units(&patched)),
         Err(patch::ApplyError::Mismatch { hunk, reason }) => Err(heap.error_with_code(
             ErrorCode::PATCH_DOES_NOT_APPLY,
@@ -624,7 +645,7 @@ fn apply_text<'a, T: JsUnit>(
         ));
     }
     let file = files.first();
-    if file.is_some_and(|file| file.is_binary) {
+    if file.is_some_and(patch::FilePatch::is_binary) {
         return Err(binary_patch(heap));
     }
     let hunks = file.map_or(&[][..], |file| &file.hunks);

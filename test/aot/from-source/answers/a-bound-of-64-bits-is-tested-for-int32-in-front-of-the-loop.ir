@@ -1,0 +1,21 @@
+# -- source: main.mjs
+# class Partials {
+#   constructor() { this.items = new Float64Array(8); this.count = 0; }
+#   push(value) { this.items[this.count] = value; this.count++; }
+#   total(most) { let sum = 0, taken = 0; const items = this.items; for (let i = 0; i < this.count && i < most; i++) { sum += items[i]; taken++; } items[taken & 7] = sum; return sum; }
+# }
+# const partials = new Partials();
+# for (let i = 0; i < 6; i++) partials.push(i + .5);
+# function below(items, seed, last) { const bound = (seed >>> 0) + 5; let sum = 0; for (let i = 0; i < bound && i < 32; i++) { if (i >= last) break; sum += items[i & 7]; } return sum; }
+# function above(items, seed, last) { const bound = (seed >>> 0) + 5; let sum = 0; for (let i = bound - last; bound > i; i++) sum += items[i & 7]; return sum; }
+# print(partials.total(4), partials.total(32), partials.total(0));
+# for (const seed of [3, 2147483642, 2147483643, -1]) print(below(partials.items, seed, 7), above(partials.items, seed, 7));
+# -- end of source
+# A bound that is a whole number of 64 bits is tested for int32 in front of the loop: a bound past it takes the loop as written.
+# RUN(ANSWER): run-in-shell
+# ANSWER: 8 21.5 0
+# ANSWER-NEXT: 42.5 42.5
+# ANSWER-NEXT: 42.5 42.5
+# ANSWER-NEXT: 42.5 42.5
+# ANSWER-NEXT: 42.5 34.5
+# ANSWER-NEXT: exited with 0

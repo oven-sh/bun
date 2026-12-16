@@ -1,5 +1,5 @@
-import { beforeAll, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDirWithFiles } from "harness";
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
 
 // Regression test for https://github.com/oven-sh/bun/issues/22157
 // Compiled binaries were including executable name in process.argv
@@ -7,10 +7,11 @@ import { bunEnv, bunExe, tempDirWithFiles } from "harness";
 // One fixture handles both cases so we only pay for a single `--compile`:
 // with no user args it exercises the parseArgs path, with user args it
 // verifies they are passed through at the expected argv indices.
-let dir: string;
+let dir: ReturnType<typeof tempDir>;
+afterAll(() => dir[Symbol.dispose]());
 
 beforeAll(async () => {
-  dir = tempDirWithFiles("22157", {
+  dir = tempDir("22157", {
     "index.js": /* js */ `
       import { parseArgs } from "node:util"
 
@@ -40,7 +41,7 @@ beforeAll(async () => {
 
   await using compileProc = Bun.spawn({
     cmd: [bunExe(), "build", "--compile", "--outfile=test-binary", "./index.js"],
-    cwd: dir,
+    cwd: String(dir),
     env: bunEnv,
     stdout: "pipe",
     stderr: "pipe",
@@ -56,7 +57,7 @@ test("issue 22157: compiled binary should not include executable name in process
   // Run the compiled binary - should not throw
   await using runProc = Bun.spawn({
     cmd: ["./test-binary"],
-    cwd: dir,
+    cwd: String(dir),
     env: bunEnv,
     stdout: "pipe",
     stderr: "pipe",
@@ -81,7 +82,7 @@ test("issue 22157: compiled binary should not include executable name in process
 test("issue 22157: compiled binary with user args should pass them correctly", async () => {
   await using runProc = Bun.spawn({
     cmd: ["./test-binary", "arg1", "arg2"],
-    cwd: dir,
+    cwd: String(dir),
     env: bunEnv,
     stdout: "pipe",
     stderr: "pipe",

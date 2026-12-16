@@ -1,13 +1,13 @@
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { isTypeScriptSource } from "./helpers.ts";
 
 export const firstBuiltinFunctionId = 0x10000;
 
 /** Keys as in `builtinFunctionIds`. */
 export const windowsOnlyBuiltinFunctions: ReadonlySet<string> = new Set(["ProcessObjectInternals.ts\twindowsEnv"]);
 
-const listFunctionFiles = (directory: string) =>
-  readdirSync(directory).filter(file => file.endsWith(".ts") && !file.endsWith(".d.ts"));
+const listFunctionFiles = (directory: string) => readdirSync(directory).filter(isTypeScriptSource);
 
 /**
  * Where the text that every Bun holds of each file of built-in functions is, by the name of the file and in the order of the names. `directory` is src/js/builtins.

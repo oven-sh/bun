@@ -1,5 +1,3 @@
-use std::io::Write as _;
-
 use bstr::BStr;
 
 use crate::api::bun::process::Status as ProcStatus;
@@ -156,7 +154,7 @@ impl Version {
             // `preid` is parsed strictly, so `01` is invalid. Only the current version is parsed
             // loosely, where `01` means 1.
             if strings::split(preid, b".")
-                .any(|it| it.len() > 1 && it[0] == b'0' && it.iter().all(u8::is_ascii_digit))
+                .any(|it| matches!(it, [b'0', _, ..]) && it.iter().all(u8::is_ascii_digit))
             {
                 return None;
             }
@@ -174,7 +172,7 @@ impl Version {
     }
 
     fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = fmt_bytes(format_args!("{}.{}.{}", self.major, self.minor, self.patch));
+        let mut bytes = format!("{}.{}.{}", self.major, self.minor, self.patch).into_bytes();
         if !self.prerelease.is_empty() {
             bytes.push(b'-');
             bytes.extend_from_slice(&self.prerelease.join(&b'.'));
@@ -192,16 +190,12 @@ impl PmVersionCommand {
     ) -> Result<(), crate::Error> {
         let package_json_dir = Self::find_package_dir(original_cwd);
 
-        if positionals.len() <= 1 {
+        let Some(&second) = positionals.get(1) else {
             Self::show_help(ctx, pm, &package_json_dir);
             return Ok(());
-        }
+        };
 
-        let (version_type, new_version) = Self::parse_version_argument(positionals[1]);
-
-        // Bun's shell runs the scripts with the global `MiniEventLoop`'s environment, which only
-        // the first `init_global` call sets. On Windows, spawning git would otherwise be that call.
-        bun_event_loop::MiniEventLoop::init_global(Some(pm.env_mut()));
+        let (version_type, new_version) = Self::parse_version_argument(second);
 
         Self::verify_git(&package_json_dir, pm);
 
@@ -227,8 +221,7 @@ impl PmVersionCommand {
                 ..JSON::PACKAGE_JSON_OPTS
             },
             &package_json_source,
-            // SAFETY: no other borrow of the process-static `Log` is live during this call.
-            unsafe { ctx.log_mut() },
+            ctx.log,
             &json_bump,
         ) {
             Ok(r) => r,
@@ -238,12 +231,12 @@ impl PmVersionCommand {
             }
         };
 
-        let mut json = json_result.root;
+        let json = json_result.root;
 
-        if !matches!(json.data, ExprData::EObject(_)) {
+        let Some(mut root_object) = json.data.e_object() else {
             Output::err_generic("Failed to parse package.json: root must be an object", ());
             Global::exit(1);
-        }
+        };
 
         let dry_run = pm.options.dry_run;
         let scripts_obj = (pm.options.do_.run_scripts() && !dry_run)
@@ -284,7 +277,10 @@ impl PmVersionCommand {
 
         if let Some(version) = current_version {
             if !pm.options.allow_same_version && version == new_version_str.as_slice() {
-                Output::err_generic("Version not changed", ());
+                Output::err_generic(
+                    "version not changed: package.json is already at {}. Pass --allow-same-version to allow this",
+                    (bstr::BStr::new(version),),
+                );
                 Global::exit(1);
             }
         }
@@ -312,16 +308,13 @@ impl PmVersionCommand {
         ];
         for (key, value) in variables {
             if let Some(value) = value {
-                pm.env_mut().map.put(key, value)?;
+                pm.env_mut().map.put(key, value);
             }
         }
 
         run_script(b"preversion")?;
 
-        json.data
-            .e_object_mut()
-            .expect("checked e_object above")
-            .put_string(&json_bump, b"version", &new_version_str)?;
+        root_object.put_string(&json_bump, b"version", &new_version_str);
 
         let mut buffer_writer = JSPrinter::BufferWriter::init();
         buffer_writer.append_newline = package_json_contents.ends_with(b"\n");
@@ -352,7 +345,7 @@ impl PmVersionCommand {
 
         pm.env_mut()
             .map
-            .put(b"npm_package_version", &new_version_str)?;
+            .put(b"npm_package_version", &new_version_str);
         run_script(b"version")?;
 
         if pm.options.git_tag_version {
@@ -413,13 +406,7 @@ impl PmVersionCommand {
             &*package_json_contents,
         );
         let json_bump = Arena::new();
-        let json = JSON::parse_package_json_utf8(
-            &package_json_source,
-            // SAFETY: no other borrow of the process-static `Log` is live during this call.
-            unsafe { ctx.log_mut() },
-            &json_bump,
-        )
-        .ok()?;
+        let json = JSON::parse_package_json_utf8(&package_json_source, ctx.log, &json_bump).ok()?;
 
         match json.get(b"version")?.data {
             ExprData::EString(s) => Some(s.data.to_vec()),
@@ -498,8 +485,8 @@ impl PmVersionCommand {
         preid: &[u8],
         cwd: &[u8],
     ) -> Vec<u8> {
-        if version_type == VersionType::Specific {
-            return specific_version.unwrap().to_vec();
+        if let Some(version) = specific_version {
+            return version.to_vec();
         }
 
         if version_type == VersionType::FromGit {
@@ -545,8 +532,6 @@ impl PmVersionCommand {
             stdin: Stdio::Ignore,
             cwd: Box::<[u8]>::from(cwd),
             envp: None,
-            #[cfg(windows)]
-            windows: spawn_windows_options(),
             ..Default::default()
         })
     }
@@ -643,7 +628,7 @@ impl PmVersionCommand {
             Global::exit(1);
         }
 
-        let tag_name = fmt_bytes(format_args!("v{}", BStr::new(version)));
+        let tag_name = format!("v{}", BStr::new(version)).into_bytes();
         let commit_message: Vec<u8> = match custom_message {
             Some(msg) => strings::replace_owned(msg, b"%s", version),
             None => tag_name.clone(),
@@ -660,22 +645,5 @@ impl PmVersionCommand {
             Output::err_generic("Git tag failed", ());
             Global::exit(1);
         }
-    }
-}
-
-fn fmt_bytes(args: core::fmt::Arguments<'_>) -> Vec<u8> {
-    let mut v = Vec::new();
-    v.write_fmt(args).expect("unreachable");
-    v
-}
-
-#[cfg(windows)]
-#[inline]
-fn spawn_windows_options() -> crate::api::bun::process::WindowsOptions {
-    crate::api::bun::process::WindowsOptions {
-        loop_: bun_jsc::EventLoopHandle::init_mini(bun_event_loop::MiniEventLoop::init_global(
-            None,
-        )),
-        ..Default::default()
     }
 }

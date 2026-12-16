@@ -16,7 +16,7 @@ function functions(prefix: string, count: number) {
   return source;
 }
 
-/** Returns the trees of how many files were gone before the longest task ended. */
+/** Returns the trees of how many files were gone before the task of the long file ended. */
 async function build() {
   const files: Record<string, string> = {
     "package.json": `{ "type": "module" }`,
@@ -44,8 +44,9 @@ async function build() {
     .split("\n")
     .filter(line => line.startsWith(`AOT round of the checker | all threads | ${smallFiles + 2} files`));
   expect(rounds.length).toBe(1);
-  const gone = /gone, (\d+) before the longest task ended/.exec(rounds[0])?.[1];
-  return Number(gone ?? 0);
+  const [, size, gone] = /a file of (\d+) KB .* gone, (\d+) before the longest task ended/.exec(rounds[0])!;
+  // By the clock: a later task that the machine held up can be the longest.
+  return Number(size) === files["long.js"].length >> 10 ? Number(gone) : 0;
 }
 
 let treesGone: Promise<number> | undefined;

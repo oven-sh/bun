@@ -47,9 +47,9 @@ pub(crate) fn skips_link_to_pruned_workspace(
     let pkgs = &lockfile.packages;
     let resolutions = pkgs.items_resolution();
     // A registry package can share the name of a pruned workspace.
-    resolutions[target as usize].tag == ResolutionTag::Workspace
-        && pruned.contains(&pkgs.items_name_hash()[target as usize])
-        && !resolutions[dependent as usize].tag.is_local_package()
+    resolutions[target].tag == ResolutionTag::Workspace
+        && pruned.contains(&pkgs.items_name_hash()[target])
+        && !resolutions[dependent].tag.is_local_package()
 }
 
 pub(crate) fn lockfile_lists_workspace_path(lockfile: &Lockfile, workspace_path: &[u8]) -> bool {
@@ -88,10 +88,7 @@ pub(crate) fn exit_if_survivor_depends_on_missing(
 
     let missing_target = |dep: &Dependency, recorded: DependencySlice| -> Option<PackageID> {
         if dep.version.tag() == DependencyVersionTag::Workspace {
-            if let Some(&id) = missing
-                .iter()
-                .find(|&&id| name_hashes[id as usize] == dep.name_hash)
-            {
+            if let Some(&id) = missing.iter().find(|&&id| name_hashes[id] == dep.name_hash) {
                 return Some(id);
             }
         }
@@ -101,14 +98,14 @@ pub(crate) fn exit_if_survivor_depends_on_missing(
             return None;
         }
         let rows = recorded.begin() as usize..recorded.end() as usize;
-        from_lockfile.buffers.dependencies[rows.clone()]
+        from_lockfile.buffers.dependencies.raw()[rows.clone()]
             .iter()
-            .zip(&from_lockfile.buffers.resolutions[rows])
+            .zip(&from_lockfile.buffers.resolutions.raw()[rows])
             .find(|(from_dep, _)| {
                 from_dep.name_hash == dep.name_hash && from_dep.behavior == dep.behavior
             })
-            .map(|(_, &bound)| bound)
-            .filter(|bound| missing.contains(bound))
+            .and_then(|(_, bound)| bound.get())
+            .filter(|bound| bound.is_in(missing))
     };
 
     let mut found = false;
@@ -124,11 +121,10 @@ pub(crate) fn exit_if_survivor_depends_on_missing(
                 continue;
             };
             found = true;
-            if silent || reported.contains(&target) {
+            if silent || target.is_in(&reported) {
                 continue;
             }
             reported.push(target);
-            let target = target as usize;
             debug_assert_eq!(pkg_res[target].tag, ResolutionTag::Workspace);
             let target_name = BStr::new(names[target].slice(from_buf));
             let target_path =
@@ -188,7 +184,7 @@ pub(crate) fn catalog_entries_missing_from_lockfile(
     if !unused {
         return None;
     }
-    bun_collections::index_sort::sort_vec_unstable_by(&mut skipped, |a, b| a.cmp(b));
+    bun_collections::index_sort::sort_slice_unstable_by(&mut skipped, |a, b| a.cmp(b));
     Some(skipped)
 }
 
@@ -249,7 +245,7 @@ fn catalog_entry_is_referenced(
     let dep_slices = pkgs.items_dependencies();
     let deps = lockfile.buffers.dependencies.as_slice();
 
-    (0..pkgs.len()).any(|pkg_id| match pkg_res[pkg_id].tag {
+    pkg_res.ids().any(|pkg_id| match pkg_res[pkg_id].tag {
         ResolutionTag::Root => dep_slices[pkg_id].get(deps).iter().any(&hits),
         ResolutionTag::Workspace => {
             dep_slices[pkg_id].get(deps).iter().any(&hits)

@@ -10,11 +10,12 @@ use crate::timer::{
 };
 use crate::generated_bindgen::fake_timers as generated;
 use bun_core::{Timespec, TimespecMockMode};
-use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope};
+use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope};
 use bun_jsc::{
     JSFunction, JSGlobalObject, JSHostFn, JSPromiseStrong, JSValue, JsError, JsResult, Strong,
     StrongCell, StrongOptional,
 };
+use bun_jsc::virtual_machine::ErrorOrigin;
 use bun_ptr::CellExt as _;
 
 // JSMock C++ bindings (fake timers are only used by bun:test, so these stay local).
@@ -138,7 +139,7 @@ impl Api {
         match self {
             Api::NextTick => bun_jsc::cpp::Bun__FakeTimers__processObject(global),
             Api::Date => bun_jsc::cpp::Bun__FakeTimers__dateConstructor(global),
-            Api::Performance => bun_jsc::cpp::Bun__FakeTimers__performanceObject(global),
+            Api::Performance => JsHeap::from_global(global).performance_object().to_js(),
             _ => global.to_js_value(),
         }
     }
@@ -212,11 +213,10 @@ impl TickMode {
 
     /// 0 means the default, like @sinonjs/fake-timers.
     fn interval_from_js(global: &JSGlobalObject, what: &str, value: JSValue) -> JsResult<TickMode> {
-        if !value.is_number() {
+        let Some(ms) = value.get_number() else {
             return Err(global
                 .throw_invalid_arguments(format_args!("{what} must be a number of milliseconds")));
-        }
-        let ms = value.as_number();
+        };
         if !(0.0..=f64::from(i32::MAX)).contains(&ms) {
             return Err(global.throw_invalid_arguments(format_args!(
                 "{what} is out of range. It must be >= 0 and <= {}. Received {ms}",
@@ -233,6 +233,8 @@ impl TickMode {
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Flavor {
     Vi,
+    /// The `vi` of "vitest".
+    ViOfVitest,
     Jest,
 }
 
@@ -253,7 +255,7 @@ impl Options {
             fakes_abort_signal_timeout: true,
             tick_mode: TickMode::Manual,
             loop_limit: match flavor {
-                Flavor::Vi => 10_000,
+                Flavor::Vi | Flavor::ViOfVitest => 10_000,
                 Flavor::Jest => 100_000,
             },
         };
@@ -268,8 +270,8 @@ impl Options {
         }
 
         if let Some(now) = value.get(global, "now")? {
-            let now = if now.is_number() {
-                now.as_number()
+            let now = if let Some(now) = now.get_number() {
+                now
             } else if now.is_date() {
                 now.get_unix_timestamp()
             } else {
@@ -301,12 +303,12 @@ impl Options {
         }
 
         let should_advance_time = match value.get(global, "shouldAdvanceTime")? {
-            Some(should) if !should.is_boolean() => {
+            Some(should) if let Some(should) = should.get_boolean() => should,
+            Some(_) => {
                 return Err(global.throw_invalid_arguments(format_args!(
                     "'shouldAdvanceTime' must be a boolean"
                 )));
             }
-            Some(should) => should.as_boolean(),
             None => false,
         };
         let advance_time_delta = match value.get(global, "advanceTimeDelta")? {
@@ -317,17 +319,19 @@ impl Options {
             options.tick_mode = advance_time_delta;
         }
         if let Some(advance_timers) = value.get(global, "advanceTimers")? {
-            if advance_timers.is_boolean() {
-                if advance_timers.as_boolean() {
+            if let Some(advance) = advance_timers.get_boolean() {
+                if advance {
                     options.tick_mode = TickMode::Interval(TickMode::DEFAULT_INTERVAL_MS);
                 }
-            } else if !advance_timers.is_number() {
+            } else if let Some(ms) = advance_timers.get_number() {
+                if ms != 0.0 {
+                    options.tick_mode =
+                        TickMode::interval_from_js(global, "'advanceTimers'", advance_timers)?;
+                }
+            } else {
                 return Err(global.throw_invalid_arguments(format_args!(
                     "'advanceTimers' must be a boolean or a number of milliseconds"
                 )));
-            } else if advance_timers.as_number() != 0.0 {
-                options.tick_mode =
-                    TickMode::interval_from_js(global, "'advanceTimers'", advance_timers)?;
             }
         }
 
@@ -335,12 +339,11 @@ impl Options {
             let Some(limit) = value.get(global, option)? else {
                 continue;
             };
-            if !limit.is_number() {
+            let Some(limit) = limit.get_number() else {
                 return Err(global.throw_invalid_arguments(format_args!(
                     "'{option}' must be a number of timers"
                 )));
-            }
-            let limit = limit.as_number();
+            };
             if !(0.0..=f64::from(u32::MAX)).contains(&limit) {
                 return Err(global.throw_invalid_arguments(format_args!(
                     "'{option}' is out of range. It must be >= 0 and <= {}. Received {limit}",
@@ -485,6 +488,8 @@ pub(crate) struct FakeTimers {
     /// Empty while inactive.
     faked: Cell<ApiSet>,
     fakes_abort_signal_timeout: Cell<bool>,
+    /// `fakeLibraryTimers()` of `bun:internal-for-testing`.
+    fakes_library_timers: Cell<bool>,
     /// A preload script set up the current mock, so `on_test_file_end` keeps it.
     from_preload: Cell<bool>,
     /// Bumped by `activate` and `forget_installation`. If it changes mid-run, that run's clock is gone.
@@ -517,6 +522,7 @@ impl Default for FakeTimers {
             active: Cell::new(false),
             faked: Cell::new(ApiSet::default()),
             fakes_abort_signal_timeout: Cell::new(false),
+            fakes_library_timers: Cell::new(false),
             from_preload: Cell::new(false),
             installs: Cell::new(0),
             firing: Cell::new(0),
@@ -595,6 +601,15 @@ impl FakeTimers {
         }
     }
 
+    /// The clock of the `setTimeout()` that a fake replaces. Built-in modules keep calling it.
+    pub(crate) fn replaced_set_timeout_clock(&self) -> Clock {
+        if self.fakes_library_timers.get() {
+            self.set_timeout_clock()
+        } else {
+            Clock::Real
+        }
+    }
+
     /// Like `setTimeout()` for "bun:test". Vitest has nothing that fakes it, so tests written for it wait for one with fake timers on.
     pub(crate) fn abort_signal_timeout_clock(&self) -> Clock {
         if self.fakes_abort_signal_timeout.get() {
@@ -644,7 +659,9 @@ impl FakeTimers {
         u32::from(
             self.active.get()
                 && (self.firing.get() > 0
-                    || self.drives.with_taken(|drives| drives.iter().any(|drive| drive.during_tick))),
+                    || bun_removable_features::removable_body_behind_value!(Test, {
+                        self.drives.with_taken(|drives| drives.iter().any(|drive| drive.during_tick))
+                    })),
         )
     }
 
@@ -739,7 +756,9 @@ impl FakeTimers {
                     tag if tag.is_js_timer() => {
                         discard_js_timer(timer);
                     }
-                    EventLoopTimerTag::CronJob => (*CronJob::from_timer_ptr(timer)).stop_now(),
+                    EventLoopTimerTag::CronJob => bun_removable_features::removable_body_behind_value!(Cron, {
+                        (*CronJob::from_timer_ptr(timer)).stop_now()
+                    }),
                     tag => debug_assert!(
                         false,
                         "{} timer in the fake heap has no release path",
@@ -1121,7 +1140,7 @@ impl FakeTimers {
         if kept.is_none() {
             let _ = global
                 .bun_vm()
-                .uncaught_exception(global, thrown, false);
+                .uncaught_exception(global, thrown, ErrorOrigin::UncaughtException);
         }
     }
 
@@ -1340,7 +1359,7 @@ impl FakeTimers {
         if !thrown.is_empty() {
             let _ = global
                 .bun_vm()
-                .uncaught_exception(global, thrown, false);
+                .uncaught_exception(global, thrown, ErrorOrigin::UncaughtException);
         }
         this.post_auto_step();
         Ok(())
@@ -1391,13 +1410,14 @@ fn loop_limit_error(global: &JSGlobalObject, limit: u32) -> JsResult<JSValue> {
 // JS Functions
 // ===
 
+const NOT_ACTIVE_MESSAGE: core::fmt::Arguments<'static> =
+    format_args!("Fake timers are not active. Call useFakeTimers() first.");
+
 fn error_unless_fake_timers(global: &JSGlobalObject) -> JsResult<()> {
     if is_active() {
         return Ok(());
     }
-    Err(global.throw(format_args!(
-        "Fake timers are not active. Call useFakeTimers() first."
-    )))
+    Err(global.throw(NOT_ACTIVE_MESSAGE))
 }
 
 fn error_if_reading_globals(global: &JSGlobalObject) -> JsResult<()> {
@@ -1434,23 +1454,13 @@ fn rethrow(
     Ok(chainable_this(global, this_value))
 }
 
-fn use_fake_timers(
-    global: &JSGlobalObject,
-    this_value: JsLocal<'_>,
-    options: JsLocal<'_>,
-    flavor: Flavor,
-) -> JsResult<JSValue> {
-    use_fake_timers_with_default(global, this_value, options, flavor, ApiSet::DEFAULT, false)
-}
-
 /// `vi.useFakeTimers()` of "vitest".
 pub(crate) fn vitest_use_fake_timers(
     cx: &mut JsScope<'_>,
     this_value: JsLocal<'_>,
     options: JsLocal<'_>,
 ) -> JsResult<JSValue> {
-    let faked = ApiSet(ApiSet::DEFAULT.0 | ApiSet::IMMEDIATES.0);
-    use_fake_timers_with_default(cx.global(), this_value, options, Flavor::Vi, faked, true)
+    use_fake_timers(cx.global(), this_value, options, Flavor::ViOfVitest)
 }
 
 /// What Vitest starts its clock from: `setSystemTime()`, else `Date.now()`, which can be the previous fake clock's or a test's own spy.
@@ -1472,8 +1482,8 @@ fn date_now_of_script(global: &JSGlobalObject) -> JsResult<f64> {
     let returned = now.call(global, date, &[])?;
     let ms = if returned.is_date() {
         returned.get_unix_timestamp()
-    } else if returned.is_number() {
-        returned.as_number().floor()
+    } else if let Some(ms) = returned.get_number() {
+        ms.floor()
     } else {
         0.0
     };
@@ -1482,22 +1492,24 @@ fn date_now_of_script(global: &JSGlobalObject) -> JsResult<f64> {
 }
 
 #[optimize(size)]
-fn use_fake_timers_with_default(
+fn use_fake_timers(
     global: &JSGlobalObject,
     this_value: JsLocal<'_>,
     options: JsLocal<'_>,
     flavor: Flavor,
-    faked: ApiSet,
-    is_of_vitest: bool,
 ) -> JsResult<JSValue> {
+    let faked = match flavor {
+        Flavor::Vi | Flavor::Jest => ApiSet::DEFAULT,
+        Flavor::ViOfVitest => ApiSet(ApiSet::DEFAULT.0 | ApiSet::IMMEDIATES.0),
+    };
     let mut options = Options::from_js(global, options.to_js(), flavor, faked)?;
-    options.fakes_abort_signal_timeout = !is_of_vitest;
-    if is_of_vitest && options.faked.contains(Api::Performance) {
+    options.fakes_abort_signal_timeout = flavor != Flavor::ViOfVitest;
+    if flavor == Flavor::ViOfVitest && options.faked.contains(Api::Performance) {
         options.faked.0 ^= 1 << Api::Performance as u16 | 1 << Api::PerformanceObject as u16;
     }
     let date_now = match flavor {
         // Vitest calls `Date.now()` even when there's a `now` option.
-        Flavor::Vi => {
+        Flavor::Vi | Flavor::ViOfVitest => {
             let date_now = date_now_of_script(global)?;
             options.now.unwrap_or(date_now)
         }
@@ -1648,7 +1660,7 @@ fn drive_async(
         global,
         drive,
         match flavor {
-            Flavor::Vi => chainable_this(global, this_value),
+            Flavor::Vi | Flavor::ViOfVitest => chainable_this(global, this_value),
             Flavor::Jest => JSValue::UNDEFINED,
         },
     )
@@ -1757,20 +1769,25 @@ pub(crate) fn set_timer_tick_mode(
     Ok(chainable_this(global, this_value))
 }
 
-pub(crate) fn get_timer_count(heap: &JsHeap<'_>) -> JsResult<usize> {
-    // SAFETY: throws, and the body returns.
-    error_unless_fake_timers(unsafe { heap.global() })?;
+pub(crate) fn get_timer_count<'a>(heap: &JsHeap<'a>) -> bindgen::Result<'a, usize> {
+    if !is_active() {
+        return Err(heap.error(NOT_ACTIVE_MESSAGE));
+    }
 
     Ok(timer_all().fake_timers.count())
 }
 
 pub(crate) fn clear_all_timers(cx: &mut JsScope<'_>, this_value: JsLocal<'_>) -> JsResult<JSValue> {
-    let global = cx.global();
-    error_unless_fake_timers(global)?;
+    // As in Jest and Vitest: a shared `afterEach` also calls this after a test that faked no timers.
+    if is_active() {
+        timer_all().fake_timers.clear();
+    }
 
-    timer_all().fake_timers.clear();
+    Ok(chainable_this(cx.global(), this_value))
+}
 
-    Ok(chainable_this(global, this_value))
+pub(crate) fn fake_library_timers(enabled: bool) {
+    timer_all().fake_timers.fakes_library_timers.set(enabled);
 }
 
 pub(crate) fn is_fake_timers() -> bool {

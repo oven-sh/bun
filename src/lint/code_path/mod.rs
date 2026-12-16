@@ -368,21 +368,28 @@ impl<'a> CodePath<'a> {
     /// Calls `visit` with every reachable segment, starting at the initial segment. A segment is
     /// visited after all its predecessors, except those that loop back to it.
     pub fn traverse_segments(self, visit: impl FnMut(Segment<'a>, &mut Traversal)) {
-        self.traverse_segments_between(None, None, visit);
+        self.traverse(self.read(|path| path.initial_segment), None, visit);
     }
 
-    /// ESLint's `traverseSegments({ first, last }, callback)`: starts at `first`, or the initial
-    /// segment if `None`, and doesn't go past `last`.
+    /// ESLint's `traverseSegments({ first, last }, callback)`: starts at `first` and doesn't go
+    /// past `last`.
     pub fn traverse_segments_between(
         self,
-        first: Option<Segment<'a>>,
-        last: Option<Segment<'a>>,
+        first: Segment<'a>,
+        last: Segment<'a>,
+        visit: impl FnMut(Segment<'a>, &mut Traversal),
+    ) {
+        self.traverse(first.id, Some(last.id), visit);
+    }
+
+    fn traverse(
+        self,
+        start: u32,
+        last: Option<u32>,
         mut visit: impl FnMut(Segment<'a>, &mut Traversal),
     ) {
         let file = self.file;
         let store = &file.lazy.code_paths;
-        let start = first.map_or_else(|| self.read(|path| path.initial_segment), |it| it.id);
-        let last = last.map(|it| it.id);
         let mut visited = Numbers::default();
         let mut skipped = Numbers::default();
         let mut stack: SmallVec<[(u32, u32); 16]> = SmallVec::new();

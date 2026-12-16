@@ -302,6 +302,7 @@ export const bindgen = $bindgen("bindgen_test.bind.ts", "add") && {
   TestError: $bindgen("bindgen_test.bind.ts", "TestError"),
   TestReadOnly: $bindgen("bindgen_test.bind.ts", "TestReadOnly"),
   TestMemberFunctions: $bindgen("bindgen_test.bind.ts", "TestMemberFunctions"),
+  exerciseNative: $bindgen("bindgen_test.bind.ts", "exerciseNative"),
   TestBoundThis: $bindgen("bindgen_test.bind.ts", "TestBoundThis"),
   TestProtoCaller: $bindgen("bindgen_test.bind.ts", "TestProtoCaller"),
   TestCallable: $bindgen("bindgen_test.bind.ts", "TestCallable"),
@@ -313,6 +314,20 @@ export const bindgen = $bindgen("bindgen_test.bind.ts", "add") && {
   makeSquareWrapper: $bindgen("bindgen_test.bind.ts", "makeSquareWrapper"),
   shapeFromJS: $bindgen("bindgen_test.bind.ts", "shapeFromJS"),
   droppedShapes: $bindgen("bindgen_test.bind.ts", "droppedShapes"),
+  looseLocalEcho: $bindgen("bindgen_test.bind.ts", "looseLocalEcho"),
+  usvLocalEcho: $bindgen("bindgen_test.bind.ts", "usvLocalEcho"),
+  isSameAtom: $bindgen("bindgen_test.bind.ts", "isSameAtom"),
+  isBlue: $bindgen("bindgen_test.bind.ts", "isBlue"),
+  TestAnimal: $bindgen("bindgen_test.bind.ts", "TestAnimal"),
+  TestDog: $bindgen("bindgen_test.bind.ts", "TestDog"),
+  makeDog: $bindgen("bindgen_test.bind.ts", "makeDog"),
+  tricksOf: $bindgen("bindgen_test.bind.ts", "tricksOf"),
+  droppedAnimals: $bindgen("bindgen_test.bind.ts", "droppedAnimals"),
+  privateOptions: $bindgen("bindgen_test.bind.ts", "privateOptions"),
+  clampedInteger: $bindgen("bindgen_test.bind.ts", "clampedInteger"),
+  finiteDouble: $bindgen("bindgen_test.bind.ts", "finiteDouble"),
+  looseFiniteDouble: $bindgen("bindgen_test.bind.ts", "looseFiniteDouble"),
+  privateOptionsFromBuiltin: () => $bindgen("bindgen_test.bind.ts", "privateOptions")({ $kResistStopPropagation: 1 }),
   TestNote: $bindgen("bindgen_test.bind.ts", "TestNote"),
   TestRefCountedNote: $bindgen("bindgen_test.bind.ts", "TestRefCountedNote"),
   isNoteFromJSDirect: $bindgen("bindgen_test.bind.ts", "isNoteFromJSDirect"),
@@ -633,9 +648,14 @@ export const exposedInternals = {
   // Node's internal/fixed_queue module IS the FixedQueue class.
   "internal/fixed_queue": require("internal/fixed_queue").FixedQueue,
   "internal/assert/myers_diff": require("internal/assert/myers_diff"),
-  // Bun's internal/errors only carries aggregateTwoErrors; the ERR_* hierarchy
-  // is native, not a JS `codes` table, so nothing else is exposed here.
-  "internal/errors": require("internal/errors"),
+  // Bun's internal/errors only carries aggregateTwoErrors, and DNSException is in
+  // internal/dns; the ERR_* hierarchy is native, not a JS `codes` table.
+  "internal/errors": {
+    ...require("internal/errors"),
+    get DNSException() {
+      return require("internal/dns").DNSException;
+    },
+  },
   // normalizeEncoding wraps the same Rust binding node:crypto and the
   // webstream adapters call; the rest are node's own JS helpers, ported
   // verbatim from lib/internal/util.js where Bun has no native equivalent.
@@ -720,11 +740,7 @@ export const dgramInternals = {
   closeRawFd: $bindgen("udp_socket.bind.ts", "dgramCloseFd"),
 };
 
-export const decodeURIComponentSIMD = $newCppFunction(
-  "decodeURIComponentSIMD.cpp",
-  "jsFunctionDecodeURIComponentSIMD",
-  1,
-);
+export const decodeURIComponentSIMD = $bindgen("Cookie.bind.ts", "decodeURIComponentSIMD");
 
 export const getDevServerDeinitCount = $bindgen("DevServer.bind.ts", "getDeinitCountForTesting");
 export const getCounters = $bindgen("Counters.bind.ts", "createCountersObject");
@@ -805,6 +821,9 @@ export type SocketFaultRule = {
     | "EINVAL"
     | "ENETUNREACH"
     | "EHOSTUNREACH"
+    | "EPROTOTYPE"
+    | "EMFILE"
+    | "EPERM"
     | number;
   /** clamp recv/send length to this many bytes; required and > 0 when action === "short" */
   bytes?: number;
@@ -825,13 +844,17 @@ export const socketFaultInjection = {
   clear: $bindgen("socket_body.bind.ts", "clearSocketFaults"),
 };
 
+/** Runs the uSockets timeout sweep of this thread's loop `count` times. The loop runs one every 4 seconds. */
+export const sweepSocketTimers = $bindgen("socket_body.bind.ts", "sweepSocketTimers");
+export const fakeLibraryTimers = $bindgen("FakeTimers.bind.ts", "fakeLibraryTimers");
+
 export const namedPipeInternals = {
   /**
    * Live native contexts behind sockets over Windows named pipes: one per
    * connecting or connected `Bun.connect({ unix: "\\\\.\\pipe\\..." })` socket and
    * one per accepted pipe client. Always 0 on other platforms.
    */
-  liveCount: $bindgen("socket_body.bind.ts", "namedPipeContextLiveCount"),
+  liveCount: $bindgen("socket_body.bind.ts", "namedPipeLiveCount"),
 };
 
 export const duplexTLSInternals = {
@@ -840,7 +863,7 @@ export const duplexTLSInternals = {
    * (`tls.connect({ socket: duplex })`, `new tls.TLSSocket(duplex)`): one per
    * socket, until the task that frees it after the close has run.
    */
-  liveCount: $bindgen("socket_body.bind.ts", "duplexUpgradeContextLiveCount"),
+  liveCount: $bindgen("socket_body.bind.ts", "upgradedDuplexLiveCount"),
 };
 type SerializationContext = "worker" | "window" | "postMessage" | "default";
 export const structuredCloneAdvanced: (
@@ -849,7 +872,7 @@ export const structuredCloneAdvanced: (
   forTransfer: boolean,
   forStorage: boolean,
   serializationContext: SerializationContext,
-) => any = $newCppFunction("StructuredClone.cpp", "jsFunctionStructuredCloneAdvanced", 5);
+) => any = $bindgen("StructuredClone.bind.ts", "structuredCloneAdvanced");
 
 export const isASANEnabled: () => boolean = $newCppFunction("InternalForTesting.cpp", "jsFunction_isASANEnabled", 0);
 
@@ -881,7 +904,7 @@ export const describeRejectedValuesWithoutScript: () => void = $newCppFunction(
   0,
 );
 
-/** Where the compiler's table of built-ins and this realm disagree, one message each. Empty: they agree, or this Bun has no compiler. */
+/** Where the compiler's table of built-ins and this realm disagree, one message each. Empty: they agree. */
 export const aotBuiltinMismatches: () => string[] = $newCppFunction(
   "InternalForTesting.cpp",
   "jsFunction_aotBuiltinMismatches",
@@ -942,6 +965,42 @@ export const aotNameClass: (text: string) => string | undefined = $newCppFunctio
   1,
 );
 
+// Where memory comes from in a build with --hardened-malloc=on, which keeps the bytes that scripts read and write apart from everything else.
+export const dedicatedByteRange = {
+  containsBytesOf: $newCppFunction("InternalForTesting.cpp", "jsFunction_bytesAreInDedicatedRange", 1) as (
+    bytes: ArrayBuffer | SharedArrayBuffer | ArrayBufferView,
+  ) => boolean,
+  containsNativeBlockOfSize: $newCppFunction(
+    "InternalForTesting.cpp",
+    "jsFunction_nativeBlockIsInDedicatedRange",
+    1,
+  ) as (size: number) => boolean,
+  // The domain that holds a part of a value, or -1. 0 is where everything is that nobody sorted, 1 is bytes: JSC's and those of Bun's own code.
+  domainOf: $newCppFunction("InternalForTesting.cpp", "jsFunction_domainOfBytes", 2) as (
+    value: unknown,
+    part?: "bytes" | "arrayBufferObject" | "string" | "characters" | "butterfly" | "cell" | "address",
+  ) => number,
+  // Where that part is, or 0.
+  addressOf: $newCppFunction("InternalForTesting.cpp", "jsFunction_addressOfPart", 2) as (
+    value: unknown,
+    part?: "bytes" | "arrayBufferObject" | "string" | "characters" | "butterfly" | "cell",
+  ) => number,
+  // The domains that the ways to allocate native memory lead to.
+  domainsOfAllocators: $newCppFunction("InternalForTesting.cpp", "jsFunction_domainsOfAllocators", 0) as () => Record<
+    string,
+    number | boolean
+  >,
+  // How many live cells there are of each kind that has a space of its own, and how many lie in the space of another kind.
+  cellsAmongOtherKinds: $newCppFunction("InternalForTesting.cpp", "jsFunction_cellsAmongOtherKinds", 0) as () =>
+    | Record<
+        "arraysWithStorage" | "bigInts" | "savedFrames" | "compactTables",
+        { count: number; elsewhere: number; othersHere: number }
+      >
+    | undefined,
+  // The same for what Rust allocates.
+  rustDomains: $bindgen("virtual_machine_exports.bind.ts", "rustDomainsForTesting"),
+};
+
 export const BunString_threadIsolatedCopyRefCountDelta: () => number = $newCppFunction(
   "InternalForTesting.cpp",
   "jsFunction_BunString_threadIsolatedCopyRefCountDelta",
@@ -954,11 +1013,7 @@ export const BunString_makeThreadShareableRefCountDelta: () => number = $newCppF
   0,
 );
 
-export const lowercaseHeaderNameSIMD: (name: string) => string = $newCppFunction(
-  "InternalForTesting.cpp",
-  "jsFunction_lowercaseHeaderNameSIMD",
-  1,
-);
+export const lowercaseHeaderNameSIMD = $bindgen("FetchHeaders.bind.ts", "lowercaseHeaderNameSIMD");
 
 export const emitMemoryPressure: (level: "warning" | "critical") => void = $newCppFunction(
   "InternalForTesting.cpp",
@@ -997,21 +1052,22 @@ export const getEventLoopStats: () => {
   activeTasks: number;
   tasks: number;
   immediateTasks: number;
-  concurrentTasksEmpty: boolean;
   concurrentRef: number;
   numPolls: number;
   loopActive: boolean;
   eventLoopAlive: boolean;
-  /** usockets/libuv loop iterations so far (us_internal_loop_pre count). */
+  /** usockets loop iterations so far (us_internal_loop_pre count). */
   iteration: number;
+  /** The sockets the usockets timeout sweep runs for. Its timer is armed while this isn't 0. */
+  sweepTimerCount: number;
+  /** When the next sweep is due, in ns of the monotonic clock, or -1 while the timer is off. */
+  sweepDeadline: number;
 } = $bindgen("event_loop.bind.ts", "getActiveTasks");
 
 export const hostedGitInfo = {
   parseUrl: $bindgen("hosted_git_info_jsc.bind.ts", "parseUrl"),
   fromUrl: $bindgen("hosted_git_info_jsc.bind.ts", "fromUrl"),
 };
-
-export const translateUVErrorToE = $bindgen("error_jsc.bind.ts", "translateUVErrorToE");
 
 export const translateNtStatusToE = $bindgen("error_jsc.bind.ts", "translateNtStatusToE");
 
@@ -1062,6 +1118,8 @@ export const proxyInternals = {
   noProxyMatches: $bindgen("proxy_testing.bind.ts", "noProxyMatches"),
   /** The proxy an environment of exactly `env` selects for `url`, or null. */
   proxyFor: (env: Record<string, string>, url: string) => proxyFor(Object.entries(env).flat(), url),
+  /** How many CONNECT tunnels fetch() has open or pooled. */
+  tunnelLiveCount: $bindgen("proxy_testing.bind.ts", "tunnelLiveCount"),
   /** What the HTTP client's URL parser makes of `href`. */
   parseURL: $bindgen("proxy_testing.bind.ts", "parseURL") as (href: string) => {
     username: string;
@@ -1220,7 +1278,7 @@ export const readTrimTable = (path: string): import("../../scripts/build/trim/ta
   return table;
 };
 
-/** What members of prototypes, of classes and of literals answer under names that only the modules of the runtime can write: `$isOpen`, `$exchange` and `$isPrepared` are read and written by these modules alone, `$written`, `$writer` and `$warning` by native code too. One line a question. */
+/** What members of prototypes, of classes and of literals answer under names that only the modules of the runtime can write: `$isOpen`, `$exchange`, `$isPrepared` and `$written` are read and written by these modules alone, `$writer` and `$warning` by native code too. One line a question. */
 export function membersUnderNamesOfTheRuntime(tag: string): string[] {
   const lines: string[] = [];
   let stored: unknown;

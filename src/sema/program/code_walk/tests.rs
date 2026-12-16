@@ -4,7 +4,7 @@ use super::*;
 use crate::program::code_test_host::{
     EMBEDDED_FILE_LOADER, HostEvent, StatementsHost, TEXT_LOADER, TestBuild, with_compile_context,
 };
-use crate::resolve::{CodeHost, CodeResolution, HostResolution, SiteResolution};
+use crate::resolve::{CaseSensitivity, CodeHost, CodeResolution, HostResolution, SiteResolution};
 
 const GRAPH: &[(&str, &str)] = &[
     (
@@ -1016,7 +1016,7 @@ fn case_insensitive_host_has_one_entry_per_file() {
     ];
     for threads in [1, 8] {
         let host = StatementsHost {
-            is_case_sensitive: false,
+            case_sensitivity: CaseSensitivity::Insensitive,
             threads,
             ..host_of(files)
         };

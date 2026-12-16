@@ -706,8 +706,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
             let is_captured = is_computed && needs_value_of_key;
             if is_captured {
-                let value = Self::call_runtime(p, key.loc, b"__propKey", &[key]);
-                let (ref_, assign) = self.capture(p, b"_computedKey", value);
+                let (ref_, assign) = self.capture_key(p, key);
                 self.append_to_computed_property_chain(assign);
                 element.key_no_side_effects = Self::use_ref(p, ref_, key.loc);
             }
@@ -742,7 +741,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         if let Some((element, mut before, must_capture)) = last_key {
             let mut key = element.key_no_side_effects;
             if must_capture {
-                let (ref_, assign) = self.capture(p, b"_computedKey", key);
+                let (ref_, assign) = self.capture_key(p, key);
                 before = before.join_with_comma(assign);
                 key = Self::use_ref(p, ref_, key.loc);
             }
@@ -759,6 +758,18 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             ..Default::default()
         });
         (self.out.static_prologue).push(delete(member(this(loc), key)));
+    }
+
+    /// Keeps what the key converts to, so that it is converted once and in source order.
+    /// Without decorators the class needs no runtime, and the key stays as in tsc.
+    fn capture_key(&mut self, p: &mut P<'a, '_, TYPESCRIPT>, key: Expr) -> (Ref, Expr) {
+        let key = match self.info.decorators {
+            Decorators::None => key,
+            Decorators::Standard | Decorators::Experimental => {
+                Self::call_runtime(p, key.loc, b"__propKey", &[key])
+            }
+        };
+        self.capture(p, b"_computedKey", key)
     }
 
     fn append_to_computed_property_chain(&mut self, expr: Expr) {

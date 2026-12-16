@@ -1435,9 +1435,14 @@ describe("ES Decorators", () => {
       ["getter", "class A { @dec static get [key]() { return 1 } } report(keys(A), A.k0);", [1, "k0", ["k0"], 1]],
       ["accessor", "class A { @dec static accessor [key] = 1 } A.k0++; report(keys(A), A.k0);", [1, "k0", ["k0"], 2]],
       [
-        "undecorated accessor",
-        "class A { static accessor [key] = 1 } A.k0++; report(keys(A), A.k0);",
-        [1, null, ["k0"], 2],
+        "undecorated accessor next to a decorated field",
+        "class A { @dec x = 1; static accessor [key] = 1 } A.k0++; report(keys(A), A.k0);",
+        [1, "x", ["k0"], 2],
+      ],
+      [
+        "method in front of a decorated private field",
+        "let before; class A { static [key]() {} @(before = count, dec) #x } report(keys(A), before);",
+        [1, "#x", ["k0"], 1],
       ],
       [
         "undecorated field next to a decorated one",
@@ -1456,6 +1461,12 @@ describe("ES Decorators", () => {
       expect(stderr).toBe("");
       expect(JSON.parse(stdout)).toEqual(expected);
       expect(exitCode).toBe(0);
+    });
+
+    test("an accessor in a class without decorators needs no helper", () => {
+      const out = new Bun.Transpiler({ loader: "ts" }).transformSync("class A { accessor [Symbol.iterator] = 1 }");
+      expect(out).toContain("Symbol.iterator");
+      expect(out).not.toContain("bun:wrap");
     });
 
     test.concurrent("accessor with a legacy decorator", async () => {

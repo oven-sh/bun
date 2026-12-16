@@ -143,14 +143,15 @@ devTest("standard decorators runtime import", {
     "index.html": emptyHtmlFile({ styles: [], scripts: ["index.js"] }),
     "index.js": `
       const double = () => ({ init: value => value * 2 });
-      const key = { toString: () => "a" };
-      class A { @double accessor [key] = 1; }
-      console.log("a = " + new A().a);
+      const key = { toString: () => "b" };
+      class A { @double accessor a = 1; @double accessor [key] = 2; }
+      const { a, b } = new A();
+      console.log("a = " + a + ", b = " + b);
     `,
   },
   async test(dev) {
     await using c = await dev.client("/");
-    await c.expectMessage("a = 2");
+    await c.expectMessage("a = 2, b = 4");
   },
 });
 devTest("using runtime import", {

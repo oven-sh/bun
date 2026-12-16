@@ -20,6 +20,22 @@ test("coverage crash", () => {
   expect(result.signalCode).toBeUndefined();
 });
 
+test("a line separator in a legal comment does not hide a function", async () => {
+  using dir = tempDir("cov", {
+    "lib.ts": "/*! a\u2028b */\nexport const never = () => 1;\nexport const called = () => 2;\ncalled();\n",
+    "a.test.ts": `import { test } from "bun:test"; import "./lib"; test("a", () => {});`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--coverage"],
+    cwd: String(dir),
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toMatch(/lib\.ts +\| +50\.00 /);
+  expect(exitCode).toBe(0);
+});
+
 test("lcov coverage reporter", () => {
   using dir = tempDir("cov", {
     "demo2.ts": `

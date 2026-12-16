@@ -7238,6 +7238,10 @@ pub(crate) mod __gated_printer {
         fn escape_comment<'t>(&self, text: &'t [u8]) -> std::borrow::Cow<'t, [u8]> {
             if self.options.inline_script {
                 strings::escape_closing_tag(text, b"/script")
+            } else if self.dialect == Dialect::BunJs && !text.is_ascii() {
+                // These end a line in a source map, but not for JavaScriptCore, which reads this as Latin-1.
+                let text = strings::replace_owned(text, "\u{2028}".as_bytes(), b"\n");
+                strings::replace_owned(&text, "\u{2029}".as_bytes(), b"\n").into()
             } else {
                 text.into()
             }

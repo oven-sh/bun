@@ -990,9 +990,11 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
     let mut web_assembly_names = Vec::new();
     let mut reading_functions = Vec::new();
     let mut own_folder_arguments = Vec::new();
+    let finds_only_sites = inputs.fold.finds_only_import_sites();
     for index in 0..hir.exprs.len() {
         let call = ExprId(index as u32);
-        if bound.may_name_own_path()
+        if !finds_only_sites
+            && bound.may_name_own_path()
             && !decisions.is_dead_expr(call)
             && bound.parent_of_expr(call) != Parent::None
         {
@@ -1003,7 +1005,7 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
         }
         let Some(form) = find_call_form(hir, call) else {
             match hir.exprs[index].kind {
-                ExprKind::New(_) => {
+                ExprKind::New(_) if !finds_only_sites => {
                     if let Some(name) = find_name_of_worker(inputs, call, &mut alternatives) {
                         names_of_workers.push(name);
                     }
@@ -1012,7 +1014,7 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
                         reads.extend(read.map(|path| (path, PathAccess::Contents)));
                     }
                 }
-                ExprKind::Index { .. } => {
+                ExprKind::Index { .. } if !finds_only_sites => {
                     if let Some(key) = find_key_stored_in_cache(inputs, call, &mut alternatives) {
                         keys_stored_in_caches.push(key);
                     }
@@ -1036,10 +1038,12 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
         if let (false, CallForm::Call { callee, .. }) = (is_dead, form)
             && matches!(expr_kind(hir, callee), Some(ExprKind::Super))
         {
-            names_of_workers.extend(find_name_of_worker(inputs, call, &mut alternatives));
+            if !finds_only_sites {
+                names_of_workers.extend(find_name_of_worker(inputs, call, &mut alternatives));
+            }
             continue;
         }
-        if let (false, CallForm::Call { callee, args }) = (is_dead, form) {
+        if let (false, CallForm::Call { callee, args }) = (is_dead || finds_only_sites, form) {
             let named = find_file_path_operands(inputs, callee, args);
             if let Some(PathUse::Read(path, access)) = named.as_ref().and_then(|it| it.used) {
                 reads.push((path, access));
@@ -1186,7 +1190,7 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
                 site.specifier,
                 ImportSpecifier::Unknown | ImportSpecifier::Pattern { .. }
             );
-            if loads && is_partly_unknown && !argument.is_none() {
+            if loads && is_partly_unknown && !argument.is_none() && !finds_only_sites {
                 has_unknown_load = true;
                 let texts = texts_of_file.get_or_insert_with(create_texts);
                 let names = texts.find_known_load_names(argument);

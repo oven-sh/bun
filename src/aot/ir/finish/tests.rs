@@ -404,6 +404,47 @@ fn loop_header_precedes_loop_body() {
 }
 
 #[test]
+fn loop_parameters_that_no_iteration_changes_are_dropped() {
+    let number = TypeTable::NUMBER;
+    let body = build(&[TypeTable::BOOLEAN, number, number], |builder| {
+        let [condition, initial, next] = [0, 1, 2].map(|index| builder.parameter(index));
+        let [changed, kept] = [(); 2].map(|()| builder.create_variable(None));
+        builder.write_variable(changed, initial);
+        builder.write_variable(kept, initial);
+        let [outer, inner, leaving, staying, exit] = create_blocks(builder);
+        builder.declare_loop_header(outer, &[changed, kept]);
+        builder.jump(Edge::to(outer));
+        builder.switch_to(outer);
+        builder.integer(1);
+        builder.declare_loop_header(inner, &[changed, kept]);
+        builder.branch(condition, Edge::to(inner), Edge::to(exit));
+        builder.switch_to(inner);
+        builder.integer(2);
+        builder.branch(condition, Edge::to(leaving), Edge::to(staying));
+        builder.seal(leaving);
+        builder.seal(staying);
+        builder.switch_to(staying);
+        builder.read_variable(changed);
+        builder.jump(Edge::to(inner));
+        builder.seal(inner);
+        builder.switch_to(leaving);
+        let last = builder.read_variable(kept);
+        builder.strcat(&[last, next]);
+        builder.write_variable(changed, next);
+        builder.jump(Edge::to(outer));
+        builder.seal(outer);
+        builder.seal(exit);
+        builder.switch_to(exit);
+        let result = builder.read_variable(changed);
+        builder.return_value(Some(result));
+    });
+    let parameter_counts: Vec<usize> = (body.blocks())
+        .map(|block| block.parameter_types().count())
+        .collect();
+    assert_eq!(parameter_counts.iter().skip(1).sum::<usize>(), 1);
+}
+
+#[test]
 fn blocks_emitted_in_alternation_come_out_block_by_block() {
     let body = build(&[], |builder| {
         let first = builder.current_block();

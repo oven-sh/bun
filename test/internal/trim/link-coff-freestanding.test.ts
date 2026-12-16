@@ -12,12 +12,11 @@ import {
 } from "../../../scripts/build/trim/coff-graph.ts";
 import { readEntryPoints } from "../../../scripts/build/trim/entry-points.ts";
 import { nodeAt } from "../../../scripts/build/trim/graph.ts";
-import { itemsOf } from "../../../scripts/build/trim/icu-data.ts";
 import { builtinModulesHeaderBytes, createLinker, parseArguments } from "../../../scripts/build/trim/link.ts";
 import { peImage } from "../../../scripts/build/trim/linked-image.ts";
 import { coff } from "../../../scripts/build/trim/linker-coff.ts";
 import { foldedEntryPointsHeading } from "../../../scripts/build/trim/report.ts";
-import { packageOf } from "../icu-data-package.ts";
+import { packageOf, removedItemsOf } from "../icu-data-package.ts";
 import {
   baseRelocationDirectory,
   bigObjectMagic,
@@ -1384,10 +1383,9 @@ extern "C" int unreferenced(int x) { return GUARDED(Extra, entered, x); }
         { firstItem: 2, itemCount: 1, features: featuresOfClass("collation-root") },
         { firstItem: 3, itemCount: 1, features: featuresOfClass("converter") },
       ]);
-      const left = itemsOf(peImage(trimmedExecutable).bytes(packageStart, end - packageStart)!);
-      const names = left.map(({ name }) => name);
-      expect(names).not.toContain("coll/de.res");
-      expect(names).toContain("coll/root.res");
+      const removed = removedItemsOf(peImage(trimmedExecutable).bytes(packageStart, end - packageStart)!);
+      expect(removed).toContain("coll/de.res");
+      expect(removed).not.toContain("coll/root.res");
     },
   );
 

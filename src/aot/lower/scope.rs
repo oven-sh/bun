@@ -100,7 +100,8 @@ impl ScopeSlot {
             ScopeSlot::Class(ClassSlot::StaticField(member)) => (14, member.0),
             ScopeSlot::Class(ClassSlot::PrivateMethod(member)) => (15, member.0),
             ScopeSlot::Class(ClassSlot::DecoratorState) => (16, 0),
-            ScopeSlot::TemplateObject(expression) => (17, expression.0),
+            ScopeSlot::Class(ClassSlot::TokenOfMorePrivateNames(first)) => (17, first.0),
+            ScopeSlot::TemplateObject(expression) => (18, expression.0),
         }
     }
 }

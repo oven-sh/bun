@@ -8,8 +8,13 @@ unsafe extern "C" {
     /// A `DataHeader`, `uint32_t count`, `{ uint32_t nameOffset, dataOffset; }[count]` from `count` on, the sorted names, the items. The tests fill theirs in.
     static mut icudt79_dat: u8;
 
-    /// Returns `item`, or what it decompresses to, with its `length`. Ends the process if `--trim` removed the item.
-    fn bun_icu_maybe_decompress(item: *const c_void, length: &mut i32) -> *const c_void;
+    /// Returns `item`, or what it decompresses to, with its `length`. Ends the process if `--trim` removed the item, and says its name.
+    fn bun_icu_maybe_decompress(
+        item: *const c_void,
+        length: &mut i32,
+        name: *const u8,
+        name_length: usize,
+    ) -> *const c_void;
 }
 
 /// `DataHeader { uint16_t headerSize; uint8_t magic1, magic2; UDataInfo info; }`
@@ -23,12 +28,12 @@ unsafe fn bytes_at<const N: usize>(data: *const u8) -> [u8; N] {
 
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
 
-/// Returns the item with its header. Returns `None` if it is missing, or if allocation fails.
-pub(crate) fn find(name: &[u8]) -> Option<&'static [u8]> {
+/// Returns the address of an item, and the distance to the next one or -1.
+fn locate(name: &[u8]) -> Option<(*const u8, i32)> {
     let package = &raw const icudt79_dat;
     // SAFETY: the symbol has the layout above. The names are sorted, so each is at least as long as the prefix that the
     // search skips.
-    let (item, mut length) = unsafe {
+    unsafe {
         let toc = package.add(u16::from_ne_bytes(bytes_at(package)).into());
         let word = |index: usize| u32::from_ne_bytes(bytes_at(toc.add(4 * index)));
         let count = word(0) as usize;
@@ -42,11 +47,24 @@ pub(crate) fn find(name: &[u8]) -> Option<&'static [u8]> {
         } else {
             -1
         };
-        (toc.add(start as usize), length)
-    };
+        Some((toc.add(start as usize), length))
+    }
+}
+
+/// Returns whether `--trim` removed the item. Returns `None` if it is missing.
+pub(crate) fn is_removed(name: &[u8]) -> Option<bool> {
+    let (item, _) = locate(name)?;
+    // SAFETY: an item has at least the 16 bytes that `--trim` leaves of it.
+    Some(unsafe { bytes_at::<13>(item) } == *b"BUNICUREMOVED")
+}
+
+/// Returns the item with its header. Returns `None` if it is missing, or if allocation fails.
+pub(crate) fn find(name: &[u8]) -> Option<&'static [u8]> {
+    let (item, mut length) = locate(name)?;
     // SAFETY: `item` is an item of the package. What replaces it has `length` bytes for good.
     unsafe {
-        let result = bun_icu_maybe_decompress(item.cast(), &mut length).cast::<u8>();
+        let result = bun_icu_maybe_decompress(item.cast(), &mut length, name.as_ptr(), name.len())
+            .cast::<u8>();
         let length = if result != item {
             length as usize
         } else if bytes_at(item) == ZSTD_MAGIC {
@@ -65,7 +83,8 @@ pub(crate) fn decompress(item: &'static [u8]) -> &'static [u8] {
     match i32::try_from(item.len()) {
         // SAFETY: `item` has `length` bytes, at least the four of the magic number. So has what replaces it, for good.
         Ok(mut length) if item.starts_with(&ZSTD_MAGIC) => unsafe {
-            let result = bun_icu_maybe_decompress(item.as_ptr().cast(), &mut length);
+            let result =
+                bun_icu_maybe_decompress(item.as_ptr().cast(), &mut length, b"".as_ptr(), 0);
             std::slice::from_raw_parts(result.cast(), length as usize)
         },
         _ => item,

@@ -1,4 +1,4 @@
-use bun_sema::util::SharedSort;
+use bun_sort::{NumberKey, SortByNumber};
 
 use super::ReportInput;
 use super::format::{PathPrinter, write_printable};
@@ -88,16 +88,24 @@ pub(super) fn resolve_ascending<T: Clone>(
     wanted: &[Option<Position>],
     mut resolve: impl FnMut(Position) -> Option<T>,
 ) -> Vec<Option<T>> {
-    let mut order: Vec<(Position, usize)> = wanted
+    let mut order: Vec<u128> = wanted
         .iter()
-        .enumerate()
-        .filter_map(|(index, &position)| Some((position?, index)))
+        .zip(0u32..)
+        .filter_map(|(&position, index)| {
+            let Position { module, offset } = position?;
+            Some((module, (offset, index)).number())
+        })
         .collect();
-    order.shared_sort_unstable();
+    order.sort_numbers();
 
     let mut resolved: Vec<Option<T>> = vec![None; wanted.len()];
     let mut previous: Option<(Position, usize)> = None;
-    for (position, index) in order {
+    for number in order {
+        let index = number as u32 as usize;
+        let position = Position {
+            module: ModuleId::from_word((number >> 64) as u32),
+            offset: (number >> 32) as u32,
+        };
         resolved[index] = match previous {
             Some((resolved_position, resolved_index)) if resolved_position == position => {
                 resolved[resolved_index].clone()

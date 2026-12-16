@@ -4,7 +4,6 @@
 "null_means_absent:src/bun_alloc/lib.rs" = 1
 
 [bun_aot]
-"field_valid_only_when:src/aot/lower/class.rs" = 1
 "found_then_looked_up:src/aot/load/contents/entry_points.rs" = 1
 "found_then_looked_up:src/aot/lower/call/prototype_makers.rs" = 1
 "found_then_looked_up:src/aot/lower/class/constructor.rs" = 1
@@ -46,7 +45,7 @@
 "null_means_absent:src/ast/lib.rs" = 4
 "safe_fn_returns_shared_mut:src/ast/nodes.rs" = 1
 "tested_then_asserted:src/ast/e.rs" = 1
-"tested_then_asserted:src/ast/expr.rs" = 3
+"tested_then_asserted:src/ast/expr.rs" = 2
 "tested_then_asserted:src/ast/fold_string_addition.rs" = 2
 "tested_then_indexed:src/ast/expr.rs" = 1
 "tested_then_indexed:src/ast/lexer_tables.rs" = 3
@@ -66,11 +65,12 @@
 "wide_table:src/brotli/encoder/command.rs" = 1
 
 [bun_bundler]
-"bool_cluster:src/bundler/defines.rs" = 2
 "bool_picks_one_of_two:src/bundler/options.rs" = 1
 "bool_tags_result:src/bundler/ParseTask.rs" = 2
+"compressible_embed:src/bundler/ParseTask.rs" = 1
 "error_never_returned:src/bundler/linker_context/postProcessHTMLChunk.rs" = 1
 "error_never_returned:src/bundler/linker_context/renameSymbolsInChunk.rs" = 1
+"error_never_returned:src/bundler/source_map.rs" = 1
 "field_valid_only_when:src/bundler/ParseTask.rs" = 1
 "field_valid_only_when:src/bundler/ServerComponentParseTask.rs" = 1
 "field_valid_only_when:src/bundler/bundle_v2.rs" = 2
@@ -81,22 +81,17 @@
 "found_then_looked_up:src/bundler/options.rs" = 3
 "found_then_looked_up:src/bundler/prelinked_module_graph.rs" = 1
 "null_means_absent:src/bundler/ParseTask.rs" = 1
-"options_as_enum:src/bundler/bundled_ast.rs" = 1
 "stringly_state:src/bundler/HTMLScanner.rs" = 1
 "tested_then_asserted:src/bundler/LinkerContext.rs" = 1
 "tested_then_asserted:src/bundler/aot/data_values.rs" = 1
-"tested_then_asserted:src/bundler/linker_context/generateChunksInParallel.rs" = 2
-"tested_then_indexed:src/bundler/Chunk.rs" = 2
+"tested_then_asserted:src/bundler/linker_context/generateChunksInParallel.rs" = 1
 "tested_then_indexed:src/bundler/HTMLScanner.rs" = 2
-"tested_then_indexed:src/bundler/LinkerContext.rs" = 2
-"tested_then_indexed:src/bundler/ParseTask.rs" = 1
 "tested_then_indexed:src/bundler/bundle_v2.rs" = 1
 "tested_then_indexed:src/bundler/lib.rs" = 1
 "tested_then_indexed:src/bundler/linker.rs" = 1
-"tested_then_indexed:src/bundler/linker_context/MetafileBuilder.rs" = 6
+"tested_then_indexed:src/bundler/linker_context/MetafileBuilder.rs" = 4
 "tested_then_indexed:src/bundler/linker_context/findImportedFilesInCSSOrder.rs" = 1
 "tested_then_indexed:src/bundler/options.rs" = 1
-"tested_then_indexed:src/bundler/transpiler.rs" = 1
 "tested_then_unwrapped:src/bundler/linker_context/generateCodeForFileInChunkJS.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/bundler/LinkerContext.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/bundler/LinkerGraph.rs" = 1
@@ -127,7 +122,7 @@
 "tested_then_indexed:src/bun_core/fmt.rs" = 13
 "tested_then_indexed:src/bun_core/lib.rs" = 4
 "tested_then_indexed:src/bun_core/output.rs" = 2
-"tested_then_indexed:src/bun_core/string/immutable.rs" = 25
+"tested_then_indexed:src/bun_core/string/immutable.rs" = 26
 "tested_then_indexed:src/bun_core/string/immutable/unicode.rs" = 5
 "tested_then_indexed:src/bun_core/string/immutable/utf16_offsets.rs" = 1
 "tested_then_indexed:src/bun_core/util.rs" = 2
@@ -143,6 +138,7 @@
 "bound_checked_only_in_debug:src/css/css_parser.rs" = 1
 "derived_field:src/css/values/calc.rs" = 1
 "duplicate_body:src/css/prefixes.rs" = 1
+"error_never_returned:src/css/selectors/parser.rs" = 1
 "field_valid_only_when:src/css/css_parser.rs" = 2
 "options_as_enum:src/css/properties/margin_padding.rs" = 1
 "reimplemented_helper:src/css/rules/mod.rs" = 1
@@ -303,7 +299,6 @@
 "tested_then_indexed:src/iocp/afd.rs" = 1
 
 [bun_js_parser]
-"bare_bool_args:src/js_parser/lib.rs" = 1
 "bare_bool_args:src/js_parser/parse/parse_entry.rs" = 1
 "bool_cluster:src/js_parser/p.rs" = 1
 "bool_cluster:src/js_parser/parse/parse_entry.rs" = 1
@@ -315,30 +310,29 @@
 "const_param_copies_code:src/js_parser/p.rs" = 1
 "const_param_copies_code:src/js_parser/visit/mod.rs" = 1
 "duplicate_body:src/js_parser/parse/parse_prefix.rs" = 1
-"duplicate_body:src/js_parser/parse/parse_suffix.rs" = 3
+"duplicate_body:src/js_parser/parse/parse_suffix.rs" = 2
 "enum_collapsed_to_bool:src/js_parser/scan/scan_imports.rs" = 1
+"error_never_returned:src/js_parser/scan/scan_inlinable.rs" = 1
 "field_valid_only_when:src/js_parser/p.rs" = 1
-"field_valid_only_when:src/js_parser/parser.rs" = 2
+"field_valid_only_when:src/js_parser/parser.rs" = 1
 "found_then_looked_up:src/js_parser/fold.rs" = 1
 "found_then_looked_up:src/js_parser/p.rs" = 2
-"tested_then_asserted:src/js_parser/fold.rs" = 1
 "tested_then_asserted:src/js_parser/function_identities.rs" = 5
-"tested_then_indexed:src/js_parser/lexer.rs" = 6
+"tested_then_asserted:src/js_parser/parse/mod.rs" = 1
+"tested_then_asserted:src/js_parser/parse/parse_jsx.rs" = 1
+"tested_then_indexed:src/js_parser/lexer.rs" = 5
 "tested_then_indexed:src/js_parser/lower/import_meta_glob.rs" = 1
-"tested_then_indexed:src/js_parser/p.rs" = 11
+"tested_then_indexed:src/js_parser/p.rs" = 7
 "tested_then_indexed:src/js_parser/parser.rs" = 1
-"tested_then_indexed:src/js_parser/scan/scan_side_effects.rs" = 1
 "tested_then_indexed:src/js_parser/visit/visit_expr.rs" = 2
 "tested_then_indexed:src/js_parser/visit/visit_stmt.rs" = 1
-"tested_then_unwrapped:src/js_parser/fold.rs" = 1
 "tested_then_unwrapped:src/js_parser/function_identities.rs" = 2
 "tested_then_unwrapped:src/js_parser/lexer.rs" = 4
 "tested_then_unwrapped:src/js_parser/lower/lower_esm_exports_hmr.rs" = 1
 "tested_then_unwrapped:src/js_parser/p.rs" = 3
 "tested_then_unwrapped:src/js_parser/parse/parse_stmt.rs" = 2
-"tested_then_unwrapped:src/js_parser/visit/mod.rs" = 3
-"tested_then_unwrapped:src/js_parser/visit/visit_expr.rs" = 12
-"tested_then_unwrapped:src/js_parser/visit/visit_stmt.rs" = 4
+"tested_then_unwrapped:src/js_parser/visit/mod.rs" = 1
+"tested_then_unwrapped:src/js_parser/visit/visit_expr.rs" = 2
 
 [bun_js_parser_jsc]
 "tested_then_asserted:src/js_parser_jsc/Macro.rs" = 1
@@ -346,12 +340,12 @@
 "tested_then_indexed:src/js_parser_jsc/Macro.rs" = 1
 
 [bun_js_printer]
-"bare_bool_args:src/js_printer/lib.rs" = 1
 "error_never_returned:src/js_printer/renamer.rs" = 1
-"field_valid_only_when:src/js_printer/lib.rs" = 1
 "found_then_looked_up:src/js_printer/lib.rs" = 1
-"tested_then_asserted:src/js_printer/lib.rs" = 4
-"tested_then_indexed:src/js_printer/lib.rs" = 11
+"tested_then_asserted:src/js_printer/lib.rs" = 8
+"tested_then_asserted:src/js_printer/line_limit.rs" = 2
+"tested_then_asserted:src/js_printer/print_jsx.rs" = 1
+"tested_then_indexed:src/js_printer/lib.rs" = 9
 "tested_then_unwrapped:src/js_printer/lib.rs" = 6
 
 [bun_jsc]
@@ -531,12 +525,12 @@
 [bun_resolver]
 "bool_picks_one_of_two:src/resolver/options.rs" = 1
 "enum_collapsed_to_bool:src/resolver/resolver.rs" = 1
+"error_never_returned:src/resolver/resolver.rs" = 1
 "error_never_returned:src/resolver/tsconfig_json.rs" = 1
-"field_valid_only_when:src/resolver/result.rs" = 1
 "tested_then_indexed:src/resolver/compiled_program.rs" = 1
 "tested_then_indexed:src/resolver/data_url.rs" = 1
 "tested_then_indexed:src/resolver/package_json.rs" = 2
-"tested_then_indexed:src/resolver/resolver.rs" = 8
+"tested_then_indexed:src/resolver/resolver.rs" = 2
 "tested_then_indexed:src/resolver/tsconfig_json.rs" = 1
 "tested_then_unwrapped:src/resolver/resolver.rs" = 2
 
@@ -619,7 +613,7 @@
 "tested_then_indexed:src/runtime/bake/router/style.rs" = 3
 "tested_then_indexed:src/runtime/cli/Arguments.rs" = 3
 "tested_then_indexed:src/runtime/cli/audit_command.rs" = 2
-"tested_then_indexed:src/runtime/cli/build_command.rs" = 3
+"tested_then_indexed:src/runtime/cli/build_command.rs" = 2
 "tested_then_indexed:src/runtime/cli/bunx_command.rs" = 1
 "tested_then_indexed:src/runtime/cli/compile_command/configuration.rs" = 1
 "tested_then_indexed:src/runtime/cli/compile_options.rs" = 1
@@ -676,12 +670,11 @@
 "tested_then_indexed:src/runtime/webcore/FormData.rs" = 3
 "tested_then_indexed:src/runtime/webcore/S3File.rs" = 1
 "tested_then_indexed:src/runtime/webcore/TextDecoder.rs" = 2
-"tested_then_unwrapped:src/runtime/cli/Arguments.rs" = 1
 "tested_then_unwrapped:src/runtime/cli/create_command.rs" = 1
 "tested_then_unwrapped:src/runtime/ipc_host.rs" = 1
 "tested_then_unwrapped:src/runtime/test_runner/Order.rs" = 1
 "unchecked_construction:src/runtime/server/server_body.rs" = 5
-"wide_table:src/runtime/cli/Arguments.rs" = 2
+"wide_table:src/runtime/cli/Arguments.rs" = 3
 
 [bun_s3_signing]
 "tested_then_indexed:src/s3_signing/credentials.rs" = 1

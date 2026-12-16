@@ -119,7 +119,7 @@ reentry-points = [
     "Bun__Bindgen__ReadableSinkControllerMemberFunction__on*",
     # Calls a socket's handlers before it returns.
     "us_loop_run_bun_tick", "us_loop_close_all_groups", "us_internal_dispatch_ready_poll",
-    "us_internal_timer_sweep", "us_socket_close*", "us_connecting_socket_close",
+    "us_internal_timer_sweep*", "us_socket_close*", "us_connecting_socket_close",
     "us_socket_group_close_all*", "us_socket_read_now", "us_socket_start_tls_handshake",
     "us_socket_tls_feed", "us_ssl_flush_pending_events", "us_udp_socket_close",
     "us_quic_driver_close", "us_quic_driver_process", "us_quic_loop_flush_if_pending",

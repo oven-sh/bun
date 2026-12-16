@@ -61,8 +61,9 @@ struct us_internal_loop_data_t {
      * visits. A sweep sets it again from those sockets alone, so a period that is kept anywhere else has to be armed with
      * us_internal_loop_arm_sweep() when it is brought back to a socket. */
     uint32_t sweep_wake_period;
-    /* Monotonic ns when the loop last returned from its poll, or 0 if it took no reading. Of the time since, in which the loop
-     * did not poll, the sweep's clock counts one period at most: see us_internal_sweep_discount_hold(). */
+    /* Monotonic ns when the loop last returned from its poll, or 0 if it took no reading. It moves with sweep_base_ns, so it
+     * is that moment on the sweep's clock. Of the time since, in which the loop did not poll, the sweep's clock counts one
+     * period at most (us_internal_sweep_discount_hold()), and a sweep counts no period that began after it. */
     long long sweep_hold_ns;
     /* The time that all listeners have spent in their accept loops. */
     uint64_t accept_batches_ns;

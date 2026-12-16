@@ -801,6 +801,97 @@ describe.concurrent("socket", () => {
     expect(exitCode).toBe(0);
   });
 
+  it("the time that the loop sleeps in its poll counts in full, however late the poll returns", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        sweepClockFixture +
+          `
+          endOfThisPeriod();
+          client.timeout(60);
+          const far = deadline();
+          socket.timeout(1);
+          // The poll returns 30 seconds later: a process that was stopped, say.
+          advanceSocketSweepClock(30_000, false);
+          await fired.promise;
+          await loopTurns(2);
+          console.log("fired:", timeouts, "and the other timeout is sooner by:", seconds(far - deadline()));
+          `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout.trim()).toBe("fired: 1 and the other timeout is sooner by: 30");
+    expect(exitCode).toBe(0);
+  });
+
+  // The sweep that is due when the poll returns runs after the handlers of that turn. One of them holds the loop past
+  // the next timeout, whose socket was sent a byte meanwhile: the loop reads the byte before that timeout can fire.
+  it("a timeout that passes while a handler holds the loop waits until the loop has read its socket", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        import { advanceSocketSweepClock, sweepSocketTimers } from "bun:internal-for-testing";
+        const events = [], onData = {};
+        let accepted;
+        using server = Bun.listen({
+          hostname: "127.0.0.1",
+          port: 0,
+          socket: {
+            open: socket => accepted.resolve(socket),
+            data(socket) {
+              events.push(socket.data + " data");
+              onData[socket.data]?.(socket);
+            },
+            timeout: socket => void events.push(socket.data + " timeout"),
+          },
+        });
+        async function connect(name) {
+          accepted = Promise.withResolvers();
+          const client = await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } });
+          const socket = await accepted.promise;
+          socket.data = name;
+          client.timeout(0);
+          socket.timeout(0);
+          return [socket, client];
+        }
+        const [first] = await connect("first");
+        const [second, secondClient] = await connect("second");
+        const [, busyClient] = await connect("busy");
+        const read = Promise.withResolvers();
+        // A period begins. The two timeouts are due at its end, and a period after that.
+        sweepSocketTimers(1);
+        first.timeout(1);
+        second.timeout(5);
+        onData.busy = () => {
+          secondClient.write("x");
+          // As if this handler had blocked for 10 seconds.
+          advanceSocketSweepClock(10_000, true);
+        };
+        onData.second = socket => {
+          socket.timeout(0);
+          read.resolve();
+        };
+        // The poll that reports this byte returns when the first timeout is due.
+        busyClient.write("x");
+        advanceSocketSweepClock(4100, false);
+        await read.promise;
+        console.log(JSON.stringify(events.filter(event => !event.startsWith("busy")).sort()));
+        process.exit(0);
+        `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(JSON.parse(stdout)).toEqual(["first timeout", "second data"]);
+    expect(exitCode).toBe(0);
+  });
+
   it("Bun.serve answers on connections whose idleTimeout passed while a handler held the loop", async () => {
     await using proc = Bun.spawn({
       cmd: [

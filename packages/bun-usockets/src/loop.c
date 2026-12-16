@@ -80,9 +80,9 @@ void us_internal_restart_sweep_timer(struct us_loop_t *loop) {
     }
 }
 
-/* A loop that did not poll has not read what its sockets were sent: a blocking handler, a breakpoint, a stopped process.
- * The timeouts that passed meanwhile would fire before it reads that. So of the time since the loop last polled the
- * sweep's clock counts one period, as for a sweep that runs late, and every later period begins later by the rest. */
+/* A loop that a handler holds does not poll: a handler that blocks, a breakpoint. The timeouts that pass meanwhile are
+ * those of requests that the loop is still answering. So of the time since the poll last returned the sweep's clock counts
+ * one period, as for a sweep that runs late, and every later period begins later by the rest. Time in the poll counts in full. */
 static __attribute__((noinline, cold)) void us_internal_sweep_discount_hold(struct us_internal_loop_data_t *data, long long now) {
     const long long rest = now - data->sweep_hold_ns - LIBUS_TIMEOUT_GRANULARITY_NS;
     if (rest <= 0 || !data->sweep_hold_ns) {
@@ -96,20 +96,26 @@ static __attribute__((noinline, cold)) void us_internal_sweep_discount_hold(stru
     }
 }
 
-/* On the monotonic clock, the one of the deadline: the coarse clock is read over less than a period, and a long wait
- * multiplies the difference of their rates. The periods keep their phase, so the deadline stays where it is. */
-uint64_t us_internal_sweep_catch_up(struct us_loop_t *loop) {
-    struct us_internal_loop_data_t *data = &loop->data;
-    const uint64_t coarse_ms = us_internal_coarse_ms();
-    const long long now = (long long) us_internal_monotonic_ns();
-    us_internal_sweep_discount_hold(data, now);
-    const long long since_ns = now - data->sweep_base_ns;
-    const long long periods = since_ns / LIBUS_TIMEOUT_GRANULARITY_NS;
-    const uint64_t since_ms = (uint64_t) (since_ns - periods * LIBUS_TIMEOUT_GRANULARITY_NS) / 1000000;
-    data->sweep_period += (uint32_t) periods;
-    data->sweep_base_ns += periods * LIBUS_TIMEOUT_GRANULARITY_NS;
+/* Counts the whole periods from the start of sweep_period to `until`, and sets sweep_time_ms again from the two readings
+ * of now. On the monotonic clock, the one of the deadline: the coarse clock is read over less than a period, and a long
+ * wait multiplies the difference of their rates. The periods keep their phase, so the deadline stays where it is. */
+static uint64_t us_internal_sweep_count_periods(struct us_internal_loop_data_t *data, long long until, long long now, uint64_t coarse_ms) {
+    const long long periods = (until - data->sweep_base_ns) / LIBUS_TIMEOUT_GRANULARITY_NS;
+    if (periods > 0) {
+        data->sweep_period += (uint32_t) periods;
+        data->sweep_base_ns += periods * LIBUS_TIMEOUT_GRANULARITY_NS;
+    }
+    const uint64_t since_ms = (uint64_t) (now - data->sweep_base_ns) / 1000000;
     data->sweep_time_ms = coarse_ms - since_ms;
     return since_ms;
+}
+
+/* For a timeout that is set now. */
+uint64_t us_internal_sweep_catch_up(struct us_loop_t *loop) {
+    const uint64_t coarse_ms = us_internal_coarse_ms();
+    const long long now = (long long) us_internal_monotonic_ns();
+    us_internal_sweep_discount_hold(&loop->data, now);
+    return us_internal_sweep_count_periods(&loop->data, now, now, coarse_ms);
 }
 
 void us_internal_loop_arm_sweep(struct us_loop_t *loop, uint32_t period) {
@@ -327,12 +333,16 @@ void us_internal_sweep_if_due(struct us_loop_t *loop, long long now) {
     if (loop->data.connect_next_tick_ns >= 0 && now >= loop->data.connect_next_tick_ns) {
         us_internal_connect_sweep(loop);
     }
-    if (loop->data.sweep_next_tick_ns < 0 || now < loop->data.sweep_next_tick_ns) {
+    /* When the poll of this turn returned, on the sweep's clock. The sweep is for the periods that had begun by then, and
+     * for none that began in a handler since: the loop has not read what the sockets were sent in those. */
+    const long long polled = loop->data.sweep_hold_ns;
+    if (loop->data.sweep_next_tick_ns < 0 || polled < loop->data.sweep_next_tick_ns) {
         return;
     }
-    us_internal_sweep_catch_up(loop);
-    /* Time in which the loop did not poll has made the deadline later. */
-    if (loop->data.sweep_period < loop->data.sweep_wake_period) {
+    const uint64_t coarse_ms = us_internal_coarse_ms();
+    us_internal_sweep_count_periods(&loop->data, polled, (long long) us_internal_monotonic_ns(), coarse_ms);
+    /* A timeout that a handler of this turn set has counted the periods up to now, and sweep_period began after the poll. */
+    if (polled < loop->data.sweep_base_ns) {
         return;
     }
     us_internal_timer_sweep(loop);
@@ -838,16 +848,8 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
 
     /* The one reading of the turn for the loop's deadlines, before the dispatch: a deadline that passes in a handler is
      * for the next turn, after the poll has reported what the sockets were sent meanwhile. */
-    long long poll_return_ns = 0, hold_ns = 0;
-    if (us_internal_next_tick_ns(loop) >= 0) {
-        poll_return_ns = hold_ns = (long long) us_internal_monotonic_ns();
-        /* A poll that returns after the sweep's deadline did not sleep since then. */
-        const long long sweep_due_ns = loop->data.sweep_next_tick_ns;
-        if (UNLIKELY(sweep_due_ns < hold_ns) && sweep_due_ns >= loop->data.sweep_base_ns) {
-            hold_ns = sweep_due_ns;
-        }
-    }
-    loop->data.sweep_hold_ns = hold_ns;
+    const long long poll_return_ns = us_internal_next_tick_ns(loop) >= 0 ? (long long) us_internal_monotonic_ns() : 0;
+    loop->data.sweep_hold_ns = poll_return_ns;
 
     /* Before anything can allocate again. */
     if (handed_off)

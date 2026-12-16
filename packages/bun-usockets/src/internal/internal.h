@@ -226,7 +226,7 @@ void us_internal_enable_sweep_timer(struct us_loop_t *loop);
 void us_internal_disable_sweep_timer(struct us_loop_t *loop);
 /* Makes now the start of sweep_period, and each later period that much later. */
 void us_internal_restart_sweep_timer(struct us_loop_t *loop);
-/* Counts the whole periods that have passed since sweep_period began. Returns how many ms of the one after them have. */
+/* Counts the whole periods that have passed since sweep_period began, up to now. Returns how many ms of the one after them have. */
 uint64_t us_internal_sweep_catch_up(struct us_loop_t *loop);
 /* Runs a sweep no later than when `period` begins. Every write of a timeout that may be sooner than sweep_wake_period calls it. */
 void us_internal_loop_arm_sweep(struct us_loop_t *loop, uint32_t period);

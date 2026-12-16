@@ -76,6 +76,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "freed_while_borrowed",
         ],
     ),
+    ("size", &["compressible_embed", "wide_table"]),
     ("unused", &["unused_pub"]),
     ("custom", &["forbidden_reach"]),
 ];

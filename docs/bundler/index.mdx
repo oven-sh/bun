@@ -706,9 +706,9 @@ Builds are for production by default. Pass `development` for a development build
 | `process.env.NODE_ENV`           | `"production"`    | `"development"`     |
 | JSX                              | `jsx`             | `jsxDEV`            |
 | `.env` file for [`--env`](#env)  | `.env.production` | `.env.development`  |
-| `"development"` export condition | Off               | On                  |
+| `"development"` export condition | Off               | On, unless `--aot`  |
 
-- Setting `NODE_ENV` or passing `--watch` doesn't change the mode.
+- Setting `NODE_ENV` or passing `--watch` doesn't change the mode. To inline another file, like `.env.test`, pass `--env-file`.
 - If you pass no mode, a [`define`](#define) of `process.env.NODE_ENV` as `"development"` makes a development build. Another value, like `"staging"`, only replaces that expression.
 - [`minify`](#minify) and [`sourcemap`](#sourcemap) are off in both modes until you turn them on.
 - [`external`](#external) packages read `NODE_ENV` when the bundle runs. Set it to `production` there, or React's packages don't match.

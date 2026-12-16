@@ -501,10 +501,10 @@ fn report_cycles(cx: &LateContext<'_>, edges: &FxIndexMap<(Class, Class), Witnes
     }
     let mut findings: Vec<(Span, Vec<(Class, Class)>)> = Vec::new();
     for group in groups(&nodes, &succ) {
-        if group.len() < 2 {
+        let [first, _, ..] = &group[..] else {
             continue;
-        }
-        let Some(cycle) = shortest_cycle(&group[0], &group, &succ) else {
+        };
+        let Some(cycle) = shortest_cycle(first, &group, &succ) else {
             continue;
         };
         let at = edges[&cycle[0]].at;
@@ -580,14 +580,16 @@ fn groups(nodes: &[Class], succ: &FxHashMap<Class, Vec<Class>>) -> Vec<Vec<Class
         s.stack.push(v.clone());
         s.on_stack.insert(v.clone());
         for w in s.succ.get(v).into_iter().flatten() {
-            if !s.index.contains_key(w) {
-                visit(s, w);
-                let low = s.low[v].min(s.low[w]);
-                s.low.insert(v.clone(), low);
-            } else if s.on_stack.contains(w) {
-                let low = s.low[v].min(s.index[w]);
-                s.low.insert(v.clone(), low);
-            }
+            let reached = match s.index.get(w) {
+                None => {
+                    visit(s, w);
+                    s.low[w]
+                }
+                Some(&index) if s.on_stack.contains(w) => index,
+                Some(_) => continue,
+            };
+            let low = s.low[v].min(reached);
+            s.low.insert(v.clone(), low);
         }
         if s.low[v] == s.index[v] {
             let mut group = Vec::new();

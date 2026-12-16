@@ -464,7 +464,7 @@ fn name_executable(
         this_transpiler.options.source_map = options::SourceMapOption::External;
     }
 
-    let base_public_path = target_base_public_path(compile_target.os, b"root/");
+    let base_public_path = target_base_public_path(compile_target.os);
 
     this_transpiler.options.public_path = base_public_path.into();
 

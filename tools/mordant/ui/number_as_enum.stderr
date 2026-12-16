@@ -129,5 +129,96 @@ LL |         how == 1
    |         ^^^^^^^^
    = help: make it an enum
 
-warning: 10 warnings emitted
+warning: `ENABLED` is only ever one of 0, 1, 2
+  --> $DIR/number_as_enum.rs:283:8
+   |
+LL | static ENABLED: AtomicU8 = AtomicU8::new(0);
+   |        ^^^^^^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:286:14
+   |
+LL |     matches!(ENABLED.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed), Ok(_))
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `0` is only ever one of 'a', 'b', 'c'
+  --> $DIR/number_as_enum.rs:290:15
+   |
+LL | struct Letter(char);
+   |               ^^^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:293:70
+   |
+LL |     [Letter(byte as char), Letter('a'), Letter('c')].iter().any(|it| it.0 == 'a')
+   |                                                                      ^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `byte` is only ever one of 97, 98
+  --> $DIR/number_as_enum.rs:292:9
+   |
+LL |     let byte = if n > 1 { b'a' } else { b'b' };
+   |         ^^^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:293:70
+   |
+LL |     [Letter(byte as char), Letter('a'), Letter('c')].iter().any(|it| it.0 == 'a')
+   |                                                                      ^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `0` is only ever one of 0, 1
+  --> $DIR/number_as_enum.rs:347:9
+   |
+LL |     Tag(u8) = 1,
+   |         ^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:352:5
+   |
+LL |     matches!(it, Numbered::Tag(0))
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `a` is only ever one of 1, 2
+  --> $DIR/number_as_enum.rs:357:10
+   |
+LL |     let (a, b) = (Cell::new(1), Cell::new(2));
+   |          ^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:359:5
+   |
+LL |     b.get() == 1
+   |     ^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `b` is only ever one of 1, 2
+  --> $DIR/number_as_enum.rs:357:13
+   |
+LL |     let (a, b) = (Cell::new(1), Cell::new(2));
+   |             ^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:359:5
+   |
+LL |     b.get() == 1
+   |     ^^^^^^^^^^^^
+   = help: make it an enum
+
+warning: `code` is only ever one of `CODE`, `CODE`
+  --> $DIR/number_as_enum.rs:371:9
+   |
+LL |     let code = if n > 1 { u8::CODE } else { u16::CODE };
+   |         ^^^^
+   |
+note: tested here
+  --> $DIR/number_as_enum.rs:372:5
+   |
+LL |     code == 1
+   |     ^^^^^^^^^
+   = help: make it an enum
+
+warning: 17 warnings emitted
 

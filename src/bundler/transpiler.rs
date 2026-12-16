@@ -394,10 +394,7 @@ impl<'a> Transpiler<'a> {
     fn text_of_defined_node_env(&self) -> Option<&[u8]> {
         let define = self.options.transform_options.define.as_ref()?;
         (define.keys.iter().zip(&define.values))
-            .filter(|(key, _)| {
-                defines::parse_global_name(key)
-                    .is_some_and(|it| defines::are_parts_equal(&it, defines::NODE_ENV))
-            })
+            .filter(|(key, _)| defines::is_node_env_key(key))
             .max_by_key(|&(key, _)| key)
             .map(|(_, text)| &**text)
     }

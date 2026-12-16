@@ -1896,10 +1896,8 @@ pub(crate) mod js_bundler {
                         this.define.insert(key, value);
                     }
 
-                    let base_public_path = StandaloneModuleGraph::target_base_public_path(
-                        compile.compile_target.os,
-                        b"root/",
-                    );
+                    let base_public_path =
+                        StandaloneModuleGraph::target_base_public_path(compile.compile_target.os);
                     this.public_path.append(base_public_path);
 
                     // When using --compile, only `external` sourcemaps work, as we do not

@@ -1992,9 +1992,8 @@ fn file_names_from_specs_noting(
                     .any(|p| p.matches_path(typescript_path(&file)))
                 {
                     let key = key(&file);
-                    if !literal_files.contains_key(&key) && !wildcard_json_files.contains_key(&key)
-                    {
-                        wildcard_json_files.insert(key, file);
+                    if !literal_files.contains_key(&key) {
+                        wildcard_json_files.entry(key).or_insert(file);
                     }
                 }
                 continue;

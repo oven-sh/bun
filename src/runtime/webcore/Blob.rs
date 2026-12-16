@@ -1061,16 +1061,16 @@ impl BlobExt for Blob {
             ));
         }
 
-        if !matches!(store.data, store::Data::File(_)) {
+        let store::Data::File(file) = &store.data else {
             return Ok(JSPromise::rejected_promise(
                 cx.global(),
                 cx.global()
                     .create_error_instance(format_args!("Blob is read-only")),
             )
             .to_js());
-        }
+        };
 
-        let file = &store.data.as_file().pathlike;
+        let file = &file.pathlike;
         let options = streams::FileSinkOptions {
             truncate: matches!(file, PathOrFileDescriptor::Path(_)),
             mkdirp: options.mkdirp_if_not_exists.unwrap_or(true),
@@ -2309,22 +2309,21 @@ impl BlobExt for Blob {
             _ => None,
         };
         let path: PathOrFileDescriptor = match path_or_fd {
-            PathOrFileDescriptor::Path(_) => {
+            PathOrFileDescriptor::Path(p) => {
                 #[cfg(windows)]
-                if path_or_fd.path().slice() == b"/dev/null" {
+                if p.slice() == b"/dev/null" {
                     // The assignment below drops the old `PathLike` (releasing
-                    // the caller-owned path) as part of the `*path_or_fd = …`
-                    // write.
-                    *path_or_fd = PathOrFileDescriptor::Path(PathLike::borrowed(b"\\\\.\\NUL"));
+                    // the caller-owned path) as part of the `*p = …` write.
+                    *p = PathLike::borrowed(b"\\\\.\\NUL");
                 }
 
                 if let Some(file) = bun_standalone_graph::Graph::get_ref()
-                    .and_then(|graph| graph.find_data(path_or_fd.path().slice()))
+                    .and_then(|graph| graph.find_data(p.slice()))
                 {
                     return named(crate::api::standalone_graph_jsc::file_blob(file), written);
                 }
 
-                core::mem::replace(path_or_fd, PathOrFileDescriptor::Path(PathLike::default()))
+                PathOrFileDescriptor::Path(core::mem::take(p))
             }
             PathOrFileDescriptor::Fd(fd) => {
                 if let Some(tag) = fd.stdio_tag() {
@@ -2943,9 +2942,8 @@ fn write_file_with_empty_source_to_destination(
                                 if options.mkdirp_if_not_exists == Some(false) {
                                     break 'err;
                                 }
-                                let dirpath: &[u8] = match bun_paths::dirname(path.slice()) {
-                                    Some(d) => d,
-                                    None => break 'err,
+                                let Some(dirpath) = bun_paths::dirname(path.slice()) else {
+                                    break 'err;
                                 };
                                 let mkdir_result =
                                     node_fs.mkdir_recursive(&node::fs::args::Mkdir {

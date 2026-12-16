@@ -91,16 +91,16 @@ impl Options {
         };
 
         let _flowlabel = if let Some(fl) = obj.get(global, "flowlabel")? {
-            if !fl.is_number() {
+            let Some(number) = fl.get_number() else {
                 return Err(global.throw_invalid_argument_type_value(
                     b"options.flowlabel",
                     b"number",
                     fl,
                 ));
-            }
+            };
             if !fl.is_uint32_as_any_int() {
                 return Err(global.throw_range_error(
-                    fl.as_number(),
+                    number,
                     bun_jsc::RangeErrorOptions {
                         field_name: b"options.flowlabel",
                         min: 0,

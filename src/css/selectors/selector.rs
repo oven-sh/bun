@@ -49,27 +49,21 @@ pub(crate) fn is_equivalent<'bump>(
                     (a_comp, b_comp)
                 {
                     break 'blk a_pe.is_equivalent(b_pe);
-                } else if matches!(
-                    (a_comp, b_comp),
-                    (Component::Any { .. }, Component::Is(_))
-                        | (Component::Is(_), Component::Any { .. })
-                        | (Component::Any { .. }, Component::Any { .. })
-                        | (Component::Is(_), Component::Is(_))
-                ) {
-                    let a_selectors = match a_comp {
-                        Component::Any { selectors, .. } => &selectors[..],
-                        Component::Is(v) => &v[..],
-                        _ => unreachable!(),
-                    };
-                    let b_selectors = match b_comp {
-                        Component::Any { selectors, .. } => &selectors[..],
-                        Component::Is(v) => &v[..],
-                        _ => unreachable!(),
-                    };
+                } else if let (
+                    Component::Any {
+                        selectors: a_list, ..
+                    }
+                    | Component::Is(a_list),
+                    Component::Any {
+                        selectors: b_list, ..
+                    }
+                    | Component::Is(b_list),
+                ) = (a_comp, b_comp)
+                {
                     let weighs_the_same = core::mem::discriminant(a_comp)
                         == core::mem::discriminant(b_comp)
-                        || can_downlevel_is_to_any(a_selectors);
-                    break 'blk weighs_the_same && is_equivalent(a_selectors, b_selectors);
+                        || can_downlevel_is_to_any(a_list);
+                    break 'blk weighs_the_same && is_equivalent(a_list, b_list);
                 } else {
                     break 'blk Component::eql(a_comp, b_comp);
                 }
@@ -1083,22 +1077,6 @@ pub(crate) mod serialize {
         dest: &mut Printer,
         context: Option<&StyleContext>,
     ) -> Result<(), PrintErr> {
-        match pseudo_class {
-            PseudoClass::Lang { languages } => {
-                dest.write_str(b":lang(")?;
-                dest.write_comma_separated(languages.iter(), |d, lang| {
-                    d.serialize_identifier(lang)
-                })?;
-                return dest.write_str(b")");
-            }
-            PseudoClass::Dir { direction } => {
-                dest.write_str(b":dir(")?;
-                direction.to_css(dest)?;
-                return dest.write_str(b")");
-            }
-            _ => {}
-        }
-
         #[inline]
         fn write_prefixed(
             d: &mut Printer,
@@ -1227,8 +1205,18 @@ pub(crate) mod serialize {
             }
             PseudoClass::WindowInactive => dest.write_str(b":window-inactive")?,
 
-            PseudoClass::Lang { .. } => unreachable!(),
-            PseudoClass::Dir { .. } => unreachable!(),
+            PseudoClass::Lang { languages } => {
+                dest.write_str(b":lang(")?;
+                dest.write_comma_separated(languages.iter(), |d, lang| {
+                    d.serialize_identifier(lang)
+                })?;
+                return dest.write_str(b")");
+            }
+            PseudoClass::Dir { direction } => {
+                dest.write_str(b":dir(")?;
+                direction.to_css(dest)?;
+                return dest.write_str(b")");
+            }
             PseudoClass::Custom { name } => {
                 dest.write_char(b':')?;
                 return dest.serialize_identifier(name);

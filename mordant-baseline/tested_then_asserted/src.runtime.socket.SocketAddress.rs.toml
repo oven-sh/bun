@@ -1,2 +1,2 @@
 [bun_runtime]
-"tested_then_asserted:src/runtime/socket/SocketAddress.rs" = 3
+"tested_then_asserted:src/runtime/socket/SocketAddress.rs" = 2

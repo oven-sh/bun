@@ -267,7 +267,7 @@ fn scan_modules(input: &BindInput<'_, '_>, left: StatementsLeft) -> ScannedModul
     );
     // What the loader finds by itself has the loader's module records.
     for &(_, file) in &modules.left_to_loader {
-        is_reloadable[file.idx()] = false;
+        is_reloadable[file.idx()] &= evicted.contains(ModuleRef::File(file));
     }
     modules.reloadable_commonjs_files = test_run_evictions::find_reloadable_commonjs_files(
         input,

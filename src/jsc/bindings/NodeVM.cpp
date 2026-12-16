@@ -1,5 +1,8 @@
 #include "root.h"
 
+#if ENABLE(AOT)
+#include <JavaScriptCore/AOTPropertyWalk.h>
+#endif
 #include "JavaScriptCore/PropertySlot.h"
 #include "JavaScriptCore/ExecutableInfo.h"
 #include "JavaScriptCore/WriteBarrierInlines.h"
@@ -368,8 +371,26 @@ JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleName, RefP
 }
 
 // Whether `object` is a vm.Module, as isModule() of node:vm tells: its constructor gives it its native module as an own property.
-static bool isVMModule(VM& vm, JSObject* object)
+static bool isVMModule(JSGlobalObject* globalObject, JSObject* object)
 {
+    VM& vm = globalObject->vm();
+#if ENABLE(AOT)
+    if (AOT::PropertyWalk::isCompiledObject(object)) {
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        PropertyNameArrayBuilder keys(vm, PropertyNameMode::Symbols, PrivateSymbolMode::Exclude);
+        object->methodTable()->getOwnPropertyNames(object, globalObject, keys, DontEnumPropertiesMode::Include);
+        RETURN_IF_EXCEPTION(scope, false);
+        for (auto& key : keys) {
+            PropertySlot slot(object, PropertySlot::InternalMethodType::VMInquiry, &vm);
+            bool hasProperty = object->methodTable()->getOwnPropertySlot(object, globalObject, key, slot);
+            RETURN_IF_EXCEPTION(scope, false);
+            auto* native = hasProperty && slot.isValue() ? dynamicDowncast<NodeVMModule>(slot.getValue(globalObject, key)) : nullptr;
+            if (native && native->moduleWrapper() == object)
+                return true;
+        }
+        return false;
+    }
+#endif
     bool found = false;
     JSC::SharedCellLocker locker { object };
     object->structure()->forEachProperty(vm, [&](const auto& entry) {
@@ -387,7 +408,9 @@ static JSC::EncodedJSValue throwModuleSourceIsNotDefined(JSGlobalObject* globalO
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSObject* object = module.getObject();
-    if (!object || !isVMModule(vm, object)) {
+    bool isModule = object && isVMModule(globalObject, object);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!isModule) {
         throwException(globalObject, scope, createError(globalObject, ErrorCode::ERR_VM_MODULE_NOT_MODULE, "Provided module is not an instance of Module"_s));
         return {};
     }

@@ -1064,6 +1064,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         main.inverted = !main.inverted;
                         return Some(e.value);
                     }
+
+                    // "!(a, b)" => "a, !b". In place, unlike in esbuild: a copy for each "!" of "!(a, !(b, c))" is quadratic.
+                    let comma_of = |it: Expr| it.data.e_binary().filter(|it| it.op == Op::BinComma);
+                    let commas = core::iter::successors(comma_of(e.value), |it| comma_of(it.right));
+                    if let Some(mut last) = commas.last() {
+                        last.right = last.right.not();
+                        return Some(e.value);
+                    }
                     return e.value.maybe_simplify_not();
                 }
             }

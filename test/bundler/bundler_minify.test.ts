@@ -3381,6 +3381,13 @@ describe.concurrent("generated code", () => {
     expect(many - few).toBeLessThan(isASAN ? 300e6 : 150e6);
   });
 
+  test("a comma is not copied for each negation around it", async () => {
+    const nested = (op: string) => repeat(200, () => `x = ${repeat(300, () => op + "(a,")}b${repeat(300, () => ")")};`);
+    const [not, minus] = await Promise.all([maxRSSOfBuild(nested("!")), maxRSSOfBuild(nested("-"))]);
+    // The copies would take 420 MB.
+    expect(not - minus).toBeLessThan(isASAN ? 250e6 : 150e6);
+  });
+
   test("many calls that can end a script take linear time", async () => {
     const calls = repeat(isDebug ? 10_000 : 100_000, () => "{ f() }");
     const [last, other] = await Promise.all([calls, calls + "f()"].map(it => timeOfBuild(it, "--minify-restructure")));

@@ -6,9 +6,9 @@ use rustc_abi::Size;
 use rustc_ast::LitKind;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexMap, FxIndexSet};
 use rustc_hir::def::{DefKind, Res};
-use rustc_hir::def_id::{LOCAL_CRATE, LocalDefId};
+use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
 use rustc_hir::{Expr, ExprKind, HirId, Node, Pat, PatExprKind, PatKind};
-use rustc_lint::{LateContext, LateLintPass};
+use rustc_lint::{LateContext, LateLintPass, Level};
 use rustc_middle::mir::TerminatorKind;
 use rustc_middle::mir::interpret::{AllocId, Allocation, GlobalAlloc, Scalar, alloc_range};
 use rustc_middle::ty::{self, Ty, TyCtxt, TypingEnv};
@@ -53,8 +53,8 @@ rustc_lint::declare_lint! {
 #[derive(Default)]
 struct Embeds<'a> {
     files: FxIndexSet<&'a [u8]>,
-    /// The call that brings the largest file in.
-    at: Option<(HirId, Span, usize)>,
+    /// The call that brings the largest file in, of those with the strictest level.
+    at: Option<(HirId, Span, (Level, usize))>,
 }
 
 pub struct LargeData {
@@ -62,7 +62,7 @@ pub struct LargeData {
     /// With the constant or the static whose value it is read for.
     included: Vec<(Option<LocalDefId>, HirId, Span, Vec<u8>)>,
     read_at_run_time: FxHashSet<LocalDefId>,
-    /// For each constant, the constants and statics whose values name it.
+    /// For each constant and `const fn`, the bodies that name it.
     read_by: FxHashMap<LocalDefId, Vec<LocalDefId>>,
 }
 
@@ -113,13 +113,47 @@ impl LargeData {
             {
                 continue;
             }
-            if tcx.def_kind(id) != DefKind::Const
+            // A trait's constant is also read by way of a parameter.
+            let is_named = match tcx.def_kind(id) {
+                DefKind::AssocConst => tcx.inherent_impl_of_assoc(id.to_def_id()).is_some(),
+                kind => kind == DefKind::Const,
+            };
+            if !is_named
                 || self.read_at_run_time.contains(&id)
                 || cx.effective_visibilities.is_reachable(id)
             {
                 return true;
             }
             next.extend(self.read_by.get(&id).into_iter().flatten());
+        }
+        false
+    }
+
+    fn read(&mut self, tcx: TyCtxt<'_>, id: DefId, at: HirId) {
+        let is_followed = match tcx.def_kind(id) {
+            DefKind::Fn | DefKind::AssocFn => tcx.is_const_fn(id),
+            kind => matches!(kind, DefKind::Const | DefKind::AssocConst),
+        };
+        if let (Some(id), true) = (id.as_local(), is_followed) {
+            if !tcx.hir_is_inside_const_context(at) {
+                self.read_at_run_time.insert(id);
+            }
+            let reader = tcx.hir_enclosing_body_owner(at);
+            self.read_by.entry(id).or_default().push(reader);
+        }
+    }
+
+    /// Also by way of the `const fn`s that the program calls.
+    fn is_read_at_run_time(&self, cx: &LateContext<'_>, id: LocalDefId) -> bool {
+        let (mut seen, mut next) = (FxHashSet::default(), vec![id]);
+        while let Some(it) = next.pop() {
+            if self.read_at_run_time.contains(&it)
+                || it != id && cx.effective_visibilities.is_reachable(it)
+            {
+                return true;
+            }
+            let readers = self.read_by.get(&it).into_iter().flatten();
+            next.extend(readers.filter(|&&it| cx.tcx.def_kind(it).is_fn_like() && seen.insert(it)));
         }
         false
     }
@@ -132,8 +166,9 @@ impl LargeData {
                 let key = (cx.tcx.parent_module(hir_id), level.lint_id());
                 let embeds = modules.entry(key).or_default();
                 embeds.files.insert(bytes);
-                if embeds.at.is_none_or(|(.., largest)| largest < bytes.len()) {
-                    embeds.at = Some((hir_id, span, bytes.len()));
+                let rank = (level.level(), bytes.len());
+                if embeds.at.is_none_or(|(.., highest)| highest < rank) {
+                    embeds.at = Some((hir_id, span, rank));
                 }
             }
         }
@@ -161,6 +196,10 @@ impl LargeData {
     /// The array that `id` puts in the executable, for good.
     fn table<'tcx>(&self, cx: &LateContext<'tcx>, id: LocalDefId) -> Option<Table<'tcx>> {
         let tcx = cx.tcx;
+        let env = TypingEnv::fully_monomorphized();
+        let ty = || {
+            (tcx.try_normalize_erasing_regions(env, tcx.type_of(id).instantiate_identity())).ok()
+        };
         let memory = match tcx.def_kind(id) {
             DefKind::Static { nested: false, .. } if !tcx.is_foreign_item(id) => {
                 let attrs = tcx.codegen_fn_attrs(id);
@@ -172,7 +211,10 @@ impl LargeData {
             DefKind::Const | DefKind::AssocConst
                 if tcx.hir_maybe_body_owned_by(id).is_some()
                     && !tcx.generics_of(id).requires_monomorphization(tcx)
-                    && (self.read_at_run_time.contains(&id)
+                    && ty().is_some_and(|it| {
+                        matches!(it.peel_refs().kind(), ty::Array(..) | ty::Slice(_))
+                    })
+                    && (self.is_read_at_run_time(cx, id)
                         || cx.effective_visibilities.is_exported(id) && !may_fail(tcx, id)) =>
             {
                 let value = tcx.const_eval_poly_to_alloc(id.to_def_id()).ok()?;
@@ -180,26 +222,26 @@ impl LargeData {
             }
             _ => return None,
         };
-        let env = TypingEnv::fully_monomorphized();
-        let ty = tcx.type_of(id).instantiate_identity();
-        let ty = tcx.try_normalize_erasing_regions(env, ty).ok()?;
+        let ty = ty()?;
         if tcx.is_mutable_static(id.to_def_id()) || !ty.is_freeze(tcx, env) {
             return None;
         }
         Table::of(tcx, memory, None, ty)
     }
 
-    fn report_table(&self, cx: &LateContext<'_>, id: LocalDefId, table: &Table<'_>) {
+    /// Whether it has.
+    fn report_table(&self, cx: &LateContext<'_>, id: LocalDefId, table: &Table<'_>) -> bool {
         let tcx = cx.tcx;
         let hir_id = tcx.local_def_id_to_hir_id(id);
         let span = tcx.def_span(id).source_callsite();
         let (needed, len) = (table.needed_width(tcx), table.len);
         let spare = (table.width - needed) * len;
-        if needed > 0
+        let is_wide = needed > 0
             && needed * 2 <= table.width
             && spare >= self.config.large_data_min_savings
             && !crate::unused_pub::included(tcx, hir_id, span)
-        {
+            && !is_lint_allowed(cx, WIDE_TABLE, hir_id);
+        if is_wide {
             let message = format!(
                 "the {len} entries of `{}` take {} bytes each and need {needed}: {spare} bytes are spare",
                 tcx.item_name(id),
@@ -211,6 +253,7 @@ impl LargeData {
                 );
             });
         }
+        is_wide
     }
 }
 
@@ -219,16 +262,15 @@ impl<'tcx> LateLintPass<'tcx> for LargeData {
         let tcx = cx.tcx;
         match expr.kind {
             ExprKind::Path(ref path) => {
-                if let Res::Def(DefKind::Const | DefKind::AssocConst, id) =
-                    cx.qpath_res(path, expr.hir_id)
-                    && let Some(id) = id.as_local()
+                if let Res::Def(_, id) = cx.qpath_res(path, expr.hir_id)
                     && !is_folded(cx, expr)
                 {
-                    if !tcx.hir_is_inside_const_context(expr.hir_id) {
-                        self.read_at_run_time.insert(id);
-                    }
-                    let reader = tcx.hir_enclosing_body_owner(expr.hir_id);
-                    self.read_by.entry(id).or_default().push(reader);
+                    self.read(tcx, id, expr.hir_id);
+                }
+            }
+            ExprKind::MethodCall(..) => {
+                if let Some(id) = cx.typeck_results().type_dependent_def_id(expr.hir_id) {
+                    self.read(tcx, id, expr.hir_id);
                 }
             }
             ExprKind::Lit(literal) => {
@@ -262,7 +304,8 @@ impl<'tcx> LateLintPass<'tcx> for LargeData {
     fn check_pat(&mut self, cx: &LateContext<'tcx>, pat: &'tcx Pat<'tcx>) {
         if let PatKind::Expr(value) = pat.kind
             && let PatExprKind::Path(path) = &value.kind
-            && let Res::Def(DefKind::Const, id) = cx.qpath_res(path, value.hir_id)
+            && let Res::Def(DefKind::Const | DefKind::AssocConst, id) =
+                cx.qpath_res(path, value.hir_id)
             && let Some(id) = id.as_local()
         {
             let reader = cx.tcx.hir_enclosing_body_owner(pat.hir_id);
@@ -277,12 +320,17 @@ impl<'tcx> LateLintPass<'tcx> for LargeData {
             return;
         }
         self.report_embeds(cx);
-        let mut seen = FxHashSet::default();
-        for id in cx.tcx.hir_crate_items(()).definitions() {
-            if let Some(table) = self.table(cx, id)
-                && table.borrowed.is_none_or(|it| seen.insert(it))
-            {
-                self.report_table(cx, id, &table);
+        let all = cx.tcx.hir_crate_items(()).definitions();
+        let tables = Vec::from_iter(all.filter_map(|id| Some((id, self.table(cx, id)?))));
+        let (mut copies, mut seen) = (FxHashSet::default(), FxHashSet::default());
+        for (id, table) in &tables {
+            let readers = self.read_by.get(id).into_iter().flatten();
+            copies.extend(readers.filter_map(|&it| Some((it, table.borrowed?))));
+        }
+        for &(id, ref table) in &tables {
+            let is_first = |it| !copies.contains(&(id, it)) && !seen.contains(&it);
+            if table.borrowed.is_none_or(is_first) && self.report_table(cx, id, table) {
+                seen.extend(table.borrowed);
             }
         }
     }
@@ -302,15 +350,24 @@ fn is_folded(cx: &LateContext<'_>, expr: &Expr<'_>) -> bool {
 
 /// The compiler evaluates an associated constant only where it is used, so it can be there to panic.
 fn may_fail(tcx: TyCtxt<'_>, id: LocalDefId) -> bool {
-    let fails = |it: &TerminatorKind<'_>| {
-        matches!(
-            it,
-            TerminatorKind::Call { target: None, .. } | TerminatorKind::Unreachable
-        )
-    };
     tcx.def_kind(id) == DefKind::AssocConst
         && tcx.trivial_const(id).is_none()
-        && (tcx.mir_for_ctfe(id).basic_blocks.iter()).any(|it| fails(&it.terminator().kind))
+        && panics(tcx, id.to_def_id(), &mut FxHashSet::default())
+}
+
+fn panics(tcx: TyCtxt<'_>, id: DefId, seen: &mut FxHashSet<DefId>) -> bool {
+    let mut blocks = tcx.mir_for_ctfe(id).basic_blocks.iter();
+    blocks.any(|it| match &it.terminator().kind {
+        TerminatorKind::Call { target: None, .. } | TerminatorKind::Unreachable => true,
+        TerminatorKind::Call { func, .. } => func.const_fn_def().is_none_or(|(it, _)| {
+            tcx.intrinsic(it).is_none()
+                && seen.insert(it)
+                && (tcx.trait_of_assoc(it).is_some()
+                    || !tcx.is_const_fn(it)
+                    || panics(tcx, it, seen))
+        }),
+        _ => false,
+    })
 }
 
 fn memory_of<'tcx>(tcx: TyCtxt<'tcx>, alloc: GlobalAlloc<'tcx>) -> Option<&'tcx Allocation> {
@@ -346,6 +403,7 @@ impl<'tcx> Table<'tcx> {
             ty::Ref(_, to, _) => {
                 let to_memory = memory.provenance().get_ptr(Size::ZERO)?.alloc_id();
                 let to_value = memory_of(tcx, tcx.global_alloc(to_memory))?;
+                to_value.mutability.is_not().then_some(())?;
                 let table = Table::of(tcx, to_value, Some(to_memory), to)?;
                 let size = tcx.data_layout.pointer_size();
                 let len = memory.read_scalar(&tcx, alloc_range(size, size), false);

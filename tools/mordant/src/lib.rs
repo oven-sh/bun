@@ -327,6 +327,7 @@ fn register(
         unread_error_variant::UnreadErrorVariant, wildcard_over_own_enum::WildcardOverOwnEnum,
     };
     let disabled: &'static [String] = resolve_disabled(&config.disabled).leak();
+    baseline::disable(disabled);
     let mut r = Registrar {
         store: s,
         disabled,
@@ -516,6 +517,7 @@ fn config_default_thresholds_match_docs() {
     assert!(!c.parallel_params_enabled);
     assert!(!c.some_still_unchecked_enabled);
     assert_eq!(c.parallel_params_min_fns, 3);
+    assert_eq!(c.large_data_min_savings, 8192);
 }
 
 /// An empty table (file present, keys omitted) must not drift from

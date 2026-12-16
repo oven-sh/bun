@@ -107,3 +107,34 @@ mod in_a_pattern {
         matches!(text, TEXT)
     }
 }
+
+mod an_associated_constant {
+    pub struct Read;
+    impl Read {
+        const TEXT: &'static str = include_str!("auxiliary/prose.txt");
+        pub fn text() -> &'static str {
+            Self::TEXT
+        }
+    }
+}
+
+mod through_a_trait {
+    trait Text {
+        const TEXT: &'static str;
+    }
+    impl Text for u8 {
+        const TEXT: &'static str = include_str!("auxiliary/prose.txt");
+    }
+    fn text<T: Text>() -> &'static str {
+        T::TEXT
+    }
+}
+
+// Silent.
+mod only_the_compiler_reads_the_associated_constant {
+    struct Measured;
+    impl Measured {
+        const TEXT: &'static [u8] = include_bytes!("auxiliary/prose.txt");
+        const FIRST: u8 = Self::TEXT[Self::TEXT.len() - 1];
+    }
+}

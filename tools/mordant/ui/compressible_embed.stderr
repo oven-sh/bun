@@ -55,5 +55,21 @@ LL |     const TEXT: &str = include_str!("auxiliary/prose.txt");
    |
    = help: compress at b$DIRld time, and inflate on first use
 
-warning: 7 warnings emitted
+warning: this file takes 2176 bytes of the executable, and about 157 compressed
+  --> $DIR/compressible_embed.rs:114:36
+   |
+LL |         const TEXT: &'static str = include_str!("auxiliary/prose.txt");
+   |                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: compress at b$DIRld time, and inflate on first use
+
+warning: this file takes 2176 bytes of the executable, and about 157 compressed
+  --> $DIR/compressible_embed.rs:126:36
+   |
+LL |         const TEXT: &'static str = include_str!("auxiliary/prose.txt");
+   |                                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: compress at b$DIRld time, and inflate on first use
+
+warning: 9 warnings emitted
 

@@ -259,6 +259,8 @@ describe.concurrent("what can reach any object", () => {
     [`if (process.argv[9]) (0, eval)(process.argv[9]);`, false],
     [`if (process.argv[9]) require(process.argv[9]).dlopen({}, "a.node");`, false],
     [`if (process.argv[9]) await import(process.argv[9]);`, false],
+    [`import { createRequire } from "node:module"; createRequire("/")(process.argv[9]).dlopen({}, "a.node");`, false],
+    [`import { createRequire } from "node:module"; createRequire("/")("worker_threads").Worker;`, true],
     [`import { dlopen } from "bun:ffi"; if (process.argv[9]) dlopen("a", { a: {} });`, true],
     [`import { heapSize } from "bun:jsc"; heapSize();`, true],
     [`import http from "node:http"; import fs from "node:fs"; http.createServer(() => fs.readFileSync("a"));`, true],

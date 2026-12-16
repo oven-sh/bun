@@ -467,7 +467,8 @@ describe("compile/aot/private names", () => {
       const withoutFlags = (flags === "--minify" ? plainWithText : plain).operands;
       expect(withoutFlags.length > 0).toBe(flags === "--minify");
       expect(short.operands).toHaveLength(withoutFlags.length);
-      for (const operand of short.operands) expect(operand).toMatch(/^[A-Za-z_$][\w$]{0,4}$/);
+      for (const operand of short.operands) expect(operand).toMatch(/^[A-Za-z_$][\w$]*$/);
+      expect(short.operands.filter((operand, index) => operand.length >= withoutFlags[index].length)).toEqual([]);
     });
 
     test("the executable holds none of them but what a direct eval can see and a decorator is told", () => {

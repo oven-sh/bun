@@ -64,6 +64,27 @@ describe("css", () => {
     },
   });
 
+  itBundled("css-module/MinChunkSizeCountsTheClassNames", {
+    files: {
+      "/entry.js": `globalThis.routes = [() => import("./a.js"), () => import("./b.js")];`,
+      "/a.js": `import styles from "./common.module.css"; console.log("a", styles);`,
+      "/b.js": `import styles from "./common.module.css"; console.log("b", styles);`,
+      "/common.module.css": Array.from({ length: 100 }, (_, i) => `.name${i} { top: ${i}px }`).join(""),
+    },
+    splitting: true,
+    minChunkSize: 1000,
+    entryNaming: "[name]-[hash].[ext]",
+    chunkNaming: "chunk-[hash].[ext]",
+    outdir: "/out",
+    outputPaths: [],
+    onAfterBundle(api) {
+      const scripts = readdirSync(api.outdir).filter(name => name.endsWith(".js"));
+      expect(scripts.filter(name => api.readFile(`/out/${name}`).includes("name99"))).toEqual([
+        expect.stringMatching(/^chunk-/),
+      ]);
+    },
+  });
+
   itBundled("css-module/BundleTwoFilesWithCodeSplitting", {
     files: {
       "/foo-entry.js": `

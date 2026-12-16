@@ -1023,6 +1023,15 @@ pub(crate) fn merge_small_chunks(
         // size says nothing about the chunk's; count it as free.
         let size = if source_index == Index::RUNTIME.value() {
             0
+        } else if let Some(css) = this.css_source_index(source_index)
+            && let Some(sheet) = &css_asts[css.get() as usize]
+            && !this.parse_graph().input_files.items_flags()[source_index as usize]
+                .contains(crate::Graph::InputFileFlags::IS_UNREAD_CSS_STUB)
+        {
+            // The stub of a style sheet has no source. It prints each name as a key and in a value.
+            (sheet.local_scope.keys().iter())
+                .map(|name| (2 * name.len() + r#":"_hash00","#.len()) as u64)
+                .sum()
         } else {
             sources[source_index as usize].contents().len() as u64
         };

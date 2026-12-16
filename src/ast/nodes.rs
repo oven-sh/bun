@@ -1019,8 +1019,10 @@ pub struct Part {
     pub dependencies: DependencyList,
 
     /// If true, this part can be removed if none of the declared symbols are
-    /// used. If the file containing this part is imported, then all parts that
-    /// don't have this flag enabled must be included.
+    /// used, or, for a `PartTag::OwnedWrite` part, if the part that lists it
+    /// in `dependencies` is unused. If the file containing this part is
+    /// imported, then all parts that don't have this flag enabled must be
+    /// included.
     pub can_be_removed_if_unused: bool,
 
     /// This is used for generated parts that we don't want to be present if they
@@ -1048,6 +1050,9 @@ pub enum PartTag {
     DeadDueToInlining,
     CommonjsNamedExport,
     ImportToConvertFromRequire,
+    /// A top-level `X.y = v` that lives with `X`. It declares nothing. The part that keeps it
+    /// lists it in `dependencies`, which is not a read of a binding of this part.
+    OwnedWrite,
 }
 
 pub type PartSymbolUseMap = ArrayHashMap<Ref, symbol::Use, AutoContext, bun_alloc::AstAlloc>;

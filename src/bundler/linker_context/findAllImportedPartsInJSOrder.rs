@@ -645,6 +645,13 @@ impl LoadTimeReads {
             }
         };
 
+        // The edge into an owned `X.y = v` keeps the write alive. It is not a read of a binding.
+        let reads_a_binding = |dependency: &&bun_ast::Dependency| {
+            all_parts[dependency.source_index.get() as usize].as_slice()
+                [dependency.part_index as usize]
+                .tag
+                != bun_ast::PartTag::OwnedWrite
+        };
         let mut effects = vec![LoadEffect::Hoisted; parts_len];
         let mut dependents_start: Vec<u32> = vec![0; parts_len + 2];
         for_each_live_part(&mut |file, id, part| {
@@ -655,7 +662,7 @@ impl LoadTimeReads {
             {
                 effects[id as usize] = LoadEffect::of(part);
             }
-            for dependency in part.dependencies.iter() {
+            for dependency in part.dependencies.iter().filter(reads_a_binding) {
                 let to =
                     first_part_id[dependency.source_index.get() as usize] + dependency.part_index;
                 dependents_start[to as usize + 2] += 1;
@@ -666,7 +673,7 @@ impl LoadTimeReads {
         }
         let mut dependents: Vec<u32> = vec![0; dependents_start[parts_len + 1] as usize];
         for_each_live_part(&mut |_, id, part| {
-            for dependency in part.dependencies.iter() {
+            for dependency in part.dependencies.iter().filter(reads_a_binding) {
                 let to =
                     first_part_id[dependency.source_index.get() as usize] + dependency.part_index;
                 dependents[dependents_start[to as usize + 1] as usize] = id;

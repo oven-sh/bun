@@ -17,6 +17,10 @@ bun_core::define_scoped_log!(debug_merge, MergeChunks, hidden);
 /// the linker's empty entry-point part, and a text loader's `export default "…"`.
 pub(crate) fn part_has_no_side_effects(part: &bun_ast::Part) -> bool {
     use bun_ast::StmtData;
+    // A live `X.y = v` runs at load, though tree shaking may remove it with `X`.
+    if part.tag == bun_ast::PartTag::OwnedWrite {
+        return false;
+    }
     part.can_be_removed_if_unused
         || part.stmts.slice().iter().all(|stmt| match &stmt.data {
             StmtData::SImport(_)

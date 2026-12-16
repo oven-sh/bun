@@ -1532,6 +1532,25 @@ describe("bundler", () => {
         { file: "/out/worker.js", stdout: "worker" },
       ],
     });
+    // `v5.tag = 1` lives with `v5`: the part that declares `v5` keeps it. That edge is not a read of a binding of
+    // m5.js, so m6.js, which names `v5` at load, still comes first.
+    itBundled("splitting/SharedChunkOwnerLoadTimeReadOwnedWrite" + name, {
+      files: {
+        ...cycleWithLoadTimeRead,
+        "/m5.js": cycleWithLoadTimeRead["/m5.js"] + "\nv5.tag = 1;",
+        "/m6.js": `import { v2, x } from "./m2.js"; globalThis.w7 = typeof x; export const w6 = typeof v2; export let v6 = "six";`,
+      },
+      entryPoints: ["/index.js", "/worker.js"],
+      splitting: true,
+      target: "bun",
+      outdir: "/out",
+      format: "esm",
+      ...options,
+      run: [
+        { file: "/out/index.js", stdout: "ok SIX" },
+        { file: "/out/worker.js", stdout: "worker" },
+      ],
+    });
   }
 
   // Without flag.js, worker.js throws unbundled too. index.js still loads.

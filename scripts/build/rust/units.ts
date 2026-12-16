@@ -522,12 +522,8 @@ function rustcUnitManifest(ctx: ManifestContext, unit: RustUnit): RustcUnitManif
   if (linker !== undefined) args.push("-C", `linker=${linker}`);
   // cargo: incremental for path packages only, and never when CI is set. rustc keeps one cache for each
   // `-C metadata` in a directory: branches with different dependencies would take turns replacing it.
-  if (p.incremental && local && !cfg.ci) {
+  if (p.incremental && local && !cfg.ci)
     args.push("-C", `incremental=${join(graph.dir, unit.platform, "incremental", unit.cargoHash)}`);
-    // Not cargo's. Past its 256 units rustc merges the small ones by size, so an edit that changes a size changes
-    // what is merged with what, and half of a large crate's objects are compiled again.
-    if (p.codegen_units === null) args.push("-C", "codegen-units=4096");
-  }
   const strip = stripArg(p.strip);
   if (strip !== undefined) args.push("-C", `strip=${strip}`);
   if (unit.isStd) args.push("-Z", "force-unstable-if-unmarked");

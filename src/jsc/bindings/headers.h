@@ -7,8 +7,13 @@
 #include <stdbool.h>
 
 #define AUTO_EXTERN_C extern "C"
+#ifdef WIN32
+  #define AUTO_EXTERN_C_ZIG extern "C"
+#else
+  #define AUTO_EXTERN_C_ZIG extern "C" __attribute__((weak))
+#endif
 
-#define ZIG_DECL AUTO_EXTERN_C
+#define ZIG_DECL AUTO_EXTERN_C_ZIG
 #define CPP_DECL AUTO_EXTERN_C
 
 #include "root.h"

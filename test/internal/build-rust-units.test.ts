@@ -563,20 +563,6 @@ describe("buildRustGraph + unitManifest", () => {
     expect(after.cargoHash).not.toBe(before.cargoHash);
   });
 
-  test.each([
-    [{ incremental: true, codegen_units: null }, false, ["codegen-units=4096"]],
-    [{ incremental: true, codegen_units: null }, true, []],
-    [{ incremental: false, codegen_units: null }, false, []],
-    [{ incremental: true, codegen_units: 1 }, false, ["codegen-units=1"]],
-  ])("the codegen units of a local crate with %j, ci: %p", (change, ci, expected) => {
-    const plan = planWith([]);
-    plan.unitGraph.units[1].profile = { ...profile, ...change };
-    const graph = buildRustGraph(plan, "/build/rust-target/shim");
-    const local = context(graph);
-    const { args } = unitManifest({ ...local, cfg: { ...local.cfg, ci } }, graph.units[1]) as RustcUnitManifest;
-    expect(args.filter(arg => arg.startsWith("codegen-units="))).toEqual(expected);
-  });
-
   test("builds of one crate that can meet in a rustc have their own symbols", () => {
     const plan = planWith([]);
     const { units } = plan.unitGraph;

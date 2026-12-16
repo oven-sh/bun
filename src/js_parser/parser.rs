@@ -893,6 +893,8 @@ impl DroppedCalls {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ExprOut {
     pub(crate) dropped_calls: DroppedCalls,
+    /// It was a property access that a define matches.
+    pub(crate) is_substituted: bool,
     /// With `--define q=document.querySelector`, "q()" is called on "document". Not so in esbuild.
     pub(crate) is_defined_as_property_access: bool,
 }

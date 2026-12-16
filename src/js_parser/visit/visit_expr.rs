@@ -696,7 +696,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(value) = value
                 && p.substitute_define(e, &define.parts, value, *flags, used_as)
             {
-                return ExprOut::default();
+                return ExprOut {
+                    is_substituted: true,
+                    ..Default::default()
+                };
             }
             is_dropped = flags.contains(DefineFlags::METHOD_CALLS_MUST_BE_REPLACED_WITH_UNDEFINED);
         }
@@ -717,7 +720,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             None => out.dropped_calls.of_computed_property(&e_.index),
         };
         let link = &mut *e_;
-        end_substituted_optional_chain(&mut link.optional_chain, &link.target);
+        end_substituted_optional_chain(&mut link.optional_chain, &link.target, &mut out);
         match e_.index.data {
             Data::EPrivateIdentifier(mut private) => {
                 let name = p.load_name_from_ref(private.ref_);
@@ -1159,7 +1162,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if let Some(value) = value
                 && p.substitute_define(e, &define.parts, value, *flags, used_as)
             {
-                return ExprOut::default();
+                return ExprOut {
+                    is_substituted: true,
+                    ..Default::default()
+                };
             }
 
             // Copy the side effect flags over in case this expression is unused
@@ -1213,7 +1219,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             false => out.dropped_calls.of_property(&e_.name),
         };
         let link = &mut *e_;
-        end_substituted_optional_chain(&mut link.optional_chain, &link.target);
+        end_substituted_optional_chain(&mut link.optional_chain, &link.target, &mut out);
 
         // 'require.resolve' -> .e_require_resolve_call_target
         if matches!(e_.target.data, Data::ERequireCallTarget) && e_.name == b"resolve" {
@@ -1545,8 +1551,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let target_was_identifier_before_visit = matches!(e_.target.data, Data::EIdentifier(..));
         let call = &mut *e_;
-        let target_out = p.visit_callee(&mut call.target, &mut call.kind, UsedAs::CallTarget);
-        end_substituted_optional_chain(&mut call.optional_chain, &call.target);
+        let mut target_out = p.visit_callee(&mut call.target, &mut call.kind, UsedAs::CallTarget);
+        end_substituted_optional_chain(&mut call.optional_chain, &call.target, &mut target_out);
 
         // Copy the call side effect flag over if this is a known target
         // copy the small inline payloads out first so the `match &e_.target.data`

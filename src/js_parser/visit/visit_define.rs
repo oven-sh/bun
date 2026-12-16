@@ -275,11 +275,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
 /// ".c" in "a?.b.c" is not part of a chain once "a?.b" is substituted. The React Compiler gives up on one without a start.
 #[inline]
-pub(super) fn end_substituted_optional_chain(chain: &mut Option<OptionalChain>, target: &Expr) {
+pub(super) fn end_substituted_optional_chain(
+    chain: &mut Option<OptionalChain>,
+    target: &Expr,
+    out: &mut ExprOut,
+) {
+    let is_substituted = core::mem::take(&mut out.is_substituted);
     if *chain == Some(OptionalChain::Continuation)
         && !bun_ast::simplify::is_optional_chain(*target)
         // What `fold_optional_chain` leaves
-        && !matches!(target.data, Data::EUndefined(_) | Data::EBinary(_))
+        && (is_substituted || !matches!(target.data, Data::EUndefined(_) | Data::EBinary(_)))
     {
         *chain = None;
     }

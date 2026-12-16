@@ -2917,6 +2917,17 @@ describe("bundler", () => {
     run: { stdout: "TypeError" },
   });
 
+  itMinified("minify/UndefinedDefineEndsOptionalChain", {
+    files: {
+      "/entry.js": /* js */ `
+        for (const f of [() => a?.b.c(), () => a?.b[0], () => a?.b(), () => a?.b?.c.d])
+          try { console.log(f()); } catch (e) { console.log(e.name); }
+      `,
+    },
+    define: { "a.b": "undefined" },
+    run: { stdout: "TypeError\nTypeError\nTypeError\nundefined" },
+  });
+
   itMinified("minify/FoldingUncoversNothing", {
     files: {
       "/entry.js": /* js */ `

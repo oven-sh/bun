@@ -98,7 +98,7 @@ flags!(DefFlags {
     MUTABLE_STATIC = 6,
     THREAD_LOCAL = 7,
     COLD = 8,
-    /// Another crate can call the function, or build the type or change a field of it.
+    /// Another crate can call the function, name the static, or build the type or change a field of it.
     PUBLIC = 9,
     INLINE_ALWAYS = 10,
     TRACK_CALLER = 11,
@@ -164,6 +164,8 @@ facts! {
         pub namesakes: Box<[Box<[u32]>]>,
         /// Where a name is written whose meaning a [`Gate::Setting`] chooses among imports.
         pub chosen_names: Box<[u32]>,
+        /// The path of what an import with such a name brings in, and whether it is exported again.
+        pub chosen_items: Box<[(Sym, bool)]>,
     }
 
     /// Code that not every build has.

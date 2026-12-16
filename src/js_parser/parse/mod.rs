@@ -202,21 +202,35 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             && self.fn_or_arrow_data_parse.allow_await == AwaitOrYield::AllowIdent
             && !self.is_binary_operator()
             && self.is_start_of_expression()
-            && !self.is_call_of_await()
+            && !self.is_use_of_variable_named_await()
         {
             self.decide_top_level_await();
         }
         self.fn_or_arrow_data_parse.allow_await
     }
 
-    /// The function can be a global, or be declared further down.
+    /// The variable can be a global, be declared further down, or be hoisted out of a block.
     #[cold]
-    fn is_call_of_await(&self) -> bool {
-        let has_text = |text: &[u8]| bun_core::strings::contains(self.source.contents(), text);
-        self.lexer.token == T::TOpenParen
-            && (self.source.path.text.ends_with(b".cjs")
-                || has_text(b"function await(")
-                || has_text(b"function await ("))
+    fn is_use_of_variable_named_await(&mut self) -> bool {
+        let can_follow_name = self.lexer.has_newline_before
+            || matches!(
+                self.lexer.token,
+                T::TOpenParen
+                    | T::TOpenBracket
+                    | T::TNoSubstitutionTemplateLiteral
+                    | T::TTemplateHead
+            );
+        can_follow_name
+            && *self.may_declare_await.get_or_insert_with(|| {
+                let has_text =
+                    |text: &[u8]| bun_core::strings::contains(self.source.contents(), text);
+                self.source.path.text.ends_with(b".cjs")
+                    || (self.symbols.iter()).any(|it| {
+                        it.kind == js_ast::symbol::Kind::Hoisted && it.original_name == b"await"
+                    })
+                    || has_text(b"function await(")
+                    || has_text(b"function await (")
+            })
     }
 
     fn meaning_of_await_at_statement_start(&mut self) -> AwaitOrYield {

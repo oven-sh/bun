@@ -503,6 +503,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) last_calls: Vec<bun_ast::Loc>,
     pub(crate) derived_constructor: Option<bun_ast::Loc>,
     pub(crate) has_await_binding: bool,
+    /// Cached by `is_use_of_variable_named_await`.
+    pub(crate) may_declare_await: Option<bool>,
     pub(crate) unused_expression_names: HashMap<usize, js_ast::LocRef>,
     pub(crate) loop_body: js_ast::StmtData,
     /// See `can_skip_evaluating`.
@@ -8471,6 +8473,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
 
             derived_constructor: None,
             has_await_binding: false,
+            may_declare_await: None,
             unused_expression_names: HashMap::default(),
             stmt_expr_value: null_expr_data(),
             last_expr_stmt: 0..0,

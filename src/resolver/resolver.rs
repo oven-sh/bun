@@ -5826,9 +5826,14 @@ fn primary_side_effects(
     if said == Some(KEPT) {
         return KEPT;
     }
+    // What is in "node_modules/pkg/dist/node_modules" without a package.json belongs to "pkg".
+    let is_vendored = |dir: DirInfoRef| {
+        dir.is_inside_node_modules() && dir.parent.is_some_and(|it| it.package_json.is_none())
+    };
     core::iter::successors(Some(dir), |dir| dir.parent)
-        // What is vendored into "dist/node_modules" has none, and belongs to the package around it.
-        .skip_while(|dir| dir.package_json.is_none())
+        .skip_while(|dir| {
+            dir.package_json.is_none() && (!dir.is_node_modules() || is_vendored(dir))
+        })
         .take_while(|dir| !dir.is_node_modules())
         .find_map(|dir| {
             let pkg = dir.package_json?;

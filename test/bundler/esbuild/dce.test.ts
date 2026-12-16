@@ -919,7 +919,25 @@ describe("bundler", () => {
       { ".": { name: "pkg", sideEffects: ["./a.js"] }, lib: { name: "pkg", type: "module" } },
       "a.js",
     ],
-    ["VendoredFiles", "pkg/node_modules/dep", { "../..": { name: "pkg", sideEffects: ["*.css.js"] } }, "lib/b.css.js"],
+    [
+      "VendoredFiles",
+      "node_modules/pkg/dist/node_modules/dep",
+      { "../../..": { name: "pkg", sideEffects: ["*.css.js"] } },
+      "lib/b.css.js",
+    ],
+    ...[
+      ["TopLevel", "node_modules/dep", "../.."],
+      ["Isolated", "node_modules/.bun/dep@1/node_modules/dep", "../../../../.."],
+      ["Nested", "node_modules/app/node_modules/dep", "../.."],
+    ].map(
+      ([name, dir, app]) =>
+        [
+          `NoManifest${name}`,
+          dir,
+          { [app]: { name: "app", sideEffects: false } },
+          "a.js lib/a.js lib/b.css.js lib/[id].js",
+        ] as const,
+    ),
   ] as const) {
     const files = ["a.js", "lib/a.js", "lib/b.css.js", "lib/[id].js"];
     itBundled(`dce/PackageJsonSideEffects${name}`, {

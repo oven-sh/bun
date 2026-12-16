@@ -37,6 +37,22 @@ describe.concurrent("run-shell", () => {
     const stderr = await proc.stderr.text();
     expect(stderr).toBe("error: Failed to run script.sh: Unexpected ')'\n");
   });
+
+  test("an escaped character is not part of a variable name", async () => {
+    // dash and bash print the same two lines for `sh escaped.sh one two`.
+    using dir = tempDir("run-shell-escaped-var", {
+      "escaped.sh": 'S=1\nSa=no\na=no\necho $S\\a "$S"\\a $\\a\necho $\\1 $1\\2\n',
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), join(String(dir), "escaped.sh"), "one", "two"],
+      cwd: String(dir),
+      env: bunEnv,
+      stderr: "pipe",
+      stdout: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1a 1a $a\n$1 one2\n", stderr: "", exitCode: 0 });
+  });
 });
 
 test.skipIf(isWindows)(

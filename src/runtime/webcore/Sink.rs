@@ -41,7 +41,7 @@ macro_rules! impl_js_sink_forwarders {
             config: $crate::webcore::streams::Start,
             context: &::bun_jsc::ScriptExecutionContext,
         ) -> ::bun_sys::Result<()> {
-            Self::start(self, &config, context)
+            Self::start(&self.ref_guard(), &config, context)
         }
     };
     () => {

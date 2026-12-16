@@ -2108,10 +2108,13 @@ pub(crate) mod js_bundler {
         abort_handle: jsc::AbortHandleOf<Self>,
     }
 
-    jsc::impl_abort_handle_owner!(ParkedBuild, abort_handle, |this, _cause| {
-        // SAFETY: trait contract — `this` is live.
-        unpark(unsafe { &*this }.call);
-    });
+    bun_core::intrusive_field!(ParkedBuild, abort_handle: jsc::AbortHandleOf<Self>);
+    // SAFETY: `drop` does not move `abort_handle`. Only the creating thread takes and releases refs, none at count 0.
+    unsafe impl jsc::RefCountedAbortHandleOwner for ParkedBuild {
+        fn on_abort(self: RefPtr<Self>, _: jsc::AbortCause) {
+            unpark(self.call);
+        }
+    }
 
     impl Drop for ParkedBuild {
         fn drop(&mut self) {
@@ -2127,8 +2130,7 @@ pub(crate) mod js_bundler {
                 abort_handle: jsc::AbortHandle::for_owner::<ParkedBuild>(),
             });
             parked.abort_handle.set_only_waits_to_be_closed();
-            // SAFETY: it stays where it is until its drop, on this thread, which disarms it.
-            unsafe { jsc::AbortHandle::arm_owner(parked.as_ptr(), context) };
+            jsc::AbortHandle::arm_owner(&parked, context);
             parked
         }
     }

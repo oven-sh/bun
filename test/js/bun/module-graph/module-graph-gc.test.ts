@@ -721,3 +721,61 @@ test.concurrent.each([2, 3, 4])(
   },
   60_000,
 );
+
+test.concurrent("ModuleGraph GC: a disposed graph collected during Bun.file().writer() closes the writer", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      const { AsyncLocalStorage } = require("node:async_hooks");
+      const vm = require("node:vm");
+      globalThis.asyncContexts = [AsyncLocalStorage.snapshot()];
+      // The timeout ends the call before it restores the async context.
+      function enterLastAsyncContext() {
+        const source = "asyncContexts.at(-1)(() => { asyncContexts.pop(); for (;;); })";
+        for (const length = asyncContexts.length; asyncContexts.length === length; )
+          try { vm.runInThisContext(source, { timeout: 5 }); } catch {}
+      }
+      (() => {
+        using graph = new Bun.ModuleGraph();
+        asyncContexts.push(graph.run(() => AsyncLocalStorage.snapshot()));
+      })();
+      await new Promise(setImmediate);
+      const file = Bun.file(${JSON.stringify(file("written.txt"))});
+      enterLastAsyncContext();
+      const writer = file.writer({ get path() { enterLastAsyncContext(); Bun.gc(true); } });
+      await new Promise(setImmediate);
+      writer.write("x");
+      await writer.end();
+      console.log(JSON.stringify(await file.text()));
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: '""\n', stderr: "", exitCode: 0 });
+});
+
+test.concurrent("ModuleGraph GC: collecting disposed graphs in a beforeExit listener emits it once more", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+      const graphs = Array.from({ length: 20 }, () => new Bun.ModuleGraph());
+      for (const graph of graphs) graph.dispose();
+      let emitted = 0;
+      process.on("beforeExit", () => { if (++emitted === 1) { graphs.length = 0; Bun.gc(true); } });
+      process.on("exit", () => console.log(emitted));
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "2\n", stderr: "", exitCode: 0 });
+});

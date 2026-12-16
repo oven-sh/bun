@@ -1823,10 +1823,13 @@ pub(crate) struct Resolver {
     pub(crate) abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
 
-bun_jsc::impl_abort_handle_owner!(Resolver, abort_handle, |this, _cause| {
-    // SAFETY: trait contract.
-    let _ = unsafe { RefPtr::init_ref(this) }.close_client_for_terminate();
-});
+bun_core::intrusive_field!(Resolver, abort_handle: bun_jsc::AbortHandleOf<Self>);
+// SAFETY: no `Drop` and no `destroy_box`. Only the creating thread takes and releases refs, none at count 0.
+unsafe impl bun_jsc::RefCountedAbortHandleOwner for Resolver {
+    fn on_abort(self: RefPtr<Self>, _: bun_jsc::AbortCause) {
+        let _ = self.close_client_for_terminate();
+    }
+}
 
 /// The resolver whose client has the polls.
 struct PollOwner(*mut Resolver);
@@ -2078,8 +2081,7 @@ impl Resolver {
             Some(made_in) => self.vm.context_of(made_in),
             None => self.vm.root_context(),
         };
-        // SAFETY: it stays in its box, and the handle is disarmed when it drops.
-        unsafe { bun_jsc::AbortHandle::arm_owner(self.as_ptr(), context) };
+        bun_jsc::AbortHandle::arm_owner(self, context);
         Client::new(Os::new(PollOwner(self.as_ptr())), self.options)
     }
 

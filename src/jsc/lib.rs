@@ -699,8 +699,8 @@ pub use self::url::{URL, URLJsc};
 pub use self::zig_stack_frame::ZigStackFrame;
 pub use self::zig_stack_trace::ZigStackTrace;
 pub use script_execution_context::{
-    AbortCause, AbortHandle, AbortHandleOf, AbortHandleOwner, ContextId, ScriptExecutionContext,
-    ScriptTimer, StopReason,
+    AbortCause, AbortHandle, AbortHandleOf, AbortHandleOwner, ContextId,
+    RefCountedAbortHandleOwner, ScriptExecutionContext, ScriptTimer, StopReason,
 };
 pub use webcore::{AbortReason, AbortSignal, AbortSignalRef, PendingAbortSignal};
 

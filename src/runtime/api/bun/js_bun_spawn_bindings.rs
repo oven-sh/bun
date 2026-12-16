@@ -1415,7 +1415,7 @@ fn spawn_maybe_sync(
     if let Some(signal) = abort_signal.take() {
         subprocess.abort_handle.set_aborts_silently();
         // SAFETY: `subprocess_ptr` is live and heap-pinned.
-        unsafe { bun_jsc::AbortHandle::follow_owner(subprocess_ptr, signal) };
+        unsafe { bun_jsc::AbortHandle::follow_signal_raw(subprocess_ptr, signal) };
     }
 
     let Some(sync_loop) = &sync_loop else {
@@ -1423,7 +1423,7 @@ fn spawn_maybe_sync(
             jsc_vm.on_subprocess_spawn(&subprocess.process);
             if let Some(context) = jsc_vm.as_graph_context(cx.context()) {
                 // SAFETY: `subprocess_ptr` is live and heap-pinned.
-                unsafe { bun_jsc::AbortHandle::arm_owner(subprocess_ptr, context) };
+                unsafe { bun_jsc::AbortHandle::arm_owner_raw(subprocess_ptr, context) };
             }
         }
         return Ok(out);

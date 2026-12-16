@@ -5,6 +5,7 @@
 
 use core::cell::{Cell, OnceCell};
 use core::ffi::{c_int, c_void};
+use core::pin::Pin;
 use core::ptr::NonNull;
 
 use bun_bundler::Transpiler;
@@ -411,11 +412,8 @@ pub struct VirtualMachine {
     pub(crate) dead_context: crate::ScriptExecutionContext,
     /// The contexts made for `Bun.ModuleGraph`s, by id, stopped or not. Empty:
     /// every context question has the root context for an answer.
-    pub(crate) graph_contexts: JsCell<
-        bun_collections::ArrayHashMap<
-            crate::ContextId,
-            bun_ptr::AliasableBox<crate::ScriptExecutionContext>,
-        >,
+    graph_contexts: JsCell<
+        bun_collections::ArrayHashMap<crate::ContextId, Pin<Box<crate::ScriptExecutionContext>>>,
     >,
     /// The context native code has entered ([`enter_context`](Self::enter_context)) and not yet
     /// left: whose script the native code that is running continues. `None` when nothing is
@@ -1220,11 +1218,11 @@ impl VirtualMachine {
     pub fn stop_context_handles(&self, reason: crate::StopReason) -> SweepResult {
         let mut result = self.root_context.stop_handles(reason);
         result = result.and(self.dead_context.stop(reason));
-        // By index: an owner's callback may create or free a context.
+        // By index: an owner's callback may create a context.
         let mut i = 0;
         while let Some(context) = self.graph_contexts.get().values().get(i) {
-            // SAFETY: registered ⇒ not freed.
-            let context = unsafe { context.as_non_null().as_ref() };
+            // Not a reference into the map, whose storage moves when it grows.
+            let context = &**context;
             result = result.and(self.stop_graph_context(context, reason));
             context.dom_context().stop_active_objects();
             i += 1;
@@ -1238,12 +1236,11 @@ impl VirtualMachine {
         dom_context: crate::WeakDomContext,
         id: crate::ContextId,
     ) -> GraphContext {
-        let owned =
-            bun_ptr::AliasableBox::new(crate::ScriptExecutionContext::for_graph(id, dom_context));
-        let context = owned.as_non_null();
-        self.graph_contexts
-            .with_mut(|contexts| contexts.put(id, owned));
-        GraphContext(context)
+        let context = crate::ScriptExecutionContext::for_graph(id, dom_context);
+        self.graph_contexts.with_mut(|contexts| {
+            // Only cells are written through the pointer.
+            GraphContext(NonNull::from_ref(contexts.entry(id).or_insert(context)))
+        })
     }
 
     /// Everything the graph's script opened goes (the graph was disposed, or
@@ -1263,33 +1260,6 @@ impl VirtualMachine {
         self.jobs.cancel_of_context(context.id());
         (runtime_hooks().cancel_timers)(self, Some(context));
         result
-    }
-
-    /// The [`DomContext`] that owned `context` is gone
-    /// (possibly from a GC finalizer, where nothing may be closed): free it,
-    /// after stopping what it still owns from the event loop.
-    ///
-    /// # Safety
-    /// `context` came from `create_graph_context` on this VM and was not freed. Nothing borrows it, and the caller does not use it again.
-    unsafe fn release_graph_context(&self, context: NonNull<crate::ScriptExecutionContext>) {
-        // SAFETY: fn contract.
-        let released = unsafe { context.as_ref() };
-        if released.owns_nothing() {
-            // SAFETY: fn contract.
-            unsafe { self.free_graph_context(released.id()) };
-            return;
-        }
-        let task = GraphContextStopAndFree(released.id());
-        self.enqueue_task(bun_event_loop::Task::new::<GraphContextStopAndFree>(task));
-    }
-
-    /// # Safety
-    /// The context owns nothing, and nothing borrows it.
-    unsafe fn free_graph_context(&self, id: crate::ContextId) {
-        drop(
-            self.graph_contexts
-                .with_mut(|contexts| contexts.fetch_swap_remove(&id)),
-        );
     }
 
     /// From here no script runs on this VM: JS entry is refused at the
@@ -2298,9 +2268,11 @@ impl GraphContext {
 }
 
 impl Drop for GraphContext {
+    /// Can run in a GC finalizer, where nothing may be closed and the frames below can borrow the context.
     fn drop(&mut self) {
-        // SAFETY: as in `stop`, and this is the last use.
-        unsafe { VirtualMachine::get().release_graph_context(self.0) };
+        let task = GraphContextStopAndFree(self.id());
+        VirtualMachine::get()
+            .enqueue_task(bun_event_loop::Task::new::<GraphContextStopAndFree>(task));
     }
 }
 
@@ -2345,7 +2317,7 @@ impl DeadContextStopAgain {
     }
 }
 
-/// [`VirtualMachine::release_graph_context`]'s task.
+/// The task that dropping a [`GraphContext`] queues.
 pub struct GraphContextStopAndFree(crate::ContextId);
 
 impl bun_event_loop::Taskable for GraphContextStopAndFree {
@@ -2364,8 +2336,7 @@ impl GraphContextStopAndFree {
     /// Nothing borrows the context.
     pub unsafe fn run(self, vm: &VirtualMachine) {
         GraphContextStopAgain::run(vm, self.0);
-        // SAFETY: it has stopped, and fn contract.
-        unsafe { vm.free_graph_context(self.0) };
+        drop((vm.graph_contexts).with_mut(|contexts| contexts.fetch_swap_remove(&self.0)));
     }
 }
 
@@ -2897,8 +2868,10 @@ impl VirtualMachine {
             commonjs_custom_extensions: JsCell::default(),
             has_mutated_built_in_extensions: Cell::new(0),
             initial_script_execution_context_identifier: context_id,
-            root_context: crate::ScriptExecutionContext::root(),
-            dead_context: crate::ScriptExecutionContext::dead(),
+            // SAFETY: nothing borrows `vm` before it is written to its allocation, where it stays until it drops.
+            root_context: unsafe { crate::ScriptExecutionContext::root() },
+            // SAFETY: as above.
+            dead_context: unsafe { crate::ScriptExecutionContext::dead() },
             graph_contexts: JsCell::default(),
             entered_context: Cell::new(None),
             is_in_on_resolve: Cell::new(false),

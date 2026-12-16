@@ -204,20 +204,19 @@ enum Phase {
 /// not a correctness invariant.
 const N_HTTP_METHODS: usize = 36;
 
-bun_jsc::impl_abort_handle_owner!(
-    [const SSL: bool] NewServer<SSL>,
-    abort_handle,
-    |this, cause| {
-        let connections = match cause {
+bun_core::intrusive_field!([const SSL: bool] NewServer<SSL>, abort_handle: bun_jsc::AbortHandleOf<Self>);
+// SAFETY: neither `schedule_deinit`, its task nor `drop` moves `abort_handle`.
+// Only the creating thread takes and releases refs, none at count 0.
+unsafe impl<const SSL: bool> bun_jsc::RefCountedAbortHandleOwner for NewServer<SSL> {
+    fn on_abort(self: bun_ptr::RefPtr<Self>, cause: bun_jsc::AbortCause) {
+        self.stop(match cause {
             bun_jsc::AbortCause::ContextStopped(bun_jsc::StopReason::VmTeardown) => {
                 Connections::CloseAsThreadEnds
             }
             _ => Connections::Close,
-        };
-        // SAFETY: trait contract — `this` is live (armed ⇒ not deinit'd).
-        unsafe { &*this }.stop(connections)
+        })
     }
-);
+}
 
 #[derive(bun_ptr::RefCounted)]
 #[ref_count(destroy_box = Self::schedule_deinit)]
@@ -278,10 +277,10 @@ pub(crate) struct NewServer<const SSL: bool> {
     /// Set while a frame applies a phase or closes sockets. Reports that arrive meanwhile wait for that frame, and `schedule_deinit` doesn't free the server under it.
     phase_held: core::cell::Cell<bool>,
     /// Armed while listening: the server stops with the context that started it.
-    pub(crate) abort_handle: jsc::AbortHandleOf<Self>,
+    abort_handle: jsc::AbortHandleOf<Self>,
     /// The context of the script that started the server: what a request makes before its
     /// handler runs (its `AbortSignal`) belongs to it.
-    pub(crate) context: core::cell::Cell<jsc::ContextId>,
+    context: core::cell::Cell<jsc::ContextId>,
     pub(crate) request_pool: bun_ptr::BackRef<RequestPool<SSL, false>>,
     /// Null until `listen()` creates an HTTP/2 or HTTP/3 app.
     pub(crate) mux_request_pool: core::cell::Cell<*const RequestPool<SSL, true>>,
@@ -2312,6 +2311,15 @@ impl<const SSL: bool> NewServer<SSL> {
     #[inline]
     pub(crate) fn context(&self) -> &jsc::ScriptExecutionContext {
         self.vm().context_of(self.context.get())
+    }
+    /// Leaves the previous context; the server now stops with `context`.
+    pub(crate) fn join_context(
+        self: &bun_ptr::RefPtr<Self>,
+        context: &jsc::ScriptExecutionContext,
+    ) {
+        self.abort_handle.leave();
+        self.context.set(context.id());
+        jsc::AbortHandle::arm_owner(self, context);
     }
     #[inline(always)]
     pub(crate) fn config(&self) -> &ServerConfig {

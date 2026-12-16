@@ -282,9 +282,9 @@ impl<const SSL: bool, const MUX: bool> AnyRefCounted for RequestContext<SSL, MUX
         // SAFETY: caller contract.
         unsafe { (*this).deref() }
     }
-    unsafe fn rc_has_one_ref(this: *const Self) -> bool {
+    unsafe fn rc_count(this: *const Self) -> u32 {
         // SAFETY: caller contract.
-        unsafe { (*this).ref_count.get() == 1 }
+        unsafe { (*this).ref_count.get().into() }
     }
 }
 

@@ -8,11 +8,13 @@
 //! The [`DomContext`](crate::webcore::DomContext) of a graph owns its context.
 
 use core::cell::Cell;
-use core::marker::PhantomData;
+use core::marker::{PhantomData, PhantomPinned};
+use core::pin::Pin;
 use core::ptr;
 
 use bun_core::IntrusiveField;
 use bun_event_loop::EventLoopTimer::{Clock, EventLoopTimer, OwnedTimer, Tag};
+use bun_ptr::{AnyRefCounted, RefPtr};
 
 use crate::virtual_machine::SweepResult;
 use crate::{AbortSignal, AbortSignalRef, JSValue, JsCell, VirtualMachineRef, WeakDomContext};
@@ -59,6 +61,8 @@ pub struct ScriptExecutionContext {
     dom_context: WeakDomContext,
     /// A graph's context: its [`ScriptTimer`]s that have not been freed. A VM's own contexts walk the timer heap.
     timers: JsCell<bun_collections::ArrayHashMap<*const EventLoopTimer, ()>>,
+    /// Pinned because armed handles store a pointer to this struct.
+    _pin: PhantomPinned,
 }
 
 /// The node of a timer that script set: `setTimeout`, `setInterval`, `setImmediate`, `AbortSignal.timeout`.
@@ -138,6 +142,7 @@ impl ScriptExecutionContext {
             stop_again_queued: Cell::new(false),
             dom_context: WeakDomContext::default(),
             timers: JsCell::new(Default::default()),
+            _pin: PhantomPinned,
         }
     }
 
@@ -149,7 +154,8 @@ impl ScriptExecutionContext {
     /// `VirtualMachine::root_context`: it owns the native work of every global the VM makes.
     /// Its identifier is the first global's ([`bind`](Self::bind)), which does not change: the
     /// globals `bun test --isolate` makes inherit it.
-    pub(crate) fn root() -> Self {
+    /// SAFETY: once borrowed, the value is pinned: it does not move, and it drops before its memory is freed.
+    pub(crate) unsafe fn root() -> Self {
         Self::new()
     }
 
@@ -159,20 +165,19 @@ impl ScriptExecutionContext {
     }
 
     /// `VirtualMachine::dead_context`: stopped from the start.
-    pub(crate) fn dead() -> Self {
+    /// SAFETY: as [`root`](Self::root).
+    pub(crate) unsafe fn dead() -> Self {
         let context = Self::new();
         context.id.set(ContextId::DEAD);
         context.stopped.set(true);
         context
     }
 
-    pub(crate) fn for_graph(id: ContextId, dom_context: WeakDomContext) -> Self {
-        let context = Self {
-            dom_context,
-            ..Self::new()
-        };
+    pub(crate) fn for_graph(id: ContextId, dom_context: WeakDomContext) -> Pin<Box<Self>> {
+        let mut context = Self::new();
+        context.dom_context = dom_context;
         context.id.set(id);
-        context
+        Box::pin(context)
     }
 
     /// This one outlives it until what it still owns is closed.
@@ -219,16 +224,7 @@ impl ScriptExecutionContext {
         self.timers.take()
     }
 
-    /// Nothing is armed and no client socket is open: freeing it strands nothing.
-    pub(crate) fn owns_nothing(&self) -> bool {
-        self.tail.get().is_null()
-            && self
-                .socket_groups
-                .get()
-                .is_none_or(|groups| groups.is_empty())
-    }
-
-    /// As [`owns_nothing`](Self::owns_nothing), but for what only waits to be closed with the context.
+    /// No client socket is open, and nothing is armed but what only waits to be closed with the context.
     pub(crate) fn owns_nothing_that_runs_script(&self) -> bool {
         let mut handle = self.tail.get();
         // SAFETY: a linked handle is live until it is unlinked.
@@ -301,6 +297,16 @@ impl ScriptExecutionContext {
     }
 }
 
+/// The `on_abort` of a handle that is unlinked here is not called.
+impl Drop for ScriptExecutionContext {
+    fn drop(&mut self) {
+        // SAFETY: linked ⇒ live.
+        while let Some(handle) = unsafe { self.tail.get().as_ref() } {
+            self.unlink(handle);
+        }
+    }
+}
+
 /// The handle an owner of cancellable native work embeds: membership in the
 /// [`ScriptExecutionContext`] that started the work, and optionally the
 /// `AbortSignal` script passed for it. The owner's one callback runs when
@@ -324,6 +330,8 @@ pub struct AbortHandle {
     only_waits_to_be_closed: core::cell::Cell<bool>,
     /// The owner calls no script when `signal` fires.
     aborts_silently: Cell<bool>,
+    /// `!Unpin`: the lists still write to the links while the owner is being dropped.
+    _pin: PhantomPinned,
 }
 
 /// The handles that follow an `AbortSignal`, oldest first. Each holds a ref on the signal, which owns this.
@@ -406,6 +414,7 @@ impl AbortHandle {
             context_stopped: core::cell::Cell::new(false),
             only_waits_to_be_closed: core::cell::Cell::new(false),
             aborts_silently: Cell::new(false),
+            _pin: PhantomPinned,
         };
         AbortHandleOf(handle, PhantomData)
     }
@@ -439,8 +448,7 @@ impl AbortHandle {
 
     #[inline]
     fn context(&self) -> Option<&ScriptExecutionContext> {
-        // SAFETY: a context outlives the handles linked into it (it unlinks
-        // them all when it stops).
+        // SAFETY: a context is pinned, and unlinks the handles linked into it when it drops.
         unsafe { self.context.get().as_ref() }
     }
 
@@ -474,17 +482,21 @@ impl AbortHandle {
     unsafe fn follow(this: *mut Self, signal: AbortSignalRef) {
         // SAFETY: fn contract.
         let handle = unsafe { &*this };
-        handle.unfollow();
+        // This call and `did_gain_observer` can run finalizers, which must find the handle consistent.
         let reason = signal.reason_for_late_follower();
-        if reason.is_none() {
-            // SAFETY: fn contract. `unfollow` unlinked it, and it is about to hold the signal.
-            unsafe { signal.followers().push(this) };
-            signal.did_gain_observer();
-        }
+        handle.unfollow();
+        let signal_ptr = ptr::from_ref::<AbortSignal>(&signal);
         handle.signal.set(Some(signal));
-        if let Some(reason) = reason {
-            // SAFETY: fn contract.
-            unsafe { (handle.on_abort)(this, AbortCause::Signal(reason)) };
+        // SAFETY: fn contract. `unfollow` unlinked the handle, which holds a ref on the signal. A finalizer can release
+        // that ref, but `did_gain_observer` only runs one while it roots the JS object, which holds another.
+        unsafe {
+            match reason {
+                Some(reason) => (handle.on_abort)(this, AbortCause::Signal(reason)),
+                None => {
+                    (*signal_ptr).followers().push(this);
+                    (*signal_ptr).did_gain_observer();
+                }
+            }
         }
     }
 
@@ -522,39 +534,75 @@ impl Drop for AbortHandle {
     }
 }
 
-/// Implemented by the owner that embeds an [`AbortHandle`]; gives it
-/// [`arm_owner`](AbortHandle::arm_owner) / [`follow_owner`](AbortHandle::follow_owner)
-/// with the container-of recovery written once. Use [`impl_abort_handle_owner!`].
+/// The owner that embeds an [`AbortHandle`]. Use [`impl_abort_handle_owner!`] or [`RefCountedAbortHandleOwner`].
 pub trait AbortHandleOwner: IntrusiveField<AbortHandleOf<Self>> {
     /// JS thread. `this` may free itself.
     ///
     /// # Safety
-    /// `this` is live and is the pointer passed to [`arm_owner`](AbortHandle::arm_owner).
+    /// `this` is live and was passed to [`AbortHandle::arm_owner_raw`] or [`AbortHandle::follow_signal_raw`].
     unsafe fn on_abort(this: *mut Self, cause: AbortCause);
+}
+
+/// [`AbortHandleOwner`] for a reference-counted type.
+/// SAFETY: `Self` is dropped in place before it is freed. `Drop::drop` and the `destroy` or `destroy_box` hook can run
+/// while the handle is armed or follows a signal: none moves the handle (`mem::swap`, `mem::replace`). `rc_count` is
+/// the number of refs, and no ref is taken at count 0. Only the creating thread accesses the handle or releases the
+/// last ref.
+pub unsafe trait RefCountedAbortHandleOwner:
+    AnyRefCounted + IntrusiveField<AbortHandleOf<Self>> + 'static
+{
+    /// Not called once the last ref is released.
+    fn on_abort(self: RefPtr<Self>, cause: AbortCause);
+}
+
+impl<O: RefCountedAbortHandleOwner> AbortHandleOwner for O {
+    unsafe fn on_abort(this: *mut Self, cause: AbortCause) {
+        // SAFETY: the handle has not dropped, so `this` is not freed, and no other thread takes the refcount to 0.
+        unsafe {
+            if O::rc_count(this) != 0 {
+                RefPtr::init_ref(this).on_abort(cause);
+            }
+        }
+    }
 }
 
 impl AbortHandle {
     unsafe fn owner_aborted<O: AbortHandleOwner>(handle: *mut AbortHandle, cause: AbortCause) {
-        // SAFETY: armed/followed through `*_owner::<O>`, so `handle` is `O`'s field.
+        // SAFETY: linked through `arm_owner_raw::<O>` or `follow_signal_raw::<O>`, so `handle` is `O`'s field.
         unsafe { O::on_abort(O::from_field_ptr(handle.cast()), cause) }
     }
 
     /// Join `context` (JS thread): from here until the handle is disarmed,
     /// `O::on_abort(owner, ..)` runs if `context` stops. A no-op if already armed.
-    ///
-    /// # Safety
-    /// `owner` is live and heap-pinned until its handle is disarmed or dropped.
-    pub unsafe fn arm_owner<O: AbortHandleOwner>(owner: *mut O, context: &ScriptExecutionContext) {
-        // SAFETY: fn contract.
-        unsafe { Self::arm(O::field_of(owner).cast(), context) }
+    pub fn arm_owner<O: RefCountedAbortHandleOwner>(
+        owner: &RefPtr<O>,
+        context: &ScriptExecutionContext,
+    ) {
+        // SAFETY: the handle drops in place, before the allocation is freed (`RefCountedAbortHandleOwner`).
+        unsafe { Self::arm_owner_raw(owner.as_ptr(), context) }
     }
 
     /// `O::on_abort(owner, ..)` also runs when `signal` fires; before this
     /// returns if it already has.
-    ///
-    /// # Safety
-    /// As [`arm_owner`](Self::arm_owner).
-    pub unsafe fn follow_owner<O: AbortHandleOwner>(owner: *mut O, signal: AbortSignalRef) {
+    pub fn follow_signal<O: RefCountedAbortHandleOwner>(owner: &RefPtr<O>, signal: AbortSignalRef) {
+        // SAFETY: as in `arm_owner`.
+        unsafe { Self::follow_signal_raw(owner.as_ptr(), signal) }
+    }
+
+    /// As [`arm_owner`](Self::arm_owner), by pointer.
+    /// SAFETY: `owner` is live and heap-pinned (a `JsPayload`: in its rooted wrapper) until its handle is disarmed or
+    /// dropped.
+    pub unsafe fn arm_owner_raw<O: AbortHandleOwner>(
+        owner: *mut O,
+        context: &ScriptExecutionContext,
+    ) {
+        // SAFETY: fn contract.
+        unsafe { Self::arm(O::field_of(owner).cast(), context) }
+    }
+
+    /// As [`follow_signal`](Self::follow_signal), by pointer.
+    /// SAFETY: as [`arm_owner_raw`](Self::arm_owner_raw).
+    pub unsafe fn follow_signal_raw<O: AbortHandleOwner>(owner: *mut O, signal: AbortSignalRef) {
         // SAFETY: fn contract.
         unsafe { Self::follow(O::field_of(owner).cast(), signal) }
     }
@@ -562,12 +610,23 @@ impl AbortHandle {
 
 /// `impl_abort_handle_owner!(Owner, field, |this, cause| body)`: `Owner` embeds
 /// an [`AbortHandleOf`] at `field`; `body` is [`AbortHandleOwner::on_abort`].
-/// Generic owners: `impl_abort_handle_owner!([const N: bool] Owner<N>, field, ..)`.
+/// With `Owner: JsPayload`, `this` borrows a [`WrapperGuard`](crate::WrapperGuard).
 #[macro_export]
 macro_rules! impl_abort_handle_owner {
-    ([$($generics:tt)*] $Owner:ty, $field:ident, |$this:ident, $cause:ident| $body:expr) => {
-        ::bun_core::intrusive_field!([$($generics)*] $Owner, $field: $crate::AbortHandleOf<Self>);
-        impl<$($generics)*> $crate::script_execution_context::AbortHandleOwner for $Owner {
+    ($Owner:ty: JsPayload, $field:ident, |$this:ident, $cause:ident| $body:expr) => {
+        $crate::impl_abort_handle_owner!($Owner, $field, |this, $cause| {
+            const { assert!(<$Owner as $crate::bindgen::JsPayload>::SHARED_THIS) };
+            // SAFETY: the owner is in its rooted wrapper (`arm_owner_raw`), and no member takes `&mut self`.
+            let $this = &unsafe {
+                let wrapper = $crate::bindgen::JsPayload::wrapper_value(&*this);
+                $crate::WrapperGuard::from_parts(wrapper, ::core::ptr::NonNull::new_unchecked(this))
+            };
+            $body
+        });
+    };
+    ($Owner:ty, $field:ident, |$this:ident, $cause:ident| $body:expr) => {
+        ::bun_core::intrusive_field!($Owner, $field: $crate::AbortHandleOf<Self>);
+        impl $crate::script_execution_context::AbortHandleOwner for $Owner {
             unsafe fn on_abort(
                 $this: *mut Self,
                 $cause: $crate::script_execution_context::AbortCause,
@@ -575,9 +634,6 @@ macro_rules! impl_abort_handle_owner {
                 $body
             }
         }
-    };
-    ($Owner:ty, $field:ident, |$this:ident, $cause:ident| $body:expr) => {
-        $crate::impl_abort_handle_owner!([] $Owner, $field, |$this, $cause| $body);
     };
 }
 

@@ -3253,7 +3253,7 @@ unsafe extern "C" fn napi_create_threadsafe_function(
     // (Unless the context whose script is creating it stops first.)
     // SAFETY: `threads_ref` keeps the allocation until `run_finalizer_and_release` has left the context.
     unsafe {
-        bun_jsc::AbortHandle::arm_owner(ptr::from_ref(js).cast_mut(), vm.context_of_caller())
+        bun_jsc::AbortHandle::arm_owner_raw(ptr::from_ref(js).cast_mut(), vm.context_of_caller())
     };
     function.tracker.did_schedule(vm.global());
 

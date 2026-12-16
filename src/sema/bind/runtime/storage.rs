@@ -218,6 +218,7 @@ define_tables! {
             evaluated_idents: S::List<u64>,
             eval_visible_symbols: S::List<u64>,
             idents_behind_eval_variables: S::List<u64>,
+            symbols_named_by_exports: S::Few<u64>,
             store_targets: S::List<u64>,
         }
     }
@@ -237,6 +238,9 @@ define_tables! {
 
 define_tables! {
     pub(in crate::bind) struct BindingStabilitiesIn<S> {
+        sorted {
+            initialized_first: S::Few<SymbolId> = |&symbol| symbol,
+        }
         lists {
             stabilities: S::List<BindingStability>,
             initializers: S::List<Option<Decl>>,

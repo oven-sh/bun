@@ -287,8 +287,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let ends = self.end_finder(class.file);
         match ends.find_end(heritage) {
             Some(parameter @ LinkEnd::Parameter { .. }) => {
-                let calls = self.prototype_links(class.file).calls();
-                let passed = ends.find_only_end_passed(calls, parameter);
+                let passed = self.find_end_passed(class.file, parameter);
                 passed.is_none().then_some(UnknownParent::Parameter)
             }
             Some(_) => None,
@@ -297,14 +296,24 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         }
     }
 
+    fn find_end_passed(&mut self, file: FileId, parameter: LinkEnd) -> Option<LinkEnd> {
+        let ends = self.end_finder(file);
+        let calls = self.prototype_links(file).calls();
+        ends.find_only_end_passed(calls, parameter).or_else(|| {
+            let LinkEnd::Parameter { function, index } = parameter else {
+                return None;
+            };
+            let mixin = FunctionRef { file, function };
+            let class = (self.inputs.named_values).find_class_passed_to_mixin(mixin, index)?;
+            Some(LinkEnd::Declaration(class))
+        })
+    }
+
     pub fn class_parent(&mut self, class: ClassRef) -> Option<ClassParent> {
         let heritage = self.c.hir(class.file)[class.class].extends.some()?;
         let ends = self.end_finder(class.file);
         let parent = match ends.find_end(heritage)? {
-            parameter @ LinkEnd::Parameter { .. } => {
-                let calls = self.prototype_links(class.file).calls();
-                ends.find_only_end_passed(calls, parameter)?
-            }
+            parameter @ LinkEnd::Parameter { .. } => self.find_end_passed(class.file, parameter)?,
             end => end,
         };
         let parent = parent.as_parent()?;

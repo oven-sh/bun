@@ -6,11 +6,18 @@ use std::sync::{Arc, OnceLock};
 use bstr::BStr;
 use bun_bundler::bundle_v2::FileMap;
 use bun_core::{Global, Output, ZBox, env_var};
+use bun_crash_handler::build_id::write_hexadecimal;
+use bun_exe_format::identity::find_process_identity;
+use bun_jsc::compiled_program::identity_error_sentence;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_options_types::aot_options::ReadListener;
 use bun_options_types::context::{HotReload, TestGlobals};
 use bun_options_types::schema::api::DotEnvBehavior;
-use bun_standalone_graph::Graph;
+use bun_resolver::compiled_program::{
+    FILE_IN_PLACE_OF_EXECUTABLE, FileInPlaceOfExecutable, ProgramFileStart,
+};
+use bun_standalone_graph::program_file::{NAME_OF_THIS_BUN, Trailer, offset_of_graph};
+use bun_standalone_graph::{Error as GraphError, Graph};
 use bun_sys::{Fd, File, Maybe, O};
 use bun_threading::Guarded;
 use bun_watcher::{Evictions, OwnedWatcher, WatchEvent, WatchList, Watcher, WatcherContext};
@@ -25,6 +32,9 @@ static IS_FROM_DESCRIPTOR: AtomicBool = AtomicBool::new(false);
 static GRAPH_DESCRIPTOR: OnceLock<Fd> = OnceLock::new();
 static IS_CHECKED: AtomicBool = AtomicBool::new(false);
 static FILES_OF_CHECK: OnceLock<Vec<Box<[u8]>>> = OnceLock::new();
+static TEST_FILES_FOUND_BEFORE_BUILD: OnceLock<FoundTestFiles> = OnceLock::new();
+/// `Compilation::importers`
+static IMPORTERS: OnceLock<Vec<(Vec<u8>, Vec<u8>)>> = OnceLock::new();
 static CLEARS_TERMINAL: AtomicBool = AtomicBool::new(false);
 static RUNNING_TEST_FILE: Guarded<Vec<u8>> = Guarded::new(Vec::new());
 static REFUSED_CHANGES: Guarded<Vec<Vec<u8>>> = Guarded::new(Vec::new());
@@ -135,9 +145,25 @@ pub(crate) fn files_in_memory() -> Option<&'static FileMap> {
     *STAND_IN.lock()
 }
 
+/// What `bun test` found, before `--changed` and `--shard` choose from it.
+#[derive(Default)]
+pub(crate) struct FoundTestFiles {
+    pub(crate) paths: Vec<Box<[u8]>>,
+    pub(crate) search_count: usize,
+}
+
+pub(crate) fn test_files_found_before_build() -> Option<&'static FoundTestFiles> {
+    TEST_FILES_FOUND_BEFORE_BUILD.get()
+}
+
 #[cold]
 #[inline(never)]
-pub(crate) fn start(ctx: Context<'_>, entry_points: Vec<Box<[u8]>>, test_file_count: usize) -> ! {
+pub(crate) fn start(
+    ctx: Context<'_>,
+    entry_points: Vec<Box<[u8]>>,
+    test_file_count: usize,
+    found_test_files: &FoundTestFiles,
+) -> ! {
     let typed: Vec<&'static [u8]> = bun_core::argv()
         .into_iter()
         .skip(1 + bun_core::bun_options_argc())
@@ -222,8 +248,13 @@ pub(crate) fn start(ctx: Context<'_>, entry_points: Vec<Box<[u8]>>, test_file_co
         Some(_) => &[],
         None => &outcome.names_added_to_builtins,
     };
-    let check_result = (watched.is_some() || !names_added.is_empty())
-        .then(|| write_check_result(watched, names_added));
+    let importers = &outcome.importers[..];
+    let has_result = watched.is_some()
+        || !names_added.is_empty()
+        || !importers.is_empty()
+        || !found_test_files.paths.is_empty();
+    let check_result =
+        has_result.then(|| write_check_result(watched, importers, found_test_files, names_added));
     let handover = match program {
         Some(_) => Handover {
             flag: HandoverFlag::Graph,
@@ -505,7 +536,12 @@ fn exit_or_wait_for_change(watched: Option<&'static WatchedFiles>) -> ! {
 
 /// The files that the build has read, each with a zero byte behind it, and one more zero byte. Then the names: the holder and the
 /// length of the name, four bytes each, and the name, which may hold any byte.
-fn write_check_result(watched: Option<&WatchedFiles>, names_added: &[(u32, Vec<u8>)]) -> Vec<u8> {
+fn write_check_result(
+    watched: Option<&WatchedFiles>,
+    importers: &[(Vec<u8>, Vec<u8>)],
+    found_test_files: &FoundTestFiles,
+    names_added: &[(u32, Vec<u8>)],
+) -> Vec<u8> {
     let mut paths = watched.map_or_else(Vec::new, |watched| {
         core::mem::take(&mut *watched.paths.lock())
     });
@@ -514,6 +550,20 @@ fn write_check_result(watched: Option<&WatchedFiles>, names_added: &[(u32, Vec<u
     let mut result = Vec::new();
     for path in paths {
         result.extend_from_slice(&path);
+        result.push(0);
+    }
+    result.push(0);
+    for path in importers
+        .iter()
+        .flat_map(|(file, importer)| [file, importer])
+    {
+        result.extend_from_slice(path);
+        result.push(0);
+    }
+    result.push(0);
+    result.extend_from_slice(&(found_test_files.search_count as u32).to_ne_bytes());
+    for path in &found_test_files.paths {
+        result.extend_from_slice(path);
         result.push(0);
     }
     result.push(0);
@@ -681,7 +731,7 @@ fn write_to_unnamed_file(parts: &[&[u8]], first: ProgramFile) -> Maybe<Fd> {
     let mut is_last_try = false;
     loop {
         let (error, kind) = match create_unnamed_file(first) {
-            Ok((file, kind)) => match write_to_empty_file(file.fd(), parts) {
+            Ok((file, kind)) => match write_to_empty_file(file.fd(), kind, parts) {
                 Ok(()) => return Ok(file.into_raw()),
                 Err(error) => (error, kind),
             },
@@ -702,11 +752,12 @@ fn write_to_unnamed_file(parts: &[&[u8]], first: ProgramFile) -> Maybe<Fd> {
 
 /// `parts`, one behind the other.
 #[cfg(unix)]
-fn write_to_empty_file(descriptor: Fd, parts: &[&[u8]]) -> Maybe<()> {
+fn write_to_empty_file(descriptor: Fd, kind: ProgramFile, parts: &[&[u8]]) -> Maybe<()> {
     #[cfg(target_os = "linux")]
-    if copy_into_mapping_of_empty_file(descriptor, parts) {
+    if copy_into_mapping_of_empty_file(descriptor, kind, parts) {
         return Ok(());
     }
+    let _ = kind;
     write_from_position(descriptor, 0, parts)
 }
 
@@ -738,7 +789,7 @@ pub(crate) fn write_program_or_exit(parts: &[&[u8]]) -> WrittenProgram {
 ///
 /// `false`: the file holds nothing that counts, and the caller writes it.
 #[cfg(target_os = "linux")]
-fn copy_into_mapping_of_empty_file(descriptor: Fd, parts: &[&[u8]]) -> bool {
+fn copy_into_mapping_of_empty_file(descriptor: Fd, kind: ProgramFile, parts: &[&[u8]]) -> bool {
     const MIN_BYTES: usize = 16 << 20;
     const MIN_BYTES_OF_THREAD: usize = 4 << 20;
     let length: usize = parts.iter().map(|part| part.len()).sum();
@@ -746,7 +797,11 @@ fn copy_into_mapping_of_empty_file(descriptor: Fd, parts: &[&[u8]]) -> bool {
         return false;
     }
     // A store to a page that there is no room for ends the process. With the room taken first, it is an error of this call.
-    if !bun_sys::linux::fallocate(descriptor.native(), 0, length as i64) {
+    let has_room = match kind == ProgramFile::Memfd && !may_refuse_memory() {
+        true => bun_sys::ftruncate(descriptor, length as i64).is_ok(),
+        false => bun_sys::linux::fallocate(descriptor.native(), 0, length as i64),
+    };
+    if !has_room {
         return false;
     }
     let (access, flags) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED);
@@ -764,8 +819,20 @@ fn copy_into_mapping_of_empty_file(descriptor: Fd, parts: &[&[u8]]) -> bool {
         shares.extend(target.chunks_mut(share).zip(part.chunks(share)));
         room = behind;
     }
-    for_each_on_threads(shares, |(target, source)| target.copy_from_slice(source));
+    let pool = bun_threading::work_pool::WorkPool::get();
+    if pool.has_workers() {
+        let copy = |(): &(), share: &mut (&mut [u8], &[u8]), _| share.0.copy_from_slice(share.1);
+        pool.each_ptr((), copy, &mut shares);
+    } else {
+        for_each_on_threads(shares, |(target, source)| target.copy_from_slice(source));
+    }
     true
+}
+
+#[cfg(target_os = "linux")]
+fn may_refuse_memory() -> bool {
+    let setting = File::read_from(Fd::cwd(), b"/proc/sys/vm/overcommit_memory");
+    !setting.is_ok_and(|text| matches!(text.first(), Some(b'0' | b'1')))
 }
 
 /// `run` for each of `tasks`, on this thread and on as many others as there are further tasks. Where the system has reached a limit
@@ -1022,120 +1089,222 @@ pub(crate) fn use_graph_descriptor(text: &[u8]) {
     Global::exit(1)
 }
 
-#[cfg(not(bun_locked_environment))]
+#[cfg(all(unix, not(bun_locked_environment)))]
 pub(crate) fn writes_program_alone() -> bool {
     bun_core::getenv_z(bun_core::zstr!("BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING")).is_some()
         && env_var::BUN_AOT_WRITES_PROGRAM_ALONE.get() == Some(true)
 }
 
-#[cfg(bun_locked_environment)]
+#[cfg(not(all(unix, not(bun_locked_environment))))]
 pub(crate) fn writes_program_alone() -> bool {
     false
 }
 
-/// The program begins behind it, at the head of a page of any machine.
-const ROOM_OF_LAUNCHER: usize = 64 * 1024;
-
 /// The file can be started as the executable could: a shell script at its head starts this Bun with the file.
-#[cfg(unix)]
-pub(crate) fn write_program_alone(
-    directory: Fd,
-    path: &[u8],
-    program: &[u8],
-    build_id: &[u8; 16],
-) -> Maybe<()> {
-    use bun_sys::close_on_fork;
-
+pub(crate) fn launcher_of_program_file() -> Vec<u8> {
     let bun = bun_core::self_exe_path().unwrap_or(bun_core::zstr!("bun"));
-    let parts: Vec<&[u8]> = bun_core::strings::split(bun.as_bytes(), b"'").collect();
-    let quoted = parts.join(&b"'\\''"[..]);
-    let mut launcher = [
+    [
         &b"#!/bin/sh\ncase \"$0\" in /*) file=\"$0\";; *) file=\"$PWD/$0\";; esac\n"[..],
         b"export BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING=\"${BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING-launcher}\"\n",
-        b"exec '",
-        &quoted,
-        b"' --aot-program-file=\"$file\" --aot-program-argv0=\"$0\" \"$@\"\n",
+        b"exec ",
+        &to_shell_word(bun.as_bytes()),
+        b" --aot-program-file=\"$file\" --aot-program-argv0=\"$0\" \"$@\"\n",
     ]
-    .concat();
-    launcher.resize(ROOM_OF_LAUNCHER - build_id.len(), b'\n');
-    launcher.extend_from_slice(build_id);
-    let flags = O::WRONLY | O::CREAT | O::TRUNC | O::CLOEXEC;
-    let path = ZBox::from_bytes(path);
-    let file = close_on_fork::File::openat(directory, &path, flags, 0o755)?;
-    file.write_all(&launcher)?;
-    file.write_all(program)
+    .concat()
 }
 
-#[cfg(not(unix))]
-pub(crate) fn write_program_alone(
-    directory: Fd,
-    path: &[u8],
-    program: &[u8],
-    _build_id: &[u8; 16],
-) -> Maybe<()> {
-    File::write_file(directory, &ZBox::from_bytes(path), program)
+fn to_shell_word(text: &[u8]) -> Vec<u8> {
+    let is_plain = |byte: &u8| match byte {
+        b'-' | b'.' | b'/' | b':' | b'_' => true,
+        b'\\' => cfg!(windows),
+        byte => byte.is_ascii_alphanumeric(),
+    };
+    if text.iter().all(is_plain) {
+        return text.to_vec();
+    }
+    if cfg!(windows) {
+        return [b"\"", text, b"\""].concat();
+    }
+    let parts: Vec<&[u8]> = bun_core::strings::split(text, b"'").collect();
+    [b"'", &parts.join(&b"'\\''"[..])[..], b"'"].concat()
 }
 
-/// The first word of the command line, with the path of the file. Behind it may stand `--aot-program-argv0=` with what was typed to start the file.
-#[cfg(not(bun_locked_environment))]
-pub(crate) const PROGRAM_FILE_FLAG: &[u8] = b"--aot-program-file=";
+/// With this Bun: no other build runs the file. With the whole path: `--cwd` and scripts leave the shell in another folder.
+pub(crate) fn command_that_runs_program_file(outfile: &[u8]) -> Vec<u8> {
+    let this_bun = bun_core::self_exe_path().map_or(&b"bun"[..], |path| path.as_bytes());
+    let on_path = bun_which::which(env_var::PATH::get().unwrap_or_default(), b"", b"bun");
+    let mut buffer = bun_paths::path_buffer_pool::get();
+    let on_path = on_path.and_then(|found| bun_sys::realpath(&found, &mut buffer).ok());
+    let bun = match on_path == Some(this_bun) {
+        true => b"bun",
+        false => this_bun,
+    };
+    let outfile = ZBox::from_bytes(bun_paths::without_trailing_sep(outfile));
+    let path = bun_sys::realpath(&outfile, &mut buffer).unwrap_or(outfile.as_bytes());
+    let command = [bun, PROGRAM_FILE_FLAG, path]
+        .map(to_shell_word)
+        .join(&b' ');
+    match cfg!(unix) && env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false) {
+        true => [b"BUN_BE_BUN=1 ", &command[..]].concat(),
+        false => command,
+    }
+}
 
-/// The caller has seen `PROGRAM_FILE_FLAG`.
-#[cfg(not(bun_locked_environment))]
+/// The first word of the command line. Every word behind the path belongs to the program, but for `--aot-program-argv0=`, with which a launcher says what was typed to start the file.
+pub(crate) const PROGRAM_FILE_FLAG: &[u8] = b"--aot-program-file";
+
+#[inline]
+pub(crate) fn has_program_file_flag() -> bool {
+    let first = bun_core::argv().get(1 + bun_core::bun_options_argc());
+    let rest = first.and_then(|first| first.as_bytes().strip_prefix(PROGRAM_FILE_FLAG));
+    matches!(rest, Some([] | [b'=', ..]))
+}
+
+/// The size of the file behind `PROGRAM_FILE_FLAG`, else 0.
+/// Allocates nothing: it is asked before the allocator has started, and before `BUN_OPTIONS` is among the arguments.
+///
+/// # Safety
+/// The arguments are those of `main`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__sizeOfProgramFile(
+    argc: core::ffi::c_int,
+    argv: *const bun_core::CStrRef<'static>,
+) -> usize {
+    // SAFETY: the C runtime passes `argc` strings.
+    let argv = unsafe { core::slice::from_raw_parts(argv, argc as usize) };
+    let first = (argv.get(1)).map(|first| first.to_cstr().to_bytes_with_nul());
+    let rest = first.and_then(|first| first.strip_prefix(PROGRAM_FILE_FLAG));
+    let path = match (rest, argv.get(2)) {
+        (Some([b'=', path @ ..]), _) => path.as_ptr().cast(),
+        (Some([0]), Some(path)) => path.as_ptr(),
+        _ => return 0,
+    };
+    let mut status: libc::stat = bun_core::ffi::zeroed();
+    // SAFETY: `path` ends with a NUL, and `status` is writable.
+    match unsafe { libc::fstatat(libc::AT_FDCWD, path, &raw mut status, 0) } {
+        0 => status.st_size as usize,
+        _ => 0,
+    }
+}
+
+fn exit_for_unreadable_program_file(path: &[u8], error: impl bun_core::output::ErrName) -> ! {
+    let path = bun_core::fmt::quote(path);
+    Output::err(error, "could not read the program file {}", (path,));
+    Global::exit(1)
+}
+
+fn exit_for_damaged_program_file(path: &[u8]) -> ! {
+    bun_core::err_generic!(
+        "{} is not a program file, or a part of it is missing",
+        bun_core::fmt::quote(path)
+    );
+    bun_core::note!("bun compile --no-compile-runtime writes program files");
+    Global::exit(1)
+}
+
+/// Exits unless the file is one that this Bun has written.
+fn open_program_file(path: &[u8]) -> (File, Trailer) {
+    // Without `O_NONBLOCK`, opening a named pipe waits for a writer.
+    let opened = File::openat(Fd::cwd(), path, O::RDONLY | O::CLOEXEC | O::NONBLOCK, 0)
+        .and_then(|file| Ok((Trailer::read(&file)?, file)));
+    let (trailer, file) = match opened {
+        Ok((Some(trailer), file)) => (trailer, file),
+        Ok((None, _)) => exit_for_damaged_program_file(path),
+        Err(error) => exit_for_unreadable_program_file(path, error),
+    };
+    let identity = find_process_identity().unwrap_or_else(|error| {
+        bun_core::err_generic!("--aot-program-file: {}", identity_error_sentence(error));
+        Global::exit(1)
+    });
+    if identity != trailer.identity_of_bun {
+        // One version can have several builds.
+        let [of_file, of_this] =
+            [trailer.identity_of_bun, identity].map(|it| write_hexadecimal(&it));
+        bun_core::err_generic!(
+            "{} was compiled by another build of Bun\n  compiled by  {} [{}]\n  started by   {} [{}]",
+            bun_core::fmt::quote(path),
+            BStr::new(trailer.name_of_bun()),
+            BStr::new(&of_file[..8]),
+            NAME_OF_THIS_BUN,
+            BStr::new(&of_this[..8])
+        );
+        bun_core::note!("run it with the bun that compiled it, or compile it again");
+        Global::exit(1)
+    }
+    (file, trailer)
+}
+
+/// The caller has seen `PROGRAM_FILE_FLAG`. `None`: a launcher was started with `BUN_BE_BUN=1`.
 #[cold]
 #[inline(never)]
-pub(crate) fn load_program_file() -> bun_standalone_graph::Result<Option<&'static Graph>> {
-    use bun_resolver::compiled_program::{FILE_IN_PLACE_OF_EXECUTABLE, FileInPlaceOfExecutable};
-
-    if bun_core::getenv_z(bun_core::zstr!("BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING")).is_none() {
-        return Ok(None);
+pub(crate) fn load_program_file() -> Option<&'static Graph> {
+    if cfg!(bun_hardened) {
+        bun_core::err_generic!(
+            "--aot-program-file is not available in this build of Bun. It only runs compiled code that is part of an executable"
+        );
+        Global::exit(1);
     }
+    if bun_removable_features::is_trimmed() {
+        bun_core::err_generic!(
+            "--aot-program-file needs the whole runtime, and --trim removed parts of this executable. Run bun instead"
+        );
+        Global::exit(1);
+    }
+
     let mut argv = bun_core::argv().to_vec();
     let place = 1 + bun_core::bun_options_argc();
-    let path = &argv.remove(place).as_bytes()[PROGRAM_FILE_FLAG.len()..];
-    let typed =
-        (argv.get(place)).and_then(|next| next.as_bytes().strip_prefix(b"--aot-program-argv0="));
-    if typed.is_some() {
-        argv.remove(place);
-    }
-    let flags = O::RDONLY | O::CLOEXEC;
-    let Ok(descriptor) = bun_sys::openat(Fd::cwd(), &ZBox::from_bytes(path), flags, 0) else {
-        Output::err_generic(
-            "--aot-program-file: {} can't be opened",
-            (bun_core::fmt::quote(path),),
-        );
-        Global::exit(1)
+    let path = match &argv.remove(place).as_bytes()[PROGRAM_FILE_FLAG.len()..] {
+        [b'=', path @ ..] => path,
+        _ if place < argv.len() => argv.remove(place).as_bytes(),
+        _ => b"",
     };
-    let mut head = [0u8; 2];
-    let has_launcher = matches!(bun_sys::pread(descriptor, &mut head, 0), Ok(2)) && head == *b"#!";
-    let offset = if has_launcher { ROOM_OF_LAUNCHER } else { 0 };
-    // As an executable is Bun there.
-    let graph = match env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false) {
-        true => None,
-        false => match Graph::from_descriptor_at(descriptor, offset)? {
-            Some(graph) => Some(graph),
-            None => Graph::exit_without_program(),
+    if path.is_empty() {
+        bun_core::err_generic!("--aot-program-file requires a path");
+        Global::exit(1);
+    }
+    let (file, trailer) = open_program_file(path);
+    let Some(start) = trailer.start() else {
+        exit_for_damaged_program_file(path)
+    };
+    // Without links, like the path of an executable.
+    let real_path = bun_sys::get_fd_path_owned(file.fd()).unwrap_or_else(|_| {
+        let folder = bun_sys::getcwd_alloc().ok();
+        bun_paths::Path::resolve(&[folder.as_ref().map_or(b"", |it| it.as_bytes()), path])
+    });
+    let real_path = real_path.to_zbox();
+    let is_bun = env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false);
+    #[cfg(unix)]
+    bun_crash_handler::watch_program_file(file.fd(), path);
+    let graph = match start {
+        // As an executable is Bun there.
+        ProgramFileStart::ByLauncher if is_bun => None,
+        _ => match Graph::from_descriptor_at(file.into_raw(), offset_of_graph(start)) {
+            Ok(Some(graph)) if graph.compiled_program.is_some() => Some(graph),
+            Err(error @ (GraphError::Sys(_) | GraphError::Alloc(_))) => {
+                exit_for_unreadable_program_file(path, error)
+            }
+            _ => exit_for_damaged_program_file(path),
         },
     };
-
-    let mut build_id = [0u8; 16];
-    let place = (ROOM_OF_LAUNCHER - build_id.len()) as i64;
-    if has_launcher
-        && graph.is_some()
-        && matches!(bun_sys::pread(descriptor, &mut build_id, place), Ok(16))
-    {
-        bun_crash_handler::build_id::set_name_of_program_file(&build_id);
+    if graph.is_some() {
+        bun_crash_handler::build_id::set_name_of_program_file(&trailer.build_id);
     }
 
-    let file = match bun_sys::getcwd_alloc() {
-        Ok(cwd) => bun_paths::Path::resolve(&[cwd.as_bytes(), path]).to_vec(),
-        Err(_) => path.to_vec(),
-    };
-    argv[0] = Box::leak(Box::new(ZBox::from_bytes(typed.unwrap_or(&file)))).as_zstr();
+    let has_launcher = start == ProgramFileStart::ByLauncher;
+    if has_launcher {
+        let typed = (argv.get(place))
+            .and_then(|next| next.as_bytes().strip_prefix(b"--aot-program-argv0="));
+        if typed.is_some() {
+            argv.remove(place);
+        }
+        let typed = ZBox::from_bytes(typed.unwrap_or(real_path.as_bytes()));
+        argv[0] = Box::leak(Box::new(typed)).as_zstr();
+    }
     static ARGV: bun_core::Once<&[&bun_core::ZStr]> = bun_core::Once::new();
     bun_core::set_argv(ARGV.get_or_init(|| argv.leak()));
     // The program finds the environment that the launcher found.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(bun_locked_environment)))]
     if has_launcher {
         let is_of_launcher =
             |variable: &[u8]| variable == b"BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING=launcher";
@@ -1154,10 +1323,10 @@ pub(crate) fn load_program_file() -> bun_standalone_graph::Result<Option<&'stati
         }
     }
     let _ = FILE_IN_PLACE_OF_EXECUTABLE.set(FileInPlaceOfExecutable {
-        path: file.into_boxed_slice(),
-        can_be_started: has_launcher,
+        path: real_path,
+        start,
     });
-    Ok(graph)
+    graph
 }
 
 pub(crate) fn graph() -> Option<&'static Graph> {
@@ -1225,19 +1394,38 @@ fn take_number(bytes: &mut &[u8]) -> Option<u32> {
     Some(u32::from_ne_bytes(*number))
 }
 
-/// `result`: `write_check_result`, or nothing.
-fn remember_check_result(result: &[u8]) {
-    let mut rest = result;
-    let mut files: Vec<Box<[u8]>> = Vec::new();
-    while let Some(end) = bun_core::strings::index_of_char_usize(rest, 0) {
-        let path = &rest[..end];
-        rest = &rest[end + 1..];
+fn take_paths<'a>(bytes: &mut &'a [u8]) -> Vec<&'a [u8]> {
+    let mut paths = Vec::new();
+    while let Some(end) = bun_core::strings::index_of_char_usize(bytes, 0) {
+        let all: &'a [u8] = *bytes;
+        let path = &all[..end];
+        *bytes = &all[end + 1..];
         if path.is_empty() {
             break;
         }
-        files.push(Box::from(path));
+        paths.push(path);
     }
+    paths
+}
+
+/// `result`: `write_check_result`, or nothing.
+fn remember_check_result(result: &[u8]) {
+    let mut rest = result;
+    let files = take_paths(&mut rest).into_iter().map(Box::from).collect();
     let _ = FILES_OF_CHECK.set(files);
+    let importers = take_paths(&mut rest);
+    let (pairs, _) = importers.as_chunks::<2>();
+    let pairs = (pairs.iter()).map(|[file, importer]| (file.to_vec(), importer.to_vec()));
+    let _ = IMPORTERS.set(pairs.collect());
+    if let Some(search_count) = take_number(&mut rest) {
+        let paths: Vec<Box<[u8]>> = take_paths(&mut rest).into_iter().map(Box::from).collect();
+        if !paths.is_empty() {
+            let _ = TEST_FILES_FOUND_BEFORE_BUILD.set(FoundTestFiles {
+                paths,
+                search_count: search_count as usize,
+            });
+        }
+    }
     while let (Some(holder), Some(length)) = (take_number(&mut rest), take_number(&mut rest)) {
         let Some((name, behind)) = rest.split_at_checked(length as usize) else {
             break;
@@ -1460,7 +1648,7 @@ pub(crate) fn write_note_on_refusal(writer: &mut impl bun_io::Write) {
     );
 }
 
-/// `refusals`: "Cannot load '<path>', at <file>:<line>:<column>, while <test file> ran". Each file that asked, once, with the file on disk that makes it the product's.
+/// `refusals`: "Cannot load '<path>', at <file>:<line>:<column>, while <test file> ran". Each file that asked, once, with a file that makes it the product's.
 pub(crate) fn find_why_askers_are_of_product(refusals: &[Vec<u8>]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let top = bun_resolver::fs::FileSystem::get().top_level_dir();
     let top = bun_paths::without_trailing_sep(top);
@@ -1473,17 +1661,12 @@ pub(crate) fn find_why_askers_are_of_product(refusals: &[Vec<u8>]) -> Vec<(Vec<u
         .collect();
     askers.shared_sort();
     askers.dedup();
-    if askers.is_empty() {
-        return Vec::new();
-    }
-    let files = (askers.iter()).map(|asker| bun_paths::Path::from_parts(&[top, asker]).to_vec());
-    let files: Vec<Vec<u8>> = files.collect();
-    let is_compiled = |path: &[u8]| bun_jsc::compiled_program::is_compiled_module(path);
-    let importers = bun_aot::builtins::find_importers_outside_run(top, &files, &is_compiled);
-    (askers.into_iter().zip(importers))
-        .filter_map(|(asker, importer)| {
-            let importer = importer?;
-            let importer = bun_paths::to_portable(bun_paths::strip_prefix(&importer, top)?);
+    let importers = IMPORTERS.get().map_or(&[][..], Vec::as_slice);
+    (askers.into_iter())
+        .filter_map(|asker| {
+            let path = bun_paths::Path::from_parts(&[top, asker]);
+            let (_, importer) = (importers.iter()).find(|(file, _)| **file == *path.as_bytes())?;
+            let importer = bun_paths::to_portable(bun_paths::strip_prefix(importer, top)?);
             Some((asker.to_vec(), importer.into_owned()))
         })
         .collect()

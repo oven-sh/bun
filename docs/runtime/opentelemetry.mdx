@@ -148,6 +148,8 @@ Bun.otel.start();
 
 [`--trim`](/compiler/size) removes tracing from an executable whose code never uses `Bun.otel`. Write `void Bun.otel` to keep `BUN_OTEL=1` working.
 
+An executable built with `bun compile` or `--trim` reads the `[otel]` table only with `--compile-autoload-bunfig`.
+
 ## Environment variables
 
 A variable with `OTLP_` in its name also has a form with `OTLP_TRACES_`, which wins.

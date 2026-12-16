@@ -1077,6 +1077,8 @@ pub struct PropertyUse {
     pub count_estimate: u32,
     /// Some read is called, as `X.name()` or a template tag, with `X` as `this`.
     pub is_call_target: bool,
+    /// `emitDecoratorMetadata` reads it, so a name that a namespace lacks is a type.
+    pub may_be_type: bool,
 }
 
 impl Default for Part {

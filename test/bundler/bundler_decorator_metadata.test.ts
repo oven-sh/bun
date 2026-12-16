@@ -1274,6 +1274,51 @@ describe("bundler", () => {
     },
   });
 
+  for (const [name, options] of Object.entries({
+    "": {},
+    Minified: { minifySyntax: true, minifyIdentifiers: true, minifyWhitespace: true },
+    CommonJS: { format: "cjs" as const },
+  })) {
+    itBundled(`decorator_metadata/DottedTypeKeepsOnlyWhatItNames${name}`, {
+      files: {
+        "/entry.ts": /* ts */ `
+          import { z, Types, Services, Dynamic, Kind } from "./lib";
+          import { promises } from "node:fs";
+          Reflect.metadata = (key, types) => () => {
+            if (key === "design:paramtypes") console.log(types.map(type => type.id ?? type.name ?? type).join());
+          };
+          function d1() {}
+          class Foo {
+            @d1 types(a: z.infer<1>, b: Types.Type, c: Types.Type.Inner, d: Services.Type, e: promises.FileHandle) {}
+            @d1 values(a: Services.Users, b: Services.Users.Inner, c: Dynamic.Router, d: Kind.A) {}
+          }
+          console.log(z.object());
+        `,
+        "/lib.ts": /* ts */ `
+          export * as z from "./z";
+          export * as Types from "./types";
+          export * as Services from "./services";
+          export * as Dynamic from "./dynamic";
+          export enum Kind { A = "a" }
+        `,
+        "/z.ts": `export type infer<T> = T; export const object = () => "object"; export const unused = "REMOVE";`,
+        "/types.ts": `export interface Type {} export const unused = "REMOVE";`,
+        "/services.ts": /* ts */ `
+          export { Type } from "./types";
+          export class Users { static id = "users"; static Inner = { id: "inner" } }
+          export const unused = "REMOVE";
+        `,
+        "/dynamic.ts": `export * from "./router.cjs";`,
+        "/router.cjs": `module.exports = { Router: { id: "router" } };`,
+        "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+      },
+      ...options,
+      target: "node",
+      dce: true,
+      run: { stdout: "Object,Object,Object,Object,Object\nusers,inner,router,a\nobject" },
+    });
+  }
+
   itBundled("decorator_metadata/ExportOfMergedNamespace", {
     files: {
       "/entry.ts": /* ts */ `

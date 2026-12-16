@@ -6767,141 +6767,65 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 };
                 self.maybe_defined_helper(e)
             }
+            // `typeof A === "undefined" || typeof A.B === "undefined" ? Object : A.B`
             M::MDot(refs) => {
-                debug_assert!(refs.len() >= 2);
-                // (refs.deinit(p.arena) — arena-backed; nothing to free in Rust)
-
-                macro_rules! ref_name {
-                    ($r:expr) => {
-                        E::Str::new(self.load_name_from_ref($r))
-                    };
+                let loc = bun_ast::Loc::EMPTY;
+                let Some((&root, members)) = refs.split_first() else {
+                    return ident!(b"Object");
+                };
+                let mut value = Expr::init_identifier(root, loc);
+                if self.is_import_item.contains(root) {
+                    self.record_usage(root);
+                    self.note_metadata_use(root);
+                    value = self.new_expr(E::ImportIdentifier::new(root), loc);
                 }
 
-                let mut dots = self.new_expr(
-                    E::Dot {
-                        name: ref_name!(refs[refs.len() - 1]),
-                        name_loc: bun_ast::Loc::EMPTY,
-                        target: Expr::default(), // patched below
+                let mut test = self.check_if_defined_helper(value);
+                for &member in members {
+                    let name = self.load_name_from_ref(member);
+                    let dot = E::Dot {
+                        target: value,
+                        name: name.into(),
+                        name_loc: loc,
+                        is_import_property_use: self.record_metadata_property_use(test, name),
                         ..Default::default()
-                    },
-                    bun_ast::Loc::EMPTY,
-                );
-
-                // `StoreRef<Expr>` (safe `Deref`/`DerefMut`) tracks the arena slot
-                // being patched, so the chain walk stays in safe code per hop.
-                let mut current_expr = js_ast::StoreRef::from_bump(
-                    &mut dots
-                        .data
-                        .e_dot_mut()
-                        .expect("infallible: variant checked")
-                        .target,
-                );
-                let mut i: usize = refs.len() - 2;
-                while i > 0 {
-                    *current_expr = self.new_expr(
-                        E::Dot {
-                            name: ref_name!(refs[i]),
-                            name_loc: bun_ast::Loc::EMPTY,
-                            target: Expr::default(),
-                            ..Default::default()
-                        },
-                        bun_ast::Loc::EMPTY,
-                    );
-                    let next = js_ast::StoreRef::from_bump(
-                        &mut current_expr
-                            .data
-                            .e_dot_mut()
-                            .expect("infallible: variant checked")
-                            .target,
-                    );
-                    current_expr = next;
-                    i -= 1;
-                }
-
-                if self.is_import_item.contains(refs[0]) {
-                    self.record_usage(refs[0]);
-                    self.note_metadata_use(refs[0]);
-                    *current_expr = self.new_expr(
-                        E::ImportIdentifier {
-                            ref_: refs[0],
-                            ..Default::default()
-                        },
-                        bun_ast::Loc::EMPTY,
-                    );
-                } else {
-                    *current_expr =
-                        self.new_expr(E::Identifier::init(refs[0]), bun_ast::Loc::EMPTY);
-                }
-
-                let dot_identifier = *current_expr;
-                let mut current_dot = dots;
-
-                let right0 = self.check_if_defined_helper(current_dot);
-                let mut maybe_defined_dots = self.new_expr(
-                    E::Binary {
+                    };
+                    value = self.new_expr(dot, loc);
+                    let either = E::Binary {
                         op: js_ast::OpCode::BinLogicalOr,
-                        right: right0,
-                        left: Expr::default(), // patched below
-                    },
-                    bun_ast::Loc::EMPTY,
-                );
-
-                if i < refs.len() - 2 {
-                    current_dot = current_dot
-                        .data
-                        .e_dot()
-                        .expect("infallible: variant checked")
-                        .target;
+                        left: test,
+                        right: self.check_if_defined_helper(value),
+                    };
+                    test = self.new_expr(either, loc);
                 }
-                current_expr = js_ast::StoreRef::from_bump(
-                    &mut maybe_defined_dots
-                        .data
-                        .e_binary_mut()
-                        .expect("infallible: variant checked")
-                        .left,
-                );
-
-                while i < refs.len() - 2 {
-                    let right_n = self.check_if_defined_helper(current_dot);
-                    *current_expr = self.new_expr(
-                        E::Binary {
-                            op: js_ast::OpCode::BinLogicalOr,
-                            right: right_n,
-                            left: Expr::default(),
-                        },
-                        bun_ast::Loc::EMPTY,
-                    );
-                    let next = js_ast::StoreRef::from_bump(
-                        &mut current_expr
-                            .data
-                            .e_binary_mut()
-                            .expect("infallible: variant checked")
-                            .left,
-                    );
-                    current_expr = next;
-                    i += 1;
-                    if i < refs.len() - 2 {
-                        current_dot = current_dot
-                            .data
-                            .e_dot()
-                            .expect("infallible: variant checked")
-                            .target;
-                    }
-                }
-
-                *current_expr = self.check_if_defined_helper(dot_identifier);
 
                 let yes = ident!(b"Object");
                 self.new_expr(
                     E::If {
+                        test,
                         yes,
-                        no: dots,
-                        test: maybe_defined_dots,
+                        no: value,
                     },
-                    bun_ast::Loc::EMPTY,
+                    loc,
                 )
             }
         }
+    }
+
+    /// `record_import_property_use` for `X.name`, if `guard` is `typeof X === "undefined"`.
+    fn record_metadata_property_use(&mut self, guard: Expr, name: &[u8]) -> bool {
+        if let js_ast::ExprData::EBinary(guard) = guard.data
+            && let js_ast::ExprData::EUnary(mut type_of) = guard.left.data
+            && let js_ast::ExprData::EImportIdentifier(import) = type_of.value.data
+            && self.record_import_property_use(&type_of.value, name, UsedAs::Value)
+            && let Some(reads) = self.import_symbol_property_uses.get_ptr_mut(&import.ref_)
+            && let Some(read) = reads.get_mut(name)
+        {
+            read.may_be_type = true;
+            type_of.flags |= E::UnaryFlags::GUARDS_IMPORT_PROPERTY_USE;
+            return true;
+        }
+        false
     }
 
     #[cold]

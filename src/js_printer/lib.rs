@@ -4650,6 +4650,12 @@ pub(crate) mod __gated_printer {
                     }
                 }
                 ExprData::EUnary(e) => {
+                    if e.flags.contains(E::UnaryFlags::GUARDS_IMPORT_PROPERTY_USE)
+                        && self.has_import_member_bindings(e.value)
+                    {
+                        return self.print(b"\"object\"");
+                    }
+
                     let entry: &'static OpInfo = Op::TABLE.get_ptr_const(e.op);
                     let wrap = level.gte(entry.level);
 
@@ -7030,7 +7036,19 @@ pub(crate) mod __gated_printer {
                 .import_member_bindings?
                 .get(&import_ref)?
                 .get(name)?;
-            Some(Expr::init(E::ImportIdentifier::new(binding), target.loc))
+            Some(match binding {
+                Some(binding) => Expr::init(E::ImportIdentifier::new(binding), target.loc),
+                None => Expr::init(E::Undefined {}, target.loc),
+            })
+        }
+
+        #[cold]
+        fn has_import_member_bindings(&self, target: Expr) -> bool {
+            (self
+                .options
+                .import_member_bindings
+                .zip(self.import_ref(target)))
+            .is_some_and(|(bindings, import_ref)| bindings.contains(&import_ref))
         }
 
         pub(crate) fn try_to_get_imported_enum_value(

@@ -3056,6 +3056,13 @@ struct PropertyAccess {
     is_call_target: bool,
 }
 
+/// A `base.name` in decorator metadata that names no value of the namespace `base`.
+struct TypeAccess {
+    part_index: usize,
+    base: Ref,
+    name: Box<[u8]>,
+}
+
 /// What following an import to its export needs.
 struct ImportMatcher<'m, 'a> {
     bundle: &'m BundleV2<'a>,
@@ -3873,12 +3880,32 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
         }
     }
 
+    /// Whether the namespace of `source_index` cannot have `name` at run time.
+    #[cold]
+    fn namespace_lacks(&mut self, source_index: crate::IndexInt, name: &[u8]) -> bool {
+        let id = source_index as usize;
+        let Some(export) = self.resolved_exports[id].get(name).map(|it| it.data) else {
+            return self.ast.items_exports_kind()[id] == ExportsKind::Esm
+                && !self.ast.items_flags()[id].contains(AstFlags::COMMONJS_LIFTED_TO_ESM);
+        };
+
+        // "export { Type } from './types'"
+        self.cycle_detector.clear();
+        self.ast.items_named_imports()[export.source_index.get() as usize]
+            .contains(&export.import_ref)
+            && self
+                .match_import_with_export(export, &mut bun_alloc::AstAlloc::vec())
+                .kind
+                == MatchImportKind::ProbablyTypescriptType
+    }
+
     /// The accesses for `bind_import_property_accesses`, and which of them have to stay as written.
     fn resolve_import_property_accesses(
         &mut self,
         source_index: crate::IndexInt,
         imports_to_bind: &crate::RefImportData,
         member_resolutions: &mut ImportMemberResolutions,
+        types: &mut Vec<TypeAccess>,
     ) -> (Vec<PropertyAccess>, Vec<(Ref, bun_ast::StoreStr)>) {
         if self.output_format == Format::InternalBakeDev {
             return Default::default();
@@ -3901,6 +3928,14 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                 }
                 let resolved_exports = &self.resolved_exports[target_source as usize];
                 for (name, prop_use) in properties.iter() {
+                    if prop_use.may_be_type && self.namespace_lacks(target_source, name) {
+                        types.push(TypeAccess {
+                            part_index,
+                            base: *base,
+                            name: Box::from(&**name),
+                        });
+                        continue;
+                    }
                     // Missing, or only reachable through `export *` from CommonJS: stays an access.
                     let name = if let Some(index) = resolved_exports.get_index(name) {
                         bun_ast::StoreStr::new(&resolved_exports.keys()[index])
@@ -4278,11 +4313,33 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             }
         }
 
+        let mut types = Vec::new();
         let (accesses, keeps_this) = matcher.resolve_import_property_accesses(
             source_index,
             imports_to_bind,
             member_resolutions,
+            &mut types,
         );
+
+        // A type such as `z.infer` does not keep all of `z` in the bundle.
+        for TypeAccess {
+            part_index,
+            base,
+            name,
+        } in types
+        {
+            let parts = self.graph.ast.items_parts_mut()[source_index as usize].as_mut_slice();
+            if let Some(uses) = &mut parts[part_index].import_symbol_property_uses
+                && let Some(properties) = uses.get_ptr_mut(&base)
+            {
+                let _ = properties.remove(&*name);
+            }
+            self.graph
+                .import_member_bindings
+                .entry(base)
+                .or_default()
+                .put(&name, None);
+        }
 
         // A part that calls such an item reads its namespace.
         if !method_call_items.is_empty() {
@@ -4384,7 +4441,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     .import_member_bindings
                     .entry(base)
                     .or_default()
-                    .put_static_key(name.slice(), resolved.r#ref);
+                    .put_static_key(name.slice(), Some(resolved.r#ref));
 
                 // From here on this is an ordinary use of the target's symbol by this
                 // part: move the use count over, record it as an import of this file

@@ -252,7 +252,8 @@ impl LinkerContext<'_, '_> {
                                 let mut found_non_inlined_enum = false;
 
                                 for (name, prop_use) in properties.iter() {
-                                    if enum_data.get(name).is_none() {
+                                    // Decorator metadata also reads `typeof` the enum.
+                                    if enum_data.get(name).is_none() || prop_use.may_be_type {
                                         found_non_inlined_enum = true;
                                         use_.merge(SymbolUse::unscoped(prop_use.count_estimate));
                                     }

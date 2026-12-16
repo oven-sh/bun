@@ -607,18 +607,6 @@ pub(crate) fn compute_chunks<'a>(
         let pathname =
             bun_fs::PathName::init(output_paths[chunk.entry_point.entry_point_id() as usize]);
         chunk.template.placeholder.name = pathname.base.to_vec().into_boxed_slice();
-        // Pages that share only style sheets need no hash in `--chunk-naming`.
-        if !chunk.entry_point.is_entry_point()
-            && !chunk.template.needs(PlaceholderField::Hash)
-            && (chunk.files_with_parts_in_chunk.keys().iter())
-                .all(|&file| this.css_source_index(file).is_some())
-        {
-            let path = this.get_source(chunk.entry_point.source_index()).path;
-            let id = bun_wyhash::hash(path.pretty) as u32;
-            chunk.template.placeholder.name = [path.name().base, format!("-{id:x}").as_bytes()]
-                .concat()
-                .into();
-        }
         chunk.template.placeholder.ext = chunk.content.ext().to_vec().into_boxed_slice();
 
         if chunk.template.needs(PlaceholderField::Target) {

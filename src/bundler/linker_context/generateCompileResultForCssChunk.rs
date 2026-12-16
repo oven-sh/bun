@@ -128,10 +128,12 @@ pub(crate) fn generate_compile_result_for_css_chunk(
                             previous = BundlerCssRuleList::rules_to_css(one, previous, d, None)?;
                             if let (Some(rules), Some(start)) = (&removable_rules, start)
                                 && let Some(index) = sheet.rules.v.element_offset(rule)
-                                && let Some(printed) =
-                                    PrintedRule::new(index, start..d.bytes_written())
                             {
-                                rules.borrow_mut().push(printed);
+                                rules.borrow_mut().push(PrintedRule {
+                                    index,
+                                    text: start..d.bytes_written(),
+                                    hash: 0,
+                                });
                             }
                         }
                         Ok(())
@@ -152,7 +154,7 @@ pub(crate) fn generate_compile_result_for_css_chunk(
     let removable = removable_rules.map(|rules| {
         let mut rules = rules.into_inner();
         for rule in &mut rules {
-            rule.hash = bun_wyhash::hash(output.get(rule.text()).unwrap_or_default()) as u32;
+            rule.hash = bun_wyhash::hash(output.get(rule.text.clone()).unwrap_or_default());
         }
         let mappings = core::mem::take(&mut mappings);
         Box::new(RemovableRules { rules, mappings })
@@ -221,11 +223,8 @@ fn rules_to_bundle<'r, 'a>(
     }
     rules.split(|rule| {
         matches!(rule, BundlerCssRule::Import(_))
-            || (sheet.rules.v.element_offset(rule)).is_some_and(|i| {
-                duplicates
-                    .binary_search_by_key(&i, |it| it.index as usize)
-                    .is_ok()
-            })
+            || (sheet.rules.v.element_offset(rule))
+                .is_some_and(|i| duplicates.binary_search_by_key(&i, |it| it.index).is_ok())
     })
 }
 

@@ -1993,11 +1993,7 @@ mod rule_parsers {
                         has_switch = true;
                     } else if input.next().is_ok() {
                         has_selector = true;
-                        if !(this.options.css_modules.as_ref())
-                            .is_some_and(|it| it.is_global_by_default)
-                        {
-                            input.flags = flags;
-                        }
+                        input.flags = flags;
                     } else {
                         break;
                     }

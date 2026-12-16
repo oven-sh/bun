@@ -64,42 +64,6 @@ describe("css", () => {
     },
   });
 
-  itBundled("css-module/MinChunkSizeCountsTheClassNames", {
-    files: {
-      "/entry.js": `globalThis.routes = [() => import("./a.js"), () => import("./b.js")];`,
-      "/a.js": `import styles from "./common.module.css"; console.log("a", styles);`,
-      "/b.js": `import styles from "./common.module.css"; console.log("b", styles);`,
-      "/common.module.css": Array.from({ length: 100 }, (_, i) => `.name${i} { top: ${i}px }`).join(""),
-    },
-    splitting: true,
-    minChunkSize: 1000,
-    entryNaming: "[name]-[hash].[ext]",
-    chunkNaming: "chunk-[hash].[ext]",
-    outdir: "/out",
-    outputPaths: [],
-    onAfterBundle(api) {
-      const scripts = readdirSync(api.outdir).filter(name => name.endsWith(".js"));
-      expect(scripts.filter(name => api.readFile(`/out/${name}`).includes("name99"))).toEqual([
-        expect.stringMatching(/^chunk-/),
-      ]);
-    },
-  });
-
-  itBundled("css-module/SharedWithChunkNamingWithoutHash", {
-    files: {
-      "/a.js": `import x from "./x/s.module.css"; console.log(...Object.keys(x));`,
-      "/b.js": `import x from "./x/s.module.css"; import y from "./y/s.module.css"; console.log(...Object.keys({ ...x, ...y }));`,
-      "/c.js": `import y from "./y/s.module.css"; console.log(...Object.keys(y));`,
-      "/x/s.module.css": `.x { top: 0 }`,
-      "/y/s.module.css": `.y { top: 0 }`,
-    },
-    entryPoints: ["/a.js", "/b.js", "/c.js"],
-    splitting: true,
-    chunkNaming: "[name].[ext]",
-    outdir: "/out",
-    run: { file: "/out/b.js", stdout: "x y" },
-  });
-
   itBundled("css-module/BundleTwoFilesWithCodeSplitting", {
     files: {
       "/foo-entry.js": `
@@ -148,21 +112,6 @@ describe("css", () => {
       });
     }
   }
-
-  itBundled("css-module/loader-global-css-BareLocalHoldsInTheBlock", {
-    files: { "/entry.css": `:local .a { animation: 1s b; .c { top: 0 } } .d { animation: 2s b }` },
-    loader: { ".css": "global-css" },
-    outdir: "/out",
-    minifyWhitespace: true,
-    onAfterBundle(api) {
-      expect(
-        api
-          .readFile("/out/entry.css")
-          .replace(/_[\w-]{6}/g, "_H")
-          .trim(),
-      ).toBe(".a_H{animation:1s b_H}.a_H .c_H{top:0}.d{animation:2s b}");
-    },
-  });
 
   for (const [loader, extension, css, exports] of [
     ["local-css", ".css", ".a_H .b .c_H{animation:1s d_H}@keyframes d_H{}", { a: "a_H", c: "c_H", d: "d_H" }],

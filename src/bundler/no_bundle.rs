@@ -140,17 +140,19 @@ pub(crate) struct OtherOutputs {
     pub(crate) metafile: UnbundledMetafile,
 }
 
+fn end_line(code: &mut Vec<u8>) {
+    if code.last().is_some_and(|&last| last != b'\n') {
+        code.push(b'\n');
+    }
+}
+
 fn append_lines(code: &mut Vec<u8>, lines: &[u8]) {
     if lines.is_empty() {
         return;
     }
-    code.extend(
-        code.last()
-            .is_some_and(|&last| last != b'\n')
-            .then_some(b'\n'),
-    );
+    end_line(code);
     code.extend_from_slice(lines);
-    code.extend((!lines.ends_with(b"\n")).then_some(b'\n'));
+    end_line(code);
 }
 
 /// Adds everything that goes around the printed code of `file`, and gives it its path.
@@ -196,6 +198,9 @@ pub(crate) fn post_process(
         others.files.push(legal_file);
     }
 
+    let hashed_len = code.len();
+    append_lines(&mut code, &comments);
+
     let option = options.source_map_that_fits_destination();
     if option != SourceMapOption::None {
         let chunk = info.source_map_chunk.take();
@@ -203,8 +208,8 @@ pub(crate) fn post_process(
         results.push(&mut offset, printed, chunk.as_ref(), 0);
 
         let path = bun_paths::fs::Path::init(&file.src_path);
-        let debug_id =
-            (FeatureFlags::SOURCE_MAP_DEBUG_ID && is_js).then(|| crate::ContentHasher::run(&code));
+        let debug_id = (FeatureFlags::SOURCE_MAP_DEBUG_ID && is_js)
+            .then(|| crate::ContentHasher::run(&code[..hashed_len]));
         let chunk_abs_dir = options
             .destination_dir(false)
             .map(|dir| Path::from_parts(&[dir, bun_paths::dirname_or_root(&file.dest_path)]));
@@ -227,8 +232,11 @@ pub(crate) fn post_process(
             true => CommentSyntax::Css,
             false => CommentSyntax::Js,
         };
+        if debug_id.is_some() || option != SourceMapOption::External {
+            end_line(&mut code);
+        }
         if let Some(data) =
-            link_source_map(&mut comments, source_map, option, &link(), debug_id, syntax)
+            link_source_map(&mut code, source_map, option, &link(), debug_id, syntax)
         {
             others.files.push(OutputFile::init(OutputFileInit {
                 input_path: Box::from(&*file.src_path),
@@ -241,7 +249,6 @@ pub(crate) fn post_process(
             }));
         }
     }
-    append_lines(&mut code, &comments);
 
     file.size = code.len();
     add_to_metafile(options, file, &info, printed.len(), others)?;

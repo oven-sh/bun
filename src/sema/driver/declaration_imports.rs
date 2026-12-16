@@ -400,8 +400,12 @@ fn resolve_imports_in(
             }
         };
         let is_missing = matches!(declared, DeclaredImport::Unresolved) && statement.is_none();
+        // The user can have the file, and would get its types instead of the loader's.
+        let has_other_types =
+            is_missing && loading.is_some() && !matches!(resolve(&[]), DeclaredImport::Unresolved);
         let augmentation = at_top.filter(augments);
         if is_missing
+            && !has_other_types
             && (kind.is_source_phase()
                 || augmentation.is_some()
                 || directive_before(start, (&parsed, text)).is_some_and(is_meant_to_fail))

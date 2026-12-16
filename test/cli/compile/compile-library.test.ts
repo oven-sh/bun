@@ -469,7 +469,11 @@ export ${exported};
     "node_modules/old/index.js": `exports.a = exports.b = 1;\n`,
   };
   type Files = Record<string, string>;
-  type Case = [string, string[], Files, Files, omittedExport?: string, noTypes?: string];
+  type Case = [string, string[], Files, Files, omittedExport?: string, noTypes?: string, fix?: string];
+  const [installTypes, exportConstant] = [
+    "Install the types, or write them in a .d.ts file",
+    "Import it, and export a constant that has a type",
+  ];
   test.each<Case>([
     [
       "a hand-written .d.ts outside the root directory is written inside the package",
@@ -1149,6 +1153,7 @@ export declare const inferred: import("./_.js").Path;
       { "_untyped.d.ts": untyped, "index.d.ts": `import { untyped as a } from "./_untyped.js";\nexport { a };\n` },
       "",
       `"index.d.ts" has no types for "./a.json"`,
+      exportConstant,
     ],
     [
       "each name from a module without types is any",
@@ -1337,6 +1342,34 @@ export { untyped as a } from "./_untyped.js";
       `"index.d.ts" has no types for "../../node_modules/missing" and 1 more`,
     ],
     [
+      "a path that is meant to fail does not stay if its loader makes something else of the file",
+      ["--target=bun", "--external=*.json", "src/index.js"],
+      {
+        "node_modules/dep/a.json": `{}`,
+        "src/index.js": `export { default as a } from "../node_modules/dep/a.json" with { type: "text" };\nexport const b = 1, c = 1;\n`,
+        "src/index.d.ts": `// @ts-ignore
+export { default as a } from "../node_modules/dep/a.json" with { type: "text" };
+// @ts-ignore
+export { default as b } from "../node_modules/optional/a.json" with { type: "json" };
+// @ts-expect-error
+export { default as c } from "./c.glsl" with { type: "text" };
+`,
+      },
+      {
+        "_untyped.d.ts": untyped,
+        "index.d.ts": `// @ts-ignore
+export { untyped as a } from "./_untyped.js";
+// @ts-ignore
+export { default as b } from "../node_modules/optional/a.json" with { type: "json" };
+// @ts-expect-error
+export { default as c } from "./c.glsl" with { type: "text" };
+`,
+      },
+      "",
+      `"index.d.ts" has no types for "../node_modules/dep/a.json"`,
+      exportConstant,
+    ],
+    [
       "the files of a referenced project are written once",
       ["src/index.ts", "core/src/index.ts"],
       {
@@ -1375,14 +1408,14 @@ export { untyped as a } from "./_untyped.js";
         "index.d.ts": `export declare const read: () => typeof import("./_.._/packages/other/named.js").named;\n`,
       },
     ],
-  ])("%s", async (_, entryPoints, files, expected, omitted = "", noTypes = "") => {
+  ])("%s", async (_, entryPoints, files, expected, omitted = "", noTypes = "", fix = installTypes) => {
     using dir = tempDir("library-declarations", {
       "tsconfig.json": tsconfig,
       "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
       ...files,
     });
     const built = await bun(String(dir), "build", "--library", ...entryPoints);
-    const note = `note: Imported names are "any", and "export *" exports nothing. Install the types, or write them in a .d.ts file\n`;
+    const note = `note: Imported names are "any", and "export *" exports nothing. ${fix}\n`;
     const stderr = [
       noTypes && `warn: ${noTypes}\n\n${note}`,
       entryPoints.includes("--format=cjs") && NO_TYPED_FILES_WITHOUT_ESM,

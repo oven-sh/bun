@@ -156,16 +156,20 @@ fn warn_about_missing_types(
     Declarations { text, imports, .. }: &Declarations,
     log: &Log,
 ) {
-    let untyped: BTreeSet<&[u8]> = (imports.iter().filter(|it| it.lacks_types()))
-        .map(|it| &text[it.start as usize + 1..it.end as usize - 1])
+    let untyped: BTreeMap<&[u8], &Import> = (imports.iter().filter(|it| it.lacks_types()))
+        .map(|it| (&text[it.start as usize + 1..it.end as usize - 1], it))
         .collect();
-    if let Some(first) = untyped.first() {
+    if let Some((first, import)) = untyped.first_key_value() {
         let (path, first, more) = (quote(path), quote(first), and_more(untyped.len() - 1));
+        let fix = match import.kind == ImportKind::Value && import.end_of_attributes > import.end {
+            true => "Import it, and export a constant that has a type",
+            false => "Install the types, or write them in a .d.ts file",
+        };
         log.add_range_warning_fmt_with_note(
             None,
             Range::NONE,
             format_args!("{path} has no types for {first}{more}"),
-            format_args!("Imported names are \"any\", and \"export *\" exports nothing. Install the types, or write them in a .d.ts file"),
+            format_args!("Imported names are \"any\", and \"export *\" exports nothing. {fix}"),
             Range::NONE,
         );
     }

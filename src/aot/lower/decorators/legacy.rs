@@ -11,7 +11,7 @@ use crate::ir::{TypeTable, ValueId};
 use crate::lower::FunctionLowering;
 use crate::lower::class::{
     ClassElement, ClassEvaluation, ClassPlan, FieldValue, decorators_of, find_member_value,
-    has_decorators,
+    has_decorators, is_auto_accessor, is_declaration_only,
 };
 
 type DecoratorList = SmallVec<[ValueId; 8]>;
@@ -41,7 +41,8 @@ fn take_decorated_fields(
 }
 
 pub(in crate::lower) fn move_decorated_fields(hir: &hir::File<'_>, plan: &mut ClassPlan) {
-    plan.injected_elements = take_decorated_fields(hir, &mut plan.instance_elements);
+    let assigned = take_decorated_fields(hir, &mut plan.instance_elements);
+    plan.instance_elements.extend(assigned);
     plan.elements_behind_class = take_decorated_fields(hir, &mut plan.static_elements);
 }
 
@@ -63,6 +64,7 @@ pub(in crate::lower) fn legacy_decorators_may_replace(hir: &hir::File<'_>, class
 }
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
+    #[optimize(size)]
     pub(in crate::lower) fn apply_legacy_decorators(
         &mut self,
         plan: &ClassPlan,
@@ -165,7 +167,9 @@ fn decorate_member(
     let side = ClassSide::of(node.flags);
     let target = lowering.emit_holder(evaluation.class_object, side);
     let key = emit_key_as_written(lowering, evaluation, member);
-    let helper = if is_method_or_accessor {
+    let has_descriptor = is_method_or_accessor
+        || (is_auto_accessor(hir, member) && !is_declaration_only(hir, member));
+    let helper = if has_descriptor {
         BuiltinId::CompilerHelpersDecorateMethod
     } else {
         BuiltinId::CompilerHelpersDecorateProperty

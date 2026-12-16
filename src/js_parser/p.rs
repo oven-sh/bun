@@ -4797,7 +4797,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let Some(ref_) = local.ref_.to_nullable() else {
                     continue;
                 };
-                let declaration_entry = already_declared.get_or_put(ref_)?;
+                let declaration_entry = already_declared.get_or_put(ref_);
                 if !declaration_entry.found_existing {
                     let mut decls = bun_alloc::AstAlloc::vec();
                     VecExt::append(
@@ -8135,7 +8135,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             .map(bun_alloc::ast_box);
 
         let ts_enums = self.compute_ts_enums_map(arena);
-        let const_values = self.exported_const_values()?;
+        let const_values = self.exported_const_values();
         if self.inlines_after_linking() {
             self.unmark_mutated_functions();
         }

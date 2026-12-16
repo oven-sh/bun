@@ -84,7 +84,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                             value: None,
                         };
                         new_len += 1;
-                        self.visit_binding_to_export(p, binding)?;
+                        self.visit_binding_to_export(p, binding);
                         continue;
                     };
 
@@ -110,7 +110,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                                     value: Some(value),
                                 };
                                 new_len += 1;
-                                self.visit_binding_to_export(p, binding)?;
+                                self.visit_binding_to_export(p, binding);
                             }
                         }
 
@@ -120,7 +120,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                                 value: Some(value),
                             };
                             new_len += 1;
-                            self.visit_binding_to_export(p, binding)?;
+                            self.visit_binding_to_export(p, binding);
                         }
                     }
                 }
@@ -144,7 +144,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     )
                 {
                     // Lower to a function statement, and reference the function in the export list.
-                    self.visit_ref_to_export(p, symbol.ref_, Some(b"default".into()), stmt.loc)?;
+                    self.visit_ref_to_export(p, symbol.ref_, Some(b"default".into()), stmt.loc);
                     break 'stmt *s;
                 }
 
@@ -216,7 +216,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                             js_ast::StmtData::SFunction(func) => func.func.name.unwrap().ref_,
                             _ => unreachable!(),
                         };
-                        self.visit_ref_to_export(p, ref_, Some(b"default".into()), stmt.loc)?;
+                        self.visit_ref_to_export(p, ref_, Some(b"default".into()), stmt.loc);
                         break 'stmt *s;
                     }
                 }
@@ -228,7 +228,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 }
 
                 let class_name_ref = st.class.class_name.unwrap().ref_;
-                self.visit_ref_to_export(p, class_name_ref, None, stmt.loc)?;
+                self.visit_ref_to_export(p, class_name_ref, None, stmt.loc);
 
                 st.is_export = false;
 
@@ -242,14 +242,14 @@ impl<'a> ConvertESMExportsForHmr<'a> {
 
                 st.func.flags.remove(bun_ast::flags::Function::IsExport);
 
-                self.visit_ref_to_export(p, st.func.name.unwrap().ref_, None, stmt.loc)?;
+                self.visit_ref_to_export(p, st.func.name.unwrap().ref_, None, stmt.loc);
 
                 break 'stmt stmt;
             }
             js_ast::StmtData::SExportClause(st) => {
                 for item in st.items.iter() {
                     let ref_ = item.name.ref_;
-                    self.visit_ref_to_export(p, ref_, Some(item.alias), item.name.loc)?;
+                    self.visit_ref_to_export(p, ref_, Some(item.alias), item.name.loc);
                 }
 
                 return Ok(()); // do not emit a statement here
@@ -279,7 +279,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                         import_record_index: deduped.import_record_index,
                         ..Default::default()
                     }));
-                    self.visit_ref_to_export(p, ref_, Some(item.alias), item.name.loc)?;
+                    self.visit_ref_to_export(p, ref_, Some(item.alias), item.name.loc);
 
                     // imports and export statements have their alias +
                     // original_name swapped. this is likely a design bug in
@@ -477,24 +477,23 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         &mut self,
         p: &mut P<'p, '_, TS>,
         binding: Binding,
-    ) -> Result<(), AllocError> {
+    ) {
         match binding.data {
             B::B::BMissing(_) => {}
             B::B::BIdentifier(id) => {
-                self.visit_ref_to_export(p, id.r#ref, None, binding.loc)?;
+                self.visit_ref_to_export(p, id.r#ref, None, binding.loc);
             }
             B::B::BArray(array) => {
                 for item in array.items.iter() {
-                    self.visit_binding_to_export(p, item.binding)?;
+                    self.visit_binding_to_export(p, item.binding);
                 }
             }
             B::B::BObject(object) => {
                 for item in object.properties.iter() {
-                    self.visit_binding_to_export(p, item.value)?;
+                    self.visit_binding_to_export(p, item.value);
                 }
             }
         }
-        Ok(())
     }
 
     fn visit_ref_to_export<'p, const TS: bool>(
@@ -503,7 +502,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         ref_: Ref,
         export_symbol_name: Option<js_ast::StoreStr>,
         loc: bun_ast::Loc,
-    ) -> Result<(), AllocError> {
+    ) {
         let symbol = &p.symbols[ref_.inner_index() as usize];
         let is_import = symbol.kind == js_ast::symbol::Kind::Import;
         let key = Expr::init(
@@ -516,7 +515,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         );
         if !is_import && !can_be_assigned(p, ref_) {
             self.exports.push(local_export(p.arena, key, ref_, loc));
-            return Ok(());
+            return;
         }
         self.exports.push(HmrExport::Property(if is_import {
             G::Property {
@@ -527,7 +526,6 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         } else {
             getter(p.arena, key, Expr::init_identifier(ref_, loc), loc)
         }));
-        Ok(())
     }
 
     /// `namespace.name`, to store an export from the body.

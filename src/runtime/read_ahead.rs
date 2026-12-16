@@ -140,7 +140,7 @@ impl Template {
     fn new(vm: &VirtualMachine) -> Option<Template> {
         let mut copy = copy_of(vm.transpiler.get());
         // An assignment to `process.env` can change the one of the VM.
-        let env = bun_core::handle_oom(vm.env_loader().clone_loaded());
+        let env = vm.env_loader().clone_loaded();
         let env = core::ptr::NonNull::from(Box::leak(Box::new(env)));
         (copy.env, copy.resolver.env_loader) = (env.as_ptr(), Some(env));
         copy.load_own_defines().ok()?;

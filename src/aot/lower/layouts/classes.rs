@@ -304,7 +304,8 @@ impl FileLowering<'_, '_, '_, '_> {
                             is_drawn_from_use = expected.is_expected();
                         }
                         if self.says_nullish_alone(expected) {
-                            let checked = self.queries.typed_array_in_named_fields(shape, entry);
+                            let checked =
+                                Ok(self.queries.typed_array_in_named_fields(shape, entry));
                             let types = PositionTypes { checked, ..types };
                             let named_alike = self.create_expected_position(types, false);
                             if named_alike.is_expected() {

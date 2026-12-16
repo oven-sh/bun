@@ -5081,7 +5081,11 @@ pub(crate) mod __gated_printer {
         #[inline(never)]
         fn print_expr_comments(&mut self, comments: &[ExprComment<'_>]) {
             for &(_, text) in comments {
-                if text.starts_with(b"/*") && !strings::contains_char(text, b'\n') {
+                // Bun counts the columns of its own output in bytes, and a source map does not. esbuild always ends the line.
+                if text.starts_with(b"/*")
+                    && (self.dialect != Dialect::BunJs || text.is_ascii())
+                    && !strings::contains_char(text, b'\n')
+                {
                     self.print(&*self.escape_comment(text));
                     self.print_space();
                 } else {

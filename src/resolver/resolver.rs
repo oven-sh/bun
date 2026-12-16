@@ -5561,7 +5561,7 @@ impl<'a> Resolver<'a> {
                 for (_, of_file) in &mut mc.jsx_files {
                     of_file.remove_all(parent_config.jsx_flags);
                 }
-                let path = core::mem::take(&mut parent_config.abs_path);
+                let path = parent_config.abs_path.clone();
                 mc.jsx_files.push((path, parent_config.jsx_flags));
 
                 if let Some(value) = parent_config.preserve_imports_not_used_as_values {

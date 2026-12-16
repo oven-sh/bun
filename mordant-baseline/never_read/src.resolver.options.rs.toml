@@ -1,2 +1,0 @@
-[bun_resolver]
-"never_read:src/resolver/options.rs" = 1

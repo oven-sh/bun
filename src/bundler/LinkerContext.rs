@@ -52,6 +52,8 @@ bun_core::define_scoped_log!(debug, crate::linker_context_mod::LinkerCtx);
 pub(crate) use debug;
 bun_core::define_scoped_log!(debug_tree_shake, crate::linker_context_mod::TreeShake);
 
+use crate::linker_context::mark_barrels_live::{export_star_of, mark_barrels_live};
+
 // Re-exports from sibling modules in `linker_context/`.
 // Module declarations live in `lib.rs::linker_context`.
 pub(crate) use crate::linker_context::scan_imports_and_exports::scan_imports_and_exports;
@@ -833,6 +835,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 }
                 self.mark_file_live_for_tree_shaking(&mut worklist, entry_point);
             }
+            mark_barrels_live(self, &mut worklist);
 
             if self.module_preload() {
                 self.mark_preload_entries(&mut worklist)?;
@@ -2644,13 +2647,13 @@ impl LinkerContext<'_, '_> {
             );
         }
 
-        // Include the file containing this part
-        if !self.graph.files_live.is_set(source_index as usize) {
-            worklist.push(TreeShakeWork::File(source_index));
-        }
-
         let part =
             &self.graph.ast.items_parts()[source_index as usize].as_slice()[part_index as usize];
+
+        // Include the file containing this part (`mark_barrels_live` does that for an `export *`)
+        if !self.graph.files_live.is_set(source_index as usize) && export_star_of(part).is_none() {
+            worklist.push(TreeShakeWork::File(source_index));
+        }
 
         for dependency in part.dependencies.iter() {
             let dep_source = dependency.source_index.get();

@@ -216,7 +216,7 @@ function removedFeaturesOf(executable: Build): string[] {
   );
 
   test("install.auto in a bunfig.toml beside the program doesn't stop it", async () => {
-    const hello = await built("hello");
+    const hello = await built("hello", ["--compile-autoload-bunfig"]);
     expect(await run([hello.executable], join(folder, "installs"))).toEqual({
       stdout: "hello world\n",
       stderr: "",

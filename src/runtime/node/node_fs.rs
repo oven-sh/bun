@@ -532,7 +532,11 @@ pub(crate) fn is_held_by_executable(path: &[u8]) -> bool {
 /// What the executable holds lies on the file system that holds the executable.
 fn path_for_statfs<'a>(args: &'a args::StatFS<'_>, buf: &'a mut Path) -> &'a ZStr {
     let path = &args.path;
-    match bun_core::self_exe_path() {
+    let holder = match bun_resolver::compiled_program::FILE_IN_PLACE_OF_EXECUTABLE.get() {
+        Some(file) => Ok(file.path.as_zstr()),
+        None => bun_core::self_exe_path(),
+    };
+    match holder {
         Ok(executable)
             if is_in_executable(path.slice()) || is_source_path_in_executable(path.slice()) =>
         {

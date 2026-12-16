@@ -119,6 +119,7 @@ function itBundledDevAndProd(
   itBundled(id + "Dev", {
     ...rest,
     todo: rest.todo || devTodo,
+    development: true,
     env: {
       NODE_ENV: "development",
     },
@@ -291,6 +292,7 @@ describe("bundler", () => {
     },
     external: ["react", "react/*"],
     minifyIdentifiers: true,
+    development: true,
     env: {
       NODE_ENV: "development",
     },
@@ -507,6 +509,7 @@ describe("bundler", () => {
     },
   });
   itBundled("jsx/jsxImportSource pragma works", {
+    development: true,
     files: {
       "/index.jsx": /* jsx */ `
       // @jsxImportSource hello
@@ -805,6 +808,7 @@ describe("bundler", () => {
 
     // Test automatic JSX runtime with side effects
     itBundled("jsx/sideEffectsDefaultAutomatic", {
+      development: true,
       files: {
         "/index.jsx": /* jsx */ `console.log(<a></a>); console.log(<></>);`,
         ...helpers,
@@ -841,6 +845,7 @@ describe("bundler", () => {
     });
 
     itBundled("jsx/sideEffectsTrueAutomatic", {
+      development: true,
       files: {
         "/index.jsx": /* jsx */ `console.log(<a></a>); console.log(<></>);`,
         ...helpers,
@@ -1014,6 +1019,7 @@ describe("bundler", () => {
 
     // Test tsconfig.json parsing for jsxSideEffects option
     itBundled("jsx/sideEffectsDefaultTsconfig", {
+      development: true,
       files: {
         "/index.jsx": /* jsx */ `console.log(<a></a>); console.log(<></>);`,
         "/tsconfig.json": /* json */ `{"compilerOptions": {}}`,
@@ -1048,6 +1054,7 @@ describe("bundler", () => {
     });
 
     itBundled("jsx/sideEffectsTrueTsconfig", {
+      development: true,
       files: {
         "/index.jsx": /* jsx */ `console.log(<a></a>); console.log(<></>);`,
         "/tsconfig.json": /* json */ `{"compilerOptions": {}}`,
@@ -1112,6 +1119,7 @@ describe("bundler", () => {
     });
 
     itBundled("jsx/sideEffectsTrueTsconfigAutomatic", {
+      development: true,
       files: {
         "/index.jsx": /* jsx */ `console.log(<a></a>); console.log(<></>);`,
         "/tsconfig.json": /* json */ `{"compilerOptions": {"jsx": "react-jsx"}}`,

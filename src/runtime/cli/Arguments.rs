@@ -652,6 +652,9 @@ const AUTO_ONLY_PARAMS: &[ParamType] = concat_params!(
         ),
         parse_param!("-v, --version                     Print version and exit"),
         parse_param!("--revision                        Print version with revision and exit"),
+        parse_param!(
+            "--aot-program-file <STR>          (EXPERIMENTAL) Run a file that <b>bun compile --no-compile-runtime<r> wrote. Has to be the first argument"
+        ),
     ],
     AUTO_OR_RUN_PARAMS,
 );
@@ -686,6 +689,7 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
         (Long(b"elide-lines"), Nothing),
         (Long(b"version"), Nothing),
         (Long(b"revision"), Nothing),
+        (Long(b"aot-program-file"), Nothing),
         (Long(b"filter"), Nothing),
         (Long(b"bun"), Nothing),
         (Long(b"no-orphans"), Nothing),
@@ -952,6 +956,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
         parse_param!(
             "--production                     Set NODE_ENV=production and enable minification"
         ),
+        parse_param!("--development                    Set NODE_ENV=development"),
         parse_param!(
             "--compile                        Generate a standalone Bun executable containing your bundled code"
         ),
@@ -965,13 +970,13 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--compile-jit-policy <NUMBER>    JIT tier-up threshold scale the executable starts with (default 1 = normal; see Bun.unsafe.setJITPolicy)"
         ),
         parse_param!(
-            "--compile-autoload-dotenv        Enable autoloading of .env files in standalone executable (default: true)"
+            "--compile-autoload-dotenv        Enable autoloading of .env files in standalone executable (default: true, or false with --aot)"
         ),
         parse_param!(
             "--no-compile-autoload-dotenv     Disable autoloading of .env files in standalone executable"
         ),
         parse_param!(
-            "--compile-autoload-bunfig        Enable autoloading of bunfig.toml in standalone executable (default: true)"
+            "--compile-autoload-bunfig        Enable autoloading of bunfig.toml in standalone executable (default: true, or false with --aot or --trim)"
         ),
         parse_param!(
             "--no-compile-autoload-bunfig     Disable autoloading of bunfig.toml in standalone executable"
@@ -1005,6 +1010,9 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
         ),
         parse_param!(
             "--no-compile-function-source     With --aot: don't embed function source code. fn.toString() returns [native code]"
+        ),
+        parse_param!(
+            "--no-compile-runtime             With --aot: write the compiled program without the Bun runtime. The same bun runs it with --aot-program-file"
         ),
         parse_param!(
             "--compile-in-place               With --aot: keep modules at their paths on disk and load anything that wasn't compiled from there. The executable only runs on the machine that built it"
@@ -2810,8 +2818,6 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             if any_html {
                 ctx.bundler_options.css_chunking = true;
             }
-
-            ctx.bundler_options.production = true;
         }
     }
 
@@ -3285,6 +3291,7 @@ fn parse_build_command_options(
             ("--bytecode", args.flag(b"--bytecode")),
             ("--app", args.flag(b"--app")),
             ("--no-bundle", args.flag(b"--no-bundle")),
+            ("--development", args.flag(b"--development")),
         ];
         if let Some((flag, _)) = unsupported.iter().find(|(_, is_set)| *is_set) {
             Output::err_generic("--library cannot be used with {}", format_args!("{}", flag));
@@ -3348,6 +3355,11 @@ fn parse_build_command_options(
     }
 
     let production = args.flag(b"--production");
+    if args.flag(b"--development") && (production || args.flag(b"--app")) {
+        let other = if production { "--production" } else { "--app" };
+        Output::err_generic("--development cannot be used with {}", (other,));
+        Global::exit(1);
+    }
 
     if args.flag(b"--app") {
         if !FeatureFlags::bake() {

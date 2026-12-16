@@ -1167,6 +1167,10 @@ pub(crate) fn use_image(graph: &'static bun_standalone_graph::Graph) {
         let _ = IDENTITY.set(identity);
         bun_crash_handler::keep_own_segments();
         use_image_on_this_thread(program);
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if program.backing_file.is_some() {
+            add_unwind_row(Bun__AOT__imageCode());
+        }
         Bun__AOT__takePagesForTablesOfFirstThread();
         #[cfg(not(bun_hardened))]
         write_execute::deny();
@@ -1191,6 +1195,57 @@ pub(crate) fn use_image(graph: &'static bun_standalone_graph::Graph) {
         settings_for_debugging::record_order();
         bun_analytics::features::aot.fetch_add(1, Ordering::Relaxed);
     });
+}
+
+/// What `bun_exe_format::pe_unwind` writes into an executable, for code that is mapped from a file.
+/// Without it Windows ends the process before the crash handler runs where a DLL faults under that code.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[cold]
+fn add_unwind_row(code: Bytes) {
+    use bun_exe_format::pe_unwind::RECORD;
+    use bun_sys::windows::kernel32::{
+        MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, RtlAddFunctionTable,
+        VirtualAlloc, VirtualQuery,
+    };
+
+    #[repr(C)]
+    struct Table {
+        record: [u8; RECORD.len()],
+        row: [u32; 3],
+    }
+    const GRANULARITY: usize = 64 * 1024;
+
+    // The row has 32 bits for the way from the code to the record.
+    let start = code.ptr.addr();
+    let mut place = (start + code.len).next_multiple_of(GRANULARITY);
+    while let Ok(way_to_record) = u32::try_from(place - start) {
+        let address = core::ptr::without_provenance_mut(place);
+        let kind = MEM_RESERVE | MEM_COMMIT;
+        // SAFETY: the call fails where anything lies at `address`.
+        let table = unsafe { VirtualAlloc(address, size_of::<Table>(), kind, PAGE_READWRITE) };
+        if !table.is_null() {
+            let table = table.cast::<Table>();
+            let row = [0, code.len as u32, way_to_record];
+            // SAFETY: the page is new, writable and never freed.
+            unsafe {
+                table.write(Table {
+                    record: RECORD,
+                    row,
+                });
+                RtlAddFunctionTable((&raw mut (*table).row).cast(), 1, start as u64);
+            }
+            return;
+        }
+        let mut region = core::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::uninit();
+        // SAFETY: `region` has the size that is passed, and a call that succeeds fills it.
+        let region = unsafe {
+            if VirtualQuery(address, region.as_mut_ptr(), size_of_val(&region)) == 0 {
+                return;
+            }
+            region.assume_init()
+        };
+        place = (region.BaseAddress.addr() + region.RegionSize).next_multiple_of(GRANULARITY);
+    }
 }
 
 /// What the BUN_AOT_ variables ask for.
@@ -1257,7 +1312,7 @@ pub(crate) fn finish_order_recording() {
     Bun__AOT__finishOrderRecording();
 }
 
-fn identity_error_sentence(error: IdentityError) -> &'static str {
+pub fn identity_error_sentence(error: IdentityError) -> &'static str {
     match error {
         IdentityError::NoBuildId => "this executable has no build id",
         IdentityError::UnrecognizedExecutable => "unrecognized executable format",

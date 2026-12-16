@@ -725,10 +725,14 @@ const cases = {
       await Promise.all([fs.promises.stat("."), Bun.sleepSync(5)]);
     };
     await together(leavePaused);
-    await Bun.sleep(100);
-    // Each heir takes an ID.
-    const { id } = new Thread(() => {});
-    assert.ok(id < 100, `${id} Threads have started`);
+    // Each heir takes an ID, and so does each probe. Polls until no heir has started for 50 probes in a row.
+    for (let probes = 0, quiet = 0, lastID = 0; quiet < 50; probes++) {
+      await Bun.sleep(1);
+      const { id } = new Thread(() => {});
+      assert.ok(id - probes < 100, `${id - probes} Threads have started`);
+      quiet = id === lastID + 1 ? quiet + 1 : 0;
+      lastID = id;
+    }
   },
 
   async "a rewrite goes on when its Thread has ended and later Threads are blocked"() {

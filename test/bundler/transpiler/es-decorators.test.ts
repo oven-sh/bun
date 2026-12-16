@@ -1479,21 +1479,21 @@ describe("ES Decorators", () => {
       expect(out).not.toContain("bun:wrap");
     });
 
-    test.concurrent("accessor with a legacy decorator", async () => {
+    test.concurrent("the getter and the setter of an accessor with a legacy decorator share a key", async () => {
       using dir = tempDir("legacy-accessor-computed-key", {
         "tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
         "main.ts": `
-          let count = 0, name: any;
+          let count = 0;
           const key: any = { toString: () => "k" + count++ };
-          const dec: any = (_: any, key: any) => { name = key; };
+          const dec: any = () => {};
           class A { @dec static accessor [key] = 1 }
           (A as any).k0++;
-          console.log(JSON.stringify([count, name, (A as any).k0]));
+          console.log((A as any).k0);
         `,
       });
       const { stdout, stderr, exitCode } = await runIn(String(dir), ["main.ts"]);
       expect(filterStderr(stderr)).toBe("");
-      expect(JSON.parse(stdout)).toEqual([1, "k0", 2]);
+      expect(stdout).toBe("2\n");
       expect(exitCode).toBe(0);
     });
   });

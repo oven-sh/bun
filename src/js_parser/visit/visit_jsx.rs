@@ -227,8 +227,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         });
 
         // Copied, because another expression can reference the same object (e.g. a macro result)
-        while let Some(object) = only_spread_object(&properties) {
-            properties.clear();
+        let objects = core::iter::successors(only_spread_object(&properties), |object| {
+            only_spread_object(&object.properties)
+        });
+        if let Some(object) = objects.last() {
+            let has_children = !element.children.is_empty();
+            properties =
+                G::PropertyList::init_capacity(object.properties.len() + usize::from(has_children));
             properties.extend_from_slice(&object.properties);
         }
 

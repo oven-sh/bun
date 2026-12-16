@@ -3019,6 +3019,24 @@ describe("bundler", () => {
     run: { stdout: "key=a,stable,a,2,a!,b" },
   });
 
+  itBundled("minify/InlinedMacroIsCalled", {
+    files: {
+      "/entry.js": /* js */ `
+        import { feature } from "bun:bundle";
+        import { echo } from "./macro.js" with { type: "macro" };
+        import * as macros from "./macro.js" with { type: "macro" };
+        console.log([
+          () => { const get = echo; return "v" + get(1); },
+          () => { const all = macros; return "v" + all.echo(2); },
+          () => { const has = feature; return has("A") ? "on" : "off"; },
+        ].map(f => f()).join());
+      `,
+      "/macro.js": `export const echo = a => a;`,
+    },
+    minifySyntax: true,
+    run: ["/entry.js", "/out.js"].map(file => ({ file, stdout: /^v1,v2,off$/m })),
+  });
+
   itMinified("minify/VariableComputedFromMacroCanBeAssigned", {
     files: {
       "/entry.js": /* js */ `

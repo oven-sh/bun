@@ -421,8 +421,26 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
     fn resolve_call_after_substitution(
         &mut self,
         loc: Loc,
-        call: StoreRef<E::Call>,
+        mut call: StoreRef<E::Call>,
     ) -> Option<Expr> {
+        // What was inlined comes earlier in the source. Any other macro has been tried already.
+        let name = (call.target.data.e_dot()).map_or(call.target, |dot| dot.target);
+        if name.loc.start < loc.start
+            && let Some(ref_) = self.macro_ref_of(&call.target)
+        {
+            let data = ExprData::ECall(call);
+            return self.expand_macro_call(ref_, Expr { data, loc }, call.target);
+        }
+        if self.bundler_feature_flag_ref.is_valid() {
+            // Wherever it is, since the import is gone at run time
+            let was_in_condition = core::mem::replace(&mut self.in_branch_condition, true);
+            let flag = Self::maybe_replace_bundler_feature_call(self, &mut call, loc);
+            self.in_branch_condition = was_in_condition;
+            if flag.is_some() {
+                return flag;
+            }
+        }
+
         let is_path = |it: Expr| matches!(it.data, ExprData::EString(_) | ExprData::EIf(_));
         match (call.target.data, &call.args[..]) {
             (ExprData::ERequireCallTarget, &[path]) if is_path(path) => {

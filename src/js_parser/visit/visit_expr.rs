@@ -372,16 +372,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if let Some(E::TemplateTag { expr: tag, .. }) = &e_.tag {
             if Self::ALLOW_MACROS {
-                let ref_ = match &tag.data {
-                    Data::EImportIdentifier(ident) => Some(ident.ref_),
-                    Data::EDot(dot) => match &dot.target.data {
-                        Data::EIdentifier(id) => Some(id.ref_),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-
-                if let Some(ref_) = ref_
+                if let Some(ref_) = p.macro_ref_of(tag)
                     && !p.options.features.is_macro_runtime
                 {
                     // After a stack overflow, part of the template wasn't visited, so don't run the macro.
@@ -422,6 +413,51 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             *e = e_.fold(p.arena, expr.loc);
             return;
         }
+    }
+
+    #[inline]
+    pub(super) fn macro_ref_of(&self, callee: &Expr) -> Option<Ref> {
+        let ref_ = match callee.data {
+            Data::EImportIdentifier(id) => id.ref_,
+            Data::EDot(dot) => dot.target.data.e_identifier()?.ref_,
+            _ => return None,
+        };
+        (Self::ALLOW_MACROS && self.macro_.refs.contains_key(&ref_)).then_some(ref_)
+    }
+
+    #[cold]
+    pub(super) fn expand_macro_call(
+        &mut self,
+        ref_: Ref,
+        call: Expr,
+        callee: Expr,
+    ) -> Option<Expr> {
+        // After a stack overflow, some arguments weren't visited, so don't run the macro.
+        if self.options.features.is_macro_runtime || self.reported_stack_overflow.get() {
+            return None;
+        }
+        let macro_ref_data = *self.macro_.refs.get(&ref_)?;
+        self.ignore_usage(ref_);
+        if self.is_control_flow_dead {
+            return Some(self.new_expr(E::Undefined {}, callee.loc));
+        }
+
+        let start_error_count = self.log().msgs.len();
+        let Ok(mut result) = self.call_macro(macro_ref_data, call, callee, call.loc) else {
+            if self.log().msgs.len() == start_error_count {
+                (self.log()).add_error(
+                    Some(self.source),
+                    call.loc,
+                    b"This macro threw an exception",
+                );
+            }
+            return Some(call);
+        };
+        if matches!(result.data, Data::ECall(..)) {
+            return None;
+        }
+        self.visit_expr(&mut result);
+        Some(result)
     }
 
     /// A macro that may not run logs an error and evaluates to `undefined`.
@@ -1699,23 +1735,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
-        let is_macro_ref: bool = if Self::ALLOW_MACROS {
-            let possible_macro_ref = match &e_.target.data {
-                Data::EImportIdentifier(ident) => Some(ident.ref_),
-                Data::EDot(dot) => {
-                    if let Data::EIdentifier(id) = &dot.target.data {
-                        Some(id.ref_)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-
-            possible_macro_ref.is_some_and(|ref_| p.macro_.refs.contains_key(&ref_))
-        } else {
-            false
-        };
+        let macro_ref = p.macro_ref_of(&e_.target);
+        let is_macro_ref = macro_ref.is_some();
 
         {
             let old_ce = p.options.ignore_dce_annotations;
@@ -1950,50 +1971,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         }
 
-        if Self::ALLOW_MACROS {
-            // After a stack overflow, some arguments weren't visited, so don't run the macro.
-            if is_macro_ref
-                && !p.options.features.is_macro_runtime
-                && !p.reported_stack_overflow.get()
-            {
-                let ref_ = match &e_.target.data {
-                    Data::EImportIdentifier(ident) => ident.ref_,
-                    Data::EDot(dot) => {
-                        dot.target
-                            .data
-                            .e_identifier()
-                            .expect("infallible: variant checked")
-                            .ref_
-                    }
-                    _ => unreachable!(),
-                };
-
-                let macro_ref_data = *p.macro_.refs.get(&ref_).unwrap();
-                p.ignore_usage(ref_);
-                if p.is_control_flow_dead {
-                    *e = p.new_expr(E::Undefined {}, e_.target.loc);
-                    return;
-                }
-
-                let start_error_count = p.log().msgs.len();
-                let Ok(macro_result) = p.call_macro(macro_ref_data, expr, e_.target, expr.loc)
-                else {
-                    if p.log().msgs.len() == start_error_count {
-                        p.log().add_error(
-                            Some(p.source),
-                            expr.loc,
-                            b"This macro threw an exception",
-                        );
-                    }
-                    return;
-                };
-
-                if !matches!(macro_result.data, Data::ECall(..)) {
-                    *e = macro_result;
-                    p.visit_expr(e);
-                    return;
-                }
-            }
+        if let Some(ref_) = macro_ref
+            && let Some(result) = p.expand_macro_call(ref_, expr, e_.target)
+        {
+            *e = result;
+            return;
         }
 
         // In fast refresh, any function call that looks like a hook (/^use[A-Z]/) is a
@@ -2130,7 +2112,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     /// Note: Caller must check `p.bundler_feature_flag_ref.is_valid()` before calling.
-    fn maybe_replace_bundler_feature_call(
+    pub(super) fn maybe_replace_bundler_feature_call(
         p: &mut Self,
         e_: &mut E::Call,
         loc: bun_ast::Loc,

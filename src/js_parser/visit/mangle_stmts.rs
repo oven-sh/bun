@@ -72,6 +72,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         while let Some(&stmt) = rest.next() {
             if is_control_flow_dead
                 && !SideEffects::should_keep_stmt_in_dead_control_flow(stmt, self.arena)
+                && !self.stops_hoisting_of_function(stmt)
             {
                 // Strip unnecessary statements if the control flow is dead here
                 continue;

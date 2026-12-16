@@ -98,7 +98,8 @@ bun_core::declare_scope!(cache, visible);
 /// Version 60: Reading a method of `import.meta.hot` does not remove the next call.
 /// Version 61: The parser and the printer follow esbuild 0.28.
 /// Version 62: A variable named `undefined` does not change how `NaN` is printed.
-const EXPECTED_VERSION: u32 = 62;
+/// Version 63: An unreachable `let` stays if it keeps a function in a block from being hoisted.
+const EXPECTED_VERSION: u32 = 63;
 
 /// Source files smaller than this are not written to / read from the on-disk
 /// transpiler cache. Originally 50 KiB, which excluded almost every file in a

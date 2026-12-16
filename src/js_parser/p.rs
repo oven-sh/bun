@@ -262,6 +262,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) macro_call_count: MacroCallCountType,
 
     pub(crate) hoisted_ref_for_sloppy_mode_block_fn: RefRefMap,
+    /// Each keeps a function in an inner block from being hoisted. Empty if a renamer runs.
+    pub(crate) names_that_stop_hoisting: RefMap,
 
     /// `export =` or `import x = require()`. TypeScript compiles such a file to CommonJS in strict mode.
     pub(crate) has_typescript_commonjs_syntax: bool,
@@ -2924,17 +2926,22 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let hash = Scope::get_member_hash(name);
         let mut scopes = outer.iter().rev().map(|(scope, members)| {
             let member = members.get_hashed(hash, name);
-            (*scope, member.map(|it| it.ref_.inner_index() as usize))
+            (*scope, member.map(|it| it.ref_))
         });
         let keeps_names = !self.will_use_renamer();
         for (scope, member) in scopes.by_ref() {
-            if let Some(existing) = member.and_then(|it| self.symbols.get_mut(it)) {
+            if let Some(ref_) = member
+                && let Some(existing) = self.symbols.get_mut(ref_.inner_index() as usize)
+            {
                 match existing.kind {
                     Kind::Unbound | Kind::Hoisted | Kind::CatchIdentifier | Kind::Arguments => {}
                     kind if kind.is_function() && scope.stops_hoisting() => {}
                     _ => {
                         // If this were inlined, the engine would hoist a function in a `switch`
                         existing.use_count_estimate += u32::from(keeps_names);
+                        if keeps_names {
+                            self.names_that_stop_hoisting.insert(ref_, ());
+                        }
                         return false;
                     }
                 }
@@ -2945,7 +2952,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
         match scopes.next() {
             Some((js_ast::scope::Kind::FunctionArgs, Some(member))) => {
-                self.symbols[member].kind != Kind::Hoisted
+                self.symbols[member.inner_index() as usize].kind != Kind::Hoisted
+            }
+            // Node.js wraps a CommonJS file in a function with these parameters
+            None if matches!(
+                name,
+                b"exports" | b"require" | b"module" | b"__filename" | b"__dirname"
+            ) =>
+            {
+                self.options.module_type != options::ModuleType::Cjs
+                    && !matches!(self.source.path.name().ext, b".cjs" | b".cts")
             }
             _ => true,
         }
@@ -8575,6 +8591,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             has_classic_runtime_warned: false,
             macro_call_count: 0,
             hoisted_ref_for_sloppy_mode_block_fn: Default::default(),
+            names_that_stop_hoisting: RefMap::default(),
             has_typescript_commonjs_syntax: false,
             has_with_scope: false,
             has_top_level_function_merged_with_var: false,

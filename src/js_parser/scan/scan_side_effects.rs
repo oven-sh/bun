@@ -98,7 +98,7 @@ impl SideEffects {
         simplify::simplify_unused_expr(p, expr)
     }
 
-    fn find_identifiers(binding: Binding, decls: &mut Vec<G::Decl>) {
+    pub(crate) fn find_identifiers(binding: Binding, decls: &mut Vec<G::Decl>) {
         match binding.data {
             bun_ast::binding::Data::BIdentifier(_) => {
                 decls.push(G::Decl {

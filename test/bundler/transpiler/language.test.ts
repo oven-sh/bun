@@ -88,6 +88,47 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       console.log(g());`,
     output: "1",
   },
+  "a function in a block below other statements": {
+    code: `
+      function early() { return typeof f + " " + typeof g + " " + typeof h; }
+      { console.log(early()); label: function f() {} console.log(early()); function g() {} function h() {} console.log(early()); }
+      function leaves(x) {
+        block: { if (x) break block; function inner() {} }
+        return typeof inner;
+      }
+      console.log(leaves(true), leaves(false));`,
+    output:
+      "undefined undefined undefined\nfunction undefined undefined\nfunction function function\nundefined function",
+  },
+  "a function in a block beside an unreachable declaration of its name": {
+    code: `
+      var f = 1, g = 2, h = 3;
+      a: { switch (1) { case 1: function f() {} } break a; let f; }
+      b: { switch (1) { case 1: function g() {} } break b; class g {} }
+      c: { switch (1) { case 1: function h() {} } break c; const { x: [h] } = {}; }
+      console.log(typeof f, typeof g, typeof h);`,
+    output: "number number number",
+    runs: ["run", "--target=bun", "--minify", "--minify-syntax"],
+  },
+  "a function in a dead switch beside eval": {
+    code: `
+      function test() {
+        try {} catch { switch (y) { case 1: function f() {} default: eval(""); } }
+        return typeof f;
+      }
+      console.log(test());`,
+    output: "undefined",
+    runs: ["run", "--target=bun", "--minify", "--minify-restructure"],
+  },
+  "a function in a block named like a parameter of the CommonJS wrapper": {
+    code: `
+      try { throw 1; } catch (module) { { function module() {} } }
+      { function exports() {} }
+      if (true) { function __filename() {} }
+      switch (1) { case 1: function __dirname() {} }
+      console.log(typeof module, typeof exports, typeof __filename, typeof __dirname);`,
+    output: "object object string string",
+  },
   "a function named arguments in a block": {
     file: "entry.cjs",
     code: `

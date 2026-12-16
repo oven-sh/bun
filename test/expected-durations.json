@@ -32,6 +32,10 @@
     "default": 60000,
     "asan": 240000
   },
+  "aot/a-mock-takes-effect-in-a-test-file-that-resets-modules.test.ts": {
+    "default": 10000,
+    "asan": 40000
+  },
   "aot/addons-without-a-temporary-folder.test.ts": {
     "default": 60000,
     "asan": 240000
@@ -63,6 +67,10 @@
   "aot/joined-and-cut-keys.test.ts": {
     "default": 4000,
     "asan": 16000
+  },
+  "aot/minified-executables-drop-the-same-names.test.ts": {
+    "default": 10000,
+    "asan": 40000
   },
   "aot/what-a-function-puts-in-place-of-matches.test.ts": {
     "default": 7000,

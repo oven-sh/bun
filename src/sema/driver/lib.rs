@@ -61,6 +61,7 @@ use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
+use std::collections::hash_map::Entry;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -1437,8 +1438,9 @@ pub struct PlanOptions {
     /// they're `Request::libs`. That way this reads the same declaration of `Element` as the project's own compiler.
     /// The configuration file is also interpreted the way that compiler does. See `resolve::INSTALLED_VERSION`.
     pub prefers_project_typescript_libs: bool,
-    /// `a ** b as T ** c` and `-a as T ** b` are no syntax errors, and `<#a />` is an element named `#a`. `bun lint`
-    /// reads the trees of the programs, and typescript-eslint's parser accepts all three. oxlint accepts the first two.
+    /// `a + b as T * c`, `a ** b as T ** c` and `-a as T ** b` are no syntax errors, and `<#a />` is an element named
+    /// `#a`. `bun lint` reads the trees of the programs, and typescript-eslint's parser accepts all four. oxlint accepts
+    /// the second and the third.
     pub parses_as_before_typescript_7_1: bool,
     /// Selects what a request's programs share, parsed once and kept until the end (`program::Run`). Off (`bun check`):
     /// the declaration files. On (`bun lint`): every file, including sources, because a typed run over a monorepo loads
@@ -3814,14 +3816,14 @@ impl Graph<'_> {
         self.tasks.insert(key(&config), (config, Some(root)));
         while let Some(config) = queued.pop() {
             let path = key(&config);
-            if self.tasks.contains_key(&path) {
+            let Entry::Vacant(task) = self.tasks.entry(path) else {
                 continue;
-            }
+            };
             let resolved = ahead.remove(&config).flatten();
             if let Some(project) = &resolved {
                 queued.extend(referenced(project));
             }
-            self.tasks.insert(path, (config, resolved));
+            task.insert((config, resolved));
         }
     }
 

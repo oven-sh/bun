@@ -1042,7 +1042,7 @@ impl BlobExt for Blob {
 
             // When no JS overrides were supplied, hand the store's *base*
             // credentials to the upload.
-            return crate::webcore::__s3_client::upload_stream(
+            return Ok(crate::webcore::__s3_client::upload_stream(
                 if extra_options.is_some() {
                     aws_options.credentials.dupe()
                 } else {
@@ -1062,19 +1062,19 @@ impl BlobExt for Blob {
                 None,
                 aws_options.request_payer,
                 None,
-            );
+            ));
         }
 
-        if !matches!(store.data, store::Data::File(_)) {
+        let store::Data::File(file) = &store.data else {
             return Ok(JSPromise::rejected_promise(
                 cx.global(),
                 cx.global()
                     .create_error_instance(format_args!("Blob is read-only")),
             )
             .to_js());
-        }
+        };
 
-        let file = &store.data.as_file().pathlike;
+        let file = &file.pathlike;
         let options = streams::FileSinkOptions {
             truncate: matches!(file, PathOrFileDescriptor::Path(_)),
             mkdirp: options.mkdirp_if_not_exists.unwrap_or(true),
@@ -1152,7 +1152,7 @@ impl BlobExt for Blob {
                 let credentials_with_options =
                     s3.get_credentials_with_options(Some(options), global_this)?;
                 // `defer credentialsWithOptions.deinit()` → Drop handles slices.
-                return crate::webcore::s3::client::writable_stream(
+                return Ok(crate::webcore::s3::client::writable_stream(
                     credentials_with_options.credentials.dupe(),
                     path,
                     &cx,
@@ -1162,10 +1162,10 @@ impl BlobExt for Blob {
                     content_encoding_str.as_ref().map(|s| s.slice()),
                     credentials_with_options.storage_class,
                     credentials_with_options.request_payer,
-                );
+                ));
             }
 
-            return crate::webcore::s3::client::writable_stream(
+            return Ok(crate::webcore::s3::client::writable_stream(
                 s3.get_credentials().clone(),
                 path,
                 &cx,
@@ -1175,7 +1175,7 @@ impl BlobExt for Blob {
                 None,
                 None,
                 s3.request_payer,
-            );
+            ));
         }
 
         if options.is_object()
@@ -2309,22 +2309,21 @@ impl BlobExt for Blob {
             _ => None,
         };
         let path: PathOrFileDescriptor = match path_or_fd {
-            PathOrFileDescriptor::Path(_) => {
+            PathOrFileDescriptor::Path(p) => {
                 #[cfg(windows)]
-                if path_or_fd.path().slice() == b"/dev/null" {
+                if p.slice() == b"/dev/null" {
                     // The assignment below drops the old `PathLike` (releasing
-                    // the caller-owned path) as part of the `*path_or_fd = …`
-                    // write.
-                    *path_or_fd = PathOrFileDescriptor::Path(PathLike::borrowed(b"\\\\.\\NUL"));
+                    // the caller-owned path) as part of the `*p = …` write.
+                    *p = PathLike::borrowed(b"\\\\.\\NUL");
                 }
 
                 if let Some(file) = bun_standalone_graph::Graph::get_ref()
-                    .and_then(|graph| graph.find_data(path_or_fd.path().slice()))
+                    .and_then(|graph| graph.find_data(p.slice()))
                 {
                     return named(crate::api::standalone_graph_jsc::file_blob(file), written);
                 }
 
-                core::mem::replace(path_or_fd, PathOrFileDescriptor::Path(PathLike::default()))
+                PathOrFileDescriptor::Path(core::mem::take(p))
             }
             PathOrFileDescriptor::Fd(fd) => {
                 if let Some(tag) = fd.stdio_tag() {
@@ -2938,21 +2937,16 @@ fn write_file_with_empty_source_to_destination(
                                 if options.mkdirp_if_not_exists == Some(false) {
                                     break 'err;
                                 }
-                                let dirpath: &[u8] = match &file.pathlike {
-                                    PathOrFileDescriptor::Path(path) => {
-                                        match bun_paths::dirname(path.slice()) {
-                                            Some(d) => d,
-                                            None => break 'err,
-                                        }
+                                let PathOrFileDescriptor::Path(path) = &file.pathlike else {
+                                    // NOTE: if this is an fd, it means the file
+                                    // exists, so we shouldn't try to mkdir it
+                                    if was_eperm {
+                                        err.errno = bun_sys::E::EPERM as _;
                                     }
-                                    PathOrFileDescriptor::Fd(_) => {
-                                        // NOTE: if this is an fd, it means the file
-                                        // exists, so we shouldn't try to mkdir it
-                                        if was_eperm {
-                                            err.errno = bun_sys::E::EPERM as _;
-                                        }
-                                        break 'err;
-                                    }
+                                    break 'err;
+                                };
+                                let Some(dirpath) = bun_paths::dirname(path.slice()) else {
+                                    break 'err;
                                 };
                                 let mkdir_result =
                                     node_fs.mkdir_recursive(&node::fs::args::Mkdir {
@@ -2966,12 +2960,11 @@ fn write_file_with_empty_source_to_destination(
                                     break 'err;
                                 }
 
-                                // SAFETY: we check if `file.pathlike` is an fd above, returning if it is.
                                 let mut buf = bun_paths::Path::new();
                                 let mode: bun_sys::Mode =
                                     options.mode.unwrap_or(node::fs::DEFAULT_PERMISSION);
                                 match bun_sys::File::open(
-                                    file.pathlike.path().slice_z(&mut buf),
+                                    path.slice_z(&mut buf),
                                     bun_sys::O::CREAT | bun_sys::O::TRUNC,
                                     mode,
                                 ) {
@@ -3153,7 +3146,7 @@ pub(crate) fn write_file_with_source_destination(
                         )?,
                         cx.global(),
                     )? {
-                        return s3_client::upload_stream(
+                        return Ok(s3_client::upload_stream(
                             if options.extra_options.is_some() {
                                 aws_options.credentials.dupe()
                             } else {
@@ -3171,7 +3164,7 @@ pub(crate) fn write_file_with_source_destination(
                             None,
                             aws_options.request_payer,
                             None,
-                        );
+                        ));
                     } else {
                         return Ok(JSPromise::rejected_promise(
                             cx.global(),
@@ -3226,7 +3219,7 @@ pub(crate) fn write_file_with_source_destination(
                     )?,
                     cx.global(),
                 )? {
-                    return s3_client::upload_stream(
+                    return Ok(s3_client::upload_stream(
                         if options.extra_options.is_some() {
                             aws_options.credentials.dupe()
                         } else {
@@ -3244,7 +3237,7 @@ pub(crate) fn write_file_with_source_destination(
                         None,
                         aws_options.request_payer,
                         None,
-                    );
+                    ));
                 } else {
                     return Ok(JSPromise::rejected_promise(
                         cx.global(),
@@ -3490,7 +3483,7 @@ pub(crate) fn write_file_internal(
                                 None,
                                 aws_options.request_payer,
                                 None,
-                            )?));
+                            )));
                         }
                         return Err(cx.global().throw_invalid_arguments(format_args!(
                             "ReadableStream has already been used"

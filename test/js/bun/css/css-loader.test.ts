@@ -320,7 +320,7 @@ describe.concurrent("css module exports", () => {
         export { default as noLocals } from "./no-locals.module.css";
       `,
       "empty.module.css": "",
-      "no-locals.module.css": `div { color: red } :global(.g) { color: red }`,
+      "no-locals.module.css": `div { color: red } :global(.g) { color: red } :global { .reset { margin: 0 } }`,
     });
     expect(await runtimeAndBundled(String(dir))).toEqual({ empty: {}, noLocals: {} });
   });
@@ -364,11 +364,6 @@ describe.concurrent("css module exports", () => {
   test("invalid rules and declarations are skipped", async () => {
     const emptySelector = "Invalid selector. Empty selector is not allowed";
     const cases = {
-      "global-block.module.css": {
-        css: `:global { .reset { margin: 0 } }\n.card { margin: 0 }`,
-        exports: { card: "card_zb_7FQ" },
-        bundler: emptySelector,
-      },
       "global-keyframes.module.css": {
         css: `@keyframes :global(spin) { to { opacity: 1 } }\n.spinner { animation: spin 1s }`,
         exports: { spinner: "spinner_dPaeTg" },

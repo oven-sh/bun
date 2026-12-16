@@ -89,7 +89,7 @@ pub(crate) fn compile_to_executable(
     let module_prefix: &[u8] = if options.runs_in_place {
         b""
     } else {
-        target_base_public_path(request.executable.target.os, b"root/")
+        target_base_public_path(request.executable.target.os)
     };
     let compiler_called_at = bun_core::time::nano_timestamp();
     let mut build = match build_program(request, bundler, &target, module_prefix) {

@@ -174,6 +174,7 @@ function resolveBackend(opts: BundlerTestInput): "cli" | "api" {
     opts.bundling === false ||
     opts.emitDCEAnnotations ||
     opts.bundleWarnings ||
+    opts.mainFields ||
     opts.env ||
     hasValidate ||
     opts.define
@@ -221,6 +222,7 @@ export interface BundlerTestInput {
   footer?: string;
   define?: Record<string, string | number>;
   drop?: string[];
+  dropLabels?: string[];
   /** Feature flags for dead-code elimination via `import { feature } from "bun:bundle"` */
   features?: string[];
   /** Package names whose barrel files should be optimized */
@@ -249,7 +251,7 @@ export interface BundlerTestInput {
   deprecatedNamespaceObjectSetters?: boolean;
   inject?: string[];
   jsx?: {
-    runtime?: "automatic" | "classic";
+    runtime?: "automatic" | "classic" | "preserve";
     importSource?: string; // for automatic
     factory?: string; // for classic
     fragment?: string; // for classic
@@ -266,14 +268,17 @@ export interface BundlerTestInput {
   publicPath?: string;
   keepNames?: boolean;
   legalComments?: "none" | "inline" | "eof" | "linked" | "external";
+  lineLimit?: number;
   /** Loaders that only esbuild has make the test a todo. "wtf" is for `edgecase/InvalidLoaderSegfault`. */
-  loader?: Record<`.${string}`, Loader | esbuild.Loader | "wtf">;
+  loader?: Record<string, Loader | esbuild.Loader | "wtf">;
   mangleProps?: RegExp;
   mangleQuoted?: boolean;
   mainFields?: string[];
   metafile?: boolean | string;
   minifyIdentifiers?: boolean;
   minifySyntax?: boolean;
+  /** Implies `minifySyntax`. In esbuild it is a part of that. */
+  minifyRestructure?: boolean;
   targetFromAPI?: "TargetWasConfigured";
   /** esbuild's non-bundling modes; not implemented in this harness */
   mode?: "passthrough" | "convertformat";
@@ -530,6 +535,7 @@ function expectBundled(
     allowUnresolved,
     packages,
     drop = [],
+    dropLabels,
     features = [],
     optimizeImports,
     files,
@@ -541,12 +547,14 @@ function expectBundled(
     jsx = {},
     keepNames,
     legalComments,
+    lineLimit,
     loader,
     mainFields,
     matchesReference,
     metafile,
     minifyIdentifiers,
     minifySyntax,
+    minifyRestructure,
     minifyWhitespace,
     onAfterBundle,
     outdir,
@@ -652,9 +660,6 @@ function expectBundled(
     );
   }
 
-  if (!ESBUILD && legalComments) {
-    throw new UnsupportedOptionError("legalComments not implemented in bun build");
-  }
   for (const [name, value] of Object.entries({
     alias,
     entryPointsAdvanced,
@@ -681,15 +686,30 @@ function expectBundled(
   if (!ESBUILD && unsupportedCSSFeatures && unsupportedCSSFeatures.length) {
     throw new UnsupportedOptionError("unsupportedCSSFeatures not implemented in bun build");
   }
-  if (!ESBUILD && mainFields) {
-    throw new UnsupportedOptionError("mainFields not implemented in bun build");
-  }
   if (!ESBUILD && inject) {
     throw new UnsupportedOptionError("inject not implemented in bun build");
   }
   if (!ESBUILD && loader) {
     const loaderValues = [...new Set(Object.values(loader))];
-    const supportedLoaderTypes = ["js", "jsx", "ts", "tsx", "css", "json", "text", "file", "wtf", "toml"];
+    const supportedLoaderTypes = [
+      "js",
+      "jsx",
+      "ts",
+      "tsx",
+      "css",
+      "json",
+      "text",
+      "file",
+      "wtf",
+      "toml",
+      "base64",
+      "dataurl",
+      "binary",
+      "empty",
+      "copy",
+      "local-css",
+      "global-css",
+    ];
     const unsupportedLoaderTypes = loaderValues.filter(x => !supportedLoaderTypes.includes(x));
     if (unsupportedLoaderTypes.length > 0) {
       throw new UnsupportedOptionError(`loader '${unsupportedLoaderTypes.join("', '")}' not implemented in bun build`);
@@ -904,8 +924,10 @@ function expectBundled(
               conditions && conditions.map(x => ["--conditions", x]),
               minifyIdentifiers && `--minify-identifiers`,
               minifySyntax && `--minify-syntax`,
+              minifyRestructure && `--minify-restructure`,
               minifyWhitespace && `--minify-whitespace`,
               drop?.length && drop.map(x => ["--drop=" + x]),
+              dropLabels && `--drop-labels=${dropLabels}`,
               features?.length && features.map(x => ["--feature=" + x]),
               globalName && `--global-name=${globalName}`,
               jsx.runtime && ["--jsx-runtime", jsx.runtime],
@@ -932,11 +954,11 @@ function expectBundled(
               emitDCEAnnotations && `--emit-dce-annotations`,
               deprecatedNamespaceObjectSetters === false && `--no-deprecated-namespace-object-setters`,
               // inject && inject.map(x => ["--inject", path.join(root, x)]),
-              // jsx.preserve && "--jsx=preserve",
-              // legalComments && `--legal-comments=${legalComments}`,
-              // treeShaking === false && `--no-tree-shaking`, // ??
+              legalComments && `--legal-comments=${legalComments}`,
+              lineLimit && `--line-limit=${lineLimit}`,
+              treeShaking !== undefined && `--tree-shaking=${treeShaking}`,
               keepNames && `--keep-names`,
-              // mainFields && `--main-fields=${mainFields}`,
+              mainFields && mainFields.map(field => `--main-fields=${field}`),
               loader && Object.entries(loader).map(([k, v]) => ["--loader", `${k}:${v}`]),
               publicPath && `--public-path=${publicPath}`,
               bytecode && "--bytecode",
@@ -951,7 +973,7 @@ function expectBundled(
               `--format=${format}`,
               `--platform=${target === "bun" ? "node" : target}`,
               minifyIdentifiers && `--minify-identifiers`,
-              minifySyntax && `--minify-syntax`,
+              (minifySyntax || minifyRestructure) && `--minify-syntax`,
               minifyWhitespace && `--minify-whitespace`,
               globalName && `--global-name=${globalName}`,
               external && external.map(x => `--external:${x}`),
@@ -959,8 +981,8 @@ function expectBundled(
               conditions && `--conditions=${conditions.join(",")}`,
               inject && inject.map(x => `--inject:${path.join(root, x)}`),
               define && Object.entries(define).map(([k, v]) => `--define:${k}=${v}`),
-              `--jsx=${jsx.runtime === "classic" ? "transform" : "automatic"}`,
-              // jsx.preserve && "--jsx=preserve",
+              dropLabels && `--drop-labels=${dropLabels}`,
+              `--jsx=${jsx.runtime === "classic" ? "transform" : (jsx.runtime ?? "automatic")}`,
               jsx.factory && `--jsx-factory=${jsx.factory}`,
               jsx.fragment && `--jsx-fragment=${jsx.fragment}`,
               jsx.sideEffects && `--jsx-side-effects`,
@@ -979,6 +1001,7 @@ function expectBundled(
               banner && `--banner:js=${banner}`,
               footer && `--footer:js=${footer}`,
               legalComments && `--legal-comments=${legalComments}`,
+              lineLimit && `--line-limit=${lineLimit}`,
               ignoreDCEAnnotations && `--ignore-annotations`,
               splitting && `--splitting`,
               treeShaking && `--tree-shaking`,
@@ -1282,6 +1305,7 @@ function expectBundled(
             whitespace: minifyWhitespace,
             identifiers: minifyIdentifiers,
             syntax: minifySyntax,
+            restructure: minifyRestructure,
             keepNames: keepNames,
           },
           naming: {
@@ -1296,6 +1320,8 @@ function expectBundled(
           splitting,
           splitRequire,
           modulePreload,
+          legalComments,
+          lineLimit,
           minChunkSize,
           ...(foldChunks === undefined ? {} : { foldChunksForTesting: foldChunks }),
           target,
@@ -1309,6 +1335,7 @@ function expectBundled(
           deprecatedNamespaceObjectSetters,
           ignoreDCEAnnotations,
           drop,
+          dropLabels,
           features,
           optimizeImports,
           define: define ?? {},
@@ -1524,6 +1551,10 @@ for (const [key, blob] of build.outputs) {
           if (i === -1) {
             break;
           }
+          if (/[a-z]/.test(fileContents.charAt(i + fnName.length))) {
+            i += fnName.length;
+            continue;
+          }
           const start = i;
           let depth = 0;
           while (i < length) {
@@ -1553,7 +1584,10 @@ for (const [key, blob] of build.outputs) {
     } satisfies BundlerTestBundleAPI;
 
     // DCE keep scan
-    let keepMarkers: Record<string, number> = typeof dceKeepMarkerCount === "object" ? dceKeepMarkerCount : {};
+    let keepMarkers: Record<string, number> = {};
+    if (typeof dceKeepMarkerCount === "object") {
+      for (const [file, count] of Object.entries(dceKeepMarkerCount)) keepMarkers[path.normalize(file)] = count;
+    }
     let keepMarkersFound = 0;
     if (dce && typeof dceKeepMarkerCount !== "number" && dceKeepMarkerCount !== false) {
       for (const file of Object.entries(files)) {
@@ -1757,13 +1791,15 @@ for (const [key, blob] of build.outputs) {
               expect(m.source).toBeDefined();
               expect(m.generatedLine).toBeGreaterThanOrEqual(1);
               expect(m.generatedColumn).toBeGreaterThanOrEqual(0);
-              expect(m.originalLine).toBeGreaterThanOrEqual(1);
-              expect(m.originalColumn).toBeGreaterThanOrEqual(0);
+              if (m.source !== null) {
+                expect(m.originalLine).toBeGreaterThanOrEqual(1);
+                expect(m.originalColumn).toBeGreaterThanOrEqual(0);
+              }
 
               const loc_key = `${m.generatedLine}:${m.generatedColumn}`;
               if (mappedLocations.has(loc_key)) {
                 const fmtLoc = (loc: any) =>
-                  `${loc.generatedLine}:${m.generatedColumn} -> ${m.originalLine}:${m.originalColumn} [${m.source.replaceAll(/^(\.\.\/)+/g, "/").replace(root, "")}]`;
+                  `${loc.generatedLine}:${m.generatedColumn} -> ${m.originalLine}:${m.originalColumn} [${m.source?.replaceAll(/^(\.\.\/)+/g, "/").replace(root, "")}]`;
 
                 const a = fmtLoc(mappedLocations.get(loc_key));
                 const b = fmtLoc(m);
@@ -1916,7 +1952,7 @@ for (const [key, blob] of build.outputs) {
 
             if (run.errorLineMatch) {
               const stackTraceLine = stack.pop()!;
-              const match = /at (?:<[^>]+> \()?([^)]+):(\d+):(\d+)\)?$/.exec(stackTraceLine);
+              const match = /at (?:\S+ \()?([^)]+):(\d+):(\d+)\)?$/.exec(stackTraceLine);
               if (match) {
                 const line = readFileSync(match[1], "utf-8").split("\n")[+match[2] - 1];
                 if (!run.errorLineMatch.test(line)) {
@@ -2095,6 +2131,12 @@ itBundled.skip = (id: string, opts: BundlerTestInput) => {
   if (!HIDE_SKIP) it.skip(id, () => expectBundled(id, opts) as Promise<BundlerTestRef>);
   return testRef(id, opts);
 };
+
+/** One test with `minifySyntax`, and one with `minifyRestructure`. */
+export function itMinified(id: string, opts: BundlerTestInput) {
+  itBundled(id, { ...opts, minifySyntax: true });
+  itBundled(`${id}Restructured`, { ...opts, minifyRestructure: true });
+}
 
 function formatError(err: ErrorMeta) {
   return `${err.file}${err.line ? ":" + err.line : ""}${err.col ? ":" + err.col : ""}: ${err.error}`;

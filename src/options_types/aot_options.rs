@@ -247,7 +247,7 @@ fn spell_windows_path_for_posix(path: &[u8]) -> Vec<u8> {
         [drive, b':', rest @ ..] if drive.is_ascii_alphabetic() => {
             [&[b'/', *drive][..], rest].concat()
         }
-        [b'\\' | b'/', b'\\' | b'/', ..] => path[1..].to_vec(),
+        [b'\\' | b'/', b'\\' | b'/', rest @ ..] => [b"/", rest].concat(),
         _ => path.to_vec(),
     };
     bun_core::strings::replace_char_in_place(&mut spelled, b'\\', b'/');
@@ -335,6 +335,9 @@ mod tests {
             (br"d:/a/b.js", b"/d/a/b.js"),
             (br"C:\", b"/C/"),
             (br"\\server\share\a", b"/server/share/a"),
+            (br"//server/share/a", b"/server/share/a"),
+            (br"\/server\share\a", b"/server/share/a"),
+            (br"/\server\share\a", b"/server/share/a"),
             (br"\a\b", b"/a/b"),
             (br"..\a\b", b"../a/b"),
             (b"", b""),

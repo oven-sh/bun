@@ -2102,7 +2102,8 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
 function isMordantFile(filename: string) {
   return (
     filename.startsWith("tools/mordant/") ||
-    ["mordant.toml", "mordant-baseline.toml", "scripts/rust-mordant.ts"].includes(filename)
+    filename.startsWith("mordant-baseline/") ||
+    ["mordant.toml", "scripts/rust-mordant.ts"].includes(filename)
   );
 }
 

@@ -114,15 +114,10 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                 // When React Fast Refresh needs to tag the default export, the statement
                 // cannot be moved, since a local reference is required.
                 if p.options.features.react_fast_refresh
-                    && matches!(st.value, js_ast::StmtOrExpr::Stmt(s) if matches!(s.data, js_ast::StmtData::SFunction(_)))
+                    && let js_ast::StmtOrExpr::Stmt(s) = &st.value
+                    && let js_ast::StmtData::SFunction(f) = s.data
                 {
                     'fast_refresh_edge_case: {
-                        let js_ast::StmtOrExpr::Stmt(s) = &st.value else {
-                            unreachable!()
-                        };
-                        let js_ast::StmtData::SFunction(f) = s.data else {
-                            unreachable!()
-                        };
                         let Some(symbol) = f.func.name else {
                             break 'fast_refresh_edge_case;
                         };
@@ -619,6 +614,23 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         Ok(())
     }
 
+    fn take_exports_object(&mut self) -> Expr {
+        let star_props = core::mem::take(&mut self.export_star_props);
+        let mut props = core::mem::take(&mut self.export_props);
+        for prop in &mut props {
+            if let Some(key) = &prop.key {
+                prop.flags |= E::own_key_property_flags(key);
+            }
+        }
+        Expr::init(
+            E::Object {
+                properties: AstAlloc::vec_from_iter(star_props.into_iter().chain(props)),
+                ..Default::default()
+            },
+            bun_ast::Loc::EMPTY,
+        )
+    }
+
     pub(crate) fn finalize<'p, const TS: bool>(
         &mut self,
         p: &mut P<'p, '_, TS>,
@@ -629,15 +641,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         head_parts: &mut [js_ast::Part],
     ) -> Result<(), AllocError> {
         if !self.export_star_props.is_empty() || !self.export_props.is_empty() {
-            let star_props = core::mem::take(&mut self.export_star_props);
-            let props = core::mem::take(&mut self.export_props);
-            let obj = Expr::init(
-                E::Object {
-                    properties: AstAlloc::vec_from_iter(star_props.into_iter().chain(props)),
-                    ..Default::default()
-                },
-                bun_ast::Loc::EMPTY,
-            );
+            let obj = self.take_exports_object();
 
             // `hmr.exports = ...`
             self.stmts.push(Stmt::alloc(

@@ -18,7 +18,7 @@ pub(crate) fn parses_in_bun_run(
     let mut options = create_parser_options(loader, settings);
     options.features.commonjs_at_runtime = true;
     options.features.lower_using = false;
-    let define = Define::with_pure_globals(false, true);
+    let define = Define::with_pure_globals(/* omit_unused_global_calls */ true);
     let log = Log::init();
     let parsed =
         Parser::init(options, &log, &source, &define, &arena).and_then(|parser| parser.parse());

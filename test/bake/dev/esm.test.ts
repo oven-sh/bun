@@ -20,6 +20,25 @@ devTest("a bytes import has only a default export", {
     await dev.fetch("/").equals("default 97 named");
   },
 });
+devTest("top-level return beside an import", {
+  framework: minimalFramework,
+  files: {
+    "value.ts": `export const value = 1;`,
+    "setup.ts": `
+      import { value } from './value';
+      globalThis.result = value;
+      if (value) return;
+      globalThis.result = 2;
+    `,
+    "routes/index.ts": `
+      import '../setup';
+      export default () => new Response('Result: ' + globalThis.result);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("Result: 1");
+  },
+});
 const liveBindingTest = devTest("live bindings with `var`", {
   framework: minimalFramework,
   files: {

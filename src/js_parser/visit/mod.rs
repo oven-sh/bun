@@ -911,6 +911,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let symbol = &mut self.symbols[name.ref_.inner_index() as usize];
         if symbol.original_name == ARGUMENTS_STR {
             symbol.original_name = b"_arguments";
+            self.rename_catch_parameters_named_arguments();
         }
         self.record_declared_symbol(hoisted_ref);
         self.record_scope_use(hoisted_ref);
@@ -919,6 +920,20 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             binding: self.b(B::Identifier { r#ref: hoisted_ref }, name.loc),
             value: Some(Expr::init_identifier(name.ref_, name.loc)),
         })
+    }
+
+    fn rename_catch_parameters_named_arguments(&mut self) {
+        let hash = js_ast::Scope::get_member_hash(ARGUMENTS_STR);
+        for scope in self.outer_scopes.iter().rev() {
+            if scope.kind_stops_hoisting() {
+                break;
+            }
+            if scope.kind == ScopeKind::CatchBinding
+                && let Some(parameter) = scope.get_member_with_hash(ARGUMENTS_STR, hash)
+            {
+                self.symbols[parameter.ref_.inner_index() as usize].original_name = b"_arguments";
+            }
+        }
     }
 
     fn is_function_of_block_assigned(&self, name: Ref) -> bool {

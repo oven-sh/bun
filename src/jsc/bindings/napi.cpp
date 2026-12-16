@@ -346,11 +346,16 @@ void NAPICallFrame::extract(size_t* argc, napi_value* argv, napi_value* this_arg
     }
 }
 
-static bool exceedsUtf8Limit(size_t length)
+// WTF's functions are faster for short strings, and they crash if the allocation fails.
+static constexpr size_t minFallibleLength = 64 * 1024;
+
+static NEVER_INLINE WTF::String stringFromUtf8Slow(const char* utf8, size_t length)
 {
     // https://github.com/nodejs/node/blob/v26.12.1/deps/v8/include/v8-primitive.h#L126
     constexpr size_t v8MaxLength = (1 << 29) - 24;
-    return length > v8MaxLength || Bun::exceedsStringLimit(length);
+    if (length > v8MaxLength || Bun::exceedsStringLimit(length))
+        return {};
+    return Zig::convertUTF8ToString({ reinterpret_cast<const unsigned char*>(utf8), length });
 }
 
 // Null if the string is too long.
@@ -358,9 +363,11 @@ static WTF::String stringFromUtf8(const char* utf8, size_t length = NAPI_AUTO_LE
 {
     if (length == NAPI_AUTO_LENGTH)
         length = strlen(utf8);
-    if (exceedsUtf8Limit(length)) [[unlikely]]
-        return {};
-    return Zig::convertUTF8ToString({ reinterpret_cast<const unsigned char*>(utf8), length });
+    if (length < minFallibleLength) [[likely]] {
+        if (auto valid = WTF::String::fromUTF8({ utf8, length }); !valid.isNull()) [[likely]]
+            return valid;
+    }
+    return stringFromUtf8Slow(utf8, length);
 }
 
 // For ASCII input (the common case), avoids UTF-8 decoding overhead by going
@@ -374,7 +381,7 @@ static JSC::Identifier identifierFromUtf8(JSC::VM& vm, const char* utf8Name)
 {
     size_t utf8Len = strlen(utf8Name);
     std::span<const Latin1Character> utf8Span { reinterpret_cast<const Latin1Character*>(utf8Name), utf8Len };
-    if (!exceedsUtf8Limit(utf8Len) && WTF::charactersAreAllASCII(utf8Span))
+    if (utf8Len < minFallibleLength && WTF::charactersAreAllASCII(utf8Span))
         return JSC::Identifier::fromString(vm, utf8Span);
     auto name = stringFromUtf8(utf8Name, utf8Len);
     return name.isNull() ? JSC::Identifier() : JSC::Identifier::fromString(vm, name);
@@ -1161,7 +1168,7 @@ extern "C" void napi_set_ref(NapiRef* ref, JSC::EncodedJSValue val_)
     NAPI_LOG_CURRENT_FUNCTION;
     JSC::JSValue val = JSC::JSValue::decode(val_);
     if (val) {
-        ref->strongRef.set(JSC::getVM(&*ref->globalObject), val);
+        ref->strongRef.set(ref->env->vm(), val);
     } else {
         ref->strongRef.clear();
     }
@@ -1221,13 +1228,14 @@ extern "C" napi_status napi_reference_unref(napi_env env, napi_ref ref,
 
     NapiRef* napiRef = toJS(ref);
 
-    if (napiRef->refCount == 0) {
+    if (napiRef->refCount > 0) {
+        napiRef->unref();
+    } else if (!napiRef->wasStrongAtTeardown) {
         return napi_set_last_error(env, napi_generic_failure);
     }
 
-    uint32_t count = napiRef->unref();
     if (result) [[likely]] {
-        *result = count;
+        *result = napiRef->refCount;
     }
     NAPI_RETURN_SUCCESS(env);
 }
@@ -1255,9 +1263,9 @@ extern "C" napi_status napi_reference_ref(napi_env env, napi_ref ref,
     NAPI_CHECK_ENV_NOT_IN_GC(env);
     NAPI_CHECK_ARG(env, ref);
     NapiRef* napiRef = toJS(ref);
-    uint32_t count = napiRef->ref();
+    napiRef->ref();
     if (result) [[likely]] {
-        *result = count;
+        *result = napiRef->refCount;
     }
     NAPI_RETURN_SUCCESS(env);
 }

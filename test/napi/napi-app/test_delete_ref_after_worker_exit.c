@@ -45,14 +45,13 @@ static napi_value replace_refs(napi_env env, napi_callback_info info) {
   return result;
 }
 
-static napi_value describe_strong_ref(napi_env env, napi_callback_info info) {
-  (void)info;
+static napi_value describe_ref(napi_env env, napi_ref reference) {
   napi_value value = NULL, result;
   uint32_t counts[3] = {99, 99, 99};
-  int get = napi_get_reference_value(env, strong_ref, &value);
-  int ref = napi_reference_ref(env, strong_ref, &counts[0]);
-  int first_unref = napi_reference_unref(env, strong_ref, &counts[1]);
-  int second_unref = napi_reference_unref(env, strong_ref, &counts[2]);
+  int get = napi_get_reference_value(env, reference, &value);
+  int ref = napi_reference_ref(env, reference, &counts[0]);
+  int first_unref = napi_reference_unref(env, reference, &counts[1]);
+  int second_unref = napi_reference_unref(env, reference, &counts[2]);
   char text[128];
   snprintf(text, sizeof(text), "get=%d,%s ref=%d,%u unref=%d,%u unref=%d,%u",
            get, value ? "value" : "NULL", ref, counts[0], first_unref,
@@ -61,8 +60,21 @@ static napi_value describe_strong_ref(napi_env env, napi_callback_info info) {
   return result;
 }
 
+static napi_value describe_strong_ref(napi_env env, napi_callback_info info) {
+  (void)info;
+  return describe_ref(env, strong_ref);
+}
+
+static napi_value describe_weak_ref(napi_env env, napi_callback_info info) {
+  (void)info;
+  return describe_ref(env, weak_ref);
+}
+
 NAPI_MODULE_INIT() {
   napi_value function;
+  napi_create_function(env, "describeWeakRef", NAPI_AUTO_LENGTH,
+                       describe_weak_ref, NULL, &function);
+  napi_set_named_property(env, exports, "describeWeakRef", function);
   napi_create_function(env, "describeStrongRef", NAPI_AUTO_LENGTH,
                        describe_strong_ref, NULL, &function);
   napi_set_named_property(env, exports, "describeStrongRef", function);

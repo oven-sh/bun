@@ -4764,11 +4764,9 @@ static napi_value test_napi_names_with_length(const Napi::CallbackInfo &info) {
 }
 
 // Returns [function, class, symbol, object, has, value, error].
-static napi_value
-create_values_with_invalid_utf8_names(const Napi::CallbackInfo &info) {
+static napi_value create_values_with_name(const Napi::CallbackInfo &info) {
   napi_env env = info.Env();
-  const char *name = "a\xff"
-                     "b";
+  const char *name = info[0].As<Napi::Buffer<char>>().Data();
   napi_value values[7];
   bool has = false;
   NODE_API_CALL(env,
@@ -4780,7 +4778,7 @@ create_values_with_invalid_utf8_names(const Napi::CallbackInfo &info) {
   NODE_API_CALL(env,
                 node_api_symbol_for(env, name, NAPI_AUTO_LENGTH, &values[2]));
   NODE_API_CALL(env, napi_create_object(env, &values[3]));
-  NODE_API_CALL(env, napi_set_named_property(env, values[3], name, info[0]));
+  NODE_API_CALL(env, napi_set_named_property(env, values[3], name, info[1]));
   NODE_API_CALL(env, napi_has_named_property(env, values[3], name, &has));
   NODE_API_CALL(env, napi_get_boolean(env, has, &values[4]));
   NODE_API_CALL(env, napi_get_named_property(env, values[3], name, &values[5]));
@@ -5056,7 +5054,7 @@ void register_standalone_tests(Napi::Env env, Napi::Object exports) {
   REGISTER_FUNCTION(env, exports, test_napi_external_string_args);
   REGISTER_FUNCTION(env, exports, test_napi_names_too_long);
   REGISTER_FUNCTION(env, exports, test_napi_names_with_length);
-  REGISTER_FUNCTION(env, exports, create_values_with_invalid_utf8_names);
+  REGISTER_FUNCTION(env, exports, create_values_with_name);
   REGISTER_FUNCTION(env, exports, test_napi_create_string_utf16_unaligned);
   REGISTER_FUNCTION(env, exports, test_napi_create_string_utf16_too_long);
   REGISTER_FUNCTION(env, exports, test_napi_create_string_latin1_too_long);

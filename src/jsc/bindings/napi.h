@@ -786,17 +786,15 @@ class NapiRef final : public WebCore::JSVMClientDataClient {
     WTF_MAKE_TZONE_ALLOCATED(NapiRef);
 
 public:
-    // Node's Reference::Ref() and Unref(): once the value is gone, they return 0 and leave the count alone.
-    uint32_t ref();
-    uint32_t unref();
+    void ref();
+    void unref();
 
     NapiRef(Ref<NapiEnv>&& env, uint32_t count, Bun::NapiFinalizer finalizer)
-        : env(env)
-        , globalObject(JSC::Weak<JSC::JSGlobalObject>(env->globalObject()))
+        : env(WTF::move(env))
         , finalizer(WTF::move(finalizer))
         , refCount(count)
     {
-        auto* clientData = WebCore::clientData(this->env->vm());
+        auto* clientData = uncheckedDowncast<WebCore::JSVMClientData>(this->env->vm().clientData);
         if (clientData->isWorkerVM())
             clientData->addClient(*this);
     }
@@ -813,7 +811,7 @@ public:
     void setValueInitial(JSC::JSValue value, bool can_be_weak)
     {
         if (refCount > 0) {
-            strongRef.set(globalObject->vm(), value);
+            strongRef.set(env->vm(), value);
         }
 
         // Like Node's Reference::SetWeak(), a value that cannot be held weakly is released once the count reaches zero.
@@ -829,7 +827,7 @@ public:
                 // even if garbage collection happens while the ref count is 0.
                 m_isEternal = true;
                 if (refCount == 0) {
-                    strongRef.set(globalObject->vm(), symbol);
+                    strongRef.set(env->vm(), symbol);
                 }
             }
         }
@@ -860,7 +858,6 @@ public:
     }
 
     WTF::Ref<NapiEnv> env;
-    JSC::Weak<JSC::JSGlobalObject> globalObject;
     JSC::Weak<JSCell> weakValueRef;
     JSC::Strong<JSC::Unknown> strongRef;
     Bun::NapiFinalizer finalizer;
@@ -868,6 +865,9 @@ public:
     void* nativeObject = nullptr;
     uint32_t refCount = 0;
     bool releaseOnWeaken = false;
+    // Node keeps the count of an emptied reference, so napi_reference_unref goes on succeeding.
+    // https://github.com/nodejs/node/blob/v26.12.1/src/js_native_api_v8.cc#L702-L707
+    bool wasStrongAtTeardown = false;
 
 private:
     // An addon can delete a ref after its Worker has exited, e.g. one that it keeps in a static.

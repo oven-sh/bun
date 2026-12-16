@@ -6,30 +6,25 @@ namespace Zig {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(NapiRef);
 
-uint32_t NapiRef::ref()
+void NapiRef::ref()
 {
-    if (!value()) {
+    // Node's Reference::Ref(): once the value is gone, the count stays at 0.
+    if (refCount == 0 && !weakValueRef.get()) {
         NAPI_LOG("ref %p (value released)", this);
-        return 0;
+        return;
     }
     NAPI_LOG("ref %p %u -> %u", this, refCount, refCount + 1);
     ++refCount;
     if (refCount == 1) {
-        auto& vm = globalObject.get()->vm();
-        strongRef.set(vm, weakValueRef.get());
+        strongRef.set(env->vm(), weakValueRef.get());
 
         // We should not clear the weakValueRef here because we need to keep it if we call NapiRef::unref()
         // so we can call the finalizer
     }
-    return refCount;
 }
 
-uint32_t NapiRef::unref()
+void NapiRef::unref()
 {
-    if (!value()) {
-        NAPI_LOG("unref %p (value released)", this);
-        return 0;
-    }
     NAPI_LOG("unref %p %u -> %u", this, refCount, refCount - 1);
     bool clear = refCount == 1;
     refCount = refCount > 0 ? refCount - 1 : 0;
@@ -38,14 +33,13 @@ uint32_t NapiRef::unref()
         // and use it to call the finalizer when GC'd
         strongRef.clear();
     }
-    return refCount;
 }
 
 void NapiRef::willDestroyVM()
 {
     strongRef.clear();
     weakValueRef.clear();
-    globalObject.clear();
+    wasStrongAtTeardown = std::exchange(refCount, 0) > 0;
 }
 
 void NapiRef::callFinalizerFromGC()

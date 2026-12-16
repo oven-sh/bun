@@ -410,20 +410,23 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
       expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n3\n", stderr: "", exitCode: 0 });
     });
 
-    it("a reference of an exited worker is empty and has a count of 0, like Node", async () => {
+    it.each([
+      ["describeStrongRef", "get=0,NULL ref=0,0 unref=0,0 unref=0,0"],
+      ["describeWeakRef", "get=0,NULL ref=0,0 unref=9,99 unref=9,99"],
+    ])("a reference of an exited worker is empty and has a count of 0, like Node (%s)", async (method, stdout) => {
       const addon = JSON.stringify(join(__dirname, "napi-app/build/Debug/test_delete_ref_after_worker_exit.node"));
       const code = `
         const { Worker } = require("worker_threads");
         const addon = require(${addon});
         new Worker(${JSON.stringify(`require(${addon}).replaceRefs(false);`)}, { eval: true })
-          .on("exit", () => console.log(addon.describeStrongRef()));
+          .on("exit", () => console.log(addon.${method}()));
       `;
       const run = async (exe: string) => {
         await using proc = spawn({ cmd: [exe, "-e", code], env: bunEnv, stdout: "pipe", stderr: "pipe" });
         const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
         return { stdout: stdout.trim(), stderr, exitCode };
       };
-      const expected = { stdout: "get=0,NULL ref=0,0 unref=0,0 unref=0,0", stderr: "", exitCode: 0 };
+      const expected = { stdout, stderr: "", exitCode: 0 };
       expect(await Promise.all([run(bunExe()), run(await nodeExeMatchingAbi())])).toEqual([expected, expected]);
     });
     it("prevents underflow when unref called on zero refcount", async () => {
@@ -504,10 +507,16 @@ describe.concurrent.skipIf(!canBuildNodeAddons())("napi", () => {
       ]);
     });
 
-    it("replaces invalid sequences with U+FFFD", async () => {
-      const output = await checkSameOutput("test_napi_names_with_invalid_utf8", []);
-      const name = "a\uFFFDb";
-      expect(JSON.parse(output)).toEqual([name, name, name, { [name]: 42 }, true, 42, name, name]);
+    describe.each([1, 64 * 1024])("repeated %d times", count => {
+      it.each([
+        ["ASCII", "61", "a"],
+        ["sequences of 2, 3 and 4 bytes", "c3a9e4b896f09f9880", "é世😀"],
+        ["an invalid sequence as U+FFFD", "61ff62", "a\uFFFDb"],
+      ])("decodes %s", async (_, hex, text) => {
+        const output = await checkSameOutput("test_napi_names_from_bytes", [hex, count]);
+        const name = text.repeat(count);
+        expect(JSON.parse(output)).toEqual([name, name, name, { [name]: 42 }, true, 42, name, name]);
+      });
     });
   });
 

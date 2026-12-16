@@ -2003,6 +2003,7 @@ pub mod lexer_tables {
     }
 
     /// `name in Object.prototype`, which is what `name in object` comes down to if `name` isn't an own property.
+    #[inline]
     pub fn is_in_object_prototype(name: &[u8]) -> bool {
         matches!(
             name,

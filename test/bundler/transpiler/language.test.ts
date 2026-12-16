@@ -125,6 +125,23 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     output: "2 1",
     runs: ["run"],
   },
+  "top-level await beside a type that calls something await": {
+    file: "entry.mts",
+    code: `
+      declare function run(await: boolean): void;
+      declare function await(): void;
+      declare const await: any;
+      declare class A { m(await: boolean): void; }
+      declare namespace N { const await: any; }
+      declare global { var await: any; }
+      abstract class B { abstract m(await: boolean): void; }
+      function f(await: boolean): void;
+      function f(value: boolean) {}
+      const x = await Promise.resolve(1);
+      console.log(x);`,
+    output: "1",
+    runs: ["run"],
+  },
   "await in the field of a class in an async function": {
     file: "entry.cjs",
     code: `var await = 1; async function f() { return class { x = await; }; } f().then(C => console.log(new C().x));`,

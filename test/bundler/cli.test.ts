@@ -3,6 +3,8 @@ import {
   bunEnv,
   bunExe,
   forEachLine,
+  isASAN,
+  isDebug,
   isLinux,
   isRoot,
   isWindows,
@@ -769,6 +771,46 @@ describe.concurrent("output files", () => {
       stderr: "",
       exitCode: 0,
       changed: ["src/c.css", "src/c.js"],
+    });
+  });
+
+  // On Windows the executable gets ".exe" appended.
+  describe.skipIf(isWindows)("an executable", () => {
+    test.each([
+      ["./cli", "cli"],
+      ["src/a.js --outfile=src/a.js", "src/a.js"],
+      ["src/a.js --outfile=link/a.js", "src/a.js"],
+      ["src/c.ts --outfile=src/logo.png", "src/logo.png"],
+    ])("of %s does not overwrite %s", async (args, file) => {
+      using dir = tempDir("output-files", { ...files, cli: "console.log(1);" });
+      fs.symlinkSync("src", join(String(dir), "link"));
+      expect(await build(String(dir), `--compile ${args}`)).toEqual({
+        stderr: `error: Refusing to overwrite input file "${file}" ${hint}`,
+        exitCode: 1,
+        changed: [],
+      });
+      expect(fs.readFileSync(join(String(dir), "cli"), "utf8")).toBe("console.log(1);");
+    });
+
+    // A debug build takes seconds to copy itself.
+    test.skipIf(isDebug || isASAN).each([
+      ["--outfile=src/a.js --allow-overwrite", "src/a.js"],
+      ["--outfile=a.js", "a.js"],
+    ])("of src/a.js %s replaces only %s", async (args, replaced) => {
+      using dir = tempDir("output-files", files);
+      fs.symlinkSync("src/a.js", join(String(dir), "a.js"));
+      const cmd = [bunExe(), "build", "--compile", "src/a.js", ...args.split(" ")];
+      await using proc = Bun.spawn({ cmd, env: bunEnv, cwd: String(dir), stdout: "ignore", stderr: "pipe" });
+      expect(await Promise.all([proc.stderr.text(), proc.exited])).toEqual(["", 0]);
+      expect(["a.js", "src/a.js"].filter(file => fs.lstatSync(join(String(dir), file)).size > 1e6)).toEqual([replaced]);
+    });
+
+    test("of Bun.build does not overwrite its entry point", async () => {
+      using dir = tempDir("output-files", files);
+      const entry = join(String(dir), "src/a.js");
+      const { success, logs } = await Bun.build({ entrypoints: [entry], compile: { outfile: entry }, throw: false });
+      expect(logs.map(log => log.message)).toEqual([expect.stringContaining("Refusing to overwrite input file")]);
+      expect([success, changedFiles(String(dir))]).toEqual([false, []]);
     });
   });
 

@@ -1452,13 +1452,6 @@ fn check_overwritten_inputs(
     log: &bun_ast::Log,
     chunks: &[Chunk],
 ) -> crate::Result<()> {
-    let Some(dir) = c.destination_dir(chunks) else {
-        return Ok(());
-    };
-    let is_inlined = c.options.compile_mode.is_standalone_html();
-    let chunks = &mut (chunks.iter())
-        .filter(|chunk| !is_inlined || matches!(chunk.content, crate::chunk::Content::Html))
-        .map(|chunk| &*chunk.final_rel_path);
     let sources = c.parse_graph().input_files.items_source();
     let inputs = &mut c.graph.reachable_files.iter().filter_map(|index| {
         let path = &sources[index.get() as usize].path;
@@ -1470,8 +1463,19 @@ fn check_overwritten_inputs(
                 .contains(crate::Graph::InputFileFlags::IS_LOADED_BY_PLUGIN),
         })
     });
+    let bundle_options = &c.bundle.transpiler().options;
+    if let options::Destination::Executable(path) = &bundle_options.destination {
+        return crate::overwrite::check_executable(log, bundle_options, path, inputs);
+    }
+    let Some(dir) = c.destination_dir(chunks) else {
+        return Ok(());
+    };
+    let is_inlined = c.options.compile_mode.is_standalone_html();
+    let chunks = &mut (chunks.iter())
+        .filter(|chunk| !is_inlined || matches!(chunk.content, crate::chunk::Content::Html))
+        .map(|chunk| &*chunk.final_rel_path);
     // Assets are left out: one that lands on its own path is written back unchanged.
-    crate::overwrite::check(log, &c.bundle.transpiler().options, dir, chunks, inputs)
+    crate::overwrite::check(log, bundle_options, dir, chunks, inputs)
 }
 
 /// Debug check: no in-memory output may still contain the per-build `unique_key` placeholder prefix.

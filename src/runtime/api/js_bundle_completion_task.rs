@@ -1027,6 +1027,7 @@ impl JSBundleCompletionTask {
             let executable = executable_path(config, compile);
             transpiler.options.compile_entry_point_name =
                 Box::from(executable_entry_point_name(&executable));
+            transpiler.options.destination = options::Destination::Executable(executable);
         }
         // `BundleOptions.{banner,footer}` are `Cow<'static, [u8]>`; clone into
         // Owned so the static bound holds without tying `&mut self` to `'a`.

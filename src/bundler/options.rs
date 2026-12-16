@@ -966,6 +966,8 @@ pub enum Destination {
     OutputDir,
     /// `--outfile`
     File(Box<[u8]>),
+    /// `--compile`: the caller embeds them in the executable at this path.
+    Executable(Box<[u8]>),
     /// A bundle with a `.map` file does not fit there, so both go next to the entry point.
     Stdout,
 }
@@ -1517,6 +1519,7 @@ impl<'a> BundleOptions<'a> {
             _ if self.compile_mode.is_executable() => return None,
             Destination::OutputDir => return Some(&*self.output_dir).filter(|dir| !dir.is_empty()),
             Destination::File(outfile) => outfile,
+            Destination::Executable(_) => return None,
             Destination::Stdout => self.entry_points.first().filter(|_| has_source_map_file)?,
         };
         Some(bun_paths::dirname(file).unwrap_or(b"."))
@@ -1528,7 +1531,7 @@ impl<'a> BundleOptions<'a> {
             Destination::File(outfile) => {
                 Some(strings::concat(&[b"./", bun_paths::basename(outfile)]))
             }
-            Destination::OutputDir | Destination::Stdout => None,
+            Destination::OutputDir | Destination::Executable(_) | Destination::Stdout => None,
         }
     }
 
@@ -1576,7 +1579,9 @@ impl<'a> BundleOptions<'a> {
             _ if !self.legal_comments().has_external_file() => return Ok(()),
             _ if self.compile_mode != CompileMode::None => "with --compile",
             Destination::Stdout => "without an output path",
-            Destination::OutputDir | Destination::File(_) => return Ok(()),
+            Destination::OutputDir | Destination::File(_) | Destination::Executable(_) => {
+                return Ok(());
+            }
         };
         log.add_error_fmt(
             None,

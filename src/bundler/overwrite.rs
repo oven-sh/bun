@@ -100,3 +100,20 @@ pub(crate) fn check<'a>(
     }
     result
 }
+
+/// An executable is renamed into place, so it replaces a link to an input and not the input.
+pub(crate) fn check_executable<'a>(
+    log: &Log,
+    options: &BundleOptions<'_>,
+    executable: &'a [u8],
+    inputs: &mut dyn Iterator<Item = Input<'a>>,
+) -> crate::Result<()> {
+    let cwd = bun_paths::fs::FileSystem::instance().top_level_dir();
+    let dir = &Path::resolve(&[cwd, bun_paths::dirname(executable).unwrap_or(b".")]);
+    let name = bun_paths::basename(executable);
+    let inputs = &mut inputs.filter(|input| {
+        bun_paths::basename(input.path).eq_ignore_ascii_case(name)
+            && identity(bun_paths::dirname_or_root(input.path)) == identity(dir)
+    });
+    check(log, options, dir, &mut core::iter::once(name), inputs)
+}

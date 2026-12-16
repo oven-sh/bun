@@ -508,6 +508,12 @@ impl BuildCommand {
 
                 this_transpiler.options.compile_entry_point_name =
                     bun_paths::basename(compile_outfile(outfile)).into();
+                // `bun compile` reports an overwritten entry point in its own words.
+                if !ctx.bundler_options.keeps_entry_points {
+                    this_transpiler.options.destination = options::Destination::Executable(
+                        executable_path(outfile, compile_target.os, was_renamed_from_index),
+                    );
+                }
             }
         }
 
@@ -915,23 +921,9 @@ impl BuildCommand {
                 let compile_target = &ctx.bundler_options.compile_target;
                 let is_cross_compile = !compile_target.is_default();
 
-                outfile = compile_outfile(outfile);
-
-                let mut outfile_owned: Vec<u8>;
-                if compile_target.os == OperatingSystem::Windows
-                    && !strings::has_suffix_comptime(outfile, b".exe")
-                {
-                    outfile_owned = Vec::new();
-                    write!(&mut outfile_owned, "{}.exe", bstr::BStr::new(outfile))
-                        .expect("unreachable");
-                    outfile = &outfile_owned;
-                } else if was_renamed_from_index && outfile != b"index" {
-                    // If we're going to fail due to EISDIR, we should instead pick a different name.
-                    let path = bun_paths::Path::from(outfile);
-                    if bun_sys::directory_exists_at(root_dir.fd, &path).unwrap_or(false) {
-                        outfile = b"index";
-                    }
-                }
+                let executable =
+                    executable_path(outfile, compile_target.os, was_renamed_from_index);
+                outfile = &executable;
 
                 if ctx.bundler_options.keeps_entry_points {
                     let is_entry_point = |file: &&options::OutputFile| {
@@ -1315,6 +1307,20 @@ pub(crate) fn compile_outfile(outfile: &[u8]) -> &[u8] {
     } else {
         outfile
     }
+}
+
+fn executable_path(outfile: &[u8], os: OperatingSystem, was_renamed_from_index: bool) -> Box<[u8]> {
+    let outfile = compile_outfile(outfile);
+    if os == OperatingSystem::Windows && !strings::has_suffix_comptime(outfile, b".exe") {
+        return strings::concat(&[outfile, b".exe"]);
+    }
+    // If we're going to fail due to EISDIR, we should instead pick a different name.
+    if was_renamed_from_index
+        && bun_sys::directory_exists_at(Fd::cwd(), &bun_paths::Path::from(outfile)).unwrap_or(false)
+    {
+        return b"index".as_slice().into();
+    }
+    outfile.into()
 }
 
 /// What the build calls a program file where it would call an executable `outfile`.

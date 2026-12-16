@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { symlinkSync } from "node:fs";
 import { join } from "node:path";
 
 type Files = Record<string, string>;
@@ -213,6 +214,7 @@ describe.concurrent("extends", () => {
     ["config/base", { "./base": "./options.json" }],
     ["config/base.json", { "./*.json": "./options.json" }],
     ["@scope/config/base", { "./base": { types: "./missing.json", default: "./options.json" } }],
+    ["config/base", { "./base": { types: "./options.json", default: "./missing.json" } }],
   ])("the exports of a package: %s", async (specifier, exports) => {
     const name = specifier.replace("/base", "").replace(".json", "");
     await expectLegacy({
@@ -249,6 +251,62 @@ describe.concurrent("extends", () => {
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "3 string\n", stderr: "", exitCode: 0 });
   });
 
+  test("a package by a link, which extends a file beside itself", async () => {
+    using dir = tempDir("tsconfig-extends", {
+      ...files,
+      "packages/config/base.json": config(undefined, "../options.json"),
+      "packages/options.json": config(legacy),
+      "node_modules/options.json": config({ experimentalDecorators: false }),
+      "tsconfig.json": config(undefined, "config/base.json"),
+    });
+    symlinkSync(join(String(dir), "packages", "config"), join(String(dir), "node_modules", "config"), "junction");
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "index.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "3 string\n", stderr: "", exitCode: 0 });
+  });
+
+  test("a package that doesn't exist, in the file that Bun.build() is given by a relative path", async () => {
+    const { stdout, stderr, exitCode } = await run(
+      {
+        "build.js": `const { success, logs } = await Bun.build({ entrypoints: ["./index.ts"], tsconfig: "./own.json" }); console.log(success, logs.map(log => log.message.match(/^Cannot find ".*?"/)?.[0]).join());`,
+        "index.ts": files["index.ts"],
+        "own.json": config(undefined, "missing"),
+      },
+      "build.js",
+    );
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: 'true Cannot find "missing"', stderr: "", exitCode: 0 });
+  });
+
+  test("files that extend the same ones again and again, where one of them doesn't exist", async () => {
+    const levels = 24;
+    const configs: Files = { "tsconfig.json": config(undefined, ["./a0.json", "./b0.json"]) };
+    for (let i = 0; i < levels; i++)
+      for (const side of ["a", "b"]) configs[`${side}${i}.json`] = config(undefined, [`./a${i + 1}.json`, `./b${i + 1}.json`]);
+    configs[`a${levels}.json`] = config(undefined, "./missing.json");
+    configs[`b${levels}.json`] = config(legacy);
+    const { stdout, stderr, exitCode } = await run({ ...files, ...configs }, "index.ts");
+    expect({ stdout, exitCode }).toEqual({ stdout: "3 string", exitCode: 0 });
+    expect(stderr.split("\n").filter(line => line.startsWith("warn: "))).toHaveLength(1);
+  });
+
+  test.each([
+    [64, true],
+    [65, false],
+    [5000, false],
+  ])("%d files, one by another", async (count, isRead) => {
+    const configs: Files = { [`tsconfig${count - 1}.json`]: config(legacy) };
+    for (let i = 0; i < count - 1; i++)
+      configs[i === 0 ? "tsconfig.json" : `tsconfig${i}.json`] = config(undefined, `./tsconfig${i + 1}.json`);
+    const { stdout, exitCode } = await run({ ...files, ...configs }, "index.ts");
+    expect({ stdout, exitCode }).toEqual(isRead ? { stdout: "3 string", exitCode: 0 } : { stdout: "", exitCode: 1 });
+  });
+
   test("the paths of a package are relative to it", async () => {
     const { stdout, stderr, exitCode } = await run(
       {
@@ -275,12 +333,13 @@ describe.concurrent("extends", () => {
       {
         ...files,
         "base.json": config(legacy),
-        "tsconfig.json": config(undefined, ["./missing.json", "./base.json", "missing"]),
+        "node_modules/tsconfig.json": config({ experimentalDecorators: false }),
+        "tsconfig.json": config(undefined, ["./missing.json", "./base.json", "missing", ""]),
       },
       "index.ts",
     );
     expect({ stdout, exitCode }).toEqual({ stdout: "3 string", exitCode: 0 });
     const warnings = stderr.split("\n").filter(line => line.startsWith("warn: "));
-    expect(warnings.map(line => line.match(/"(.*?)"/)![1])).toEqual(["./missing.json", "missing"]);
+    expect(warnings.map(line => line.match(/"(.*?)"/)![1])).toEqual(["./missing.json", "missing", ""]);
   });
 });

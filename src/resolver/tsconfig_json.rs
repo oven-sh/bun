@@ -233,6 +233,27 @@ impl TSConfigJSON {
         boxed
     }
 
+    pub(crate) fn copy(&self) -> Self {
+        let mut paths = PathsMap::default();
+        for (key, values) in self.paths.iter() {
+            paths.put(key.clone(), values.clone());
+        }
+        Self {
+            abs_path: self.abs_path.clone(),
+            base_url: self.base_url.clone(),
+            base_url_for_paths: self.base_url_for_paths.clone(),
+            extends: self.extends.clone(),
+            paths,
+            jsx: self.jsx.clone(),
+            jsx_flags: self.jsx_flags,
+            preserve_imports_not_used_as_values: self.preserve_imports_not_used_as_values,
+            emit_decorator_metadata: self.emit_decorator_metadata,
+            experimental_decorators: self.experimental_decorators,
+            use_define_for_class_fields: self.use_define_for_class_fields,
+            has_compiler_options: self.has_compiler_options,
+        }
+    }
+
     // Logs under `.alloc` then frees.
     #[inline]
     pub(crate) fn destroy(boxed: Box<Self>) {

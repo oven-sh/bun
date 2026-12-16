@@ -55,6 +55,7 @@ pub struct Ast<'a> {
     // `hashbang` is a slice into source text. `StoreStr` records it under the
     // same lifetime-erased contract as `StoreRef`.
     pub hashbang: StoreStr,
+    pub trivia: &'a crate::trivia::Trivia<'a>,
     /// The module's directive prologue: its `S::Directive` statements in source order, taken
     /// off `parts`. What prints them prints them ahead of the statements it generates. The
     /// linker prints them for the entry point of a chunk and for a wrapped file, no others.
@@ -98,7 +99,8 @@ pub struct Ast<'a> {
 
     /// Only populated when bundling
     pub target: Target,
-    // const_values: ConstValuesMap,
+    /// The exported constants that other files inline.
+    pub const_values: ConstValuesMap,
     pub ts_enums: TsEnumsMap,
 
     /// Not to be confused with `commonjs_named_exports`
@@ -133,6 +135,7 @@ impl<'a> Ast<'a> {
             top_level_await_keyword: Range::NONE,
             import_records: ImportRecordList::new_in(arena),
             hashbang: StoreStr::EMPTY,
+            trivia: &crate::trivia::Trivia::EMPTY,
             directives: StoreSlice::EMPTY,
             export_default_alias_of_import: Ref::NONE,
             parts: PartList::new_in(arena),
@@ -152,6 +155,7 @@ impl<'a> Ast<'a> {
             commonjs_named_exports: Default::default(),
             redirect_import_record_index: None,
             target: Target::Browser,
+            const_values: Default::default(),
             ts_enums: Default::default(),
             has_commonjs_export_names: false,
             import_meta_ref: Ref::NONE,

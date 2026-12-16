@@ -1,7 +1,8 @@
 use bun_sema::bind::{Bound, ClassOwner, PrivateMembers, PrivateName};
+use bun_sema::fold::{TreeNode, push_children};
 use bun_sema::hir::{
-    self, ClassId, ClassSide, ExprId, Flags, FnId, Member, MemberId, MemberKind, ModifierId,
-    PropKey, Span,
+    self, ClassId, ClassSide, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, MemberId, MemberKind,
+    ModifierId, PropKey, Span,
 };
 use bun_sema::program::{CompiledModule, FileId};
 use smallvec::{SmallVec, smallvec};
@@ -182,10 +183,8 @@ fn compute_class_transform(
             ClassOwner::Stmt(_) | ClassOwner::Expr(_) => ClassTransform::None,
         };
     }
-    let has_standard_syntax =
-        |node: Member| node.flags.contains(Flags::ACCESSOR) || has_decorators(hir, node.modifiers);
     let is_standard = has_decorators(hir, hir[class].modifiers)
-        || runtime_members(hir, class).any(|member| has_standard_syntax(hir[member]));
+        || runtime_members(hir, class).any(|member| has_decorators(hir, hir[member].modifiers));
     if is_standard {
         ClassTransform::Standard
     } else {
@@ -196,7 +195,6 @@ fn compute_class_transform(
 fn has_computed_field_key(hir: &hir::File<'_>, member: MemberId) -> bool {
     let node = hir[member];
     node.kind == MemberKind::Property
-        && !node.flags.contains(Flags::ACCESSOR)
         && !is_declaration_only(hir, member)
         && matches!(hir.runtime_member_key(member), PropKey::Computed(_))
 }
@@ -238,7 +236,28 @@ fn find_injection_point(hir: &hir::File<'_>, class: ClassId, constructor: FnId) 
     if !is_derived_class(hir, class) {
         return InjectionPoint::Start;
     }
-    match hir::find_super_call_statement(hir, constructor) {
+    let FnBody::Block(statements) = hir[constructor].body else {
+        return InjectionPoint::Start;
+    };
+    let top_level = hir::find_super_call_statement(hir, constructor);
+    let in_front = hir.ids(statements);
+    let in_front = in_front.take_while(|&it| top_level.is_none_or(|found| found.0 != it));
+    let mut stack: Vec<TreeNode> = in_front.map(TreeNode::Stmt).collect();
+    while let Some(node) = stack.pop() {
+        match node {
+            TreeNode::Function(function) if hir[function].kind != FnKind::Arrow => continue,
+            TreeNode::Expr(expression) => {
+                if let ExprKind::Call(call) = hir[expression].kind
+                    && matches!(hir[hir[call].callee].kind, ExprKind::Super)
+                {
+                    return InjectionPoint::AfterEachSuperCall;
+                }
+            }
+            _ => {}
+        }
+        push_children(hir, node, &mut stack);
+    }
+    match top_level {
         Some((_, call)) => InjectionPoint::AfterSuperCall(call),
         None => InjectionPoint::Start,
     }
@@ -337,21 +356,28 @@ fn plan_elements(
     }
 }
 
-fn plan_initializer_call(hir: &hir::File<'_>, bound: &Bound<'_>, plan: &mut ClassPlan) {
-    let transform = plan.transform;
-    let has_defined_field = plan.instance_elements.iter().any(|element| match *element {
-        ClassElement::ParameterPropertyField(_) | ClassElement::AccessorStorage { .. } => true,
-        ClassElement::Field { member, .. } => {
-            !has_decorated_private_name(hir, bound, transform, member)
-        }
-        _ => false,
+fn plan_initializer_call(plan: &mut ClassPlan) {
+    let has_defined_field = plan.instance_elements.iter().any(|element| {
+        matches!(
+            element,
+            ClassElement::ParameterPropertyField(_)
+                | ClassElement::AccessorStorage { .. }
+                | ClassElement::Field { .. }
+        )
     });
+    let is_assigned =
+        |element: &ClassElement| matches!(element, ClassElement::AssignedField { .. });
+    // An injected element is lowered once, into the constructor itself.
+    let can_inject = plan.injection_point != InjectionPoint::AfterEachSuperCall;
     let is_at_injection_point = plan.field_semantics == FieldSemantics::Assign
-        || (transform == ClassTransform::Standard && !has_defined_field);
+        || (plan.transform == ClassTransform::Standard && !has_defined_field);
     if !is_at_injection_point {
-        if let Some(&last @ ClassElement::RunInitializers { .. }) = plan.instance_elements.last() {
-            plan.instance_elements.pop();
-            plan.injected_elements.push(last);
+        if can_inject {
+            let last_defined = plan.instance_elements.iter().rposition(|element| {
+                !is_assigned(element) && !matches!(element, ClassElement::RunInitializers { .. })
+            });
+            let end = last_defined.map_or(0, |index| index + 1);
+            plan.injected_elements = plan.instance_elements.split_off(end);
         }
         return;
     }
@@ -360,9 +386,8 @@ fn plan_initializer_call(hir: &hir::File<'_>, bound: &Bound<'_>, plan: &mut Clas
         plan.instance_elements.remove(0);
         plan.this_binding_elements.insert(0, ClassElement::Brand);
     }
-    let is_assigned =
-        |element: &ClassElement| matches!(element, ClassElement::AssignedField { .. });
     if plan.field_semantics == FieldSemantics::Assign
+        && can_inject
         && !plan.instance_elements.is_empty()
         && plan.instance_elements.iter().all(is_assigned)
     {
@@ -376,6 +401,7 @@ fn plan_initializer_call(hir: &hir::File<'_>, bound: &Bound<'_>, plan: &mut Clas
     }
 }
 
+#[optimize(size)]
 pub(super) fn plan_class(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
@@ -386,9 +412,13 @@ pub(super) fn plan_class(
     let transform = compute_class_transform(hir, bound, class);
     let is_asked_to_assign = hir.has_typescript_semantics()
         && compiled.settings.use_define_for_class_fields == Some(false)
-        && transform != ClassTransform::Standard;
+        && transform != ClassTransform::Standard
+        && (hir.legacy_decorators
+            || !runtime_members(hir, class)
+                .any(|member| is_auto_accessor(hir, member) && !is_declaration_only(hir, member)));
     let keeps_fields = runtime_members(hir, class).any(|member| {
         has_computed_field_key(hir, member)
+            && !is_auto_accessor(hir, member)
             && !hir[member].flags.contains(Flags::STATIC)
             && !has_key_folded_by_bun_run(hir, compiled, member)
             && !fields_under_signed_members.contains(&member)
@@ -433,7 +463,7 @@ pub(super) fn plan_class(
             plan_elements(hir, bound, class, &lists, declares, &mut plan);
         }
     }
-    plan_initializer_call(hir, bound, &mut plan);
+    plan_initializer_call(&mut plan);
     plan
 }
 

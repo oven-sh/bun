@@ -1336,6 +1336,45 @@ test("imports a data: URL", async () => {
   expect(exitCode).toBe(0);
 });
 
+test("decorators on #private members add no functions that a test has to call", async () => {
+  using dir = tempDir("cov-private-decorators", {
+    "lib.js": `const keep = () => {};
+export class Box {
+  @keep #field = 1;
+  @keep accessor #accessor = 2;
+  @keep static #shared = 3;
+  @keep #method() {
+    return this.#field + this.#accessor;
+  }
+  @keep get #getter() {
+    return Box.#shared;
+  }
+  @keep set #setter(value) {}
+  constructor() {
+    this.#setter = this.#method() + this.#getter;
+  }
+}
+`,
+    "uncalled.js": `const keep = () => {};
+export class Box {
+  @keep static #method() {}
+}
+`,
+    "lib.test.js": `import { Box } from "./lib.js"; import "./uncalled.js"; test("box", () => void new Box());`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--coverage"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toMatch(/ lib\.js +\| +100\.00 \| +100\.00 \|/);
+  expect(stderr).toMatch(/ uncalled\.js +\| +50\.00 \|/);
+  expect(exitCode).toBe(0);
+});
+
 test("reports an uncalled function on the last line of a // @bun file without a final newline", async () => {
   using dir = tempDir("cov-no-final-newline", {
     "prebuilt.js": "// @bun\nexport function first() {\n  return 1;\n}\nexport const second = () => 2;",
@@ -1787,6 +1826,24 @@ describe.concurrent("what is counted", () => {
     });
   });
 
+  test(`"useDefineForClassFields": false`, () => {
+    const programs = {
+      "branches/fields.ts": `
+        const keep = (value: any, context: any) => {};
+        class Fields extends Object {
+          assigned = class { @keep method() {} };
+          constructor(v: number) { Object(), «2»v && «1»v, super(), «2»v || «1»v; }
+        }
+        «0»«1»if (new Fields(0).assigned.name + new Fields(1).assigned.name) throw new Error("it has a name");
+        «0»«1»if (!String(Fields).includes("Object(), v && v;")) throw new Error(String(Fields));
+      `,
+    };
+    return check(programs, {
+      "a.test.ts": imports(programs),
+      "tsconfig.json": `{ "compilerOptions": { "useDefineForClassFields": false } }`,
+    });
+  });
+
   test.each([
     ["import", corpus, imports],
     ["require()", required, requires],
@@ -2056,6 +2113,11 @@ test.concurrent("the code that runs does not change", async () => {
     "lib.js": `
       export const brackets = (() => { const KEY = "b"; return String(a => [a["b"], a[KEY], a["b" + "c"]]); })();
       export const named = [(() => { let a; a ??= () => {}; return a.name; })(), (({ b = class {} }) => b.name)({})];
+      export const unnamed = [
+        ((a = ({}.x ??= () => {})) => a.name)(),
+        (b => ([b = {}.x ??= () => {}] = [], b.name))(),
+        new (class { c = {}.x ??= () => {}; })().c.name,
+      ];
       export const text = String(function (a = 1) { return a ? a?.b : a && 2; });
       export const countDown = n => (n ? countDown(n - 1) : "no stack overflow");
       export const catchDown = n => { try { if (n) throw n; } catch { return catchDown(n - 1); } };
@@ -2082,16 +2144,17 @@ test.concurrent("an error quotes the code as it is written", async () => {
 });
 
 test.concurrent.each([
-  ["--coverage", "defined"],
-  ["--coverage --inspect=127.0.0.1:0", "written"],
-])("a define is applied to brackets as in a file that is not covered: %s", async (flags, value) => {
+  ["--coverage", "a.b"],
+  ["--coverage --inspect=127.0.0.1:0", `a["b"]`],
+])("brackets are read as in a file that is not covered: %s", async (flags, text) => {
+  const code = `globalThis.config = { name: "written" };\nconsole.log(config["name"], String(a => a["b"]));`;
   using dir = tempDir("cov-define", {
     "bunfig.toml": bunfig(),
-    "lib.js": `exports.name = config["name"];`,
-    "a.test.js": `globalThis.config = { name: "written" };\nconsole.log(require("./lib.js").name, config["name"]);`,
+    "lib.js": code,
+    "a.test.js": `require("./lib.js");\n${code}`,
   });
   const { stdout, exitCode } = await bun(String(dir), ["test", `--define=config.name="defined"`, ...flags.split(" ")]);
-  expect(stdout).toEndWith(`\n${value} ${value}\n`);
+  expect(stdout).toEndWith(`\ndefined (a) => ${text}`.repeat(2) + "\n");
   expect(exitCode).toBe(0);
 });
 

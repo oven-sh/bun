@@ -602,7 +602,8 @@ fn analyze_with_host<'s>(
             host.transform_tree_before_binding(arena, atoms, &mut request, &mut tree.payload);
     }
     loop {
-        let (bound, analysis) = match is_transformed {
+        // The host's changes have to see the uses that `write_defined_paths` adds.
+        let (bound, analysis) = match is_transformed && !fold.may_write_defined_paths() {
             false => analyze_file(&mut tree.hir, bind, fold, file, atoms, arena),
             true => {
                 let mut changes = ChangesOfHost {
@@ -656,6 +657,21 @@ fn analyze_with_host<'s>(
                     continue;
                 }
                 TreeChange::Unchanged => {}
+            }
+        }
+        let defined_this = fold.list_defined_this(&tree.hir, &bound);
+        if !fold.names_in_place().is_empty() || !defined_this.is_empty() {
+            let mut request = TransformRequest {
+                path,
+                hir: &mut tree.hir,
+                bound: &bound,
+                analysis: &analysis,
+                settings,
+                import_meta_main: file.import_meta_main,
+            };
+            let change = host.write_defined_paths(arena, atoms, &mut request, &defined_this);
+            if change != TreeChange::Unchanged {
+                continue;
             }
         }
         let mut changes = ChangesOfHost {
@@ -714,6 +730,7 @@ fn resolve_macro_import(
         directory: &context.host.directory_of(importer),
         kind: CodeImportKind::Import,
         form: CodeImportForm::Macro,
+        attributes: &[],
     };
     match context.host.resolve_code(&request) {
         HostResolution::Unclaimed => {}

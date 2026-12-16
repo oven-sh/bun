@@ -405,8 +405,8 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
             argv.option(name, unless_empty(value).map(BStr::new));
         }
         argv.option("--jsx-runtime", Some(jsx_runtime_tag_name(jsx.runtime)));
-        argv.flag("--jsx-side-effects", jsx.side_effects);
     }
+    argv.flag("--jsx-side-effects", args.jsx_side_effects);
     argv.flag("--no-coverage", !opts.coverage.enabled);
     if opts.coverage.enabled {
         argv.flag("--coverage", true);

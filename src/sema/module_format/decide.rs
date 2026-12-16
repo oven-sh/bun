@@ -57,7 +57,8 @@ pub(crate) fn decide_module_format(
     // module systems asks for `typeof module` first.
     if !evidence.is_empty()
         && scan.first_runtime_import.is_some()
-        && !evidence.contains(CommonJsEvidence::WITH_STATEMENT)
+        && !evidence
+            .intersects(CommonJsEvidence::WITH_STATEMENT | CommonJsEvidence::TOP_LEVEL_RETURN)
         && !has_live_export_assignment(hir, bound, decisions)
         && !hir
             .ids(hir.body)
@@ -297,7 +298,26 @@ fn find_statement_evidence(
     if has_with_statement(hir, bound) {
         evidence |= CommonJsEvidence::WITH_STATEMENT;
     }
+    if has_live_top_level_return(hir, bound, decisions) {
+        evidence |= CommonJsEvidence::TOP_LEVEL_RETURN;
+    }
     evidence
+}
+
+fn has_live_top_level_return(hir: &File<'_>, bound: &Bound<'_>, decisions: &Decisions<'_>) -> bool {
+    let is_outside_functions = |mut statement| loop {
+        statement = match bound.parent_of_stmt(statement) {
+            Parent::Stmt(parent) => parent,
+            Parent::Case(case) => bound.case_stmt[case.idx()],
+            parent => return parent == Parent::File,
+        };
+    };
+    hir.stmts.iter().enumerate().any(|(index, statement)| {
+        let id = StmtId(index as u32);
+        matches!(statement.kind, StmtKind::Return(_))
+            && is_outside_functions(id)
+            && !decisions.is_dead_stmt(id)
+    })
 }
 
 /// Whether the statement assigns to `module.exports` or `exports`, which an ES module doesn't have.

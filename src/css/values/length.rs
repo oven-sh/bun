@@ -461,141 +461,36 @@ impl Length {
     }
 
     pub(crate) fn add(self, other: Length) -> Length {
+        if let Some(sum) = self.try_add(&other) {
+            return sum;
+        }
         // Unwrap calc(...) functions so we can add inside.
         // Then wrap the result in a calc(...) again if necessary.
-        let a = Self::unwrap_calc(self);
-        let b = Self::unwrap_calc(other);
-        let res = Length::add_internal(a, b);
-        if let Self::Calc(c) = res {
-            match *c {
-                Calc::Value(v) => return *v,
-                Calc::Function(f) if !matches!(*f, MathFunction::Calc(_)) => {
-                    return Self::Calc(Box::new(Calc::Function(f)));
-                }
-                other => {
-                    return Self::Calc(Box::new(Calc::Function(Box::new(MathFunction::Calc(
-                        other,
-                    )))));
-                }
-            }
+        match self.unwrap_calc().add(other.unwrap_calc()) {
+            Calc::Value(v) => *v,
+            function @ Calc::Function(_) => Self::Calc(Box::new(function)),
+            sum => Self::Calc(Box::new(Calc::Function(Box::new(MathFunction::Calc(sum))))),
         }
-        res
     }
 
-    pub(crate) fn add_internal(self, other: Length) -> Length {
-        if let Some(r) = self.try_add(&other) {
-            return r;
+    pub(crate) fn try_add(&self, other: &Length) -> Option<Length> {
+        match (self, other) {
+            (Self::Value(a), Self::Value(b)) => a.try_add(*b).map(Self::Value),
+            _ => None,
         }
-        self.add__(other)
     }
 
-    pub(crate) fn into_calc(self) -> Calc<Length> {
+    fn unwrap_calc(self) -> Calc<Length> {
         match self {
-            Self::Calc(c) => *c,
-            v => Calc::Value(Box::new(v)),
-        }
-    }
-
-    fn add__(self, other: Length) -> Length {
-        let mut a = self;
-        let mut b = other;
-
-        if a.is_zero() {
-            return b;
-        }
-
-        if b.is_zero() {
-            return a;
-        }
-
-        if a.is_sign_negative() && b.is_sign_positive() {
-            core::mem::swap(&mut a, &mut b);
-        }
-
-        let sum = |left, right| {
-            Self::Calc(Box::new(Calc::Sum {
-                left: Box::new(left),
-                right: Box::new(right),
-            }))
-        };
-        match (a, b) {
-            (Self::Calc(ca), b) if !matches!(b, Self::Calc(_)) => match *ca {
-                Calc::Value(v) => v.add__(b),
-                ca => sum(ca, b.into_calc()),
-            },
-            (a, Self::Calc(cb)) if !matches!(a, Self::Calc(_)) => match *cb {
-                Calc::Value(v) => a.add__(*v),
-                cb => sum(a.into_calc(), cb),
-            },
-            (a, b) => sum(a.into_calc(), b.into_calc()),
-        }
-    }
-
-    fn try_add(&self, other: &Length) -> Option<Length> {
-        if let (Self::Value(a), Self::Value(b)) = (self, other) {
-            if let Some(res) = a.try_add(*b) {
-                return Some(Self::Value(res));
-            }
-            return None;
-        }
-
-        if let Self::Calc(c) = self {
-            match &**c {
-                Calc::Value(v) => return v.try_add(other),
-                Calc::Sum { left, right } => {
-                    let a = Self::Calc(left.clone());
-                    if let Some(res) = a.try_add(other) {
-                        return Some(res.add__(Self::Calc(right.clone())));
-                    }
-
-                    let b = Self::Calc(right.clone());
-                    if let Some(res) = b.try_add(other) {
-                        return Some(Self::Calc(left.clone()).add__(res));
-                    }
-
-                    return None;
-                }
-                _ => return None,
-            }
-            // `Box` ownership requires cloning the sub-nodes here (no aliasing
-            // of the same heap node).
-        }
-
-        if let Self::Calc(c) = other {
-            match &**c {
-                Calc::Value(v) => return v.try_add(self),
-                Calc::Sum { left, right } => {
-                    let a = Self::Calc(left.clone());
-                    if let Some(res) = self.try_add(&a) {
-                        return Some(res.add__(Self::Calc(right.clone())));
-                    }
-
-                    let b = Self::Calc(right.clone());
-                    if let Some(res) = self.try_add(&b) {
-                        return Some(Self::Calc(left.clone()).add__(res));
-                    }
-
-                    return None;
-                }
-                _ => return None,
-            }
-        }
-
-        None
-    }
-
-    fn unwrap_calc(length: Length) -> Length {
-        match length {
             Self::Calc(c) => match *c {
                 Calc::Function(f) => match *f {
-                    MathFunction::Calc(c2) => Self::Calc(Box::new(c2)),
-                    c2 => Self::Calc(Box::new(Calc::Function(Box::new(c2)))),
+                    MathFunction::Calc(inner) => inner,
+                    _ => Calc::Function(f),
                 },
-                _ => Self::Calc(c),
+                other => other,
             },
-            _ => length,
+            value => Calc::Value(Box::new(value)),
         }
-        // For borrowck, this moves out of the Box once and rebuilds.
     }
 
     pub(crate) fn try_sign(&self) -> Option<f32> {
@@ -603,20 +498,6 @@ impl Length {
             Self::Value(v) => Some(v.sign()),
             Self::Calc(v) => v.try_sign(),
         }
-    }
-
-    fn is_sign_negative(&self) -> bool {
-        let Some(s) = self.try_sign() else {
-            return false;
-        };
-        s.is_sign_negative()
-    }
-
-    fn is_sign_positive(&self) -> bool {
-        let Some(s) = self.try_sign() else {
-            return false;
-        };
-        s.is_sign_positive()
     }
 
     pub(crate) fn partial_cmp(&self, other: &Length) -> Option<Ordering> {
@@ -630,13 +511,6 @@ impl Length {
         match self {
             Self::Value(v) => Some(Self::Value(v.map(map_fn))),
             _ => None,
-        }
-    }
-
-    fn is_zero(&self) -> bool {
-        match self {
-            Self::Value(v) => v.is_zero(),
-            _ => false,
         }
     }
 

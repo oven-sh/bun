@@ -53,6 +53,8 @@ pub(in crate::lower) enum FieldSemantics {
 pub(in crate::lower) enum InjectionPoint {
     Start,
     AfterSuperCall(ExprId),
+    /// The first `super()` is not a statement of the body.
+    AfterEachSuperCall,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]

@@ -121,16 +121,19 @@ impl Framework {
                 bundler_options.define.keys.len(),
                 bundler_options.define.values.len()
             );
-            use bun_bundler::DefineDataExt;
+            use bun_bundler::defines::{insert_define, parse_define_expr};
             for (k, v) in bundler_options
                 .define
                 .keys
                 .iter()
                 .zip(bundler_options.define.values.iter())
             {
-                let parsed =
-                    bun_bundler::defines::DefineData::parse(k, v, false, false, log, arena)?;
-                out.options.define.insert(k, parsed);
+                insert_define(
+                    &mut out.options.define,
+                    k,
+                    parse_define_expr(v, log, arena)?,
+                    log,
+                );
             }
         }
 
@@ -167,28 +170,28 @@ pub(crate) fn add_import_meta_defines(
     // NOTE: `HTMLBundle::on_plugins_resolved` (the `Bun.serve` path without the
     // HMR dev server) mirrors this key list; add new keys in both places.
     define.insert(
-        b"import.meta.env.DEV",
+        &[b"import", b"meta", b"env", b"DEV"],
         DefineData::init_boolean(mode == Mode::Development),
     );
     define.insert(
-        b"import.meta.env.PROD",
+        &[b"import", b"meta", b"env", b"PROD"],
         DefineData::init_boolean(mode != Mode::Development),
     );
     define.insert(
-        b"import.meta.env.MODE",
+        &[b"import", b"meta", b"env", b"MODE"],
         DefineData::init_static_string(match mode {
             Mode::Development => &MODE_DEVELOPMENT,
             Mode::ProductionStatic => &MODE_PRODUCTION,
         }),
     );
     define.insert(
-        b"import.meta.env.SSR",
+        &[b"import", b"meta", b"env", b"SSR"],
         DefineData::init_boolean(side == Side::Server),
     );
 
     // To indicate a static build, `STATIC` is set to true then.
     define.insert(
-        b"import.meta.env.STATIC",
+        &[b"import", b"meta", b"env", b"STATIC"],
         DefineData::init_boolean(mode == Mode::ProductionStatic),
     );
 }

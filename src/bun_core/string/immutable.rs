@@ -81,11 +81,11 @@ pub use crate::strings_impl::{
 pub(crate) use unicode_draft::utf8_to_latin1;
 pub use unicode_draft::{
     BOM, DecodedUtf8, UTF16Replacement, allocate_latin1_into_utf8, copy_cp1252_into_utf16,
-    copy_latin1_into_ascii, copy_latin1_into_utf16, copy_u8_into_u16, copy_u16_into_u8,
-    copy_utf16_into_utf8_impl, decode_utf8_alloc_maybe_buffered, element_length_cp1252_into_utf16,
-    element_length_utf8_into_utf16, push_codepoint_wtf8, to_utf8_list_with_type_bun, u16_is_lead,
-    u16_is_trail, utf8_codepoint_with_fffd, utf16_codepoint, utf16_codepoint_with_fffd,
-    wtf8_sequence,
+    copy_latin1_into_ascii, copy_latin1_into_utf16, copy_u8_into_u16, copy_u8_into_u16_buf,
+    copy_u16_into_u8, copy_utf16_into_utf8_impl, decode_utf8_alloc_maybe_buffered,
+    element_length_cp1252_into_utf16, element_length_utf8_into_utf16, push_codepoint_wtf8,
+    to_utf8_list_with_type_bun, u16_is_lead, u16_is_trail, utf8_codepoint_with_fffd,
+    utf16_codepoint, utf16_codepoint_with_fffd, wtf8_sequence,
 };
 
 /// `bun.strings.visible` — terminal-visible-width helpers. The implementation
@@ -1403,26 +1403,16 @@ pub fn decode_hex_to_bytes_truncate_buf<Char: HexChar>(
     pairs
 }
 
-pub fn encode_bytes_to_hex(destination: &mut [u8], source: &[u8]) -> usize {
-    debug_assert!(!destination.is_empty());
-    debug_assert!(!source.is_empty());
-    let to_write = if destination.len() < source.len() * 2 {
-        destination.len() - destination.len() % 2
-    } else {
-        source.len() * 2
-    };
-
-    let to_read = to_write / 2;
-
+/// Appends two digits for each byte of `source`.
+pub fn encode_bytes_to_hex(destination: BorrowedCursor<'_, u8>, source: &[u8]) {
     // Runtime-dispatched SIMD kernel for bulk encodes (Buffer.toString("hex"));
     // the scalar LUT loop wins below this size because of the dispatch overhead.
     const HIGHWAY_MIN_LEN: usize = 64;
-    if to_read >= HIGHWAY_MIN_LEN {
-        highway::encode_hex_lower(&source[..to_read], &mut destination[..to_write]);
-        return to_write;
+    if source.len() >= HIGHWAY_MIN_LEN {
+        return highway::encode_hex_lower(source, destination);
     }
 
-    crate::fmt::bytes_to_hex_lower(&source[..to_read], &mut destination[..to_write])
+    crate::vec::append_mapped(destination, source, crate::fmt::hex_byte_lower);
 }
 
 /// Leave a single leading char

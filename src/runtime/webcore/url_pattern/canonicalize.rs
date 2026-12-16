@@ -3,7 +3,7 @@
 use core::iter;
 
 use bun_core::fmt::{ItoaBuf, itoa};
-use bun_core::{BoundedArray, EncodedSlice, String, strings};
+use bun_core::{BoundedArray, EncodedSlice, String, WTFString};
 use bun_url::whatwg::{Parsed, URL};
 
 use super::{Kind, PatternError};
@@ -78,48 +78,10 @@ pub(super) fn allocated(string: String) -> Result<String, PatternError> {
     Ok(string)
 }
 
-fn check_length(length: usize) -> Result<(), PatternError> {
-    if length > String::max_length() {
-        return Err(PatternError::OutOfMemory);
-    }
-    Ok(())
-}
-
-/// They are not all empty.
 pub(super) fn concat<'t>(
-    pieces: impl Iterator<Item = EncodedSlice<'t>> + Clone,
+    pieces: impl IntoIterator<Item = EncodedSlice<'t>, IntoIter: Clone>,
 ) -> Result<String, PatternError> {
-    let length = pieces.clone().map(|piece| piece.len).sum();
-    let mut start = 0;
-    if !pieces.clone().any(|piece| piece.is_16bit()) {
-        let (string, units) = String::create_uninitialized_latin1(length);
-        let string = allocated(string)?;
-        for piece in pieces {
-            units[start..][..piece.len].copy_from_slice(piece.slice());
-            start += piece.len;
-        }
-        return Ok(string);
-    }
-    let (string, units) = String::create_uninitialized_utf16(length);
-    let string = allocated(string)?;
-    for piece in pieces {
-        let units = &mut units[start..][..piece.len];
-        if piece.is_16bit() {
-            units.copy_from_slice(piece.utf16_slice());
-        } else {
-            strings::copy_u8_into_u16(units, piece.slice());
-        }
-        start += piece.len;
-    }
-    Ok(string)
-}
-
-fn concat_within_limit(
-    first: EncodedSlice<'_>,
-    second: EncodedSlice<'_>,
-) -> Result<String, PatternError> {
-    check_length(first.len + second.len)?;
-    concat([first, second].into_iter())
+    Ok(String::from_wtf(WTFString::try_concat(pieces)?))
 }
 
 fn dummy_url() -> Parsed {
@@ -155,7 +117,6 @@ fn set_query(url: &mut Parsed, value: EncodedSlice<'_>) -> Result<(), PatternErr
             _ => value.substring_with_len(0, index),
         })
     }));
-    check_length(pieces.clone().map(|piece| piece.len).sum())?;
     url.set_query(concat(pieces)?.to_encoded_slice());
     Ok(())
 }
@@ -222,7 +183,7 @@ impl Encoding {
         }
         match self {
             Self::Protocol => {
-                let url = concat_within_limit(value, EncodedSlice::latin1(b"://w/"))?;
+                let url = concat([value, EncodedSlice::latin1(b"://w/")])?;
                 let url = Parsed::from_string(&url).ok_or(PatternError::Type(
                     "Invalid input to canonicalize a URL protocol string.",
                 ))?;
@@ -248,18 +209,19 @@ impl Encoding {
                 Ok(Text::PartOf(url, URL::host))
             }
             Self::IPv6Hostname => {
-                let (string, units) = String::create_uninitialized_latin1(value.len);
-                let string = allocated(string)?;
-                for (index, unit) in units.iter_mut().enumerate() {
-                    *unit = u8::try_from(value.char_at(index))
-                        .ok()
-                        .filter(|c| c.is_ascii_hexdigit() || matches!(c, b'[' | b']' | b':'))
-                        .ok_or(PatternError::Type(
-                            "Invalid input to canonicalize a URL IPv6 host string.",
-                        ))?
-                        .to_ascii_lowercase();
-                }
-                Ok(Text::Owned(string))
+                let string = WTFString::try_latin1_try_with(value.len, |mut to| {
+                    for index in 0..value.len {
+                        let unit = u8::try_from(value.char_at(index))
+                            .ok()
+                            .filter(|c| c.is_ascii_hexdigit() || matches!(c, b'[' | b']' | b':'))
+                            .ok_or(PatternError::Type(
+                                "Invalid input to canonicalize a URL IPv6 host string.",
+                            ))?;
+                        to.append(&[unit.to_ascii_lowercase()]);
+                    }
+                    Ok::<_, PatternError>(())
+                })?;
+                Ok(Text::Owned(String::from_wtf(string)))
             }
             Self::Port { default } => Ok(Text::port(
                 parse_port(value)?.filter(|&port| Some(port) != default),
@@ -267,16 +229,18 @@ impl Encoding {
             Self::Pathname => {
                 let mut url = dummy_url();
                 if value.starts_with_ascii(b"/") {
-                    check_length(value.len)?;
+                    if value.len > String::max_length() {
+                        return Err(PatternError::OutOfMemory);
+                    }
                     url.set_pathname(value);
                     return Ok(Text::PartOf(url, URL::pathname));
                 }
-                let prefixed = concat_within_limit(EncodedSlice::latin1(b"/-"), value)?;
+                let prefixed = concat([EncodedSlice::latin1(b"/-"), value])?;
                 url.set_pathname(prefixed.to_encoded_slice());
                 Ok(Text::PartOf(url, |url| url.pathname().substring(2)))
             }
             Self::OpaquePathname => {
-                let url = concat_within_limit(EncodedSlice::latin1(b"a:"), value)?;
+                let url = concat([EncodedSlice::latin1(b"a:"), value])?;
                 let url = Parsed::from_string(&url).ok_or(PatternError::Type(
                     "Invalid input to canonicalize a URL opaque path string.",
                 ))?;

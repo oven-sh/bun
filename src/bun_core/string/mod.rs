@@ -28,6 +28,7 @@ pub use write::Write;
 #[path = "immutable.rs"]
 pub mod immutable;
 use crate::strings;
+use crate::vec::{BorrowedBuf, BorrowedCursor};
 
 // Unicode ID-Start/ID-Continue two-stage tables.
 // Pure data with no upward deps; hosted here so [`lexer`], [`mutable_string`],
@@ -37,6 +38,7 @@ use crate::strings;
 pub mod identifier;
 
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicUsize, Ordering};
 pub use wtf::{SharedString, WTFStringImpl, WTFStringImplExt, WTFStringImplStruct};
 
@@ -99,8 +101,10 @@ unsafe extern "C" {
     fn BunString__fromLatin1(bytes: *const u8, len: usize) -> String;
     fn BunString__fromUTF16(bytes: *const u16, len: usize) -> String;
     fn BunString__fromUTF16ToLatin1(bytes: *const u16, len: usize) -> String;
-    safe fn BunString__fromLatin1Unitialized(len: usize) -> String;
-    safe fn BunString__fromUTF16Unitialized(len: usize) -> String;
+    /// SAFETY: `len > 0`, and the characters are written before they are read.
+    fn BunString__fromLatin1Unitialized(len: usize) -> String;
+    /// SAFETY: as above.
+    fn BunString__fromUTF16Unitialized(len: usize) -> String;
     // `&mut String` / `&String` are ABI-identical to the C++ `BunString*`
     // (thin non-null pointer to a `#[repr(C)]` struct, asserted by
     // `assert_ffi_layout!` above). C++ reads/writes only the `tag`/`value`
@@ -385,38 +389,60 @@ impl String {
         let _ = buf.write_fmt(args);
         Self::clone_utf8(buf.as_bytes())
     }
-    /// Returns `(String, ptr)` where `ptr` is `len` writable bytes — or
-    /// `(DEAD, [])` when `len` is over the maximum string length and
-    /// `(OUT_OF_MEMORY, [])` when WTF could not allocate (check `is_dead()`
-    /// before using the buffer).
-    pub fn create_uninitialized_latin1(len: usize) -> (Self, &'static mut [u8]) {
-        let s = BunString__fromLatin1Unitialized(len);
-        if s.tag != Tag::WTFStringImpl {
-            return (s, &mut []);
+    /// `DEAD` if WTF rejects `len`, `OUT_OF_MEMORY` if allocation fails. Aborts unless `fill` writes `len` characters.
+    #[inline]
+    pub fn create_latin1_with(len: usize, fill: impl FnOnce(BorrowedCursor<'_, u8>)) -> Self {
+        if len == 0 {
+            return Self::EMPTY;
         }
-        debug_assert_eq!(s.as_wtf().ref_count(), 1);
-        // SAFETY: WTF tag verified above; impl has a writable latin1 buffer of
-        // `len`. `ptr` points at `len` writable bytes owned by the new WTF
-        // impl; the `'static` lifetime is actually tied to `s` — caller must
-        // not outlive it.
-        let buf = unsafe {
-            let ptr = (*s.value.wtf_string_impl).m_ptr.latin1.cast_mut();
-            core::slice::from_raw_parts_mut(ptr, len)
+        // SAFETY: nothing else has the string, which has room for `len` characters and is only returned once filled.
+        let (string, characters) = unsafe {
+            let string = BunString__fromLatin1Unitialized(len);
+            if string.tag != Tag::WTFStringImpl {
+                return string;
+            }
+            let ptr = (*string.value.wtf_string_impl).m_ptr.latin1.cast_mut();
+            (
+                string,
+                core::slice::from_raw_parts_mut(ptr.cast::<MaybeUninit<u8>>(), len),
+            )
         };
-        (s, buf)
+        let mut characters = BorrowedBuf::from(characters);
+        fill(characters.unfilled());
+        assert!(characters.len() == len);
+        string
     }
-    pub fn create_uninitialized_utf16(len: usize) -> (Self, &'static mut [u16]) {
-        let s = BunString__fromUTF16Unitialized(len);
-        if s.tag != Tag::WTFStringImpl {
-            return (s, &mut []);
+    /// As [`Self::create_latin1_with`]. `T` is `u16`, or `[u8; 2]` to copy from unaligned bytes.
+    #[inline]
+    pub fn create_utf16_with<T: crate::NoUninit>(
+        len: usize,
+        fill: impl FnOnce(BorrowedCursor<'_, T>),
+    ) -> Self {
+        const { assert!(size_of::<T>() == size_of::<u16>()) };
+        if len == 0 {
+            return Self::EMPTY;
         }
-        debug_assert_eq!(s.as_wtf().ref_count(), 1);
-        // SAFETY: see `create_uninitialized_latin1`.
-        let buf = unsafe {
-            let ptr = (*s.value.wtf_string_impl).m_ptr.utf16.cast_mut();
-            core::slice::from_raw_parts_mut(ptr, len)
+        // SAFETY: as in `create_latin1_with`. `T` has the size of `u16`, so at most its alignment, and no padding.
+        let (string, characters) = unsafe {
+            let string = BunString__fromUTF16Unitialized(len);
+            if string.tag != Tag::WTFStringImpl {
+                return string;
+            }
+            let ptr = (*string.value.wtf_string_impl).m_ptr.utf16.cast_mut();
+            (
+                string,
+                core::slice::from_raw_parts_mut(ptr.cast::<MaybeUninit<T>>(), len),
+            )
         };
-        (s, buf)
+        let mut characters = BorrowedBuf::from(characters);
+        fill(characters.unfilled());
+        assert!(characters.len() == len);
+        string
+    }
+    /// As [`Self::clone_utf16_bytes`], but never narrowed to Latin-1.
+    pub fn clone_utf16_bytes_as_16bit(bytes: &[u8]) -> Self {
+        let units = bytes.as_chunks::<2>().0;
+        Self::create_utf16_with(units.len(), |mut to| to.append(units))
     }
 
     /// Takes ownership of a globally-allocated (mimalloc-backed) Latin-1

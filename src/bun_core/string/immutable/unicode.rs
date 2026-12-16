@@ -1,7 +1,7 @@
 use crate::string::immutable::{
     U3Fast, UNICODE_REPLACEMENT as unicode_replacement, first_non_ascii, first_non_ascii16,
 };
-use crate::vec::BorrowedBuf;
+use crate::vec::{BorrowedBuf, BorrowedCursor, append_mapped};
 use bun_alloc::AllocError;
 use core::mem::MaybeUninit;
 
@@ -395,7 +395,7 @@ pub fn copy_cp1252_into_utf16(buf_: &mut [MaybeUninit<u16>], latin1_: &[u8]) -> 
         let to_write = first_non_ascii(latin1)
             .map(|v| v as usize)
             .unwrap_or_else(|| latin1.len().min(buf.len()));
-        write_u8_as_u16(buf, &latin1[..to_write]);
+        copy_u8_into_u16_buf(BorrowedBuf::from(&mut *buf).unfilled(), &latin1[..to_write]);
 
         latin1 = &latin1[to_write..];
         buf = &mut buf[to_write..];
@@ -443,12 +443,9 @@ pub fn copy_u8_into_u16(output_: &mut [u16], input_: &[u8]) {
     }
 }
 
-/// [`copy_u8_into_u16`] for memory that can be uninitialized.
-fn write_u8_as_u16(output: &mut [MaybeUninit<u16>], input: &[u8]) {
-    debug_assert!(input.len() <= output.len());
-    for i in 0..input.len().min(output.len()) {
-        output[i].write(u16::from(input[i]));
-    }
+/// Appends all of `input`.
+pub fn copy_u8_into_u16_buf(output: BorrowedCursor<'_, u16>, input: &[u8]) {
+    append_mapped(output, input, |unit| [u16::from(unit)]);
 }
 
 #[inline]
@@ -459,47 +456,9 @@ pub fn copy_u16_into_u8(output: &mut [u8], input: &[u16]) {
     bun_highway::copy_u16_to_u8(&input[..count], BorrowedBuf::from(output).unfilled());
 }
 
-pub fn copy_latin1_into_ascii(dest: &mut [u8], src: &[u8]) {
-    let mut remain = src;
-    let mut to: &mut [u8] = dest;
-
-    let non_ascii_offset = first_non_ascii(remain)
-        .map(|v| v as usize)
-        .unwrap_or(remain.len());
-    if non_ascii_offset > 0 {
-        to[..non_ascii_offset].copy_from_slice(&remain[..non_ascii_offset]);
-        remain = &remain[non_ascii_offset..];
-        to = &mut to[non_ascii_offset..];
-
-        // ascii fast path
-        if remain.is_empty() {
-            return;
-        }
-    }
-
-    if to.len() >= 16 {
-        const VECTOR_SIZE: usize = 16;
-        let remain_in_u64_len = remain.len() - (remain.len() % VECTOR_SIZE);
-        let to_in_u64_len = to.len() - (to.len() % VECTOR_SIZE);
-        // Reshaped for borrowck — operate on byte indices instead of bytesAsSlice(u64).
-        let end_vector_len = (remain_in_u64_len / 8).min(to_in_u64_len / 8);
-        let mut idx = 0usize;
-        // using the pointer instead of the length is super important for the codegen
-        while idx < end_vector_len {
-            let buf = u64::from_ne_bytes(crate::bytes_at(remain, idx * 8));
-            // this gets auto-vectorized
-            const MASK: u64 = 0x7f7f7f7f7f7f7f7f;
-            to[idx * 8..idx * 8 + 8].copy_from_slice(&(buf & MASK).to_ne_bytes());
-            idx += 1;
-        }
-        remain = &remain[remain_in_u64_len..];
-        to = &mut to[to_in_u64_len..];
-    }
-
-    for to_byte in to.iter_mut() {
-        *to_byte = remain[0] & 0x7f;
-        remain = &remain[1..];
-    }
+/// Appends `src` with the high bit of each byte cleared.
+pub fn copy_latin1_into_ascii(dest: BorrowedCursor<'_, u8>, src: &[u8]) {
+    append_mapped(dest, src, |byte| [byte & 0x7f]);
 }
 
 /// It is common on Windows to find files that are not encoded in UTF8. Most of these include

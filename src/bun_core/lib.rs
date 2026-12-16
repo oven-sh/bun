@@ -356,6 +356,23 @@ pub mod vec {
         unsafe { v.set_len(v.len() + filled) };
         result
     }
+
+    /// Appends `map(item)` for each item of `from`. Aborts if `to` is too small.
+    #[inline]
+    pub(crate) fn append_mapped<T: Copy, U: Copy, const N: usize>(
+        mut to: BorrowedCursor<'_, U>,
+        from: &[T],
+        map: impl Fn(T) -> [U; N],
+    ) {
+        // SAFETY: the loop writes only initialized values, and all `from.len() * N` items passed to `advance`.
+        unsafe {
+            let chunks = &mut to.as_mut().as_chunks_mut::<N>().0[..from.len()];
+            for (chunk, &item) in chunks.iter_mut().zip(from) {
+                *chunk = core::mem::MaybeUninit::new(map(item)).into();
+            }
+            to.advance(from.len() * N);
+        }
+    }
 }
 
 #[path = "Progress.rs"]

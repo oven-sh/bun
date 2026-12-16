@@ -84,6 +84,8 @@ enum PatternError {
     OutOfMemory,
 }
 
+bun_core::oom_from_alloc!(PatternError);
+
 impl<'a> IntoError<'a> for PatternError {
     #[cold]
     fn into_error(self, heap: &JsHeap<'a>) -> Error<'a> {

@@ -41,10 +41,6 @@ impl UUID {
 
     pub const STRING_LENGTH: usize = 36;
 
-    pub fn print(&self, buf: &mut [u8; 36]) {
-        print_bytes(&self.bytes, buf);
-    }
-
     pub fn parse(buf: &[u8]) -> Result<UUID, UuidError> {
         let mut uuid = UUID { bytes: [0u8; 16] };
 
@@ -71,24 +67,27 @@ const ENCODED_POS: [u8; 16] = [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30
 
 impl fmt::Display for UUID {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut buf = [0u8; 36];
-        self.print(&mut buf);
+        let buf = format_hyphenated(&self.bytes);
 
-        // SAFETY: print_bytes only writes ASCII hex digits and '-'
+        // SAFETY: format_hyphenated only writes ASCII hex digits and '-'
         f.write_str(unsafe { core::str::from_utf8_unchecked(&buf) })
     }
 }
 
-fn print_bytes(bytes: &[u8; 16], buf: &mut [u8; 36]) {
-    buf[8] = b'-';
-    buf[13] = b'-';
-    buf[18] = b'-';
-    buf[23] = b'-';
+pub fn to_hyphenated_string(bytes: &[u8; 16]) -> bun_core::String {
+    bun_core::String::create_latin1_with(UUID::STRING_LENGTH, |mut to| {
+        to.append(&format_hyphenated(bytes));
+    })
+}
+
+fn format_hyphenated(bytes: &[u8; 16]) -> [u8; UUID::STRING_LENGTH] {
+    let mut buf = [b'-'; UUID::STRING_LENGTH];
     for (j, &i) in ENCODED_POS.iter().enumerate() {
         let [hi, lo] = bun_core::fmt::hex_byte_lower(bytes[j]);
         buf[i as usize] = hi;
         buf[i as usize + 1] = lo;
     }
+    buf
 }
 
 /// # --- 48 ---   -- 4 --   - 12 -   -- 2 --   - 62 -
@@ -205,17 +204,8 @@ impl UUID7 {
         UUID7 { bytes }
     }
 
-    fn to_bytes(self) -> [u8; 16] {
-        self.bytes
-    }
-
-    pub fn print(self, buf: &mut [u8; 36]) {
-        print_bytes(&self.to_bytes(), buf);
-    }
-
     pub(crate) fn to_uuid(self) -> UUID {
-        let bytes: [u8; 16] = self.to_bytes();
-        UUID { bytes }
+        UUID { bytes: self.bytes }
     }
 }
 
@@ -292,17 +282,8 @@ impl UUID5 {
         UUID5 { bytes }
     }
 
-    pub(crate) fn to_bytes(self) -> [u8; 16] {
-        self.bytes
-    }
-
-    pub fn print(self, buf: &mut [u8; 36]) {
-        print_bytes(&self.to_bytes(), buf);
-    }
-
     pub(crate) fn to_uuid(self) -> UUID {
-        let bytes: [u8; 16] = self.to_bytes();
-        UUID { bytes }
+        UUID { bytes: self.bytes }
     }
 }
 

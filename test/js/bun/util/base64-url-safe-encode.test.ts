@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 // Scalar RFC 4648 §5 base64url reference (no padding), independent of any
-// native base64 implementation. `bun_base64::encode_url_safe` (simdutf's
+// native base64 implementation. `simdutf::base64::encode` (simdutf's
 // base64_url mode) must agree with this for every input.
 const URL_SAFE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 function base64UrlReference(bytes: Uint8Array): string {

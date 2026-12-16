@@ -65,7 +65,7 @@ impl InitType {
             let base_path = base_path.get().to_utf8();
             if let Some(slash) = strings::last_index_of_char(&base_path, b'/') {
                 let directory = EncodedSlice::latin1(&base_path[..=slash]);
-                return concat([directory, pathname].into_iter()).map(Text::Owned);
+                return concat([directory, pathname]).map(Text::Owned);
             }
         }
         Ok(Text::Borrowed(pathname))

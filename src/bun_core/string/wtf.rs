@@ -5,7 +5,7 @@ use bun_alloc::AllocError;
 use crate::slice_as_bytes;
 use crate::string::{EncodedSlice, String, Utf8Bytes, code_units};
 use crate::strings::{self, CodeUnits};
-use crate::vec::{BorrowedBuf, BorrowedCursor};
+use crate::vec::{BorrowedBuf, BorrowedCursor, append_mapped};
 
 // The struct layout lives in `bun_alloc` (lowest-tier crate).
 pub use bun_alloc::{WTFStringImpl, WTFStringImplPtr, WTFStringImplStruct};
@@ -47,6 +47,18 @@ impl WTFString {
         length: usize,
         fill: impl FnOnce(BorrowedCursor<'_, u8>),
     ) -> Result<Self, AllocError> {
+        Self::try_latin1_try_with(length, |to| {
+            fill(to);
+            Ok(())
+        })
+    }
+
+    /// As [`try_latin1_with`](Self::try_latin1_with), for a `fill` that can fail.
+    #[inline]
+    pub fn try_latin1_try_with<E: From<AllocError>>(
+        length: usize,
+        fill: impl FnOnce(BorrowedCursor<'_, u8>) -> Result<(), E>,
+    ) -> Result<Self, E> {
         if length == 0 {
             return Ok(Self::empty());
         }
@@ -57,7 +69,7 @@ impl WTFString {
             (string, core::slice::from_raw_parts_mut(start, length))
         };
         let mut characters = BorrowedBuf::from(characters);
-        fill(characters.unfilled());
+        fill(characters.unfilled())?;
         assert!(characters.len() == length);
         Ok(string)
     }
@@ -71,7 +83,7 @@ impl WTFString {
         if length == 0 {
             return Ok(Self::empty());
         }
-        // SAFETY: as in `try_latin1_with`.
+        // SAFETY: as in `try_latin1_try_with`.
         let (string, characters) = unsafe {
             let string = WTFStringImpl__tryCreateUninitialized16(length).ok_or(AllocError)?;
             let start = string.m_ptr.utf16.cast_mut().cast::<MaybeUninit<u16>>();
@@ -80,6 +92,24 @@ impl WTFString {
         let mut characters = BorrowedBuf::from(characters);
         fill(characters.unfilled());
         assert!(characters.len() == length);
+        Ok(string)
+    }
+
+    /// As [`Self::try_latin1_try_with`], but `fill` writes `length * 2` bytes and also runs if `length` is 0.
+    #[inline]
+    pub fn try_utf16_bytes_try_with<E: From<AllocError>>(
+        length: usize,
+        fill: impl FnOnce(BorrowedCursor<'_, u8>) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        // SAFETY: as in `try_latin1_try_with`. Length 0 gives the shared empty string: non-null pointer, empty slice.
+        let (string, bytes) = unsafe {
+            let string = WTFStringImpl__tryCreateUninitialized16(length).ok_or(AllocError)?;
+            let start = string.m_ptr.utf16.cast_mut().cast::<MaybeUninit<u8>>();
+            (string, core::slice::from_raw_parts_mut(start, length * 2))
+        };
+        let mut bytes = BorrowedBuf::from(bytes);
+        fill(bytes.unfilled())?;
+        assert!(bytes.len() == length * 2);
         Ok(string)
     }
 
@@ -182,9 +212,9 @@ impl WTFString {
         }
         Self::try_utf16_with(length, |mut to| {
             for (part, before) in parts {
-                append_widened(to.reborrow(), before);
+                strings::copy_u8_into_u16_buf(to.reborrow(), before);
                 match part.code_units() {
-                    CodeUnits::U8(latin1) => append_widened(to.reborrow(), latin1),
+                    CodeUnits::U8(latin1) => strings::copy_u8_into_u16_buf(to.reborrow(), latin1),
                     CodeUnits::U16(utf16) => to.append(utf16),
                 }
             }
@@ -218,11 +248,11 @@ impl WTFString {
     ) -> Result<Self, AllocError> {
         match text.code_units() {
             CodeUnits::U8(latin1) => Self::try_latin1_with(latin1.len(), |to| {
-                append_mapped(to, latin1, |unit| if unit == old { new } else { unit });
+                append_mapped(to, latin1, |unit| [if unit == old { new } else { unit }]);
             }),
             CodeUnits::U16(utf16) => Self::try_utf16_with(utf16.len(), |to| {
                 let (old, new) = (u16::from(old), u16::from(new));
-                append_mapped(to, utf16, |unit| if unit == old { new } else { unit });
+                append_mapped(to, utf16, |unit| [if unit == old { new } else { unit }]);
             }),
         }
     }
@@ -234,25 +264,6 @@ impl WTFString {
             return self;
         }
         WTFStringImpl__toWellFormed(self)
-    }
-}
-
-fn append_widened(to: BorrowedCursor<'_, u16>, latin1: &[u8]) {
-    append_mapped(to, latin1, u16::from);
-}
-
-#[inline]
-fn append_mapped<T: Copy, U: Copy>(
-    mut to: BorrowedCursor<'_, U>,
-    from: &[T],
-    map: impl Fn(T) -> U,
-) {
-    // SAFETY: nothing is made uninitialized, and as many are written as are counted.
-    unsafe {
-        for (to, &from) in to.as_mut()[..from.len()].iter_mut().zip(from) {
-            to.write(map(from));
-        }
-        to.advance(from.len());
     }
 }
 

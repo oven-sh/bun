@@ -153,28 +153,23 @@ impl SocketAddress {
     /// Returns `undefined` if the input is invalid.
     pub(crate) fn parse<'a>(heap: &JsHeap<'a>, input: &BunString) -> Option<JsWrapper<'a, Self>> {
         const PREFIX: &str = "http://";
-        let url_str: BunString = if input.is_8bit() {
-            let from_chars = input.latin1();
-            let (str, to_chars) =
-                BunString::create_uninitialized_latin1(from_chars.len() + PREFIX.len());
-            if str.is_dead() {
-                return None;
-            }
-            to_chars[..PREFIX.len()].copy_from_slice(PREFIX.as_bytes());
-            to_chars[PREFIX.len()..].copy_from_slice(from_chars);
-            str
+        const PREFIX_UTF16: &[u16] = bun_core::w!("http://");
+        let url_str = if input.is_8bit() {
+            let latin1 = input.latin1();
+            BunString::create_latin1_with(latin1.len() + PREFIX.len(), |mut to| {
+                to.append(PREFIX.as_bytes());
+                to.append(latin1);
+            })
         } else {
-            let from_chars = input.utf16();
-            let (str, to_chars) =
-                BunString::create_uninitialized_utf16(from_chars.len() + PREFIX.len());
-            if str.is_dead() {
-                return None;
-            }
-            // bun.strings.literal(u16, "http://")
-            to_chars[..PREFIX.len()].copy_from_slice(bun_core::w!("http://"));
-            to_chars[PREFIX.len()..].copy_from_slice(from_chars);
-            str
+            let utf16 = input.utf16();
+            BunString::create_utf16_with(utf16.len() + PREFIX_UTF16.len(), |mut to| {
+                to.append(PREFIX_UTF16);
+                to.append(utf16);
+            })
         };
+        if url_str.is_dead() {
+            return None;
+        }
 
         let url = bun_jsc::url::Parsed::from_string(&url_str)?;
         let host = url.host().to_utf8();

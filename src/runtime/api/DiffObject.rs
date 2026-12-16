@@ -2,7 +2,7 @@ use core::ops::Range;
 use std::borrow::Cow;
 
 use bun_core::String;
-use bun_core::strings::{CodeUnits, copy_u16_into_u8};
+use bun_core::strings::CodeUnits;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope};
 use bun_jsc::{
     ErrorCode, JSArray, JSArrayIterator, JSGlobalObject, JSMap, JSValue, JsResult,
@@ -32,12 +32,10 @@ impl JsUnit for u8 {
         out.extend_from_slice(&string.latin1()[range]);
     }
     fn line(operation: u8, text: &[u8]) -> String {
-        let (line, units) = String::create_uninitialized_latin1(1 + text.len());
-        if let [first, rest @ ..] = units {
-            *first = operation;
-            rest.copy_from_slice(text);
-        }
-        line
+        String::create_latin1_with(1 + text.len(), |mut to| {
+            to.append(&[operation]);
+            to.append(text);
+        })
     }
 }
 impl JsUnit for u16 {
@@ -57,19 +55,15 @@ impl JsUnit for u16 {
     fn line(operation: u8, text: &[u16]) -> String {
         // ASCII is stored as Latin-1, as in `String::clone_utf16`. A loop without an early exit is vectorized.
         if text.iter().fold(0, |all, &unit| all | unit) < 0x80 {
-            let (line, units) = String::create_uninitialized_latin1(1 + text.len());
-            if let [first, rest @ ..] = units {
-                *first = operation;
-                copy_u16_into_u8(rest, text);
-            }
-            return line;
+            return String::create_latin1_with(1 + text.len(), |mut to| {
+                to.append(&[operation]);
+                bun_highway::copy_u16_to_u8(text, to);
+            });
         }
-        let (line, units) = String::create_uninitialized_utf16(1 + text.len());
-        if let [first, rest @ ..] = units {
-            *first = operation.into();
-            rest.copy_from_slice(text);
-        }
-        line
+        String::create_utf16_with(1 + text.len(), |mut to| {
+            to.append(&[operation.into()]);
+            to.append(text);
+        })
     }
 }
 

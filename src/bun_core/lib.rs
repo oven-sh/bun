@@ -1364,40 +1364,29 @@ pub(crate) mod strings_impl {
     }
 
     /// All of `utf16`. Unpaired surrogates become U+FFFD. Aborts if `to` has no room.
-    #[inline]
     pub fn write_utf16_as_utf8(mut to: BorrowedCursor<'_, u8>, utf16: WithUtf8Len<'_, u16>) {
-        if !simdutf::convert::utf16::to::utf8::with_errors::le(utf16, to.reborrow()).is_successful()
+        if simdutf::convert::utf16::to::utf8::with_errors::le(utf16, to.reborrow()).is_successful()
         {
-            write_ill_formed_utf16_as_utf8(to, utf16.slice());
+            return;
         }
-    }
-
-    #[cold]
-    fn write_ill_formed_utf16_as_utf8(mut to: BorrowedCursor<'_, u8>, mut rest: &[u16]) {
-        const CHUNK_UNITS: usize = 2048;
-        let mut buf = [core::mem::MaybeUninit::uninit(); CHUNK_UNITS];
-        let used = rest.len().min(CHUNK_UNITS);
-        while !rest.is_empty() {
-            let input;
-            (input, rest) = split_utf16_at_char_boundary(rest, CHUNK_UNITS);
-            let mut chunk = BorrowedBuf::from(&mut buf[..]);
-            simdutf::convert::utf16::to::well_formed_le(input, chunk.unfilled());
-            let chunk = WithUtf8Len::utf16_worst_case(chunk.filled(), to.capacity())
-                .unwrap_or_else(|| WithUtf8Len::utf16(chunk.filled()));
-            simdutf::convert::utf16::to::utf8::with_errors::le(chunk, to.reborrow());
-        }
-        // The text can be a secret.
-        bun_alloc::secure_zero_uninit(&mut buf[..used]);
-    }
-
-    /// After `max` units, or one earlier if the last is a lead surrogate.
-    #[inline]
-    pub fn split_utf16_at_char_boundary(text: &[u16], max: usize) -> (&[u16], &[u16]) {
-        debug_assert!(max >= 2, "the first part can be empty");
-        match text.split_at_checked(max) {
-            Some(([.., last], [_, ..])) if u16_is_lead(*last) => text.split_at(max - 1),
-            Some(parts) => parts,
-            None => (text, &[]),
+        let (mut rest, mut bytes) = (utf16.slice(), [0; 4]);
+        while let [first, ..] = *rest {
+            let units = if first < 0x80 {
+                let ascii_len = crate::strings::first_non_ascii16(rest);
+                let ascii_len = ascii_len.map_or(rest.len(), |len| len as usize);
+                bun_highway::copy_u16_to_u8(&rest[..ascii_len], to.reborrow());
+                ascii_len
+            } else {
+                let (code_point, units) = decode_utf16_with_fffd(rest);
+                // A constant length avoids one `memcpy` call per code point.
+                match encode_wtf8_rune(&mut bytes, code_point) {
+                    2 => to.append(&bytes[..2]),
+                    3 => to.append(&bytes[..3]),
+                    _ => to.append(&bytes),
+                }
+                units as usize
+            };
+            rest = &rest[units..];
         }
     }
 

@@ -2312,8 +2312,10 @@ describe("an input encoding", () => {
   const repeat = (text, count) => Buffer.alloc(Buffer.byteLength(text) * count, text).toString();
   // A string is read in chunks of 4096 units.
   const texts = ["", "ab", "abcd\u00e9f", "ab\u4f60c", "a\ud800", repeat("ab", 3000), repeat("\u00e9a", 3000)];
-  // An ill-formed one is repaired in chunks of 2048. These pairs straddle the first boundary of each kind.
-  texts.push("\udc00" + repeat("\u4f60", 2046) + "\ud83d\ude00" + repeat("\u4f60", 2046) + "\ud83d\ude00x");
+  // What ends the first chunk: half of a pair, an unpaired surrogate, and one that ends the string.
+  for (const end of ["\ud83d\ude00x", "\ud83d\ude00\ud800", "\ud83dxy", "\ud83d"]) {
+    texts.push("a" + repeat("\u4f60", 4094) + end, "\udc00" + repeat("\u4f60", 4094) + end);
+  }
   const representations = {
     "in one piece": text => text,
     "in two pieces": text => text.slice(0, text.length >> 1) + text.slice(text.length >> 1),

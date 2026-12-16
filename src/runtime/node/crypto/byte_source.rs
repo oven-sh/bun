@@ -7,7 +7,7 @@ use core::mem::MaybeUninit;
 
 use bun_alloc::AllocError;
 use bun_base64::Alphabet;
-use bun_core::vec::BorrowedBuf;
+use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 use bun_core::{EncodedSlice, RacyBytes, SensitiveBytes, strings};
 use bun_crypto::decode_base64;
 use bun_jsc::bindgen::{BufferSource, JsHeap, JsLocal, JsScope, Result};
@@ -377,12 +377,33 @@ fn utf16_to_utf8_chunks(mut text: &[u16], update: &mut dyn FnMut(&[u8])) {
     let mut buf = [MaybeUninit::uninit(); MAX_UTF8_BYTES_PER_UTF16_UNIT * CHUNK_UNITS];
     while !text.is_empty() {
         let chunk;
-        (chunk, text) = strings::split_utf16_at_char_boundary(text, CHUNK_UNITS);
+        (chunk, text) = match text.split_at_checked(CHUNK_UNITS) {
+            Some(([.., last], [_, ..])) if strings::u16_is_lead(*last) => {
+                text.split_at(CHUNK_UNITS - 1)
+            }
+            Some(parts) => parts,
+            None => (text, &[][..]),
+        };
         let mut utf8 = BorrowedBuf::from(&mut buf[..]);
-        let chunk = WithUtf8Len::utf16_worst_case(chunk, utf8.capacity());
-        strings::write_utf16_as_utf8(utf8.unfilled(), chunk.unwrap());
+        if !utf16_chunk_to_utf8(chunk, utf8.unfilled()) {
+            ill_formed_utf16_chunk_to_utf8(chunk, utf8.unfilled());
+        }
         update(utf8.filled());
     }
+}
+
+/// `false`, with nothing appended, if there is an unpaired surrogate.
+fn utf16_chunk_to_utf8(chunk: &[u16], utf8: BorrowedCursor<'_, u8>) -> bool {
+    let chunk = WithUtf8Len::utf16_worst_case(chunk, utf8.capacity());
+    simdutf::convert::utf16::to::utf8::with_errors::le(chunk.unwrap(), utf8).is_successful()
+}
+
+#[cold]
+fn ill_formed_utf16_chunk_to_utf8(chunk: &[u16], utf8: BorrowedCursor<'_, u8>) {
+    let mut buf = [MaybeUninit::uninit(); CHUNK_UNITS];
+    let mut well_formed = BorrowedBuf::from(&mut buf[..]);
+    simdutf::convert::utf16::to::well_formed_le(chunk, well_formed.unfilled());
+    utf16_chunk_to_utf8(well_formed.filled(), utf8);
 }
 
 pub(super) enum Bytes<'h, 'a> {

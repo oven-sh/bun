@@ -7,6 +7,7 @@
 "reimplemented_helper:src/aot/lower/function/header.rs" = 1
 "reimplemented_helper:src/aot/modules/graph.rs" = 1
 "reimplemented_helper:src/aot/modules/test_replacements.rs" = 1
+"stringly_state:src/aot/lower/quoted_source.rs" = 1
 
 [bun_aot_builtins]
 "bool_cluster:src/aot/builtins/table/entries.rs" = 1
@@ -32,6 +33,7 @@
 "field_valid_only_when:src/bundler/ServerComponentParseTask.rs" = 1
 "field_valid_only_when:src/bundler/bundle_v2.rs" = 2
 "options_as_enum:src/bundler/bundled_ast.rs" = 1
+"stringly_state:src/bundler/HTMLScanner.rs" = 1
 "tested_then_unwrapped:src/bundler/linker_context/generateCodeForFileInChunkJS.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/bundler/LinkerContext.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/bundler/LinkerGraph.rs" = 1
@@ -43,6 +45,7 @@
 [bun_core]
 "const_param_copies_code:src/bun_core/string/immutable/unicode.rs" = 1
 "duplicate_body:src/bun_core/util.rs" = 1
+"number_as_enum:src/bun_core/util.rs" = 1
 
 [bun_css]
 "bool_cluster:src/css/css_parser.rs" = 1
@@ -61,6 +64,9 @@
 [bun_dotenv]
 "error_never_returned:src/dotenv/env_loader.rs" = 3
 
+[bun_exe_format]
+"number_as_enum:src/exe_format/elf.rs" = 1
+
 [bun_format]
 "generic_body_not_generic:src/format/js/format.rs" = 1
 "generic_body_not_generic:src/format/js/settled/emit/mod.rs" = 1
@@ -68,6 +74,7 @@
 "reimplemented_helper:src/format/js/settled/emit/expression.rs" = 1
 "reimplemented_helper:src/format/js/utils/assignment_like.rs" = 1
 "reimplemented_helper:src/format/js/utils/member_chain/mod.rs" = 1
+"stringly_state:src/format/svelte/parser.rs" = 1
 
 [bun_glob]
 "const_param_copies_code:src/glob/GlobWalker.rs" = 2
@@ -140,6 +147,7 @@
 "reimplemented_helper:src/lint/linter/config/for_eslint.rs" = 1
 "reimplemented_helper:src/lint/linter/syntax/oxc_typescript.rs" = 1
 "reimplemented_helper:src/lint/types/tsutils.rs" = 1
+"stringly_state:src/lint/context.rs" = 1
 
 [bun_lint_driver]
 "reimplemented_helper:src/lint/driver/eslintrc.rs" = 1
@@ -152,6 +160,8 @@
 "error_never_returned:src/lint/react_compiler/convert.rs" = 1
 
 [bun_node_path]
+"number_as_enum:src/node_path/lib.rs" = 6
+"stringly_state:src/node_path/lib.rs" = 1
 "tested_then_unwrapped:src/node_path/lib.rs" = 2
 
 [bun_options_types]
@@ -160,6 +170,9 @@
 "bool_picks_one_of_two:src/options_types/schema.rs" = 1
 "bool_tags_result:src/options_types/compile_target.rs" = 1
 "field_valid_only_when:src/options_types/context.rs" = 2
+
+[bun_paths]
+"stringly_state:src/paths/path_char.rs" = 1
 
 [bun_react_compiler]
 "bool_beside_option:src/react_compiler/lowering/build_hir/mod.rs" = 1
@@ -220,6 +233,9 @@
 "reimplemented_helper:src/runtime/api/YAMLObject.rs" = 1
 "reimplemented_helper:src/runtime/cli/pm_licenses_command.rs" = 1
 "reimplemented_helper:src/runtime/node/node_fs.rs" = 1
+"stringly_state:src/runtime/cli/compile_command/build.rs" = 1
+"stringly_state:src/runtime/cli/mod.rs" = 1
+"stringly_state:src/runtime/cli/script_or_command.rs" = 1
 "tested_then_unwrapped:src/runtime/cli/Arguments.rs" = 1
 "tested_then_unwrapped:src/runtime/test_runner/Order.rs" = 1
 "unchecked_construction:src/runtime/server/server_body.rs" = 5
@@ -253,9 +269,12 @@
 
 [bun_standalone_graph]
 "field_valid_only_when:src/standalone_graph/executable_request.rs" = 1
+"stringly_state:src/standalone_graph/StandaloneModuleGraph.rs" = 1
 
 [bun_sys]
 "error_never_returned:src/sys/lib.rs" = 1
+"number_as_enum:src/sys/copy_file.rs" = 2
+"number_as_enum:src/sys/lib.rs" = 5
 
 [bun_zlib]
 "bool_cluster:src/zlib/inflate/mod.rs" = 1

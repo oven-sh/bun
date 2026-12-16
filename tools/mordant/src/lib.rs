@@ -67,7 +67,6 @@ mod stale_panic_message;
 mod stale_safety_comment;
 mod stringified_error;
 mod stringly_error;
-mod stringly_state;
 mod tuple_wants_struct;
 mod unchecked_construction;
 mod unchecked_input_len;
@@ -314,10 +313,9 @@ fn register(
         sentinel_integer::SentinelInteger, stale_across_reentry::StaleAcrossReentry,
         stale_panic_message::StalePanicMessage, stale_safety_comment::StaleSafetyComment,
         stringified_error::StringifiedError, stringly_error::StringlyError,
-        stringly_state::StringlyState, tuple_wants_struct::TupleWantsStruct,
-        unchecked_construction::UncheckedConstruction, unchecked_input_len::UncheckedInputLen,
-        unit_mismatch::UnitMismatch, unread_error_variant::UnreadErrorVariant,
-        wildcard_over_own_enum::WildcardOverOwnEnum,
+        tuple_wants_struct::TupleWantsStruct, unchecked_construction::UncheckedConstruction,
+        unchecked_input_len::UncheckedInputLen, unit_mismatch::UnitMismatch,
+        unread_error_variant::UnreadErrorVariant, wildcard_over_own_enum::WildcardOverOwnEnum,
     };
     let disabled: &'static [String] = resolve_disabled(&config.disabled).leak();
     let mut r = Registrar {
@@ -362,7 +360,6 @@ fn register(
         true,
         bound_checked_only_in_debug::BoundCheckedOnlyInDebug::default,
     );
-    r.add(true, StringlyState::default);
     r.add(config.parallel_params_enabled, move || {
         ParallelParams::new(config)
     });

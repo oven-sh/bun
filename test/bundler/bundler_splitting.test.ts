@@ -1886,6 +1886,21 @@ describe("bundler", () => {
     });
   }
 
+  itBundled("splitting/EvaluationOrderOfImporterOfDisabledModule", {
+    files: {
+      "/both.js": `import { native } from "./natives.js"; import "./patch.js"; console.log(native.name)`,
+      "/first.js": `export { native } from "./natives.js"`,
+      "/second.js": `import "./patch.js"`,
+      "/natives.js": `import { request } from "./node.js"; export const native = typeof fetch !== "undefined" ? fetch : request`,
+      "/patch.js": `globalThis.fetch = function patched() {}`,
+      "/node.js": `export let request`,
+      "/package.json": `{ "browser": { "./node.js": false } }`,
+    },
+    entryPoints: ["/both.js", "/first.js", "/second.js"],
+    splitting: true,
+    run: { file: "/out/both.js", stdout: "fetch" },
+  });
+
   itBundled("splitting/EvaluationOrderOfEntryPointInSharedChunk", {
     files: {
       "/index.js": `export { x } from "./core.js"`,

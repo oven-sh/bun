@@ -144,13 +144,7 @@ pub(super) fn resolve_code_imports<'s, 'r>(
             kind: loader_kind(site),
             is_linked_by_bundler: matches!(site.specifier, ImportSpecifier::Constant(_))
                 && is_linked_by_bundler(hir, bound, site.kind),
-            type_attribute: loader_attribute(hir, site)
-                .map(|value| atoms.bytes(value))
-                .filter(|value| {
-                    !(site.specifier_of_re_export()).is_some_and(|it| {
-                        context.host.is_ignored_by_re_export(value, atoms.bytes(it))
-                    })
-                }),
+            type_attribute: loader_attribute(hir, site).map(|value| atoms.bytes(value)),
             may_have_unread_type: may_have_unread_type(hir, site),
             embed_attribute: embed_attribute(hir, site).map(|value| atoms.bytes(value)),
             statement: match site.kind {
@@ -982,6 +976,10 @@ fn add_target<'r>(
         is_name_followed,
         may_import_module_form,
     } = origin;
+    let type_attribute = type_attribute.filter(|it| {
+        !matches!(statement, Some(ModuleStatement::Export))
+            || !host.is_ignored_by_re_export(it, file.path)
+    });
     let request = LoaderRequest {
         is_linked_by_bundler,
         ..resolver.loader_request(file.path, kind, type_attribute, embed_attribute)

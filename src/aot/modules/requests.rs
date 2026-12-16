@@ -903,7 +903,8 @@ pub(crate) fn find_type_attribute(
     let written = written.map(|it| files.atoms.bytes(it));
     let loader = written.and_then(bun_ast::Loader::from_type_attribute)?;
     (site.specifier_of_re_export())
-        .is_none_or(|it| !loader.is_ignored_by_re_export_of(files.atoms.bytes(it)))
+        .map(|it| files.atoms.bytes(it))
+        .is_none_or(|it| it.starts_with(b"data:") || !loader.is_ignored_by_re_export_of(it))
         .then_some(loader)
 }
 

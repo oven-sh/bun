@@ -180,7 +180,7 @@ pub trait CodeHost: Host {
     }
 
     /// `add_re_export_import_record` of the parser.
-    fn is_ignored_by_re_export(&self, _type_attribute: &[u8], _specifier: &[u8]) -> bool {
+    fn is_ignored_by_re_export(&self, _type_attribute: &[u8], _path: &[u8]) -> bool {
         false
     }
 

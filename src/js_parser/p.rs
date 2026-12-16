@@ -292,6 +292,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
 
     pub(crate) hoisted_ref_for_sloppy_mode_block_fn: RefRefMap,
 
+    /// `export =` or `import x = require()`. TypeScript compiles such a file to CommonJS in strict mode.
+    pub(crate) has_typescript_commonjs_syntax: bool,
+
     // Used for forcing CommonJS
     pub(crate) has_with_scope: bool,
 
@@ -3429,7 +3432,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     if self.symbols[symbol_idx].kind == js_ast::symbol::Kind::HoistedFunction {
                         // Block-level function declarations behave like "let" in strict mode
-                        if scope_strict_mode != js_ast::StrictModeKind::SloppyMode {
+                        if scope_strict_mode != js_ast::StrictModeKind::SloppyMode
+                            || self.has_typescript_commonjs_syntax
+                        {
                             continue;
                         }
 
@@ -9336,6 +9341,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             has_classic_runtime_warned: false,
             macro_call_count: 0,
             hoisted_ref_for_sloppy_mode_block_fn: Default::default(),
+            has_typescript_commonjs_syntax: false,
             has_with_scope: false,
             has_top_level_function_merged_with_var: false,
             is_file_considered_to_have_esm_exports: false,

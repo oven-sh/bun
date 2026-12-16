@@ -1529,6 +1529,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     .kind
                                     == SymbolKind::HoistedFunction
                                 && (p.is_strict_mode()
+                                    || p.has_typescript_commonjs_syntax
                                     || p.will_use_renamer()
                                     || p.is_in_block_of_repl())
                             {

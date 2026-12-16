@@ -41,6 +41,25 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
       console.log(typeof inBlock, typeof inSwitch);`,
     output: "function 1\nundefined undefined",
   },
+  "a function in a block of a file with `export =`": {
+    file: "entry.cts",
+    code: `
+      function f() { return 1; }
+      function g() { if (!Date) { function f() { return 2; } } return f(); }
+      function h() { { function f() { return 3; } } return f(); }
+      console.log(g(), h());
+      export = f;`,
+    output: "1 1",
+  },
+  "a function in a block of a file with `import x = require()`": {
+    file: "entry.cts",
+    code: `
+      import path = require("path");
+      function f() { return path.sep.length; }
+      function g() { if (!Date) { function f() { return 2; } } return f(); }
+      console.log(g());`,
+    output: "1",
+  },
   "a function that gets no name": {
     code: `
       var a = (0, function () {}), { b = (0, () => {}) } = {}, c, d = { e: (0, class {}) }, f = true ? (0, () => {}) : 1, g;

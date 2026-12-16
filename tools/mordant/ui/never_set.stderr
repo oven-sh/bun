@@ -1,0 +1,45 @@
+warning: `Oven.door_is_open` is tested, and is only ever given `false`
+  --> $DIR/never_set.rs:15:5
+   |
+LL |     door_is_open: bool,
+   |     ^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/never_set.rs:59:8
+   |
+LL |     if it.door_is_open || it.alarm.get().is_some() || it.by_a_test || it.by_a_macro_in_a_test {
+   |        ^^^^^^^^^^^^^^^
+   = help: add the write that is missing, or delete it and what depends on it
+   = note: `#[warn(never_set)]` on by default
+
+warning: `Oven.alarm` is tested, and is only ever given `None`
+  --> $DIR/never_set.rs:17:5
+   |
+LL |     alarm: Cell<Option<u32>>,
+   |     ^^^^^
+   |
+note: tested here
+  --> $DIR/never_set.rs:59:27
+   |
+LL |     if it.door_is_open || it.alarm.get().is_some() || it.by_a_test || it.by_a_macro_in_a_test {
+   |                           ^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: add the write that is missing, or delete it and what depends on it
+
+warning: `WIDTH` can change and is read, and nothing writes it
+  --> $DIR/never_set.rs:109:8
+   |
+LL | static WIDTH: AtomicU32 = AtomicU32::new(0);
+   |        ^^^^^
+   |
+   = help: add the write that is missing, or delete it and what depends on it
+
+warning: `MODE` can change and is read, and nothing writes it
+  --> $DIR/never_set.rs:111:12
+   |
+LL | static mut MODE: u8 = 0;
+   |            ^^^^
+   |
+   = help: add the write that is missing, or delete it and what depends on it
+
+warning: 4 warnings emitted
+

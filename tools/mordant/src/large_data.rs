@@ -8,7 +8,7 @@ use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexMap, FxIndexSet};
 use rustc_hir::def::{DefKind, Res};
 use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
 use rustc_hir::{Expr, ExprKind, HirId, Node, Pat, PatExprKind, PatKind};
-use rustc_lint::{LateContext, LateLintPass, Level};
+use rustc_lint::{LateContext, LateLintPass};
 use rustc_middle::mir::TerminatorKind;
 use rustc_middle::mir::interpret::{AllocId, Allocation, GlobalAlloc, Scalar, alloc_range};
 use rustc_middle::ty::{self, Ty, TyCtxt, TypingEnv};
@@ -22,8 +22,8 @@ rustc_lint::declare_lint! {
     /// Flags text files that `include_bytes!` or `include_str!` put in the
     /// executable as they are, where compressing them would save at least
     /// `large-data-min-savings` bytes. The files of one module count
-    /// together, since they compress best together. The estimate is that of
-    /// a fast compressor, so a strong one saves more.
+    /// together, since they compress best together, and each is a finding.
+    /// The estimate is that of a fast compressor, so a strong one saves more.
     ///
     /// Files that are not UTF-8 or have a zero byte are taken for tables that
     /// code indexes, and what a macro of `compressing-macros` is given for the
@@ -53,8 +53,7 @@ rustc_lint::declare_lint! {
 #[derive(Default)]
 struct Embeds<'a> {
     files: FxIndexSet<&'a [u8]>,
-    /// The call that brings the largest file in, of those with the strictest level.
-    at: Option<(HirId, Span, (Level, usize))>,
+    calls: Vec<(HirId, Span)>,
 }
 
 pub struct LargeData {
@@ -166,18 +165,13 @@ impl LargeData {
                 let key = (cx.tcx.parent_module(hir_id), level.lint_id());
                 let embeds = modules.entry(key).or_default();
                 embeds.files.insert(bytes);
-                let rank = (level.level(), bytes.len());
-                if embeds.at.is_none_or(|(.., highest)| highest < rank) {
-                    embeds.at = Some((hir_id, span, rank));
-                }
+                embeds.calls.push((hir_id, span));
             }
         }
         for embeds in modules.values() {
             let text = Vec::from_iter(embeds.files.iter().copied()).concat();
             let compressed = compressed_len(&text);
-            if let Some((hir_id, span, _)) = embeds.at
-                && text.len() >= compressed + self.config.large_data_min_savings
-            {
+            if text.len() >= compressed + self.config.large_data_min_savings {
                 let what = match embeds.files.len() {
                     1 => "this file takes".to_string(),
                     count => format!("the {count} files that this module embeds take"),
@@ -186,9 +180,11 @@ impl LargeData {
                     "{what} {} bytes of the executable, and about {compressed} compressed",
                     text.len()
                 );
-                emit_hir_then(cx, COMPRESSIBLE_EMBED, hir_id, span, message, |diag| {
-                    diag.help("compress at build time, and inflate on first use");
-                });
+                for &(hir_id, span) in &embeds.calls {
+                    emit_hir_then(cx, COMPRESSIBLE_EMBED, hir_id, span, &*message, |diag| {
+                        diag.help("compress at build time, and inflate on first use");
+                    });
+                }
             }
         }
     }

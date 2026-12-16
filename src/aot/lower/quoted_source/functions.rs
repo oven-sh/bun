@@ -3,10 +3,10 @@ use bun_sema::bind::{Binding, SymbolId};
 use bun_sema::erasure::ReplacedText;
 use bun_sema::fold::Constant;
 use bun_sema::hir::{
-    BinOp, Chain, ClassId, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, IdList, MemberId,
-    MemberKind, NameKind, NodeData, PatId, PatKind, PropId, PropKey, PropKind, StmtId, StmtKind,
-    UnOp, VarDeclId, VarKind, end_of_expr, find_runtime_constructor, find_super_call_statement,
-    parameter_properties, start_of,
+    BinOp, Chain, ClassId, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, IdList, ImportPhase,
+    MemberId, MemberKind, NameKind, NodeData, PatId, PatKind, PropId, PropKey, PropKind, StmtId,
+    StmtKind, UnOp, VarDeclId, VarKind, end_of_expr, find_runtime_constructor,
+    find_super_call_statement, parameter_properties, start_of,
 };
 use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
@@ -1274,8 +1274,12 @@ impl Printer<'_, '_, '_, '_, '_> {
             ExprKind::Object(_) => self.brace_would_open_block(),
             ExprKind::Array(_) => false,
             ExprKind::Jsx(_) => level >= Level::Postfix,
-            ExprKind::ImportCall { args, .. } => {
-                self.word(b"import(");
+            ExprKind::ImportCall { args, phase } => {
+                self.word(match phase {
+                    ImportPhase::Evaluation => b"import(",
+                    ImportPhase::Defer => b"import.defer(",
+                    ImportPhase::Source => b"import.source(",
+                });
                 self.list(hir.ids(args));
                 self.text.push(b')');
                 return true;

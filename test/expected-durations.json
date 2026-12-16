@@ -32,6 +32,330 @@
     "default": 20000,
     "asan": 56000
   },
+  "js/bun/threads/api.test.ts": {
+    "default": 1000,
+    "asan": 7000
+  },
+  "js/bun/threads/bindings.test.ts": {
+    "default": 5000,
+    "asan": 23000
+  },
+  "js/bun/threads/buffers.test.ts": {
+    "default": 1000,
+    "asan": 7000
+  },
+  "js/bun/threads/collections.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "js/bun/threads/compiled-arrays.test.ts": {
+    "default": 18000,
+    "asan": 90000
+  },
+  "js/bun/threads/compiled-assign.test.ts": {
+    "default": 17000,
+    "asan": 35000
+  },
+  "js/bun/threads/compiled-async-and-text.test.ts": {
+    "default": 8000,
+    "asan": 38000
+  },
+  "js/bun/threads/compiled-atomic-fields.test.ts": {
+    "default": 2000,
+    "asan": 4000
+  },
+  "js/bun/threads/compiled-calls.test.ts": {
+    "default": 52000,
+    "asan": 92000
+  },
+  "js/bun/threads/compiled-class-guards.test.ts": {
+    "default": 2000,
+    "asan": 12000
+  },
+  "js/bun/threads/compiled-closures.test.ts": {
+    "default": 9000,
+    "asan": 19000
+  },
+  "js/bun/threads/compiled-copies.test.ts": {
+    "default": 6000,
+    "asan": 23000
+  },
+  "js/bun/threads/compiled-declared-effects.test.ts": {
+    "default": 4000,
+    "asan": 47000
+  },
+  "js/bun/threads/compiled-declared-types.test.ts": {
+    "default": 58000,
+    "asan": 138000
+  },
+  "js/bun/threads/compiled-definitions.test.ts": {
+    "default": 4000,
+    "asan": 19000
+  },
+  "js/bun/threads/compiled-direct-loads.test.ts": {
+    "default": 11000,
+    "asan": 38000
+  },
+  "js/bun/threads/compiled-events.test.ts": {
+    "default": 14000,
+    "asan": 45000
+  },
+  "js/bun/threads/compiled-heap.test.ts": {
+    "default": 5000,
+    "asan": 84000
+  },
+  "js/bun/threads/compiled-holds.test.ts": {
+    "default": 8000,
+    "asan": 17000
+  },
+  "js/bun/threads/compiled-host.test.ts": {
+    "default": 5000,
+    "asan": 25000
+  },
+  "js/bun/threads/compiled-kernels.test.ts": {
+    "default": 7000,
+    "asan": 19000
+  },
+  "js/bun/threads/compiled-lasting-writes.test.ts": {
+    "default": 11000,
+    "asan": 33000
+  },
+  "js/bun/threads/compiled-libraries.test.ts": {
+    "default": 34000,
+    "asan": 123000
+  },
+  "js/bun/threads/compiled-list-loops.test.ts": {
+    "default": 37000,
+    "asan": 90000
+  },
+  "js/bun/threads/compiled-lock-order.test.ts": {
+    "default": 11000,
+    "asan": 26000
+  },
+  "js/bun/threads/compiled-marking.test.ts": {
+    "default": 30000,
+    "asan": 164000
+  },
+  "js/bun/threads/compiled-native-results.test.ts": {
+    "default": 7000,
+    "asan": 18000
+  },
+  "js/bun/threads/compiled-object-loops.test.ts": {
+    "default": 40000,
+    "asan": 109000
+  },
+  "js/bun/threads/compiled-objects.test.ts": {
+    "default": 15000,
+    "asan": 64000
+  },
+  "js/bun/threads/compiled-ordering.test.ts": {
+    "default": 8000,
+    "asan": 16000
+  },
+  "js/bun/threads/compiled-owners.test.ts": {
+    "default": 14000,
+    "asan": 56000
+  },
+  "js/bun/threads/compiled-pristine.test.ts": {
+    "default": 16000,
+    "asan": 31000
+  },
+  "js/bun/threads/compiled-properties.test.ts": {
+    "default": 38000,
+    "asan": 73000
+  },
+  "js/bun/threads/compiled-races.test.ts": {
+    "default": 57000,
+    "asan": 184000
+  },
+  "js/bun/threads/compiled-racing-loads.test.ts": {
+    "default": 17000,
+    "asan": 42000
+  },
+  "js/bun/threads/compiled-remembered-results.test.ts": {
+    "default": 3000,
+    "asan": 14000
+  },
+  "js/bun/threads/compiled-repeated-reads.test.ts": {
+    "default": 12000,
+    "asan": 38000
+  },
+  "js/bun/threads/compiled-runtime.test.ts": {
+    "default": 2000,
+    "asan": 10000
+  },
+  "js/bun/threads/compiled-spread.test.ts": {
+    "default": 5000,
+    "asan": 15000
+  },
+  "js/bun/threads/compiled-stops.test.ts": {
+    "default": 20000,
+    "asan": 56000
+  },
+  "js/bun/threads/compiled-stubs.test.ts": {
+    "default": 17000,
+    "asan": 71000
+  },
+  "js/bun/threads/compiled-synchronization.test.ts": {
+    "default": 29000,
+    "asan": 151000
+  },
+  "js/bun/threads/costs.test.ts": {
+    "default": 7000,
+    "asan": 39000
+  },
+  "js/bun/threads/error-settings.test.ts": {
+    "default": 4000,
+    "asan": 18000
+  },
+  "js/bun/threads/examples.test.ts": {
+    "default": 4000,
+    "asan": 14000
+  },
+  "js/bun/threads/failures.test.ts": {
+    "default": 14000,
+    "asan": 68000
+  },
+  "js/bun/threads/footprint.test.ts": {
+    "default": 13000,
+    "asan": 7000
+  },
+  "js/bun/threads/functions.test.ts": {
+    "default": 1000,
+    "asan": 1000
+  },
+  "js/bun/threads/gc.test.ts": {
+    "default": 7000,
+    "asan": 41000
+  },
+  "js/bun/threads/guarantees.test.ts": {
+    "default": 6000,
+    "asan": 35000
+  },
+  "js/bun/threads/host.test.ts": {
+    "default": 6000,
+    "asan": 71000
+  },
+  "js/bun/threads/intl-first-reads.test.ts": {
+    "default": 6000,
+    "asan": 40000
+  },
+  "js/bun/threads/io.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "js/bun/threads/jstests.test.ts": {
+    "default": 15000,
+    "asan": 83000
+  },
+  "js/bun/threads/memory-order.test.ts": {
+    "default": 6000,
+    "asan": 32000
+  },
+  "js/bun/threads/migration.test.ts": {
+    "default": 9000,
+    "asan": 28000
+  },
+  "js/bun/threads/module-graphs.test.ts": {
+    "default": 12000,
+    "asan": 39000
+  },
+  "js/bun/threads/module-state.test.ts": {
+    "default": 5000,
+    "asan": 15000
+  },
+  "js/bun/threads/modules.test.ts": {
+    "default": 3000,
+    "asan": 6000
+  },
+  "js/bun/threads/native-waits.test.ts": {
+    "default": 7000,
+    "asan": 121000
+  },
+  "js/bun/threads/natives.test.ts": {
+    "default": 4000,
+    "asan": 26000
+  },
+  "js/bun/threads/nodejs.test.ts": {
+    "default": 13000,
+    "asan": 46000
+  },
+  "js/bun/threads/ownership.test.ts": {
+    "default": 8000,
+    "asan": 36000
+  },
+  "js/bun/threads/packages.test.ts": {
+    "default": 8000,
+    "asan": 148000
+  },
+  "js/bun/threads/progress.test.ts": {
+    "default": 4000,
+    "asan": 18000
+  },
+  "js/bun/threads/promises.test.ts": {
+    "default": 1000,
+    "asan": 7000
+  },
+  "js/bun/threads/read-history.test.ts": {
+    "default": 22000,
+    "asan": 60000
+  },
+  "js/bun/threads/reflect.test.ts": {
+    "default": 9000,
+    "asan": 37000
+  },
+  "js/bun/threads/regexp-last-index.test.ts": {
+    "default": 5000,
+    "asan": 34000
+  },
+  "js/bun/threads/regexp.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
+  "js/bun/threads/restrict.test.ts": {
+    "default": 4000,
+    "asan": 8000
+  },
+  "js/bun/threads/scheduler.test.ts": {
+    "default": 26000,
+    "asan": 173000
+  },
+  "js/bun/threads/schedules.test.ts": {
+    "default": 51000,
+    "asan": 212000
+  },
+  "js/bun/threads/serve.test.ts": {
+    "default": 2000,
+    "asan": 4000
+  },
+  "js/bun/threads/settled-elsewhere.test.ts": {
+    "default": 10000,
+    "asan": 33000
+  },
+  "js/bun/threads/startup-graphs.test.ts": {
+    "default": 7000,
+    "asan": 6000
+  },
+  "js/bun/threads/starvation.test.ts": {
+    "default": 18000,
+    "asan": 88000
+  },
+  "js/bun/threads/strings.test.ts": {
+    "default": 1000,
+    "asan": 1000
+  },
+  "js/bun/threads/test-runner.test.ts": {
+    "default": 11000,
+    "asan": 28000
+  },
+  "js/bun/threads/web-classes.test.ts": {
+    "default": 6000,
+    "asan": 17000
+  },
+  "js/bun/threads/whole-elements.test.ts": {
+    "default": 2000,
+    "asan": 6000
+  },
   "aot/what-threads-share-through-callbacks.test.ts": {
     "default": 37000,
     "asan": 148000

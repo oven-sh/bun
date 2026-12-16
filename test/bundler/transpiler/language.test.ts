@@ -237,6 +237,17 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     output: "1 2",
     runs: ["run"],
   },
+  "a function named arguments in a block below a catch parameter or a with statement": {
+    file: "entry.cjs",
+    code: `
+      function* a() { try { throw 1; } catch (arguments) { { function arguments() {} } yield typeof arguments; } }
+      async function b() { try { throw 1; } catch (arguments) { { function arguments() {} } return typeof arguments; } }
+      async function* c() { try { throw 1; } catch (arguments) { if (1) { function arguments() {} } yield typeof arguments; } }
+      function* d(object) { with (object) { { function arguments() {} } } yield typeof object.arguments; }
+      (async () => console.log(...a(), await b(), (await c().next()).value, ...d({ arguments: 1 })))();`,
+    output: "number number number number",
+    runs: ["run"],
+  },
   "a labeled function beside a variable of its name": {
     file: "entry.js",
     code: `early(); var early; label: function early() { console.log("early", typeof early); } label: function late() {} { var late; } var value = 1; label: function value() {} console.log(typeof late, typeof value);`,

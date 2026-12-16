@@ -37,6 +37,32 @@ use crate::scan::scan_side_effects::SideEffects;
 type ListManaged<'bump, T> = BumpVec<'bump, T>;
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+    /// Outside of the current block, `arguments` is not a `let`, for example.
+    fn is_arguments_variable_of_function(&self) -> bool {
+        let hash = js_ast::Scope::get_member_hash(b"arguments");
+        for scope in self.outer_scopes.iter().rev() {
+            let member = scope.get_member_with_hash(b"arguments", hash);
+            let kind = member.map(|it| self.symbols[it.ref_.inner_index() as usize].kind);
+            if scope.kind_stops_hoisting() {
+                return matches!(
+                    kind,
+                    Some(
+                        SymbolKind::Arguments
+                            | SymbolKind::Hoisted
+                            | SymbolKind::HoistedFunction
+                            | SymbolKind::GeneratorOrAsyncFunction
+                    )
+                );
+            }
+            // A `var` in a block is a variable of the function.
+            let is_of_block = kind.is_some_and(|kind| kind != SymbolKind::Hoisted);
+            if is_of_block || scope.kind == ScopeKind::With {
+                return false;
+            }
+        }
+        false
+    }
+
     /// `{ function arguments$1() {} arguments = arguments$1; }`. Under its own name, the function
     /// in the block of a generator or an async function would replace the arguments object before
     /// the block runs.
@@ -1381,6 +1407,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     && !p.current_scope.contains_direct_eval
                                     && hoisted_ref
                                         .is_some_and(|it| p.load_name_from_ref(it) == ARGUMENTS_STR)
+                                    && p.is_arguments_variable_of_function()
                                 {
                                     function_named_arguments = Some(name);
                                 }

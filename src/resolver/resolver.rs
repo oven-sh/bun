@@ -2528,6 +2528,8 @@ impl<'a> Resolver<'a> {
             if let Some((package_dir, package_json)) = enclosing_package
                 && Package::parse_name(import_path) == Some(&package_json.name)
                 && let Some(esm) = esm_
+                // `DirInfo::parent` still leads to what `bust_dir_cache` removed.
+                && let Ok(Some(package_dir)) = this.dir_info_cached(package_dir.abs_path)
                 && let Some(status) = this.esm_resolve_algorithm(esm, package_dir, kind, out)
             {
                 return status;

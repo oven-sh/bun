@@ -498,6 +498,24 @@ describe("NODE_PATH test", () => {
   });
 });
 
+it.concurrent('a self-reference has the "exports" of a package.json that was read again', async () => {
+  using dir = tempDir("self-reference-edited", {
+    "package.json": `{ "name": "app", "exports": { "./a": "./a.js" } }`,
+    "a.js": `module.exports = "a";`,
+    "b.js": `module.exports = "b";`,
+    "src/routes/load.cjs": `module.exports = name => require(name);`,
+    "index.cjs": `
+      const load = require("./src/routes/load.cjs");
+      console.log(load("app/a"));
+      require("fs").writeFileSync(__dirname + "/package.json", '{ "name": "app", "exports": { "./b": "./b.js" } }');
+      // Like a change under --hot, a failed lookup takes the folder out of the cache.
+      try { require("./missing.js"); } catch {}
+      console.log(load("app/b"));`,
+  });
+  const result = await bunRun(["--no-install", join(String(dir), "index.cjs")]);
+  expect(result).toMatchObject({ stdout: "a\nb", stderr: "", exitCode: 0 });
+});
+
 it.concurrent.each([
   ["#/a.js", { "#/*": "./src/*" }],
   ["#/a", { "#/a": { browser: "./missing.js", default: "./src/a.js" } }],

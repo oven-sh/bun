@@ -180,6 +180,16 @@ describe.concurrent("names", () => {
   });
 });
 
+test.concurrent("a comment that ends in an invalid byte does not move the next file", async () => {
+  using dir = tempDir("sourcemap", {
+    "a.js": `import "./b.js";\nfirst();\nsecond();`,
+    "b.js": Buffer.from("import(// caf\xe9\n name);", "latin1"),
+  });
+  await build(dir, "a.js", "--sourcemap", "--outdir=out");
+  const { origins } = await load(dir, "out/a.js");
+  expect(await origins("first", "second")).toEqual(["../a.js:2:0", "../a.js:3:0"]);
+});
+
 test.concurrent("each artifact has its own map", async () => {
   using dir = tempDir("sourcemap", { "a.js": `import "./a.css"; use();`, "a.css": `a { top: 0 }`, "b.js": `use();` });
   const entrypoints = ["a.js", "b.js"].map(file => join(String(dir), file));

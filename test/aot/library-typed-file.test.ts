@@ -106,6 +106,20 @@ describe.concurrent("a program compiled against a package that bun build --libra
     expect(await compile(String(dir))).toEqual(USED);
   });
 
+  test("a cast of a pure call is written into an .aot.ts file that compiles", async () => {
+    using dir = tempDir("aot-library-typed-file-pure-call", {
+      ...library,
+      "library/src/version.ts": `/* @__NO_SIDE_EFFECTS__ */
+function find(text: string): string | undefined {
+  return text;
+}
+export const version: string = find("1.2")!.trim() + (find(".3") as string).trim();
+`,
+    });
+    await install(String(dir));
+    expect(await compile(String(dir))).toEqual(USED);
+  });
+
   test("a namespace that holds nothing but types is written into an .aot.ts file that compiles", async () => {
     using dir = tempDir("aot-library-typed-file-namespace-of-types", {
       ...library,

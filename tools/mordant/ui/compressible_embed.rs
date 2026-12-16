@@ -138,3 +138,9 @@ mod only_the_compiler_reads_the_associated_constant {
         const FIRST: u8 = Self::TEXT[Self::TEXT.len() - 1];
     }
 }
+
+// Flagged, each: a file that joins the others adds to the count.
+mod one_more_file {
+    pub static A: &str = include_str!("auxiliary/prose.txt");
+    pub static B: &str = include_str!("auxiliary/prose2.txt");
+}

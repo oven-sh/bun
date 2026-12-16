@@ -113,6 +113,21 @@ describe("css", () => {
     }
   }
 
+  itBundled("css-module/loader-global-css-BareLocalHoldsInTheBlock", {
+    files: { "/entry.css": `:local .a { animation: 1s b; .c { top: 0 } } .d { animation: 2s b }` },
+    loader: { ".css": "global-css" },
+    outdir: "/out",
+    minifyWhitespace: true,
+    onAfterBundle(api) {
+      expect(
+        api
+          .readFile("/out/entry.css")
+          .replace(/_[\w-]{6}/g, "_H")
+          .trim(),
+      ).toBe(".a_H{animation:1s b_H}.a_H .c_H{top:0}.d{animation:2s b}");
+    },
+  });
+
   for (const [loader, extension, css, exports] of [
     ["local-css", ".css", ".a_H .b .c_H{animation:1s d_H}@keyframes d_H{}", { a: "a_H", c: "c_H", d: "d_H" }],
     ["global-css", ".module.css", ".a .b .c_H{animation:1s d}@keyframes d{}", { c: "c_H" }],

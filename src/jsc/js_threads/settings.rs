@@ -121,20 +121,18 @@ impl VirtualMachine {
         }
     }
 
-    fn with_overridden_main<R>(&self, f: impl FnOnce(&strong::Optional) -> R) -> R {
-        let _locker = (self.js_thread_group()).map(|it| it.settings.overridden_main_lock.lock());
-        // SAFETY: only here is the field used.
-        f(&unsafe { self.root_vm() }.overridden_main)
-    }
-
     /// What script has assigned to `Bun.main`.
     pub fn overridden_main(&self) -> Option<JSValue> {
-        self.with_overridden_main(|it| it.get())
+        let _locker = (self.js_thread_group()).map(|it| it.settings.overridden_main_lock.lock());
+        // SAFETY: the field is only used under that lock.
+        unsafe { self.root_vm() }.overridden_main.get()
     }
 
     pub fn override_main(&self, value: Option<JSValue>) {
         let other = value.map_or_default(|it| strong::Optional::create(it, self.global()));
-        self.with_overridden_main(|it| it.exchange(&other));
+        let _locker = (self.js_thread_group()).map(|it| it.settings.overridden_main_lock.lock());
+        // SAFETY: the field is only used under that lock.
+        unsafe { self.root_vm() }.overridden_main.exchange(&other);
     }
 
     /// `change` sets this VM's copy. It must not use the JavaScript heap.

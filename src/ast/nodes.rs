@@ -68,7 +68,7 @@ impl<T> StoreRef<T> {
     }
     #[inline]
     pub fn new_in(value: T, bump: &AstArena) -> Self {
-        Self::from_bump(bump.bump_alloc(value))
+        Self::from_bump(bump.alloc_node(value))
     }
     #[inline]
     pub const fn as_ptr(self) -> *mut T {
@@ -530,7 +530,7 @@ impl<T: Copy> AstArenaVec<T> {
         if capacity > u32::MAX as usize {
             bun_alloc::out_of_memory();
         }
-        let ptr = NonNull::from_mut(bump.bump_alloc_uninit_slice::<T>(capacity)).cast();
+        let ptr = NonNull::from_mut(bump.alloc_list_buffer::<T>(capacity)).cast();
         AstArenaVec {
             items: StoreSlice { ptr, len: 0 },
             capacity: capacity as u32,
@@ -1486,11 +1486,31 @@ mod tests {
         let range = core::slice::from_ref(&buffer).as_ptr_range();
         let bump = AstArena::with_buffer_in(&mut buffer, &backing_arena);
         bump.reserve_for_source(1000);
-        let words: Vec<_> = (0..520u64).map(|i| bump.bump_alloc(i)).collect();
+        let words: Vec<_> = (0..520u64).map(|i| bump.alloc_node(i)).collect();
         for (i, word) in words.into_iter().enumerate() {
             assert_eq!(*word, i as u64);
             let is_in_buffer = range.contains(&core::ptr::from_ref(word).cast());
             assert_eq!(is_in_buffer, i < 512 && !cfg!(bun_asan));
+        }
+    }
+
+    #[test]
+    fn ast_arena_lists_share_node_chunks_until_a_refill_of_the_largest_size() {
+        for source_len in [0, 1 << 20] {
+            let backing_arena = Arena::new();
+            let bump = &AstArena::new_in(&backing_arena);
+            bump.reserve_for_source(source_len);
+            let (mut nodes, mut lists) = (Vec::new(), Vec::new());
+            for i in 0..150u64 {
+                nodes.push(StoreRef::new_in([i; 8], bump));
+                lists.push(AstArenaVec::from_slice_in(&[i; 8], bump));
+            }
+            assert!(nodes.iter().map(|node| node[7]).eq(0..150));
+            assert!(lists.iter().map(|list| list[7]).eq(0..150));
+            if !cfg!(bun_asan) {
+                assert_eq!(nodes[100].as_ptr().wrapping_add(2), nodes[101].as_ptr());
+                assert_eq!(nodes[148].as_ptr().wrapping_add(1), nodes[149].as_ptr());
+            }
         }
     }
 

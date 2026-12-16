@@ -30,8 +30,12 @@ pub struct BumpAlloc<A: Allocator> {
     newest_chunk: Cell<Option<NonNull<ChunkHeader>>>,
 }
 
-/// Where AST nodes are allocated. It derefs to the backing arena for everything else.
-pub type AstArena<'a> = BumpAlloc<&'a Arena>;
+/// Where AST nodes and `AstArenaVec` buffers are allocated. It derefs to the backing arena for everything else.
+pub struct AstArena<'a> {
+    node_bump: BumpAlloc<&'a Arena>,
+    /// A tree that is larger than the CPU cache is slower to walk if its lists are interleaved with its nodes.
+    list_bump: BumpAlloc<&'a Arena>,
+}
 
 // SAFETY: the pointers lead only into chunks that this value owns, or a buffer that it borrows mutably.
 unsafe impl<A: Allocator + Send> Send for BumpAlloc<A> {}
@@ -56,6 +60,12 @@ impl<A: Allocator> BumpAlloc<A> {
 
     fn is_cursor_unset(&self) -> bool {
         self.cursor.get().addr() == ALIGN
+    }
+
+    fn newest_chunk_header(&self) -> Option<&ChunkHeader> {
+        let chunk = self.newest_chunk.get()?;
+        // SAFETY: `alloc_chunk` initialized the header, and only `drop` frees it.
+        Some(unsafe { chunk.as_ref() })
     }
 
     #[inline]
@@ -87,9 +97,8 @@ impl<A: Allocator> BumpAlloc<A> {
 
     #[cold]
     fn alloc_bytes_slow(&self, size: usize) -> *mut u8 {
-        let next_size = match self.newest_chunk.get() {
-            // SAFETY: `alloc_chunk` initialized the header, and only `drop` frees it.
-            Some(chunk) => unsafe { chunk.as_ref() }.chunk_size * 2,
+        let next_size = match self.newest_chunk_header() {
+            Some(header) => header.chunk_size * 2,
             None if self.is_cursor_unset() => MIN_REFILL_SIZE,
             // The buffer of `with_buffer_in` is full.
             None => MAX_REFILL_SIZE,
@@ -140,11 +149,18 @@ impl<A: Allocator> Drop for BumpAlloc<A> {
 impl Arena {
     /// It is never dropped: its chunks stay until this arena is reset or destroyed, which the default heap never is.
     pub fn alloc_ast_arena(&self) -> &AstArena<'_> {
-        self.alloc(BumpAlloc::new_in(self))
+        self.alloc(AstArena::new_in(self))
     }
 }
 
 impl<'a> AstArena<'a> {
+    pub const fn new_in(backing_arena: &'a Arena) -> Self {
+        AstArena {
+            node_bump: BumpAlloc::new_in(backing_arena),
+            list_bump: BumpAlloc::new_in(backing_arena),
+        }
+    }
+
     /// Fills `buffer` before it allocates a chunk, which in a new or reset arena takes a new page.
     pub fn with_buffer_in(
         buffer: &'a mut MaybeUninit<[u64; STACK_BUFFER_SIZE / ALIGN]>,
@@ -154,10 +170,33 @@ impl<'a> AstArena<'a> {
         let this = Self::new_in(backing_arena);
         if !cfg!(bun_asan) {
             let start = buffer.as_mut_ptr();
-            this.cursor.set(start.cast());
-            this.end.set(start.wrapping_add(1).cast());
+            this.node_bump.cursor.set(start.cast());
+            this.node_bump.end.set(start.wrapping_add(1).cast());
         }
         this
+    }
+
+    #[inline]
+    pub fn alloc_node<T>(&self, node: T) -> &mut T {
+        self.node_bump.bump_alloc(node)
+    }
+
+    /// The lists of a small tree share the chunks of its nodes.
+    #[inline]
+    pub fn alloc_list_buffer<T>(&self, capacity: usize) -> &mut [MaybeUninit<T>] {
+        let bump = match self.node_bump.newest_chunk_header() {
+            // A first chunk may hold the whole tree.
+            Some(header) if header.chunk_size >= MAX_REFILL_SIZE && header.prev.is_some() => {
+                &self.list_bump
+            }
+            _ => &self.node_bump,
+        };
+        bump.bump_alloc_uninit_slice(capacity)
+    }
+
+    /// Nodes and lists share it.
+    pub fn reserve_first_chunk(&self, size: usize) {
+        self.node_bump.reserve_first_chunk(size);
     }
 
     /// Room for the tree of most short sources: JavaScript takes 2 to 5 bytes per source byte, JSON5 5 to 8.
@@ -189,6 +228,6 @@ impl Deref for AstArena<'_> {
     type Target = Arena;
     #[inline]
     fn deref(&self) -> &Arena {
-        self.alloc
+        self.node_bump.alloc
     }
 }

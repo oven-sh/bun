@@ -1016,7 +1016,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             let may_narrow = prop.kind == PropertyKind::Declare
                 && class.extends.is_some()
                 && (!prop.flags.contains(Flags::Property::IsComputed)
-                    || key.is_primitive_literal()
+                    || key.unwrap_inlined().is_primitive_literal()
                     || matches!(
                         key.data,
                         ExprData::EIdentifier(_) | ExprData::EImportIdentifier(_)

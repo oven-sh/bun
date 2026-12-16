@@ -264,9 +264,10 @@ fn merge(hir: &File<'_>, kind: MergeKind, result: &mut Metadata, left: Metadata)
                 MergeKind::Intersection => Metadata::Never,
             },
             Metadata::Unknown => match kind {
-                MergeKind::Union => Metadata::Mixed,
+                MergeKind::Union => Metadata::Object,
                 MergeKind::Intersection => left,
             },
+            Metadata::Any | Metadata::Object => Metadata::Object,
             _ => Metadata::Mixed,
         };
         return;

@@ -216,6 +216,7 @@ impl Metadata {
                 *result = match result {
                     Metadata::MNever | Metadata::MUndefined | Metadata::MNull => left,
 
+                    Metadata::MUnknown | Metadata::MAny | Metadata::MObject => Metadata::MObject,
                     _ => Metadata::MMixed,
                 };
             } else {
@@ -276,6 +277,7 @@ impl Metadata {
                     // ensure MNever is the final type
                     Metadata::MNever => Metadata::MNever,
 
+                    Metadata::MAny | Metadata::MObject => Metadata::MObject,
                     _ => Metadata::MMixed,
                 };
             } else {

@@ -516,6 +516,39 @@ describe("decorator metadata", () => {
     expect([typeOf(key), Reflect.getOwnMetadata("design:type", B, "size")]).toEqual([Number, Number]);
   });
 
+  test("a declared field is an Object if either side of & or | is one", () => {
+    function d1(...args: unknown[]) {}
+    type Size = 10 | 50;
+    class A {}
+    const keys = ["a", "b", "c", "d", "e", "f", "g"];
+    for (const key of keys) Reflect.defineMetadata("design:type", Number, A.prototype, key);
+    class B extends A {
+      @d1 declare a: Size & { a: 1 };
+      @d1 declare b: { a: 1 } & Size;
+      @d1 declare c: Size | { a: 1 };
+      @d1 declare d: { a: 1 } | Size;
+      @d1 declare e: Size & any;
+      @d1 declare f: Size | any;
+      @d1 declare g: Size | unknown;
+    }
+    expect(keys.map(key => Reflect.getMetadata("design:type", B.prototype, key))).toEqual(keys.map(() => Object));
+  });
+
+  test("a declared field whose key is an enum member keeps the type that it narrows", () => {
+    function d1(...args: unknown[]) {}
+    type Size = 10 | 50;
+    enum Keys {
+      limit = "limit",
+    }
+    class A {
+      @d1 limit: number;
+    }
+    class B extends A {
+      @d1 declare [Keys.limit]: Size;
+    }
+    expect(Reflect.getMetadata("design:type", B.prototype, "limit")).toBe(Number);
+  });
+
   test("the computed key of a declared field runs once", () => {
     function d1(...args: unknown[]) {}
     interface Options {}

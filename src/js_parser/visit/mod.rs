@@ -1131,7 +1131,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 {
                     self.record_declared_symbol(pi.ref_);
                 } else if let Some(key) = property.key.as_mut() {
+                    // The key of a field can move into the constructor with it
+                    let depth = self.field_init_class_bodies.len();
+                    if !property.flags.contains(flags::Property::IsMethod) {
+                        self.field_init_class_bodies
+                            .push(self.current_scope.visit_span[0]);
+                    }
                     self.visit_expr(key);
+                    self.field_init_class_bodies.truncate(depth);
                     if property.flags.contains(flags::Property::IsComputed)
                         && let Some(name) = class.class_name
                         && !is_key_behind_class

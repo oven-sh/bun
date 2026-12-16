@@ -1212,6 +1212,24 @@ describe("bundler", () => {
     outfile: "/out.mjs",
     run: { runtime: "node", stdout: "disposed" },
   });
+  itBundled("ts/ConstructorParameterDoesNotCaptureNameInKey", {
+    files: {
+      "/entry.ts": /* ts */ `
+        const dec = (...args: any[]) => {};
+        function make(name: string) {
+          class A {
+            // @ts-ignore
+            @dec [["on"].map(it => it + name)[0]] = 1;
+            constructor(name: string) {}
+          }
+          return new A("Inner");
+        }
+        console.log(JSON.stringify(make("Outer")));
+      `,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
+    },
+    run: { stdout: `{"onOuter":1}` },
+  });
   itBundled("ts/TypeScriptDecoratorScopeESBuildIssue2147", {
     files: {
       "/entry.ts": /* ts */ `

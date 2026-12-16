@@ -36,6 +36,15 @@ class Kinds {
   static methodOfName(value) { return #method in value; }
   static staticFieldOfName(value) { return #staticField in value; }
   static staticMethodOfName(value) { return #staticMethod in value; }
+  // The test is the operand of something else that quotes itself.
+  static called(value) { return (#field in value)(); }
+  static memberOfTest(value) { return (#method in value).held; }
+  static testAsKey(list, value) { return list[#staticField in value].held; }
+  static tagged(value) { return (#field in value)`text`; }
+  static inBranch(other, value) { return (other ? other : #method in value).held; }
+  calledOfThis() { return (#field in this)(); }
+  memberOfTestOfThis() { return (#staticField in this).held; }
+  static memberOfTestOfText() { return (#method in "text").held; }
 }
 const values = [7, "text", null, undefined, true, Symbol("described"), 5n];
 for (const name of ["field", "method", "getter", "staticField", "staticMethod"]) {
@@ -49,6 +58,13 @@ for (const value of values) {
   tell("ofMemberWithIn, " + String(value), () => Kinds.ofMemberWithIn({ inner: value }));
   tell("ofElement, " + String(value), () => Kinds.ofElement([value], 0));
 }
+for (const value of values) {
+  for (const name of ["called", "memberOfTest", "tagged"]) tell(name + ", " + String(value), () => Kinds[name](value));
+  tell("testAsKey, " + String(value), () => Kinds.testAsKey([], value));
+  tell("inBranch, " + String(value), () => Kinds.inBranch(0, value));
+  for (const name of ["calledOfThis", "memberOfTestOfThis"]) tell(name + ", " + String(value), () => Kinds.prototype[name].call(value));
+}
+tell("memberOfTestOfText", () => Kinds.memberOfTestOfText());
 // The tests still answer for objects.
 tell("an instance", () => [Kinds.ofName(new Kinds()), Kinds.methodOfName(new Kinds()), Kinds.staticFieldOfName(Kinds), Kinds.staticMethodOfName(Kinds)]);
 tell("another object", () => [Kinds.ofName({}), Kinds.methodOfName({}), Kinds.staticFieldOfName({}), Kinds.staticMethodOfName({})]);

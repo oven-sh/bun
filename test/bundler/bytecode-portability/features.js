@@ -339,7 +339,14 @@ function sharedContents(o) { return [o.argumentCount, "argumentCount", "postfix"
 record(classify(2, "gamma"), classify(9, "zeta"));
 record(...literals());
 const d = new Derived(1, 2);
-record(d.describe(), d.publicField, Derived.isDerived(d), Derived.isDerived({}), Derived.tally(), Base.make(5).describe());
+// The error of a private `in` test quotes the test, under whatever names a build gives the operands.
+let quotesItsTest = false;
+try {
+  Derived.isDerived(5);
+} catch (e) {
+  quotesItsTest = /^\S+ is not an Object\. \(evaluating '\S+ in \S+'\)$/.test(e.message);
+}
+record(d.describe(), d.publicField, Derived.isDerived(d), Derived.isDerived({}), Derived.tally(), Base.make(5).describe(), quotesItsTest);
 record(tdz(), sloppy());
 record(...operators(7, 2, undefined));
 record(...properties("k"));

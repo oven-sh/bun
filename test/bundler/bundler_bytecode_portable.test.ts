@@ -45,7 +45,7 @@ const featuresOutput = [
   `"two:g" "many:?"`,
   `"finally"`,
   `[1.5,2.25,-0.5,1e+21] ["x",7,null,true] [1,2,3,4,5] "ab/2020" -37037036703703703670369n "a|b|c#1,2" "TypeError" "t4"`,
-  `"Derived(Base(1), 2, 82, 42)" 42 true false 1 "Base(5)"`,
+  `"Derived(Base(1), 2, 82, 42)" 42 true false 1 "Base(5)" true`,
   `[0,11,22,1] ["dflt",1024,true,false,true,"undefined",null,2]`,
   `[5,3.5,1,49,-7,null,-8,2,7,5,28,1,1,false] 1 [false,true,true,false,false,false,true,true,false,true] "jg,jge,jneq,jeqn,jnseq,jnl,jnle" [false,false,true,true,false,false,false,false,true,false]`,
   `8 40 7 3 "kfn" true ["Object",1] [7,7] "symbol"`,

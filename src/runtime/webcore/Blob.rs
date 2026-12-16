@@ -2934,9 +2934,6 @@ fn write_file_with_empty_source_to_destination(
                                 continue;
                             }
                             bun_sys::E::ENOENT => {
-                                if options.mkdirp_if_not_exists == Some(false) {
-                                    break 'err;
-                                }
                                 let PathOrFileDescriptor::Path(path) = &file.pathlike else {
                                     // NOTE: if this is an fd, it means the file
                                     // exists, so we shouldn't try to mkdir it
@@ -2945,17 +2942,16 @@ fn write_file_with_empty_source_to_destination(
                                     }
                                     break 'err;
                                 };
-                                let Some(dirpath) = bun_paths::dirname(path.slice()) else {
-                                    break 'err;
-                                };
-                                let mkdir_result =
-                                    node_fs.mkdir_recursive(&node::fs::args::Mkdir {
-                                        path: PathLike::borrowed(dirpath),
-                                        recursive: true,
-                                        always_return_none: true,
-                                        ..Default::default()
-                                    });
-                                if let bun_sys::Result::Err(e) = mkdir_result {
+                                if options.mkdirp_if_not_exists != Some(false)
+                                    && let Some(dirpath) = bun_paths::dirname(path.slice())
+                                    && let Err(e) =
+                                        node_fs.mkdir_recursive(&node::fs::args::Mkdir {
+                                            path: PathLike::borrowed(dirpath),
+                                            recursive: true,
+                                            always_return_none: true,
+                                            ..Default::default()
+                                        })
+                                {
                                     *err = e;
                                     break 'err;
                                 }
@@ -2973,6 +2969,7 @@ fn write_file_with_empty_source_to_destination(
                                         break 'err;
                                     }
                                     bun_sys::Result::Ok(_) => {
+                                        node::fs::note_opened_for_write(path.slice(), true);
                                         return Ok(JSPromise::resolved_promise_value(
                                             cx.global(),
                                             JSValue::js_number(0.0),

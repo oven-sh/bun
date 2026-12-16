@@ -617,10 +617,9 @@ impl<T: Copy> AstArenaVec<T> {
     fn grow(&mut self, bump: &AstArena, additional: usize) -> &mut [MaybeUninit<T>] {
         let required = self.len().saturating_add(additional);
         let capacity = required.max(self.capacity as usize * 2).max(4);
-        // SAFETY: `ptr` is the start of a buffer for `self.capacity` elements, and only `with_capacity_in` makes one.
-        let ptr = unsafe {
-            AstArena::try_grow_large_block(self.items.ptr, self.capacity as usize, capacity)
-        };
+        // SAFETY: `ptr` starts a buffer for `self.capacity <= capacity` elements, and only `with_capacity_in` makes one.
+        let ptr =
+            unsafe { bump.try_grow_in_place(self.items.ptr, self.capacity as usize, capacity) };
         if let (Some(ptr), Ok(capacity)) = (ptr, u32::try_from(capacity)) {
             self.items.ptr = ptr;
             self.capacity = capacity;
@@ -1466,6 +1465,18 @@ mod tests {
     }
 
     #[test]
+    fn bump_gives_a_long_block_its_own_chunk_even_if_it_fits() {
+        let bump = BumpAlloc::new_in(Global);
+        bump.bump_alloc_uninit_slice::<u8>(40_000);
+        let before = bump.bump_alloc(1u64);
+        bump.bump_alloc_uninit_slice::<u8>(20_000);
+        let after = bump.bump_alloc(2u64);
+        if !cfg!(bun_asan) {
+            assert_eq!(core::ptr::from_ref(before).wrapping_add(1), after);
+        }
+    }
+
+    #[test]
     fn bump_allocates_after_zero_sized_blocks_and_reservations_of_any_size() {
         for size in [0, 1, 8, 100, 20_000, usize::MAX] {
             let bump = BumpAlloc::new_in(Global);
@@ -1495,21 +1506,21 @@ mod tests {
     }
 
     #[test]
-    fn ast_arena_lists_share_node_chunks_until_a_refill_of_the_largest_size() {
+    fn ast_arena_lists_share_node_chunks_of_up_to_16_kib() {
         for source_len in [0, 1 << 20] {
             let backing_arena = Arena::new();
             let bump = &AstArena::new_in(&backing_arena);
             bump.reserve_for_source(source_len);
             let (mut nodes, mut lists) = (Vec::new(), Vec::new());
-            for i in 0..150u64 {
+            for i in 0..300u64 {
                 nodes.push(StoreRef::new_in([i; 8], bump));
                 lists.push(AstArenaVec::from_slice_in(&[i; 8], bump));
             }
-            assert!(nodes.iter().map(|node| node[7]).eq(0..150));
-            assert!(lists.iter().map(|list| list[7]).eq(0..150));
+            assert!(nodes.iter().map(|node| node[7]).eq(0..300));
+            assert!(lists.iter().map(|list| list[7]).eq(0..300));
             if !cfg!(bun_asan) {
                 assert_eq!(nodes[100].as_ptr().wrapping_add(2), nodes[101].as_ptr());
-                assert_eq!(nodes[148].as_ptr().wrapping_add(1), nodes[149].as_ptr());
+                assert_eq!(nodes[298].as_ptr().wrapping_add(1), nodes[299].as_ptr());
             }
         }
     }
@@ -1542,6 +1553,26 @@ mod tests {
         assert_eq!(buffer, list.as_ptr());
         assert!(list.iter().copied().eq(0..1100));
         assert_eq!(list.len_u32(), 1100);
+    }
+
+    #[test]
+    fn last_ast_arena_vec_of_a_large_tree_grows_in_place() {
+        let backing_arena = Arena::new();
+        let bump = &AstArena::new_in(&backing_arena);
+        bump.alloc_node([0u8; 20_000]);
+        bump.alloc_list_buffer::<u8>(40_000);
+        let mut first = AstArenaVec::from_slice_in(&[0u32, 1, 2], bump);
+        let mut last = AstArenaVec::from_slice_in(&[0u32, 1, 2], bump);
+        let buffers = (first.as_ptr(), last.as_ptr());
+        last.reserve(bump, 4);
+        last.extend(bump, (3..100).filter(|_| true));
+        first.push(bump, 3);
+        assert!(first.iter().copied().eq(0..4) && last.iter().copied().eq(0..100));
+        assert_ne!(first.as_ptr(), buffers.0);
+        assert_eq!(last.as_ptr() == buffers.1, !cfg!(bun_asan));
+        let buffer = first.as_ptr();
+        first.reserve(bump, 5000);
+        assert_ne!(first.as_ptr(), buffer);
     }
 
     #[test]

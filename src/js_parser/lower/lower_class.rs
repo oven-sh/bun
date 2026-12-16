@@ -35,12 +35,19 @@ enum Decorators {
     Experimental,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fields {
+    /// `useDefineForClassFields: false`
+    Assigned,
+    Defined,
+    /// Defined too. The class has standard decorators, or an `accessor` without `experimentalDecorators`.
+    Standard,
+}
+
 #[derive(Clone, Copy)]
 struct ClassLoweringInfo {
     decorators: Decorators,
-    /// Standard decorators, or an `accessor` without `experimentalDecorators`.
-    has_standard_syntax: bool,
-    use_define_for_class_fields: bool,
+    fields: Fields,
     /// Before the keys are visited, which can turn one into a literal.
     has_computed_instance_field: bool,
 }
@@ -276,7 +283,7 @@ impl ClassLoweringInfo {
 
         // Unlike tsc, Bun never defines a field that has an experimental decorator: that would
         // hide the accessor that many decorators put on the prototype.
-        let is_assigned = side == ClassSide::Instance && !self.use_define_for_class_fields;
+        let is_assigned = side == ClassSide::Instance && self.fields == Fields::Assigned;
         let must_lower_field = match kind {
             ElementKind::Field => {
                 is_assigned || is_declare_or_abstract || decorators == Decorators::Experimental
@@ -299,7 +306,7 @@ impl ClassLoweringInfo {
         let analysis = self.analyze_property(prop);
         analysis.side == ClassSide::Instance
             && ((analysis.must_lower_field && !analysis.should_omit_field_initializer)
-                || (analysis.kind == ElementKind::AutoAccessor && self.has_standard_syntax)
+                || (analysis.kind == ElementKind::AutoAccessor && self.fields == Fields::Standard)
                 || analysis.decorators == Decorators::Standard
                 || has_parameter_fields(prop))
     }
@@ -494,11 +501,16 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         let has_standard_syntax = class.decorators == G::ClassDecorators::StandardToLower
             || (class.has_auto_accessor && p.options.features.standard_decorators);
         // Unlike in tsc, standard decorators and their `accessor` define fields: assigning throws over an inherited read-only property.
-        let use_define_for_class_fields =
-            !TYPESCRIPT || p.options.use_define_for_class_fields || has_standard_syntax;
+        let fields = if has_standard_syntax {
+            Fields::Standard
+        } else if !TYPESCRIPT || p.options.use_define_for_class_fields {
+            Fields::Defined
+        } else {
+            Fields::Assigned
+        };
         let needs_lowering = class.decorators != G::ClassDecorators::None
             || class.has_auto_accessor
-            || (!use_define_for_class_fields && class.properties.iter().any(is_instance_field))
+            || (fields == Fields::Assigned && class.properties.iter().any(is_instance_field))
             || (TYPESCRIPT && class.properties.iter().any(has_parameter_fields));
         if !needs_lowering {
             return None;
@@ -517,8 +529,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
         Some(ClassLoweringInfo {
             decorators,
-            has_standard_syntax,
-            use_define_for_class_fields,
+            fields,
             has_computed_instance_field: has_computed_instance_field(class),
         })
     }
@@ -641,7 +652,9 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         }
         let mut elements = BumpVec::with_capacity_in(class.properties.len(), p.arena);
         let parameter_fields = self.lower_parameter_fields(p, &mut elements);
-        self.info.use_define_for_class_fields |= has_computed_instance_field(class);
+        if self.info.fields == Fields::Assigned && has_computed_instance_field(class) {
+            self.info.fields = Fields::Defined;
+        }
         for prop in class.properties.iter() {
             // The parser only keeps these for their decorators.
             if !is_declare_or_abstract(prop) || self.info.decorators != Decorators::None {
@@ -690,7 +703,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             self.out.instance_members.push(run);
         }
         // Fields are defined before the constructor assigns anything.
-        if self.info.use_define_for_class_fields {
+        if self.info.fields != Fields::Assigned {
             self.process_properties(p, class, &elements);
             self.out
                 .instance_members
@@ -772,7 +785,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             let value = Expr::init_identifier(id.r#ref, loc);
             assignments.push(Expr::assign(dot(this(loc), name, loc), value));
 
-            if self.info.use_define_for_class_fields {
+            if self.info.fields != Fields::Assigned {
                 let mut field = Property {
                     key: Some(string(p.arena, name, loc)),
                     ..Default::default()
@@ -818,7 +831,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
             let needs_value_of_key = analysis.decorators == Decorators::Standard
                 || analysis.kind == ElementKind::AutoAccessor
                 // `keep_field` may have to name the function.
-                || (self.info.has_standard_syntax
+                || (self.info.fields == Fields::Standard
                     && analysis.side == ClassSide::Instance
                     && prop.initializer.is_some_and(|init| init.is_anonymous_named()));
 
@@ -923,7 +936,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
                 (Some(ref_), _) => {
                     self.lower_decorated_element(p, prop, analysis, key, ref_, lowered)
                 }
-                (None, ElementKind::AutoAccessor) if self.info.has_standard_syntax => {
+                (None, ElementKind::AutoAccessor) if self.info.fields == Fields::Standard => {
                     self.lower_auto_accessor(p, &prop, analysis, key)
                 }
                 (None, ElementKind::AutoAccessor) => {
@@ -980,7 +993,7 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     ) {
         prop.kind = PropertyKind::Normal;
         // A field with an experimental decorator waits: its setter may use any other field.
-        if self.info.has_standard_syntax
+        if self.info.fields == Fields::Standard
             && analysis.side == ClassSide::Instance
             && !self.out.instance_members.is_empty()
         {

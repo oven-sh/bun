@@ -12,15 +12,15 @@ pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &[Arg]) -> Yiel
         if s.is_empty() {
             continue;
         }
+        let shell = Builtin::shell_mut(interp, cmd);
         let (name, value) = match bun_core::strings::index_of_char_usize(s, b'=') {
             Some(eq) => (&s[..eq], &s[eq + 1..]),
-            None => (&s[..], &b""[..]),
+            // `A=1 export A`
+            None => (&s[..], shell.cmd_local_env.get(s).unwrap_or_default()),
         };
         let label = EnvStr::init_ref_counted(name.into());
         let val = EnvStr::init_ref_counted(value.into());
-        Builtin::shell_mut(interp, cmd)
-            .export_env
-            .insert(label, val);
+        shell.export_env.insert(label, val);
     }
     Builtin::done(interp, cmd, 0)
 }

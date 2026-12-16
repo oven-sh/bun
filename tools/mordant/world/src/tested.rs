@@ -203,7 +203,16 @@ struct Subject {
 
 impl Subject {
     fn is_changed_by(&self, written: &Place) -> bool {
-        covers(written, &self.place) || self.is_whole && leads_to(&self.place, written)
+        self.places().any(|it| covers(written, it))
+            || self.is_whole && leads_to(&self.place, written)
+    }
+
+    fn places(&self) -> impl Iterator<Item = &Place> {
+        let other = match &self.about {
+            About::AsLongAs(it) => Some(it),
+            _ => None,
+        };
+        other.into_iter().chain([&self.place])
     }
 }
 
@@ -615,9 +624,9 @@ impl<'a> Flow<'a> {
 
     /// `None` if another name for the memory can go unnoticed.
     fn is_shared(&self, subject: &Subject) -> Option<bool> {
-        let (world, body, place) = (self.world, self.body, &subject.place);
+        let (world, body) = (self.world, self.body);
         let mut is_shared = false;
-        for place in [place, &self.origins.resolve(place)] {
+        for place in (subject.places()).flat_map(|it| [it.clone(), self.origins.resolve(it)]) {
             for (len, proj) in place.proj.iter().enumerate() {
                 let ty = world.place_ty(body, &place.prefix(len));
                 let is_union = |it: (Def, _)| world.def(it.0).kind == DefKind::Union;
@@ -1037,7 +1046,7 @@ impl<'a> Flow<'a> {
         let ty = self.world.ty(self.world.operand_ty(self.body, operand));
         let changes = |it: Option<Place>| it.is_some_and(|it| subject.is_changed_by(&it));
         let has_cells = |it| !self.world.flags(it).has(TyFlags::FREEZE);
-        matches!(operand, Operand::Move(it) if covers(&self.resolve(it), &subject.place))
+        matches!(operand, Operand::Move(it) if subject.places().any(|of| covers(&self.resolve(it), of)))
             || match *ty {
                 TyKind::Ref(Mutability::Mut, _) => changes(self.pointee(operand)),
                 TyKind::Ref(_, to) if matches!(subject.about, About::Answer(_)) => {
@@ -1201,7 +1210,7 @@ impl<'a> Flow<'a> {
                 callee, args, dest, ..
             } => self.call(subject, state, callee, args, dest, data.span),
             Term::Drop { place, .. } => {
-                if subject.is_shared || covers(&self.resolve(place), &subject.place) {
+                if subject.is_shared || subject.is_changed_by(&self.resolve(place)) {
                     state.forget(Known::ANY);
                 }
             }

@@ -402,5 +402,57 @@ LL |     if !map.contains_key(&1) {
    |         ^^^^^^^^^^^^^^^^^^^^
    = help: search once, with the entry for the key or the result of `insert`
 
-warning: 31 warnings emitted
+warning: this `insert` searches again for the key that `has` has just missed
+  --> $DIR/found_then_looked_up.rs:740:9
+   |
+LL |         it.insert(&1, 1);
+   |         ^^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:739:9
+   |
+LL |     if !it.has(&1) {
+   |         ^^^^^^^^^^
+   = help: search once, with the entry for the key or the result of `insert`
+
+warning: this `clear_if_found` computes again what `has` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:744:19
+   |
+LL |     it.has(&1) && it.clear_if_found(&1)
+   |                   ^^^^^^^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:744:5
+   |
+LL |     it.has(&1) && it.clear_if_found(&1)
+   |     ^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `pull_if_found` computes again what `has` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:747:21
+   |
+LL |     if it.has(&1) { it.pull_if_found(&1).unwrap() } else { 0 }
+   |                     ^^^^^^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:747:8
+   |
+LL |     if it.has(&1) { it.pull_if_found(&1).unwrap() } else { 0 }
+   |        ^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: this `pull_by_closure` computes again what `has` has found and thrown away
+  --> $DIR/found_then_looked_up.rs:750:21
+   |
+LL |     if it.has(&1) { it.pull_by_closure(&1).unwrap() } else { 0 }
+   |                     ^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: asked here, for a yes or no
+  --> $DIR/found_then_looked_up.rs:750:8
+   |
+LL |     if it.has(&1) { it.pull_by_closure(&1).unwrap() } else { 0 }
+   |        ^^^^^^^^^^
+   = help: compute it once and match on the result, as with `if let` or `let else`
+
+warning: 35 warnings emitted
 

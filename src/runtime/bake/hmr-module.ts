@@ -109,6 +109,8 @@ export class HMRModule {
   /** For ESM, this is the converted CJS exports.
    *  For CJS, this is the `module` object. */
   cjs: CJSModule | any | null;
+  /** Set by a file with the `binary` loader. Its indices are not exports. */
+  declare bytes?: Uint8Array;
   /** When a module fails to load, trying to load it again
    *  should throw the same error */
   failure: unknown = null;
@@ -559,7 +561,7 @@ function parseEsmDependencies<T extends GenericModuleLoader<any>>(
 }
 
 function getEsmExports(m: HMRModule) {
-  return m.esm ? m.exports : (m.exports ??= toESM(m.cjs.exports));
+  return m.esm ? m.exports : (m.exports ??= toESM(m));
 }
 
 type HotAcceptFunction = (esmExports?: any | void) => void;
@@ -900,9 +902,9 @@ function toCommonJS(from: any) {
   return entry;
 }
 
-function toESM(mod: any) {
+function toESM({ cjs: { exports: mod }, bytes }: HMRModule) {
   const to = Object.defineProperty(Object.create(null), "default", { value: mod, enumerable: true });
-  if ((mod && typeof mod === "object") || typeof mod === "function")
+  if ((mod && typeof mod === "object" && mod !== bytes) || typeof mod === "function")
     for (let key of Object.getOwnPropertyNames(mod))
       if (!Object.prototype.hasOwnProperty.call(to, key))
         Object.defineProperty(to, key, {

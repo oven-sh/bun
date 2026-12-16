@@ -1110,7 +1110,9 @@ impl<'a, 'log> Parser<'a, 'log> {
             p.last_expr_stmt =
                 stmts[i].loc.start..stmts.get(i + 1).map_or(i32::MAX, |next| next.loc.start);
         }
-        if (p.options.is_entry_point || !p.options.bundle) && p.infers_pure_calls() {
+        if (p.options.is_entry_point || !p.options.bundle)
+            && (p.should_mangle() || p.infers_pure_calls())
+        {
             p.keep_last_calls(stmts);
         }
 

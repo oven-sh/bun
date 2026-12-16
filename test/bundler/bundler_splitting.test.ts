@@ -1870,7 +1870,7 @@ describe("bundler", () => {
     NoSideEffects: `/* @__NO_SIDE_EFFECTS__ */ function read() { return state } export const seen = read()`,
     NoSideEffectsTag: "/* @__NO_SIDE_EFFECTS__ */ function read() { return state } export const seen = read``",
   })) {
-    itBundled(`splitting/EvaluationOrderOfInferredPureCall${name}`, {
+    const options = {
       files: {
         "/eager.js": `import { seen } from "./snapshot.js"; import "./change.js"; console.log(seen)`,
         "/lazy.js": `import "./snapshot.js"; import "./change.js"; import("./print.js")`,
@@ -1883,8 +1883,23 @@ describe("bundler", () => {
       entryPoints: ["/eager.js", "/lazy.js", "/other.js", "/print.js"],
       splitting: true,
       run: ["/out/eager.js", "/out/lazy.js"].map(file => ({ file, stdout: "before" })),
+    };
+    itBundled(`splitting/EvaluationOrderOfInferredPureCall${name}`, options);
+    itBundled(`splitting/EvaluationOrderOfInferredPureCall${name}Restructured`, {
+      ...options,
+      minifyRestructure: true,
     });
   }
+
+  itBundled("splitting/LastCallIsKeptRestructured", {
+    files: { "/entry.js": `function identity(x) { return x } identity("result")` },
+    splitting: true,
+    outdir: "/out",
+    minifyRestructure: true,
+    onAfterBundle(api) {
+      expect(new Function("code", "return eval(code)")(api.readFile("/out/entry.js"))).toBe("result");
+    },
+  });
 
   itBundled("splitting/EvaluationOrderOfImporterOfDisabledModule", {
     files: {

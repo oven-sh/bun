@@ -132,6 +132,22 @@ impl SideEffects {
         false
     }
 
+    /// A `let`, a `const` or a class stays: it keeps a function of its name from being hoisted.
+    fn remove_stmts_in_dead_control_flow(stmts: &mut bun_ast::StoreSlice<Stmt>, bump: &Bump) {
+        let list = stmts.slice_mut();
+        let mut kept = 0;
+        for index in 0..list.len() {
+            let stmt = list[index];
+            if Self::should_keep_stmt_in_dead_control_flow(stmt, bump)
+                || matches!(stmt.data, StmtData::SLocal(_) | StmtData::SClass(_))
+            {
+                list[kept] = stmt;
+                kept += 1;
+            }
+        }
+        *stmts = bun_ast::StoreSlice::new_mut(&mut list[..kept]);
+    }
+
     /// If this is in a dead branch, then we want to trim as much dead code as we
     /// can. Everything can be trimmed except for hoisted declarations ("var" and
     /// "function"), which affect the parent scope. For example:
@@ -197,25 +213,29 @@ impl SideEffects {
                 true
             }
 
-            StmtData::SBlock(block) => {
-                Self::should_keep_stmts_in_dead_control_flow(block.stmts, bump)
+            StmtData::SBlock(mut block) => {
+                let is_kept = Self::should_keep_stmts_in_dead_control_flow(block.stmts, bump);
+                if is_kept {
+                    Self::remove_stmts_in_dead_control_flow(&mut block.stmts, bump);
+                }
+                is_kept
             }
 
-            StmtData::STry(try_stmt) => {
-                if Self::should_keep_stmts_in_dead_control_flow(try_stmt.body, bump) {
-                    return true;
-                }
-                if let Some(catch_stmt) = &try_stmt.catch {
-                    if Self::should_keep_stmts_in_dead_control_flow(catch_stmt.body, bump) {
-                        return true;
+            StmtData::STry(mut try_stmt) => {
+                let try_stmt = &mut *try_stmt;
+                let mut lists = [
+                    Some(&mut try_stmt.body),
+                    try_stmt.catch.as_mut().map(|it| &mut it.body),
+                    try_stmt.finally.as_mut().map(|it| &mut it.stmts),
+                ];
+                let is_kept = (lists.iter().flatten())
+                    .any(|list| Self::should_keep_stmts_in_dead_control_flow(**list, bump));
+                if is_kept {
+                    for list in lists.iter_mut().flatten() {
+                        Self::remove_stmts_in_dead_control_flow(list, bump);
                     }
                 }
-                if let Some(finally_stmt) = &try_stmt.finally {
-                    if Self::should_keep_stmts_in_dead_control_flow(finally_stmt.stmts, bump) {
-                        return true;
-                    }
-                }
-                false
+                is_kept
             }
 
             StmtData::SIf(if_) => {

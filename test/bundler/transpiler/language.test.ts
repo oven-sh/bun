@@ -231,6 +231,12 @@ const programs: Record<string, { code: string; output: string; file?: string; ru
     output: "1",
     runs: ["run"],
   },
+  "sloppy code behind a return in a block with a function": {
+    file: "entry.js",
+    code: `function block(a) { if (true) return 1; { function f() {} delete a; } } function catches(a) { if (true) return 2; try { function f() {} } catch (e) { delete a; } } console.log(block(), catches());`,
+    output: "1 2",
+    runs: ["run"],
+  },
   "a labeled function beside a variable of its name": {
     file: "entry.js",
     code: `early(); var early; label: function early() { console.log("early", typeof early); } label: function late() {} { var late; } var value = 1; label: function value() {} console.log(typeof late, typeof value);`,

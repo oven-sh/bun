@@ -2930,6 +2930,8 @@ pub struct ParserOptions<'a> {
     pub(crate) source_index: u32,
     /// Whether to ignore invalid rules and declarations rather than erroring.
     pub error_recovery: bool,
+    /// Whether `reject` only warns.
+    pub allows_ineffective_rules: bool,
     /// A list that will be appended to when a warning occurs.
     logger: Option<&'a Log>,
     /// Feature flags to enable.
@@ -2952,7 +2954,7 @@ impl<'a> ParserOptions<'a> {
     /// For text that parses but can have no effect. The parser goes on, and the build fails.
     #[cold]
     pub(crate) fn reject(&self, text: &str, at: SourceLocation, notes: Box<[bun_ast::Data]>) {
-        let kind = if self.error_recovery {
+        let kind = if self.error_recovery || self.allows_ineffective_rules {
             bun_ast::Kind::Warn
         } else {
             bun_ast::Kind::Err
@@ -2969,6 +2971,7 @@ impl<'a> ParserOptions<'a> {
             css_modules: None,
             source_index: 0,
             error_recovery: false,
+            allows_ineffective_rules: false,
             logger: log,
             flags: ParserFlags::default(),
         }

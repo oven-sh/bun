@@ -843,6 +843,21 @@ describe("css parser", () => {
     expect(await minify(`@import "./node_modules/pkg/a.css";`, files)).toEqual({ css: expect.any(String), logs: [] });
   });
 
+  test.concurrent("a rule that has no effect is a warning in what a plugin loads", async () => {
+    using dir = tempDir("css-parser", { "entry.css": "" });
+    const contents = `@layer a { @import "b.css"; } .a { &-b { top: 0 } }`;
+    const { logs } = await Bun.build({
+      entrypoints: [join(String(dir), "entry.css")],
+      plugins: [
+        { name: "css", setup: build => void build.onLoad({ filter: /\.css$/ }, () => ({ contents, loader: "css" })) },
+      ],
+    });
+    expect(logs.map(log => `${log.level}: ${log.message}`)).toEqual([
+      "warn: @import is only valid at the top level",
+      `warn: ${typeAfterNesting}`,
+    ]);
+  });
+
   itBundled("css/UrlNoBundle", {
     bundling: false,
     files: { "/entry.css": `a { background: url(https://example.com/a.png) }` },

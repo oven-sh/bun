@@ -777,6 +777,7 @@ pub mod parse_worker {
         host: &mut ParserHost<'_, 'static>,
         source: &'static Source<'static>,
         loader: Loader,
+        contents_or_fd: &ContentsOrFd<'_>,
         unique_key_prefix: u64,
         unique_key_for_additional_file: &mut FileLoaderHash,
         has_any_css_locals: &AtomicU32,
@@ -1161,6 +1162,10 @@ pub mod parse_worker {
                     parseropts.source =
                         bun_css::css_parser::WarningSource::new(source.path.text, source_code);
                     parseropts.filename = source.path.pretty;
+                    // A plugin can inline the CSS of a package, and a scan for imports writes no CSS.
+                    parseropts.allows_ineffective_rules =
+                        matches!(contents_or_fd, ContentsOrFd::Contents(_))
+                            || topts.ignore_module_resolution_errors;
                     parseropts.css_modules =
                         bun_css::CssModuleConfig::for_file(loader, source.path.text);
                     parseropts.keep_comments_for(topts.legal_comments());
@@ -2326,6 +2331,7 @@ pub mod parse_worker {
                     &mut host,
                     source,
                     loader,
+                    &task.contents_or_fd,
                     task_ctx.unique_key,
                     &mut unique_key_for_additional_file,
                     &task_ctx.has_any_css_locals,

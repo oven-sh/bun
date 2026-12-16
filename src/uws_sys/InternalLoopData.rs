@@ -30,6 +30,8 @@ pub struct InternalLoopData {
     sweep_timer_count: Cell<i32>,
     sweep_tick: Cell<u32>,
     sweep_time_ms: Cell<u64>,
+    sweep_base_ns: Cell<i64>,
+    sweep_wake_tick: Cell<u32>,
     accept_batches_ns: Cell<u64>,
     wakeup_async: Cell<*mut us_internal_async>,
     head: Cell<*mut SocketGroup>,
@@ -101,7 +103,7 @@ impl InternalLoopData {
         self.sweep_timer_count.get()
     }
 
-    /// When the next timeout sweep is due.
+    /// When the next timeout sweep is due, or -1 while no socket has a timeout.
     pub fn sweep_next_tick_ns(&self) -> i64 {
         self.sweep_next_tick_ns.get()
     }

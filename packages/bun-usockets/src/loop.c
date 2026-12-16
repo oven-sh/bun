@@ -54,6 +54,8 @@ extern const size_t Bun__lock__size;
 extern void Bun__internal_ensureDateHeaderTimerIsEnabled(struct us_loop_t *loop);
 
 #define LIBUS_TIMEOUT_GRANULARITY_NS ((long long) LIBUS_TIMEOUT_GRANULARITY * 1000000000LL)
+/* The longest wait of a JavaScript timer, 2^31 - 1 ms. */
+#define LIBUS_MAX_POLL_WAIT_NS (2147483647LL * 1000000LL)
 
 #ifndef LIBUS_USE_IOCP
 uint64_t us_internal_monotonic_ns(void) {
@@ -63,16 +65,44 @@ uint64_t us_internal_monotonic_ns(void) {
 }
 #endif
 
-/* The coarse reading comes first, so the next sweep is no less than a period after it. */
+static void us_internal_set_sweep_deadline(struct us_internal_loop_data_t *data) {
+    const long long ns = data->sweep_base_ns + ((long long) data->sweep_wake_tick - (long long) data->sweep_tick) * LIBUS_TIMEOUT_GRANULARITY_NS;
+    data->sweep_next_tick_ns = ns > 0 ? ns : 0;
+}
+
+/* The coarse reading comes first, so the period begins no earlier on the monotonic clock than on the coarse one. */
 void us_internal_restart_sweep_timer(struct us_loop_t *loop) {
     loop->data.sweep_time_ms = us_internal_coarse_ms();
-    loop->data.sweep_next_tick_ns = (long long) us_internal_monotonic_ns() + LIBUS_TIMEOUT_GRANULARITY_NS;
+    loop->data.sweep_base_ns = (long long) us_internal_monotonic_ns();
+    if (loop->data.sweep_wake_tick != LIBUS_NO_TIMEOUT) {
+        us_internal_set_sweep_deadline(&loop->data);
+    }
+}
+
+/* On the monotonic clock, the one of the deadline: the coarse clock is read over less than a period, and a long wait
+ * multiplies the difference of their rates. The periods keep their phase, so the deadline stays where it is. */
+uint64_t us_internal_sweep_catch_up(struct us_loop_t *loop) {
+    struct us_internal_loop_data_t *data = &loop->data;
+    const uint64_t coarse_ms = us_internal_coarse_ms();
+    const long long since_ns = (long long) us_internal_monotonic_ns() - data->sweep_base_ns;
+    const long long periods = since_ns / LIBUS_TIMEOUT_GRANULARITY_NS;
+    const uint64_t since_ms = (uint64_t) (since_ns - periods * LIBUS_TIMEOUT_GRANULARITY_NS) / 1000000;
+    data->sweep_tick += (uint32_t) periods;
+    data->sweep_base_ns += periods * LIBUS_TIMEOUT_GRANULARITY_NS;
+    data->sweep_time_ms = coarse_ms - since_ms;
+    return since_ms;
+}
+
+void us_internal_loop_arm_sweep_tick(struct us_loop_t *loop, uint32_t tick) {
+    if (tick < loop->data.sweep_wake_tick) {
+        loop->data.sweep_wake_tick = tick;
+        us_internal_set_sweep_deadline(&loop->data);
+    }
 }
 
 void us_internal_enable_sweep_timer(struct us_loop_t *loop) {
     loop->data.sweep_timer_count++;
     if (loop->data.sweep_timer_count == 1) {
-        us_internal_restart_sweep_timer(loop);
         Bun__internal_ensureDateHeaderTimerIsEnabled(loop);
     }
 }
@@ -80,6 +110,7 @@ void us_internal_enable_sweep_timer(struct us_loop_t *loop) {
 void us_internal_disable_sweep_timer(struct us_loop_t *loop) {
     loop->data.sweep_timer_count--;
     if (loop->data.sweep_timer_count == 0) {
+        loop->data.sweep_wake_tick = LIBUS_NO_TIMEOUT;
         loop->data.sweep_next_tick_ns = -1;
     }
 }
@@ -231,6 +262,8 @@ long long us_internal_sweep_timeout_ns(struct us_loop_t *loop) {
     /* Its own reading, deliberately: this bounds the poll so no deadline is
      * starved, and a caller's older reading would round the deadline up. */
     long long diff = next - (long long) us_internal_monotonic_ns();
+    /* A socket timeout may be years away, and kevent() rejects a wait of more than 1e8 seconds. */
+    if (diff > LIBUS_MAX_POLL_WAIT_NS) return LIBUS_MAX_POLL_WAIT_NS;
     return diff > 0 ? diff : 0;
 }
 
@@ -253,6 +286,8 @@ void us_internal_sweep_if_due(struct us_loop_t *loop) {
     if (loop->data.sweep_next_tick_ns < 0 || now < loop->data.sweep_next_tick_ns) {
         return;
     }
+    /* Reads the clock after the deadline, so sweep_tick is now sweep_wake_tick or later. */
+    us_internal_sweep_catch_up(loop);
     us_internal_timer_sweep(loop);
 }
 
@@ -266,6 +301,8 @@ int us_internal_loop_data_init(struct us_loop_t *loop,
     void (*pre_cb)(struct us_loop_t *loop), void (*post_cb)(struct us_loop_t *loop)) {
     // We allocate with calloc, so we only need to initialize the specific fields in use.
     loop->data.sweep_next_tick_ns = -1;
+    loop->data.sweep_wake_tick = LIBUS_NO_TIMEOUT;
+    us_internal_restart_sweep_timer(loop);
     loop->data.connect_next_tick_ns = -1;
     loop->data.sweep_timer_count = 0;
     loop->data.recv_buf = us_malloc_bytes(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
@@ -379,14 +416,15 @@ int us_loop_listens_on(struct us_loop_t *loop, LIBUS_SOCKET_DESCRIPTOR fd) {
 /* Hold a parked socket's timeouts back for at most 120 s, Node's default TLS handshakeTimeout. */
 static const int MAX_LOW_PRIO_TICKS = 120 / LIBUS_TIMEOUT_GRANULARITY;
 
-/* This functions should never run recursively */
+/* Fires the timeouts that are due in the period sweep_tick, and sets the deadline to the soonest of the others.
+ * This functions should never run recursively */
 void us_internal_timer_sweep(struct us_loop_t *loop) {
     struct us_internal_loop_data_t *loop_data = &loop->data;
-    /* The next sweep is a whole period after this one. First, because a timeout handler may unlink the last socket and disarm. */
-    if (loop_data->sweep_timer_count) {
-        us_internal_restart_sweep_timer(loop);
-    }
-    const uint32_t tick = ++loop_data->sweep_tick;
+    const uint32_t tick = loop_data->sweep_tick;
+    /* The soonest timeout that the walk passes. us_internal_timeout_tick() arms the deadline for one that a handler sets. */
+    uint32_t soonest = LIBUS_NO_TIMEOUT;
+    loop_data->sweep_wake_tick = LIBUS_NO_TIMEOUT;
+    loop_data->sweep_next_tick_ns = -1;
     /* For all socket groups in this loop */
     loop_data->iterator = loop_data->head;
     while (loop_data->iterator) {
@@ -399,8 +437,12 @@ void us_internal_timer_sweep(struct us_loop_t *loop) {
             /* Seek until end or timeout found (tightest loop) */
             while (1) {
                 /* We only read from 1 random cache line here */
-                if (tick >= s->timeout) {
+                const uint32_t timeout = s->timeout;
+                if (tick >= timeout) {
                     break;
+                }
+                if (timeout < soonest) {
+                    soonest = timeout;
                 }
 
                 /* Did we reach the end without a find? */
@@ -460,6 +502,34 @@ void us_internal_timer_sweep(struct us_loop_t *loop) {
         }
         loop_data->low_prio_iterator = s->next;
     }
+    /* A parked socket's timeout moves or fires at each period. */
+    if (loop_data->low_prio_head) {
+        soonest = tick + 1;
+    }
+    /* A handler may have unlinked the last socket. */
+    if (loop_data->sweep_timer_count) {
+        us_internal_loop_arm_sweep_tick(loop, soonest);
+    }
+}
+
+static int us_internal_sweep_wake_tick_is_late(struct us_loop_t *loop) {
+    const uint32_t wake = loop->data.sweep_wake_tick;
+    for (struct us_socket_group_t *group = loop->data.head; group; group = group->next) {
+        for (struct us_socket_t *s = group->head_sockets; s; s = s->next) {
+            if (s->timeout < wake) return 1;
+        }
+    }
+    return loop->data.low_prio_head && wake > loop->data.sweep_tick + 1;
+}
+
+/* For bun:internal-for-testing. A sweep as if a period had passed, whatever the clock says.
+ * Returns 0 if the loop would have slept past a socket's timeout: its deadline was later than that socket's period. */
+int us_internal_timer_sweep_next_tick(struct us_loop_t *loop) {
+    const int late = us_internal_sweep_wake_tick_is_late(loop);
+    loop->data.sweep_tick++;
+    us_internal_restart_sweep_timer(loop);
+    us_internal_timer_sweep(loop);
+    return !late;
 }
 
 /* We do not want to block the loop with tons and tons of CPU-intensive work for SSL handshakes.
@@ -674,6 +744,7 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
     }
 
     struct timespec sweep_ts;
+    const long long sweep_deadline = loop->data.sweep_next_tick_ns;
     timeout = us_internal_clamp_timeout(loop, timeout, &sweep_ts);
 
     const unsigned int had_wakeups = __atomic_exchange_n(&loop->pending_wakeups, 0, __ATOMIC_ACQUIRE);
@@ -682,8 +753,13 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
      * (timer::All::get_timeout), reused here to rate-limit the idle sweep; 0
      * if it had none to share. */
     int released_heap_access = 0;
-    if (will_idle_inside_event_loop && loop->data.jsc_vm)
+    if (will_idle_inside_event_loop && loop->data.jsc_vm) {
         Bun__JSC_onBeforeWait(loop->data.jsc_vm, &released_heap_access);
+        /* That runs finalizers, and one of them set a socket's timeout. */
+        if (UNLIKELY(loop->data.sweep_next_tick_ns != sweep_deadline)) {
+            timeout = us_internal_clamp_timeout(loop, timeout, &sweep_ts);
+        }
+    }
 
     /* Must come after everything that can change a poll. */
     if (us_internal_loop_prepare_wait(loop))
@@ -956,6 +1032,8 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                         g->low_prio_count++;
                         /* The queue's hold on the sweep timer (see sweep_timer_count). Before the group's goes, so the count doesn't pass through 0. */
                         us_internal_enable_sweep_timer(loop);
+                        /* A sweep in each period, while a socket is parked. */
+                        us_internal_loop_arm_sweep_tick(loop, loop->data.sweep_tick + 1);
                         us_internal_socket_group_unlink_socket(g, s);
 
                         /* Link this socket to the low-priority queue - we use a LIFO queue, to prioritize newer clients that are

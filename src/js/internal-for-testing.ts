@@ -844,7 +844,10 @@ export const socketFaultInjection = {
   clear: $bindgen("socket_body.bind.ts", "clearSocketFaults"),
 };
 
-/** Runs the uSockets timeout sweep of this thread's loop `count` times. The loop runs one every 4 seconds. */
+/**
+ * Runs the uSockets timeout sweep of this thread's loop `count` times, each as if 4 seconds had passed.
+ * Throws if the loop would have slept past a socket's timeout.
+ */
 export const sweepSocketTimers = $bindgen("socket_body.bind.ts", "sweepSocketTimers");
 export const fakeLibraryTimers = $bindgen("FakeTimers.bind.ts", "fakeLibraryTimers");
 
@@ -1058,9 +1061,9 @@ export const getEventLoopStats: () => {
   eventLoopAlive: boolean;
   /** usockets loop iterations so far (us_internal_loop_pre count). */
   iteration: number;
-  /** The sockets the usockets timeout sweep runs for. Its timer is armed while this isn't 0. */
+  /** The sockets that the usockets timeout sweep visits. */
   sweepTimerCount: number;
-  /** When the next sweep is due, in ns of the monotonic clock, or -1 while the timer is off. */
+  /** When the next sweep is due, in ns of the monotonic clock, or -1 while none of those sockets has a timeout. */
   sweepDeadline: number;
 } = $bindgen("event_loop.bind.ts", "getActiveTasks");
 

@@ -1,8 +1,9 @@
 // Regression fixture: the timer of the timeout sweep while sockets wait in the low-priority handshake queue.
 //
 // tls-parked-handshake-timeout-fixture.ts explains the queue and how a round parks 15 of 20 server sockets. A sweep
-// visits the parked sockets too, so each of them has to hold the sweep's timer like a socket that is linked in its
-// group: the timer stays armed, and its deadline moves only when a sweep runs.
+// visits the parked sockets too, and moves their timeouts back at each one, so the queue needs a sweep in every period:
+// the deadline is the end of the current period while a socket is parked, whatever the sockets' own timeouts are, and
+// it moves only when a sweep runs.
 //
 // The clients live in a Worker, which has a loop of its own, so this thread's loop has the server's sockets and
 // nothing else. From the round that parks the sockets to the step that releases them nothing here waits for a loop
@@ -57,7 +58,9 @@ if (!isMainThread) {
     closed: -1,
     // 5 sockets use up the budget and close, and the sixth, the only one left, is parked.
     lastOneParked: -1,
-    // Steps after which the deadline wasn't the one the last sweep set, or the first socket if there was no sweep.
+    // Parking a socket makes the deadline sooner than the 120 seconds of the sockets' default timeout.
+    parkingArmsTheDeadline: false,
+    // Steps after which the deadline wasn't the end of the period that the last sweep began.
     deadlineMoved: [] as string[],
     iterationsWhileParked: -1,
   };
@@ -168,10 +171,14 @@ if (!isMainThread) {
     // All six alike, because the loop may read them in any order.
     await connectAll(Array(BUDGET + 1).fill(NO_RECORD_HEAD));
     sweepSocketTimers(1);
-    expectedDeadline = getEventLoopStats().sweepDeadline;
+    const deadlineOfTimeouts = getEventLoopStats().sweepDeadline;
     for (const s of open) s.resume();
     await afterIterations(1);
     summary.lastOneParked = holders();
+    expectedDeadline = getEventLoopStats().sweepDeadline;
+    summary.parkingArmsTheDeadline = expectedDeadline !== -1 && expectedDeadline < deadlineOfTimeouts;
+    // A timeout of a second is due at the end of the period, and the deadline is there already.
+    for (const s of open) s.timeout(1);
     checkDeadline("the last linked socket is parked");
   } catch (e) {
     report({ error: String(e) });

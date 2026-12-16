@@ -601,6 +601,138 @@ describe.concurrent("socket", () => {
     expect(exitCode).toBe(0);
   });
 
+  // The sweep's deadline bounds the wait of the event loop, so a loop with a deadline wakes up for it.
+  it("an idle connection with no timeout gives the event loop no sweep deadline", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        import { getEventLoopStats } from "bun:internal-for-testing";
+        import { once } from "node:events";
+        import net from "node:net";
+        using server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0, fetch: () => new Response("ok") });
+        const client = net.connect(server.port, "127.0.0.1");
+        await once(client, "connect");
+        client.write("GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n");
+        const [response] = await once(client, "data");
+        const { sweepTimerCount, sweepDeadline } = getEventLoopStats();
+        console.log(JSON.stringify({ status: String(response).split("\\r\\n")[0], sweepTimerCount, sweepDeadline }));
+        client.destroy();
+        `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(JSON.parse(stdout)).toEqual({ status: "HTTP/1.1 200 OK", sweepTimerCount: 2, sweepDeadline: -1 });
+    expect(exitCode).toBe(0);
+  });
+
+  it("the sweep deadline is the soonest timeout of the loop's sockets", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        import { getEventLoopStats, sweepSocketTimers } from "bun:internal-for-testing";
+        const timedOut = [];
+        let accepted;
+        const socket = { open: s => accepted.resolve(s), timeout: s => void timedOut.push(s.data), data() {} };
+        using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket });
+        async function connect(name) {
+          accepted = Promise.withResolvers();
+          const client = await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } });
+          const server_side = await accepted.promise;
+          server_side.data = name;
+          // Both ends have a timeout of 120 seconds by default.
+          client.timeout(0);
+          server_side.timeout(0);
+          return [server_side, client];
+        }
+        const secondsUntil = deadline => Math.round((deadline - getEventLoopStats().sweepDeadline) / 1e9);
+        const [far, farClient] = await connect("far");
+        const [near, nearClient] = await connect("near");
+        // The deadline that is left from the default timeouts is for a sweep that finds nothing due.
+        sweepSocketTimers(1);
+        console.log("no timeout:", getEventLoopStats().sweepDeadline);
+
+        far.timeout(120);
+        const farDeadline = getEventLoopStats().sweepDeadline;
+        console.log("120 seconds:", farDeadline > 0);
+        near.timeout(1);
+        console.log("1 second is sooner by:", secondsUntil(farDeadline));
+        const nearDeadline = getEventLoopStats().sweepDeadline;
+        near.timeout(300);
+        console.log("a later timeout leaves the deadline:", secondsUntil(nearDeadline));
+        near.timeout(1);
+
+        sweepSocketTimers(1);
+        console.log("fired:", ...timedOut);
+        console.log("120 seconds are left with:", -secondsUntil(nearDeadline));
+        sweepSocketTimers(29);
+        console.log("fired:", ...timedOut);
+        sweepSocketTimers(1);
+        console.log("fired:", ...timedOut);
+        console.log("no timeout:", getEventLoopStats().sweepDeadline);
+        farClient.end();
+        nearClient.end();
+        `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout.trim().split("\n")).toEqual([
+      "no timeout: -1",
+      "120 seconds: true",
+      "1 second is sooner by: 120",
+      "a later timeout leaves the deadline: 0",
+      "fired: near",
+      "120 seconds are left with: 116",
+      "fired: near",
+      "fired: near far",
+      "no timeout: -1",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  // Waits for the loop's own sweep, 8 seconds: it runs none for the period in which nothing is due.
+  it.concurrent(
+    "the event loop fires a timeout that is two periods away on the clock, and not early",
+    async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+          import { sweepSocketTimers } from "bun:internal-for-testing";
+          const accepted = Promise.withResolvers(), fired = Promise.withResolvers();
+          // The event loop's clock. On macOS the system adjusts its rate, and not that of performance.now().
+          const now = () => setTimeout(() => {}, 0)._idleStart;
+          let setAt;
+          const timeout = () => fired.resolve(now() - setAt);
+          using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { open: accepted.resolve, timeout, data() {} } });
+          using client = await Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } });
+          client.timeout(0);
+          const socket = await accepted.promise;
+          // A period begins.
+          sweepSocketTimers(1);
+          setAt = now();
+          socket.timeout(5);
+          console.log(await fired.promise);
+          `,
+        ],
+        env: bunEnv,
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(Number(stdout)).toBeWithin(5000, 11500);
+      expect(exitCode).toBe(0);
+    },
+    30_000,
+  );
+
   it.skipIf(isWindows).each([
     [
       "Bun.connect()",

@@ -392,8 +392,9 @@ mod c {
         ///
         /// SAFETY: no frame that holds a closed socket resumes.
         pub fn us_internal_free_closed_sockets(loop_: &Loop);
-        /// One pass of the socket timeout sweep. Must not run recursively.
-        pub fn us_internal_timer_sweep(loop_: &Loop);
+        /// The socket timeout sweep of the next period. Must not run recursively.
+        /// Returns 0 if the deadline of the loop was later than the timeout of one of its sockets.
+        pub fn us_internal_timer_sweep_next_tick(loop_: &Loop) -> c_int;
         pub(super) fn us_loop_close_all_groups(loop_: &Loop) -> c_int;
         #[cfg(not(windows))]
         pub(super) safe fn us_loop_listens_on(loop_: &Loop, fd: c_int) -> c_int;
@@ -410,7 +411,7 @@ pub use c::us_internal_free_closed_sockets;
 pub use c::us_wakeup_loop;
 
 /// For `bun:internal-for-testing` only.
-pub use c::us_internal_timer_sweep;
+pub use c::us_internal_timer_sweep_next_tick;
 
 unsafe extern "C" {
     fn bun_free_loop_at_thread_exit();

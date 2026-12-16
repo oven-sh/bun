@@ -239,8 +239,9 @@ test.concurrent(
   60_000,
 );
 
-// A sweep visits the parked sockets, so they hold its timer like the sockets that are linked in a group. The fixture's
-// loop has the server's sockets only. It counts the holders after each step and names the steps that moved the deadline.
+// A sweep visits the parked sockets, so they hold its timer like the sockets that are linked in a group, and the queue
+// keeps a sweep due in each period. The fixture's loop has the server's sockets only. It counts the holders after each
+// step and names the steps that moved the deadline.
 test.concurrent(
   "TLS low-prio queue: the timeout sweep keeps running while every socket waits in the handshake queue",
   async () => {
@@ -256,6 +257,7 @@ test.concurrent(
         releasedDifference: 0,
         closed: 0,
         lastOneParked: 1,
+        parkingArmsTheDeadline: true,
         deadlineMoved: [],
         iterationsWhileParked: 0,
       },

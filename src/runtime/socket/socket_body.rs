@@ -3929,7 +3929,11 @@ pub(crate) mod testing_apis {
         }
         for _ in 0..count {
             // SAFETY: no sweep is running on the loop.
-            unsafe { bun_uws_sys::loop_::us_internal_timer_sweep(loop_) };
+            if unsafe { bun_uws_sys::loop_::us_internal_timer_sweep_next_tick(loop_) } == 0 {
+                return Err(cx.global().throw(format_args!(
+                    "the sweep deadline of the loop was later than a socket's timeout"
+                )));
+            }
         }
         Ok(())
     }

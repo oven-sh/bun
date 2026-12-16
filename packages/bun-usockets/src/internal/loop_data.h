@@ -43,15 +43,20 @@ struct us_internal_unresumable_socket_t {
 };
 
 struct us_internal_loop_data_t {
-    /* Absolute monotonic ns of the next sweep, or -1. Folded into the poll
+    /* Absolute monotonic ns at which sweep_wake_tick begins, or -1 while no timeout is set. Folded into the poll
      * timeout — no timerfd, no EVFILT_TIMER. */
     long long sweep_next_tick_ns;
-    /* The sockets a sweep visits: linked in a group, connecting, or parked in the low-priority queue. Plus one per QUIC context. The sweep timer is armed while this isn't 0. */
+    /* The sockets a sweep visits: linked in a group, connecting, or parked in the low-priority queue. Plus one per QUIC context. */
     int sweep_timer_count;
-    /* Counts the sweeps. us_socket_t.timeout is the count at which that socket's timeout is due. */
+    /* The periods of LIBUS_TIMEOUT_GRANULARITY that have begun on the sweep's clock. us_socket_t.timeout is the period in which
+     * that socket's timeout is due. Only a sweep, or a timeout that is set, counts the periods that have passed. */
     uint32_t sweep_tick;
-    /* us_internal_coarse_ms() at the last sweep, or at the first socket if there was none since. */
+    /* us_internal_coarse_ms() when the period sweep_tick began. */
     uint64_t sweep_time_ms;
+    /* The same moment on the monotonic clock. Period T begins at sweep_base_ns + (T - sweep_tick) periods. */
+    long long sweep_base_ns;
+    /* The soonest period in which a socket that a sweep visits may be due, or LIBUS_NO_TIMEOUT. Never later than such a socket's timeout. */
+    uint32_t sweep_wake_tick;
     /* The time that all listeners have spent in their accept loops. */
     uint64_t accept_batches_ns;
     struct us_internal_async *wakeup_async;

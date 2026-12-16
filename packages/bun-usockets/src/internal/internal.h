@@ -221,10 +221,15 @@ extern void Bun__addrinfo_setLastAddress(struct addrinfo_request* addrinfo_req, 
 #define LIBUS_POLL_HANGUP 2
 void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, int events);
 void us_internal_timer_sweep(us_loop_r loop);
+int us_internal_timer_sweep_next_tick(us_loop_r loop);
 void us_internal_enable_sweep_timer(struct us_loop_t *loop);
 void us_internal_disable_sweep_timer(struct us_loop_t *loop);
-/* Makes the next sweep a whole period from now. */
+/* Makes now the start of the period sweep_tick, and each later period that much later. */
 void us_internal_restart_sweep_timer(struct us_loop_t *loop);
+/* Counts the whole periods that have passed since sweep_tick began. Returns how many ms of the one after them have. */
+uint64_t us_internal_sweep_catch_up(struct us_loop_t *loop);
+/* Runs a sweep no later than when the period `tick` begins. Every write of a timeout that may be sooner than sweep_wake_tick calls it. */
+void us_internal_loop_arm_sweep_tick(struct us_loop_t *loop, uint32_t tick);
 /* CLOCK_MONOTONIC in ns. The clock every deadline on the loop is measured
  * against, so anything comparing against one must read it and not another. */
 uint64_t us_internal_monotonic_ns(void);
@@ -377,25 +382,29 @@ static inline uint64_t us_internal_coarse_ms(void) {
 #endif
 }
 
-/* Sweeps are at least a period apart, so the n-th from now comes no earlier than n periods after the last one: a timeout never fires early. */
+/* The first period that begins no earlier than `seconds` from now: a timeout never fires early. */
 static inline uint32_t us_internal_timeout_tick(struct us_loop_t *loop, unsigned int seconds) {
     if (!seconds) {
         return LIBUS_NO_TIMEOUT;
     }
     const uint64_t period = LIBUS_TIMEOUT_GRANULARITY * 1000;
     uint64_t ms = (uint64_t) seconds * 1000;
-    /* With no socket there are no sweeps, and the first socket starts a whole period. */
-    if (loop->data.sweep_timer_count) {
-        if (UNLIKELY(loop->data.iterator || loop->data.low_prio_iterator)) {
-            /* Set from a timeout handler. Counted from the start of this sweep, whole periods would come a sweep late. */
-            us_internal_restart_sweep_timer(loop);
-        } else {
-            uint64_t since_sweep = us_internal_coarse_ms() - loop->data.sweep_time_ms + LIBUS_COARSE_CLOCK_LAG_MS;
-            /* A sweep that is overdue still comes after this call, and the next a whole period after that one. */
-            ms += since_sweep < period ? since_sweep : period;
+    if (UNLIKELY(loop->data.iterator || loop->data.low_prio_iterator)) {
+        /* Set from a timeout handler. Counted from the start of this sweep, whole periods would come a sweep late. */
+        us_internal_restart_sweep_timer(loop);
+    } else {
+        uint64_t since_tick = us_internal_coarse_ms() - loop->data.sweep_time_ms;
+        if (UNLIKELY(since_tick >= period)) {
+            /* No sweep ran when the last period ended, because no timeout was due. */
+            since_tick = us_internal_sweep_catch_up(loop);
         }
+        ms += since_tick + LIBUS_COARSE_CLOCK_LAG_MS;
     }
-    return loop->data.sweep_tick + (uint32_t) ((ms + period - 1) / period);
+    const uint32_t tick = loop->data.sweep_tick + (uint32_t) ((ms + period - 1) / period);
+    if (UNLIKELY(tick < loop->data.sweep_wake_tick)) {
+        us_internal_loop_arm_sweep_tick(loop, tick);
+    }
+    return tick;
 }
 
 /* Sockets are polls */

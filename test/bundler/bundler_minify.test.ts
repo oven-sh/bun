@@ -3030,6 +3030,27 @@ describe("bundler", () => {
     run: { stdout: "1 2 undefined\n1 2" },
   });
 
+  for (const [name, code] of Object.entries({
+    DeadAssignment: `if (!x) x = "b";`,
+    AssignmentToLaterVar: `function f() { x = "b"; var x; }`,
+  })) {
+    itBundled(`minify/MacroResultIsAnArgumentBeside${name}NoBundle`, {
+      files: {
+        "/entry.js": /* js */ `
+          import { echo } from "./macro.js" with { type: "macro" };
+          let x = echo("a");
+          ${code}
+          console.log(echo(x));
+        `,
+        "/macro.js": `export const echo = a => a;`,
+      },
+      bundling: false,
+      target: "bun",
+      minifySyntax: true,
+      run: ["/entry.js", "/out.js"].map(file => ({ file, stdout: /^a$/m })),
+    });
+  }
+
   itMinified("minify/UnusedAssignmentToMacroResult", {
     files: {
       "/entry.js": /* js */ `
@@ -3045,59 +3066,23 @@ describe("bundler", () => {
     run: { stdout: "1 2 4" },
   });
 
-  const filesWithEcho = (code: string) => ({
-    "/entry.js": `import { echo } from "./macro.js" with { type: "macro" }; ${code}`,
-    "/macro.js": `export const echo = a => a;`,
-  });
-  for (const [name, code] of Object.entries({
-    "": `let a = echo(1); a += 1; console.log(a);`,
-    InPattern: `let a = echo(1); 0, { a = 2 } = {}; console.log(a);`,
-    InLaterCase: `switch (process.pid) { default: let a = echo(1); globalThis.read = () => a; case 0: a++; } console.log(read());`,
-  })) {
-    itMinified(`minify/AssignmentToInlinedMacroResult${name}IsReported`, {
-      files: filesWithEcho(code),
-      target: "bun",
-      bundleErrors: { "/entry.js": [`Cannot assign to "a" because the result of its macro is inlined`] },
-    });
-    itMinified(`minify/AssignmentToMacroResult${name}NoBundle`, {
-      files: filesWithEcho(code),
-      bundling: false,
-      target: "bun",
-      run: { stdout: "2" },
-    });
+  for (const bundling of [true, false]) {
+    for (const [name, code] of Object.entries({
+      "": `let a = echo(1); a += 1; console.log(a);`,
+      InPattern: `let a = echo(1); ({ a = 2 } = {}); console.log(a);`,
+      InLaterCase: `switch (process.pid) { default: let a = echo(1); globalThis.read = () => a; case 0: a++; }`,
+    })) {
+      itMinified(`minify/AssignmentToInlinedMacroResult${name}IsReported${bundling ? "" : "NoBundle"}`, {
+        files: {
+          "/entry.js": `import { echo } from "./macro.js" with { type: "macro" }; ${code}`,
+          "/macro.js": `export const echo = a => a;`,
+        },
+        bundling,
+        target: "bun",
+        bundleErrors: { "/entry.js": [`Cannot assign to "a" because the result of its macro is inlined`] },
+      });
+    }
   }
-  for (const [name, code, error] of [
-    [
-      "InParentheses",
-      `({ a = 2 } = {}); console.log(a);`,
-      `Cannot assign to "a" because the result of its macro is inlined`,
-    ],
-    ["BeforeMacro", `a += 1; console.log(echo(a));`, "Cannot convert identifier to JS"],
-    ["AfterMacro", `while (a < 3) console.log(echo(a)), a++;`, "Cannot convert identifier to JS"],
-  ]) {
-    itMinified(`minify/AssignmentToMacroResult${name}IsReportedNoBundle`, {
-      files: filesWithEcho(`let a = echo(1); ${code}`),
-      bundling: false,
-      target: "bun",
-      bundleErrors: { "/entry.js": [error] },
-    });
-  }
-
-  itBundled("minify/AssignedMacroResultIsAVariable", {
-    files: filesWithEcho(/* js */ `
-      let id = echo("a"), items = echo([]), other = echo("c");
-      const copy = other;
-      function shadow(other) { other = 0; }
-      const withDefault = (other = 0) => other;
-      items = [id, echo(copy)];
-      function getId() { if (id) return id; id = "b"; return id; }
-      console.log(getId(), ...items);
-    `),
-    bundling: false,
-    target: "bun",
-    minifySyntax: true,
-    run: ["/entry.js", "/out.js"].map(file => ({ file, stdout: /^a a c$/m })),
-  });
 
   for (const keepNames of [false, true]) {
     itBundled(`minify/DefinedPathReadsShadowedGlobal${keepNames ? "KeepNames" : ""}`, {

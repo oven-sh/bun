@@ -1504,15 +1504,12 @@ pub type ImportItemForNamespaceMap = StringArrayHashMap<LocRef>;
 
 pub struct MacroState<'a> {
     pub(crate) refs: MacroRefs<'a>,
-    /// Variables that the parse pass saw assigned after their declaration.
-    pub(crate) assigned_below: RefMap,
 }
 
 impl<'a> MacroState<'a> {
     pub(crate) fn init() -> MacroState<'a> {
         MacroState {
             refs: MacroRefs::default(),
-            assigned_below: RefMap::default(),
         }
     }
 }

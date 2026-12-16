@@ -604,14 +604,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         j
     }
 
-    /// The result of a macro is inlined for a "let" too. An assignment that is only found later is an error.
+    /// The result of a macro is inlined for a "let" too. An assignment that comes later is an error.
     fn put_const_value(&mut self, ref_: Ref, value: Expr) {
         let symbol = &self.symbols[ref_.inner_index() as usize];
-        let is_constant = symbol.kind == SymbolKind::Constant;
-        if !is_constant && symbol.has_been_assigned_to() {
-            self.build_time_values.put(ref_, value);
-        } else if is_constant || !self.macro_.assigned_below.contains_key(&ref_) {
+        if symbol.kind == SymbolKind::Constant || !symbol.has_been_assigned_to() {
             self.const_values.put(ref_, value);
+        } else {
+            self.build_time_values.put(ref_, value);
         }
         self.may_have_const_value.insert(ref_);
     }

@@ -1,6 +1,7 @@
 use core::mem::size_of;
 use core::ops::Range;
 
+use bun_core::LosslessFrom;
 use bun_sys::elf::PT_LOAD;
 
 use crate::elf::{
@@ -223,7 +224,7 @@ impl<'a> ElfFile<TemplateBytes<'a>> {
         let head_end = plan.head_end();
         let mut data = self.data.read_once();
         let mut take_up_to = |end: u64| {
-            let end = usize::try_from(end).expect("int cast");
+            let end = usize::lossless_from(end);
             data.take_first(end - data.offset())
         };
         let head = take_up_to(head_end);
@@ -274,8 +275,8 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
         };
         let PayloadPlace {
             replaces_payload,
-            mapping,
-            spare_headers,
+            mut mapping,
+            mut spare_headers,
             tail,
         } = place;
         let header_size = size_of::<u64>() as u64;
@@ -291,6 +292,34 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
             file_offset: ehdr.e_phoff + (index * size_of::<Elf64_Phdr>()) as u64,
             header,
         };
+        // A payload of an earlier build without code ends the linked segment, or is a segment.
+        let mut linked_header = None;
+        if replaces_payload
+            && code_in_section.is_some()
+            && spare_headers.start == mapping.header_index + 1
+        {
+            let linked_size = mapping.address - mapping.header.p_vaddr;
+            if linked_size == 0 {
+                spare_headers.start = mapping.header_index;
+            } else if spare_headers.len() >= PAYLOAD_SEGMENT_COUNT {
+                let linked = Elf64_Phdr {
+                    p_filesz: linked_size,
+                    p_memsz: linked_size,
+                    ..mapping.header
+                };
+                linked_header = Some(header_write(mapping.header_index, linked));
+                mapping.header_index = spare_headers.start;
+                mapping.header = Elf64_Phdr {
+                    p_offset: mapping.file_offset,
+                    p_vaddr: mapping.address,
+                    p_paddr: mapping.address,
+                    p_filesz: aligned_size,
+                    p_memsz: aligned_size,
+                    p_align: page_size,
+                    ..mapping.header
+                };
+            }
+        }
         let has_own_segment = spare_headers.contains(&mapping.header_index);
         let mut header_writes: Vec<ProgramHeaderWrite> = spare_headers
             .clone()
@@ -305,6 +334,7 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
             _ if has_own_segment => header_writes[0].header = mapping.header,
             _ => header_writes.push(header_write(mapping.header_index, mapping.header)),
         }
+        header_writes.extend(linked_header);
 
         let moved_tail_start = mapping
             .file_offset
@@ -513,7 +543,7 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
         let mut max_vaddr_end: u64 = 0;
         let mut next_vaddr = u64::MAX;
         for i in 0..ehdr.e_phnum as usize {
-            let phdr_offset = usize::try_from(ehdr.e_phoff).expect("int cast") + i * phdr_size;
+            let phdr_offset = usize::lossless_from(ehdr.e_phoff) + i * phdr_size;
             let phdr: Elf64_Phdr = read_struct(&self.data[phdr_offset..][..phdr_size]);
             if phdr.p_type != PT_LOAD {
                 continue;
@@ -666,7 +696,7 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
         // Write the vaddr of the appended data at the ORIGINAL .bun section location (where BUN_COMPILED symbol points).
         if !plan.replaces_payload {
             write_u64_le(
-                &mut self.data[usize::try_from(plan.pointer_file_offset).expect("int cast")..][..8],
+                &mut self.data[usize::lossless_from(plan.pointer_file_offset)..][..8],
                 plan.address,
             );
         }
@@ -677,7 +707,7 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
         for i in 0..plan.section_count as usize {
             let shdr_file_offset: u64 =
                 plan.section_headers_offset + i as u64 * size_of::<Elf64_Shdr>() as u64;
-            let shdr_file_offset_usz = usize::try_from(shdr_file_offset).expect("int cast");
+            let shdr_file_offset_usz = usize::lossless_from(shdr_file_offset);
             let mut shdr: Elf64_Shdr =
                 read_struct(&self.data[shdr_file_offset_usz..][..size_of::<Elf64_Shdr>()]);
 
@@ -700,7 +730,7 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
 
         let phdr_size = size_of::<Elf64_Phdr>();
         for write in &plan.header_writes {
-            let phdr_offset = usize::try_from(write.file_offset).expect("int cast");
+            let phdr_offset = usize::lossless_from(write.file_offset);
             write_struct(&mut self.data[phdr_offset..][..phdr_size], &write.header);
         }
     }
@@ -756,9 +786,10 @@ mod tests {
     use bun_core::slice_to_nul;
 
     use super::*;
-    use crate::elf_ranges::reserve_payload_segments;
-    use crate::elf_ranges::tests::toy_elf;
-    use crate::image::{AddressRange, Architecture, ImageEditor};
+    use crate::cut_model::{Contents, CutCapacity, RemovableBytes};
+    use crate::elf_ranges::tests::{HEADERS_WITH_ONE_CUT, limit_header_room, toy_elf};
+    use crate::elf_ranges::{cut_model, remove_ranges, reserve_payload_segments};
+    use crate::image::{AddressRange, Architecture, ImageEditor, ImageError};
 
     const ARCHITECTURES: [Architecture; 2] = [Architecture::X86_64, Architecture::Aarch64];
     const PHDR_SIZE: usize = size_of::<Elf64_Phdr>();
@@ -833,9 +864,12 @@ mod tests {
         let page = page_size(elf);
         let start = align_up(find_section(elf, b".text").sh_addr, page);
         let end = start + 4 * page;
-        let cut = AddressRange { start, end };
+        remove(elf, AddressRange { start, end })
+    }
+
+    fn remove(elf: &mut Vec<u8>, cut: AddressRange) -> AddressRange {
         let mut editor = ImageEditor::open(elf).unwrap();
-        editor.remove_ranges(&[cut]).unwrap();
+        editor.remove_ranges(&[cut], &[]).unwrap();
         cut
     }
 
@@ -1149,6 +1183,128 @@ mod tests {
             assert_both_fail(&longer_span, 100, ElfError::BunSectionAlreadyWritten);
             let moved_span = edited::<Elf64_Phdr>(&first, span_offset, |span| span.p_vaddr += page);
             assert_both_fail(&moved_span, 100, ElfError::BunSectionAlreadyWritten);
+        }
+    }
+
+    #[test]
+    fn payload_with_code_is_replaced_after_another_cut() {
+        for architecture in ARCHITECTURES {
+            let mut trimmed = template(architecture);
+            let first_cut = remove_text_pages(&mut trimmed);
+            let page = page_size(&trimmed);
+            let second_cut = AddressRange {
+                start: first_cut.end,
+                end: first_cut.end + page,
+            };
+            let mut cut_once = template(architecture);
+            let both_cuts = AddressRange {
+                start: first_cut.start,
+                end: second_cut.end,
+            };
+            remove(&mut cut_once, both_cuts);
+
+            let free_slots = |elf: &[u8]| cut_model(elf).free_slots();
+            let payloads = [
+                (4 * page, page - 8..3 * page - 8),
+                (2 * page - 8, page - 8..2 * page - 8),
+                (6 * page, 2 * page - 8..5 * page - 8),
+            ];
+            for (length, code) in payloads.clone() {
+                let first = write_with_code(&trimmed, &create_payload(length), code);
+                assert_eq!(free_slots(&first), free_slots(&trimmed));
+
+                let mut cut_twice = first.clone();
+                remove(&mut cut_twice, second_cut);
+                assert_eq!(find_reserved_segment(&cut_twice), None);
+                assert_eq!(free_slots(&cut_twice), free_slots(&first));
+
+                for (length, code) in payloads.clone() {
+                    let payload = create_payload(length);
+                    let built = write_with_code(&cut_twice, &payload, code.clone());
+                    assert!(built == write_with_code(&cut_once, &payload, code));
+                }
+                let payload = create_payload(3 * page);
+                let without_code = write_in_pieces(&cut_twice, &payload).0;
+                assert!(without_code == write_in_pieces(&cut_once, &payload).0);
+            }
+        }
+    }
+
+    #[test]
+    fn full_table_holds_the_empty_piece_of_a_payload() {
+        for architecture in ARCHITECTURES {
+            let mut trimmed = template(architecture);
+            limit_header_room(&mut trimmed, HEADERS_WITH_ONE_CUT);
+            let first_cut = remove_text_pages(&mut trimmed);
+            let page = page_size(&trimmed);
+            let [beside, apart] = [0, 2].map(|pages| AddressRange {
+                start: first_cut.end + pages * page,
+                end: first_cut.end + (pages + 1) * page,
+            });
+
+            let code_to_the_end = (2 * page - 8, page - 8..2 * page - 8);
+            let code_in_the_middle = (4 * page, page - 8..3 * page - 8);
+            for (length, code) in [code_to_the_end, code_in_the_middle.clone()] {
+                let first = write_with_code(&trimmed, &create_payload(length), code);
+                assert_eq!(usize::from(read_ehdr(&first).e_phnum), HEADERS_WITH_ONE_CUT);
+                assert_eq!(cut_model(&first).capacity, CutCapacity::Cuts(0));
+                let mut refused = first.clone();
+                let result = remove_ranges(&mut refused, &[apart]);
+                assert_eq!(result, Err(ImageError::HeaderRoomExhausted));
+                assert!(refused == first);
+
+                let removable = [beside, apart].map(|range| RemovableBytes {
+                    range,
+                    contents: Contents::Code,
+                    can_be_cut: true,
+                    can_be_filled: true,
+                });
+                let plan = cut_model(&first).choose(&removable);
+                assert_eq!(plan.cuts, [beside]);
+                let mut cut_twice = first;
+                remove(&mut cut_twice, beside);
+                let (length, code) = code_in_the_middle.clone();
+                let built = write_with_code(&cut_twice, &create_payload(length), code);
+                assert_eq!(
+                    payload_segments(&built),
+                    [
+                        (PF_R, 0, page),
+                        (PF_R | PF_X, page, 2 * page),
+                        (PF_R, 3 * page, 2 * page),
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn payload_with_code_replaces_plain_one() {
+        for architecture in ARCHITECTURES {
+            let mut trimmed = template(architecture);
+            remove_text_pages(&mut trimmed);
+            for linked in [template(architecture), trimmed] {
+                let page = page_size(&linked);
+                let pointer_address = find_section(&linked, b".bun").sh_addr;
+                let mut replaced = write_in_pieces(&linked, &create_payload(3 * page))
+                    .0
+                    .unwrap();
+                let address = find_section(&replaced, b".bun").sh_addr;
+                assert_eq!(reserve_payload_segments(&mut replaced), Ok(true));
+
+                let (payload, code) = (create_payload(4 * page), page - 8..3 * page - 8);
+                let written = write_with_code(&replaced, &payload, code.clone());
+                let expected = [
+                    (PF_R, 0, page),
+                    (PF_R | PF_X, page, 2 * page),
+                    (PF_R, 3 * page, 2 * page),
+                ];
+                assert_eq!(payload_segments(&written), expected);
+                assert_eq!(find_section(&written, b".bun").sh_addr, address);
+                assert!(section_bytes(&written, b".bun")[size_of::<u64>()..] == payload);
+                let (_, linked_segment) = load_segment_at(&written, pointer_address);
+                assert!(linked_segment.p_vaddr + linked_segment.p_memsz <= address);
+                assert!(write_with_code(&written, &payload, code) == written);
+            }
         }
     }
 

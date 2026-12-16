@@ -7,6 +7,7 @@ use bun_sema::program::FileId;
 
 use super::testing::{default_settings, with_loaded_build, with_loaded_build_and_options};
 use super::{BoundProject, LoadedBuild};
+use crate::ir::generated::ModuleRequestKind;
 use crate::load::ProjectId;
 use crate::modules::{ModuleRef, Shape};
 
@@ -67,9 +68,7 @@ fn describe(files: &[(&str, &str)]) -> Vec<String> {
 fn describe_with_options(files: &[(&str, &str)], aot: AotOptions) -> Vec<String> {
     let settings = default_settings();
     let mut lines = with_loaded_build_and_options(files, &settings, aot, |build, loaded| {
-        let Ok(bound) = build.bind_modules(loaded) else {
-            panic!("the modules were not bound");
-        };
+        let bound = build.bind_modules(loaded);
         describe_project(loaded, &bound.projects.application)
     });
     lines.sort_by_key(|line| {
@@ -868,11 +867,27 @@ fn files_that_hand_a_value_of_a_json_file_on_run_for_whoever_reads_it() {
     }
 }
 
+#[test]
+fn wrapped_module_of_a_file_that_is_imported_stays() {
+    let bundle = "var wrap = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
+var require_x = wrap((exports) => { exports.x = 1; });
+export const x = require_x().x;
+";
+    let files = [
+        (
+            "main.mjs",
+            "import { x } from './bundle.mjs'; console.log(x);",
+        ),
+        ("bundle.mjs", bundle),
+    ];
+    for line in describe(&files) {
+        assert!(!line.contains("require_x = wrap"), "{line}");
+    }
+}
+
 fn describe_unused_classes(files: &[(&str, &str)]) -> Vec<String> {
     with_loaded_build(files, &default_settings(), |build, loaded| {
-        let Ok(bound) = build.bind_modules(loaded) else {
-            panic!("the modules were not bound");
-        };
+        let bound = build.bind_modules(loaded);
         let files = loaded.project(ProjectId::Application).loaded.files();
         let file = files.by_path.get(b"/project/main.mjs").unwrap();
         let hir = files.hir(file);
@@ -1054,10 +1069,11 @@ fn class_stored_under_a_name_that_nobody_reads_leaves_its_checks() {
     );
 }
 
-const NAME_OF_A_CLASS_BEHIND_A_REMOVED_IMPORT: [(&str, &str); 6] = [
+const NAME_OF_A_CLASS_BEHIND_A_REMOVED_IMPORT: [(&str, &str); 7] = [
+    ("main.mjs", "import './page.mjs';"),
     (
-        "main.mjs",
-        "import { C } from './p/index.mjs'; console.log(C); const m = await import('./p/b.mjs'); console.log(m);",
+        "page.mjs",
+        "import { C } from './p/index.mjs'; console.log(C); const m = await import('./p/b.mjs'); console.log(m); globalThis.late = () => require('./p/c.cjs');",
     ),
     ("p/package.json", r#"{ "name": "p", "sideEffects": false }"#),
     (
@@ -1074,9 +1090,7 @@ fn describe_checks(
     checks_what_is_written: bool,
 ) -> (Vec<String>, Option<(String, String)>) {
     with_loaded_build(files, &default_settings(), |build, loaded| {
-        let Ok(mut bound) = build.bind_modules(loaded) else {
-            panic!("the modules were not bound");
-        };
+        let mut bound = build.bind_modules(loaded);
         let graph = &mut bound.projects.application.graph;
         if checks_what_is_written {
             graph.check_every_written_importer();
@@ -1112,8 +1126,8 @@ fn root_does_not_check_an_importer_behind_an_import_that_is_removed() {
 #[test]
 fn root_does_not_check_a_name_that_it_takes_through_a_file_that_is_left_out() {
     let mut files = NAME_OF_A_CLASS_BEHIND_A_REMOVED_IMPORT.to_vec();
-    files[0].1 = "import { C, K1 } from './p/index.mjs'; console.log(C); const m = await import('./p/b.mjs'); console.log(m);";
-    files[2].1 = "export { C } from './c2.mjs'; export { K1 } from './a2.mjs';";
+    files[1].1 = "import { C, K1 } from './p/index.mjs'; console.log(C); const m = await import('./p/b.mjs'); console.log(m); globalThis.late = () => require('./p/c.cjs');";
+    files[3].1 = "export { C } from './c2.mjs'; export { K1 } from './a2.mjs';";
     files.push(("p/a2.mjs", "export { K1 } from './b.mjs';"));
     assert_eq!(
         describe_checks(&files, false),
@@ -1129,4 +1143,136 @@ fn check_of_a_copy_that_nothing_stores_is_found() {
     assert_eq!(roots, ["main.mjs", "p/b.mjs"]);
     let names = ("main.mjs".to_string(), "p/c.cjs".to_string());
     assert_eq!(found, Some(names));
+}
+
+fn describe_imports(files: &[(&str, &str)]) -> Vec<String> {
+    with_loaded_build(files, &default_settings(), |build, loaded| {
+        let bound = build.bind_modules(loaded);
+        let graph = &bound.projects.application.graph;
+        let files = loaded.project(ProjectId::Application).loaded.files();
+        let name_of = |file: FileId| {
+            let name = files.module(file).file_name();
+            name.strip_prefix(b"/project/")
+                .unwrap_or(name)
+                .as_bstr()
+                .to_string()
+        };
+        let mut lines = Vec::new();
+        for &file in graph.record_files() {
+            let imports = graph.requests(file).iter();
+            let imports = imports.filter(|it| it.kind() == ModuleRequestKind::Import);
+            let names: Vec<String> = imports
+                .filter_map(|it| match it.target {
+                    ModuleRef::File(target) => Some(name_of(target)),
+                    _ => None,
+                })
+                .collect();
+            if !names.is_empty() {
+                lines.push(format!("{}: {}", name_of(file), names.join(" ")));
+            }
+        }
+        lines.sort_unstable();
+        lines
+    })
+}
+
+const UNREAD_NAME_OF_AN_INDEX: [(&str, &str); 5] = [
+    ("main.mjs", "import './page.mjs';"),
+    (
+        "page.mjs",
+        "import { w } from './p/index.mjs'; const m = await import('./p/index.mjs'); console.log(m.z);",
+    ),
+    ("p/package.json", r#"{ "name": "p", "sideEffects": false }"#),
+    (
+        "p/index.mjs",
+        "export * from './owner.cjs'; export { w } from './owner.cjs';",
+    ),
+    (
+        "p/owner.cjs",
+        "console.log(); module.exports = { w: 1, z: 2 };",
+    ),
+];
+
+#[test]
+fn unread_import_stays_where_the_link_looks_its_name_up() {
+    let mut files = UNREAD_NAME_OF_AN_INDEX;
+    let page = format!(
+        "{} globalThis.late = () => require('./p/owner.cjs');",
+        files[1].1
+    );
+    files[1].1 = &page;
+    assert_eq!(
+        describe_imports(&files),
+        [
+            "main.mjs: page.mjs",
+            "p/index.mjs: p/owner.cjs",
+            "page.mjs: p/index.mjs"
+        ]
+    );
+}
+
+#[test]
+fn unread_import_goes_where_its_name_is_always_there() {
+    let mut files = UNREAD_NAME_OF_AN_INDEX;
+    files[4].1 = "module.exports = { w: 1, z: 2 };";
+    assert_eq!(
+        describe_imports(&files),
+        ["main.mjs: page.mjs", "p/index.mjs: p/owner.cjs"]
+    );
+}
+
+#[test]
+fn unread_import_goes_where_its_name_is_bound() {
+    let mut files = UNREAD_NAME_OF_AN_INDEX;
+    files[3].1 = "export const w = 1; export const z = 2;";
+    assert_eq!(describe_imports(&files[..4]), ["main.mjs: page.mjs"]);
+}
+
+#[test]
+fn unread_entry_point_import_is_kept() {
+    let mut files = UNREAD_NAME_OF_AN_INDEX;
+    files[3].1 = "export const w = 1; export const z = 2;";
+    files[1].0 = "main.mjs";
+    assert_eq!(describe_imports(&files[1..4]), ["main.mjs: p/index.mjs"]);
+}
+
+const UNREAD_NAME_OF_A_FILE_ON_A_CYCLE: [(&str, &str); 5] = [
+    (
+        "main.mjs",
+        "import * as shelf from './shelf.mjs'; console.log(shelf.label);",
+    ),
+    (
+        "shelf.mjs",
+        "import crate from './crate.cjs'; import { tag } from './box.cjs'; export const label = typeof crate.later;",
+    ),
+    (
+        "box.cjs",
+        "const crate = require('./crate.cjs'); module.exports = { tag: 'box' };\n\
+        module.exports.later = function () { return require('./shelf.mjs'); };",
+    ),
+    (
+        "crate.cjs",
+        "module.exports.later = function () { return require('./box.cjs'); };",
+    ),
+    ("package.json", r#"{ "name": "p", "sideEffects": false }"#),
+];
+
+#[test]
+fn unread_import_stays_where_a_root_checks_its_name() {
+    let files = UNREAD_NAME_OF_A_FILE_ON_A_CYCLE;
+    assert_eq!(
+        describe_imports(&files),
+        ["main.mjs: shelf.mjs", "shelf.mjs: crate.cjs box.cjs"]
+    );
+    assert_eq!(describe_checks(&files, false).0, ["main.mjs", "shelf.mjs"]);
+}
+
+#[test]
+fn unread_import_of_a_file_that_is_left_out_goes() {
+    let mut files = UNREAD_NAME_OF_A_FILE_ON_A_CYCLE;
+    files[3].1 = "module.exports.later = function () {};";
+    assert_eq!(
+        describe_imports(&files),
+        ["main.mjs: shelf.mjs", "shelf.mjs: crate.cjs"]
+    );
 }

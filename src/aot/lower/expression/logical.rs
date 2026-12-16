@@ -20,32 +20,40 @@ struct Level {
     join: BlockId,
 }
 
-fn where_left_side_goes_at_once(
+fn where_left_sides_go_at_once(
     levels: &[Level],
-    number: usize,
-) -> (Option<LocalVariable>, BlockId) {
-    let is_truthy = match levels[number].operator {
-        LogicalOperator::And => false,
-        LogicalOperator::Or => true,
-        LogicalOperator::Nullish => return (levels[number].result, levels[number].join),
+) -> SmallVec<[(Option<LocalVariable>, BlockId); 4]> {
+    let Some(last) = levels.last() else {
+        return SmallVec::new();
     };
-    for outer in number + 1..levels.len() {
-        match (levels[outer].operator, is_truthy) {
-            (LogicalOperator::And, false)
-            | (LogicalOperator::Or | LogicalOperator::Nullish, true) => {}
-            (LogicalOperator::And, true) | (LogicalOperator::Or, false) => {
-                return (None, levels[outer].rhs);
+    let mut where_falsy_goes = (last.result, last.join);
+    let mut where_truthy_goes = where_falsy_goes;
+    let mut answers: SmallVec<[(Option<LocalVariable>, BlockId); 4]> = levels
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(number, level)| match level.operator {
+            LogicalOperator::And => {
+                where_truthy_goes = (None, level.rhs);
+                where_falsy_goes
             }
-            (LogicalOperator::Nullish, false) => {
-                return (levels[outer - 1].result, levels[outer - 1].join);
+            LogicalOperator::Or => {
+                where_falsy_goes = (None, level.rhs);
+                where_truthy_goes
             }
-        }
-    }
-    let last = levels[levels.len() - 1];
-    (last.result, last.join)
+            LogicalOperator::Nullish => {
+                if let Some(inner) = number.checked_sub(1).map(|inner| levels[inner]) {
+                    where_falsy_goes = (inner.result, inner.join);
+                }
+                (level.result, level.join)
+            }
+        })
+        .collect();
+    answers.reverse();
+    answers
 }
 
-fn is_written_as_boolean(kind: ExprKind) -> bool {
+pub(in crate::lower) fn is_written_as_boolean(kind: ExprKind) -> bool {
     match kind {
         ExprKind::True | ExprKind::False | ExprKind::Unary { op: UnOp::Not, .. } => true,
         ExprKind::Binary { op, .. } => matches!(
@@ -116,6 +124,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         usage: ResultUsage,
         tail: Tail<'_>,
     ) -> ValueId {
+        if usage == ResultUsage::Value && self.is_boolean_chain_with_object_test(expression) {
+            return self.lower_condition_as_value(expression);
+        }
         let hir = self.file.hir;
         let decisions = self.file.decisions();
         let mut spine: SmallVec<[(ExprId, LogicalOperator, ExprId); 4]> = SmallVec::new();
@@ -152,6 +163,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 }
             })
             .collect();
+        let goes_at_once = match passes_by_operators {
+            true => where_left_sides_go_at_once(&levels),
+            false => SmallVec::new(),
+        };
 
         let mut exit_of_chain =
             (!spine.is_empty() && self.file.is_chain_root(innermost)).then(|| self.create_block());
@@ -166,7 +181,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 result, rhs, join, ..
             } = levels[number];
             let (result_at_once, at_once) = match passes_by_operators {
-                true => where_left_side_goes_at_once(&levels, number),
+                true => goes_at_once[number],
                 false => (result, join),
             };
             self.branch_on_logical_operator(value, operator, result_at_once, rhs, at_once);
@@ -232,6 +247,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 break;
             }
             let Branches { yes, no } = hir.branches(branches);
+            if let Some(answer) = self.find_answer_of_case(test) {
+                current = if answer { yes } else { no };
+                self.enter_counted_expression(current);
+                if answer {
+                    break;
+                }
+                continue;
+            }
             if decisions.is_dead_expr(yes) {
                 self.lower_test_with_known_answer(test, in_bun_run.is_dead_expr(yes));
                 current = no;
@@ -291,30 +314,24 @@ fn lower_part_of_comma(
 
 pub(super) fn lower_comma_prefix(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
-    expression: ExprId,
+    prefix: ExprId,
     usage: ResultUsage,
-) -> ExprId {
+) {
     let hir = lowering.file.hir;
     let mut rights: SmallVec<[ExprId; 8]> = SmallVec::new();
-    let mut innermost = expression;
+    let mut innermost = prefix;
     while let ExprKind::Binary {
         op: BinOp::Comma,
         left,
         right,
     } = hir[innermost].kind
+        && !is_decided(lowering.file, innermost)
     {
-        if innermost != expression && is_decided(lowering.file, innermost) {
-            break;
-        }
         rights.push(right);
         innermost = left;
     }
-    let Some((&last, earlier)) = rights.split_first() else {
-        unreachable!("lower_comma_prefix takes a comma expression");
-    };
     lower_part_of_comma(lowering, innermost, usage);
-    for &right in earlier.iter().rev() {
+    for &right in rights.iter().rev() {
         lower_part_of_comma(lowering, right, usage);
     }
-    last
 }

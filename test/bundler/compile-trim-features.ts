@@ -64,7 +64,7 @@ const table: TrimTable | undefined = readTableOfThisBun();
 export const canTrim: boolean = table !== undefined;
 
 /** What a build with --trim says. */
-export function probeTrim(): { stderr: string; exitCode: number } {
+export function probeTrim(): { stderr: string; exitCode: number | null } {
   using probe = tempDir("compile-trim-probe", { "hello.ts": 'console.log("hello world");' });
   const probed = Bun.spawnSync({
     cmd: [bunExe(), "build", "--compile", "--trim", "hello.ts", "--outfile", "hello"],
@@ -112,6 +112,7 @@ export function textOf(feature: FeatureName): string {
 
 export function saysFeatureWasRemoved(stderr: string, feature: FeatureName): boolean {
   if (stderr.includes(`--trim removed ${textOf(feature)} from this executable`)) return true;
+  if (stderr.includes(`This executable doesn't include ${textOf(feature)}, but the program needs it`)) return true;
   // One of Bun's own modules may catch the error and put its message into one of its own: util.inspect into an AssertionError, inspector.open() into the line that Node prints.
   if (stderr.includes(`rror: ${textOf(feature)} was removed by --trim because your code never uses it by name.`))
     return true;
@@ -189,6 +190,13 @@ function nameOf(index: number): FeatureName {
 export function featuresThatKeep(address: number, removed: readonly FeatureName[]): FeatureName[] | undefined {
   const range = table?.ranges.find(({ start, end }) => start <= address && address < end);
   return range && table!.sets[range.set]!.map(nameOf).filter(name => !removed.includes(name));
+}
+
+// How many bytes of this Bun leave with `removed` while every other feature stays.
+export function bytesThatLeaveWith(removed: readonly FeatureName[]): number {
+  return (table?.ranges ?? [])
+    .filter(({ set }) => table!.sets[set]!.every(index => removed.includes(nameOf(index))))
+    .reduce((sum, { start, end }) => sum + end - start, 0);
 }
 
 // Where the bytes that go with `feature` are in this Bun, given the features that were removed from an executable.
@@ -269,4 +277,4 @@ export function removedOnlyWith(name: string): string[] {
   return chosen.slice(1).map(each => each.name);
 }
 
-declare("a Bun that trims", () => (canTrim ? undefined : "this build of Bun doesn't support --trim"));
+declare("--trim support", () => (canTrim ? undefined : "this build of Bun doesn't support --trim"));

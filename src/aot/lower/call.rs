@@ -1,29 +1,38 @@
 mod array_makers;
+mod assignment_of_literals;
 mod assignment_to_new_object;
 mod callee;
+mod copied_factory;
 mod evaluated_text;
 mod intrinsic;
 mod intrinsic_call;
 mod intrinsic_operation;
+mod prototype_makers;
+#[cfg(test)]
+mod tests;
 mod written_operands;
 
+use bun_sema::atom::known;
+use bun_sema::bind::{Binding, CodeUnit, FunctionFlags};
 use bun_sema::fold::Constant;
-use bun_sema::hir::{Call, ExprId, ExprKind, FnId, IdList};
+use bun_sema::hir::{Call, Chain, ExprId, ExprKind, Flags, FnId, IdList, MemberKey, NodeData};
 use smallvec::SmallVec;
 
 use super::expression::{self, Evaluation, Tail, TailCast};
 use super::function::{self, EntryArguments};
-use super::{FileLowering, FunctionLowering, scope};
+use super::{FileLowering, FunctionLowering, parameters, scope};
 use crate::builtins::id::BuiltinId;
 use crate::builtins::{Resolved, builtin_value_of, table};
 use crate::ir::{
-    DeclaredType, ExpectedResultId, PositionFlags, PropertyKey, PropertyKeyId, StringId, TypeTable,
-    ValueId,
+    DeclaredType, Edge, ExpectedResultId, FunctionKey, PositionFlags, PropertyKey, PropertyKeyId,
+    StringId, TypeTable, ValueId,
 };
+use crate::load::SourceKind;
 
 use crate::modules::ModuleRef;
 
 pub(in crate::lower) use self::intrinsic::lower_intrinsic_expression;
+pub(in crate::lower) use self::prototype_makers::PrototypeMakers;
 
 #[derive(Clone)]
 pub(crate) enum Arguments {
@@ -54,11 +63,17 @@ impl Callee {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(in crate::lower) enum Inlining {
+    Allowed,
+    Never,
+    InPlace,
+}
+
 #[derive(Copy, Clone)]
 pub(in crate::lower) struct CallOptions<'t> {
     pub(in crate::lower) tail: Tail<'t>,
-    pub(in crate::lower) is_never_inlined: bool,
-    pub(in crate::lower) is_done_in_place: bool,
+    pub(in crate::lower) inlining: Inlining,
     pub(in crate::lower) call_number: Option<u32>,
 }
 
@@ -107,15 +122,40 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         call: ExprId,
         evaluation: Evaluation<'_>,
     ) -> ValueId {
+        if !self.loose_loops.is_empty()
+            && let Some(value) = self.try_lower_closing_call(call)
+        {
+            return value;
+        }
         let (hir, bound, builtins) = (self.file.hir, self.file.bound, self.file.builtins);
         let site = call_site(self.file, call);
         let exit = evaluation.chain_exit;
         let inner = self.file.skip_type_syntax(site.callee);
         if bound.eval_scope(call).is_some() {
-            return scope::lower_direct_eval(self, call);
+            return scope::lower_direct_eval(self, call, evaluation.tail);
+        }
+        if let ExprKind::Fn(function) = hir[inner].kind
+            && hir.is_evaluated_function(function)
+        {
+            self.set_position(hir.replaced_callee_position(hir[function].start));
+            self.emit_test_of_replaced_callee(known::Function, BuiltinId::Function);
+        }
+        if let ExprKind::Call(id) = hir[call].kind {
+            if hir.is_settled_eval(id) {
+                return scope::lower_direct_eval(self, call, evaluation.tail);
+            }
+            if !hir.known_evaluations_of(id).is_empty() {
+                return self.lower_known_function_call(call, id, evaluation.tail);
+            }
         }
         if matches!(hir[site.callee].kind, ExprKind::Super) {
             return self.lower_super_call(call);
+        }
+        if matches!(evaluation.tail, Tail::Yes { casts: None })
+            && matches!(hir[call].kind, ExprKind::Call(_))
+            && let Some(value) = self.try_lower_self_tail_call(call, site)
+        {
+            return value;
         }
         let is_in_tail_position = matches!(evaluation.tail, Tail::Yes { .. });
         let outer = std::mem::replace(&mut self.is_call_in_tail_position, is_in_tail_position);
@@ -125,21 +165,36 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return value;
         }
         if let Some(function) = self.file.scopes.function_called_by_name(call) {
+            if let Some(value) = self.try_lower_private_state_call(call) {
+                return value;
+            }
+            if let Some(value) = self.try_lower_certain_helper(call) {
+                return value;
+            }
             return self.lower_call_of_declaration(call, site, function, evaluation.tail);
         }
         if let Some(value) = self.try_lower_export_definition(call) {
             return value;
         }
+        if let Some(value) = self.try_lower_definition_of_getters(call) {
+            return value;
+        }
+        if let Some(value) = self.try_lower_copy_of_getters(call) {
+            return value;
+        }
         if let Some(value) = self.try_lower_known_call(call) {
             return value;
         }
-        let (is_resolved, named) = match builtins.of_expr(inner) {
+        if let Some(value) = self.try_lower_call_of_new_function(call, site, evaluation.tail) {
+            return value;
+        }
+        let resolved = builtins.of_expr(inner);
+        let named = match resolved {
             Some(Resolved::Intrinsic(intrinsic)) => {
                 return intrinsic::lower_intrinsic_call(self, call, intrinsic, evaluation);
             }
-            Some(Resolved::Builtin(path)) => (true, Some(path.id)),
-            Some(Resolved::DynamicGlobal(_)) => (true, None),
-            None => (false, None),
+            Some(Resolved::Builtin(path)) => Some(path.id),
+            Some(Resolved::DynamicGlobal(_)) | None => None,
         };
         if let Some(text) = builtins.evaluated_text(call) {
             return self.lower_evaluated_text_call(call, text, exit, evaluation.tail);
@@ -148,14 +203,148 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return value;
         }
 
-        let expected = match is_resolved {
-            true => None,
-            false => self.file.find_callee_by_signature(call),
+        let expected = match resolved {
+            Some(_) => None,
+            None => self.file.find_callee_by_signature(call),
         };
         let mut callee = self.lower_callee(site.callee, exit, expected);
         callee.function = self.leave_chain_if_nullish(site, callee.function, exit);
-        let arguments = self.lower_arguments(site.args);
+        let arguments = match self.lower_arguments_behind_parameters(site) {
+            Some(arguments) => arguments,
+            None => self.lower_arguments(site.args),
+        };
         self.emit_call_of_named(call, site, named, callee, arguments, evaluation.tail)
+    }
+
+    /// Nothing else in the function names its arguments object.
+    fn is_only_mention_of_arguments(&self, list: ExprId) -> bool {
+        let (hir, bound) = (self.file.hir, self.file.bound);
+        let FunctionKey::Source(source) = self.key else {
+            return false;
+        };
+        let function = source.function;
+        let list = self.file.skip_type_syntax(list);
+        let other_ways = FunctionFlags::HAS_DIRECT_EVAL | FunctionFlags::HAS_ARGUMENTS_VARIABLE;
+        let resumes = Flags::ASYNC | Flags::GENERATOR;
+        matches!(hir[list].kind, ExprKind::Ident(_))
+            && bound.binding(list) == Binding::Arguments(CodeUnit::Function(function))
+            && bound.dynamic_lookup_scope(NodeData::Expr(list)).is_none()
+            && !bound.function_flags(function).intersects(other_ways)
+            && !hir[function].flags.intersects(resumes)
+            && self.file.scopes.names_arguments_once(function)
+    }
+
+    /// What `Array.prototype.slice.call(arguments, n)` passes on, with the list of the arguments behind the parameters in place of the arguments object.
+    fn lower_arguments_behind_parameters(&mut self, site: Call) -> Option<Arguments> {
+        let hir = self.file.hir;
+        let callee = self.file.skip_type_syntax(site.callee);
+        let ExprKind::Dot {
+            obj,
+            name: known::call,
+            chain: Chain::No,
+            ..
+        } = hir[callee].kind
+        else {
+            return None;
+        };
+        let mut written = hir.ids(site.args);
+        let list = written.next()?;
+        let start = match written.next() {
+            Some(start) => Some(parameters::literal_position(hir, start)?),
+            None => None,
+        };
+        if !self.is_only_mention_of_arguments(list)
+            || written.next().is_some()
+            || written_operands::find_locked_builtin(self.file, obj)
+                != Some(BuiltinId::ArrayPrototypeSlice)
+        {
+            return None;
+        }
+        let rest = self.builder.hidden_rest()?;
+        let number_of_parameters = self.builder.function().parameters.len() as u32;
+        let first = start.unwrap_or(0).checked_sub(number_of_parameters)?;
+        let mut values = SmallVec::from_slice(&[rest]);
+        if start.is_some() {
+            values.push(self.builder.integer(i64::from(first)));
+        }
+        Some(Arguments::Values(values))
+    }
+
+    // `(function () { .. }).call(object, value)`: a new function has no member of its own under this name, so the call enters it.
+    fn try_lower_call_of_new_function(
+        &mut self,
+        call: ExprId,
+        site: Call,
+        tail: Tail<'_>,
+    ) -> Option<ValueId> {
+        let hir = self.file.hir;
+        let access = self.file.skip_type_syntax(site.callee);
+        let ExprKind::Dot {
+            obj,
+            name: known::call,
+            chain: Chain::No,
+            ..
+        } = hir[access].kind
+        else {
+            return None;
+        };
+        let arguments: SmallVec<[ExprId; 4]> = hir.ids(site.args).collect();
+        let replaced = self.file.inputs.replaced_builtins;
+        let is_replaced = replaced
+            .binary_search(&(BuiltinId::FunctionPrototypeCall as u32))
+            .is_ok();
+        let function = self.file.skip_type_syntax(obj);
+        if !matches!(hir[function].kind, ExprKind::Fn(_))
+            || !matches!(site.chain, Chain::No)
+            || !matches!(tail, Tail::No)
+            || intrinsic::has_spread(hir, &arguments)
+            || is_replaced
+        {
+            return None;
+        }
+        let fixed = self.file.inputs.fixed_builtins;
+        fixed.note(BuiltinId::FunctionPrototypeCall);
+        let function = self.lower_expression(obj);
+        let mut values: SmallVec<[ValueId; 4]> = arguments
+            .iter()
+            .map(|&argument| self.lower_expression(argument))
+            .collect();
+        let this = match values.is_empty() {
+            true => self.builder.undefined(),
+            false => values.remove(0),
+        };
+        let options = CallOptions {
+            tail: Tail::No,
+            inlining: Inlining::Allowed,
+            call_number: None,
+        };
+        let expected = self.find_expected_result(call);
+        self.set_position(self.file.call_position(site));
+        let callee = Callee::without_key(function, Some(this), None);
+        let arguments = Arguments::Values(values);
+        let value = self.emit_call_with_expected_result(callee, arguments, options, expected);
+        self.set_position(hir[call].pos);
+        Some(self.claim_call_result(call, value))
+    }
+
+    pub(super) fn emit_call_of_declaration(
+        &mut self,
+        call: ExprId,
+        function: FnId,
+        arguments: Arguments,
+    ) -> ValueId {
+        let Arguments::Values(mut values) = arguments else {
+            unreachable!("a call with a spread argument reads its callee");
+        };
+        self.convert_arguments(call, &mut values);
+        let id = function::declare_source_function(self.file, function, None);
+        let arguments = EntryArguments {
+            this: None,
+            new_target: None,
+            parameters: &values,
+        };
+        let value = self.emit_direct_call(id, arguments);
+        self.claim_call_result(call, value)
     }
 
     fn lower_call_of_declaration(
@@ -171,7 +360,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.convert_arguments(call, &mut values);
         let id = function::declare_source_function(self.file, function, None);
         self.set_position(self.file.call_position(site));
-        self.quote_if_next_fails(call);
+        self.quote_call_if_callee_fails(call, site);
         let arguments = EntryArguments {
             this: None,
             new_target: None,
@@ -184,9 +373,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 self.claim_call_result(call, value)
             }
             Tail::Yes { casts } => {
-                let position = self.file.find_position_of_returned_call(call);
                 let cast = TailCast {
-                    positions: std::slice::from_ref(&position),
+                    position: self.file.find_position_of_returned_call(call),
                     outer: casts,
                     breaks_no_int32_promise: self.enters_int32_promise_behind_return(casts)
                         && self.file.breaks_no_int32_promise(call),
@@ -215,7 +403,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     pub(in crate::lower) fn lower_new(&mut self, expression: ExprId, tail: Tail<'_>) -> ValueId {
-        let builtins = self.file.builtins;
+        let (hir, builtins) = (self.file.hir, self.file.builtins);
+        if let ExprKind::New(id) = hir[expression].kind
+            && !hir.known_evaluations_of(id).is_empty()
+        {
+            return self.lower_known_function_call(expression, id, tail);
+        }
         if let Some(text) = builtins.evaluated_text(expression) {
             return self.lower_evaluated_text_call(expression, text, None, tail);
         }
@@ -225,7 +418,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
         let function = self.lower_expression(site.callee);
         let callee = Callee::without_key(function, None, self.file.find_callee_name(site.callee));
+        let hir = self.file.hir;
+        let mut handed = hir
+            .ids(site.args)
+            .map(|argument| hir.skip_type_assertions(argument));
+        let only = handed.next().filter(|_| handed.next().is_none());
+        let around = std::mem::replace(&mut self.only_argument_of_construction, only);
         let arguments = self.lower_arguments_of_construction(site);
+        self.only_argument_of_construction = around;
         let value = self.emit_new_expression(expression, callee, arguments);
         self.record_state_creation(expression, function, value);
         value
@@ -331,8 +531,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 expected_result,
                 called_builtin,
                 options.call_number,
-                options.is_never_inlined,
-                options.is_done_in_place,
+                options.inlining == Inlining::Never,
+                options.inlining == Inlining::InPlace,
             ),
             Arguments::List(list) => self.builder.call_list(
                 callee.function,
@@ -357,7 +557,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let mut cast_positions: SmallVec<[DeclaredType; 4]> = SmallVec::new();
                 let mut next = casts;
                 while let Some(cast) = next {
-                    cast_positions.extend_from_slice(cast.positions);
+                    cast_positions.push(cast.position);
                     next = cast.outer;
                 }
                 let owes_no_proof = casts.is_some_and(|cast| cast.breaks_no_int32_promise);
@@ -372,7 +572,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             |position: &DeclaredType| position.flags.contains(PositionFlags::IS_INT32_PROMISE);
         let mut next = casts;
         while let Some(cast) = next {
-            if cast.positions.iter().any(is_promise) {
+            if is_promise(&cast.position) {
                 return true;
             }
             next = cast.outer;
@@ -398,24 +598,29 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         call: ExprId,
         site: Call,
         named: Option<BuiltinId>,
-        callee: Callee,
+        mut callee: Callee,
         mut arguments: Arguments,
         tail: Tail<'_>,
     ) -> ValueId {
         let hir = self.file.hir;
         self.convert_argument_values(call, &mut arguments);
+        let is_of_program = self.file.inputs.sources.kind(self.file.file) == SourceKind::Program;
+        if named == Some(BuiltinId::NodeModuleCreateRequire) && is_of_program {
+            callee.this = Some(self.emit_this_by_which_the_program_vouches(&callee));
+        }
         if matches!(hir[call].kind, ExprKind::Call(_)) && named.is_some_and(table::stubs_global) {
             arguments = self.hand_global_object_to_stub(arguments);
         }
+        self.file.intern_key_written_at_definition(site, named);
+        self.file.intern_keys_passed_to_callback(site);
         let options = CallOptions {
             tail: Tail::No,
-            is_never_inlined: false,
-            is_done_in_place: false,
+            inlining: Inlining::Allowed,
             call_number: self.file.number_symbol_call(call, named),
         };
         let expected = self.find_expected_result(call);
         self.set_position(self.file.call_position(site));
-        self.quote_if_next_fails(call);
+        self.quote_call_if_callee_fails(call, site);
         match tail {
             Tail::No => {
                 let value =
@@ -424,9 +629,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 self.claim_call_result(call, value)
             }
             Tail::Yes { casts } => {
-                let position = self.file.find_position_of_returned_call(call);
                 let cast = TailCast {
-                    positions: std::slice::from_ref(&position),
+                    position: self.file.find_position_of_returned_call(call),
                     outer: casts,
                     breaks_no_int32_promise: self.enters_int32_promise_behind_return(casts)
                         && self.file.breaks_no_int32_promise(call),
@@ -438,6 +642,26 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
+    fn emit_this_by_which_the_program_vouches(&mut self, callee: &Callee) -> ValueId {
+        let this = self.builder.create_variable(None);
+        let written = callee.this.unwrap_or_else(|| self.builder.undefined());
+        self.builder.write_variable(this, written);
+        let real = self.emit_builtin_itself(BuiltinId::NodeModuleCreateRequire);
+        let is_real = self.builder.strict_eq(callee.function, real);
+        let by_real = self.create_block();
+        let done = self.create_block();
+        self.builder
+            .branch(is_real, Edge::to(by_real), Edge::to(done));
+
+        self.continue_in(by_real);
+        let word = self.emit_builtin_itself(BuiltinId::PrivateGlobalsCreateCommonJSModule);
+        self.builder.write_variable(this, word);
+        self.jump(done);
+
+        self.continue_in(done);
+        self.builder.read_variable(this)
+    }
+
     fn emit_new_expression(
         &mut self,
         expression: ExprId,
@@ -447,6 +671,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.convert_argument_values(expression, &mut arguments);
         self.set_position(self.file.construct_position(expression));
         self.quote_if_next_fails(expression);
+        if let Some(start) = self.file.construction_start(expression) {
+            self.builder.set_construction_start(start);
+        }
         let value = self.emit_construct(callee.function, arguments, callee.name);
         self.set_position(self.file.hir[expression].pos);
         self.claim_call_result(expression, value)
@@ -471,6 +698,27 @@ pub(crate) fn emit_call(
     emit_call_of(lowering, callee, arguments)
 }
 
+/// The call of a function that the build made of a text that is evaluated. Stacks show `eval` in front of the caller.
+pub(in crate::lower) fn emit_call_by_eval(
+    lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
+    function: ValueId,
+    this: Option<ValueId>,
+) -> ValueId {
+    let called_builtin = Some(BuiltinId::Eval);
+    lowering.builder.call(
+        function,
+        this,
+        &[],
+        None,
+        None,
+        None,
+        called_builtin,
+        None,
+        false,
+        false,
+    )
+}
+
 pub(in crate::lower) fn emit_call_of(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     callee: Callee,
@@ -478,8 +726,7 @@ pub(in crate::lower) fn emit_call_of(
 ) -> ValueId {
     let options = CallOptions {
         tail: Tail::No,
-        is_never_inlined: false,
-        is_done_in_place: false,
+        inlining: Inlining::Allowed,
         call_number: None,
     };
     lowering.emit_call_at(callee, arguments, options)
@@ -519,6 +766,66 @@ impl FileLowering<'_, '_, '_, '_> {
             self.fragment.property_keys.intern(key);
         }
         Some(number)
+    }
+
+    fn intern_key_written_at_definition(&mut self, site: Call, named: Option<BuiltinId>) {
+        let place = match named {
+            Some(BuiltinId::ObjectDefineProperty | BuiltinId::ReflectDefineProperty) => 1,
+            Some(
+                BuiltinId::ObjectPrototype__defineGetter__
+                | BuiltinId::ObjectPrototype__defineSetter__,
+            ) => 0,
+            _ => return,
+        };
+        if let Some(written) = self.hir.ids(site.args).nth(place)
+            && let Some(key) = self.find_constant_key(written)
+        {
+            self.fragment.note_key_laid_by_descriptor(key);
+        }
+    }
+
+    /// `["x", "y"].forEach(function (key) { C.prototype[key] = .. })`: the link resolves the stores to the names.
+    fn intern_keys_passed_to_callback(&mut self, site: Call) {
+        let hir = self.hir;
+        let Some((list, MemberKey::Name(_))) = hir.member_key(self.skip_type_syntax(site.callee))
+        else {
+            return;
+        };
+        let callback = hir.ids(site.args).next();
+        let passes_function = callback.is_some_and(|callback| {
+            matches!(hir[self.skip_type_syntax(callback)].kind, ExprKind::Fn(_))
+        });
+        if passes_function {
+            self.intern_keys_of_written_list(list);
+        }
+    }
+
+    /// `for (const key of ["x", "y"]) C.prototype[key] = ..`
+    pub(in crate::lower) fn intern_keys_of_written_list(&mut self, list: ExprId) {
+        let hir = self.hir;
+        let ExprKind::Array(elements) = hir[self.skip_type_syntax(list)].kind else {
+            return;
+        };
+        for element in hir.ids(elements) {
+            let element = self.skip_type_syntax(element);
+            match hir[element].kind {
+                ExprKind::Array(row) => {
+                    for part in hir.ids(row) {
+                        self.intern_key_of_constant_string(part);
+                    }
+                }
+                _ => self.intern_key_of_constant_string(element),
+            }
+        }
+    }
+
+    fn intern_key_of_constant_string(&mut self, value: ExprId) {
+        let constant = expression::find_constant(self, value);
+        let constant =
+            constant.or_else(|| expression::find_constant_outside_dead_zone(self, value));
+        if let Some(Constant::String(text)) = constant {
+            self.atom_key(text);
+        }
     }
 
     fn intern_key_of_registered_symbol(&mut self, call: ExprId) {

@@ -3,7 +3,7 @@ use bun_sema::check::aot::{
     BuiltinClassIndex, BuiltinTypeClass, BuiltinTypePath, BuiltinValueIndex, BuiltinValuePath,
     Denotation,
 };
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::sync::OnceLock;
 

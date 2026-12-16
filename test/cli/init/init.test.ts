@@ -1,32 +1,50 @@
-import { beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import fs, { readdirSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import path from "path";
+import { installEnv, TestRegistry } from "registry";
+import { npmAtOneMoment } from "../../_util/npm-at-one-moment";
 
 // Whether `bun init` emits CLAUDE.md depends on a `claude` binary being on
 // PATH, which varies by CI machine — disable the detection so the directory
 // snapshots are stable everywhere.
-const initEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
+const realInstallEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
+
+// Every `bun init` runs `bun install`, and goes on if that fails. For the tests of what `bun init` itself writes, the
+// registry has empty packages for the blank template and nothing for the others.
+const storage = tempDir("bun-init-registry", {});
+const registry = new TestRegistry({ storage: String(storage) }).start();
+const initEnv = { ...installEnv(String(storage), realInstallEnv), BUN_CONFIG_REGISTRY: registry.url };
+
+beforeAll(async () => {
+  for (const [name, version] of [
+    ["typescript", "7.0.0"],
+    ["@types/bun", "1.0.0"],
+  ]) {
+    const manifest = { name, version };
+    const tarball = `${path.posix.basename(name)}-${version}.tgz`;
+    await Bun.write(
+      path.join(String(storage), name, "package.json"),
+      JSON.stringify({
+        name,
+        "dist-tags": { latest: version },
+        "versions": { [version]: { ...manifest, dist: { tarball: `${registry.url}${name}/-/${tarball}` } } },
+      }),
+    );
+    await Bun.Archive.write(
+      path.join(String(storage), name, tarball),
+      { "package/package.json": JSON.stringify(manifest) },
+      { compress: "gzip" },
+    );
+  }
+});
+
+afterAll(() => {
+  registry.stop();
+  storage[Symbol.dispose]();
+});
 
 (isWindows ? describe : describe.concurrent)("bun init", () => {
-  // Every test's `bun init` runs a real `bun install`. bun dedupes downloads
-  // within a process but not across them, so on a cold CI cache the concurrent
-  // inits each re-fetch the same tarballs. Prime the shared install cache once,
-  // serially: `--react=shadcn`'s lockfile is a superset of the other react
-  // templates', and `-y` covers the blank template (typescript + @types/bun).
-  beforeAll(async () => {
-    for (const flag of ["-y", "--react=shadcn"]) {
-      const temp = tempDirWithFiles("bun-init-cache-prime", {});
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "init", flag],
-        cwd: temp,
-        stdio: ["ignore", "ignore", "ignore"],
-        env: initEnv,
-      });
-      await proc.exited;
-    }
-  }, 240_000);
-
   test("bun init works", async () => {
     await using temp = tempDir("bun-init-works", {});
 
@@ -141,6 +159,35 @@ const initEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
     expect(output).not.toContain("EndOfStream");
     expect(exitCode).toBe(0);
     expect(fs.existsSync(path.join(temp, "package.json"))).toBe(false);
+  });
+
+  test.skipIf(isWindows)("bun init marks the selection without color and confirms a pick by number", async () => {
+    await using temp = tempDir("bun-init-menu", {});
+
+    const decoder = new TextDecoder();
+    let output = "";
+    const menu = Promise.withResolvers<void>();
+    const namePrompt = Promise.withResolvers<void>();
+    await using terminal = new Bun.Terminal({
+      data(_, chunk: Uint8Array) {
+        output += decoder.decode(chunk, { stream: true });
+        if (output.includes("Library")) menu.resolve();
+        if (output.includes("package name")) namePrompt.resolve();
+      },
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "init"], cwd: temp, env: initEnv, terminal });
+
+    await Promise.race([menu.promise, proc.exited]);
+    terminal.write("3");
+    await Promise.race([namePrompt.promise, proc.exited]);
+
+    expect(Bun.stripANSI(output).trim().split(/\r?\n/).slice(0, -1)).toEqual([
+      "? Select a project template - Press return to submit.",
+      ">   Blank",
+      "    React",
+      "    Library",
+      "✓ Select a project template: Library",
+    ]);
   });
 
   test("bun init in folder", async () => {
@@ -444,6 +491,49 @@ const initEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
     30_000,
   );
 
+  test.each(["--react", "--react=tailwind", "--react=shadcn"])(
+    "bun init %s writes a server that is in development under --hot and --watch, unless NODE_ENV is production",
+    async flag => {
+      await using temp = tempDir("bun-init-server-mode", {});
+      const run = async (NODE_ENV: string | undefined, ...args: string[]) => {
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), ...args],
+          cwd: temp,
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...initEnv, PORT: "0", NODE_ENV },
+          // --watch starts a process that crashed again.
+          timeout: 25_000,
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { NODE_ENV, args, stdout: stdout.replace(/🚀.*\n/, "").trim(), stderr, exitCode };
+      };
+      expect(await run(undefined, "init", flag)).toMatchObject({ exitCode: 0 });
+      expect(JSON.parse(fs.readFileSync(path.join(temp, "package.json"), "utf8")).scripts).toMatchObject({
+        dev: "bun --hot src/index.ts",
+        start: "NODE_ENV=production bun src/index.ts",
+      });
+      fs.appendFileSync(path.join(temp, "src/index.ts"), "export { server };\n");
+      const build = ["build", "--target=bun", "--production", "--external=*.html", "--outfile=src/built.js"];
+      expect(await run(undefined, ...build, "src/index.ts")).toMatchObject({ exitCode: 0 });
+      // --hot and --watch keep the process after an error.
+      const mode = `console.log(await import(process.argv[2]).then(it => it.server.development, String));`;
+      fs.writeFileSync(path.join(temp, "mode.ts"), mode + "process.exit(0);");
+
+      const rows = [
+        [undefined, ["--hot", "mode.ts", "./src/index.ts"], "true"],
+        [undefined, ["--watch", "mode.ts", "./src/index.ts"], "true"],
+        [undefined, ["mode.ts", "./src/index.ts"], "false"],
+        ["development", ["mode.ts", "./src/index.ts"], "false"],
+        ["production", ["--hot", "mode.ts", "./src/index.ts"], "false"],
+        [undefined, ["--watch", "mode.ts", "./src/built.js"], "false"],
+      ] as const;
+      expect(await Promise.all(rows.map(([NODE_ENV, args]) => run(NODE_ENV, ...args)))).toMatchObject(
+        rows.map(([NODE_ENV, args, stdout]) => ({ NODE_ENV, args, stdout, exitCode: 0 })),
+      );
+    },
+    30_000,
+  );
+
   // Every template declares `typescript: "^7"`, so the `bun install` that
   // `bun init` runs installs TypeScript 7. Typecheck and build with that
   // exact install. https://github.com/oven-sh/bun/issues/33050
@@ -456,7 +546,7 @@ const initEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
         cmd: [bunExe(), "init", flag],
         cwd: temp,
         stdio: ["ignore", "pipe", "pipe"],
-        env: initEnv,
+        env: { ...realInstallEnv, ...npmAtOneMoment() },
       });
       const [initStdout, initStderr, initExited] = await Promise.all([
         init.stdout.text(),
@@ -555,7 +645,12 @@ const initEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
         cmd: [bunExe(), "init", "-y", "app"],
         cwd: temp,
         stdio: ["ignore", "ignore", "inherit"],
-        env: { ...bunEnv, PATH: `${path.join(temp, "bin")}:${bunEnv.PATH}`, CURSOR_AGENT_RULE_DISABLED: "1" },
+        env: {
+          ...initEnv,
+          BUN_AGENT_RULE_DISABLED: undefined,
+          PATH: `${path.join(temp, "bin")}:${bunEnv.PATH}`,
+          CURSOR_AGENT_RULE_DISABLED: "1",
+        },
       });
       expect(await init.exited).toBe(0);
       expect(fs.readFileSync(path.join(temp, "app/CLAUDE.md"), "utf8")).toStartWith("Default to using Bun");
@@ -608,7 +703,8 @@ const initEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
       cwd: temp,
       stdio: ["ignore", "inherit", "inherit"],
       env: {
-        ...bunEnv,
+        ...initEnv,
+        BUN_AGENT_RULE_DISABLED: undefined,
         // Simulate Cursor being installed via CURSOR_TRACE_ID env var
         CURSOR_TRACE_ID: "test-trace-id",
       },

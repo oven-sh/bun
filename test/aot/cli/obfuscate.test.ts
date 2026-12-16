@@ -4,6 +4,7 @@ import { closeSync, existsSync, openSync, readdirSync, readFileSync, writeFileSy
 import { open } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { built, slot, spawned } from "../harness/commands";
+import { bytesAndStoredStrings } from "../harness/executable-bytes";
 import { buildFlags } from "../harness/flags";
 import { describe, test } from "../supported";
 
@@ -235,9 +236,13 @@ console.log(new Function("a", "b", "return a " + (process.argv.length > 90 ? "-"
 
         const executable = await compile(folder, "obfuscated", buildFlags.obfuscate);
         const obfuscated = await spawned([executable], folder, env);
-        expect({ ...obfuscated }).toMatchObject({ stdout: plain.stdout, stderr: plain.stderr, exitCode: 0 });
+        // What require.resolve() gives is a path in the executable too, not one of the machine that built it.
+        const paths = plain.stdout.split("\n")[1];
+        const resolved = paths.slice(0, paths.indexOf(",")).replace("readsItsOwnPath", "isResolved");
+        const stdout = plain.stdout.replace(/(?<=\/readsItsOwnPath\.ts ).*(?= required$)/m, () => resolved);
+        expect({ ...obfuscated }).toMatchObject({ stdout, stderr: plain.stderr, exitCode: 0 });
 
-        const bytes = readFileSync(executable);
+        const bytes = bytesAndStoredStrings(executable);
         const held = (name: string) => bytes.includes(name);
         // A require() keeps the name that it spells: "./requiredByName".
         const unread = [
@@ -255,9 +260,9 @@ console.log(new Function("a", "b", "return a " + (process.argv.length > 90 ? "-"
         expect(readMap(executable).sources.map(source => basename(source))).toEqual(
           expect.arrayContaining(["unreadWhole.ts", "unreadLazy.ts"]),
         );
-        expect(unread.filter(name => readFileSync(join(folder, executableName("plain"))).includes(name))).toEqual(
-          unread,
-        );
+        expect(
+          unread.filter(name => bytesAndStoredStrings(join(folder, executableName("plain"))).includes(name)),
+        ).toEqual(unread);
       }),
     buildLimit,
   );
@@ -299,7 +304,14 @@ for (const load of loads) await load().catch(error => console.log(said(error)));
           "wantsPackage",
         ]);
         const obfuscated = await spawned([await compile(folder, "obfuscated", buildFlags.obfuscate)], folder, env);
-        expect({ ...obfuscated }).toMatchObject({ stdout: plain.stdout, stderr: plain.stderr, exitCode: 0 });
+        // The error of a require() that would have to wait names the module by its number.
+        const withoutPath = (text: string) => text.replace(/async module "[^"]*"/, "async module");
+        expect(obfuscated.stdout).toMatch(/async module "#\d+"/);
+        expect({ ...obfuscated, stdout: withoutPath(obfuscated.stdout) }).toMatchObject({
+          stdout: withoutPath(plain.stdout),
+          stderr: plain.stderr,
+          exitCode: 0,
+        });
       }),
     buildLimit,
   );

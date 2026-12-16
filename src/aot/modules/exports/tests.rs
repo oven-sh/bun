@@ -6,7 +6,7 @@ use crate::modules::module_set::collect_modules;
 use crate::modules::order::compute_order;
 use crate::modules::requests::scan_files;
 use crate::modules::testing::{describe_module, file_named, with_graph};
-use crate::modules::{BindInput, ExportLookup, ExportStatement, ModuleFailure};
+use crate::modules::{AskingExport, BindInput, ExportLookup, ExportStatement, ModuleFailure};
 use bstr::BString;
 use bun_core::strings;
 use bun_sema::bind::SymbolId;
@@ -410,6 +410,7 @@ fn binding_summary(binding: Resolution) -> Summary {
 fn provider_summary(provider: Resolution) -> Summary {
     Summary {
         provider,
+        has_unmocked_provider: true,
         ..Summary::EMPTY
     }
 }
@@ -417,7 +418,7 @@ fn provider_summary(provider: Resolution) -> Summary {
 fn required(resolution: Resolution, (module, name): NodeKey) -> ResolvedName {
     ResolvedName {
         resolution,
-        required_name: Some(RequiredName::new(ModuleRef::File(module), name)),
+        requirement: Requirement::Name(RequiredName::new(ModuleRef::File(module), name)),
     }
 }
 
@@ -473,6 +474,142 @@ fn a_file_that_may_be_mocked_has_every_name() {
                 .is_empty()
         );
     });
+}
+
+#[test]
+fn mocked_failing_names_stay_open() {
+    for is_mocked in [true, false] {
+        let mock = match is_mocked {
+            true => "import { mock } from 'bun:test'; mock.module('./mocked.js', () => ({}));\n",
+            false => "",
+        };
+        let main = format!("{mock}import './holder.js'; import './hands_on.js'");
+        let files = [
+            ("main.test.js", main.as_str()),
+            (
+                "mocked.js",
+                "export { round } from './way.js'; export const held = 1",
+            ),
+            ("way.js", "export * from './mocked.js'"),
+            ("holder.js", "export * from './way.js'"),
+            ("hands_on.js", "export { round } from './mocked.js'"),
+        ];
+        with_export_tables(&files, |tables, modules, input| {
+            let round = input.files.atoms.intern(b"round");
+            let resolve = |file: &str| {
+                let file = file_named(input, file);
+                tables.resolve(modules, file, round).resolution
+            };
+            let fails = |file: &str| !tables.failures_of(file_named(input, file)).is_empty();
+            assert!(fails("mocked.js"));
+            assert_eq!(resolve("mocked.js"), Resolution::NotFound);
+            assert_eq!(fails("hands_on.js"), !is_mocked);
+            for barrel in ["way.js", "holder.js"] {
+                let is_open = matches!(resolve(barrel), Resolution::DynamicStar { .. });
+                assert_eq!(is_open, is_mocked, "{barrel}");
+            }
+        });
+    }
+}
+
+#[test]
+fn a_name_that_a_statement_takes_from_a_file_that_may_be_mocked_is_compared_at_run_time() {
+    let lay = |mock: &str| {
+        [
+            (
+                "main.test.js",
+                format!(
+                    "import {{ mock }} from 'bun:test'; {mock}\n\
+                     import './handed.js'; import './imported.js'; import './last.js';\n\
+                     import './by_star.js'; import './whole.js'"
+                ),
+            ),
+            ("mocked.js", "export const spare = 1, round = 2".to_owned()),
+            ("other.js", "export const round = 3".to_owned()),
+            (
+                "hands_on.js",
+                "export { spare as round } from './mocked.js'".to_owned(),
+            ),
+            (
+                "exports_again.js",
+                "import { spare } from './mocked.js'; export { spare as round }".to_owned(),
+            ),
+            ("stars.js", "export * from './mocked.js'".to_owned()),
+            (
+                "as_namespace.js",
+                "export * as round from './mocked.js'".to_owned(),
+            ),
+            (
+                "handed.js",
+                "export * from './hands_on.js'; export * from './other.js'".to_owned(),
+            ),
+            (
+                "imported.js",
+                "export * from './exports_again.js'; export * from './other.js'".to_owned(),
+            ),
+            (
+                "last.js",
+                "export * from './other.js'; export * from './hands_on.js'".to_owned(),
+            ),
+            (
+                "by_star.js",
+                "export * from './stars.js'; export * from './other.js'".to_owned(),
+            ),
+            (
+                "whole.js",
+                "export * from './as_namespace.js'; export * from './other.js'".to_owned(),
+            ),
+        ]
+    };
+    let look = |mock: &str, check: &dyn Fn(&str, ResolvedName, bool, Option<FileId>)| {
+        let files = lay(mock);
+        let files = files.each_ref().map(|(name, text)| (*name, text.as_str()));
+        with_export_tables(&files, |tables, modules, input| {
+            let round = input.files.atoms.intern(b"round");
+            for barrel in [
+                "handed.js",
+                "imported.js",
+                "last.js",
+                "by_star.js",
+                "whole.js",
+            ] {
+                let file = file_named(input, barrel);
+                let resolved = tables.resolve(modules, file, round);
+                let declared_in = match resolved.resolution {
+                    Resolution::Variable(symbol) => Some(symbol.file),
+                    _ => None,
+                };
+                let first = match barrel {
+                    "last.js" => "other.js",
+                    _ => "mocked.js",
+                };
+                let is_first = declared_in == Some(file_named(input, first));
+                check(
+                    barrel,
+                    resolved,
+                    tables.follows_every_star(file),
+                    declared_in,
+                );
+                assert!(declared_in.is_none() || is_first, "{barrel}");
+            }
+        });
+    };
+    look("", &|barrel, resolved, _, _| {
+        assert_eq!(resolved.resolution, Resolution::Ambiguous, "{barrel}");
+    });
+    look(
+        "mock.module('./mocked.js', () => ({}));",
+        &|barrel, resolved, follows_every_star, declared_in| match barrel {
+            "handed.js" | "imported.js" | "last.js" => {
+                assert!(declared_in.is_some(), "{barrel}");
+                assert!(
+                    resolved.can_be_ambiguous() && follows_every_star,
+                    "{barrel}"
+                );
+            }
+            _ => assert_eq!(resolved.resolution, Resolution::Ambiguous, "{barrel}"),
+        },
+    );
 }
 
 #[test]
@@ -659,7 +796,7 @@ fn names_of_commonjs_file_resolve_at_run_time() {
         assert!(tables.names(legacy).is_empty());
         for name in [input.files.atoms.intern(b"x"), known::default] {
             let expected = ResolvedName::new(Resolution::Synthetic { module, name });
-            assert_eq!(expected.required_name, None);
+            assert_eq!(expected.required_name(), None);
             assert_eq!(tables.resolve(modules, legacy, name), expected);
             assert_eq!(tables.resolve_in(modules, module, name), expected);
         }
@@ -687,7 +824,8 @@ fn json_keys_are_static_exports() {
         assert!(!graph.has_dynamic_names(data));
         assert!(!graph.has_dynamic_names(barrel));
         for export in graph.exports(barrel) {
-            assert!(export.is_from_star_export && !export.can_be_ambiguous);
+            let can_be_ambiguous = false;
+            assert_eq!(export.origin, ExportOrigin::Star { can_be_ambiguous });
             let own_entry = graph.find_export(ModuleRef::File(data), export.name, atoms);
             assert_eq!(own_entry, ExportLookup::Found(export.binding));
             assert!(matches!(
@@ -718,7 +856,7 @@ fn name_of_uncompiled_code_is_live() {
             let resolved = tables.resolve_in(modules, module, name);
             assert_eq!(resolved.resolution, Resolution::LiveName { module, name });
             assert_eq!(
-                resolved.required_name,
+                resolved.required_name(),
                 Some(RequiredName::new(module, name))
             );
             assert!(!resolved.can_be_ambiguous());
@@ -777,14 +915,16 @@ fn named_re_export_of_uncompiled_code_is_indirect() {
         let expected = ModuleExport {
             name: y,
             binding: ExportBinding::Indirect { module, name: x },
-            is_from_star_export: false,
-            can_be_ambiguous: false,
+            origin: ExportOrigin::Own,
             is_read_from_object: true,
         };
         assert_eq!(graph.exports(barrel), [expected]);
-        let asked_by = Some(ExportStatement {
-            export_name: y,
-            specifier: input.files.atoms.intern(UNCOMPILED_MODULE.as_bytes()),
+        let asked_by = Some(AskingExport::Named {
+            statement: ExportStatement {
+                export_name: y,
+                specifier: input.files.atoms.intern(UNCOMPILED_MODULE.as_bytes()),
+            },
+            drops_if_absent: false,
         });
         let required = RequiredName {
             asked_by,
@@ -819,7 +959,7 @@ fn host_value_names_are_synthetic() {
         let name = input.files.atoms.intern(b"x");
         let resolved = tables.resolve_in(modules, module, name);
         assert_eq!(resolved.resolution, Resolution::Synthetic { module, name });
-        assert_eq!(resolved.required_name, None);
+        assert_eq!(resolved.required_name(), None);
     });
 }
 
@@ -974,6 +1114,21 @@ fn binding_beside_provider_is_compared_at_run_time() {
     let [first, second] = [2, 3].map(|file| provider_summary(synthetic(file)));
     let joined = first.join(second, inner_key).join(binding, outer_key);
     assert_eq!(joined.resolve(), required(variable, outer_key));
+
+    let of_mock = Summary {
+        has_unmocked_provider: false,
+        ..provider_summary(Resolution::DynamicStar {
+            module: FileId(6),
+            name,
+        })
+    };
+    let joined = binding.join(of_mock, inner_key).resolve();
+    assert!(matches!(joined.requirement, Requirement::NameOfMocks(_)));
+    let joined = binding.join(of_mock, inner_key).join(first, outer_key);
+    assert!(!matches!(
+        joined.resolve().requirement,
+        Requirement::NameOfMocks(_)
+    ));
 }
 
 #[test]

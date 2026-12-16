@@ -35,9 +35,7 @@ fn files_of<'l, 's>(loaded: &'l LoadedBuild<'_, 's>) -> &'l Files<'s> {
 
 fn with_graph_of<R>(project: &TestProject, then: impl FnOnce(&Files<'_>, &ModuleGraph) -> R) -> R {
     load(project, |build, loaded| {
-        let Ok(bound) = build.bind_modules(loaded) else {
-            panic!("the modules are not bound");
-        };
+        let bound = build.bind_modules(loaded);
         then(files_of(loaded), &bound.projects.application.graph)
     })
 }
@@ -122,7 +120,7 @@ fn find_files_changed_by(calls: &[String]) -> Vec<Vec<String>> {
         .collect();
     load(&test_run(&files, calls.len()), |_, loaded| {
         let loads = &loaded.contents.run.loads;
-        assert!(!loads.is_every_file);
+        assert!(!loads.is_every_file());
         let changed = names_of(files_of(loaded), &loads.files_changed_on_disk);
         let of_folder = |folder: usize| -> Vec<String> {
             let prefix = format!("c{folder}/");
@@ -215,7 +213,7 @@ fn path_that_is_spelled_in_part_marks_the_files_that_fit() {
 
 #[test]
 fn file_leaves_by_its_key() {
-    let uses: [(&str, &[&str], bool); 11] = [
+    let uses: [(&str, &[&str], bool); 14] = [
         (
             r#"delete require.cache[require.resolve("./a.cjs")];"#,
             &["a.cjs"],
@@ -249,8 +247,23 @@ fn file_leaves_by_its_key() {
         (r#"delete require.cache["/nowhere.js"];"#, &[], false),
         (
             r#"module.exports = require.cache[require.resolve("./a.cjs")];"#,
+            &["a.cjs"],
+            false,
+        ),
+        (
+            r#"module.exports = require.cache[require.resolve("./a.cjs")].exports;"#,
             &[],
             false,
+        ),
+        (
+            "exports.f = key => { const entry = require.cache[key]; return entry.exports; };",
+            &[],
+            false,
+        ),
+        (
+            "exports.f = key => { const entry = require.cache[key]; delete entry.exports; };",
+            &[],
+            true,
         ),
         (
             r#"if (false) delete require.cache[require.resolve("./a.cjs")];"#,
@@ -267,7 +280,7 @@ fn file_leaves_by_its_key() {
     for (statement, taken_out, is_every_file) in uses {
         load_statement(statement, |loaded| {
             let loads = &loaded.contents.run.loads;
-            assert_eq!(loads.is_every_file, is_every_file, "{statement}");
+            assert_eq!(loads.is_every_file(), is_every_file, "{statement}");
             let found = names_of(files_of(loaded), &loads.files_taken_out);
             assert_eq!(found, taken_out, "{statement}");
             let reads_files = is_every_file || !taken_out.is_empty();
@@ -295,7 +308,7 @@ fn file_leaves_by_its_key_in_the_cache_of_an_imported_require() {
         ];
         load(&test_run(&files, 1), |_, loaded| {
             let loads = &loaded.contents.run.loads;
-            assert!(!loads.is_every_file, "{maker}");
+            assert!(!loads.is_every_file(), "{maker}");
             let found = names_of(files_of(loaded), &loads.files_taken_out);
             assert_eq!(found, ["a.cjs"], "{maker}");
         });
@@ -309,31 +322,31 @@ fn place_that_lets_every_file_load_again_is_named() {
             "\nBun.plugin({ name: \"p\", setup() {} });",
             WhyEveryFile::NamesPlugin,
             2,
-            "This names Bun.plugin.",
+            "This uses Bun.plugin.",
         ),
         (
             "\n\nimport(\"./\" + process.argv[2] + \".cjs?again\");",
             WhyEveryFile::LoadsFileUnderQuery,
             3,
-            "This loads a file under a query.",
+            "This loads a file with a query string.",
         ),
         (
             "delete require.cache[process.argv[2]];",
             WhyEveryFile::TakesOutUnderUnknownKey,
             1,
-            "This takes a module out of the table of loaded modules under a key that the build can't tell.",
+            "This deletes a module from require.cache under a key that the build can't work out.",
         ),
         (
             "\n\n\nglobalThis.keep(require.cache);",
             WhyEveryFile::HandsTableOn,
             4,
-            "This file hands the table of loaded modules on to code that may take anything out of it.",
+            "This file passes require.cache to code that may delete anything from it.",
         ),
         (
             "\nrequire.extensions[\".mine\"] = () => {};",
             WhyEveryFile::StoresLoader,
             2,
-            "This file may store a loader for a kind of file.",
+            "This file may register a loader for a file extension.",
         ),
     ];
     for (statement, why, line, sentence) in doors {
@@ -343,10 +356,10 @@ fn place_that_lets_every_file_load_again_is_named() {
                 .map(|&(file, why, _)| (name_of(files, file), why))
                 .collect();
             assert_eq!(whys, [(String::from("uses.cjs"), why)], "{statement}");
-            assert!(loads.is_every_file, "{statement}");
+            assert!(loads.is_every_file(), "{statement}");
             let said = describe_notices(loaded, loads, &[]);
             assert!(said.contains(&format!("uses.cjs:{line}:")), "{said}");
-            let whole = format!("{sentence} After that any file of this test run may load again");
+            let whole = format!("{sentence} After that, any file in this test run may load again");
             assert!(said.contains(&whole), "{said}");
             let left_out = [file_named(files, "uses.cjs")];
             assert_eq!(
@@ -373,7 +386,7 @@ fn query_behind_a_spelled_path_copies_that_file_alone() {
                 "{name}"
             );
             assert!(
-                loads.why_every_file.is_empty() && !loads.is_every_file,
+                loads.why_every_file.is_empty() && !loads.is_every_file(),
                 "{name}"
             );
             assert!(loads.files_taken_out.is_empty(), "{name}");
@@ -384,7 +397,7 @@ fn query_behind_a_spelled_path_copies_that_file_alone() {
         let loads = &loaded.contents.run.loads;
         let whys: Vec<WhyEveryFile> = loads.why_every_file.iter().map(|it| it.1).collect();
         assert_eq!(whys, [WhyEveryFile::LoadsFileUnderQuery]);
-        assert!(loads.files_copied_under_queries.is_empty() && loads.is_every_file);
+        assert!(loads.files_copied_under_queries.is_empty() && loads.is_every_file());
     });
 }
 
@@ -396,7 +409,7 @@ fn reset_of_the_modules_has_a_notice_of_its_own() {
         let loads = &loaded.contents.run.loads;
         let whys: Vec<WhyEveryFile> = loads.why_every_file.iter().map(|it| it.1).collect();
         assert_eq!(whys, [WhyEveryFile::ResetsModules]);
-        assert!(loads.is_every_file);
+        assert!(loads.is_every_file());
         assert!(loads.library_modules_that_entries_may_answer.is_empty());
         assert_eq!(describe_notices(loaded, loads, &[]), "");
     });
@@ -548,12 +561,12 @@ fn file_that_is_taken_out_leaves_with_whoever_has_yet_to_bind_it() {
         let module = |name: &str| ModuleRef::File(file_named(files, name));
         for name in ["state.js", "user.js", "a.test.js"] {
             assert!(graph.may_be_evicted(module(name)), "{name}");
-            assert!(graph.runs_again(file_named(files, name)), "{name}");
+            assert!(graph.may_be_reevaluated(file_named(files, name)), "{name}");
             assert!(graph.is_every_export_asked_for(module(name)), "{name}");
         }
         for name in ["barrel.js", "base.js", "other.js", "far.js", "late.js"] {
             assert!(!graph.may_be_evicted(module(name)), "{name}");
-            assert!(!graph.runs_again(file_named(files, name)), "{name}");
+            assert!(!graph.may_be_reevaluated(file_named(files, name)), "{name}");
         }
         assert!(!graph.may_be_evicted(module("evicts.cjs")));
         for name in ["barrel.js", "base.js", "other.js", "late.js"] {
@@ -598,6 +611,41 @@ fn original_beside_a_mock_names_what_the_mocked_file_imports() {
             let name = name_of(files, file);
             assert!(!graph.may_be_evicted(ModuleRef::File(file)), "{name}");
         }
+    });
+}
+
+#[test]
+fn file_that_the_test_runner_is_asked_for_names_what_it_imports() {
+    let files = [
+        (
+            "a.test.js",
+            "import { test, vi } from \"bun:test\";\ntest(\"t\", async () => {\n  await import(\"./state.js\");\n  vi.doMock(\"./state.js\", async () => ({ x: (await vi.importActual(\"./asked.js\")).sees() }));\n  await import(\"./state.js\");\n  await import(\"./far.js\");\n});\n",
+        ),
+        ("state.js", "export const x = 1;\n"),
+        (
+            "asked.js",
+            "import { through } from \"./between.js\";\nexport const sees = () => through();\n",
+        ),
+        (
+            "between.js",
+            "import \"./state.js\";\nexport * from \"./handed-on.js\";\n",
+        ),
+        (
+            "handed-on.js",
+            "export const through = () => 1;\nexport const unread = 1;\n",
+        ),
+        (
+            "far.js",
+            "export const far = 1;\nexport const unread = 2;\n",
+        ),
+    ];
+    with_graph(&files, |files, graph| {
+        let module = |name: &str| ModuleRef::File(file_named(files, name));
+        for name in ["between.js", "handed-on.js"] {
+            assert!(graph.is_named_by_copies(module(name)), "{name}");
+            assert!(graph.is_every_export_asked_for(module(name)), "{name}");
+        }
+        assert!(!graph.is_every_export_asked_for(module("far.js")));
     });
 }
 
@@ -658,7 +706,7 @@ fn key_behind_a_test_of_its_start_takes_out_what_lies_below() {
                 "{uses}"
             );
             assert!(
-                loads.why_every_file.is_empty() && !loads.is_every_file,
+                loads.why_every_file.is_empty() && !loads.is_every_file(),
                 "{uses}"
             );
         });
@@ -676,7 +724,10 @@ fn key_behind_a_test_of_its_start_takes_out_what_lies_below() {
         with_uses(uses, &|_, loads| {
             let whys: Vec<WhyEveryFile> = loads.why_every_file.iter().map(|it| it.1).collect();
             assert_eq!(whys, [WhyEveryFile::TakesOutUnderUnknownKey], "{uses}");
-            assert!(loads.is_every_file && loads.is_any_file_taken_out, "{uses}");
+            assert!(
+                loads.is_every_file() && loads.is_any_file_taken_out(),
+                "{uses}"
+            );
         });
     }
 }
@@ -727,7 +778,7 @@ fn key_known_in_part_takes_out_the_files_that_fit() {
         with_uses(uses, &|files, loads| {
             assert_eq!(names_of(files, &loads.files_taken_out), taken_out, "{uses}");
             assert!(
-                loads.why_every_file.is_empty() && !loads.is_every_file,
+                loads.why_every_file.is_empty() && !loads.is_every_file(),
                 "{uses}"
             );
         });
@@ -737,7 +788,7 @@ fn key_known_in_part_takes_out_the_files_that_fit() {
         &|_, loads| {
             let whys: Vec<WhyEveryFile> = loads.why_every_file.iter().map(|it| it.1).collect();
             assert_eq!(whys, [WhyEveryFile::TakesOutUnderUnknownKey]);
-            assert!(loads.is_every_file && loads.is_any_file_taken_out);
+            assert!(loads.is_every_file() && loads.is_any_file_taken_out());
         },
     );
 }
@@ -766,7 +817,7 @@ fn text_that_comes_in_lets_no_body_run_again() {
                     graph.may_be_evicted(ModuleRef::File(file)),
                     "{name}: {text}"
                 );
-                assert_eq!(graph.runs_again(file), takes_out, "{name}: {text}");
+                assert_eq!(graph.may_be_reevaluated(file), takes_out, "{name}: {text}");
             }
         });
     }
@@ -858,9 +909,7 @@ fn files_of_the_library_are_not_taken_for_files_of_the_run() {
     let mut files = vec![("a.test.js", test_file), TAKES_STATE_OUT];
     files.extend(FILES_AROUND_STATE);
     load(&test_run(&files, 1), |build, loaded| {
-        let Ok(bound) = build.bind_modules(loaded) else {
-            panic!("the modules are not bound");
-        };
+        let bound = build.bind_modules(loaded);
         let graph = &bound.projects.runtime.graph;
         let library = loaded.project(ProjectId::Runtime).loaded.files();
         for &file in library.compiled_files() {

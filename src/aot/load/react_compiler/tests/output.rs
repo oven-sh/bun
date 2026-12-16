@@ -1,5 +1,7 @@
 use bun_ast::runtime::ReactCompilerMode;
-use bun_sema::hir::{BinOp, CallId, ExprKind, Flags, FnBody, FnKind, IdList, StmtId, StmtKind};
+use bun_sema::hir::{
+    BinOp, CallId, ExprKind, Flags, FnBody, FnKind, IdList, ImportPhase, StmtId, StmtKind,
+};
 use bun_sema::resolve::{JsxRuntime, JsxSettings, TranspileSettings};
 
 use super::{
@@ -100,7 +102,11 @@ fn generated_imports_are_plain_value_imports() {
             let [import] = tree.imports_from(specifier)[..] else {
                 panic!("expected one import of {specifier}");
             };
-            assert!(import.has_named_imports && !import.type_only && !import.is_deferred);
+            assert!(
+                import.has_named_imports
+                    && !import.type_only
+                    && import.phase == ImportPhase::Evaluation
+            );
             assert!(import.default.is_none() && import.namespace.is_none());
             assert!(import.attributes.is_none());
         }
@@ -163,6 +169,7 @@ fn function_with_captures_is_not_outlined() {
     });
 }
 
+/// Who holds the list in which the outlined function is declared, and what stands in that list.
 fn list_with_outlined_function(tree: &Tree<'_>) -> (&'static str, Vec<&'static str>) {
     let hir = tree.hir();
     let outlined = tree.function_named("%react:outlined:0:_temp");

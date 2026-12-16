@@ -11,11 +11,15 @@ use crate::lower::types::lists_int32;
 use crate::lower::{FileLowering, FunctionLowering};
 
 #[derive(Copy, Clone)]
+enum CalledSignature {
+    AsDeclared(Option<FunctionRef>),
+    Instantiated { is_type_argument_unwritten: bool },
+}
+
+#[derive(Copy, Clone)]
 struct CallResult {
     position: DeclaredType,
-    declaration: Option<FunctionRef>,
-    is_instantiated: bool,
-    is_type_argument_unwritten: bool,
+    signature: CalledSignature,
 }
 
 fn find_parameter<P: Copy>(
@@ -41,9 +45,10 @@ impl FileLowering<'_, '_, '_, '_> {
         let callee = self.hir[site].callee;
         self.hir.member_key(callee)?;
         let method = self.find_written_type(callee)?;
-        let ShapeKind::Function(&[signature]) = self.queries.type_shape(method).ok()?.kind else {
+        let ShapeKind::Function(signatures) = self.queries.type_shape(method).ok()?.kind else {
             return None;
         };
+        let signature = self.queries.only_signature(signatures)?;
         let shape = self.queries.signature(signature);
         let declared = self.queries.function_signature(shape.declaration?);
         let written = shape.result.written;
@@ -69,9 +74,7 @@ impl FileLowering<'_, '_, '_, '_> {
         let checked = Ok(ty);
         Some(CallResult {
             position: self.create_call_result_position(PositionTypes { written, checked }),
-            declaration: Some(declaration),
-            is_instantiated: false,
-            is_type_argument_unwritten: false,
+            signature: CalledSignature::AsDeclared(Some(declaration)),
         })
     }
 
@@ -98,18 +101,21 @@ impl FileLowering<'_, '_, '_, '_> {
         });
         let written_with_receiver = self.find_result_through_written_receiver(call);
         let written = written_with_receiver.unwrap_or(target.result.written);
-        let is_type_argument_unwritten = is_instantiated
-            && (written.written()).is_some_and(|written| Ok(written) != target.result.checked);
-        target.result.written = match written_with_receiver {
-            Some(written) => written,
-            None if is_instantiated => WrittenType::Unwritten,
-            None => target.result.written,
+        let signature = match is_instantiated {
+            true => CalledSignature::Instantiated {
+                is_type_argument_unwritten: (written.written())
+                    .is_some_and(|written| Ok(written) != target.result.checked),
+            },
+            false => CalledSignature::AsDeclared(target.declaration),
+        };
+        target.result.written = match (written_with_receiver, signature) {
+            (Some(written), _) => written,
+            (None, CalledSignature::Instantiated { .. }) => WrittenType::Unwritten,
+            (None, CalledSignature::AsDeclared(_)) => target.result.written,
         };
         Some(CallResult {
             position: self.create_call_result_position(target.result),
-            declaration: target.declaration,
-            is_instantiated,
-            is_type_argument_unwritten,
+            signature,
         })
     }
 
@@ -147,9 +153,11 @@ impl FileLowering<'_, '_, '_, '_> {
             return DeclaredType::untyped();
         };
         let position = result.position;
-        match result.is_type_argument_unwritten {
-            true => DeclaredType::new(Mapped::expected(position.ty), None, position.flags),
-            false => position,
+        match result.signature {
+            CalledSignature::Instantiated {
+                is_type_argument_unwritten: true,
+            } => DeclaredType::new(Mapped::expected(position.ty), None, position.flags),
+            CalledSignature::Instantiated { .. } | CalledSignature::AsDeclared(_) => position,
         }
     }
 
@@ -222,9 +230,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 None => value,
             };
         };
-        let construct = Construct::CallResult {
-            declaration: result.declaration,
-            is_instantiated: result.is_instantiated,
+        let construct = match result.signature {
+            CalledSignature::AsDeclared(declaration) => Construct::CallResult(declaration),
+            CalledSignature::Instantiated { .. } => Construct::InstantiatedCallResult,
         };
         self.convert_read(value, result.position, construct)
     }
@@ -350,12 +358,16 @@ mod tests {
     fn count_int32_promises_in(files: &[(&str, &str)], function_name: &str) -> usize {
         let options = LoweringOptions {
             platform: host_platform(),
-            embeds_function_text: false,
+            embeds_function_source: false,
+            reparses_function_sources: false,
             removable: Default::default(),
             minifies_identifiers: false,
+            minifies_whitespace: false,
             obfuscates: false,
+            lists_names_in_map: false,
             counts_executions: false,
             runs_tests: false,
+            divides_small_files: false,
         };
         let lowered = lower_program(files, options);
         let count = lowered.iter().find_map(|(_, lowered)| {

@@ -26,6 +26,8 @@ pub(super) struct CanonicalInput<'a, 's> {
     pub(super) file: &'a FindInput<'a, 's>,
     pub(super) max_bytes: usize,
     pub(super) is_outer_name: &'a dyn Fn(Atom) -> bool,
+    /// The only functions of interest, in ascending order.
+    pub(super) known: Option<&'a [Box<[u8]>]>,
 }
 
 #[derive(Copy, Clone)]
@@ -100,6 +102,12 @@ enum Tag {
 
 const USUAL_BYTES: usize = 256;
 
+/// Those of `CanonicalInput::known` that begin with the first `compared` bytes.
+struct Candidates<'a> {
+    known: &'a [Box<[u8]>],
+    compared: usize,
+}
+
 struct Writer<'a, 's> {
     input: &'a CanonicalInput<'a, 's>,
     locals: SmallVec<[SymbolId; 8]>,
@@ -107,6 +115,7 @@ struct Writer<'a, 's> {
     found: CanonicalFunction,
     root: FnId,
     is_unsupported: bool,
+    candidates: Option<Candidates<'a>>,
 }
 
 pub(super) fn canonical_function(
@@ -123,15 +132,39 @@ pub(super) fn canonical_function(
         },
         root: function,
         is_unsupported: false,
+        candidates: input.known.map(|known| Candidates { known, compared: 0 }),
     };
     writer.function(function);
     (!writer.is_unsupported).then_some(writer.found)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatternOf {
+    Variable,
+    Parameter,
+}
+
 impl Writer<'_, '_> {
     fn is_stopped(&mut self) -> bool {
-        self.is_unsupported |= self.found.bytes.len() > self.input.max_bytes;
+        self.is_unsupported |=
+            self.found.bytes.len() > self.input.max_bytes || !self.may_become_known();
         self.is_unsupported
+    }
+
+    fn may_become_known(&mut self) -> bool {
+        let Some(candidates) = &mut self.candidates else {
+            return true;
+        };
+        let (known, from) = (candidates.known, candidates.compared);
+        let written = &self.found.bytes[from..];
+        if written.is_empty() {
+            return !known.is_empty();
+        }
+        let start = known.partition_point(|it| &it[from..] < written);
+        let count = known[start..].partition_point(|it| it[from..].starts_with(written));
+        candidates.known = &known[start..start + count];
+        candidates.compared = self.found.bytes.len();
+        count != 0
     }
 
     fn tag(&mut self, tag: Tag) {
@@ -269,7 +302,7 @@ impl Writer<'_, '_> {
         for parameter in record.params.iter() {
             let parameter = hir[parameter];
             self.byte(u8::from(parameter.flags.contains(Flags::REST)));
-            self.pattern(parameter.pat, true);
+            self.pattern(parameter.pat, PatternOf::Parameter);
             self.expression(parameter.default);
         }
         let open_labels = core::mem::take(&mut self.labels);
@@ -294,7 +327,7 @@ impl Writer<'_, '_> {
         }
     }
 
-    fn pattern(&mut self, pattern: PatId, is_parameter: bool) {
+    fn pattern(&mut self, pattern: PatId, of: PatternOf) {
         if self.is_stopped() {
             return;
         }
@@ -304,9 +337,9 @@ impl Writer<'_, '_> {
             PatKind::Missing => self.byte(0),
             PatKind::Ident(_) => {
                 self.byte(1);
-                self.declare(match is_parameter {
-                    true => Decl::Param(pattern),
-                    false => Decl::Var(pattern),
+                self.declare(match of {
+                    PatternOf::Parameter => Decl::Param(pattern),
+                    PatternOf::Variable => Decl::Var(pattern),
                 });
             }
             PatKind::Object(properties) => {
@@ -316,7 +349,7 @@ impl Writer<'_, '_> {
                     let property = hir[property];
                     self.byte(u8::from(property.is_rest));
                     self.property_key(property.key);
-                    self.pattern(property.value, is_parameter);
+                    self.pattern(property.value, of);
                     self.expression(property.default);
                 }
             }
@@ -326,7 +359,7 @@ impl Writer<'_, '_> {
                 for element in elements.iter() {
                     let element = hir[element];
                     self.byte(u8::from(element.is_rest));
-                    self.pattern(element.pat, is_parameter);
+                    self.pattern(element.pat, of);
                     self.expression(element.default);
                 }
             }
@@ -346,7 +379,7 @@ impl Writer<'_, '_> {
         let declaration = self.input.file.hir[declaration];
         self.tag(Tag::Declaration);
         self.byte(declaration.kind as u8);
-        self.pattern(declaration.pat, false);
+        self.pattern(declaration.pat, PatternOf::Variable);
         self.expression(declaration.init);
     }
 
@@ -493,6 +526,35 @@ impl Writer<'_, '_> {
         )
     }
 
+    /// `"symbol" == kind` is `kind == "symbol"`: bundlers write either for the other.
+    fn is_constant_compared_from_the_left(&self, left: ExprId, right: ExprId) -> bool {
+        self.is_constant(left) && !self.is_constant(right)
+    }
+
+    fn is_constant(&self, expression: ExprId) -> bool {
+        let hir = self.input.file.hir;
+        let expression = hir.skip_type_assertions(expression);
+        match hir[expression].kind {
+            ExprKind::Null
+            | ExprKind::True
+            | ExprKind::False
+            | ExprKind::Number(_)
+            | ExprKind::String(_) => true,
+            ExprKind::Unary {
+                op: UnOp::Void | UnOp::Not | UnOp::Minus,
+                operand,
+            } => matches!(
+                hir[hir.skip_type_assertions(operand)].kind,
+                ExprKind::Number(_)
+            ),
+            ExprKind::Ident(name) => {
+                name == known::undefined
+                    && matches!(self.input.file.bound.binding(expression), Binding::Free)
+            }
+            _ => false,
+        }
+    }
+
     fn call(&mut self, code: u8, call: hir::CallId) {
         let call = self.input.file.hir[call];
         self.node(&[code, call.chain as u8], &[call.callee], &[]);
@@ -579,7 +641,15 @@ impl Writer<'_, '_> {
                     BinOp::NotEq if self.compares_type_name(left, right) => BinOp::NotEqEq,
                     _ => op,
                 };
-                self.node(&[19, op as u8], &[left, right], &[]);
+                let operands = match op {
+                    BinOp::EqEq | BinOp::NotEq | BinOp::EqEqEq | BinOp::NotEqEq
+                        if self.is_constant_compared_from_the_left(left, right) =>
+                    {
+                        [right, left]
+                    }
+                    _ => [left, right],
+                };
+                self.node(&[19, op as u8], &operands, &[]);
             }
             ExprKind::Assign { op, target, value } => {
                 self.node(

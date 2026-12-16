@@ -3,7 +3,7 @@
 use super::ast::{Chomping, Id, Kind, List, Node, Tree};
 use super::scalar::scalar_source;
 use crate::css::doc::{Alignment, Elements, Group, IndentCommand, Line};
-use crate::options::ProseWrap;
+use crate::options::{Flavor, ProseWrap, QuoteStyle};
 use crate::stack::Stack;
 use crate::text::{self, has_newline_backwards, is_previous_line_empty};
 use bun_core::strings;
@@ -14,17 +14,14 @@ pub(crate) struct Printer<'t, 'a> {
     /// `options.originalText`
     pub(crate) text: &'a [u8],
     pub(crate) prose_wrap: ProseWrap,
-    pub(crate) single_quote: bool,
+    pub(crate) quote_style: QuoteStyle,
     pub(crate) bracket_spacing: bool,
     /// `trailingComma` isn't `"none"`.
     pub(crate) trailing_comma: bool,
     pub(crate) tab_width: u32,
-    /// Follow oxfmt where its output differs from Prettier's.
-    pub(crate) is_oxfmt: bool,
+    pub(crate) flavor: Flavor,
     /// True if the document being printed is the last one.
     pub(crate) is_last_document: bool,
-    /// True if the first item of the mapping or sequence that's printed next is ignored.
-    pub(crate) is_first_item_ignored: bool,
     /// A comment that's printed after the `[` or `{` at the given position instead of after the key before it.
     pub(crate) comment_in_brackets: Option<(Id, u32)>,
     /// `printedEmptyLineCache`: for each offset, true if the line after a node that ends there was already checked.
@@ -154,12 +151,12 @@ impl<'c> Words<'c> {
     }
 }
 
-fn join_words(lines: Vec<Vec<&[u8]>>, is_never: bool) -> Vec<Words<'_>> {
+fn join_words(lines: Vec<Vec<&[u8]>>, prose_wrap: ProseWrap) -> Vec<Words<'_>> {
     lines
         .into_iter()
-        .map(|words| match is_never {
-            true => Words::Joined(words.join(&b" "[..])),
-            false => Words::Slices(words),
+        .map(|words| match prose_wrap {
+            ProseWrap::Never => Words::Joined(words.join(&b" "[..])),
+            ProseWrap::Always | ProseWrap::Preserve => Words::Slices(words),
         })
         .collect()
 }
@@ -281,7 +278,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         comments.last().is_some_and(|comment| {
             match strings::trim_js_whitespace(self.node(comment).value) {
                 b"prettier-ignore" => true,
-                b"oxfmt-ignore" => self.is_oxfmt,
+                b"oxfmt-ignore" => self.flavor == Flavor::Oxfmt,
                 _ => false,
             }
         })
@@ -327,7 +324,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
             self.out.hard_line();
         }
         let mut properties = [node.tag, node.anchor];
-        if self.is_oxfmt
+        if self.flavor == Flavor::Oxfmt
             && let [Some(tag), Some(anchor)] = properties
             && self.node(anchor).position.start.offset < self.node(tag).position.start.offset
         {
@@ -367,19 +364,17 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
             self.out.hard_line();
         }
 
-        let mut is_ignored = self.has_prettier_ignore(node);
-        if self.is_oxfmt {
+        let is_ignored = match (self.flavor, node.kind) {
             // In oxfmt the comment applies to a single node. Before a mapping or a sequence, that's its first item.
-            match node.kind {
-                Kind::Mapping | Kind::Sequence => {
-                    self.is_first_item_ignored = std::mem::take(&mut is_ignored);
-                }
-                Kind::MappingItem | Kind::SequenceItem => {
-                    is_ignored |= std::mem::take(&mut self.is_first_item_ignored);
-                }
-                _ => {}
+            (Flavor::Oxfmt, Kind::Mapping | Kind::Sequence) => false,
+            (Flavor::Oxfmt, Kind::MappingItem | Kind::SequenceItem) => {
+                self.has_prettier_ignore(node)
+                    || self.parent(node).is_some_and(|parent| {
+                        parent.children.first() == Some(id) && self.has_prettier_ignore(parent)
+                    })
             }
-        }
+            _ => self.has_prettier_ignore(node),
+        };
         if is_ignored {
             // `replaceEndOfLine`
             for (index, line) in
@@ -408,7 +403,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                     && self
                         .parent(parent)
                         .and_then(|item| self.parent(item))
-                        .is_some_and(|it| it.kind == Kind::Mapping || self.is_oxfmt)
+                        .is_some_and(|it| it.kind == Kind::Mapping || self.flavor == Flavor::Oxfmt)
             });
             self.out.start_line_suffix();
             if !(node.kind == Kind::MappingValue && node.children.is_empty()) {
@@ -417,7 +412,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
             if !(is_key_of_mapping && is_inline_node(Some(node))) {
                 self.out.break_parent();
             }
-            if self.is_oxfmt {
+            if self.flavor == Flavor::Oxfmt {
                 self.suppress_next_empty_line(comment);
             }
             self.print(comment, false);
@@ -458,7 +453,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                 let should_print_hardline = !(matches!(last.kind, Kind::BlockLiteral | Kind::BlockFolded)
                         && last.chomping == Chomping::Keep)
                         // In oxfmt a file always ends with a line break, and here the scalar kept none.
-                        || (self.is_oxfmt
+                        || (self.flavor == Flavor::Oxfmt
                             && strings::index_of_char_usize(source, b'\n').is_none_or(|newline| {
                                 source[newline + 1..].iter().all(|byte| *byte == b' ')
                             }));
@@ -466,14 +461,14 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                 for (index, child) in tree.items(node.children).enumerate() {
                     let document = self.node(child);
                     if index > 0 {
-                        match self.is_oxfmt && !keeps_line_breaks {
+                        match self.flavor == Flavor::Oxfmt && !keeps_line_breaks {
                             true => self.print_line_break_before(self.start_of_document(document)),
                             false => self.out.hard_line(),
                         }
                     }
                     self.is_last_document = document.next.is_none();
                     // In oxfmt, the spacing between two documents doesn't depend on their content.
-                    self.print(child, self.is_last_document || self.is_oxfmt);
+                    self.print(child, self.is_last_document || self.flavor == Flavor::Oxfmt);
                     let last = self.last_descendant(document);
                     keeps_line_breaks = matches!(last.kind, Kind::BlockLiteral | Kind::BlockFolded)
                         && last.chomping == Chomping::Keep;
@@ -482,7 +477,9 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                         document.next.map(|next| self.node(next)),
                     ) {
                         keeps_line_breaks = false;
-                        if should_print_hardline && !(self.is_oxfmt && self.is_empty(document)) {
+                        if should_print_hardline
+                            && !(self.flavor == Flavor::Oxfmt && self.is_empty(document))
+                        {
                             self.out.hard_line();
                         }
                         self.out.token("...");
@@ -558,13 +555,17 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                     let last = self.last_descendant(node);
                     let start = self.node(first_comment).position.start.offset as usize;
                     let is_block = matches!(last.kind, Kind::BlockFolded | Kind::BlockLiteral);
-                    let hard_lines = if self.is_oxfmt && !has_newline_backwards(self.text, start) {
+                    let hard_lines = if self.flavor == Flavor::Oxfmt
+                        && !has_newline_backwards(self.text, start)
+                    {
                         // It stays on its line. A tag or anchor with nothing after it has already printed a space.
                         if !self.source(last).is_empty() {
                             self.out.token(" ");
                         }
                         0
-                    } else if self.is_oxfmt && !(is_block && last.chomping == Chomping::Keep) {
+                    } else if self.flavor == Flavor::Oxfmt
+                        && !(is_block && last.chomping == Chomping::Keep)
+                    {
                         1 + usize::from(is_previous_line_empty(self.text, start))
                     } else if is_block {
                         // A block scalar that keeps its line breaks already ends with one.
@@ -582,7 +583,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                         self.out.hard_line();
                     }
                 }
-                if self.is_oxfmt
+                if self.flavor == Flavor::Oxfmt
                     && let Some(last) = node.end_comments.last()
                 {
                     self.suppress_next_empty_line(last);
@@ -680,7 +681,8 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         // In oxfmt, comments between two documents don't justify adding a `...`.
         next.and_then(|next| self.first_child(next))
             .is_some_and(|head| {
-                !head.children.is_empty() || (!self.is_oxfmt && !head.end_comments.is_empty())
+                !head.children.is_empty()
+                    || (self.flavor == Flavor::Prettier && !head.end_comments.is_empty())
             })
     }
 
@@ -689,61 +691,69 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         let raw = source
             .get(1..source.len().saturating_sub(1))
             .unwrap_or_default();
-        let is_double = node.kind == Kind::QuoteDouble;
+        let style = if node.kind == Kind::QuoteDouble {
+            QuoteStyle::Double
+        } else {
+            QuoteStyle::Single
+        };
         // `/\\[^"]/`
         let has_escape = |raw: &[u8]| (1..raw.len()).any(|i| raw[i - 1] == b'\\' && raw[i] != b'"');
-        let (quote, content): (&[u8], Cow<'_, [u8]>) =
-            if (!is_double && strings::contains_char(raw, b'\\')) || (is_double && has_escape(raw))
-            {
-                // Only double quotes support escapes, and a backslash in single quotes doesn't need one.
-                (if is_double { b"\"" } else { b"'" }, Cow::Borrowed(raw))
-            } else if strings::contains_char(raw, b'"') {
-                let content = match is_double {
-                    false => Cow::Borrowed(raw),
-                    true => {
-                        // `.replaceAll('\\"', '"').replaceAll("'", "''")`
-                        let mut content = Vec::with_capacity(raw.len());
-                        let mut i = 0;
-                        while let Some(&byte) = raw.get(i) {
-                            match byte {
-                                b'\\' if raw.get(i + 1) == Some(&b'"') => {
-                                    content.push(b'"');
-                                    i += 1;
-                                }
-                                b'\'' => content.extend_from_slice(b"''"),
-                                _ => content.push(byte),
+        let (quote, content): (&[u8], Cow<'_, [u8]>) = if (style == QuoteStyle::Single
+            && strings::contains_char(raw, b'\\'))
+            || (style == QuoteStyle::Double && has_escape(raw))
+        {
+            // Only double quotes support escapes, and a backslash in single quotes doesn't need one.
+            (
+                match style {
+                    QuoteStyle::Double => b"\"",
+                    QuoteStyle::Single => b"'",
+                },
+                Cow::Borrowed(raw),
+            )
+        } else if strings::contains_char(raw, b'"') {
+            let content = match style {
+                QuoteStyle::Single => Cow::Borrowed(raw),
+                QuoteStyle::Double => {
+                    // `.replaceAll('\\"', '"').replaceAll("'", "''")`
+                    let mut content = Vec::with_capacity(raw.len());
+                    let mut i = 0;
+                    while let Some(&byte) = raw.get(i) {
+                        match byte {
+                            b'\\' if raw.get(i + 1) == Some(&b'"') => {
+                                content.push(b'"');
+                                i += 1;
                             }
-                            i += 1;
+                            b'\'' => content.extend_from_slice(b"''"),
+                            _ => content.push(byte),
                         }
-                        Cow::Owned(content)
+                        i += 1;
                     }
-                };
-                (b"'", content)
-            } else if strings::contains_char(raw, b'\'') {
-                let content = match is_double {
-                    true => Cow::Borrowed(raw),
-                    false => {
-                        // `.replaceAll("''", "'")`
-                        let mut content = Vec::with_capacity(raw.len());
-                        let mut i = 0;
-                        while let Some(&byte) = raw.get(i) {
-                            content.push(byte);
-                            i += if byte == b'\'' && raw.get(i + 1) == Some(&b'\'') {
-                                2
-                            } else {
-                                1
-                            };
-                        }
-                        Cow::Owned(content)
-                    }
-                };
-                (b"\"", content)
-            } else {
-                (
-                    if self.single_quote { b"'" } else { b"\"" },
-                    Cow::Borrowed(raw),
-                )
+                    Cow::Owned(content)
+                }
             };
+            (b"'", content)
+        } else if strings::contains_char(raw, b'\'') {
+            let content = match style {
+                QuoteStyle::Double => Cow::Borrowed(raw),
+                QuoteStyle::Single => {
+                    // `.replaceAll("''", "'")`
+                    let mut content = Vec::with_capacity(raw.len());
+                    let mut i = 0;
+                    while let Some(&byte) = raw.get(i) {
+                        content.push(byte);
+                        i += if byte == b'\'' && raw.get(i + 1) == Some(&b'\'') {
+                            2
+                        } else {
+                            1
+                        };
+                    }
+                    Cow::Owned(content)
+                }
+            };
+            (b"\"", content)
+        } else {
+            (self.quote_style.as_str().as_bytes(), Cow::Borrowed(raw))
+        };
         self.out.text(quote);
         self.print_flow_scalar_content(node, &content);
         self.out.text(quote);
@@ -800,7 +810,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                 _ => lines.push(words),
             }
         }
-        join_words(lines, self.prose_wrap == ProseWrap::Never)
+        join_words(lines, self.prose_wrap)
     }
 
     /// `getBlockValueLineContents`. `item_column` is the zero-based column of the item that contains `node`, if any.
@@ -850,11 +860,12 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         } else {
             let mut lines: Vec<Vec<&'a [u8]>> = Vec::new();
             for (index, line) in raw_lines.iter().enumerate() {
-                let words = match self.is_oxfmt && text::starts_with_white_space(line) {
-                    // A more-indented line isn't folded, so oxfmt leaves it unchanged.
-                    true => vec![*line],
-                    false => split_with_single_space(line),
-                };
+                let words =
+                    match self.flavor == Flavor::Oxfmt && text::starts_with_white_space(line) {
+                        // A more-indented line isn't folded, so oxfmt leaves it unchanged.
+                        true => vec![*line],
+                        false => split_with_single_space(line),
+                    };
                 // Prettier tests the array, which is coerced to its words joined by commas.
                 let is_whitespace_at = |word: Option<&&[u8]>, at_start: bool| {
                     word.is_some_and(|word| match at_start {
@@ -919,7 +930,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         // `removeUnnecessaryTrailingNewlines`
         let mut lines = lines;
         if node.chomping == Chomping::Keep {
-            if (content.ends_with(b"\n") || self.is_oxfmt)
+            if (content.ends_with(b"\n") || self.flavor == Flavor::Oxfmt)
                 && lines.last().is_some_and(Words::is_empty)
             {
                 lines.pop();
@@ -972,12 +983,12 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         }
         if let Some(comment) = node.indicator_comment {
             // oxfmt doesn't count it when it checks whether the `|` fits after the key.
-            if self.is_oxfmt {
+            if self.flavor == Flavor::Oxfmt {
                 self.out.start_line_suffix();
             }
             self.out.token(" ");
             self.print(comment, false);
-            if self.is_oxfmt {
+            if self.flavor == Flavor::Oxfmt {
                 self.out.end_line_suffix();
             }
         }
@@ -1070,7 +1081,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
             let child = self.node(id);
             self.print(id, is_last_descendant && child.next.is_none());
             // In oxfmt, the items between the brackets are either all on one line or each on its own line.
-            if self.is_oxfmt
+            if self.flavor == Flavor::Oxfmt
                 && child.kind == Kind::FlowMappingItem
                 && self
                     .first_child(child)
@@ -1184,7 +1195,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         // In oxfmt a comment after the value's `[` or `{` stays inside the brackets. Prettier treats it as a comment
         // after the key.
         let mut key_comment = key_content.and_then(|it| it.trailing_comment);
-        if self.is_oxfmt
+        if self.flavor == Flavor::Oxfmt
             && let (Some(comment), Some(value)) = (key_comment, value_content)
             && matches!(value.kind, Kind::FlowMapping | Kind::FlowSequence)
             && !value.children.is_empty()
@@ -1277,7 +1288,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
             && key_has_no_comments
             && has_no_comments_before_or_in(value_content)
             // In oxfmt the comments after a value don't affect where it's placed.
-            && (value.end_comments.is_empty() || self.is_oxfmt)
+            && (value.end_comments.is_empty() || self.flavor == Flavor::Oxfmt)
             && self.is_absolutely_printed_as_single_line(value_content)
             && self.is_absolutely_printed_as_single_line(key_content)
         {
@@ -1295,7 +1306,7 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         // Writes the colon and whatever goes between it and the value. Both are printed as part of the value.
         let is_block_collection = |it: &Node<'a>| matches!(it.kind, Kind::Mapping | Kind::Sequence);
         let has_end_comments = !value.end_comments.is_empty();
-        let is_oxfmt = self.is_oxfmt;
+        let flavor = self.flavor;
         let write_colon = |out: &mut Elements| {
             out.text(space_before_colon);
             out.token(":");
@@ -1308,9 +1319,9 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                 out.token(" ");
             } else if value_content.is_some_and(|it| !it.leading_comments.is_empty())
                 || (has_end_comments
-                    && !is_oxfmt
+                    && flavor == Flavor::Prettier
                     && value_content.is_some_and(|it| !is_block_collection(it)))
-                || (parent.is_some_and(|it| it.kind == Kind::Mapping || is_oxfmt)
+                || (parent.is_some_and(|it| it.kind == Kind::Mapping || flavor == Flavor::Oxfmt)
                     && key_comment.is_some()
                     && is_inline_node(value_content))
                 || value_content.is_some_and(|it| {

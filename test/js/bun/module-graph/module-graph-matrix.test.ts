@@ -501,14 +501,17 @@ describe("ModuleGraph matrix: hot code across instances", () => {
         mods[i].d2(HOT);
         mods[i].viaNamespace(HOT);
       }
-      mods[0].d0(HOT);
-      mods[0].d2(HOT);
-      mods[0].viaNamespace(HOT);
-      const compilesAfterTwo = {
-        d0: numberOfDFGCompiles(mods[0].d0),
-        d2: numberOfDFGCompiles(mods[0].d2),
-        viaNamespace: numberOfDFGCompiles(mods[0].viaNamespace),
-      };
+      const compiles = () => ["d0", "d2", "viaNamespace"].map(name => numberOfDFGCompiles(mods[0][name]));
+      // The loop of d2 is in a closure: only calls make d2 itself hot.
+      for (let i = 0; i < 5000; i++) mods[i % 2].d2(1);
+      // What the second instance invalidated is compiled again after a back-off, and on another thread.
+      let compilesAfterTwo = compiles();
+      for (let round = 0, steady = 0; steady < whos.length - 2 && round < 30; round++) {
+        mods[round % 2].d0(HOT);
+        mods[round % 2].d2(HOT);
+        mods[round % 2].viaNamespace(HOT);
+        steady = Bun.deepEquals(compilesAfterTwo, (compilesAfterTwo = compiles())) ? steady + 1 : 0;
+      }
       const reads: unknown[] = [];
       for (let i = 2; i < whos.length; i++) {
         graphs[i] = graph(whos[i], log);
@@ -516,12 +519,7 @@ describe("ModuleGraph matrix: hot code across instances", () => {
         const n = order === "heatEachInstance" ? HOT : 1000;
         reads.push([mods[i].d0(n), mods[i].d2(n), mods[i].viaNamespace(n), mods[i].setThenRead(i, 10)]);
       }
-      const compilesAfterEight = {
-        d0: numberOfDFGCompiles(mods[0].d0),
-        d2: numberOfDFGCompiles(mods[0].d2),
-        viaNamespace: numberOfDFGCompiles(mods[0].viaNamespace),
-      };
-      expect({ reads, compilesAfterEight, firstTwo: [mods[0].d0(3), mods[1].d0(3)] }).toEqual({
+      expect({ reads, compilesAfterEight: compiles(), firstTwo: [mods[0].d0(3), mods[1].d0(3)] }).toEqual({
         reads: whos.slice(2).map((w, k) => [`${w}:0|K:${w}`, `${w}:0|K:${w}`, `${w}:0|K:${w}`, `${w}:${k + 2}|K:${w}`]),
         compilesAfterEight: compilesAfterTwo,
         firstTwo: [`${whos[0]}:0|K:${whos[0]}`, `${whos[1]}:0|K:${whos[1]}`],

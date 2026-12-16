@@ -1,4 +1,4 @@
-use super::support::{check, check_only, with_program};
+use super::support::{check, check_only, check_whole_files, with_program};
 use bun_sema::check::aot::{
     BuiltinTypeSymbols, NamedValue, NamedValues, QueryInputs, QueryStatistics,
 };
@@ -195,6 +195,7 @@ fn ask_for_parameters_from_height(
             checked_elsewhere: &[],
             builtin_types: &BuiltinTypeSymbols::compute(all, &[], Box::new(|| &[])),
             named_values: &NoNamedValues,
+            alias_mentions: None,
             max_inference_nodes,
             limits: Default::default(),
         };
@@ -316,6 +317,76 @@ fn what_a_walk_found_before_its_budget_ended_does_not_depend_on_which_is_asked_f
     }
 }
 
+fn write_function_that_mentions_its_parameters(times: usize) -> String {
+    let mut text = String::from("export function fill(list, other, box) {\n");
+    for index in 0..times {
+        let (to, from) = (index % 7, index % 5);
+        writeln!(text, "  list[{to}] = other[{from}] + box.size + {index};").unwrap();
+    }
+    text.push_str("  return list[0];\n}\n");
+    text
+}
+
+#[test]
+fn what_is_inferred_of_a_parameter_does_not_depend_on_how_often_it_is_mentioned() {
+    let ask = |times| {
+        let text = write_function_that_mentions_its_parameters(times);
+        ask_for_parameters(&text, Order::AsWritten)
+    };
+    let mentioned_seldom = ask(8);
+    let says_nothing = mentioned_seldom.iter().any(|answer| answer == "any");
+    assert!(!says_nothing, "{mentioned_seldom:?}");
+    for times in [1_000, 3_000, 20_000] {
+        assert_eq!(mentioned_seldom, ask(times), "{times} mentions");
+    }
+}
+
+#[test]
+fn a_method_of_lists_that_is_only_read_takes_no_list_away_where_elements_are_read() {
+    let ask = |answer: &str| {
+        let text = format!(
+            "declare global {{\n  interface Array<T> {{\n    concat(other: T[]): T[];\n  }}\n}}\nexport function horner(c, x) {{\n  let s = 0;\n  for (let i = c.length - 1; i >= 0; i--) s = s * x + c[i];\n  return {answer};\n}}\n"
+        );
+        ask_for_parameters(&text, Order::AsWritten)
+    };
+    let without_the_name = ask("s");
+    assert_ne!(without_the_name[0], "any");
+    assert_eq!(without_the_name, ask("c.concat ? s : 0"));
+    let text = "export function pick(options) {\n  return options.filter ? options.sort : 0;\n}\n";
+    let of_record = ask_for_parameters(text, Order::AsWritten);
+    assert!(of_record[0].contains("filter"), "{of_record:?}");
+}
+
+fn write_row_of_functions_that_each_lay_a_name_of_their_own(length: usize) -> String {
+    let mut text = String::new();
+    for index in 0..length {
+        let next = index + 1;
+        writeln!(
+            text,
+            "export function f{index}(p, q) {{ p.m{index} = 0; return f{next}(p.next || q, q.next || p); }}"
+        )
+        .unwrap();
+    }
+    writeln!(text, "export function f{length}(p, q) {{ return p; }}").unwrap();
+    text
+}
+
+#[test]
+fn what_the_bound_on_a_tree_of_uses_cuts_short_does_not_depend_on_which_is_asked_for_first() {
+    let text = write_row_of_functions_that_each_lay_a_name_of_their_own(60);
+    for max_inference_nodes in [16, 64, 256, 4096] {
+        let ask = |order| ask_for_parameters_and_count(&text, order, max_inference_nodes).0;
+        let as_written = ask(Order::AsWritten);
+        for order in [Order::LastFirst, Order::Scattered] {
+            assert_eq!(
+                as_written,
+                ask(order),
+                "{max_inference_nodes} nodes, {order:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn every_function_of_a_cycle_knows_what_the_others_read() {
     let answers = ask_for_parameters(&write_visitors(48), Order::AsWritten);
@@ -331,6 +402,18 @@ fn the_first_of_a_long_chain_of_calls_knows_what_the_last_reads() {
     let text = write_chain(20_000);
     for order in [Order::AsWritten, Order::LastFirst, Order::Scattered] {
         let answers = ask_for_parameters(&text, order);
+        let last = answers.last().unwrap();
+        assert!(last.contains("size"), "{last}");
+        let differing = answers.iter().filter(|&answer| answer != last).count();
+        assert_eq!(differing, 0);
+    }
+}
+
+#[test]
+fn a_chain_of_calls_deeper_than_the_stack_is_solved_under_an_allowance_that_does_not_end() {
+    let text = write_chain(20_000);
+    for order in [Order::AsWritten, Order::LastFirst, Order::Scattered] {
+        let (answers, _) = ask_for_parameters_and_count(&text, order, 1 << 20);
         let last = answers.last().unwrap();
         assert!(last.contains("size"), "{last}");
         let differing = answers.iter().filter(|&answer| answer != last).count();
@@ -444,6 +527,7 @@ fn ask_for_results_of_a_circle_across_files(threads: usize) -> Vec<String> {
             checked_elsewhere: &[],
             builtin_types: &BuiltinTypeSymbols::compute(all, &[], Box::new(|| &[])),
             named_values: &NoNamedValues,
+            alias_mentions: None,
             max_inference_nodes: 4096,
             limits: Default::default(),
         };
@@ -471,6 +555,285 @@ fn types_in_a_circle_across_files_do_not_depend_on_the_threads() {
     for attempt in 0..20 {
         let on_four_threads = ask_for_results_of_a_circle_across_files(4);
         assert_eq!(on_one_thread, on_four_threads, "attempt {attempt}");
+    }
+}
+
+#[test]
+fn cycle_with_empty_variances_is_not_remeasured() {
+    let text = "export class N2<T> { m0!: <U extends T>(x: U) => N3<() => T>; }\n\
+             export class N3<T> { m0!: N0<N3<T>>; }\n\
+             export class N0<T> { m2!: (x: N1<T extends string ? T : number>) => void; }\n\
+             export class N1<T> {\n  m0(x: T): T { return null!; }\n  \
+             m1(x: N1<{ [K in keyof T]: T[K] }>): N1<{ [K in keyof T]: T[K] }> { return null!; }\n  \
+             m2(x: N2<N1<T>>): N2<N1<T>> { return null!; }\n}\n\
+             export const v: N0<number> = null! as N0<{ s: string }>;\n\
+             export const isChecked = v.missing;\n";
+    with_program(&[("main.ts", text)], &["./main.ts"], 1, |program| {
+        // `v` gets 2322 if a class that reads as empty is measured again.
+        assert_eq!(check_only(program).codes(), [2339]);
+    });
+}
+
+#[test]
+fn cyclic_variances_do_not_depend_on_threads() {
+    let globals = "interface Array<T> { length: number; [n: number]: T; at(index: number): T | undefined }\n\
+                   interface Boolean {} interface CallableFunction {} interface Function {} interface IArguments {}\n\
+                   interface NewableFunction {} interface Number {} interface Object {} interface RegExp {}\n\
+                   interface String { length: number }\n";
+    let a = "import type { N0, N1 } from \"./b\";\n\
+             export interface N2<T = string> {\n  m0: T[];\n  \
+             m1: <U extends T>(x: U) => N0<T extends string ? T : number>;\n  m2: N0<T>;\n  \
+             m3: <U extends T>(x: U) => N2<() => T>;\n}\n";
+    let b = "import type { N2 } from \"./a\";\n\
+             export interface N0<T> {\n  m0: <U extends T>(x: U) => N1<T[]>;\n}\n\
+             export interface N1<T extends {}> {\n  m0: (x: N1<{ [K in keyof T]: T[K] }>) => void;\n  \
+             m1: <U extends T>(x: U) => N2<T>;\n  m2: N1<() => T>;\n  m3: (x: T) => void;\n}\n";
+    let over = "import type { N2 } from \"./a\";\nimport type { N0, N1 } from \"./b\";\n\
+                export function over<T, U extends N1<T>>(x: U, y: N2<U>): T;\n\
+                export function over<T, U extends N1<T>>(x: U, y: N0<U>): T;\n\
+                export function over<T extends N2<any>>(x: T): T[\"m0\"];\n\
+                export function over(...a: any[]): any {}\n";
+    let imports = "import type { N2 } from \"./a\";\nimport type { N0, N1 } from \"./b\";\nimport { over } from \"./over\";\n";
+    let first = format!(
+        "{imports}export const v = over(null! as N1<{{ a: \"x\"; b: number }}>, t => t);\n"
+    );
+    let second = format!(
+        "{imports}export const v: N0<{{ a: \"x\"; b: number }}> = null! as N0<number>;\n\
+         export const w = over(null! as N2<string | number>, null! as N1<N2<string | number>>);\n"
+    );
+    let files = [
+        (
+            "main.ts",
+            "import \"./globals\";\nimport \"./first\";\nimport \"./second\";\n",
+        ),
+        ("globals.d.ts", globals),
+        ("a.ts", a),
+        ("b.ts", b),
+        ("over.ts", over),
+        ("first.ts", first.as_str()),
+        ("second.ts", second.as_str()),
+    ];
+    let check_on = |threads| {
+        with_program(&files, &["./main.ts"], threads, |program| {
+            check_only(program).codes()
+        })
+    };
+    let on_one_thread = check_on(1);
+    for threads in [2, 4] {
+        for attempt in 0..20 {
+            assert_eq!(
+                check_on(threads),
+                on_one_thread,
+                "{threads} threads, attempt {attempt}"
+            );
+        }
+    }
+}
+
+#[test]
+fn slow_first_file_decides_cyclic_variances() {
+    let globals = "interface Array<T> { length: number; [n: number]: T; map<U>(f: (x: T) => U): U[] }\n\
+                   interface Boolean {} interface CallableFunction {} interface Function {} interface IArguments {}\n\
+                   interface NewableFunction {} interface Number {} interface Object {} interface RegExp {}\n\
+                   interface String { length: number; trim(): string }\n";
+    let ring = "export interface N0<T> {\n  m0(x: N1<T>): N1<T>;\n  m3: T;\n}\n\
+                export interface N1<T> {\n  m1: (x: N0<() => T>) => void;\n}\n\
+                export declare function f0<T, U extends N1<T>>(x: U, y: N1<U>): T;\n";
+    let padding: String = (0..200)
+        .map(|n| {
+            format!(
+                "export function pad{n}(x: {{ a: number; b: string }}[]) {{ return x.map(y => ({{ v: y.a + 1, w: y.b.trim() }})); }}\n"
+            )
+        })
+        .collect();
+    let first = format!(
+        "import type {{ N0 }} from \"./ring\";\n{padding}\
+         export const v: N0<{{ a: \"x\"; b: number }}> = null! as N0<{{ a: string }}>;\n"
+    );
+    let second = "import { type N1, f0 } from \"./ring\";\n\
+                  export const v = f0(null! as N1<number>, null! as N1<N1<number>>);\n";
+    let files = [
+        (
+            "main.ts",
+            "import \"./globals\";\nimport \"./first\";\nimport \"./second\";\n",
+        ),
+        ("globals.d.ts", globals),
+        ("first.ts", first.as_str()),
+        ("second.ts", second),
+        ("ring.ts", ring),
+    ];
+    let check_on = |threads| {
+        with_program(&files, &["./main.ts"], threads, |program| {
+            check_only(program).codes()
+        })
+    };
+    let on_one_thread = check_on(1);
+    for threads in [2, 4] {
+        for attempt in 0..20 {
+            assert_eq!(
+                check_on(threads),
+                on_one_thread,
+                "{threads} threads, attempt {attempt}"
+            );
+        }
+    }
+}
+
+#[test]
+fn marker_type_of_symbol_in_progress_closes_cycle() {
+    let globals = "interface Array<T> { length: number; [n: number]: T }\n\
+                   interface Boolean {} interface CallableFunction {} interface Function {} interface IArguments {}\n\
+                   interface NewableFunction {} interface Number {} interface Object {} interface RegExp {}\n\
+                   interface String { length: number }\n";
+    let a = "import type { N1 } from \"./b\";\n\
+             export interface N0<T> {\n  m0(x: N1<string>): N1<string>;\n  m1(x: N1<T[]>): N1<T[]>;\n}\n\
+             export interface N2<T = string> {\n  readonly m0: T;\n  readonly m1: N0<T>;\n  \
+             m2: (x: N1<string>) => void;\n  m3: (x: T) => void;\n}\n";
+    let b = "import type { N0, N2 } from \"./a\";\n\
+             export interface N1<T = string> {\n  m0: N2<T>;\n  m1(x: N2<N0<T>>): N2<N0<T>>;\n  \
+             m2(x: N2<T[]>): N2<T[]>;\n  m3: (x: N2<T[]>) => void;\n}\n";
+    let padding: String = (0..200)
+        .map(|n| {
+            format!(
+                "export function pad{n}(x: {{ a: number }}) {{ return {{ v: x.a, w: [x.a] }}; }}\n"
+            )
+        })
+        .collect();
+    let first = format!(
+        "import type {{ N1 }} from \"./b\";\n{padding}export const v: N1<string | number> = null! as N1<string>;\n"
+    );
+    let second =
+        "import type { N2 } from \"./a\";\nexport const v: N2<unknown> = null! as N2<\"a\">;\n";
+    let third = "import type { N0 } from \"./a\";\nexport const v: N0<{ a: string }> = null! as N0<number>;\n";
+    let files = [
+        (
+            "main.ts",
+            "import \"./globals\";\nimport \"./first\";\nimport \"./second\";\nimport \"./third\";\n",
+        ),
+        ("globals.d.ts", globals),
+        ("a.ts", a),
+        ("b.ts", b),
+        ("first.ts", first.as_str()),
+        ("second.ts", second),
+        ("third.ts", third),
+    ];
+    let check_on = |threads| {
+        with_program(&files, &["./main.ts"], threads, |program| {
+            check_only(program).codes()
+        })
+    };
+    let on_one_thread = check_on(1);
+    for threads in [2, 4] {
+        for attempt in 0..20 {
+            assert_eq!(
+                check_on(threads),
+                on_one_thread,
+                "{threads} threads, attempt {attempt}"
+            );
+        }
+    }
+}
+
+#[test]
+fn error_during_variance_measurement_is_reported() {
+    let globals = "interface Array<T> { length: number; [n: number]: T }\n\
+                   interface Boolean {} interface CallableFunction {} interface Function {} interface IArguments {}\n\
+                   interface NewableFunction {} interface Number {} interface Object {} interface RegExp {}\n\
+                   interface String { length: number }\n";
+    let ring = "import type { Dog, Ant, Bee } from \"./ring2\";\n\
+                export type IsDog<X> = X extends Dog<number> ? { yes: 1 } : { no: 2 };\n\
+                export interface Cow<T> { c0(x: Ant<T>): Bee<T>; }\n";
+    let ring2 = "import type { IsDog, Cow } from \"./ring\";\n\
+                 export type IsAnt<X> = [X] extends [Ant<string>] ? { yes: X } : { no: 2 };\n\
+                 export interface Dog<T> { d0: Bee<T>; d1: IsBee<Bee<number>>; }\n\
+                 export type IsBee<X> = X extends Bee<string> ? { n: number } : { n: string };\n\
+                 export interface Ant<T> { a0: () => T; a3: IsAnt<Ant<number>>; }\n\
+                 export type IsCow<X> = X extends Cow<string | number> ? { yes: 1 } : { no: 2 };\n\
+                 export interface Bee<T> extends Ant<number> { b0: IsBee<Bee<string>>; }\n";
+    let files = [
+        ("main.ts", "import \"./globals\";\nimport \"./ring2\";\n"),
+        ("globals.d.ts", globals),
+        ("ring.ts", ring),
+        ("ring2.ts", ring2),
+    ];
+    for threads in [1, 2, 4] {
+        for attempt in 0..10 {
+            let codes = with_program(&files, &["./main.ts"], threads, |program| {
+                check_only(program).codes()
+            });
+            assert_eq!(codes, [2502], "{threads} threads, attempt {attempt}");
+        }
+    }
+}
+
+#[test]
+fn file_after_deferred_file_decides_cyclic_variances() {
+    let globals = "interface Array<T> { length: number; [n: number]: T }\n\
+                   interface Boolean {} interface CallableFunction {} interface Function {} interface IArguments {}\n\
+                   interface NewableFunction {} interface Number {} interface Object {} interface RegExp {}\n\
+                   interface String { length: number }\n";
+    let ring = "export declare class Ant<T> { a0: (x: Ant<T>) => T; a2: (x: IsAnt<Bee<string>>) => void; a3: IsAnt<this>; }\n\
+                export interface Cow<T> extends Ant<T> { c0: T; }\n\
+                export interface Bee<T> extends Ant<T> { b0: Cow<number>; b1: Bee<T[]>; }\n\
+                export type IsAnt<X> = X extends Ant<any> ? { yes: 1 } : { no: 2 };\n";
+    let uses = "import type { Bee } from \"./ring\";\n\
+                declare function g<T>(x: Bee<T>): T;\n\
+                export const c: string = g(null! as Bee<{ a: 1; b: 2 }>);\n";
+    let files = [
+        (
+            "main.ts",
+            "import \"./globals\";\nimport \"./ring\";\nimport \"./uses\";\n",
+        ),
+        ("globals.d.ts", globals),
+        ("ring.ts", ring),
+        ("uses.ts", uses),
+    ];
+    for threads in [1, 2, 4] {
+        for attempt in 0..10 {
+            let mut codes = with_program(&files, &["./main.ts"], threads, |program| {
+                check_whole_files(program).codes()
+            });
+            codes.sort_unstable();
+            assert_eq!(codes, [2322, 5114], "{threads} threads, attempt {attempt}");
+        }
+    }
+}
+
+#[test]
+fn deferred_files_decide_variances_in_program_order() {
+    let globals = "interface Array<T> { length: number; [n: number]: T }\n\
+                   interface Boolean {} interface CallableFunction {} interface Function {} interface IArguments {}\n\
+                   interface NewableFunction {} interface Number {} interface Object {} interface RegExp {}\n\
+                   interface String { length: number }\n";
+    let ring = "export declare class Ant<T> { a0: (x: Ant<T>) => T; a2: (x: IsAnt<Bee<string>>) => void; a3: IsAnt<this>; }\n\
+                export interface Cow<T> extends Ant<T> { c0: T; c1: Bee<T>; }\n\
+                export interface Bee<T> extends Ant<T> { b0: Cow<number>; b1: Bee<T[]>; }\n\
+                export type IsAnt<X> = X extends Ant<any> ? { yes: 1 } : { no: 2 };\n";
+    let uses = "import type { Bee, Cow } from \"./ring\";\n\
+                export type V = Cow<number> extends Cow<infer W> ? W : 0;\n\
+                export const v: V = 0;\n\
+                export const l: Bee<\"a\">[] = [null! as Bee<{ a: 1; b: 2 }>, null! as Bee<boolean>];\n";
+    let files = [
+        (
+            "main.ts",
+            "import \"./globals\";\nimport \"./ring\";\nimport \"./uses\";\n",
+        ),
+        ("globals.d.ts", globals),
+        ("ring.ts", ring),
+        ("uses.ts", uses),
+    ];
+    for threads in [1, 2, 4] {
+        for attempt in 0..10 {
+            let mut codes = with_program(&files, &["./main.ts"], threads, |program| {
+                check_whole_files(program).codes()
+            });
+            codes.sort_unstable();
+            assert_eq!(
+                codes,
+                [2322, 2322, 5114, 5114],
+                "{threads} threads, attempt {attempt}"
+            );
+        }
     }
 }
 
@@ -520,6 +883,7 @@ fn a_function_is_listed_once_among_the_members_of_the_cycles_it_is_in() {
                 checked_elsewhere: &[],
                 builtin_types: &BuiltinTypeSymbols::compute(all, &[], Box::new(|| &[])),
                 named_values: &NoNamedValues,
+                alias_mentions: None,
                 max_inference_nodes: 0,
                 limits: Default::default(),
             };

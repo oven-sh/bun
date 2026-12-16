@@ -6,11 +6,12 @@
 // Bun, `fromWeb` is able to check if the stream is backed by a native handle,
 // to which it will take this path.
 const Readable = require("internal/streams/readable");
-const transferToNativeReadable: (stream: ReadableStream) => void = $newCppFunction(
+const transferToNativeReadable: (stream: ReadableStream) => NativePtr | undefined = $newCppFunction(
   "streams/BunStreamConsumers.cpp",
   "jsFunctionTransferToNativeReadableStream",
   1,
 );
+const { addAbortSignal } = require("internal/streams/add-abort-signal");
 const { errorOrDestroy } = require("internal/streams/destroy");
 
 const kRefCount = Symbol("refCount");
@@ -20,6 +21,7 @@ const kHighWaterMark = Symbol("highWaterMark");
 const kPendingRead = Symbol("pendingRead");
 const kHasResized = Symbol("hasResized");
 const kRemainingChunk = Symbol("remainingChunk");
+const kFirstChunkSize = Symbol("firstChunkSize");
 
 const MIN_BUFFER_SIZE = 512;
 let dynamicallyAdjustChunkSize = (_?) => (
@@ -29,7 +31,6 @@ let dynamicallyAdjustChunkSize = (_?) => (
 
 interface NativeReadable extends $Node.Readable {
   $bunNativePtr: NativePtr | undefined;
-  $start?: typeof ensureConstructed;
   ref: typeof ref;
   unref: typeof unref;
   [kRefCount]: number;
@@ -39,6 +40,7 @@ interface NativeReadable extends $Node.Readable {
   [kHighWaterMark]: number;
   [kHasResized]: boolean;
   [kRemainingChunk]: Buffer | undefined;
+  [kFirstChunkSize]: number;
   debugId: number;
 }
 
@@ -55,12 +57,31 @@ interface NativePtr {
 
 let debugId = 0;
 
-function constructNativeReadable(readableStream: ReadableStream, options: $Node.ReadableOptions): NativeReadable {
+/** `firstChunkSize` is for a pipe, whose reader returns a chunk that does not fit in an array of its own. */
+function constructNativeReadable(
+  readableStream: ReadableStream,
+  options: $Node.ReadableOptions,
+  firstChunkSize = 0,
+): NativeReadable {
   $assert(typeof readableStream === "object" && readableStream instanceof ReadableStream, "Invalid readable stream");
-  const bunNativePtr = readableStream.$bunNativePtr;
   // A closed stream with nothing left to read has no native handle, so read() ends it immediately.
-  $assert(bunNativePtr === undefined || typeof bunNativePtr === "object", "Invalid native ptr");
+  return fromNativeHandle(transferToNativeReadable(readableStream), options, undefined, firstChunkSize);
+}
 
+// Readable.fromWeb(): returns undefined for a stream that something has started, whose queue only a reader can empty.
+function tryConstructNativeReadable(readableStream: ReadableStream, options, signal): NativeReadable | undefined {
+  const bunNativePtr = transferToNativeReadable(readableStream);
+  if (bunNativePtr === undefined) return undefined;
+  try {
+    return fromNativeHandle(bunNativePtr, options, signal);
+  } catch (error) {
+    bunNativePtr.cancel(error);
+    throw error;
+  }
+}
+
+// The caller took the handle first, because a getter in `options` could start the stream.
+function fromNativeHandle(bunNativePtr: NativePtr | undefined, options, signal, firstChunkSize = 0): NativeReadable {
   const stream = new Readable(options) as NativeReadable;
   stream._read = read;
   stream._destroy = destroy;
@@ -77,38 +98,20 @@ function constructNativeReadable(readableStream: ReadableStream, options: $Node.
   stream[kPendingRead] = false;
   stream[kHasResized] = !dynamicallyAdjustChunkSize();
   stream[kCloseState] = [false];
+  stream[kFirstChunkSize] = firstChunkSize;
 
   const highWaterMark = options.highWaterMark;
   stream[kHighWaterMark] = typeof highWaterMark === "number" ? highWaterMark : 256 * 1024;
 
   stream.ref = ref;
   stream.unref = unref;
-  if (process.platform === "win32") {
-    // Only used by node:tty on Windows
-    stream.$start = ensureConstructed;
-  }
 
-  // https://github.com/oven-sh/bun/pull/12801
-  // https://github.com/oven-sh/bun/issues/9555
-  // There may be a ReadableStream.Strong handle to the ReadableStream.
-  // We can't update those handles to point to the NativeReadable from JS
-  // So we instead mark it as no longer usable, and create a new NativeReadable
-  transferToNativeReadable(readableStream);
+  // Not through `options`: an aborted signal destroys the stream at once, and only `destroy` above cancels the handle.
+  if (signal) addAbortSignal(signal, stream);
 
   $debug(`[${stream.debugId}] constructed!`);
 
   return stream;
-}
-
-function ensureConstructed(this: NativeReadable, cb: null | (() => void)) {
-  $debug(`[${this.debugId}] ensureConstructed`);
-  if (this[kConstructed]) return;
-  this[kConstructed] = true;
-  const ptr = this.$bunNativePtr;
-  if (!ptr) return;
-  $assert(typeof ptr.start === "function", "NativeReadable.start is not a function");
-  ptr.start(this[kHighWaterMark]);
-  if (cb) cb();
 }
 
 // maxToRead can be the highWaterMark (by default) or the remaining amount of the stream to read
@@ -119,7 +122,8 @@ function getRemainingChunk(stream: NativeReadable, maxToRead?: number) {
   maxToRead ??= stream[kHighWaterMark] as number;
   var chunk = stream[kRemainingChunk];
   if ((chunk?.byteLength ?? 0) < MIN_BUFFER_SIZE) {
-    var size = maxToRead > MIN_BUFFER_SIZE ? maxToRead : MIN_BUFFER_SIZE;
+    var size = stream[kFirstChunkSize] || (maxToRead > MIN_BUFFER_SIZE ? maxToRead : MIN_BUFFER_SIZE);
+    stream[kFirstChunkSize] = 0;
     stream[kRemainingChunk] = chunk = Buffer.alloc(size);
   }
   $debug(`[${stream.debugId}] getRemainingChunk, ${chunk?.byteLength} bytes`);
@@ -299,4 +303,4 @@ function unref(this: NativeReadable) {
   }
 }
 
-export default { constructNativeReadable };
+export default { constructNativeReadable, tryConstructNativeReadable };

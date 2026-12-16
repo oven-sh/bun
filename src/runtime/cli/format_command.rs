@@ -2,7 +2,7 @@
 //! `bun_lint_driver::fmt`. See `lint_command.rs` for what it needs from the process.
 
 use bun_core::{Global, ZStr};
-use bun_format_conformance::{Bundle, Flags, Format};
+use bun_format_conformance::{Bundle, Flags, Format, run_from_command_line, settled};
 use bun_lint_driver::fmt::cli::{Options, UsageError};
 
 use super::command::{ContextData, Tag};
@@ -64,11 +64,14 @@ impl FormatCommand {
             )
         {
             let only_unprinted = flag.as_bytes().starts_with(b"--debug-unprinted-comments");
-            let is_oxfmt = flag.as_bytes().ends_with(b"-oxfmt");
+            let flavor = match flag.as_bytes().ends_with(b"-oxfmt") {
+                true => bun_lint_driver::fmt::FormatFlavor::Oxfmt,
+                false => bun_lint_driver::fmt::FormatFlavor::Prettier,
+            };
             for file in files {
                 let path = file.as_bytes();
                 let listed = bun_format_conformance::read_file(path).and_then(|text| {
-                    bun_lint_driver::fmt::debug_comments(path, &text, only_unprinted, is_oxfmt)
+                    bun_lint_driver::fmt::debug_comments(path, &text, only_unprinted, flavor)
                 });
                 let listed = listed.unwrap_or_else(|| b"REFUSED\n".to_vec());
                 let out = [directory.as_bytes(), b"/", path, b".txt"].concat();
@@ -81,22 +84,41 @@ impl FormatCommand {
             && let Some(run) = test_runner(first.as_bytes())
         {
             let rest: Vec<&[u8]> = rest.iter().map(|arg| arg.as_bytes()).collect();
-            let ran = bun_format_conformance::run_from_command_line(
-                &rest,
-                run,
-                &|path, text, options| {
-                    bun_lint_driver::fmt::format_for_tests(path, text, options).map_err(
-                        |rejection| match rejection {
-                            bun_lint_driver::fmt::FormatFailure::Syntax => {
-                                bun_format_conformance::Failure::SyntaxError
-                            }
-                            bun_lint_driver::fmt::FormatFailure::Bug => {
-                                bun_format_conformance::Failure::Other
-                            }
-                        },
-                    )
-                },
-            );
+            let format: Format<'_> = &|path, text, options| {
+                bun_lint_driver::fmt::format_for_tests(path, text, options).map_err(|rejection| {
+                    match rejection {
+                        bun_lint_driver::fmt::FormatFailure::Syntax => {
+                            bun_format_conformance::Failure::SyntaxError
+                        }
+                        bun_lint_driver::fmt::FormatFailure::Bug => {
+                            bun_format_conformance::Failure::Other
+                        }
+                    }
+                })
+            };
+            // The caller looks for failing tests in the output.
+            let ran = run_from_command_line(&rest, &mut |bundle, flags| {
+                run(bundle, flags, format);
+                true
+            });
+            Global::exit(u32::from(!ran));
+        }
+        if HAS_TEST_RUNNER
+            && let [flag, rest @ ..] = args
+            && flag.as_bytes() == b"--run-settled-tests"
+        {
+            let rest: Vec<&[u8]> = rest.iter().map(|arg| arg.as_bytes()).collect();
+            let mut both = bun_lint_driver::fmt::BothWaysForTests::default();
+            let ran = run_from_command_line(&rest, &mut |bundle, flags| {
+                settled::run(bundle, flags, &mut |path, text, options| {
+                    let (verdict, printed, formatted) = both.format(path, text, options);
+                    settled::Comparison {
+                        verdict,
+                        printed,
+                        formatted,
+                    }
+                })
+            });
             Global::exit(u32::from(!ran));
         }
         let args: Vec<&[u8]> = args.iter().map(|arg| arg.as_bytes()).collect();
@@ -109,15 +131,16 @@ impl FormatCommand {
             Global::exit(0);
         }
         let cwd = options.cwd.clone();
-        run_and_exit(b"fmt", cwd.as_deref(), |environment| {
+        run_and_exit(b"fmt", cwd.as_deref(), |environment, js_engine| {
             let mut defaults = None;
             read_bunfigs(
                 ctx,
+                js_engine,
                 Tag::FormatCommand,
                 b"fmt",
-                &mut |file, path, is_from_flag| {
+                &mut |file, path, origin| {
                     let section = bun_lint_driver::bunfig::format(file)?;
-                    defaults = section.map(|it| it.from_bunfig_at(path, is_from_flag));
+                    defaults = section.map(|it| it.from_bunfig_at(path, origin));
                     Ok(match defaults {
                         Some(_) => Above::Unwanted,
                         None => Above::Needed,

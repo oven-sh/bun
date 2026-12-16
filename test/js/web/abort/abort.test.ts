@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { watch, writeFileSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir, tmpdirSync } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir, tmpdirSync, withVmTimeout } from "harness";
 import { tmpdir } from "os";
 import { join } from "path";
 
@@ -124,8 +124,8 @@ describe("AbortSignal", () => {
     expect(ac.reason.code).toBe(23);
   });
 
-  // #33334: with nothing else ref'd, uv_run() skipped its body on Windows so
-  // uv__run_timers never ran and the whole file hung. Subprocess so a
+  // #33334: with nothing else ref'd, timers never ran on Windows and the
+  // whole file hung. Subprocess so a
   // regression is an attributable failure, not a file-level timeout.
   test("awaiting AbortSignal.timeout(n) abort event with nothing else ref'd does not hang (#33334)", async () => {
     using dir = tempDir("abort-33334", {
@@ -342,5 +342,167 @@ describe.concurrent("AbortSignal.timeout() still fires after its observers go aw
     expect(collected).toBeGreaterThanOrEqual(N - 4);
     expect({ collectedBeforeDeadline, timedOut }).toEqual({ collectedBeforeDeadline: true, timedOut: N });
     expect(exitCode).toBe(0);
+  });
+});
+
+test("a listener that is added to a dependent signal while its source is aborted is called", async () => {
+  const controller = new AbortController();
+  const requests = Array.from(
+    { length: 50 },
+    () => new Request("http://localhost/", { signal: AbortSignal.any([controller.signal]) }),
+  );
+  // Their objects are made again in the listener, and nothing there holds them.
+  await new Promise(resolve => setImmediate(resolve));
+  Bun.gc(true);
+  let called = 0;
+  const listen = () => requests.forEach(it => it.clone().signal.addEventListener("abort", () => called++));
+  controller.signal.onabort = () => (listen(), Bun.gc(true));
+  controller.abort();
+  expect(called).toBe(50);
+});
+
+describe.concurrent("after a timeout of node:vm in an abort listener", () => {
+  const run = (script: string) =>
+    withVmTimeout(async prelude => {
+      await using proc = Bun.spawn({ cmd: [bunExe(), "-e", prelude + script], env: bunEnv, stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { lines: stdout.trim().split("\n"), stderr, exitCode };
+    });
+
+  test("a dependent signal still tells its listeners and its pipe", async () => {
+    const result = await run(`
+      const controller = new AbortController();
+      const signal = AbortSignal.any([controller.signal]);
+      controller.signal.onabort = hang;
+      signal.onabort = () => console.log("dependent");
+      const piped = new ReadableStream().pipeTo(new WritableStream(), { signal });
+      withTimeout(() => controller.abort());
+      piped.catch(error => console.log(error.name));`);
+    expect(result).toEqual({
+      lines: ["ERR_SCRIPT_EXECUTION_TIMEOUT", "dependent", "AbortError"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("the other requests of a server that is stopped are aborted, too", async () => {
+    const result = await run(`
+      const arrived = Promise.withResolvers();
+      const endings = [];
+      let aborted = 0;
+      const server = Bun.serve({
+        port: 0,
+        fetch(request) {
+          request.signal.onabort = () => aborted++ || hang();
+          endings.push(request.text().catch(error => error.name));
+          if (endings.length === 3) setImmediate(arrived.resolve);
+          return new Promise(() => {});
+        },
+      });
+      for (let i = 0; i < 3; i++) {
+        const body = new ReadableStream({ start: controller => controller.enqueue(new Uint8Array(1)) });
+        fetch(server.url, { method: "POST", body }).catch(() => {});
+      }
+      await arrived.promise;
+      withTimeout(() => server.stop(true));
+      console.log((await Promise.all(endings)).join());
+      process.on("exit", () => console.log(aborted));`);
+    expect(result).toEqual({
+      lines: ["ERR_SCRIPT_EXECUTION_TIMEOUT", "AbortError,AbortError,AbortError", "3"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("what follows a dependent signal is aborted, and the listeners that are left are called", async () => {
+    const result = await run(`
+      const controller = new AbortController();
+      const signal = AbortSignal.any([controller.signal]);
+      controller.signal.addEventListener("abort", hang);
+      controller.signal.addEventListener("abort", () => console.log("second"));
+      const started = () => new ReadableStream({ start: it => it.enqueue(new Uint8Array(1)) });
+      const server = Bun.serve({ port: 0, fetch: () => new Response(started()) });
+      const reader = (await fetch(server.url, { signal })).body.getReader();
+      await reader.read();
+      const read = reader.read();
+      const body = new ReadableStream({ cancel: () => console.log("cancel") });
+      const upload = fetch(server.url, { method: "POST", body, signal });
+      withTimeout(() => controller.abort());
+      signal.onabort = controller.signal.onabort = () => console.log("too late");
+      console.log(...(await Promise.allSettled([read, upload])).map(it => it.reason.name));
+      server.stop(true);`);
+    expect(result).toEqual({
+      lines: ["ERR_SCRIPT_EXECUTION_TIMEOUT", "second", "cancel", "AbortError AbortError"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a child process is killed at once", async () => {
+    const result = await run(`
+      const controller = new AbortController();
+      const signal = AbortSignal.any([controller.signal]);
+      controller.signal.onabort = hang;
+      fetch(Bun.serve({ port: 0, fetch() {} }).url, { signal }).catch(() => {});
+      const cmd = [process.execPath, "-e", "setTimeout(console.log, 3000, 'alive')"];
+      const child = Bun.spawn({ cmd, signal, stdout: "inherit" });
+      process.on("exit", code => code && child.kill());
+      withTimeout(() => controller.abort());
+      process.exit(0);`);
+    expect(result).toEqual({ lines: ["ERR_SCRIPT_EXECUTION_TIMEOUT"], stderr: "", exitCode: 0 });
+  });
+
+  // To compile a function throws the termination again, so each of these has been called before.
+  test("a server that is stopped cancels its responses", async () => {
+    const result = await run(`
+      let aborted = 0;
+      const cancel = () => console.log("cancel");
+      const server = Bun.serve({
+        port: 0,
+        fetch(request) {
+          request.signal.onabort = () => ++aborted === 2 && hang();
+          return new Response(new ReadableStream({ start: it => it.enqueue(new Uint8Array(1)), cancel }));
+        },
+      });
+      const responses = await Promise.all([1, 2, 3].map(() => fetch(server.url)));
+      withTimeout(() => server.stop(true));`);
+    expect(result).toEqual({
+      lines: ["cancel", "cancel", "cancel", "ERR_SCRIPT_EXECUTION_TIMEOUT"],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a writable stream is aborted", async () => {
+    const result = await run(`
+      for (const onabort of [() => {}, hang]) {
+        const writer = new WritableStream({ start: it => void (it.signal.onabort = onabort) }).getWriter();
+        await null;
+        withTimeout(() => writer.abort("closed"));
+        console.log(await writer.closed.catch(String));
+      }`);
+    expect(result).toEqual({ lines: ["closed", "ERR_SCRIPT_EXECUTION_TIMEOUT", "closed"], stderr: "", exitCode: 0 });
+  });
+
+  test("the close handler of a ServerWebSocket is called", async () => {
+    const result = await run(`
+      let opened, onabort, request;
+      const server = Bun.serve({
+        port: 0,
+        fetch(it) {
+          request = it;
+          request.signal.onabort = onabort;
+          server.upgrade(request);
+        },
+        websocket: { open: it => opened.resolve(it), message() {}, close: () => console.log("close") },
+      });
+      for (onabort of [() => {}, hang]) {
+        opened = Promise.withResolvers();
+        new WebSocket(server.url.href.replace("http", "ws"));
+        const socket = await opened.promise;
+        withTimeout(() => socket.terminate());
+      }
+      server.stop(true);`);
+    expect(result).toEqual({ lines: ["close", "close", "ERR_SCRIPT_EXECUTION_TIMEOUT"], stderr: "", exitCode: 0 });
   });
 });

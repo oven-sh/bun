@@ -4,7 +4,7 @@ use bstr::BStr;
 use bun_alloc::Arena;
 use bun_aot::diagnostic_codes::Code;
 use bun_aot::diagnostics::log_diagnostic;
-use bun_aot::load::source_provider::{DataFailure, SourceFile};
+use bun_aot::load::source_provider::{DataFailure, SourceFile, is_short_blank_text};
 use bun_ast::{Expr, Loader, Loc, Log, Source};
 use bun_core::strings;
 use bun_sema::atom::Interner;
@@ -14,6 +14,7 @@ use super::assets::EmbeddedFiles;
 use super::css_modules;
 use super::data_values::{data_value_from_expr, report_not_data};
 use super::services::{BuildContext, with_ast_scope};
+use crate::encoded_file::encode;
 
 const REPLACEMENT_CHARACTER: &[u8] = "\u{FFFD}".as_bytes();
 
@@ -63,21 +64,32 @@ pub(crate) fn parse_data<'s>(
                 Err(DataFailure::InvalidText)
             }
         },
-        Loader::Dataurl | Loader::Base64 | Loader::Bunsh => {
-            Ok(create_string_module(b"", arena, atoms))
+        Loader::Dataurl | Loader::Base64 => {
+            let encoded = encode(file.loader, file.path, file.contents);
+            Ok(create_string_module(&encoded, arena, atoms))
         }
-        Loader::Css if css_modules::is_module_path(file.path) => Ok(DataModule::Value {
+        Loader::Binary => Ok(DataModule::Bytes {
+            base64: atoms.intern(&encode(file.loader, file.path, file.contents)),
+        }),
+        Loader::Copy => {
+            log_diagnostic(log, Code::UnsupportedOption, &[b"the \"copy\" loader"]);
+            Err(DataFailure::Build)
+        }
+        Loader::Bunsh => Ok(create_string_module(b"", arena, atoms)),
+        loader if css_modules::is_module(loader, file.path) => Ok(DataModule::Value {
             default: css_modules::exported_names(context, file, arena, atoms, log)?,
             exports_keys: true,
         }),
-        Loader::Css => Ok(DataModule::MarkedDefault(
-            arena.alloc(DataValue::Object(&[])),
-        )),
+        Loader::Css | Loader::LocalCss | Loader::GlobalCss | Loader::Empty => Ok(
+            DataModule::MarkedDefault(arena.alloc(DataValue::Object(&[]))),
+        ),
         Loader::File | Loader::Wasm => {
             let path = embedded.embed_file(context, file, log)?;
             let runs_in_place = context.module_prefix.is_empty();
             match runs_in_place {
-                true => Ok(create_string_module(&path, arena, atoms)),
+                true => Ok(DataModule::FileInPlace(
+                    arena.alloc(DataValue::String(atoms.intern(&path))),
+                )),
                 false => Ok(DataModule::EmbeddedFile {
                     path: atoms.intern(&path),
                 }),
@@ -93,8 +105,7 @@ pub(crate) fn parse_data<'s>(
         }),
         Loader::Sqlite => Ok(DataModule::Database {
             path: atoms.intern(file.path),
-            // A file of the build has its whole path. `PluginModules::add_database` names the others as the program does.
-            place: match bun_paths::is_absolute(file.path) {
+            place: match bun_paths::is_absolute(file.path) && bun_sys::exists(file.path) {
                 true => DatabasePlace::Disk,
                 false => DatabasePlace::WorkingDirectory,
             },
@@ -130,7 +141,7 @@ fn parse_structured<'s>(
     atoms: &Interner<'s>,
     log: &mut Log,
 ) -> Result<DataModule<'s>, DataFailure> {
-    let default: &'s DataValue<'s> = if strings::is_all_whitespace(source.contents()) {
+    let default: &'s DataValue<'s> = if is_short_blank_text(source.contents()) {
         arena.alloc(DataValue::Object(&[]))
     } else {
         parse_structured_value(format, source, arena, atoms, log)?
@@ -148,10 +159,10 @@ fn parse_structured_value<'s>(
     atoms: &Interner<'s>,
     log: &mut Log,
 ) -> Result<&'s DataValue<'s>, DataFailure> {
-    let errors_before = log.errors;
+    let errors_before = log.errors.get();
     with_ast_scope(|scratch| {
         let Some(root) = parse_tree(format, source, log, scratch) else {
-            if log.errors == errors_before {
+            if log.errors.get() == errors_before {
                 let path = BStr::new(source.path.text);
                 log.add_error_fmt(
                     Some(source),
@@ -248,6 +259,15 @@ mod tests {
         contents: &[u8],
         check: impl for<'c, 's> FnOnce(Outcome<'c, 's>) -> R,
     ) -> R {
+        load_at(PATH, loader, contents, check)
+    }
+
+    fn load_at<R>(
+        path: &[u8],
+        loader: Loader,
+        contents: &[u8],
+        check: impl for<'c, 's> FnOnce(Outcome<'c, 's>) -> R,
+    ) -> R {
         with_test_context(
             |_| {},
             |context| {
@@ -257,7 +277,7 @@ mod tests {
                 let embedded = EmbeddedFiles::default();
                 let mut log = Log::init();
                 let file = SourceFile {
-                    path: PATH,
+                    path,
                     contents,
                     loader,
                 };
@@ -276,7 +296,7 @@ mod tests {
     fn assert_fails_with_error(loader: Loader, contents: &[u8]) {
         load(loader, contents, |outcome| {
             assert!(matches!(outcome.result, Err(DataFailure::InvalidText)));
-            assert!(outcome.log.errors >= 1);
+            assert!(outcome.log.errors.get() >= 1);
         });
     }
 
@@ -394,7 +414,7 @@ mod tests {
             b"<script src=\"./client.ts\"></script>",
             |outcome| {
                 assert_eq!(outcome.result.unwrap(), DataModule::Page);
-                assert_eq!(outcome.log.errors, 0);
+                assert_eq!(outcome.log.errors.get(), 0);
                 assert!(outcome.embedded.into_output_files().is_empty());
             },
         );
@@ -402,8 +422,8 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn empty_and_blank_files_are_empty_objects() {
-        for contents in [&b""[..], &b" \n\t"[..]] {
+    fn empty_and_short_blank_files_are_empty_objects() {
+        for contents in [&b""[..], &b" \n\r"[..], &[b' '; 32][..]] {
             for loader in [
                 Loader::Json,
                 Loader::Jsonc,
@@ -420,6 +440,16 @@ mod tests {
                     assert_eq!(outcome.result.unwrap(), module);
                 });
             }
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn blank_file_with_a_tab_or_of_33_bytes_goes_to_its_parser() {
+        for contents in [&b" \n\t"[..], &[b' '; 33][..]] {
+            load(Loader::Json, contents, |outcome| {
+                assert!(matches!(outcome.result, Err(DataFailure::InvalidText)));
+            });
         }
     }
 
@@ -443,9 +473,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn unimplemented_loaders_are_empty_strings() {
-        for loader in [Loader::Dataurl, Loader::Base64, Loader::Bunsh] {
-            assert_string_module(loader, b"contents", b"");
-        }
+        assert_string_module(Loader::Bunsh, b"contents", b"");
     }
 
     #[test]
@@ -492,10 +520,24 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn sqlite_opens_original_path() {
-        load(Loader::Sqlite, b"database", |outcome| {
+        let file_that_exists = std::env::current_exe().unwrap();
+        let path = file_that_exists.to_str().unwrap().as_bytes();
+        load_at(path, Loader::Sqlite, b"database", |outcome| {
+            let module = DataModule::Database {
+                path: outcome.atoms.intern(path),
+                place: DatabasePlace::Disk,
+            };
+            assert_eq!(outcome.result.unwrap(), module);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn sqlite_absent_at_the_build_is_looked_up_at_the_run() {
+        load(Loader::Sqlite, b"", |outcome| {
             let module = DataModule::Database {
                 path: outcome.atoms.intern(PATH),
-                place: DatabasePlace::Disk,
+                place: DatabasePlace::WorkingDirectory,
             };
             assert_eq!(outcome.result.unwrap(), module);
         });

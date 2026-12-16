@@ -1,10 +1,13 @@
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, Decl, ScopeId};
-use bun_sema::hir::{ClassId, MemberId, start_of};
+use bun_sema::hir::{ClassId, ClassSide, MemberId, start_of};
 use smallvec::SmallVec;
 
 use super::members::ClassHead;
-use super::{ClassEvaluation, ClassPlan, ClassTransform, constructor, fields, has_instance_brand};
+use super::{
+    ClassEvaluation, ClassPlan, ClassTransform, constructor, fields, has_instance_brand,
+    list_more_private_names,
+};
 use crate::ir::generated::MethodKind;
 use crate::ir::{ClassSlot, StringId, ValueId};
 use crate::lower::decorators::StandardDecorationResult;
@@ -104,9 +107,15 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             self.set_position(node.start);
             let token = self.builder.new_class_token(layout);
             self.set_class_slot(class, ClassSlot::ClassToken, token);
+            for first in list_more_private_names(hir, class) {
+                let reference = self.file.own_class(class);
+                let layout = self.file.layout_of_more_private_names(reference, first);
+                let token = self.builder.new_class_token(layout);
+                self.set_class_slot(class, ClassSlot::TokenOfMorePrivateNames(first), token);
+            }
         }
 
-        let own_name = node.name.is_some().then(|| {
+        let own_name = self.file.shows_own_class_name(class).then(|| {
             let binding = self.file.class_binding(class);
             self.file.name_given_by_binding(binding, node.name)
         });
@@ -149,7 +158,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             scope::initialize_binding(self, inner, node.name, decorated);
         }
         if !plan.static_elements.is_empty() {
-            let initializer = fields::declare_initializer(self.file, class, true);
+            let initializer = fields::declare_initializer(self.file, class, ClassSide::Static);
             self.set_position(node.text_start);
             self.emit_call_on(initializer, class_object);
             self.set_position(node.start);
@@ -176,7 +185,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             static_name,
             is_under_computed_key,
         );
-        let layout = layouts::define_class_layout(self.file, class, Some(constructor));
+        let layout = match self.file.is_class_of_other_part(class) {
+            true => self.file.request_class(class),
+            false => layouts::define_class_layout(self.file, class, Some(constructor)),
+        };
 
         self.set_position(self.file.hir[class].start);
         let closure = self.emit_closure(constructor, None);
@@ -217,6 +229,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             ClassTransform::Standard => {
                 if let Some(initializers) = decoration.class_initializers {
                     self.emit_initializer_run(initializers, value);
+                }
+                if plan.initializer_list_count > 0 {
+                    self.drop_empty_initializer_lists(evaluation.class);
                 }
                 value
             }

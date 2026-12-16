@@ -6,7 +6,7 @@ use bun_lint::types::utils::{
     get_constrained_type_at_location, is_array_method_call_with_predicate, is_promise_like,
     is_rest_parameter_declaration, parse_finally_call,
 };
-use bun_lint::types::{NameOf, SyntaxKind, TsNode, TsSymbol, Type, TypeFlags};
+use bun_lint::types::{NameOf, SignatureKind, SyntaxKind, TsNode, TsSymbol, Type, TypeFlags};
 use bun_lint::utils::ancestor_memo::AncestorMemo;
 use bun_lint::utils::oxlint::tsgolint_function_head_loc;
 use bun_lint::utils::ts_utils::get_function_head_loc;
@@ -122,7 +122,7 @@ fn can_be_thenable(node: Expr, known: &ThenablePrimitives) -> bool {
         ExprKind::BigInt(_) => 2,
         ExprKind::String(_) | ExprKind::Template(_) | ExprKind::Unary { op: UnOp::Typeof, .. } => 3,
         // A number, a bigint or a string. tsgolint gets the type of these as it does for any test.
-        ExprKind::Unary { .. } => return node.file().language().is_oxlint,
+        ExprKind::Unary { .. } => return node.file().language().is_oxlint(),
         ExprKind::Binary { op, .. } => match op {
             BinOp::Lt
             | BinOp::Le
@@ -135,7 +135,7 @@ fn can_be_thenable(node: Expr, known: &ThenablePrimitives) -> bool {
             | BinOp::In
             | BinOp::Instanceof => 0,
             BinOp::And | BinOp::Or | BinOp::Nullish | BinOp::Comma => return true,
-            _ => return node.file().language().is_oxlint,
+            _ => return node.file().language().is_oxlint(),
         },
         _ => return true,
     };
@@ -191,9 +191,9 @@ pub struct State<'a> {
 }
 
 /// True if an annotated type might be a function type, judging by the syntax.
-fn is_possibly_function_type(node: TypeNode, is_oxlint: bool) -> bool {
+fn is_possibly_function_type(node: TypeNode, tool: Tool) -> bool {
     // For tsgolint a parenthesized type is a `ParenthesizedType`, which isn't one of these.
-    if is_oxlint && node.is_parenthesized() {
+    if tool == Tool::Oxlint && node.is_parenthesized() {
         return false;
     }
     match node.kind() {
@@ -398,6 +398,14 @@ fn add_rest_parameter_type<'a>(expression: TsNode<'a>, index: usize, ty: Type<'a
     }
 }
 
+/// The kind of signature a call or a `new` expression resolves to.
+fn signature_kind(node: Expr) -> SignatureKind {
+    match node.tag() {
+        ExprTag::New => SignatureKind::Construct,
+        _ => SignatureKind::Call,
+    }
+}
+
 /// Works out which of `arguments` are passed for void functions and not also for thenable functions. It looks at all
 /// signatures, because the resolved one could be an early `() => void` where a later `() => Promise<void>` applies as
 /// well.
@@ -406,14 +414,10 @@ fn void_function_arguments<'a>(
     call: Call<'a>,
     arguments: &mut [Argument<'a>],
 ) {
-    let (node, is_new) = (node.ts_node(), node.tag() == ExprTag::New);
+    let (node, kind) = (node.ts_node(), signature_kind(node));
     let expression = call.callee().ts_node_with_parentheses();
     for sub_type in union_constituents(expression.get_type_at_location()) {
-        let signatures = match is_new {
-            true => sub_type.get_construct_signatures(),
-            false => sub_type.get_call_signatures(),
-        };
-        for signature in signatures {
+        for signature in sub_type.get_signatures(kind) {
             for (index, parameter) in signature.parameters().iter().enumerate() {
                 if parameter.value_declaration().is_some_and(is_rest_parameter_declaration) {
                     add_rest_parameter_type(expression, index, parameter.get_type_at_location(expression), arguments);
@@ -451,7 +455,7 @@ fn tsgolint_promise_range(func: Func) -> Span {
 /// Returns where a value is reported. For a function, oxlint points at a part of it.
 fn report_span(value: Expr) -> Span {
     let value = value.with_jsdoc_cast();
-    match value.as_fn().filter(|_| value.file().language().is_oxlint) {
+    match value.as_fn().filter(|_| value.file().language().is_oxlint()) {
         Some(func) => tsgolint_promise_range(func),
         None => value.span(),
     }
@@ -483,11 +487,7 @@ fn tsgolint_expectation_for_argument<'a>(node: Expr<'a>, call: Call<'a>, index: 
     };
     let (mut parameter_expectation, mut context_expectation) = (None, None);
     for sub_type in union_constituents(expression.get_type_at_location()) {
-        let signatures = match node.tag() == ExprTag::New {
-            true => sub_type.get_construct_signatures(),
-            false => sub_type.get_call_signatures(),
-        };
-        for signature in signatures {
+        for signature in sub_type.get_signatures(signature_kind(node)) {
             for (at, parameter) in signature.parameters().iter().enumerate() {
                 let Some(declaration) = parameter.value_declaration().filter(|it| it.is_in_linted_file()) else {
                     continue;
@@ -579,7 +579,7 @@ impl NoMisusedPromises {
             | StmtKind::DoWhile { test, .. }
             | StmtKind::For { test: Some(test), .. } => {
                 // tsgolint doesn't check a test that's an assignment, unless it's parenthesized.
-                if !(cx.language().is_oxlint && test.tag() == ExprTag::Assign && !test.is_parenthesized()) {
+                if !(cx.language().is_oxlint() && test.tag() == ExprTag::Assign && !test.is_parenthesized()) {
                     self.check_test(test, cx);
                 }
             }
@@ -618,7 +618,7 @@ impl NoMisusedPromises {
         let Some(callback) = call.args().first().filter(|&callback| can_be_function(callback, known)) else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         // For tsgolint `(a.filter)` is a `ParenthesizedExpression`, so the callee isn't an access expression.
         if (is_oxlint && call.callee().is_parenthesized())
             || !is_array_method_call_with_predicate(node)
@@ -659,7 +659,7 @@ impl NoMisusedPromises {
             })
             .collect();
         // tsgolint does report `finally`.
-        if arguments.is_empty() || !cx.language().is_oxlint && is_promise_finally_method(node) {
+        if arguments.is_empty() || !cx.language().is_oxlint() && is_promise_finally_method(node) {
             return;
         }
         void_function_arguments(node, call, &mut arguments);
@@ -679,9 +679,9 @@ impl NoMisusedPromises {
         };
         // A default in a destructuring assignment is an `AssignmentPattern`. For tsgolint it's a `BinaryExpression`
         // like any assignment, except in `{ a = b }`.
-        let is_pattern = match cx.language().is_oxlint {
-            true => matches!(node.parent(), Node::Prop(property) if property.kind() == PropKind::Shorthand),
-            false => node.is_assignment_target(),
+        let is_pattern = match cx.language().tool() {
+            Tool::Oxlint => matches!(node.parent(), Node::Prop(property) if property.kind() == PropKind::Shorthand),
+            Tool::Eslint => node.is_assignment_target(),
         };
         if is_pattern || !can_be_function(value, &cx.state.callable_literals) {
             return;
@@ -702,8 +702,8 @@ impl NoMisusedPromises {
             return;
         };
         // tsgolint doesn't handle `using`.
-        let is_oxlint = cx.language().is_oxlint;
-        let (annotation, is_using) = (node.ty(), !is_oxlint && node.var_kind() == VarKind::Using);
+        let tool = cx.language().tool();
+        let (annotation, is_using) = (node.ty(), tool == Tool::Eslint && node.var_kind() == VarKind::Using);
         if annotation.is_none() && !is_using {
             return;
         }
@@ -731,14 +731,14 @@ impl NoMisusedPromises {
         }
         let name = node.pat().ts_node();
         let variable_type = name.get_type_at_location();
-        if !is_oxlint
+        if tool == Tool::Eslint
             && has_dispose_method(name, variable_type, is_void_returning_function_type)
             && disposes_asynchronously()
         {
             cx.report(report_span(init), VOID_RETURN_VARIABLE)
                 .labels_with(|labels| tsgolint_labels_of_value(labels, init, None));
         }
-        if is_possibly_function_type(annotation, is_oxlint)
+        if is_possibly_function_type(annotation, tool)
             && can_be_function(init, &cx.state.callable_literals)
             && is_void_returning_function_type(initializer, variable_type)
             && returns_thenable(initializer)
@@ -757,7 +757,7 @@ impl NoMisusedPromises {
     ) {
         let report_span = match function_node.return_type() {
             Some(return_type) => return_type.span(),
-            None if cx.language().is_oxlint => tsgolint_promise_range(function_node),
+            None if cx.language().is_oxlint() => tsgolint_promise_range(function_node),
             None => get_function_head_loc(function_node),
         };
         cx.report(report_span, VOID_RETURN_PROPERTY).labels_with(|labels| {
@@ -812,14 +812,14 @@ impl NoMisusedPromises {
         };
         // tsgolint queries the contextual type itself, by the name without its quotes. A union only has the properties
         // that all of its constituents have.
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let name_text = match key.name() {
-            Some(name) if is_oxlint => name.bytes(),
+            Some(name) if tool == Tool::Oxlint => name.bytes(),
             _ => cx.slice(key.span(cx.file())),
         };
-        let property_symbol = match is_oxlint {
-            true => obj_type.get_property(name_text),
-            false => union_constituents(obj_type).iter().find_map(|t| t.get_property(name_text)),
+        let property_symbol = match tool {
+            Tool::Oxlint => obj_type.get_property(name_text),
+            Tool::Eslint => union_constituents(obj_type).iter().find_map(|t| t.get_property(name_text)),
         };
         let Some(property_symbol) = property_symbol else {
             return;
@@ -846,7 +846,7 @@ impl NoMisusedPromises {
                 .get_contextual_type()
                 .is_some_and(|contextual_type| is_void_returning_function_type(expression, contextual_type))
         {
-            let at = if cx.language().is_oxlint { report_span(value) } else { expression_container };
+            let at = if cx.language().is_oxlint() { report_span(value) } else { expression_container };
             cx.report(at, VOID_RETURN_ATTRIBUTE).labels_with(|labels| tsgolint_labels_of_value(labels, value, None));
         }
     }
@@ -862,8 +862,8 @@ impl NoMisusedPromises {
         let Some(function_node) = Node::Stmt(node).enclosing_function() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
-        if function_node.return_type().is_some_and(|it| !is_possibly_function_type(it, is_oxlint)) {
+        let tool = cx.language().tool();
+        if function_node.return_type().is_some_and(|it| !is_possibly_function_type(it, tool)) {
             return;
         }
         let expression = argument.ts_node_with_parentheses();
@@ -914,17 +914,17 @@ impl NoMisusedPromises {
                 continue;
             }
             // tsgolint uses the name without its quotes, and skips a computed one.
-            let member_name = match (cx.language().is_oxlint, key.name()) {
-                (false, _) => cx.slice(key.span(cx.file())),
-                (true, Some(name)) if !key.is_computed() => name.bytes(),
-                (true, _) => continue,
+            let member_name = match (cx.language().tool(), key.name()) {
+                (Tool::Eslint, _) => cx.slice(key.span(cx.file())),
+                (Tool::Oxlint, Some(name)) if !key.is_computed() => name.bytes(),
+                (Tool::Oxlint, _) => continue,
             };
             for heritage_type in heritage_types.get_or_insert_with(|| get_heritage_types(ts_node)).iter() {
                 let Some(heritage_member) = heritage_type.get_member_if_exists(member_name) else {
                     continue;
                 };
                 if is_void_returning_function_type(node_member, heritage_member.get_type_at_location(node_member)) {
-                    let report_span = match member.func().filter(|_| cx.language().is_oxlint) {
+                    let report_span = match member.func().filter(|_| cx.language().is_oxlint()) {
                         Some(func) => tsgolint_promise_range(func),
                         None => member.span(),
                     };
@@ -961,7 +961,7 @@ impl NoMisusedPromises {
         match parent.kind() {
             ExprKind::Call(_) | ExprKind::New(_) => {}
             // In an `ArrayPattern` it's a `RestElement`, which is a `SpreadElement` for tsgolint.
-            ExprKind::Array(_) if cx.language().is_oxlint || !parent.is_assignment_target() => {}
+            ExprKind::Array(_) if cx.language().is_oxlint() || !parent.is_assignment_target() => {}
             _ => return,
         }
         Self::check_spread_argument(argument, cx);
@@ -976,7 +976,7 @@ impl NoMisusedPromises {
                 // In an `ObjectPattern` it's a `RestElement`.
                 if self.checks_spreads
                     && let (Some(argument), Node::Expr(parent)) = (node.value(), node.parent())
-                    && (cx.language().is_oxlint || !parent.is_assignment_target())
+                    && (cx.language().is_oxlint() || !parent.is_assignment_target())
                 {
                     Self::check_spread_argument(argument, cx);
                 }

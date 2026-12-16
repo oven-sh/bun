@@ -44,12 +44,12 @@ fn get_construct_signature_declaration(symbol: TsSymbol<'_>) -> Option<TsNode<'_
 fn get_type_parameters_from_type(
     sym_at_location: Option<TsSymbol<'_>>,
     is_in_type_context: bool,
-    is_oxlint: bool,
+    tool: Tool,
 ) -> Option<TypeParameters<'_>> {
     let sym_at_location = sym_at_location?;
     let symbol = sym_at_location.skip_alias();
     let mut declarations: SmallVec<[TsNode; 4]> = symbol.declarations().collect();
-    if is_oxlint {
+    if tool == Tool::Oxlint {
         // tsgolint keeps the relative order of the type declarations and of the others. The first declaration that can
         // have type parameters decides, even if it has none.
         utils::sort::sort_by_key(&mut declarations, |&decl| {
@@ -154,15 +154,15 @@ impl NoUnnecessaryTypeArguments {
         // `typeName` of a `TypeReference`, `expression` of an `ExpressionWithTypeArguments`
         let name = node.ts_node().children().next();
         let symbol = name.and_then(|name| name.get_symbol_at_location());
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         // For tsgolint an interface's `extends` entry isn't in a type context.
         let is_interface_heritage = matches!(
             node.parent(),
             Node::Stmt(statement) if matches!(statement.tag(), StmtTag::Interface)
         );
-        let is_in_type_context = !(is_oxlint && is_interface_heritage);
+        let is_in_type_context = !(tool == Tool::Oxlint && is_interface_heritage);
         if let Some(type_parameters) =
-            get_type_parameters_from_type(symbol, is_in_type_context, is_oxlint)
+            get_type_parameters_from_type(symbol, is_in_type_context, tool)
         {
             check_ts_args_and_parameters(args, &type_parameters, cx);
         }
@@ -174,8 +174,8 @@ impl NoUnnecessaryTypeArguments {
             return;
         }
         let symbol = class.extends().and_then(get_symbol_at_location);
-        let is_oxlint = cx.language().is_oxlint;
-        if let Some(type_parameters) = get_type_parameters_from_type(symbol, false, is_oxlint) {
+        let tool = cx.language().tool();
+        if let Some(type_parameters) = get_type_parameters_from_type(symbol, false, tool) {
             check_ts_args_and_parameters(args, &type_parameters, cx);
         }
     }
@@ -190,19 +190,21 @@ impl NoUnnecessaryTypeArguments {
         if args.is_empty() {
             return;
         }
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let class_type_parameters =
-            || get_type_parameters_from_type(get_symbol_at_location(class?.callee()), false, is_oxlint);
+            || get_type_parameters_from_type(get_symbol_at_location(class?.callee()), false, tool);
         let sig_decl = node.resolved_signature().and_then(|sig| sig.declaration());
         let type_parameters = match sig_decl {
             // A constructor has none. tsgolint falls back to the class's.
-            Some(sig_decl) => type_parameters_of(sig_decl).or_else(|| class_type_parameters().filter(|_| is_oxlint)),
+            Some(sig_decl) => {
+                type_parameters_of(sig_decl).or_else(|| class_type_parameters().filter(|_| tool == Tool::Oxlint))
+            }
             None => class_type_parameters(),
         };
         let Some(type_parameters) = type_parameters else {
             return;
         };
-        if is_oxlint
+        if tool == Tool::Oxlint
             && args.len() == 1
             && class.is_some_and(|it| !it.args().is_empty())
             && sig_decl.is_some_and(|it| tsgolint_arguments_can_infer(it, &type_parameters))
@@ -214,10 +216,10 @@ impl NoUnnecessaryTypeArguments {
 
     /// An `A<B>` that isn't called. tsgolint treats it like the class that a class extends.
     fn check_instantiation<'a>(&self, node: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         if let ExprKind::Instantiation { expr, type_args } = node.kind()
             && let Some(type_parameters) =
-                get_type_parameters_from_type(get_symbol_at_location(expr), false, is_oxlint)
+                get_type_parameters_from_type(get_symbol_at_location(expr), false, tool)
         {
             check_ts_args_and_parameters(type_args, &type_parameters, cx);
         }
@@ -251,7 +253,7 @@ impl Rule for NoUnnecessaryTypeArguments {
     // and of a `TSImportType`.
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let mut on = On::new();
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             on = on.exprs(&[ExprTag::Instantiation]);
         }
         on.types(&[TypeTag::Ref, TypeTag::Heritage])

@@ -2,6 +2,7 @@ use super::resolver::{ExprState, Resolver};
 use super::{EvaluatedText, EvaluatedTextForm};
 use crate::builtins::table::{self, BuiltinFlags, BuiltinId};
 use bun_sema::atom::Atom;
+use bun_sema::check::services::SignatureKind;
 use bun_sema::fold::{Constant, FoldedValue};
 use bun_sema::hir::{CallId, ExprId, ExprKind};
 use smallvec::SmallVec;
@@ -33,7 +34,7 @@ impl Resolver<'_, '_> {
 
     fn constant_texts(&self, form: EvaluatedTextForm, call: CallId) -> Option<SmallVec<[Atom; 2]>> {
         let hir = self.input.hir;
-        let mut arguments = hir.ids(hir[call].args);
+        let mut arguments = hir.ids(hir.written_args(call));
         match form {
             EvaluatedTextForm::FunctionBody => arguments
                 .map(|argument| self.constant_text(argument))
@@ -54,15 +55,18 @@ impl Resolver<'_, '_> {
             | ExprState::InProgress | ExprState::Unresolved | ExprState::Builtin(_)
             | ExprState::Held(_) | ExprState::DynamicGlobal(_) | ExprState::Intrinsic(_) => {}
         }
-        let (call, is_construct) = match input.hir[expr].kind {
-            ExprKind::Call(call) => (call, false),
-            ExprKind::New(call) => (call, true),
+        let (call, invocation) = match input.hir[expr].kind {
+            ExprKind::Call(call) => (call, SignatureKind::Call),
+            ExprKind::New(call) => (call, SignatureKind::Construct),
             _ => return None,
         };
         let callee = self.value_of(input.hir[call].callee)?;
         let form = evaluated_text_form(callee.path.id)?;
-        let is_direct_eval = input.bound.eval_scope(expr).is_some();
-        if is_direct_eval || (form == EvaluatedTextForm::Script && is_construct) {
+        let is_direct_eval =
+            input.bound.eval_scope(expr).is_some() || input.hir.is_settled_eval(call);
+        if is_direct_eval
+            || (form == EvaluatedTextForm::Script && invocation == SignatureKind::Construct)
+        {
             return None;
         }
         let texts = self.constant_texts(form, call)?;

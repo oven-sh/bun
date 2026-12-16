@@ -3,20 +3,12 @@
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import { join } from "path";
-import { measureCommand } from "../analysis-scaling/measure-check";
+import { measureBetweenLines } from "../analysis-scaling/measure-check";
 import { without } from "../harness/capabilities";
 import { built, spawned, withoutDebugInformation } from "../harness/commands";
 import { beforeAll, describe, test } from "../supported";
 
 const root = join(import.meta.dir, "names-given-by-key");
-// A collection starts only when enough has been allocated, never on a timer, and runs entirely on the program's thread. With the collector's helper threads on, the instruction count differs from run to run.
-const withSteadyCollections = {
-  BUN_GC_TIMER_DISABLE: "1",
-  BUN_JSC_percentCPUPerMBForEdenTimer: "0",
-  BUN_JSC_percentCPUPerMBForFullTimer: "0",
-  BUN_JSC_useConcurrentGC: "0",
-  BUN_JSC_numberOfGCMarkers: "1",
-};
 
 const rows: [program: string, baseline: string, other: string, times: number, few: number, many: number][] = [
   ["main.ts", "forty names that come again and again", "forty names that come once", 9, 2_000, 8_000],
@@ -68,10 +60,9 @@ const programs = [...new Set(rows.map(([program]) => program))];
 // A debug or ASAN build counts other instructions.
 const isSlowBuild = isDebug || isASAN;
 
-describe.skipIf(isSlowBuild || !!without("a counter of instructions"))("compile/aot/perf/names-given-by-key", () => {
+describe.skipIf(isSlowBuild || !!without("instruction counter"))("compile/aot/perf/names-given-by-key", () => {
   const folder = String(tempDir("aot-names-given-by-key", {}));
   const executableOf = (program: string) => join(folder, program.replace(/\.[a-z]+$/, ""));
-  const env = { ...bunEnv, ...withSteadyCollections };
 
   beforeAll(async () => {
     for (const program of programs) {
@@ -98,10 +89,9 @@ describe.skipIf(isSlowBuild || !!without("a counter of instructions"))("compile/
   }, 300_000);
 
   async function costOf(program: string, loop: string, few: number, many: number) {
-    const less = await measureCommand(root, [executableOf(program), loop, String(few)], 300_000, env);
-    const more = await measureCommand(root, [executableOf(program), loop, String(many)], 300_000, env);
-    if (less.instructions === undefined || more.instructions === undefined) return undefined;
-    return Math.round((more.instructions - less.instructions) / (many - few));
+    const less = await measureBetweenLines(root, [executableOf(program), loop, String(few)], 300_000);
+    const more = await measureBetweenLines(root, [executableOf(program), loop, String(many)], 300_000);
+    return Math.round((more - less) / (many - few));
   }
 
   for (const [program, baseline, other, times, few, many] of rows) {
@@ -110,8 +100,6 @@ describe.skipIf(isSlowBuild || !!without("a counter of instructions"))("compile/
         await costOf(program, baseline, few, many),
         await costOf(program, other, few, many),
       ];
-      if (expected === undefined || measured === undefined)
-        return void console.error(`SKIPPED: ${other}: instructions cannot be counted here`);
       console.error(`NAMES GIVEN BY KEY ${baseline}\t${expected}\t| ${other}\t${measured}`);
       expect({ other, measured, isWithinAllowance: measured <= expected * times }).toEqual({
         other,

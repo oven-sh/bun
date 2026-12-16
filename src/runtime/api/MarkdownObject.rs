@@ -56,8 +56,7 @@ fn parser_err_to_js(
                 ..Default::default()
             },
         ),
-        // The document, not the input length, overflowed the parser's u32
-        // block offsets, so an `input.byteLength` bound would be misleading.
+        // The blocks are over their cap, so an `input.byteLength` bound would be misleading.
         ParserError::TooManyBlocks => global_this
             .err(
                 bun_jsc::ErrCode::OUT_OF_RANGE,
@@ -75,7 +74,6 @@ macro_rules! parser_options {
         parser_options!(
             $given;
             tables,
-            strikethrough,
             tasklists,
             hard_soft_breaks,
             wiki_links,
@@ -122,6 +120,9 @@ macro_rules! parser_options {
                 }
                 None => {}
             }
+            if given.strikethrough == Some(false) {
+                options.strikethrough = md::Strikethrough::Off;
+            }
             $(
                 if let Some(value) = given.$flag {
                     options.$flag = value;
@@ -132,15 +133,32 @@ macro_rules! parser_options {
     }};
 }
 
+/// Ahead of everything that copies a buffer.
+fn reject_oversized_buffer(global: &JSGlobalObject, input: JSValue) -> JsResult<()> {
+    match input.as_array_buffer(global) {
+        Some(buffer) if buffer.byte_len > MAX_INPUT_LEN => Err(parser_err_to_js(
+            global,
+            ParserError::InputTooLarge,
+            buffer.byte_len,
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Pins a buffer input for the render, which can re-enter JS; `None` for a string.
 fn pin(global: &JSGlobalObject, input: &StringOrBuffer) -> JsResult<Option<PinnedArrayBuffer>> {
     let StringOrBuffer::Buffer(buffer) = input else {
         return Ok(None);
     };
-    match PinnedArrayBuffer::pin(global, buffer.buffer.value) {
-        Some(pinned) => Ok(Some(pinned)),
-        None => Err(global.throw_out_of_memory()),
+    let value = buffer.value;
+    // A view without an `ArrayBuffer` has nothing to pin.
+    if value.materialize_array_buffer_view_buffer()
+        && let Some(mut pinned) = PinnedArrayBuffer::pin(global, value)
+        && pinned.copy_for_call_if_freeable_while_pinned()
+    {
+        return Ok(Some(pinned));
     }
+    Err(global.throw_out_of_memory())
 }
 
 /// `bun:internal-for-testing`'s `setMaxMarkdownBlockBytesForTesting(limit)`:
@@ -212,6 +230,7 @@ pub(crate) fn render<'a>(
             .throw_invalid_arguments(format_args!("Expected a string or buffer to render")));
     }
 
+    reject_oversized_buffer(global_this, input_value)?;
     let Some(buffer) = StringOrBuffer::from_js_stable(global_this, input_value)? else {
         return Err(global_this
             .throw_invalid_arguments(format_args!("Expected a string or buffer to render")));
@@ -226,10 +245,7 @@ pub(crate) fn render<'a>(
     let options = parser_options!(options);
 
     // Create JS callback renderer
-    let mut js_renderer = match JsCallbackRenderer::init(global_this, input, options.heading_ids) {
-        Ok(r) => r,
-        Err(_) => return Err(global_this.throw_out_of_memory()),
-    };
+    let mut js_renderer = JsCallbackRenderer::init(global_this, input, options.heading_ids);
 
     if let Some(callbacks) = callbacks {
         js_renderer.extract_callbacks(callbacks);
@@ -296,6 +312,7 @@ fn render_ast(
             .throw_invalid_arguments(format_args!("Expected a string or buffer to render")));
     }
 
+    reject_oversized_buffer(global_this, input_value)?;
     let Some(buffer) = StringOrBuffer::from_js_stable(global_this, input_value)? else {
         return Err(global_this
             .throw_invalid_arguments(format_args!("Expected a string or buffer to render")));
@@ -549,10 +566,16 @@ impl<'a> ParseRenderer<'a> {
     }
 
     fn get_result(&self) -> JSValue {
-        if self.stack.is_empty() {
-            return JSValue::UNDEFINED;
+        (self.stack.first()).map_or(JSValue::UNDEFINED, |first| first.children)
+    }
+
+    /// Never pops the root.
+    #[inline]
+    fn pop_entry(&mut self) -> Option<ParseStackEntry> {
+        if self.stack.len() <= 1 {
+            return None;
         }
-        self.stack[0].children
+        self.stack.pop()
     }
 
     /// Creates an element node. In React mode, uses the C++ fast path with
@@ -612,10 +635,9 @@ impl<'a> ParseRenderer<'a> {
             return Ok(());
         }
 
-        if self.stack.len() <= 1 {
+        let Some(entry) = self.pop_entry() else {
             return Ok(());
-        }
-        let entry = self.stack.pop().unwrap();
+        };
         let g = self.global_object;
 
         // Determine HTML tag index for cached string
@@ -757,10 +779,9 @@ impl<'a> ParseRenderer<'a> {
             return Err(self.global_object.throw_stack_overflow());
         }
 
-        if self.stack.len() <= 1 {
+        let Some(entry) = self.pop_entry() else {
             return Ok(());
-        }
-        let entry = self.stack.pop().unwrap();
+        };
         let g = self.global_object;
 
         let tag_index = get_span_type_tag(span_type);
@@ -888,11 +909,9 @@ impl<'a> ParseRenderer<'a> {
         // Track plain text for slug generation when inside a heading
         self.heading_tracker.track_text(text_type, content);
 
-        if self.stack.is_empty() {
+        let Some(parent_children) = self.stack.last().map(|parent| parent.children) else {
             return Ok(());
-        }
-        // Note: reshaped for borrowck — capture parent.children (Copy JSValue) instead of holding &mut into self.stack.
-        let parent_children = self.stack.last().unwrap().children;
+        };
 
         match text_type {
             md::TextType::Br => {
@@ -1040,7 +1059,7 @@ impl<'a> JsCallbackRenderer<'a> {
         global_object: &'a JSGlobalObject,
         src_text: &'a [u8],
         heading_ids: bool,
-    ) -> Result<JsCallbackRenderer<'a>, bun_alloc::AllocError> {
+    ) -> JsCallbackRenderer<'a> {
         let mut self_ = JsCallbackRenderer {
             global_object,
             src_text,
@@ -1052,7 +1071,7 @@ impl<'a> JsCallbackRenderer<'a> {
             stack_check: StackCheck::init(),
         };
         self_.push_entry(CallbackStackEntry::default(), true);
-        Ok(self_)
+        self_
     }
 
     fn extract_callbacks(&mut self, callbacks: &RenderCallbacks<'_>) {
@@ -1123,11 +1142,10 @@ impl<'a> JsCallbackRenderer<'a> {
         Some(entry)
     }
 
-    fn append_output(&mut self, data: &[u8]) -> Result<(), bun_alloc::AllocError> {
+    fn append_output(&mut self, data: &[u8]) {
         if let Some(&i) = self.collecting.last() {
             self.stack[i].buffer.extend_from_slice(data);
         }
-        Ok(())
     }
 
     fn pop_and_callback(&mut self, callback: JSValue, meta: Option<JSValue>) -> JsResult<()> {
@@ -1136,7 +1154,7 @@ impl<'a> JsCallbackRenderer<'a> {
         };
         if callback.is_empty() {
             // Empty unless the parser's enter/leave events were unbalanced (#39496).
-            self.append_output(&entry.buffer)?;
+            self.append_output(&entry.buffer);
             return Ok(());
         }
 
@@ -1159,7 +1177,7 @@ impl<'a> JsCallbackRenderer<'a> {
             return Ok(()); // callback returned null/undefined → omit element
         }
         let slice = result.to_utf8(self.global_object)?;
-        self.append_output(slice.slice())?;
+        self.append_output(slice.slice());
         Ok(())
     }
 
@@ -1194,8 +1212,9 @@ impl<'a> JsCallbackRenderer<'a> {
         // For li: record its 0-based index within the parent list, then
         // increment the parent's counter so the next sibling gets index+1.
         let mut child_index: u32 = 0;
-        if block_type == md::BlockType::Li && !self.stack.is_empty() {
-            let parent = self.stack.last_mut().unwrap();
+        if block_type == md::BlockType::Li
+            && let Some(parent) = self.stack.last_mut()
+        {
             child_index = parent.child_index;
             parent.child_index += 1;
         }
@@ -1290,15 +1309,15 @@ impl<'a> JsCallbackRenderer<'a> {
         self.heading_tracker.track_text(text_type, content);
 
         match text_type {
-            md::TextType::NullChar => self.append_output(b"\xEF\xBF\xBD")?,
-            md::TextType::Br => self.append_output(b"\n")?,
-            md::TextType::Softbr => self.append_output(b"\n")?,
+            md::TextType::NullChar => self.append_output(b"\xEF\xBF\xBD"),
+            md::TextType::Br => self.append_output(b"\n"),
+            md::TextType::Softbr => self.append_output(b"\n"),
             md::TextType::Entity => self.decode_and_append_entity(content)?,
             _ => {
                 if !self.callbacks.text.is_empty() {
                     self.call_text_callback(content)?;
                 } else {
-                    self.append_output(content)?;
+                    self.append_output(content);
                 }
             }
         }
@@ -1320,7 +1339,7 @@ impl<'a> JsCallbackRenderer<'a> {
                 .call(self.global_object, JSValue::UNDEFINED, &[text_js])?;
         if !result.is_undefined_or_null() {
             let slice = result.to_utf8(self.global_object)?;
-            self.append_output(slice.slice())?;
+            self.append_output(slice.slice());
         }
         Ok(())
     }
@@ -1340,7 +1359,7 @@ impl<'a> JsCallbackRenderer<'a> {
         if !self.callbacks.text.is_empty() {
             self.call_text_callback(content)
         } else {
-            self.append_output(content)?;
+            self.append_output(content);
             Ok(())
         }
     }
@@ -1464,16 +1483,17 @@ impl<'a> JsCallbackRenderer<'a> {
                 } else {
                     0
                 };
-                let parent = self.parent_list();
-                let is_ordered =
-                    parent.is_some() && parent.unwrap().block_type == md::BlockType::Ol;
+                let ordered_parent = self
+                    .parent_list()
+                    .filter(|parent| parent.block_type == md::BlockType::Ol);
+                let is_ordered = ordered_parent.is_some();
                 // `list_depth` includes the immediate parent list; subtract it
                 // so that items in a top-level list report depth 0.
                 let depth = self.list_depth.saturating_sub(1);
                 let task_mark = md::types::task_mark_from_data(data);
 
-                let start_js = if is_ordered {
-                    JSValue::js_number(parent.unwrap().data as f64)
+                let start_js = if let Some(parent) = ordered_parent {
+                    JSValue::js_number(parent.data as f64)
                 } else {
                     JSValue::UNDEFINED
                 };
@@ -1579,7 +1599,7 @@ pub(crate) enum TagIndex {
     Br = 29,
 }
 
-// `JSGlobalObject` is `#[repr(C)]` with `UnsafeCell<[u8; 0]>`, so `&JSGlobalObject`
+// `JSGlobalObject` is `#[repr(C)]` with `UnsafeCell<[usize; 0]>`, so `&JSGlobalObject`
 // is ABI-identical to a non-null pointer; all other params are value types.
 unsafe extern "C" {
     safe fn BunMarkdownTagStrings__getTagString(global: &JSGlobalObject, index: u8) -> JSValue;

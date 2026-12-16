@@ -7,8 +7,8 @@
 use super::Config;
 use super::comments::{Attached, Placement, comments_of};
 use super::parser::{
-    BLANK_AFTER, BREAK_AFTER_OPEN, CONCISE, Comment, Kind, MATRIX, Node, Owner, QUOTED, REWRITTEN,
-    Tree, UNQUOTED,
+    BLANK_AFTER, BREAK_AFTER_OPEN, CONCISE, Comment, Kind, MATRIX, Node, Owner, Previous, QUOTED,
+    REWRITTEN, Tree, UNQUOTED,
 };
 use crate::ir::element::{
     Align, Condition, FormatElement, Group, GroupId, GroupMode, Interned, LineMode, PrintMode, Tag,
@@ -19,8 +19,8 @@ use crate::ir::width::string_width;
 use crate::js::utils::number::format_trimmed_number;
 use crate::options::QuoteStyle;
 use crate::text::{
-    has_newline, has_newline_backwards, is_followed_by_empty_line, is_previous_line_empty,
-    make_string,
+    CommentKind, has_newline, has_newline_backwards, is_followed_by_empty_line,
+    is_previous_line_empty, make_string,
 };
 use std::num::NonZeroU32;
 
@@ -40,9 +40,7 @@ enum Parent {
 struct Frame {
     node: u32,
     parent: Parent,
-    is_first: bool,
-    /// The last element or the value of the last property, unless it's a hole.
-    previous: Option<u32>,
+    previous: Previous,
 }
 
 #[derive(Default)]
@@ -184,7 +182,7 @@ impl Builder<'_> {
     /// A node with a `prettier-ignore` comment, copied from the source. To Prettier that's a string like any other: its
     /// line breaks don't break the groups around it, and all of it counts toward the line's width.
     fn ignored(&mut self, start: u32, end: u32) {
-        let (text, line_ending) = (self.text, self.config.line_ending);
+        let (text, line_ending) = (self.text, self.config.line_ending.as_bytes());
         let source = text.get(start as usize..end as usize).unwrap_or_default();
         self.built(|out| {
             for (index, line) in bun_core::strings::split(source, b"\n").enumerate() {
@@ -205,7 +203,7 @@ impl Builder<'_> {
             .unwrap_or(Comment {
                 start: 0,
                 end: 0,
-                is_block: true,
+                kind: CommentKind::Block,
                 enclosing: Owner::NONE,
                 preceding: Owner::NONE,
                 following: Owner::NONE,
@@ -215,7 +213,7 @@ impl Builder<'_> {
     /// True if every line of a multi-line block comment starts with a `*`. Its lines are then indented like the code.
     fn is_indentable(&self, comment: Comment) -> bool {
         let source = self.slice(comment.start, comment.end);
-        comment.is_block
+        comment.kind == CommentKind::Block
             && bun_core::strings::contains_char(source, b'\n')
             && bun_core::strings::split(source, b"\n")
                 .skip(1)
@@ -225,7 +223,7 @@ impl Builder<'_> {
     /// Prettier's `printComment`
     fn write_comment(&mut self, comment: Comment) {
         let Comment { start, end, .. } = comment;
-        if !comment.is_block {
+        if comment.kind == CommentKind::Line {
             let len = self.slice(start, end).trim_ascii_end().len() as u32;
             return self.source(start, start + len);
         }
@@ -285,10 +283,9 @@ impl Builder<'_> {
     /// Prettier's `hasNodeIgnoreComment`
     fn is_ignored(&self, owner: Owner) -> bool {
         self.has_comment(owner, |this, _, comment| {
-            let end = if comment.is_block {
-                comment.end.saturating_sub(2)
-            } else {
-                comment.end
+            let end = match comment.kind {
+                CommentKind::Block => comment.end.saturating_sub(2),
+                CommentKind::Line => comment.end,
             };
             let text = bun_core::strings::trim_js_whitespace(this.slice(comment.start + 2, end));
             this.config.flavor.is_ignore_comment(text)
@@ -311,7 +308,7 @@ impl Builder<'_> {
             let (start, end) = (comment.start as usize, comment.end as usize);
             if is_followed_by_empty_line(self.text, end) {
                 self.line(LineMode::Empty);
-            } else if !comment.is_block {
+            } else if comment.kind == CommentKind::Line {
                 self.line(LineMode::Hard);
             } else if !has_newline(self.text, end) {
                 self.push(FormatElement::Space);
@@ -326,8 +323,8 @@ impl Builder<'_> {
     /// Prettier's `printTrailingComments`
     fn trailing(&mut self, owner: Owner, ignored: Option<(u32, u32)>) {
         let attached = self.attached;
-        // For the previous comment: whether it was printed as a line suffix, and whether it's a block comment.
-        let mut previous: Option<(bool, bool)> = None;
+        // For the previous comment: whether it was printed as a line suffix, and its kind.
+        let mut previous: Option<(bool, CommentKind)> = None;
         for it in comments_of(attached, owner)
             .iter()
             .filter(|it| it.placement == Placement::Trailing)
@@ -337,11 +334,11 @@ impl Builder<'_> {
                 ignored.is_some_and(|(start, end)| comment.start >= start && comment.end <= end);
             let start = comment.start as usize;
             let is_after_line_suffix = previous.is_some_and(|(has_line_suffix, _)| has_line_suffix);
-            let is_after_line_comment = previous == Some((true, false));
+            let is_after_line_comment = previous == Some((true, CommentKind::Line));
 
             if is_after_line_comment || has_newline_backwards(self.text, start) {
                 // On its own line, after the node it belongs to.
-                previous = Some((true, comment.is_block));
+                previous = Some((true, comment.kind));
                 if !is_printed {
                     self.tag(Tag::StartLineSuffix);
                     self.line(if is_previous_line_empty(self.text, start) {
@@ -352,8 +349,8 @@ impl Builder<'_> {
                     self.write_comment(comment);
                     self.tag(Tag::EndLineSuffix);
                 }
-            } else if !comment.is_block || is_after_line_suffix {
-                previous = Some((true, comment.is_block));
+            } else if comment.kind == CommentKind::Line || is_after_line_suffix {
+                previous = Some((true, comment.kind));
                 if !is_printed {
                     self.tag(Tag::StartLineSuffix);
                     self.push(FormatElement::Space);
@@ -362,7 +359,7 @@ impl Builder<'_> {
                     self.push(FormatElement::ExpandParent);
                 }
             } else {
-                previous = Some((false, true));
+                previous = Some((false, CommentKind::Block));
                 if !is_printed {
                     self.push(FormatElement::Space);
                     self.write_comment(comment);
@@ -405,7 +402,7 @@ impl Builder<'_> {
 
     fn has_dangling_line_comment(&self, owner: Owner) -> bool {
         self.has_comment(owner, |_, placement, comment| {
-            placement == Placement::Dangling && !comment.is_block
+            placement == Placement::Dangling && comment.kind == CommentKind::Line
         })
     }
 
@@ -505,7 +502,7 @@ impl Builder<'_> {
             let has_line_comment_after =
                 self.has_comment(Owner::node(index), |this, placement, comment| {
                     placement == Placement::Trailing
-                        && !comment.is_block
+                        && comment.kind == CommentKind::Line
                         && !has_newline_backwards(this.text, comment.start as usize)
                 });
             if has_comment_on_operand || has_line_comment_after {
@@ -535,9 +532,9 @@ impl Builder<'_> {
             }
             self.tag(Tag::EndEntry);
             if !is_last {
-                let has_leading_line_comment = self
-                    .has_comment(Owner::node(element.next), |_, placement, comment| {
-                        placement == Placement::Leading && !comment.is_block
+                let has_leading_line_comment =
+                    self.has_comment(Owner::node(element.next), |_, placement, comment| {
+                        placement == Placement::Leading && comment.kind == CommentKind::Line
                     });
                 self.tag(Tag::StartEntry);
                 self.line(match (element.has(BLANK_AFTER), has_leading_line_comment) {
@@ -603,7 +600,7 @@ impl Builder<'_> {
             });
             self.token("}");
         } else {
-            if frame.previous.is_none() {
+            if frame.previous.value().is_none() {
                 // The comma after a hole is what makes it an element.
                 self.token(",");
             } else if self.config.trailing_comma {
@@ -644,9 +641,10 @@ impl Builder<'_> {
                     .is_some_and(|node| node.kind == Kind::Object);
                 let is_after_blank = frame
                     .previous
+                    .value()
                     .and_then(|it| nodes.get(it as usize))
                     .is_some_and(|it| it.has(BLANK_AFTER));
-                if !std::mem::take(&mut frame.is_first) {
+                if frame.previous != Previous::Nothing {
                     self.token(",");
                     self.line(match (is_after_blank, is_object) {
                         (false, _) => LineMode::SoftOrSpace,
@@ -658,17 +656,18 @@ impl Builder<'_> {
                     let is_hole = nodes
                         .get(index as usize)
                         .is_some_and(|node| node.kind == Kind::Hole);
-                    frame.previous = (!is_hole).then_some(index);
                     if is_hole {
+                        frame.previous = Previous::Hole;
                         index += 1;
                         continue;
                     }
+                    frame.previous = Previous::Value(index);
                     parent = Parent::Element;
                     self.start_group(false, None);
                 } else {
                     let name = index;
                     index += 1;
-                    frame.previous = Some(index);
+                    frame.previous = Previous::Value(index);
                     let (Some(name_node), Some(value)) =
                         (nodes.get(name as usize), nodes.get(index as usize))
                     else {
@@ -781,8 +780,7 @@ impl Builder<'_> {
             frames.push(Frame {
                 node: index,
                 parent,
-                is_first: true,
-                previous: None,
+                previous: Previous::Nothing,
             });
             index += 1;
         }

@@ -2,8 +2,9 @@ mod values;
 
 use bun_sema::atom::known;
 use bun_sema::bind::BindingInitializer;
+use bun_sema::check::aot::ObjectMemberKind;
 use bun_sema::fold::{Constant, Decision};
-use bun_sema::hir::ExprId;
+use bun_sema::hir::{EnumId, ExprId};
 use rustc_hash::FxHashMap;
 use smallvec::smallvec;
 
@@ -13,12 +14,13 @@ use super::{FileLowering, FunctionLowering};
 use crate::builtins::id::BuiltinId;
 use crate::diagnostic_codes::Code;
 use crate::ir::generated::{Data, DataNode, LimitId};
-use crate::ir::{DataId, LayoutId, ValueId};
-use crate::modules::ExportBinding;
+use crate::ir::{DataId, LayoutId, PropertyKeyId, ValueId};
+use crate::modules::{ExportBinding, KnownObjects};
 
 #[derive(Default)]
 pub(crate) struct DataState {
     records: FxHashMap<ExprId, DataId>,
+    enums: FxHashMap<EnumId, DataId>,
 }
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
@@ -45,6 +47,29 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.builder.data(data)
     }
 
+    /// An array or an object of a data file that the program holds without the rest of the file.
+    pub(in crate::lower) fn lower_data_member(&mut self, access: ExprId) -> Option<ValueId> {
+        let file = &mut *self.file;
+        let members = KnownObjects::new(
+            file.queries.files(),
+            file.inputs.modules,
+            &file.modules.known_member_values,
+        );
+        let (object, value) = members.find_data_member(file.file, access)?;
+        let left_out = file.inputs.library_functions.left_out_declarations();
+        if !left_out.is_object_never_handed_on(object.file, object.id) {
+            return None;
+        }
+        let data = match file.modules.data.records.get(&access) {
+            Some(&data) => data,
+            None => {
+                let root = values::create_node(file, Part::Value(value));
+                add_record(file, access, root)
+            }
+        };
+        Some(self.builder.data(data))
+    }
+
     pub(in crate::lower) fn lower_data_of_object(
         &mut self,
         literal: ExprId,
@@ -56,6 +81,23 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
         let root = values::create_object_node(self.file, layout, entries);
         let data = add_record(self.file, literal, root);
+        self.builder.data(data)
+    }
+
+    pub(in crate::lower) fn lower_data_of_enum(
+        &mut self,
+        declaration: EnumId,
+        names: &[(PropertyKeyId, ObjectMemberKind)],
+        entries: &[(Constant, Constant)],
+    ) -> ValueId {
+        if let Some(&data) = self.file.modules.data.enums.get(&declaration) {
+            return self.builder.data(data);
+        }
+        let layout = self.file.untyped_layout(names);
+        let root = values::create_object_node(self.file, layout, entries);
+        let module = Some(self.file.module_id());
+        let data = self.file.fragment.add_data(Data { root, module });
+        self.file.modules.data.enums.insert(declaration, data);
         self.builder.data(data)
     }
 
@@ -80,7 +122,10 @@ impl FileLowering<'_, '_, '_, '_> {
         let ExportBinding::Variable(symbol) = default_export.binding else {
             return None;
         };
-        if symbol.file != self.file {
+        let left_out = self.inputs.library_functions.left_out_declarations();
+        let is_read_as_constants = !self.inputs.options.runs_tests
+            && left_out.is_object_never_handed_on(self.file, symbol.id);
+        if symbol.file != self.file || is_read_as_constants {
             return None;
         }
         let BindingInitializer::Expression(expression) =

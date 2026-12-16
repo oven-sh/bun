@@ -82,7 +82,7 @@ console.log(sum(1000), far(3), Object.keys(whole).join(), [lib, late].length);
 `,
     },
     // A built-in is read for the first time behind the \`await\`.
-    moreInTestRun: { "main.ts:0  CoroutineBody": ["InitializeBuiltin Closed 1"] },
+    moreInTestRun: { "main.ts:0  CoroutineBody": ["InitializeBuiltin Closed"] },
   },
   "a namespace object that goes somewhere, and a spy on some object under a name that nothing exports": {
     files: {
@@ -97,7 +97,7 @@ const late = await import("./lib.ts");
 console.log(sum(1000), far(3), Object.keys(whole).join(), [lib, late].length);
 `,
     },
-    moreInTestRun: { "main.ts:0  CoroutineBody": ["InitializeBuiltin Closed 1"] },
+    moreInTestRun: { "main.ts:0  CoroutineBody": ["InitializeBuiltin Closed"] },
     testFile: `
 import { expect, spyOn, test } from "bun:test";
 import "./main.ts";
@@ -145,7 +145,7 @@ console.log([...new Row([1, 2, 3])].join(), String(new Row([])), own({ a: 1 }, "
 `,
     },
     // `Map.prototype` is read behind calls that run the program's own code.
-    moreInTestRun: { "main.ts:0  Body": ["InitializeBuiltin Closed 1"] },
+    moreInTestRun: { "main.ts:0  Body": ["InitializeBuiltin Closed"] },
   },
   "CommonJS files that require each other": {
     files: {
@@ -164,8 +164,10 @@ console.log(total([1, 2, 3]), new shapes.Box(2).volume(), (await import("./sums.
 `,
     },
     differsToday:
-      "2 units differ, none may: the bodies of shapes.cjs and sums.cjs, of 219 and 209 bytes on Linux x64 where the test run has 197 and 191",
-    unitsThatDifferToday: 2,
+      "3 units differ: the bodies of shapes.cjs and sums.cjs, of 217 and 196 bytes on Linux x64 where the test run has 195 and 189, which none may, and total()",
+    // total() checks that `area` has its value. Code that a test loads from disk finds sums.cjs half done in require.cache while it requires shapes.cjs, so
+    // a test run proves nothing of the variables of a CommonJS file that requires others and that another file names. An executable does.
+    unitsThatDifferToday: 3,
   },
   "a test takes one file out of require.cache, and the others are not touched": {
     files: {
@@ -177,7 +179,7 @@ import { add, Point, LIMIT } from "./lib.ts";
 export function sum(n: number): number { let total = 0; for (let i = 0; i < n; i++) total = add(total, i); return total; }
 export function far(n: number): number { return new Point(n, LIMIT).length(); }
 const late = await import("./lib.ts");
-console.log(sum(1000), far(3), late.add(1, 2), (await import("./uses-counter.ts")).four(1));
+console.log(sum(1000), far(3), late.add(1, 2), Object.keys(late).length, (await import("./uses-counter.ts")).four(1));
 `,
     },
     testFile: `
@@ -188,7 +190,8 @@ test("loads again", async () => {
   expect((await import("./counter.ts")).loads).toBe(2);
 });
 `,
-    // Whatever imports a file that loads again may be bound to the new instance.
+    // Whatever imports a file that loads again may be bound to the new instance. It loads again too, from disk, and may ask lib.ts for any
+    // export: `Object.keys(late)` asks for them all in the executable.
     opened: ["counter.ts", "uses-counter.ts", "main.ts"],
   },
   "a function of one of Bun's own modules": {
@@ -202,7 +205,7 @@ console.log(name("a/b", "c.ts"), name("d", "e.ts"));
   },
 };
 
-/** `position name form bytes` of each function of the program's own files. Of a function in `byOperations`: `position name form` and its operations, `name form count` each, in the place of its bytes. */
+/** `position name form bytes` of each function of the program's own files. Of a function in `byOperations`: `position name form` and each of its operations, `name form`, in the place of its bytes. */
 function ownFunctions(mapPath: string, files: string[], byOperations: string[]): string[] {
   const rows = readFileSync(mapPath, "latin1")
     .split("\n")
@@ -214,8 +217,10 @@ function ownFunctions(mapPath: string, files: string[], byOperations: string[]):
       const name = `${file}:${columns[11]} ${columns[7]} ${columns[8]}`;
       if (!byOperations.includes(name)) return [`${name} ${columns[3]}`];
       const words = rows[at + 1]?.[0] === "FO" ? rows[at + 1].slice(1) : [];
-      const operations = Array.from({ length: words.length / 3 }, (_, i) => words.slice(3 * i, 3 * i + 3).join(" "));
-      return operations.map(operation => `${name}: ${operation}`);
+      const operations = Array.from({ length: words.length / 3 }, (_, i) => words.slice(3 * i, 3 * i + 3));
+      return operations.flatMap(([operation, form, count]) =>
+        Array<string>(Number(count)).fill(`${name}: ${operation} ${form}`),
+      );
     })
     .sort();
 }

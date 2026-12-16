@@ -3,7 +3,7 @@ use super::queue::{ROLE_ROUNDS, run_queue};
 use super::{
     BuildDiagnostic, CompileRequest, Demotion, DemotionCause, FileWork, LoadedProgram, RoleDecision,
 };
-use bun_sema::check::aot::Effect;
+use bun_sema::check::aot::{Effect, FileOrigin};
 use bun_sema::program::{FileId, FileRole, Files};
 use bun_sema::resolve::Host;
 use bun_sema::util::SharedSort;
@@ -20,6 +20,15 @@ pub fn decide_roles<'s>(
     let mut demoted = find_unverified_files(files);
     for demotion in &demoted {
         roles[demotion.file.idx()] = FileRole::Inferred;
+    }
+    // Its semantic errors are dropped, so its types are not held to be true.
+    for &file in files.compiled_files() {
+        let is_trusted = roles[file.idx()] == FileRole::Checked;
+        if is_trusted && loaded.origin(file) == FileOrigin::EvaluatedText {
+            roles[file.idx()] = FileRole::Inferred;
+            let cause = DemotionCause::UnverifiedTypes;
+            demoted.push(Demotion { file, cause });
+        }
     }
     let mut candidates: Vec<FileId> = files_to_lower
         .iter()
@@ -51,11 +60,10 @@ pub fn decide_roles<'s>(
         candidates.clone(),
         &FileWork {
             requested: &|file| requested_diagnostics(loaded.origin(file), false),
-            after_file: None,
+            questions: None,
             after_commit: &|_| {},
             frees_tree: &|_| false,
             is_last_pass: &|| false,
-            note_cycles_entered: None,
             cycles_entered_before: &Default::default,
             first_round: ROLE_ROUNDS,
             left_out_bodies: request.left_out_bodies,

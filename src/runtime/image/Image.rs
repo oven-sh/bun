@@ -24,7 +24,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{
     self as jsc, ArrayBuffer, EncodedSliceJsc as _, JSGlobalObject, JSPromise, JSValue, JsCell,
-    JsClass as _, JsRef, JsResult, StringJsc as _, Strong, SysErrorJsc as _,
+    JsClass as _, JsRef, JsResult, StringJsc as _, Strong, SysErrorJsc as _, WeakGlobalObject,
 };
 use bun_sys as sys;
 
@@ -1215,7 +1215,7 @@ impl Image {
 /// same instance reuse the `.owned` bytes without re-reading.
 struct BlobReadChain {
     image: PendingTask,
-    global: bun_ptr::BackRef<JSGlobalObject>,
+    global: WeakGlobalObject,
     /// The context of the script that asked: the task the read is followed by is that script's.
     context: jsc::ContextId,
     kind: Kind,
@@ -1249,7 +1249,7 @@ impl BlobReadChain {
 
         let chain = Box::new(BlobReadChain {
             image: pending,
-            global: bun_ptr::BackRef::new(cx.global()),
+            global: WeakGlobalObject::from(cx.global()),
             context: cx.context().id(),
             kind,
             deliver,
@@ -1264,7 +1264,7 @@ impl BlobReadChain {
 
     /// JS thread — `read_bytes_to_handler` guarantees this. `r.ok` is owned by us.
     fn on_read_bytes_impl(self, r: ReadBytesResult) -> JsResult<()> {
-        let global = self.global.get();
+        let global = self.global.get_or_default_global();
         let mut outer = self.outer;
         let kind = self.kind;
         let deliver = self.deliver;

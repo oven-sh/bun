@@ -32,7 +32,7 @@ use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsWrapper};
 use bun_jsc::uuid::UUID;
 use bun_jsc::webcore::DOMURL;
 use bun_jsc::{
-    self as jsc, ArrayBuffer, GlobalRef, JSGlobalObject, JSPromise, JSValue, JsResult, Node,
+    self as jsc, ArrayBuffer, JSGlobalObject, JSPromise, JSValue, JsResult, Node,
     PendingAbortSignal, StringJsc as _, VirtualMachine,
 };
 use bun_paths as paths;
@@ -908,11 +908,6 @@ impl<const SSL: bool> NewServer<SSL> {
         super::AnyServer::from(std::ptr::from_ref::<Self>(self))
     }
 
-    #[inline(always)]
-    fn global(&self) -> GlobalRef {
-        self.global_this
-    }
-
     fn clear_routes(&self) {
         let app = self.app().expect("server not listening");
         // SAFETY: only called from script and tasks. A handler that calls `set_yield(true)` returns without
@@ -988,12 +983,12 @@ impl<const SSL: bool> NewServer<SSL> {
         }
         {
             let is_ssl = SSL;
-            let global = self.global();
-            let node_socket = jsc::from_js_host_call(&global, || {
+            let global = self.global_this();
+            let node_socket = jsc::from_js_host_call(global, || {
                 Bun__getOrCreateNodeHTTPServerSocket(
                     is_ssl,
                     socket.as_mut_ptr().cast::<c_void>(),
-                    &global,
+                    global,
                     self.node_socket_config_ptr(),
                 )
             })?;
@@ -1002,10 +997,10 @@ impl<const SSL: bool> NewServer<SSL> {
             }
 
             let error_code_value = JSValue::js_number(error_code as f64);
-            let raw_packet_value = ArrayBuffer::create_buffer(&global, raw_packet)?;
+            let raw_packet_value = ArrayBuffer::create_buffer(global, raw_packet)?;
             let _scope = global.bun_vm().enter_event_loop_scope();
             callback.call(
-                &global,
+                global,
                 JSValue::UNDEFINED,
                 &[node_socket, error_code_value, raw_packet_value],
             )?;
@@ -1018,15 +1013,10 @@ impl<const SSL: bool> NewServer<SSL> {
         if self.js_value_for_dispatch().is_none() {
             return Ok(());
         }
-        let global = self.global();
+        let global = self.global_this();
         let _scope = global.bun_vm().enter_event_loop_scope();
-        jsc::from_js_host_call(&global, || {
-            Bun__getOrCreateNodeHTTPServerSocket(
-                SSL,
-                socket,
-                &global,
-                self.node_socket_config_ptr(),
-            )
+        jsc::from_js_host_call(global, || {
+            Bun__getOrCreateNodeHTTPServerSocket(SSL, socket, global, self.node_socket_config_ptr())
         })?;
         Ok(())
     }
@@ -1087,9 +1077,9 @@ impl<const SSL: bool> NewServer<SSL> {
         callback: ServePluginsCallback<'_>,
     ) -> GetOrStartLoadResult<'_> {
         if let Some(p) = self.plugins.get() {
-            let global = self.global();
+            let global = self.global_this();
             let server = self.as_any_server();
-            return p.get_or_start_load(&global, callback, server);
+            return p.get_or_start_load(global, callback, server);
         }
         // no plugins
         GetOrStartLoadResult::Ready(None)
@@ -1537,7 +1527,7 @@ impl<const SSL: bool> NewServer<SSL> {
         let route_list_value = self.set_routes();
         if !route_list_value.is_empty() {
             if let Some(server_js_value) = self.js_value_for_dispatch() {
-                Self::js_gc_route_list_set(server_js_value, &self.global(), route_list_value);
+                Self::js_gc_route_list_set(server_js_value, self.global_this(), route_list_value);
             }
         }
     }
@@ -1679,12 +1669,12 @@ impl<const SSL: bool> NewServer<SSL> {
         });
 
         debug_assert!(!self.config.get().on_request.is_empty()); // confirmed above
-        let global_this = self.global();
+        let global_this = self.global_this();
         let on_request = self.config.get().on_request;
-        let request = request.wrap(&global_this);
+        let request = request.wrap(global_this);
         let this_value = self.js_value_assert_alive();
         let response_value =
-            match on_request.call(&global_this, this_value, &[request.to_js(), this_value]) {
+            match on_request.call(global_this, this_value, &[request.to_js(), this_value]) {
                 Ok(v) => v,
                 Err(err) => {
                     return Ok(
@@ -1805,7 +1795,7 @@ impl<const SSL: bool> NewServer<SSL> {
                     return Ok(JSValue::NULL);
                 }
             };
-            return addr.into_dto(&self.global());
+            return addr.into_dto(self.global_this());
         }
         if Self::HAS_H3 {
             if let Some(h3l) = self.h3.listener() {
@@ -1821,7 +1811,7 @@ impl<const SSL: bool> NewServer<SSL> {
                         return Ok(JSValue::NULL);
                     }
                 };
-                return addr.into_dto(&self.global());
+                return addr.into_dto(self.global_this());
             }
         }
         Ok(JSValue::NULL)
@@ -2145,7 +2135,7 @@ impl<const SSL: bool> NewServer<SSL> {
                 || (MUX && req.content_length().is_none() && !resp.request_body_ended())
         });
         let body_hive = crate::webcore::body::hive_alloc(if has_body {
-            ctx.pending_request_body(global)
+            ctx.pending_request_body()
         } else {
             BodyValue::Null
         });

@@ -15,8 +15,8 @@ use bun_jsc::node::PathLike;
 use bun_jsc::webcore::EventName;
 use bun_jsc::{
     self as jsc, AbortSignal, AbortSignalRef, ArgumentsSlice, CommonAbortReason,
-    CommonAbortReasonExt as _, GlobalRef, JSGlobalObject, JSValue, JsRef, JsResult,
-    VirtualMachineRef as VirtualMachine,
+    CommonAbortReasonExt as _, JSGlobalObject, JSValue, JsRef, JsResult,
+    VirtualMachineRef as VirtualMachine, WeakGlobalObject,
 };
 use bun_jsc::{JsCell, WrapperGuard};
 use bun_ptr::{RefPtr, ThreadSafeRefCount};
@@ -58,7 +58,7 @@ pub(crate) struct FSWatcher {
     persistent: Cell<bool>,
     path_watcher: Cell<Option<path_watcher::Handle>>,
     poll_ref: KeepAlive,
-    global_this: GlobalRef,
+    global_this: WeakGlobalObject,
     /// The JS wrapper, held strong while the watcher is open so that the listener stays callable.
     pub(crate) js_this: JsRef,
     encoding: Encoding,
@@ -456,9 +456,13 @@ impl FSWatcher {
         this
     }
 
+    fn global_this(&self) -> &JSGlobalObject {
+        self.global_this.get_or_default_global_of(self.ctx.get())
+    }
+
     pub(crate) fn emit_if_aborted(self: &RefPtr<Self>) {
         let reason = match self.signal.get() {
-            Some(s) if s.aborted() => Some(s.js_reason(&self.global_this)),
+            Some(s) if s.aborted() => Some(s.js_reason(self.global_this())),
             _ => None,
         };
         if let Some(err) = reason {
@@ -483,11 +487,11 @@ impl FSWatcher {
             js_this.ensure_still_alive();
             if let Some(listener) = js::listener_get_cached(js_this) {
                 listener.ensure_still_alive();
-                let global_this = self.global_this;
+                let global_this = self.global_this();
                 let args = [
-                    EventType::Error.to_js(&global_this),
+                    EventType::Error.to_js(global_this),
                     if err.is_empty_or_undefined_or_null() {
-                        CommonAbortReason::UserAbort.to_js(&global_this)
+                        CommonAbortReason::UserAbort.to_js(global_this)
                     } else {
                         err
                     },
@@ -500,7 +504,7 @@ impl FSWatcher {
                 global_this.bun_vm().event_loop().run_callback(
                     bun_event_loop::ContextId::NONE,
                     listener,
-                    &global_this,
+                    global_this,
                     global_this.to_js_value(),
                     &args,
                 );
@@ -515,7 +519,7 @@ impl FSWatcher {
     fn emit_deleted(self: &RefPtr<Self>, errno: bun_sys::E) {
         if !self.closed.get() {
             let err = bun_sys::Error::from_code(errno, bun_sys::Tag::watch);
-            self.emit_abort(err.to_js(&self.global_this));
+            self.emit_abort(err.to_js(self.global_this()));
         }
     }
 
@@ -533,14 +537,14 @@ impl FSWatcher {
             js_this.ensure_still_alive();
             if let Some(listener) = js::listener_get_cached(js_this) {
                 listener.ensure_still_alive();
-                let global_object = self.global_this;
-                let err_js = err.to_js(&global_object);
-                let args = [EventType::Error.to_js(&global_object), err_js];
+                let global_object = self.global_this();
+                let err_js = err.to_js(global_object);
+                let args = [EventType::Error.to_js(global_object), err_js];
                 // As `emit_abort`: reported here so the close below still runs.
                 global_object.bun_vm().event_loop().run_callback(
                     bun_event_loop::ContextId::NONE,
                     listener,
-                    &global_object,
+                    global_object,
                     global_object.to_js_value(),
                     &args,
                 );
@@ -560,7 +564,7 @@ impl FSWatcher {
         let Some(listener) = js::listener_get_cached(js_this) else {
             return;
         };
-        emit_js::<EVENT_TYPE>(listener, &self.global_this, file_name);
+        emit_js::<EVENT_TYPE>(listener, self.global_this(), file_name);
     }
 
     /// `Event::NoFilename`: deliver `(event, null)` regardless of encoding.
@@ -584,20 +588,20 @@ impl FSWatcher {
         let Some(listener) = js::listener_get_cached(js_this) else {
             return Ok(());
         };
-        let global_object = self.global_this;
+        let global_object = self.global_this();
         let mut filename: JSValue = JSValue::UNDEFINED;
         if !file_name.is_empty() {
             if self.encoding == Encoding::Buffer {
-                filename = jsc::ArrayBuffer::create_buffer(&global_object, file_name)?;
+                filename = jsc::ArrayBuffer::create_buffer(global_object, file_name)?;
             } else if self.encoding == Encoding::Utf8 {
-                filename = bun_string_jsc::create_utf8_for_js(&global_object, file_name)?;
+                filename = bun_string_jsc::create_utf8_for_js(global_object, file_name)?;
             } else {
                 // convert to desired encoding
-                filename = Encoder::to_string(file_name, &global_object, self.encoding)?;
+                filename = Encoder::to_string(file_name, global_object, self.encoding)?;
             }
         }
 
-        emit_js::<EVENT_TYPE>(listener, &global_object, filename);
+        emit_js::<EVENT_TYPE>(listener, global_object, filename);
         Ok(())
     }
 }
@@ -661,13 +665,13 @@ impl FSWatcher {
                     // host functions and error paths that must finish releasing
                     // the watcher, and a throwing 'close' listener is uncaught in
                     // Node too (it emits on the next tick).
-                    let global = self.global_this;
+                    let global = self.global_this();
                     global.bun_vm().event_loop().run_callback(
                         bun_event_loop::ContextId::NONE,
                         listener,
-                        &global,
+                        global,
                         global.to_js_value(),
-                        &[EventType::Close.to_js(&global), JSValue::UNDEFINED],
+                        &[EventType::Close.to_js(global), JSValue::UNDEFINED],
                     );
                 }
             }
@@ -747,7 +751,7 @@ impl FSWatcher {
             signal: JsCell::new(args.signal),
             persistent: Cell::new(args.persistent),
             path_watcher: Cell::new(None),
-            global_this: GlobalRef::from(args.global_this),
+            global_this: WeakGlobalObject::from(args.global_this),
             js_this: JsRef::empty(),
             encoding: args.encoding,
             closed: Cell::new(false),

@@ -90,7 +90,7 @@ impl JSGlobalObject {
 }
 
 /// A pointer into JS-owned memory (an ArrayBuffer's bytes, a pinned cell, the
-/// creating global) that a job carries off-thread. It can be *passed around*
+/// VM) that a job carries off-thread. It can be *passed around*
 /// anywhere but dereferenced only with proof the VM is alive: the job's
 /// [`Ticket`].
 #[repr(transparent)]

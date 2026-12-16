@@ -2,7 +2,7 @@
 use bun_io::fd_wait::{Interest, JobFd};
 #[cfg(not(windows))]
 use bun_jsc::node_path::PathOrFileDescriptor;
-use bun_jsc::{self as jsc, JSGlobalObject, JSPromise, JSValue, SystemError};
+use bun_jsc::{self as jsc, JSGlobalObject, JSPromise, JSValue, SystemError, WeakGlobalObject};
 #[cfg(not(windows))]
 use bun_ptr::RefPtr;
 #[cfg(not(windows))]
@@ -50,7 +50,7 @@ impl WriteFile {
         };
         let promise = jsc::JSPromiseStrong::init(cx.global());
         let value = promise.value();
-        FdJob::schedule(write, (promise, bun_ptr::BackRef::new(cx.global())), cx);
+        FdJob::schedule(write, (promise, WeakGlobalObject::from(cx.global())), cx);
         value
     }
 }
@@ -59,7 +59,7 @@ impl WriteFile {
 impl FdOp for WriteFile {
     const INTEREST: Interest = Interest::Writable;
     /// With the global that the promise was made in.
-    type Js = (jsc::JSPromiseStrong, bun_ptr::BackRef<JSGlobalObject>);
+    type Js = (jsc::JSPromiseStrong, WeakGlobalObject);
 
     fn open(&mut self) -> Result<(JobFd, Step), Box<SystemError>> {
         let file = self.destination.data.as_file();
@@ -119,14 +119,14 @@ impl FdOp for WriteFile {
     fn then(
         self,
         result: Result<(), Box<SystemError>>,
-        (mut promise, global_this): Self::Js,
+        (mut promise, weak_global): Self::Js,
     ) -> jsc::JsResult<()> {
         let result = result.map(|()| {
             note_written(&self.destination);
             self.written as SizeType
         });
         drop(self);
-        settle(promise.swap(), &global_this, result)
+        settle(promise.swap(), weak_global.get_or_default_global(), result)
     }
 }
 
@@ -167,17 +167,14 @@ pub(crate) struct WriteFileWaitFromLockedValueTask {
     pub(crate) file_blob: Blob,
     /// The context of the script that asked for the write.
     pub(crate) context: bun_jsc::ContextId,
-    /// JSC_BORROW: process-lifetime global; `BackRef` so the deref is safe and
-    /// (being `Copy`) detaches from `&self` for use across `&mut self`.
-    pub global_this: bun_ptr::BackRef<JSGlobalObject>,
+    pub(crate) global_this: WeakGlobalObject,
     pub(crate) promise: jsc::JSPromiseStrong,
     pub(crate) mkdirp_if_not_exists: bool,
 }
 
 impl WriteFileWaitFromLockedValueTask {
     pub(crate) fn then(mut this: Box<Self>, value: &mut body::Value) -> jsc::JsResult<()> {
-        let global_ref = this.global_this;
-        let global_this = global_ref.get();
+        let global_this = this.global_this.get_or_default_global();
         let context = global_this.bun_vm().context_of(this.context);
         match value {
             body::Value::Error(err_ref) => {

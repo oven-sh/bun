@@ -1340,7 +1340,7 @@ fn fetch_impl(
             let s3_stream = S3StreamWrapper {
                 url: BunString::create_atom_if_possible(url.href),
                 promise,
-                global: jsc::GlobalRef::from(global_this),
+                global: jsc::WeakGlobalObject::from(global_this),
             };
             let _ = s3::upload_stream(
                 credentials_with_options.credentials.dupe(),
@@ -1512,12 +1512,12 @@ fn fetch_impl(
 struct S3StreamWrapper {
     promise: jsc::JSPromiseStrong,
     url: BunString,
-    global: jsc::GlobalRef,
+    global: jsc::WeakGlobalObject,
 }
 
 impl S3StreamWrapper {
     fn resolve(mut self, result: s3::S3UploadResult) -> JsResult<()> {
-        let global = &*self.global;
+        let global = self.global.get_or_default_global();
         match result {
             s3::S3UploadResult::Success => {
                 let response = RefPtr::new(Response::init(

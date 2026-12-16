@@ -7,7 +7,7 @@ use crate::webcore::s3_client::S3CredentialsExt as _;
 use bun_core::strings;
 use bun_http::Method;
 use bun_jsc::bun_string_jsc;
-use bun_jsc::{JSGlobalObject, JSValue, JsClass as _, JsError, JsResult};
+use bun_jsc::{JSGlobalObject, JSValue, JsClass as _, JsError, JsResult, WeakGlobalObject};
 use bun_ptr::RefPtr;
 
 // Local front for `bun_core::pretty_fmt!` that accepts a runtime / const-
@@ -265,15 +265,13 @@ enum StatQuery {
 pub(crate) struct S3BlobStatTask {
     query: StatQuery,
     promise: bun_jsc::JSPromiseStrong,
-    // LIFETIMES.tsv: JSC_BORROW (&JSGlobalObject). `BackRef` so the heap task
-    // can outlive the constructing frame while reads stay safe.
-    global: bun_ptr::BackRef<JSGlobalObject>,
+    global: WeakGlobalObject,
     store: RefPtr<Store>,
 }
 
 impl S3BlobStatTask {
     fn on_resolved(mut self, result: s3::S3StatResult) -> JsResult<()> {
-        let global = self.global.get();
+        let global = self.global.get_or_default_global();
         let value = match (self.query, result) {
             (StatQuery::Exists, s3::S3StatResult::NotFound(_)) => JSValue::FALSE,
             // The size is not stored on the blob: the file can grow before it is downloaded.
@@ -320,7 +318,7 @@ impl S3BlobStatTask {
             query,
             promise: bun_jsc::JSPromiseStrong::init(cx.global()),
             store: store.clone(),
-            global: bun_ptr::BackRef::new(cx.global()),
+            global: WeakGlobalObject::from(cx.global()),
         };
         let (promise, s3_store) = (this.promise.value(), store.data.as_s3());
         s3::stat(

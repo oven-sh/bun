@@ -938,15 +938,6 @@ impl SendQueueOwner {
         }
     }
 
-    #[inline]
-    fn global_this(self) -> bun_jsc::GlobalRef {
-        bun_jsc::GlobalRef::from(match self {
-            // SAFETY: an attached owner is live (it holds a ref on the SendQueue).
-            SendQueueOwner::Subprocess(p) => unsafe { p.as_ref() }.global_this(),
-            SendQueueOwner::Instance => bun_jsc::virtual_machine::VirtualMachine::get().global(),
-        })
-    }
-
     fn handle_ipc_close(self) {
         match self {
             // SAFETY: an attached owner is live (it holds a ref on the SendQueue).
@@ -1172,8 +1163,7 @@ impl SendQueue {
         }
         // SAFETY: the root of the live allocation that holds `self`.
         let queue = unsafe { RefPtr::init_ref(self.root_ptr()) };
-        self.get_global_this()
-            .bun_vm()
+        VirtualMachine::get()
             .event_loop()
             .enqueue_task(Task::new::<Self>(queue));
     }
@@ -1223,7 +1213,7 @@ impl SendQueue {
                     .chain(self.queue.with_mut(std::mem::take))
                 {
                     let has_handle = item.handle.is_some();
-                    crate::dispatch::fold(item.call_back(&global, answer.then_some(JSValue::NULL)));
+                    crate::dispatch::fold(item.call_back(global, answer.then_some(JSValue::NULL)));
                     // Like node, a message held back until an earlier handle is acked gets no answer.
                     answer &= !has_handle;
                 }
@@ -1602,13 +1592,13 @@ impl SendQueue {
             Done::AwaitAck => {
                 #[cfg(windows)]
                 if let Some(ack_nack) = self.windows.deferred_ack_nack.take() {
-                    self.on_ack_nack(&self.get_global_this(), ack_nack);
+                    self.on_ack_nack(self.get_global_this(), ack_nack);
                     return false;
                 }
                 true
             }
             Done::Completed(item) => {
-                item.complete(&self.get_global_this()); // call the callback & deinit
+                item.complete(self.get_global_this()); // call the callback & deinit
                 true
             }
             // The transport accepted all `MAX_WRITE_LEN` bytes, so it won't send a writable event.
@@ -1801,7 +1791,7 @@ impl SendQueue {
         self.write_in_progress.set(false);
         let global = self.get_global_this();
         if let Some(item) = self.queue.with_mut(VecDeque::pop_front) {
-            crate::dispatch::fold(item.call_back(&global, Some(broken_pipe_error(&global))));
+            crate::dispatch::fold(item.call_back(global, Some(broken_pipe_error(global))));
         }
         false
     }
@@ -1813,7 +1803,7 @@ impl SendQueue {
             return;
         };
         if self.on_write_complete(len as i32) {
-            self.continue_send(&self.get_global_this(), ContinueSendReason::OnWritable);
+            self.continue_send(self.get_global_this(), ContinueSendReason::OnWritable);
         }
     }
 
@@ -1870,9 +1860,12 @@ impl SendQueue {
         }
     }
 
-    fn get_global_this(&self) -> bun_jsc::GlobalRef {
-        let owner = self.owner_ref().expect("SendQueue used after detach");
-        owner.global_this()
+    fn get_global_this(&self) -> &JSGlobalObject {
+        match self.owner_ref().expect("SendQueue used after detach") {
+            // SAFETY: an attached owner is live (it holds a ref on the SendQueue). The result does not point into it.
+            SendQueueOwner::Subprocess(p) => unsafe { p.as_ref() }.global_this(),
+            SendQueueOwner::Instance => VirtualMachine::get().global(),
+        }
     }
 
     #[cfg(windows)]
@@ -2255,10 +2248,10 @@ fn on_data2(send_queue: &SendQueue, all_data: &[u8]) {
     if matches!(send_queue.incoming.get(), IncomingBuffer::Advanced(adv_buf) if adv_buf.is_empty())
     {
         loop {
-            match decode_ipc_message(Framing::Advanced, data, &global_this) {
+            match decode_ipc_message(Framing::Advanced, data, global_this) {
                 Ok(result) => {
                     data = &data[result.bytes_consumed as usize..];
-                    if !deliver(send_queue, result.message, &global_this) || data.is_empty() {
+                    if !deliver(send_queue, result.message, global_this) || data.is_empty() {
                         return;
                     }
                 }
@@ -2275,12 +2268,12 @@ fn on_data2(send_queue: &SendQueue, all_data: &[u8]) {
     });
     loop {
         let step = send_queue.incoming.with_mut(|inc| match inc {
-            IncomingBuffer::Json(json_buf) => decode_next_json(json_buf, &global_this),
-            IncomingBuffer::Advanced(adv_buf) => decode_next_advanced(adv_buf, &global_this),
+            IncomingBuffer::Json(json_buf) => decode_next_json(json_buf, global_this),
+            IncomingBuffer::Advanced(adv_buf) => decode_next_advanced(adv_buf, global_this),
         });
         match step {
             DecodeStep::Message(result) => {
-                deliver(send_queue, result.message, &global_this);
+                deliver(send_queue, result.message, global_this);
             }
             DecodeStep::Wait => {
                 log!("hit NotEnoughBytes");
@@ -2306,8 +2299,7 @@ pub(crate) mod IPCHandlers {
         }
 
         pub(crate) fn on_data(send_queue: &SendQueue, _: Socket, all_data: &[u8]) {
-            let global_this = send_queue.get_global_this();
-            let _scope = global_this.bun_vm().enter_event_loop_scope();
+            let _scope = VirtualMachine::get().enter_event_loop_scope();
             on_data2(send_queue, all_data);
         }
 
@@ -2333,7 +2325,7 @@ pub(crate) mod IPCHandlers {
             let global_this = send_queue.get_global_this();
             let _scope = global_this.bun_vm().enter_event_loop_scope();
             log!("IPC call continueSend() from onWritable");
-            send_queue.continue_send(&global_this, ContinueSendReason::OnWritable);
+            send_queue.continue_send(global_this, ContinueSendReason::OnWritable);
         }
 
         pub(crate) fn on_end(send_queue: &SendQueue, _: Socket) {

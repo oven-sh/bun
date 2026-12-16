@@ -200,7 +200,7 @@ impl S3Ext for S3 {
     ) -> JsResult<JSValue> {
         let mut promise = bun_jsc::JSPromiseStrong::init(cx.global());
         let value = promise.value();
-        let global = bun_jsc::GlobalRef::from(cx.global());
+        let weak_global = bun_jsc::WeakGlobalObject::from(cx.global());
         let aws_options = self.get_credentials_with_options(extra_options, cx.global())?;
         // `defer aws_options.deinit()` → Drop handles it.
 
@@ -208,11 +208,15 @@ impl S3Ext for S3 {
             &aws_options.credentials,
             cx.context(),
             self.path(),
-            Box::new(move |result| match result {
-                S3DeleteResult::Success => promise.resolve(&global, JSValue::TRUE),
-                S3DeleteResult::NotFound(err) | S3DeleteResult::Failure(err) => {
-                    let err = err.to_js_with_async_stack(&global, store.get_path(), promise.get());
-                    promise.reject(&global, err)
+            Box::new(move |result| {
+                let global = weak_global.get_or_default_global();
+                match result {
+                    S3DeleteResult::Success => promise.resolve(global, JSValue::TRUE),
+                    S3DeleteResult::NotFound(err) | S3DeleteResult::Failure(err) => {
+                        let err =
+                            err.to_js_with_async_stack(global, store.get_path(), promise.get());
+                        promise.reject(global, err)
+                    }
                 }
             }),
             aws_options.request_payer,
@@ -241,7 +245,7 @@ impl S3Ext for S3 {
         }
         let mut promise = bun_jsc::JSPromiseStrong::init(cx.global());
         let value = promise.value();
-        let global = bun_jsc::GlobalRef::from(cx.global());
+        let weak_global = bun_jsc::WeakGlobalObject::from(cx.global());
         let aws_options = self.get_credentials_with_options(extra_options, cx.global())?;
         // `defer aws_options.deinit()` → Drop handles it.
 
@@ -251,14 +255,17 @@ impl S3Ext for S3 {
             &aws_options.credentials,
             cx.context(),
             &options,
-            Box::new(move |result| match result {
-                S3ListObjectsResult::Success(list_result) => match list_result.to_js(&global) {
-                    Ok(list_result) => promise.resolve(&global, list_result),
-                    Err(err) => promise.reject(&global, Err(err)),
-                },
-                S3ListObjectsResult::NotFound(err) | S3ListObjectsResult::Failure(err) => {
-                    let err = err.to_js_with_async_stack(&global, store.get_path(), promise.get());
-                    promise.reject(&global, err)
+            Box::new(move |result| {
+                let global = weak_global.get_or_default_global();
+                match result {
+                    S3ListObjectsResult::Success(list_result) => {
+                        promise.settle(global, list_result.to_js(global))
+                    }
+                    S3ListObjectsResult::NotFound(err) | S3ListObjectsResult::Failure(err) => {
+                        let err =
+                            err.to_js_with_async_stack(global, store.get_path(), promise.get());
+                        promise.reject(global, err)
+                    }
                 }
             }),
         )?;

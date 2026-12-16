@@ -5,8 +5,8 @@ use bun_jsc::bindgen::{Callable, JsLocal, JsScope};
 use crate::generated_bindgen::js_my_sql_connection::js_MySQLConnection as js;
 use crate::jsc::api::server_config::SSLConfig;
 use crate::jsc::{
-    AutoFlush, EventLoopTimerTag, GlobalRef, JSGlobalObject, JSValue, JsCell, JsRef, JsResult,
-    VirtualMachine, VirtualMachineSqlExt as _, run_callback,
+    AutoFlush, EventLoopTimerTag, JSGlobalObject, JSValue, JsCell, JsRef, JsResult, VirtualMachine,
+    VirtualMachineSqlExt as _, WeakGlobalObject, run_callback,
 };
 use crate::shared::cached_structure::{column_name_to_js, transform_name};
 use crate::shared::connection_ctor_args::ConnectionCtorArgs;
@@ -49,7 +49,7 @@ const MAX_PIPELINE_SIZE: usize = u16::MAX as usize; // about 64KB per connection
 pub struct JSMySQLConnection {
     ref_count: Cell<u32>,
     pub(crate) js_value: JsRef,
-    global_object: GlobalRef,
+    global_object: WeakGlobalObject,
     vm: BackRef<VirtualMachine>,
     poll_ref: bun_io::JsKeepAlive,
 
@@ -104,6 +104,10 @@ impl JSMySQLConnection {
         verifies_certificate(&self.tls_config, self.session.get().ssl_mode())
     }
 
+    fn global_object(&self) -> &JSGlobalObject {
+        self.global_object.get_or_default_global_of(self.vm())
+    }
+
     #[inline]
     fn event_loop(&self) -> &'static crate::jsc::EventLoop {
         VirtualMachine::get().event_loop()
@@ -153,8 +157,9 @@ impl TimedConnection for JSMySQLConnection {
         let Some(js_value) = self.js_value.try_get() else {
             return;
         };
-        if let Some(on_retire) = js::onretire_take_cached(js_value, &self.global_object) {
-            run_callback(&self.global_object, on_retire, &[]);
+        let global_object = self.global_object();
+        if let Some(on_retire) = js::onretire_take_cached(js_value, global_object) {
+            run_callback(global_object, on_retire, &[]);
         }
     }
 }
@@ -308,7 +313,7 @@ impl JSMySQLConnection {
             bun_core::scoped_log!(MySQLConnection, "connection is active");
             if self.js_value.is_not_empty() && !self.js_value.is_strong() {
                 bun_core::scoped_log!(MySQLConnection, "strong ref until connection is closed");
-                self.js_value.upgrade(&self.global_object);
+                self.js_value.upgrade(self.global_object());
             }
             let ctx = self.vm_ctx();
             if self.is_connected() && self.is_idle() {
@@ -387,7 +392,7 @@ impl JSMySQLConnection {
         let this = RefPtr::new(JSMySQLConnection {
             ref_count: Cell::new(1),
             js_value: JsRef::empty(),
-            global_object: GlobalRef::from(global_object),
+            global_object: WeakGlobalObject::from(global_object),
             vm: BackRef::new(VirtualMachine::get()),
             poll_ref: Default::default(),
             socket: Default::default(),
@@ -548,7 +553,7 @@ impl JSMySQLConnection {
             let _ = write!(&mut message, "{}", args);
         }
 
-        let err = mysql_error_to_js(&self.global_object, Some(&message), error_code);
+        let err = mysql_error_to_js(self.global_object(), Some(&message), error_code);
         self.fail_with_js_value(err);
     }
 
@@ -564,20 +569,21 @@ impl JSMySQLConnection {
         self.socket.get().close_now();
         self.write_buffer.set(OffsetByteList::default());
 
-        if let Some(on_close) = self.consume_on_close_callback(&self.global_object) {
+        let global_object = self.global_object();
+        if let Some(on_close) = self.consume_on_close_callback(global_object) {
             on_close.ensure_still_alive();
             self.ensure_js_value_is_alive();
             let mut js_error = value.to_error().unwrap_or(value);
             if js_error.is_empty() {
                 js_error = mysql_error_to_js(
-                    &self.global_object,
+                    global_object,
                     Some(b"Connection closed"),
                     AnyMySQLErrorT::ConnectionClosed,
                 );
             }
             js_error.ensure_still_alive();
 
-            run_callback(&self.global_object, on_close, &[js_error]);
+            run_callback(global_object, on_close, &[js_error]);
         }
 
         self.queue.clean(value);
@@ -585,7 +591,7 @@ impl JSMySQLConnection {
     }
 
     fn fail(&self, message: &[u8], err: AnyMySQLErrorT) {
-        let instance = mysql_error_to_js(&self.global_object, Some(message), err);
+        let instance = mysql_error_to_js(self.global_object(), Some(message), err);
         self.fail_with_js_value(instance);
     }
 
@@ -595,13 +601,14 @@ impl JSMySQLConnection {
             return;
         }
         self.start_max_lifetime_timer();
-        let Some(on_connect) = self.consume_on_connect_callback(&self.global_object) else {
+        let global_object = self.global_object();
+        let Some(on_connect) = self.consume_on_connect_callback(global_object) else {
             return;
         };
         on_connect.ensure_still_alive();
         let js_value = self.js_value.get_or_undefined();
         js_value.ensure_still_alive();
-        run_callback(&self.global_object, on_connect, &[JSValue::NULL, js_value]);
+        run_callback(global_object, on_connect, &[JSValue::NULL, js_value]);
     }
 
     fn read(&self, data: &[u8]) {
@@ -622,6 +629,7 @@ impl JSMySQLConnection {
 
     /// Returns what has to wait for more bytes.
     fn handle_packets<'a>(&self, mut rest: &'a [u8]) -> &'a [u8] {
+        let global_object = self.global_object();
         loop {
             let packet = match self.session.get().next_packet(&mut rest) {
                 Ok(Some(packet)) => packet,
@@ -631,7 +639,7 @@ impl JSMySQLConnection {
                     return b"";
                 }
             };
-            match self.handle_packet(&packet) {
+            match self.handle_packet(global_object, &packet) {
                 Ok(()) => continue,
                 Err(Failure::Protocol(err)) => self.on_error(err),
                 Err(Failure::Server(err)) => self.fail_with_js_value(self.server_error(&err)),
@@ -644,12 +652,16 @@ impl JSMySQLConnection {
         }
     }
 
-    fn handle_packet<'p>(&self, packet: &'p Packet<'_>) -> Result<(), Failure<'p>> {
+    fn handle_packet<'p>(
+        &self,
+        global_object: &JSGlobalObject,
+        packet: &'p Packet<'_>,
+    ) -> Result<(), Failure<'p>> {
         // The refs are for script, which can end the request.
         if let Some(request) = self.queue.current()
             && let Some((command, statement)) = request.written_command()
         {
-            return self.handle_reply(packet, request, command, &statement);
+            return self.handle_reply(global_object, packet, request, command, &statement);
         }
         let event = self.write(|out| self.session.with_mut(|s| s.on_packet(packet, out)))?;
         match event {
@@ -665,6 +677,7 @@ impl JSMySQLConnection {
 
     fn handle_reply<'p>(
         &self,
+        global_object: &JSGlobalObject,
         packet: &'p Packet<'_>,
         request: RefPtr<JSMySQLQuery>,
         command: Command,
@@ -675,7 +688,9 @@ impl JSMySQLConnection {
             .with_mut(|wire| self.session.with_mut(|s| s.on_reply(packet, command, wire)))?;
         match event {
             ReplyEvent::None => {}
-            ReplyEvent::Row(reader) => self.on_result_row(request, statement, reader)?,
+            ReplyEvent::Row(reader) => {
+                self.on_result_row(global_object, request, statement, reader)?
+            }
             ReplyEvent::ColumnsReplaced => statement.clear_structure(),
             ReplyEvent::ColumnRedescribed => statement.clear_description(),
             ReplyEvent::ColumnRenamed(index) => {
@@ -717,7 +732,7 @@ impl JSMySQLConnection {
         request: RefPtr<JSMySQLQuery>,
         err: AnyMySQLErrorT,
     ) -> Result<(), AnyMySQLErrorT> {
-        if self.global_object.has_pending_termination_exception() {
+        if self.global_object().has_pending_termination_exception() {
             return Err(AnyMySQLErrorT::JSError);
         }
         request.reject_undecodable_row(err);
@@ -746,8 +761,9 @@ impl JSMySQLConnection {
         let Some(column) = statement.wire.get().columns.get(index) else {
             return Ok(());
         };
-        let renamed = column_name_to_js(&self.global_object, &column.name_or_index)
-            .and_then(|name| transform_name(&self.global_object, transform, name));
+        let global_object = self.global_object();
+        let renamed = column_name_to_js(global_object, &column.name_or_index)
+            .and_then(|name| transform_name(global_object, transform, name));
         match renamed {
             Ok(renamed) => {
                 statement.with_column(index, |column| column.name_or_index = renamed);
@@ -764,6 +780,7 @@ impl JSMySQLConnection {
     #[inline(never)]
     fn on_result_row(
         &self,
+        global_object: &JSGlobalObject,
         request: RefPtr<JSMySQLQuery>,
         statement: &MySQLStatement,
         reader: PacketReader<'_>,
@@ -775,13 +792,13 @@ impl JSMySQLConnection {
         let shape = match result_mode {
             ResultMode::Objects => {
                 let owner = self.js_value.try_get().unwrap_or_default();
-                RowShape::Object(statement.structure(owner, &self.global_object))
+                RowShape::Object(statement.structure(owner, global_object))
             }
             ResultMode::Values => RowShape::Values,
             ResultMode::Raw => RowShape::Raw,
         };
         let row = ResultSet::Row {
-            global_object: &self.global_object,
+            global_object,
             columns: &statement.wire.get().columns,
             protocol: request.protocol,
             raw: result_mode == ResultMode::Raw,
@@ -793,7 +810,7 @@ impl JSMySQLConnection {
         };
         let pending_value = request.get_pending_value().unwrap_or(JSValue::UNDEFINED);
         let Ok(row_value) = SQLDataCell::to_js_object(
-            &self.global_object,
+            global_object,
             pending_value,
             &mut cells,
             statement.fields_flags.get(),
@@ -809,15 +826,17 @@ impl JSMySQLConnection {
     }
 
     fn on_error(&self, err: AnyMySQLErrorT) {
-        let pending = self.global_object.try_take_exception();
+        let global_object = self.global_object();
+        let pending = global_object.try_take_exception();
         self.fail_with_js_value(
-            pending.unwrap_or_else(|| mysql_error_to_js(&self.global_object, None, err)),
+            pending.unwrap_or_else(|| mysql_error_to_js(global_object, None, err)),
         );
     }
 
     fn server_error(&self, err: &ErrorPacket<'_>) -> JSValue {
-        let pending = self.global_object.try_take_exception();
-        pending.unwrap_or_else(|| err.to_js(&self.global_object))
+        let global_object = self.global_object();
+        let pending = global_object.try_take_exception();
+        pending.unwrap_or_else(|| err.to_js(global_object))
     }
 }
 
@@ -869,13 +888,13 @@ unsafe impl<const SSL: bool> uws::SocketOwner<SSL> for JSMySQLConnection {
             || (ssl_error.error_no != 0 && self.verifies_certificate())
             || !self.native_identity_hostname().is_none_or(name_matches)
         {
-            let v = crate::jsc::verify_error_to_js(&ssl_error, &self.global_object);
+            let v = crate::jsc::verify_error_to_js(&ssl_error, self.global_object());
             return self.fail_with_js_value(v);
         }
         if let Some(callback) = self.check_server_identity_callback() {
             let hostname = self.tls_config.server_name_bytes();
             if let Err(reason) =
-                server_identity::check(&self.global_object, callback, socket, ssl, hostname)
+                server_identity::check(self.global_object(), callback, socket, ssl, hostname)
             {
                 return self.fail_with_js_value(reason);
             }

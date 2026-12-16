@@ -11,7 +11,7 @@ use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{
     ArrayBuffer, JSGlobalObject, JSValue, JsCell, JsClass as _, JsRef, JsResult, StringJsc, Strong,
-    StrongOptional, WrapperGuard,
+    StrongOptional, WeakGlobalObject, WrapperGuard,
 };
 
 use bun_lsquic_sys::{self as lsquic, ErrorKind, PathAddr, StreamKind};
@@ -367,7 +367,7 @@ pub(crate) struct QuicSession {
     destroyed: Cell<bool>,
     application_options_js: StrongOptional,
     pub(crate) this_value: JsRef,
-    global: Cell<*const JSGlobalObject>,
+    global: WeakGlobalObject,
 }
 
 impl QuicSession {
@@ -422,7 +422,7 @@ impl QuicSession {
             destroyed: Cell::new(false),
             application_options_js: StrongOptional::empty(),
             this_value: JsRef::empty(),
-            global: Cell::new(core::ptr::from_ref(global)),
+            global: WeakGlobalObject::from(global),
         };
         let this = session.into_js_wrapper(global).payload_guard();
         this.state_and_stats.expose_on(global, this.to_js());
@@ -480,10 +480,7 @@ impl QuicSession {
 
     /// Frees a server session that was never announced.
     fn discard(&self) {
-        // SAFETY: sessions only exist on the JS thread of this realm, which the global outlives.
-        if let Some(global) = unsafe { self.global.get().as_ref() } {
-            self.teardown(global);
-        }
+        self.teardown(self.global.get_or_default_global());
     }
 
     /// lsquic promoted the mini conn to `conn` and moved the ctx to it.
@@ -675,9 +672,7 @@ impl QuicSession {
     pub(super) fn create_remote_stream(
         &self,
     ) -> Option<WrapperGuard<'_, super::stream::QuicStream>> {
-        // SAFETY: sessions only exist on the JS thread of this realm.
-        let global = unsafe { self.global.get().as_ref() }?;
-        match self.create_stream(global, self.handle()) {
+        match self.create_stream(self.global.get_or_default_global(), self.handle()) {
             Ok(qs) => Some(qs),
             Err(e) => {
                 crate::dispatch::fold(Err(e));

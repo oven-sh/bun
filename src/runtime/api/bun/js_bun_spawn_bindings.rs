@@ -10,7 +10,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::spawn_sync_event_loop::TickState;
 use bun_jsc::{
     self as jsc, JSGlobalObject, JSObject, JSPropertyIterator, JSValue, JsError, JsResult,
-    SystemError,
+    SystemError, WeakGlobalObject,
 };
 use bun_jsc::{JsCell, SysErrorJsc as _};
 use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
@@ -1098,7 +1098,7 @@ fn spawn_maybe_sync(
     // the struct once with its final field values, then fill in the
     // address-dependent fields (maxbufs, ipc_data on Windows) afterward.
     let subprocess_ref = bun_ptr::RefPtr::new(SubprocessT {
-        global_this: bun_ptr::BackRef::new(cx.global()),
+        global_this: WeakGlobalObject::from(cx.global()),
         process,
         pid_rusage: Cell::new(None),
         // stdin/stdout/stderr are assigned immediately after this literal.

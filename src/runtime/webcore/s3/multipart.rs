@@ -7,8 +7,8 @@ use bun_core::scoped_log;
 use bun_io::JsKeepAlive;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
-    GlobalRef, JSGlobalObject, JSPromise, JSPromiseStrong, JSPromiseStrongCell, JSValue, JsCell,
-    JsResult,
+    JSGlobalObject, JSPromise, JSPromiseStrong, JSPromiseStrongCell, JSValue, JsCell, JsResult,
+    WeakGlobalObject,
 };
 use bun_ptr::RefPtr;
 use bun_s3_signing::error::S3Error;
@@ -42,8 +42,7 @@ pub(crate) struct NetworkSink {
     /// Fails the upload when the context of its script stops.
     abort_handle: bun_jsc::AbortHandleOf<Self>,
     context: bun_jsc::ContextId,
-    /// Not a root: read it only in a host call, or with a promise of this realm in hand.
-    global: GlobalRef,
+    global: WeakGlobalObject,
     pub(crate) source: Cell<SourceHandle>,
     /// What `write()` returns to a JS controller under backpressure.
     pending: WritablePending,
@@ -121,7 +120,7 @@ impl NetworkSink {
             poll_ref: JsKeepAlive::active(),
             abort_handle: bun_jsc::AbortHandle::for_owner::<Self>(),
             context: cx.context().id(),
-            global: GlobalRef::from(cx.global()),
+            global: WeakGlobalObject::from(cx.global()),
             source: Cell::default(),
             pending: WritablePending::default(),
             flush_promise: JSPromiseStrongCell::default(),
@@ -240,6 +239,10 @@ impl NetworkSink {
         settled
     }
 
+    fn global(&self) -> &JSGlobalObject {
+        self.global.get_or_default_global()
+    }
+
     fn on_writable(&self, flushed: usize) {
         // A stream that ended has nothing left to write: its `flush()` waits for the result.
         if self.is_ended() && matches!(self.owed.get(), Owed::Result { .. }) {
@@ -247,7 +250,7 @@ impl NetworkSink {
         }
         if self.flush_promise.has_value() {
             let flushed = JSValue::js_number(flushed as f64);
-            crate::dispatch::fold(self.flush_promise.take().resolve(&self.global, flushed));
+            crate::dispatch::fold(self.flush_promise.take().resolve(self.global(), flushed));
         }
         self.pending.run();
         self.source.get().ready(None, None);
@@ -267,7 +270,7 @@ impl NetworkSink {
             }
             _drain = Some(VirtualMachine::get().enter_event_loop_scope());
         }
-        let global = &*self.global;
+        let global = self.global();
         let error = match (&result, &owed) {
             (S3UploadResult::Success, _) => None,
             (_, Owed::Result { stream_error, .. }) if stream_error.has() => {
@@ -307,7 +310,7 @@ impl NetworkSink {
     pub(crate) fn on_pump_done(&self) {
         drop((self.flush_promise.take(), self.end_promise.take()));
         self.pending.discard();
-        self.source.take().detach(&self.global);
+        self.source.take().detach(self.global());
     }
 
     pub(crate) fn on_pump_rejected(self: &RefPtr<Self>, reason: JSValue) {
@@ -319,7 +322,7 @@ impl NetworkSink {
                     && promise.has_value()
                     && !reason.is_empty_or_undefined_or_null()
                 {
-                    let _ = promise.reject(&self.global, Ok(reason));
+                    let _ = promise.reject(self.global(), Ok(reason));
                 }
             });
             self.fail_from_source(JSValue::ZERO);
@@ -342,7 +345,7 @@ impl NetworkSink {
             if let Owed::Result { stream_error, .. } = owed
                 && !reason.is_empty_or_undefined_or_null()
             {
-                stream_error.set(&self.global, reason);
+                stream_error.set(self.global(), reason);
             }
         });
         let _ = self.fail(b"UnknownError", b"ReadableStream ended with an error");
@@ -355,7 +358,7 @@ impl NetworkSink {
         }
         self.source.set(SourceHandle::None);
         match err {
-            Some(err) => self.fail_from_source(err.to_js(&self.global)),
+            Some(err) => self.fail_from_source(err.to_js(self.global())),
             None => self.finish_input(),
         }
     }
@@ -450,7 +453,7 @@ impl JsSinkType for NetworkSink {
             self.owed.set(Owed::Nothing);
             return Ok(JSValue::js_number(0.0));
         }
-        Ok(self.end_promise.value_or_init(&self.global))
+        Ok(self.end_promise.value_or_init(self.global()))
     }
 
     fn flush_from_js(&self, cx: &bun_jsc::JsThread<'_>, _wait: bool) -> sys::Result<JSValue> {

@@ -8,8 +8,8 @@ use super::{BufferSource, InvariantLifetime, JsHeap, JsLocal, JsWrapper, NotSend
 use crate::virtual_machine::VirtualMachine;
 use crate::{
     ErrorInstance, GetterSetter, JSArray, JSArrayBuffer, JSArrayBufferView, JSAtomString, JSBigInt,
-    JSCompiledObject, JSFinalObject, JSMap, JSMapOrSetIterator, JSObject, JSSet, JSString, JSType,
-    JSValue, JSWebAssemblyModule, JSWrapperObject, JsResult, Strong,
+    JSCompiledObject, JSFinalObject, JSGlobalObject, JSMap, JSMapOrSetIterator, JSObject, JSSet,
+    JSString, JSType, JSValue, JSWebAssemblyModule, JSWrapperObject, JsResult, Strong,
 };
 
 /// A class of cells that are JS values.
@@ -244,6 +244,15 @@ impl WeakRealm {
     pub fn realm<'h, 'a>(&self, heap: &'h JsHeap<'a>) -> Option<&'h JsHeap<'a>> {
         // SAFETY: a `JsHeap` is a global object, and this one is alive.
         unsafe { (self.0.get(heap).encoded() as *const JsHeap<'a>).as_ref() }
+    }
+
+    /// As [`realm`](Self::realm), for code that has no capability.
+    pub(crate) fn live_global_object<'a>(
+        &self,
+        vm: &'a VirtualMachine,
+    ) -> Option<&'a JSGlobalObject> {
+        let heap = JsHeap::from_global(vm.global());
+        Some(self.realm(heap)?.global_object())
     }
 }
 

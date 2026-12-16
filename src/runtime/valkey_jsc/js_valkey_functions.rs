@@ -21,8 +21,7 @@ use super::js_valkey::{JSValkeyClient, js};
 
 fn require_not_subscriber(this: &JSValkeyClient, function_name: &str) -> JsResult<()> {
     if this.is_subscriber() {
-        // `global_object: GlobalRef` derefs safely (BACKREF — VM-owned global outlives client).
-        let global: &JSGlobalObject = &this.global_object;
+        let global = this.global_object();
         return Err(global
             .err(
                 ErrorCode::REDIS_INVALID_STATE,
@@ -38,8 +37,7 @@ fn require_not_subscriber(this: &JSValkeyClient, function_name: &str) -> JsResul
 
 fn require_subscriber(this: &JSValkeyClient, function_name: &str) -> JsResult<()> {
     if !this.is_subscriber() {
-        // `global_object: GlobalRef` derefs safely (BACKREF — VM-owned global outlives client).
-        let global: &JSGlobalObject = &this.global_object;
+        let global = this.global_object();
         return Err(global
             .err(
                 ErrorCode::REDIS_INVALID_STATE,

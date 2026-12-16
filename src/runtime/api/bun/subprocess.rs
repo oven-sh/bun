@@ -85,8 +85,7 @@ pub struct Subprocess {
 
     pub(crate) terminal_kind: TerminalKind,
 
-    // The JSC global outlives every Subprocess.
-    pub global_this: bun_ptr::BackRef<JSGlobalObject>,
+    pub(crate) global_this: jsc::WeakGlobalObject,
     pub(crate) observable_getters: Cell<EnumSet<ObservableGetter>>,
     pub closed: Cell<EnumSet<StdioKind>>,
     pub this_value: JsRef,
@@ -121,11 +120,9 @@ impl Subprocess {
         &self.process
     }
 
-    /// Borrow the stored JSC global. The global is guaranteed to outlive
-    /// every Subprocess it created.
     #[inline]
     pub fn global_this(&self) -> &JSGlobalObject {
-        self.global_this.get()
+        self.global_this.get_or_default_global()
     }
 
     fn detach_stdin_source(&self, pipe: &webcore::FileSink) {
@@ -438,7 +435,7 @@ impl Subprocess {
             return;
         }
         self.event_loop_timer_refd.set(refd);
-        let uws_loop = self.global_this().bun_vm().uws_loop();
+        let uws_loop = self.global_this.bun_vm().uws_loop();
         let delta: i32 = if refd { 1 } else { -1 };
         crate::jsc_hooks::timer_all().increment_timer_ref(delta, uws_loop);
     }
@@ -967,9 +964,8 @@ impl Subprocess {
             }
             IPC::DecodedIPCMessage::Internal(data) => {
                 bun_output::scoped_log!(IPC, "Received IPC internal message from child");
-                let global_this = self.global_this;
                 node_cluster_binding::handle_internal_message_primary(
-                    global_this.get(),
+                    self.global_this(),
                     self,
                     *data,
                 )?;
@@ -982,8 +978,7 @@ impl Subprocess {
         bun_output::scoped_log!(IPC, "Subprocess#handleIPCClose");
         let this_jsvalue = self.this_value.try_get().unwrap_or_default();
         let _keep = jsc::EnsureStillAlive(this_jsvalue);
-        let global_this = self.global_this;
-        let global_this = global_this.get();
+        let global_this = self.global_this();
         self.update_has_pending_activity();
 
         if !this_jsvalue.is_empty() {

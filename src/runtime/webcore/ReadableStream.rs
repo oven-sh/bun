@@ -1,9 +1,9 @@
 use core::cell::Cell;
 use core::ffi::c_void;
 
-use crate::webcore::jsc::SysErrorJsc as _;
 use crate::webcore::jsc::bindgen::{JsLocal, JsScope, JsWrapper};
 use crate::webcore::jsc::{self as jsc, JSGlobalObject, JSValue, JsResult};
+use crate::webcore::jsc::{SysErrorJsc as _, WeakGlobalObjectCellExt as _};
 // `bun_jsc` not yet a dep; alias to local shim so `bun_jsc::Strong` etc. resolve.
 use crate::webcore::jsc as bun_jsc;
 use bun_ptr::{BackRef, RefPtr};
@@ -131,17 +131,14 @@ unsafe extern "C" {
     ) -> bool;
     safe fn ReadableStream__bodyFacts(possible_readable_stream: JSValue) -> u8;
     safe fn ReadableStream__setBodyFacts(possible_readable_stream: JSValue, facts: u8);
-    safe fn ReadableStream__isClosedUnread(
-        possible_readable_stream: JSValue,
-        global_object: &JSGlobalObject,
-    ) -> bool;
+    safe fn ReadableStream__isClosedUnread(possible_readable_stream: JSValue) -> bool;
     safe fn ReadableStream__empty(global: &JSGlobalObject) -> JSValue;
     safe fn ReadableStream__used(global: &JSGlobalObject, consumed: bool) -> JSValue;
     safe fn ReadableStream__errored(global: &JSGlobalObject, reason: JSValue) -> JSValue;
     safe fn ReadableStream__fromDecodedText(global: &JSGlobalObject, string: JSValue) -> JSValue;
     safe fn ReadableStream__textDecodeFrom(global: &JSGlobalObject, source: JSValue) -> JSValue;
     safe fn ReadableStream__markConsumedAsBody(stream: JSValue, global: &JSGlobalObject);
-    safe fn ReadableStream__closeConsumedAsBody(stream: JSValue, global: &JSGlobalObject);
+    safe fn ReadableStream__closeConsumedAsBody(stream: JSValue);
     safe fn ReadableStream__tryLockNative(stream: JSValue, global: &JSGlobalObject) -> bool;
     /// BunStreamSource.cpp: queue the adapter's close on the microtask queue.
     safe fn Bun__NativeStreamSourceAdapter__onClose(global: &JSGlobalObject, adapter: JSValue);
@@ -186,10 +183,7 @@ impl ReadableStream {
     }
 
     /// Lift the whole payload out of an unread stream. On success the stream is spent (closed, disturbed, locked).
-    pub(crate) fn to_any_blob(
-        &mut self,
-        global_this: &JSGlobalObject,
-    ) -> Option<webcore::blob::Any> {
+    pub(crate) fn to_any_blob(&mut self) -> Option<webcore::blob::Any> {
         let mut blob = match self.tag_if_unstarted()?.source().get() {
             Source::Blob(blobby) => blobby.to_any_blob()?,
             Source::File(blobby) => {
@@ -214,7 +208,7 @@ impl ReadableStream {
                 bytes.to_any_blob()?
             }
             // Closed before anything read from it: the same store-less empty Blob `new Blob([])` gives.
-            Source::JavaScript if ReadableStream__isClosedUnread(self.value, global_this) => {
+            Source::JavaScript if ReadableStream__isClosedUnread(self.value) => {
                 webcore::blob::Any::Blob(Blob::default())
             }
             Source::JavaScript => return None,
@@ -222,7 +216,7 @@ impl ReadableStream {
         blob.set_facts(self.body_facts());
 
         self.done();
-        ReadableStream__closeConsumedAsBody(self.value, global_this);
+        ReadableStream__closeConsumedAsBody(self.value);
         Some(blob)
     }
 
@@ -809,7 +803,7 @@ pub struct NewSource<C: SourceContext> {
     /// the per-signal fn-ptr + ctx-ptr pairs with one typed handle.
     pub producer: Cell<streams::SourceHandle>,
     /// Reassigned in `start()`.
-    pub global_this: Cell<jsc::GlobalRef>,
+    pub(super) global_this: Cell<jsc::WeakGlobalObject>,
     /// The `JS{Blob,Bytes,File}InternalReadableStreamSource` wrapper: weak from [`Self::wrap`], strong while a [`NativeRef`] roots it.
     pub this_jsvalue: jsc::JsRef,
     /// The producer's native ref does not root the wrapper ([`Self::unroot_wrapper`]).
@@ -976,7 +970,7 @@ impl<C: SourceContext> NewSource<C> {
     /// producer. `JSValue::UNDEFINED` clears; no-op without a JS wrapper.
     pub fn set_owner(&self, value: JSValue) {
         if let Some(this) = self.this_jsvalue.try_get() {
-            C::js_owner_set_cached(this, &self.global_this(), value);
+            C::js_owner_set_cached(this, self.global_this(), value);
         }
     }
 
@@ -984,13 +978,13 @@ impl<C: SourceContext> NewSource<C> {
     /// this source pipes into (its `sink` backref).
     pub fn set_sink_owner(&self, value: JSValue) {
         if let Some(this) = self.this_jsvalue.try_get() {
-            C::js_sink_owner_set_cached(this, &self.global_this(), value);
+            C::js_sink_owner_set_cached(this, self.global_this(), value);
         }
     }
 
     #[inline]
-    pub fn global_this(&self) -> jsc::GlobalRef {
-        self.global_this.get()
+    pub fn global_this(&self) -> &JSGlobalObject {
+        self.global_this.get_or_default_global()
     }
 
     pub fn update_ref(&self, enable: bool) {
@@ -1009,7 +1003,7 @@ impl<C: SourceContext> NewSource<C> {
     fn is_reader_live(&self) -> bool {
         self.reader_context
             .get()
-            .is_none_or(|context| self.global_this().bun_vm().is_context_live(context))
+            .is_none_or(|context| self.global_this.get().bun_vm().is_context_live(context))
     }
 
     /// Tell the C++ `JSNativeStreamSourceAdapter` (if a stream consumer attached one) that the native side closed.
@@ -1027,7 +1021,7 @@ impl<C: SourceContext> NewSource<C> {
         if !adapter.is_cell() {
             return;
         }
-        let global_this = &*self.global_this();
+        let global_this = self.global_this();
         C::js_close_adapter_set_cached(this_jsvalue, global_this, JSValue::UNDEFINED);
         Bun__NativeStreamSourceAdapter__onClose(global_this, adapter);
     }
@@ -1040,7 +1034,7 @@ impl<C: SourceContext> NewSource<C> {
         let Some(this_jsvalue) = self.this_jsvalue.try_get() else {
             return;
         };
-        let global_this = &*self.global_this();
+        let global_this = self.global_this();
         let reason = err.map_or(JSValue::ZERO, |err| err.to_js(global_this));
         crate::dispatch::fold(bun_jsc::cpp::Bun__NativeStreamSource__endLockedStream(
             this_jsvalue,
@@ -1051,7 +1045,7 @@ impl<C: SourceContext> NewSource<C> {
 
     fn upgrade_wrapper(&self) {
         if self.this_jsvalue.is_not_empty() {
-            self.this_jsvalue.upgrade(&self.global_this());
+            self.this_jsvalue.upgrade(self.global_this());
         }
     }
 

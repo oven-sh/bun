@@ -47,7 +47,7 @@ impl Hold {
         Self {
             ref_count: Cell::new(1),
             client: client.clone(),
-            object: Strong::create(object.0, &client.global_object),
+            object: Strong::create(object.0, client.global_object()),
         }
     }
 

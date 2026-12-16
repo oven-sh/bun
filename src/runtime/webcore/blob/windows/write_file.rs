@@ -5,8 +5,9 @@ use bun_core::Stdio;
 use bun_jsc::job::{CancelTokens, OwnedJob, Running};
 use bun_jsc::{
     JSGlobalObject, JSPromise, JSPromiseStrong, JSValue, Job, JsResult, JsThread, SysErrorJsc as _,
+    WeakGlobalObject,
 };
-use bun_ptr::{BackRef, RefPtr};
+use bun_ptr::RefPtr;
 use bun_sys::windows_format::open_flags::SEQUENTIAL;
 use bun_sys::{self as sys, E, O};
 
@@ -31,7 +32,7 @@ pub(crate) struct WriteFile {
 
 impl OwnedJob for WriteFile {
     type OffThread = Self;
-    type Js = (JSPromiseStrong, BackRef<JSGlobalObject>);
+    type Js = (JSPromiseStrong, WeakGlobalObject);
     type Shared = CancelTokens;
     type Resume = Infallible;
     const OUTLIVES_SCRIPT: bool = false;
@@ -54,7 +55,7 @@ impl OwnedJob for WriteFile {
         match with {}
     }
 
-    fn then(this: Self, (mut promise, global): Self::Js, _: &JsThread<'_>) -> JsResult<()> {
+    fn then(this: Self, (mut promise, weak_global): Self::Js, _: &JsThread<'_>) -> JsResult<()> {
         let result = match this.result {
             Ok(()) => {
                 this.target.note_written();
@@ -63,7 +64,7 @@ impl OwnedJob for WriteFile {
             Err(err) => Err(this.target.attach_path_or_fd(&err).into()),
         };
         drop((this.target, this.source));
-        settle(promise.swap(), global.get(), result)
+        settle(promise.swap(), weak_global.get_or_default_global(), result)
     }
 }
 
@@ -101,7 +102,7 @@ impl WriteFile {
         };
         let promise = JSPromiseStrong::init(cx.global());
         let value = promise.value();
-        Job::<Self>::schedule(cx, write, (promise, BackRef::new(cx.global())));
+        Job::<Self>::schedule(cx, write, (promise, WeakGlobalObject::from(cx.global())));
         value
     }
 

@@ -13,7 +13,7 @@ use bun_jsc::JsCell;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper};
 
 use crate::webcore::jsc::{
-    self as jsc, JSGlobalObject, JSPromise, JSValue, JsResult, VirtualMachine,
+    self as jsc, JSGlobalObject, JSPromise, JSValue, JsResult, VirtualMachine, WeakGlobalObject,
 };
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use bun_core as bun;
@@ -3008,7 +3008,7 @@ fn write_file_with_empty_source_to_destination(
             let mut promise = jsc::JSPromiseStrong::init(cx.global());
             let promise_value = promise.value();
             let store = destination_store.clone();
-            let global = jsc::GlobalRef::from(cx.global());
+            let weak_global = WeakGlobalObject::from(cx.global());
             s3_client::upload(
                 &aws_options.credentials,
                 cx.context(),
@@ -3020,16 +3020,19 @@ fn write_file_with_empty_source_to_destination(
                 aws_options.acl,
                 aws_options.storage_class,
                 aws_options.request_payer,
-                Box::new(move |result| match result {
-                    S3UploadResult::Success => promise.resolve(&global, JSValue::js_number(0.0)),
-                    S3UploadResult::Failure(err) => {
-                        let err_js = s3_client::error_jsc::s3_error_to_js_with_async_stack(
-                            &err,
-                            &global,
-                            store.get_path(),
-                            promise.get(),
-                        );
-                        promise.reject(&global, Ok(err_js))
+                Box::new(move |result| {
+                    let global = weak_global.get_or_default_global();
+                    match result {
+                        S3UploadResult::Success => promise.resolve(global, JSValue::js_number(0.0)),
+                        S3UploadResult::Failure(err) => {
+                            let err_js = s3_client::error_jsc::s3_error_to_js_with_async_stack(
+                                &err,
+                                global,
+                                store.get_path(),
+                                promise.get(),
+                            );
+                            promise.reject(global, Ok(err_js))
+                        }
                     }
                 }),
             )?;
@@ -3179,7 +3182,7 @@ pub(crate) fn write_file_with_source_destination(
                     let promise_value = promise.value();
                     let store = source_store.clone();
                     let written = bytes.len();
-                    let global = jsc::GlobalRef::from(cx.global());
+                    let weak_global = WeakGlobalObject::from(cx.global());
                     s3_client::upload(
                         &aws_options.credentials,
                         cx.context(),
@@ -3191,18 +3194,22 @@ pub(crate) fn write_file_with_source_destination(
                         aws_options.acl,
                         aws_options.storage_class,
                         aws_options.request_payer,
-                        Box::new(move |result| match result {
-                            S3UploadResult::Success => {
-                                promise.resolve(&global, JSValue::js_number(written as f64))
-                            }
-                            S3UploadResult::Failure(err) => {
-                                let err_js = s3_client::error_jsc::s3_error_to_js_with_async_stack(
-                                    &err,
-                                    &global,
-                                    store.get_path(),
-                                    promise.get(),
-                                );
-                                promise.reject(&global, Ok(err_js))
+                        Box::new(move |result| {
+                            let global = weak_global.get_or_default_global();
+                            match result {
+                                S3UploadResult::Success => {
+                                    promise.resolve(global, JSValue::js_number(written as f64))
+                                }
+                                S3UploadResult::Failure(err) => {
+                                    let err_js =
+                                        s3_client::error_jsc::s3_error_to_js_with_async_stack(
+                                            &err,
+                                            global,
+                                            store.get_path(),
+                                            promise.get(),
+                                        );
+                                    promise.reject(global, Ok(err_js))
+                                }
                             }
                         }),
                     )?;
@@ -3543,7 +3550,7 @@ pub(crate) fn write_file_internal(
                         }
                     }
                     let task = Box::new(WriteFileWaitFromLockedValueTask {
-                        global_this: bun_ptr::BackRef::new(cx.global()),
+                        global_this: WeakGlobalObject::from(cx.global()),
                         context: cx.context().id(),
                         // Move `destination_blob` by value into the task.
                         file_blob: core::mem::take(&mut destination_blob),
@@ -4143,8 +4150,7 @@ fn try_find_or_create_file_from_path(
 
 struct S3BlobDownloadTask {
     pub(crate) blob: Blob,
-    /// JSC_BORROW: the global outlives the task; `BackRef` so the deref is safe.
-    pub global_this: bun_ptr::BackRef<JSGlobalObject>,
+    global_this: WeakGlobalObject,
     pub(crate) promise: jsc::JSPromiseStrong,
     pub(crate) handler: S3ReadHandler,
 }
@@ -4153,7 +4159,7 @@ type S3ReadHandler = fn(&Blob, &JSGlobalObject, &RefPtr<Store>) -> JSValue;
 
 impl S3BlobDownloadTask {
     fn on_s3_download_resolved(&mut self, result: S3DownloadResult) -> JsResult<()> {
-        let global = self.global_this.get();
+        let global = self.global_this.get_or_default_global();
         match result {
             S3DownloadResult::Success(response) => {
                 let store = Store::init(response.body.list);
@@ -4182,7 +4188,7 @@ impl S3BlobDownloadTask {
         // source JS Blob and freed on finalize(). Take an owning dupe so the task
         // outliving the source can't dangle.
         let mut this = S3BlobDownloadTask {
-            global_this: bun_ptr::BackRef::new(cx.global()),
+            global_this: WeakGlobalObject::from(cx.global()),
             blob: Blob::dupe(blob),
             promise: jsc::JSPromiseStrong::init(cx.global()),
             handler,

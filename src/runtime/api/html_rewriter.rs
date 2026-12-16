@@ -6,8 +6,8 @@ use std::borrow::Cow;
 
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
-    self as jsc, CommonAbortReason, CommonAbortReasonExt as _, GlobalRef, JSGlobalObject,
-    JSPromise, JSValue, JsCell, JsRef, JsResult, SystemError, bun_string_jsc,
+    self as jsc, CommonAbortReason, CommonAbortReasonExt as _, JSGlobalObject, JSPromise, JSValue,
+    JsCell, JsRef, JsResult, SystemError, WeakGlobalObject, bun_string_jsc,
 };
 
 use bun_bundler::HTMLScanner::{OutputBuffer, OutputSink};
@@ -373,7 +373,7 @@ impl bun_event_loop::Taskable for RewriterPipeBackgroundPull {
 #[derive(bun_ptr::CellRefCounted)]
 #[repr(align(16))] // `DeferredDerefTask` packs a 4-bit tag into a pointer to this.
 pub struct RewriterPipe {
-    global: GlobalRef,
+    global: WeakGlobalObject,
     /// Its slots root the response, both streams and the handlers. Weak: other owners of the pipe outlive it.
     pub(crate) cell: JsRef,
     /// The context of the script that called `transform()`.
@@ -441,15 +441,19 @@ impl RewriterPipe {
         }
     }
 
+    fn global(&self) -> &JSGlobalObject {
+        self.global.get_or_default_global()
+    }
+
     /// For [`Self::drive`] to pick up once lol-html has unwound.
     fn set_handler_error(&self, err: JSValue) {
         if let Some(cell) = self.cell.try_get() {
-            js_HTMLRewriterTransform::handler_error_set_cached(cell, &self.global, err);
+            js_HTMLRewriterTransform::handler_error_set_cached(cell, self.global(), err);
         }
     }
 
     fn take_handler_error(&self) -> Option<JSValue> {
-        js_HTMLRewriterTransform::handler_error_take_cached(self.cell.try_get()?, &self.global)
+        js_HTMLRewriterTransform::handler_error_take_cached(self.cell.try_get()?, self.global())
             .filter(|err| !err.is_undefined_or_null())
     }
 
@@ -459,7 +463,7 @@ impl RewriterPipe {
         if let (Some(reason), SourceHandle::JSController(_)) = (cancel, upstream) {
             upstream.cancel(reason);
         }
-        upstream.detach(&self.global);
+        upstream.detach(self.global());
         if cancel.is_some() {
             match upstream {
                 SourceHandle::ByteStream(_) | SourceHandle::FileReader(_) => {
@@ -482,7 +486,7 @@ impl RewriterPipe {
             SourceHandle::FileReader(fr) => fr.set_sink_owner(JSValue::UNDEFINED),
             _ => {}
         }
-        js_HTMLRewriterTransform::input_stream_set_cached(cell, &self.global, JSValue::UNDEFINED);
+        js_HTMLRewriterTransform::input_stream_set_cached(cell, self.global(), JSValue::UNDEFINED);
     }
 
     fn detach_output(&self) {
@@ -539,7 +543,7 @@ impl RewriterPipe {
             || (self.cell.try_get())
                 .and_then(js_HTMLRewriterTransform::output_stream_get_cached)
                 .is_some_and(|stream| {
-                    webcore::readable_stream::is_locked_value(stream, &self.global)
+                    webcore::readable_stream::is_locked_value(stream, self.global())
                 })
     }
 
@@ -555,7 +559,7 @@ impl RewriterPipe {
 
         let result = RefPtr::new(Response::default());
         let pipe = RefPtr::new(RewriterPipe {
-            global: GlobalRef::from(cx.global()),
+            global: WeakGlobalObject::from(cx.global()),
             cell: JsRef::empty(),
             script_context: cx.context().id(),
             sync_return_type,
@@ -577,10 +581,12 @@ impl RewriterPipe {
         this.state.set(State::Idle(rewriter.lol_rewriter(this)));
 
         // The output stream is created when something reads `.body`.
-        let mut pv = webcore::body::PendingValue::new(cx.global());
-        pv.body_source = Some(webcore::body::BodySourceHandle::HTMLRewriter(this));
-        // The output is as decoded as the input. It isn't the string the input may have been.
-        pv.facts = original.get_body_value().facts() & BodyFacts::DECODED;
+        let mut pv = webcore::body::PendingValue {
+            body_source: Some(webcore::body::BodySourceHandle::HTMLRewriter(this)),
+            // The output is as decoded as the input. It isn't the string the input may have been.
+            facts: original.get_body_value().facts() & BodyFacts::DECODED,
+            ..Default::default()
+        };
         // An input without a header list still has its type with its body.
         if original.get_init_headers().is_none() {
             pv.set_content_type(original.get_body_value().content_type().clone());
@@ -595,7 +601,7 @@ impl RewriterPipe {
 
         result.set_init_headers(headers);
 
-        let result = result.wrap(&this.global);
+        let result = result.wrap(cx.global());
         let response_js_value = result.to_js();
 
         let transform = js_HTMLRewriterTransform::wrap(pipe, cx.global());
@@ -721,7 +727,7 @@ impl RewriterPipe {
             self.input_end.set(InputEnd::Open);
         }
         self.end_from_stream(
-            err.map(|err| StreamError::JSValue(jsc::strong::Optional::create(err, &self.global))),
+            err.map(|err| StreamError::JSValue(jsc::strong::Optional::create(err, self.global()))),
         );
     }
 
@@ -888,7 +894,7 @@ impl RewriterPipe {
         let _pin = self.pin();
         self.stop();
         // The reader's own reason does not travel through the output `ByteStream`.
-        let src = self.detach_input_source(Some(CommonAbortReason::UserAbort.to_js(&self.global)));
+        let src = self.detach_input_source(Some(CommonAbortReason::UserAbort.to_js(self.global())));
         self.release_flush();
         // After the input's close: the reader that cancels may reach the cell only through `owner`.
         self.detach_output();
@@ -1071,12 +1077,9 @@ impl RewriterPipe {
         self.pending_input.set(Vec::new());
         self.free_end_tag_slots.set(Vec::new());
         if let Some(cell) = self.cell.try_get() {
-            js_HTMLRewriterTransform::handlers_set_cached(cell, &self.global, JSValue::UNDEFINED);
-            js_HTMLRewriterTransform::end_tag_handlers_set_cached(
-                cell,
-                &self.global,
-                JSValue::UNDEFINED,
-            );
+            let global = self.global();
+            js_HTMLRewriterTransform::handlers_set_cached(cell, global, JSValue::UNDEFINED);
+            js_HTMLRewriterTransform::end_tag_handlers_set_cached(cell, global, JSValue::UNDEFINED);
         }
     }
 
@@ -1113,7 +1116,11 @@ impl RewriterPipe {
     }
 
     /// For the one run of the handler that names `slot`.
-    fn take_end_tag_callback(&self, slot: EndTagSlot) -> JsResult<Option<Callback>> {
+    fn take_end_tag_callback(
+        &self,
+        global: &JSGlobalObject,
+        slot: EndTagSlot,
+    ) -> JsResult<Option<Callback>> {
         // `drive` keeps the cell alive, and the array stays until lol-html returns.
         let list = (self.cell.try_get())
             .and_then(js_HTMLRewriterTransform::end_tag_handlers_get_cached)
@@ -1122,8 +1129,8 @@ impl RewriterPipe {
         let Some(list) = list else {
             return Ok(None);
         };
-        let function = list.get_direct_index(&self.global, slot.0)?;
-        list.put_index(&self.global, slot.0, JSValue::UNDEFINED)?;
+        let function = list.get_direct_index(global, slot.0)?;
+        list.put_index(global, slot.0, JSValue::UNDEFINED)?;
         self.free_end_tag_slots.with_mut(|free| free.push(slot));
         debug_assert!(function.is_cell(), "HTMLRewriter end-tag slot is empty");
         Ok(function.is_cell().then_some(Callback {
@@ -1165,7 +1172,7 @@ impl RewriterPipe {
         let context = self.global.bun_vm().context_of(self.script_context);
         let _ = response
             .get_body_value()
-            .fulfill(bytes, &self.global.js_thread(context));
+            .fulfill(bytes, &self.global().js_thread(context));
     }
 
     /// `false`: the reader's drain signal or the background pull takes over.
@@ -1213,14 +1220,15 @@ impl RewriterPipe {
         if self.sync_return_type.is_some() {
             // `init()` is still on the stack; make `transform()` throw.
             return self.set_handler_error(
-                captured.unwrap_or_else(|| create_lolhtml_error(&self.global, e)),
+                captured.unwrap_or_else(|| create_lolhtml_error(self.global(), e)),
             );
         }
 
         self.fail(match captured {
-            Some(err) => {
-                webcore::body::ValueError::JSValue(jsc::strong::Optional::create(err, &self.global))
-            }
+            Some(err) => webcore::body::ValueError::JSValue(jsc::strong::Optional::create(
+                err,
+                self.global(),
+            )),
             None => {
                 webcore::body::ValueError::Message(BunString::clone_utf8(e.to_string().as_bytes()))
             }
@@ -1229,12 +1237,14 @@ impl RewriterPipe {
 
     /// The slot only roots the promise until its reaction is attached: a dead one has to be collectible.
     fn take_suspension_promise(&self) -> Option<JSValue> {
-        js_HTMLRewriterTransform::suspension_promise_take_cached(self.cell.try_get()?, &self.global)
+        let cell = self.cell.try_get()?;
+        js_HTMLRewriterTransform::suspension_promise_take_cached(cell, self.global())
     }
 
     #[inline(never)]
     fn begin_suspension(&self) {
-        if self.global.has_pending_termination_exception() {
+        let global = self.global();
+        if global.has_pending_termination_exception() {
             return;
         }
         // The context roots the cell, and queues `abandon_suspension` if it is collected with the promise.
@@ -1242,9 +1252,9 @@ impl RewriterPipe {
             return self.abandon_suspension();
         };
         let cell = self.cell.get_or_undefined();
-        let context = native_promise_context::create(&self.global, self.ref_guard(), cell);
+        let context = native_promise_context::create(global, self.ref_guard(), cell);
         promise.then_with_value(
-            &self.global,
+            global,
             context,
             Bun__HTMLRewriter__onHandlerResolve,
             Bun__HTMLRewriter__onHandlerReject,
@@ -1276,15 +1286,16 @@ impl RewriterPipe {
     fn fail(&self, mut err: webcore::body::ValueError) {
         let _pin = self.pin();
         self.stop();
-        let src = self.detach_input_source(Some(err.to_js(&self.global)));
+        let global = self.global();
+        let src = self.detach_input_source(Some(err.to_js(global)));
         self.release_flush();
         if let Output::Stream(out) = self.output.get() {
             // Output emitted before the failure still precedes the error.
             self.flush_output();
-            out.on_data(StreamResult::Err(err.to_stream_error(&self.global)));
+            out.on_data(StreamResult::Err(err.to_stream_error(global)));
             self.detach_output();
         } else if let Some(response) = self.response_to_settle() {
-            let _ = (response.get_body_value()).to_error_instance(err, &self.global);
+            let _ = (response.get_body_value()).to_error_instance(err, global);
         }
         self.release_input_roots(src);
     }
@@ -1551,7 +1562,7 @@ struct Callback {
 struct BoundHandler(BackRef<RewriterPipe>, HandlerSlot, HandlerSlot);
 
 impl BoundHandler {
-    fn callback(self) -> JsResult<Option<Callback>> {
+    fn callback(self, global: &JSGlobalObject) -> JsResult<Option<Callback>> {
         let Self(pipe, function, this_object) = self;
         // `drive` keeps the cell alive, and the list stays until lol-html returns.
         let cell = pipe.cell.try_get();
@@ -1562,14 +1573,15 @@ impl BoundHandler {
             return Ok(None);
         };
         Ok(Some(Callback {
-            function: list.get(&pipe.global, function)?,
-            this_object: list.get(&pipe.global, this_object)?,
+            function: list.get(global, function)?,
+            this_object: list.get(global, this_object)?,
         }))
     }
 
     #[inline(always)]
     fn run(self, unit: LentUnit) -> lol_html::HandlerResult {
-        self.0.run_handler(self.callback(), unit)
+        let global = self.0.global();
+        self.0.run_handler(global, self.callback(global), unit)
     }
 
     fn comments(self) -> impl FnMut(&mut lol::Comment<'_>) -> lol_html::HandlerResult {
@@ -1644,11 +1656,11 @@ impl RewriterPipe {
     #[inline(always)]
     fn run_handler(
         &self,
+        global: &JSGlobalObject,
         callback: JsResult<Option<Callback>>,
         unit: LentUnit,
     ) -> lol_html::HandlerResult {
         jsc::mark_binding();
-        let global = &*self.global;
         // A pending termination stays pending, as when it stops the callback itself.
         let Ok(Some(callback)) = callback else {
             return stopped();
@@ -1690,7 +1702,7 @@ impl RewriterPipe {
 
     #[inline(never)]
     fn handler_returned(&self, result: JSValue, unit: LentUnit) -> lol_html::HandlerResult {
-        let global = &*self.global;
+        let global = self.global();
         let fail = |err| {
             self.set_handler_error(err);
             stopped()
@@ -2071,7 +2083,8 @@ impl Element {
 
         handlers.push(Box::new(move |end_tag| {
             let unit = LentUnit::EndTag(Unit::lend(end_tag));
-            pipe.run_handler(pipe.take_end_tag_callback(slot), unit)
+            let global = pipe.global();
+            pipe.run_handler(global, pipe.take_end_tag_callback(global, slot), unit)
         }));
         el.set_user_data(slot);
 

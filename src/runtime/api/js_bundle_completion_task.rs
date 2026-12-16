@@ -20,7 +20,6 @@ use bun_jsc::{self as jsc, JSGlobalObject, JSPromise, JSValue, JsPtr, LogJsc as 
 use bun_options_types::WindowsOptions;
 use bun_options_types::schema::api;
 use bun_paths::{self as paths};
-use bun_ptr::BackRef;
 use bun_resolver::resolve_keeping_sep;
 use bun_standalone_graph::StandaloneModuleGraph::{
     CompileErrorReason, CompileResult, Flags as StandaloneFlags, RuntimeOptions,
@@ -67,7 +66,7 @@ pub(crate) struct JSBundleCompletionTask {
 
 /// What stays on the JS thread.
 struct BundleJs {
-    global_this: BackRef<JSGlobalObject>,
+    global_this: jsc::WeakGlobalObject,
     owner: BuildOwner,
     _keep_alive: JsKeepAlive,
     /// Set when the realm stops: `finish` does not deliver.
@@ -166,7 +165,7 @@ impl JSBundleCompletionTask {
             BuildOwner::Route { plugins, .. } => *plugins,
         };
         let js = bun_core::heap::alloc_nn(BundleJs {
-            global_this: BackRef::new(global_this),
+            global_this: jsc::WeakGlobalObject::from(global_this),
             owner,
             _keep_alive: JsKeepAlive::active(),
             cancelled: Cell::new(false),
@@ -690,7 +689,6 @@ impl JSBundleCompletionTask {
         let mut js = unsafe { bun_core::heap::take(self.js.as_ptr()) };
         js.abort_handle.leave();
         js.caller.handle.leave();
-        let global_this = js.global_this;
 
         let deliver = delivery == Delivery::Deliver && !js.cancelled.get();
         match &mut js.owner {
@@ -707,7 +705,8 @@ impl JSBundleCompletionTask {
                 Ok(())
             }
             BuildOwner::Promise { promise, plugins } if deliver => {
-                self.settle(promise.swap(), plugins.as_deref(), &global_this)
+                let global_this = js.global_this.get_or_default_global();
+                self.settle(promise.swap(), plugins.as_deref(), global_this)
             }
             BuildOwner::Promise { .. } => Ok(()),
         }

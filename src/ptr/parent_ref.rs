@@ -6,7 +6,7 @@
 //! # Relationship to [`BackRef`](crate::BackRef)
 //!
 //! [`BackRef<T>`](crate::BackRef) is for **immortal** referents
-//! (`JSGlobalObject`, `VirtualMachine`, arena AST nodes) — process-lifetime
+//! (`VirtualMachine`, arena AST nodes) — process-lifetime
 //! objects that never die. `ParentRef<T>` is for **mortal** parents that can
 //! be dropped while a child/task is still in flight (the bug class this type
 //! exists to catch in debug builds).

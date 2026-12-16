@@ -32,7 +32,8 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
-    self as jsc, JSGlobalObject, JSPromiseStrong, JSValue, JsCell, JsResult, StringJsc as _, Strong,
+    self as jsc, JSGlobalObject, JSPromiseStrong, JSValue, JsCell, JsResult, StringJsc as _,
+    Strong, WeakGlobalObject,
 };
 use bun_ptr::RefPtr;
 use bun_sys::{self as sys};
@@ -309,7 +310,7 @@ struct ServiceLookup {
 
 impl bun_jsc::JobContext for ServiceLookup {
     type OffThread = Self;
-    type Js = (NodeRequest, bun_ptr::BackRef<JSGlobalObject>);
+    type Js = (NodeRequest, WeakGlobalObject);
     fn pool() -> &'static ThreadPool {
         getnameinfo_pool()
     }
@@ -321,9 +322,10 @@ impl bun_jsc::JobContext for ServiceLookup {
         });
         Some(done)
     }
-    fn then(this: Self, (request, global): Self::Js, _: &bun_jsc::JsThread<'_>) -> JsResult<()> {
+    fn then(this: Self, js: Self::Js, _: &bun_jsc::JsThread<'_>) -> JsResult<()> {
+        let (request, weak_global) = js;
         let lookup = DNSLookup {
-            global_this: global,
+            global_this: weak_global,
             caller: Caller::Node(request, Order::Verbatim),
             context: this.context,
         };
@@ -385,7 +387,7 @@ enum Caller {
 }
 
 struct DNSLookup {
-    global_this: bun_ptr::BackRef<JSGlobalObject>, // JSC_BORROW (BACKREF — JSGlobalObject outlives the request)
+    global_this: WeakGlobalObject,
     caller: Caller,
     /// The context whose script asked: an answer for a stopped one settles nothing.
     context: bun_jsc::ContextId,
@@ -396,7 +398,7 @@ impl DNSLookup {
         bun_output::scoped_log!(DNSLookup, "init");
 
         Self {
-            global_this: bun_ptr::BackRef::new(global_this),
+            global_this: WeakGlobalObject::from(global_this),
             caller,
             context: global_this.bun_vm().context_of_caller().id(),
         }
@@ -424,7 +426,7 @@ impl DNSLookup {
             ref name,
             ref outcome,
         } = answered;
-        let global = self.global_this.get();
+        let global = self.global_this.get_or_default_global();
         match self.caller {
             Caller::Bun(promise) => {
                 let vm = global.bun_vm();
@@ -2336,7 +2338,7 @@ impl Resolver {
             },
             (
                 NodeRequest::new(global_this, req),
-                bun_ptr::BackRef::new(global_this),
+                WeakGlobalObject::from(global_this),
             ),
         );
         Ok(0)
@@ -2377,7 +2379,7 @@ impl Resolver {
             return self.ask(kind, hash, &query.name, lookup, send);
         }
 
-        let global_this = lookup.global_this;
+        let weak_global = lookup.global_this;
         let (kind, hash) = (QueryKind::HostNative, query.hash());
         let Some(pending) = PendingQuery::join_or_create(self, kind, hash, &query.name, lookup)
         else {
@@ -2391,7 +2393,7 @@ impl Resolver {
             },
             _ => pending,
         };
-        lib_c::start(self, query, pending, &global_this);
+        lib_c::start(self, query, pending, weak_global.get_or_default_global());
     }
 
     // ───────── servers / local address ─────────

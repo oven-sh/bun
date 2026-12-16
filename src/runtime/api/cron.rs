@@ -10,8 +10,8 @@ use bun_jsc::bindgen::{Callable, JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::js_promise::{UnwrapMode, Unwrapped};
 use bun_jsc::virtual_machine::{HotReload, VirtualMachine};
 use bun_jsc::{
-    self as jsc, AbortHandle, GlobalRef, JSFunction, JSGlobalObject, JSObject, JSValue, JsError,
-    JsResult, ScriptExecutionStatus, Strong, StrongCell,
+    self as jsc, AbortHandle, JSFunction, JSGlobalObject, JSObject, JSValue, JsError, JsResult,
+    ScriptExecutionStatus, Strong, StrongCell, WeakGlobalObject,
 };
 use bun_removable_features::removable_body_behind_value;
 
@@ -91,7 +91,7 @@ pub(super) fn parse_expression(global: &JSGlobalObject, text: &[u8]) -> JsResult
 /// `CronJob`, declared in `cron.bind.ts`.
 pub(crate) struct CronJob {
     pub(crate) event_loop_timer: EventLoopTimer,
-    global: GlobalRef,
+    global: WeakGlobalObject,
     expression: CronExpression,
     tz: CronTz,
     poll_ref: KeepAlive,
@@ -126,7 +126,7 @@ impl CronJob {
         let global = cx.global();
         let job = CronJob {
             event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::CronJob),
-            global: GlobalRef::from(global),
+            global: WeakGlobalObject::from(global),
             expression: parse_expression(global, schedule)?,
             tz,
             poll_ref: KeepAlive::default(),
@@ -165,6 +165,10 @@ impl CronJob {
         Ok(js_value)
     }
 
+    fn global(&self) -> &JSGlobalObject {
+        self.global.get_or_default_global()
+    }
+
     /// Idempotent, and runs no script.
     pub(crate) fn stop_now(&self) {
         let Some(js_this) = self.root.get() else {
@@ -173,9 +177,10 @@ impl CronJob {
         self.event_loop_timer.disarm();
         self.poll_ref.disable();
         self.abort_handle.leave();
-        js::callback_set_cached(js_this, &self.global, JSValue::ZERO);
-        if let Some(tick) = js::pending_tick_take_cached(js_this, &self.global) {
-            js_tick::job_set_cached(tick, &self.global, JSValue::ZERO);
+        let global = self.global();
+        js::callback_set_cached(js_this, global, JSValue::ZERO);
+        if let Some(tick) = js::pending_tick_take_cached(js_this, global) {
+            js_tick::job_set_cached(tick, global, JSValue::ZERO);
         }
         if let Some(state) = try_runtime_state() {
             drop(state.cron_jobs.with_mut(|jobs| {
@@ -218,7 +223,7 @@ impl CronJob {
     fn next_time(&self) -> Option<Timespec> {
         let now_ms = bun_core::time::milli_timestamp_allow_mocked_time();
         let from_ms = now_ms.max(self.last_next_ms.get());
-        let zone = JscZone(&self.global, self.tz);
+        let zone = JscZone(self.global(), self.tz);
         let next_ms = self.expression.next(&zone, from_ms).ok()??;
         self.last_next_ms.set(next_ms);
         let delta = (next_ms - now_ms).max(1.0) as i64;
@@ -242,7 +247,7 @@ impl CronJob {
     /// A root of its own for [`tick`](Self::tick), whose script can stop the job.
     pub(crate) fn timer_fired(&self) -> Option<Strong> {
         self.event_loop_timer.state.set(EventLoopTimerState::FIRED);
-        Some(Strong::create(self.root.get()?, &self.global))
+        Some(Strong::create(self.root.get()?, self.global()))
     }
 
     pub(crate) fn tick(root: &Strong, vm: &VirtualMachine) {
@@ -260,7 +265,7 @@ impl CronJob {
         let _entered = vm.enter_event_loop_scope();
         // The reactions on the tick's promise, and what they report, belong to the job's script too.
         let _context = vm.enter_context(job.context);
-        let global = &*job.global;
+        let global = job.global();
         // Reports what the tick throws, before the job is armed again.
         let result =
             (vm.event_loop()).run_callback_with_result(job.context, callback, global, js_this, &[]);

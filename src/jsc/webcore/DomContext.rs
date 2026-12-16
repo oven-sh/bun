@@ -209,17 +209,25 @@ impl DomContext {
             OF_MACROS => Self::generate_identifier(),
             identifier => identifier,
         };
+        let vm = VirtualMachine::get();
         let registered = Registered {
-            vm: VirtualMachine::get().handle(),
+            vm: vm.handle(),
             is_terminating: false,
         };
         let replaced = REALMS.lock().insert(identifier, registered);
         debug_assert!(replaced.is_none());
-        let realm = Realm {
+        let kind = Kind::Realm(Realm {
             global: realm.downgrade_realm(),
             is_destroyed: Cell::new(false),
-        };
-        Rc::new(Self::new(identifier, Kind::Realm(realm)))
+        });
+        let this = Rc::new(Self::new(identifier, kind));
+        // Skips the first realm, which precedes `root_context.bind`, and the realms that inherit its identifier.
+        let root_context_id = vm.root_context().id();
+        if root_context_id != ContextId::NONE && root_context_id != ContextId::from_raw(identifier)
+        {
+            vm.add_non_default_realm(realm, WeakDomContext(Rc::downgrade(&this)));
+        }
+        this
     }
 
     /// For the realm that `bun test --isolate` puts in its place. This one gets another.
@@ -496,6 +504,14 @@ impl WeakDomContext {
     #[inline]
     pub fn realm<'h, 'a>(&self, heap: &'h JsHeap<'a>) -> Option<&'h JsHeap<'a>> {
         self.with(|it| it.realm(heap))?
+    }
+
+    /// As [`WeakRealm::live_global_object`].
+    pub(crate) fn live_global_object<'a>(
+        &self,
+        vm: &'a VirtualMachine,
+    ) -> Option<&'a JSGlobalObject> {
+        self.with(|it| it.global()?.live_global_object(vm))?
     }
 
     /// For native code that the event loop called. `None` if the global object is gone.

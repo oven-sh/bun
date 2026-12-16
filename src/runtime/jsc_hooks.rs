@@ -1816,8 +1816,7 @@ fn transpile_source_code<const DATA_ONLY: bool>(
 
 #[inline(never)]
 fn create_html_bundle(global_object: &JSGlobalObject, path: &[u8]) -> JSValue {
-    let html_bundle = crate::api::HTMLBundle::init(global_object, path);
-    html_bundle.to_js(global_object)
+    crate::api::HTMLBundle::init(path).to_js(global_object)
 }
 
 /// Whether what is transpiled is static code (`ResolvedSource::is_static`), so that what is made of it is.

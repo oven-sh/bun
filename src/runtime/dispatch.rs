@@ -370,7 +370,9 @@ pub(crate) fn run_task(
         task_tag::RunTestsTask => task_arm!(
             task,
             [Test],
-            |run: crate::test_runner::bun_test::RunTestsTask| -> JsResult<()> { run.call() }
+            |run: crate::test_runner::bun_test::RunTestsTask| -> JsResult<()> {
+                run.call(VirtualMachine::get().global())
+            }
         )?,
         task_tag::DnsAnswers => {
             task_arm!(task, [Dns], |answers: crate::dns_jsc::DeferredAnswers| {

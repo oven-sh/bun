@@ -10,6 +10,7 @@ use core::ptr::NonNull;
 use bun_bundler::Transpiler;
 use bun_core::scoped::{ScopedCell as _, ScopedFlag as _, SetForScope};
 use bun_io as Async;
+use bun_ptr::CellExt as _;
 use bun_resolver::StandaloneModuleGraph as _;
 use bun_uws as uws;
 use bun_uws::TlsRole;
@@ -25,7 +26,7 @@ use crate::rare_data::RareData;
 use crate::resolved_source::ModuleSystem;
 use crate::runtime_transpiler_cache::RuntimeTranspilerCache;
 use crate::saved_source_map::SavedSourceMap;
-use crate::webcore::DomContext;
+use crate::webcore::{DomContext, WeakDomContext};
 use crate::{
     self as jsc, Exception, JSGlobalObject, JSInternalPromise, JSValue, JsCell, JsResult,
     ResolvedSource, VM, ZigException,
@@ -1232,6 +1233,29 @@ impl VirtualMachine {
         result
     }
 
+    pub(crate) fn add_non_default_realm(&self, realm: &JsHeap<'_>, dom_context: WeakDomContext) {
+        self.rare_data().non_default_realms.with_taken(|realms| {
+            let realms = realms.get_or_insert_default();
+            if realms.len() == realms.capacity() {
+                realms.retain(|_, it| !it.is_destroyed());
+            }
+            realms.put(NonNull::from(realm).cast(), dom_context);
+        });
+    }
+
+    /// The live global object at `address` in `non_default_realms`, or else [`global`](Self::global).
+    pub(crate) fn live_global_or_default(
+        &self,
+        address: NonNull<JSGlobalObject>,
+    ) -> &JSGlobalObject {
+        (self.rare_data.get())
+            .and_then(|rare| {
+                (rare.non_default_realms)
+                    .read(|realms| realms.as_ref()?.get(&address)?.live_global_object(self))
+            })
+            .unwrap_or_else(|| self.global())
+    }
+
     /// The context that owns what the script of a `Bun.ModuleGraph` opens.
     pub(crate) fn create_graph_context(
         &self,
@@ -1852,7 +1876,7 @@ impl VirtualMachine {
         if self.hot_reload.get() != HotReload::Hot {
             return None;
         }
-        Some(self.rare_data().hot_map())
+        Some(&self.rare_data().hot_map)
     }
 
     pub fn on_before_exit(&self) {
@@ -5303,6 +5327,8 @@ impl VirtualMachine {
 
         crate::node_module_module::forget_require_extensions(self);
 
+        let old_realm = JsHeap::from_global(self.global());
+        self.add_non_default_realm(old_realm, WeakDomContext::of_realm(old_realm));
         let new_global = JSGlobalObject::create_for_test_isolation(self.global());
         self.global.0.set(new_global);
         VMHolder::set_cached_global_object(Some(new_global));

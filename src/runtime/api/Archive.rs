@@ -24,7 +24,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::webcore_types::BlobInterface;
 use bun_jsc::{
     self as jsc, ErrorCode, JSGlobalObject, JSMap, JSPromiseStrong, JSType, JSValue, JsResult,
-    JsThread, Strong,
+    JsThread, Strong, WeakGlobalObject,
 };
 use bun_jsc::{StringJsc as _, SysErrorJsc};
 use bun_paths::fs::FileSystem;
@@ -2072,7 +2072,7 @@ impl bun_jsc::JobContext for Task {
                 let waiting = Box::new(WaitingForBytes {
                     task,
                     js,
-                    global: bun_ptr::BackRef::new(global),
+                    global: WeakGlobalObject::from(global),
                     context: cx.context().id(),
                 });
                 blob.read_bytes_to_handler(waiting, cx)
@@ -2096,14 +2096,14 @@ impl bun_jsc::JobContext for Task {
 struct WaitingForBytes {
     task: Task,
     js: TaskJs,
-    global: bun_ptr::BackRef<JSGlobalObject>,
+    global: WeakGlobalObject,
     context: jsc::ContextId,
 }
 
 impl ReadBytesHandler for WaitingForBytes {
     #[optimize(size)]
     fn on_read_bytes(mut self: Box<Self>, result: ReadBytesResult) -> JsResult<()> {
-        let global = self.global.get();
+        let global = self.global.get_or_default_global();
         match result {
             ReadBytesResult::Ok(bytes) => {
                 if let Contents::Packed { data, .. } = &mut self.task.contents {

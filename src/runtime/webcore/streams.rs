@@ -7,6 +7,7 @@ use bun_ptr::{BackRef, CellExt as _, OptionCellExt as _, VecCellExt as _};
 use crate::webcore::jsc::{
     self as jsc, ArrayBuffer, CommonAbortReason, CommonAbortReasonExt as _, JSGlobalObject,
     JSPromise, JSPromiseStrong, JSType, JSValue, JsResult, SysErrorJsc, VirtualMachine,
+    WeakGlobalObject, WeakGlobalObjectCellExt as _,
 };
 use bun_alloc::AllocError;
 use bun_collections::ByteVecExt;
@@ -244,8 +245,7 @@ pub struct WritablePending {
 
 struct PendingWrite {
     promise: JSPromiseStrong,
-    // JSC_BORROW: process-lifetime VM global; safe `Deref` via `BackRef`.
-    global: BackRef<JSGlobalObject>,
+    global: WeakGlobalObject,
     /// The context whose script is writing (as `PendingRead`).
     context: bun_jsc::ContextId,
 }
@@ -259,7 +259,7 @@ impl WritablePending {
         self.write.with_taken(|write| {
             let write = write.get_or_insert_with(|| PendingWrite {
                 promise: JSPromiseStrong::init(cx.global()),
-                global: BackRef::new(cx.global()),
+                global: WeakGlobalObject::from(cx.global()),
                 context: cx.context().id(),
             });
             write.promise.value()
@@ -291,7 +291,7 @@ impl WritablePending {
         // starts from zero.
         self.consumed.set(0);
 
-        let global = &*write.global;
+        let global = write.global.get_or_default_global();
         // Settled from the sink's own completion, not from a queued task: for the script that is writing.
         let _entered = global.bun_vm().enter_context(write.context);
         let promise = write.promise.swap();
@@ -351,8 +351,7 @@ pub struct Pending(Cell<Option<PendingRead>>);
 
 pub(crate) struct PendingRead {
     promise: JSPromiseStrong,
-    // JSC_BORROW: process-lifetime VM global; safe `Deref` via `BackRef`.
-    global_this: BackRef<JSGlobalObject>,
+    global_this: WeakGlobalObject,
     /// The context whose script is reading (it asked for this promise).
     context: bun_jsc::ContextId,
 }
@@ -367,7 +366,7 @@ impl Pending {
         let value = promise.value();
         self.0.set(Some(PendingRead {
             promise,
-            global_this: BackRef::new(cx.global()),
+            global_this: WeakGlobalObject::from(cx.global()),
             context: cx.context().id(),
         }));
         value
@@ -415,8 +414,10 @@ impl PendingRead {
     /// put it. The pending itself is consumed either way.
     pub(crate) fn run(self, result: StreamResult<'_>) {
         // Settled for the script that is reading (for nobody, once its context stopped).
-        let entered = self.global_this.bun_vm().enter_context(self.context);
-        let cx = self.global_this.js_thread(entered.context());
+        let vm = self.global_this.bun_vm();
+        let entered = vm.enter_context(self.context);
+        let global_this = self.global_this.get_or_default_global_of(vm);
+        let cx = global_this.js_thread(entered.context());
         result.fulfill_promise(self.promise, &cx);
     }
 }
@@ -868,8 +869,7 @@ pub(crate) struct HTTPServerWritable<const SSL: bool> {
     /// `flush_promise()` → `pending.run()`.
     pub(crate) pending: WritablePending,
     wrote_at_start_of_flush: Cell<BlobSizeType>,
-    // JSC_BORROW: process-lifetime VM global. Safe `Deref` via `BackRef`.
-    pub(crate) global_this: Cell<BackRef<JSGlobalObject>>,
+    global_this: Cell<WeakGlobalObject>,
     high_water_mark: Cell<BlobSizeType>,
 
     pub(crate) has_backpressure: Cell<bool>,
@@ -917,7 +917,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             pipe: PipeCell::default(),
             pending: WritablePending::default(),
             wrote_at_start_of_flush: Cell::new(0),
-            global_this: Cell::new(BackRef::new(global_this)),
+            global_this: Cell::new(WeakGlobalObject::from(global_this)),
             high_water_mark: Cell::new(2048),
             has_backpressure: Cell::new(false),
             source_pending_pull: Cell::new(false),
@@ -925,6 +925,10 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             response_end: Cell::new(ResponseEnd::NotRequested),
             auto_flusher: AutoFlusher::default(),
         }
+    }
+
+    pub(crate) fn global_this(&self) -> &JSGlobalObject {
+        self.global_this.get_or_default_global()
     }
 
     /// Don't include @sizeOf(This) because it's already included in the memoryCost of the sink
@@ -1452,7 +1456,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
 
     /// `controller.close()`: flush and end like `controller.end()`; the owner awaits any parked `pending_flush`.
     pub(crate) fn end(&self, _err: Option<SysError>) -> bun_sys::Result<()> {
-        self.finish(&self.global_this.get());
+        self.finish(self.global_this());
         Ok(())
     }
 
@@ -1661,7 +1665,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             return parked;
         }
         let promise = JSPromise::create(global_this).to_js();
-        self.global_this.set(BackRef::new(global_this));
+        self.global_this.set(WeakGlobalObject::from(global_this));
         self.pipe.set_done(promise);
         promise
     }
@@ -1678,7 +1682,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
 
             let _keep = ::bun_jsc::EnsureStillAlive(prom.to_js());
             let flushed = (self.wrote.get()).saturating_sub(self.wrote_at_start_of_flush.get());
-            let result = prom.resolve(&self.global_this.get(), JSValue::js_number(flushed as f64));
+            let result = prom.resolve(self.global_this(), JSValue::js_number(flushed as f64));
             // `this.wrote_at_start_of_flush = this.wrote` must read `this.wrote`
             // AFTER resolve, which may reenter JS and mutate `wrote`. Read it here,
             // not before the call.

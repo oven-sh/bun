@@ -797,15 +797,16 @@ impl ServerWebSocket {
         let signal = self.signal.take();
 
         let vm = handler.vm();
+        let global_object = handler.global_object();
 
         // on_open's error branch closes the socket, landing here nested with
         // the termination from its handler still pending: it belongs to that
         // frame, so this dispatch neither enters JS over it nor claims it.
-        if handler.global_object().has_exception() {
+        if global_object.has_exception() {
             if let Some(sig) = &signal
-                && handler.global_object().has_pending_termination_exception()
+                && global_object.has_pending_termination_exception()
             {
-                sig.signal(handler.global_object(), CommonAbortReason::ConnectionClosed);
+                sig.signal(global_object, CommonAbortReason::ConnectionClosed);
             }
             return Ok(());
         }
@@ -815,13 +816,11 @@ impl ServerWebSocket {
         let on_close_handler = handler.on_close;
         let on_error = handler.on_error;
         if !on_close_handler.is_empty_or_undefined_or_null() {
-            let global_object = handler.global_object();
-
             let _loop_guard = vm.enter_event_loop_scope();
 
             if let Some(sig) = &signal {
                 if !sig.aborted() {
-                    sig.signal(handler.global_object(), CommonAbortReason::ConnectionClosed);
+                    sig.signal(global_object, CommonAbortReason::ConnectionClosed);
                 }
             }
             if global_object.has_exception() {
@@ -851,7 +850,7 @@ impl ServerWebSocket {
             let _loop_guard = vm.enter_event_loop_scope();
 
             if !sig.aborted() {
-                sig.signal(handler.global_object(), CommonAbortReason::ConnectionClosed);
+                sig.signal(global_object, CommonAbortReason::ConnectionClosed);
             }
         }
         Ok(())

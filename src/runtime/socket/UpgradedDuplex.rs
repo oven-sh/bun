@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
-use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsResult, host_fn};
+use bun_jsc::{JSGlobalObject, JSValue, JsResult, WeakGlobalObject, host_fn};
 use bun_ptr::{AliasableBox, OptionCellExt as _, RefPtr, VecCellExt as _};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
 use bun_uws::{
@@ -62,8 +62,7 @@ pub(crate) struct UpgradedDuplex {
     /// shadows of those slots.
     pub js_wrapper: JSValue,
     pub origin: Cell<JSValue>, // any duplex
-    // JSC_BORROW per LIFETIMES.tsv.
-    pub global: GlobalRef,
+    global: WeakGlobalObject,
     // JSC_BORROW per LIFETIMES.tsv.
     pub vm: &'static VirtualMachine,
     pub on_data_callback: Cell<JSValue>,
@@ -251,9 +250,9 @@ impl UpgradedDuplex {
         if duplex.is_empty() {
             return false;
         }
-        let global = self.global;
-        let result = match duplex.get(&global, name) {
-            Ok(Some(method)) if method.is_callable() => method.call(&global, duplex, &[]),
+        let global = self.global.get_or_default_global_of(self.vm);
+        let result = match duplex.get(global, name) {
+            Ok(Some(method)) if method.is_callable() => method.call(global, duplex, &[]),
             Ok(_) => return false,
             Err(err) => Err(err),
         };
@@ -274,7 +273,7 @@ impl UpgradedDuplex {
         if duplex.is_empty() {
             return;
         }
-        let global = self.global;
+        let global = self.global.get_or_default_global_of(self.vm);
 
         // Teardown-phase bytes (close_notify / the trailing end()) aimed at a
         // duplex whose write side already ended (TLS-inception teardown) only
@@ -289,7 +288,7 @@ impl UpgradedDuplex {
             // and still goes through the writableEnded probe below, so a
             // half-open transport sees our FIN.
             if data.is_some() && !self.answered_after_end.get() {
-                match Self::transport_got_eof(duplex, &global) {
+                match Self::transport_got_eof(duplex, global) {
                     Ok(false) => {}
                     Ok(true) => return,
                     Err(err) => {
@@ -300,7 +299,7 @@ impl UpgradedDuplex {
             }
             // Node ends no destroyed stream.
             for property in ["writableEnded", "destroyed"] {
-                match duplex.get(&global, property) {
+                match duplex.get(global, property) {
                     Ok(Some(done)) if done.to_boolean() => return,
                     Ok(_) => {}
                     // Best-effort probe: consume the exception and fall through.
@@ -310,7 +309,7 @@ impl UpgradedDuplex {
         }
 
         let name = if data.is_some() { "write" } else { "end" };
-        let write_or_end = match duplex.get(&global, name) {
+        let write_or_end = match duplex.get(global, name) {
             Ok(Some(f)) if f.is_callable() => f,
             Ok(_) => return,
             Err(err) => {
@@ -320,7 +319,7 @@ impl UpgradedDuplex {
         };
 
         if let Some(data) = data {
-            let buffer = match bun_jsc::array_buffer::BinaryType::Buffer.to_js(data, &global) {
+            let buffer = match bun_jsc::array_buffer::BinaryType::Buffer.to_js(data, global) {
                 Ok(b) => b,
                 Err(err) => {
                     self.on_error(global.take_error(err));
@@ -329,11 +328,11 @@ impl UpgradedDuplex {
             };
             buffer.ensure_still_alive();
 
-            if let Err(err) = write_or_end.call(&global, duplex, &[buffer]) {
+            if let Err(err) = write_or_end.call(global, duplex, &[buffer]) {
                 self.on_error(global.take_error(err));
             }
         } else {
-            if let Err(err) = write_or_end.call(&global, duplex, &[JSValue::NULL]) {
+            if let Err(err) = write_or_end.call(global, duplex, &[JSValue::NULL]) {
                 self.on_error(global.take_error(err));
             }
         }
@@ -484,7 +483,7 @@ impl UpgradedDuplex {
             vm: global.bun_vm(),
             js_wrapper,
             origin: Cell::new(origin),
-            global: GlobalRef::from(global),
+            global: WeakGlobalObject::from(global),
             wrapper: OnceCell::new(),
             on_data_callback: Cell::new(JSValue::ZERO),
             on_end_callback: Cell::new(JSValue::ZERO),

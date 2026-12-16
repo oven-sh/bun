@@ -1,5 +1,6 @@
 use core::ffi::{CStr, c_void};
 use core::fmt::Arguments;
+use core::ptr::NonNull;
 
 use crate::EncodedSliceJsc as _;
 use crate::Error as JscError;
@@ -28,52 +29,70 @@ use bun_core::{String as BunString, StringView};
 // ──────────────────────────────────────────────────────────────────────────────
 bun_opaque::opaque_handle! { pub struct JSGlobalObject; }
 
-/// VM-lifetime handle to a `JSGlobalObject`, stored as a raw pointer.
-///
-/// Replaces the `&'static`-lifetime `JSGlobalObject` borrows scattered across
-/// heap structs. `'static` was a lie — the global lives as long as its
-/// `VirtualMachine`, not the process — and the lie forced every constructor to
-/// erase a short-lived `&JSGlobalObject` to `'static`. `GlobalRef`
-/// centralises that one `unsafe` inside [`Deref`] (the global outlives any
-/// struct that holds a `GlobalRef`; see `LIFETIMES.tsv` JSC_BORROW), and the
-/// `From<&JSGlobalObject>` impl makes construction safe at every call site.
-///
-/// `Copy` so it drops in for the old reference fields; `!Send + !Sync` via
-/// `BackRef<JSGlobalObject>` (since `JSGlobalObject: !Sync`), matching
-/// `JSGlobalObject`'s own auto-traits (single JS thread).
-#[derive(Clone, Copy)]
-#[repr(transparent)]
-pub struct GlobalRef(bun_ptr::BackRef<JSGlobalObject>);
+/// A weak reference to a global object. Reads fall back to the default one after collection and for `node:vm` contexts.
+#[derive(Clone, Copy, Debug)]
+pub struct WeakGlobalObject {
+    /// Only compared, never dereferenced. A newer realm can get the address of a destroyed one.
+    address: NonNull<JSGlobalObject>,
+    #[cfg(debug_assertions)]
+    vm: *const VirtualMachine,
+}
 
-impl GlobalRef {
+impl WeakGlobalObject {
     #[inline(always)]
     pub fn new(global: &JSGlobalObject) -> Self {
-        Self(bun_ptr::BackRef::new(global))
+        Self {
+            address: global.into(),
+            #[cfg(debug_assertions)]
+            vm: global.bun_vm(),
+        }
     }
-}
 
-impl core::ops::Deref for GlobalRef {
-    type Target = JSGlobalObject;
     #[inline(always)]
-    fn deref(&self) -> &JSGlobalObject {
-        // Constructed only from a live `&JSGlobalObject`; the global is owned
-        // by the VM and outlives every JSC_BORROW holder (LIFETIMES.tsv).
-        // `BackRef::get` encapsulates the single deref for what was previously
-        // ~90 lifetime erasures to `'static`.
-        self.0.get()
+    pub fn get_or_default_global(&self) -> &JSGlobalObject {
+        self.live_global_or_default(VirtualMachine::get())
+    }
+
+    /// As [`get_or_default_global`](Self::get_or_default_global), without the thread-local read.
+    #[inline(always)]
+    pub fn get_or_default_global_of<'a>(&'a self, vm: &'a VirtualMachine) -> &'a JSGlobalObject {
+        self.live_global_or_default(vm)
+    }
+
+    /// Private, since the result borrows only the VM.
+    #[inline(always)]
+    fn live_global_or_default(self, vm: &VirtualMachine) -> &JSGlobalObject {
+        debug_assert!(core::ptr::eq(vm, self.bun_vm()));
+        if self.address.as_ptr() == vm.global.get() {
+            return vm.global();
+        }
+        vm.live_global_or_default(self.address)
+    }
+
+    /// As [`JSGlobalObject::bun_vm`], without the lookup.
+    #[inline(always)]
+    pub fn bun_vm(self) -> &'static VirtualMachine {
+        #[cfg(debug_assertions)]
+        assert!(core::ptr::eq(self.vm, VirtualMachine::get()));
+        VirtualMachine::get()
     }
 }
 
-impl From<&JSGlobalObject> for GlobalRef {
+pub trait WeakGlobalObjectCellExt {
+    fn get_or_default_global(&self) -> &JSGlobalObject;
+}
+
+impl WeakGlobalObjectCellExt for core::cell::Cell<WeakGlobalObject> {
+    #[inline(always)]
+    fn get_or_default_global(&self) -> &JSGlobalObject {
+        self.get().live_global_or_default(VirtualMachine::get())
+    }
+}
+
+impl From<&JSGlobalObject> for WeakGlobalObject {
     #[inline(always)]
     fn from(g: &JSGlobalObject) -> Self {
         Self::new(g)
-    }
-}
-
-impl core::fmt::Debug for GlobalRef {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("GlobalRef").field(&self.0).finish()
     }
 }
 

@@ -11,9 +11,8 @@ use bun_jsc::bindgen::{self, IntoError as _, JsHeap, JsLocal, JsPayload as _, Js
 use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
 use bun_jsc::{
     JSGlobalObject, JSValue, JsRef, JsResult, MarkedArgumentBuffer, StringJsc, SysErrorJsc,
-    SystemError,
+    SystemError, WeakGlobalObject,
 };
-use bun_ptr::BackRef;
 
 use crate::node::validators;
 #[cfg(windows)]
@@ -93,7 +92,7 @@ extern "C" fn on_recv_error(
     let this = socket.user();
     let _context = this.enter_owners_context();
     let sys_err = bun_sys::Error::from_code_int(errno, bun_sys::Tag::recv);
-    let global_this = this.global_this.get();
+    let global_this = this.global_this();
     // A callback earlier in the same poll dispatch may have left a
     // TerminationException pending: loop.c's Linux errqueue drain calls this
     // once per queued ICMP in a `while (!u->closed)` loop, and its recv
@@ -123,7 +122,7 @@ extern "C" fn on_drain(socket: &uws::udp::WithUser<UDPSocket>) {
         return;
     }
 
-    let global_this = this.global_this.get();
+    let global_this = this.global_this();
     // on_data in the same poll dispatch may have left a TerminationException
     // pending (tryClearException refuses to clear it); entering JS with it set
     // trips executeCallImpl's assertNoException().
@@ -166,7 +165,7 @@ fn on_data(socket: &uws::udp::WithUser<UDPSocket>, packets: uws::udp::Packets<'_
         return;
     }
 
-    let global_this = udp_socket.global_this.get();
+    let global_this = udp_socket.global_this();
 
     for packet in packets {
         // A prior iteration's callback (or its error handler) may have closed
@@ -455,9 +454,7 @@ pub(crate) struct UDPSocket {
 
     open: JsCell<Option<Open>>,
 
-    // Read-only back-reference to the owning JS global; the VM/global strictly
-    // outlives every socket it creates.
-    pub global_this: BackRef<JSGlobalObject>,
+    global_this: WeakGlobalObject,
     pub this_value: JsRef,
 
     pub poll_ref: JsKeepAlive,
@@ -472,13 +469,17 @@ bun_jsc::impl_abort_handle_owner!(UDPSocket, abort_handle, |this, _cause| {
 });
 
 impl UDPSocket {
+    fn global_this(&self) -> &JSGlobalObject {
+        self.global_this.get_or_default_global()
+    }
+
     /// A socket event is dispatched inside the context of the script that opened the socket (the
     /// one it is armed in): what a handler throws, and what the socket reports with no `error`
     /// handler, is that context's. `None`: closed (it left its context in `on_close`), and no
     /// event follows that one.
     fn enter_owners_context(&self) -> Option<bun_jsc::virtual_machine::ContextScope<'_>> {
         let context = self.abort_handle.context_id()?;
-        Some(self.global_this.get().bun_vm().enter_context(context))
+        Some(self.global_this.bun_vm().enter_context(context))
     }
 
     pub(crate) fn udp_socket(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
@@ -495,7 +496,7 @@ impl UDPSocket {
         let this_value = Self {
             open: JsCell::new(None),
             config: JsCell::new(UDPSocketConfig::default()),
-            global_this: BackRef::new(cx.global()),
+            global_this: WeakGlobalObject::from(cx.global()),
             this_value: JsRef::empty(),
             poll_ref: JsKeepAlive::default(),
             connect_info: Cell::new(None),
@@ -675,7 +676,7 @@ impl UDPSocket {
             this_value_
         };
         let callback = js::on_error_get_cached(this_value).unwrap_or_default();
-        let global_this = self.global_this.get();
+        let global_this = self.global_this();
         let vm = global_this.bun_vm();
 
         // The `err` check below tests the *argument* (usually a freshly built

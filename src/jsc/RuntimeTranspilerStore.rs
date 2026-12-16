@@ -19,7 +19,7 @@ use bun_event_loop::{TaskTag, Taskable, task_tag};
 use bun_io::JsKeepAlive;
 use bun_js_printer::{self as js_printer, BufferPrinter, BufferWriter};
 use bun_paths;
-use bun_ptr::{BackRef, Unique};
+use bun_ptr::Unique;
 use bun_resolve_builtins::{Alias as HardcodedAlias, Cfg as HardcodedAliasCfg};
 use bun_resolver::fs as Fs;
 use bun_resolver::node_fallbacks;
@@ -39,7 +39,7 @@ use crate::task::report_error_or_terminate;
 use crate::virtual_machine::{RuntimeSourceMapHandler, VirtualMachine, process_fetch_log};
 use crate::{
     ErrorableResolvedSource, JSGlobalObject, JSInternalPromise, JSValue, JsError, JsResult,
-    ResolvedSource,
+    ResolvedSource, WeakGlobalObject,
 };
 
 bun_core::declare_scope!(RuntimeTranspilerStore, hidden);
@@ -299,7 +299,7 @@ impl RuntimeTranspilerStore {
             .get_init(TranspilerJob {
                 non_threadsafe_input_specifier: input_specifier,
                 path_text,
-                global_this: BackRef::new(global_object),
+                global_this: WeakGlobalObject::from(global_object),
                 non_threadsafe_referrer: referrer,
                 vm,
                 ticket: None,
@@ -362,14 +362,13 @@ pub struct TranspilerJob {
     /// `Bun.ModuleGraph`'s): handed back with the result. Empty otherwise.
     pub(crate) module_loader: StrongOptional,
     // Note: struct is stored in a HiveArray and crosses to a worker thread;
-    // raw pointers/BackRefs are used (BACKREF — VM owns the
-    // store and outlives every job).
+    // a raw pointer is used (BACKREF — VM owns the store and outlives every job).
     pub(crate) vm: *const VirtualMachine,
     /// Held from `schedule` until the pool thread has dispatched the job back:
     /// the job's own slot, the transpiler it copies and the store queue it
     /// pushes to are all VM-owned, and the VM's teardown waits for the ticket.
     pub(crate) ticket: Option<crate::Ticket>,
-    pub global_this: BackRef<JSGlobalObject>,
+    global_this: WeakGlobalObject,
     _keep_alive: JsKeepAlive,
     pub(crate) generation_number: u32,
     pub(crate) log: bun_ast::Log,
@@ -455,7 +454,7 @@ impl TranspilerJob {
     fn run_from_js_thread(mut self: Unique<Self>, vm: &VirtualMachine) -> JsResult<()> {
         let promise = self.promise.swap();
         let module_loader = self.module_loader.swap();
-        let global_this = self.global_this;
+        let weak_global = self.global_this;
 
         let referrer = core::mem::take(&mut self.non_threadsafe_referrer);
         let mut log = core::mem::replace(&mut self.log, bun_ast::Log::init());
@@ -479,7 +478,7 @@ impl TranspilerJob {
         vm.transpiler_store.put(self);
 
         fulfill(
-            &global_this,
+            weak_global.get_or_default_global_of(vm),
             promise,
             module_loader,
             result,

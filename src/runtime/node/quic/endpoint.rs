@@ -216,7 +216,7 @@ pub(crate) struct QuicEndpoint {
     /// not re-enter lsquic mid-callback.
     send_scope_depth: Cell<u32>,
 
-    global: Cell<*const JSGlobalObject>,
+    global: jsc::WeakGlobalObject,
 }
 
 /// A handler's `schedule_process` asks for a pass after the loop's next poll. It applies a close the handler asked for, once a peer on this loop has read the handler's own flight.
@@ -274,16 +274,18 @@ impl QuicEndpoint {
             .set(self.next_pass_at_ns.get().min(at_ns));
     }
 
+    fn global(&self) -> &JSGlobalObject {
+        self.global.get_or_default_global()
+    }
+
     fn run_driver_pass(&self, point: PassPoint) -> c_int {
         // A session must not end in the middle of a microtask chain.
         let draining = point == PassPoint::AfterMicrotasks;
-        let global_ptr = self.global.get();
         // A pass that's already on the stack flushes at its end.
-        if self.scope_held() || global_ptr.is_null() {
+        if self.scope_held() {
             return 0;
         }
-        // SAFETY: `global_ptr` is the realm that created this endpoint and outlives it.
-        let global = unsafe { &*global_ptr };
+        let global = self.global();
         debug_assert!(!global.vm().is_entered() || !global.bun_vm().script_allowed());
         let follow_up_is_due = match (point, self.follow_up.get()) {
             (PassPoint::BeforePoll, FollowUp::Requested) => {
@@ -381,13 +383,7 @@ fn on_data(socket: &uws::udp::WithUser<uws::quic::Udp>, packets: uws::udp::Packe
     let udp = socket.user();
     // SAFETY: the owner of the socket's `Udp` is the endpoint, which closes the socket before it's freed.
     let this = unsafe { &*udp.owner().cast::<QuicEndpoint>() };
-    let global_ptr = this.global.get();
-    if global_ptr.is_null() {
-        return;
-    }
-    // SAFETY: endpoints only exist on the JS thread of this realm and the
-    // global outlives every live endpoint.
-    let global = unsafe { &*global_ptr };
+    let global = this.global();
     let local = this.local_addr.get();
     // Apply a stashed close before feeding: a closing peer discards new
     // streams rather than announcing them (RFC 9000 s10.2.1), and ci_close
@@ -813,7 +809,7 @@ impl QuicEndpoint {
             pending_endpoint_close: Cell::new(false),
             defer_closes: Cell::new(false),
             send_scope_depth: Cell::new(0),
-            global: Cell::new(core::ptr::from_ref(cx.global())),
+            global: jsc::WeakGlobalObject::from(cx.global()),
         };
         let this_value = structure.create(&cx.heap, this);
         let this = this_value.payload_guard();
@@ -1210,13 +1206,11 @@ impl QuicEndpoint {
     /// SAFETY: lsquic stores the result as the ctx of `conn`, and promotes `conn` or calls `on_mini_conn_failed`
     /// before it frees `conn`.
     unsafe extern "C" fn on_new_mini_conn(&self, conn: &lsquic::MiniConn) -> *mut QuicSession {
-        let global_ptr = self.global.get();
         // A session accepted during close() would keep `sessions` non-empty, and the close would never finish.
-        if global_ptr.is_null() || self.closing.get() {
+        if self.closing.get() {
             return Self::refuse_mini_conn(conn);
         }
-        // SAFETY: as in `on_data`.
-        let global = unsafe { &*global_ptr };
+        let global = self.global();
         let (local, peer) = conn.sockaddrs();
         // As Node.js does: https://github.com/nodejs/node/blob/v26.3.0/src/quic/endpoint.cc#L1503
         if self.refuses_new_session(&peer) {

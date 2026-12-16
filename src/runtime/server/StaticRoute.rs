@@ -162,7 +162,7 @@ impl StaticRoute {
             }
 
             // An unread `.body` stream turns back into the bytes it was made from here.
-            response.prepare_headers_for_send(global_this)?;
+            response.prepare_headers_for_send(global_this.into())?;
 
             // The user may want to pass in the same Response object multiple endpoints
             // Let's let them do that.

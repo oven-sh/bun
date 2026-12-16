@@ -350,7 +350,7 @@ pub(crate) struct ShellInterpreter {
     pub(crate) context: Cell<Option<bun_jsc::ContextId>>,
 
     /// `None` on the mini event loop.
-    global_this: Option<crate::jsc::GlobalRef>,
+    global_this: Option<crate::jsc::WeakGlobalObject>,
 
     quiet: bool,
     /// Set by `run_from_js`.
@@ -1055,7 +1055,7 @@ impl ShellInterpreter {
 
     #[inline]
     fn global_this_ref(&self) -> Option<&crate::jsc::JSGlobalObject> {
-        self.global_this.as_deref()
+        Some(self.global_this.as_ref()?.get_or_default_global())
     }
 
     /// The global, and the `idx`th JS object interpolated into the script.

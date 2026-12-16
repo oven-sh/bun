@@ -208,7 +208,7 @@ extern "C" void ReadableStream__setBodyFacts(JSC::EncodedJSValue possibleReadabl
 }
 
 // Closed with nothing ever read or attached: the queue was empty at close, so no byte can come out.
-extern "C" bool ReadableStream__isClosedUnread(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject*)
+extern "C" bool ReadableStream__isClosedUnread(JSC::EncodedJSValue possibleReadableStream)
 {
     auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
     return stream && stream->m_state == ReadableStreamState::Closed && !stream->m_disturbed && !isReadableStreamLocked(stream);
@@ -224,13 +224,14 @@ extern "C" void ReadableStream__markConsumedAsBody(JSC::EncodedJSValue possibleR
 }
 
 // markConsumedAsBody for Rust `to_any_blob`, which took the payload of a stream nothing started: no reader exists to close it.
-extern "C" void ReadableStream__closeConsumedAsBody(JSC::EncodedJSValue possibleReadableStream, Zig::GlobalObject* globalObject)
+extern "C" void ReadableStream__closeConsumedAsBody(JSC::EncodedJSValue possibleReadableStream)
 {
     auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
     if (!stream) [[unlikely]]
         return;
     stream->markConsumedAsBody();
     ASSERT(!stream->m_reader);
+    auto* globalObject = stream->globalObject();
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(JSC::getVM(globalObject));
     readableStreamCloseIfPossible(globalObject, stream);
     scope.assertNoExceptionExceptTermination();

@@ -38,7 +38,8 @@ use bun_jsc::bindgen::{Callable, JsBytes, JsHeap, JsLocal, JsScope, JsStructure,
 use bun_jsc::rare_data::H2HeaderScratch;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
-    GlobalRef, JSGlobalObject, JSValue, JsCell, JsClass, JsRef, JsResult, Strong, StrongOptional,
+    JSGlobalObject, JSValue, JsCell, JsClass, JsRef, JsResult, Strong, StrongOptional,
+    WeakGlobalObject,
 };
 use bun_ptr::{OptionCellExt as _, RefPtr, VecCellExt as _};
 use bun_uws_sys::UsIoVec;
@@ -223,14 +224,13 @@ fn setting_value(
 
 struct Handlers {
     vm: &'static VirtualMachine,
-    global_object: GlobalRef, // JSC_BORROW
+    global_object: WeakGlobalObject,
 }
 
 impl Handlers {
-    /// Safe accessor for the JSC_BORROW global.
     #[inline]
-    fn global(&self) -> GlobalRef {
-        self.global_object
+    fn global(&self) -> &JSGlobalObject {
+        self.global_object.get_or_default_global_of(self.vm)
     }
 
     /// A zero/empty arg means a value failed to materialize (e.g. a header
@@ -259,7 +259,7 @@ impl Handlers {
         self.vm.event_loop().run_callback(
             bun_event_loop::ContextId::NONE,
             callback,
-            &self.global(),
+            self.global(),
             context,
             data,
         );
@@ -276,7 +276,7 @@ impl Handlers {
         self.vm.event_loop().run_callback(
             bun_event_loop::ContextId::NONE,
             callback,
-            &self.global(),
+            self.global(),
             JSValue::UNDEFINED,
             data,
         );
@@ -298,7 +298,7 @@ impl Handlers {
         self.vm.event_loop().run_callback_with_result(
             bun_event_loop::ContextId::NONE,
             callback,
-            &self.global(),
+            self.global(),
             this_value,
             data,
         )
@@ -308,7 +308,7 @@ impl Handlers {
         Handlers {
             // SAFETY: bun_vm() never returns null; VM outlives every JS object (effectively 'static).
             vm: global_object.bun_vm(),
-            global_object: GlobalRef::from(global_object),
+            global_object: WeakGlobalObject::from(global_object),
         }
     }
 
@@ -557,7 +557,6 @@ pub(crate) struct H2FrameParser {
     /// `Bun.ModuleGraph` that was disposed is told nothing, so the graph's context closes it.
     abort_handle: bun_jsc::AbortHandleOf<Self>,
     pub(crate) strong_this: JsRef,
-    global_this: GlobalRef, // JSC_BORROW — read-only after construction
     // allocator field dropped — global mimalloc
     handlers: Handlers,
     native_socket: NativeSocket,
@@ -668,10 +667,9 @@ impl H2FrameParser {
         }
     }
 
-    /// Safe accessor for the JSC_BORROW global.
     #[inline]
-    fn global(&self) -> GlobalRef {
-        self.global_this
+    fn global(&self) -> &JSGlobalObject {
+        self.handlers.global()
     }
 
     /// `self`'s address as `*mut Self` for uSockets / deferred-task ctx slots.
@@ -793,9 +791,9 @@ impl H2FrameParser {
 
     /// Queues DATA that can't go out now. Writes are merged into full frames. No JS runs until `bytes` is copied.
     fn queue_data(&self, stream: &Stream, bytes: &[u8], callback: JSValue, end_stream: bool) {
-        let global = self.global_this;
+        let vm = self.handlers.vm;
         let callback = if callback.is_callable() {
-            StrongOptional::create(callback, &global)
+            StrongOptional::create(callback, self.global())
         } else {
             StrongOptional::empty()
         };
@@ -827,7 +825,7 @@ impl H2FrameParser {
             return;
         }
 
-        global.vm().deprecated_report_extra_memory(rest.len());
+        vm.jsc_vm().deprecated_report_extra_memory(rest.len());
         loop {
             let (chunk, after) = rest.split_at(rest.len().min(MAX_PAYLOAD_SIZE_WITHOUT_FRAME));
             rest = after;
@@ -1079,10 +1077,10 @@ impl H2FrameParser {
         self.engine
             .write_go_away(self, last_stream_id, rst_code, debug_data);
         let global = self.global();
-        let chunk = match BinaryType::Buffer.to_js(debug_data, &global) {
+        let chunk = match BinaryType::Buffer.to_js(debug_data, global) {
             Ok(v) => v,
             Err(err) => {
-                self.dispatch(js::on_error_get_cached, self.global().take_exception(err));
+                self.dispatch(js::on_error_get_cached, global.take_exception(err));
                 return;
             }
         };
@@ -1164,10 +1162,9 @@ impl H2FrameParser {
         {
             return;
         }
-        let global = self.global();
         let root = |value: JSValue| {
             if value.is_cell() {
-                DeferredArg::Cell(Strong::create(value, &global))
+                DeferredArg::Cell(Strong::create(value, self.global()))
             } else {
                 DeferredArg::Immediate(value)
             }
@@ -1234,7 +1231,7 @@ impl H2FrameParser {
     pub(crate) fn dispatch_write_callback(&self, callback: JSValue) {
         if self.receiving.get() {
             if callback.is_callable() {
-                let callback = Strong::create(callback, &self.global());
+                let callback = Strong::create(callback, self.global());
                 self.deferred
                     .with_mut(|q| q.push_back(Deferred::WriteCallback(callback)));
             }
@@ -1333,8 +1330,8 @@ impl H2FrameParser {
             let _ = self
                 .write_buffer
                 .with_mut(|wb| wb.write(&reentrant[reentrant_offset..]));
-            self.global()
-                .vm()
+            let vm = self.handlers.vm;
+            vm.jsc_vm()
                 .deprecated_report_extra_memory(appended.min(total - written));
         }
         (written, total)
@@ -1384,7 +1381,7 @@ impl H2FrameParser {
     pub(crate) fn generic_write<S: NativeSocketWrite>(&self, mut socket: S, bytes: &[u8]) -> bool {
         bun_output::scoped_log!(H2FrameParser, "_genericWrite {}", bytes.len());
 
-        let global = self.global();
+        let vm = self.handlers.vm;
         let buffered_len = self.write_buffer.get().slice()[self.write_buffer_offset.get()..].len();
         if buffered_len > 0 {
             if self.transport_write_runs_js() {
@@ -1407,7 +1404,7 @@ impl H2FrameParser {
 
                     // we still have more to buffer and even more now
                     let _ = self.write_buffer.with_mut(|wb| wb.write(bytes));
-                    global.vm().deprecated_report_extra_memory(bytes.len());
+                    vm.jsc_vm().deprecated_report_extra_memory(bytes.len());
 
                     bun_output::scoped_log!(
                         H2FrameParser,
@@ -1433,7 +1430,7 @@ impl H2FrameParser {
                     let pending = &bytes[written as usize..];
                     // ops not all data was sent, lets buffer again
                     let _ = self.write_buffer.with_mut(|wb| wb.write(pending));
-                    global.vm().deprecated_report_extra_memory(pending.len());
+                    vm.jsc_vm().deprecated_report_extra_memory(pending.len());
 
                     bun_output::scoped_log!(
                         H2FrameParser,
@@ -1462,7 +1459,7 @@ impl H2FrameParser {
             let pending = &bytes[written as usize..];
             // ops not all data was sent, lets buffer again
             let _ = self.write_buffer.with_mut(|wb| wb.write(pending));
-            global.vm().deprecated_report_extra_memory(pending.len());
+            vm.jsc_vm().deprecated_report_extra_memory(pending.len());
             return false;
         }
         true
@@ -1535,7 +1532,7 @@ impl H2FrameParser {
                     // A failed conversion means the VM is terminating (or OOM): report
                     // nothing flushed instead of calling JS with an empty value.
                     let Ok(output_value) = BinaryType::Buffer
-                        .to_js(&self.write_buffer.get().slice()[offset..], &global)
+                        .to_js(&self.write_buffer.get().slice()[offset..], global)
                     else {
                         return 0;
                     };
@@ -1597,15 +1594,15 @@ impl H2FrameParser {
             BunSocket::Tls(socket) => self.generic_write(&*socket.ref_guard(), bytes),
             BunSocket::Tcp(socket) => self.generic_write(&*socket.ref_guard(), bytes),
             BunSocket::None => {
-                let global = self.global();
+                let vm = self.handlers.vm;
                 if self.has_nonnative_backpressure.get() {
                     // we should not invoke JS when we have backpressure is cheaper to keep it queued here
                     let _ = self.write_buffer.with_mut(|wb| wb.write(bytes));
-                    global.vm().deprecated_report_extra_memory(bytes.len());
+                    vm.jsc_vm().deprecated_report_extra_memory(bytes.len());
                     return false;
                 }
                 // fallback to onWrite non-native callback
-                let code = match BinaryType::Buffer.to_js(bytes, &self.global()) {
+                let code = match BinaryType::Buffer.to_js(bytes, self.global()) {
                     Ok(output_value) => {
                         let result = self.call_on_write(output_value);
                         if result.is_number() {
@@ -1622,7 +1619,7 @@ impl H2FrameParser {
                     -1 => {
                         // dropped
                         let _ = self.write_buffer.with_mut(|wb| wb.write(bytes));
-                        global.vm().deprecated_report_extra_memory(bytes.len());
+                        vm.jsc_vm().deprecated_report_extra_memory(bytes.len());
                         self.has_nonnative_backpressure.set(true);
                         false
                     }
@@ -1726,8 +1723,8 @@ impl H2FrameParser {
         self.auto_flush_ref.set(Some(self.ref_guard()));
         let ctx = NonNull::new(self.as_ctx_ptr().cast::<c_void>());
         let found_existing = self
-            .global_this
-            .bun_vm()
+            .handlers
+            .vm
             .event_loop()
             .deferred_tasks
             .post_task(ctx, on_auto_flush_trampoline);
@@ -1746,8 +1743,8 @@ impl H2FrameParser {
         }
         let ctx = NonNull::new(self.as_ctx_ptr().cast::<c_void>());
         let removed = self
-            .global_this
-            .bun_vm()
+            .handlers
+            .vm
             .event_loop()
             .deferred_tasks
             .unregister_task(ctx);
@@ -1830,7 +1827,7 @@ impl H2FrameParser {
     pub(crate) fn on_auto_flush(&self) -> bool {
         let _keepalive = self.keepalive();
         // Flushing can call JS (a JS transport's write, write callbacks, the socket's 'close').
-        self.global_this.bun_vm().deferred_task_called_js.set(true);
+        self.handlers.vm.deferred_task_called_js.set(true);
         // An empty write buffer here means a later write in the same flush()
         // cycle already drained the bytes the failing send left behind (racy
         // one-off errnos, e.g. macOS EPROTOTYPE) - the transport recovered, and
@@ -1971,7 +1968,8 @@ impl H2FrameParser {
                 buffered += rest.len();
             }
             if buffered > 0 {
-                self.global().vm().deprecated_report_extra_memory(buffered);
+                let vm = self.handlers.vm;
+                vm.jsc_vm().deprecated_report_extra_memory(buffered);
             }
         }
     }
@@ -2160,8 +2158,7 @@ impl H2FrameParser {
 
     /// https://github.com/nodejs/node/blob/v26.3.0/src/node_http2.cc#L1665-L1689
     fn latin1_to_js(&self, payload: &[u8]) -> JsResult<JSValue> {
-        let global = self.global();
-        bun_core::String::clone_latin1(payload).into_js(&global)
+        bun_core::String::clone_latin1(payload).into_js(self.global())
     }
 
     /// Calls `streamStart` for a new table entry and keeps the JS stream it returns.
@@ -2181,7 +2178,7 @@ impl H2FrameParser {
         }
         // Called bare, without a scope of its own, so there's no checkpoint per stream. A throw is reported and yields no JS stream.
         let returned = match callback.call(
-            &global,
+            global,
             ctx_value,
             &[ctx_value, JSValue::js_number(stream.id as f64)],
         ) {
@@ -2193,7 +2190,7 @@ impl H2FrameParser {
         };
         // Not if the callback closed the stream, which would pin the dead JS stream.
         if returned.is_object() && !stream.is_closed() {
-            stream.set_context(returned, &global);
+            stream.set_context(returned, global);
         }
     }
 }
@@ -2244,7 +2241,7 @@ impl H2FrameParser {
             let feed = {
                 let input: &[u8] = if direct { &bytes[pos..] } else { &owned[pos..] };
                 // The engine still calls some JS directly (streamStart, a JS transport's onWrite). Don't end it in a checkpoint.
-                let vm = self.global_this.bun_vm();
+                let vm = self.handlers.vm;
                 let _no_checkpoint = vm.enter_event_loop_scope_without_checkpoint();
                 let _receiving = FlagGuard::set(&self.receiving);
                 self.engine.receive(self, input)
@@ -2337,7 +2334,7 @@ impl Sink for H2FrameParser {
         // NghttpError from it: code ERR_HTTP2_ERROR, message nghttp2_strerror), then the end
         // callback so the session tears itself down and closes the socket.
         let g = self.global();
-        let Some(chunk) = self.or_stop(BinaryType::Buffer.to_js(debug, &g)) else {
+        let Some(chunk) = self.or_stop(BinaryType::Buffer.to_js(debug, g)) else {
             return;
         };
         if lib_error_code != 0 {
@@ -2363,7 +2360,7 @@ impl Sink for H2FrameParser {
         }
         let global = self.global();
         let Some(code_js) = self
-            .or_stop(bun_core::String::static_("ERR_HTTP2_TOO_MANY_INVALID_FRAMES").to_js(&global))
+            .or_stop(bun_core::String::static_("ERR_HTTP2_TOO_MANY_INVALID_FRAMES").to_js(global))
         else {
             return;
         };
@@ -2377,19 +2374,19 @@ impl Sink for H2FrameParser {
 
     fn on_local_settings(&self, settings: &Settings) {
         let g = self.global();
-        let js = settings_to_js(settings, &g);
+        let js = settings_to_js(settings, g);
         // node exposes the custom settings this side submitted on localSettings.customSettings.
         if !self.custom_settings.get().is_empty() {
-            let custom = JSValue::create_empty_object(&g, self.custom_settings.get().len());
+            let custom = JSValue::create_empty_object(g, self.custom_settings.get().len());
             for (id, value) in self.custom_settings.get().iter() {
                 // Left pending: the engine stops before the next frame
                 // (`Sink::should_stop`) and `read()`/`on_native_read` return it.
-                let put = custom.put_index(&g, u32::from(*id), JSValue::js_number(*value as f64));
+                let put = custom.put_index(g, u32::from(*id), JSValue::js_number(*value as f64));
                 let Some(()) = self.or_stop(put) else {
                     return;
                 };
             }
-            js.put(&g, b"customSettings".as_slice(), custom);
+            js.put(g, b"customSettings".as_slice(), custom);
         }
         self.dispatch(js::on_local_settings_get_cached, js);
     }
@@ -2410,20 +2407,20 @@ impl Sink for H2FrameParser {
 
     fn on_remote_settings(&self, settings: &Settings) {
         let g = self.global();
-        let js = settings_to_js(settings, &g);
+        let js = settings_to_js(settings, g);
         // Custom setting ids the user asked to track (remoteCustomSettings) and that the peer has
         // sent are surfaced on remoteSettings.customSettings (node semantics).
         if !self.remote_custom_settings.get().is_empty() {
-            let custom = JSValue::create_empty_object(&g, self.remote_custom_settings.get().len());
+            let custom = JSValue::create_empty_object(g, self.remote_custom_settings.get().len());
             for (id, value) in self.remote_custom_settings.get().iter() {
                 // Left pending: the engine stops before the next frame
                 // (`Sink::should_stop`) and `read()`/`on_native_read` return it.
-                let put = custom.put_index(&g, u32::from(*id), JSValue::js_number(*value as f64));
+                let put = custom.put_index(g, u32::from(*id), JSValue::js_number(*value as f64));
                 let Some(()) = self.or_stop(put) else {
                     return;
                 };
             }
-            js.put(&g, b"customSettings".as_slice(), custom);
+            js.put(g, b"customSettings".as_slice(), custom);
         }
         self.dispatch(js::on_remote_settings_get_cached, js);
     }
@@ -2436,7 +2433,7 @@ impl Sink for H2FrameParser {
             if self.out_standing_pings.get() == 0 {
                 let g = self.global();
                 let Some(chunk) =
-                    self.or_stop(BinaryType::Buffer.to_js(b"unsolicited PING ACK", &g))
+                    self.or_stop(BinaryType::Buffer.to_js(b"unsolicited PING ACK", g))
                 else {
                     return;
                 };
@@ -2452,7 +2449,7 @@ impl Sink for H2FrameParser {
                 .set(self.out_standing_pings.get().saturating_sub(1));
         }
         let g = self.global();
-        let Some(buffer) = self.or_stop(BinaryType::Buffer.to_js(payload, &g)) else {
+        let Some(buffer) = self.or_stop(BinaryType::Buffer.to_js(payload, g)) else {
             return;
         };
         self.dispatch_with_extra(js::on_ping_get_cached, buffer, JSValue::from(is_ack));
@@ -2460,7 +2457,7 @@ impl Sink for H2FrameParser {
 
     fn on_go_away(&self, code: u32, last: u32, debug: &[u8]) {
         let g = self.global();
-        let Some(chunk) = self.or_stop(BinaryType::Buffer.to_js(debug, &g)) else {
+        let Some(chunk) = self.or_stop(BinaryType::Buffer.to_js(debug, g)) else {
             return;
         };
         self.dispatch_with_2_extra(
@@ -2508,7 +2505,6 @@ impl Sink for H2FrameParser {
         if !self.can_dispatch(js::on_origin_get_cached) {
             return;
         }
-        let g = self.global();
         let mut origin_value = JSValue::UNDEFINED;
         let mut count: u32 = 0;
         let mut rest = payload;
@@ -2525,20 +2521,21 @@ impl Sink for H2FrameParser {
                 origin_value = origin_js;
                 origin_value.ensure_still_alive();
             } else if count == 1 {
-                let Some(array) = self.or_stop(JSValue::create_empty_array(&g, 0)) else {
+                let g = self.global();
+                let Some(array) = self.or_stop(JSValue::create_empty_array(g, 0)) else {
                     return;
                 };
                 array.ensure_still_alive();
                 let Some(()) = self.or_stop(
                     array
-                        .push(&g, origin_value)
-                        .and_then(|()| array.push(&g, origin_js)),
+                        .push(g, origin_value)
+                        .and_then(|()| array.push(g, origin_js)),
                 ) else {
                     return;
                 };
                 origin_value = array;
             } else {
-                let Some(()) = self.or_stop(origin_value.push(&g, origin_js)) else {
+                let Some(()) = self.or_stop(origin_value.push(self.global(), origin_js)) else {
                     return;
                 };
             }
@@ -2572,9 +2569,9 @@ impl Sink for H2FrameParser {
         }
         let g = self.global();
         let fields = self.inbound_fields.replace(InboundFields::default());
-        let tuple = (fields.to_js(JsHeap::from_global(&g)))
+        let tuple = (fields.to_js(JsHeap::from_global(g)))
             .map(JsLocal::to_js)
-            .map_err(|err| err.into_js_error(&g));
+            .map_err(|err| err.into_js_error(g));
         self.inbound_fields.set(fields);
         self.reset_header_scratch();
         let Some(tuple) = self.or_stop(tuple) else {
@@ -2600,7 +2597,7 @@ impl Sink for H2FrameParser {
 
     fn on_data(&self, stream_id: u32, data: &[u8]) {
         let g = self.global();
-        let Some(chunk) = self.or_stop(BinaryType::Buffer.to_js(data, &g)) else {
+        let Some(chunk) = self.or_stop(BinaryType::Buffer.to_js(data, g)) else {
             return;
         };
         self.dispatch_event(
@@ -2856,7 +2853,7 @@ impl H2FrameParser {
         if !pending.is_array() {
             return Err(global.throw_invalid_argument_type_value(b"pending", b"array", pending));
         }
-        pending.push(&global, entry.to_js())
+        pending.push(global, entry.to_js())
     }
 
     pub(crate) fn settings(
@@ -3130,7 +3127,7 @@ impl H2FrameParser {
         let streams = &self.engine.streams;
         streams.get(stream_id).is_none_or(|stream| {
             if unread {
-                streams.remember_unread(&stream, &self.global());
+                streams.remember_unread(&stream, self.global());
             }
             streams.release(&stream)
         })
@@ -3890,7 +3887,7 @@ impl H2FrameParser {
             self.reset_stream(&stream, ErrorCode::ENHANCE_YOUR_CALM, false);
             if self.rejected_streams.get() >= self.max_rejected_streams.get() {
                 let global = self.global();
-                let chunk = BinaryType::Buffer.to_js(b"ENHANCE_YOUR_CALM", &global)?;
+                let chunk = BinaryType::Buffer.to_js(b"ENHANCE_YOUR_CALM", global)?;
                 self.dispatch_with_2_extra(
                     js::on_error_get_cached,
                     JSValue::js_number(ErrorCode::ENHANCE_YOUR_CALM.0 as f64),
@@ -4145,7 +4142,6 @@ impl H2FrameParser {
             ref_count: bun_ptr::RefCount::init(),
             native_keepalives: Cell::new(0),
             handlers: Handlers::new(global_object),
-            global_this: GlobalRef::from(global_object),
             strong_this: JsRef::empty(),
             native_socket: NativeSocket::default(),
             explicit_settings: Cell::new(0),
@@ -4391,8 +4387,7 @@ impl H2FrameParser {
         }
         this.detach(keep_output);
         if let Some(this_value) = this.strong_this.try_get() {
-            // `global_this` is `GlobalRef` (JSC_BORROW) — Deref gives `&JSGlobalObject`.
-            js::context_set_cached(this_value, &this.global_this, JSValue::ZERO);
+            js::context_set_cached(this_value, this.global(), JSValue::ZERO);
             this.strong_this.downgrade();
         }
     }

@@ -2,7 +2,7 @@ use core::cell::{Cell, OnceCell};
 
 use bun_jsc::JsCell;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
-use bun_jsc::{AbortSignal, GlobalRef, HasJsRef as _};
+use bun_jsc::{AbortSignal, HasJsRef as _, WeakGlobalObject};
 use bun_ptr::RefPtr;
 
 use crate::server::RangeRequest;
@@ -28,7 +28,7 @@ pub(crate) struct BodyAbortListener {
     abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// `Response` owns `Self`, so a ref-counted pointer here would cycle.
     response: bun_ptr::ParentRef<Response, bun_ptr::Mut>,
-    global: GlobalRef,
+    global: WeakGlobalObject,
     /// The context of the script that fetched: the body's error is reported to it.
     context: bun_jsc::ContextId,
 }
@@ -45,21 +45,22 @@ bun_jsc::impl_abort_handle_owner!(BodyAbortListener, abort_handle, |this, cause|
 impl BodyAbortListener {
     fn on_abort(&self, reason: JSValue) {
         reason.ensure_still_alive();
-        let (response, global) = (self.response, self.global);
-        let _context = global.bun_vm().enter_context(self.context);
+        let response = self.response;
+        let _context = self.global.bun_vm().enter_context(self.context);
         if !matches!(
             response.get_body_value(),
             BodyValue::Used | BodyValue::Error(_) | BodyValue::Null | BodyValue::Empty
         ) {
+            let global = self.global.get_or_default_global();
             // `Locked.readable` is a real `JSC::Weak`: `None` exactly when the stream's source is gone.
             if let BodyValue::Locked(locked) = response.get_body_value() {
                 if let Some(readable) = locked.readable.get() {
-                    crate::dispatch::fold(readable.error(&global, reason));
+                    crate::dispatch::fold(readable.error(global, reason));
                 }
             }
-            let err = BodyValueError::JSValue(bun_jsc::strong::Optional::create(reason, &global));
+            let err = BodyValueError::JSValue(bun_jsc::strong::Optional::create(reason, global));
             // R-2: re-derive after `error()` ran JS.
-            let _ = response.get_body_value().to_error_instance(err, &global);
+            let _ = response.get_body_value().to_error_instance(err, global);
         }
     }
 }
@@ -288,13 +289,13 @@ impl Response {
     }
 
     /// Settles what the body says about the headers. Call it before the body is taken to be sent.
-    pub(crate) fn prepare_headers_for_send(&self, global_this: &JSGlobalObject) -> JsResult<()> {
+    pub(crate) fn prepare_headers_for_send(&self, weak_global: WeakGlobalObject) -> JsResult<()> {
         self.drop_headers_of_encoded_body();
         let body = self.get_body_value();
         body.to_blob_if_possible();
         // Bytes are sent with their own type. A stream's type can only be sent as a header.
         if matches!(body, BodyValue::Locked(_)) {
-            self.copy_content_type_to_headers(global_this)?;
+            self.copy_content_type_to_headers(weak_global.get_or_default_global())?;
         }
         Ok(())
     }
@@ -371,7 +372,7 @@ impl Response {
             abort_handle: bun_jsc::AbortHandle::for_owner::<BodyAbortListener>(),
             // SAFETY: the pointer that the wrapper holds, to the `Response` that owns the box.
             response: unsafe { bun_ptr::ParentRef::from_raw_mut(this.as_ptr()) },
-            global: GlobalRef::new(global),
+            global: WeakGlobalObject::new(global),
             context,
         });
         // SAFETY: on the heap until it drops.

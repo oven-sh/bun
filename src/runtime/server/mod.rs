@@ -240,7 +240,7 @@ pub(crate) struct NewServer<const SSL: bool> {
     // LIFETIMES.tsv = STATIC → `&'static VirtualMachine`. `BackRef` for safe
     // `Deref` while keeping the struct `'static` (process-lifetime VM).
     pub(crate) vm: bun_ptr::BackRef<jsc::VirtualMachine>,
-    global_this: jsc::GlobalRef,
+    weak_global: jsc::WeakGlobalObject,
     /// Packed tagged-pointer wire-format `AnyServer` for this
     /// server (`u49` heap addr | `u15` variant tag), computed once in
     /// [`Self::init`]. The C++ `node:http` request path needs it on every
@@ -252,10 +252,7 @@ pub(crate) struct NewServer<const SSL: bool> {
     /// method token. The `node:http` request prologue reads this so each request
     /// after the first for a given method skips the FFI hop into
     /// `Bun__HTTPMethod__toJS`. Indexed by `Method as usize`; a slot holds
-    /// [`JSValue::ZERO`] until filled. The cached value is one of the global
-    /// object's GC-rooted common strings (visited by `CommonStrings::visit`), so
-    /// it stays live for as long as this server's global object — which always
-    /// outlives the server itself.
+    /// [`JSValue::ZERO`] until filled. The cached value is a common string, which the VM roots.
     pub(crate) method_name_cache: [core::cell::Cell<jsc::JSValue>; N_HTTP_METHODS],
     pub(crate) base_url_string_for_joining: JsCell<Box<[u8]>>,
     pub(crate) config: JsCell<ServerConfig>,
@@ -472,7 +469,7 @@ impl<const SSL: bool> NewServer<SSL> {
 
     #[inline(always)]
     pub(crate) fn global_this(&self) -> &jsc::JSGlobalObject {
-        &self.global_this
+        self.weak_global.get_or_default_global_of(self.vm())
     }
 
     /// `vm` is a STATIC backref (LIFETIMES.tsv) set in `init()` from
@@ -1143,7 +1140,7 @@ impl<const SSL: bool> NewServer<SSL> {
             let vm_ref = self.vm();
             ServerAllConnectionsClosedTask::schedule(
                 ServerAllConnectionsClosedTask {
-                    global_object: self.global_this,
+                    global_object: self.weak_global,
                     promise: self.all_closed_promise.take(),
                     tracker: jsc::AsyncTaskTracker::init(vm_ref),
                     context: self.context.get(),
@@ -1269,7 +1266,7 @@ impl<const SSL: bool> NewServer<SSL> {
             ref_count: bun_ptr::RefCount::init(),
             open_ref: Cell::new(None),
             development: config.development,
-            global_this: global.into(),
+            weak_global: global.into(),
             // Set below, once the server has its final (stable) heap address.
             any_server_packed: 0,
             method_name_cache: [const { core::cell::Cell::new(JSValue::ZERO) }; N_HTTP_METHODS],
@@ -1781,8 +1778,6 @@ impl<const SSL: bool> NewServer<SSL> {
     ) -> Option<(bun_ptr::RefPtr<Self>, JSValue)> {
         let this_ref = &*owner;
 
-        // `global_this()` returns a borrow of the separate STATIC allocation,
-        // not `*this`.
         let global = this_ref.global_this();
 
         match &this_ref.config.get().address {
@@ -2447,8 +2442,6 @@ impl AnyServer {
         any_server_dispatch!(self, |s| s.context.get())
     }
 
-    /// Shared borrow of the per-process `JSGlobalObject`. Routes through
-    /// [`NewServer::global_this`].
     #[inline]
     pub(crate) fn global_this(&self) -> &jsc::JSGlobalObject {
         any_server_dispatch!(self, |s| s.global_this())
@@ -2807,7 +2800,7 @@ impl<const SSL: bool> bun_event_loop::Taskable for NewServer<SSL> {
 
 // ─── ServerAllConnectionsClosedTask ──────────────────────────────────────────
 pub(crate) struct ServerAllConnectionsClosedTask {
-    pub(crate) global_object: jsc::GlobalRef,
+    global_object: jsc::WeakGlobalObject,
     pub(crate) promise: jsc::JSPromiseStrong,
     pub(crate) tracker: jsc::AsyncTaskTracker,
     /// The context of the script that made the server: `stop()`'s promise (and node:http's
@@ -2833,7 +2826,7 @@ impl ServerAllConnectionsClosedTask {
     /// Resolve the `server.stop()` promise
     /// once uws reports all sockets closed.
     pub(crate) fn run_from_js_thread(&mut self) -> JsResult<()> {
-        let global_object = &*self.global_object;
+        let global_object = self.global_object.get_or_default_global();
         let _dispatch = self.tracker.dispatch(global_object);
 
         self.promise.resolve(global_object, JSValue::UNDEFINED)

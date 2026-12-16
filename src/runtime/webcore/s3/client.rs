@@ -1,7 +1,7 @@
 use bun_collections::VecExt;
 use bun_core::MutableString;
 use bun_core::fmt::PushFmt as _;
-use bun_jsc::{GlobalRef, JSValue, JsResult};
+use bun_jsc::{JSValue, JsResult, WeakGlobalObject};
 use bun_ptr::RefPtr;
 
 // Re-exports (thin aliases)
@@ -557,7 +557,7 @@ fn download_stream(
 pub(crate) struct S3DownloadStreamWrapper {
     pub(crate) stream: crate::webcore::byte_stream::ProducerHold,
     pub path: Box<[u8]>,
-    pub global: GlobalRef, // JSC_BORROW
+    global: WeakGlobalObject,
 }
 
 impl S3DownloadStreamWrapper {
@@ -573,10 +573,11 @@ impl S3DownloadStreamWrapper {
     }
 
     fn fail(&self, bytes: &crate::webcore::byte_stream::Source, err: &Error::S3Error) {
+        let global = self.global.get_or_default_global();
         bytes.on_data(crate::webcore::streams::StreamResult::Err(
             crate::webcore::streams::StreamError::JSValue(bun_jsc::strong::Optional::create(
-                s3_error_to_js(err, &self.global, Some(&self.path)),
-                &self.global,
+                s3_error_to_js(err, global, Some(&self.path)),
+                global,
             )),
         ));
     }
@@ -673,11 +674,6 @@ pub(crate) fn readable_stream(
     cx: &bun_jsc::JsThread<'_>,
 ) -> JsResult<JSValue> {
     bun_removable_features::removable_definition!(S3Client, readable_stream);
-    // SAFETY (JSC_BORROW): `global_this` outlives the wrapper (it owns the JS heap that
-    // owns the readable stream which keeps the wrapper reachable via the producer handle);
-    // store as `'static` for the heap-allocated wrapper.
-    let global_static = GlobalRef::from(cx.global());
-
     let reader = crate::webcore::byte_stream::Source::new(cx.global(), Default::default());
     let reader = crate::webcore::byte_stream::Source::wrap(reader, cx);
     let readable_value = ReadableStream::from_native(cx.global(), reader.to_js())?;
@@ -685,7 +681,7 @@ pub(crate) fn readable_stream(
     let wrapper = S3DownloadStreamWrapper {
         stream: Default::default(),
         path: Box::<[u8]>::from(path),
-        global: global_static,
+        global: WeakGlobalObject::from(cx.global()),
     };
     wrapper.stream.hold(&reader);
 

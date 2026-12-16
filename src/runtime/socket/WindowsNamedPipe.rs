@@ -25,7 +25,7 @@ use bun_io::{
     WriteHandler, WriteStatus,
 };
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{GlobalRef, SysErrorJsc};
+use bun_jsc::{SysErrorJsc, WeakGlobalObject};
 use bun_ptr::{AliasableBox, OptionCellExt as _, RefPtr};
 use bun_sys::{self, Fd, SystemErrno};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
@@ -54,7 +54,7 @@ pub(crate) struct WindowsNamedPipe {
     handle: uws::TransportHandle,
     /// `on_close` and `fail_connect` hand it to the socket's last event.
     socket: OwnedSocket,
-    global_this: GlobalRef,
+    global_this: WeakGlobalObject,
     is_open: Cell<bool>,
     /// In no uSockets group, so the context that opened it closes it through this when it stops.
     abort_handle: bun_jsc::AbortHandleOf<Self>,
@@ -344,14 +344,13 @@ impl WindowsNamedPipe {
 
     /// The transport of `socket`.
     pub(crate) fn create(cx: &bun_jsc::JsThread<'_>, socket: OwnedSocket) -> RefPtr<Self> {
-        let global_this = GlobalRef::from(cx.global());
         let this = bun_core::heap::into_raw(Box::new(WindowsNamedPipe {
             ref_count: Cell::new(1),
             self_ref: Cell::new(None),
             handle: Default::default(),
             socket,
-            vm: global_this.bun_vm(),
-            global_this,
+            vm: cx.global().bun_vm(),
+            global_this: WeakGlobalObject::from(cx.global()),
             is_open: Cell::new(false),
             abort_handle: bun_jsc::AbortHandle::for_owner::<WindowsNamedPipe>(),
             pending_connect: Cell::new(None),
@@ -711,7 +710,8 @@ impl WriteHandler for WindowsNamedPipe {
         let _keep_alive = self.keep_alive();
         if self.is_open.get() {
             match_socket!(self, |s| if let Some(owner) = s.owner().cloned() {
-                fold(owner.handle_error(err.to_js(&self.global_this)));
+                let global = self.global_this.get_or_default_global_of(self.vm);
+                fold(owner.handle_error(err.to_js(global)));
             });
         } else {
             self.fail_connect(SystemErrno::from_raw(err.errno));

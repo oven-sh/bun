@@ -137,10 +137,10 @@ impl Body {
 // PendingValue
 // ────────────────────────────────────────────────────────────────────────────
 
+#[derive(Default)]
 pub struct PendingValue {
     pub(crate) promise: Option<jsc::Strong>,
     pub(crate) readable: webcore::readable_stream::Strong,
-    pub(crate) global: jsc::GlobalRef,
     /// Leaked if the body never settles: a GC sweep can drop this value, and must not finalize a request.
     pub(crate) on_receive_value: ManuallyDrop<Option<OnReceiveValue>>,
     /// Moves to `NewSource::producer` when the locked body is realised as a native stream.
@@ -245,26 +245,11 @@ impl BodySourceHandle {
 }
 
 impl PendingValue {
-    pub(crate) fn new(global: &JSGlobalObject) -> Self {
-        Self {
-            promise: None,
-            readable: webcore::readable_stream::Strong::default(),
-            global: global.into(),
-            on_receive_value: ManuallyDrop::new(None),
-            body_source: None,
-            size_hint: 0,
-            facts: BodyFacts::empty(),
-            content_type: None,
-            action: Action::None,
-            is_being_cloned: false,
-        }
-    }
-
     fn from_stream(readable: ReadableStream, global: &JSGlobalObject) -> Self {
         Self {
             readable: webcore::readable_stream::Strong::init(readable, global),
             facts: readable.body_facts(),
-            ..Self::new(global)
+            ..Self::default()
         }
     }
 
@@ -328,17 +313,13 @@ impl PendingValue {
 
     /// Lifts the whole payload out of a stream that nothing has read.
     fn to_any_blob(&mut self) -> Option<AnyBlob> {
-        let blob = self.readable.get()?.to_any_blob(&self.global)?;
+        let blob = self.readable.get()?.to_any_blob()?;
         self.readable = Default::default();
         Some(blob)
     }
 
     /// [`Self::to_any_blob`] for `clone()`, going through the wrapper's cached `.body` when there is one.
-    fn take_blob_from_unread_stream(
-        &mut self,
-        global: &JSGlobalObject,
-        cached: Option<ReadableStream>,
-    ) -> Option<AnyBlob> {
+    fn take_blob_from_unread_stream(&mut self, cached: Option<ReadableStream>) -> Option<AnyBlob> {
         let mut stream = cached.or_else(|| self.readable.get())?;
         // Two Blobs over a pipe, a tty, or any fd would compete for its bytes,
         // so a stream over such a file stays teed.
@@ -350,13 +331,15 @@ impl PendingValue {
                 return None;
             }
         }
-        let blob = stream.to_any_blob(global)?;
+        let blob = stream.to_any_blob()?;
         self.readable = Default::default();
         Some(blob)
     }
 }
 
+#[derive(Default)]
 pub(crate) enum Action {
+    #[default]
     None,
     GetText,
     GetJSON,
@@ -1236,7 +1219,7 @@ impl Value {
         // must then drop its cached `.body` (`sync_body_stream_caches`).
         // Anything else is teed.
         if let Value::Locked(locked) = self {
-            match locked.take_blob_from_unread_stream(cx.global(), readable) {
+            match locked.take_blob_from_unread_stream(readable) {
                 Some(blob) => self.replace_stream_with(blob),
                 None => return self.locked_stream_to_tee(cx, readable),
             }

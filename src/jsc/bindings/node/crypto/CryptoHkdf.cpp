@@ -38,7 +38,7 @@ HkdfJobCtx::~HkdfJobCtx()
 {
 }
 
-void HkdfJobCtx::runTask(JSGlobalObject* lexicalGlobalObject)
+void HkdfJobCtx::runTask(JSC::VM&)
 {
     auto key = m_key.symmetricKey().span();
 
@@ -229,7 +229,7 @@ JSC_DEFINE_HOST_FUNCTION(jsHkdfSync, (JSGlobalObject * lexicalGlobalObject, JSC:
     std::optional<HkdfJobCtx> ctx = HkdfJobCtx::fromJS(lexicalGlobalObject, callFrame, scope, HkdfJobCtx::Mode::Sync);
     RETURN_IF_EXCEPTION(scope, {});
 
-    ctx->runTask(lexicalGlobalObject);
+    ctx->runTask(vm);
 
     if (!ctx->m_result.has_value()) {
         return throwVMError(lexicalGlobalObject, scope, "HKDF derivation failed"_s);

@@ -1,16 +1,18 @@
 use core::cell::{Cell, OnceCell};
 use core::ffi::c_void;
 use core::marker::PhantomData;
+use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use crate::JsCell;
 use crate::bindgen::JsHeap;
 use crate::spawn_sync_event_loop::SpawnSyncEventLoop;
 use crate::strong::Optional as Strong;
 use crate::virtual_machine::VirtualMachine;
 use crate::webcore_types::store::{Data, File, Store};
+use crate::{JSGlobalObject, JsCell, WeakDomContext};
 use bun_boringssl::c as boring;
+use bun_collections::ArrayHashMap;
 use bun_core::strings;
 use bun_core::{Mutex, Output};
 use bun_hash::FxHashMap;
@@ -152,7 +154,7 @@ pub struct RareData {
 
     entropy_cache: JsCell<Option<Box<EntropyCache>>>,
 
-    hot_map: OnceCell<HotMap>,
+    pub(crate) hot_map: HotMap,
 
     // TODO: make this per JSGlobalObject instead of global
     // This does not handle ShadowRealm correctly!
@@ -207,6 +209,9 @@ pub struct RareData {
     pub s3_default_client: Strong,
     /// Per-VM, like Node's quic `BindingData` (node/src/quic/bindingdata.h).
     pub node_quic_callbacks: Strong,
+    /// By address: realms created beside the default one (not by `node:vm`) or by bake, or replaced by `--isolate`.
+    pub(crate) non_default_realms:
+        Cell<Option<Box<ArrayHashMap<NonNull<JSGlobalObject>, WeakDomContext>>>>,
     default_csrf_secret: OnceCell<[u8; 16]>,
 
     /// The TLS 1.2 list assigned to `tls.DEFAULT_CIPHERS`.
@@ -234,7 +239,7 @@ impl RareData {
         Self {
             stdio: Default::default(),
             entropy_cache: JsCell::new(None),
-            hot_map: OnceCell::new(),
+            hot_map: HotMap::init(),
             cleanup_hooks: JsCell::new(Vec::new()),
             cleanup_hooks_after_teardown_wait: Cell::new(Vec::new()),
             #[cfg(not(windows))]
@@ -254,6 +259,7 @@ impl RareData {
             websocket_inflate_scratch: Cell::new(None),
             s3_default_client: Strong::empty(),
             node_quic_callbacks: Strong::empty(),
+            non_default_realms: Cell::new(None),
             default_csrf_secret: OnceCell::new(),
             tls_default_ciphers: JsCell::new(None),
             tls_default_ca: JsCell::new(None),
@@ -652,11 +658,6 @@ impl RareData {
         self.node_quic_callbacks.clear();
         self.last_base_url.clear();
         (self.node_http_header_values.iter()).for_each(|it| it.set(None));
-    }
-
-    // ── lazy-init: hot_map ─────────────────────────────────────────────────
-    pub(crate) fn hot_map(&self) -> &HotMap {
-        self.hot_map.get_or_init(HotMap::init)
     }
 
     #[cfg(not(windows))]

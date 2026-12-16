@@ -42,8 +42,8 @@ impl<const SSL: bool> NewSocket<SSL> {
             f.set(SocketFlags::REJECT_UNAUTHORIZED, reject_unauthorized);
             f.insert(SocketFlags::NO_DELAY | SocketFlags::HELD_BY_SERVER);
         });
-        let global = config.handlers.global_object;
-        Self::data_set_cached(this.get_this_value(&global), &global, config.data);
+        let global = config.handlers.global();
+        Self::data_set_cached(this.get_this_value(global), global, config.data);
         this.as_ptr().cast()
     }
 
@@ -271,7 +271,7 @@ pub(crate) extern "C" fn Bun__NodeHTTPSocket__globalObject(
     handle: &SocketHandleRef,
 ) -> *const JSGlobalObject {
     with_handle!(handle, |this| core::ptr::from_ref::<JSGlobalObject>(
-        &this.get_handlers().global_object
+        this.get_handlers().global()
     ))
 }
 

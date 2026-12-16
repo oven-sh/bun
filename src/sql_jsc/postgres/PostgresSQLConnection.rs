@@ -6,7 +6,7 @@ use core::sync::atomic::Ordering;
 use crate::jsc::api::server_config::SSLConfig;
 use crate::jsc::{
     self as jsc, AutoFlush, JSGlobalObject, JSValue, JsResult, Strong, VirtualMachine,
-    VirtualMachineSqlExt as _, bun_string_jsc, run_callback,
+    VirtualMachineSqlExt as _, WeakGlobalObject, bun_string_jsc, run_callback,
 };
 use bun_boringssl as BoringSSL;
 use bun_boringssl_sys::OwnedSslCtx;
@@ -83,7 +83,7 @@ pub struct PostgresSQLConnection {
     writer: Cell<Writer>,
 
     pub(crate) poll_ref: KeepAlive,
-    global_object: BackRef<JSGlobalObject>,
+    global_object: WeakGlobalObject,
     vm: BackRef<VirtualMachine>,
     statements: JsCell<StatementCache>,
     /// The wrapper. Strong until the connection has failed and let go of its socket and its requests.
@@ -151,7 +151,7 @@ impl PostgresSQLConnection {
 
     #[inline]
     fn global(&self) -> &JSGlobalObject {
-        self.global_object.get()
+        self.global_object.get_or_default_global_of(self.vm())
     }
 
     #[inline]
@@ -339,8 +339,9 @@ impl PostgresSQLConnection {
             return;
         }
         let js_value = self.js_value.get_or_undefined();
-        if let Some(on_connect) = js::onconnect_take_cached(js_value, self.global()) {
-            run_callback(self.global(), on_connect, &[JSValue::NULL, js_value]);
+        let global = self.global();
+        if let Some(on_connect) = js::onconnect_take_cached(js_value, global) {
+            run_callback(global, on_connect, &[JSValue::NULL, js_value]);
         }
     }
 
@@ -416,15 +417,16 @@ impl PostgresSQLConnection {
         let asked = matches!(self.state(), Phase::CancelSent) && self.write_buffer.get().is_empty();
         self.handshake.with_mut(Handshake::close);
 
+        let global = self.global();
         // Read first: without a socket nothing native keeps the wrapper of a failed connection.
-        let on_close_opt = js::onclose_take_cached(self.js_value.get_or_undefined(), self.global());
+        let on_close_opt = js::onclose_take_cached(self.js_value.get_or_undefined(), global);
         // The socket closes before `onclose`, which may dial again. Requests are rejected after it.
         self.close_socket();
         if let Some(on_close) = on_close_opt {
             let mut js_error = value.to_error().unwrap_or(value);
             if js_error.is_empty() {
                 js_error = postgres_error_to_js(
-                    self.global(),
+                    global,
                     Some(b"Connection closed"),
                     AnyPostgresError::ConnectionClosed,
                 );
@@ -432,7 +434,7 @@ impl PostgresSQLConnection {
             js_error.ensure_still_alive();
             // Reported here rather than returned: the pending queries are still
             // rejected below whatever `onclose` did.
-            run_callback(self.global(), on_close, &[js_error]);
+            run_callback(global, on_close, &[js_error]);
         }
         while let Some(entry) = self.pipeline.with_mut(Pipeline::pop) {
             self.end_rejected(entry, Some(value));
@@ -827,7 +829,7 @@ fn open(
         read_buffer: Cell::new(OffsetByteList::default()),
         writer: Cell::new(Writer::Idle),
         poll_ref: KeepAlive::default(),
-        global_object: BackRef::new(global_object),
+        global_object: WeakGlobalObject::from(global_object),
         vm: BackRef::new(VirtualMachine::get()),
         statements: JsCell::new(StatementCache::default()),
         js_value: crate::jsc::JsRef::empty(),
@@ -989,8 +991,9 @@ impl PostgresSQLConnection {
     }
 
     pub(crate) fn cancelled_error(&self, hint: Option<&[u8]>) -> JSValue {
+        let global = self.global();
         create_postgres_error(
-            self.global(),
+            global,
             b"Query cancelled",
             &PostgresErrorOptions {
                 code: b"ERR_POSTGRES_QUERY_CANCELLED",
@@ -998,7 +1001,7 @@ impl PostgresSQLConnection {
                 ..Default::default()
             },
         )
-        .unwrap_or_else(|err| self.global().take_error(err))
+        .unwrap_or_else(|err| global.take_error(err))
     }
 
     fn cancel(self: &RefPtr<Self>, turn: Turn) {
@@ -1136,11 +1139,12 @@ impl PostgresSQLConnection {
 
     /// What a request rejects with for a row the client cannot decode. `Err`: the VM is stopping.
     fn undecodable_row_error(&self, err: AnyPostgresError) -> Result<JSValue, AnyPostgresError> {
-        if self.global().has_pending_termination_exception() {
+        let global = self.global();
+        if global.has_pending_termination_exception() {
             return Err(err);
         }
         Ok(postgres_error_to_js_with_hint(
-            self.global(),
+            global,
             Some(b"Failed to read data"),
             Some(b"The query may have run on the server. The client could not decode a value in its result. Cast that column to text, or use .raw()."),
             err,
@@ -1207,11 +1211,11 @@ impl PostgresSQLConnection {
         }
         // `process.exit()` in that code still sends what is in the write buffer.
         self.register_auto_flusher();
-        match PostgresRequest::stage_parameters(self.global(), values, statement) {
+        let global = self.global();
+        match PostgresRequest::stage_parameters(global, values, statement) {
             Ok(replaced) => !replaced,
             Err(err) => {
-                let error = self.global().take_exception(err);
-                self.reject_unwritten(turn, Some(error));
+                self.reject_unwritten(turn, Some(global.take_exception(err)));
                 false
             }
         }
@@ -1342,6 +1346,7 @@ impl PostgresSQLConnection {
             }
             return Ok(());
         }
+        let global = self.global();
         // A handler can `fail()` and user code can close: the rest of the read is dropped.
         while !self.is_closed() {
             reader.mark_message_start();
@@ -1352,7 +1357,7 @@ impl PostgresSQLConnection {
             let after = before - length;
 
             if c != b'A' {
-                self.on_message(c, reader)?;
+                self.on_message(global, c, reader)?;
             } else {
                 let notification = protocol::NotificationResponse::decode_internal(reader)?;
                 if reader.peek().len() == after {
@@ -1376,9 +1381,14 @@ impl PostgresSQLConnection {
     }
 
     #[inline]
-    fn on_message(&self, c: u8, reader: &protocol::NewReader<'_>) -> Result<(), AnyPostgresError> {
+    fn on_message(
+        &self,
+        global: &JSGlobalObject,
+        c: u8,
+        reader: &protocol::NewReader<'_>,
+    ) -> Result<(), AnyPostgresError> {
         match c {
-            b'D' => self.on_data_row(reader)?,
+            b'D' => self.on_data_row(global, reader)?,
             b'd' => {
                 let upcoming = reader.peek().len();
                 self.on_copy_data(reader.body()?, upcoming);
@@ -1386,18 +1396,18 @@ impl PostgresSQLConnection {
             b'S' => {
                 protocol::ParameterStatus::decode_internal(reader)?;
             }
-            b'Z' => self.on_ready_for_query(reader)?,
+            b'Z' => self.on_ready_for_query(global, reader)?,
             b'C' => {
                 if self.pipeline.get().executed()?.is_none() {
                     return reader.skip_message();
                 }
                 let cmd = protocol::CommandComplete::decode_internal(reader)?;
-                self.on_result(cmd.command_tag)?;
+                self.on_result(global, cmd.command_tag)?;
             }
             b'I' => {
                 reader.eat_message(&protocol::EMPTY_QUERY_RESPONSE)?;
                 if self.pipeline.get().executed()?.is_some() {
-                    self.on_result(b"")?;
+                    self.on_result(global, b"")?;
                 }
             }
             b'1' => {
@@ -1459,14 +1469,17 @@ impl PostgresSQLConnection {
         Ok(())
     }
 
-    fn on_data_row(&self, reader: &protocol::NewReader<'_>) -> Result<(), AnyPostgresError> {
+    fn on_data_row(
+        &self,
+        global: &JSGlobalObject,
+        reader: &protocol::NewReader<'_>,
+    ) -> Result<(), AnyPostgresError> {
         let Some(head) = self.pipeline.get().executed()? else {
             return reader.skip_message();
         };
         let turn = head.turn();
         // SAFETY: the queue owns refs on `request` and `statement` until user code runs, which is after their last use.
         let (request, statement) = unsafe { (&*head.request.as_ptr(), &*head.statement.as_ptr()) };
-        let global = self.global();
         let result_mode = request.result_mode.get();
         if result_mode == SQLQueryResultMode::Objects {
             let owner = self.js_value.try_get().unwrap_or_default();
@@ -1524,7 +1537,7 @@ impl PostgresSQLConnection {
         Ok(())
     }
 
-    fn on_result(&self, tag: &[u8]) -> Result<(), AnyPostgresError> {
+    fn on_result(&self, global: &JSGlobalObject, tag: &[u8]) -> Result<(), AnyPostgresError> {
         let (request, statement, turn) = self.pipeline.with_mut(|it| {
             it.on_result()
                 .map(|head| (head.request.clone(), head.statement.as_ptr(), head.turn()))
@@ -1532,13 +1545,17 @@ impl PostgresSQLConnection {
         // SAFETY: the queue owns a ref on `statement` until user code runs. `PostgresSQLQuery::on_result`
         // reads it only before its callback.
         let statement = unsafe { &*statement };
-        if let Err(err) = request.on_result(tag, self.global(), Some(statement)) {
-            self.reject_in_flight(turn, self.global().take_exception(err));
+        if let Err(err) = request.on_result(tag, global, Some(statement)) {
+            self.reject_in_flight(turn, global.take_exception(err));
         }
         Ok(())
     }
 
-    fn on_ready_for_query(&self, reader: &protocol::NewReader<'_>) -> Result<(), AnyPostgresError> {
+    fn on_ready_for_query(
+        &self,
+        global: &JSGlobalObject,
+        reader: &protocol::NewReader<'_>,
+    ) -> Result<(), AnyPostgresError> {
         let status = protocol::ReadyForQuery::decode_internal(reader)?.transaction_status;
         if self.handshake.with_mut(Handshake::on_ready_for_query)? {
             self.poll_ref.unref(self.vm_ctx());
@@ -1548,9 +1565,9 @@ impl PostgresSQLConnection {
             Some(entry) => {
                 let request = &entry.request;
                 request.leave_queue();
-                if let Err(err) = request.on_result(b"", self.global(), None) {
-                    let err = self.global().take_exception(err);
-                    entry.into_request().reject(err, self.global());
+                if let Err(err) = request.on_result(b"", global, None) {
+                    let err = global.take_exception(err);
+                    entry.into_request().reject(err, global);
                 }
             }
             None => {}

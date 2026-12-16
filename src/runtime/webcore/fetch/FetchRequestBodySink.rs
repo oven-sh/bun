@@ -5,7 +5,7 @@ use bun_sys::Error as SysError;
 
 use crate::webcore::blob::SizeType as BlobSizeType;
 use crate::webcore::fetch::fetch_tasklet::FetchTasklet;
-use crate::webcore::jsc::{JSGlobalObject, JSPromise, JSValue};
+use crate::webcore::jsc::{JSPromise, JSValue};
 use crate::webcore::sink::AnyControlledSink;
 use crate::webcore::streams::{
     EncodedChunk, SourceHandle, Start, StreamError, StreamResult, Writable, WritablePending,
@@ -159,7 +159,7 @@ impl FetchRequestBodySink {
             // it is still on the stack (FileReader.on_reader_error ref-leak).
             self.source.set(SourceHandle::None);
             let task = self.task.take()?;
-            task.write_end_request(err.map(|e| e.to_js(&task.global_this)));
+            task.write_end_request(err.map(|e| e.to_js(task.global_this())));
             return Some(task);
         }
         // JS pump path: the assign_to_stream result handler releases `task`.
@@ -177,7 +177,7 @@ impl FetchRequestBodySink {
     }
 
     /// HTTP-thread drain ack: resolves the pending write/flush promise and wakes source.ready().
-    pub(crate) fn on_drain(&self, _global_this: &JSGlobalObject) {
+    pub(crate) fn on_drain(&self) {
         bun_core::scoped_log!(FetchRequestBodySinkLog, "onDrain");
         self.pending_bytes.set(0);
         self.pending.run();

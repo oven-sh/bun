@@ -17,7 +17,7 @@ use bun_jsc::bun_string_jsc;
 use bun_jsc::debugger::AsyncTaskTracker;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
-    self as jsc, GlobalRef, JSGlobalObject, JSValue, JsCell, JsPtr, JsResult, StrongOptional,
+    self as jsc, JSGlobalObject, JSValue, JsCell, JsPtr, JsResult, StrongOptional, WeakGlobalObject,
 };
 use bun_ptr::{AliasableBox, CellExt as _, RefPtr, Unique, UniqueMut};
 use bun_threading::guarded::GuardedLock;
@@ -202,9 +202,7 @@ pub struct FetchTasklet {
     method: http::MethodRef,
     progress: Guarded<Progress>,
     http_state: UnsafeCell<HttpThreadState>,
-    pub global_this: GlobalRef,
-    /// `global_this`, once `promise` no longer keeps it alive for the updates to come.
-    realm: OnceCell<jsc::Weak<()>>,
+    global_this: WeakGlobalObject,
     request_body: RefCell<HTTPRequestBody>,
     /// This side's ref; the HTTP thread holds the other.
     pub(crate) request_body_streaming_buffer: RefCell<Option<RefPtr<ThreadSafeStreamBuffer>>>,
@@ -409,6 +407,10 @@ impl FetchTasklet {
         self.abort_signal().is_some_and(|s| s.aborted())
     }
 
+    pub(crate) fn global_this(&self) -> &JSGlobalObject {
+        self.global_this.get_or_default_global()
+    }
+
     fn take_request_stream_ref(&self) -> Option<RefPtr<Self>> {
         self.sink.get()?.task.take()
     }
@@ -417,7 +419,7 @@ impl FetchTasklet {
         if let Some(sink) = self.sink.get() {
             let _stream_ref = sink.task.take();
             // `detach` may fire the controller's onClose; every terminal path here has already cleared it, so this just detaches the controller.
-            sink.source.take().detach(&self.global_this);
+            sink.source.take().detach(self.global_this());
         }
         self.request_body_streaming_buffer.take();
     }
@@ -430,7 +432,7 @@ impl FetchTasklet {
     }
 
     fn set_abort_reason(&self, reason: JSValue) {
-        self.abort_reason.set(&self.global_this, reason);
+        self.abort_reason.set(self.global_this(), reason);
     }
 
     fn start_request_stream(self: &RefPtr<Self>) -> JsResult<()> {
@@ -442,12 +444,12 @@ impl FetchTasklet {
         let Some(stream) = self.request_stream() else {
             return Ok(());
         };
+        let global_this = self.global_this();
         if self.signal_aborted() {
-            return stream.abort(&self.global_this);
+            return stream.abort(global_this);
         }
 
-        let global_this = self.global_this;
-        if stream.is_locked(&global_this) || stream.is_disturbed(&global_this) {
+        if stream.is_locked(global_this) || stream.is_disturbed(global_this) {
             let err = jsc::SystemError {
                 code: BunString::static_(<&'static str>::from(
                     jsc::ErrorCode::ERR_STREAM_CANNOT_PIPE,
@@ -455,7 +457,7 @@ impl FetchTasklet {
                 message: BunString::static_("Stream already used, please create a new one"),
                 ..Default::default()
             };
-            let err_instance = err.to_error_instance(&global_this);
+            let err_instance = err.to_error_instance(global_this);
             err_instance.ensure_still_alive();
             self.write_end_request(Some(err_instance));
             return Ok(());
@@ -468,7 +470,7 @@ impl FetchTasklet {
 
         // Native ByteStream/FileReader fast-path: wire the SinkHandle
         // directly, skipping the JS pump.
-        match stream.wire_native_sink(&global_this, sink_handle, JSValue::UNDEFINED, |src| {
+        match stream.wire_native_sink(global_this, sink_handle, JSValue::UNDEFINED, |src| {
             sink.source.set(src);
         }) {
             crate::webcore::readable_stream::NativeWireResult::Wired => return Ok(()),
@@ -478,7 +480,7 @@ impl FetchTasklet {
                 sink.source.set(SourceHandle::None);
                 let _stream_ref = sink.task.take();
                 let err_js = err.map(|err| {
-                    let err_js = err.to_js(&global_this);
+                    let err_js = err.to_js(global_this);
                     err_js.ensure_still_alive();
                     err_js
                 });
@@ -490,9 +492,9 @@ impl FetchTasklet {
 
         // SAFETY: the tasklet's `Drop` detaches `source` before it frees the sink.
         // `task` keeps the tasklet alive until the pump settles.
-        let controller = unsafe { ReadableSinkController::create(&global_this, sink.into()) };
+        let controller = unsafe { ReadableSinkController::create(global_this, sink.into()) };
         let assignment_result = ReadableSinkController::assign_to_stream(
-            &global_this,
+            global_this,
             stream.value(),
             controller,
             &sink.source,
@@ -512,7 +514,7 @@ impl FetchTasklet {
                 match promise.status() {
                     bun_jsc::js_promise::Status::Pending => {
                         assignment_result.then(
-                            &global_this,
+                            global_this,
                             self.as_ptr(),
                             Bun__FetchTasklet__onResolveRequestStream,
                             Bun__FetchTasklet__onRejectRequestStream,
@@ -556,7 +558,6 @@ impl FetchTasklet {
     fn deliver_body(&self, progress: &mut Progress) -> (ScheduledBuffer, JsResult<()>) {
         use ScheduledBuffer::{Keep, Reset};
         let success = progress.result.is_success();
-        let global_this = self.global_this;
         bun_output::scoped_log!(
             FetchTasklet,
             "onBodyReceived success={} has_more={}",
@@ -611,7 +612,7 @@ impl FetchTasklet {
                     if progress.result.has_more {
                         bytes.on_data(StreamResult::Temporary(chunk));
                     } else {
-                        response.detach_readable_stream(&global_this);
+                        response.detach_readable_stream(self.global_this());
                         bytes.on_data(StreamResult::TemporaryAndDone(chunk));
                     }
 
@@ -639,7 +640,7 @@ impl FetchTasklet {
                 let context = self.global_this.bun_vm().context_of(self.context);
                 let fulfilled = body.fulfill(
                     scheduled_response_buffer,
-                    &self.global_this.js_thread(context),
+                    &self.global_this().js_thread(context),
                 );
                 return (Keep, fulfilled);
             }
@@ -653,14 +654,14 @@ impl FetchTasklet {
         mut err: BodyValueError,
         stream: Option<NativeRef<ByteStream>>,
     ) -> JsResult<()> {
-        let global_this = self.global_this;
         let mut js_err = JSValue::ZERO;
         // if we are streaming update with error
         if let Some(bytes) = stream {
-            js_err = err.to_js(&global_this);
+            let global_this = self.global_this();
+            js_err = err.to_js(global_this);
             js_err.ensure_still_alive();
             bytes.on_data(StreamResult::Err(StreamError::JSValue(
-                bun_jsc::strong::Optional::create(js_err, &global_this),
+                bun_jsc::strong::Optional::create(js_err, global_this),
             )));
         }
         // No more of the body is delivered, so everything pending must settle
@@ -670,14 +671,14 @@ impl FetchTasklet {
         // forever when a fetch with an in-flight streaming request body
         // was aborted mid-response.
         if self.sink.get().is_some() && js_err.is_empty() {
-            js_err = err.to_js(&global_this);
+            js_err = err.to_js(self.global_this());
             js_err.ensure_still_alive();
         }
         // if we are buffering resolve the promise
         if let Some(response) = self.native_response.get().as_deref() {
             // body value now owns the error
             let body = response.get_body_value();
-            body.to_error_instance(err, &global_this)?;
+            body.to_error_instance(err, self.global_this())?;
         }
         // Cancel the request-body sink last: closing the sink signal fires
         // the controller's onClose synchronously, which can re-enter the
@@ -735,17 +736,6 @@ impl FetchTasklet {
         jsc::mark_binding!();
         bun_output::scoped_log!(FetchTasklet, "onProgressUpdate");
         let vm = VirtualMachine::get();
-        let realm = match this.realm.get().map(jsc::Weak::get) {
-            // A `ShadowRealm`, or a file's under `bun test --isolate`. All that could read the body went with it.
-            Some(None) => {
-                // `FetchTrace::publish` is a function of the realm's and keeps it alive.
-                debug_assert!(this.trace.get().is_none());
-                this.abandon_response_body();
-                return Ok(());
-            }
-            realm => realm.flatten(),
-        };
-        let _realm = jsc::EnsureStillAlive(realm.unwrap_or_default());
         // The response, the upload's pump and what they settle continue the script that fetched.
         let _context = vm.enter_context(this.context);
         // Rebound so that the ref is dropped before `_context`.
@@ -790,7 +780,7 @@ impl FetchTasklet {
 
     /// Must be called without the `progress` lock held.
     fn publish_trace_events(&self) -> JsResult<()> {
-        let (global, id) = (self.global_this, self.async_http_id.get());
+        let id = self.async_http_id.get();
         let Some(trace) = self.trace.get() else {
             return Ok(());
         };
@@ -801,7 +791,7 @@ impl FetchTasklet {
                     Ok(())
                 }
                 TraceEvent::Redirect(hop) => {
-                    let (headers, published) = match publisher.next_hop(&global, &hop) {
+                    let (headers, published) = match publisher.next_hop(self.global_this(), &hop) {
                         Ok(headers) => (headers, Ok(())),
                         Err(err) => (None, Err(err)),
                     };
@@ -810,7 +800,7 @@ impl FetchTasklet {
                     }
                     published
                 }
-                event => publisher.event(&global, event),
+                event => publisher.event(self.global_this(), event),
             };
             if published.is_err() {
                 // Nothing is on its way to pop the rest.
@@ -823,19 +813,18 @@ impl FetchTasklet {
 
     /// As [`Self::publish_trace_events`].
     fn publish_trace_error(&self, failed: Option<&Progress>) -> JsResult<()> {
-        let global = self.global_this;
         let Some(trace) = self.trace.get() else {
             return Ok(());
         };
         if let Some(progress) = failed
-            && global.bun_vm().script_allowed()
+            && self.global_this.bun_vm().script_allowed()
             && !trace.has_failed()
         {
             // Nobody else was left to hear of it.
             drop(self.on_reject(progress));
         }
         match trace.take_error() {
-            Some((error, is_abort)) => trace.publisher().error(&global, error, is_abort),
+            Some((error, is_abort)) => trace.publisher().error(self.global_this(), error, is_abort),
             None => Ok(()),
         }
     }
@@ -843,7 +832,8 @@ impl FetchTasklet {
     fn traced(&self, progress: &Progress, mut err: BodyValueError) -> BodyValueError {
         if let Some(trace) = self.trace.get() {
             let is_abort = progress.result.fail.is_none() || progress.result.is_abort();
-            trace.remember_error(&self.global_this, err.to_js(&self.global_this), is_abort);
+            let global_this = self.global_this();
+            trace.remember_error(global_this, err.to_js(global_this), is_abort);
         }
         err
     }
@@ -906,10 +896,6 @@ impl FetchTasklet {
         let mut unread_bytes = 0;
         let has_response = self.waiting.get() == Some(Waiting::Body);
         let result = self.deliver_progress(progress, vm, &mut unread_bytes);
-        if !is_done && self.realm.get().is_none() && !self.promise.read(|it| it.has_value()) {
-            let global = self.global_this;
-            (self.realm).get_or_init(|| jsc::Weak::create_passive(global.to_js_value(), &global));
-        }
         if has_response {
             unread_bytes += self.take_held_body_cost(progress);
         }
@@ -943,7 +929,6 @@ impl FetchTasklet {
         vm: &VirtualMachine,
         unread_bytes: &mut usize,
     ) -> JsResult<()> {
-        let global_this = self.global_this;
         // if we already respond the metadata and still need to process the body
         if self.waiting.get() == Some(Waiting::Body) {
             // `scheduled_response_buffer` has two readers that both drain-and-reset:
@@ -978,6 +963,7 @@ impl FetchTasklet {
             *unread_bytes = self.take_unread_bytes(progress);
             return self.on_body_received(progress);
         }
+        let global_this = self.global_this.get_or_default_global_of(vm);
         // Run the user-supplied `checkServerIdentity` callback as soon as the
         // certificate arrives. The HTTP thread parks the connection after the
         // TLS handshake (`WaitingFor::CertCheck`) and does not transmit
@@ -1010,10 +996,10 @@ impl FetchTasklet {
                 let mut result = self.on_reject(progress);
 
                 promise_value.ensure_still_alive();
-                let r = promise.reject_with_async_stack(&global_this, result.to_js(&global_this));
+                let r = promise.reject_with_async_stack(global_this, result.to_js(global_this));
                 drop(result);
 
-                tracker.did_dispatch(&global_this);
+                tracker.did_dispatch(global_this);
                 return r;
             }
             drop(certificate_info);
@@ -1066,35 +1052,35 @@ impl FetchTasklet {
             // get_abort_error consumes abort_reason and clears the signal handler.
             let mut err = self.get_abort_error(progress).unwrap();
             promise_value.ensure_still_alive();
-            let r = promise.reject_with_async_stack(&global_this, err.to_js(&global_this));
+            let r = promise.reject_with_async_stack(global_this, err.to_js(global_this));
             drop(err);
-            tracker.did_dispatch(&global_this);
+            tracker.did_dispatch(global_this);
             return r;
         }
 
         let tracker = self.tracker;
-        tracker.will_dispatch(&global_this);
+        tracker.will_dispatch(global_this);
         let dispatch_cleanup = || {
             bun_output::scoped_log!(FetchTasklet, "onProgressUpdate: promise_value is not null");
-            tracker.did_dispatch(&global_this);
+            tracker.did_dispatch(global_this);
         };
 
         let result = if success {
-            let resolved = self.on_resolve(progress);
+            let resolved = self.on_resolve(global_this, progress);
             // Cancel the request-body sink last (as on_body_received does):
             // closing the sink signal runs the user's cancel callback
             // synchronously, so the body error must already be stored.
             if progress.result.fail.is_some() && self.sink.get().is_some() {
                 let mut err = self.on_reject(progress);
-                let err_js = err.to_js(&global_this);
+                let err_js = err.to_js(global_this);
                 err_js.ensure_still_alive();
                 self.cancel_request_body_sink(err_js);
             }
-            StrongOptional::create(resolved, &global_this)
+            StrongOptional::create(resolved, global_this)
         } else {
             // in this case we wanna a jsc.Strong.Optional so we just convert it
             let mut value = self.on_reject(progress);
-            let err_js = value.to_js(&global_this);
+            let err_js = value.to_js(global_this);
             self.cancel_request_body_sink(err_js);
             // `to_js` leaves `value` in the `JSValue(Strong)` state. Move
             // that Strong out instead of allocating a
@@ -1111,7 +1097,7 @@ impl FetchTasklet {
             held: result,
             // we need the promise to be alive until the task is done
             promise: strong_promise,
-            global_object: global_this,
+            global_object: self.global_this,
             success,
             context: self.context,
         });
@@ -1139,23 +1125,23 @@ impl FetchTasklet {
             return Err(None);
         }
         let x509 = OwnedX509::from_der(&certificate_info.cert).ok_or(None)?;
-        let global_object = self.global_this;
-        let js_cert = X509::to_js(&x509, &global_object)
-            .map_err(|e| Some(global_object.take_exception(e)))?;
+        let global_object = self.global_this();
+        let js_cert =
+            X509::to_js(&x509, global_object).map_err(|e| Some(global_object.take_exception(e)))?;
         let js_hostname: JSValue =
-            bun_string_jsc::create_utf8_for_js(&global_object, &certificate_info.hostname)
+            bun_string_jsc::create_utf8_for_js(global_object, &certificate_info.hostname)
                 .map_err(|e| Some(global_object.take_exception(e)))?;
         js_hostname.ensure_still_alive();
         js_cert.ensure_still_alive();
         let check_result = match check_server_identity.call(
-            &global_object,
+            global_object,
             JSValue::UNDEFINED,
             &[js_hostname, js_cert],
         ) {
             Ok(v) => v,
             Err(e) => return Err(Some(global_object.take_exception(e))),
         };
-        if check_server_identity.call_may_have_been_dropped(&global_object) {
+        if check_server_identity.call_may_have_been_dropped(global_object) {
             return Err(None);
         }
 
@@ -1166,7 +1152,7 @@ impl FetchTasklet {
         }
         // Like Node, fail on any other truthy value, a Promise included: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1671-L1688
         if check_result.to_boolean() {
-            let received = JSGlobalObject::determine_specific_type(&global_object, check_result)
+            let received = JSGlobalObject::determine_specific_type(global_object, check_result)
                 .map_err(|e| Some(global_object.take_exception(e)))?;
             return Err(Some(
                 global_object
@@ -1221,14 +1207,15 @@ impl FetchTasklet {
         }
 
         if let Some(signal) = self.abort_signal() {
-            if let Some(reason) = signal.reason_if_aborted(&self.global_this) {
+            let global_this = self.global_this();
+            if let Some(reason) = signal.reason_if_aborted(global_this) {
                 // `AbortReason::to_body_value_error` lives in bun_jsc but
                 // would forward-depend on bun_runtime; reconstruct the trivial
                 // mapping at the call site (per AbortSignal.rs note).
                 let out = match reason {
                     jsc::AbortReason::Common(r) => BodyValueError::AbortReason(r),
                     jsc::AbortReason::Js(v) => {
-                        BodyValueError::JSValue(StrongOptional::create(v, &self.global_this))
+                        BodyValueError::JSValue(StrongOptional::create(v, global_this))
                     }
                 };
                 self.clear_abort_signal();
@@ -1270,17 +1257,17 @@ impl FetchTasklet {
 
         if fail == http::Error::ProxyConnectFailed {
             if let Some(metadata) = &progress.result.proxy_connect_response {
-                let global_this = self.global_this;
-                let error = Self::proxy_connect_error(&global_this, metadata)
+                let global_this = self.global_this();
+                let error = Self::proxy_connect_error(global_this, metadata)
                     .unwrap_or_else(|e| global_this.take_exception(e));
-                return BodyValueError::JSValue(StrongOptional::create(error, &global_this));
+                return BodyValueError::JSValue(StrongOptional::create(error, global_this));
             }
         }
 
         if fail == http::Error::RequestBodyLengthMismatch {
             let code = jsc::ErrorCode::ERR_HTTP_CONTENT_LENGTH_MISMATCH;
             let written = self.request_body_len_written.get();
-            let global = &self.global_this;
+            let global = self.global_this();
             let err = match self.declared_request_body_len {
                 Some(declared) => global
                     .err(
@@ -1297,7 +1284,7 @@ impl FetchTasklet {
                     )
                     .to_js(),
             };
-            return BodyValueError::JSValue(StrongOptional::create(err, &self.global_this));
+            return BodyValueError::JSValue(StrongOptional::create(err, global));
         }
 
         // some times we don't have metadata so we also check the request's URL
@@ -1582,7 +1569,7 @@ impl FetchTasklet {
 
         if matches!(fail, http::Error::Cert(_)) {
             // Node's fetch reports the TLS error as `.cause`.
-            let global = &self.global_this;
+            let global = self.global_this();
             let cause = fetch_error.clone().to_error_instance(global);
             let err_js = fetch_error.to_type_error_instance(global);
             err_js.put(global, b"cause", cause);
@@ -1790,7 +1777,7 @@ impl FetchTasklet {
     fn stay_alive_until_done(&self) {
         self.poll_ref.ref_(bun_io::js_vm_ctx());
         if let Some(trace) = self.trace.get() {
-            trace.root_stores(&self.global_this);
+            trace.root_stores(self.global_this());
         }
     }
 
@@ -1811,13 +1798,14 @@ impl FetchTasklet {
         }
         let facts = BodyFacts::decoded_from(progress.result.decoded_from);
         if self.waiting.get() == Some(Waiting::Body) {
-            let mut pending = body::PendingValue::new(&self.global_this);
-            pending.facts = facts;
-            pending.size_hint = progress.size_hint();
-            pending.body_source = Some(body::BodySourceHandle::FetchResponseBody(
-                bun_ptr::BackRef::new(self),
-            ));
-            return BodyValue::Locked(pending);
+            return BodyValue::Locked(body::PendingValue {
+                facts,
+                size_hint: progress.size_hint(),
+                body_source: Some(body::BodySourceHandle::FetchResponseBody(
+                    bun_ptr::BackRef::new(self),
+                )),
+                ..Default::default()
+            });
         }
 
         let scheduled_response_buffer = core::mem::take(&mut progress.scheduled_response_buffer);
@@ -1910,7 +1898,7 @@ impl FetchTasklet {
         self.native_response.set(None);
     }
 
-    fn on_resolve(&self, progress: &mut Progress) -> JSValue {
+    fn on_resolve(&self, global_this: &JSGlobalObject, progress: &mut Progress) -> JSValue {
         bun_output::scoped_log!(FetchTasklet, "onResolve");
         let response = RefPtr::new(self.to_response(progress));
         // The fetch() promise is about to resolve; from here the paused
@@ -1919,25 +1907,24 @@ impl FetchTasklet {
         if self.waiting.get() == Some(Waiting::Body) {
             self.poll_ref.unref(bun_io::js_vm_ctx());
         }
-        let global_this = self.global_this;
-        let wrapper = response.clone().wrap(&global_this);
+        let wrapper = response.clone().wrap(global_this);
         let response_js = wrapper.to_js();
         response_js.ensure_still_alive();
         self.response.replace(jsc::Weak::create(
             response_js,
-            &global_this,
+            global_this,
             jsc::WeakRefType::FetchResponse,
             self,
         ));
         if self.waiting.get() == Some(Waiting::Body)
             && let Some(trace) = self.trace.get()
         {
-            trace.tie_stores_to(&global_this, response_js);
+            trace.tie_stores_to(global_this, response_js);
         }
         self.native_response.set(Some(response));
         // Response-owned listener so abort still errors the body after this tasklet detaches its own.
         if let Some(signal) = self.abort_signal() {
-            Response::attach_abort_signal(&wrapper, &global_this, signal, self.context);
+            Response::attach_abort_signal(&wrapper, global_this, signal, self.context);
         }
         response_js
     }
@@ -1953,8 +1940,7 @@ impl FetchTasklet {
             method: fetch_options.method,
             progress: Default::default(),
             http_state: Default::default(),
-            global_this: GlobalRef::from(cx.global()),
-            realm: Default::default(),
+            global_this: WeakGlobalObject::from(cx.global()),
             request_body: fetch_options.body.into(),
             request_body_streaming_buffer: Default::default(),
             is_held_body_reported: Default::default(),
@@ -2120,7 +2106,7 @@ impl FetchTasklet {
         self.abort_task();
         if let Some(trace) = self.trace.get() {
             // The body is rejected before the last update.
-            crate::dispatch::fold(trace.publisher().abort(&self.global_this, reason));
+            crate::dispatch::fold(trace.publisher().abort(self.global_this(), reason));
         }
         if self.sink.get().is_some() {
             self.cancel_request_body_sink(reason);
@@ -2135,7 +2121,7 @@ impl FetchTasklet {
             if let Some(stream) = self.request_stream()
                 && self.global_this.bun_vm().script_allowed()
             {
-                crate::dispatch::fold(stream.cancel_with_reason(&self.global_this, reason));
+                crate::dispatch::fold(stream.cancel_with_reason(self.global_this(), reason));
             }
         }
     }
@@ -2145,7 +2131,7 @@ impl FetchTasklet {
         bun_output::scoped_log!(FetchTasklet, "resumeRequestDataStream");
         if !this.signal_aborted() {
             if let Some(sink) = this.sink.get() {
-                sink.on_drain(&this.global_this);
+                sink.on_drain();
             }
         }
     }
@@ -2316,7 +2302,7 @@ impl FetchTasklet {
 
     fn abort_task(&self) {
         if self.abort_transport() {
-            self.tracker.did_cancel(&self.global_this);
+            self.tracker.did_cancel(self.global_this());
         }
     }
 
@@ -2377,7 +2363,7 @@ impl FetchTasklet {
             return None;
         }
         sink.ended.set(true);
-        sink.source.take().detach(&self.global_this);
+        sink.source.take().detach(self.global_this());
         sink.task.take()
     }
 
@@ -2727,7 +2713,7 @@ pub(crate) enum ProxyPolicy {
 pub(crate) struct FetchTaskletPromiseSettle {
     held: StrongOptional,
     promise: jsc::JSPromiseStrong,
-    global_object: GlobalRef,
+    global_object: WeakGlobalObject,
     success: bool,
     /// The context of the script that fetched.
     context: jsc::ContextId,
@@ -2739,10 +2725,11 @@ impl FetchTaskletPromiseSettle {
         let prom = self.promise.get();
         let res = self.held.swap();
         res.ensure_still_alive();
+        let global_object = self.global_object.get_or_default_global();
         if self.success {
-            prom.resolve(&self.global_object, res)
+            prom.resolve(global_object, res)
         } else {
-            prom.reject_with_async_stack(&self.global_object, Ok(res))
+            prom.reject_with_async_stack(global_object, Ok(res))
         }
     }
 }

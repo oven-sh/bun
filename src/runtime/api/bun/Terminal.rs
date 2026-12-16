@@ -66,8 +66,7 @@ pub(crate) struct Terminal {
 
     vm: &'static jsc::virtual_machine::VirtualMachine,
 
-    /// Global object reference. Read-only after construction.
-    global_this: bun_ptr::BackRef<JSGlobalObject>,
+    global_this: jsc::WeakGlobalObject,
 
     /// Writer for sending data to the terminal
     writer: StreamingWriter,
@@ -256,9 +255,7 @@ impl From<CreatePtyError> for InitError {
 impl Terminal {
     #[inline]
     fn global(&self) -> &JSGlobalObject {
-        // `global_this` is a `BackRef` set from a valid `&JSGlobalObject` in
-        // `open`; the VM outlives every Terminal (JSC_BORROW).
-        self.global_this.get()
+        self.global_this.get_or_default_global_of(self.vm)
     }
 
     // ─── R-2 interior-mutability helpers ─────────────────────────────────────
@@ -307,7 +304,7 @@ impl Terminal {
             cols: Cell::new(granted_size(options.cols)),
             rows: Cell::new(granted_size(options.rows)),
             vm: global_object.bun_vm(),
-            global_this: bun_ptr::BackRef::new(global_object),
+            global_this: jsc::WeakGlobalObject::from(global_object),
             writer: StreamingWriter::default(),
             reader: BufferedReader::init(),
             writer_ref: Cell::new(None),

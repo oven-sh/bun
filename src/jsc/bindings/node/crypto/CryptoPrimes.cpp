@@ -15,9 +15,9 @@ using namespace JSC;
 // awkward `add`/`rem` constraints can take unboundedly long, so stop as soon as the VM this is for has
 // been asked to stop (worker terminate() / process.exit()) rather than hold its teardown — or, on the
 // sync paths, the termination itself — until OpenSSL happens to finish. Readable from any thread.
-static BignumPointer::PrimeCheckCallback whileScriptAllowed(JSGlobalObject* globalObject)
+static BignumPointer::PrimeCheckCallback whileScriptAllowed(JSC::VM& vm)
 {
-    return [clientData = WebCore::clientData(globalObject->vm())](int, int) -> bool {
+    return [clientData = WebCore::clientData(vm)](int, int) -> bool {
         return clientData->scriptAllowed();
     };
 }
@@ -32,9 +32,9 @@ CheckPrimeJobCtx::~CheckPrimeJobCtx()
 {
 }
 
-void CheckPrimeJobCtx::runTask(JSGlobalObject* lexicalGlobalObject)
+void CheckPrimeJobCtx::runTask(JSC::VM& vm)
 {
-    auto res = m_candidate.isPrime(m_checks, whileScriptAllowed(lexicalGlobalObject));
+    auto res = m_candidate.isPrime(m_checks, whileScriptAllowed(vm));
     m_failed = res < 0;
     m_result = res > 0;
 }
@@ -90,7 +90,7 @@ JSC_DEFINE_HOST_FUNCTION(jsCheckPrimeSync, (JSC::JSGlobalObject * lexicalGlobalO
         }
     }
 
-    auto res = candidate.isPrime(checks, whileScriptAllowed(lexicalGlobalObject));
+    auto res = candidate.isPrime(checks, whileScriptAllowed(vm));
     if (res < 0) [[unlikely]]
         return ERR::CRYPTO_OPERATION_FAILED(scope, lexicalGlobalObject, "could not check prime"_s);
 
@@ -168,10 +168,10 @@ GeneratePrimeJobCtx::~GeneratePrimeJobCtx()
 {
 }
 
-void GeneratePrimeJobCtx::runTask(JSGlobalObject* lexicalGlobalObject)
+void GeneratePrimeJobCtx::runTask(JSC::VM& vm)
 {
     ncrypto::ClearErrorOnReturn clearErrorOnReturn;
-    m_failed = !m_prime.generate({ .bits = m_size, .safe = m_safe, .add = m_add, .rem = m_rem }, whileScriptAllowed(lexicalGlobalObject));
+    m_failed = !m_prime.generate({ .bits = m_size, .safe = m_safe, .add = m_add, .rem = m_rem }, whileScriptAllowed(vm));
     if (m_failed)
         m_opensslError = ERR_get_error();
 }
@@ -417,7 +417,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGeneratePrimeSync, (JSC::JSGlobalObject * lexicalGlob
         return ERR::CRYPTO_OPERATION_FAILED(scope, lexicalGlobalObject, "could not generate prime"_s);
     }
 
-    if (!prime.generate({ .bits = size, .safe = safe, .add = add, .rem = rem }, whileScriptAllowed(lexicalGlobalObject))) [[unlikely]] {
+    if (!prime.generate({ .bits = size, .safe = safe, .add = add, .rem = rem }, whileScriptAllowed(vm))) [[unlikely]] {
         JSValue error = createGeneratePrimeError(lexicalGlobalObject, scope, ERR_get_error());
         RETURN_IF_EXCEPTION(scope, {});
         throwException(lexicalGlobalObject, scope, error);

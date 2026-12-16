@@ -112,8 +112,7 @@ pub fn handle_rejected_promise(
 
 /// `Bun__handleHandledPromise`'s hop to the next turn of the loop.
 pub struct HandledPromiseTask {
-    // VM-lifetime backref (JSC_BORROW) — `GlobalRef` encapsulates the deref.
-    global_this: crate::GlobalRef,
+    global_this: crate::WeakGlobalObject,
     // PORTING.md forbids bare JSValue fields on heap-allocated structs;
     // `Strong` is the prescribed root type and its `Drop` releases the
     // handle slot.
@@ -123,7 +122,7 @@ pub struct HandledPromiseTask {
 impl HandledPromiseTask {
     #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
     pub fn run(self: Box<Self>) {
-        let global: &JSGlobalObject = &self.global_this;
+        let global = self.global_this.get_or_default_global();
         // JSGlobalObject::bun_vm contract.
         let _ = global.bun_vm().handled_promise(global, self.promise.get());
     }

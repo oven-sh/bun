@@ -1,6 +1,6 @@
 use core::cell::Cell;
 
-use crate::server::jsc::{JSGlobalObject, JSValue, JsResult, VirtualMachine};
+use crate::server::jsc::{JSGlobalObject, JSValue, JsResult, VirtualMachine, WeakGlobalObject};
 use bun_core::comptime_string_map::ComptimeStringMap;
 use bun_jsc::virtual_machine::ErrorOrigin;
 use bun_uws as uws;
@@ -38,9 +38,8 @@ pub(crate) struct Handler {
     pub(crate) server: Cell<Option<super::AnyServer>>,
 
     // Always set manually.
-    // LIFETIMES.tsv = STATIC (vm) / JSC_BORROW (global_object) — both outlive the handler.
     pub(crate) vm: bun_ptr::BackRef<VirtualMachine>,
-    pub(crate) global_object: bun_ptr::BackRef<JSGlobalObject>,
+    global_object: WeakGlobalObject,
     /// The context of the script that gave these handlers: a websocket event is dispatched inside it.
     pub(crate) context: bun_jsc::ContextId,
 
@@ -67,11 +66,9 @@ impl Handler {
         self.server.set(None);
     }
 
-    /// `global_object` is a `BackRef` set by the server before any websocket
-    /// connection exists; the global outlives every `ServerWebSocket`.
     #[inline]
     pub(crate) fn global_object(&self) -> &JSGlobalObject {
-        self.global_object.get()
+        self.global_object.get_or_default_global_of(self.vm())
     }
 
     /// `vm` is a `BackRef`; the VM is `'static` per LIFETIMES.tsv (set in
@@ -137,7 +134,7 @@ impl Handler {
             app: Cell::new(None),
             server: Cell::new(None),
             vm: bun_ptr::BackRef::new(VirtualMachine::get()),
-            global_object: bun_ptr::BackRef::new(global_object),
+            global_object: WeakGlobalObject::from(global_object),
             context: global_object.bun_vm().context_of_caller().id(),
             flags: HandlerFlags::empty(),
         };

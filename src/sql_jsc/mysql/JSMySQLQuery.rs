@@ -3,14 +3,14 @@ use core::cell::Cell;
 use crate::generated_bindgen::js_my_sql_query::js_MySQLQuery as js;
 use crate::jsc::{
     JSArrayIterator, JSGlobalObject, JSValue, JsRef, JsResult, MarkedArgumentBuffer,
-    VirtualMachine, VirtualMachineSqlExt as _, bun_string_jsc, js_error_to_mysql,
+    VirtualMachine, VirtualMachineSqlExt as _, WeakGlobalObject, bun_string_jsc, js_error_to_mysql,
 };
 use crate::shared::cached_structure::Undescribed;
 use crate::shared::query_ctor_args;
 use bun_core::strings;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper};
 use bun_jsc::{JSArray, JsCell};
-use bun_ptr::{BackRef, RefPtr};
+use bun_ptr::RefPtr;
 use bun_sql::mysql::protocol::any_mysql_error::{self as AnyMySQLError};
 use bun_sql::mysql::protocol::column_definition41::ColumnDefinition41;
 use bun_sql::mysql::protocol::prepared_statement::{Execute, set_statement_id};
@@ -31,7 +31,7 @@ bun_core::define_scoped_log!(debug, MySQLQuery, visible);
 pub struct JSMySQLQuery {
     pub(crate) this_value: JsRef,
     ref_count: Cell<u32>,
-    global_object: BackRef<JSGlobalObject>,
+    global_object: WeakGlobalObject,
     query: bun_core::String,
     state: JsCell<State>,
     pub(crate) bigint: bool,
@@ -121,7 +121,7 @@ impl JSMySQLQuery {
         let this = RefPtr::new(Self {
             this_value: JsRef::empty(),
             ref_count: Cell::new(1),
-            global_object: BackRef::new(global_this),
+            global_object: WeakGlobalObject::from(global_this),
             query,
             state: JsCell::new(State::New),
             bigint,
@@ -294,7 +294,7 @@ impl JSMySQLQuery {
         vm.event_loop().run_callback(
             bun_event_loop::ContextId::NONE,
             function,
-            self.global_object(),
+            self.global_object.get_or_default_global_of(vm),
             this_value,
             &[
                 target_value,
@@ -328,10 +328,11 @@ impl JSMySQLQuery {
     }
 
     fn error_to_js(&self, err: AnyMySQLError::Error) -> JSValue {
-        if let Some(err_) = self.global_object().try_take_exception() {
+        let global_object = self.global_object();
+        if let Some(err_) = global_object.try_take_exception() {
             return err_;
         }
-        let instance = mysql_error_to_js(self.global_object(), None, err);
+        let instance = mysql_error_to_js(global_object, None, err);
         instance.ensure_still_alive();
         instance
     }
@@ -369,7 +370,7 @@ impl JSMySQLQuery {
         vm.event_loop().run_callback(
             bun_event_loop::ContextId::NONE,
             function,
-            self.global_object(),
+            self.global_object.get_or_default_global_of(vm),
             this_value,
             &[target_value, js_error],
         );
@@ -540,7 +541,7 @@ impl JSMySQLQuery {
 
     #[inline]
     fn global_object(&self) -> &JSGlobalObject {
-        self.global_object.get()
+        self.global_object.get_or_default_global()
     }
 }
 

@@ -1045,6 +1045,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
 
             let source = bun_ast::Source::init_path_string(heap_entry, cron_script);
             let _ = vm.module_loader.eval_source.set(Box::new(source));
+            vm.module_loader.interactive_eval_script.set(Some(b""));
             // Override what
             // `Run::start` will pass to `vm.load_entry_point`.
             run_entry = Some(heap_entry);

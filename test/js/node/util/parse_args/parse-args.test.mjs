@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, expectRssDeltaBelow, nodeExeAtLeast } from "harness";
+import { bunEnv, bunExe, expectRssDeltaBelow, nodeExeAtLeast, tempDir } from "harness";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -1365,4 +1365,57 @@ test("parseArgs does not leak argv strings", async () => {
 
   // Unfixed: ~100 MiB. Fixed: allocator slack only.
   await expectRssDeltaBelow(["--smol", "-e", code], { release: 40, debug: 55 });
+});
+
+describe.concurrent("a program that sets process.argv", () => {
+  const program = `process.argv = [process.execPath, "cli.js", "--foo"];
+    console.log(JSON.stringify(require("node:util").parseArgs({ options: { foo: { type: "boolean" } } }).values));`;
+
+  test.each([
+    ["the REPL", ["--interactive"], `require("./cli.cjs")\n`],
+    ["the REPL with an empty script", ["--interactive", "-e", ""], `require("./cli.cjs")\n`],
+    ["a cron job", ["run", "--cron-title=t", "--cron-period=* * * * *", "cron.mjs"], ""],
+  ])("in %s", async (_, args, stdin) => {
+    using dir = tempDir("parse-args-argv", {
+      "cli.cjs": program,
+      "cron.mjs": `export default { scheduled: () => void import.meta.require("./cli.cjs") };`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      cwd: String(dir),
+      env: bunEnv,
+      stdin: new Blob([stdin]),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout + stderr).toContain(`{"foo":true}`);
+    expect(exitCode).toBe(0);
+  });
+});
+
+test("process.argv is copied before the options are read", () => {
+  const argv = process.argv;
+  try {
+    process.argv = ["a", "b", "-c"];
+    const options = {
+      get x() {
+        process.argv.push("-d");
+        return { type: "boolean" };
+      },
+    };
+    expect({ ...parseArgs({ strict: false, options }).values }).toEqual({ c: true });
+  } finally {
+    process.argv = argv;
+  }
+});
+
+test("length and holes are looked up in the prototype chain", () => {
+  const args = Object.setPrototypeOf(["--", , "c"], Object.assign(Object.create(Array.prototype), { 1: undefined }));
+  expect(parseArgs({ args, strict: false }).positionals).toEqual([undefined, "c"]);
+  Number.prototype.length = 2;
+  try {
+    expect({ ...parseArgs({ args: [-5], strict: false }).values }).toEqual({ 5: true });
+  } finally {
+    delete Number.prototype.length;
+  }
 });

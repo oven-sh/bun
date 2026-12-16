@@ -11,6 +11,8 @@ use bun_jsc::{
     JsError, JsResult, MarkedArgumentBuffer, ProxyField, StringBuilder, StringJsc,
 };
 
+use crate::test_runner::pretty_format::{has_index, member};
+
 const DASH: u16 = b'-' as u16;
 const NEGATION: &[u8] = b"no-";
 
@@ -271,7 +273,7 @@ fn get_length(global: &JSGlobalObject, value: JSValue) -> JsResult<JSValue> {
     if value.is_undefined() {
         return Err(cannot_read(global, "undefined", "length"));
     }
-    Ok(value.get(global, "length")?.unwrap_or(JSValue::UNDEFINED))
+    member(global, value, "length")
 }
 
 #[cold]
@@ -569,7 +571,10 @@ impl<'a> OptionDefinition<'a> {
 fn has_eval_option(global: &JSGlobalObject) -> JsResult<bool> {
     let vm = global.bun_vm();
     if vm.worker_ref().is_none() {
-        return Ok(super::process::main_is_eval(vm));
+        return Ok(match vm.module_loader.interactive_eval_script.get() {
+            Some(script) => !script.is_empty(),
+            None => super::process::main_is_eval(vm),
+        });
     }
     // A Worker has the options of the process, or those that it was given.
     let exec_argv = super::process::get_exec_argv(global)?;
@@ -588,11 +593,20 @@ fn has_eval_option(global: &JSGlobalObject) -> JsResult<bool> {
     Ok(false)
 }
 
-/// `process.argv`, and where the arguments of the program start in it.
-fn get_main_args(global: &JSGlobalObject) -> JsResult<Option<(JSValue, u32)>> {
+/// The arguments of the program in `process.argv`.
+fn get_main_args(global: &JSGlobalObject, roots: &mut MarkedArgumentBuffer) -> JsResult<Args> {
     let start = if has_eval_option(global)? { 1 } else { 2 };
     let argv = super::process::get_argv(global)?;
-    Ok(argv.is_array().then_some((argv, start)))
+    if !argv.is_array() {
+        return Ok(Args::Whole(Vec::new()));
+    }
+    copy_args(global, argv, start, roots)
+}
+
+enum ArgsSource {
+    Config(JSValue),
+    /// Copied before a getter of the config can change `process.argv`.
+    Process(Args),
 }
 
 enum Args {
@@ -615,8 +629,7 @@ fn copy_args(
         0
     });
     while let Some(element) = elements.next()? {
-        let index = JSValue::js_number_from_uint64((elements.i - 1).into());
-        if element.is_undefined() && !args.has_own_property_value(global, index)? {
+        if element.is_undefined() && !has_index(global, args, elements.i - 1)? {
             return Ok(Args::UpToHole(copy));
         }
         roots.append(element);
@@ -933,8 +946,8 @@ fn parse_args_impl(
         Ok(value.filter(|it| !it.is_undefined_or_null()))
     };
     let args = match get("args")? {
-        Some(args) => Some((args, 0)),
-        None => get_main_args(global)?,
+        Some(args) => ArgsSource::Config(args),
+        None => ArgsSource::Process(get_main_args(global, roots)?),
     };
     let strict = get("strict")?.unwrap_or(JSValue::TRUE);
     let allow_positionals =
@@ -943,7 +956,7 @@ fn parse_args_impl(
     let allow_negative = get("allowNegative")?.unwrap_or(JSValue::FALSE);
     let options = get("options")?;
 
-    if let Some((args, _)) = args {
+    if let ArgsSource::Config(args) = args {
         validate_array(global, args, Subject::Argument("args"))?;
     }
     let flag = |value, name| validate_boolean(global, value, Subject::Argument(name));
@@ -980,8 +993,8 @@ fn parse_args_impl(
     };
 
     let args = match args {
-        Some((args, start)) => copy_args(global, args, start, roots)?,
-        None => Args::Whole(Vec::new()),
+        ArgsSource::Config(args) => copy_args(global, args, 0, roots)?,
+        ArgsSource::Process(args) => args,
     };
     let tokens = args_to_tokens(global, args, &config.options, roots)?;
 

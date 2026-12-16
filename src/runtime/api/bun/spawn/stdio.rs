@@ -254,77 +254,37 @@ impl Stdio {
             return out_stdio.extract_blob(cx.global(), blob, i);
         }
 
-        match body {
-            webcore::body::Value::Null | webcore::body::Value::Empty => {
-                *out_stdio = Stdio::Ignore;
-                return Ok(());
-            }
-            webcore::body::Value::Used => {
-                return Err(cx
-                    .global()
-                    .err(
-                        jsc::ErrorCode::BODY_ALREADY_USED,
-                        format_args!("Body already used"),
-                    )
-                    .throw());
-            }
-            webcore::body::Value::Error(err) => {
-                return Err(cx.global().throw_value(err.to_js(cx.global())));
+        if matches!(body, webcore::body::Value::Locked(_)) {
+            if flavor == Flavor::Sync {
+                return Err(cx.global().throw_invalid_arguments(format_args!(
+                    "ReadableStream cannot be used in sync mode"
+                )));
             }
 
-            // handled above.
-            webcore::body::Value::Blob(_)
-            | webcore::body::Value::WTFStringImpl(_)
-            | webcore::body::Value::InternalBlob(_) => unreachable!(),
-            webcore::body::Value::Locked(_) => {
-                if flavor == Flavor::Sync {
+            match i {
+                0 => {}
+                1 => {
                     return Err(cx.global().throw_invalid_arguments(format_args!(
-                        "ReadableStream cannot be used in sync mode"
+                        "ReadableStream cannot be used for stdout yet. Use \"pipe\" and read subprocess.stdout instead"
                     )));
                 }
-
-                match i {
-                    0 => {}
-                    1 => {
-                        return Err(cx.global().throw_invalid_arguments(format_args!(
-                            "ReadableStream cannot be used for stdout yet. Use \"pipe\" and read subprocess.stdout instead"
-                        )));
-                    }
-                    2 => {
-                        return Err(cx.global().throw_invalid_arguments(format_args!(
-                            "ReadableStream cannot be used for stderr yet. Use \"pipe\" and read subprocess.stderr instead"
-                        )));
-                    }
-                    _ => {
-                        return Err(cx.global().throw_invalid_arguments(format_args!(
-                            "ReadableStream cannot be used for stdio[{i}] yet"
-                        )));
-                    }
+                2 => {
+                    return Err(cx.global().throw_invalid_arguments(format_args!(
+                        "ReadableStream cannot be used for stderr yet. Use \"pipe\" and read subprocess.stderr instead"
+                    )));
                 }
-
-                let stream_value = body.to_readable_stream(cx)?;
-
-                let Some(stream) = webcore::ReadableStream::from_js(stream_value, cx.global())?
-                else {
-                    return Err(cx
-                        .global()
-                        .throw_invalid_arguments(format_args!("Failed to create ReadableStream")));
-                };
-
-                if stream.is_disturbed(cx.global()) || stream.is_locked(cx.global()) {
-                    return Err(cx
-                        .global()
-                        .err(
-                            jsc::ErrorCode::BODY_ALREADY_USED,
-                            format_args!("ReadableStream has already been used"),
-                        )
-                        .throw());
+                _ => {
+                    return Err(cx.global().throw_invalid_arguments(format_args!(
+                        "ReadableStream cannot be used for stdio[{i}] yet"
+                    )));
                 }
-
-                *out_stdio = Stdio::ReadableStream(stream);
             }
         }
 
+        *out_stdio = match body.stream_unless_at_hand(cx)? {
+            Some(stream) => Stdio::ReadableStream(stream),
+            None => Stdio::Ignore,
+        };
         Ok(())
     }
 

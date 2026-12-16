@@ -59,6 +59,8 @@ pub(crate) struct FileSink {
     /// A write or source failure that is not a JS value; a JS one lives on `pipe` and sets `stream_js_error`.
     stream_error: JsCell<Option<streams::StreamError>>,
     stream_js_error: Cell<bool>,
+    /// A write found the other end closed, before anything else failed.
+    reader_closed: Cell<bool>,
     /// `Bun.write` only: why a `flush()` lost its bytes. The source got it too, so an error of its own goes first.
     flush_error: Cell<Option<streams::StreamError>>,
     /// Bytes accepted since `pipe_stream` (`written` counts buffered bytes again when flushed).
@@ -183,10 +185,19 @@ impl FileSink {
     /// `bun.spawn`'s subprocess exited while this `FileSink` was its stdin.
     pub(crate) fn on_attached_process_exit(&self, status: &SpawnStatus) {
         bun_core::scoped_log!(FileSink, "onAttachedProcessExit()");
+        self.stop(!status.is_ok());
+    }
+
+    /// Nothing reads the rest of what `pipe_stream` pipes in. Settles its promise.
+    pub(crate) fn cancel_pipe(&self) {
+        self.stop(true);
+    }
+
+    fn stop(&self, cancel: bool) {
         self.done.set(true);
         if let Some(stream) = self.pipe.take_stream() {
             if let Some(global) = self.js_global() {
-                if !status.is_ok() {
+                if cancel {
                     let _entered = global.bun_vm().enter_event_loop_scope();
                     crate::dispatch::fold(stream.cancel(global));
                 } else {
@@ -209,7 +220,7 @@ impl FileSink {
         // A file writer calls `on_close`, which reads the error, before `on_error`.
         #[cfg(windows)]
         if let Some(err) = event.write_error() {
-            self.record_stream_error(streams::StreamError::Error(err.clone()));
+            self.record_write_error(err);
         }
         #[cfg(windows)]
         let is_teardown = event.is_write_teardown();
@@ -303,7 +314,7 @@ impl WriteHandler for FileSink {
 
     fn on_error(&self, err: sys::Error) {
         bun_core::scoped_log!(FileSink, "onError({:?})", err);
-        self.record_stream_error(streams::StreamError::Error(err.clone()));
+        self.record_write_error(&err);
         if self.pending.is_pending() {
             self.pending.set_result(Err(err));
             if let Some(vm) = self.js_vm() {
@@ -755,7 +766,7 @@ impl FileSink {
             WriteResult::Err(err) => {
                 self.update_ref(false);
                 // On POSIX and for a disk file, `flush()` does not call `on_error`, and `pending` still has `Ok(consumed)`.
-                self.record_stream_error(streams::StreamError::Error(err.clone()));
+                self.record_write_error(&err);
                 self.done.set(true);
                 if self.pending.is_pending() {
                     self.pending.set_result(Err(err));
@@ -822,6 +833,7 @@ impl FileSink {
             }
             WriteResult::Err(err) => {
                 if self.counting_stream_bytes() && self.flush_error.is_none() {
+                    self.note_write_error(&err);
                     self.flush_error
                         .set(Some(streams::StreamError::Error(err.clone())));
                 }
@@ -897,9 +909,7 @@ impl FileSink {
     fn count_stream_bytes(&self, rc: &WriteResult, encoded_len: usize) {
         let counted = self.stream_bytes.get().unwrap_or(0);
         match rc {
-            WriteResult::Err(err) => {
-                self.record_stream_error(streams::StreamError::Error(err.clone()))
-            }
+            WriteResult::Err(err) => self.record_write_error(err),
             WriteResult::Done(n) => self.stream_bytes.set(Some(counted + *n as u64)),
             _ => self.stream_bytes.set(Some(counted + encoded_len as u64)),
         }
@@ -908,6 +918,23 @@ impl FileSink {
     /// Only `Bun.write(dest, stream)` reads the count; nothing else pays for the encoded length.
     fn counting_stream_bytes(&self) -> bool {
         self.stream_bytes.get().is_some()
+    }
+
+    fn record_write_error(&self, err: &sys::Error) {
+        self.note_write_error(err);
+        self.record_stream_error(streams::StreamError::Error(err.clone()));
+    }
+
+    fn note_write_error(&self, err: &sys::Error) {
+        if !self.has_stream_error() && matches!(err.get_errno(), sys::E::EPIPE | sys::E::ECONNRESET)
+        {
+            self.reader_closed.set(true);
+        }
+    }
+
+    /// Why `pipe_stream`'s promise rejected: nothing reads this sink any more.
+    pub(crate) fn reader_closed(&self) -> bool {
+        self.reader_closed.get()
     }
 
     fn record_stream_error(&self, err: streams::StreamError) {
@@ -1013,7 +1040,7 @@ impl FileSink {
                 sys::Result::Ok(())
             }
             WriteResult::Err(e) => {
-                self.record_stream_error(streams::StreamError::Error(e.clone()));
+                self.record_write_error(&e);
                 self.done.set(true);
                 if has_pending {
                     self.pending.set_result(Err(e));
@@ -1076,7 +1103,7 @@ impl FileSink {
             }
             WriteResult::Err(err) => {
                 // `writer.end()` below runs `on_close`, which settles a piped stream with it.
-                self.record_stream_error(streams::StreamError::Error(err.clone()));
+                self.record_write_error(&err);
                 self.done.set(true);
                 if has_pending {
                     // A backpressured write() left its promise outstanding.
@@ -1295,6 +1322,7 @@ impl FileSink {
             pipe: streams::PipeCell::default(),
             stream_error: JsCell::new(None),
             stream_js_error: Cell::new(false),
+            reader_closed: Cell::new(false),
             flush_error: Cell::new(None),
             stream_bytes: Cell::new(None),
             pump_promise_ref: Cell::new(None),

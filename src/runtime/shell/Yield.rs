@@ -15,6 +15,7 @@ use crate::shell::io_reader::IOReader;
 use crate::shell::io_writer::{ChildPtr, IOWriter, on_io_writer_chunk};
 use crate::shell::states::cmd::{Cmd, JsRedirect};
 use crate::shell::states::pipeline::Pipeline;
+use crate::shell::stdin_pipe::StdinPipe;
 use crate::shell::{ExitCode, ShellErr};
 
 /// A "continuation" of the shell interpreter. Shell state-machine functions
@@ -55,6 +56,8 @@ pub(crate) enum Yield {
     Spawn(NodeId),
     /// Applies the redirect, then starts the builtin.
     BuiltinJsRedirect(NodeId, JsRedirect),
+    /// The command is over. Steps it again without the pipe.
+    FinishStdinPipe(NodeId, StdinPipe),
     /// See `IOReader::finish_listeners`.
     OnIoReaderDone(Rc<IOReader>, Option<bun_sys::Error>),
     /// See `IOWriter::fail_pending_writers`.
@@ -152,10 +155,15 @@ impl Yield {
                 Yield::Spawn(cmd) => Cmd::spawn(interp, cmd),
                 Yield::BuiltinJsRedirect(cmd, redirect) => {
                     match Builtin::init_js_redirect(interp, cmd, redirect) {
-                        Ok(()) => interp.with_mut(|interp| Builtin::start(interp, cmd)),
+                        Ok(None) => interp.with_mut(|interp| Builtin::start(interp, cmd)),
+                        Ok(Some(failed)) => failed,
                         Err(_) => Yield::Failed(cmd),
                     }
                 }
+                Yield::FinishStdinPipe(cmd, pipe) => match interp.finish_stdin_pipe(pipe) {
+                    Ok(()) => Yield::Next(cmd),
+                    Err(_) => Yield::Failed(cmd),
+                },
                 Yield::OnIoReaderDone(reader, err) => reader.finish_listeners(interp, err.as_ref()),
                 // `None`: an inline completion made `child` cancel its chunks, so it has finished.
                 Yield::OnIoWriterError(writer, err, child) => writer

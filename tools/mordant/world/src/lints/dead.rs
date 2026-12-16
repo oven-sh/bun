@@ -75,10 +75,6 @@ impl<'a> Dead<'a> {
     }
 
     fn add_touches(&mut self, world: &World, uses: &Uses) {
-        let subjects = self.claims.values().flat_map(|it| &it.0.subject);
-        let mut names = FastSet::from_iter(subjects.filter_map(|it| world.sym(&it.name)));
-        // What other crates declare is not recorded, and can have any name.
-        names.insert(Sym::default());
         let named = |slot| match slot {
             Slot::Static(def) => [Some(world.def(def).name), None],
             Slot::Field(id) => match world.adt(id.adt) {
@@ -86,12 +82,13 @@ impl<'a> Dead<'a> {
                     world.field(id).map(|it| it.name),
                     (adt.variants.get(id.variant as usize)).map(|it| it.name),
                 ],
+                // What other crates declare is not recorded, and can have any name.
                 None => [Some(Sym::default()), None],
             },
         };
         let touches = parallel(&uses.touched, |touched| {
             let all = (touched.iter()).flat_map(|it| named(it.0).map(|name| Some((name?, it.1))));
-            Vec::from_iter(all.flatten().filter(|it| names.contains(&it.0)))
+            Vec::from_iter(all.flatten())
         });
         let mut spans: FastMap<_, Vec<_>> = FastMap::default();
         for (name, span) in touches.into_iter().flatten() {
@@ -109,7 +106,7 @@ impl Pass for Dead<'_> {
         let fields = (world.adts().flat_map(|it| &it.variants)).flat_map(|it| &it.fields);
         let items = world.funcs().map(|it| world.def(it.def));
         let statics = (items.filter(|it| it.kind == DefKind::Static)).map(|it| it.span);
-        let local = (uses.handled.iter().map(|it| it.3)).chain(uses.filled.iter().map(|it| it.2));
+        let local = (uses.handled.iter().map(|it| it.3)).chain(uses.allocated.iter().copied());
         let mut files: FastMap<Sym, FastSet<u32>> = FastMap::default();
         for span in fields.map(|it| it.span).chain(statics).chain(local) {
             files.entry(span.file).or_default().insert(span.lo);

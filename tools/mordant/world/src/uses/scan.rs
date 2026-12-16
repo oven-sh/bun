@@ -595,9 +595,11 @@ impl<'a> Scan<'a> {
         let lent = self.lent.iter().filter(|it| escapes[it.1 as usize]);
         self.out.extend(lent.map(|it| Event::Lent(it.0)));
         for (local, decl) in (0..).zip(&self.body.locals) {
-            let is_unread = !escapes[local as usize] && tested[local as usize].is_none();
-            if let Some(name) = decl.name.filter(|_| is_unread && self.is_new_memory(local)) {
-                self.out.push(Event::Filled(name, decl.span));
+            if let Some(name) = decl.name.filter(|_| self.is_new_memory(local)) {
+                self.out.push(Event::Allocated(decl.span));
+                if !escapes[local as usize] && tested[local as usize].is_none() {
+                    self.out.push(Event::Filled(name, decl.span));
+                }
             }
         }
         let (mut known, nowhere) = (FastSet::default(), Span::default());

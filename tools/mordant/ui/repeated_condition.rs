@@ -70,6 +70,25 @@ pub fn changed_in_a_closure(frame: &Frame, it: Option<u8>) {
     }
 }
 
+pub struct Polls<'a>(&'a Frame);
+
+impl Drop for Polls<'_> {
+    fn drop(&mut self) {
+        self.0.polls.set(1);
+    }
+}
+
+pub fn changed_by_a_drop<'a>(frame: &'a Frame, it: Option<Polls<'a>>, or: Polls<'a>) -> Polls<'a> {
+    if frame.polls.get() > 0 {
+        std::process::exit(1);
+    }
+    let kept = it.unwrap_or(or);
+    if frame.polls.get() > 0 {
+        act(1);
+    }
+    kept
+}
+
 pub fn other_index(items: &[bool]) {
     let mut at = 0;
     if items[at] {

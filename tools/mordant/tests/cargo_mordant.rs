@@ -2832,3 +2832,60 @@ fn forgotten_field_sees_a_tree_that_another_member_rebuilds() {
     assert!(stderr.contains("reads most of `A`"), "{stderr}");
     assert!(!stderr.contains("reads most of `B`"), "{stderr}");
 }
+
+const LINUX_AND_WINDOWS: [&str; 4] = [
+    "--target",
+    "x86_64-unknown-linux-gnu",
+    "--target",
+    "x86_64-pc-windows-msvc",
+];
+
+#[test]
+fn never_read_asks_the_target_that_reads_new_memory() {
+    let main = "struct Arena;\nimpl Arena {\n    fn alloc(&self, len: usize) -> &mut [u8] {\n        \
+                vec![0; len].leak()\n    }\n}\nfn main() {\n    let arena = Arena;\n    \
+                let buf = arena.alloc(1);\n    buf[0] = 1;\n    #[cfg(windows)]\n    \
+                if std::env::args().len() > 1 {\n        println!(\"{}\", buf[0]);\n    }\n}\n";
+    let root = workspace("new_memory_two_targets", &[("src/main.rs", main)]);
+    let out = stderr(&cargo_mordant_with(&root, &LINUX_AND_WINDOWS, &[]));
+    assert!(!out.contains("is new memory"), "{out}");
+}
+
+#[test]
+fn never_read_does_not_depend_on_the_order_of_the_targets() {
+    for (here, there) in [("unix", "windows"), ("windows", "unix")] {
+        let main = format!(
+            "#![allow(dead_code)]\n#[cfg({here})]\nmod here {{\n    pub struct Opts {{\n        \
+             pub fd: usize,\n    }}\n    pub fn run(n: usize) {{\n        \
+             let _opts = Opts {{ fd: n }};\n    }}\n}}\n#[cfg({there})]\nmod here {{\n    \
+             pub struct Sock {{\n        pub fd: usize,\n    }}\n    pub fn run(n: usize) {{\n        \
+             let sock = Sock {{ fd: n }};\n        println!(\"{{}}\", sock.fd);\n    }}\n}}\n\
+             fn main() {{\n    here::run(std::env::args().len());\n}}\n"
+        );
+        let root = workspace(&format!("order_{here}"), &[("src/main.rs", &main)]);
+        let out = stderr(&cargo_mordant_with(&root, &LINUX_AND_WINDOWS, &[]));
+        assert!(out.contains("`Opts.fd` is set"), "{here}: {out}");
+    }
+}
+
+#[test]
+fn never_read_only_counts_the_uncompiled_files_that_git_tracks() {
+    let main = "pub struct Opts {\n    pub fd: usize,\n}\nfn run(n: usize) {\n    \
+                let _opts = Opts { fd: n };\n}\nfn main() {\n    run(std::env::args().len());\n}\n";
+    let other = "fn read(it: &Opts) -> usize {\n    it.fd\n}\n";
+    let root = workspace(
+        "untracked",
+        &[("src/main.rs", main), ("src/other.rs", other)],
+    );
+    let git = |args: &[&str]| {
+        let status = Command::new("git").args(args).current_dir(&root).status();
+        assert!(status.expect("run git").success());
+    };
+    let is_reported = || stderr(&cargo_mordant(&root)).contains("`Opts.fd` is set");
+    assert!(!is_reported(), "without git, every file counts");
+    git(&["init", "-q"]);
+    git(&["add", "Cargo.toml", "src/main.rs"]);
+    assert!(is_reported());
+    git(&["add", "src/other.rs"]);
+    assert!(!is_reported());
+}

@@ -1,6 +1,7 @@
 //! What the run did not compile, such as tests and other configurations, is only known as text.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use crate::ir::{Func, Span};
 use crate::{FastMap, FastSet, Location, World, parallel};
@@ -55,9 +56,17 @@ fn code(mut text: Vec<u8>) -> Vec<u8> {
         let end = match text[at..] {
             [b'/', b'/', next, ..] => {
                 let end = find(&text, at, b"\n");
-                let is_fence = matches!(next, b'/' | b'!') && has(&text[at..end], b"```");
-                is_example = (is_example != is_fence) && matches!(next, b'/' | b'!');
-                if is_example && !is_fence { at + 3 } else { end }
+                let is_doc = matches!(next, b'/' | b'!');
+                let is_fence = is_doc && has(&text[at..end], b"```");
+                is_example ^= is_fence;
+                match is_example && is_doc && !is_fence {
+                    true => at + 3,
+                    false => end,
+                }
+            }
+            [b'\n', ref rest @ ..] if is_example => {
+                is_example = rest.trim_ascii_start().starts_with(b"//");
+                at
             }
             [b'/', b'*', ..] => find(&text, at + 2, b"*/"),
             [b'u', b's', b'e', b' ', ..] if starts_word => {
@@ -223,6 +232,15 @@ fn walk(root: &Path, dir: &Path, files: &mut FastSet<String>) {
     }
 }
 
+/// The files that every checkout has, if git knows the workspace.
+fn tracked(root: &Path) -> Option<FastSet<PathBuf>> {
+    let mut git = Command::new("git");
+    git.args(["ls-files", "-z", "--", "*.rs", "Cargo.toml"]);
+    let listed = String::from_utf8(git.current_dir(root).output().ok()?.stdout).ok()?;
+    let files = FastSet::from_iter(listed.split_terminator('\0').map(PathBuf::from));
+    files.contains(Path::new("Cargo.toml")).then_some(files)
+}
+
 impl Text {
     pub fn add(&mut self, world: &World) {
         self.root.clone_from(&world.root);
@@ -335,7 +353,12 @@ impl Text {
         let dirs = paths.flat_map(|it| it.ancestors().skip(1));
         let dirs = FastSet::from_iter(dirs.chain(members.iter().map(PathBuf::as_path)));
         let packages = Packages::new(&self.root, dirs);
-        (packages.0.keys()).for_each(|it| walk(&self.root, it, &mut files));
+        let mut on_disk = FastSet::default();
+        (packages.0.keys()).for_each(|it| walk(&self.root, it, &mut on_disk));
+        if let Some(tracked) = tracked(&self.root) {
+            on_disk.retain(|it| tracked.contains(Path::new(it)));
+        }
+        files.extend(on_disk);
         let mut named: FastMap<&[u8], Vec<usize>> = FastMap::default();
         for (n, it) in subjects.iter().enumerate() {
             named.entry(it.name.as_bytes()).or_default().push(n);
@@ -404,6 +427,9 @@ fn only_code_is_left() {
     let text =
         "a /* b */ 'c' '\\'' \"d\\\"\" r#\"e\"# 'f // g\nuse h;\n/// ```\n/// i\n/// ```\n/// j";
     assert_eq!(left(text).as_deref(), Ok("a'f\ni\n"));
+    let text = "/// ```\n/// a // b\n/// c\n/// ```\n/// d\n/// ```\n/// e\n/// ```\n";
+    assert_eq!(left(text).as_deref(), Ok("ac\ne\n"));
+    assert_eq!(left("/// ```\n/// a\nb\n/// c\n").as_deref(), Ok("a\nb\n"));
     for cut in ["/*", "//", "\"\\", "r#", "r#\"", "'\\", "'", "use "] {
         assert!(left(cut).is_ok());
     }

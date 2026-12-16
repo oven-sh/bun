@@ -72,7 +72,10 @@ impl<'a> Pure<'a> {
         };
         let hooks = world.may_call().hooks(ty).iter();
         let mut hooks = hooks.filter(|&&it| only_reads(world.name(it)) && world.name(it) != "hash");
-        !world.mentions(ty, &acts) && !world.hides_code(ty) && hooks.all(|&it| self.func(it, open))
+        !world.mentions(ty, &acts)
+            && !world.hides_code(ty)
+            && world.may_call().drops(ty).is_empty()
+            && hooks.all(|&it| self.func(it, open))
     }
 
     /// A function that can call itself counts as one that acts.

@@ -38,6 +38,7 @@ enum Event {
     Cast(Ty, Ty),
     /// What runs, the parameter if the code names what runs, and the type that is given for it.
     Given(Def, Option<Sym>, Ty),
+    Allocated(Span),
     Filled(Sym, Span),
     /// Written other than where the value that has it is built.
     Assigned(Slot),
@@ -110,6 +111,8 @@ pub struct Uses {
     pub compared: FastSet<Def>,
     /// A function, and a variant of its error that a caller has an arm for.
     pub handled: Vec<(Def, Def, u32, Span)>,
+    /// The locals that hold new memory.
+    pub allocated: Vec<Span>,
     /// New memory that is only written.
     pub filled: Vec<(Def, Sym, Span)>,
     /// For each body, where it names a slot.
@@ -175,6 +178,7 @@ impl Uses {
             for event in found.events {
                 match event {
                     Event::Handled(by, of, variant, at) => it.handled.push((by, of, variant, at)),
+                    Event::Allocated(span) => it.allocated.push(span),
                     Event::Filled(name, span) => it.filled.push((func, name, span)),
                     Event::Shown(ty) => raw.push((func, (world.peel_refs(ty), Seen::Printed))),
                     Event::Cast(from, to) => {

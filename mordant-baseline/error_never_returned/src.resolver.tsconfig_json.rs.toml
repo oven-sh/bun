@@ -1,0 +1,2 @@
+[bun_resolver]
+"error_never_returned:src/resolver/tsconfig_json.rs" = 1

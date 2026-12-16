@@ -82,6 +82,7 @@ import {
   type JunitFileSuite,
 } from "./buildkite.ts";
 import { costOfNewTests } from "./ci-cost-of-new-tests.ts";
+import { startedLine } from "./ci-log-phase.mjs";
 import { checkoutVendor } from "./vendor-checkout.ts";
 
 const isX64 = process.arch === "x64";
@@ -1261,8 +1262,10 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
 
       const startedAt = Date.now();
       if (concurrent && saysDuration) {
-        // Where a further try begins. The title of the first alone would be taken for a file that took no time.
+        // Where a further try begins. The title of the first alone would be taken for a file that took no time,
+        // so the first says it in a line that is no title: a job that loses its agent has named what was under way.
         if (attempt > 1) console.log(grouptitle);
+        else console.log(`${getAnsi("gray")}${startedLine(title)}${getAnsi("reset")}`);
         result = await fn(index);
         const seconds = ((Date.now() - startedAt) / 1000).toFixed(2);
         if (result.ok) console.log(`${grouptitle} ${getAnsi("gray")}(${seconds}s)${getAnsi("reset")}`);
@@ -1292,7 +1295,8 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         // Don't open a group mid-phase: it would re-anchor the log viewer's
         // folding for every concurrent title printed after it.
         console.log(label);
-        if (saysDuration && isCI) process.stderr.write(stdoutPreview);
+        // A try that was ended at its time limit stops in the middle of a line, and the next title has to begin one.
+        if (saysDuration && isCI) process.stderr.write(stdoutPreview.replace(/[^\n]$/, "$&\n"));
       } else {
         startGroup(label, () => {
           if (!isCI) return;

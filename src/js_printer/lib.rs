@@ -5353,16 +5353,6 @@ pub(crate) mod __gated_printer {
             }
         }
 
-        /// Node.js names a stack frame after the mapping that covers the start of its method.
-        #[inline]
-        fn add_source_mapping_for_property(&mut self, item: &G::Property) {
-            if self.maps_every_token()
-                && let Some(key) = item.key
-            {
-                self.add_source_mapping(key.loc);
-            }
-        }
-
         pub(crate) fn print_property(&mut self, item_in: &G::Property) {
             let mut item = *item_in;
             if self.dialect != Dialect::Json {
@@ -5386,7 +5376,6 @@ pub(crate) mod __gated_printer {
                 }
 
                 if item.flags.contains(js_ast::flags::Property::IsStatic) {
-                    self.add_source_mapping_for_property(&item);
                     self.print(b"static");
                     self.print_space();
                 }
@@ -5394,19 +5383,16 @@ pub(crate) mod __gated_printer {
                 match item.kind {
                     G::PropertyKind::Get => {
                         self.print_space_before_identifier();
-                        self.add_source_mapping_for_property(&item);
                         self.print(b"get");
                         self.print_space();
                     }
                     G::PropertyKind::Set => {
                         self.print_space_before_identifier();
-                        self.add_source_mapping_for_property(&item);
                         self.print(b"set");
                         self.print_space();
                     }
                     G::PropertyKind::AutoAccessor => {
                         self.print_space_before_identifier();
-                        self.add_source_mapping_for_property(&item);
                         self.print(b"accessor");
                         self.print_space();
                     }
@@ -5418,11 +5404,9 @@ pub(crate) mod __gated_printer {
                         if item.flags.contains(js_ast::flags::Property::IsMethod) {
                             if func.func.flags.contains(G::FnFlags::IsAsync) {
                                 self.print_space_before_identifier();
-                                self.add_source_mapping_for_property(&item);
                                 self.print(b"async");
                             }
                             if func.func.flags.contains(G::FnFlags::IsGenerator) {
-                                self.add_source_mapping_for_property(&item);
                                 self.print(b"*");
                             }
                             if func.func.flags.contains(G::FnFlags::IsAsync) {
@@ -5455,7 +5439,6 @@ pub(crate) mod __gated_printer {
             if self.dialect != Dialect::Json
                 && item.flags.contains(js_ast::flags::Property::IsComputed)
             {
-                self.add_source_mapping_for_property(&item);
                 self.print(b"[");
                 self.print_expr(key, Level::Comma, ExprFlag::none());
                 self.print(b"]");

@@ -483,6 +483,24 @@ describe("NODE_PATH test", () => {
     expect(stdout.toString().trim()).toBe("NODE_PATH from lib works");
   });
 
+  it.concurrent("should find a package that is installed after a failed lookup", async () => {
+    using dir = tempDir("node-path-installed-later", {
+      "index.cjs": `
+        try {
+          require.resolve("@scope/plugin");
+        } catch {
+          require("fs").renameSync(__dirname + "/downloaded", __dirname + "/modules/@scope");
+        }
+        console.log(require("@scope/plugin"));`,
+      "modules": {},
+      "downloaded/plugin/package.json": `{ "name": "@scope/plugin" }`,
+      "downloaded/plugin/index.js": `module.exports = "loaded";`,
+    });
+    expect(
+      await bunRun(["--no-install", join(String(dir), "index.cjs")], { NODE_PATH: join(String(dir), "modules") }),
+    ).toMatchObject({ stdout: "loaded", stderr: "", exitCode: 0 });
+  });
+
   it.concurrent('should follow "exports"', async () => {
     using dir = tempDir("node-path-exports", {
       "index.cjs": `console.log(require("pkg"), require("pkg/sub"), require("pkg/main.js"));`,

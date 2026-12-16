@@ -2573,6 +2573,17 @@ impl<'a> Resolver<'a> {
             for path in node_path.split(|&b| b == delim).filter(|s| !s.is_empty()) {
                 let cwd = bun_core::top_level_dir();
                 let path = bun_sys::typed_spelling(cwd, path, from_portable_rooted);
+                // The cache would go on missing a scope that the running program installs.
+                let is_missing = |name: &[u8]| {
+                    if this.care_about_path_attributes || !name.starts_with(b"@") {
+                        return false;
+                    }
+                    let dir = bun_paths::Path::resolve(&[cwd, &path, name]);
+                    !this.dir_cache.get_or_put(&dir).has_checked_if_exists()
+                        && !bun_sys::exists_z(&dir)
+                };
+                let esm = esm_.filter(|esm| !is_missing(esm.name));
+                let query = PackageQuery { esm, ..query };
                 let status = match this.try_to_resolve_package([&path, b""], &query, out) {
                     // NODE_PATH often names source folders, so unlike in Node.js "exports" hides no file here.
                     Some(MatchStatus::NotFound) => {

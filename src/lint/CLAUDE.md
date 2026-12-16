@@ -43,7 +43,7 @@ One file, `src/lint/<crate>/rules/<name_in_snake_case>.rs`. See [Writing a rule]
   - Bun's own rule: add `"bun/no-foo": [<schema of each option>]` to `src/lint/linter/schema/own.json`. `[]` means no options.
   - A port: the schema comes from upstream. See the header of `src/lint/linter/schema/generate-schemas.mjs`.
   - Then regenerate `schemas.txt` and `data.rs` with that script.
-  - An option from a later release than the one Bun has the rules of: an entry in `src/lint/linter/newer-than-pin.json`, which `generate-schemas.mjs` and `config/generate-oxlint-fields.mjs` read. It has the release (`since`), what the release that Bun follows gives (`from`, left out if the rule has no row there) and what the later one gives (`to`). A generator fails if its input is not `from`, and says to delete the entry if its input is `to` already. Name the option in the two migration guides.
+  - An option from a later release than the one Bun has the rules of: an entry in `src/lint/linter/newer-than-pin.json`, under `typescript-eslint` for `generate-schemas.mjs` and under `oxlint` for `config/generate-oxlint-fields.mjs`. There is no section for another tool. It has the release (`since`), what the release that Bun follows gives (`from`, left out if the rule has no row there) and what the later one gives (`to`). A generator fails if its input is not `from`, and says to delete the entry if its input is `to` already. Name the option in the two migration guides.
 - **On by default?** Almost never. `.recommended()` / `.presets(..)` mirror what upstream's presets turn on. What is on with no config file is `BUILT_IN` in `src/lint/driver/configs.rs`.
 
 ### 3. Document it

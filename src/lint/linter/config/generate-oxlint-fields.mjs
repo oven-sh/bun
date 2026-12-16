@@ -648,7 +648,11 @@ replace(
 // `../newer-than-pin.json`: what a rule's options are in a later oxlint than the one that is probed, for the few options
 // that Bun has from there. `from` is the row that the probed oxlint gives, before the struct is abbreviated, and isn't
 // there if it gives none. `to` is the row of the oxlint of `since`.
+for (const tool of Object.keys(newerThanPin))
+  if (tool !== "oxlint" && tool !== "typescript-eslint")
+    throw new Error(`newer-than-pin.json: no generator reads "${tool}"`);
 for (const [rule, { since, from, to }] of Object.entries(newerThanPin.oxlint)) {
+  if (!(rule in rules)) throw new Error(`${rule}: newer-than-pin.json has it, oxlint ${version} doesn't`);
   if (rows[rule] === to) throw new Error(`${rule}: oxlint ${version} has this row. Delete it from newer-than-pin.json`);
   if (rows[rule] !== from)
     throw new Error(`${rule}: ${rows[rule]} isn't the "from" of newer-than-pin.json. Write the entry again (${since})`);

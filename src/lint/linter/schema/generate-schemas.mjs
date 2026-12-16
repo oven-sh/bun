@@ -82,6 +82,9 @@ for (const [name, rule] of requireFromEslint("./lib/rules")) if (!isFormattingRu
 // options that Bun has from there. `from` and `to` are rules with only what `treeOf` reads: `from` is the rule of the
 // checkout, and isn't there if that has no row, `to` is the rule of the typescript-eslint of `since`.
 const newerThanPin = JSON.parse(readFileSync(join(import.meta.dirname, "../newer-than-pin.json"), "utf8"));
+for (const tool of Object.keys(newerThanPin))
+  if (tool !== "oxlint" && tool !== "typescript-eslint")
+    throw new Error(`newer-than-pin.json: no generator reads "${tool}"`);
 const newer = newerThanPin["typescript-eslint"];
 const typescriptEslintRules = Object.entries(requireFromPlugin("./dist/rules/index.js")).map(([name, rule]) => [
   `@typescript-eslint/${name}`,

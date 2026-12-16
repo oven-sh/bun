@@ -669,7 +669,8 @@ export async function run() {
       stdout: "pipe",
       stderr: "pipe",
     });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    if (!stdout.startsWith("[")) throw new Error(`exit code ${exitCode}\n${stdout}\n${stderr}`);
     type Listed = { id: string; schema: unknown; default_options: unknown };
     const rule = (JSON.parse(stdout) as Listed[]).find(it => it.id === "@typescript-eslint/await-thenable");
     expect({ schema: rule?.schema, default_options: rule?.default_options }).toEqual({

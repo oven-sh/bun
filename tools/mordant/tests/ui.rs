@@ -53,6 +53,7 @@ fn ui() {
             some-still-unchecked-enabled = true
             copied-code-min-statements = 100
             debug-only-code = ["trace", "check_owner"]
+            pure-functions = ["digit_sum"]
             thread-affine-types = ["JsHandle"]
             freed-while-borrowed-releases = ["Pool::release"]
             lock-guard-types = ["Held"]

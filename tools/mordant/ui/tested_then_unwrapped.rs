@@ -57,6 +57,24 @@ fn other() -> bool {
 }
 
 // Flagged.
+fn matched_twice(shape: &Shape) -> usize {
+    if let Shape::Number(_) = shape {
+        return 0;
+    }
+    match shape {
+        Shape::Text(it) => it.len(),
+        Shape::Number(_) => unreachable!(),
+    }
+}
+fn taken_out(shape: &mut Shape) -> String {
+    if !matches!(shape, Shape::Text(_)) {
+        return String::new();
+    }
+    let Shape::Text(it) = std::mem::replace(shape, Shape::Number(0)) else {
+        unreachable!()
+    };
+    it
+}
 fn early_return(job: &Job) -> usize {
     if job.name.is_none() {
         return 0;
@@ -477,6 +495,18 @@ pass! {
             return 0;
         }
         id.unwrap()
+    }
+}
+
+fn matched_once(shape: &mut Shape) -> String {
+    let Shape::Text(it) = std::mem::replace(shape, Shape::Number(0)) else {
+        unreachable!()
+    };
+    it
+}
+fn checked_again(shape: &Shape) {
+    if shape.is_text() {
+        assert!(matches!(shape, Shape::Text(_)));
     }
 }
 

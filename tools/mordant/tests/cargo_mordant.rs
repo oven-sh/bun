@@ -805,12 +805,12 @@ fn list_workspace_lints_prints_one_name_on_each_line() {
         String::from_utf8_lossy(&out.stdout),
         "bare_bool_args\nbool_beside_option\nbool_cluster\nbool_named_like_variant\n\
          bool_picks_one_of_two\nbool_tags_result\nconst_param_copies_code\n\
-         derived_field\nduplicate_body\n\
-         enum_collapsed_to_bool\nerror_never_returned\n\
-         field_valid_only_when\ngeneric_body_not_generic\n\
-         number_as_enum\noption_bool_as_enum\noptions_as_enum\n\
-         reimplemented_helper\n\
-         stringly_state\ntested_then_unwrapped\nunused_pub\n"
+         derived_field\nduplicate_body\nenum_collapsed_to_bool\n\
+         error_never_returned\nfield_valid_only_when\nfound_then_looked_up\n\
+         generic_body_not_generic\nnull_means_absent\nnumber_as_enum\n\
+         option_bool_as_enum\noptions_as_enum\nreimplemented_helper\nstringly_state\n\
+         tested_then_asserted\ntested_then_indexed\ntested_then_unwrapped\n\
+         unused_pub\n"
     );
     assert!(out.status.success());
 }

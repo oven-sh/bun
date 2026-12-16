@@ -5963,7 +5963,7 @@ impl<'a> Resolver<'a> {
                 }
                 ExtendedTSConfig::ExtendsThis => {}
                 ExtendedTSConfig::NotFound => {
-                    self.log.add_warning_fmt(
+                    self.log.add_debug_fmt(
                         None,
                         bun_ast::Loc::EMPTY,
                         format_args!(

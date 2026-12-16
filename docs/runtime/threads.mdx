@@ -88,7 +88,7 @@ Those APIs could add a property to any built-in prototype, so an operation that 
 - Converting the result of a call by a computed name, as in `sum += handlers[name](text)`.
 - Using an entry of a plain object that serves as a dictionary, such as `entries[name].index`.
 
-Everything counts as shared in a program that can load a Node-API addon or run code that wasn't compiled. That includes a program that has an external package, evaluates text, imports a computed path, reads a global by a computed name or calls `process.emit()`. In any other program, loading an addon in a way that the build didn't see throws `ERR_CODE_NOT_COMPILED`, unless the program imports a `.node` file. To allow it, write `process.dlopen(...)` where it's loaded, or embed it with a `require()` of a constant path.
+Everything counts as shared in a program that can load a Node-API addon or run code that wasn't compiled. That includes a program that has an external package, imports a `.node` file, evaluates text, imports a computed path, reads a global by a computed name or calls `process.emit()`. In any other program, loading an addon in a way that the build didn't see throws `ERR_CODE_NOT_COMPILED`. To allow it, write `process.dlopen(...)` where it's loaded, or embed it with a `require()` of a constant path.
 
 A shared array is slowest on a thread that didn't create it. A loop of `push()` and `pop()` on an array that another thread returned took 13 times as long, and about twice as long on a copy. Copy such an array once before a hot loop changes it: `thread.join().slice()`.
 

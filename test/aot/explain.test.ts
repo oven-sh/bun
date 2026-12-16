@@ -2036,7 +2036,7 @@ console.log(sum(process.argv[2]));
         const built = await check(packageCreatesCodeFromStrings);
         expect(built.lines.map(line => line.trim())).toEqual([row]);
 
-        // The row follows the closing lines, which \`explain\` holds to what the entries say.
+        // The row follows the closing lines, which `explain` holds to what the entries say.
         const { lines, causes } = await check(packageCreatesCodeFromStrings, ...textAndJSON);
         const created = causes.filter(cause => sectionOf(cause) === "code-from-strings");
         expect([...new Set(created.map(placeOf))].sort()).toEqual([

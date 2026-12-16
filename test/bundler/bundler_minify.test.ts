@@ -2949,8 +2949,10 @@ describe("bundler", () => {
 
   itMinified("minify/InlinedPartOfImportPathIsBundled", {
     files: {
-      "/entry.js": /* js */ `
+      "/entry.ts": /* ts */ `
+        enum E { S = "v1" }
         for (const f of [
+          async () => { let s = E.S; const m = await import(\`./\${s}.js\`); return m.default ?? 0; },
           async () => { let n = 1; const m = await import(\`./v\${n}.js\`); return m.default ?? 0; },
           async m => { const paths = ["./v1.js"]; m = await import(paths[0]); return m.default; },
           () => { const env = process.env; const off = (!env.FLAG).toString(); return "off=" + off; },
@@ -2962,7 +2964,7 @@ describe("bundler", () => {
     },
     outfile: "/out/entry.js",
     define: { "process.env.FLAG": '"1"', NAME: '"Élan"' },
-    run: { stdout: "1\n1\noff=false\ntrue\nÉa" },
+    run: { stdout: "1\n1\n1\noff=false\ntrue\nÉa" },
   });
 
   itMinified("minify/HiddenImportPathIsNotBundled", {

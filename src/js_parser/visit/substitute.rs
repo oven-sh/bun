@@ -600,7 +600,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
                 // This statement can yet be inlined under an operator
                 let must_stay = !sub.resolves
                     && matches!(
-                        sub.replacement.data,
+                        sub.replacement.unwrap_inlined().data,
                         ExprData::EString(_) | ExprData::ENumber(_) | ExprData::EIf(_)
                     );
                 if must_stay && self.options.bundle && e.phase_without_record().is_some() {

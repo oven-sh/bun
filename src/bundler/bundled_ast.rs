@@ -287,7 +287,7 @@ impl<'arena> BundledAst<'arena> {
                 return;
             }
             self.url_for_css = 'url_for_css: {
-                // Encode as base64
+                // Always base64: esbuild percent-encodes an SVG, but its raw quotes break code that reads the URL back.
                 let encode_len = bun_base64::encode_len(contents);
                 let data_url_prefix_len = b"data:".len() + mime_type.len() + b";base64,".len();
                 let total_buffer_len = data_url_prefix_len + encode_len;

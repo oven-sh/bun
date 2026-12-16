@@ -453,7 +453,6 @@ impl LinkerContext<'_, '_> {
         for &alias in export_aliases {
             let exp = resolved_exports.get(alias).unwrap();
             let mut exp_data = exp.data;
-            ns_export_dependencies.extend(exp.initialized_by);
 
             // If this is an export of an import, reference the symbol that the import
             // was eventually resolved to. We need to do this because imports have

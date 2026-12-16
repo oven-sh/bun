@@ -7818,8 +7818,6 @@ pub mod bv2_impl {
         /// `Found` an `export default X` where `X` is an import in that file
         /// (`Ast::export_default_alias_of_import`).
         pub(crate) default_alias_of: bun_ast::Ref,
-        /// `initialized_by` of the export that was found.
-        pub(crate) initialized_by: Option<bun_ast::Dependency>,
     }
 
     impl Default for ImportTrackerIterator<'_> {
@@ -7829,7 +7827,6 @@ pub mod bv2_impl {
                 value: crate::ImportTracker::default(),
                 import_data: &[],
                 default_alias_of: bun_ast::Ref::NONE,
-                initialized_by: None,
             }
         }
     }

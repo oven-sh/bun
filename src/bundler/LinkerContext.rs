@@ -844,6 +844,10 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             if self.module_preload() {
                 self.mark_preload_entries(&mut worklist)?;
             }
+
+            if self.options.output_format != Format::InternalBakeDev {
+                crate::linker_context::call_skipped_wrappers::call_skipped_wrappers(self)?;
+            }
         }
 
         {
@@ -3256,7 +3260,6 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
                     .potentially_ambiguous_export_star_refs
                     .slice(),
                 default_alias_of,
-                initialized_by: matching_export.initialized_by,
             };
         }
 
@@ -3409,7 +3412,6 @@ impl<'m, 'a> ImportMatcher<'m, 'a> {
             let next_tracker = advanced.value;
             let status = advanced.status;
             let default_alias_of = advanced.default_alias_of;
-            re_exports.extend(advanced.initialized_by);
             // The override hop has no `NamedImport` for the branches below to
             // report against; the caller pre-checked that the export exists.
             if is_first_hop_override && status != ImportTrackerStatus::Found {

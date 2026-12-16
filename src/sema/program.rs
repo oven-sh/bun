@@ -28,7 +28,9 @@ use self::ambient_patterns::{AmbientPattern, PatternAugmentation};
 pub use self::ambient_patterns::{ImportAttribute, ImportAttributes, ModuleAttribute};
 pub use self::code_file::byte_range_of_node;
 pub use self::code_graph::*;
-pub use self::code_imports::{may_name_type_at_run_time, writes_out_options_without_type};
+pub use self::code_imports::{
+    has_unread_options, may_name_type_at_run_time, writes_out_options_without_type,
+};
 pub use self::code_load::CompileInputs;
 pub use self::earlier_outputs::{BuildFiles, package_around, written_by_build};
 pub use self::retire::{ModuleCell, ReadingTask, ReadingWithoutKeeping};

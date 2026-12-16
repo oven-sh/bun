@@ -120,7 +120,7 @@ diagnostic_codes! {
         InvalidRuntimeSource = 100305, Error, "Internal compiler error: Bun's built-in source code could not be compiled: {0}. This is a bug in Bun";
         InvalidRegExp = 100307, Error, "{0}";
         DependencyHasTypeErrors = 100308, Warning, "The package \"{0}\" has {1} in its compiled TypeScript. They don't stop your build. To list them, run bun check --aot --all";
-        ImportPhaseNotSupported = 100309, Error, "--aot does not support {0} yet";
+        TypeOfPhaseImportIsNotRead = 100309, Warning, "The build can't work out the type that these options specify, so it treats the file according to its extension. Write the type as a literal, as in { with: { type: \"wasm\" } }";
         LibraryFileHasTopLevelCode = 100501, Error, "A library file can only declare functions and types";
         InvalidRegExpFlags = 100515, Error, "Invalid flags \"{0}\" in regular expression";
     }

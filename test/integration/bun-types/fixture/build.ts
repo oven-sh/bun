@@ -118,6 +118,12 @@ builder
   .onLoad({ filter: /a/ }, async () => ({ errors: [{ text: "a" }] }))
   .onEnd(() => ({ errors: [{ text: "a" }] }));
 
+builder.onLoad({ filter: /a/ }, () => ({ warnings: [] }));
+// @ts-expect-error The build fails without contents, errors or warnings.
+builder.onLoad({ filter: /a/ }, () => ({}));
+// @ts-expect-error
+builder.onLoad({ filter: /a/ }, () => ({ contents: undefined }));
+
 async function callPlugin(onResolve: Bun.OnResolveCallback, onLoad: Bun.OnLoadCallback, metafile: Bun.BuildMetafile) {
   for (const { path, kind } of metafile.outputs.a!.imports) {
     const resolved = await onResolve({ path, kind, importer: "", namespace: "file", resolveDir: "" });

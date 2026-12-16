@@ -133,9 +133,8 @@ int bun_epoll_pwait2(int epfd, struct epoll_event *events, int maxevents, const 
             if (LIKELY(ret != -EINTR)) break;
             if (!has_deadline) continue;
             uint64_t now = us_internal_monotonic_ns();
-            /* Past the deadline the process may have been stopped for a long time: one look without a wait, so that what
-             * the sockets were sent meanwhile is dispatched before the timeouts that passed. */
-            uint64_t left = now < deadline_ns ? deadline_ns - now : 0;
+            if (now >= deadline_ns) return 0;
+            uint64_t left = deadline_ns - now;
             remaining_ts.tv_sec  = (time_t) (left / 1000000000ULL);
             remaining_ts.tv_nsec = (long)   (left % 1000000000ULL);
             remaining = &remaining_ts;
@@ -165,7 +164,8 @@ int bun_epoll_pwait2(int epfd, struct epoll_event *events, int maxevents, const 
         if (!IS_EINTR(ret)) break;
         if (!has_deadline) continue;
         uint64_t now = us_internal_monotonic_ns();
-        uint64_t left_ns = now < deadline_ns ? deadline_ns - now : 0;
+        if (now >= deadline_ns) return 0;
+        uint64_t left_ns = deadline_ns - now;
         uint64_t left_ms = (left_ns + 999999ULL) / 1000000ULL;
         timeoutMs = left_ms > (uint64_t) INT_MAX ? INT_MAX : (int) left_ms;
     }
@@ -197,8 +197,8 @@ static int bun_kevent64_wait(int kqfd, struct kevent64_s *eventlist, int nevents
         if (!IS_EINTR(ret)) return ret;
         if (!has_deadline) continue;
         uint64_t now = us_internal_monotonic_ns();
-        /* Past the deadline, one look without a wait: see bun_epoll_pwait2(). */
-        uint64_t left = now < deadline_ns ? deadline_ns - now : 0;
+        if (now >= deadline_ns) return 0;
+        uint64_t left = deadline_ns - now;
         remaining_ts.tv_sec  = (time_t) (left / 1000000000ULL);
         remaining_ts.tv_nsec = (long)   (left % 1000000000ULL);
         remaining = &remaining_ts;

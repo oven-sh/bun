@@ -894,10 +894,11 @@ describe.concurrent("socket", () => {
     expect(exitCode).toBe(0);
   });
 
-  // A poll that a signal interrupts after its deadline looks once more without a wait, and does not report no events:
-  // SIGCONT interrupts epoll_wait() so. The child's timeout is due `untilDue` ms after it is set. The parent stops the
-  // child before that, writes to it, and lets it continue after that. The two waits are for real time, which is what
-  // the deadline is in: one lets the child reach its poll, the other lets the deadline pass.
+  // A sweep follows a poll that did not wait. The poll that waits for the sweep's deadline may return with nothing, or
+  // with what was ready long before: a process that was stopped in it and continues gets EINTR from epoll_wait(), or a
+  // wait that ran out. The child's timeout is due `untilDue` ms after it is set. The parent stops the child before
+  // that, writes to it, and lets it continue after that. The two waits are for real time, which is what the deadline
+  // is in: one lets the child reach its poll, the other lets the deadline pass.
   it.skipIf(isWindows)(
     "a process that continues after its poll's deadline reads a socket before that socket's timeout fires",
     async () => {

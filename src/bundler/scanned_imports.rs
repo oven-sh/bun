@@ -35,9 +35,17 @@ pub(crate) fn report_explicit_phase_import(
         && !record.flags.contains(ImportRecordFlags::WAS_UNRESOLVED);
     let condition = match format {
         Format::Esm if record.source_index.is_invalid() && !is_turned_off => return,
+        Format::Esm if record.phase == ImportPhase::Source => {
+            let specifier = bun_core::fmt::quote(record.original_path);
+            let text = format_args!(
+                "Cannot import the source of {specifier} because it does not load as a WebAssembly file"
+            );
+            return log.add_range_error_fmt(Some(source), record.range, text);
+        }
         Format::Esm => "unless they are external",
         Format::Cjs => "with the \"cjs\" output format",
         Format::Iife => "with the \"iife\" output format",
+        Format::InternalBakeDev if record.phase == ImportPhase::Source => return,
         Format::InternalBakeDev => "in the development server",
     };
     let text = format_args!("Bundling {phase} imports is not supported {condition}");

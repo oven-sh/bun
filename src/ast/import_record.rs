@@ -88,6 +88,7 @@ impl<'a> ImportRecord<'a> {
     pub fn set_attributes(&mut self, attributes: ImportAttributes<'a>) {
         self.attributes = attributes;
         self.loader = attributes.loader();
+        self.flags.remove(Flags::WAS_ORIGINALLY_ASSERT);
     }
 }
 
@@ -186,8 +187,12 @@ bitflags::bitflags! {
         /// The source calls `require` by another name, so a path that is not found is left to run time.
         const WAS_ALIASED_REQUIRE = 1 << 26;
 
+        /// A source phase import of a bundled WebAssembly file. Where `phase` is no longer
+        /// `Source`, the source is the default export of the module that it now imports.
+        const IMPORTS_BUNDLED_SOURCE = 1 << 27;
+
         /// `attributes` came after `assert` and not after `with`.
-        const WAS_ORIGINALLY_ASSERT = 1 << 27;
+        const WAS_ORIGINALLY_ASSERT = 1 << 28;
     }
 }
 

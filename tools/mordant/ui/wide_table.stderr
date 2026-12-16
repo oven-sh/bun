@@ -56,7 +56,7 @@ LL | const OWN_NAME: &[u64] = &counting::<400>(1);
    = help: narrow the fields, and store offsets into one blob in place of references
 
 warning: the 200 entries of `BEHIND_A_THIN_REFERENCE` take 8 bytes each and need 1: 1400 bytes are spare
-  --> $DIR/wide_table.rs:144:1
+  --> $DIR/wide_table.rs:145:1
    |
 LL | static BEHIND_A_THIN_REFERENCE: &[u64; 200] = &counting(1);
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -64,7 +64,7 @@ LL | static BEHIND_A_THIN_REFERENCE: &[u64; 200] = &counting(1);
    = help: narrow the fields, and store offsets into one blob in place of references
 
 warning: the 300 entries of `POINTERS` take 8 bytes each and need 4: 1200 bytes are spare
-  --> $DIR/wide_table.rs:146:1
+  --> $DIR/wide_table.rs:147:1
    |
 LL | static POINTERS: [&u64; 300] = [&ONE; 300];
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

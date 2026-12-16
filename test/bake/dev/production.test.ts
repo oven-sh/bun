@@ -398,6 +398,29 @@ export default function () {
     expect(exitCode).toBe(1);
   });
 
+  test.concurrent("a style sheet links to no source map, because none is written", async () => {
+    const router = { root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" };
+    const app = { framework: { fileSystemRouterTypes: [router] }, bundlerOptions: { server: { sourcemap: "linked" } } };
+    using dir = tempDir("bake-production-css-map", {
+      "app.ts": `export default ${JSON.stringify({ app })};`,
+      "server.ts": `export const render = () => {}, prerender = () => ({ files: { "/index.html": "" } });`,
+      "routes/index.ts": `import "../a.css"; export default () => {};`,
+      "a.css": `a { top: 0 }`,
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--app", "./app.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(exitCode, stderr).toBe(0);
+    const [css] = new Bun.Glob("dist/**/*.css").scanSync({ cwd: String(dir), absolute: true });
+    expect(await Bun.file(css).text()).not.toContain("sourceMappingURL");
+  });
+
   test.concurrent.each([
     ["resolves", `build.onLoad({ filter: /index\\.ts$/ }, () => { throw new Error("from the plugin"); });`],
     ["rejects", `throw new Error("from the plugin");`],
@@ -420,6 +443,43 @@ export default function () {
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
     expect(stderr).toContain("error: from the plugin");
     expect(exitCode).toBe(1);
+  });
+
+  test.concurrent("source phase imports run on both sides, and only the file of the client is public", async () => {
+    const router = {
+      root: "routes",
+      style: "nextjs-pages",
+      serverEntryPoint: "./server.ts",
+      clientEntryPoint: "./client.ts",
+    };
+    using dir = tempDir("bake-production-source-phase", {
+      "client.ts": `import source empty from "./empty.wasm"; console.log(empty instanceof WebAssembly.Module);`,
+      "empty.wasm": "\0asm\x01\0\0\0",
+      "app.ts": `export default { app: { framework: ${JSON.stringify({ fileSystemRouterTypes: [router] })} } };`,
+      "server.ts": `export const prerender = async meta => ({ files: { "/index.html": await meta.pageModule.default() } });`,
+      "routes/index.ts": `
+        import source add from "../add.wasm";
+        export default async () =>
+          [new WebAssembly.Instance(add).exports.add(3, 4), add === (await import.source("../add.wasm"))].join();
+      `,
+      // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+      "add.wasm": Buffer.from("AGFzbQEAAAABBwFgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=", "base64"),
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--app", "./app.ts", "--outdir", "./dist"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "inherit",
+    });
+    const exitCode = await proc.exited;
+    const dist = path.join(String(dir), "dist");
+    expect(await Bun.file(path.join(dist, "index.html")).text()).toBe("7,true");
+    const outputs = (pattern: string) => [...new Bun.Glob(pattern).scanSync({ cwd: dist, absolute: true })];
+    expect(outputs("**/*.wasm").map(file => Bun.file(file).size)).toEqual([8]);
+    expect(await Bun.$`${bunExe()} ${outputs("**/*.js")}`.env(bunEnv).text()).toBe("true\n");
+    expect(exitCode).toBe(0);
   });
 
   test.concurrent("functions are not restructured", async () => {

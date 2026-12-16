@@ -16,6 +16,14 @@ LL |         include_bytes!("auxiliary/prose.txt")
    = help: compress at b$DIRld time, and inflate on first use
 
 warning: the 2 files that this module embeds take 1544 bytes of the executable, and about 221 compressed
+  --> $DIR/compressible_embed.rs:15:9
+   |
+LL |         include_bytes!("auxiliary/prose2.txt"),
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: compress at b$DIRld time, and inflate on first use
+
+warning: the 2 files that this module embeds take 1544 bytes of the executable, and about 221 compressed
   --> $DIR/compressible_embed.rs:16:9
    |
 LL |         include_bytes!("auxiliary/prose3.txt"),
@@ -28,6 +36,14 @@ warning: this file takes 2176 bytes of the executable, and about 157 compressed
    |
 LL |     pub static TEXT: &str = asset!("prose.txt");
    |                             ^^^^^^^^^^^^^^^^^^^
+   |
+   = help: compress at b$DIRld time, and inflate on first use
+
+warning: the 2 files that this module embeds take 1544 bytes of the executable, and about 221 compressed
+  --> $DIR/compressible_embed.rs:92:26
+   |
+LL |     pub static B: &str = include_str!("auxiliary/prose2.txt");
+   |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    |
    = help: compress at b$DIRld time, and inflate on first use
 
@@ -71,5 +87,21 @@ LL |         const TEXT: &'static str = include_str!("auxiliary/prose.txt");
    |
    = help: compress at b$DIRld time, and inflate on first use
 
-warning: 9 warnings emitted
+warning: the 2 files that this module embeds take 2940 bytes of the executable, and about 274 compressed
+  --> $DIR/compressible_embed.rs:144:26
+   |
+LL |     pub static A: &str = include_str!("auxiliary/prose.txt");
+   |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: compress at b$DIRld time, and inflate on first use
+
+warning: the 2 files that this module embeds take 2940 bytes of the executable, and about 274 compressed
+  --> $DIR/compressible_embed.rs:145:26
+   |
+LL |     pub static B: &str = include_str!("auxiliary/prose2.txt");
+   |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = help: compress at b$DIRld time, and inflate on first use
+
+warning: 13 warnings emitted
 

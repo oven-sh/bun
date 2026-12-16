@@ -466,10 +466,7 @@ impl<'a> SpawnArgs<'a> {
             EventLoopHandle::Js { .. } => jsc::virtual_machine::VirtualMachine::get()
                 .env_loader()
                 .get(b"PATH"),
-            #[cfg(windows)]
-            EventLoopHandle::Mini(_) => interp.inherited_path(),
             // `fill_env` reads `PATH` from `export_env`.
-            #[cfg(not(windows))]
             EventLoopHandle::Mini(_) => None,
         };
         let mut out = SpawnArgs {
@@ -526,7 +523,7 @@ impl<'a> SpawnArgs<'a> {
             line[len] = 0;
             let line: &'a [u8] = line;
 
-            if key == b"PATH" {
+            if crate::shell::env_map::name_eql(key, b"PATH") {
                 self.path = &line[b"PATH=".len()..len];
             }
 

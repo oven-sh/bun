@@ -1,7 +1,6 @@
 use super::{
-    CodeFailure, CodeImport, CodeImportForm, CodeImportKind, CodeRequest, CodeResolution,
-    ComputedCodeRequest, ExternalKind, Host, ParseOptions, SiteResolution, TranspileSettings,
-    find_file_plainly,
+    CodeFailure, CodeImport, CodeImportKind, CodeRequest, CodeResolution, ComputedCodeRequest,
+    ExternalKind, Host, ParseOptions, SiteResolution, TranspileSettings, find_file_plainly,
 };
 use crate::atom::Interner;
 use crate::bind::Bound;

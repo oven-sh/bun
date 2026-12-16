@@ -5,7 +5,13 @@ type Files = Record<string, string>;
 
 async function run(files: Files, entry: string) {
   using dir = tempDir("tsconfig-extends", files);
-  await using proc = Bun.spawn({ cmd: [bunExe(), entry], env: bunEnv, cwd: String(dir), stdout: "pipe", stderr: "pipe" });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), entry],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout: stdout.trim(), stderr, exitCode };
 }
@@ -38,7 +44,9 @@ const options: Record<string, { files: Files; values: [value: unknown, printed: 
     ],
   },
   useDefineForClassFields: {
-    files: { "index.ts": `class A { set x(value: any) { console.log("set"); } } class B extends A { x = 1; } new B();` },
+    files: {
+      "index.ts": `class A { set x(value: any) { console.log("set"); } } class B extends A { x = 1; } new B();`,
+    },
     values: [
       [true, ""],
       [false, "set"],
@@ -64,7 +72,9 @@ const options: Record<string, { files: Files; values: [value: unknown, printed: 
     ],
   },
   jsxFactory: {
-    files: { "index.tsx": `const h = (type: any) => "h " + type, g = (type: any) => "g " + type; console.log(<div />);` },
+    files: {
+      "index.tsx": `const h = (type: any) => "h " + type, g = (type: any) => "g " + type; console.log(<div />);`,
+    },
     values: [
       ["h", "h div"],
       ["g", "g div"],

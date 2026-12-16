@@ -732,6 +732,24 @@ impl All {
         }
     }
 
+    pub(crate) fn unref_timers(&self, ids: &[core::ops::Range<u64>]) -> usize {
+        let mut count = 0;
+        for node in self.linked_nodes() {
+            count += 1;
+            // SAFETY: linked when collected, and none is freed here. The tag names the owner.
+            unsafe {
+                if (*node).tag == EventLoopTimerTag::TimeoutObject
+                    && let timeout = &*TimeoutObject::from_timer_ptr(node)
+                    && let Some(range) = ids.get(ids.partition_point(|it| it.end <= timeout.id))
+                    && range.contains(&timeout.id)
+                {
+                    timeout.unref_on_own_thread();
+                }
+            }
+        }
+        count
+    }
+
     /// See `RuntimeHooks::end_hot_run_timers`.
     pub(crate) fn end_hot_run(&self, vm: &VirtualMachine, cancel: CancelHotRunTimers) {
         let first_id = self.first_id_of_hot_run.replace(self.last_id.get());

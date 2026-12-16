@@ -33,8 +33,6 @@ unsafe extern "C" {
     fn Bun__JSThreads__ring(mailbox: NonNull<c_void>);
     safe fn Bun__JSThreads__switchContext(vm: &VM, from: u32, to: u32);
     safe fn Bun__JSThreads__trySetTimerOfVM(vm: &VM, seconds: f64) -> bool;
-    #[cfg(windows)]
-    safe fn Bun__JSThreads__createEmptyTask() -> crate::cpp_task::CppTask;
     #[cfg(not(windows))]
     safe fn Bun__JSThreads__wakeOwnerWhenReadable(vm: &VM, owner: u64, descriptor: i32);
     safe fn uws_create_unopened_loop() -> &'static ThreadLoop;
@@ -199,7 +197,7 @@ impl Poller {
         {
             let (vm, port) = (vm.handle_ref().clone(), self.loop_.port());
             let wake = move || {
-                let task = Bun__JSThreads__createEmptyTask();
+                let task = super::runner::Bun__JSThreads__createEmptyTask();
                 super::Owner { vm, id }.post::<crate::cpp_task::CppTask>(task);
             };
             port.stop_watching();

@@ -6,6 +6,7 @@
 
 use core::cell::Cell;
 use core::ffi::{c_int, c_void};
+use core::ops::Range;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
 use std::sync::{Arc, LazyLock};
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use bun_collections::HiveArrayFallback;
 use bun_core::scoped::ScopedFlag as _;
+use bun_event_loop::Task;
 use bun_options_types::schema::api::{DotEnvBehavior, TransformOptions};
 use bun_threading::Guarded;
 
@@ -21,6 +23,7 @@ use super::seats;
 use super::settings::SharedSettings;
 use super::{Blocking, Owner, SharedCell};
 use crate::cpp_task::CppTask;
+use crate::event_loop::QueuedImmediate;
 use crate::virtual_machine::{
     ErrorOrigin, ExceptionList, ExitHandler, InitOptions, UnhandledRejectionScope, VirtualMachine,
     VmThread, isBunTest, runtime_hooks,
@@ -52,6 +55,7 @@ unsafe extern "C" {
     fn Bun__JSThreads__releasePages(start: *mut c_void, length: usize);
     safe fn Bun__JSThreads__stayFor(global: &JSGlobalObject, promise: JSValue) -> JSValue;
     safe fn Bun__JSThreads__wakeWhenSettled(global: &JSGlobalObject, promise: JSValue);
+    pub(super) safe fn Bun__JSThreads__createEmptyTask() -> CppTask;
     safe fn Bun__JSThreads__createTask(
         global: &JSGlobalObject,
         value: JSValue,
@@ -492,8 +496,7 @@ fn exit_if_requested(vm: &VirtualMachine) {
 #[cold]
 pub(crate) fn will_run_tasks(vm: &VirtualMachine) -> bool {
     if vm.is_js_thread() && !vm.is_shutting_down() {
-        // `close_what_is_left` would close what such a task starts, so it returns for one. It cannot while a listener waits.
-        if is_ending(vm) && !vm.jsc_vm().is_entered() {
+        if puts_off_tasks(vm) {
             vm.event_loop().apply_concurrent_ref_delta();
             return false;
         }
@@ -822,7 +825,9 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
             (runtime_hooks().cancel_timers)(vm, None);
             break;
         }
-        close_what_is_left(vm);
+        if !close_what_is_left(vm) {
+            continue;
+        }
         if vm.script_allowed() && seats::may_have_file_polls() {
             // A loop without polls skips its tick, and a wakeup that is left in it would start one heir after another.
             let loop_ = vm.uws_loop();
@@ -830,7 +835,9 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
             vm.auto_tick_active();
             loop_.dec();
             run_event_loop(vm);
-            close_what_is_left(vm);
+            if !close_what_is_left(vm) {
+                continue;
+            }
         }
         if !vm.script_allowed() {
             break;
@@ -861,25 +868,96 @@ pub fn run_until_thread_ends(vm: &VirtualMachine) {
 
 /// It was unref'd, and must not go on as part of the next thread. Nor must what its `close`
 /// listeners start, which is often a timer to connect again.
-fn close_what_is_left(vm: &VirtualMachine) {
-    let _ending = vm.is_ending_js_thread.raise_for_scope();
+///
+/// False if a task of another thread has cut that short, so that the event loop has to go on.
+#[must_use]
+fn close_what_is_left(vm: &VirtualMachine) -> bool {
+    let event_loop = vm.event_loop();
+    let ending = vm.is_ending_js_thread.raise_for_scope();
     let steps: [fn(&VirtualMachine); 3] = [
         VirtualMachine::tick,
-        // node:net emits `close` from one. The next step would wait for the timer of a listener.
+        // node:net emits `close` from one. The next step would wait for what a listener opens.
         |vm| vm.event_loop().tick_immediate_tasks(),
-        VirtualMachine::auto_tick_active,
+        |vm| ImmediatesOfListeners::take(vm).run_and_poll(),
     ];
     for step in steps.iter().cycle() {
         vm.close_what_js_thread_left_open();
         if !vm.script_allowed()
             || !(vm.is_event_loop_alive_despite_errors() || Bun__JSThreads__hasRejectedPromises())
-            || vm.event_loop().has_concurrent_tasks()
-            || seats::has_news()
         {
-            return;
+            return true;
+        }
+        if event_loop.has_tasks_of_other_threads() || seats::has_news() {
+            break;
         }
         step(vm);
     }
+    drop(ending);
+    let mut immediates = ImmediatesOfListeners::take(vm);
+    while !immediates.queue.is_empty() {
+        vm.tick();
+        if !vm.script_allowed() {
+            break;
+        }
+        immediates.run_and_poll();
+    }
+    false
+}
+
+/// Kept apart from other immediates, with those that they queue. Their timers are unref'd.
+struct ImmediatesOfListeners<'a> {
+    vm: &'a VirtualMachine,
+    queue: Vec<QueuedImmediate>,
+    /// In ascending order.
+    timer_ids: Vec<Range<u64>>,
+    number_of_timers: usize,
+}
+
+impl<'a> ImmediatesOfListeners<'a> {
+    fn take(vm: &'a VirtualMachine) -> Self {
+        Self {
+            vm,
+            queue: vm.event_loop().take_immediates(),
+            timer_ids: Vec::new(),
+            number_of_timers: 0,
+        }
+    }
+
+    /// `auto_tick_active`, with these ahead of the others.
+    fn run_and_poll(&mut self) {
+        let (event_loop, hooks) = (self.vm.event_loop(), runtime_hooks());
+        let others = event_loop.take_immediates();
+        event_loop.put_back_immediates(core::mem::take(&mut self.queue));
+        let start = (hooks.least_unused_timer_id)();
+        event_loop.tick_immediate_tasks();
+        self.queue = event_loop.take_immediates();
+        event_loop.put_back_immediates(others);
+
+        self.timer_ids.push(start..(hooks.least_unused_timer_id)());
+        // That walks all timers, so with many it is done for several turns at once.
+        if self.queue.is_empty() || self.timer_ids.len() * 16 >= self.number_of_timers {
+            self.number_of_timers = (hooks.unref_timers)(&self.timer_ids);
+            self.timer_ids.clear();
+        }
+        if !self.queue.is_empty() {
+            // Keeps the poll from blocking.
+            let task = Task::new::<CppTask>(Bun__JSThreads__createEmptyTask());
+            event_loop.enqueue_task_after_yield(task);
+        }
+        self.vm.auto_tick_active();
+    }
+}
+
+impl Drop for ImmediatesOfListeners<'_> {
+    fn drop(&mut self) {
+        (self.vm.event_loop()).put_back_immediates(core::mem::take(&mut self.queue));
+    }
+}
+
+/// `close_what_is_left` would close what a task of another thread starts, so it returns for one. It cannot while a listener waits.
+#[cold]
+pub(crate) fn puts_off_tasks(vm: &VirtualMachine) -> bool {
+    is_ending(vm) && !vm.is_shutting_down() && !vm.jsc_vm().is_entered()
 }
 
 // HOST_EXPORT(Bun__JSThreads__isEnding, c)
@@ -894,7 +972,7 @@ pub(crate) fn excuse_error_if_ending(error: JSValue) {
     }
 }
 
-/// False if a task has come, even if its sender resumes the VM: it can have cut `close_what_is_left` short.
+/// False if a task has come, whose sender may not have seen that.
 fn try_become_idle(vm: &VirtualMachine) -> bool {
     vm.is_idle_js_thread.store(true, Ordering::Release);
     fence(Ordering::SeqCst);

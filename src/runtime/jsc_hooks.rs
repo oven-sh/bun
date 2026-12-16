@@ -1326,6 +1326,8 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
     cron_clear_all_reload: crate::api::cron::CronJob::stop_all_for_reload,
     retroactively_report_discovered_tests,
     cancel_timers,
+    least_unused_timer_id: || runtime_state().timer.last_id.get(),
+    unref_timers: |ids| runtime_state().timer.unref_timers(ids),
     end_hot_run_timers,
     stop_dns_for_vm_teardown,
     stop_active_handles_for_vm_teardown,

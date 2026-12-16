@@ -370,6 +370,11 @@ impl TimeoutObject {
         this
     }
 
+    pub(super) fn unref_on_own_thread(&self) {
+        self.shared.set_refd(false);
+        self.release_loop();
+    }
+
     pub(crate) fn has_ref(&self) -> bool {
         if js_threads::enabled() {
             return self.shared.refd() && !self.shared.is_destroyed();

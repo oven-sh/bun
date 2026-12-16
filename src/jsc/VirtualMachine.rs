@@ -2769,6 +2769,9 @@ pub struct RuntimeHooks {
     /// stopped; the VM keeps running).
     /// Releases `Strong`s, so it runs while the JSC heap is alive.
     pub cancel_timers: fn(vm: &VirtualMachine, only: Option<&crate::ScriptExecutionContext>),
+    pub least_unused_timer_id: fn() -> u64,
+    /// `ids` is in ascending order. Returns how many timers there are in all.
+    pub unref_timers: fn(ids: &[core::ops::Range<u64>]) -> usize,
     /// A `--hot` run ends, before `hot_reload_counter` moves on. The timers of the runs before it are kept.
     pub end_hot_run_timers: fn(vm: &VirtualMachine, cancel: CancelHotRunTimers),
     /// Close the per-VM global DNS resolver's client while all that its queries and polls touch is live. No-op when the resolver was

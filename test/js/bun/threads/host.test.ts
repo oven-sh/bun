@@ -174,6 +174,142 @@ describe("the event loop of a thread", () => {
     ["OK"],
   );
 
+  const leaveSocket = `
+    using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+    const { hostname, port } = server, { once } = require("node:events");
+    async function leaveSocket(onClose) {
+      const socket = require("node:net").connect(port, hostname).on("error", () => {}).on("close", onClose);
+      await once(socket, "connect");
+      return socket.unref();
+    }
+    function postBeforeClose(socket, task) {
+      const controller = new AbortController();
+      controller.signal.onabort = task;
+      socket.on("error", () => new Thread(() => controller.abort()).join());
+    }`;
+
+  for (const [beside, otherWork] of Object.entries({
+    "an unref'd Worker": `const worker = new Worker("./worker.js"); await once(worker, "message"); worker.unref();`,
+    "a task of another thread": `postBeforeClose(socket, () => {});`,
+  })) {
+    prints(
+      `the timer of a close listener does not keep it alive beside ${beside}`,
+      `${leaveSocket}
+       for (const immediates of [0, 1, 2, 101]) {
+         const wait = left => (left ? setImmediate(wait, left - 1) : (setInterval(() => {}, 1e6), console.log(immediates)));
+         await new Thread(async () => {
+           const socket = await leaveSocket(() => wait(immediates));
+           ${otherWork}
+         }).asyncJoin();
+       }`,
+      ["0", "1", "2", "101"],
+      { files: { "worker.js": `postMessage(1); setInterval(() => {}, 1e6);` } },
+    );
+  }
+
+  prints(
+    "does not wait for a timer from the immediate of a close listener",
+    `${leaveSocket}
+     let started = 0, fired = 0;
+     // Only firing shows the wait. For a much longer timer, some other wakeup would end it.
+     const start = () => (started++, setTimeout(() => fired++, 200));
+     for (let i = 0; i < 10; i++) await new Thread(leaveSocket, () => setImmediate(start)).asyncJoin();
+     // One that is due by the time of the poll may fire.
+     console.log(started, fired < 3);`,
+    ["10 true"],
+  );
+
+  prints(
+    "a task that comes ahead of a close listener keeps its timers",
+    `${leaveSocket}
+     for (const call of [start => start(), start => setImmediate(start), start => setImmediate(setImmediate, start)]) {
+       const events = [];
+       await new Thread(async () => {
+         const socket = await leaveSocket(() => (events.push("close"), setImmediate(setImmediate, setImmediate, () => {})));
+         postBeforeClose(socket, () => (events.push("task"), call(() => setTimeout(() => events.push("timer"), 20))));
+       }).asyncJoin();
+       console.log(events.shift(), ...events.sort());
+     }`,
+    Array(3).fill("task close timer"),
+  );
+
+  prints(
+    "a close listener can wait for I/O in a chain of immediates",
+    `${leaveSocket}
+     await new Thread(leaveSocket, async () => {
+       // Before the first task of another thread, the timer would be cancelled.
+       for (const start of [() => require("node:fs/promises").stat("."), () => Bun.sleep(1)]) {
+         const promise = start();
+         while (Bun.peek.status(promise) === "pending") await new Promise(setImmediate);
+         console.log(Bun.peek.status(promise));
+       }
+     }).asyncJoin();`,
+    ["fulfilled", "fulfilled"],
+  );
+
+  prints(
+    "many timers of a close listener are told apart from those of a task",
+    `${leaveSocket}
+     await new Thread(async () => {
+       async function startTimers() {
+         const timers = [];
+         while (timers.push(setTimeout(() => {}, 1e6)) < 200) await new Promise(setImmediate);
+         return timers;
+       }
+       const ofListener = Promise.withResolvers();
+       postBeforeClose(await leaveSocket(() => ofListener.resolve(startTimers())), async () => {
+         const both = await Promise.all([ofListener.promise, startTimers()]);
+         await require("node:fs/promises").stat(".");
+         console.log(...both.map(timers => timers.filter(timer => timer.hasRef()).length));
+         both.flat().forEach(clearTimeout);
+       });
+     }).asyncJoin();`,
+    ["0 200"],
+  );
+
+  prints(
+    "the process exits during the immediates of a close listener",
+    `${gate}${leaveSocket}
+     const isRunning = gate(), again = () => (setImmediate(again), isRunning.open());
+     new Thread(async () => postBeforeClose(await leaveSocket(again), () => {}));
+     isRunning.wait();
+     console.log("exits");
+     process.exit();`,
+    ["exits"],
+    { env: { BUN_DESTRUCT_VM_ON_EXIT: "1" } },
+  );
+
+  for (const [where, close] of Object.entries({
+    "a close listener": "pause()",
+    "a task of a close listener": `const { port1 } = new MessageChannel(); port1.addEventListener("close", pause); port1.close();`,
+  })) {
+    prints(
+      `does not cancel the timers of another thread's plugin after ${where}`,
+      `${gate}${leaveSocket}
+       const files = { "/entry.js": Array.from({ length: 500 }, (_, i) => "import 'm" + i + "';").join("") };
+       const counts = { started: 0, fired: 0 };
+       // Until the last requests have been posted by the time the ending thread goes on.
+       while (counts.started < 20) {
+         const isEnding = gate(), mayEnd = gate(), pause = () => (isEnding.open(), mayEnd.wait());
+         const ending = new Thread(async () => (await Bun.connect({ hostname, port, socket: { data() {}, close() { ${close} } } })).unref());
+         isEnding.wait();
+         async function resolve({ path }) {
+           if (Thread.current === ending) counts.started++, await Bun.sleep(1), counts.fired++;
+           else if (path.slice(1) >= 490) mayEnd.open(), ending.join();
+           return { path, external: true };
+         }
+         const plugins = [{ name: "external", setup: build => build.onResolve({ filter: /^m[0-9]/ }, resolve) }];
+         const builder = new Thread(() => Bun.build({ entrypoints: ["/entry.js"], files, plugins }));
+         await ending.asyncJoin();
+         if (counts.fired !== counts.started) throw new Error(JSON.stringify(counts));
+         await builder.asyncJoin();
+       }
+       console.log("built");`,
+      ["built"],
+      { env: { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" } },
+    );
+  }
+
   prints(
     "a Redis client that connects again from onclose is refused once",
     `using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data(socket) { socket.write("+OK\\r\\n"); } } });

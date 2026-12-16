@@ -745,10 +745,13 @@ impl EventLoop {
     /// Work is queued that the next `tick()` will run: the poll before it must
     /// not block.
     pub fn has_pending_tasks(&self) -> bool {
-        self.queued_task_count() > 0
-            // SAFETY: a read of the length.
-            || unsafe { &*self.plugin_requests.get() }.readable_length() > 0
-            || self.has_concurrent_tasks()
+        self.queued_task_count() > 0 || self.has_tasks_of_other_threads()
+    }
+
+    #[inline]
+    pub(crate) fn has_tasks_of_other_threads(&self) -> bool {
+        // SAFETY: a read of the length.
+        unsafe { &*self.plugin_requests.get() }.readable_length() > 0 || self.has_concurrent_tasks()
     }
 
     pub(crate) fn queued_task_count(&self) -> usize {
@@ -780,7 +783,10 @@ impl EventLoop {
             let batch = self.concurrent_plugin_requests.pop_batch();
             Self::take_concurrent_tasks(plugin_requests, batch);
         }
-        if let Some(request) = plugin_requests.read_item() {
+        if plugin_requests.readable_length() > 0
+            && !crate::js_threads::runner::puts_off_tasks(self.vm_ref())
+            && let Some(request) = plugin_requests.read_item()
+        {
             plugin_requests.reset_head_if_empty();
             return Some(request);
         }
@@ -988,6 +994,16 @@ impl EventLoop {
     pub fn enqueue_immediate_task(&self, task: QueuedImmediate) {
         // SAFETY: `push` only allocates.
         unsafe { &mut *self.immediate_tasks.as_ptr() }.push(task);
+    }
+
+    pub(crate) fn take_immediates(&self) -> Vec<QueuedImmediate> {
+        self.immediate_tasks.take()
+    }
+
+    /// Ahead of those that have been queued since.
+    pub(crate) fn put_back_immediates(&self, mut immediates: Vec<QueuedImmediate>) {
+        immediates.append(&mut self.immediate_tasks.take());
+        self.immediate_tasks.set(immediates);
     }
 
     /// How many immediates wait for the next [`tick_immediate_tasks`](Self::tick_immediate_tasks).

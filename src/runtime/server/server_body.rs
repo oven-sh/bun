@@ -849,7 +849,7 @@ impl UpgradeOptions {
     }
 }
 
-/// Set once the development-mode idle timeout warning was printed, by any server of the process.
+/// Set once the idle timeout warning was printed, by any server of the process.
 static IDLE_TIMEOUT_WARNED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -1378,6 +1378,12 @@ impl<const SSL: bool> NewServer<SSL> {
             new_config.throw_if_routes_need_http2(global)?;
         }
 
+        if new_config.development != self.config.get().development {
+            bun_core::warn!(
+                "A running server keeps its `development` option. Restart it to change that."
+            );
+        }
+
         // Runs before any route is swapped, so a failure leaves the server as it was.
         self.init_dev_server_for_reload(new_config, global)?;
 
@@ -1554,9 +1560,9 @@ impl<const SSL: bool> NewServer<SSL> {
             options.to_js(),
             server_config::FromJSOptions {
                 allow_bake_config: false,
-                may_start_development_server: false,
                 previous_fetch: !self.config.get().on_request.is_empty_or_undefined_or_null(),
                 previous_routes: !self.user_routes.get().is_empty(),
+                previous_development: Some(self.config.get().development),
             },
         )?;
 
@@ -2095,8 +2101,7 @@ impl<const SSL: bool> NewServer<SSL> {
     }
 
     fn add_idle_timeout_warning(&self, resp: uws::AnyResponse) {
-        if self.development.is_development()
-            && !self.config.get().has_idle_timeout
+        if !self.config.get().has_idle_timeout
             && !IDLE_TIMEOUT_WARNED.load(core::sync::atomic::Ordering::Relaxed)
             && !self.vm().transpiler.cli_args().silent
         {

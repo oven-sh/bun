@@ -1694,6 +1694,11 @@ pub(crate) mod __gated_printer {
         }
     }
 
+    fn binds_namespace(s: &S::Import, record: &ImportRecord) -> bool {
+        !s.star_name_loc.is_empty()
+            || (record.flags).contains(ImportRecordFlags::CONTAINS_IMPORT_STAR)
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub(crate) enum Dialect {
         Js,
@@ -6168,22 +6173,7 @@ pub(crate) mod __gated_printer {
                     self.print_import_attributes(import_record);
                     self.print_semicolon_after_statement();
 
-                    if let Some(mi) = &mut self.module_info {
-                        let irp_id = mi.str(import_record.path.text);
-                        let fetch_parameters = mi.fetch_parameters(import_record);
-                        mi.request_module(irp_id, fetch_parameters);
-                        for item in slice_of(s.items).iter() {
-                            let name = self.renamer.name_for_symbol(item.name.ref_);
-                            let alias_id = mi.str(item.alias.slice());
-                            let name_id = mi.str(name);
-                            mi.add_export_info_indirect(
-                                alias_id,
-                                name_id,
-                                irp_id,
-                                fetch_parameters,
-                            );
-                        }
-                    }
+                    self.record_export_from(s, import_record);
                 }
                 StmtData::SLocal(s) => {
                     // `const { a } = await import(…)` whose names are all bound
@@ -6455,8 +6445,7 @@ pub(crate) mod __gated_printer {
                     debug_assert!(self.options.module_type != bundle_opts::Format::InternalBakeDev);
 
                     let record: &ImportRecord = self.import_record(s.import_record_index as usize);
-                    let has_star = !s.star_name_loc.is_empty()
-                        || (record.flags).contains(ImportRecordFlags::CONTAINS_IMPORT_STAR);
+                    let has_star = binds_namespace(s, record);
                     self.print_indent();
                     self.print_space_before_identifier();
                     self.add_source_mapping(stmt.loc);
@@ -6615,60 +6604,7 @@ pub(crate) mod __gated_printer {
                     self.print_import_attributes(record);
                     self.print_semicolon_after_statement();
 
-                    if let Some(mi) = &mut self.module_info {
-                        let irp_id = mi.str(record.path.text);
-                        let fetch_parameters = mi.fetch_parameters(record);
-                        mi.request_module_with_phase(irp_id, fetch_parameters, record.phase);
-
-                        if let Some(name) = &s.default_name {
-                            let local_name = self.renamer.name_for_symbol(name.ref_);
-                            let local_name_id = mi.str(local_name);
-                            if record.phase == ImportPhase::Source {
-                                // `import source x from "mod"` binds the module source, not the default export.
-                                mi.add_import_info_source(irp_id, local_name_id, fetch_parameters);
-                            } else {
-                                let default_id = mi.str(b"default");
-                                mi.add_import_info_single(
-                                    irp_id,
-                                    default_id,
-                                    local_name_id,
-                                    fetch_parameters,
-                                    false,
-                                );
-                            }
-                        }
-
-                        for item in slice_of(s.items).iter() {
-                            let local_name = self.renamer.name_for_symbol(item.name.ref_);
-                            let local_name_id = mi.str(local_name);
-                            let alias_id = mi.str(item.alias.slice());
-                            mi.add_import_info_single(
-                                irp_id,
-                                alias_id,
-                                local_name_id,
-                                fetch_parameters,
-                                false,
-                            );
-                        }
-
-                        if has_star {
-                            let local_name = self.renamer.name_for_symbol(s.namespace_ref);
-                            let local_name_id = mi.str(local_name);
-                            if record.phase == ImportPhase::Defer {
-                                mi.add_import_info_namespace_defer(
-                                    irp_id,
-                                    local_name_id,
-                                    fetch_parameters,
-                                );
-                            } else {
-                                mi.add_import_info_namespace(
-                                    irp_id,
-                                    local_name_id,
-                                    fetch_parameters,
-                                );
-                            }
-                        }
-                    }
+                    self.record_import(s, record);
                 }
                 StmtData::SBlock(s) => {
                     self.print_indent();
@@ -6754,6 +6690,67 @@ pub(crate) mod __gated_printer {
                 }
             }
             self.prev_stmt_tag = new_tag;
+        }
+
+        #[inline(never)]
+        fn record_export_from(&mut self, s: &S::ExportFrom, import_record: &ImportRecord) {
+            let Some(mi) = &mut self.module_info else {
+                return;
+            };
+            let irp_id = mi.str(import_record.path.text);
+            let fetch_parameters = mi.fetch_parameters(import_record);
+            mi.request_module(irp_id, fetch_parameters);
+            for item in slice_of(s.items).iter() {
+                let name = self.renamer.name_for_symbol(item.name.ref_);
+                let alias_id = mi.str(item.alias.slice());
+                let name_id = mi.str(name);
+                mi.add_export_info_indirect(alias_id, name_id, irp_id, fetch_parameters);
+            }
+        }
+
+        #[inline(never)]
+        fn record_import(&mut self, s: &S::Import, record: &ImportRecord) {
+            let Some(mi) = &mut self.module_info else {
+                return;
+            };
+            let irp_id = mi.str(record.path.text);
+            let fetch_parameters = mi.fetch_parameters(record);
+            mi.request_module_with_phase(irp_id, fetch_parameters, record.phase);
+
+            if let Some(name) = &s.default_name {
+                let local_name = self.renamer.name_for_symbol(name.ref_);
+                let local_name_id = mi.str(local_name);
+                if record.phase == ImportPhase::Source {
+                    // `import source x from "mod"` binds the module source, not the default export.
+                    mi.add_import_info_source(irp_id, local_name_id, fetch_parameters);
+                } else {
+                    let default_id = mi.str(b"default");
+                    mi.add_import_info_single(
+                        irp_id,
+                        default_id,
+                        local_name_id,
+                        fetch_parameters,
+                        false,
+                    );
+                }
+            }
+
+            for item in slice_of(s.items).iter() {
+                let local_name = self.renamer.name_for_symbol(item.name.ref_);
+                let local_name_id = mi.str(local_name);
+                let alias_id = mi.str(item.alias.slice());
+                mi.add_import_info_single(irp_id, alias_id, local_name_id, fetch_parameters, false);
+            }
+
+            if binds_namespace(s, record) {
+                let local_name = self.renamer.name_for_symbol(s.namespace_ref);
+                let local_name_id = mi.str(local_name);
+                if record.phase == ImportPhase::Defer {
+                    mi.add_import_info_namespace_defer(irp_id, local_name_id, fetch_parameters);
+                } else {
+                    mi.add_import_info_namespace(irp_id, local_name_id, fetch_parameters);
+                }
+            }
         }
 
         /// Always `with`: `assert` is a syntax error since Node.js 22 and Chrome 126.

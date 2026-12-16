@@ -148,7 +148,7 @@ pub mod js_meta {
         pub(crate) needs_export_symbol_from_runtime: bool,
         pub(crate) did_wrap_dependencies: bool,
         pub(crate) needs_synthetic_default_export: bool,
-        /// Of a lazy export: an importer wrote `* as ns`, or a key that is not an identifier.
+        /// Of a lazy export: an importer uses its namespace object, or a key that is not an identifier.
         pub(crate) needs_string_exports: bool,
         /// Entry points are linked together, so one of them may also be a part of another.
         pub(crate) is_imported: bool,

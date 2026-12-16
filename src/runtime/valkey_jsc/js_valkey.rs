@@ -14,7 +14,7 @@ use bun_jsc::{
     self as jsc, GlobalRef, JSArray, JSGlobalObject, JSMap, JSPromise, JSPromiseStrong, JSValue,
     JsCell, JsResult, Strong,
 };
-use bun_ptr::RefPtr;
+use bun_ptr::{OptionCellExt as _, RefPtr};
 use bun_sql_jsc::shared::server_identity;
 use bun_uws as uws;
 use bun_uws::TlsRole;
@@ -236,7 +236,7 @@ pub(crate) struct RefCountedTimer<T> {
     // Must be first (offset 0): `dispatch.rs` recovers `*mut JSValkeyClient`
     // from the fired `*const EventLoopTimer` via `offset_of!(.., timer)`.
     event_loop_timer: Timer::OwnedTimer,
-    held_ref: JsCell<Option<T>>,
+    held_ref: Cell<Option<T>>,
 }
 
 const _: () = assert!(core::mem::offset_of!(RefCountedTimer<()>, event_loop_timer) == 0);
@@ -245,7 +245,7 @@ impl<T> RefCountedTimer<T> {
     fn new(tag: Timer::Tag) -> Self {
         Self {
             event_loop_timer: Timer::OwnedTimer::init_paused(tag),
-            held_ref: JsCell::new(None),
+            held_ref: Cell::new(None),
         }
     }
 
@@ -275,7 +275,7 @@ impl<T> RefCountedTimer<T> {
                 .vm
                 .timer_insert(Timer::OwnedTimer::node(&raw const self.event_loop_timer))
         };
-        if self.held_ref.get().is_none() {
+        if self.held_ref.is_none() {
             self.held_ref.set(Some(hold()));
         }
     }
@@ -297,8 +297,8 @@ impl<T> RefCountedTimer<T> {
 
 impl Drop for JSValkeyClient {
     fn drop(&mut self) {
-        debug_assert!(self.timer.held_ref.get().is_none());
-        debug_assert!(self.reconnect_timer.held_ref.get().is_none());
+        debug_assert!(self.timer.held_ref.is_none());
+        debug_assert!(self.reconnect_timer.held_ref.is_none());
         AutoFlusher::unregister_deferred_microtask_with_type(self, self.vm);
         self.ref_count.assert_no_refs();
     }
@@ -434,10 +434,9 @@ impl JSValkeyClient {
         let protocol_utf8 = protocol_str.to_utf8();
         // Remove the trailing ':' from protocol (e.g., "redis:" -> "redis")
         let p = protocol_utf8.slice();
-        let protocol_slice = if !p.is_empty() && p[p.len() - 1] == b':' {
-            &p[..p.len() - 1]
-        } else {
-            p
+        let protocol_slice = match p {
+            [rest @ .., b':'] => rest,
+            _ => p,
         };
 
         let uri: valkey::Protocol = if !protocol_slice.is_empty() {
@@ -491,12 +490,12 @@ impl JSValkeyClient {
                             "Port 0 is not valid for TCP connections",
                         )));
                     }
-                    if port_value > 65535 {
+                    let Ok(port) = u16::try_from(port_value) else {
                         return Err(cx.global().throw_invalid_arguments(format_args!(
                             "Invalid port number in URL. Port must be a number between 0 and 65535",
                         )));
-                    }
-                    break 'brk u16::try_from(port_value).expect("int cast");
+                    };
+                    break 'brk port;
                 }
             }
         };
@@ -1273,13 +1272,13 @@ impl<const SSL: bool> SocketHandler<SSL> {
             ssl_error.error_no,
             bstr::BStr::new(
                 ssl_error
-                    .reason()
-                    .map_or(b"no reason" as &[u8], |c| c.to_bytes())
+                    .reason
+                    .map_or(b"no reason" as &[u8], |reason| reason.to_cstr().to_bytes())
             ),
             bstr::BStr::new(
                 ssl_error
-                    .code()
-                    .map_or(b"no code" as &[u8], |c| c.to_bytes())
+                    .code
+                    .map_or(b"no code" as &[u8], |code| code.to_cstr().to_bytes())
             ),
         );
         let this = &hold.client;

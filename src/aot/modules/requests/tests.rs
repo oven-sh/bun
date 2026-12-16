@@ -77,9 +77,7 @@ fn with_program_that_loads_code_from_disk(
     };
     let files = [("main.js", main)];
     with_loaded_build_and_options(&files, &default_settings(), options, |build, loaded| {
-        let Ok(bound) = build.bind_modules(loaded) else {
-            panic!("the modules were not bound");
-        };
+        let bound = build.bind_modules(loaded);
         let files = loaded.project(ProjectId::Application).loaded.files();
         check(
             &bound.projects.application.graph,
@@ -166,6 +164,31 @@ fn deferred_import_is_separate_request() {
         let requests = program.graph.requests(program.file("main.js")).iter();
         let phases: Vec<ImportPhase> = requests.map(|request| request.phase).collect();
         assert_eq!(phases, [ImportPhase::Defer, ImportPhase::Evaluation]);
+    });
+}
+
+#[test]
+fn source_phase_import_of_a_file_that_only_a_worker_may_start_asks_for_no_module() {
+    let job =
+        "import source other from './other.ts'; import './last.ts'; postMessage(typeof other);";
+    let files = [
+        (
+            "main.ts",
+            "import { start } from './pool.ts'; start('./job.ts');",
+        ),
+        (
+            "pool.ts",
+            "export const start = (entry: string) => new Worker(entry);",
+        ),
+        ("job.ts", job),
+        ("other.ts", "export default 1;"),
+        ("last.ts", "export {};"),
+    ];
+    with_program(&files, |program| {
+        assert_eq!(program.request_lines("job.ts"), ["request last.ts"]);
+        let answers = program.site_answers("job.ts");
+        let is_erased = matches!(answers[0], (ImportSiteKind::Import(_), SiteAnswer::Erased));
+        assert!(is_erased, "{answers:?}");
     });
 }
 

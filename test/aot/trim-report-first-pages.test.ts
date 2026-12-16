@@ -301,15 +301,12 @@ test("formatters keep the locales that they are made with", async () => {
 });
 
 // Bun's library reads `constructor` from objects that nobody knows. That hands out no constructor of a formatter, which could then be given any locale.
-test.failing(
-  "a formatter keeps its locale beside code that reads `constructor` from what it is handed: every locale for ja",
-  async () => {
-    const beside = await report(
-      `import { readFileSync } from "node:fs"; const day = new Intl.DateTimeFormat("ja"); const rows: { at: number }[] = JSON.parse(readFileSync(process.argv[2]!, "utf8")); for (const row of rows) console.log(day.format(row.at)); Promise.resolve(rows).then(r => console.log(r.length));`,
-    );
-    expect(beside.locales).toBe("locales: ja");
-  },
-);
+test("a formatter keeps its locale beside code that reads `constructor` from what it is handed: every locale for ja", async () => {
+  const beside = await report(
+    `import { readFileSync } from "node:fs"; const day = new Intl.DateTimeFormat("ja"); const rows: { at: number }[] = JSON.parse(readFileSync(process.argv[2]!, "utf8")); for (const row of rows) console.log(day.format(row.at)); Promise.resolve(rows).then(r => console.log(r.length));`,
+  );
+  expect(beside.locales).toBe("locales: ja");
+});
 test.failing("a formatter that is handed to such code keeps its locale: every locale for de", async () => {
   const escapedReport = await report(
     `import { promisify } from "node:util"; const count = new Intl.NumberFormat("de"); const later: any = promisify((x: any, done: any) => done(null, x)); later(count).then((x: any) => console.log(x.format(1)));`,

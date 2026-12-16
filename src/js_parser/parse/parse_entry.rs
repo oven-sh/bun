@@ -3,7 +3,7 @@ use bun_collections::VecExt;
 use bun_sort::SharedSort;
 
 use crate::Error;
-use crate::Macro::{MacroContext, MacroRemap};
+use crate::Macro::MacroRemap;
 use bun_alloc::Arena; // bumpalo::Bump re-export
 use bun_core;
 use bun_core::strings;
@@ -15,6 +15,7 @@ use bun_ast::import_record::{Flags as ImportRecordFlags, ImportRecord};
 use crate::defines::Define;
 use crate::lexer as js_lexer;
 use crate::lower::hoist_test_mocks::MockHoistOrder;
+use crate::lower::import_meta_glob::ImportMetaGlobMode;
 use crate::p::P;
 use crate::parser::{
     Jest, ParseStatementOptions, RuntimeFeatures, RuntimeImports, ScanPassResult, StatementScope,
@@ -22,7 +23,7 @@ use crate::parser::{
 };
 use bun_ast as js_ast;
 use bun_ast::DeclaredSymbol;
-use bun_ast::runtime::TestRunRole;
+use bun_ast::runtime::{ReplaceableExportMap, TestRunRole};
 use bun_ast::{B, E, Expr, G, S, Stmt};
 
 // Named instantiations of `P<'_, TS>`.
@@ -33,12 +34,12 @@ pub type TSXParser<'a, 'log> = P<'a, 'log, true>;
 type BumpVec<'bump, T> = bun_alloc::ArenaVec<'bump, T>;
 
 /// What `Parser::parse_only` parsed.
-pub struct ParsedOnly<'p, 'a> {
+pub struct ParsedOnly<'p, 'a, 'log> {
     pub stmts: &'p [js_ast::Stmt],
-    p: &'p P<'a, 'p, false>,
+    p: &'p P<'a, 'log, false>,
 }
 
-impl<'a> ParsedOnly<'_, 'a> {
+impl<'a> ParsedOnly<'_, 'a, '_> {
     /// An unvisited identifier is its spelling.
     #[inline]
     pub fn name_of(&self, r#ref: js_ast::Ref) -> &'a [u8] {
@@ -93,7 +94,7 @@ pub fn parse_only_text<R>(
     text: &[u8],
     top_level_await: bool,
     jsc_builtin_syntax: bool,
-    f: impl FnOnce(&ParsedOnly<'_, '_>) -> R,
+    f: impl FnOnce(&ParsedOnly<'_, '_, '_>) -> R,
 ) -> Option<R> {
     let arena = bun_alloc::Arena::new();
     let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
@@ -111,7 +112,7 @@ pub fn parse_only_text<R>(
 }
 
 pub struct Parser<'a, 'log> {
-    pub(crate) options: Options<'a>,
+    pub(crate) options: Options<'a, 'log>,
     pub(crate) lexer: js_lexer::Lexer<'a, 'log>,
     pub(crate) source: &'a bun_ast::Source<'a>,
     pub(crate) define: &'a Define,
@@ -120,7 +121,8 @@ pub struct Parser<'a, 'log> {
     pub(crate) orig_error_count: u32,
 }
 
-pub struct Options<'a> {
+/// The AST borrows `'a` and may outlive `'log`.
+pub struct Options<'a, 'log> {
     pub jsx: options::JSX::Pragma,
     pub ts: bool,
     pub keep_names: bool,
@@ -134,18 +136,19 @@ pub struct Options<'a> {
     pub use_define_for_class_fields: bool,
     pub suppress_warnings_about_weird_code: bool,
     pub features: RuntimeFeatures,
+    /// `None` instead of an empty map.
+    pub replace_exports: Option<&'log ReplaceableExportMap>,
 
     pub tree_shaking: bool,
     pub bundle: bool,
     pub code_splitting: bool,
     pub package_version: &'a [u8],
 
-    pub macro_context: Option<MacroContext<'a>>,
     pub macro_remap: Option<&'a MacroRemap>,
 
     pub warn_about_unbundled_modules: bool,
 
-    pub allow_unresolved: &'a options::AllowUnresolved,
+    pub allow_unresolved: &'log options::AllowUnresolved,
 
     pub module_type: options::ModuleType,
     /// The source is one of JavaScriptCore's builtins: `@name` is a name.
@@ -154,8 +157,7 @@ pub struct Options<'a> {
 
     pub transform_only: bool,
 
-    /// `None` leaves `import.meta.glob()` calls untouched.
-    pub import_meta_glob: Option<crate::ImportMetaGlobHost<'a>>,
+    pub import_meta_glob: ImportMetaGlobMode<'log>,
 
     /// Used for inlining the state of import.meta.main during visiting
     pub import_meta_main_value: Option<bool>,
@@ -180,7 +182,7 @@ pub struct Options<'a> {
     pub is_entry_point: bool,
 }
 
-impl<'a> Options<'a> {
+impl Options<'_, '_> {
     /// Field-by-field clone for the bundler's empty-file fallback
     /// (`getEmptyAST(..., opts, ...)` after `caches.js.parse(..., opts, ...)`
     /// returned null). `parse()` consumes `opts`.
@@ -191,13 +193,11 @@ impl<'a> Options<'a> {
     ///
     /// Intentionally NOT carried over (lazy-export / `lazy_export_ast` does
     /// not consult them):
-    /// - `macro_context`, `macro_remap` — macro evaluation runs only on the full
-    ///   parse path.
-    /// - `features.replace_exports` — visit-pass-only; the lazy stub has no
-    ///   user statements to rewrite.
+    /// - `macro_remap` — macro evaluation runs only on the full parse path.
+    /// - `replace_exports`, `import_meta_glob` — the lazy stub has no user statements to rewrite.
     /// - `features.bundler_feature_flags` — `import { feature } from
     ///   "bun:bundle"` cannot appear in a synthetic single-expr AST.
-    pub fn clone_for_lazy_export(&self) -> Options<'a> {
+    pub fn clone_for_lazy_export(&self) -> Self {
         let f = &self.features;
         Options {
             jsx: self.jsx.clone(),
@@ -233,7 +233,6 @@ impl<'a> Options<'a> {
                 set_breakpoint_on_first_line: f.set_breakpoint_on_first_line,
                 trim_unused_imports: f.trim_unused_imports,
                 auto_polyfill_require: f.auto_polyfill_require,
-                replace_exports: Default::default(),
                 dont_bundle_twice: f.dont_bundle_twice,
                 code_coverage: f.code_coverage,
                 lists_loads: f.lists_loads,
@@ -251,11 +250,11 @@ impl<'a> Options<'a> {
                 repl_mode: f.repl_mode,
                 jsx_optimization_inline: f.jsx_optimization_inline,
             },
+            replace_exports: None,
             tree_shaking: self.tree_shaking,
             bundle: self.bundle,
             code_splitting: self.code_splitting,
             package_version: self.package_version,
-            macro_context: None,
             macro_remap: None,
             warn_about_unbundled_modules: self.warn_about_unbundled_modules,
             allow_unresolved: self.allow_unresolved,
@@ -263,7 +262,7 @@ impl<'a> Options<'a> {
             jsc_builtin_syntax: self.jsc_builtin_syntax,
             output_format: self.output_format,
             transform_only: self.transform_only,
-            import_meta_glob: self.import_meta_glob,
+            import_meta_glob: ImportMetaGlobMode::LeaveAsWritten,
             import_meta_main_value: self.import_meta_main_value,
             lower_import_meta_main_for_node_js: self.lower_import_meta_main_for_node_js,
             framework: self.framework,
@@ -320,7 +319,7 @@ impl<'a> Options<'a> {
         self.bundle && !self.features.is_library
     }
 
-    pub fn init(jsx: options::JSX::Pragma, loader: options::Loader) -> Options<'static> {
+    pub fn init(jsx: options::JSX::Pragma, loader: options::Loader) -> Options<'static, 'static> {
         let mut opts = Options {
             ts: loader.is_typescript(),
             jsx,
@@ -331,11 +330,11 @@ impl<'a> Options<'a> {
             use_define_for_class_fields: true,
             suppress_warnings_about_weird_code: true,
             features: RuntimeFeatures::default(),
+            replace_exports: None,
             tree_shaking: false,
             bundle: false,
             code_splitting: false,
             package_version: b"",
-            macro_context: None,
             macro_remap: None,
             warn_about_unbundled_modules: true,
             allow_unresolved: &options::AllowUnresolved::DEFAULT,
@@ -343,7 +342,7 @@ impl<'a> Options<'a> {
             jsc_builtin_syntax: false,
             output_format: options::Format::Esm,
             transform_only: false,
-            import_meta_glob: None,
+            import_meta_glob: ImportMetaGlobMode::LeaveAsWritten,
             import_meta_main_value: None,
             lower_import_meta_main_for_node_js: false,
             framework: None,
@@ -356,12 +355,35 @@ impl<'a> Options<'a> {
     }
 }
 
+/// Implemented by `bun_bundler::transpiler::ParserHost`, which this crate cannot name.
+pub trait Host {
+    /// The strings of the result are in `arena`.
+    fn call_macro(
+        &mut self,
+        arena: &Arena,
+        import_record_path: &[u8],
+        source_dir: &[u8],
+        log: &bun_ast::Log,
+        source: &bun_ast::Source,
+        import_range: bun_ast::Range,
+        caller: Expr,
+        function_name: &[u8],
+    ) -> Result<Expr, Error>;
+
+    /// (absolute directory, glob relative to it)
+    fn resolve_glob_alias(
+        &mut self,
+        importer_dir: &[u8],
+        glob: &[u8],
+    ) -> Option<(Vec<u8>, Vec<u8>)>;
+}
+
 /// The runtime's on-disk cache of transpiled files.
 pub trait TranspilerCache {
     fn get(
         &mut self,
         source: &bun_ast::Source<'_>,
-        options: &Options<'_>,
+        options: &Options<'_, '_>,
         used_jsx: bool,
     ) -> CacheLookup<'_>;
 }
@@ -383,7 +405,7 @@ pub struct ParsedForCache {
 // ── live `Parser::init` ───────────────────────────────────────────────────
 impl<'a, 'log> Parser<'a, 'log> {
     pub fn init(
-        options: Options<'a>,
+        options: Options<'a, 'log>,
         log: &'log bun_ast::Log,
         source: &'a bun_ast::Source<'a>,
         define: &'a Define,
@@ -417,19 +439,21 @@ impl<'a, 'log> Parser<'a, 'log> {
 // surface lands.
 impl<'a, 'log> Parser<'a, 'log> {
     pub fn parse(self) -> Result<crate::Result<'a>, Error> {
-        self.parse_with_cache(None)
+        self.parse_with(None, None)
     }
 
+    /// Without a `host`, macros are disabled and globs have no aliases.
     #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
-    pub fn parse_with_cache(
+    pub fn parse_with(
         mut self,
+        host: Option<&'log mut dyn Host>,
         cache: Option<&mut dyn TranspilerCache>,
     ) -> Result<crate::Result<'a>, Error> {
         #[cfg(target_arch = "wasm32")]
         {
             self.options.ts = true;
             self.options.jsx.parse = true;
-            return self._parse::<true>(cache);
+            return self._parse::<true>(host, cache);
         }
 
         // JSX is no longer part of the parser's monomorphization (it only
@@ -439,9 +463,9 @@ impl<'a, 'log> Parser<'a, 'log> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             if self.options.ts {
-                self._parse::<true>(cache)
+                self._parse::<true>(host, cache)
             } else {
-                self._parse::<false>(cache)
+                self._parse::<false>(host, cache)
             }
         }
     }
@@ -449,7 +473,7 @@ impl<'a, 'log> Parser<'a, 'log> {
     /// Parses, and visits nothing: `f` gets the statements as they were written (nothing folded, dropped or bound).
     /// `Err`: the source does not parse.
     #[cold]
-    pub fn parse_only<R>(self, f: impl FnOnce(&ParsedOnly<'_, 'a>) -> R) -> Result<R, Error> {
+    pub fn parse_only<R>(self, f: impl FnOnce(&ParsedOnly<'_, 'a, '_>) -> R) -> Result<R, Error> {
         let p = &mut JavaScriptParser::init(
             self.bump,
             self.source,
@@ -534,8 +558,7 @@ impl<'a, 'log> Parser<'a, 'log> {
             // re-hash it one identifier reference at a time (≈ one tracked
             // symbol per 16 source bytes). `ensure_total_capacity` is a no-op
             // when the map already retains enough capacity from a prior file.
-            let _ = p
-                .parse_pass_symbol_uses
+            p.parse_pass_symbol_uses
                 .as_mut()
                 .expect("set by the caller for TS")
                 .ensure_total_capacity(p.source.contents.len() / 16);
@@ -641,7 +664,7 @@ impl<'a> JavaScriptParser<'a, '_> {
         expr: Expr,
         runtime_api_call: &'static [u8],
         symbols: js_ast::symbol::List<'a>,
-    ) -> Result<crate::Result<'a>, Error> {
+    ) -> Result<Box<js_ast::Ast<'a>>, Error> {
         let p = self;
 
         // Instead of doing "should_fold_typescript_constant_expressions or features.minify_syntax"
@@ -656,7 +679,7 @@ impl<'a> JavaScriptParser<'a, '_> {
         // The buffer is already arena-backed, so this is a plain move.
         p.symbols = symbols;
 
-        p.prepare_for_visit_pass()?;
+        p.prepare_for_visit_pass();
 
         let mut final_expr = expr;
 
@@ -665,7 +688,7 @@ impl<'a> JavaScriptParser<'a, '_> {
         // instead of letting a user `Temporal` binding capture it.
         if p.options.lower_toml_datetimes {
             let mut temporal_ref: Option<js_ast::Ref> = None;
-            lower_date_time_literals(p, &mut final_expr, &mut temporal_ref)?;
+            lower_date_time_literals(p, &mut final_expr, &mut temporal_ref);
         }
 
         // Optionally call a runtime API function to transform the expression
@@ -687,7 +710,7 @@ impl<'a> JavaScriptParser<'a, '_> {
         });
         let part = js_ast::Part {
             stmts: stmts.into(),
-            symbol_uses: p.take_symbol_uses()?,
+            symbol_uses: p.take_symbol_uses(),
             ..Default::default()
         };
         let mut parts = BumpVec::with_capacity_in(2, p.arena);
@@ -706,13 +729,7 @@ impl<'a> JavaScriptParser<'a, '_> {
             }
             js_ast::ExportsKind::None
         };
-        Ok(crate::Result::Ast(p.to_ast(
-            &mut parts,
-            exports_kind,
-            WrapMode::None,
-            b"",
-            &[],
-        )?))
+        p.to_ast(&mut parts, exports_kind, WrapMode::None, b"", &[])
     }
 }
 
@@ -769,26 +786,25 @@ fn lower_date_time_literals<'a>(
     p: &mut JavaScriptParser<'a, '_>,
     expr: &mut Expr,
     temporal_ref: &mut Option<js_ast::Ref>,
-) -> Result<(), Error> {
+) {
     let mut work: Vec<DateTimeLowerContainer> = Vec::new();
-    lower_one_date_time_literal(p, expr, temporal_ref, &mut work)?;
+    lower_one_date_time_literal(p, expr, temporal_ref, &mut work);
     while let Some(container) = work.pop() {
         match container {
             DateTimeLowerContainer::Object(mut obj) => {
                 for property in obj.properties.slice_mut() {
                     if let Some(value) = &mut property.value {
-                        lower_one_date_time_literal(p, value, temporal_ref, &mut work)?;
+                        lower_one_date_time_literal(p, value, temporal_ref, &mut work);
                     }
                 }
             }
             DateTimeLowerContainer::Array(mut arr) => {
                 for item in arr.items.slice_mut() {
-                    lower_one_date_time_literal(p, item, temporal_ref, &mut work)?;
+                    lower_one_date_time_literal(p, item, temporal_ref, &mut work);
                 }
             }
         }
     }
-    Ok(())
 }
 
 fn lower_one_date_time_literal<'a>(
@@ -796,21 +812,20 @@ fn lower_one_date_time_literal<'a>(
     expr: &mut Expr,
     temporal_ref: &mut Option<js_ast::Ref>,
     work: &mut Vec<DateTimeLowerContainer>,
-) -> Result<(), Error> {
+) {
     match expr.data {
-        js_ast::ExprData::EString(str) if str.toml_datetime().is_some() => {
+        js_ast::ExprData::EString(str) if let Some(kind) = str.toml_datetime() => {
             let ref_ = match *temporal_ref {
                 Some(ref_) => ref_,
                 None => {
                     let ref_ =
-                        p.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"Temporal")?;
+                        p.declare_common_js_symbol(js_ast::symbol::Kind::Unbound, b"Temporal");
                     *temporal_ref = Some(ref_);
                     ref_
                 }
             };
             let (class, text) = {
                 let str = str.get();
-                let kind = str.toml_datetime().expect("infallible: guard checked");
                 (kind.temporal_class(), str.slice8())
             };
             let loc = expr.loc;
@@ -852,12 +867,87 @@ fn lower_one_date_time_literal<'a>(
         js_ast::ExprData::EObject(obj) => work.push(DateTimeLowerContainer::Object(obj)),
         _ => {}
     }
-    Ok(())
+}
+
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
+    /// Whether one of the file's own `import` statements stays. TypeScript drops one whose names are all types.
+    fn keeps_import_statement(&self, parts: &[js_ast::Part]) -> bool {
+        let mut stmts = parts.iter().flat_map(|part| part.stmts.iter());
+        stmts.any(|stmt| {
+            let js_ast::StmtData::SImport(import) = stmt.data else {
+                return false;
+            };
+            let record = &self.import_records.items()[import.import_record_index as usize];
+            let is_generated_or_dropped = record
+                .flags
+                .intersects(ImportRecordFlags::IS_INTERNAL | ImportRecordFlags::IS_UNUSED)
+                || record.range.is_empty()
+                || record.path.namespace == crate::Macro::NAMESPACE;
+            if is_generated_or_dropped {
+                return false;
+            }
+            if !self.options.features.trim_unused_imports || self.options.preserve_unused_imports_ts
+            {
+                return true;
+            }
+            let is_used = |r#ref: js_ast::Ref| {
+                let index = r#ref.inner_index() as usize;
+                match TYPESCRIPT {
+                    true => self.ts_use_counts[index] != 0,
+                    false => self.symbols[index].use_count_estimate != 0,
+                }
+            };
+            let default = import.default_name.map(|name| name.ref_);
+            let star = (!import.star_name_loc.is_empty()).then_some(import.namespace_ref);
+            let items = import.items.iter().map(|item| item.name.ref_);
+            let mut names = default.into_iter().chain(star).chain(items).peekable();
+            names.peek().is_none() || names.any(is_used)
+        })
+    }
+
+    /// Whether a statement of the file itself assigns to `module.exports` or `exports`, which an ES module doesn't have.
+    fn assigns_commonjs_exports(&self, parts: &[js_ast::Part]) -> bool {
+        let stmts = parts.iter().flat_map(|part| part.stmts.iter());
+        let mut pending: Vec<Expr> = stmts
+            .filter_map(|stmt| match stmt.data {
+                js_ast::StmtData::SExpr(statement) => Some(statement.value),
+                _ => None,
+            })
+            .collect();
+        while let Some(expr) = pending.pop() {
+            let js_ast::ExprData::EBinary(binary) = expr.data else {
+                continue;
+            };
+            if binary.op == js_ast::OpCode::BinComma {
+                pending.push(binary.left);
+            } else if binary.op.binary_assign_target() == js_ast::AssignTarget::None {
+                continue;
+            } else if self.is_in_commonjs_exports(binary.left) {
+                return true;
+            }
+            pending.push(binary.right);
+        }
+        false
+    }
+
+    fn is_in_commonjs_exports(&self, mut target: Expr) -> bool {
+        loop {
+            target = match target.data {
+                js_ast::ExprData::EDot(dot) => dot.target,
+                js_ast::ExprData::EIndex(index) => index.target,
+                js_ast::ExprData::EIdentifier(name) => {
+                    return name.ref_.eql(self.module_ref) || name.ref_.eql(self.exports_ref);
+                }
+                _ => return false,
+            };
+        }
+    }
 }
 
 impl<'a, 'log> Parser<'a, 'log> {
     fn _parse<const TS: bool>(
         self,
+        host: Option<&'log mut dyn Host>,
         cache: Option<&mut dyn TranspilerCache>,
     ) -> Result<crate::Result<'a>, Error> {
         bun_crash_handler::scoped_action!(bun_crash_handler::Action::Parse(self.source.path.text));
@@ -872,6 +962,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         } = self;
 
         let p = &mut P::<TS>::init(bump, source, define, lexer, options);
+        p.host = host;
 
         if p.options.features.hot_module_reloading {
             debug_assert!(!p.options.tree_shaking);
@@ -989,7 +1080,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         bun_crash_handler::scoped_action!(bun_crash_handler::Action::Visit(source.path.text));
 
         let mut visit_tracer = bun_core::perf::trace("JSParser::visit");
-        p.prepare_for_visit_pass()?;
+        p.prepare_for_visit_pass();
 
         if p.options.features.react_compiler.is_enabled() {
             let rc_options = bun_react_compiler::ReactCompilerOptions {
@@ -1413,7 +1504,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                         || p.dynamic_import_escaped_records
                             .contains_key(&import_record_id)
                 };
-                let entry = bun_core::handle_oom(by_record.get_or_put(import_record_id));
+                let entry = by_record.get_or_put(import_record_id);
                 if !entry.found_existing {
                     *entry.value_ptr = PerRecord::default();
                 }
@@ -1491,17 +1582,15 @@ impl<'a, 'log> Parser<'a, 'log> {
                 rec.aliases.dedup_by(|a, b| a.slice() == b.slice());
                 let aliases = arena.alloc_slice_copy(&rec.aliases);
                 let items = arena.alloc_slice_copy(&rec.items);
-                bun_core::handle_oom(
-                    p.dynamic_import_aliases.put(
-                        import_record_id,
-                        bun_ast::ast_result::DynamicImportUse {
-                            aliases: bun_ast::StoreSlice::new(aliases),
-                            items: bun_ast::StoreSlice::new(items),
-                            needs_namespace_object: rec.needs_value
-                                || p.dynamic_import_needs_object
-                                    .contains_key(&import_record_id),
-                        },
-                    ),
+                p.dynamic_import_aliases.put(
+                    import_record_id,
+                    bun_ast::ast_result::DynamicImportUse {
+                        aliases: bun_ast::StoreSlice::new(aliases),
+                        items: bun_ast::StoreSlice::new(items),
+                        needs_namespace_object: rec.needs_value
+                            || p.dynamic_import_needs_object
+                                .contains_key(&import_record_id),
+                    },
                 );
             }
         }
@@ -1548,7 +1637,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                             default_name: None,
                             items: bun_ast::StoreSlice::EMPTY,
                             is_single_line: false,
-                            phase_defer: false,
                         },
                         ns_loc,
                     );
@@ -1911,6 +1999,18 @@ impl<'a, 'log> Parser<'a, 'log> {
         if p.is_deoptimized_commonjs() {
             exports_kind = js_ast::ExportsKind::Cjs;
         } else if p.esm_export_keyword.len > 0 || p.top_level_await_keyword.len > 0 {
+            exports_kind = js_ast::ExportsKind::Esm;
+        } else if (uses_exports_ref || uses_module_ref)
+            && p.options.features.commonjs_at_runtime
+            && !p.has_top_level_return
+            && !p.has_with_scope
+            && [&before, &parts, &imports_after_hoisted_mocks]
+                .iter()
+                .any(|parts| p.keeps_import_statement(parts))
+            && !p.assigns_commonjs_exports(&parts)
+        {
+            // An `import` statement makes the file an ES module, where `module` and `exports` are ordinary names:
+            // a file for several module systems asks for `typeof module` first.
             exports_kind = js_ast::ExportsKind::Esm;
         } else if uses_exports_ref || uses_module_ref || p.has_top_level_return || p.has_with_scope
         {
@@ -2281,13 +2381,11 @@ impl<'a, 'log> Parser<'a, 'log> {
                 }
                 let clauses = bun_ast::StoreSlice::from_bump(clauses);
 
-                let namespace_ref = p
-                    .declare_symbol(
-                        js_ast::symbol::Kind::Unbound,
-                        bun_ast::Loc::EMPTY,
-                        b"bun_test_import_namespace_for_internal_use_only",
-                    )
-                    .expect("unreachable");
+                let namespace_ref = p.declare_symbol(
+                    js_ast::symbol::Kind::Unbound,
+                    bun_ast::Loc::EMPTY,
+                    b"bun_test_import_namespace_for_internal_use_only",
+                );
                 let import_stmt = p.s(
                     S::Import {
                         namespace_ref,
@@ -2296,7 +2394,6 @@ impl<'a, 'log> Parser<'a, 'log> {
                         default_name: None,
                         star_name_loc: bun_ast::Loc::EMPTY,
                         is_single_line: false,
-                        phase_defer: false,
                     },
                     bun_ast::Loc::EMPTY,
                 );
@@ -2471,7 +2568,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                                         alias_is_star: false,
                                         is_exported: false,
                                     },
-                                )?;
+                                );
                             }
                         }
                         js_ast::StmtData::SFunction(func) => {
@@ -2569,13 +2666,19 @@ impl<'a, 'log> Parser<'a, 'log> {
             if let Some(record) = import_record {
                 let mut notes = BumpVec::<bun_ast::Data>::new_in(p.arena);
 
+                // `require()` gives the value of the evaluation phase, which is also what a deferred namespace holds.
+                let replacement = match record.phase {
+                    bun_ast::ImportPhase::Evaluation | bun_ast::ImportPhase::Defer => "require",
+                    bun_ast::ImportPhase::Source => "import.source",
+                };
                 notes.push(bun_ast::Data {
                     text: {
                         use std::io::Write;
                         let mut v = Vec::<u8>::new();
                         let _ = write!(
                             &mut v,
-                            "Try require({}) instead",
+                            "Try {}({}) instead",
+                            replacement,
                             bun_core::fmt::QuotedFormatter {
                                 text: record.path.text
                             }

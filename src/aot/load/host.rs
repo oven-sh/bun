@@ -60,6 +60,7 @@ use crate::load::disk_delegation::{
 use crate::load::externals::{contains, is_external};
 use crate::load::import_functions;
 use crate::load::import_meta_glob;
+use crate::load::import_phases::refuse_import_phases;
 use crate::load::is_host_path;
 use crate::load::known_evaluations::{self, CodeBeside};
 use crate::load::loaders::{
@@ -90,6 +91,7 @@ use crate::load::sources::{
 };
 use crate::load::test_runner_names;
 use crate::load::text_for_json_parse::is_taken_by_json_parse;
+use crate::load::top_level_constants::declare_constants;
 use crate::module_keys::{is_url_with_text, loader_name, name_of_text};
 use crate::options::{EntryText, Options};
 use crate::statistics::{Stage, StepClock};
@@ -1115,14 +1117,10 @@ impl LoadHost<'_> {
         request: &mut TransformRequest<'_, 's>,
         source: &mut ParsedSource,
     ) -> TreeChange {
-        let load = &self.input.options.load;
-        if load.runs_tests {
-            let is_entry_point = self.is_entry_point(request.path);
-            let file_of_run = test_runner_names::FileOfTestRun {
-                has_globals_of_vitest: load.has_globals_of_vitest,
-                is_entry_point,
-                may_load_below_vitest: load.entry_point_imports_vitest && !is_entry_point,
-                may_load_in_worker: true,
+        if let Some(run) = self.input.options.load.test_run {
+            let file_of_run = match self.is_entry_point(request.path) {
+                true => test_runner_names::FileOfTestRun::EntryPoint(run),
+                false => test_runner_names::FileOfTestRun::Imported(run),
             };
             if source.kind == SourceKind::Program
                 && test_runner_names::import_used_names(arena, atoms, request, file_of_run)
@@ -1130,7 +1128,7 @@ impl LoadHost<'_> {
             {
                 return TreeChange::Changed;
             }
-            if is_entry_point {
+            if file_of_run.is_entry_point() {
                 return TreeChange::Unchanged;
             }
         }
@@ -1145,7 +1143,7 @@ impl LoadHost<'_> {
         source: &mut ParsedSource,
     ) -> TreeChange {
         let (provider, messages) = (self.input.provider, self.input.messages);
-        let runs_tests = self.input.options.load.runs_tests;
+        let runs_tests = self.input.options.load.runs_tests();
         let modules = &self.modules_with_queries;
         let file = modules.file_behind(request.path).to_vec();
         let change = import_meta_glob::expand_calls(
@@ -1196,11 +1194,20 @@ impl LoadHost<'_> {
                 let beside = CodeBeside {
                     path,
                     read_file: &|file| self.read_embedded_file(path, file),
+                    read_file_at_whole_path: &|file| match is_regular_file(file) {
+                        true => self.disk.read(file).map(Cow::into_owned),
+                        false => None,
+                    },
                 };
                 known_evaluations::write_known_evaluations(arena, atoms, hir, is_module, &beside)
             }
             false => TreeChange::Unchanged,
         }
+    }
+
+    /// A coverage report counts the lines of a factory.
+    fn may_copy_factories(&self, source: &ParsedSource) -> bool {
+        source.kind == SourceKind::Program && !self.input.options.aot.counts_executions
     }
 
     /// The contents of a file that the executable holds where the module at `path` reads it: one of its own package, or an
@@ -1309,7 +1316,7 @@ impl CodeHost for LoadHost<'_> {
         let load = &options.load;
         let directory = to_native(request.directory);
         let is_left_to_run_time = is_import
-            && ((load.runs_tests && contains_char(request.specifier, b'?'))
+            && ((load.runs_tests() && contains_char(request.specifier, b'?'))
                 || is_external(
                     &load.externals,
                     request.specifier,
@@ -1331,6 +1338,40 @@ impl CodeHost for LoadHost<'_> {
             },
             false => HostResolution::Unclaimed,
         }
+    }
+
+    fn prepare_to_resolve<'n>(
+        &self,
+        importer: &'n [u8],
+        imports: &mut dyn Iterator<Item = (&'n [u8], CodeImportKind, CodeImportForm)>,
+    ) {
+        if !self.input.provider.has_resolve_plugins() {
+            return;
+        }
+        let requests = imports.map(|(specifier, kind, form)| CodeRequest {
+            specifier,
+            importer,
+            directory: b"",
+            kind,
+            form,
+        });
+        // As `resolve_code()` asks them.
+        let is_asked_of_plugins = |request: &CodeRequest<'_>| {
+            let specifier = request.specifier;
+            let is_import = request.kind != CodeImportKind::EntryPoint;
+            let may_be_text = matches!(
+                request.form,
+                CodeImportForm::Macro | CodeImportForm::WrittenByHost
+            );
+            is_import
+                && !may_be_text
+                && !specifier.is_empty()
+                && specifier != BUNDLE_MODULE
+                && !specifier.starts_with(FOLDER_OF_DATABASE)
+                && self.runtime_resolution(specifier).is_none()
+        };
+        let requests: Vec<CodeRequest<'_>> = requests.filter(is_asked_of_plugins).collect();
+        self.plugins.resolve_all(&requests);
     }
 
     fn find_code_file(&self, search: &FileSearch<'_>) -> FoundCode {
@@ -1362,7 +1403,7 @@ impl CodeHost for LoadHost<'_> {
                 has_side_effects: false,
             };
         }
-        if !options.load.runs_tests || search.specifier != b"chai" {
+        if !options.load.runs_tests() || search.specifier != b"chai" {
             return found;
         }
         let vitest = FileSearch {
@@ -1478,7 +1519,7 @@ impl CodeHost for LoadHost<'_> {
 
     fn create_module_from_data_url(&self, url: &[u8]) -> Option<Vec<u8>> {
         let options = &self.input.options;
-        if options.load.runs_tests || options.aot.runs_in_place {
+        if options.load.runs_tests() || options.aot.runs_in_place {
             return None;
         }
         let text = EntryText {
@@ -1506,11 +1547,11 @@ impl CodeHost for LoadHost<'_> {
     }
 
     fn holds_modules_with_queries(&self) -> bool {
-        !self.input.options.load.runs_tests
+        !self.input.options.load.runs_tests()
     }
 
     fn has_loader_at_run_time(&self) -> bool {
-        self.input.options.load.runs_tests
+        self.input.options.load.runs_tests()
     }
 
     fn types_asked_where_options_are_unread(&self, path: &[u8]) -> &'static [&'static [u8]] {
@@ -1580,7 +1621,7 @@ impl CodeHost for LoadHost<'_> {
     }
 
     fn declarations_beside_bun_types(&self, are_installed: bool) -> Vec<Vec<u8>> {
-        if !self.input.options.load.runs_tests {
+        if !self.input.options.load.runs_tests() {
             return Vec::new();
         }
         let mut files = vec![runtime_types::OTHER_NAMES_OF_TEST_RUNNER_PATH.to_vec()];
@@ -1719,7 +1760,7 @@ impl CodeHost for LoadHost<'_> {
     }
 
     fn object_prototype_takes_names(&self) -> bool {
-        self.input.options.load.runs_tests
+        self.input.options.load.runs_tests()
     }
 
     fn may_any_file_become_main_module(&self) -> bool {
@@ -1823,19 +1864,20 @@ impl CodeHost for LoadHost<'_> {
             }
         };
         let Some(script_kind) = script_kind_of(loader) else {
-            if loader == Loader::Html && !load.runs_tests && self.input.options.aot.runs_in_place {
+            if loader == Loader::Html && !load.runs_tests() && self.input.options.aot.runs_in_place
+            {
                 let what = b"an import of an HTML page in a program that runs in place";
                 self.refuse_file(what, path);
             }
             let is_blank_json_of_executable = loader == Loader::Json
-                && !load.runs_tests
+                && !load.runs_tests()
                 && !self.input.options.aot.runs_in_place
                 && !is_from_plugin
                 && is_all_whitespace(text);
             let is_refused_by_json_parse = is_blank_json_of_executable
-                || load.runs_tests && loader == Loader::Json && !is_taken_by_json_parse(text);
+                || load.runs_tests() && loader == Loader::Json && !is_taken_by_json_parse(text);
             let is_empty_markdown_of_executable = loader == Loader::Md
-                && !load.runs_tests
+                && !load.runs_tests()
                 && !self.input.options.aot.runs_in_place
                 && !is_from_plugin
                 && is_short_blank_text(text);
@@ -1843,8 +1885,14 @@ impl CodeHost for LoadHost<'_> {
                 let mut parsed = parse_data(loader, plugin_module);
                 let source = parsed_source_mut(&mut parsed.payload);
                 let is_read_by_nobody_later =
-                    !load.runs_tests && !self.input.options.aot.runs_in_place && !is_from_plugin;
-                if let Some(failure) = source.parse_failure.take() {
+                    !load.runs_tests() && !self.input.options.aot.runs_in_place && !is_from_plugin;
+                let is_page_named_otherwise = loader == Loader::Html
+                    && load.runs_tests()
+                    && self.default_loader(path) != Loader::Html;
+                let failure = source.parse_failure.take();
+                let failure = failure
+                    .or_else(|| is_page_named_otherwise.then(|| PAGE_NOT_NAMED_AS_ONE.to_vec()));
+                if let Some(failure) = failure {
                     let options = CompileParseOptions {
                         path,
                         script_kind: Some(ScriptKind::Js),
@@ -1860,6 +1908,7 @@ impl CodeHost for LoadHost<'_> {
                         payload: Some(Box::new(ParsedSource {
                             plugin_module: source.plugin_module.take(),
                             parse_failure: Some(failure),
+                            is_language_assumed: is_page_named_otherwise,
                             refused_at: (source.refused_at.take())
                                 .filter(|_| is_read_by_nobody_later),
                             said_where_type_is_written: source.said_where_type_is_written.take(),
@@ -1867,13 +1916,6 @@ impl CodeHost for LoadHost<'_> {
                             ..ParsedSource::new(SourceKind::Program, Loader::Js)
                         })),
                     };
-                }
-                if loader == Loader::Html
-                    && load.runs_tests
-                    && self.default_loader(path) != Loader::Html
-                {
-                    let failure = Some(PAGE_NOT_NAMED_AS_ONE.to_vec());
-                    parsed_source_mut(&mut parsed.payload).parse_failure = failure;
                 }
                 return parsed;
             }
@@ -1911,7 +1953,7 @@ impl CodeHost for LoadHost<'_> {
                 && !script_kind.is_javascript(),
             every_file_is_a_module: request.options.module_detection == ModuleDetection::Force,
             jsdoc: request.jsdoc,
-            accepts_legacy_octal: load.runs_tests,
+            accepts_legacy_octal: load.runs_tests(),
             ignores_pure_comments: self.input.options.removable.ignores_pure_annotations
                 || hir::find_transpiled_mark(text).is_some(),
         };
@@ -1939,7 +1981,7 @@ impl CodeHost for LoadHost<'_> {
                 && loader_named_by_path(&load.loaders, path).is_none());
         let is_entry_point = is_entry_text || self.is_entry_point(path);
         let fails_where_loaded =
-            load.runs_tests && matches!(served_by, ServedBy::Disk) && !is_from_plugin;
+            load.runs_tests() && matches!(served_by, ServedBy::Disk) && !is_from_plugin;
         let parse_failure = match fails_where_loaded || (is_language_assumed && !is_entry_point) {
             true => describe_parse_failure(&hir, text),
             false => None,
@@ -1967,6 +2009,7 @@ impl CodeHost for LoadHost<'_> {
         if is_only_read_as_typescript || self.runs_despite_its_name(path) {
             hir.check_directive = Some(false);
         }
+        let diagnostics = refuse_import_phases(&hir);
         ParsedCode {
             hir,
             host_values: &[],
@@ -1976,6 +2019,7 @@ impl CodeHost for LoadHost<'_> {
                 parse_failure,
                 is_language_assumed,
                 byte_count: text.len(),
+                diagnostics,
                 ..ParsedSource::new(SourceKind::Program, loader)
             })),
         }
@@ -2009,7 +2053,7 @@ impl CodeHost for LoadHost<'_> {
         request: &mut EarlyTransformRequest<'_, 's>,
         payload: &mut Option<HostPayload>,
     ) -> bool {
-        if self.input.options.load.runs_tests {
+        if self.input.options.load.runs_tests() {
             return false;
         }
         let source = parsed_source_mut(payload);
@@ -2037,7 +2081,7 @@ impl CodeHost for LoadHost<'_> {
         if self.write_import_functions(arena, atoms, request.hir, source) == TreeChange::Changed {
             return TreeChange::ChangedAndUnfinished;
         }
-        let runs_tests = self.input.options.load.runs_tests;
+        let runs_tests = self.input.options.load.runs_tests();
         if runs_tests && hir::find_transpiled_mark(&request.hir.text).is_some() {
             return TreeChange::Unchanged;
         }
@@ -2061,9 +2105,21 @@ impl CodeHost for LoadHost<'_> {
         bound: &Bound<'s>,
         atoms: &Interner<'s>,
     ) -> Vec<CallId> {
-        match self.input.options.load.runs_tests {
+        match self.input.options.load.runs_tests() {
             true => Vec::new(),
             false => known_evaluations::find_settled_evals(hir, bound, atoms),
+        }
+    }
+
+    fn declare_constants<'s>(
+        &self,
+        hir: &mut File<'s>,
+        bound: &Bound<'s>,
+        payload: &mut Option<HostPayload>,
+    ) -> TreeChange {
+        match self.may_copy_factories(parsed_source_mut(payload)) {
+            true => declare_constants(hir, bound),
+            false => TreeChange::Unchanged,
         }
     }
 
@@ -2076,17 +2132,16 @@ impl CodeHost for LoadHost<'_> {
         decisions: &Decisions<'s>,
         payload: &mut Option<HostPayload>,
     ) -> TreeChange {
-        let source = parsed_source_mut(payload);
-        // A coverage report counts the lines of a factory.
-        match source.kind == SourceKind::Program && !self.input.options.aot.counts_executions {
-            true => match copied_factories::copy_factories(arena, atoms, hir, bound, decisions) {
-                // A test may replace the functions of `Object`.
-                TreeChange::Unchanged if !self.input.options.load.runs_tests => {
-                    construct_objects_created_below(arena, atoms, hir, bound)
-                }
-                change => change,
-            },
-            false => TreeChange::Unchanged,
+        if !self.may_copy_factories(parsed_source_mut(payload)) {
+            return TreeChange::Unchanged;
+        }
+        let runs_tests = self.input.options.load.runs_tests();
+        match copied_factories::copy_factories(arena, atoms, hir, bound, decisions) {
+            // A test may replace the functions of `Object`.
+            TreeChange::Unchanged if !runs_tests => {
+                construct_objects_created_below(arena, atoms, hir, bound)
+            }
+            change => change,
         }
     }
 
@@ -2102,7 +2157,7 @@ impl CodeHost for LoadHost<'_> {
             names: self.input.builtin_names,
             platform: self.input.platform,
             replaced: &load.replaced_builtins,
-            runs_tests: load.runs_tests,
+            runs_tests: load.runs_tests(),
             language_members: match self.has_file_that_asks_for_what_unseen_code_finds() {
                 true => LanguageMembers::LeftToUnseenCode,
                 false => LanguageMembers::AskedOfText,
@@ -2115,7 +2170,7 @@ impl CodeHost for LoadHost<'_> {
                 .store(true, Ordering::Relaxed);
         }
         let builtins = &source.builtins;
-        if load.runs_tests
+        if load.runs_tests()
             && (builtins.reaches_module_cache()
                 || builtins.loses_sight_of_module_cache()
                 || builtins.resets_modules())
@@ -2141,7 +2196,7 @@ impl CodeHost for LoadHost<'_> {
         let scan = ScanInput {
             builtin_names: self.input.builtin_names,
             runtime_modules: self.input.runtime_modules,
-            runs_tests: load.runs_tests,
+            runs_tests: load.runs_tests(),
             loads_code_from_disk: self.input.options.aot.loads_code_from_disk,
             is_file: &is_file,
             is_data: &is_data,
@@ -2163,7 +2218,7 @@ impl CodeHost for LoadHost<'_> {
         let modules = source.contents.names.modules.iter();
         let modules = modules.map(|it| HostModuleId(it.module.registry_id()));
         answers.extend(modules.map(HostResolution::Module));
-        if load.runs_tests {
+        if load.runs_tests() {
             let started_in = from_native(&self.input.options.code.working_directory);
             let mocks = find_manual_mocks(request, &started_in, &|path| self.is_file(path));
             source.manual_mocks.clone_from(&mocks);

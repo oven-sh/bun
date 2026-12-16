@@ -158,7 +158,7 @@ impl FileLowering<'_, '_, '_, '_> {
             let value = match (is_exports, first_exports) {
                 (true, Some(first_exports)) => first_exports,
                 (true, None) => lowering.builder.boolean(true),
-                (false, _) => lowering.builder.undefined(),
+                (false, _) => lowering.builder.null(),
             };
             entry_values.push((BindingRef::Symbol(symbol), value));
         }

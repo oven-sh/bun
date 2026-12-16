@@ -1291,6 +1291,15 @@ _ZN3JSC3AOTL18findStringWithAVX2EPKN3WTF15Latin1CharacterEjS4_jj  [AVX, AVX2]
 
 
 # ----------------------------------------------------------------------------
+# The ahead-of-time compiler's search of a UTF-16 string for another. Gate:
+# findInWideString() asks CPUFeatureSet::host() for AVX2 (CPUID and XGETBV).
+# (2 symbols)
+# ----------------------------------------------------------------------------
+_ZN3JSC3AOTL24findInWideStringWithAVX2IDsEEmPKDsjPKT_jj                         [AVX, AVX2]
+_ZN3JSC3AOTL24findInWideStringWithAVX2IN3WTF15Latin1CharacterEEEmPKDsjPKT_jj  [AVX, AVX2]
+
+
+# ----------------------------------------------------------------------------
 # The ahead-of-time compiler's products and remainders of BigInts. Gate:
 # BigIntArithmetic::hasMULX() asks CPUID for BMI2 and LZCNT.
 # (8 symbols)

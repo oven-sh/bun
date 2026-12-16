@@ -6,7 +6,7 @@ use bun_io::FileType;
 use bun_io::pipe_reader::ReaderFlags;
 use bun_io::{BufferedReader, Chunk, IoEvent, Owner, PollTag, ReadResult, ReadState};
 use bun_jsc::JsCell;
-use bun_ptr::{AsCtxPtr as _, OptionCellExt as _, RefPtr};
+use bun_ptr::{AsCtxPtr as _, OptionCellExt as _, RefPtr, VecCellExt as _};
 use bun_sys::{self as sys, Fd};
 
 use crate::node::types::PathLikeExt as _;
@@ -28,12 +28,12 @@ pub(crate) enum Flow {
     Paused,
 }
 
-// Every method takes `&self`; per-field interior mutability via `Cell` (Copy) / `JsCell` (non-Copy).
+// Every method takes `&self`; per-field interior mutability via `Cell` / `JsCell`.
 pub struct FileReader {
     pub(crate) reader: BufferedReader,
     pub(crate) done: Cell<bool>,
     pub(crate) pending: streams::Pending,
-    pub(crate) pending_value: JsCell<Strong>, // Strong.Optional
+    pub(crate) pending_value: Strong,
     /// Read-only after construction (set via struct literal in `from_blob_*`).
     pub(crate) start_offset: Option<usize>,
     /// Length of the slice window at `start_offset`; the reader is limited to it when it is started and ends the stream there. Read-only after init.
@@ -43,9 +43,9 @@ pub struct FileReader {
     pub(crate) io_ref: Cell<Option<NativeRef<FileReader>>>,
     pub(crate) event_loop: Cell<EventLoopHandle>,
     pub(crate) lazy: JsCell<Lazy>,
-    pub(crate) buffered: JsCell<Vec<u8>>,
+    pub(crate) buffered: Cell<Vec<u8>>,
     /// A read error that arrived with no pending pull. The next `on_pull` returns it.
-    pub(crate) read_error: JsCell<Option<sys::Error>>,
+    pub(crate) read_error: Cell<Option<sys::Error>>,
     /// Read-only after construction.
     pub(crate) highwater_mark: usize,
     /// Native sink attached by a hookup site (e.g. fetch request body). When
@@ -61,7 +61,7 @@ impl Default for FileReader {
             reader: BufferedReader::init(),
             done: Cell::new(false),
             pending: streams::Pending::default(),
-            pending_value: JsCell::new(Strong::empty()),
+            pending_value: Strong::empty(),
             start_offset: None,
             max_size: None,
             flow: Cell::new(Flow::NotStarted),
@@ -69,8 +69,8 @@ impl Default for FileReader {
             // Sentinel only; never dispatched (callers must overwrite before use).
             event_loop: Cell::new(EventLoopHandle::init(core::ptr::null_mut())),
             lazy: JsCell::new(Lazy::None),
-            buffered: JsCell::new(Vec::new()),
-            read_error: JsCell::new(None),
+            buffered: Cell::new(Vec::new()),
+            read_error: Cell::new(None),
             highwater_mark: 16384,
             sink: Cell::new(SinkHandle::None),
             sink_paused: Cell::new(false),
@@ -385,7 +385,7 @@ impl FileReader {
 
         if self.reader.is_done() {
             self.consume_reader_buffer();
-            if !self.buffered.get().is_empty() {
+            if !self.buffered.is_empty() {
                 return streams::Start::OwnedAndDone(self.buffered.replace(Vec::new()));
             }
         } else {
@@ -517,8 +517,7 @@ impl FileReader {
         }
         self.done.set(true);
         // Nothing is read into the buffer of a pull that was waiting.
-        self.pending_value
-            .with_mut(|p| p.clear_without_deallocation());
+        self.pending_value.clear_without_deallocation();
         self.reader.update_ref(false);
         if self.reader.is_done() {
             self.io_ref.set(None);
@@ -552,15 +551,15 @@ impl FileReader {
                 self.resolve_pending_read(chunk, has_more)
             }
         } else {
-            if self.buffered.get().is_empty() && chunk.is_owned() {
+            if self.buffered.is_empty() && chunk.is_owned() {
                 self.buffered.set(chunk.take());
             } else {
-                self.buffered.with_mut(|b| b.extend_from_slice(&chunk));
+                self.buffered.extend_from_slice(&chunk);
             }
             // No JS read is waiting; stop at the highwater mark and let onPull restart. Not before the start: a non-lazy `Bun.spawn` pipe is already reading before any consumer attaches, and throttling then deadlocks a child alternating stdout/stderr writes.
             let keep_going = match self.flow.get() {
                 Flow::NotStarted => true,
-                Flow::Flowing => self.buffered.get().len() < self.highwater_mark,
+                Flow::Flowing => self.buffered.len() < self.highwater_mark,
                 Flow::Paused => false,
             };
             // `false` only ends this read loop; `pause()` stops the reader and releases its hold on the event loop until `on_pull`.
@@ -612,7 +611,6 @@ impl FileReader {
         let mut pending_array_buffer = self
             .pending_value
             .get()
-            .get()
             .and_then(|view| view.as_array_buffer(global))
             .unwrap_or_default();
         let pending_buf = pending_array_buffer.slice_mut();
@@ -623,7 +621,7 @@ impl FileReader {
             } else if pending_buf.len() >= buffered.len() {
                 pending_buf[..buffered.len()].copy_from_slice(&buffered);
                 streams::Result::IntoArrayAndDone(streams::IntoArray {
-                    value: self.pending_value.get().get().unwrap_or_default(),
+                    value: self.pending_value.get().unwrap_or_default(),
                     len: buffered.len() as u64,
                 })
             } else {
@@ -634,7 +632,7 @@ impl FileReader {
             let result = if pending_buf.len() >= chunk.len() {
                 pending_buf[..chunk.len()].copy_from_slice(&chunk);
                 let into = streams::IntoArray {
-                    value: self.pending_value.get().get().unwrap_or_default(),
+                    value: self.pending_value.get().unwrap_or_default(),
                     len: chunk.len() as u64,
                 };
                 if was_done {
@@ -654,15 +652,14 @@ impl FileReader {
             };
             (result, !was_done)
         };
-        self.pending_value
-            .with_mut(|p| p.clear_without_deallocation());
+        self.pending_value.clear_without_deallocation();
         self.pending.run(result);
         // Re-entrant cancel or a nested pull that read to EOF closed the reader; tell the io caller to stop so it does not re-read the captured fd.
         ret && !self.done.get() && !self.reader.is_done()
     }
 
     pub(crate) fn drain(&self) -> Vec<u8> {
-        if !self.buffered.get().is_empty() {
+        if !self.buffered.is_empty() {
             return self.buffered.replace(Vec::new());
         }
 
@@ -674,7 +671,7 @@ impl FileReader {
     }
 
     fn consume_reader_buffer(&self) {
-        if self.buffered.get().capacity() == 0 {
+        if self.buffered.capacity() == 0 {
             self.buffered.set(self.reader.take_buffer());
         }
     }
@@ -710,7 +707,7 @@ impl FileReader {
         }
 
         // Only close the stream if there's no buffered data left to deliver
-        if self.buffered.get().is_empty() {
+        if self.buffered.is_empty() {
             self.on_close();
         }
         self.io_ref.set(None);
@@ -718,7 +715,7 @@ impl FileReader {
 
     fn on_reader_error(self: &Source, err: sys::Error) {
         self.consume_reader_buffer();
-        if self.buffered.get().capacity() > 0 && self.buffered.get().is_empty() {
+        if self.buffered.capacity() > 0 && self.buffered.is_empty() {
             self.buffered.set(Vec::new());
         }
 
@@ -757,7 +754,7 @@ impl FileReader {
 
     /// Done, with no stored read error left for one more pull to return.
     fn reader_finished(&self) -> bool {
-        self.reader.is_done() && self.read_error.get().is_none()
+        self.reader.is_done() && self.read_error.is_none()
     }
 
     /// The stored read error, or a clean end.
@@ -820,8 +817,7 @@ impl readable_stream::SourceContext for FileReader {
         if drained.len() > 0 {
             bun_core::scoped_log!(FileReader, "onPull({}) = {}", buffer.len(), drained.len());
 
-            self.pending_value
-                .with_mut(|p| p.clear_without_deallocation());
+            self.pending_value.clear_without_deallocation();
 
             if buffer.len() >= drained.len() as usize {
                 let drained_len = drained.len();
@@ -852,7 +848,7 @@ impl readable_stream::SourceContext for FileReader {
         }
 
         // A stored error also ends a reader that never started (`from_bytes_then_error`).
-        if self.reader.is_done() || self.read_error.get().is_some() {
+        if self.reader.is_done() || self.read_error.is_some() {
             return self.end_of_reader();
         }
 
@@ -890,7 +886,7 @@ impl readable_stream::SourceContext for FileReader {
 
         let buffer_len = buffer.len();
         let global = &*self.global_this();
-        self.pending_value.with_mut(|p| p.set(global, array));
+        self.pending_value.set(global, array);
         #[cfg(windows)]
         if self.flow.get() != Flow::Paused {
             self.on_read_result(self.reader.unpause());
@@ -931,7 +927,7 @@ impl readable_stream::SourceContext for FileReader {
 
     fn memory_cost_fn(&self) -> usize {
         // ReadableStreamSource covers @sizeOf(FileReader)
-        self.reader.memory_cost() + self.buffered.get().capacity()
+        self.reader.memory_cost() + self.buffered.capacity()
     }
 }
 

@@ -6,13 +6,14 @@ use bun_aot::report::build_rows::{format_line_count, format_rate, format_untyped
 use bun_aot::report::message::LineFormat;
 use bun_core::{Global, Output};
 use bun_options_types::aot_options::{AotOptions, DependencyTypeErrors, ExplainSet};
+use bun_options_types::bundle_enums::RequestedNodeEnv;
 use bun_options_types::context::ContextData;
 use bun_options_types::schema::api;
 use bun_sema::util::SharedSort;
 use bun_sema_driver::format::{self, Layout};
 use bun_sema_driver::{CommandLine, CompilerOption};
 
-use super::{Destination, Options, style_for, usage_error, working_directory};
+use super::{Destination, Mode, Options, style_for, usage_error, working_directory};
 use crate::cli::compile_command::{
     self, CompileFailure, CompileOutcome, CompileProduct, RequestOrigin, time_since_start,
 };
@@ -27,6 +28,7 @@ pub(super) fn reject_flags_requiring_aot(options: &Options) {
         ),
         (!options.defines.is_empty(), "--define"),
         (options.trim, "--trim"),
+        (options.mode == Mode::Development, "--development"),
     ];
     if let Some((_, flag)) = flags.iter().find(|(is_given, _)| *is_given) {
         usage_error(format_args!("{flag} requires --aot"));
@@ -54,6 +56,7 @@ pub(super) fn check_arguments(command_line: &CommandLine) {
     }
 }
 
+#[inline(never)]
 pub(super) fn exec(ctx: &mut ContextData, options: &Options) -> ! {
     let cwd = working_directory();
     set_compile_context(ctx, options, &cwd);
@@ -104,9 +107,11 @@ fn set_compile_context(ctx: &mut ContextData, options: &Options, cwd: &[u8]) {
     bundler_options.compile = true;
     bundler_options.inline_entrypoint_import_meta_main = true;
     bundler_options.outfile = Box::from(&b"program"[..]);
-    if options.trim {
-        bundler_options.compile_autoload_bunfig = false;
-    }
+    bundler_options.compile_autoload_bunfig = false;
+    bundler_options.node_env = match options.mode {
+        Mode::Development => RequestedNodeEnv::Development,
+        Mode::Production => RequestedNodeEnv::ProductionByDefault,
+    };
     let mut aot = AotOptions {
         explain,
         thread_count: NonZeroU32::new(u32::try_from(options.threads).unwrap_or(u32::MAX)),
@@ -154,7 +159,7 @@ fn report_compile_check(
     if let Some(outcome) = &outcome {
         report::write_lines(&outcome.report_messages, LineFormat::Json, &mut out);
     }
-    let _ = Output::writer().write_all(&out);
+    Output::writer().write_all(&out);
     if log.has_errors() {
         bun_core::pretty_errorln!("{}", BStr::new(&errors_line(log, files_checked)));
     } else if let Some(outcome) = &outcome {
@@ -182,7 +187,7 @@ fn report_compile_check(
         report::write_lines(&outcome.report_messages, LineFormat::Text, &mut lines);
         compile_command::print_report_messages(outcome.report_messages);
         lines.extend_from_slice(&outcome.summary);
-        let _ = Output::error_writer().write_all(&lines);
+        Output::error_writer().write_all(&lines);
     }
     Output::flush();
     Global::exit(u32::from(has_failed));

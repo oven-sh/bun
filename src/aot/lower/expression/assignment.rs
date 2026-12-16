@@ -97,22 +97,19 @@ impl FileLowering<'_, '_, '_, '_> {
 pub(super) fn lower_assignment(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     expression: ExprId,
+    op: Option<BinOp>,
+    target: ExprId,
+    value: ExprId,
     usage: ResultUsage,
 ) -> ValueId {
-    let ExprKind::Assign { op, target, value } = lowering.file.hir[expression].kind else {
-        unreachable!("lower_assignment takes an Assign expression");
+    let mut lower_logical = |operator: LogicalOperator| {
+        lower_logical_assignment(lowering, expression, operator, target, value, usage)
     };
     match op {
+        Some(BinOp::And) => lower_logical(LogicalOperator::And),
+        Some(BinOp::Or) => lower_logical(LogicalOperator::Or),
+        Some(BinOp::Nullish) => lower_logical(LogicalOperator::Nullish),
         None => lowering.lower_plain_assignment(target, value, usage),
-        Some(BinOp::And) => {
-            lower_logical_assignment(lowering, expression, LogicalOperator::And, usage)
-        }
-        Some(BinOp::Or) => {
-            lower_logical_assignment(lowering, expression, LogicalOperator::Or, usage)
-        }
-        Some(BinOp::Nullish) => {
-            lower_logical_assignment(lowering, expression, LogicalOperator::Nullish, usage)
-        }
         Some(
             op @ (BinOp::Add
             | BinOp::Sub
@@ -224,12 +221,11 @@ fn lower_logical_assignment(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     expression: ExprId,
     operator: LogicalOperator,
+    target: ExprId,
+    value: ExprId,
     usage: ResultUsage,
 ) -> ValueId {
     let hir = lowering.file.hir;
-    let ExprKind::Assign { target, value, .. } = hir[expression].kind else {
-        unreachable!("lower_logical_assignment takes an Assign expression");
-    };
     let reference = lowering.lower_reference(target, KeyConversion::Once);
     let old = lowering.get_reference(&reference);
     let result = (usage == ResultUsage::Value).then(|| lowering.builder.create_variable(None));
@@ -261,12 +257,10 @@ fn lower_logical_assignment(
 pub(super) fn lower_update(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     expression: ExprId,
+    op: UnOp,
+    operand: ExprId,
     usage: ResultUsage,
 ) -> ValueId {
-    let hir = lowering.file.hir;
-    let ExprKind::Unary { op, operand } = hir[expression].kind else {
-        unreachable!("lower_update takes a Unary expression");
-    };
     let step = if matches!(op, UnOp::PreInc | UnOp::PostInc) {
         UpdateStep::Increment
     } else {

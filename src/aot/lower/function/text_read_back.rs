@@ -96,10 +96,16 @@ impl ChangesOfText {
             _ => None,
         });
         let folded = decisions.decided().iter().map(|&(it, _)| it);
+        let goes_on = decisions.operators_that_go_on_to_the_right().iter();
+        let operands_passed = goes_on.filter_map(|&it| match hir[it].kind {
+            ExprKind::Binary { left, .. } => Some(left),
+            _ => None,
+        });
         ChangesOfText {
             dead: statements.chain(expressions).collect(),
             decided: folded
                 .chain(tests_with_dead_branch)
+                .chain(operands_passed)
                 .map(|it| (start_of(hir, it), end_of_expr(hir, it)))
                 .collect(),
             ..ChangesOfText::of_replaced(replaced)
@@ -459,11 +465,9 @@ fn make_readers<'r, 's>(
             ignores_pure_comments: false,
         },
     };
-    let kind_of_file = match (hir.is_js, hir.kind) {
-        (true, FileKind::Tsx) => ScriptKind::Jsx,
-        (true, _) => ScriptKind::Js,
-        (false, FileKind::Tsx) => ScriptKind::Tsx,
-        (false, _) => ScriptKind::Ts,
+    let kind_of_file = match hir.kind {
+        FileKind::Code(kind) => kind,
+        FileKind::Declaration | FileKind::Json => ScriptKind::Ts,
     };
     Readers {
         of_file: read_as(kind_of_file),

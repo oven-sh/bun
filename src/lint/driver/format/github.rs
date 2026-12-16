@@ -82,6 +82,7 @@ pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
     for result in results.iter().filter(|it| !it.messages.is_empty()) {
         let source = Source::new(result, meta);
         for message in &result.messages {
+            meta.make_room(out);
             let info = source.info(message);
             let title = info.code.as_deref().unwrap_or(b"oxlint");
             if info.filename.is_empty() {

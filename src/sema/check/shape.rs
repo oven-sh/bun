@@ -1,5 +1,6 @@
 //! The members of an object type: properties, signatures, index signatures.
 
+use super::decl::MissingTypeArgument;
 use super::instantiate::PropInstantiation;
 use super::relate::Ternary;
 use super::shortcuts::task_fact;
@@ -916,23 +917,30 @@ impl<'s> IntersectionBuilder<'s> {
 
 /// What `copy_for_heir` keeps from one property of a base type, whose members have the mapper `mapper`, to the next.
 struct Composed {
-    /// The mapper of the most recent property that had its own mapper, and whether that property is a member.
+    /// The mapper of the most recent property that had its own mapper, and what that property is.
     from: MapperId,
-    is_member: bool,
-    /// That mapper's composition with `mapper`, and whether `maps_to_deep_references` holds for it.
+    of: ComposedFor,
+    /// That mapper's composition with `mapper`.
     both: MapperId,
-    is_deep: bool,
-    /// Whether it holds for `mapper`, if that was asked.
+    /// Whether `maps_to_deep_references` holds for `mapper`, if that was asked.
     is_base_deep: Option<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ComposedFor {
+    Member {
+        /// `maps_to_deep_references` holds for `Composed::both`.
+        is_deep: bool,
+    },
+    OtherProperty,
 }
 
 impl Composed {
     fn new(mapper: MapperId) -> Composed {
         Composed {
             from: MapperId::IDENTITY,
-            is_member: true,
+            of: ComposedFor::Member { is_deep: false },
             both: mapper,
-            is_deep: false,
             is_base_deep: None,
         }
     }
@@ -1994,7 +2002,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                     let resolved = self.shape_memo(ty, |c| {
                         c.mapped_types_in_progress.push(ty);
-                        let shape = c.build_mapped_shape(file, node, mapper);
+                        let shape = c.build_mapped_shape(ty, file, node, mapper);
                         c.mapped_types_in_progress.pop();
                         shape
                     });
@@ -2081,7 +2089,19 @@ impl<'p, 's> Checker<'p, 's> {
                 let resolved = self.members_of_synthesized_type(ty, shape);
                 Some((resolved, MapperId::IDENTITY))
             }
-            &TypeData::ReverseMapped { source, mapped, of } => {
+            &TypeData::ReverseMapped {
+                source, mapped, of, ..
+            } => {
+                // `resolveReverseMappedTypeMembers` has no guard. While it infers the index signature, a request resolves
+                // the members again, with `unknown` there. Whatever is computed from those stays as it is.
+                if (self.reverse_mapped_inferences_from.iter())
+                    .any(|&from| from > 0 && self.stack.get(from - 1) == Some(&Query::Shape(ty)))
+                    && !self.is_stack_low()
+                {
+                    self.note_members_in_place_of(ty);
+                    let shape = self.build_reverse_mapped_shape(ty, source, mapped, of);
+                    return Some((self.provisional_shape(shape), MapperId::IDENTITY));
+                }
                 let resolved =
                     self.shape_memo(ty, |c| c.build_reverse_mapped_shape(ty, source, mapped, of));
                 Some((resolved, MapperId::IDENTITY))
@@ -3668,24 +3688,27 @@ impl<'p, 's> Checker<'p, 's> {
                         prop.flags.set(PropFlags::HAS_DEEP_MAPPER, is_deep);
                     }
                 } else {
-                    if (prop.mapper, is_member) != (composed.from, composed.is_member) {
+                    let was_member = composed.of != ComposedFor::OtherProperty;
+                    if (prop.mapper, is_member) != (composed.from, was_member) {
                         // A member's mapper maps the type parameters of the class or interface
                         // that declares it, and `mapper` maps those of `base`, which the
                         // declaration can't mention. A plain composition would grow with every
                         // level.
                         // No level gets lost where what it refers to is instantiated.
-                        let is_deep = prop.flags.contains(PropFlags::HAS_DEEP_MAPPER);
-                        let both = match is_member {
-                            true => self.map_mapper_for_member(prop.mapper, mapper, is_deep),
-                            false => self.compose(prop.mapper, mapper),
+                        (composed.both, composed.of) = if is_member {
+                            let is_deep = prop.flags.contains(PropFlags::HAS_DEEP_MAPPER);
+                            let both = self.map_mapper_for_member(prop.mapper, mapper, is_deep);
+                            let is_deep = is_deep || self.maps_to_deep_references(both);
+                            (both, ComposedFor::Member { is_deep })
+                        } else {
+                            let both = self.compose(prop.mapper, mapper);
+                            (both, ComposedFor::OtherProperty)
                         };
-                        composed.is_deep =
-                            is_member && (is_deep || self.maps_to_deep_references(both));
-                        (composed.from, composed.is_member) = (prop.mapper, is_member);
-                        composed.both = both;
+                        composed.from = prop.mapper;
                     }
                     prop.mapper = composed.both;
-                    prop.flags.set(PropFlags::HAS_DEEP_MAPPER, composed.is_deep);
+                    let is_deep = composed.of == ComposedFor::Member { is_deep: true };
+                    prop.flags.set(PropFlags::HAS_DEEP_MAPPER, is_deep);
                 }
             }
         }
@@ -4795,9 +4818,9 @@ impl<'p, 's> Checker<'p, 's> {
             };
             let args = self.types_from_nodes(file, type_arguments);
             // `fillMissingTypeArguments`
-            if hir.is_js && most > 0 {
+            if hir.is_js() && most > 0 {
                 let params = self.type_params_of_symbol(base);
-                let filled = self.fill_type_args_as(&params, &args, true);
+                let filled = self.fill_type_args_as(&params, &args, MissingTypeArgument::Any);
                 return self.type_reference_of_node(base, &filled);
             }
             return self.type_reference_of_node(base, &args);
@@ -4828,7 +4851,7 @@ impl<'p, 's> Checker<'p, 's> {
         hir: &File,
         purpose: BaseConstructorsFor,
     ) -> Vec<SigId> {
-        let any_arity = purpose == BaseConstructorsFor::DefaultConstructor && hir.is_js;
+        let any_arity = purpose == BaseConstructorsFor::DefaultConstructor && hir.is_js();
         let mut fitting = Vec::with_capacity(sigs.len());
         for &sig in sigs {
             let params = self.sig_type_params(sig);
@@ -4841,7 +4864,8 @@ impl<'p, 's> Checker<'p, 's> {
                 fitting.push(sig);
                 continue;
             }
-            let filled = self.fill_sig_type_args_as(sig, &params, args, hir.is_js);
+            let missing = MissingTypeArgument::in_file(hir);
+            let filled = self.fill_sig_type_args_as(sig, &params, args, missing);
             let mapper = self.mapper_from(&params, &filled);
             fitting.push(self.instantiate_sig(sig, mapper));
         }
@@ -5310,7 +5334,7 @@ impl<'p, 's> Checker<'p, 's> {
                     self.add_members(&mut b, file, hir[c].members, ClassSide::Static, binding);
                     self.add_this_properties(&mut b, file, c, ClassSide::Static);
                     if !early {
-                        if hir.is_js {
+                        if hir.is_js() {
                             self.add_late_bound_expandos(&mut b, sym);
                         }
                         self.late_binding.pop();
@@ -5378,6 +5402,9 @@ impl<'p, 's> Checker<'p, 's> {
                             if !b.has(prop.name) && !self.is_static_private_name(prop) {
                                 let mut prop = prop.clone_in(self.arena);
                                 self.compose_mapper_of_prop(&mut prop, members.mapper);
+                                if matches!(prop.source, PropSource::Mapped(..)) {
+                                    prop.flags |= PropFlags::MAPPED_STATIC;
+                                }
                                 b.add(prop);
                             }
                         }
@@ -5772,7 +5799,7 @@ impl<'p, 's> Checker<'p, 's> {
         side: ClassSide,
     ) {
         // Fast path: every class gets here.
-        if !self.hir(file).is_js {
+        if !self.hir(file).is_js() {
             return;
         }
         let (bound, files) = (self.bound(file), self.files());
@@ -6951,7 +6978,14 @@ impl<'p, 's> Checker<'p, 's> {
             // `getTypeOfMappedSymbol` instantiates the template with `prop.mapper` before it adjusts for optionality.
             PropSource::Mapped(of, strips_optional, _) => {
                 own_mapper = MapperId::IDENTITY;
-                self.type_of_mapped_prop(*of, prop, *strips_optional)
+                let ty = self.type_of_mapped_prop(*of, prop, *strips_optional);
+                has_resolved_type = outer != MapperId::IDENTITY
+                    && self.has_type_variables(ty)
+                    && !prop.flags.contains(PropFlags::MAPPED_STATIC);
+                match has_resolved_type {
+                    true => self.type_of_inherited_mapped_prop(*of, prop, *strips_optional, outer),
+                    false => ty,
+                }
             }
             PropSource::Literal(file, p) => self.type_of_literal_prop(*file, *p),
             PropSource::Symbol(sym) => {
@@ -7234,7 +7268,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `reportImplicitAny` for a property whose type resolves to `ty`.
     fn report_implicit_any(&mut self, file: FileId, declaration: UntypedProperty, ty: TypeId) {
         let no_implicit_any = self.module_options(file).no_implicit_any;
-        if self.hir(file).is_js && !self.is_check_js(file)
+        if self.hir(file).is_js() && !self.is_check_js(file)
             || !no_implicit_any && !self.captures_suggestions()
         {
             return;
@@ -7409,7 +7443,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let ty = self.widened(ty);
         // "report an all-nullable or empty union as an implicit any in JS files"
-        if self.hir(file).is_js && self.is_all_null_or_undefined(ty) {
+        if self.hir(file).is_js() && self.is_all_null_or_undefined(ty) {
             // `checkBinaryExpression` requests the type of the symbol an assignment declares, but
             // `checkCallExpression` doesn't request it for `Object.defineProperty(f, "name", d)`.
             let is_requested_by_check = declarations.iter().any(|&declaration| {

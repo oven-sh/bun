@@ -7267,6 +7267,46 @@ try {
     expect(result.exitCode).toBe(0);
   });
 
+  test.each([
+    [
+      "names in a pattern with `quoteProps: consistent`",
+      "a.js",
+      { quoteProps: "consistent" },
+      30_000,
+      (list: (item: (i: number) => string) => string) => [
+        `const {\n${list(i => `  "a${i}": b${i},\n`)}} = o;\n({\n${list(i => `  c${i}: d${i},\n`)}  "e-f": g,\n} = o);\n`,
+        `const {\n${list(i => `  a${i}: b${i},\n`)}} = o;\n({\n${list(i => `  "c${i}": d${i},\n`)}  "e-f": g,\n} = o);\n`,
+      ],
+    ],
+    [
+      "groups of unused imports with prettier-plugin-organize-imports",
+      "a.ts",
+      { plugins: ["prettier-plugin-organize-imports"] },
+      100_000,
+      (list: (item: (i: number) => string) => string) => [
+        `${list(i => `import a${i} from "m${i}";\n\n`)}declare module "m7" {}\n`,
+        `import a7 from "m7";\n\ndeclare module "m7" {}\n`,
+      ],
+    ],
+    [
+      "dots in a Markdown link",
+      "a.md",
+      {},
+      300_000,
+      (list: (item: (i: number) => string) => string) => [`www.a${list(() => ".")}b\n`, `www.a${list(() => ".")}b\n`],
+    ],
+  ] as const)("many %s don't take quadratic time", async (_, name, options, count, texts) => {
+    const length = isDebug || isASAN ? count / 10 : count;
+    const [before, after] = texts(item => Array.from({ length }, (_, i) => item(i)).join(""));
+    const result = await format({ [name]: before, ".prettierrc": JSON.stringify(options) }, [name], {
+      reads: [name],
+      env: formatsAll,
+    });
+    expect(result.files[name] === after).toBe(true);
+    expect(result.cpu).toBeLessThan(isDebug || isASAN ? 30 : 5);
+    expect(result.exitCode).toBe(0);
+  });
+
   test("12,000 nested labels don't take quadratic time", async () => {
     const count = isDebug || isASAN ? 1_000 : 12_000;
     const code = `${Array.from({ length: count }, (_, i) => `l${i}`).join(": ")}:;\n`;
@@ -10112,6 +10152,20 @@ describe.concurrent("line breaks, byte order marks and encodings", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  test("--end-of-line auto: style sheets on one thread that share a declaration keep their own line breaks", async () => {
+    // Line breaks become \n before parsing, so the declaration has one text in all three files.
+    const each = (text: string) => ({
+      "a.css": text.replaceAll("\n", "\r\n"),
+      "b.css": text,
+      "c.css": text.replaceAll("\n", "\r"),
+    });
+    expect(await bytesAfter(each('a{content:"x\\\ny"}\n'), ["--threads=1", "--end-of-line", "auto"])).toEqual({
+      errors: [],
+      exitCode: 0,
+      files: each('a {\n  content: "x\\\ny";\n}\n'),
+    });
+  });
+
   test("a multi-line template as a computed key", async () => {
     const files = {
       "a.js": "const o = { [`a\r\nb`]: 1, c: 2 };\r\nclass A { [`a\r\nb`] = 1 }\r\n",
@@ -11626,7 +11680,8 @@ describe.concurrent("files that are formatted, or nearly", () => {
     expect(result.exitCode).toBe(0);
   });
 
-  test.skipIf(isDebug || isASAN)("take a fraction of the time", async () => {
+  // Alone: Windows charges a tick of 15.6 ms to whichever thread it finds running.
+  test.serial.skipIf(isDebug || isASAN)("take a fraction of the time", async () => {
     const files = {
       "a.js": around("h();\n")
         .repeat(6000)

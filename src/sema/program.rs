@@ -219,14 +219,25 @@ pub enum TreeReaders {
     EveryTask,
 }
 
+/// The files that can refer to the declarations of a file.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Exposure {
+    /// `IsSourceFileDefaultLibrary`: one of TypeScript's own `lib.*.d.ts`, or the file that
+    /// `libReplacement` reads in its place.
+    DefaultLibrary,
+    Open,
+    /// Only files that import this module can refer to its declarations. Neither the module nor any file whose
+    /// declarations can refer to it, directly or through other files, is a script or declares a global, an ambient module, a
+    /// module augmentation or a UMD global. A file that only loads its code at run time does not count.
+    Closed,
+}
+
 /// What any task may read of any file. It stays as it is when the `ModuleTrees` are freed.
 pub struct Module<'s> {
     /// `text`: `Path()`, which identifies the file. `pretty`: `FileName()`.
     pub path: Path<'s>,
     pub facts: TreeFacts,
-    /// `IsSourceFileDefaultLibrary`: one of TypeScript's own `lib.*.d.ts`, or the file that
-    /// `libReplacement` reads in its place.
-    pub is_lib: bool,
+    exposure: Exposure,
     /// The file that each specifier in this file resolves to, for each resolution mode it is used
     /// with there (`getModeForUsageLocation`).
     pub imports: ArenaHashMap<'s, (Atom, ResolutionMode), FileId>,
@@ -315,10 +326,6 @@ pub struct Module<'s> {
     pub imports_from_unresolved_reexports: bool,
     /// It adds no globally visible declarations, so it `is_leaf` if no file refers to it.
     adds_no_globals: bool,
-    /// True if only files that import this module can refer to its declarations. Neither the module nor any file whose
-    /// declarations can refer to it, directly or through other files, is a script or declares a global, an ambient module, a
-    /// module augmentation or a UMD global. A file that only loads its code at run time does not count.
-    pub(crate) is_closed: bool,
     /// True if it contains a conditional or a mapped type node.
     has_conditional_or_mapped_type: AtomicBool,
     /// Result of `count_identifiers`, copied into `Files::sizes`.
@@ -383,7 +390,6 @@ impl<'s> ModuleTrees<'s> {
 #[derive(Copy, Clone)]
 pub struct TreeFacts {
     pub kind: FileKind,
-    pub is_js: bool,
     pub source_len: u32,
     pub(crate) check_directive: Option<bool>,
     pub(crate) has_module_syntax: bool,
@@ -399,7 +405,6 @@ impl TreeFacts {
     fn of(hir: &hir::File<'_>, bound: &Bound<'_>) -> TreeFacts {
         TreeFacts {
             kind: hir.kind,
-            is_js: hir.is_js,
             source_len: hir.source_len,
             check_directive: hir.check_directive,
             has_module_syntax: hir.has_module_syntax,
@@ -745,7 +750,6 @@ fn stub_of<'s>(hir: &mut hir::File<'s>) -> hir::File<'s> {
     hir::File {
         text: std::mem::take(&mut hir.text),
         kind: hir.kind,
-        is_js: hir.is_js,
         source_len: hir.source_len,
         has_module_syntax: hir.has_module_syntax,
         is_forced_module: hir.is_forced_module,
@@ -766,6 +770,24 @@ impl<'s> Module<'s> {
 }
 
 impl Module<'_> {
+    /// `Exposure::DefaultLibrary`
+    #[inline]
+    pub fn is_lib(&self) -> bool {
+        self.exposure == Exposure::DefaultLibrary
+    }
+
+    /// `Exposure::Closed`
+    #[inline]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.exposure == Exposure::Closed
+    }
+
+    fn expose(&mut self) {
+        if self.is_closed() {
+            self.exposure = Exposure::Open;
+        }
+    }
+
     /// `TreeReaders::OwnTask`
     #[inline]
     pub fn is_leaf(&self) -> bool {
@@ -1083,6 +1105,7 @@ pub struct Files<'s> {
     alias_symbol_links: ByNodeIndirect<Sym, AliasSymbolLinks, Frozen, &'s Session>,
     /// For `module_links` of a symbol that isn't a module.
     no_module_links: ModuleSymbolLinks<'s>,
+    files_referred_to_beside_imports: OnceLock<FxHashMap<FileId, Vec<FileId>>>,
     pub atoms: Interner<'s>,
     ambient_modules: ArenaHashMap<'s, Atom, Sym>,
     /// Keyed by the declared name, what `declare module "a.svg"` in a module creates from `declare module "*.svg"`.
@@ -1154,8 +1177,8 @@ pub struct Files<'s> {
     disputed_synthetic_defaults: &'s [Sym],
     /// The files that import those modules, sorted.
     files_disputing_synthetic_defaults: &'s [FileId],
-    /// Hash of those modules and of what each import says of them, in program order. 0 if nothing is disputed.
-    pub hash_of_disputed_synthetic_defaults: u64,
+    /// The `uses_of_synthetic_defaults` of those modules.
+    uses_of_disputed_synthetic_defaults: &'s [(Sym, FileId, SyntheticDefaultUse)],
     /// Some module has `ModuleSymbolLinks::asks_for_types`.
     resolves_exports_by_types: AtomicBool,
     /// The global `Array` or `ReadonlyArray` declares a member whose name begins with a digit. Only
@@ -1455,6 +1478,7 @@ pub struct Run<'u> {
     provided: FxHashSet<Vec<u8>>,
     /// Only declaration files are shared. Every other file is parsed for each program and freed with it.
     only_declaration_files: bool,
+    only_folder: Option<&'static [u8]>,
     parses: AtomicUsize,
     bytes: AtomicUsize,
     /// The first `Host::origin` number that isn't taken.
@@ -1469,6 +1493,7 @@ impl<'u> Run<'u> {
             parsed: ShardedMap::new_in(session),
             provided,
             only_declaration_files: false,
+            only_folder: None,
             parses: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
             origins: AtomicUsize::new(1),
@@ -1480,6 +1505,24 @@ impl<'u> Run<'u> {
         Run {
             only_declaration_files: true,
             ..self
+        }
+    }
+
+    pub fn of_libraries(
+        session: &'u Session,
+        atoms: Interner<'u>,
+        folder: &'static [u8],
+    ) -> Run<'u> {
+        Run {
+            session,
+            atoms,
+            parsed: ShardedMap::new_in(session),
+            provided: FxHashSet::default(),
+            only_declaration_files: true,
+            only_folder: Some(folder),
+            parses: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+            origins: AtomicUsize::new(1),
         }
     }
 
@@ -1503,6 +1546,9 @@ impl<'u> Run<'u> {
         let is_shared = !self.only_declaration_files
             || crate::resolve::is_declaration_file_name(path) && host.script_kind(path).is_none();
         is_shared
+            && self
+                .only_folder
+                .is_none_or(|folder| path.starts_with(folder))
             && (self.provided.is_empty()
                 || !(self.provided).contains(&*to_path(path, host.case_sensitivity())))
     }
@@ -1538,7 +1584,10 @@ impl<'u> Run<'u> {
         self.parses.fetch_add(1, Ordering::Relaxed);
         let arena = self.session.arena();
         // Only this thread allocates in it.
-        let before = arena.allocated_bytes();
+        let before = match self.only_folder {
+            Some(_) => 0,
+            None => arena.allocated_bytes(),
+        };
         let text = text.unwrap_or_else(|| read_types_file(host, key.extent, path));
         let is_unreadable = text.is_empty() && host.read(path).is_none();
         let (mut hir, bound) = Files::parse_and_bind(
@@ -1567,8 +1616,10 @@ impl<'u> Run<'u> {
             is_shared: true,
         });
         path_parses.push((key, parse, is_unreadable));
-        let more = arena.allocated_bytes().saturating_sub(before);
-        self.bytes.fetch_add(more, Ordering::Relaxed);
+        if self.only_folder.is_none() {
+            let more = arena.allocated_bytes().saturating_sub(before);
+            self.bytes.fetch_add(more, Ordering::Relaxed);
+        }
         parse
     }
 }
@@ -1978,7 +2029,7 @@ impl<'s, 'r> Prefetch<'s, 'r> {
         let mut state = self.state.lock();
         loop {
             match state.done.remove_entry(path) {
-                Some((_, loaded)) if loaded.module.is_lib == is_lib => return Some(loaded),
+                Some((_, loaded)) if loaded.module.is_lib() == is_lib => return Some(loaded),
                 Some((path, loaded)) => {
                     state.done.insert(path, loaded);
                     return None;
@@ -1997,7 +2048,7 @@ impl<'s, 'r> Prefetch<'s, 'r> {
     fn has(&self, path: &[u8], is_lib: bool) -> bool {
         let state = self.state.lock();
         let loaded = state.done.get(path);
-        loaded.is_some_and(|loaded| loaded.module.is_lib == is_lib)
+        loaded.is_some_and(|loaded| loaded.module.is_lib() == is_lib)
     }
 
     /// Call only after `wait`.
@@ -2760,6 +2811,14 @@ pub struct AliasSymbolLinks {
     pub circularity: Option<Circularity>,
 }
 
+/// `excludeTypeOnlyMeanings` and `excludeLocalMeanings` of `getSymbolFlagsEx`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum ExcludedMeanings {
+    None,
+    TypeOnly,
+    Local,
+}
+
 /// A run of `getResolvedSymbol` that finds nothing, for the first identifier of an expression that
 /// `getTargetOfAliasLikeExpression` checks. Each run reports, with the spelling suggestion it finds.
 #[derive(Copy, Clone)]
@@ -2838,22 +2897,16 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
     }
 
     /// `getSymbolFlagsEx`
-    fn symbol_flags_ex(
-        &self,
-        mut symbol: Sym,
-        exclude_type_only_meanings: bool,
-        exclude_local_meanings: bool,
-    ) -> SymFlags {
+    fn symbol_flags_ex(&self, mut symbol: Sym, excluded: ExcludedMeanings) -> SymFlags {
         let mut own_flags = self.flags(symbol);
-        let mut flags = if exclude_local_meanings {
-            SymFlags::empty()
-        } else {
-            own_flags
+        let mut flags = match excluded {
+            ExcludedMeanings::Local => SymFlags::empty(),
+            ExcludedMeanings::None | ExcludedMeanings::TypeOnly => own_flags,
         };
         let mut seen_symbols: SmallVec<[Sym; 8]> = SmallVec::new();
         while own_flags.contains(SymFlags::ALIAS) {
             let links = self.alias_links(symbol);
-            if exclude_type_only_meanings && links.type_only_declaration.is_some() {
+            if excluded == ExcludedMeanings::TypeOnly && links.type_only_declaration.is_some() {
                 break;
             }
             let Some(target) = links.alias_target else {
@@ -3619,7 +3672,7 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
             exports.filter(|&export| is_alias_only(export)).collect()
         };
         for alias in aliases {
-            self.symbol_flags_ex(alias, true, false);
+            self.symbol_flags_ex(alias, ExcludedMeanings::TypeOnly);
         }
     }
 
@@ -3658,7 +3711,9 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
         member.is_some_and(|member| {
             let value = SymFlags::VALUE;
             self.flags(member).intersects(value)
-                || self.symbol_flags_ex(member, true, false).intersects(value)
+                || self
+                    .symbol_flags_ex(member, ExcludedMeanings::TypeOnly)
+                    .intersects(value)
         })
     }
 
@@ -3995,7 +4050,7 @@ impl<'s> Resolve<'s> for Linked<'_, 's> {
 
     fn symbol_flags_of_alias(&self, sym: Sym) -> SymFlags {
         let stored = self.late_alias(sym).and_then(|alias| alias.flags);
-        stored.unwrap_or_else(|| self.symbol_flags_ex(sym, false, false))
+        stored.unwrap_or_else(|| self.symbol_flags_ex(sym, ExcludedMeanings::None))
     }
 
     fn arena(&self) -> &'s Arena {
@@ -4946,7 +5001,7 @@ fn times_among_imports(hir: &File, calls: &ExprsByKind, text: &[u8], u: &Specifi
     // In JavaScript the `/** */` before a statement are nodes of it (`includeJSDoc`).
     let start = start_of(hir, call);
     let is_first = |s: &Stmt| matches!(s.kind, StmtKind::Expr(e) if start_of(hir, e) == start);
-    if hir.is_js && hir.stmts.iter().any(is_first) {
+    if hir.is_js() && hir.stmts.iter().any(is_first) {
         times += count_after_jsdoc(&text[at..start as usize]);
         at = start as usize;
     }
@@ -5138,7 +5193,7 @@ fn imports_helpers(options: &Options, hir: &File) -> bool {
     // A JSON file is bound as a module, and has no `ExternalModuleIndicator`.
     let is_external_module = hir.has_module_syntax && hir.kind != FileKind::Json;
     options.import_helpers
-        && (hir.is_js
+        && (hir.is_js()
             || hir.kind != FileKind::Declaration
                 && (options.isolated_modules || is_external_module))
 }
@@ -5996,7 +6051,7 @@ fn implied_format_reason(
     }
     // `loadSourceFileMetaData`, which `parseTask.load` doesn't call for a library.
     let scope = ancestors(parent_directory(module.file_name()))
-        .filter(|_| !module.is_lib)
+        .filter(|_| !module.is_lib())
         .find_map(|dir| Some((resolver.package_json(dir)?, dir)))
         .map(|(json, dir)| (join(dir, b"package.json"), json));
     let is_type_recorded = options.resolves_like_node()
@@ -7712,6 +7767,8 @@ impl<'s> Files<'s> {
                     }
                 }
                 if !added.is_empty() {
+                    // `imports` is in another order in every run, and `Resolution::links` hashes this list.
+                    added.shared_sort_by_key(|it| (atoms.bytes(it.0), it.1 as u8));
                     let mut redirected = module.redirected_imports.to_vec();
                     redirected.append(&mut added);
                     module.redirected_imports = few_in(redirected, own);
@@ -7788,7 +7845,7 @@ impl<'s> Files<'s> {
                 && !is_alternative_container
                 && code_files.is_some()
                 && module.compiled.is_none()
-                && matches!(hir.kind, FileKind::Ts | FileKind::Tsx);
+                && matches!(hir.kind, FileKind::Code(_));
             *summaries[at].lock() = Some(ModuleSummary {
                 file_name: module.file_name(),
                 package_json_directory: module.package_json_directory,
@@ -7801,7 +7858,7 @@ impl<'s> Files<'s> {
                 identifiers: module.identifiers,
                 type_nodes: hir.types.len() as u32,
                 edges: module.edges,
-                is_lib: module.is_lib,
+                is_lib: module.is_lib(),
                 targets,
                 built_imports,
                 may_be_leaf,
@@ -8183,11 +8240,12 @@ impl<'s> Files<'s> {
             alias_symbol_links: ByNodeIndirect::new_in(&symbols, session),
             phase: Phase::Loaded,
             no_module_links: ModuleSymbolLinks::empty_in(arena),
+            files_referred_to_beside_imports: OnceLock::new(),
             has_symbols_to_combine: AtomicBool::new(false),
             may_import_namespace_of_export_equals: AtomicBool::new(false),
             disputed_synthetic_defaults: &[],
             files_disputing_synthetic_defaults: &[],
-            hash_of_disputed_synthetic_defaults: 0,
+            uses_of_disputed_synthetic_defaults: &[],
             resolves_exports_by_types: AtomicBool::new(false),
             memo,
             order: &[],
@@ -8275,7 +8333,7 @@ impl<'s> Files<'s> {
         let (mut is_exposed, mut pending) = (vec![false; files.modules.len()], declaring.clone());
         while let Some(file) = pending.pop() {
             if !std::mem::replace(&mut is_exposed[file.idx()], true) {
-                files.modules[file.idx()].is_closed = false;
+                files.modules[file.idx()].expose();
                 let summary = &summaries[file.idx()];
                 pending.extend(&summary.targets[..summary.targets_of_declarations]);
             }
@@ -8307,7 +8365,7 @@ impl<'s> Files<'s> {
             }
             while let Some(file) = pending.pop() {
                 if !std::mem::replace(&mut is_exposed[file.idx()], true) {
-                    files.modules[file.idx()].is_closed = false;
+                    files.modules[file.idx()].expose();
                     let summary = &summaries[file.idx()];
                     pending.extend(&summary.targets[..summary.targets_of_declarations]);
                 }
@@ -8883,7 +8941,13 @@ impl<'s> Files<'s> {
         let parse = match run.filter(|run| run.has_file(host, path)) {
             Some(run) => {
                 let key = ParseKey {
-                    options: for_parsing,
+                    options: match run.only_folder {
+                        Some(_) => ParseOptions {
+                            experimental_decorators: false,
+                            ..for_parsing
+                        },
+                        None => for_parsing,
+                    },
                     script_kind: host.script_kind(path),
                     is_lib,
                     specifies_esm,
@@ -8891,8 +8955,10 @@ impl<'s> Files<'s> {
                     extent,
                 };
                 let parse = run.parse(host, path, key, text);
+                let mut hir = parse.hir.share(arena);
+                hir.legacy_decorators = for_parsing.experimental_decorators;
                 Parse {
-                    hir: parse.hir.share(arena),
+                    hir,
                     bound: parse.bound.share(arena),
                     is_shared: true,
                 }
@@ -9391,16 +9457,21 @@ impl<'s> Files<'s> {
             true => hir.source_len / BYTES_PER_IDENTIFIER,
             false => count_identifiers(hir),
         };
-        let is_closed = !is_lib
-            && (hir.has_module_syntax || bound.commonjs_indicator.is_some())
+        let exposure = if is_lib {
+            Exposure::DefaultLibrary
+        } else if (hir.has_module_syntax || bound.commonjs_indicator.is_some())
             && hir.script_for_project != Some(ScriptContent::CodeAndDeclarations)
             && bound.global_augmentations.is_empty()
             && bound.ambient_modules.is_empty()
             && bound.pattern_ambient_modules.is_empty()
-            && bound.umd_globals.is_empty();
-        let adds_no_globals = is_closed
-            && matches!(hir.kind, FileKind::Ts | FileKind::Tsx)
-            && !hir.is_js
+            && bound.umd_globals.is_empty()
+        {
+            Exposure::Closed
+        } else {
+            Exposure::Open
+        };
+        let adds_no_globals = exposure == Exposure::Closed
+            && matches!(hir.kind, FileKind::Code(ScriptKind::Ts | ScriptKind::Tsx))
             && hir.has_module_syntax;
         let (type_resolutions_trace, resolutions_trace) =
             (types_tracer.into_traces(), tracer.into_traces());
@@ -9411,7 +9482,7 @@ impl<'s> Files<'s> {
         });
         let module = Module {
             facts: TreeFacts::of(&parse.hir, &parse.bound),
-            is_lib,
+            exposure,
             // `load` fills `path`, `imports` and `edges`.
             path: Path::init(b""),
             imports: map_in(arena),
@@ -9446,7 +9517,6 @@ impl<'s> Files<'s> {
             tree_readers: TreeReaders::Referrers,
             imports_from_unresolved_reexports: false,
             adds_no_globals,
-            is_closed,
             has_conditional_or_mapped_type,
             identifiers,
             content_mapped: None,
@@ -9531,10 +9601,19 @@ impl<'s> Files<'s> {
         self.ranks
     }
 
+    /// True for a module that exports nothing and declares nothing global. False while the file has no symbols.
+    pub(crate) fn exposes_nothing(&self, file: FileId) -> bool {
+        let module = self.module(file);
+        module.adds_no_globals
+            && !module.facts.has_export_stars
+            && self.bound(file).symbols.len() != 0
+            && self.each_export(self.file_symbol(file)).len() == 0
+    }
+
     /// `Module::is_closed`
     #[cfg(any(test, feature = "test_support"))]
     pub fn is_closed(&self, file: FileId) -> bool {
-        self.modules[file.idx()].is_closed
+        self.modules[file.idx()].is_closed()
     }
 
     /// The position of `file` in the order in which the files are checked. That's the order of the program, unless
@@ -10090,7 +10169,7 @@ impl<'s> Files<'s> {
     }
 
     /// `getMergedSymbol`
-    fn get_merged_symbol(&self, sym: Sym) -> Sym {
+    pub(crate) fn get_merged_symbol(&self, sym: Sym) -> Sym {
         self.merged_symbols.get(&sym).copied().unwrap_or(sym)
     }
 
@@ -10243,7 +10322,7 @@ impl<'s> Files<'s> {
         // Most files don't have a candidate, so skip the scan of their symbols. `hir.imports` and `hir.exports` have
         // the declarations that make an alias a candidate, anywhere in the file. `bound.specifiers` doesn't: it omits
         // an import in the body of an ambient module. `require` only declares an alias in JavaScript.
-        let may_have_one = hir.is_js
+        let may_have_one = hir.is_js()
             || (hir.imports.iter()).any(|it| {
                 it.namespace.is_some() || has_export_equals(self.module_of_import(file, it))
             })
@@ -10744,10 +10823,10 @@ impl<'s> Files<'s> {
         let facts = &module.facts;
         options.no_check
             || options.skip_lib_check && facts.kind == FileKind::Declaration
-            || options.skip_default_lib_check && module.is_lib
+            || options.skip_default_lib_check && module.is_lib()
             || self.is_earlier_output(file)
             || !(facts.check_directive)
-                .unwrap_or_else(|| !facts.is_js || options.check_js != Some(false))
+                .unwrap_or_else(|| !facts.kind.is_js() || options.check_js != Some(false))
     }
 
     /// `GetSourceFileFromReference` for a `/// <reference path>` in `origin`.
@@ -11084,7 +11163,7 @@ impl<'s> Files<'s> {
         }
         let is_project_file = |file: FileId| {
             let module = self.module(file);
-            !module.is_lib
+            !module.is_lib()
                 && !module.is_from_external_library
                 && !strings::contains(module.file_name(), b"/node_modules/")
         };
@@ -12025,7 +12104,7 @@ impl<'s> Files<'s> {
                     .atoms
                     .lookup(b"__esModule")
                     .is_none_or(|name| resolve_export_by_name(name).is_none())
-        } else if self.hir(module.file).is_js {
+        } else if self.hir(module.file).is_js() {
             // A JavaScript file has one if it has no ECMAScript module syntax and doesn't declare
             // that it is an ECMAScript module.
             let of = self.hir(module.file);
@@ -12188,6 +12267,21 @@ impl<'s> Files<'s> {
         self.files_disputing_synthetic_defaults
     }
 
+    /// Hash of the disputed modules and of what each import says of them, in program order. 0 if nothing is disputed.
+    /// `other_path` replaces a file's path.
+    pub fn hash_of_disputed_synthetic_defaults(
+        &self,
+        other_path: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+    ) -> u64 {
+        let path = |file: FileId| {
+            let path = self.module(file).file_name();
+            surface::hash_of_bytes(other_path(path).as_deref().unwrap_or(path))
+        };
+        (self.uses_of_disputed_synthetic_defaults.iter()).fold(0, |hash, &(value, file, answer)| {
+            surface::hash_of(&(hash, path(value.file), path(file), answer))
+        })
+    }
+
     fn find_disputed_synthetic_defaults(&mut self) {
         let mut uses = self.uses_of_synthetic_defaults();
         let mut answers: FxHashMap<Sym, SyntheticDefaultUse> = FxHashMap::default();
@@ -12201,12 +12295,7 @@ impl<'s> Files<'s> {
         disputed.shared_sort_unstable();
         disputed.dedup();
         uses.retain(|it| disputed.binary_search(&it.0).is_ok());
-        let path = |file: FileId| self.module(file).file_name();
-        let described: Vec<_> = uses
-            .iter()
-            .map(|&(value, file, answer)| (path(value.file), path(file), answer))
-            .collect();
-        self.hash_of_disputed_synthetic_defaults = surface::hash_of(&described);
+        self.uses_of_disputed_synthetic_defaults = slice_in(&uses, self.arena);
         let mut files: Vec<FileId> = uses.iter().map(|it| it.1).collect();
         files.shared_sort_unstable();
         files.dedup();
@@ -13361,7 +13450,7 @@ impl<'s> Resolve<'s> for AliasResolver<'_, 's> {
             return known;
         }
         let cycles = self.cycles.get();
-        let flags = self.symbol_flags_ex(sym, false, false);
+        let flags = self.symbol_flags_ex(sym, ExcludedMeanings::None);
         // The flags of an alias in progress aren't its final flags.
         if self.cycles.get() == cycles {
             match &self.buffer {
@@ -13463,11 +13552,7 @@ macro_rules! resolutions {
 }
 
 resolutions! {
-    pub fn symbol_flags_ex(
-        symbol: Sym,
-        exclude_type_only_meanings: bool,
-        exclude_local_meanings: bool
-    ) -> SymFlags;
+    pub fn symbol_flags_ex(symbol: Sym, excluded: ExcludedMeanings) -> SymFlags;
     pub fn may_be_property_of_export_equals(sym: Sym) -> bool;
     fn is_named_import_from_export_equals(sym: Sym) -> bool;
     pub fn resolve_name(file: FileId, scope: ScopeId, name: Atom, meaning: SymFlags) -> Option<Sym>;

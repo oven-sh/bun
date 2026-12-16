@@ -67,7 +67,7 @@ impl<'s> Folder<'_, 's> {
         };
         let is_unchanged = !names.is_stored[variable as usize]
             && !names.is_stored_out_of_sight
-            && !(is_name_of_commonjs_alone && names.esm_syntax == EsmSyntax::ExportOrTopLevelAwait);
+            && !(is_name_of_commonjs_alone && names.esm_syntax != EsmSyntax::None);
         is_unchanged.then_some(variable)
     }
 

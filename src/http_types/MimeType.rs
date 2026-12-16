@@ -341,7 +341,7 @@ impl MimeType {
         if let Some(slash) = strings::index_of_char_usize(str, b'/') {
             let category_ = &str[0..slash];
 
-            if category_.is_empty() || category_[0] == b'*' || str.len() <= slash + 1 {
+            if matches!(category_.first(), None | Some(b'*')) || str.len() <= slash + 1 {
                 return OTHER;
             }
 
@@ -1765,7 +1765,7 @@ pub fn serialize_mime_type(input: &[u8]) -> Option<Vec<u8>> {
 
         if !is_token(name)
             || !value.iter().all(|&c| is_http_quoted_string_token(c))
-            || bun_core::handle_oom(seen.get_or_put(name)).found_existing
+            || seen.get_or_put(name).found_existing
         {
             continue;
         }

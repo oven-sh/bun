@@ -14,8 +14,8 @@ use bun_core::{CStrRef, ZStr};
 // callers no longer shim-convert between two layout-identical structs.
 
 pub use bun_uws_sys::{
-    AnyWebSocket, BodyReaderMixin, ConnectingSocket, NewApp, Request, TlsRole, WebSocketBehavior,
-    WebSocketUpgradeContext, us_socket_t,
+    AddressFamily, AnyWebSocket, BodyReaderMixin, ConnectingSocket, NewApp, Request, TlsRole,
+    WebSocketBehavior, WebSocketUpgradeContext, us_socket_t,
 };
 
 /// `#[uws_callback]` — wraps a `&self`/`&mut self` method in an `extern "C"`
@@ -69,7 +69,7 @@ pub use bun_uws_sys::{Opcode, SendStatus, create_bun_socket_error_t, us_bun_veri
 pub struct SocketAddress {
     pub ip: Box<[u8]>,
     pub port: i32,
-    pub is_ipv6: bool,
+    pub family: AddressFamily,
 }
 
 pub use bun_uws_sys::loop_::free_thread_loop;
@@ -802,8 +802,8 @@ pub mod ssl_wrapper {
                         chunk.len() as c_int,
                     )
                 };
-                if written > 0 {
-                    total += usize::try_from(written).expect("int cast");
+                if let Ok(written @ 1..) = usize::try_from(written) {
+                    total += written;
                     continue;
                 }
                 // SAFETY: ssl is still valid.
@@ -854,10 +854,8 @@ pub mod ssl_wrapper {
                 HandshakeOutcome::InlineRejected | HandshakeOutcome::HandshakeError(None) => {
                     (false, self.verify_error())
                 }
-                // The callback below copies `reason` before this borrow ends.
                 HandshakeOutcome::HandshakeError(Some(reason)) => {
-                    // SAFETY: `reason` is NUL-terminated and outlives the report.
-                    (false, unsafe { us_ssl_protocol_error(reason.as_ptr()) })
+                    (false, us_ssl_protocol_error(reason.into()))
                 }
                 // node:tls reads a failure with no error after end() as its own close.
                 HandshakeOutcome::Aborted => (false, us_bun_verify_error_t::default()),
@@ -893,7 +891,7 @@ pub mod ssl_wrapper {
         }
 
         /// The SSL's X509 verdict. Shutdown state does not change it.
-        fn verify_error(&self) -> us_bun_verify_error_t {
+        fn verify_error(&self) -> us_bun_verify_error_t<'static> {
             match self.ssl_ref() {
                 Some(ssl) => us_ssl_socket_verify_error_from_ssl(ssl),
                 None => us_bun_verify_error_t::default(),

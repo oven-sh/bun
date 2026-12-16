@@ -600,30 +600,31 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if let Some(rest) = text.strip_prefix(crate::atom::SYMBOL_NAME_PREFIX) {
             // `property_name_of_type` produces this format.
-            let mut parts = rest.splitn(2, |&c| c == b'@');
-            let symbol = self.atoms().intern(parts.next().unwrap());
+            let (symbol, place) = match bun_core::strings::split_once_char(rest, b'@') {
+                Some((symbol, place)) => (symbol, Some(place)),
+                None => (rest, None),
+            };
+            let symbol = self.atoms().intern(symbol);
             let number = |b: &[u8]| {
                 std::str::from_utf8(b)
                     .ok()
                     .and_then(|s| s.parse::<u32>().ok())
             };
-            let declaration = match parts
-                .next()
-                .map(|w| w.splitn(2, |&c| c == b'.').collect::<Vec<_>>())
-            {
-                Some(w) if w.len() == 2 => {
-                    let file = FileId(number(w[0])?);
-                    match w[1].strip_prefix(b"m") {
+            let place = place.and_then(|place| bun_core::strings::split_once_char(place, b'.'));
+            let declaration = match place {
+                Some((file, id)) => {
+                    let file = FileId(number(file)?);
+                    match id.strip_prefix(b"m") {
                         Some(member) => {
                             UniqueSymbolDeclaration::Member(file, MemberId(number(member)?))
                         }
                         None => UniqueSymbolDeclaration::Variable(Sym {
                             file,
-                            id: crate::bind::SymbolId(number(w[1])?),
+                            id: crate::bind::SymbolId(number(id)?),
                         }),
                     }
                 }
-                _ => UniqueSymbolDeclaration::SymbolConstructor,
+                None => UniqueSymbolDeclaration::SymbolConstructor,
             };
             return Some(self.intern(TypeData::UniqueSymbol {
                 symbol: declaration,
@@ -1189,8 +1190,10 @@ impl<'p, 's> Checker<'p, 's> {
         matches!(
             access_node,
             AccessNode::None | AccessNode::IndexedAccessType(..)
-        ) && self.has_type_variables(obj)
-            && (self.is_generic_object_type(obj) || self.is_generic_reducible(obj))
+        ) && (self.types().object_flags(obj)).intersects(
+            // `isReducibleIntersection` instantiates the type whatever it mentions.
+            ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES | ObjectFlags::HAS_OTHER_INSTANTIATION,
+        ) && (self.is_generic_object_type(obj) || self.is_generic_reducible(obj))
     }
 
     /// `getTotalFixedElementCount`. Counts the elements before the first and after the last variable-length element.
@@ -1735,7 +1738,9 @@ impl<'p, 's> Checker<'p, 's> {
             return self.excessively_deep();
         }
         let mark = self.non_cacheable_mark();
+        let outer = self.begin_height();
         let ty = self.conditional_type_uncached(file, node, mapper, false, alias);
+        self.end_height(&(file, node, mapper), outer);
         // A call that ends at `tailCount == 1000` reports that every time.
         let is_repeatable = self.non_cacheable_mark() == mark && !self.is_error_type(ty);
         match (self.leave(q), request) {
@@ -1918,7 +1923,7 @@ impl<'p, 's> Checker<'p, 's> {
         let TypeNodeKind::Tuple(elems) = hir[node].kind else {
             return None;
         };
-        (!elems.is_empty() && elems.iter().all(|e| !hir[e].optional && !hir[e].is_rest()))
+        (!elems.is_empty() && elems.iter().all(|e| hir[e].form == TupleElemForm::Required))
             .then(|| elems.iter().count())
     }
 
@@ -2048,8 +2053,8 @@ impl<'p, 's> Checker<'p, 's> {
                 if !check_is_generic {
                     // The `infer` positions are found in the `extends` type with everything else
                     // instantiated.
-                    let target = self.instantiate(extends_declared, mapper);
-                    let inferred = self.infer_from_types(&params, check_ty, target, mapper);
+                    let inferred =
+                        self.infer_from_types(&params, check_ty, extends_before_inference, mapper);
                     let mut pairs: SmallVec<[(TypeId, TypeId); 8]> =
                         SmallVec::from_slice(self.types().mapping(mapper));
                     // `combineTypeMappers(context.mapper, mapper)`: an inferred type is
@@ -2071,7 +2076,10 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
             }
-            let extends_ty = self.instantiate(extends_declared, combined);
+            let extends_ty = match combined == mapper {
+                true => extends_before_inference,
+                false => self.instantiate(extends_declared, combined),
+            };
             if extends_ty == TypeId::UNRESOLVED {
                 return TypeId::UNRESOLVED;
             }
@@ -2703,7 +2711,7 @@ impl<'p, 's> Checker<'p, 's> {
                     },
                 );
             }
-            let created = c.intern(created);
+            let created = c.intern_type_of_node(file, node, Origin::Mapped(file, node), mapper);
             // `instantiateAnonymousType`
             match alias {
                 NewAlias::Given(alias, type_arguments) => {
@@ -3401,7 +3409,11 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `links.syntheticOrigin` of the symbol that `prop` represents: `modifiersProp` of
     /// `addMemberForKeyTypeWorker`. `build_mapped_shape` created `prop` for the mapped type `of`.
-    pub(super) fn synthetic_origin(&mut self, of: TypeId, prop: &Prop) -> Option<&'p Prop<'p>> {
+    pub(super) fn synthetic_origin(
+        &mut self,
+        of: TypeId,
+        prop: &Prop,
+    ) -> Option<(&'p Prop<'p>, MapperId)> {
         let of = self.containing_type_of_mapped_prop(of, prop);
         let (file, node, mapper) = self.mapped_origin(of)?;
         let param = self.type_param(file, self.mapped_decl(file, node).param);
@@ -3422,8 +3434,28 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let name = self.property_name_of_type(key)?;
         let modifiers_type = self.mapped_modifiers_type(of).unwrap_or(TypeId::UNKNOWN);
-        let (origin, _) = self.get_property_of_type(modifiers_type, name)?;
-        Some(origin)
+        self.get_property_of_type(modifiers_type, name)
+    }
+
+    /// `type_of_mapped_prop` in the instantiation of the base type `of` with `outer` (`resolveObjectTypeMembers`). That's
+    /// not the instantiation of `prop`'s type: `-?` leaves a `T` as it is, but removes `undefined` from its type argument.
+    #[inline(never)]
+    pub(super) fn type_of_inherited_mapped_prop(
+        &mut self,
+        of: TypeId,
+        prop: &Prop,
+        strips: bool,
+        outer: MapperId,
+    ) -> TypeId {
+        let mut inherited = Prop {
+            name: prop.name,
+            flags: prop.flags,
+            source: PropSource::Mapped(of, strips, None),
+            mapper: prop.mapper,
+            name_type: prop.name_type,
+        };
+        self.instantiate_prop(&mut inherited, outer);
+        self.type_of_mapped_prop(of, &inherited, strips)
     }
 
     /// `getTypeOfMappedSymbol`: the type of `prop`, which `build_mapped_shape` created for the
@@ -3495,7 +3527,9 @@ impl<'p, 's> Checker<'p, 's> {
             TypeId::ERROR
         };
         let with_key = self.mapper_of_prop(prop);
+        let outer = self.begin_height();
         let ty = self.instantiate(template, with_key);
+        self.end_height(&(of, prop.name), outer);
         let ty = self.mapped_property_type(
             ty,
             mapped.optional(),
@@ -3541,9 +3575,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// `resolveMappedTypeMembers`
+    /// `resolveMappedTypeMembers` of `of`, the mapped type at `node` under `mapper`.
     pub(super) fn build_mapped_shape(
         &mut self,
+        of: TypeId,
         file: FileId,
         node: TypeNodeId,
         mapper: MapperId,
@@ -3563,10 +3598,6 @@ impl<'p, 's> Checker<'p, 's> {
             TypeId::ERROR
         };
         let (keys, modifiers) = self.mapped_key_types(file, node, mapper, constraint);
-        let of = self.intern(TypeData::Anon {
-            origin: Origin::Mapped(file, node),
-            mapper,
-        });
         if keys.len() > 4 {
             shape.props.reserve_exact(keys.len());
         }
@@ -3802,9 +3833,10 @@ impl<'p, 's> Checker<'p, 's> {
         if types.contains(&TypeId::WILDCARD) {
             return TypeId::WILDCARD;
         }
-        let mut new_texts: Vec<Vec<u8>> = vec![self.atoms().bytes(texts[0]).to_vec()];
+        let mut new_texts: Vec<Vec<u8>> = Vec::new();
+        let mut last_text = self.atoms().bytes(texts[0]).to_vec();
         let mut new_types: Vec<TypeId> = Vec::new();
-        let mut text_length = new_texts[0].len();
+        let mut text_length = last_text.len();
         for (i, &ty) in types.iter().enumerate() {
             let literal: Option<Vec<u8>> = match *self.data(ty.plain()) {
                 TypeData::StringLit { value, .. }
@@ -3839,9 +3871,8 @@ impl<'p, 's> Checker<'p, 's> {
             match literal {
                 Some(text) => {
                     text_length += text.len();
-                    let last = new_texts.last_mut().unwrap();
-                    last.extend_from_slice(&text);
-                    last.extend_from_slice(next);
+                    last_text.extend_from_slice(&text);
+                    last_text.extend_from_slice(next);
                 }
                 None => {
                     if let TypeData::Template {
@@ -3849,22 +3880,20 @@ impl<'p, 's> Checker<'p, 's> {
                         types: inner_types,
                     } = self.data(ty)
                     {
-                        new_texts
-                            .last_mut()
-                            .unwrap()
-                            .extend_from_slice(self.atoms().bytes(inner_texts[0]));
+                        last_text.extend_from_slice(self.atoms().bytes(inner_texts[0]));
                         text_length += self.atoms().bytes(inner_texts[0]).len();
                         for (j, &t) in inner_types.iter().enumerate() {
                             new_types.push(t);
-                            new_texts.push(self.atoms().bytes(inner_texts[j + 1]).to_vec());
-                            text_length += self.atoms().bytes(inner_texts[j + 1]).len();
+                            let text = self.atoms().bytes(inner_texts[j + 1]);
+                            new_texts.push(std::mem::replace(&mut last_text, text.to_vec()));
+                            text_length += text.len();
                         }
-                        new_texts.last_mut().unwrap().extend_from_slice(next);
+                        last_text.extend_from_slice(next);
                     } else if self.is_generic_index_type(ty)
                         || self.is_pattern_literal_placeholder(ty)
                     {
                         new_types.push(ty);
-                        new_texts.push(next.to_vec());
+                        new_texts.push(std::mem::replace(&mut last_text, next.to_vec()));
                     } else {
                         // With anything else in it, like a symbol or an object, the result is just `string`.
                         return TypeId::STRING;
@@ -3878,6 +3907,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return TypeId::ERROR;
             }
         }
+        new_texts.push(last_text);
         for text in &mut new_texts {
             combine_surrogate_pairs(text);
         }

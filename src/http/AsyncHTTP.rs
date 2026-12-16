@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use bun_ast::{Loc, Log};
 use bun_core::FeatureFlags;
 use bun_core::MutableString;
+use bun_core::UnwrapOrOom as _;
 use bun_ptr::{AliasableBox, Unique, UniqueMut};
 use bun_url::{ParsedURL, PercentEncoding, URL};
 use std::borrow::Cow;
@@ -54,7 +55,7 @@ struct OriginalClientState<'a> {
 
 bun_core::intrusive_field!(AsyncHTTP<'static>, next: bun_threading::Link<Self>);
 
-// SAFETY: the fields that only the HTTP thread may use are `None` outside a request attempt, `signals` points
+// SAFETY: the fields that only the HTTP thread may use are `None` or empty outside a request attempt, `signals` points
 // to atomics, and the owner is `Send`.
 unsafe impl Send for AsyncHTTP<'static> {}
 
@@ -318,7 +319,7 @@ impl<'a> AsyncHTTP<'a> {
             url,
             // Note: the same `headers` value goes in both `AsyncHTTP.request_headers`
             // and `client.header_entries`; `MultiArrayList` owns its allocation, so clone here.
-            headers.clone().expect("OOM"),
+            headers.clone().unwrap_or_oom(),
             headers_buf,
             options.signals.unwrap_or_default(),
             options.proxy_headers,
@@ -535,7 +536,7 @@ impl InFlightRequest {
     pub(crate) fn start(http: Box<AsyncHTTP<'static>>) {
         let mut this = Self::new(http.into());
         let in_flight = &mut crate::http_thread().in_flight;
-        bun_core::handle_oom(in_flight.put(this.async_http_id, this.http.as_non_null()));
+        in_flight.put(this.async_http_id, this.http.as_non_null());
         this.http.on_start();
         this.connect();
     }
@@ -576,7 +577,7 @@ impl InFlightRequest {
     /// Until the next resume.
     pub(crate) fn hold(self) {
         debug_assert!(matches!(self.carrier, crate::Carrier::None));
-        bun_core::handle_oom(crate::http_thread().held.put(self.async_http_id, self));
+        crate::http_thread().held.put(self.async_http_id, self);
     }
 
     pub(crate) fn take_held(async_http_id: u64) -> Self {

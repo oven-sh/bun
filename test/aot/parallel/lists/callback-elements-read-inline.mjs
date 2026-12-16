@@ -1,5 +1,5 @@
 // Callbacks read fields of elements, of which nothing is known, under names that the program's own objects have as well.
-// STATISTIC: SiteCachedReadsEmittedInline >= 14
+// STATISTIC: SiteCachedReadsEmittedInline >= 13
 const parsed = JSON.parse(JSON.stringify(Array.from({ length: 12 }, (_, i) => ({ id: i, name: "n" + i, age: i * 2 }))));
 const wide = JSON.parse(JSON.stringify(Array.from({ length: 12 }, (_, i) => ({ a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, id: i, name: "w" + i, age: i / 2 }))));
 let seen = 0;

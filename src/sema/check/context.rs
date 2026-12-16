@@ -1043,7 +1043,7 @@ impl<'p, 's> Checker<'p, 's> {
                 if prop.kind == PropKind::Spread {
                     return self.contextual_type(file, owner, context_flags);
                 }
-                let context = self.apparent_type_of_contextual_type(file, owner, context_flags)?;
+                let context = self.context_of_object_literal_member(file, owner, context_flags)?;
                 let name_expression = match prop.key {
                     PropKey::Computed(k) if is_dynamic_name(hir, k) => k,
                     // `symbol.Name`, as the binder has it. A missing name is the empty string.
@@ -1540,6 +1540,34 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         (!types.is_empty()).then(|| self.union_unreduced(&types))
+    }
+
+    /// `apparent_type_of_contextual_type` of the object literal `literal`, for one of its members. `checkObjectLiteral`
+    /// requests it without flags before it checks a member. So a limit is reported at the literal, and the
+    /// instantiations don't count for the member.
+    fn context_of_object_literal_member(
+        &mut self,
+        file: FileId,
+        literal: ExprId,
+        context_flags: ContextFlags,
+    ) -> Option<TypeId> {
+        // With the inferences made so far, it can be another type.
+        let may_differ = !context_flags.is_empty()
+            && (self.get_inference_context(file, literal))
+                .is_some_and(|level| self.inference_contexts[level].context.is_some());
+        if may_differ || !self.is_in_flight(Query::Expr(file, literal)) {
+            return self.apparent_type_of_contextual_type(file, literal, context_flags);
+        }
+        let current = (CurrentNode::Expr(file, literal), self.stack.len());
+        let outer_expression = self.expression_without_query.replace(current);
+        let count = self.instantiation_count;
+        self.reset_instantiation_count();
+        let context = self.apparent_type_of_contextual_type(file, literal, context_flags);
+        if !self.task.was_discarded() {
+            self.instantiation_count = count;
+        }
+        self.expression_without_query = outer_expression;
+        context
     }
 
     /// `getApparentTypeOfContextualType`
@@ -2957,13 +2985,13 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> Option<TypeId> {
         // `tryGetTypeAtPosition` requests the type of one parameter. A type in JavaScript that nothing requests isn't
         // checked either.
-        if self.hir(file).is_js
+        if self.hir(file).is_js()
             && let SigData::Decl {
                 file: of,
                 func: context,
                 ..
             } = *self.types().sig(sig)
-            && self.hir(of).is_js
+            && self.hir(of).is_js()
             && let Some(p) = self.hir(of)[context].params.iter().nth(index)
             && !self.hir(of)[p].flags.contains(Flags::REST)
             && !self.hir(file)[func]

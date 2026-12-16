@@ -11,6 +11,7 @@
 // # RUN: run-in-shell $SHELL
 // # CHECK: 78 of 78 of 78
 // # CHECK-NEXT: exited with 0
+(globalThis as any).handedOut = [got, pushed, had];
 let calls = 0;
 function got(table: any, key: any) { const found = table.get(key); calls++; return found; }
 function put(table: any, key: any, value: any) { table.set(key, value); calls++; return table.size; }

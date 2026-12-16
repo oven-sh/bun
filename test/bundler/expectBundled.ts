@@ -21,6 +21,7 @@ import { bunEnv, bunExe, isCI, isDebug, isWindows } from "harness";
 import { tmpdir } from "os";
 import path from "path";
 import { SourceMapConsumer } from "source-map";
+import { npmAtOneMoment } from "../_util/npm-at-one-moment";
 
 /** Dedent module does a bit too much with their stuff. we will be much simpler */
 export function dedent(str: string | TemplateStringsArray, ...args: any[]) {
@@ -299,6 +300,7 @@ export interface BundlerTestInput {
   plugins?: BunPlugin[] | ((builder: PluginBuilder) => void | Promise<void>);
   install?: string[];
   production?: boolean;
+  development?: boolean;
 
   // pass subprocess.env
   env?: Record<string, any>;
@@ -579,6 +581,7 @@ function expectBundled(
     emitDCEAnnotations,
     deprecatedNamespaceObjectSetters,
     production,
+    development,
     // @ts-expect-error
     _referenceFn,
     expectExactFilesize,
@@ -798,6 +801,7 @@ function expectBundled(
       const installProcess = Bun.spawn({
         cmd: [bunExe(), "install", ...install, "--linker=hoisted"],
         cwd: root,
+        env: { ...process.env, ...npmAtOneMoment() },
         stdio: ["ignore", "inherit", "inherit"],
       });
       const installExitCode = await installProcess.exited;
@@ -938,6 +942,7 @@ function expectBundled(
               bytecode && "--bytecode",
               bytecodeDepth !== undefined && `--bytecode-depth=${bytecodeDepth}`,
               production && "--production",
+              development && "--development",
             ]
           : [
               ESBUILD_PATH,
@@ -1307,6 +1312,7 @@ function expectBundled(
           features,
           optimizeImports,
           define: define ?? {},
+          development,
           throw: _throw ?? false,
           compile,
           metafile: !!metafile,

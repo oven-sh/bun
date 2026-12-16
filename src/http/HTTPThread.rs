@@ -385,7 +385,7 @@ impl HttpThread {
         let now = self.timer_read();
         let config: *const SSLConfig = tls.get();
         if !custom_ssl_context_map().contains(&config) {
-            let _ = custom_ssl_context_map().put(
+            custom_ssl_context_map().put(
                 config,
                 SslContextCacheEntry {
                     tcp: None,
@@ -904,7 +904,7 @@ mod _event_loop_draft {
         // (`dns::getaddrinfo` → `(*loop).internal_loop_data.get_parent()`)
         // panics with `Parent loop not set - pointer is null`, which aborts
         // the process — `bun install` SIGABRT on the first uncached lookup.
-        let loop_ = mini_event_loop::init_global(None);
+        let loop_ = mini_event_loop::init_global();
 
         #[cfg(windows)]
         {

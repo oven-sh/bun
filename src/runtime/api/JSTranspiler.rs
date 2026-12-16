@@ -10,7 +10,6 @@ use crate::Error;
 use crate::generated_bindgen::transpiler::{
     TranspilerExternal, TranspilerMinify, TranspilerOptions, TranspilerSourcemap,
 };
-use crate::node::types::Buffer;
 use crate::node::{Encoding, StringOrBuffer, ThreadIsolated};
 use crate::removed_feature::throw_for_removed_feature;
 use bun_alloc::{Arena, ArenaVec}; // bumpalo::Bump / bumpalo::collections::Vec re-exports
@@ -71,6 +70,7 @@ pub(crate) struct Config {
     pub(crate) macros_buf: Box<[u8]>,
     pub(crate) log: bun_ast::Log,
     pub(crate) runtime: Runtime::Features,
+    pub(crate) replace_exports: bun_ast::runtime::ReplaceableExportMap,
     pub(crate) tree_shaking: bool,
     pub(crate) trim_unused_imports: Option<bool>,
 
@@ -96,6 +96,7 @@ impl Default for Config {
                 top_level_await: true,
                 ..Default::default()
             },
+            replace_exports: Default::default(),
             tree_shaking: false,
             trim_unused_imports: None,
             dead_code_elimination: true,
@@ -121,12 +122,10 @@ fn code_from_js(
     let StringOrBuffer::Buffer(buffer) = &parsed else {
         return Ok(parsed);
     };
-    if !buffer.buffer.can_change_under_borrow()
-        && buffer.buffer.byte_len > bun_ast::Source::MAX_PARSEABLE_LEN
-    {
+    if !buffer.can_change_under_borrow() && buffer.byte_len > bun_ast::Source::MAX_PARSEABLE_LEN {
         return Ok(parsed);
     }
-    match buffer.buffer.try_copy_bytes() {
+    match buffer.try_copy_bytes() {
         Some(copy) => Ok(StringOrBuffer::owned(copy)),
         None => Err(global.throw_out_of_memory()),
     }
@@ -136,7 +135,7 @@ fn code_from_js(
 /// is needed wherever the map is assigned by value.
 fn clone_macro_map(src: &MacroMap) -> MacroMap {
     let mut out = MacroMap::default();
-    bun_core::handle_oom(out.ensure_unused_capacity(src.count()));
+    out.ensure_unused_capacity(src.count());
     for (k, v) in src.keys().iter().zip(src.values().iter()) {
         // inner map: `StringArrayHashMap<&'static [u8]>` — `&[u8]: Clone` ⇒ inherent `clone()` works.
         let inner = v.clone().expect("OOM");
@@ -301,8 +300,8 @@ impl Config {
                 if macros.is_undefined_or_null() {
                     break 'macros;
                 }
-                if macros.is_boolean() {
-                    self.no_macros = !macros.as_boolean();
+                if let Some(enabled) = macros.get_boolean() {
+                    self.no_macros = !enabled;
                     break 'macros;
                 }
                 let kind = macros.js_type();
@@ -334,7 +333,7 @@ impl Config {
                         bun_resolver::tsconfig_json::JsonMode::Json,
                     )
                 });
-                let Ok(Some(json)) = parsed else {
+                let Some(json) = parsed else {
                     break 'macros;
                 };
                 self.macro_map = PackageJSON::parse_macros_json(json, &self.log, &source);
@@ -446,9 +445,7 @@ impl Config {
                 if total_name_buf_len > 0 {
                     let mut buf: Vec<u8> = Vec::with_capacity(total_name_buf_len as usize);
                     // errdefer buf.deinit(allocator) → Drop
-                    bun_core::handle_oom(
-                        replacements.ensure_unused_capacity(string_count as usize),
-                    );
+                    replacements.ensure_unused_capacity(string_count as usize);
                     {
                         let mut length_iter = JSArrayIterator::init(eliminate, global)?;
                         while let Some(value) = length_iter.next()? {
@@ -487,12 +484,12 @@ impl Config {
                 let iter = JSPropertyIterator::init(global, replace_obj, PROP_ITER_OPTS)?;
 
                 if iter.len > 0 {
-                    bun_core::handle_oom(replacements.ensure_unused_capacity(iter.len));
+                    replacements.ensure_unused_capacity(iter.len);
 
                     // Exception cleanup is covered by RAII: a pending exception
                     // always surfaces as `Err(JsError::Thrown)` through `?`, and
                     // `replacements` is a local (moved into
-                    // `self.runtime.replace_exports` only on success), so the
+                    // `self.replace_exports` only on success), so the
                     // early return drops it — freeing the `Box<[u8]>` keys and
                     // clearing the map.
 
@@ -517,8 +514,7 @@ impl Config {
                         // slot).
                         if let Some(expr) = export_replacement_value(value, global, arena)? {
                             replacements
-                                .put(&key, bun_ast::runtime::ReplaceableExport::Replace(expr))
-                                .map_err(|_| bun_jsc::JsError::OutOfMemory)?;
+                                .put(&key, bun_ast::runtime::ReplaceableExport::Replace(expr));
                             continue;
                         }
 
@@ -538,15 +534,13 @@ impl Config {
                                     )));
                                 }
 
-                                replacements
-                                    .put(
-                                        &key,
-                                        bun_ast::runtime::ReplaceableExport::Inject {
-                                            name: replacement_name.into(),
-                                            value: to_replace,
-                                        },
-                                    )
-                                    .map_err(|_| bun_jsc::JsError::OutOfMemory)?;
+                                replacements.put(
+                                    &key,
+                                    bun_ast::runtime::ReplaceableExport::Inject {
+                                        name: replacement_name.into(),
+                                        value: to_replace,
+                                    },
+                                );
                                 continue;
                             }
                         }
@@ -559,7 +553,7 @@ impl Config {
             }
 
             tree_shaking = Some(tree_shaking.unwrap_or_else(|| replacements.count() > 0));
-            self.runtime.replace_exports = replacements;
+            self.replace_exports = replacements;
         }
 
         if let Some(log_level) = object.log_level {
@@ -601,7 +595,6 @@ pub(crate) struct TransformTask {
 // borrow; `run` replaces the copy's `resolver.log` before using it; everything else is owned.
 unsafe impl Send for TransformTask {}
 
-#[derive(bun_jsc::JsAffine)]
 pub(crate) struct TransformJs {
     promise: jsc::JSPromiseStrong,
     /// The `JSTranspiler` wrapper whose config the task reads.
@@ -647,9 +640,7 @@ impl TransformTask {
             log,
             err: None,
             loader,
-            replace_exports: bun_ast::runtime::ReplaceableExportMap {
-                entries: config.runtime.replace_exports.entries.clone().expect("OOM"),
-            },
+            replace_exports: config.replace_exports.clone().expect("OOM"),
             // SAFETY: `ManuallyDrop` keeps this bitwise copy from freeing what the
             // wrapper owns. Only `run` reads it, after replacing `resolver.log`.
             transpiler: core::mem::ManuallyDrop::new(unsafe {
@@ -706,7 +697,7 @@ impl TransformTask {
             path: source.path,
             virtual_source: Some(source),
             data_url_body: None,
-            replace_exports: self.replace_exports.entries.clone().expect("OOM"),
+            replace_exports: Some(&self.replace_exports),
             experimental_decorators: tsconfig.is_some_and(|ts| ts.experimental_decorators),
             emit_decorator_metadata: tsconfig.is_some_and(|ts| ts.emit_decorator_metadata),
             use_define_for_class_fields: tsconfig
@@ -774,7 +765,7 @@ impl TransformTask {
             let error_value: JsResult<JSValue> = 'brk: {
                 if let Some(err) = &self.err {
                     if !self.log.has_any() {
-                        break 'brk bun_jsc::BuildMessage::create(
+                        break 'brk Ok(bun_jsc::BuildMessage::create(
                             global,
                             bun_ast::Msg {
                                 data: bun_ast::Data {
@@ -783,7 +774,7 @@ impl TransformTask {
                                 },
                                 ..Default::default()
                             },
-                        );
+                        ));
                     }
                 }
 
@@ -810,18 +801,16 @@ fn export_replacement_value(
     global: &JSGlobalObject,
     arena: &Arena,
 ) -> JsResult<Option<bun_ast::Expr>> {
-    if value.is_boolean() {
+    if let Some(boolean) = value.get_boolean() {
         return Ok(Some(Expr {
-            data: bun_ast::ExprData::EBoolean(bun_ast::E::Boolean {
-                value: value.to_boolean(),
-            }),
+            data: bun_ast::ExprData::EBoolean(bun_ast::E::Boolean { value: boolean }),
             loc: bun_ast::Loc::EMPTY,
         }));
     }
 
-    if value.is_number() {
+    if let Some(number) = value.get_number() {
         return Ok(Some(Expr {
-            data: bun_ast::ExprData::ENumber(bun_ast::E::Number::new(value.as_number())),
+            data: bun_ast::ExprData::ENumber(bun_ast::E::Number::new(number)),
             loc: bun_ast::Loc::EMPTY,
         }));
     }
@@ -1023,7 +1012,7 @@ impl JSTranspiler {
             path: source.path,
             virtual_source: Some(source),
             data_url_body: None,
-            replace_exports: config.runtime.replace_exports.entries.clone().expect("OOM"),
+            replace_exports: Some(&config.replace_exports),
             macro_last_argument,
             experimental_decorators: config
                 .tsconfig
@@ -1115,7 +1104,7 @@ impl JSTranspiler {
         jsc::mark_binding();
         let code = match code_arg {
             StringOrJsBytes::Bytes(buffer) => {
-                let bytes = Buffer::from_array_buffer(global, buffer.to_js())
+                let bytes = jsc::ArrayBuffer::from_typed_array(global, buffer.to_js())
                     .slice()
                     .to_vec();
                 global.vm().report_extra_memory(bytes.len());

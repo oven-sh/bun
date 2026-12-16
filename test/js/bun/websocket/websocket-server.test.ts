@@ -9,6 +9,7 @@ import {
   isASAN,
   isDebug,
   isLinux,
+  isMacOS,
   isWindows,
   tempDir,
   tls as tlsCert,
@@ -1009,6 +1010,16 @@ describe("ServerWebSocket", () => {
         const maxClients = 10;
         // A round trip takes ~75us on a debug+ASAN build (vs <1us on release), so 10_000 runs for ~25s there.
         const maxMessages = isDebug || isASAN ? 1_000 : 10_000;
+        // Each echo is a packet. Past 8,192 in its queue the loopback of macOS drops them, and those of every other process.
+        const round = isMacOS ? 100 : maxMessages;
+        const sendRound = (ws: ServerWebSocket<unknown>, first: number) => {
+          for (let i = first; i < first + round; i++) {
+            ws.send(`${i}`, true);
+            ws.sendText(`${i}`, true);
+            ws.sendBinary(Buffer.from(`${i}`), true);
+          }
+        };
+        const echoes = Array(maxClients).fill(0);
         let count = 0;
         return {
           open(ws) {
@@ -1016,13 +1027,11 @@ describe("ServerWebSocket", () => {
             if (ws.data.id < maxClients - 1) {
               connect();
             }
-            for (let i = 0; i < maxMessages; i++) {
-              ws.send(`${i}`, true);
-              ws.sendText(`${i}`, true);
-              ws.sendBinary(Buffer.from(`${i}`), true);
-            }
+            sendRound(ws, 0);
           },
-          message() {
+          message(ws) {
+            const next = ++echoes[ws.data.id] / 3;
+            if (next % round === 0 && next < maxMessages) sendRound(ws, next);
             if (++count === maxClients * maxMessages * 3) {
               done();
             }

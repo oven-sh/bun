@@ -3,18 +3,17 @@ use bun_collections::MultiArrayList;
 use bun_core::string_joiner::{StringJoiner, Watcher};
 use bun_sourcemap::{LineColumnOffset, LineColumnOffsetOptional};
 
-use crate::chunk::IntermediateOutput;
-use crate::linker_context_mod::{GenerateChunkCtx, LinkerOptionsMode};
-use crate::thread_pool;
-use crate::{Chunk, CompileResultForSourceMap, Index, options};
+use crate::chunk::{ChunkOutput, IntermediateOutput};
+use crate::linker_context_mod::LinkerOptionsMode;
+use crate::{Chunk, CompileResultForSourceMap, Index, LinkerContext, options};
 
 /// This runs after we've already populated the compile results
-pub(crate) fn post_process_css_chunk(
-    ctx: GenerateChunkCtx,
-    worker: &mut thread_pool::Worker,
-    chunk: &mut Chunk,
+pub(crate) fn post_process_css_chunk<'r, 'a: 'r>(
+    c: &LinkerContext<'_, 'a>,
+    chunks: &[Chunk],
+    chunk: &Chunk<'a>,
+    output: &mut ChunkOutput<'r, '_>,
 ) -> Result<(), crate::Error> {
-    let c = ctx.c;
     // Avoid FRU `..Default::default()` — StringJoiner impls Drop (E0509).
     let mut j = StringJoiner::default();
     j.watcher = Watcher {
@@ -47,13 +46,13 @@ pub(crate) fn post_process_css_chunk(
     // TODO: meta
 
     // Concatenate the generated CSS chunks together
-    let compile_results = &chunk.compile_results_for_chunk;
+    let compile_results = output.compile_results;
 
     let mut compile_results_for_source_map: MultiArrayList<CompileResultForSourceMap> =
         MultiArrayList::default();
     bun_core::handle_oom(compile_results_for_source_map.set_capacity(compile_results.len()));
 
-    let sources: &[bun_ast::Source] = c.parse_graph().input_files.items_source();
+    let sources: &[bun_ast::Source<'a>] = c.parse_graph().input_files.items_source();
     for compile_result in compile_results.iter() {
         let source_index = compile_result.source_index();
 
@@ -97,8 +96,6 @@ pub(crate) fn post_process_css_chunk(
         }
 
         // Save the offset to the start of the stored JavaScript
-        // code() borrows from
-        // compile_results which outlives the joiner; treat as static (no copy/free).
         j.push_static(compile_result.code());
 
         if let Some(source_map_chunk) = compile_result.source_map_chunk() {
@@ -127,26 +124,15 @@ pub(crate) fn post_process_css_chunk(
     // Make sure the file ends with a newline
     j.ensure_newline_at_end();
 
-    let alloc = worker.arena();
-    // SAFETY: every borrowed node in `j` points into `chunk.compile_results_for_chunk`
-    // (filled in place before post-processing, never reassigned afterwards), graph
-    // source paths, or `'static` literals; `watcher.input` is
-    // `chunk.unique_key` (bundle arena). All of these outlive the joiner stored in
-    // `chunk.intermediate_output`, which is only read while the chunk and the linker
-    // graph are alive.
-    let mut j = unsafe { j.detach_lifetime() };
-    chunk.intermediate_output =
-        bun_core::handle_oom(c.break_output_into_pieces(alloc, &mut j, ctx.chunks.len() as u32));
+    output.intermediate_output = c.break_output_into_pieces(j, chunks.len() as u32);
     // TODO: meta contents
 
-    chunk.isolated_hash = c.generate_isolated_hash(chunk);
-    // chunk.flags.is_executable = is_executable;
+    output.isolated_hash = c.generate_isolated_hash(chunk, output);
 
     if c.options.source_maps != options::SourceMapOption::None {
-        let can_have_shifts = matches!(chunk.intermediate_output, IntermediateOutput::Pieces(_));
-        chunk.output_source_map = c.generate_source_map_for_chunk(
-            chunk.isolated_hash,
-            worker,
+        let can_have_shifts = matches!(output.intermediate_output, IntermediateOutput::Pieces(_));
+        output.source_map = c.generate_source_map_for_chunk(
+            output.isolated_hash,
             &compile_results_for_source_map,
             &c.resolver.opts.output_dir,
             can_have_shifts,

@@ -138,7 +138,7 @@ pub struct BundlerOptions {
     pub bake_debug_dump_server: bool,
     pub bake_debug_disable_minify: bool,
 
-    pub production: bool,
+    pub node_env: bundle_enums::RequestedNodeEnv,
 
     pub env_behavior: api::DotEnvBehavior,
     pub env_prefix: Box<[u8]>,
@@ -207,7 +207,7 @@ impl Default for BundlerOptions {
             bake: false,
             bake_debug_dump_server: false,
             bake_debug_disable_minify: false,
-            production: false,
+            node_env: bundle_enums::RequestedNodeEnv::Unspecified,
             env_behavior: api::DotEnvBehavior::disable,
             env_prefix: Box::default(),
             elide_lines: None,
@@ -256,7 +256,6 @@ pub struct DebugOptions {
     pub package_bundle_map: ArrayHashMap<Box<[u8]>, bundle_enums::BundlePackage>,
 
     pub test_directory: Box<[u8]>,
-    pub output_file: Box<[u8]>,
 }
 
 impl Default for DebugOptions {
@@ -278,7 +277,6 @@ impl Default for DebugOptions {
             editor: Box::default(),
             package_bundle_map: ArrayHashMap::default(),
             test_directory: Box::default(),
-            output_file: Box::default(),
         }
     }
 }

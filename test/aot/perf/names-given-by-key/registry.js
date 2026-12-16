@@ -1,4 +1,5 @@
 // A registry is given twelve names by key. Its names are listed, or are not, before it is given one more, and are then listed again and again.
+import { readSync } from "node:fs";
 const which = process.argv[2] ?? "";
 const rounds = Number(process.argv[3] ?? "64");
 const registry = {};
@@ -24,5 +25,10 @@ function run(name, n) {
   for (let i = 0; i < n; i++) sum += each();
   return sum;
 }
-if (which) console.log(which, run(which, rounds));
-else for (const name in loops) console.log(name, run(name, rounds));
+if (which) {
+  const answer = new Uint8Array(1);
+  console.log("ready");
+  readSync(0, answer);
+  console.log(which, run(which, rounds));
+  readSync(0, answer);
+} else for (const name in loops) console.log(name, run(name, rounds));

@@ -57,7 +57,8 @@ const expected = Object.entries(returnValues).map(([name, value]) => ({ name, ti
 
 async function run(realm: string) {
   await using proc = Bun.spawn({
-    cmd: [bunExe(), join(import.meta.dir, "domjit-fixture.ts"), realm],
+    // The fixture asks bun:internal-for-testing for the tier of its code.
+    cmd: [bunExe(), "--expose-internals", join(import.meta.dir, "domjit-fixture.ts"), realm],
     env: {
       ...bunEnv,
       // Every tier is on, whatever the environment of this process says.

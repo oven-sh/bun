@@ -23,9 +23,6 @@ pub struct Status(pub i32);
 
 impl Status {
     pub const SUCCESS: Status = Status(0);
-    /// The leading byte must be followed by N-1 continuation bytes, where N is the UTF-8 character length.
-    /// This is also the error when the input is truncated.
-    pub const TOO_SHORT: Status = Status(2);
     /// Found a character that cannot be part of a valid base64 string.
     pub const INVALID_BASE64_CHARACTER: Status = Status(7);
     // `_` => any other i32: not related to validation/transcoding.
@@ -373,16 +370,25 @@ pub mod base64 {
         simdutf__base64_length_from_binary(input, (alphabet == Alphabet::UrlSafe) as c_int)
     }
 
-    pub fn decode(input: &[u8], output: &mut [u8], alphabet: Alphabet) -> SIMDUTFResult {
-        // SAFETY: input/output are valid slices; FFI honors outlen bound.
+    /// Appends nothing to `output` if the result is an error.
+    pub fn decode(
+        input: &[u8],
+        mut output: BorrowedCursor<'_, u8>,
+        alphabet: Alphabet,
+    ) -> SIMDUTFResult {
+        // SAFETY: simdutf writes at most `capacity` bytes, and on success `count` is the number it wrote.
         unsafe {
-            simdutf__base64_decode_from_binary(
+            let result = simdutf__base64_decode_from_binary(
                 input.as_ptr(),
                 input.len(),
-                output.as_mut_ptr(),
-                output.len(),
+                output.as_mut().as_mut_ptr().cast(),
+                output.capacity(),
                 (alphabet == Alphabet::UrlSafe) as c_int,
-            )
+            );
+            if result.is_successful() {
+                output.advance(result.count);
+            }
+            result
         }
     }
 
@@ -390,16 +396,20 @@ pub mod base64 {
     /// (`simdutf::base64_default_or_url_accept_garbage` + loose last chunk):
     /// accepts both the standard and URL-safe alphabets, skips whitespace and
     /// any other non-alphabet characters, and stops at the first `'='`.
-    /// On success, `count` is the number of bytes written to `output`.
-    pub fn decode_lenient(input: &[u8], output: &mut [u8]) -> SIMDUTFResult {
-        // SAFETY: input/output are valid slices; FFI honors outlen bound.
+    /// Appends nothing to `output` if the result is an error.
+    pub fn decode_lenient(input: &[u8], mut output: BorrowedCursor<'_, u8>) -> SIMDUTFResult {
+        // SAFETY: as in `decode`.
         unsafe {
-            simdutf__base64_decode_from_binary_lenient(
+            let result = simdutf__base64_decode_from_binary_lenient(
                 input.as_ptr(),
                 input.len(),
-                output.as_mut_ptr(),
-                output.len(),
-            )
+                output.as_mut().as_mut_ptr().cast(),
+                output.capacity(),
+            );
+            if result.is_successful() {
+                output.advance(result.count);
+            }
+            result
         }
     }
 }

@@ -9,7 +9,7 @@ use bun_sys::{self as sys, Fd, MaybeOwnedFile};
 #[cfg(not(windows))]
 use crate::posix_event_loop::OneShotFlag;
 #[cfg(not(windows))]
-use crate::{EventLoopHandle, FilePoll, FilePollFlag, OwnedFilePoll, Owner};
+use crate::{EventLoopHandle, FilePoll, FilePollFlag, OwnedFilePoll, Owner, PollKind};
 
 /// An fd, and its poll once it is waited on.
 #[cfg(not(windows))]
@@ -130,8 +130,8 @@ impl PipeHandle {
     }
 
     /// Asks for one event. Does nothing without a poll.
-    pub(crate) fn register(&self, flag: FilePollFlag) -> sys::Result<()> {
-        self.with_poll(|poll| poll.register_with(flag, OneShotFlag::Dispatch))
+    pub(crate) fn register(&self, kind: PollKind) -> sys::Result<()> {
+        self.with_poll(|poll| poll.register_with(kind, OneShotFlag::Dispatch))
             .unwrap_or(Ok(()))
     }
 

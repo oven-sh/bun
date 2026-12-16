@@ -525,7 +525,7 @@ impl GraphDescriber<'_, '_> {
         json_object([
             ("path", self.path(file)),
             ("role", debug_name(&module.role)),
-            ("isLibrary", Json::Bool(module.is_lib)),
+            ("isLibrary", Json::Bool(module.is_lib())),
             ("isCompiled", Json::Bool(self.files.is_compiled(file))),
             ("isInTypesProgram", Json::Bool(module.is_in_types_program)),
             ("typeEdges", Json::Array(self.paths(module.edges))),
@@ -634,6 +634,7 @@ pub(crate) fn describe_code_graph(
         fold: &fold,
         atoms,
         libs: Libs::Bundled(BUNDLED),
+        run: None,
         project_origin: FileOrigin::NoFile,
         threads: NonZeroUsize::new(host.threads()).unwrap_or(NonZeroUsize::MIN),
         progress: None,

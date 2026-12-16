@@ -37,6 +37,8 @@ pub(crate) fn may_need_scope_around(code: &[u8]) -> bool {
 pub(crate) struct CodeBeside<'a> {
     pub path: &'a [u8],
     pub read_file: &'a dyn Fn(&[u8]) -> Option<Vec<u8>>,
+    /// Reads a file that the code names by its whole path, which may lie anywhere.
+    pub read_file_at_whole_path: &'a dyn Fn(&[u8]) -> Option<Vec<u8>>,
 }
 
 struct EvaluatingCall {
@@ -589,7 +591,7 @@ fn append_texts<'s>(
                 return_last_value(&mut file, function);
             }
         }
-        if !file.is_js {
+        if !file.is_js() {
             let (pos, end) = (file[function].pos, file[function].end);
             let ty = file.ty(TypeNodeKind::Keyword(Keyword::Any), pos, end);
             let kind = ExprKind::As { expr: function, ty };

@@ -39,7 +39,7 @@ fn known(world: &World, origins: &Origins<'_>, operand: &Operand) -> Option<Know
     match operand {
         Operand::Const(it) => match (it.value.peel_refs(), world.ty(it.ty)) {
             (Value::Int(bits), TyKind::Int(..) | TyKind::Char) => Some(Known::Number(*bits)),
-            (Value::Bytes(start, len), _) => Some(Known::Text(start.clone(), *len)),
+            (Value::Bytes(start, len, _), _) => Some(Known::Text(start.clone(), *len)),
             (Value::Adt(def, n, _), _) => variant(*def, *n),
             _ => None,
         },

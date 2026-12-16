@@ -1342,7 +1342,8 @@ declare module "bun" {
      * contain (U+0000, other C0 controls except tab/newline/carriage return,
      * U+FFFE, U+FFFF, unpaired surrogates); for `--` inside a comment or `?>`
      * inside processing-instruction data; for an array at the root or inside
-     * another array; and for circular structures.
+     * another array; for anything but whitespace in the first 10 characters
+     * of a `space` string; and for circular structures.
      *
      * Strings, numbers, booleans and bigints become text via `String()`, a
      * `Date` its ISO string; `null` becomes an empty element (or leaves an
@@ -1360,8 +1361,10 @@ declare module "bun" {
      * @param replacer Reserved; must be `undefined` or `null`
      * @param space Indentation for element-only content, as in `JSON.stringify`:
      * a number of spaces (at most 10) or a string (its first 10 characters).
-     * An element with any text child is written on one line so character data
-     * is unchanged.
+     * Those characters are written between elements as is, so they can only
+     * be XML whitespace (space, tab, newline, carriage return); anything else
+     * throws. An element with any text child is written on one line so
+     * character data is unchanged.
      * @returns The XML, or `undefined` if `value` is `undefined`, a function, or a symbol
      *
      * @example
@@ -1565,7 +1568,7 @@ declare module "bun" {
      * // abc: def
      * // num: 123
      *
-     * const cycle = {};
+     * const cycle: Record<string, unknown> = {};
      * cycle.obj = cycle;
      * console.log(YAML.stringify(cycle, null, 2));
      * // &1
@@ -3579,6 +3582,18 @@ declare module "bun" {
     env?: "inline" | "disable" | `${string}*`;
 
     /**
+     * Build for development (`true`) or for production (`false`), whatever `NODE_ENV` is. This chooses
+     * the value of `process.env.NODE_ENV` and the JSX runtime. It doesn't change `minify`, or the other
+     * variables that `env` inlines.
+     *
+     * Equivalent CLI flag: `--development`
+     *
+     * @default false with `compile.aot`, unless `define` sets `process.env.NODE_ENV` to `"development"`.
+     * Otherwise `NODE_ENV` chooses.
+     */
+    development?: boolean;
+
+    /**
      * Whether to enable minification.
      *
      * Use `true`/`false` to enable/disable all minification options. Alternatively,
@@ -4123,6 +4138,28 @@ declare module "bun" {
      */
     functionSource?: boolean;
     /**
+     * With `aot`: include the Bun runtime, so the output is an executable.
+     *
+     * With `false`, the output only holds the compiled program. Run it with
+     * `bun --aot-program-file <path>`, using the same build of Bun that compiled it. Without
+     * `outfile`, the file's name ends in `.aot`. It cannot be combined with `trim`,
+     * `executablePath` or `windows`.
+     *
+     * Equivalent CLI flag: `--no-compile-runtime`
+     *
+     * @example
+     * ```ts
+     * await Bun.build({
+     *   entrypoints: ["./server.ts"],
+     *   compile: { outfile: "./server.aot", aot: true, runtime: false },
+     * });
+     * ```
+     *
+     * @default true
+     * @experimental
+     */
+    runtime?: boolean;
+    /**
      * With `aot`: let a dynamic `import()`, `require()` or `new Worker()` load code that isn't in the
      * executable from disk when the program runs, such as a plugin or a config file. Bun interprets
      * that code.
@@ -4142,7 +4179,7 @@ declare module "bun" {
      *
      * Equivalent CLI flags: `--compile-autoload-dotenv`, `--no-compile-autoload-dotenv`
      *
-     * @default true
+     * @default true, or false with `aot`
      */
     autoloadDotenv?: boolean;
     /**
@@ -4150,7 +4187,7 @@ declare module "bun" {
      *
      * Equivalent CLI flags: `--compile-autoload-bunfig`, `--no-compile-autoload-bunfig`
      *
-     * @default true, or false with `trim`
+     * @default true, or false with `aot` or `trim`
      */
     autoloadBunfig?: boolean;
     /**
@@ -4181,6 +4218,8 @@ declare module "bun" {
      *
      * Requires a `target` that matches the platform and Bun version running the build. `format` has
      * no effect: each file keeps the module format it is written in.
+     *
+     * The build is for production by default. See `development`.
      *
      * With `aot`, `Bun.build` throws on a member of `compile` that it doesn't know.
      *
@@ -4604,7 +4643,7 @@ declare module "bun" {
    * await secrets.set({
    *   service: "aws-cli",
    *   name: "default",
-   *   value: process.env.AWS_SECRET_ACCESS_KEY
+   *   value: process.env.AWS_SECRET_ACCESS_KEY!
    * });
    *
    * // Load at runtime with fallback
@@ -5407,7 +5446,8 @@ declare module "bun" {
 
   /**
    * `true` when the current process is a standalone executable produced by
-   * `bun build --compile`, `false` otherwise.
+   * `bun build --compile`, or runs a file produced by `--no-compile-runtime`.
+   * `false` otherwise.
    *
    * Unlike checking `Bun.embeddedFiles.length > 0`, reading this property does
    * not materialize embedded files as `Blob` objects.

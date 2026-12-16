@@ -767,7 +767,7 @@ describe("bundler", () => {
   // Check for file names of wrapped modules in non-minified stack traces (for profiling)
   // Context: https://github.com/evanw/esbuild/pull/1236
   itBundled("extra/UnminifiedNamedModuleFunctions1", {
-    todo: true,
+    todo: true, // The stack has no file name: see extra/WrappersTakeBareFunctions
     files: {
       "entry.js": `
         try {
@@ -848,7 +848,7 @@ describe("bundler", () => {
     run: { stdout: "1 2" },
   });
   itBundled("extra/UnminifiedNamedModuleFunctions3", {
-    todo: true,
+    todo: true, // The stack has no file name: see extra/WrappersTakeBareFunctions
     files: {
       "entry.js": `
         try {

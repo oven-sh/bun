@@ -265,7 +265,9 @@ impl Evaluator<'_, '_> {
             WrapperKind::CommonJs => Value::Exports,
             WrapperKind::Esm => Value::Undefined,
         };
+        let keeps_exports = (first.variables.iter()).any(|entry| entry.1 == Value::Exports);
         if first.answer != Ok(answer)
+            || keeps_exports
             || !self.only_answers(returned, &first.variables, Ok(answer))
             || !self.only_answers(returned, &call.variables, Ok(answer_of_half))
         {

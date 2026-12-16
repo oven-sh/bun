@@ -18,7 +18,7 @@ const tsconfig = JSON.stringify({
     types: [],
   },
 });
-const reports = "text, json, guards, guards-json, trim, missed-optimizations, allocations, statistics";
+const reports = "text, json, guards, guards-json, trim, allocations, forms, statistics";
 
 // Adding a name to Array.prototype is allowed. Replacing one is not, and here the store always runs.
 const replaces = `(Array.prototype as any).last = function () {};\n(Array.prototype as any).push = function () {};\n`;
@@ -68,10 +68,31 @@ console.log(result.success, result.logs.filter(log => String(log.message).includ
   }, 120_000);
 });
 
+test.concurrent.skipIf(!!unsupported).each([
+  [[], false],
+  [["--development"], true],
+  [["--define", 'process.env.NODE_ENV="development"'], true],
+])(
+  "bun check --aot %j of an error that only a development build has",
+  async (flags, isReported) => {
+    using dir = tempDir("aot-check-development", {
+      "a.ts": `declare const process: { env: Record<string, string> };
+if (process.env.NODE_ENV !== "production" && process.env.BUN_ENV !== "production") console.log(<number>"text");
+`,
+      "tsconfig.json": tsconfig,
+    });
+    const { stdout, stderr, exitCode } = await bun(String(dir), "check", "--aot", ...flags, "a.ts");
+    expect((stdout + stderr).includes("TS2352")).toBe(isReported);
+    expect(exitCode).toBe(isReported ? 1 : 0);
+  },
+  120_000,
+);
+
 describe.concurrent("bun check flags that --aot governs", () => {
   test.each([
     [["--explain", "a.ts"], "error: --explain requires --aot"],
     [["--define", "A=1", "a.ts"], "error: --define requires --aot"],
+    [["--development", "a.ts"], "error: --development requires --aot"],
     [["--aot"], "error: --aot needs an entry point: bun check --aot src/index.ts"],
     [["--aot", "--build"], "error: --aot does not support --build"],
     [
@@ -116,10 +137,10 @@ test.skipIf(!!unsupported)(
 
 describe.concurrent("--help", () => {
   test.each([
-    [[], ["--aot ", "--aot-log-type-mismatches"]],
-    [["run"], ["--aot ", "--aot-log-type-mismatches"]],
-    [["test"], ["--aot", "--aot-log-type-mismatches"]],
-    [["build"], ["--aot ", "--explain", "--aot-log-type-mismatches", "--aot-huge-heap"]],
+    [[], ["--aot ", "--aot-allow-code-from-disk"]],
+    [["run"], ["--aot ", "--aot-allow-code-from-disk"]],
+    [["test"], ["--aot"]],
+    [["build"], ["--aot ", "--explain", "--aot-allow-code-from-disk", "--aot-huge-heap"]],
     [["check"], ["--aot ", "--explain"]],
   ] as [string[], string[]][])("bun %p", async (command, flags) => {
     using dir = tempDir("aot-help", {});

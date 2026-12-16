@@ -1,0 +1,2 @@
+[bun_runtime]
+"variant_never_arrives:src/runtime/cli/publish_command.rs" = 1

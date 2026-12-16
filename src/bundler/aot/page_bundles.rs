@@ -1,25 +1,22 @@
-use core::ptr::NonNull;
 use std::borrow::Cow;
 
-use bstr::BStr;
 use bun_alloc::Arena;
 use bun_aot::load::source_provider::Failed;
+use bun_aot::module_list::ModuleInput;
 use bun_ast::{Loc, Log, Source};
 use bun_event_loop::AnyEventLoop;
 use bun_js_printer::Encoding;
 use bun_paths::fs::Path;
 use bun_resolver::compiled_program::compare_source_paths;
-use bun_sema::atom::Interner;
-use bun_sema::hir_from_data::DataValue;
 use bun_sema::util::SharedSort;
 
 use super::assets::EmbeddedFiles;
-use super::data_values::{data_value_from_expr, report_not_data};
+use super::metafile::list_inputs_of_pages;
 use super::services::{BuildContext, with_ast_scope};
 use crate::bundle_v2::bv2_impl::generate_unique_key;
 use crate::mal_prelude::*;
 use crate::options::{CompileMode, Loader, ModuleType, OutputFile, OutputKind, Side, Target};
-use crate::{BundleV2, Chunk, Index, Transpiler};
+use crate::{BundleV2, Chunk, Index, LinkerContext, LinkerGraph, Transpiler};
 
 const ENTRY_NAMESPACE: &[u8] = b"bun-aot-page";
 const ENTRY_FILE_NAME: &[u8] = b"page-entry.js";
@@ -28,29 +25,27 @@ const NO_OUTPUT_FILE: u32 = u32::MAX;
 struct PageOutputs {
     manifests: Vec<Vec<u8>>,
     output_files: Vec<OutputFile>,
+    /// For a build that writes a metafile.
+    inputs: Vec<ModuleInput>,
 }
 
-pub(crate) fn bundle_pages<'s>(
+/// `SourceProvider::bundle_pages`
+pub(crate) fn bundle_pages(
     context: &BuildContext,
     embedded: &EmbeddedFiles,
     pages: &[&[u8]],
-    arena: &'s Arena,
-    atoms: &Interner<'s>,
     log: &mut Log,
-) -> Result<Vec<&'s DataValue<'s>>, Failed> {
+) -> Result<Vec<Vec<u8>>, Failed> {
     if pages.is_empty() {
         return Ok(Vec::new());
     }
     let PageOutputs {
         manifests,
         output_files,
+        inputs,
     } = create_page_outputs(context, pages, log)?;
-    embedded.embed_page_outputs(collect_client_files(output_files));
-    pages
-        .iter()
-        .zip(&manifests)
-        .map(|(page, manifest)| parse_page_manifest(manifest, page, arena, atoms, log))
-        .collect()
+    embedded.embed_page_outputs(collect_client_files(output_files), inputs);
+    Ok(manifests)
 }
 
 fn create_page_outputs(
@@ -59,44 +54,28 @@ fn create_page_outputs(
     log: &mut Log,
 ) -> Result<PageOutputs, Failed> {
     with_ast_scope(|heap| {
-        let mut page_log = Log::init();
-        let transpiler = create_page_transpiler(context, heap, &raw mut page_log);
-        let transpiler_pointer: *mut Transpiler<'_> = transpiler;
-        let mut any_loop = AnyEventLoop::default();
+        let page_log = Log::init();
+        let mut transpiler = create_page_transpiler(context, heap, &page_log);
+        let any_loop = AnyEventLoop::default();
         let carrier = context.bundle();
 
-        let result = BundleV2::init(
-            // SAFETY: `transpiler_pointer` is the unique slot `heap.alloc` returned, and it lives in `heap`.
-            unsafe { &mut *transpiler_pointer },
+        let mut bundle = BundleV2::init(
+            &mut transpiler,
             None,
             heap,
-            Some(NonNull::from(&mut any_loop)),
-            false,
-            NonNull::new(carrier.graph.pool().worker_pool),
+            &any_loop,
+            Some(carrier.graph.pool().worker_pool()),
             heap,
-        )
-        .and_then(|mut bundle| {
-            bundle.plugins = carrier.plugins;
-            bundle.plugin_context = carrier.plugin_context;
-            bundle.completion = carrier.completion;
-            bundle.file_map = carrier.file_map;
+        );
+        bundle.plugins = carrier.plugins;
+        bundle.plugin_context = carrier.plugin_context;
+        bundle.completion = carrier.completion;
+        bundle.file_map = carrier.file_map;
 
-            let result = run(&mut bundle, pages, heap);
-            bundle.deinit_without_freeing_arena();
-            drop(bundle);
-            result
-        });
+        let result = run(&mut bundle, pages, context.options().metafile, heap);
+        drop(bundle);
 
-        // SAFETY: the bundle that borrowed the transpiler is gone, so this is the only pointer to it. The arena frees
-        // the struct's bytes, and `drop_in_place` releases what its fields own on the global heap. No double free.
-        unsafe {
-            if let Some(macros) = (*transpiler_pointer).macro_context.take() {
-                macros.deinit();
-            }
-            core::ptr::drop_in_place(transpiler_pointer);
-        }
-
-        let has_page_errors = page_log.errors > 0;
+        let has_page_errors = page_log.has_errors();
         page_log.append_to(log);
 
         result.map_err(|error| {
@@ -112,16 +91,12 @@ fn create_page_outputs(
     })
 }
 
-#[allow(clippy::mut_from_ref)] // allocated in the arena
 fn create_page_transpiler<'h>(
     context: &BuildContext,
     heap: &'h Arena,
-    log: *mut Log,
-) -> &'h mut Transpiler<'h> {
-    // SAFETY: the carrier's transpiler outlives this one, which `create_page_outputs` destroys before it returns, and
-    // `log` is non-null and outlives it too.
-    let transpiler =
-        heap.alloc(unsafe { Transpiler::for_worker(context.bundle().transpiler(), heap, log) });
+    log: &'h Log,
+) -> Transpiler<'h> {
+    let mut transpiler = Transpiler::for_worker(context.bundle().transpiler(), heap, log);
 
     let options = &mut transpiler.options;
     options.type_check = None;
@@ -129,7 +104,7 @@ fn create_page_transpiler<'h>(
     options.metafile_json_path = Box::default();
     options.metafile_markdown_path = Box::default();
     options.bytecode = false;
-    options.clear_output_dir();
+    options.output_dir = Box::default();
     options.entry_points = Box::default();
     options.compile_mode = CompileMode::Executable;
     options.public_path.clone_from(&context.module_prefix);
@@ -137,17 +112,26 @@ fn create_page_transpiler<'h>(
     options.footer = Cow::Borrowed(b"");
 
     transpiler.sync_resolver_opts();
-    transpiler.wire_after_move();
     transpiler
 }
 
-fn create_entry_source<'h>(pages: &[&[u8]], heap: &'h Arena) -> Source<'h> {
+fn create_entry_source<'h>(
+    pages: &[&[u8]],
+    loaders: &bun_ast::LoaderHashTable,
+    heap: &'h Arena,
+) -> Source<'h> {
     let mut text: Vec<u8> = Vec::new();
     for (index, page) in pages.iter().enumerate() {
         text.extend_from_slice(format!("import page{index} from ").as_bytes());
         bun_js_printer::write_json_string::<_, { Encoding::Utf8 }>(page, &mut text)
             .expect("writing to a Vec cannot fail");
-        text.extend_from_slice(b" with { type: \"html\" };\n");
+        // Only where the program must have written it: the plugins see it.
+        if bun_resolver::fs::PathResolverExt::loader(&Path::init(page), loaders)
+            != Some(Loader::Html)
+        {
+            text.extend_from_slice(b" with { type: \"html\" }");
+        }
+        text.extend_from_slice(b";\n");
     }
     let names: Vec<String> = (0..pages.len())
         .map(|index| format!("page{index}"))
@@ -170,54 +154,74 @@ fn create_entry_source<'h>(pages: &[&[u8]], heap: &'h Arena) -> Source<'h> {
 fn run<'h>(
     bundle: &mut BundleV2<'h>,
     pages: &[&[u8]],
+    lists_inputs: bool,
     heap: &'h Arena,
 ) -> Result<PageOutputs, crate::Error> {
     bundle.unique_key = generate_unique_key();
     bundle.enqueue_entry_points_normal::<&[u8]>(&[])?;
 
-    let mut source = create_entry_source(pages, heap);
-    let index =
-        bundle.enqueue_parse_task2(&mut source, Loader::Js, Target::Bun, ModuleType::Esm)?;
-    bundle.graph.entry_points.push(Index::init(index));
+    let mut source = create_entry_source(pages, &bundle.transpiler.options.loaders, heap);
+    let entry_point = bundle.enqueue_parse_task2(
+        &mut source,
+        Loader::Js,
+        Target::Bun,
+        ModuleType::Esm,
+        Default::default(),
+    )?;
+    let entry_point = Index::init(entry_point);
+    bundle.graph.entry_points.push(entry_point);
 
     bundle.wait_for_parse();
-    if bundle.transpiler.log().errors > 0 {
+    if bundle.transpiler.log().has_errors() {
         return Err(crate::Error::BuildFailed);
     }
     bundle.fail_if_no_entry_points()?;
 
     bundle.scan_for_secondary_paths();
+    bundle.bundle_source_phase_imports()?;
+    bundle.disambiguate_pretty_paths();
     bundle.process_server_component_manifest_files()?;
-    bundle.clone_ast()?;
+    bundle.generate_js_stubs_for_css()?;
+    let mut linker_graph = bundle.create_linker_graph()?;
 
     let reachable_files = bundle.find_reachable_files()?;
-    bundle.process_files_to_copy(&reachable_files)?;
-    bundle.add_server_component_boundaries_as_extra_entry_points()?;
+    linker_graph.additional_output_files = bundle.process_files_to_copy(&reachable_files)?;
+    bundle.add_server_component_boundaries_as_extra_entry_points();
 
-    let mut chunks = bundle.link(&reachable_files)?;
-    if bundle.transpiler.log().errors > 0 {
+    let mut linker = LinkerContext::load(bundle, linker_graph, &reachable_files)?;
+    let mut chunks = linker.link(bundle.transpiler.log())?;
+    if bundle.transpiler.log().has_errors() {
         return Err(crate::Error::BuildFailed);
     }
 
-    let output_files = crate::linker_context_mod::generate_chunks_in_parallel::<false>(
-        &mut bundle.linker,
+    // Keeps the compile results for `list_inputs_of_pages`.
+    linker.options.metafile = lists_inputs;
+    let output_files = crate::linker_context_mod::generate_chunks_in_parallel(
+        &mut linker,
+        bundle.transpiler.log(),
         &mut chunks,
     )?;
 
-    let manifests = write_page_manifests(bundle, &chunks, &output_files, pages)?;
+    let manifests = write_page_manifests(bundle, &linker.graph, &chunks, &output_files, pages)?;
+    let inputs = match lists_inputs {
+        true => list_inputs_of_pages(&linker, &chunks, entry_point),
+        false => Vec::new(),
+    };
     Ok(PageOutputs {
         manifests,
         output_files,
+        inputs,
     })
 }
 
 fn write_page_manifests(
     bundle: &BundleV2<'_>,
+    linker_graph: &LinkerGraph<'_>,
     chunks: &[Chunk<'_>],
     output_files: &[OutputFile],
     pages: &[&[u8]],
 ) -> Result<Vec<Vec<u8>>, crate::Error> {
-    let server_source_indices = &bundle.graph.html_imports.server_source_indices;
+    let server_source_indices = &bundle.graph.html_imports;
     if server_source_indices.len() != pages.len() {
         return Err(report_page_count(
             bundle,
@@ -243,8 +247,8 @@ fn write_page_manifests(
         let mut manifest: Vec<u8> = Vec::new();
         crate::HTMLImportManifest::write_with_assets(
             index as u32,
-            &bundle.graph,
-            &bundle.linker.graph,
+            bundle,
+            linker_graph,
             chunks,
             output_files,
             &mut manifest,
@@ -264,37 +268,12 @@ fn report_page_count(
     bundled_count: usize,
     requested_count: usize,
 ) -> crate::Error {
-    bundle.transpiler().log_mut().add_error_fmt(
+    bundle.transpiler().log().add_error_fmt(
         None,
         Loc::EMPTY,
         format_args!("{bundled_count} pages were bundled, {requested_count} were asked for"),
     );
     crate::Error::BuildFailed
-}
-
-fn parse_page_manifest<'s>(
-    manifest: &[u8],
-    path: &[u8],
-    arena: &'s Arena,
-    atoms: &Interner<'s>,
-    log: &mut Log,
-) -> Result<&'s DataValue<'s>, Failed> {
-    let source = Source::init_path_string(path, manifest);
-    with_ast_scope(|scratch| {
-        let Ok(root) = bun_parsers::json::parse_json_into_arena(&source, log, scratch) else {
-            let path = BStr::new(path);
-            log.add_error_fmt(
-                Some(&source),
-                Loc::EMPTY,
-                format_args!("the manifest of \"{path}\" is not JSON"),
-            );
-            return Err(Failed);
-        };
-        data_value_from_expr(&root, scratch, arena, atoms).map_err(|error| {
-            report_not_data(log, path, "the manifest", error);
-            Failed
-        })
-    })
 }
 
 fn is_client_output(file: &OutputFile) -> bool {
@@ -346,8 +325,6 @@ fn collect_client_files(outputs: Vec<OutputFile>) -> Vec<OutputFile> {
 
 #[cfg(test)]
 mod tests {
-    use bun_sema::session::Session;
-
     use super::super::services::with_test_context;
     use super::*;
 
@@ -438,7 +415,7 @@ mod tests {
 
     fn assert_entry_imports_page(pages: &[&[u8]]) {
         with_ast_scope(|heap| {
-            let source = create_entry_source(pages, heap);
+            let source = create_entry_source(pages, &Default::default(), heap);
             assert_eq!(source.path.namespace, ENTRY_NAMESPACE);
 
             let options = bun_js_parser::ParserOptions::init(Default::default(), Loader::Js);
@@ -479,7 +456,11 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn entry_is_beside_first_page() {
         with_ast_scope(|heap| {
-            let source = create_entry_source(&[&b"/q/b.html"[..], b"/p/a.html"], heap);
+            let source = create_entry_source(
+                &[&b"/q/b.html"[..], b"/p/a.html"],
+                &Default::default(),
+                heap,
+            );
             assert_eq!(source.path.text, b"/q/page-entry.js");
         });
     }
@@ -490,13 +471,10 @@ mod tests {
         with_test_context(
             |_| {},
             |context| {
-                let session = Session::new();
-                let atoms = Interner::new_in(&session);
-                let arena = Arena::new();
                 let embedded = EmbeddedFiles::default();
                 let mut log = Log::init();
 
-                let manifests = bundle_pages(context, &embedded, &[], &arena, &atoms, &mut log);
+                let manifests = bundle_pages(context, &embedded, &[], &mut log);
 
                 assert!(manifests.unwrap().is_empty());
                 assert!(log.msgs.is_empty());

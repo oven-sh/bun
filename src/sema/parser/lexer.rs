@@ -16,10 +16,15 @@ use bun_core::strings::{
 use bun_highway::ScannerStops;
 use bun_sema::atom::{Atom, Intern};
 use bun_sema::hir::{
-    Comment, CommentDirective, CommentDirectiveKind, Diagnostic, DiagnosticKind, NodeOrName,
+    Comment, CommentDirective, CommentDirectiveKind, CommentForm, Diagnostic, DiagnosticKind,
+    IGNORE_COMMENT_MARKER, NodeOrName,
 };
+use bun_sema::resolve::ParserFamily;
 
 mod runtime_text;
+
+/// Set in a code of `Lexer::flagged` that is only reported in strict code.
+pub(crate) const IF_STRICT: u32 = 1 << 31;
 
 // The fields are laid out as declared: small ones that most accesses touch first, where x86-64 reaches them with a
 // one-byte offset.
@@ -49,6 +54,8 @@ pub(crate) struct Lexer<'a> {
     pub(crate) private_names: Vec<Atom>,
     /// `hir::File::comment_directives`
     pub(crate) comment_directives: Vec<CommentDirective>,
+    /// `hir::File::ignore_comments`
+    pub(crate) ignore_comments: Vec<(u32, u32)>,
     /// The comments before the first token.
     pub(crate) leading_comments: Vec<(u32, u32)>,
     /// `hir::File::comments`
@@ -85,12 +92,8 @@ pub(crate) struct Lexer<'a> {
     pub(crate) is_script: bool,
     /// `Options::compiles`: text that is not UTF-8 is read as `bun run` reads it, so the value of every token is WTF-8, and the lines of JSX text are trimmed as `bun run` trims them.
     pub(crate) decodes_ill_formed_text: bool,
-    /// `Dialect::typescript_5`
-    pub(crate) is_typescript_5: bool,
-    /// `Dialect::babel`
-    pub(crate) is_babel: bool,
-    /// `Dialect::oxc`
-    pub(crate) is_oxc: bool,
+    /// `Dialect::family`
+    pub(crate) family: ParserFamily,
     /// Records `<!--` positions in `html_opens`. The caller may reparse a text that has one as a script.
     pub(crate) records_html_opens: bool,
     /// While scanning the comments between two tokens: true if a line break was seen since the last comment, or since
@@ -100,6 +103,10 @@ pub(crate) struct Lexer<'a> {
     pub(crate) attach_comments: bool,
     /// `hir::rare::LEGACY_OCTAL`
     pub(crate) has_legacy_octal: bool,
+    /// A contextual keyword is written with an escape: `let`.
+    pub(crate) has_escaped_keyword: bool,
+    /// `Options::accepts_legacy_octal`
+    pub(crate) accepts_legacy_octal: bool,
     /// `Options::recovers`
     pub(crate) recovers: bool,
     /// `skipJSDocLeadingAsterisks`: the lexer is inside a type in a JSDoc comment.
@@ -126,15 +133,6 @@ pub(crate) struct Mark {
     full_start: u32,
     atom: Atom,
     number: f64,
-}
-
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum CommentForm {
-    /// `// comment`, `<!-- comment` or `--> comment`
-    Line,
-    /// `/* comment */` on one line
-    Block,
-    MultilineBlock,
 }
 
 /// The class of a token's first byte, or of a byte between tokens.
@@ -262,6 +260,15 @@ fn is_utf8(text: &[u8]) -> bool {
     is_valid
 }
 
+/// What a piece of a template literal starts with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TemplatePieceStart {
+    /// The `}` that ends a substitution.
+    CloseBrace,
+    /// The opening `` ` ``.
+    Backtick,
+}
+
 impl<'a> Lexer<'a> {
     /// The file is JavaScript parsed for `bun compile`.
     #[inline]
@@ -294,15 +301,14 @@ impl<'a> Lexer<'a> {
             is_ecmascript: false,
             is_script: false,
             decodes_ill_formed_text: false,
-            is_typescript_5: false,
-            is_babel: false,
-            is_oxc: false,
+            family: ParserFamily::Tsc,
             records_html_opens: false,
             html_opens: HtmlOpens::default(),
             private_names: Vec::new(),
             atoms,
             names,
             comment_directives: Vec::new(),
+            ignore_comments: Vec::new(),
             leading_comments: Vec::new(),
             comments: Vec::new(),
             newline_since_comment: false,
@@ -310,6 +316,8 @@ impl<'a> Lexer<'a> {
             max_relevant_node_start: 0,
             flagged: Vec::new(),
             has_legacy_octal: false,
+            has_escaped_keyword: false,
+            accepts_legacy_octal: false,
             recovers: false,
             errors: Vec::new(),
             skips_jsdoc_asterisks: false,
@@ -460,8 +468,8 @@ impl<'a> Lexer<'a> {
         if self.is_ecmascript && !self.compiles() {
             self.flagged.push((code, start as u32, end as u32));
         }
-        self.has_legacy_octal |= self.compiles();
-        self.is_ecmascript
+        self.has_legacy_octal |= self.compiles() || self.accepts_legacy_octal;
+        self.is_ecmascript || self.accepts_legacy_octal
     }
 
     /// Drops the comments from `pos` on. That text is scanned again, possibly as something else.
@@ -472,11 +480,19 @@ impl<'a> Lexer<'a> {
         self.comments.truncate(keep_len);
     }
 
+    /// Forgets the comments from `pos` on, which is the end of a token.
+    pub(crate) fn discard_trivia_from(&mut self, pos: u32) {
+        self.discard_comments_from(pos);
+        let directives = (self.comment_directives).partition_point(|it| it.start < pos);
+        self.comment_directives.truncate(directives);
+        let ignored = self.ignore_comments.partition_point(|it| it.0 < pos);
+        self.ignore_comments.truncate(ignored);
+    }
+
     /// Returns the text of `atom`, which came from a token of this file. Empty for `Atom::NONE`.
     pub(crate) fn text_of(&self, atom: Atom) -> &[u8] {
         match self.names.is_own() {
             true => self.names.bytes(atom, self.src),
-            false if atom.is_none() => b"",
             false => self.atoms.bytes(atom),
         }
     }
@@ -555,6 +571,19 @@ impl<'a> Lexer<'a> {
         self.src.get(pos).copied().unwrap_or(0)
     }
 
+    /// Scans the token whose full start is `pos`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn seek(&mut self, pos: u32) {
+        let start = pos.saturating_sub(1);
+        self.reset(Mark {
+            start,
+            end: pos,
+            ..self.mark()
+        });
+        self.next();
+    }
+
     /// Scans the next token.
     #[inline(always)]
     pub(crate) fn next(&mut self) {
@@ -578,7 +607,12 @@ impl<'a> Lexer<'a> {
                     pos = next;
                     continue;
                 }
-                First::LineFeed => return self.scan_after_line_feed(next),
+                // How far a line is indented is hard to predict, so the indentation isn't skipped byte by byte.
+                First::LineFeed => {
+                    self.newline_before = true;
+                    pos = self.stops.after_blanks.next(next);
+                    continue;
+                }
                 First::CarriageReturn => {
                     self.newline_before = true;
                     pos = next;
@@ -704,7 +738,7 @@ impl<'a> Lexer<'a> {
                     b'=' => self.set(T::CaretEquals, pos, pos + 2),
                     _ => self.set(T::Caret, pos, next),
                 },
-                First::Backtick => return self.template(pos, true),
+                First::Backtick => return self.template(pos, TemplatePieceStart::Backtick),
                 First::Hash => return self.hash(pos),
                 First::Backslash => return self.name_slow(pos, pos),
                 First::NotAscii => return self.scan_after_comments(pos),
@@ -713,23 +747,6 @@ impl<'a> Lexer<'a> {
                 }
             }
             return;
-        }
-    }
-
-    /// Scans the token after the line feed that precedes `pos`, skipping indentation and empty lines. How far a line is
-    /// indented is hard to predict, so the indentation isn't skipped byte by byte.
-    #[inline(never)]
-    fn scan_after_line_feed(&mut self, mut pos: usize) {
-        self.newline_before = true;
-        loop {
-            pos = self.stops.after_blanks.next(pos);
-            match FIRST[usize::from(self.at(pos))] {
-                // Most lines start with one of these.
-                First::Name => return self.name(pos),
-                First::CloseBrace => return self.set(T::CloseBrace, pos, pos + 1),
-                First::LineFeed | First::CarriageReturn | First::Blank => pos += 1,
-                _ => return self.scan_after_comments(pos),
-            }
         }
     }
 
@@ -779,7 +796,7 @@ impl<'a> Lexer<'a> {
             comment.next_token_start = next_token_start;
         }
         if let Some(last) = comments.last_mut() {
-            last.has_newline_after = self.newline_since_comment || !last.is_block;
+            last.has_newline_after = self.newline_since_comment || last.form == CommentForm::Line;
         }
     }
 
@@ -903,20 +920,17 @@ impl<'a> Lexer<'a> {
     /// `isConflictMarkerTrivia`
     fn is_conflict_marker(&self, pos: usize) -> bool {
         let src = self.src;
-        let is_first_in_line = pos == 0 || matches!(src.get(pos - 1), Some(b'\n' | b'\r'));
         let Some([marker @ .., after]) = src.get(pos..pos + 8) else {
             return false;
         };
+        // A line starts after `\n`, `\r`, U+2028 or U+2029.
+        let is_first_in_line = matches!(
+            src[..pos],
+            [] | [.., b'\n' | b'\r'] | [.., 0xE2, 0x80, 0xA8 | 0xA9]
+        );
         marker.iter().all(|&c| c == marker[0])
             && (marker[0] == b'=' || *after == b' ')
-            && (is_first_in_line || self.recovers && self.is_third_in_line(pos))
-    }
-
-    /// `isConflictMarkerTrivia` also treats the third byte of a line as its start.
-    fn is_third_in_line(&self, pos: usize) -> bool {
-        let before = pos.checked_sub(2).and_then(|end| self.src.get(..end));
-        decode_last(before.unwrap_or_default())
-            .is_some_and(|(c, _)| matches!(c, 0x0A | 0x0D | 0x2028 | 0x2029))
+            && is_first_in_line
     }
 
     /// `scanConflictMarkerTrivia`, at `pos`. Returns the end of the skipped text.
@@ -958,8 +972,8 @@ impl<'a> Lexer<'a> {
 
     // ───────────────────────────── names ─────────────────────────────
 
-    /// Scans a name or keyword that starts at `start` with an ASCII letter, `_` or `$`. It's inlined into `scan` and
-    /// `scan_after_line_feed`, and like them doesn't save any registers.
+    /// Scans a name or keyword that starts at `start` with an ASCII letter, `_` or `$`. It's inlined into `scan`, and
+    /// like it doesn't save any registers.
     #[inline(always)]
     fn name(&mut self, start: usize) {
         self.has_escape = false;
@@ -972,7 +986,7 @@ impl<'a> Lexer<'a> {
         };
         let len = self.stops.after_name.run(start);
         if len >= 16 {
-            return self.long_name(start);
+            return self.long_name(start, len as usize);
         }
         let after = chunk[(len & 15) as usize];
         if after >= 0x80 || after == b'\\' {
@@ -984,19 +998,15 @@ impl<'a> Lexer<'a> {
                 self.atom = atom;
                 self.set(kind, start, start + len as usize);
             }
-            None => self.new_short_name(start, len),
+            None => self.new_short_name(start, len, words),
         }
     }
 
     /// The slow path of `name`, for a name of `len` bytes that isn't in its first slot of the table.
     #[cold]
     #[inline(never)]
-    fn new_short_name(&mut self, start: usize, len: u32) {
+    fn new_short_name(&mut self, start: usize, len: u32, words: [u64; 2]) {
         let src = self.src;
-        let Some(chunk) = src.get(start..).and_then(|rest| rest.first_chunk::<16>()) else {
-            return self.name_of_any_length(start);
-        };
-        let words = crate::names::short_words(chunk, len);
         let (atom, kind) = (self.names).short_name_slow(words, src, (start, len), self.atoms);
         self.atom = atom;
         self.set(kind, start, start + len as usize);
@@ -1004,12 +1014,12 @@ impl<'a> Lexer<'a> {
 
     /// `name` for a name of 16 bytes or more.
     #[inline(never)]
-    fn long_name(&mut self, start: usize) {
+    fn long_name(&mut self, start: usize, len: usize) {
         let src = self.src;
         let Some(chunk) = (src.get(start + 16..)).and_then(|rest| rest.first_chunk::<16>()) else {
             return self.name_of_any_length(start);
         };
-        let len = self.stops.after_name.run(start) as usize;
+
         if len >= 32 {
             return self.name_of_any_length(start);
         }
@@ -1127,7 +1137,10 @@ impl<'a> Lexer<'a> {
             // wherever it can.
             kind = match kind.is_reserved_word() {
                 true => T::EscapedReservedWord,
-                false if self.is_ecmascript => T::Identifier,
+                false if self.is_ecmascript => {
+                    self.has_escaped_keyword = true;
+                    T::Identifier
+                }
                 false => return self.reject(Rejection::EscapedKeyword),
             };
         }
@@ -1218,7 +1231,7 @@ impl<'a> Lexer<'a> {
         // "'#!' can only be used at the start of a file."
         if self.at(start + 1) == b'!' {
             self.report(18026, (start, start + 2), &[]);
-            return self.set(T::Invalid, start, start + 1);
+            return self.set(T::Invalid, start, start + 2);
         }
         self.report(1127, (start, start + 1), &[]);
         self.has_escape = false;
@@ -1276,8 +1289,7 @@ impl<'a> Lexer<'a> {
             end: end as u32,
             prev_token_end: self.full_start,
             next_token_start: end as u32,
-            is_block: form != CommentForm::Line,
-            is_multiline: form == CommentForm::MultilineBlock,
+            form,
             has_newline_before,
             has_newline_after: false,
             enclosing_node: NodeOrName::None,
@@ -1356,6 +1368,16 @@ impl<'a> Lexer<'a> {
             pos += 1;
         }
         self.comment_directive(last_line, pos, end);
+        if last_line != start {
+            // A `bun-ignore` comment may go on below its first line.
+            let mut first = start + 2;
+            while first < end && matches!(src[first], b'*' | b' ' | b'\t') {
+                first += 1;
+            }
+            if first < end && src[first] == b'b' {
+                self.ignore_comment_at(first, end);
+            }
+        }
         Some(end)
     }
 
@@ -1368,6 +1390,18 @@ impl<'a> Lexer<'a> {
         }
         if pos < end && src[pos] == b'@' {
             self.comment_directive_at(start, pos + 1, end);
+        } else if pos < end && src[pos] == b'b' {
+            self.ignore_comment_at(pos, end);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ignore_comment_at(&mut self, name: usize, end: usize) {
+        // After a lookahead, the same comment is scanned again.
+        let is_new = (self.ignore_comments.last()).is_none_or(|last| last.1 < end as u32);
+        if is_new && self.src[name..end].starts_with(IGNORE_COMMENT_MARKER) {
+            self.ignore_comments.push((name as u32, end as u32));
         }
     }
 
@@ -1472,15 +1506,20 @@ impl<'a> Lexer<'a> {
             &c @ (b'8' | b'9') => (1488, u32::from(c)),
             _ => return None,
         };
-        // `bun run` reports an octal escape of one or two digits before an `8`, a `9` or the end of the string.
+        // `bun run` reports an octal escape of one or two digits before an `8`, a `9` or the end of the string or of
+        // the template piece.
         let next = self.at(end);
+        let ends_here =
+            next == quote || (quote == b'`' && next == b'$' && self.at(end + 1) == b'{');
         let is_reported_by_bun_run =
-            code == 1487 && digits.len() < 3 && (matches!(next, b'8' | b'9') || next == quote);
+            code == 1487 && digits.len() < 3 && (matches!(next, b'8' | b'9') || ends_here);
         if !self.flag(code, pos, end) {
             return None;
         }
-        if is_reported_by_bun_run && self.compiles() {
-            self.flagged.push((code, pos as u32, end as u32));
+        if is_reported_by_bun_run && (self.compiles() || self.accepts_legacy_octal) {
+            let condition = if quote == b'`' { 0 } else { IF_STRICT };
+            self.flagged
+                .push((code | condition, pos as u32, end as u32));
         }
         push_codepoint_wtf8_joined(text, c);
         Some(end)
@@ -1705,25 +1744,25 @@ impl<'a> Lexer<'a> {
 
     // ───────────────────────────── templates ─────────────────────────────
 
-    /// Scans a template piece that starts at `start` with a `` ` `` (`is_head`) or a `}`.
+    /// Scans a template piece that starts at `start`.
     #[inline(never)]
-    fn template(&mut self, start: usize, is_head: bool) {
-        self.template_piece(start, is_head, false);
+    fn template(&mut self, start: usize, opener: TemplatePieceStart) {
+        self.template_piece(start, opener, false);
     }
 
     /// `scanTemplateAndSetTokenValue`. `reports` is `shouldEmitInvalidEscapeError`.
     #[inline(always)]
     #[track_caller]
-    fn template_piece(&mut self, start: usize, is_head: bool, reports: bool) {
+    fn template_piece(&mut self, start: usize, opener: TemplatePieceStart, reports: bool) {
         let src = self.src;
         let mut text = std::mem::take(&mut self.buffer);
         text.clear();
         let mut pos = start + 1;
         let mut is_ascii = true;
         self.has_escape = false;
-        let last = match is_head {
-            true => T::NoSubstitutionTemplate,
-            false => T::TemplateTail,
+        let last = match opener {
+            TemplatePieceStart::Backtick => T::NoSubstitutionTemplate,
+            TemplatePieceStart::CloseBrace => T::TemplateTail,
         };
         let (token, end) = loop {
             match src.get(pos) {
@@ -1737,13 +1776,27 @@ impl<'a> Lexer<'a> {
                 }
                 Some(b'`') => break (last, pos + 1),
                 Some(b'$') if src.get(pos + 1) == Some(&b'{') => {
-                    break match is_head {
-                        true => (T::TemplateHead, pos + 2),
-                        false => (T::TemplateMiddle, pos + 2),
+                    break match opener {
+                        TemplatePieceStart::Backtick => (T::TemplateHead, pos + 2),
+                        TemplatePieceStart::CloseBrace => (T::TemplateMiddle, pos + 2),
                     };
                 }
                 Some(b'\\') => match self.escape(pos, &mut text) {
                     Some(end) => pos = end,
+                    None if reports && self.takes_legacy_escapes_in_templates() => {
+                        is_ascii = false;
+                        match self.legacy_escape(pos, b'`', &mut text) {
+                            Some(end) => pos = end,
+                            None if self.recovers => {
+                                self.has_escape |= pos + 1 < src.len();
+                                pos = self.invalid_escape(pos, &mut text, reports);
+                            }
+                            None => {
+                                self.buffer = text;
+                                return self.reject(Rejection::Reported);
+                            }
+                        }
+                    }
                     // An invalid escape is an error unless the template is tagged.
                     None => {
                         self.has_escape |= pos + 1 < src.len();
@@ -1781,20 +1834,29 @@ impl<'a> Lexer<'a> {
     /// `ReScanTemplateToken`: the token is the `}` that ends a substitution.
     pub(crate) fn rescan_template_continuation(&mut self) {
         debug_assert_eq!(self.token, T::CloseBrace);
-        self.template(self.start as usize, false);
+        self.template(self.start as usize, TemplatePieceStart::CloseBrace);
+    }
+
+    /// `bun run` decodes the octal escapes of a template that has no tag.
+    pub(crate) fn takes_legacy_escapes_in_templates(&self) -> bool {
+        self.compiles() || self.accepts_legacy_octal
     }
 
     /// `ReScanTemplateToken(false)`, at a template piece that has an invalid escape.
     #[cold]
     #[inline(never)]
     pub(crate) fn rescan_template_without_tag(&mut self) {
-        if !self.recovers {
+        if !self.recovers && !self.takes_legacy_escapes_in_templates() {
             return self.reject(Rejection::Reported);
         }
         // TypeScript only scans the text after a `}` once.
         self.discard_errors_from(self.start.saturating_add(1));
         let start = self.start as usize;
-        self.template_piece(start, self.at(start) == b'`', true);
+        let opener = match self.at(start) {
+            b'`' => TemplatePieceStart::Backtick,
+            _ => TemplatePieceStart::CloseBrace,
+        };
+        self.template_piece(start, opener, true);
     }
 
     // ───────────────────────────── numbers ─────────────────────────────
@@ -1949,7 +2011,11 @@ impl<'a> Lexer<'a> {
         let is_bigint = is_integer && src.get(end) == Some(&b'n');
         let mut text = std::mem::take(&mut self.buffer);
         text.clear();
-        text.extend(src[start..end].iter().filter(|&&c| c != b'_'));
+        for &c in &src[start..end] {
+            if c != b'_' {
+                text.push(c);
+            }
+        }
         let token = if is_bigint {
             end += 1;
             let decimal = match radix {
@@ -1977,25 +2043,28 @@ impl<'a> Lexer<'a> {
 
     /// `scanNumberFragment`, `scanHexDigits`, `scanBinaryOrOctalDigits`. Returns the end.
     fn digits_and_separators(&mut self, mut pos: usize, radix: u32, digits: &mut Vec<u8>) -> usize {
-        let (mut allows_separator, mut is_after_separator) = (false, false);
+        enum After {
+            Start,
+            Digit,
+            Separator,
+        }
+        let mut after = After::Start;
         while let Some(&c) = self.src.get(pos) {
             if char::from(c).is_digit(radix) {
                 digits.push(c);
-                allows_separator = true;
-                is_after_separator = false;
+                after = After::Digit;
             } else if c != b'_' {
                 break;
-            } else if allows_separator {
-                allows_separator = false;
-                is_after_separator = true;
-            } else if is_after_separator {
-                self.report(6189, (pos, pos + 1), &[]);
             } else {
-                self.report(6188, (pos, pos + 1), &[]);
+                match after {
+                    After::Digit => after = After::Separator,
+                    After::Separator => self.report(6189, (pos, pos + 1), &[]),
+                    After::Start => self.report(6188, (pos, pos + 1), &[]),
+                }
             }
             pos += 1;
         }
-        if is_after_separator {
+        if let After::Separator = after {
             self.report(6188, (pos - 1, pos), &[]);
         }
         pos
@@ -2197,7 +2266,7 @@ impl<'a> Lexer<'a> {
                 }
                 // TypeScript 7's scanner reads bytes here, so only "\n" and "\r" end a line. In the language U+2028 and U+2029 do too.
                 Some(0xE2)
-                    if (self.is_typescript_5 || self.decodes_ill_formed_text)
+                    if (self.family != ParserFamily::Tsc || self.decodes_ill_formed_text)
                         && matches!(src.get(pos..pos + 3), Some([_, 0x80, 0xA8 | 0xA9])) =>
                 {
                     return self.unterminated_regex(pos);
@@ -2388,13 +2457,13 @@ impl Lexer<'_> {
     /// In TypeScript 5 and 6, which typescript-estree runs on, whitespace before the quote is enough for
     /// `scanJsxAttributeValue` to leave the string to `scan`. Babel, acorn-jsx and oxc scan it like TypeScript 7.
     fn scans_jsx_strings_as_typescript_5(&self) -> bool {
-        self.is_typescript_5 && !self.is_ecmascript && !self.is_babel && !self.is_oxc
+        self.family == ParserFamily::Estree && !self.is_ecmascript
     }
 
     /// acorn, Babel and oxc skip a comment between the `=` and the quote, like anywhere else. TypeScript scans a
     /// JavaScript string after one.
     fn skips_comments_before_jsx_strings(&self) -> bool {
-        self.is_ecmascript || self.is_oxc
+        self.is_ecmascript || matches!(self.family, ParserFamily::Oxc { .. })
     }
 
     /// `ScanJsxAttributeValue`: true if the string at `start` is left to `Scan`, which happens after a comment.
@@ -2453,7 +2522,9 @@ impl Lexer<'_> {
                     return self.set(T::OpenBrace, start, start + 1);
                 }
                 Some(b'<')
-                    if src.get(start + 1) == Some(&b'/') && !self.is_ecmascript && !self.is_oxc =>
+                    if src.get(start + 1) == Some(&b'/')
+                        && !self.is_ecmascript
+                        && !matches!(self.family, ParserFamily::Oxc { .. }) =>
                 {
                     self.newline_before = newline_before;
                     return self.set(T::LessThanSlash, start, start + 2);
@@ -2588,6 +2659,11 @@ fn with_replacement_characters(mut text: &[u8]) -> String {
 
 /// Returns the value of the JSX text `text`, which is WTF-8: lines are trimmed and joined with a space, whitespace-only lines are dropped, and entities are decoded.
 fn fix_whitespace_and_decode_jsx_entities(text: &[u8], is_white_space: fn(i32) -> bool) -> Vec<u8> {
+    enum JsxChar {
+        LineBreak,
+        Blank,
+        Content,
+    }
     let mut decoded = Vec::new();
     let mut after_last_non_whitespace = None;
     // Leading whitespace on the first line is kept.
@@ -2596,22 +2672,29 @@ fn fix_whitespace_and_decode_jsx_entities(text: &[u8], is_white_space: fn(i32) -
     let mut cursor = Cursor::default();
     while code_points.next(&mut cursor) {
         let at = cursor.i as usize;
-        let (is_line_break, is_whitespace) = match cursor.c {
-            0x21..=0x7E => (false, false),
-            0x20 | 0x09 => (false, true),
-            c => (is_js_line_terminator(c as u32), is_white_space(c)),
+        let kind = match cursor.c {
+            0x21..=0x7E => JsxChar::Content,
+            0x20 | 0x09 => JsxChar::Blank,
+            c if is_js_line_terminator(c as u32) => JsxChar::LineBreak,
+            c if is_white_space(c) => JsxChar::Blank,
+            _ => JsxChar::Content,
         };
-        if is_line_break {
-            if let (Some(start), Some(end)) = (first_non_whitespace, after_last_non_whitespace) {
-                if !decoded.is_empty() {
-                    decoded.push(b' ');
+        match kind {
+            JsxChar::LineBreak => {
+                if let (Some(start), Some(end)) = (first_non_whitespace, after_last_non_whitespace)
+                {
+                    if !decoded.is_empty() {
+                        decoded.push(b' ');
+                    }
+                    decode_jsx_entities(&text[start..end], &mut decoded);
                 }
-                decode_jsx_entities(&text[start..end], &mut decoded);
+                first_non_whitespace = None;
             }
-            first_non_whitespace = None;
-        } else if !is_whitespace {
-            after_last_non_whitespace = Some(at + usize::from(cursor.width));
-            first_non_whitespace.get_or_insert(at);
+            JsxChar::Blank => {}
+            JsxChar::Content => {
+                after_last_non_whitespace = Some(at + usize::from(cursor.width));
+                first_non_whitespace.get_or_insert(at);
+            }
         }
     }
     // So is trailing whitespace on the last line.
@@ -2632,13 +2715,10 @@ fn decode_jsx_entities(mut text: &[u8], decoded: &mut Vec<u8>) {
             .map(|len| &text[..len])
             .filter(|entity| !entity.is_empty());
         let c = entity.and_then(|entity| match entity.strip_prefix(b"#") {
-            Some(number) => {
-                let parsed = match number.strip_prefix(b"x").filter(|_| number.len() > 1) {
-                    Some(hex) => parse_entity_number(hex, 16),
-                    None => parse_entity_number(number, 10),
-                };
-                Some(parsed.unwrap_or(0xFFFD))
-            }
+            Some(number) => match number.strip_prefix(b"x").filter(|_| number.len() > 1) {
+                Some(hex) => parse_entity_number(hex, 16),
+                None => parse_entity_number(number, 10),
+            },
             None => bun_ast::lexer_tables::JSX_ENTITY
                 .get(entity)
                 .map(|&c| c as u32),
@@ -2654,10 +2734,13 @@ fn decode_jsx_entities(mut text: &[u8], decoded: &mut Vec<u8>) {
     push_wtf8(decoded, text);
 }
 
-/// Returns the code point for the digits of `&#..;`.
+/// Returns the code point for the digits of `&#..;`, or `None` if they are not digits.
 fn parse_entity_number(digits: &[u8], radix: u8) -> Option<u32> {
-    let number = bun_core::parse_int::<i32>(digits, radix).ok()?;
-    u32::try_from(number).ok().filter(|&c| c <= 0x10_FFFF)
+    match bun_core::parse_int::<i32>(digits, radix) {
+        Ok(c @ 0..=0x10_FFFF) => Some(c as u32),
+        Err(bun_core::strings::ParseIntError::InvalidCharacter) => None,
+        Ok(_) | Err(bun_core::strings::ParseIntError::Overflow) => Some(0xFFFD),
+    }
 }
 
 /// `ParsePseudoBigInt`: converts the base-`radix` digits `digits` to base 10.

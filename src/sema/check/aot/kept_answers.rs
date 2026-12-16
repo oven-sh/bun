@@ -1,13 +1,12 @@
-//! What a checker has answered about a type, a signature or a declaration holds in every file that it visits, and neighbors in the program ask about the same ones.
-
 use super::answers::{
-    CheckedMember, ClassRef, FunctionRef, GaveUp, IndexSignature, ListedMember, ObjectMember,
-    PositionTypes, SignatureShape, WrittenType,
+    ClassRef, FunctionRef, GaveUp, IndexSignature, ListedMember, ObjectMember, PositionTypes,
+    SignatureShape, WrittenType,
 };
 use super::class_stores::StoreIndex;
 use super::queries::AliasScan;
 use super::type_identity::TypeIdentity;
 use super::type_shape::{BuiltinShape, PrimitiveKinds, TypeShape};
+use crate::atom::Atom;
 use crate::check::links::ByType;
 use crate::hir::TypeNodeId;
 use crate::program::{FileId, Sym};
@@ -18,13 +17,21 @@ use crate::util::FxHashMap;
 #[derive(Default)]
 pub(crate) struct KeptAnswers {
     memo: KeptMemo<'static>,
+    /// Holds what the task in progress has found.
     arena: Option<Box<Arena>>,
+    pub(super) of_lowering: Option<Box<dyn core::any::Any + Send>>,
+    pub(super) of_lowering_in_last_task: Option<Box<dyn core::any::Any + Send>>,
+    pub(super) hand_on_of_lowering: Option<HandOn>,
 }
+
+pub type HandOn = fn(Box<dyn core::any::Any + Send>) -> Option<Box<dyn core::any::Any + Send>>;
 
 impl KeptAnswers {
     pub(super) fn take<'c>(&mut self) -> (KeptMemo<'c>, Box<Arena>) {
         let arena = self.arena.take().unwrap_or_default();
-        (std::mem::take(&mut self.memo), arena)
+        let mut memo = std::mem::take(&mut self.memo);
+        memo.last_row = None;
+        (memo, arena)
     }
 
     pub(super) fn put_back(&mut self, memo: KeptMemo<'static>, arena: Box<Arena>) {
@@ -33,8 +40,113 @@ impl KeptAnswers {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.memo.clear();
+        self.memo = KeptMemo::default();
         self.arena = None;
+        let state = self.of_lowering.take();
+        if let Some(state) = state.or_else(|| self.of_lowering_in_last_task.take()) {
+            let hand_on = self.hand_on_of_lowering;
+            self.of_lowering_in_last_task = hand_on.and_then(|hand_on| hand_on(state));
+        }
+    }
+}
+
+const ROWS_IN_BLOCK: usize = 1 << 10;
+
+pub struct Blocks<T> {
+    blocks: Vec<Box<[T; ROWS_IN_BLOCK]>>,
+    len: usize,
+}
+
+impl<T> Default for Blocks<T> {
+    fn default() -> Blocks<T> {
+        Blocks {
+            blocks: Vec::new(),
+            len: 0,
+        }
+    }
+}
+
+impl<T: Copy + Default> Blocks<T> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<&T> {
+        match index < self.len {
+            true => Some(&self[index]),
+            false => None,
+        }
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        match index < self.len {
+            true => Some(&mut self[index]),
+            false => None,
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.blocks
+            .iter()
+            .flat_map(|block| block.iter())
+            .take(self.len)
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.blocks
+            .iter_mut()
+            .flat_map(|block| block.iter_mut())
+            .take(self.len)
+    }
+
+    #[inline]
+    pub fn push(&mut self, value: T) {
+        let index = self.len;
+        self.grow_to(index + 1);
+        self[index] = value;
+    }
+
+    #[inline]
+    pub fn grow_to(&mut self, len: usize) {
+        debug_assert!(self.len <= len);
+        self.len = len;
+        if self.blocks.len() * ROWS_IN_BLOCK < len {
+            self.add_blocks();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn add_blocks(&mut self) {
+        while self.blocks.len() * ROWS_IN_BLOCK < self.len {
+            let block = vec![T::default(); ROWS_IN_BLOCK].into_boxed_slice();
+            let block: Result<Box<[T; ROWS_IN_BLOCK]>, _> = block.try_into();
+            let Ok(block) = block else {
+                unreachable!("the list was made as long as a block");
+            };
+            self.blocks.push(block);
+        }
+    }
+}
+
+impl<T> core::ops::Index<usize> for Blocks<T> {
+    type Output = T;
+
+    #[inline]
+    fn index(&self, index: usize) -> &T {
+        debug_assert!(index < self.len);
+        &self.blocks[index / ROWS_IN_BLOCK][index % ROWS_IN_BLOCK]
+    }
+}
+
+impl<T> core::ops::IndexMut<usize> for Blocks<T> {
+    #[inline]
+    fn index_mut(&mut self, index: usize) -> &mut T {
+        debug_assert!(index < self.len);
+        &mut self.blocks[index / ROWS_IN_BLOCK][index % ROWS_IN_BLOCK]
     }
 }
 
@@ -45,7 +157,7 @@ impl KeptMemo<'_> {
     }
 }
 
-#[derive(Default)]
+#[derive(Copy, Clone, Default)]
 pub(super) struct TypeAnswers<'c> {
     pub(super) shape: Option<TypeShape<'c>>,
     pub(super) identity: Option<TypeIdentity>,
@@ -55,14 +167,13 @@ pub(super) struct TypeAnswers<'c> {
     object: u32,
 }
 
-#[derive(Default)]
+#[derive(Copy, Clone, Default)]
 pub(super) struct ObjectAnswers<'c> {
     pub(super) primitives: Option<PrimitiveKinds>,
     pub(super) builtin_base: Option<Option<TypeShape<'c>>>,
     pub(super) accepted_builtins: Option<&'c [BuiltinShape]>,
     pub(super) accepted_class_constructors: Option<&'c [ClassRef]>,
     pub(super) members: Option<&'c [ObjectMember]>,
-    pub(super) checked_members: Option<&'c [CheckedMember]>,
     pub(super) listed_members: Option<&'c [ListedMember]>,
     pub(super) index_signatures: Option<&'c [IndexSignature]>,
     first_member_type: u32,
@@ -72,9 +183,9 @@ pub(super) struct ObjectAnswers<'c> {
 #[derive(Default)]
 pub(super) struct KeptMemo<'c> {
     rows: ByType,
-    types: Vec<TypeAnswers<'c>>,
-    objects: Vec<ObjectAnswers<'c>>,
-    member_types: Vec<Option<PositionTypes>>,
+    types: Blocks<TypeAnswers<'c>>,
+    objects: Blocks<ObjectAnswers<'c>>,
+    member_types: Blocks<Option<(Atom, PositionTypes)>>,
     pub(super) signatures: FxHashMap<SigId, SignatureShape<'c>>,
     pub(super) function_signatures: FxHashMap<FunctionRef, SignatureShape<'c>>,
     pub(super) signature_results: FxHashMap<SigId, TypeId>,
@@ -82,48 +193,28 @@ pub(super) struct KeptMemo<'c> {
     pub(super) written_forms: FxHashMap<(FileId, TypeNodeId), TypeId>,
     pub(super) alias_scans: FxHashMap<Sym, AliasScan>,
     pub(super) alias_reads: FxHashMap<Sym, bool>,
-    pub(super) recursive_conditionals: FxHashMap<(FileId, TypeNodeId), bool>,
     pub(super) store_indexes: FxHashMap<FileId, StoreIndex<'c>>,
+    /// Of names that are published: the primitives with a property of that name.
+    pub(super) primitives_with_property: FxHashMap<Atom, PrimitiveKinds>,
+    /// The same of the subtypes of built-ins that the program declares, a bit each, and the list of those.
+    pub(super) subtypes_with_property: (usize, FxHashMap<Atom, u64>),
+    last_row: Option<(TypeId, TypeRow)>,
 }
 
 #[derive(Copy, Clone)]
 pub(super) struct TypeRow(u32);
 
+impl TypeRow {
+    #[inline]
+    pub(super) fn number(self) -> u32 {
+        self.0
+    }
+}
+
 #[derive(Copy, Clone)]
 pub(super) struct ObjectRow(u32);
 
 impl<'c> KeptMemo<'c> {
-    fn clear(&mut self) {
-        let KeptMemo {
-            rows,
-            types,
-            objects,
-            member_types,
-            signatures,
-            function_signatures,
-            signature_results,
-            variables,
-            written_forms,
-            alias_scans,
-            alias_reads,
-            recursive_conditionals,
-            store_indexes,
-        } = self;
-        rows.clear();
-        types.clear();
-        objects.clear();
-        member_types.clear();
-        signatures.clear();
-        function_signatures.clear();
-        signature_results.clear();
-        variables.clear();
-        written_forms.clear();
-        alias_scans.clear();
-        alias_reads.clear();
-        recursive_conditionals.clear();
-        store_indexes.clear();
-    }
-
     #[inline]
     pub(super) fn find_type(&self, ty: TypeId) -> Option<&TypeAnswers<'c>> {
         match self.rows.get(ty) {
@@ -134,10 +225,17 @@ impl<'c> KeptMemo<'c> {
 
     #[inline]
     pub(super) fn type_row(&mut self, ty: TypeId) -> TypeRow {
-        match self.rows.get(ty) {
+        if let Some((last, row)) = self.last_row
+            && last == ty
+        {
+            return row;
+        }
+        let row = match self.rows.get(ty) {
             0 => self.add_type(ty),
             row => TypeRow(row - 1),
-        }
+        };
+        self.last_row = Some((ty, row));
+        row
     }
 
     #[cold]
@@ -153,16 +251,21 @@ impl<'c> KeptMemo<'c> {
     pub(super) fn object_row(&mut self, ty: TypeId) -> ObjectRow {
         let TypeRow(row) = self.type_row(ty);
         match self.types[row as usize].object {
-            0 => {
-                self.objects.push(ObjectAnswers::default());
-                let count = self.objects.len() as u32;
-                self.types[row as usize].object = count;
-                ObjectRow(count - 1)
-            }
+            0 => self.add_object(row),
             object => ObjectRow(object - 1),
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn add_object(&mut self, row: u32) -> ObjectRow {
+        self.objects.push(ObjectAnswers::default());
+        let count = self.objects.len() as u32;
+        self.types[row as usize].object = count;
+        ObjectRow(count - 1)
+    }
+
+    /// Takes a mutable borrow for the sake of `Queries::kept_about_type`.
     #[inline]
     pub(super) fn type_at(&mut self, row: TypeRow) -> &mut TypeAnswers<'c> {
         &mut self.types[row.0 as usize]
@@ -174,14 +277,20 @@ impl<'c> KeptMemo<'c> {
     }
 
     #[inline]
-    pub(super) fn find_member_types(&self, row: ObjectRow, index: u32) -> Option<PositionTypes> {
+    pub(super) fn find_member_types(
+        &self,
+        row: ObjectRow,
+        member: ListedMember,
+    ) -> Option<PositionTypes> {
         let object = &self.objects[row.0 as usize];
-        match index < object.member_type_count {
-            true => self.member_types[(object.first_member_type + index) as usize],
-            false => None,
+        if member.property_index >= object.member_type_count {
+            return None;
         }
+        let kept = self.member_types[(object.first_member_type + member.property_index) as usize];
+        kept.and_then(|(name, types)| (name == member.name.atom()).then_some(types))
     }
 
+    #[inline]
     pub(super) fn has_room_for_member_types(&self, row: ObjectRow) -> bool {
         self.objects[row.0 as usize].member_type_count != 0
     }
@@ -191,13 +300,20 @@ impl<'c> KeptMemo<'c> {
         object.first_member_type = self.member_types.len() as u32;
         object.member_type_count = count;
         self.member_types
-            .resize(self.member_types.len() + count as usize, None);
+            .grow_to(self.member_types.len() + count as usize);
     }
 
-    pub(super) fn keep_member_types(&mut self, row: ObjectRow, index: u32, types: PositionTypes) {
+    #[inline]
+    pub(super) fn keep_member_types(
+        &mut self,
+        row: ObjectRow,
+        member: ListedMember,
+        types: PositionTypes,
+    ) {
         let object = &self.objects[row.0 as usize];
-        if index < object.member_type_count {
-            self.member_types[(object.first_member_type + index) as usize] = Some(types);
+        if member.property_index < object.member_type_count {
+            self.member_types[(object.first_member_type + member.property_index) as usize] =
+                Some((member.name.atom(), types));
         }
     }
 }
@@ -205,9 +321,7 @@ impl<'c> KeptMemo<'c> {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum KeptFact {
-    IsMappedAlikeInEveryFile,
     ListsInt32,
-    ListsOnlyIntegers,
     HasLayoutInEveryValue,
 }
 

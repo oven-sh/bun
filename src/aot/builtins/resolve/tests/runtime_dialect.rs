@@ -118,7 +118,6 @@ fn prefixed_global() {
     });
 }
 
-// The callee, the file and the symbol that name it.
 fn find_native_binding(id: BuiltinId) -> Option<(BuiltinName, &'static [u8], &'static [u8])> {
     let entry = table::entry(id);
     if entry.holder.is_some() {
@@ -169,6 +168,38 @@ fn find_linked_function() -> Option<(BuiltinName, RuntimeFunction)> {
             Some(_) | None => None,
         }
     })
+}
+
+#[test]
+fn receiver_of_its_own_method_is_not_exposed() {
+    for source in [
+        "process.nextTick.$call(process, f);",
+        "const target = process; const current = target.nextTick; current.$call(target, f, x);",
+        "process.nextTick.$apply(process, [f]);",
+        "$findsDeclaredMember(process, \"nextTick\");",
+        "const target = process; $findsDeclaredMember(target, \"nextTick\");",
+    ] {
+        with_case(RUNTIME, source, |case| {
+            assert!(case.mentions(BuiltinId::Process), "{source}");
+            assert!(!case.exposes(BuiltinId::Process), "{source}");
+        });
+    }
+    for source in [
+        "f.$call(process, x);",
+        "f.$call(x, process);",
+        "Math.floor.$call(process, x);",
+        "process.nextTick.$call(process, process);",
+        "process.nextTick.$call(x, process);",
+        "$isPlainInstanceOf(process, f);",
+    ] {
+        with_case(RUNTIME, source, |case| {
+            assert!(case.exposes(BuiltinId::Process), "{source}");
+        });
+    }
+    let source = "process.nextTick.call(process, f);";
+    with_case(PROGRAM, source, |case| {
+        assert!(case.exposes(BuiltinId::Process));
+    });
 }
 
 #[test]

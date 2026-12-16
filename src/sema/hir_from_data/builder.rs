@@ -1,11 +1,12 @@
-use super::{DataModule, DataModuleTree, DataValue, HostValue};
+use super::{DataModule, DataModuleTree, DataValue, DatabasePlace, FOLDER_OF_DATABASE, HostValue};
 use crate::atom::{Atom, Interner, known};
 use crate::fold::slice_in;
 use crate::hir::{
     Call, CallId, Chain, Export, ExportId, ExportSpec, ExprFlags, ExprId, ExprKind, FileBuilder,
     FileKind, Flags, ListAt, NameKind, PatKind, Prop, PropKey, PropKind, ResolutionMode, Span,
-    StmtId, StmtKind, TextRange, TypeNodeId, UnOp, VarDecl, VarKind,
+    StmtId, StmtKind, Strictness, TextRange, TypeNodeId, UnOp, VarDecl, VarKind,
 };
+use crate::resolve::ScriptKind;
 use crate::session::Arena;
 use crate::util::FxHashSet;
 use bun_core::fmt::{ItoaBuf, itoa};
@@ -19,6 +20,7 @@ pub(super) fn build<'s>(
         file: javascript_module_file(),
         atoms,
         host_values: Vec::new(),
+        has_written_temporal: false,
     };
     let statements = builder.statements(module);
     builder.finish(&statements, arena)
@@ -26,11 +28,9 @@ pub(super) fn build<'s>(
 
 fn javascript_module_file() -> FileBuilder {
     FileBuilder {
-        kind: FileKind::Tsx,
-        is_js: true,
+        kind: FileKind::Code(ScriptKind::Jsx),
         has_module_syntax: true,
-        is_strict: true,
-        is_strict_by_syntax: true,
+        strictness: Strictness::BySyntax,
         ..Default::default()
     }
 }
@@ -94,6 +94,7 @@ struct Builder<'a, 's> {
     file: FileBuilder,
     atoms: &'a Interner<'s>,
     host_values: Vec<(ExprId, HostValue<'s>)>,
+    has_written_temporal: bool,
 }
 
 impl<'s> Builder<'_, 's> {
@@ -113,6 +114,7 @@ impl<'s> Builder<'_, 's> {
                 DataValue::Object(properties) => self.object_exports(default, properties),
                 _ => self.default_export_with_marker(default),
             },
+            DataModule::MarkedDefault(default) => self.default_export_with_marker(default),
             DataModule::RuntimeRequire {
                 specifier,
                 loader_type,
@@ -121,17 +123,28 @@ impl<'s> Builder<'_, 's> {
                 let value = self.runtime_require(specifier, loader_type, member);
                 vec![self.export_default(value)]
             }
+            DataModule::Bytes { base64 } => {
+                let class = self.expr(ExprKind::Ident(self.atoms.intern(b"Uint8Array")));
+                let from_base64 = self.member(class, self.atoms.intern(b"fromBase64"));
+                let base64 = self.expr(ExprKind::String(base64));
+                let call = self.call(from_base64, &[base64]);
+                let bytes = self.expr(ExprKind::Call(call));
+                vec![self.export_default(bytes)]
+            }
             DataModule::NativeAddon { path } => self.native_addon(path),
             DataModule::EmbeddedFile { path } => {
                 let path = self.expr(ExprKind::String(path));
                 self.file.add_flags(path, ExprFlags::RESOLVED_AT_RUNTIME);
-                vec![self.export_default(path)]
+                self.export_default_beside_marker(path)
             }
-            // `import { db } from "./data.sqlite" with { type: "sqlite" }`: one object under two names.
-            DataModule::Database { path, is_embedded } => {
+            DataModule::FileInPlace(path) => {
+                let path = self.host_value(path);
+                self.export_default_beside_marker(path)
+            }
+            DataModule::Database { path, place } => {
                 let names = self.local_names(&[], 2);
                 let (database_name, marker_name) = (names[0], names[1]);
-                let database = self.database(path, is_embedded);
+                let database = self.database(path, place);
                 let marker = self.expr(ExprKind::True);
                 let constants = [(database_name, database), (marker_name, marker)];
                 let exports = [
@@ -161,8 +174,11 @@ impl<'s> Builder<'_, 's> {
     }
 
     fn host_value(&mut self, value: &'s DataValue<'s>) -> ExprId {
+        self.has_written_temporal = false;
         let root = self.value(value);
-        self.host_values.push((root, HostValue::Data(value)));
+        if !self.has_written_temporal {
+            self.host_values.push((root, HostValue::Data(value)));
+        }
         root
     }
 
@@ -192,6 +208,16 @@ impl<'s> Builder<'_, 's> {
         }
         statements.push(self.export_list(&exports));
         statements
+    }
+
+    fn export_default_beside_marker(&mut self, default: ExprId) -> Vec<StmtId> {
+        let marker_name = self.local_names(&[], 1)[0];
+        let marker = self.expr(ExprKind::True);
+        vec![
+            self.export_default(default),
+            self.constants(&[(marker_name, marker)]),
+            self.export_list(&[(marker_name, known::__esModule)]),
+        ]
     }
 
     fn default_export_with_marker(&mut self, default: &'s DataValue<'s>) -> Vec<StmtId> {
@@ -258,6 +284,14 @@ impl<'s> Builder<'_, 's> {
             DataValue::Number(number) => ExprKind::Number(self.file.number(number)),
             DataValue::String(text) => ExprKind::String(text),
             DataValue::BigInt(digits) => ExprKind::BigInt(digits),
+            DataValue::Temporal { class, text } => {
+                self.has_written_temporal = true;
+                let temporal = self.expr(ExprKind::Ident(self.atoms.intern(b"Temporal")));
+                let class = self.member(temporal, class);
+                let from = self.member(class, self.atoms.intern(b"from"));
+                let text = self.expr(ExprKind::String(text));
+                ExprKind::Call(self.call(from, &[text]))
+            }
             DataValue::Array(elements) => {
                 frames.push(Frame::new(Composite::Array(elements), child_ids.len()));
                 return;
@@ -334,15 +368,23 @@ impl<'s> Builder<'_, 's> {
         vec![declaration, load, self.export_default(value)]
     }
 
-    fn database(&mut self, path: Atom, is_embedded: bool) -> ExprId {
-        let path = self.expr(ExprKind::String(path));
-        let source = match is_embedded {
-            true => {
+    fn database(&mut self, name: Atom, place: DatabasePlace) -> ExprId {
+        let path = self.expr(ExprKind::String(name));
+        let source = match place {
+            DatabasePlace::Executable => {
                 let read_file = self.member_of_required_module(b"node:fs", b"readFileSync");
                 let call = self.call(read_file, &[path]);
                 self.expr(ExprKind::Call(call))
             }
-            false => path,
+            DatabasePlace::Disk => path,
+            DatabasePlace::WorkingDirectory => {
+                let holder = [FOLDER_OF_DATABASE, self.atoms.bytes(name)].concat();
+                let folder = self.required_module(&holder);
+                let bun = self.expr(ExprKind::Ident(self.atoms.intern(b"Bun")));
+                let resolve = self.member(bun, self.atoms.intern(b"resolveSync"));
+                let call = self.call(resolve, &[path, folder]);
+                self.expr(ExprKind::Call(call))
+            }
         };
         let constructor = self.member_of_required_module(b"bun:sqlite", b"Database");
         let call = self.call(constructor, &[source]);
@@ -350,12 +392,16 @@ impl<'s> Builder<'_, 's> {
     }
 
     fn member_of_required_module(&mut self, specifier: &[u8], member: &[u8]) -> ExprId {
+        let module = self.required_module(specifier);
+        self.member(module, self.atoms.intern(member))
+    }
+
+    fn required_module(&mut self, specifier: &[u8]) -> ExprId {
         let import_meta = self.expr(ExprKind::ImportMeta);
         let require = self.member(import_meta, known::require);
         let specifier = self.expr(ExprKind::String(self.atoms.intern(specifier)));
         let call = self.call(require, &[specifier]);
-        let module = self.expr(ExprKind::Call(call));
-        self.member(module, self.atoms.intern(member))
+        self.expr(ExprKind::Call(call))
     }
 
     fn call(&mut self, callee: ExprId, args: &[ExprId]) -> CallId {

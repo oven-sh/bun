@@ -11,16 +11,16 @@ pub(crate) use bun_sema::fold::{
 };
 pub(crate) use bun_sema::hir::*;
 pub(crate) use bun_sema::hir_from_data::{
-    DataModule, DataModuleTree, DataValue, HostValue, module_from_data,
+    DataModule, DataModuleTree, DataValue, DatabasePlace, HostValue, module_from_data,
 };
 pub(crate) use bun_sema::import_sites::{
     AutomaticJsx, ImportSite, ImportSiteKind, ImportSpecifier, JsxCallee, JsxImport, JsxImportSet,
-    JsxMode, ResolvedForm, find_key_attribute, is_ignored_key, jsx_callee, jsx_children,
-    macro_callee,
+    JsxMode, KeyAttribute, NamedPath, ResolvedForm, ResolvedFrom, find_key_attribute,
+    is_ignored_key, jsx_callee, jsx_children, macro_callee,
 };
 pub(crate) use bun_sema::module_format::{CommonJsEvidence, DeclaredModuleType, ModuleFormat};
 pub(crate) use bun_sema::session::{Arena, Session};
-pub(crate) use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+pub(crate) use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
 use bun_sema_standalone::{for_each_parallel, native};
 use bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE;
@@ -102,6 +102,11 @@ impl Fold<'static> {
         preserves_unused_imports: false,
         minifies_syntax: false,
         max_string_bytes: MAX_FOLDED_STRING_BYTES,
+    };
+
+    pub(crate) const MINIFIED: Fold<'static> = Fold {
+        minifies_syntax: true,
+        ..Fold::NONE
     };
 }
 
@@ -317,8 +322,12 @@ impl<'s> Workspace<'s> {
             script_kind: None,
             experimental_decorators: source.experimental_decorators,
             every_file_is_a_module: false,
-            reads_jsdoc: source.reads_jsdoc,
-            keeps_function_directives: false,
+            jsdoc: match source.reads_jsdoc {
+                true => JsDocComments::Read,
+                false => JsDocComments::Ignored,
+            },
+            accepts_legacy_octal: false,
+            ignores_pure_comments: false,
         };
         let mut hir = parse_for_compile(self.arena, &options, source.text, &self.atoms);
         hir.text = Cow::Borrowed(self.arena.alloc_slice_copy(source.text));
@@ -354,6 +363,9 @@ impl<'s> Workspace<'s> {
             DataValue::Number(value) => value.to_string(),
             DataValue::String(text) => format!("{:?}", self.text(text)),
             DataValue::BigInt(digits) => format!("{}n", self.text(digits)),
+            DataValue::Temporal { class, text } => {
+                format!("{}({:?})", self.text(class), self.text(text))
+            }
             DataValue::Array(elements) => {
                 let elements: Vec<String> = elements
                     .iter()
@@ -382,9 +394,13 @@ impl<'s> Workspace<'s> {
             user_defined: self.map_slice(fold.user_defined, |&path| self.define_path(path)),
             dropped_calls: self.map_slice(fold.dropped_calls, |&path| self.define_path(path)),
             features: self.intern_all(fold.features),
+            features_are_unknown: false,
             preserves_unused_imports: fold.preserves_unused_imports,
             minifies_syntax: fold.minifies_syntax,
+            is_read_left_out_where_unused: None,
             max_string_bytes: fold.max_string_bytes,
+            max_pattern_bytes: fold.max_string_bytes,
+            ..FoldOptions::default()
         };
         FoldInputs::new(options, self.arena)
     }
@@ -416,6 +432,7 @@ impl<'s> Workspace<'s> {
             is_library: source.is_library,
             host_values: self.arena.alloc_slice_copy(host_values),
             jsx: source.jsx,
+            own_name: self.arena.alloc_slice_copy(source.path.as_bytes()),
         };
         analyze_file(hir, options, fold, file, &self.atoms, self.arena)
     }

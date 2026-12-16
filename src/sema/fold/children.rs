@@ -22,20 +22,32 @@ pub fn push_children<S: Storage>(hir: &FileIn<S>, node: TreeNode, stack: &mut Ve
     }
 }
 
+#[inline]
 fn push_exprs(exprs: impl IntoIterator<Item = ExprId>, stack: &mut Vec<TreeNode>) {
-    let present = exprs.into_iter().filter(|e| e.is_some());
-    stack.extend(present.map(TreeNode::Expr));
+    for e in exprs {
+        if e.is_some() {
+            stack.push(TreeNode::Expr(e));
+        }
+    }
 }
 
+#[inline]
 fn push_stmts(stmts: impl IntoIterator<Item = StmtId>, stack: &mut Vec<TreeNode>) {
-    let present = stmts.into_iter().filter(|stmt| stmt.is_some());
-    stack.extend(present.map(TreeNode::Stmt));
+    for stmt in stmts {
+        if stmt.is_some() {
+            stack.push(TreeNode::Stmt(stmt));
+        }
+    }
 }
 
+#[inline]
 fn push_pattern(pattern: PatId, stack: &mut Vec<TreeNode>) {
-    stack.extend(pattern.some().map(TreeNode::Pattern));
+    if pattern.is_some() {
+        stack.push(TreeNode::Pattern(pattern));
+    }
 }
 
+#[inline]
 fn push_computed_key(key: PropKey, stack: &mut Vec<TreeNode>) {
     match key {
         PropKey::Computed(e) => push_exprs([e], stack),
@@ -81,7 +93,7 @@ fn push_expr_children<S: Storage>(hir: &FileIn<S>, e: ExprId, stack: &mut Vec<Tr
         | ExprKind::ImportMeta
         | ExprKind::NewTarget(_) => {}
         ExprKind::Template { exprs: list }
-        | ExprKind::ImportCall { args: list }
+        | ExprKind::ImportCall { args: list, .. }
         | ExprKind::Array(list) => push_exprs(hir.ids(list), stack),
         ExprKind::TaggedTemplate(call) => {
             push_exprs([hir[call].callee, hir.template_of(call)], stack);
@@ -205,6 +217,17 @@ fn push_stmt_children<S: Storage>(hir: &FileIn<S>, stmt: StmtId, stack: &mut Vec
         }
         StmtKind::Labeled { body, .. } => push_stmts([body], stack),
         StmtKind::ImportEquals(import) => push_exprs([hir[import].expression], stack),
+    }
+}
+
+/// They are code of the class, not of `function`.
+pub(crate) fn push_parameter_decorators<S: Storage>(
+    hir: &FileIn<S>,
+    function: FnId,
+    stack: &mut Vec<TreeNode>,
+) {
+    for param in hir[function].params.iter() {
+        push_decorators(hir, hir.param_modifiers(param), stack);
     }
 }
 

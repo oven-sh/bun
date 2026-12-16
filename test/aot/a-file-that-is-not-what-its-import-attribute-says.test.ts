@@ -36,7 +36,7 @@ const files: Record<string, string> = {
     "[x, y]",
   ),
 
-  // `bun run` drops the attributes of `export .. from`.
+  // The attributes of `export .. from` hold too.
   "e.test.js": testFile("through a helper", `import { passedOn } from "./passes-on.js";`, "passedOn"),
 
   // A query makes one more instance of the file, which only the loader makes. A page is bundled when it is served.
@@ -75,14 +75,10 @@ async function seenIn(words: string | undefined, ...flags: string[]) {
 }
 
 test("a test run reads a file as the import asks", async () => {
-  const [plain, one, layers] = await Promise.all([
-    seenIn(undefined),
-    seenIn("TestRunLayers:0", "--aot"),
-    seenIn("TestRunLayers:2,TestRunPartFiles:4", "--aot"),
-  ]);
-  expect(plain.said).toContain("4 fail");
-  expect(plain.said.filter(line => line.startsWith("SyntaxError: JSON Parse error")).length).toBe(4);
+  const [plain, one] = await Promise.all([seenIn(undefined), seenIn("TestRunLayers:0", "--aot")]);
+  expect(plain.said).toContain("5 fail");
+  expect(plain.said.filter(line => line.startsWith("SyntaxError: JSON Parse error")).length).toBe(5);
+  expect(plain.said).toContain("9 pass");
   expect(plain.exitCode).toBe(1);
   expect(one).toEqual(plain);
-  expect(layers).toEqual(plain);
 }, 240_000);

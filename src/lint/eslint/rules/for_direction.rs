@@ -73,6 +73,19 @@ fn direction_of(update: Expr<'_>) -> i32 {
     }
 }
 
+/// The side of the test that the counter is on.
+#[derive(Copy, Clone)]
+enum CounterPosition {
+    Left,
+    Right,
+}
+
+#[derive(Copy, Clone, PartialEq)]
+enum UpdateDirection {
+    Forward,
+    Backward,
+}
+
 /// oxlint's rule, which reports at the test. It handles one counter, the left one if both sides are names, and an
 /// update clause that's a single expression. It judges the added value by its syntax: a number, or an operator in front
 /// of something. It doesn't look inside parentheses.
@@ -86,18 +99,18 @@ fn check_as_oxlint<'a>(test: Expr<'a>, update: Expr<'a>, cx: &Cx<'a, ForDirectio
         _ => return,
     };
     let as_counter = |side: Expr<'a>| side.as_ident().filter(|_| !side.is_parenthesized());
-    let (counter, is_left) = match (as_counter(left), as_counter(right)) {
-        (Some(counter), _) => (counter, true),
-        (None, Some(counter)) => (counter, false),
+    let (counter, position) = match (as_counter(left), as_counter(right)) {
+        (Some(counter), _) => (counter, CounterPosition::Left),
+        (None, Some(counter)) => (counter, CounterPosition::Right),
         (None, None) => return,
     };
     if test.is_parenthesized() || update.is_parenthesized() {
         return;
     }
-    let is_forward = match update.kind() {
+    let direction = match update.kind() {
         ExprKind::Unary { op, operand } if operand.as_ident() == Some(counter) => match op {
-            UnOp::PreInc | UnOp::PostInc => true,
-            UnOp::PreDec | UnOp::PostDec => false,
+            UnOp::PreInc | UnOp::PostInc => UpdateDirection::Forward,
+            UnOp::PreDec | UnOp::PostDec => UpdateDirection::Backward,
             _ => return,
         },
         ExprKind::Assign { op: Some(assigned @ (BinOp::Add | BinOp::Sub)), target, value }
@@ -109,11 +122,18 @@ fn check_as_oxlint<'a>(test: Expr<'a>, update: Expr<'a>, cx: &Cx<'a, ForDirectio
                 ExprKind::Unary { op, .. } => op != UnOp::Minus,
                 _ => return,
             };
-            is_positive == (assigned == BinOp::Add)
+            match is_positive == (assigned == BinOp::Add) {
+                true => UpdateDirection::Forward,
+                false => UpdateDirection::Backward,
+            }
         }
         _ => return,
     };
-    if is_forward != (is_less == is_left) {
+    let expected = match (position, is_less) {
+        (CounterPosition::Left, true) | (CounterPosition::Right, false) => UpdateDirection::Forward,
+        (CounterPosition::Left, false) | (CounterPosition::Right, true) => UpdateDirection::Backward,
+    };
+    if direction != expected {
         // The fix replaces everything between the operands with the opposite operator.
         let report = cx.report(test, INCORRECT_DIRECTION);
         let report = report.first_label("This test moves in the wrong direction").label(update, "with this update");
@@ -124,7 +144,11 @@ fn check_as_oxlint<'a>(test: Expr<'a>, update: Expr<'a>, cx: &Cx<'a, ForDirectio
                     true => Span::new(argument.end, whole.end),
                     false => Span::new(whole.start, argument.start),
                 };
-                Some(fixer.replace(operator, if is_forward { "--" } else { "++" }))
+                let opposite = match direction {
+                    UpdateDirection::Forward => "--",
+                    UpdateDirection::Backward => "++",
+                };
+                Some(fixer.replace(operator, opposite))
             }
             ExprKind::Assign { op, target, value } => {
                 let other = if op == Some(BinOp::Add) { "-=" } else { "+=" };
@@ -153,7 +177,7 @@ impl Rule for ForDirection {
         else {
             return;
         };
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             return check_as_oxlint(test, update, cx);
         }
         let Some((op, left, right)) = test.as_binary() else {

@@ -13,7 +13,7 @@
 // Response unconsumed, force a synchronous sweep.
 
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows } from "harness";
+import { bunEnv, bunExe, isASAN, isWindows } from "harness";
 
 const fixture = /* js */ `
   const net = require("node:net");
@@ -107,4 +107,37 @@ describe.skipIf(isWindows)("fetch Response Weak finalizer during GC sweep", () =
       stderr: expect.any(String),
     });
   }, 120_000);
+});
+
+// With the system's malloc, ASAN sees a read of a freed global object. The first few are never freed, only reused.
+test.skipIf(!isASAN)("a body that is still arriving outlives the realm that fetched it", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      /* js */ `
+        using server = Bun.serve({
+          port: 0,
+          fetch: () => new Response(new ReadableStream({ start: controller => controller.enqueue("part") })),
+        });
+        const fetchInRealm = "(url, done) => void fetch(url).then(() => done())";
+        const inNewRealm = () => new Promise(done => new ShadowRealm().evaluate(fetchInRealm)(server.url.href, done));
+        await Promise.all(Array.from({ length: 16 }, inNewRealm));
+        while (server.pendingRequests > 0) {
+          await new Promise(setImmediate);
+          Bun.gc(true);
+        }
+        console.log("ok");
+      `,
+    ],
+    env: {
+      ...bunEnv,
+      Malloc: "1",
+      ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "symbolize=0", "detect_leaks=0"].filter(Boolean).join(":"),
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
 });

@@ -1,5 +1,5 @@
 import { crash_handler } from "bun:internal-for-testing";
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   bunEnv,
   bunExe,
@@ -16,6 +16,11 @@ import {
 import { readFileSync, rmSync } from "node:fs";
 import { constants as osConstants } from "node:os";
 import path from "path";
+import { hasHardenedMalloc } from "../../aot/hardened-malloc";
+import { without } from "../../aot/harness/capabilities";
+import { withoutCoreDump, withoutCrashReport } from "../../aot/harness/commands";
+import { unsupported } from "../../aot/harness/compiler";
+import { run } from "../../aot/harness/run";
 const { getMachOImageZeroOffset } = crash_handler;
 
 // CI sets BUN_CRASH_REPORT_URL so unexpected crashes are captured; these
@@ -61,6 +66,130 @@ const hasPointerAuthentication = isLinux && isArm64 && /\bpaca\b/.test(readFileS
 test.if(hasPointerAuthentication)("a stack trace takes the signature off a return address", () => {
   expect(crash_handler.stackTraceStartsAtSignedReturnAddress()).toBe(true);
 });
+
+// The program finds the return addresses that `descend` has left on the stack and changes the bits where a signature goes.
+describe.if(hasPointerAuthentication && !isASAN && !unsupported)("signed return addresses of compiled code", () => {
+  const program = `import { read, toArrayBuffer } from "bun:ffi";
+import { readFileSync } from "node:fs";
+
+const mappings = readFileSync("/proc/self/maps", "utf8")
+  .trim()
+  .split("\\n")
+  .map(line => ({ line, range: line.split(/[- ]/, 2).map(digits => parseInt(digits, 16)) }));
+const [start, end] = mappings.find(({ line }) => line.endsWith("[stack]"))!.range;
+const code = mappings.filter(({ line }) => / ..x. /.test(line)).map(({ range }) => range);
+const halves = new Uint32Array(toArrayBuffer(start as never, 0, end - start));
+const before = halves.slice();
+
+function lowest(how: string): number {
+  const places = new Map<number, number[]>();
+  for (let at = 0; at < halves.length; at += 2) {
+    const address = (halves[at + 1] & 0xffff) * 2 ** 32 + halves[at];
+    if (halves[at] !== before[at] && code.some(([from, to]) => address >= from && address < to))
+      places.getOrInsert(address, []).push(at);
+  }
+  // What deeper calls have left behind lies below.
+  const row = [...places.values()].findLast(row => row.length >= 4)!;
+  for (let index = 0; index < row.length; index++) {
+    if (how === "wiped") halves[row[index]] = halves[row[index] + 1] = 0;
+    else if (how !== "plain") halves[row[index] + 1] ^= 0x500000;
+  }
+  return how === "returned to" ? 0 : read.u8(8 as never) + 1;
+}
+
+function descend(left: number): number {
+  return left ? descend(left - 1) + 1 : lowest(process.argv[2]);
+}
+
+console.log(descend(process.argv.length + 9));
+`;
+  const callers = [...Array(12).fill("at descend (./app.ts:30:17)"), "at ./app.ts:33:13"];
+  let dir: ReturnType<typeof tempDir>;
+
+  beforeAll(async () => {
+    dir = tempDir("signed-return-addresses", { "app.ts": program });
+    const cmd = [bunExe(), "build", "--compile", "--aot", "app.ts", "--outfile", "app"];
+    const { stderr, exitCode } = await run(cmd, String(dir));
+    expect({ stderr, exitCode }).toEqual({ stderr: expect.not.stringMatching(/^error\b/m), exitCode: 0 });
+  }, 60_000);
+  afterAll(() => dir?.[Symbol.dispose]());
+
+  async function crashed(how: string) {
+    const cmd = withoutCoreDump([path.join(String(dir), "app"), how]);
+    const { stdout, stderr, exitCode } = await run(cmd, String(dir), noReportEnv, 20_000);
+    expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 128 + osConstants.signals.SIGSEGV });
+    return { stderr, frames: stderr.match(/(?<=^ +)at .*/gm) };
+  }
+
+  test.each(["plain", "signed"])("every caller is named: %s", async how => {
+    expect((await crashed(how)).frames).toEqual(["at lowest (./app.ts:26:43)", ...callers]);
+  });
+
+  test("the report reads the words that the program finds", async () => {
+    const { frames } = await crashed("wiped");
+    expect(frames![0]).toBe("at lowest (./app.ts:26:43)");
+    expect(frames!.length).toBeLessThan(callers.length / 2);
+  });
+
+  // This is how a failed authentication ends without FEAT_FPAC. A hardened build authenticates here itself.
+  test.if(!!without("hardened build"))("a return that faults names the place, and gives no address away", async () => {
+    const { stderr, frames } = await crashed("returned to");
+    expect(frames).toEqual(callers);
+    expect(stderr).toMatch(/ x30=code\+0x\w+ sp=stack\+0x0 pc=code\+0x\w+$/m);
+  });
+});
+
+const hasBranchTargetIdentification = isLinux && isArm64 && /\bbti\b/.test(readFileSync("/proc/cpuinfo", "utf8"));
+describe.if(hasBranchTargetIdentification && hasHardenedMalloc && !without("hardened build"))(
+  "an indirect call to an instruction that is not a BTI",
+  () => {
+    // Without BTI the call returns, and the program exits with 0.
+    const program = `import { CFunction, toArrayBuffer } from "bun:ffi";
+import { readFileSync } from "node:fs";
+
+const RET = 0xd65f03c0;
+const [code, inChild] = process.argv.slice(2);
+if (inChild) {
+  const { signalCode } = Bun.spawnSync([process.execPath, code]);
+  console.log(signalCode);
+  process.exit(0);
+}
+const mappings = readFileSync("/proc/self/maps", "utf8")
+  .split("\\n")
+  .filter(line => / r-xp /.test(line) && line.endsWith(process.execPath))
+  .map(line => {
+    const [range, , offset] = line.split(" ");
+    const [start, end] = range.split("-").map(digits => parseInt(digits, 16));
+    return { start, end, offset: parseInt(offset, 16) };
+  })
+  .sort((a, b) => a.offset - b.offset);
+const { start, end } = mappings.at(code === "runtime" ? 0 : -1)!;
+const words = new Uint32Array(toArrayBuffer(start as never, 0, end - start));
+CFunction({ ptr: (start + words.indexOf(RET) * words.BYTES_PER_ELEMENT) as never, returns: "void", args: [] })();
+`;
+    let dir: ReturnType<typeof tempDir>;
+
+    beforeAll(async () => {
+      dir = tempDir("branch-target-identification", { "app.ts": program });
+      const cmd = [bunExe(), "build", "--compile", "--aot", "app.ts", "--outfile", "app"];
+      const { stderr, exitCode } = await run(cmd, String(dir));
+      expect({ stderr, exitCode }).toEqual({ stderr: expect.not.stringMatching(/^error\b/m), exitCode: 0 });
+    }, 60_000);
+    afterAll(() => dir?.[Symbol.dispose]());
+
+    const env = { ...bunEnv, ...withoutCrashReport };
+    const runApp = (...args: string[]) =>
+      run(withoutCoreDump([path.join(String(dir), "app"), ...args]), String(dir), env, 20_000);
+
+    test.each(["runtime", "compiled"])("raises SIGILL in %s code", async code => {
+      expect((await runApp(code)).exitCode).toBe(128 + osConstants.signals.SIGILL);
+    });
+
+    test.each(["runtime", "compiled"])("raises SIGILL in %s code under an inherited seccomp filter", async code => {
+      expect(await runApp(code, "in-child")).toMatchObject({ stdout: "SIGILL\n", exitCode: 0 });
+    });
+  },
+);
 
 // `crash()` resets fatal-signal dispositions to SIG_DFL before re-raising so
 // that JS-registered listeners (`process.on("SIGABRT")` etc., installed by
@@ -200,6 +329,19 @@ test("the crash report lists the CPU features", async () => {
   } else {
     expect(cpuLine).toMatch(/^CPU: neon fp( \w+)*$/);
   }
+  expect(exitCode).not.toBe(0);
+});
+
+test("the trace string ends with the panic message as a zlib stream", async () => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), path.join(import.meta.dir, "fixture-crash.js"), "panic", "--debug-crash-handler-use-trace-string"],
+    env: noReportEnv,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+  // "invoked crashByPanic() handler"
+  expect(stderr).toMatch(/A0eNrLzCvLz05NUUguSizOcKoMSMzLTNbQVMhIzEvJSS0CAK\/LCxc(\/view)?\s/);
   expect(exitCode).not.toBe(0);
 });
 
@@ -636,7 +778,7 @@ describe.if(isPosix)("process.kill() aimed at the process itself is not reported
 
 // A preloaded shim fails the syscall. The `ulimit -n` value that makes the loop fail first differs between builds.
 const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
-describe.skipIf(!isGlibc || !cc)("out of file descriptors while creating the event loop", () => {
+describe.skipIf(!isGlibc || !cc)("at a system limit while creating the event loop", () => {
   const shim = /* c */ `
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -646,7 +788,7 @@ describe.skipIf(!isGlibc || !cc)("out of file descriptors while creating the eve
 
 static int should_fail(const char *name) {
   if (strcmp(getenv("FAIL_LOOP_SYSCALL"), name) != 0) return 0;
-  errno = strcmp(getenv("FAIL_LOOP_ERRNO"), "ENFILE") == 0 ? ENFILE : EMFILE;
+  errno = atoi(getenv("FAIL_LOOP_ERRNO"));
   return 1;
 }
 
@@ -659,13 +801,20 @@ int eventfd(unsigned int initval, int flags) {
   if (should_fail("eventfd")) return -1;
   return ((int (*)(unsigned int, int)) dlsym(RTLD_NEXT, "eventfd"))(initval, flags);
 }
+
+int epoll_ctl(int epfd, int op, int fd, void *event) {
+  if (should_fail("epoll_ctl")) return -1;
+  return ((int (*)(int, int, int, void *)) dlsym(RTLD_NEXT, "epoll_ctl"))(epfd, op, fd, event);
+}
 `;
 
   test.concurrent.each([
     ["epoll_create1", "EMFILE", "bun ran out of file descriptors (ProcessFdQuotaExceeded)"],
     ["eventfd", "EMFILE", "bun ran out of file descriptors (ProcessFdQuotaExceeded)"],
     ["eventfd", "ENFILE", "Your computer ran out of file descriptors (SystemFdQuotaExceeded)"],
-  ])("%s failing with %s exits 1 with the file descriptor error", async (syscall, errno, message) => {
+    ["epoll_ctl", "ENOSPC", "ran out of epoll watches"],
+    ["epoll_ctl", "ENOMEM", "The kernel has no memory left for an event loop"],
+  ] as const)("%s failing with %s exits 1 with an error that names the limit", async (syscall, errno, message) => {
     using dir = tempDir("loop-init-fd-limit", {
       "shim.c": shim,
       "app.js": "console.log('entry point ran');\n",
@@ -681,7 +830,12 @@ int eventfd(unsigned int initval, int flags) {
     await using proc = Bun.spawn({
       cmd: [bunExe(), "app.js", "--debug-crash-handler-use-trace-string"],
       cwd: String(dir),
-      env: { ...noReportEnv, LD_PRELOAD: shimPath, FAIL_LOOP_SYSCALL: syscall, FAIL_LOOP_ERRNO: errno },
+      env: {
+        ...noReportEnv,
+        LD_PRELOAD: shimPath,
+        FAIL_LOOP_SYSCALL: syscall,
+        FAIL_LOOP_ERRNO: String(osConstants.errno[errno]),
+      },
       stdio: ["ignore", "pipe", "pipe"],
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -739,20 +893,47 @@ describe("automatic crash reporter", () => {
       expect(sent).toBe(true);
     });
   }
+
+  // The allocator has one that waits for its locks, which another thread may never release.
+  test.if(isGlibc)("runs no fork handler", async () => {
+    const reported = Promise.withResolvers<string>();
+    using server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        reported.resolve(request.url);
+        return new Response("printed by curl");
+      },
+    });
+    const script = `
+      import { dlopen, JSCallback } from "bun:ffi";
+      import { crash_handler } from "bun:internal-for-testing";
+      import { writeSync } from "node:fs";
+      const libc = dlopen("libc.so.6", { __register_atfork: { args: ["ptr", "ptr", "ptr", "ptr"], returns: "i32" } });
+      const handler = new JSCallback(() => writeSync(1, "fork handler"), {});
+      libc.symbols.__register_atfork(handler.ptr, null, null, null);
+      crash_handler.panic();
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: { ...bunEnv, BUN_CRASH_REPORT_URL: server.url.toString() },
+      stderr: "pipe",
+    });
+    const [stdout, stderr] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(server.url.toString());
+    expect(stdout).toBe("");
+    expect(await reported.promise).toEndWith("/ack");
+  });
 });
 
 test.if(isWindows)(
   "Windows: crash report upload runs the system PowerShell, not a powershell.exe in the working directory",
   async () => {
-    let sent = false;
-    const acked = Promise.withResolvers<void>();
+    const acked = Promise.withResolvers<string>();
 
     using server = Bun.serve({
       port: 0,
       fetch(request) {
-        expect(request.url).toEndWith("/ack");
-        sent = true;
-        acked.resolve();
+        acked.resolve(request.url);
         return new Response("OK");
       },
     });
@@ -779,11 +960,8 @@ test.if(isWindows)(
       });
       const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
-      /// Wait two seconds for a slow http request, or continue immediately once the request is heard.
-      await Promise.race([acked.promise, Bun.sleep(2000)]);
-
       expect(stderr).toContain(server.url.toString());
-      expect(sent).toBe(true);
+      expect(await acked.promise).toEndWith("/ack");
       expect(exitCode).not.toBe(0);
     } finally {
       try {

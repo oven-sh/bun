@@ -1,0 +1,2 @@
+[bun_semver]
+"tested_then_indexed:src/semver/Version.rs" = 1

@@ -1,8 +1,10 @@
-use crate::fold::{Decisions, TreeNode, push_children};
+use crate::bind::decorator_metadata::is_field_moved_by_legacy_decorators;
+use crate::fold::{Decisions, TreeNode, push_children, push_parameter_decorators};
 use crate::hir::{
-    Expr, ExprId, ExprKind, File, FnBody, FnId, FnKind, ModifierKind, StmtId, StmtKind,
+    Expr, ExprId, ExprKind, File, Flags, FnBody, FnId, FnKind, MemberId, StmtId, StmtKind,
 };
 use crate::util::PositionSet;
+use bun_sort::SortByNumber;
 use std::ops::ControlFlow;
 
 fn visit_this_of_file(
@@ -11,11 +13,20 @@ fn visit_this_of_file(
     visit: impl FnMut(ExprId) -> ControlFlow<()>,
 ) {
     let stack = hir.ids(hir.body).map(TreeNode::Stmt).collect();
-    visit_this_below(hir, decisions, stack, ParameterDecorators::PassedBy, visit);
+    let values = ValuesBehindClasses::PassedBy;
+    visit_this_below(hir, decisions, stack, values, false, visit);
+}
+
+fn takes_this(expr: &Expr, jsx_takes_this: bool) -> bool {
+    match expr.kind {
+        ExprKind::This => true,
+        ExprKind::Jsx(_) => jsx_takes_this,
+        _ => false,
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-enum ParameterDecorators {
+enum ValuesBehindClasses {
     PassedBy,
     Visited,
 }
@@ -24,10 +35,11 @@ fn visit_this_below(
     hir: &File<'_>,
     decisions: &Decisions<'_>,
     mut stack: Vec<TreeNode>,
-    parameter_decorators: ParameterDecorators,
+    values_behind_classes: ValuesBehindClasses,
+    jsx_takes_this: bool,
     mut visit: impl FnMut(ExprId) -> ControlFlow<()>,
 ) {
-    let is_this = |expr: &Expr| matches!(expr.kind, ExprKind::This);
+    let is_this = |expr: &Expr| takes_this(expr, jsx_takes_this);
     if !hir.exprs.iter().any(is_this) {
         return;
     }
@@ -35,9 +47,7 @@ fn visit_this_below(
     while let Some(node) = stack.pop() {
         match node {
             TreeNode::Function(function) if hir[function].kind != FnKind::Arrow => {
-                if parameter_decorators == ParameterDecorators::Visited {
-                    push_parameter_decorators(hir, function, &mut stack);
-                }
+                push_parameter_decorators(hir, function, &mut stack);
                 continue;
             }
             TreeNode::Expr(expr) if decisions.is_dead_expr(expr) => continue,
@@ -51,7 +61,15 @@ fn visit_this_below(
                 skipped_exprs.insert(expr.idx());
             }
             TreeNode::Class(class) => {
-                let initializers = hir[class].members.iter().map(|member| hir[member].init);
+                let runs_around = |member: &MemberId| {
+                    values_behind_classes == ValuesBehindClasses::Visited
+                        && is_value_assigned_behind_class(hir, *member)
+                };
+                let members = hir[class]
+                    .members
+                    .iter()
+                    .filter(|member| !runs_around(member));
+                let initializers = members.map(|member| hir[member].init);
                 for initializer in initializers.filter(|initializer| initializer.is_some()) {
                     skipped_exprs.insert(initializer.idx());
                 }
@@ -62,13 +80,11 @@ fn visit_this_below(
     }
 }
 
-fn push_parameter_decorators(hir: &File<'_>, function: FnId, stack: &mut Vec<TreeNode>) {
-    let parameters = hir[function].params.iter();
-    for modifier in parameters.flat_map(|parameter| hir.param_modifiers(parameter).iter()) {
-        if let ModifierKind::Decorator(decorator) = hir[modifier].kind {
-            stack.push(TreeNode::Expr(decorator));
-        }
-    }
+fn is_value_assigned_behind_class(hir: &File<'_>, member: MemberId) -> bool {
+    hir.has_typescript_semantics()
+        && hir.legacy_decorators
+        && hir[member].flags.contains(Flags::STATIC)
+        && is_field_moved_by_legacy_decorators(hir, member)
 }
 
 pub(crate) fn has_live_this_of_file(hir: &File<'_>, decisions: &Decisions<'_>) -> bool {
@@ -80,12 +96,12 @@ pub(crate) fn has_live_this_of_file(hir: &File<'_>, decisions: &Decisions<'_>) -
     is_found
 }
 
-pub fn evaluates_own_this(hir: &File<'_>, function: FnId) -> bool {
+pub fn evaluates_own_this(hir: &File<'_>, function: FnId, jsx_takes_this: bool) -> bool {
     let mut stack = Vec::new();
     push_children(hir, TreeNode::Function(function), &mut stack);
     let mut is_found = false;
-    let decorators = ParameterDecorators::Visited;
-    visit_this_below(hir, &Decisions::default(), stack, decorators, |_| {
+    let (decisions, values) = (Decisions::default(), ValuesBehindClasses::Visited);
+    visit_this_below(hir, &decisions, stack, values, jsx_takes_this, |_| {
         is_found = true;
         ControlFlow::Break(())
     });
@@ -93,17 +109,21 @@ pub fn evaluates_own_this(hir: &File<'_>, function: FnId) -> bool {
 }
 
 #[derive(Default)]
-pub struct ThisPositions(Box<[u32]>);
+pub struct ThisPositions {
+    positions: Box<[u32]>,
+    jsx_takes_this: bool,
+}
 
 impl ThisPositions {
-    pub fn of(hir: &File<'_>) -> ThisPositions {
-        let all = hir
-            .exprs
-            .iter()
-            .filter(|expr| matches!(expr.kind, ExprKind::This));
-        let mut positions: Vec<u32> = all.map(|expr| expr.pos).collect();
-        positions.sort_unstable();
-        ThisPositions(positions.into_boxed_slice())
+    pub fn of(hir: &File<'_>, jsx_takes_this: bool) -> ThisPositions {
+        let all = hir.exprs.iter();
+        let taking = all.filter(|expr| takes_this(expr, jsx_takes_this));
+        let mut positions: Vec<u32> = taking.map(|expr| expr.pos).collect();
+        positions.sort_numbers();
+        ThisPositions {
+            positions: positions.into_boxed_slice(),
+            jsx_takes_this,
+        }
     }
 
     pub fn evaluates_own_this(&self, hir: &File<'_>, function: FnId) -> bool {
@@ -113,12 +133,12 @@ impl ThisPositions {
             FnBody::None | FnBody::Expr(_) => None,
         };
         let end = last_statement.map_or(u32::MAX, |statement| hir[statement].loc.end);
-        let first_inside = self.0.partition_point(|&position| position < start);
-        let has_this_in_its_text = self
-            .0
+        let positions = &self.positions;
+        let first_inside = positions.partition_point(|&position| position < start);
+        let has_this_in_its_text = positions
             .get(first_inside)
             .is_some_and(|&position| position < end);
-        has_this_in_its_text && evaluates_own_this(hir, function)
+        has_this_in_its_text && evaluates_own_this(hir, function, self.jsx_takes_this)
     }
 }
 
@@ -126,6 +146,15 @@ pub(crate) fn collect_this_of_file(hir: &File<'_>) -> PositionSet {
     let mut found = PositionSet::new(hir.exprs.len());
     visit_this_of_file(hir, &Decisions::default(), |this| {
         found.insert(this.idx());
+        ControlFlow::Continue(())
+    });
+    found
+}
+
+pub fn list_this_of_file(hir: &File<'_>) -> Vec<ExprId> {
+    let mut found = Vec::new();
+    visit_this_of_file(hir, &Decisions::default(), |this| {
+        found.push(this);
         ControlFlow::Continue(())
     });
     found

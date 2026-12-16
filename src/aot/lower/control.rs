@@ -3,11 +3,12 @@ mod cleanup;
 mod tests;
 
 use bun_sema::hir::{ExprId, StmtId, StmtKind};
+use bun_sema::import_sites::ends_in_call_that_reads_frame_of_caller;
 use smallvec::SmallVec;
 
 use super::{FunctionLowering, convert};
-use crate::ir::generated::{BlockRole, ECMAMode, FunctionFlags, FunctionKind, TailCast};
-use crate::ir::{BlockId, DeclaredType, Handler, PositionFlags, ValueId};
+use crate::ir::generated::{ECMAMode, FunctionFlags, FunctionKind, TailCast};
+use crate::ir::{BlockId, DeclaredType, Handler, HandlerRole, PositionFlags, ValueId};
 
 #[derive(Default)]
 pub(crate) struct ControlState {
@@ -22,24 +23,24 @@ pub(crate) enum BreakTargetKind {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) enum CleanupLanding {
-    KeepsException,
-    TakesValue,
-}
-
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) enum CleanupPath {
-    Normal,
-    Rethrow,
-    Throw { thrown: ValueId },
-}
-
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum Exit {
     FallThrough,
     Break(StmtId),
     Continue(StmtId),
-    Return,
+    Return(ValueId),
+}
+
+impl Exit {
+    fn returned(self) -> Option<ValueId> {
+        match self {
+            Exit::Return(value) => Some(value),
+            Exit::FallThrough | Exit::Break(_) | Exit::Continue(_) => None,
+        }
+    }
+
+    fn has_same_target(self, other: Exit) -> bool {
+        matches!((self, other), (Exit::Return(_), Exit::Return(_))) || self == other
+    }
 }
 
 enum ControlEntry {
@@ -69,7 +70,6 @@ struct Cleanup {
 struct CleanupExit {
     exit: Exit,
     block: BlockId,
-    returned: Option<ValueId>,
 }
 
 #[derive(Copy, Clone)]
@@ -113,22 +113,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let returned = self.returned;
         let value = match get_return_rule(self.builder.function().kind) {
             ReturnRule::DeclaredResult => {
-                self.describe_int32_flow(returned, convert::Int32Subject::Result, source);
-                let function = self.builder.function();
-                let source = match function.flags.contains(FunctionFlags::IS_ASYNC) {
-                    true => {
-                        source.and_then(|source| self.file.find_awaited_source(source, returned))
-                    }
-                    false => source,
-                };
+                self.describe_int32_result(returned, source);
                 convert::convert(self, value, returned, source)
             }
             ReturnRule::ConstructorResult => value,
         };
-        self.emit_exit(Exit::Return, Some(value));
+        self.emit_exit(Exit::Return(value));
     }
 
-    // For a value that no expression of the program returns. Nothing proves that it is an `int32`.
     fn convert_to_result(&mut self, value: ValueId) -> ValueId {
         match get_return_rule(self.builder.function().kind) {
             ReturnRule::DeclaredResult => {
@@ -140,11 +132,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
-    // The checker lets a function whose result has no `undefined` end only where it finds the end unreachable.
     pub(crate) fn emit_empty_return(&mut self) {
         let undefined = self.builder.undefined();
         let value = self.convert_to_result(undefined);
-        self.emit_exit(Exit::Return, Some(value));
+        self.emit_exit(Exit::Return(value));
     }
 
     fn emit_function_return(&mut self, value: ValueId) {
@@ -170,7 +161,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
-    // JSC makes no tail call from the body of a for-in statement.
     fn is_in_for_in_body(&self) -> bool {
         let hir = self.file.hir;
         self.control.entries.iter().any(|entry| match entry {
@@ -181,7 +171,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         })
     }
 
-    pub(crate) fn emit_return_call(&mut self, call: ValueId, casts: &[DeclaredType]) {
+    pub(crate) fn emit_return_call(
+        &mut self,
+        call: ValueId,
+        casts: &[DeclaredType],
+        owes_no_proof: bool,
+    ) {
         debug_assert!(
             allows_tail_call(self),
             "the caller checks allows_tail_call first"
@@ -190,6 +185,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let positions = casts.iter().copied().chain([self.returned]);
         let casts: SmallVec<[TailCast; 2]> = positions
             .filter(|&declared| declared != untyped)
+            .map(|declared| match owes_no_proof {
+                true => {
+                    let flags = declared.flags.without(PositionFlags::IS_INT32_PROMISE);
+                    DeclaredType { flags, ..declared }
+                }
+                false => declared,
+            })
             .map(|declared| TailCast { declared })
             .collect();
         self.builder.return_call(call, &casts);
@@ -215,7 +217,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
     fn emit_jump_exit(&mut self, exit: Option<Exit>) {
         match exit {
-            Some(exit) => self.emit_exit(exit, None),
+            Some(exit) => self.emit_exit(exit),
             None => {
                 self.builder.unreachable();
                 self.begin_unreachable_block();
@@ -241,6 +243,40 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.control.entries.push(entry);
     }
 
+    /// Returns the block that was the target.
+    pub(in crate::lower) fn set_continue_target(
+        &mut self,
+        of: StmtId,
+        target: BlockId,
+    ) -> Option<BlockId> {
+        for entry in self.control.entries.iter_mut().rev() {
+            if let ControlEntry::ContinueTarget { statement, block } = entry
+                && *statement == of
+            {
+                return Some(std::mem::replace(block, target));
+            }
+        }
+        None
+    }
+
+    /// Whether something is cleaned up on the way from here to the next iteration.
+    pub(in crate::lower) fn cleans_up_before_next_iteration(&self, of: StmtId) -> bool {
+        let is_target = |entry: &ControlEntry| matches!(entry, ControlEntry::ContinueTarget { statement, .. } if *statement == of);
+        let entries = self.control.entries.iter().rev();
+        let mut inside = entries.take_while(|entry| !is_target(entry));
+        inside.any(|entry| matches!(entry, ControlEntry::Cleanup(_)))
+    }
+
+    pub(in crate::lower) fn emit_continue(&mut self, of: StmtId) {
+        self.emit_exit(Exit::Continue(of));
+    }
+
+    pub(crate) fn stands_in_loop(&self) -> bool {
+        let is_of_loop =
+            |entry: &ControlEntry| matches!(entry, ControlEntry::ContinueTarget { .. });
+        self.control.entries.iter().any(is_of_loop)
+    }
+
     pub(crate) fn pop_jump_target(&mut self) {
         let entry = self.control.entries.pop();
         debug_assert!(matches!(
@@ -249,8 +285,17 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         ));
     }
 
-    pub(crate) fn begin_handler(&mut self, role: BlockRole, subject: Option<ValueId>) -> Handler {
-        let handler = self.create_handler(role, subject);
+    pub(crate) fn begin_handler(&mut self) -> Handler {
+        let handler = self.create_handler(HandlerRole::Catch);
+        self.begin_handler_made(handler)
+    }
+
+    pub(crate) fn begin_handler_that_reads_fields(&mut self) -> Handler {
+        let handler = self.create_handler(HandlerRole::Catch).reading_fields();
+        self.begin_handler_made(handler)
+    }
+
+    fn begin_handler_made(&mut self, handler: Handler) -> Handler {
         let outer = self.enter_handler(handler);
         let entry = ControlEntry::Handler { handler, outer };
         self.control.entries.push(entry);
@@ -269,8 +314,17 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.leave_handler(outer);
     }
 
-    pub(crate) fn begin_cleanup(&mut self, role: BlockRole, subject: Option<ValueId>) {
-        let handler = self.create_handler(role, subject);
+    pub(crate) fn begin_cleanup(&mut self, role: HandlerRole) {
+        let handler = self.create_handler(role);
+        self.begin_cleanup_made(handler);
+    }
+
+    pub(crate) fn begin_cleanup_that_reads_fields(&mut self) {
+        let handler = self.create_handler(HandlerRole::Cleanup).reading_fields();
+        self.begin_cleanup_made(handler);
+    }
+
+    fn begin_cleanup_made(&mut self, handler: Handler) {
         let outer = self.enter_handler(handler);
         self.control.entries.push(ControlEntry::Cleanup(Cleanup {
             handler,
@@ -279,13 +333,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }));
     }
 
-    fn emit_exit(&mut self, exit: Exit, returned: Option<ValueId>) {
+    fn emit_exit(&mut self, exit: Exit) {
         debug_assert_ne!(exit, Exit::FallThrough);
-        debug_assert_eq!(returned.is_some(), exit == Exit::Return);
         if self.builder.is_unreachable() {
             return;
         }
-        match (self.resolve_exit_block(exit), returned) {
+        match (self.resolve_exit_block(exit), exit.returned()) {
             (Some(block), Some(value)) => self.jump_with(block, &[value]),
             (Some(block), None) => self.jump(block),
             (None, Some(value)) => return self.emit_function_return(value),
@@ -306,19 +359,16 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     return Some(*block);
                 }
                 ControlEntry::Cleanup(cleanup) => {
-                    if let Some(known) = cleanup.exits.iter().find(|known| known.exit == exit) {
+                    let mut exits = cleanup.exits.iter();
+                    if let Some(known) = exits.find(|known| known.exit.has_same_target(exit)) {
                         return Some(known.block);
                     }
                     let block = self.builder.create_block(cleanup.outer);
-                    let returned = match exit {
-                        Exit::Return => Some(self.builder.add_parameter(block, None)),
-                        Exit::FallThrough | Exit::Break(_) | Exit::Continue(_) => None,
+                    let exit = match exit {
+                        Exit::Return(_) => Exit::Return(self.builder.add_parameter(block, None)),
+                        Exit::FallThrough | Exit::Break(_) | Exit::Continue(_) => exit,
                     };
-                    cleanup.exits.push(CleanupExit {
-                        exit,
-                        block,
-                        returned,
-                    });
+                    cleanup.exits.push(CleanupExit { exit, block });
                     return Some(block);
                 }
                 ControlEntry::BreakTarget { .. }
@@ -330,7 +380,17 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 }
 
-pub(crate) fn allows_tail_call(lowering: &FunctionLowering<'_, '_, '_, '_, '_>) -> bool {
+pub(crate) fn allows_tail_call_of(
+    lowering: &FunctionLowering<'_, '_, '_, '_, '_>,
+    value: ExprId,
+) -> bool {
+    let file = &lowering.file;
+    let keeps_frame = file.inputs.options.runs_tests
+        && ends_in_call_that_reads_frame_of_caller(file.hir, file.bound, value);
+    !keeps_frame && allows_tail_call(lowering)
+}
+
+fn allows_tail_call(lowering: &FunctionLowering<'_, '_, '_, '_, '_>) -> bool {
     let function = lowering.builder.function();
     let has_ordinary_return = matches!(
         function.kind,

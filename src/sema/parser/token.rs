@@ -174,6 +174,7 @@ pub(crate) enum T {
     Override,
     Of,
     Defer,
+    Source,
 }
 
 impl T {
@@ -232,6 +233,21 @@ impl T {
         )
     }
 
+    /// True if this token starts a primary expression in every context and dialect, and that expression holds others.
+    #[inline(always)]
+    pub(crate) fn opens_primary_expression(self) -> bool {
+        matches!(
+            self,
+            T::New
+                | T::OpenParen
+                | T::OpenBracket
+                | T::OpenBrace
+                | T::Function
+                | T::Class
+                | T::TemplateHead
+        )
+    }
+
     /// True if this token can start a member access, a call, a `!`, type arguments or a template,
     /// or the braces of Flow's `match (a) { }` and `R { a: 1 }`.
     #[inline(always)]
@@ -271,7 +287,7 @@ impl T {
     }
 }
 
-const COUNT: usize = T::Defer as usize + 1;
+const COUNT: usize = T::Source as usize + 1;
 
 const IS_MODIFIER: [bool; COUNT] = {
     let mut table = [false; COUNT];
@@ -424,6 +440,7 @@ keywords! {
     b"override" => Override,
     b"of" => Of,
     b"defer" => Defer,
+    b"source" => Source,
 }
 
 #[cfg(test)]

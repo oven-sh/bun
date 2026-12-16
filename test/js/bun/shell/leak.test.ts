@@ -1,7 +1,7 @@
 import { $ } from "bun";
 import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, isASAN, isPosix, tempDir } from "harness";
+import { bunEnv, isASAN, isPosix, tempDir, withoutAsanQuarantine } from "harness";
 import { join } from "path";
 import { bunExe } from "./test_builder";
 import { createTestBuilder } from "./util";
@@ -84,6 +84,10 @@ describe.concurrent("fd leak", () => {
               // Run the GC, because the interpreter closes file descriptors when it
               // deinitializes when its finalizer is called
               Bun.gc(true);
+              // The thread pool closes them.
+              for (const end = Date.now() + 10_000; getFDCount() - baseline > threshold && Date.now() < end; ) {
+                await Bun.sleep(1);
+              }
               const after = getFDCount();
               if (after - baseline > threshold) {
                 console.error('FD leak detected:', after - baseline, 'leaked (threshold:', threshold, ')');
@@ -155,7 +159,7 @@ describe.concurrent("fd leak", () => {
       });
 
       const { exited, stderr: stream } = Bun.spawn([process.argv0, "--smol", "test", join(dir, "script.ts")], {
-        env: bunEnv,
+        env: withoutAsanQuarantine(bunEnv),
         stderr: "pipe",
       });
       const [exitCode, stderr] = await Promise.all([exited, stream.text()]);

@@ -1,11 +1,14 @@
 use crate::test_runner::expect::JSValueTestExt;
 use core::ffi::c_void;
+use core::mem::ManuallyDrop;
+use core::ops::DerefMut;
 
 use bun_collections::HashMap;
 use bun_core::fmt as bun_fmt;
+use bun_core::scoped::SetForScope;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{
-    self as jsc, ComptimeStringMapExt as _, JSGlobalObject, JSObject,
+    self as jsc, ComptimeStringMapExt as _, IndentScope, JSGlobalObject, JSObject,
     JSPropertyIterator, JSType, JSValue, JsClass as _, JsError, JsResult, StringJsc as _, VM,
 };
 use bun_core::{strings, EncodedSlice, Utf8Bytes};
@@ -145,7 +148,7 @@ impl JestPrettyFormat {
         if len == 1 {
             fmt = Formatter::new(global);
             fmt.quote_strings = options.quote_strings;
-            fmt.output_length = Some(output_length);
+            fmt.purpose = Purpose::Message { output_length };
             let tag = Tag::get(vals[0], global)?;
 
             if tag.tag == Tag::String {
@@ -192,7 +195,7 @@ impl JestPrettyFormat {
         fmt = Formatter::new(global);
         fmt.remaining_values = &vals[..len][1..];
         fmt.quote_strings = options.quote_strings;
-        fmt.output_length = Some(output_length);
+        fmt.purpose = Purpose::Message { output_length };
 
         let result: JsResult<()> = (|| {
             let mut this_value: JSValue = vals[0];
@@ -270,7 +273,7 @@ pub(crate) mod visited {
     // `HashMap<JSValue, ()>` is a foreign type, so we cannot impl the foreign
     // `ObjectPoolType` trait on it directly (orphan rule). A `#[repr(transparent)]`
     // newtype with `Deref`/`DerefMut` keeps every call site (`.clear()`,
-    // `.get_or_put()`, `.remove()`, `mem::take`) unchanged.
+    // `.insert()`, `.remove()`, `mem::take`) unchanged.
     #[repr(transparent)]
     #[derive(Default)]
     pub(crate) struct Map(pub(crate) HashMap<JSValue, ()>);
@@ -289,11 +292,12 @@ pub(crate) mod visited {
         }
     }
 
-    // `ObjectPool<T, ..>` requires `T: ObjectPoolType` — `INIT` allocates an empty map,
+    // `ObjectPool<T, ..>` requires `T: ObjectPoolType` — `init` makes an empty map,
     // `reset` clears retaining capacity (handled by callers via `.clear()`).
     impl bun_collections::pool::ObjectPoolType for Map {
-        const INIT: Option<fn() -> Result<Self, bun_core::Error>> =
-            Some(|| Ok(Map::default()));
+        fn init() -> Self {
+            Map::default()
+        }
         #[inline]
         fn reset(&mut self) {
             self.0.clear();
@@ -308,11 +312,32 @@ pub(crate) mod visited {
     pub(crate) type PoolNode = bun_collections::pool::Node<Map>;
 }
 
+#[derive(Copy, Clone)]
+enum Purpose<'a> {
+    Plain,
+    Message {
+        /// Bytes written so far.
+        output_length: &'a core::cell::Cell<usize>,
+    },
+    /// Set by `did_older_bun_print`.
+    LikeOlderBun {
+        /// Turns true once the output has diverged, so printing can stop.
+        differs: &'a core::cell::Cell<bool>,
+    },
+    WithSerializers(Serializers),
+}
+
+#[derive(Copy, Clone)]
+struct Serializers {
+    plugins: JSValue,
+    config: Option<JSValue>,
+}
+
 pub(crate) struct Formatter<'a> {
     pub(crate) remaining_values: &'a [JSValue],
     pub(crate) map: visited::Map,
     /// Lazily acquired from `visited::Pool`; released back in `Drop`.
-    pub(crate) map_node: Option<core::ptr::NonNull<visited::PoolNode>>,
+    pub(crate) map_node: ManuallyDrop<Option<Box<visited::PoolNode>>>,
     pub global_this: &'a JSGlobalObject,
     pub(crate) indent: u32,
     pub(crate) quote_strings: bool,
@@ -320,17 +345,12 @@ pub(crate) struct Formatter<'a> {
     pub(crate) estimated_line_length: usize,
     pub(crate) always_newline_scope: bool,
     pub(crate) snapshot_format: SnapshotFormat,
-    /// Set by `did_older_bun_print`. The cell turns true once the output has diverged, so printing can stop.
-    like_older_bun: Option<&'a core::cell::Cell<bool>>,
+    purpose: Purpose<'a>,
     same_as_older_bun: bool,
-    /// Bytes written so far. Only failure messages track it.
-    output_length: Option<&'a core::cell::Cell<usize>>,
     ancestors: ObjectList,
     copied: usize,
     print_basic_prototype: bool,
     print_function_name: bool,
-    serializers: Option<JSValue>,
-    config: Option<JSValue>,
     /// Print the way Vitest's `inspect()` does: one line, single quotes, unsorted unquoted keys, function names.
     pub(crate) is_inline: bool,
     pub(crate) depth: u32,
@@ -348,7 +368,7 @@ impl<'a> Formatter<'a> {
         Self {
             remaining_values: &[],
             map: visited::Map::default(),
-            map_node: None,
+            map_node: ManuallyDrop::new(None),
             global_this: global,
             indent: 0,
             quote_strings: false,
@@ -356,15 +376,12 @@ impl<'a> Formatter<'a> {
             estimated_line_length: 0,
             always_newline_scope: false,
             snapshot_format: SnapshotFormat::Bun,
-            like_older_bun: None,
+            purpose: Purpose::Plain,
             same_as_older_bun: true,
-            output_length: None,
             ancestors: ObjectList::default(),
             copied: 0,
             print_basic_prototype: false,
             print_function_name: false,
-            serializers: None,
-            config: None,
             is_inline: false,
             depth: 0,
             max_depth: u32::MAX,
@@ -373,6 +390,19 @@ impl<'a> Formatter<'a> {
             items: 0,
             output_at_depth: [0; 12],
         }
+    }
+
+    fn is_like_older_bun(&self) -> bool {
+        matches!(self.purpose, Purpose::LikeOlderBun { .. })
+    }
+
+    fn has_serializers(&self) -> bool {
+        matches!(self.purpose, Purpose::WithSerializers(_))
+    }
+
+    #[must_use]
+    fn quoting_strings(&mut self, quote_strings: bool) -> impl DerefMut<Target = Self> {
+        SetForScope::new(self, |this| &mut this.quote_strings, quote_strings)
     }
 
     pub(crate) fn good_time_for_a_new_line(&mut self) -> bool {
@@ -399,16 +429,9 @@ impl<'a> Formatter<'a> {
 impl Drop for Formatter<'_> {
     fn drop(&mut self) {
         if let Some(mut node) = self.map_node.take() {
-            // SAFETY: `node` came from `visited::Pool::get_node()` and is
-            // exclusively owned for this `Formatter`'s lifetime; its `data` was
-            // initialized by `Map::INIT`, so `assume_init_mut` observes a valid
-            // `Map`.
-            unsafe {
-                let data = node.as_mut().data.assume_init_mut();
-                *data = core::mem::take(&mut self.map);
-                data.clear();
-                visited::Pool::release(node.as_ptr());
-            }
+            node.data = core::mem::take(&mut self.map);
+            node.data.clear();
+            visited::Pool::release(node);
         }
     }
 }
@@ -517,6 +540,10 @@ impl Tag {
 
         // If we check an Object has a method table and it does not
         // it will crash
+        if js_type == JSType::InternalFunction && value.is_placeholder_for_omitted_builtin() {
+            return Ok(TagResult { tag: Tag::Function, cell: js_type });
+        }
+
         if js_type != JSType::Object && value.is_callable() {
             if value.is_class(global_this) {
                 return Ok(TagResult { tag: Tag::Class, cell: js_type });
@@ -563,6 +590,7 @@ impl Tag {
             JSType::WeakSet | JSType::Set => Tag::Set,
             JSType::JSDate => Tag::JSON,
             JSType::JSPromise => Tag::Promise,
+            JSType::Object if value.is_compiled_generator() => Tag::JSON,
             JSType::Object
             | JSType::FinalObject
             | JSType::CompiledObject
@@ -643,12 +671,19 @@ impl<'a> Formatter<'a> {
                         break;
                     }
 
+                    enum Specifier {
+                        String,
+                        Double,
+                        Any,
+                        Object,
+                        Integer,
+                    }
                     let token = match slice[i as usize] {
-                        b's' => Tag::String,
-                        b'f' => Tag::Double,
-                        b'o' => Tag::Undefined,
-                        b'O' => Tag::Object,
-                        b'd' | b'i' => Tag::Integer,
+                        b's' => Specifier::String,
+                        b'f' => Specifier::Double,
+                        b'o' => Specifier::Any,
+                        b'O' => Specifier::Object,
+                        b'd' | b'i' => Specifier::Integer,
                         _ => {
                             i += 1;
                             continue;
@@ -665,28 +700,24 @@ impl<'a> Formatter<'a> {
                     let next_value = self.remaining_values[0];
                     self.remaining_values = &self.remaining_values[1..];
                     let r = match token {
-                        Tag::String => self.print_as::<W, { Tag::String }, ENABLE_ANSI_COLORS>(
+                        Specifier::String => self.print_as::<W, { Tag::String }, ENABLE_ANSI_COLORS>(
                             writer.ctx, next_value, next_value.js_type(),
                         ),
-                        Tag::Double => self.print_as::<W, { Tag::Double }, ENABLE_ANSI_COLORS>(
+                        Specifier::Double => self.print_as::<W, { Tag::Double }, ENABLE_ANSI_COLORS>(
                             writer.ctx, next_value, next_value.js_type(),
                         ),
-                        Tag::Object => self.print_as::<W, { Tag::Object }, ENABLE_ANSI_COLORS>(
+                        Specifier::Object => self.print_as::<W, { Tag::Object }, ENABLE_ANSI_COLORS>(
                             writer.ctx, next_value, next_value.js_type(),
                         ),
-                        Tag::Integer => self.print_as::<W, { Tag::Integer }, ENABLE_ANSI_COLORS>(
+                        Specifier::Integer => self.print_as::<W, { Tag::Integer }, ENABLE_ANSI_COLORS>(
                             writer.ctx, next_value, next_value.js_type(),
                         ),
-
-                        // undefined is overloaded to mean the '%o" field
-                        Tag::Undefined => match Tag::get(next_value, global_this) {
+                        Specifier::Any => match Tag::get(next_value, global_this) {
                             Ok(tag) => self.format::<W, ENABLE_ANSI_COLORS>(
                                 tag, writer.ctx, next_value, global_this,
                             ),
                             Err(_) => return,
                         },
-
-                        _ => unreachable!(),
                     };
                     if r.is_err() {
                         return;
@@ -805,11 +836,9 @@ impl<'a, 'f, W: bun_io::Write, const ENABLE_ANSI_COLORS: bool>
     pub(crate) extern "C" fn for_each(
         _: *mut VM,
         global_object: &JSGlobalObject,
-        ctx: *mut c_void,
+        ctx: &mut Self,
         next_value: JSValue,
     ) {
-        // SAFETY: ctx was passed as `&mut Self as *mut c_void` by the caller of for_each.
-        let Some(ctx) = (unsafe { ctx.cast::<Self>().as_mut() }) else { return };
         if ctx.formatter.failed {
             return;
         }
@@ -856,11 +885,9 @@ impl<'a, 'f, W: bun_io::Write, const ENABLE_ANSI_COLORS: bool>
     pub(crate) extern "C" fn for_each(
         _: *mut VM,
         global_object: &JSGlobalObject,
-        ctx: *mut c_void,
+        ctx: &mut Self,
         next_value: JSValue,
     ) {
-        // SAFETY: ctx was passed as `&mut Self as *mut c_void` by the caller of for_each.
-        let Some(ctx) = (unsafe { ctx.cast::<Self>().as_mut() }) else { return };
         if ctx.formatter.failed {
             return;
         }
@@ -937,7 +964,7 @@ impl<'a, 'f, W: bun_io::Write, const ENABLE_ANSI_COLORS: bool>
 
     extern "C" fn for_each(
         global_this: &JSGlobalObject,
-        ctx_ptr: *mut c_void,
+        ctx: &mut Self,
         key: &EncodedSlice,
         value: JSValue,
         is_symbol: bool,
@@ -951,8 +978,6 @@ impl<'a, 'f, W: bun_io::Write, const ENABLE_ANSI_COLORS: bool>
             return;
         }
 
-        // SAFETY: ctx_ptr was passed as `&mut Self as *mut c_void` by the caller of for_each.
-        let Some(ctx) = (unsafe { ctx_ptr.cast::<Self>().as_mut() }) else { return };
         if ctx.formatter.failed {
             return;
         }
@@ -1092,27 +1117,14 @@ impl<'a> Formatter<'a> {
 
         if FORMAT.can_have_circular_references() {
             if self.map_node.is_none() {
-                // `visited::Pool::get()` returns an RAII `PoolGuard` that
-                // would release on scope exit; instead the raw node is stashed on
-                // `self` and released from `JestPrettyFormat::format`'s tail, so
-                // take the raw node directly. `data` is initialized by
-                // `Map::INIT` (see `visited::Map: ObjectPoolType`).
-                let node = core::ptr::NonNull::new(visited::Pool::get_node())
-                    .expect("ObjectPool::get_node never returns null");
-                self.map_node = Some(node);
-                // Take the map here and swap it back into
-                // `node.data` at release time (see JestPrettyFormat::format tail),
-                // so the pooled allocation is retained across uses.
-                // SAFETY: see above.
-                unsafe {
-                    let data = (*node.as_ptr()).data.assume_init_mut();
-                    data.clear();
-                    self.map = core::mem::take(data);
-                }
+                // `Drop` puts the map back, so the pooled allocation is retained across uses.
+                let mut node = visited::Pool::get_node();
+                node.data.clear();
+                self.map = core::mem::take(&mut node.data);
+                self.map_node = ManuallyDrop::new(Some(node));
             }
 
-            let entry = self.map.get_or_put(value).expect("unreachable");
-            if entry.found_existing {
+            if self.map.insert(value, ()).is_some() {
                 writer.write_all(
                     pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r><cyan>[Circular]<r>").as_bytes(),
                 );
@@ -1156,9 +1168,9 @@ impl<'a> Formatter<'a> {
                             writer.write_all(b"\n");
                         }
                         writer.write_all(b"String {\n");
-                        self.indent += 1;
-                        self.reset_line();
-                        self.write_indent(writer.ctx).expect("unreachable");
+                        let mut this = IndentScope::new(self);
+                        this.reset_line();
+                        this.write_indent(writer.ctx).expect("unreachable");
                         let length = str.len;
                         for i in 0..length {
                             let unit = [str.char_at(i)];
@@ -1168,12 +1180,11 @@ impl<'a> Formatter<'a> {
                                 bun_fmt::utf16(&unit)
                             ));
                             if i != length - 1 {
-                                self.write_indent(writer.ctx).expect("unreachable");
+                                this.write_indent(writer.ctx).expect("unreachable");
                             }
                         }
-                        self.reset_line();
+                        this.reset_line();
                         writer.write_all(b"}\n");
-                        self.indent = self.indent.saturating_sub(1);
                         return Ok(());
                     }
 
@@ -1400,7 +1411,7 @@ impl<'a> Formatter<'a> {
                     // Older versions printed a mock function, `URL` and the like as `[class Function]`.
                     let was_function = value.js_type() == JSType::InternalFunction
                         && value.get_class_info_name().is_some_and(|name| name != b"Function");
-                    let printable = if was_function && self.like_older_bun.is_some() {
+                    let printable = if was_function && self.is_like_older_bun() {
                         bun_core::String::static_(b"Function")
                     } else {
                         self.same_as_older_bun &= !was_function;
@@ -1424,7 +1435,11 @@ impl<'a> Formatter<'a> {
                     }
                 }
                 Tag::Function => {
-                    let printable = value.get_name_property(self.global_this)?;
+                    let printable = if value.is_placeholder_for_omitted_builtin() {
+                        value.get_name(self.global_this)?
+                    } else {
+                        value.get_name_property(self.global_this)?
+                    };
 
                     if printable.is_empty() {
                         writer.print(format_args!(
@@ -1453,86 +1468,70 @@ impl<'a> Formatter<'a> {
                         writer.write_all(b"\n");
                     }
 
-                    let mut was_good_time = self.always_newline_scope;
                     {
-                        self.indent += 1;
+                        let mut indented = IndentScope::new(self);
+                        let mut quoting = indented.quoting_strings(true);
+                        let this = &mut *quoting;
 
-                        self.add_for_new_line(2);
+                        this.add_for_new_line(2);
 
-                        let prev_quote_strings = self.quote_strings;
-                        self.quote_strings = true;
+                        {
+                            let element = value.get_index(this.global_this, 0)?;
+                            let tag = Tag::get(element, this.global_this)?;
 
-                        // `indent` and `quote_strings` must be
-                        // restored even when `Tag::get` / `format` throw. Wrap the fallible body in
-                        // a closure and restore unconditionally afterward.
-                        let inner: JsResult<()> = (|| {
-                            {
-                                let element = value.get_index(self.global_this, 0)?;
-                                let tag = Tag::get(element, self.global_this)?;
+                            this.reset_line();
+                            writer.write_all(b"[");
+                            writer.write_all(b"\n");
+                            this.write_indent(writer.ctx).expect("unreachable");
+                            this.add_for_new_line(1);
 
-                                was_good_time = was_good_time
-                                    || !tag.tag.is_primitive()
-                                    || self.good_time_for_a_new_line();
+                            this.format::<W, ENABLE_ANSI_COLORS>(
+                                tag, writer.ctx, element, this.global_this,
+                            )?;
 
-                                self.reset_line();
-                                writer.write_all(b"[");
-                                writer.write_all(b"\n");
-                                self.write_indent(writer.ctx).expect("unreachable");
-                                self.add_for_new_line(1);
-
-                                self.format::<W, ENABLE_ANSI_COLORS>(
-                                    tag, writer.ctx, element, self.global_this,
-                                )?;
-
-                                if tag.cell.is_string_like() {
-                                    if ENABLE_ANSI_COLORS {
-                                        writer.write_all(
-                                            pretty_fmt_const!(true, "<r>").as_bytes(),
-                                        );
-                                    }
-                                }
-
-                                if len == 1 {
-                                    self.print_comma::<W, ENABLE_ANSI_COLORS>(writer.ctx)
-                                        .expect("unreachable");
+                            if tag.cell.is_string_like() {
+                                if ENABLE_ANSI_COLORS {
+                                    writer.write_all(
+                                        pretty_fmt_const!(true, "<r>").as_bytes(),
+                                    );
                                 }
                             }
 
-                            let mut i: u32 = 1;
-                            while i < len {
-                                self.print_comma::<W, ENABLE_ANSI_COLORS>(writer.ctx)
+                            if len == 1 {
+                                this.print_comma::<W, ENABLE_ANSI_COLORS>(writer.ctx)
                                     .expect("unreachable");
-
-                                writer.write_all(b"\n");
-                                self.write_indent(writer.ctx).expect("unreachable");
-
-                                let element = value.get_index(self.global_this, i)?;
-                                let tag = Tag::get(element, self.global_this)?;
-
-                                self.format::<W, ENABLE_ANSI_COLORS>(
-                                    tag, writer.ctx, element, self.global_this,
-                                )?;
-
-                                if tag.cell.is_string_like() {
-                                    if ENABLE_ANSI_COLORS {
-                                        writer.write_all(
-                                            pretty_fmt_const!(true, "<r>").as_bytes(),
-                                        );
-                                    }
-                                }
-
-                                if i == len - 1 {
-                                    self.print_comma::<W, ENABLE_ANSI_COLORS>(writer.ctx)
-                                        .expect("unreachable");
-                                }
-                                i += 1;
                             }
-                            Ok(())
-                        })();
+                        }
 
-                        self.quote_strings = prev_quote_strings;
-                        self.indent = self.indent.saturating_sub(1);
-                        inner?;
+                        let mut i: u32 = 1;
+                        while i < len {
+                            this.print_comma::<W, ENABLE_ANSI_COLORS>(writer.ctx)
+                                .expect("unreachable");
+
+                            writer.write_all(b"\n");
+                            this.write_indent(writer.ctx).expect("unreachable");
+
+                            let element = value.get_index(this.global_this, i)?;
+                            let tag = Tag::get(element, this.global_this)?;
+
+                            this.format::<W, ENABLE_ANSI_COLORS>(
+                                tag, writer.ctx, element, this.global_this,
+                            )?;
+
+                            if tag.cell.is_string_like() {
+                                if ENABLE_ANSI_COLORS {
+                                    writer.write_all(
+                                        pretty_fmt_const!(true, "<r>").as_bytes(),
+                                    );
+                                }
+                            }
+
+                            if i == len - 1 {
+                                this.print_comma::<W, ENABLE_ANSI_COLORS>(writer.ctx)
+                                    .expect("unreachable");
+                            }
+                            i += 1;
+                        }
                     }
 
                     self.reset_line();
@@ -1619,7 +1618,7 @@ impl<'a> Formatter<'a> {
                             return Err(JsError::Thrown);
                         }
                         return Ok(());
-                    } else if bun_jsc::DOMFormData::from_js(value).is_some() {
+                    } else if value.is::<crate::webcore::DOMFormData>() {
                         if let Some(to_json_function) = value
                             .get(self.global_this, "toJSON")?
                             .filter(|f| f.is_callable())
@@ -1643,12 +1642,12 @@ impl<'a> Formatter<'a> {
                     } else if let Some(timer) = value.as_class_ref::<crate::timer::TimeoutObject>() {
                         self.add_for_new_line(
                             b"Timeout(# ) ".len()
-                                + bun_fmt::digit_count(timer.internals.id),
+                                + bun_fmt::digit_count(timer.id),
                         );
-                        if timer.internals.flags.get().kind() == crate::timer::Kind::SetInterval {
+                        if timer.repeats() {
                             self.add_for_new_line(
                                 b"repeats ".len()
-                                    + bun_fmt::digit_count(timer.internals.id),
+                                    + bun_fmt::digit_count(timer.id),
                             );
                             writer.print(format_args!(
                                 "{}Timeout{} {}(#{}{}{}{}, repeats){}",
@@ -1656,7 +1655,7 @@ impl<'a> Formatter<'a> {
                                 pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
                                 pretty_fmt_const!(ENABLE_ANSI_COLORS, "<d>"),
                                 pretty_fmt_const!(ENABLE_ANSI_COLORS, "<yellow>"),
-                                timer.internals.id,
+                                timer.id,
                                 pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
                                 pretty_fmt_const!(ENABLE_ANSI_COLORS, "<d>"),
                                 pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
@@ -1668,7 +1667,7 @@ impl<'a> Formatter<'a> {
                                 pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
                                 pretty_fmt_const!(ENABLE_ANSI_COLORS, "<d>"),
                                 pretty_fmt_const!(ENABLE_ANSI_COLORS, "<yellow>"),
-                                timer.internals.id,
+                                timer.id,
                                 pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
                                 pretty_fmt_const!(ENABLE_ANSI_COLORS, "<d>"),
                                 pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
@@ -1681,7 +1680,7 @@ impl<'a> Formatter<'a> {
                     {
                         self.add_for_new_line(
                             b"Immediate(# ) ".len()
-                                + bun_fmt::digit_count(immediate.internals.id),
+                                + bun_fmt::digit_count(immediate.id),
                         );
                         writer.print(format_args!(
                             "{}Immediate{} {}(#{}{}{}{}){}",
@@ -1689,7 +1688,7 @@ impl<'a> Formatter<'a> {
                             pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
                             pretty_fmt_const!(ENABLE_ANSI_COLORS, "<d>"),
                             pretty_fmt_const!(ENABLE_ANSI_COLORS, "<yellow>"),
-                            immediate.internals.id,
+                            immediate.id,
                             pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
                             pretty_fmt_const!(ENABLE_ANSI_COLORS, "<d>"),
                             pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
@@ -1771,39 +1770,24 @@ impl<'a> Formatter<'a> {
                         0
                     };
 
-                    let prev_quote_strings = self.quote_strings;
-                    self.quote_strings = true;
-
                     let map_name: &str =
                         if value.js_type() == JSType::WeakMap { "WeakMap" } else { "Map" };
 
                     if length == 0 {
-                        self.quote_strings = prev_quote_strings;
                         writer.print(format_args!("{} {{}}", map_name));
                         return Ok(());
                     }
 
                     writer.print(format_args!("\n{} {{\n", map_name));
                     {
-                        self.indent += 1;
-                        // hoist global_this (Copy &ref) before iter mutably
-                        // borrows `self`/`writer.ctx`; NLL releases both once `iter`
-                        // is dead after `for_each` returns.
                         let global = self.global_this;
+                        let mut indented = IndentScope::new(self);
+                        let mut quoting = indented.quoting_strings(true);
                         let mut iter = MapIterator::<W, ENABLE_ANSI_COLORS> {
-                            formatter: self,
+                            formatter: &mut quoting,
                             writer: writer.ctx,
                         };
-                        let result = value.for_each(
-                            global,
-                            (&raw mut iter).cast::<c_void>(),
-                            MapIterator::<W, ENABLE_ANSI_COLORS>::for_each,
-                        );
-                        // `indent` / `quote_strings` must be restored on every exit,
-                        // including thrown exceptions — restore before propagating.
-                        self.indent = self.indent.saturating_sub(1);
-                        self.quote_strings = prev_quote_strings;
-                        result?;
+                        value.for_each(global, &mut iter, MapIterator::for_each)?;
                     }
                     let _ = self.write_indent(writer.ctx);
                     writer.write_all(b"}");
@@ -1819,38 +1803,26 @@ impl<'a> Formatter<'a> {
                         0
                     };
 
-                    let prev_quote_strings = self.quote_strings;
-                    self.quote_strings = true;
-
                     let _ = self.write_indent(writer.ctx);
 
                     let set_name: &str =
                         if value.js_type() == JSType::WeakSet { "WeakSet" } else { "Set" };
 
                     if length == 0 {
-                        self.quote_strings = prev_quote_strings;
                         writer.print(format_args!("{} {{}}", set_name));
                         return Ok(());
                     }
 
                     writer.print(format_args!("\n{} {{\n", set_name));
                     {
-                        self.indent += 1;
                         let global = self.global_this;
+                        let mut indented = IndentScope::new(self);
+                        let mut quoting = indented.quoting_strings(true);
                         let mut iter = SetIterator::<W, ENABLE_ANSI_COLORS> {
-                            formatter: self,
+                            formatter: &mut quoting,
                             writer: writer.ctx,
                         };
-                        let result = value.for_each(
-                            global,
-                            (&raw mut iter).cast::<c_void>(),
-                            SetIterator::<W, ENABLE_ANSI_COLORS>::for_each,
-                        );
-                        // `indent` / `quote_strings` must be restored on every exit,
-                        // including thrown exceptions — restore before propagating.
-                        self.indent = self.indent.saturating_sub(1);
-                        self.quote_strings = prev_quote_strings;
-                        result?;
+                        value.for_each(global, &mut iter, SetIterator::for_each)?;
                     }
                     let _ = self.write_indent(writer.ctx);
                     writer.write_all(b"}");
@@ -1902,11 +1874,16 @@ impl<'a> Formatter<'a> {
                         JSValue::UNDEFINED
                     };
 
-                    let event_type = match EVENT_TYPE_MAP
+                    enum Printed {
+                        Message,
+                        Error,
+                    }
+                    let event_type = EVENT_TYPE_MAP
                         .from_js(self.global_this, event_type_value)?
-                        .unwrap_or(EventType::Unknown)
-                    {
-                        evt @ (EventType::MessageEvent | EventType::ErrorEvent) => evt,
+                        .unwrap_or(EventType::Unknown);
+                    let printed = match event_type {
+                        EventType::MessageEvent => Printed::Message,
+                        EventType::ErrorEvent => Printed::Error,
                         _ => {
                             return self.print_as::<W, { Tag::Object }, ENABLE_ANSI_COLORS>(
                                 writer.ctx, value, JSType::Event,
@@ -1921,14 +1898,10 @@ impl<'a> Formatter<'a> {
                         pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
                     ));
                     {
-                        self.indent += 1;
-                        let old_quote_strings = self.quote_strings;
-                        self.quote_strings = true;
-                        // `indent` and `quote_strings` must be
-                        // restored even when `fast_get` / `Tag::get` / `format` throw.
-                        // Wrap the fallible body and restore unconditionally afterward.
-                        let inner: JsResult<()> = (|| {
-                        self.write_indent(writer.ctx).expect("unreachable");
+                        let mut indented = IndentScope::new(self);
+                        let mut quoting = indented.quoting_strings(true);
+                        let this = &mut *quoting;
+                        this.write_indent(writer.ctx).expect("unreachable");
 
                         writer.print(format_args!(
                             "{}type: {}\"{}\"{}{},{}\n",
@@ -1941,10 +1914,10 @@ impl<'a> Formatter<'a> {
                         ));
 
                         if let Some(message_value) =
-                            value.fast_get(self.global_this, jsc::BuiltinName::Message)?
+                            value.fast_get(this.global_this, jsc::BuiltinName::Message)?
                         {
                             if message_value.is_string() {
-                                self.write_indent(writer.ctx).expect("unreachable");
+                                this.write_indent(writer.ctx).expect("unreachable");
                                 writer.print(format_args!(
                                     "{}message{}:{} ",
                                     pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r><blue>"),
@@ -1952,17 +1925,17 @@ impl<'a> Formatter<'a> {
                                     pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
                                 ));
 
-                                let tag = Tag::get(message_value, self.global_this)?;
-                                self.format::<W, ENABLE_ANSI_COLORS>(
-                                    tag, writer.ctx, message_value, self.global_this,
+                                let tag = Tag::get(message_value, this.global_this)?;
+                                this.format::<W, ENABLE_ANSI_COLORS>(
+                                    tag, writer.ctx, message_value, this.global_this,
                                 )?;
                                 writer.write_all(b", \n");
                             }
                         }
 
-                        match event_type {
-                            EventType::MessageEvent => {
-                                self.write_indent(writer.ctx).expect("unreachable");
+                        match printed {
+                            Printed::Message => {
+                                this.write_indent(writer.ctx).expect("unreachable");
                                 writer.print(format_args!(
                                     "{}data{}:{} ",
                                     pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r><blue>"),
@@ -1970,20 +1943,20 @@ impl<'a> Formatter<'a> {
                                     pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
                                 ));
                                 let data: JSValue = value
-                                    .fast_get(self.global_this, jsc::BuiltinName::Data)?
+                                    .fast_get(this.global_this, jsc::BuiltinName::Data)?
                                     .unwrap_or(JSValue::UNDEFINED);
-                                let tag = Tag::get(data, self.global_this)?;
+                                let tag = Tag::get(data, this.global_this)?;
 
-                                self.format::<W, ENABLE_ANSI_COLORS>(
-                                    tag, writer.ctx, data, self.global_this,
+                                this.format::<W, ENABLE_ANSI_COLORS>(
+                                    tag, writer.ctx, data, this.global_this,
                                 )?;
                                 writer.write_all(b", \n");
                             }
-                            EventType::ErrorEvent => {
+                            Printed::Error => {
                                 if let Some(data) =
-                                    value.fast_get(self.global_this, jsc::BuiltinName::Error)?
+                                    value.fast_get(this.global_this, jsc::BuiltinName::Error)?
                                 {
-                                    self.write_indent(writer.ctx).expect("unreachable");
+                                    this.write_indent(writer.ctx).expect("unreachable");
                                     writer.print(format_args!(
                                         "{}error{}:{} ",
                                         pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r><blue>"),
@@ -1991,21 +1964,14 @@ impl<'a> Formatter<'a> {
                                         pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
                                     ));
 
-                                    let tag = Tag::get(data, self.global_this)?;
-                                    self.format::<W, ENABLE_ANSI_COLORS>(
-                                        tag, writer.ctx, data, self.global_this,
+                                    let tag = Tag::get(data, this.global_this)?;
+                                    this.format::<W, ENABLE_ANSI_COLORS>(
+                                        tag, writer.ctx, data, this.global_this,
                                     )?;
                                     writer.write_all(b"\n");
                                 }
                             }
-                            _ => unreachable!(),
                         }
-                        Ok(())
-                        })();
-
-                        self.quote_strings = old_quote_strings;
-                        self.indent = self.indent.saturating_sub(1);
-                        inner?;
                     }
 
                     self.write_indent(writer.ctx).expect("unreachable");
@@ -2074,35 +2040,24 @@ impl<'a> Formatter<'a> {
                                 writer.write_all(b"key=");
                             }
 
-                            let old_quote_strings = self.quote_strings;
-                            self.quote_strings = true;
-
-                            let inner: JsResult<()> = (|| {
-                                self.format::<W, ENABLE_ANSI_COLORS>(
-                                    Tag::get(key_value, self.global_this)?,
-                                    writer.ctx,
-                                    key_value,
-                                    self.global_this,
-                                )
-                            })();
-                            self.quote_strings = old_quote_strings;
-                            inner?;
+                            let global = self.global_this;
+                            self.quoting_strings(true).format::<W, ENABLE_ANSI_COLORS>(
+                                Tag::get(key_value, global)?,
+                                writer.ctx,
+                                key_value,
+                                global,
+                            )?;
                             needs_space = true;
                         }
                     }
 
-                    if let Some(props) = value.get(self.global_this, "props")? {
-                        let prev_quote_strings = self.quote_strings;
-                        self.quote_strings = true;
-
-                        // `quote_strings` (and nested `indent` scopes) must be restored on
-                        // every exit, including thrown exceptions. Wrap the fallible body in a
-                        // closure (Ok(true) ⇒ children path printed the closing tag, so the
-                        // trailing " />" is skipped) and restore unconditionally afterward.
-                        let inner: JsResult<bool> = (|| {
-                        let Some(props_obj) = props.get_object() else { return Ok(false); };
+                    if let Some(props) = value.get(self.global_this, "props")?
+                        && let Some(props_obj) = props.get_object()
+                    {
+                        let mut quoting = self.quoting_strings(true);
+                        let this = &mut *quoting;
                         let props_iter = JSPropertyIterator::init(
-                            self.global_this,
+                            this.global_this,
                             props_obj,
                             jsc::PropertyIteratorOptions {
                                 skip_empty_name: true,
@@ -2110,97 +2065,24 @@ impl<'a> Formatter<'a> {
                             },
                         )?;
 
-                        let children_prop = props.get(self.global_this, "children")?;
+                        let children_prop = props.get(this.global_this, "children")?;
                         if props_iter.len > 0 {
-                            {
-                                self.indent += 1;
-                                let count_without_children =
-                                    props_iter.len - usize::from(children_prop.is_some());
-
-                                let loop_result: JsResult<()> = (|| {
-                                // `JSPropertyIterator::i` is private upstream;
-                                // track the 1-based iteration index locally.
-                                let mut iter_i: usize = 0;
-                                while let Some((prop, property_value)) = props_iter.next()? {
-                                    iter_i += 1;
-                                    if prop.eq_ascii(b"children") {
-                                        continue;
-                                    }
-
-                                    let tag = Tag::get(property_value, self.global_this)?;
-
-                                    if tag.cell.is_hidden() {
-                                        continue;
-                                    }
-
-                                    if needs_space {
-                                        writer.write_all(b" ");
-                                    }
-                                    needs_space = false;
-
-                                    writer.print(format_args!(
-                                        "{}{}{}={}",
-                                        pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r><blue>"),
-                                        prop.trunc(128),
-                                        pretty_fmt_const!(ENABLE_ANSI_COLORS, "<d>"),
-                                        pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
-                                    ));
-
-                                    if tag.cell.is_string_like() {
-                                        if ENABLE_ANSI_COLORS {
-                                            writer.write_all(
-                                                pretty_fmt_const!(true, "<r><green>").as_bytes(),
-                                            );
-                                        }
-                                    }
-
-                                    self.format::<W, ENABLE_ANSI_COLORS>(
-                                        tag, writer.ctx, property_value, self.global_this,
-                                    )?;
-
-                                    if tag.cell.is_string_like() {
-                                        if ENABLE_ANSI_COLORS {
-                                            writer.write_all(
-                                                pretty_fmt_const!(true, "<r>").as_bytes(),
-                                            );
-                                        }
-                                    }
-
-                                    if
-                                    // count_without_children is necessary to prevent printing an extra newline
-                                    // if there are children and one prop and the child prop is the last prop
-                                    iter_i + 1 < count_without_children
-                                        // 3 is arbitrary but basically
-                                        //  <input type="text" value="foo" />
-                                        //  ^ should be one line
-                                        // <input type="text" value="foo" bar="true" baz={false} />
-                                        //  ^ should be multiple lines
-                                        && iter_i > 3
-                                    {
-                                        writer.write_all(b"\n");
-                                        self.write_indent(writer.ctx).expect("unreachable");
-                                    } else if iter_i + 1 < count_without_children {
-                                        writer.write_all(b" ");
-                                    }
-                                }
-                                Ok(())
-                                })();
-                                self.indent = self.indent.saturating_sub(1);
-                                loop_result?;
-                            }
+                            IndentScope::new(this).print_jsx_props::<W, ENABLE_ANSI_COLORS>(
+                                &mut writer,
+                                &props_iter,
+                                props_iter.len - usize::from(children_prop.is_some()),
+                                needs_space,
+                            )?;
 
                             if let Some(children) = children_prop {
-                                let tag = Tag::get(children, self.global_this)?;
+                                let tag = Tag::get(children, this.global_this)?;
 
-                                let print_children =
-                                    matches!(tag.tag, Tag::String | Tag::JSX | Tag::Array);
-
-                                if print_children {
+                                'children: {
                                     'print_children: {
                                         match tag.tag {
                                             Tag::String => {
                                                 let children_string =
-                                                    children.to_js_string_view(self.global_this)?;
+                                                    children.to_js_string_view(this.global_this)?;
                                                 if children_string.is_empty() {
                                                     break 'print_children;
                                                 }
@@ -2214,14 +2096,13 @@ impl<'a> Formatter<'a> {
                                                 if children_string.length() < 128 {
                                                     writer.write_string(&children_string);
                                                 } else {
-                                                    self.indent += 1;
                                                     writer.write_all(b"\n");
-                                                    self.write_indent(writer.ctx)
+                                                    IndentScope::new(this)
+                                                        .write_indent(writer.ctx)
                                                         .expect("unreachable");
-                                                    self.indent = self.indent.saturating_sub(1);
                                                     writer.write_string(&children_string);
                                                     writer.write_all(b"\n");
-                                                    self.write_indent(writer.ctx)
+                                                    this.write_indent(writer.ctx)
                                                         .expect("unreachable");
                                                 }
                                             }
@@ -2229,74 +2110,64 @@ impl<'a> Formatter<'a> {
                                                 writer.write_all(b">\n");
 
                                                 {
-                                                    self.indent += 1;
-                                                    let r: JsResult<()> = (|| {
-                                                        self.write_indent(writer.ctx)
-                                                            .expect("unreachable");
-                                                        self.format::<W, ENABLE_ANSI_COLORS>(
-                                                            Tag::get(children, self.global_this)?,
-                                                            writer.ctx,
-                                                            children,
-                                                            self.global_this,
-                                                        )
-                                                    })();
-                                                    self.indent = self.indent.saturating_sub(1);
-                                                    r?;
+                                                    let mut indented = IndentScope::new(this);
+                                                    let this = &mut *indented;
+                                                    this.write_indent(writer.ctx)
+                                                        .expect("unreachable");
+                                                    this.format::<W, ENABLE_ANSI_COLORS>(
+                                                        Tag::get(children, this.global_this)?,
+                                                        writer.ctx,
+                                                        children,
+                                                        this.global_this,
+                                                    )?;
                                                 }
 
                                                 writer.write_all(b"\n");
-                                                self.write_indent(writer.ctx)
+                                                this.write_indent(writer.ctx)
                                                     .expect("unreachable");
                                             }
                                             Tag::Array => {
                                                 let length =
-                                                    children.get_length(self.global_this)? as usize;
+                                                    children.get_length(this.global_this)? as usize;
                                                 if length == 0 {
                                                     break 'print_children;
                                                 }
                                                 writer.write_all(b">\n");
 
                                                 {
-                                                    self.indent += 1;
-                                                    self.write_indent(writer.ctx)
+                                                    let mut indented = IndentScope::new(this);
+                                                    let mut quoting = indented.quoting_strings(false);
+                                                    let this = &mut *quoting;
+                                                    this.write_indent(writer.ctx)
                                                         .expect("unreachable");
-                                                    let _prev_quote_strings = self.quote_strings;
-                                                    self.quote_strings = false;
 
-                                                    let r: JsResult<()> = (|| {
-                                                        let mut j: usize = 0;
-                                                        while j < length {
-                                                            let child = JSObject::get_index(
-                                                                children,
-                                                                self.global_this,
-                                                                u32::try_from(j).unwrap(),
-                                                            )?;
-                                                            self.format::<W, ENABLE_ANSI_COLORS>(
-                                                                Tag::get(child, self.global_this)?,
-                                                                writer.ctx,
-                                                                child,
-                                                                self.global_this,
-                                                            )?;
-                                                            if j + 1 < length {
-                                                                writer.write_all(b"\n");
-                                                                self.write_indent(writer.ctx)
-                                                                    .expect("unreachable");
-                                                            }
-                                                            j += 1;
+                                                    let mut j: usize = 0;
+                                                    while j < length {
+                                                        let child = JSObject::get_index(
+                                                            children,
+                                                            this.global_this,
+                                                            u32::try_from(j).unwrap(),
+                                                        )?;
+                                                        this.format::<W, ENABLE_ANSI_COLORS>(
+                                                            Tag::get(child, this.global_this)?,
+                                                            writer.ctx,
+                                                            child,
+                                                            this.global_this,
+                                                        )?;
+                                                        if j + 1 < length {
+                                                            writer.write_all(b"\n");
+                                                            this.write_indent(writer.ctx)
+                                                                .expect("unreachable");
                                                         }
-                                                        Ok(())
-                                                    })();
-
-                                                    self.quote_strings = _prev_quote_strings;
-                                                    self.indent = self.indent.saturating_sub(1);
-                                                    r?;
+                                                        j += 1;
+                                                    }
                                                 }
 
                                                 writer.write_all(b"\n");
-                                                self.write_indent(writer.ctx)
+                                                this.write_indent(writer.ctx)
                                                     .expect("unreachable");
                                             }
-                                            _ => unreachable!(),
+                                            _ => break 'children,
                                         }
 
                                         writer.write_all(b"</");
@@ -2321,25 +2192,15 @@ impl<'a> Formatter<'a> {
                                         writer.write_all(b">");
                                     }
 
-                                    return Ok(true);
+                                    return Ok(());
                                 }
                             }
-                        }
-                        Ok(false)
-                        })();
-
-                        self.quote_strings = prev_quote_strings;
-                        if inner? {
-                            return Ok(());
                         }
                     }
 
                     writer.write_all(b" />");
                 }
                 Tag::Object => {
-                    let prev_quote_strings = self.quote_strings;
-                    self.quote_strings = true;
-
                     // We want to figure out if we should print this object
                     // on one line or multiple lines
                     //
@@ -2359,12 +2220,12 @@ impl<'a> Formatter<'a> {
                     //
                     //   Then, we print it each property on a new line, recursively.
                     //
-                    let prev_always_newline_scope = self.always_newline_scope;
                     let always_newline =
                         self.always_newline_scope || self.good_time_for_a_new_line();
                     let global = self.global_this;
+                    let mut quoting = self.quoting_strings(true);
                     let mut iter = PropertyIterator::<W, ENABLE_ANSI_COLORS> {
-                        formatter: self,
+                        formatter: &mut quoting,
                         writer: writer.ctx,
                         i: 0,
                         always_newline,
@@ -2372,20 +2233,17 @@ impl<'a> Formatter<'a> {
                     };
 
                     let each = PropertyIterator::<W, ENABLE_ANSI_COLORS>::for_each;
-                    let result = if iter.formatter.like_older_bun.is_some() {
+                    let result = if iter.formatter.is_like_older_bun() {
                         value
-                            .for_each_property_ordered_with_non_enumerable(global, (&raw mut iter).cast::<c_void>(), each)
+                            .for_each_property_ordered_with_non_enumerable(global, &mut iter, each)
                             .map(|()| true)
                     } else {
-                        value.for_each_property_ordered_calling_getters(global, (&raw mut iter).cast::<c_void>(), each)
+                        value.for_each_property_ordered_calling_getters(global, &mut iter, each)
                     };
 
                     let iter_i = iter.i;
                     let iter_always_newline = iter.always_newline;
-                    // `always_newline_scope` / `quote_strings` must be restored on every
-                    // exit — restore before propagating any exception from the property iterator.
-                    self.always_newline_scope = prev_always_newline_scope;
-                    self.quote_strings = prev_quote_strings;
+                    drop(quoting);
                     self.same_as_older_bun &= result?;
 
                     if iter_i == 0 {
@@ -2433,30 +2291,32 @@ impl<'a> Formatter<'a> {
                                 writer.write_all(b"\n");
                             }
                             writer.write_all(b"{\n");
-                            self.indent += 1;
-                            let _ = self.write_indent(writer.ctx);
-                            writer.write_all(b"\"data\": [");
+                            {
+                                let mut object = IndentScope::new(self);
+                                let _ = object.write_indent(writer.ctx);
+                                writer.write_all(b"\"data\": [");
 
-                            self.indent += 1;
-                            for el in slice {
-                                writer.write_all(b"\n");
-                                let _ = self.write_indent(writer.ctx);
-                                writer.print(format_args!("{},", el));
+                                {
+                                    let data = IndentScope::new(&mut *object);
+                                    for el in slice {
+                                        writer.write_all(b"\n");
+                                        let _ = data.write_indent(writer.ctx);
+                                        writer.print(format_args!("{},", el));
+                                    }
+                                }
+
+                                if !slice.is_empty() {
+                                    writer.write_all(b"\n");
+                                    let _ = object.write_indent(writer.ctx);
+                                    writer.write_all(b"],\n");
+                                } else {
+                                    writer.write_all(b"],\n");
+                                }
+
+                                let _ = object.write_indent(writer.ctx);
+                                writer.write_all(b"\"type\": \"Buffer\",\n");
                             }
-                            self.indent = self.indent.saturating_sub(1);
 
-                            if !slice.is_empty() {
-                                writer.write_all(b"\n");
-                                let _ = self.write_indent(writer.ctx);
-                                writer.write_all(b"],\n");
-                            } else {
-                                writer.write_all(b"],\n");
-                            }
-
-                            let _ = self.write_indent(writer.ctx);
-                            writer.write_all(b"\"type\": \"Buffer\",\n");
-
-                            self.indent = self.indent.saturating_sub(1);
                             let _ = self.write_indent(writer.ctx);
                             writer.write_all(b"}");
 
@@ -2476,13 +2336,12 @@ impl<'a> Formatter<'a> {
                     macro_rules! print_typed_slice {
                         ($t:ty) => {{
                             let slice_with_type = bun_core::Unaligned::<$t>::slice_of(slice);
-                            self.indent += 1;
+                            let this = IndentScope::new(self);
                             for el in slice_with_type {
                                 writer.write_all(b"\n");
-                                let _ = self.write_indent(writer.ctx);
+                                let _ = this.write_indent(writer.ctx);
                                 writer.print(format_args!("{},", el.get()));
                             }
-                            self.indent = self.indent.saturating_sub(1);
                         }};
                     }
 
@@ -2529,6 +2388,66 @@ impl<'a> Formatter<'a> {
         result
     }
 
+    fn print_jsx_props<W: bun_io::Write, const ENABLE_ANSI_COLORS: bool>(
+        &mut self,
+        writer: &mut WrappedWriter<'_, W>,
+        props_iter: &JSPropertyIterator<'_>,
+        count_without_children: usize,
+        mut needs_space: bool,
+    ) -> JsResult<()> {
+        let mut iter_i: usize = 0;
+        while let Some((prop, property_value)) = props_iter.next()? {
+            iter_i += 1;
+            if prop.eq_ascii(b"children") {
+                continue;
+            }
+
+            let tag = Tag::get(property_value, self.global_this)?;
+
+            if tag.cell.is_hidden() {
+                continue;
+            }
+
+            if needs_space {
+                writer.write_all(b" ");
+            }
+            needs_space = false;
+
+            writer.print(format_args!(
+                "{}{}{}={}",
+                pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r><blue>"),
+                prop.trunc(128),
+                pretty_fmt_const!(ENABLE_ANSI_COLORS, "<d>"),
+                pretty_fmt_const!(ENABLE_ANSI_COLORS, "<r>"),
+            ));
+
+            if tag.cell.is_string_like() {
+                if ENABLE_ANSI_COLORS {
+                    writer.write_all(pretty_fmt_const!(true, "<r><green>").as_bytes());
+                }
+            }
+
+            self.format::<W, ENABLE_ANSI_COLORS>(
+                tag, writer.ctx, property_value, self.global_this,
+            )?;
+
+            if tag.cell.is_string_like() {
+                if ENABLE_ANSI_COLORS {
+                    writer.write_all(pretty_fmt_const!(true, "<r>").as_bytes());
+                }
+            }
+
+            // 3 is arbitrary: an element with few props stays on one line.
+            if iter_i + 1 < count_without_children && iter_i > 3 {
+                writer.write_all(b"\n");
+                self.write_indent(writer.ctx).expect("unreachable");
+            } else if iter_i + 1 < count_without_children {
+                writer.write_all(b" ");
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn format<W: bun_io::Write, const ENABLE_ANSI_COLORS: bool>(
         &mut self,
         result: TagResult,
@@ -2537,7 +2456,7 @@ impl<'a> Formatter<'a> {
         global_this: &'a JSGlobalObject,
     ) -> JsResult<()> {
         // Vitest's `maxOutputLength`. A React fiber or `window` would print hundreds of megabytes.
-        if !result.tag.is_primitive() && self.output_length.is_some_and(|length| length.get() > 1_000_000) {
+        if !result.tag.is_primitive() && matches!(self.purpose, Purpose::Message { output_length } if output_length.get() > 1_000_000) {
             let _ = writer.write_all(if result.tag == Tag::Array { b"[Array]" } else { b"[Object]" });
             return Ok(());
         }
@@ -2546,12 +2465,13 @@ impl<'a> Formatter<'a> {
             && value.get_own_truthy(global_this, "$$typeof")? == Some(JSValue::symbol_for(global_this, REACT_19_ELEMENT))
         {
             // Older versions printed it as a plain object, along with the fiber in its `_owner`.
-            match self.like_older_bun {
-                Some(_) => result.tag = Tag::Object,
-                None => self.same_as_older_bun = false,
+            if self.is_like_older_bun() {
+                result.tag = Tag::Object;
+            } else {
+                self.same_as_older_bun = false;
             }
         }
-        if self.snapshot_format.is_pretty_format() || self.serializers.is_some() {
+        if self.snapshot_format.is_pretty_format() || self.has_serializers() {
             let mut printed = Vec::new();
             let is_printed = self.print_for_other_runners(&mut printed, value);
             let _ = writer.write_all(&printed);
@@ -2560,18 +2480,16 @@ impl<'a> Formatter<'a> {
             }
         }
 
-        let prev_global_this = self.global_this;
-        // `self.global_this` is restored to the previous value at the end.
-        self.global_this = global_this;
+        let mut scope = SetForScope::new(self, |this| &mut this.global_this, global_this);
+        let this = &mut *scope;
 
-        if let Some(differs) = self.like_older_bun {
-            self.failed |= differs.get();
+        if let Purpose::LikeOlderBun { differs } = this.purpose {
+            this.failed |= differs.get();
         } else if matches!(result.tag, Tag::Object | Tag::Array | Tag::JSON) {
-            match super::dom_format::print_in_snapshot(self, writer, value) {
+            match super::dom_format::print_in_snapshot(this, writer, value) {
                 Ok(false) => {}
                 printed => {
-                    self.global_this = prev_global_this;
-                    self.same_as_older_bun = false;
+                    this.same_as_older_bun = false;
                     return printed.map(drop);
                 }
             }
@@ -2580,80 +2498,78 @@ impl<'a> Formatter<'a> {
         // This looks incredibly redundant. Each tag variant dispatches to its
         // own small formatting function; that _should_ limit the stack usage
         // because each version of the function will be relatively small.
-        let r = match result.tag {
-            Tag::StringPossiblyFormatted => self
+        match result.tag {
+            Tag::StringPossiblyFormatted => this
                 .print_as::<W, { Tag::StringPossiblyFormatted }, ENABLE_ANSI_COLORS>(
                     writer, value, result.cell,
                 ),
             Tag::String => {
-                self.print_as::<W, { Tag::String }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
+                this.print_as::<W, { Tag::String }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
             }
-            Tag::Undefined => self
+            Tag::Undefined => this
                 .print_as::<W, { Tag::Undefined }, ENABLE_ANSI_COLORS>(writer, value, result.cell),
             Tag::Double => {
-                self.print_as::<W, { Tag::Double }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
+                this.print_as::<W, { Tag::Double }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
             }
             Tag::Integer => {
-                self.print_as::<W, { Tag::Integer }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
+                this.print_as::<W, { Tag::Integer }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
             }
             Tag::Null => {
-                self.print_as::<W, { Tag::Null }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
+                this.print_as::<W, { Tag::Null }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
             }
             Tag::Boolean => {
-                self.print_as::<W, { Tag::Boolean }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
+                this.print_as::<W, { Tag::Boolean }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
             }
             Tag::Array => {
-                self.print_as::<W, { Tag::Array }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
+                this.print_as::<W, { Tag::Array }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
             }
             Tag::Object => {
-                self.print_as::<W, { Tag::Object }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
+                this.print_as::<W, { Tag::Object }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
             }
-            Tag::Function => self
+            Tag::Function => this
                 .print_as::<W, { Tag::Function }, ENABLE_ANSI_COLORS>(writer, value, result.cell),
             Tag::Class => {
-                self.print_as::<W, { Tag::Class }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
+                this.print_as::<W, { Tag::Class }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
             }
             Tag::Error => {
-                self.print_as::<W, { Tag::Error }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
+                this.print_as::<W, { Tag::Error }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
             }
-            Tag::TypedArray => self
+            Tag::TypedArray => this
                 .print_as::<W, { Tag::TypedArray }, ENABLE_ANSI_COLORS>(writer, value, result.cell),
             Tag::Map => {
-                self.print_as::<W, { Tag::Map }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
+                this.print_as::<W, { Tag::Map }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
             }
             Tag::Set => {
-                self.print_as::<W, { Tag::Set }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
+                this.print_as::<W, { Tag::Set }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
             }
             Tag::Symbol => {
-                self.print_as::<W, { Tag::Symbol }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
+                this.print_as::<W, { Tag::Symbol }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
             }
             Tag::BigInt => {
-                self.print_as::<W, { Tag::BigInt }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
+                this.print_as::<W, { Tag::BigInt }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
             }
-            Tag::GlobalObject => self
+            Tag::GlobalObject => this
                 .print_as::<W, { Tag::GlobalObject }, ENABLE_ANSI_COLORS>(
                     writer, value, result.cell,
                 ),
             Tag::Private => {
-                self.print_as::<W, { Tag::Private }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
+                this.print_as::<W, { Tag::Private }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
             }
             Tag::Promise => {
-                self.print_as::<W, { Tag::Promise }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
+                this.print_as::<W, { Tag::Promise }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
             }
             Tag::JSON => {
-                self.print_as::<W, { Tag::JSON }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
+                this.print_as::<W, { Tag::JSON }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
             }
-            Tag::NativeCode => self
+            Tag::NativeCode => this
                 .print_as::<W, { Tag::NativeCode }, ENABLE_ANSI_COLORS>(writer, value, result.cell),
             Tag::JSX => {
-                self.print_as::<W, { Tag::JSX }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
+                this.print_as::<W, { Tag::JSX }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
             }
             Tag::Event => {
-                self.print_as::<W, { Tag::Event }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
+                this.print_as::<W, { Tag::Event }, ENABLE_ANSI_COLORS>(writer, value, result.cell)
             }
-        };
-        self.global_this = prev_global_this;
-        r
+        }
     }
 }
 
@@ -2971,17 +2887,16 @@ impl JestPrettyFormat {
                 writer.write_all(b"StringMatching ");
             }
 
-            let original_quote_strings = *this.amf_quote_strings();
+            let mut this = SetForScope::saving(this, |this| this.amf_quote_strings());
             if test_value.is_reg_exp() {
                 *this.amf_quote_strings() = false;
             }
             this.amf_print_as::<W, ENABLE_ANSI_COLORS>(
                 bun_jsc::FormatTag::String, &mut *writer.ctx, test_value, JSType::String,
             )?;
-            *this.amf_quote_strings() = original_quote_strings;
         } else if let Some(instance) = value.as_class_ref::<expect::ExpectCustomAsymmetricMatcher>() {
             let printed = expect::ExpectCustomAsymmetricMatcher::custom_print(
-                instance, value, this.amf_global_this(), &mut *writer.ctx, true,
+                &instance, value, this.amf_global_this(), &mut *writer.ctx, true,
             )
             .expect("unreachable");
             if !printed {
@@ -3062,6 +2977,12 @@ impl Kind {
     }
 }
 
+type Each<'a> = &'a mut dyn FnMut(JSValue, JSValue) -> JsResult<()>;
+
+extern "C" fn call_each(each: &mut Each<'_>, first: JSValue, second: JSValue) -> bool {
+    each(first, second).is_ok()
+}
+
 fn for_each_sorted_property(
     global: &JSGlobalObject,
     object: JSValue,
@@ -3078,28 +2999,23 @@ fn for_each_property(
     format: SnapshotFormat,
     is_sorted: bool,
     max_width: u32,
-    each: &mut dyn FnMut(JSValue, JSValue) -> JsResult<()>,
+    mut each: Each<'_>,
 ) -> JsResult<()> {
-    type Each<'a> = &'a mut dyn FnMut(JSValue, JSValue) -> JsResult<()>;
     unsafe extern "C" {
-        safe fn SnapshotFormat__forEachProperty(
+        fn SnapshotFormat__forEachProperty(
             global: &JSGlobalObject,
             object: JSValue,
             is_for_vitest: bool,
             is_sorted: bool,
             max_width: u32,
             each: *mut c_void,
-            call: extern "C" fn(*mut c_void, JSValue, JSValue) -> bool,
+            call: extern "C" fn(&mut Each<'_>, JSValue, JSValue) -> bool,
         );
     }
-    extern "C" fn call(each: *mut c_void, key: JSValue, value: JSValue) -> bool {
-        // SAFETY: `each` is the `Each` below, which outlives the walk.
-        (unsafe { &mut *each.cast::<Each<'_>>() })(key, value).is_ok()
-    }
-    let mut each: Each<'_> = each;
-    jsc::host_fn::from_js_host_call_generic(global, || {
-        let is_for_vitest = format == SnapshotFormat::Vitest;
-        SnapshotFormat__forEachProperty(global, object, is_for_vitest, is_sorted, max_width, (&raw mut each).cast::<c_void>(), call)
+    let is_for_vitest = format == SnapshotFormat::Vitest;
+    // SAFETY: C++ calls `call_each` with `each`, one call at a time, and keeps neither.
+    jsc::host_fn::from_js_host_call_generic(global, || unsafe {
+        SnapshotFormat__forEachProperty(global, object, is_for_vitest, is_sorted, max_width, (&raw mut each).cast(), call_each)
     })
 }
 
@@ -3293,9 +3209,9 @@ pub(crate) fn write_name_of_matcher(global: &JSGlobalObject, value: JSValue, out
             name(matcher.flags, "StringMatching", "StringNotMatching")
         } else if let Some(matcher) = value.as_class_ref::<expect::ExpectCloseTo>() {
             name(matcher.flags, "NumberCloseTo", "NumberNotCloseTo")
-        } else if value.as_class_ref::<expect::ExpectAny>().is_some() {
+        } else if value.is::<expect::ExpectAny>() {
             "Any"
-        } else if value.as_class_ref::<expect::ExpectAnything>().is_some() {
+        } else if value.is::<expect::ExpectAnything>() {
             "Anything"
         } else if let Some(matcher) = value.as_class_ref::<expect::ExpectCustomAsymmetricMatcher>() {
             let Some(matcher_fn) = js_ExpectCustomAsymmetricMatcher::matcher_fn_get_cached(value) else { return Ok(false) };
@@ -3349,7 +3265,7 @@ fn deep_merge_array(global: &JSGlobalObject, target: JSValue, source: JSValue, f
 }
 
 fn is_any_or_anything(value: JSValue) -> bool {
-    value.as_class_ref::<expect::ExpectAny>().is_some() || value.as_class_ref::<expect::ExpectAnything>().is_some()
+    value.is::<expect::ExpectAny>() || value.is::<expect::ExpectAnything>()
 }
 
 fn is_text(global: &JSGlobalObject, value: JSValue, text: &[u8]) -> JsResult<bool> {
@@ -3384,26 +3300,21 @@ fn for_each_of_collection(
     collection: JSValue,
     method: JSValue,
     max_width: u32,
-    each: &mut dyn FnMut(JSValue, JSValue) -> JsResult<()>,
+    mut each: Each<'_>,
 ) -> JsResult<bool> {
-    type Each<'a> = &'a mut dyn FnMut(JSValue, JSValue) -> JsResult<()>;
     unsafe extern "C" {
-        safe fn SnapshotFormat__forEachOfCollection(
+        fn SnapshotFormat__forEachOfCollection(
             global: &JSGlobalObject,
             collection: JSValue,
             method: JSValue,
             max_width: u32,
             each: *mut c_void,
-            call: extern "C" fn(*mut c_void, JSValue, JSValue) -> bool,
+            call: extern "C" fn(&mut Each<'_>, JSValue, JSValue) -> bool,
         ) -> bool;
     }
-    extern "C" fn call(each: *mut c_void, first: JSValue, second: JSValue) -> bool {
-        // SAFETY: `each` is the `Each` below, which outlives the walk.
-        (unsafe { &mut *each.cast::<Each<'_>>() })(first, second).is_ok()
-    }
-    let mut each: Each<'_> = each;
-    jsc::host_fn::from_js_host_call_generic(global, || {
-        SnapshotFormat__forEachOfCollection(global, collection, method, max_width, (&raw mut each).cast::<c_void>(), call)
+    // SAFETY: C++ calls `call_each` with `each`, one call at a time, and keeps neither.
+    jsc::host_fn::from_js_host_call_generic(global, || unsafe {
+        SnapshotFormat__forEachOfCollection(global, collection, method, max_width, (&raw mut each).cast(), call_each)
     })
 }
 
@@ -3532,7 +3443,7 @@ impl JestPrettyFormat {
         let mut expected = ExpectedText { rest: saved, differs: &differs };
         let mut formatter = Formatter::new(global);
         formatter.quote_strings = true;
-        formatter.like_older_bun = Some(&differs);
+        formatter.purpose = Purpose::LikeOlderBun { differs: &differs };
         let tag = Tag::get(value, global)?;
         let mut bridge = AsFmt::new(&mut expected);
         formatter.format::<_, false>(tag, &mut bun_io::write::FmtAdapter::new(&mut bridge), value, global)?;
@@ -3551,13 +3462,15 @@ impl JestPrettyFormat {
     ) -> JsResult<bool> {
         let mut formatter = Formatter::new(global);
         formatter.snapshot_format = format;
-        formatter.serializers = Self::serializers(global)?;
+        if let Some(plugins) = Self::serializers(global)? {
+            formatter.purpose = Purpose::WithSerializers(Serializers { plugins, config: None });
+        }
         if !format.is_pretty_format() {
             formatter.quote_strings = true;
             let tag = Tag::get(value, global)?;
             let mut bridge = AsFmt::new(out);
             formatter.format::<_, false>(tag, &mut bun_io::write::FmtAdapter::new(&mut bridge), value, global)?;
-            return Ok(formatter.same_as_older_bun && formatter.serializers.is_none());
+            return Ok(formatter.same_as_older_bun && !formatter.has_serializers());
         }
 
         let value = match property_matchers {
@@ -3709,10 +3622,8 @@ impl Formatter<'_> {
     }
 
     fn deeper<R>(&mut self, print: impl FnOnce(&mut Self) -> R) -> R {
-        self.depth += 1;
-        let result = print(self);
-        self.depth -= 1;
-        result
+        let depth = self.depth + 1;
+        print(&mut SetForScope::new(self, |this| &mut this.depth, depth))
     }
 
     fn print_indented(
@@ -3721,11 +3632,10 @@ impl Formatter<'_> {
         print_items: &mut dyn FnMut(&mut Self, &mut Vec<u8>) -> JsResult<()>,
     ) -> JsResult<()> {
         let empty = out.len();
-        let items_of_outer = core::mem::take(&mut self.items);
-        self.indent += 1;
-        let result = print_items(self, out);
-        self.indent -= 1;
-        self.items = items_of_outer;
+        let result = {
+            let mut indented = IndentScope::new(self);
+            print_items(&mut SetForScope::new(&mut *indented, |this| &mut this.items, 0), out)
+        };
         if out.len() != empty {
             self.new_line(out);
         }
@@ -3785,17 +3695,16 @@ impl Formatter<'_> {
             return Err(global.throw_stack_overflow());
         }
         self.check_length(out.len())?;
-        if self.serializers.is_some() && self.print_with_serializer(out, value)? {
+        if self.has_serializers() && self.print_with_serializer(out, value)? {
             return Ok(());
         }
 
         let start = out.len();
         if value.is_empty_or_undefined_or_null() {
             out.extend_from_slice(if value.is_null() { b"null" } else { b"undefined" });
-        } else if value.is_boolean() {
-            out.extend_from_slice(if value.to_boolean() { b"true" } else { b"false" });
-        } else if value.is_number() {
-            let number = value.as_number();
+        } else if let Some(boolean) = value.get_boolean() {
+            out.extend_from_slice(if boolean { b"true" } else { b"false" });
+        } else if let Some(number) = value.get_number() {
             if number == 0.0 && number.is_sign_negative() {
                 out.push(b'-');
             }
@@ -4093,7 +4002,7 @@ impl Formatter<'_> {
         let function = member(global, collection, method)?;
         let max_width = self.max_width;
         let rest = if has_size && self.snapshot_format == SnapshotFormat::Vitest {
-            Some(member(global, collection, "size")?).filter(|size| size.is_number()).map(|size| size.as_number() - f64::from(max_width))
+            member(global, collection, "size")?.get_number().map(|size| size - f64::from(max_width))
         } else {
             None
         };
@@ -4178,7 +4087,7 @@ impl Formatter<'_> {
         let calls = member(global, member(global, mock_function, "mock")?, "calls")?;
         let length = member(global, calls, "length")?;
         // Vitest: `length !== 0`. Jest: `length > 0`.
-        let has_calls = if is_vitest { !length.is_number() || length.as_number() != 0.0 } else { to_number(global, length)? > 0.0 };
+        let has_calls = if is_vitest { length.get_number() != Some(0.0) } else { to_number(global, length)? > 0.0 };
         if !has_calls {
             return Ok(());
         }
@@ -4281,14 +4190,14 @@ impl Formatter<'_> {
                 }
             }
             out.push(b'>');
-        } else if value.as_class_ref::<expect::ExpectAny>().is_some() {
+        } else if value.is::<expect::ExpectAny>() {
             let Some(constructor) = js_ExpectAny::constructor_value_get_cached(value) else { return Ok(false) };
             out.extend_from_slice(b"Any<");
             let name = constructor.get_class_name(global)?;
             let name = name.to_utf8();
             out.extend_from_slice(if name.slice().is_empty() { b"<anonymous>" } else { name.slice() });
             out.push(b'>');
-        } else if value.as_class_ref::<expect::ExpectAnything>().is_some() {
+        } else if value.is::<expect::ExpectAnything>() {
             out.extend_from_slice(b"Anything");
         } else {
             return Ok(false);
@@ -4400,8 +4309,7 @@ impl Formatter<'_> {
             return Ok(());
         }
         out.extend_from_slice(b" {");
-        self.depth += 1;
-        let result = self.print_indented(out, &mut |this, out| {
+        self.deeper(|this| this.print_indented(out, &mut |this, out| {
             let mut i = 0;
             // The plugin re-reads `_keys` and its length on every iteration, so don't hoist them.
             while i < length_of(global, member(global, record, "_keys")?)? {
@@ -4420,9 +4328,7 @@ impl Formatter<'_> {
                 this.end_item(out);
             }
             Ok(())
-        });
-        self.depth -= 1;
-        result?;
+        }))?;
         out.push(b'}');
         Ok(())
     }
@@ -4441,9 +4347,9 @@ impl Formatter<'_> {
         out.extend_from_slice(tag);
 
         let after_tag = out.len();
-        self.indent += 1;
-        let printed_props = props.map_or(Ok(()), |props| {
-            for_each_sorted_property(global, props, self.snapshot_format, &mut |key, value| {
+        if let Some(props) = props {
+            let mut this = IndentScope::new(self);
+            for_each_sorted_property(global, props, this.snapshot_format, &mut |key, value| {
                 if !key.is_string() || value.is_undefined() {
                     return Ok(());
                 }
@@ -4451,40 +4357,39 @@ impl Formatter<'_> {
                 if skip_children_prop && key.eq_ascii(b"children") {
                     return Ok(());
                 }
-                if self.snapshot_format == SnapshotFormat::Vitest
+                if this.snapshot_format == SnapshotFormat::Vitest
                     && value.is_string_literal()
                     && is_hidden_by_vitest(value.to_bun_string(global)?.to_utf8().slice())
                 {
                     return Ok(());
                 }
-                self.new_line(out);
+                this.new_line(out);
                 out.extend_from_slice(key.to_utf8().slice());
                 out.push(b'=');
                 // Print it on its own line inside the braces, then drop that line break if it fit on one line.
                 let braces = !value.is_string_literal();
                 let open = out.len() + 1;
-                self.indent += 1;
-                if braces {
-                    out.push(b'{');
-                    self.new_line(out);
-                }
-                let start = out.len();
-                let result = self.print_child(out, value);
-                self.indent -= 1;
-                result?;
+                let start = {
+                    let mut this = IndentScope::new(&mut *this);
+                    if braces {
+                        out.push(b'{');
+                        this.new_line(out);
+                    }
+                    let start = out.len();
+                    this.print_child(out, value)?;
+                    start
+                };
                 if braces {
                     if strings::contains_char(&out[start..], b'\n') {
-                        self.new_line(out);
+                        this.new_line(out);
                     } else {
                         out.drain(open..start);
                     }
                     out.push(b'}');
                 }
                 Ok(())
-            })
-        });
-        self.indent -= 1;
-        printed_props?;
+            })?;
+        }
         let has_props = out.len() != after_tag;
         if has_props {
             self.new_line(out);
@@ -4493,14 +4398,12 @@ impl Formatter<'_> {
         let end_of_open_tag = out.len();
         out.push(b'>');
         if let Some(children) = children {
-            self.indent += 1;
-            let result = if skip_children_prop {
-                self.print_flattened_children(out, children)
+            let mut this = IndentScope::new(self);
+            if skip_children_prop {
+                this.print_flattened_children(out, children)?;
             } else {
-                self.print_mapped_children(out, children)
-            };
-            self.indent -= 1;
-            result?;
+                this.print_mapped_children(out, children)?;
+            }
         }
         if out.len() == end_of_open_tag + 1 {
             out.truncate(end_of_open_tag);
@@ -4657,9 +4560,7 @@ impl JestPrettyFormat {
         }
 
         let utils_value = expect::ExpectMatcherUtils::singleton(global);
-        let Some(utils) = expect::ExpectMatcherUtils::from_js(utils_value) else { return Ok(()) };
-        // SAFETY: `utils_value` is on the stack and owns the payload.
-        let utils = unsafe { &*utils };
+        let Some(utils) = expect::ExpectMatcherUtils::from_js(&utils_value) else { return Ok(()) };
 
         let is_of_file = expect::Expect::is_called_by_test_file(global);
         let serializers = JSValue::create_empty_array(global, 0)?;
@@ -4683,10 +4584,8 @@ impl JestPrettyFormat {
     #[optimize(size)]
     fn serializers(global: &JSGlobalObject) -> JsResult<Option<JSValue>> {
         let utils_value = expect::ExpectMatcherUtils::singleton(global);
-        let Some(utils) = expect::ExpectMatcherUtils::from_js(utils_value) else { return Ok(None) };
-        // SAFETY: `utils_value` is on the stack and owns the payload.
-        let utils = unsafe { &*utils };
-        let file = super::jest::Jest::file_generation(global);
+        let Some(utils) = expect::ExpectMatcherUtils::from_js(&utils_value) else { return Ok(None) };
+        let file = super::jest::Jest::file_generation();
         let is_same_file = utils.serializers_file.replace(file) == file;
         let Some(serializers) = js_ExpectMatcherUtils::snapshot_serializers_get_cached(utils_value) else {
             return Ok(None);
@@ -4760,11 +4659,12 @@ impl JestPrettyFormat {
         let mut formatter = Formatter::new(global);
         formatter.snapshot_format = SnapshotFormat::Jest;
         if config.is_object() {
-            formatter.config = Some(config);
             if first_truthy(global, config, &["printShadowRoot"])?.is_some() {
                 formatter.snapshot_format = SnapshotFormat::Vitest;
             }
-            formatter.serializers = config.get(global, "plugins")?.filter(|plugins| plugins.is_array());
+            if let Some(plugins) = config.get(global, "plugins")?.filter(|plugins| plugins.is_array()) {
+                formatter.purpose = Purpose::WithSerializers(Serializers { plugins, config: Some(config) });
+            }
         }
         if refs.is_array() {
             let mut iter = refs.array_iterator(global)?;
@@ -4804,8 +4704,8 @@ impl Formatter<'_> {
     #[inline(never)]
     fn print_with_serializer(&mut self, out: &mut Vec<u8>, value: JSValue) -> JsResult<bool> {
         let global = self.global_this;
-        let Some(serializers) = self.serializers else { return Ok(false) };
-        let mut iter = serializers.array_iterator(global)?;
+        let Purpose::WithSerializers(serializers) = self.purpose else { return Ok(false) };
+        let mut iter = serializers.plugins.array_iterator(global)?;
         while let Some(plugin) = iter.next()? {
             if !plugin.is_object() {
                 continue;
@@ -4814,7 +4714,7 @@ impl Formatter<'_> {
             if !test.call(global, plugin, &[value])?.to_boolean() {
                 continue;
             }
-            let printed = self.call_serializer(plugin, value)?;
+            let printed = self.call_serializer(serializers, plugin, value)?;
             write_printed_by_plugin(global, out, printed)?;
             return Ok(true);
         }
@@ -4822,12 +4722,12 @@ impl Formatter<'_> {
     }
 
     #[optimize(size)]
-    fn call_serializer(&mut self, plugin: JSValue, value: JSValue) -> JsResult<JSValue> {
+    fn call_serializer(&mut self, Serializers { plugins, config }: Serializers, plugin: JSValue, value: JSValue) -> JsResult<JSValue> {
         let global = self.global_this;
         let text = |text: &'static str| bun_core::String::static_(text).to_js(global);
         let spaces = |levels: u32| bun_jsc::bun_string_jsc::create_utf8_for_js(global, &vec![b' '; levels as usize * 2]);
 
-        let config = if let Some(config) = self.config {
+        let config = if let Some(config) = config {
             config
         } else {
             let no_color = JSValue::create_empty_object(global, 2);
@@ -4847,7 +4747,7 @@ impl Formatter<'_> {
             config.put(global, b"maxDepth", JSValue::js_number(f64::INFINITY));
             config.put(global, b"maxWidth", JSValue::js_number(f64::INFINITY));
             config.put(global, b"min", JSValue::FALSE);
-            config.put(global, b"plugins", self.serializers.unwrap_or(JSValue::UNDEFINED));
+            config.put(global, b"plugins", plugins);
             config.put(global, b"printBasicPrototype", JSValue::FALSE);
             config.put(global, b"printFunctionName", JSValue::FALSE);
             config.put(global, b"spacingInner", text("\n")?);
@@ -4855,7 +4755,7 @@ impl Formatter<'_> {
             if self.snapshot_format == SnapshotFormat::Vitest {
                 config.put(global, b"printShadowRoot", JSValue::TRUE);
             }
-            self.config = Some(config);
+            self.purpose = Purpose::WithSerializers(Serializers { plugins, config: Some(config) });
             config
         };
         let indentation = spaces(self.indent)?;

@@ -1,11 +1,16 @@
 export type FeatureName = string;
 export type ObjectFormat = "elf" | "macho" | "coff";
 export type StubKind = "Abort" | "Throw" | "ReturnUndefined" | "ReturnDefault";
-export type EnteredFrom = "program" | "startup" | "command-line";
+export type EnteredFrom = "program" | "startup" | "command-line" | "compiled-code";
 
 export const objectFormats = ["elf", "macho", "coff"] as const satisfies readonly ObjectFormat[];
 export const stubKinds = ["Abort", "Throw", "ReturnUndefined", "ReturnDefault"] as const satisfies readonly StubKind[];
-export const enteredFromValues = ["program", "startup", "command-line"] as const satisfies readonly EnteredFrom[];
+export const enteredFromValues = [
+  "program",
+  "startup",
+  "command-line",
+  "compiled-code",
+] as const satisfies readonly EnteredFrom[];
 
 export const firstEmbedderFeatureIndex = 128;
 export const featureIndexLimit = 512;
@@ -44,6 +49,9 @@ export interface IcuDataLine {
   byLocale: boolean;
   features: FeatureName[];
 }
+
+/** Guards the functions of `BuiltinUses.functions`. */
+export const featureOfBuiltinFunctions: FeatureName = "BuiltinFunctions";
 
 export interface FeatureModel {
   features: Feature[];
@@ -97,8 +105,16 @@ export interface BuiltinEntry {
   isReadByName?: boolean;
 }
 
+/** A function in a property table that no feature guards. An executable has it if its program may come to it. */
+export interface BuiltinFunction {
+  id: number;
+  holder: number;
+  nativeSymbols: string[];
+}
+
 export interface BuiltinUses {
   entries: BuiltinEntry[];
+  functions?: BuiltinFunction[];
   /** The id of each built-in that code of the engine names, at its position in the engine's list of names. */
   namedByEngine?: number[];
 }
@@ -167,6 +183,8 @@ export interface Partition {
   groupOfSet: Map<number, number>;
   removableBytes: Map<number, number>;
   featuresNearMinimum: number[];
+  /** The built-ins of each function group. A member of a set that is not below `featureIndexLimit` is the number of a group above it. */
+  functionGroups: number[][];
   /** The sections that are in the image without a known reference. */
   unexplained: number[];
   unexplainedBytes: number;
@@ -247,6 +265,7 @@ export interface TrimTable {
   baseAddress: number;
   edges: FeatureEdge[];
   sets: number[][];
+  functionGroups?: number[][];
   ranges: RemovableRange[];
   icuPackages: IcuPackage[];
   icuLanguages: IcuLanguage[];

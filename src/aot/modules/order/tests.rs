@@ -17,7 +17,6 @@ fn with_order<R>(
     })
 }
 
-// What `read` says of each site of the first file.
 fn sites_of_first<T>(files: &Sources<'_>, read: impl Fn(&PlannedSite) -> T) -> Vec<T> {
     with_order(files, |input, _, sites| {
         let sites = sites.of(file_named(input, files[0].0)).iter();
@@ -39,10 +38,6 @@ fn files_that<'n>(
 
 fn half<'n>(files: &Sources<'n>) -> Vec<&'n str> {
     files_that(files, EvaluationOrder::half)
-}
-
-fn exposed<'n>(files: &Sources<'n>) -> Vec<&'n str> {
-    files_that(files, EvaluationOrder::exposed)
 }
 
 const LEAF: (&str, &str) = ("leaf.cjs", "exports.x = 1;");
@@ -148,7 +143,6 @@ fn a_chain_of_requires_is_seen_whole() {
         ("c.cjs", "exports.x = 1;"),
     ];
     assert!(half(&files).is_empty());
-    assert!(exposed(&files).is_empty());
 }
 
 #[test]
@@ -166,7 +160,6 @@ fn the_modules_of_a_cycle_are_seen_half_done() {
         ("c.cjs", "exports.x = 1;"),
     ];
     assert_eq!(half(&files), ["a.cjs", "b.cjs"]);
-    assert!(exposed(&files).is_empty());
 }
 
 #[test]
@@ -198,7 +191,6 @@ fn a_cycle_of_imports_and_requires_counts() {
     assert_eq!(half(&files), ["a.mjs", "b.cjs"]);
 }
 
-// A callback may run the function while the body of any module runs, also of one that the target asks for.
 #[test]
 fn what_a_late_site_may_run_is_exposed() {
     let files = [
@@ -207,21 +199,136 @@ fn what_a_late_site_may_run_is_exposed() {
             "exports.f = () => require('./a.cjs'); require('./c.cjs');",
         ),
         ("a.cjs", "require('./b.cjs');"),
-        ("b.cjs", "exports.x = 1;"),
+        ("b.cjs", "exports.x = console.log();"),
         ("c.cjs", "exports.x = 1;"),
     ];
-    assert_eq!(exposed(&files), ["a.cjs", "b.cjs"]);
     assert_eq!(half(&files), ["a.cjs", "b.cjs"]);
 }
 
 #[test]
-fn what_an_import_call_names_is_exposed() {
-    let files = [
-        ("main.cjs", "import('./a.cjs');"),
-        ("a.cjs", "require('./b.cjs');"),
-        ("b.cjs", "exports.x = 1;"),
+fn an_import_call_never_finds_a_commonjs_file_half_done() {
+    let a = ("a.cjs", "require('./b.cjs');");
+    let b = ("b.cjs", "exports.x = console.log();");
+    let calls = [
+        "import('./a.cjs');",
+        "exports.f = () => import('./a.cjs');",
+        "exports.f = (name) => import(`./${name}.cjs`);",
+        "import('./m.mjs');",
     ];
-    assert_eq!(exposed(&files), ["a.cjs", "b.cjs"]);
+    for call in calls {
+        let files = [
+            ("main.cjs", call),
+            a,
+            b,
+            ("m.mjs", "import './a.cjs'; export const x = 1;"),
+        ];
+        for runs_tests in [false, true] {
+            with_graph(&files, |_, input| {
+                let input = &BindInput {
+                    runs_tests,
+                    ..*input
+                };
+                let scans = scan_files(input);
+                let modules = collect_modules(input, &scans);
+                let (order, _) = compute_order(input, &scans, &modules);
+                for name in ["a.cjs", "b.cjs"] {
+                    let file = ModuleRef::File(file_named(input, name));
+                    assert!(!order.half(file), "{call}, tests: {runs_tests}");
+                }
+            });
+        }
+    }
+    let ring = [
+        ("main.cjs", "require('./a.cjs');"),
+        ("a.cjs", "import('./b.cjs'); exports.x = console.log();"),
+        ("b.cjs", "require('./a.cjs');"),
+    ];
+    assert!(half(&ring).is_empty());
+    let drains = [("main.cjs", "import('./a.cjs'); require('bun:jsc');"), a, b];
+    assert_eq!(half(&drains), ["a.cjs", "b.cjs"]);
+    let also_late = [
+        (
+            "main.cjs",
+            "import('./a.cjs'); exports.f = () => require('./b.cjs');",
+        ),
+        a,
+        b,
+    ];
+    assert_eq!(half(&also_late), ["b.cjs"]);
+    let late_behind_the_call = [
+        (
+            "main.cjs",
+            "import('./m.mjs'); exports.f = () => require('./m.mjs');",
+        ),
+        ("m.mjs", "import './a.cjs'; export const x = 1;"),
+        a,
+        b,
+    ];
+    let found = half(&late_behind_the_call);
+    assert!(found.contains(&"a.cjs") && found.contains(&"b.cjs"));
+}
+
+#[test]
+fn a_file_that_runs_its_own_code_alone_is_never_found_half_done() {
+    let quiet = [
+        "exports.x = 1;",
+        "exports.x = exports.y = void 0; exports.y = function () {};",
+        "const keys = { a: Symbol('a'), b: Symbol() }; module.exports = keys;",
+        "const b = require('./b.cjs'); module.exports = { b, f() { return b.x; } };",
+        "class A { x = console.log(); get y() { return 1; } static f() {} } module.exports = A;",
+        "'use strict'; Object.defineProperty(exports, '__esModule', { value: true }); exports.x = 1;",
+        "exports = module.exports = { a: [1, 'b'] }; module.exports.c = () => 2;",
+        "module.exports = exports = { a: 1 }; exports.b = exports.c = 2;",
+        "exports = module.exports = function () {}; const y = exports.x;",
+        "module.exports = { get x() { return console.log(); } }; const y = exports.x;",
+        "class A { constructor(a, b = console.log()) {} static f({ c = console.log() }) {} } module.exports = A;",
+    ];
+    let loud = [
+        "exports.x = globalThis.run();",
+        "exports.x = new Map();",
+        "const { x } = require('./b.cjs'); exports.x = x;",
+        "exports.x = require('./b.cjs').x;",
+        "exports.x = Symbol({ toString: globalThis.run });",
+        "class A { static x = globalThis.run(); }",
+        "class A { static { globalThis.run(); } }",
+        "class A { [globalThis.run()]() {} }",
+        "class A extends globalThis.Base {}",
+        "class A { static set x(y) { globalThis.run(); } } module.exports = A; module.exports.x = 1;",
+        "class A { static set x(y) { globalThis.run(); } } module.exports = A; exports = {}; module.exports.x = 1;",
+        "module.exports = { set x(y) { globalThis.run(); } }; module.exports.x = 1;",
+        "exports = module.exports = { set x(y) { globalThis.run(); } }; module.exports.x = 1;",
+        "const above = { set x(y) { globalThis.run(); } }; module.exports = { __proto__: above }; module.exports.x = 1;",
+        "const above = { get x() { return globalThis.run(); } }; exports = { __proto__: above }; const y = exports.x;",
+        "exports = { get x() { return globalThis.run(); } }; const y = exports.x;",
+        "const a = { get x() { return globalThis.run(); } }; exports = a; const y = exports.x;",
+        "const a = {}; module.exports = { ...a };",
+        "const a = {}; module.exports = { [a]: 1 };",
+        "const a = {}; exports.x = `${a}`;",
+        "const { x = globalThis.run() } = {};",
+        "class A { constructor(@globalThis.inject a) {} } module.exports = A;",
+        "class A { f(@globalThis.inject a) {} } module.exports = A;",
+        "class A { @globalThis.decorate f() {} } module.exports = A;",
+        "class A { static accessor x = globalThis.run(); }",
+        "exports.__proto__ = globalThis.above;",
+        "Object.defineProperty(exports, 'x', { get: globalThis.run });",
+        "if (globalThis.x) exports.x = 1;",
+        "exports.x = `${globalThis.x}`;",
+        "const loud = require('./loud.cjs'); exports.x = 1;",
+    ];
+    let files_with = |a| {
+        [
+            ("main.cjs", "exports.f = () => require('./a.cjs');"),
+            ("a.cjs", a),
+            ("b.cjs", "exports.x = 1;"),
+            ("loud.cjs", "globalThis.run();"),
+        ]
+    };
+    for a in quiet {
+        assert!(half(&files_with(a)).is_empty(), "{a}");
+    }
+    for a in loud {
+        assert!(half(&files_with(a)).contains(&"a.cjs"), "{a}");
+    }
 }
 
 #[test]
@@ -231,9 +338,196 @@ fn what_a_computed_require_may_name_is_exposed() {
             "main.cjs",
             "module.exports = (name) => require(`./pages/${name}.js`);",
         ),
-        ("pages/home.js", "exports.x = 1;"),
+        ("pages/home.js", "exports.x = console.log();"),
     ];
-    assert_eq!(exposed(&files), ["pages/home.js"]);
+    assert_eq!(half(&files), ["pages/home.js"]);
+}
+
+#[test]
+fn what_a_load_by_an_unknown_name_may_find_is_exposed() {
+    let main = (
+        "main.cjs",
+        "require('./served.cjs'); require('./asker.cjs');",
+    );
+    let asker = (
+        "asker.cjs",
+        "exports.seen = typeof require('./served.cjs');",
+    );
+    let loads_by_unknown_name = [
+        main,
+        (
+            "served.cjs",
+            "console.log('./asker.cjs'); require(process.env.PLUG); module.exports = function () {};",
+        ),
+        asker,
+    ];
+    assert_eq!(
+        half(&loads_by_unknown_name),
+        ["main.cjs", "served.cjs", "asker.cjs"]
+    );
+    let only_spells = [
+        main,
+        (
+            "served.cjs",
+            "console.log('./asker.cjs'); module.exports = function () {};",
+        ),
+        asker,
+    ];
+    assert!(half(&only_spells).is_empty());
+}
+
+#[test]
+fn the_main_entry_point_that_an_unknown_name_may_find_is_seen_half_done() {
+    let main = (
+        "main.cjs",
+        "require('./asker.cjs'); module.exports = function () {};",
+    );
+    let page = ("pages/home.js", "exports.x = console.log();");
+    let rows: [(&str, &[&str]); 4] = [
+        ("require(process.argv[1]);", &["main.cjs"]),
+        (
+            "require(require('node:path').resolve(process.argv[1]));",
+            &["main.cjs"],
+        ),
+        (
+            "require(`./pages/${process.argv[2]}.js`);",
+            &["pages/home.js"],
+        ),
+        ("console.log(process.argv[1]);", &[]),
+    ];
+    for (asker, seen_half_done) in rows {
+        let files = [main, ("asker.cjs", asker), page];
+        assert_eq!(half(&files), seen_half_done, "{asker}");
+    }
+}
+
+#[test]
+fn the_main_entry_point_is_seen_half_done_where_a_package_is_left_out() {
+    let files = [
+        (
+            "main.cjs",
+            "require('./asker.cjs'); module.exports = function () {};",
+        ),
+        ("asker.cjs", "exports.x = 1;"),
+    ];
+    let packages = [b"left-out".to_vec()];
+    let rows: [(&[Vec<u8>], bool, &[&str]); 3] = [
+        (&packages, false, &["main.cjs"]),
+        (&packages, true, &[]),
+        (&[], false, &[]),
+    ];
+    for (external_packages, runs_tests, seen_half_done) in rows {
+        with_graph(&files, |_, input| {
+            let input = &BindInput {
+                external_packages,
+                runs_tests,
+                ..*input
+            };
+            let scans = scan_files(input);
+            let modules = collect_modules(input, &scans);
+            let (order, _) = compute_order(input, &scans, &modules);
+            let is_half = |name: &&str| order.half(ModuleRef::File(file_named(input, name)));
+            let half: Vec<&str> = files.iter().map(|file| file.0).filter(is_half).collect();
+            assert_eq!(half, seen_half_done, "in a test run: {runs_tests}");
+        });
+    }
+}
+
+#[test]
+fn an_es_module_that_a_made_name_may_require_during_its_load_is_left_to_the_loader() {
+    let all: &[&str] = &["main.cjs", "root.mjs", "asker.cjs", "asked.mjs"];
+    let rows: [(&str, &[&str]); 3] = [
+        ("require('./asked.mjs');", all),
+        ("require(process.env.NONE || './asked.mjs');", all),
+        ("require(process.env.NONE);", &[]),
+    ];
+    for (asker, left_to_loader) in rows {
+        let files = [
+            ("main.cjs", "require('./root.mjs');"),
+            ("root.mjs", "import './asker.cjs'; import './asked.mjs';"),
+            ("asker.cjs", asker),
+            ("asked.mjs", "import asker from './asker.cjs'; asker;"),
+        ];
+        let found = with_order(&files, |input, order, _| {
+            let marks = &order.parts.is_loaded_by_loader;
+            let is_left = |name: &&str| marks[file_named(input, name).idx()];
+            let names = files.iter().map(|file| file.0);
+            names.filter(is_left).collect::<Vec<_>>()
+        });
+        assert_eq!(found, left_to_loader, "{asker}");
+    }
+}
+
+#[test]
+fn a_require_in_the_body_of_a_file_may_find_what_another_file_has_written() {
+    let text = "globalThis.wanted = './asked.mjs';";
+    let no_text = "globalThis.wanted = process.env.NONE;";
+    let in_body = "require(globalThis.wanted);";
+    let under_try = "try { require(globalThis.wanted); } catch {}";
+    let in_function = "exports.load = name => require(name);";
+    let rows = [
+        (text, in_body, true),
+        (text, under_try, true),
+        (text, in_function, false),
+        (no_text, in_body, false),
+    ];
+    for (lays_name, asker, expected) in rows {
+        let main = format!("{lays_name} require('./root.mjs');");
+        let files = [
+            ("main.cjs", main.as_str()),
+            ("root.mjs", "import './asker.cjs'; import './asked.mjs';"),
+            ("asker.cjs", asker),
+            ("asked.mjs", "import asker from './asker.cjs'; asker;"),
+        ];
+        with_order(&files, |input, order, _| {
+            let marks = &order.parts.is_loaded_by_loader;
+            for file in &files {
+                let is_left = marks[file_named(input, file.0).idx()];
+                assert_eq!(is_left, expected, "{}: {main} {asker}", file.0);
+            }
+        });
+    }
+}
+
+#[test]
+fn a_made_name_leaves_the_cycle_to_the_loader_where_every_file_is_found_by_name() {
+    let files = [
+        ("main.cjs", "require('./root.mjs');"),
+        ("root.mjs", "import './asker.cjs'; import './asked.mjs';"),
+        ("asker.cjs", "require(process.env.NONE || './asked.mjs');"),
+        ("asked.mjs", "import asker from './asker.cjs'; asker;"),
+    ];
+    let packages = [b"left-out".to_vec()];
+    let (text, no_text) = (files[2].1, "require(process.env.NONE);");
+    let rows: [(&[Vec<u8>], bool, &str); 4] = [
+        (&[], true, text),
+        (&packages, false, text),
+        (&[], true, no_text),
+        (&packages, false, no_text),
+    ];
+    for (external_packages, runs_tests, asker) in rows {
+        let files = [files[0], files[1], ("asker.cjs", asker), files[3]];
+        with_graph(&files, |_, input| {
+            let input = &BindInput {
+                external_packages,
+                files_are_named_out_of_sight: !runs_tests,
+                runs_tests,
+                helpers_of_tests_name_files: runs_tests,
+                ..*input
+            };
+            let scans = scan_files(input);
+            let modules = collect_modules(input, &scans);
+            let (order, _) = compute_order(input, &scans, &modules);
+            assert!(order.parts.texts_that_spell_files.is_none());
+            let marks = &order.parts.is_loaded_by_loader;
+            let is_left = |file: &(&str, &str)| marks[file_named(input, file.0).idx()];
+            assert!(files.iter().all(is_left), "{asker}, tests: {runs_tests}");
+            assert!(
+                order.defers_cycles_to_loader(),
+                "{asker}, tests: {runs_tests}"
+            );
+        });
+    }
 }
 
 #[test]
@@ -269,7 +563,6 @@ fn the_loader_keeps_what_it_alone_can_load() {
     assert_eq!(evaluates(&plain), [true, true]);
 }
 
-// Whoever requires an ES module while its body runs gets an object without keys. The requests say where that happens, late ones too.
 #[test]
 fn the_loader_keeps_an_es_module_that_may_be_seen_half_done() {
     let cycle = [

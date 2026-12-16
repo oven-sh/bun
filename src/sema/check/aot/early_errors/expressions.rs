@@ -61,14 +61,17 @@ fn may_have_object_literal_early_errors(hir: &File) -> bool {
     proto_setters > 1
 }
 
-fn is_in_parameter_decorator(hir: &File, node: Node) -> bool {
+/// Whether `node` is code of a static block. The decorators and the key of a method belong to
+/// the code around its class.
+fn runs_in_static_block(hir: &File, node: Node) -> bool {
     let (mut below, mut above) = (node, hir.parent(node));
     loop {
         let kind = hir.kind(above);
+        let is_in_body = hir.kind(below) == Kind::Block || kind == Kind::ArrowFunction;
         match kind {
-            Kind::Parameter => return matches!(hir.data(below), NodeData::Modifier(_)),
-            Kind::SourceFile | Kind::Unknown | Kind::ClassStaticBlockDeclaration => return false,
-            _ if kind.is_function_like() => return false,
+            Kind::ClassStaticBlockDeclaration => return true,
+            Kind::SourceFile | Kind::Unknown => return false,
+            _ if kind.is_function_like() && is_in_body => return false,
             _ => (below, above) = (above, hir.parent(above)),
         }
     }
@@ -79,7 +82,7 @@ impl Checker<'_, '_> {
         let hir = self.hir(file);
         self.is_in_compile_build(file)
             && hir.rare_syntax & rare::SUSPENDS_IN_PARAMETERS != 0
-            && is_in_parameter_decorator(hir, node)
+            && runs_in_static_block(hir, node)
     }
 
     pub(super) fn check_expression_early_errors(&mut self, file: FileId) {
@@ -145,7 +148,6 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// `a?.b!`x``: what runs has no `!`, and an optional chain is no tag of a template.
     fn check_tag_behind_assertion(&mut self, file: FileId, e: ExprId) {
         let hir = self.hir(file);
         let ExprKind::TaggedTemplate(call) = hir[e].kind else {
@@ -165,7 +167,6 @@ impl Checker<'_, '_> {
         }
     }
 
-    // `bun run` reads the flags of every regular expression, also of one that nothing uses.
     fn check_regexp_flag_early_errors(&mut self, file: FileId, e: ExprId) {
         let ExprKind::Regex { flags, .. } = self.hir(file)[e].kind else {
             return;
@@ -236,7 +237,11 @@ impl Checker<'_, '_> {
             let at = self.span_of_token(file, name_pos);
             if is_on_super {
                 self.early_grammar_error_at(at, 1034, &[]);
-            } else if self.classes_enclosing_private_name(file, e).is_empty() {
+            } else if self
+                .classes_enclosing_private_name(file, e)
+                .next()
+                .is_none()
+            {
                 self.early_grammar_error_at(at, 18016, &[]);
             } else {
                 let written = self.declaration_name_at(file, name_pos);
@@ -246,7 +251,7 @@ impl Checker<'_, '_> {
         self.check_private_names(file);
         for &e in index.of(ExprTag::PrivateIdentifier).iter().filter(reached) {
             if !self.is_private_name_declared(file, e)
-                && !self.enclosing_classes(file, e).is_empty()
+                && self.enclosing_classes(file, e).next().is_some()
             {
                 let written = self.declaration_name_at(file, hir[e].pos);
                 self.early_grammar_error_at((file, hir[e].pos, 0), 1111, &[Arg::Bytes(&written)]);
@@ -279,6 +284,7 @@ impl Checker<'_, '_> {
             } else if matches!(hir[target].kind, ExprKind::Ident(_))
                 && (target != operand || is_parenthesized(hir, operand))
                 && self.is_strict_mode_code(file, hir.node(e))
+                && !self.names_member_of_container(file, target)
             {
                 self.early_error_at((file, hir[target].pos, 0), 1102, &[]);
             }
@@ -342,20 +348,13 @@ impl Checker<'_, '_> {
 
     fn check_import_call_early_errors(&mut self, file: FileId, e: ExprId) {
         let hir = self.hir(file);
-        let ExprKind::ImportCall { args } = hir[e].kind else {
+        let ExprKind::ImportCall { args, .. } = hir[e].kind else {
             return;
         };
         if is_operand_of_new(hir, e) {
             self.early_grammar_error_at((file, hir[e].pos, 0), 1109, &[]);
         }
         let specifier = hir.id_at(args, 0);
-        // `bun run` takes `meta` alone after `import.`.
-        let mut deferred = hir.deferred_import_calls.iter();
-        if deferred.any(|call| call.0 == specifier) {
-            let name = hir.node(e).with(Part::Name);
-            let words = [b"defer".as_slice(), b"import", b"meta"].map(Arg::Bytes);
-            self.early_grammar_error_on_node(file, name, 17012, &words);
-        }
         if args.len() > 2 || matches!(hir[specifier].kind, ExprKind::Missing) {
             self.early_grammar_error_on_node(file, e, 1450, &[]);
             return;

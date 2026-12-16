@@ -1,7 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { slot, unsupported } from "./harness/commands";
+import { test } from "./harness/default-timeout";
 
 const app = `{
   root: process.cwd(),
@@ -24,22 +25,21 @@ const late = {
 const seen: Record<string, [string, string]> = {
   "app is written in the literal of the call": [
     "program.mjs",
-    `${head}const server = Bun.serve({ port: 0, app: ${app} });\n${asks}`,
+    `${head}const server = Bun.serve({ port: 0, development: true, app: ${app} });\n${asks}`,
   ],
   "app comes into the literal by a spread": [
     "program.mjs",
-    `${head}const development = { app: ${app} };\nconst server = Bun.serve({ port: 0, ...development });\n${asks}`,
+    `${head}const development = { app: ${app} };\nconst server = Bun.serve({ port: 0, development: true, ...development });\n${asks}`,
   ],
   "the options go through a function that starts a plain server too": [
     "program.mjs",
-    `${head}function start(options) { return Bun.serve(options); }\nconst quiet = start({ port: 0, fetch() { return new Response("quiet"); } });\nquiet.stop(true);\nconst server = start({ port: 0, app: ${app} });\n${asks}`,
+    `${head}function start(options) { return Bun.serve(options); }\nconst quiet = start({ port: 0, fetch() { return new Response("quiet"); } });\nquiet.stop(true);\nconst server = start({ port: 0, development: true, app: ${app} });\n${asks}`,
   ],
   "the program is TypeScript": [
     "program.ts",
-    `${head}const server = Bun.serve({ port: 0, app: ${app} } as any);\n${asks}`,
+    `${head}const server = Bun.serve({ port: 0, development: true, app: ${app} } as any);\n${asks}`,
   ],
 };
-const notSeen = ["the options are parsed at run time", "app is stored into the options behind their literal"];
 
 async function run(cmd: string[], cwd: string) {
   await using child = Bun.spawn({
@@ -81,6 +81,5 @@ async function run(cmd: string[], cwd: string) {
         600_000,
       );
     }
-    for (const name of notSeen) test.todo(name);
   },
 );

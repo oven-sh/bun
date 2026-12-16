@@ -1,23 +1,29 @@
 use super::answers::{
     ClassDeclaration, ClassMember, ClassMemberSource, ClassRef, ClassShape, FunctionRef, GaveUp,
-    MemberName, ObjectMemberKind, PositionTypes,
+    MemberForm, MemberName, ObjectMemberKind, PositionTypes,
 };
 use super::class_stores::{
-    BindingStore, BindingStoreKind, StoreForm, StoreIndex, ThisOwner,
-    find_prototype_object_held_by, is_prototype_property,
+    BindingStore, BindingStoreKind, DefinedName, Definition, StoreForm, StoreIndex, StoredBy,
+    ThisOwner, WrittenStores, find_prototype_object_held_by, find_stored_function,
+    is_prototype_property,
 };
 use super::queries::Queries;
 use crate::atom::{Atom, known};
+use crate::bind::decorator_metadata::is_legacy_decorated_member;
 use crate::bind::{Bound, Decl, FnOwner, Parent, SymbolId};
 use crate::hir::{
-    self, ClassId, ExprId, ExprKind, Flags, FnId, FnKind, MemberId, MemberKind, ModifierKind,
-    PatKind, PropKey, TypeNodeId, has_body,
+    self, ClassId, ClassSide, ExprId, ExprKind, Flags, FnId, FnKind, MemberId, MemberKind,
+    ModifierKind, PatKind, PropKey, TypeNodeId, has_body,
 };
 use crate::program::{FileId, Sym};
 use crate::types::TypeId;
-use crate::util::{FxHashSet, SharedSort};
+use crate::util::{FxHashMap, FxHashSet, SharedSort};
+use std::cell::OnceCell;
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+/// A method that stores so many fields beside those of the constructor fills its objects: `init`, `reset`.
+const FEWEST_FIELDS_OF_INITIALIZER: usize = 4;
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
 enum StorePlace {
     Instance,
     Prototype,
@@ -31,13 +37,18 @@ struct StoreCandidate {
     store: ExprId,
     value: ExprId,
     form: StoreForm,
-    is_in_every_construction: bool,
+    stored_by: StoredBy,
+    defined: MemberForm,
+    birth: u32,
 }
 
 impl StoreCandidate {
-    fn source(&self) -> ClassMemberSource {
+    fn source(&self, names_defined_on_prototype: &FxHashSet<Atom>) -> ClassMemberSource {
         match self.place {
-            StorePlace::Instance => ClassMemberSource::ThisStore(self.store),
+            StorePlace::Instance => ClassMemberSource::ThisStore {
+                store: self.store,
+                may_be_defined_above: names_defined_on_prototype.contains(&self.name),
+            },
             StorePlace::Prototype => ClassMemberSource::PrototypeStore(self.store),
             StorePlace::Class => ClassMemberSource::StaticStore(self.store),
         }
@@ -55,12 +66,13 @@ impl StoreCandidate {
 struct StoreCandidates {
     stores: Vec<StoreCandidate>,
     prototype_accessor_names: FxHashSet<Atom>,
+    /// What is defined under them is not seen: an accessor may stand in the place of the field.
+    names_defined_on_prototype: FxHashSet<Atom>,
 }
 
 #[derive(Default)]
 struct ComputedNames {
     has_instance_name: bool,
-    has_static_name: bool,
 }
 
 impl<'c, 'p, 's> Queries<'c, 'p, 's> {
@@ -74,7 +86,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let mut names_stored_in_prototype = Vec::new();
         if bound.runtime.is_computed() {
             let index = self.store_index(file);
-            let candidates = store_candidates(
+            let mut candidates = store_candidates(
                 hir,
                 bound,
                 &index,
@@ -82,6 +94,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 bound.declared_symbol(Decl::Class(class)).some(),
                 bound.inner_class_symbol(class).some(),
             );
+            move_stores_of_setters(hir, class, &mut candidates.stores);
             names_stored_in_prototype = self.names_stored_in_prototype(&candidates);
             self.add_stores(file, &mut members, candidates);
         }
@@ -90,8 +103,56 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             members: self.list(&members),
             names_stored_in_prototype: self.list(&names_stored_in_prototype),
             has_computed_instance_name: computed.has_instance_name,
-            has_computed_static_name: computed.has_static_name,
         })
+    }
+
+    fn find_fields_stored_by_methods(
+        &mut self,
+        FunctionRef { file, function }: FunctionRef,
+        candidates: &StoreCandidates,
+        own_names: &FxHashSet<Atom>,
+    ) -> Vec<StoreCandidate> {
+        let (hir, bound) = (self.c.hir(file), self.c.bound(file));
+        let index = self.store_index(file);
+        let mut known_names = own_names.clone();
+        known_names.extend(candidates.stores.iter().map(|store| store.name));
+        let mut names: FxHashSet<Atom> = FxHashSet::default();
+        let mut stores = Vec::new();
+        for method in &candidates.stores {
+            if method.place != StorePlace::Prototype {
+                continue;
+            }
+            let Some(method) = find_stored_function(hir, bound, method.value) else {
+                continue;
+            };
+            for store in index.this_stores_of(ThisOwner::Function(method)) {
+                if known_names.contains(&store.name) {
+                    continue;
+                }
+                names.insert(store.name);
+                stores.push(StoreCandidate {
+                    name: store.name,
+                    kind: ObjectMemberKind::Field,
+                    place: StorePlace::Instance,
+                    store: store.assign,
+                    value: store.value,
+                    form: store.form,
+                    stored_by: StoredBy::Callee,
+                    defined: store.defined,
+                    birth: u32::MAX,
+                });
+            }
+        }
+        if names.len() > own_names.len() {
+            return Vec::new();
+        }
+        if !stores.is_empty()
+            && let Some(constructor) = bound.declared_symbol(Decl::Fn(function)).some()
+        {
+            let names = self.names_under_computed_prototype_keys_of(file, constructor);
+            stores.retain(|store| !names.contains(&store.name));
+        }
+        stores
     }
 
     pub(super) fn compute_constructor_function_shape(
@@ -104,11 +165,12 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         if !can_be_constructor_function(&hir[function]) || !bound.runtime.is_computed() {
             return None;
         }
-        if is_written_as_method(hir, bound, function) {
+        let written = self.c.written_stores(file);
+        if is_written_as_method(hir, bound, written, function) {
             return None;
         }
         let index = self.store_index(file);
-        let candidates = store_candidates(
+        let mut candidates = store_candidates(
             hir,
             bound,
             &index,
@@ -116,12 +178,77 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             bound.declared_symbol(Decl::Fn(function)).some(),
             None,
         );
-        if !candidates
+        let mut callees = self.initializers_at_path(FunctionRef { file, function });
+        // `function State() {}`: methods such as `init` fill its objects.
+        let own_names: FxHashSet<Atom> = candidates
             .stores
             .iter()
-            .any(StoreCandidate::is_of_constructor_function)
-        {
+            .filter(|store| store.place == StorePlace::Instance)
+            .map(|store| store.name)
+            .collect();
+        if callees.is_empty() {
+            let called_off_new_objects = match own_names.is_empty() {
+                true => &[],
+                false => self.methods_called_off_new_objects(file),
+            };
+            for method in &candidates.stores {
+                if method.place != StorePlace::Prototype {
+                    continue;
+                }
+                let Some(function) = find_stored_function(hir, bound, method.value) else {
+                    continue;
+                };
+                // `this.state = new State(); this.state.init(..)`
+                let stores = index.this_stores_of(ThisOwner::Function(function)).iter();
+                let is_initializer = own_names.is_empty()
+                    || called_off_new_objects.contains(&method.name)
+                        && stores
+                            .map(|store| store.name)
+                            .filter(|name| !own_names.contains(name))
+                            .collect::<FxHashSet<Atom>>()
+                            .len()
+                            >= FEWEST_FIELDS_OF_INITIALIZER;
+                if is_initializer {
+                    callees.push(function);
+                }
+            }
+        }
+        for callee in callees {
+            let stores = index.this_stores_of(ThisOwner::Function(callee)).iter();
+            candidates.stores.extend(stores.map(|store| StoreCandidate {
+                name: store.name,
+                kind: ObjectMemberKind::Field,
+                place: StorePlace::Instance,
+                store: store.assign,
+                value: store.value,
+                form: store.form,
+                stored_by: StoredBy::Callee,
+                defined: store.defined,
+                birth: u32::MAX,
+            }));
+        }
+        let constructor = FunctionRef { file, function };
+        let stores_by_methods =
+            self.find_fields_stored_by_methods(constructor, &candidates, &own_names);
+        candidates.stores.extend(stores_by_methods);
+        let stores_like_constructor = candidates
+            .stores
+            .iter()
+            .any(StoreCandidate::is_of_constructor_function);
+        if !stores_like_constructor && !self.is_named_by_new(FunctionRef { file, function }) {
             return None;
+        }
+        let stores_by_itself = candidates
+            .stores
+            .iter()
+            .any(|store| store.is_of_constructor_function() && store.stored_by != StoredBy::Callee);
+        if !stores_by_itself {
+            let only_hands_on = FunctionRef { file, function };
+            if !self.is_held_by_name_or_returned(only_hands_on)
+                || !self.is_used_like_constructor(only_hands_on)
+            {
+                return None;
+            }
         }
         let mut members = Vec::new();
         let names_stored_in_prototype = self.names_stored_in_prototype(&candidates);
@@ -129,10 +256,10 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let is_constructor = members.iter().any(|member| {
             matches!(
                 member.source,
-                ClassMemberSource::ThisStore(_) | ClassMemberSource::PrototypeStore(_)
+                ClassMemberSource::ThisStore { .. } | ClassMemberSource::PrototypeStore(_)
             )
         });
-        if !is_constructor {
+        if !is_constructor && stores_like_constructor {
             return None;
         }
         let shape: &'c ClassShape<'c> = self.arena.alloc(ClassShape {
@@ -140,7 +267,6 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             members: self.list(&members),
             names_stored_in_prototype: self.list(&names_stored_in_prototype),
             has_computed_instance_name: false,
-            has_computed_static_name: false,
         });
         Some(shape)
     }
@@ -191,9 +317,11 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 name: self.member_name(name),
                 kind: ObjectMemberKind::Field,
                 source: ClassMemberSource::ParameterProperty(parameter),
+                is_made_at_birth: true,
                 types,
-                is_static: false,
+                side: ClassSide::Instance,
                 is_optional: flags.contains(Flags::OPTIONAL),
+                form: MemberForm::default(),
             });
         }
     }
@@ -210,9 +338,6 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             let member = &hir[id];
             match hir.runtime_member_key(id) {
                 PropKey::None => {}
-                PropKey::Computed(_) if member.flags.contains(Flags::STATIC) => {
-                    computed.has_static_name = true;
-                }
                 PropKey::Computed(key) => {
                     let is_field = member.kind == MemberKind::Property
                         && !member.flags.contains(Flags::ACCESSOR);
@@ -223,7 +348,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                         Some(name) => {
                             members.extend(self.written_member(ClassRef { file, class }, id, name));
                         }
-                        None => computed.has_instance_name = true,
+                        None => {
+                            computed.has_instance_name |= !member.flags.contains(Flags::STATIC);
+                        }
                     }
                 }
                 PropKey::Name(name) | PropKey::Private(name) => {
@@ -238,7 +365,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let file = class.file;
         let hir = self.c.hir(file);
         let member = &hir[id];
-        let is_static = member.flags.contains(Flags::STATIC);
+        let side = ClassSide::of(member.flags);
         let (kind, types, is_optional) = match member.kind {
             MemberKind::Property => (
                 if member.flags.contains(Flags::ACCESSOR) {
@@ -247,7 +374,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                     ObjectMemberKind::Field
                 },
                 self.declared_position(file, member.ty, |queries| {
-                    queries.checked_member_type(class, name, is_static)
+                    queries.checked_member_type(class, name, side)
                 }),
                 member
                     .flags
@@ -256,7 +383,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             MemberKind::Method if has_body(&hir[member.func]) => (
                 ObjectMemberKind::Method,
                 PositionTypes::unwritten(
-                    self.ask(|queries| queries.checked_member_type(class, name, is_static)),
+                    self.ask(|queries| queries.checked_member_type(class, name, side)),
                 ),
                 false,
             ),
@@ -285,9 +412,12 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             name: self.member_name(name),
             kind,
             source: ClassMemberSource::Member(id),
+            is_made_at_birth: kind == ObjectMemberKind::Field
+                && !member.flags.intersects(Flags::AMBIENT | Flags::ABSTRACT),
             types,
-            is_static,
+            side,
             is_optional,
+            form: MemberForm::default(),
         })
     }
 
@@ -307,15 +437,15 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         &mut self,
         class: ClassRef,
         name: Atom,
-        is_static: bool,
+        side: ClassSide,
     ) -> Result<TypeId, GaveUp> {
         if self.c.bound(class.file).class_symbol[class.class.idx()].is_none() {
             return Err(GaveUp::UnreachedNode);
         }
         let symbol = self.c.class_sym(class.file, class.class);
-        let receiver = match is_static {
-            true => self.c.type_of_symbol(symbol),
-            false => self.c.declared_type(symbol),
+        let receiver = match side {
+            ClassSide::Static => self.c.type_of_symbol(symbol),
+            ClassSide::Instance => self.c.declared_type(symbol),
         };
         let receiver = self.resolved(receiver)?;
         let Some((prop, mapper)) = self.c.get_property_of_type(receiver, name) else {
@@ -334,29 +464,73 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let StoreCandidates {
             stores,
             prototype_accessor_names,
+            names_defined_on_prototype,
         } = candidates;
-        let mut declared: FxHashSet<(MemberName, bool)> = members
+        let mut declared: FxHashSet<(MemberName, ClassSide)> = members
             .iter()
-            .map(|member| (member.name, member.is_static))
+            .map(|member| (member.name, member.side))
             .collect();
         let mut added_accessors = FxHashSet::default();
-        let in_every_construction = stores.iter().filter(|store| store.is_in_every_construction);
+        let in_every_construction = stores
+            .iter()
+            .filter(|store| store.stored_by == StoredBy::OwnerInEveryConstruction);
         let in_every_construction: FxHashSet<Atom> =
             in_every_construction.map(|store| store.name).collect();
+        let made_at_birth = stores.iter().filter(|store| store.birth != u32::MAX);
+        let made_at_birth: FxHashSet<Atom> = made_at_birth.map(|store| store.name).collect();
+        let forms = forms_of_instance_fields(&stores);
+        let methods_of_prototype = stores.iter().filter(|store| {
+            store.place == StorePlace::Prototype && store.kind == ObjectMemberKind::Method
+        });
+        let methods_of_prototype: FxHashSet<Atom> =
+            methods_of_prototype.map(|store| store.name).collect();
+        let hir = self.c.hir(file);
+        let mut only_declared: FxHashMap<MemberName, Vec<usize>> = FxHashMap::default();
+        for (place, member) in members.iter().enumerate().rev() {
+            let is_only_declared = match member.source {
+                ClassMemberSource::Member(id) => hir[id].flags.contains(Flags::AMBIENT),
+                _ => false,
+            };
+            if is_only_declared
+                && member.side == ClassSide::Instance
+                && member.kind == ObjectMemberKind::Field
+            {
+                only_declared.entry(member.name).or_default().push(place);
+            }
+        }
+        let values_stored = OnceCell::new();
         for candidate in &stores {
             let name = self.member_name(candidate.name);
-            let is_static = candidate.place == StorePlace::Class;
+            let side = match candidate.place {
+                StorePlace::Class => ClassSide::Static,
+                StorePlace::Instance | StorePlace::Prototype => ClassSide::Instance,
+            };
+            if candidate.place == StorePlace::Instance && candidate.kind == ObjectMemberKind::Field
+            {
+                let place = only_declared.get_mut(&name).and_then(Vec::pop);
+                if let Some(member) = place.map(|place| &mut members[place]) {
+                    member.source = ClassMemberSource::ThisStore {
+                        store: candidate.store,
+                        may_be_defined_above: false,
+                    };
+                    member.is_optional = !in_every_construction.contains(&candidate.name);
+                    member.is_made_at_birth = made_at_birth.contains(&candidate.name);
+                    continue;
+                }
+            }
             let is_new = if is_getter_or_setter(candidate.kind) {
-                !declared.contains(&(name, is_static))
-                    && added_accessors.insert((name, candidate.kind))
+                !declared.contains(&(name, side)) && added_accessors.insert((name, candidate.kind))
             } else {
-                let is_accessor = !is_static && prototype_accessor_names.contains(&candidate.name);
-                !is_accessor && declared.insert((name, is_static))
+                let is_accessor = side == ClassSide::Instance
+                    && prototype_accessor_names.contains(&candidate.name);
+                let hides_method = candidate.place == StorePlace::Instance
+                    && methods_of_prototype.contains(&candidate.name);
+                !is_accessor && !hides_method && declared.insert((name, side))
             };
             if !is_new {
                 continue;
             }
-            let checked = match find_stored_value(&stores, candidate) {
+            let checked = match find_stored_value(&stores, &values_stored, candidate) {
                 Some(value) if file == self.file => self.ask(|queries| {
                     let ty = queries.c.type_of_expr(file, value);
                     let ty = queries.c.widen_literal(ty);
@@ -370,10 +544,16 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             members.push(ClassMember {
                 name,
                 kind: candidate.kind,
-                source: candidate.source(),
+                source: candidate.source(&names_defined_on_prototype),
                 types: PositionTypes::unwritten(checked),
-                is_static,
+                side,
                 is_optional: !is_always_stored,
+                is_made_at_birth: candidate.place == StorePlace::Instance
+                    && made_at_birth.contains(&candidate.name),
+                form: match candidate.place {
+                    StorePlace::Instance => forms.get(&candidate.name).copied().unwrap_or_default(),
+                    StorePlace::Prototype | StorePlace::Class => candidate.defined,
+                },
             });
         }
     }
@@ -386,8 +566,11 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             .all(|&(_, decl)| can_merge_with_class(decl));
         let (hir, bound) = (self.c.hir(class.file), self.c.bound(class.file));
         let mut modifiers = hir[class.class].modifiers.iter();
-        let is_decorated =
-            modifiers.any(|modifier| matches!(hir[modifier].kind, ModifierKind::Decorator(_)));
+        let has_decorated_constructor = hir[class.class].members.iter().any(|member| {
+            hir[member].kind == MemberKind::Constructor && is_legacy_decorated_member(hir, member)
+        });
+        let is_decorated = has_decorated_constructor
+            || modifiers.any(|modifier| matches!(hir[modifier].kind, ModifierKind::Decorator(_)));
         let is_stable = bound.is_stable_binding(bound.declared_symbol(Decl::Class(class.class)));
         (has_only_class_merges && !is_decorated && is_stable).then_some(class)
     }
@@ -428,7 +611,12 @@ fn is_stored_into(
     )
 }
 
-fn is_written_as_method(hir: &hir::File<'_>, bound: &Bound<'_>, function: FnId) -> bool {
+fn is_written_as_method(
+    hir: &hir::File<'_>,
+    bound: &Bound<'_>,
+    written: &WrittenStores<'_>,
+    function: FnId,
+) -> bool {
     let FnOwner::Expr(expression) = bound.fns[function.idx()].owner else {
         return false;
     };
@@ -439,6 +627,7 @@ fn is_written_as_method(hir: &hir::File<'_>, bound: &Bound<'_>, function: FnId) 
         );
         let literal = bound.prop_owner[property.idx()];
         return is_accessor_of_descriptor
+            || written.is_named_prototype_literal(literal)
             || is_stored_into(hir, bound, literal, |place| {
                 is_prototype_property(hir, hir.skip_type_assertions(place))
             });
@@ -473,7 +662,9 @@ fn store_candidates(
             store: store.assign,
             value: store.value,
             form: store.form,
-            is_in_every_construction: store.is_in_every_construction,
+            stored_by: store.stored_by,
+            defined: store.defined,
+            birth: store.birth,
         }));
     }
     let inner = inner.filter(|&inner| outer != Some(inner));
@@ -481,6 +672,14 @@ fn store_candidates(
         .into_iter()
         .flatten()
         .flat_map(|symbol| index.binding_stores_of(symbol));
+    let defined_names =
+        (this_owners.iter()).flat_map(|&owner| index.names_defined_on_prototype_of(owner));
+    let defined_accessors =
+        (defined_names.clone()).filter(|name| name.definition != Definition::Unknown);
+    let names_defined_on_prototype = defined_names
+        .filter(|name| name.definition == Definition::Unknown)
+        .map(|name| name.name)
+        .collect();
     let prototype_accessor_names = binding_stores
         .clone()
         .filter(|store| match store.kind {
@@ -488,15 +687,107 @@ fn store_candidates(
             BindingStoreKind::Static => false,
         })
         .map(|store| store.name)
+        .chain(defined_accessors.clone().map(|accessor| accessor.name))
         .collect();
-    let is_binding_stable = outer.is_none_or(|outer| bound.is_stable_binding(outer));
+    let is_binding_stable = outer.is_none_or(|outer| bound.is_stable_beside_evals(outer));
     if is_binding_stable {
         stores.extend(binding_stores.map(binding_candidate));
     }
-    stores.shared_sort_unstable_by_key(|candidate| (hir[candidate.store].pos, candidate.store));
+    stores.shared_sort_unstable_by_key(|candidate| {
+        (
+            candidate.stored_by == StoredBy::Callee,
+            hir[candidate.store].pos,
+            candidate.store,
+        )
+    });
+    let stores = bound.move_inner_assignments_first(hir, stores, |candidate| {
+        let is_own =
+            candidate.place == StorePlace::Instance && candidate.stored_by != StoredBy::Callee;
+        is_own.then_some(candidate.store)
+    });
+    let mut stores = stores;
+    for accessor in defined_accessors {
+        add_stores_of_setter(hir, index, accessor, &mut stores);
+    }
     StoreCandidates {
         stores,
         prototype_accessor_names,
+        names_defined_on_prototype,
+    }
+}
+
+/// The setter of a defined accessor runs in the place of the constructor's store under its name.
+fn add_stores_of_setter(
+    hir: &hir::File<'_>,
+    index: &StoreIndex<'_>,
+    accessor: &DefinedName,
+    stores: &mut Vec<StoreCandidate>,
+) {
+    let runs_setter = |store: &StoreCandidate| {
+        store.place == StorePlace::Instance
+            && store.name == accessor.name
+            && store.stored_by == StoredBy::OwnerInEveryConstruction
+    };
+    let Definition::Accessor {
+        setter: Some(setter),
+    } = accessor.definition
+    else {
+        return;
+    };
+    let Some(place) = stores.iter().position(runs_setter) else {
+        return;
+    };
+    let birth = hir[stores[place].store].pos;
+    let of_setter = index.this_stores_of(ThisOwner::Function(setter)).iter();
+    let of_setter: Vec<_> = of_setter
+        .filter(|store| store.stored_by != StoredBy::Callee)
+        .map(|store| StoreCandidate {
+            name: store.name,
+            kind: ObjectMemberKind::Field,
+            place: StorePlace::Instance,
+            store: store.assign,
+            value: store.value,
+            form: store.form,
+            stored_by: store.stored_by,
+            defined: store.defined,
+            birth: match store.stored_by {
+                StoredBy::OwnerInEveryConstruction => birth,
+                StoredBy::Owner | StoredBy::Callee => u32::MAX,
+            },
+        })
+        .collect();
+    stores.splice(place..place, of_setter);
+}
+
+/// `constructor(x) { this.x = x; this.y = 0; }` runs `set x(value) { this._x = value; }`: `_x` is created ahead of `y`.
+fn move_stores_of_setters(hir: &hir::File<'_>, class: ClassId, stores: &mut Vec<StoreCandidate>) {
+    for id in hir[class].members.iter() {
+        let member = &hir[id];
+        let PropKey::Name(name) = hir.runtime_member_key(id) else {
+            continue;
+        };
+        if member.kind != MemberKind::Setter || member.flags.contains(Flags::STATIC) {
+            continue;
+        }
+        let is_in_setter = |store: &StoreCandidate| {
+            let position = hir[store.store].pos;
+            store.place == StorePlace::Instance
+                && (member.start..member.loc.end).contains(&position)
+        };
+        let runs_setter = |store: &StoreCandidate| {
+            store.place == StorePlace::Instance
+                && store.name == name
+                && store.stored_by == StoredBy::OwnerInEveryConstruction
+        };
+        if !stores.iter().any(runs_setter) {
+            continue;
+        }
+        let (of_setter, others): (Vec<_>, Vec<_>) =
+            core::mem::take(stores).into_iter().partition(is_in_setter);
+        let place = others.iter().position(runs_setter);
+        stores.extend(others);
+        let place = place.unwrap_or(stores.len());
+        stores.splice(place..place, of_setter);
     }
 }
 
@@ -512,19 +803,62 @@ fn binding_candidate(store: &BindingStore) -> StoreCandidate {
         store: store.source,
         value: store.value,
         form: store.form,
-        is_in_every_construction: false,
+        stored_by: StoredBy::Owner,
+        defined: MemberForm::default(),
+        birth: u32::MAX,
     }
 }
 
-fn find_stored_value(stores: &[StoreCandidate], candidate: &StoreCandidate) -> Option<ExprId> {
+fn forms_of_instance_fields(stores: &[StoreCandidate]) -> FxHashMap<Atom, MemberForm> {
+    let mut forms = FxHashMap::default();
+    if stores
+        .iter()
+        .all(|store| store.defined == MemberForm::default())
+    {
+        return forms;
+    }
+    let mut births: FxHashMap<Atom, u32> = FxHashMap::default();
+    for store in stores
+        .iter()
+        .filter(|store| store.place == StorePlace::Instance)
+    {
+        let earliest = births.entry(store.name).or_insert(u32::MAX);
+        if store.birth < *earliest {
+            *earliest = store.birth;
+            forms.insert(store.name, store.defined);
+        } else if *earliest == u32::MAX {
+            let form = forms.entry(store.name).or_insert(store.defined);
+            if *form != store.defined {
+                *form = MemberForm::default();
+            }
+        }
+    }
+    forms
+}
+
+fn find_stored_value(
+    stores: &[StoreCandidate],
+    values_stored: &OnceCell<FxHashMap<(Atom, StorePlace), ExprId>>,
+    candidate: &StoreCandidate,
+) -> Option<ExprId> {
     match candidate.form {
-        StoreForm::Plain | StoreForm::Logical => Some(candidate.value),
+        StoreForm::Plain | StoreForm::Logical => candidate.value.some(),
         StoreForm::Compound => {
-            let mut to_same_place = stores
-                .iter()
-                .filter(|other| other.name == candidate.name && other.place == candidate.place);
-            let other = to_same_place.find(|other| other.form != StoreForm::Compound)?;
-            Some(other.value)
+            let list_first_of_each = || {
+                let mut first_of_each = FxHashMap::default();
+                for other in stores {
+                    if other.form != StoreForm::Compound {
+                        first_of_each
+                            .entry((other.name, other.place))
+                            .or_insert(other.value);
+                    }
+                }
+                first_of_each
+            };
+            let first_of_each = values_stored.get_or_init(list_first_of_each);
+            first_of_each
+                .get(&(candidate.name, candidate.place))
+                .copied()
         }
     }
 }

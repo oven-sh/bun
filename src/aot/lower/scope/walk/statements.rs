@@ -1,66 +1,48 @@
 use bun_sema::bind::{Binding, CommonJsVariable, Decl, ScopeId, SymbolId};
-use bun_sema::hir::{ExprId, ExprKind, Flags, Span, StmtId, StmtKind, VarDeclId, VarKind};
+use bun_sema::check::aot::FunctionRef;
+use bun_sema::fold::{TreeNode, push_children};
+use bun_sema::hir::{ExprKind, Flags, Span, StmtId, StmtKind, VarDeclId, VarKind};
 
-use super::{Context, PatternRole, Task, WalkedLoop, WalkedTry, Walker};
+use super::{Access, Context, PatternRole, Runs, Task, WalkedLoop, WalkedTry, Walker};
+use crate::ir::FunctionKey;
 use crate::lower::scope::ScopeSlot;
+use crate::modules::ModuleRef;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclaredIn {
+    /// Also the first clause of `for (;;)`.
+    Statement,
+    /// Of `for-in` or `for-of`, whose initializers the caller has pushed.
+    LoopHead,
+}
 
 impl Walker<'_, '_> {
-    // Whether Bun's transpiler prints nothing for the statement: it names a variable, or tests one, and has nothing else to run.
-    fn is_unprinted(&self, statement: StmtId) -> bool {
-        if statement.is_none() || self.decisions.is_dead_stmt(statement) {
-            return true;
-        }
-        let hir = self.hir;
-        let names_variable = |expression: ExprId| {
-            matches!(hir[expression].kind, ExprKind::Ident(_))
-                && matches!(self.bound.binding(expression), Binding::Symbol(_))
-        };
-        match hir[statement].kind {
-            StmtKind::Empty => true,
-            StmtKind::Expr(expression) => names_variable(expression),
-            StmtKind::Block(list) => hir.ids(list).all(|inner| self.is_unprinted(inner)),
-            StmtKind::If { test, yes, no } => {
-                names_variable(test) && self.is_unprinted(yes) && self.is_unprinted(no)
-            }
-            _ => false,
-        }
-    }
-
     pub(super) fn visit_statement(&mut self, statement: StmtId, context: Context) {
         if statement.is_none() || self.decisions.is_dead_stmt(statement) {
             return;
         }
-        // The module graph turned the statement into facts of the build, `exports.__esModule = true` or a getter that only names a variable of another module: it has no code, so nothing in it is a use and no function in it is created.
         let is_module_body = self.walk.functions[context.function.index()]
             .creator
             .is_none();
         if is_module_body && self.input.modules.erased(self.input.file, statement) {
+            self.note_functions_exported_early(statement, context);
             return;
         }
-        let context = match !context.is_unprinted && self.is_unprinted(statement) {
-            true => context.unprinted(),
-            false => context,
-        };
         let (hir, bound) = (self.hir, self.bound);
         let own_scope = bound.own_scope(statement);
         let outer_scope = bound.scope_of_stmt(statement);
         self.enter_scope(own_scope, context);
         if let StmtKind::Expr(expression) = hir[statement].kind
-            && !context.is_conditional
+            && context.runs == Runs::Always
+            && let ExprKind::Call(call) = hir[expression].kind
+            && matches!(hir[hir[call].callee].kind, ExprKind::Super)
         {
-            self.unconditional_statements.push(expression);
+            self.unconditional_calls_of_super.insert(expression);
         }
         match hir[statement].kind {
             StmtKind::Expr(expression)
             | StmtKind::Return(expression)
             | StmtKind::Throw(expression) => self.push_expressions([expression], context),
-            StmtKind::ExportNamed(export) if !hir[export].has_module_specifier => {
-                for specifier in hir[export].items.iter() {
-                    if let Binding::Symbol(symbol) = bound.exported_binding(specifier) {
-                        self.walk.symbols_in_export_lists.push(symbol);
-                    }
-                }
-            }
             StmtKind::ExportNamed(_) => {}
             StmtKind::ExportDefault(value) => {
                 self.push_expressions([value], context);
@@ -68,13 +50,15 @@ impl Walker<'_, '_> {
                 self.push_initialization(symbol, context);
             }
             StmtKind::ExportAssign(value) => {
-                if self.walk.has_wrapper_parameters {
+                if self.walk.wrapper.slots().contains(CommonJsVariable::Module) {
                     let slot = ScopeSlot::CommonJs(CommonJsVariable::Module);
                     self.record_slot_use(context.function, self.file_scope, slot);
                 }
                 self.push_expressions([value], context);
             }
-            StmtKind::Var(declarations) => self.visit_variables(declarations, false, context),
+            StmtKind::Var(declarations) => {
+                self.visit_variables(declarations, DeclaredIn::Statement, context)
+            }
             StmtKind::Fn(function) => self.visit_function_statement(statement, function, context),
             StmtKind::Class(class) if hir[class].flags.contains(Flags::AMBIENT) => {}
             StmtKind::Class(class) => {
@@ -84,25 +68,27 @@ impl Walker<'_, '_> {
             StmtKind::Enum(id) if hir[id].flags.contains(Flags::AMBIENT) => {}
             StmtKind::Enum(id) => {
                 self.push_initialization(bound.declared_symbol(Decl::Enum(id)), context);
+                self.enter_container_scope(bound.enum_scope[id.idx()], context);
                 for member in hir[id].members.iter() {
                     let member = hir[member];
                     self.push_expressions([member.computed_name, member.init], context);
-                    self.record_symbols_read_by_enum(member.init);
                 }
             }
             StmtKind::Module(id) => {
                 if bound.makes_namespace_object(hir, id) {
                     self.push_initialization(bound.declared_symbol(Decl::Module(id)), context);
-                    self.enter_scope(bound.module_scope[id.idx()], context);
+                    self.enter_container_scope(bound.module_scope[id.idx()], context);
                     self.push_statements(hir.ids(hir[id].body), context);
                 }
             }
             StmtKind::ImportEquals(import) => {
-                self.record_binding_use(context, bound.entity_root_binding(import), false);
+                self.note_binding_is_looked_at(bound.entity_root_binding(import));
+                self.record_binding_use(context, bound.entity_root_binding(import), Access::Read);
                 let symbol = bound.declared_symbol(Decl::ImportEquals(import));
                 self.push_initialization(symbol, context);
             }
             StmtKind::If { test, yes, no } => {
+                self.note_name_that_nobody_looks_at(test);
                 self.push_expressions([test], context);
                 self.push_statements([yes, no], context.conditional());
             }
@@ -141,7 +127,6 @@ impl Walker<'_, '_> {
             | StmtKind::ForOf {
                 left, expr, body, ..
             } => {
-                // `for (var a = 0 in b)` evaluates `0` first, and once.
                 if let StmtKind::Var(declarations) = hir[left].kind {
                     let initializers = declarations.iter().map(|id| hir[id].init);
                     self.push_expressions(initializers, context);
@@ -149,7 +134,9 @@ impl Walker<'_, '_> {
                 self.push_expressions([expr], context);
                 let inner = self.enter_loop(statement, outer_scope, context);
                 match hir[left].kind {
-                    StmtKind::Var(declarations) => self.visit_variables(declarations, true, inner),
+                    StmtKind::Var(declarations) => {
+                        self.visit_variables(declarations, DeclaredIn::LoopHead, inner)
+                    }
                     _ => self.push_statements([left], inner),
                 }
                 self.push_loop_body(body, inner);
@@ -168,20 +155,30 @@ impl Walker<'_, '_> {
                 let context = context.conditional();
                 let index = self.walk.tries.len() as u32;
                 self.walk.tries.push(WalkedTry {
+                    statement,
                     boundary: outer_scope,
                     function: context.function,
                     parent: context.enclosing_try,
                     stored: Vec::new(),
+                    size: self.number_walked,
                 });
                 let covered = Context {
                     enclosing_try: Some(index),
                     ..context
                 };
                 self.push_statements([block], covered);
+                let around_handler = if finalizer.is_some() {
+                    covered
+                } else {
+                    context
+                };
                 if param.is_some() {
-                    self.visit_pattern(hir[param].pat, PatternRole::LexicalDeclaration, context);
+                    let pattern = hir[param].pat;
+                    self.visit_pattern(pattern, PatternRole::LexicalDeclaration, around_handler);
                 }
-                self.push_statements([handler, finalizer], context);
+                self.push_statements([handler], around_handler);
+                self.push_statements([finalizer], context);
+                self.push_task(Task::EndTry(index), context);
             }
             StmtKind::Empty
             | StmtKind::Debugger
@@ -196,44 +193,83 @@ impl Walker<'_, '_> {
         }
     }
 
+    fn enter_container_scope(&mut self, scope: ScopeId, context: Context) {
+        let parameter = self.bound.container_parameter(scope);
+        self.push_task(Task::InitializeParameter(parameter), context);
+        self.enter_scope(scope, context);
+    }
+
     pub(super) fn push_initialization(&mut self, symbol: SymbolId, context: Context) {
         self.push_task(Task::InitializeSymbol(symbol), context);
     }
 
     fn push_loop_body(&mut self, body: StmtId, inner: Context) {
         self.push_statements([body], inner);
-        if let Some(index) = inner.enclosing_loop {
+        if let Runs::InLoop(index) = inner.runs {
             self.push_task(Task::EndLoop(index), inner);
         }
     }
 
     fn enter_loop(&mut self, statement: StmtId, boundary: ScopeId, outer: Context) -> Context {
         let index = self.walk.loops.len() as u32;
+        let around = outer.runs.enclosing_loop();
+        let entered_at = self.tick();
         self.walk.loops.push(WalkedLoop {
             statement,
             boundary,
             function: outer.function,
-            parent: outer.enclosing_loop,
+            parent: around,
+            entered_at,
+            outermost: around.map_or(index, |around| self.walk.loops[around as usize].outermost),
             stored: Vec::new(),
+            symbols_stored_within: Vec::new(),
         });
         let inner = Context {
-            enclosing_loop: Some(index),
-            is_repeated: true,
-            is_conditional: true,
+            runs: Runs::InLoop(index),
             ..outer
         };
         self.enter_scope(self.bound.own_scope(statement), inner);
         inner
     }
 
-    fn visit_variables(&mut self, list: Span<VarDeclId>, is_loop_head: bool, context: Context) {
+    fn note_functions_exported_early(&mut self, statement: StmtId, context: Context) {
+        let FunctionKey::Source(FunctionRef { file, function }) =
+            self.walk.functions[context.function.index()].key
+        else {
+            return;
+        };
+        let modules = self.input.modules;
+        let module = ModuleRef::Inner {
+            file,
+            callback: function,
+        };
+        if !modules.half(module) {
+            return;
+        }
+        let (hir, bound) = (self.hir, self.bound);
+        let time = self.tick();
+        let mut stack = vec![TreeNode::Stmt(statement)];
+        while let Some(node) = stack.pop() {
+            if let TreeNode::Expr(name) = node
+                && matches!(hir[name].kind, ExprKind::Ident(_))
+                && let Binding::Symbol(symbol) = bound.binding(name)
+                && let Some(Decl::Fn(exported)) = bound.initializing_declaration(symbol)
+            {
+                let site = (exported, context.function, time);
+                self.walk.sites_that_start.push(site);
+            }
+            push_children(hir, node, &mut stack);
+        }
+    }
+
+    fn visit_variables(&mut self, list: Span<VarDeclId>, place: DeclaredIn, context: Context) {
         for id in list.iter() {
             let declaration = self.hir[id];
             if declaration.flags.contains(Flags::AMBIENT) {
                 continue;
             }
             let role = match self.bound.variable_kind(self.hir, id) {
-                VarKind::Var if is_loop_head || declaration.init.is_some() => {
+                VarKind::Var if place == DeclaredIn::LoopHead || declaration.init.is_some() => {
                     PatternRole::StoredVar
                 }
                 VarKind::Var => PatternRole::UnstoredVar,
@@ -241,7 +277,7 @@ impl Walker<'_, '_> {
                     PatternRole::LexicalDeclaration
                 }
             };
-            if !is_loop_head {
+            if place == DeclaredIn::Statement {
                 self.push_expressions([declaration.init], context);
             }
             self.visit_pattern(declaration.pat, role, context);

@@ -63,6 +63,24 @@ const GLOBAL_PATH: Fold<'static> = Fold {
     defines: &[(Path::Global(&["ALIAS"]), Defined::GlobalPath(&["a", "b"]))],
     ..Fold::NONE
 };
+const NAME_IN_PLACE: Fold<'static> = Fold {
+    defines: &[(Path::Global(&["MODE"]), Defined::GlobalPath(&["mode"]))],
+    ..Fold::NONE
+};
+const NAME_IN_PLACE_OF_PATH: Fold<'static> = Fold {
+    defines: &[
+        (
+            Path::Global(&["config", "mode"]),
+            Defined::GlobalPath(&["mode"]),
+        ),
+        (
+            Path::Global(&["LEVEL"]),
+            Defined::GlobalPath(&["settings", "level"]),
+        ),
+        (Path::Global(&["LOADER"]), Defined::GlobalPath(&["require"])),
+    ],
+    ..Fold::NONE
+};
 const CONFIG: Fold<'static> = Fold {
     defines: &[(
         Path::Global(&["CONFIG"]),
@@ -148,9 +166,9 @@ const DROPPED_CALLS: &[(&str, &str)] = &[
     ("a.mjs", "tools.trace?.deep(f());"),
     ("a.ts", "(console as any).info(f());"),
     ("a.cjs", "function g() { eval(s); console.log(f()); }"),
-];
-
-const CALLS_DROPPED_WHEN_MINIFYING_SYNTAX: &[(&str, &str)] = &[
+    ("a.mjs", "tools?.trace(f());"),
+    ("a.mjs", "tools?.trace.deep(f());"),
+    ("a.mjs", "console[method](f());"),
     ("a.mjs", r#"console["log"](f());"#),
     ("a.mjs", r#"console["log"].call(console, f());"#),
     ("a.mjs", r#"console.log["call"](console, f());"#),
@@ -161,8 +179,7 @@ const CALLS_DROPPED_WHEN_MINIFYING_SYNTAX: &[(&str, &str)] = &[
 
 const RETAINED_CALLS: &[(&str, &str)] = &[
     ("a.mjs", "tools.keep(f());"),
-    ("a.mjs", "tools?.trace(f());"),
-    ("a.mjs", "tools?.trace.deep(f());"),
+    ("a.mjs", "console.log.bind(f());"),
     ("a.mjs", "function g(console) { console.log(f()); }"),
     ("a.mjs", "const console = x; console.log(f());"),
     ("a.mjs", "const alias = console; alias.log(f());"),
@@ -452,8 +469,8 @@ const CONSTANT_TESTS: &[DeadCalls] = &[
     (
         "a.mjs",
         "var C = false; function f() { if (C) a(); } f();",
-        &["a"],
         &[],
+        &["a"],
     ),
     (
         "a.mjs",
@@ -527,6 +544,13 @@ const TYPEOF_REQUIRE: &[DeadCalls] = &[
 ];
 
 const LOADER_VALUES: &[DeadCalls] = &[
+    ("a.cjs", "module.exports ? a() : b();", &["b"], &["a"]),
+    (
+        "a.cjs",
+        "(function (f) { if (typeof module.exports === 'object') { module.exports = a(); } else { b(); } })(function () {});",
+        &["b"],
+        &["a"],
+    ),
     (
         "a.js",
         r#"if (typeof module === "object") a(); else b();"#,
@@ -596,6 +620,18 @@ const UNDECIDED_LOADER_VALUES: &[DeadCalls] = &[
     (
         "a.js",
         r#"typeof exports === "object" ? a() : b(); await 0;"#,
+        &[],
+        &["a", "b"],
+    ),
+    (
+        "a.js",
+        r#"import { x } from "./x"; typeof module === "object" ? a() : b(); x;"#,
+        &[],
+        &["a", "b"],
+    ),
+    (
+        "a.js",
+        r#"import { x } from "./x"; typeof exports === "object" ? a() : b(); x;"#,
         &[],
         &["a", "b"],
     ),
@@ -671,7 +707,35 @@ const UNDECIDED_LOADER_VALUES: &[DeadCalls] = &[
         &[],
         &["a", "b"],
     ),
-    ("a.cjs", "module.exports ? a() : b();", &[], &["a", "b"]),
+    (
+        "a.cjs",
+        "f(); module.exports ? a() : b();",
+        &[],
+        &["a", "b"],
+    ),
+    (
+        "a.cjs",
+        "(function (d = f()) { module.exports ? a() : b(); })();",
+        &[],
+        &["a", "b"],
+    ),
+];
+
+const STATEMENTS_REMOVED_WITH_LOADER_VALUES: &[DeadCalls] = &[
+    ("a.js", "{ /* @__PURE__ */ a(typeof module); }", &["a"], &[]),
+    ("a.js", "/* @__PURE__ */ a(this);", &["a"], &[]),
+    (
+        "a.js",
+        r#"if (typeof exports === "object") /* @__PURE__ */ a();"#,
+        &["a"],
+        &[],
+    ),
+    (
+        "a.js",
+        "{ /* @__PURE__ */ a(typeof require); }",
+        &[],
+        &["a"],
+    ),
 ];
 
 const RUNTIME_VALUES: Fold<'static> = Fold {
@@ -1201,7 +1265,7 @@ fn kinds(s: &Analyzed<'_>) -> Vec<FoldErrorKind> {
 fn arguments(s: &Analyzed<'_>, call: ExprId) -> Vec<ExprId> {
     match s.hir[call].kind {
         ExprKind::Call(call) => s.hir.ids(s.hir[call].args).collect(),
-        ExprKind::ImportCall { args } => s.hir.ids(args).collect(),
+        ExprKind::ImportCall { args, .. } => s.hir.ids(args).collect(),
         kind => panic!("{kind:?} has no arguments"),
     }
 }
@@ -1336,7 +1400,7 @@ fn constant_expressions() {
         text.push_str(row.expression);
         text.push_str(");\n");
     }
-    analyzed("a.mjs", &text, |s| {
+    folded("a.mjs", &text, Fold::MINIFIED, |s| {
         let calls = calls_of(s, "m");
         assert_eq!(calls.len(), rows.len());
         assert_eq!(s.analysis.pending_macro_calls, calls);
@@ -1393,7 +1457,7 @@ fn defines_match_paths_that_end_in_brackets_when_minifying_syntax() {
 }
 
 #[test]
-fn defines_match_no_path_with_a_name_that_is_not_ascii_in_brackets() {
+fn defines_match_a_path_with_a_name_that_is_not_ascii_in_brackets() {
     let defines = [(
         Path::Global(&["config", "ü", "deep"]),
         Defined::Value(Data::String("production")),
@@ -1409,7 +1473,11 @@ fn defines_match_no_path_with_a_name_that_is_not_ascii_in_brackets() {
         });
         for text in [r#"config["ü"].deep;"#, r#"config["\u00fc"].deep;"#] {
             folded("a.mjs", text, fold, |s| {
-                assert_eq!(decision(s, last_member(s)), Decision::Unknown, "{text}");
+                assert_eq!(
+                    decision(s, last_member(s)),
+                    string(s, "production"),
+                    "{text}"
+                );
             });
         }
     }
@@ -1488,6 +1556,91 @@ fn kinds_of_define_values() {
 }
 
 #[test]
+fn name_in_place_of_a_free_name_is_bound_where_it_stands() {
+    let text = "const mode = 1; MODE; function pick() { const mode = 2; return () => MODE; } \
+        function own() { const MODE = 3; return MODE; } MODE = 4;";
+    folded("a.mjs", text, NAME_IN_PLACE, |s| {
+        let mode = |nth| Binding::Symbol(s.variable("mode", nth));
+        let found = [0, 1, 2, 3].map(|nth| {
+            s.bound
+                .runtime
+                .binding_of_defined_path(s.ident("MODE", nth))
+        });
+        assert_eq!(found, [mode(0), mode(1), Binding::Free, mode(0)]);
+    });
+    folded("a.mjs", "function pick() { MODE; }", NAME_IN_PLACE, |s| {
+        assert_eq!(s.binding("MODE", 0), Binding::Free);
+        let mode = [s.workspace.atom("mode")];
+        assert_eq!(decision(s, s.ident("MODE", 0)), Decision::GlobalPath(&mode));
+    });
+}
+
+#[test]
+fn name_in_place_of_a_path_is_bound_where_it_stands() {
+    let text = "const mode = 1; config.mode; function pick(mode) { return config.mode; } \
+        function own(config) { return config.mode; }";
+    folded("a.mjs", text, NAME_IN_PLACE_OF_PATH, |s| {
+        let paths: Vec<ExprId> = (0..s.hir.exprs.len() as u32)
+            .map(ExprId)
+            .filter(|&e| matches!(s.hir[e].kind, ExprKind::Dot { .. }))
+            .collect();
+        let bindings = paths
+            .iter()
+            .map(|&e| s.bound.runtime.binding_of_defined_path(e));
+        let bindings: Vec<Binding> = bindings.collect();
+        let of_file = Binding::Symbol(s.variable("mode", 0));
+        assert_eq!(bindings[0], of_file);
+        assert!(
+            matches!(bindings[1], Binding::Symbol(symbol) if Binding::Symbol(symbol) != of_file)
+        );
+        assert_eq!(bindings[2], Binding::Free);
+    });
+}
+
+#[test]
+fn first_name_of_a_path_in_place_of_a_name_is_bound_where_it_stands() {
+    let text = "const settings = { level: 1 }; LEVEL; function pick(settings) { return LEVEL; }";
+    folded("a.mjs", text, NAME_IN_PLACE_OF_PATH, |s| {
+        let path = [s.workspace.atom("settings"), s.workspace.atom("level")];
+        for nth in 0..2 {
+            assert_eq!(
+                decision(s, s.ident("LEVEL", nth)),
+                Decision::GlobalPath(&path)
+            );
+        }
+        let runtime = &s.bound.runtime;
+        let binding = |nth| runtime.binding_of_defined_path(s.ident("LEVEL", nth));
+        assert_eq!(binding(0), Binding::Free);
+        assert!(matches!(binding(1), Binding::Symbol(_)));
+    });
+}
+
+#[test]
+fn store_through_a_path_in_place_is_no_store_to_its_first_name() {
+    let text = "function put() { const settings = { level: 1 }; LEVEL = 2; }";
+    folded("a.mjs", text, NAME_IN_PLACE_OF_PATH, |s| {
+        let target = s.ident("LEVEL", 0);
+        let settings = Binding::Symbol(s.variable("settings", 0));
+        assert_eq!(s.bound.runtime.binding_of_defined_path(target), settings);
+        let mut stores = s.bound.runtime.stores().iter();
+        assert!(stores.all(|store| store.target != target));
+    });
+}
+
+#[test]
+fn require_in_place_of_a_name_is_the_variable_at_hand_and_not_that_of_the_file() {
+    let text = "LOADER; function pick(require) { return LOADER; }";
+    folded("a.mjs", text, NAME_IN_PLACE_OF_PATH, |s| {
+        let found = [0, 1].map(|nth| {
+            s.bound
+                .runtime
+                .binding_of_defined_path(s.ident("LOADER", nth))
+        });
+        assert!(matches!(found, [Binding::Free, Binding::Symbol(_)]));
+    });
+}
+
+#[test]
 fn longest_path_wins() {
     folded("a.mjs", "process.env.NODE_ENV;", NESTED_PATHS, |s| {
         assert_eq!(decision(s, last_member(s)), string(s, "production"));
@@ -1526,25 +1679,6 @@ fn dropped_calls() {
             let found = decision(s, last_call(s));
             assert_eq!(found, Decision::Unknown, "{path}: {text}");
             assert!(!is_dead(s, "f"), "{path}: {text}");
-        });
-    }
-}
-
-#[test]
-fn calls_through_brackets_are_dropped_when_minifying_syntax() {
-    let minifying = Fold {
-        minifies_syntax: true,
-        ..DROPS
-    };
-    for &(path, text) in CALLS_DROPPED_WHEN_MINIFYING_SYNTAX {
-        folded(path, text, DROPS, |s| {
-            let found = decision(s, last_call(s));
-            assert_eq!(found, Decision::Unknown, "{path}: {text}");
-            assert!(!is_dead(s, "f"), "{path}: {text}");
-        });
-        folded(path, text, minifying, |s| {
-            assert_eq!(decision(s, last_call(s)), UNDEFINED, "{path}: {text}");
-            assert!(is_dead(s, "f"), "{path}: {text}");
         });
     }
 }
@@ -1650,7 +1784,7 @@ fn everything_below_is_marked() {
 #[test]
 fn constants() {
     check_dead_calls(CONSTANT_TESTS);
-    analyzed("a.mjs", "const A = false; if (A) a();", |s| {
+    analyzed("a.mjs", "f(); const A = false; if (A) a();", |s| {
         let read = s.ident("A", 0);
         let expected = FoldedValue::ConstantOutsideDeadZone(Constant::Boolean(false));
         assert_eq!(decision(s, read), Decision::Unknown);
@@ -1691,6 +1825,11 @@ fn tests_of_loader_values() {
 }
 
 #[test]
+fn statements_removed_with_loader_values_are_dead_for_the_build() {
+    check_dead_calls(STATEMENTS_REMOVED_WITH_LOADER_VALUES);
+}
+
+#[test]
 fn tests_of_runtime_values() {
     for rows in [TESTS_OF_RUNTIME_VALUES, UNDECIDED_TESTS_OF_RUNTIME_VALUES] {
         for &(path, text, dead, alive) in rows {
@@ -1722,6 +1861,45 @@ fn import_meta_main() {
     check_import_meta_main(text, None, Decision::Unknown);
     for text in UNMATCHED_IMPORT_META_MAIN {
         check_import_meta_main(text, Some(true), Decision::Unknown);
+    }
+    for text in [
+        "import.meta.main = 1; import.meta.main;",
+        "import.meta.main &&= 1; import.meta.main;",
+        "delete import.meta.main; import.meta.main;",
+        "import.meta[key] = 1; import.meta.main;",
+        "const meta = import.meta; import.meta.main;",
+        "Reflect.set(import.meta, key, 1); import.meta.main;",
+        "function write() { import.meta.main = 1; } import.meta.main;",
+    ] {
+        check_import_meta_main(text, Some(true), Decision::Unknown);
+    }
+    for text in [
+        "import.meta.url = 1; import.meta.main;",
+        "import.meta.resolve(name); import.meta[key]; import.meta.env.A = 1; import.meta.main;",
+    ] {
+        check_import_meta_main(text, Some(true), boolean(true));
+    }
+}
+
+#[test]
+fn only_import_meta_main_needs_main_module() {
+    for (text, asks) in [
+        ("import.meta.main;", true),
+        ("import.meta?.main;", true),
+        ("import.meta[\"main\"];", true),
+        ("import.meta[key];", true),
+        ("const { main } = import.meta;", true),
+        ("read(import.meta);", true),
+        ("object[import.meta];", true),
+        ("import.meta.url + import.meta.dir; import.meta.main;", true),
+        ("import.meta.url + import.meta[\"dir\"];", false),
+        ("var load = import.meta.require; load(name);", false),
+        ("import.meta.resolve(name); import.meta.env.MODE;", false),
+        ("run();", false),
+    ] {
+        analyzed("a.mjs", text, |s| {
+            assert_eq!(s.analysis.asks_for_main_module, asks, "{text}");
+        });
     }
 }
 

@@ -149,14 +149,18 @@ fn index_link_hides_value_where_path_ends_with_it() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn index_link_ends_dropped_path() {
+fn index_link_continues_dropped_path() {
     let session = Session::new();
     let workspace = Workspace::new(&session);
     let inputs = workspace.sample_inputs();
     let console = workspace.global("console");
     let follow = |links: &[(&str, LinkForm)]| workspace.follow(&inputs, console, links);
-    assert_eq!(follow(&[("log", INDEX)]), None);
-    assert_eq!(follow(&[("log", PLAIN), ("call", INDEX)]), None);
+    assert!(follow(&[("log", INDEX)]).unwrap().is_dropped);
+    assert!(
+        follow(&[("log", PLAIN), ("call", INDEX)])
+            .unwrap()
+            .is_dropped
+    );
     assert!(follow(&[("log", PLAIN)]).unwrap().is_dropped);
 }
 
@@ -214,15 +218,16 @@ fn dropped_member_path_excludes_siblings() {
     assert_eq!(follow(&[("log", PLAIN)]), None);
     assert!(follow(&[("debug", PLAIN)]).unwrap().is_dropped);
     assert!(
-        follow(&[("debug", PLAIN), ("bind", PLAIN)])
+        follow(&[("debug", PLAIN), ("call", PLAIN)])
             .unwrap()
             .is_dropped
     );
+    assert_eq!(follow(&[("debug", PLAIN), ("bind", PLAIN)]), None);
 }
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn optional_link_breaks_dropped_path() {
+fn optional_link_continues_dropped_path() {
     let session = Session::new();
     let workspace = Workspace::new(&session);
     let tools = workspace.global("tools");
@@ -230,9 +235,9 @@ fn optional_link_breaks_dropped_path() {
     let is_dropped =
         |links: &[(&str, LinkForm)]| workspace.follow(&inputs, tools, links).unwrap().is_dropped;
     assert!(is_dropped(&[("log", PLAIN), ("trace", PLAIN)]));
-    assert!(!is_dropped(&[("log", OPTIONAL), ("trace", PLAIN)]));
-    assert!(!is_dropped(&[("log", PLAIN), ("trace", OPTIONAL)]));
-    assert!(!is_dropped(&[("log", OPTIONAL), ("trace", OPTIONAL)]));
+    assert!(is_dropped(&[("log", OPTIONAL), ("trace", PLAIN)]));
+    assert!(is_dropped(&[("log", PLAIN), ("trace", OPTIONAL)]));
+    assert!(is_dropped(&[("log", OPTIONAL), ("trace", OPTIONAL)]));
     assert!(is_dropped(&[
         ("log", PLAIN),
         ("trace", PLAIN),
@@ -380,6 +385,7 @@ fn state_below_dropped_path_has_no_node() {
         ends_with_index: false,
         is_dropped: true,
         has_dynamic_root: false,
+        is_left_by_parser: false,
     };
     assert_eq!(log, expected);
     let optional = workspace.follow(&inputs, console, &[("log", OPTIONAL), ("call", PLAIN)]);

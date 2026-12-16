@@ -26,6 +26,7 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
             self.options,
             &self.atoms,
             key.path,
+            key.path,
             false,
             specifies_esm,
             Ok(parse),
@@ -38,7 +39,6 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
         (Box::new(loaded), code, payload)
     }
 
-    // Other files take their types from a file of the types program, so it imports what the type checker finds.
     pub(super) fn answer_types_question_in_types_program(
         &self,
         arena: &'s Arena,
@@ -47,10 +47,11 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
         mut code: Box<LoadedCode<'s, 'r>>,
     ) -> (Box<Loaded<'s, 'r>>, Box<LoadedCode<'s, 'r>>) {
         let mut module = loaded.module;
-        let no_tree = hir::File::empty_in(arena, module.hir.lazy.session);
+        let trees = module.trees.get_mut();
+        let no_tree = hir::File::empty_in(arena);
         let parse = Parse {
-            hir: std::mem::replace(&mut module.hir, no_tree),
-            bound: std::mem::replace(&mut module.bound, Bound::empty_in(arena)),
+            hir: std::mem::replace(&mut trees.hir, no_tree),
+            bound: std::mem::replace(&mut trees.bound, Bound::empty_in(arena)),
             is_shared: false,
         };
         code.types_answers.clear();
@@ -125,6 +126,9 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
             Some(code) if code.analyzed.is_aot_source => {
                 self.projects.governing_aot_source(self, path)
             }
+            Some(_) if role == FileRole::Checked => {
+                self.projects.governing_checked_code(self, path)
+            }
             Some(_) => self.projects.governing_code(self, path),
             None => self.projects.governing(self, path),
         };
@@ -168,7 +172,7 @@ impl<'s, 'r> LoadedCode<'s, 'r> {
     pub(super) fn answer_types_from_code(
         &mut self,
         role: FileRole,
-        names: &[(Atom, ResolutionMode, bool)],
+        names: &[(Atom, ResolutionMode, NameUse)],
     ) -> bool {
         if role != FileRole::Inferred || self.is_in_types_program {
             return false;
@@ -272,7 +276,7 @@ fn is_same_file(host: &dyn Host, found: &[u8], target: &CodeTarget<'_>) -> bool 
         || is_same_path(
             &host.realpath(found),
             &host.realpath(code_file),
-            host.is_case_sensitive(),
+            host.case_sensitivity(),
         )
 }
 

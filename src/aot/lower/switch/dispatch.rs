@@ -1,8 +1,10 @@
 use core::hash::Hash;
 
 use bun_sema::atom::Atom;
+use bun_sema::bind::SymbolId;
 use bun_sema::fold::{Constant, FoldedValue};
 use rustc_hash::FxHashSet;
+use smallvec::SmallVec;
 
 use super::{CaseTest, Subject};
 use crate::ir::generated::MAX_TRACKED_INTEGER;
@@ -64,39 +66,53 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         mut rest: &[CaseTest],
         default_target: BlockId,
     ) {
+        let mut objects_met: SmallVec<[SymbolId; 2]> = SmallVec::new();
         while let Some(&first) = rest.first() {
-            let is_constant = |test: &&CaseTest| matches!(test.constant, FoldedValue::Constant(_));
-            let run_length = rest.iter().take_while(is_constant).count();
+            if let Some(variable) = first.read_off
+                && !objects_met.contains(&variable)
+            {
+                self.set_position(self.file.hir[first.expression].pos);
+                self.lower_expression_for_effect(first.expression);
+                objects_met.push(variable);
+            }
+            let run = rest.iter().map_while(|test| match test.constant {
+                FoldedValue::Constant(constant)
+                    if (test.read_off).is_none_or(|variable| objects_met.contains(&variable)) =>
+                {
+                    Some((constant, test.target))
+                }
+                _ => None,
+            });
+            let run_length = run.clone().count();
             if run_length == 0 {
                 self.emit_evaluated_test(&mut subject, first);
                 rest = &rest[1..];
             } else {
-                let (run, after_run) = rest.split_at(run_length);
+                self.set_position(self.file.hir[first.expression].pos);
                 self.emit_constant_run(&mut subject, run);
-                rest = after_run;
+                rest = &rest[run_length..];
             }
         }
         self.jump(default_target);
     }
 
-    fn emit_constant_run(&mut self, subject: &mut Subject, run: &[CaseTest]) {
-        let position = self.file.hir[run[0].expression].pos;
-        self.set_position(position);
+    fn emit_constant_run(
+        &mut self,
+        subject: &mut Subject,
+        run: impl Iterator<Item = (Constant, BlockId)>,
+    ) {
         let (mut integers, mut strings, mut others) = (Vec::new(), Vec::new(), Vec::new());
         let (mut seen_integers, mut seen_strings) = (FxHashSet::default(), FxHashSet::default());
-        for test in run {
-            let FoldedValue::Constant(constant) = test.constant else {
-                unreachable!("a run contains only constant tests");
-            };
+        for (constant, target) in run {
             match classify_constant(constant) {
                 CaseKey::Integer(integer) => {
-                    add_case(&mut integers, &mut seen_integers, integer, test.target);
+                    add_case(&mut integers, &mut seen_integers, integer, target);
                 }
                 CaseKey::String(text) => {
                     let string = self.file.intern_atom(text);
-                    add_case(&mut strings, &mut seen_strings, string, test.target);
+                    add_case(&mut strings, &mut seen_strings, string, target);
                 }
-                CaseKey::Other(constant) => others.push((constant, test.target)),
+                CaseKey::Other(constant) => others.push((constant, target)),
             }
         }
         let value = subject.value;

@@ -5,8 +5,8 @@ const js = { capability: "js", throws: true } as const;
 const getter = { getter: b.any.returning("string"), capability: "js" } as const;
 const cached = { ...getter, cache: true, ...js } as const;
 const headers = { ...cached, getter: b.any.returning("Headers") } as const;
-/** Reads the whole body. The `stream` field of the receiver says whether a script already read from it. */
-const read = { returns: b.any.returning("Promise"), ...js, passThis: true } as const;
+/** Reads the whole body. */
+const read = { returns: b.any.returning("Promise"), ...js } as const;
 
 /** Members of the trait `BodyMixin`. */
 const body = {
@@ -27,13 +27,14 @@ const clone = (name: "Request" | "Response") =>
 export const Request = b.class({
   rustPath: "crate::webcore::Request",
   refCounted: true,
+  thisValue: "js_ref",
   final: false,
   overridesToJS: true,
   rustTraits: body.rustTraits,
   memoryCost: true,
   estimatedSize: true,
   types: [table.viewType("Request"), table.exactType("$Bindgen.Request")],
-  lockedObjects: ["prototype"],
+  lockedMembers: ["prototype"],
   construct: { args: { input: b.any, init: b.any }, ...js, passStructure: true, length: 0 },
   internalFields: ["stream"],
   proto: {
@@ -67,12 +68,12 @@ const factory = { args: { args: b.any.variadic }, returns: b.any.returning("Resp
 export const Response = b.class({
   rustPath: "crate::webcore::Response",
   refCounted: true,
-  finalize: true,
+  thisValue: "js_ref",
   overridesToJS: true,
   rustTraits: body.rustTraits,
   estimatedSize: true,
   types: [table.viewType("Response"), table.exactType("$Bindgen.Response")],
-  lockedObjects: ["prototype"],
+  lockedMembers: ["prototype"],
   construct: { args: { body: b.any, init: b.any }, ...js, passStructure: true, length: 0 },
   internalFields: ["stream", "transform"],
   proto: {
@@ -97,19 +98,8 @@ export const Response = b.class({
   static: {
     error: { returns: b.any.returning("Response"), capability: "js" },
     /** `Response.json()` is an empty body and `Response.json(undefined)` throws. */
-    json: {
-      ...factory,
-      rustName: "construct_json",
-      jsonTextForm: { argument: 0, nativeSymbol: "Response__constructJSONFromText" },
-    },
+    json: { ...factory, rustName: "construct_json" },
     /** `Response.redirect()` is to "" and `Response.redirect(undefined)` to "undefined". */
     redirect: factory,
   },
-});
-
-/** `Response.json(value, init)` for compiled code that has already serialized `value`: argument 0 is the JSON text (`jsonTextForm`). */
-export const constructJSONFromText = b.fn({
-  ...factory,
-  export: "Response__constructJSONFromText",
-  rustPath: "crate::webcore::response::construct_json_from_text",
 });

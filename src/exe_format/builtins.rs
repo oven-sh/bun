@@ -8,6 +8,7 @@
 //! file from any host — no dlopen. Everything is bounds-checked up front in
 //! [`Builtins::parse`]; the accessors cannot panic on a validated view.
 
+use bun_core::bytes_at;
 use core::mem::size_of;
 
 use crate::image::KnownSection;
@@ -160,11 +161,6 @@ impl<'a> Builtins<'a> {
         })
     }
 
-    /// A piece of the sources of the functions of src/js/builtins, which stand one behind the other as WebCoreJSBuiltins.cpp compiles them.
-    pub fn source_of_functions(&self, start: u32, end: u32) -> Option<&'a [u8]> {
-        self.data.get(start as usize..end as usize)
-    }
-
     /// The id of the module whose registry specifier is exactly `name`.
     pub fn find(&self, name: &[u8]) -> Option<u32> {
         (0..self.count).find(|&id| self.module(id).is_some_and(|m| m.name == name))
@@ -186,11 +182,11 @@ impl<'a> Builtins<'a> {
 }
 
 pub(crate) fn u32_at(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    u32::from_le_bytes(bytes_at(bytes, offset))
 }
 
 fn u16_at(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap())
+    u16::from_le_bytes(bytes_at(bytes, offset))
 }
 
 fn sub(bytes: &[u8], offset: usize, len: usize) -> Result<&[u8], BuiltinsError> {

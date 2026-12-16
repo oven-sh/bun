@@ -7,6 +7,37 @@ use crate::token::T;
 use bun_sema::atom::{Atom, known};
 use bun_sema::hir::*;
 
+/// `shouldConsumeBinaryOperator`: true if `operator` binds before an operator of `current_precedence`. At equal
+/// precedence only `**` does, which is right associative.
+#[inline(always)]
+fn should_consume_binary_operator(operator: T, current_precedence: u8) -> bool {
+    let precedence = operator.binary_precedence();
+    precedence > current_precedence
+        || precedence == current_precedence && operator == T::AsteriskAsterisk
+}
+
+/// `unaryOperator` of `parseBinaryExpressionRest`, for a `lastOperand` of `kind` that isn't in parentheses: the operator
+/// of a unary expression, which can't be the left operand of `**`. An update expression can. The only assertion that
+/// `parseUnaryExpressionOrHigher` returns without parentheses is `<T>a`.
+fn unary_operator_before_power(kind: ExprKind) -> Option<T> {
+    match kind {
+        ExprKind::Unary { op, .. } => match op {
+            UnOp::Plus => Some(T::Plus),
+            UnOp::Minus => Some(T::Minus),
+            UnOp::BitNot => Some(T::Tilde),
+            UnOp::Not => Some(T::Exclamation),
+            UnOp::Typeof => Some(T::TypeOf),
+            UnOp::Void => Some(T::Void),
+            UnOp::Delete => Some(T::Delete),
+            UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec => None,
+        },
+        ExprKind::Await(_) => Some(T::Await),
+        ExprKind::As { .. } | ExprKind::AsConst(_) => Some(T::LessThan),
+        _ => None,
+    }
+}
+
+#[inline]
 fn binary_operator(token: T) -> BinOp {
     match token {
         T::Plus => BinOp::Add,
@@ -85,7 +116,10 @@ fn can_be_type_arguments_with_an_error(
     let mut from = (failed_at as usize).saturating_sub(less_than);
     // An unexpected word is left for the enclosing construct. Only a list accepts it, as its next element after a
     // missing comma.
-    if failed_token.is_identifier_or_keyword() && !is_inside_type_list(statement, from) {
+    if failed_token.is_identifier_or_keyword()
+        && !is_inside_type_list(statement, from)
+        && !is_at_return_type(statement, from)
+    {
         from = statement.len();
     }
     while let Some(found) = statement
@@ -108,6 +142,15 @@ fn source_range_of(f: &FileBuilder, e: ExprId) -> (u32, u32) {
         (_, Some(unparenthesized)) => (unparenthesized.pos, unparenthesized.end),
         _ => (0, 0),
     }
+}
+
+/// True if offset `end` of `text`, which is the source of some types, follows a `new` without parameters, or the `)` of
+/// what may be parameters. After reporting what's missing there, TypeScript continues with the return type.
+fn is_at_return_type(text: &[u8], end: usize) -> bool {
+    let before = text.get(..end).unwrap_or(text).trim_ascii_end();
+    let is_in_word = |c: &u8| c.is_ascii_alphanumeric() || b"_$".contains(c) || *c >= 0x80;
+    before.ends_with(b")")
+        || (before.strip_suffix(b"new")).is_some_and(|rest| !rest.last().is_some_and(is_in_word))
 }
 
 /// True if offset `end` of `text`, which is the source of some types, is inside a tuple, an object type or a parameter
@@ -189,7 +232,7 @@ fn assignment_operator(token: T) -> Option<BinOp> {
     })
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(always)]
     pub(crate) fn add_expr(&mut self, kind: ExprKind, pos: u32, end: u32) -> ExprId {
         let id = ExprId(self.f.exprs.len() as u32);
@@ -246,8 +289,24 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     #[cold]
     #[inline(never)]
     pub(crate) fn note_await_as_a_name(&mut self) {
-        if self.recovers() && !self.options.dialect.oxc {
+        if self.recovers() && !self.options.dialect.is_oxc() {
             self.has_await_identifier = true;
+        }
+        // It's an operator in the computed names of an exported class.
+        if self.has_context(ctx::IN_NAMESPACE) {
+            self.leave_await_to_recovery();
+        }
+    }
+
+    /// Call for an `await` that the parse of a module's text in the await context can read in another way.
+    #[cold]
+    pub(crate) fn leave_await_to_recovery(&mut self) {
+        if !self.recovers()
+            && !self.names_are_in_context_of_module()
+            && !self.options.dialect.is_oxc()
+            && !self.is_ecmascript
+        {
+            self.reject(Rejection::Unsupported);
         }
     }
 
@@ -280,8 +339,12 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let saved = self.enter_context(0, ctx::DECORATOR);
         let mut start = self.pos();
         let mut expression = self.assignment_expression();
-        // The missing expression of `()` stays at the `)`.
-        if is_in_parentheses && self.recovers() && self.token() != T::CloseParen {
+        // The missing expression of `()` stays at the `)`, and the one behind the decorators of `(@dec, a)` stays too.
+        if is_in_parentheses
+            && self.recovers()
+            && self.token() != T::CloseParen
+            && self.pos() == start
+        {
             start = self.move_missing_operand_back(expression).unwrap_or(start);
         }
         while self.token() == T::Comma {
@@ -326,6 +389,13 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         self.f.parens.last().is_some_and(|last| last.0 == e)
     }
 
+    /// `ast.NodeIsMissing` for `e`, which was just parsed: true if it's a missing identifier. The one in `()` isn't,
+    /// because a `ParenthesizedExpression` has a width.
+    pub(crate) fn is_missing(&self, e: ExprId) -> bool {
+        let kind = self.f.exprs.get(e.idx()).map(|it| it.kind);
+        matches!(kind, Some(ExprKind::Missing)) && !self.is_parenthesized(e)
+    }
+
     /// `IsLeftHandSideExpression` for `e`, which was just parsed and is followed by an assignment operator. Sets
     /// `rare::ODD_TARGET` unless it's a plain name or member.
     fn is_left_hand_side(&mut self, e: ExprId) -> bool {
@@ -346,7 +416,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             | ExprKind::Await(_)
             | ExprKind::As { .. }
             | ExprKind::Satisfies { .. }
-            | ExprKind::AsConst(_) => self.options.dialect.oxc || self.is_parenthesized(e),
+            | ExprKind::AsConst(_) => self.options.dialect.is_oxc() || self.is_parenthesized(e),
             ExprKind::Assign { .. }
             | ExprKind::Cond { .. }
             | ExprKind::Spread(_)
@@ -387,7 +457,11 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let kind = match self.token() {
             T::Identifier => ExprKind::Ident(self.note_identifier(self.lx.atom, self.lx.start)),
             T::String => ExprKind::String(self.lx.atom),
-            T::Number => ExprKind::Number(self.f.number(self.lx.number)),
+            T::Number => {
+                let number = self.f.numbers.len() as u32;
+                self.f.numbers.push(self.lx.number);
+                ExprKind::Number(number)
+            }
             T::This => ExprKind::This,
             T::True => ExprKind::True,
             T::False => ExprKind::False,
@@ -397,6 +471,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         Some(self.token_expr(kind))
     }
 
+    #[inline(never)]
     fn assignment_expression_slow(&mut self, allow_return_type: bool) -> ExprId {
         if self.is_too_deep() {
             return ExprId::NONE;
@@ -426,7 +501,13 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             }
             _ => {}
         }
-        let expression = self.binary_expression(0);
+        let expression = match self.token().opens_primary_expression() {
+            true => {
+                let operand = self.operand_from_primary_expression(start);
+                self.binary_expression_rest(0, operand, start)
+            }
+            false => self.binary_expression(0),
+        };
         self.assignment_expression_rest(expression, (start, full), allow_return_type)
     }
 
@@ -461,6 +542,20 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                     allow_return_type,
                 );
             }
+            // What follows decorators without a class is an `Identifier` too: `@dec => a`.
+            if expression.idx() + 1 == self.f.exprs.len()
+                && let Some(at) = self.missing_behind_decorators(expression, start)
+            {
+                self.pop_expr();
+                let name = (at, at, at);
+                return self.simple_arrow_function(
+                    known::empty,
+                    name,
+                    false,
+                    start,
+                    allow_return_type,
+                );
+            }
             self.fail_unless_recovering();
             return expression;
         }
@@ -484,6 +579,21 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             return self.finish_expr(kind, start);
         }
         expression
+    }
+
+    /// The position of `e`, which was just parsed from `start` on, if it's the missing identifier that
+    /// `parseDecoratedExpression` makes behind decorators that no class follows. Any other missing expression is at
+    /// `start`.
+    #[inline(never)]
+    fn missing_behind_decorators(&self, e: ExprId, start: u32) -> Option<u32> {
+        match self.f.exprs.get(e.idx()) {
+            Some(&Expr {
+                kind: ExprKind::Missing,
+                pos,
+                ..
+            }) if pos > start && !self.is_parenthesized(e) => Some(pos),
+            _ => None,
+        }
     }
 
     /// `assignment_expression_rest` at an assignment operator. Kept out of line because every expression goes through
@@ -527,8 +637,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// At an `await` or `yield` that could be a name here. It's still parsed as the keyword if a word or a literal
     /// follows. TypeScript's checker reports that. oxc's parser reports it too, even in JavaScript, but treats the
     /// `await` of `await in a` as a name.
+    #[inline(never)]
     fn suspends_outside_context(&mut self) -> bool {
-        if !self.options.dialect.oxc {
+        if !self.options.dialect.is_oxc() {
             return !self.is_ecmascript && self.next_is_word_or_literal_on_same_line();
         }
         let is_await = self.token() == T::Await;
@@ -543,7 +654,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// oxc reports the `yield`, then parses what follows as if it were in a generator: `yield yield a` is one error.
     #[cold]
     fn yield_outside_generator(&mut self) -> ExprId {
-        if !self.options.dialect.oxc {
+        if !self.options.dialect.is_oxc() {
             return self.yield_expression();
         }
         self.flag_early_error(1163, (self.pos(), 0), &[]);
@@ -570,6 +681,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     }
 
     /// `parseYieldExpression`
+    #[inline(never)]
     fn yield_expression(&mut self) -> ExprId {
         let start = self.pos();
         self.next();
@@ -666,6 +778,24 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
     }
 
+    /// `left.Pos()` in `makeAsExpression` and `makeSatisfiesExpression`, at the keyword: the first token of the node.
+    /// It's `start`, where the binary expression starts, unless `left` is the missing identifier behind decorators
+    /// that no class follows. `@dec as A` starts at the `as`, and so does the `as B` that follows it.
+    #[inline(never)]
+    fn start_of_assertion(&self, left: ExprId, start: u32) -> u32 {
+        if self.missing_behind_decorators(left, start).is_some() {
+            return self.pos();
+        }
+        match self.f.exprs.get(left.idx()) {
+            Some(&Expr {
+                kind: ExprKind::As { .. } | ExprKind::Satisfies { .. } | ExprKind::AsConst(_),
+                pos,
+                ..
+            }) if !self.is_parenthesized(left) => pos,
+            _ => start,
+        }
+    }
+
     /// `parseBinaryExpressionRest`
     #[inline(always)]
     fn binary_expression_rest(&mut self, precedence: u8, left: ExprId, start: u32) -> ExprId {
@@ -686,8 +816,23 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         if self.is_too_deep() {
             return left;
         }
-        // The precedence of the operator of `left`, if this loop built `left`. Otherwise `OperatorPrecedenceHighest`.
+        // What an `as` or a `satisfies` reads from `lastOperand`, which is `left` until the loop makes a binary
+        // expression: the precedence of its operator, or `OperatorPrecedenceHighest` if it has none, and its operator
+        // and range if it's a unary expression. Of the binary expressions, `parseUnaryExpressionOrHigher` only returns
+        // `a ** b`.
         let mut last_precedence = u8::MAX;
+        let mut last_unary = None;
+        if matches!(self.token(), T::As | T::Satisfies)
+            && !self.is_parenthesized(left)
+            && let Some(&Expr { kind, pos, end }) = self.f.exprs.get(left.idx())
+        {
+            match kind {
+                ExprKind::Binary { op: BinOp::Pow, .. } => {
+                    last_precedence = T::AsteriskAsterisk.binary_precedence();
+                }
+                _ => last_unary = unary_operator_before_power(kind).map(|it| (it, (pos, end))),
+            }
+        }
         loop {
             // "We either have a binary operator here, or we're finished."
             if self.token() == T::GreaterThan {
@@ -695,12 +840,18 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             }
             let token = self.token();
             let new_precedence = token.binary_precedence();
-            // `**` is right associative.
-            let consumes = match token {
-                T::AsteriskAsterisk => new_precedence >= precedence,
-                _ => new_precedence > precedence,
-            };
-            if !consumes {
+            if !should_consume_binary_operator(token, precedence) {
+                return left;
+            }
+            // Since TypeScript 7.1 an escaped keyword after a line break is no operator: `a = 1 \n \u0069n`. After a
+            // missing operand it stays one, which gets the parser past it. `has_escape` is stale at a punctuator.
+            if self.recovers()
+                && token.is_identifier_or_keyword()
+                && self.lx.has_escape
+                && self.newline_before()
+                && !self.options.dialect.is_typescript_5()
+                && !self.is_missing(left)
+            {
                 return left;
             }
             match token {
@@ -711,6 +862,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                     if self.newline_before() {
                         return left;
                     }
+                    let start = match self.recovers() {
+                        true => self.start_of_assertion(left, start),
+                        false => start,
+                    };
                     self.next();
                     let kind =
                         if token == T::As && self.token() == T::Const && self.is_at_bare_const() {
@@ -722,7 +877,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                                 true => self.flow_type(),
                                 false => self.ty(),
                             };
-                            if self.options.is_javascript {
+                            if self.options.language.is_javascript() {
                                 self.js_error_at_type(ty, if token == T::As { 8016 } else { 8037 });
                             }
                             match token {
@@ -731,12 +886,29 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                             }
                         };
                     left = self.finish_expr(kind, start);
-                    // "Stop if the precedence of the next operator is too high": in `a + b as T * c`
-                    // the `as T` could not be erased.
                     if self.token() == T::GreaterThan {
                         self.lx.rescan_greater_than();
                     }
-                    if self.token().binary_precedence() > last_precedence && !self.is_flow() {
+                    let options = self.options;
+                    // `bun run` doesn't look at what's left when the assertion is erased: it reads `(a + b) * c`, as
+                    // TypeScript 6 and so the tools that `bun fmt` and `bun lint` follow do, and `(-a) ** b`.
+                    let checks_erasure = !self.is_flow()
+                        && !options.compiles
+                        && !options.dialect.is_typescript_5()
+                        && !options.is_before_typescript_7_1;
+                    // "Unary expressions cannot be exposed on the left of '**', but update expressions can."
+                    if self.token() == T::AsteriskAsterisk
+                        && let Some((operator, at)) = last_unary
+                        && checks_erasure
+                    {
+                        self.report_invalid_exponentiation_left_operand(operator, at);
+                    }
+                    // "Stop if the next operator would bind before the last operator when the
+                    // assertion is erased": `a + b as T * c`, `a ** b as T ** c`. typescript-go then
+                    // reports the operator.
+                    if checks_erasure
+                        && should_consume_binary_operator(self.token(), last_precedence)
+                    {
                         return left;
                     }
                 }
@@ -746,7 +918,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                     // look for it in the tree.
                     let allows_mixed_coalesce = self.recovers();
                     let coalesce_binds_like_or =
-                        allows_mixed_coalesce && !self.options.dialect.typescript_5;
+                        allows_mixed_coalesce && !self.options.dialect.is_typescript_5();
                     // Check this before the right side records its parentheses.
                     let checks_mixed_coalesce = !allows_mixed_coalesce || self.is_for_oxc();
                     let is_left_mixed = checks_mixed_coalesce && self.is_logical_and_or_or(left);
@@ -771,7 +943,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                         right,
                     };
                     left = self.finish_expr(kind, start);
-                    last_precedence = new_precedence;
+                    (last_precedence, last_unary) = (new_precedence, None);
                 }
                 _ => {
                     self.next();
@@ -782,7 +954,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                         right,
                     };
                     left = self.finish_expr(kind, start);
-                    last_precedence = new_precedence;
+                    (last_precedence, last_unary) = (new_precedence, None);
                 }
             }
         }
@@ -829,9 +1001,12 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// Consumes the `const` of `e as const` or `<const>e`.
     fn const_assertion_type(&mut self) {
         self.next();
-        // `const<>`
+        // `const<>`: `checkAssertion` checks the type node, so `checkGrammarTypeArguments` sees the list.
         if self.recovers() && self.token() == T::LessThan {
+            let less_than = self.pos();
             self.next();
+            let at = (less_than, self.pos() + 1);
+            self.flag(DiagnosticKind::Grammar, 1099, at, &[]);
             self.next();
             return;
         }
@@ -864,7 +1039,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             | T::TypeOf
             | T::Void
             | T::Await => {}
-            T::LessThan if !self.options.is_jsx => {}
+            T::LessThan if !self.options.language.has_jsx() => {}
+            token if token.opens_primary_expression() => {
+                return self.operand_from_primary_expression(start);
+            }
             _ => {
                 let expression = self.update_expression();
                 return self.rest_of_power(start, expression);
@@ -878,19 +1056,19 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 let precedence = T::AsteriskAsterisk.binary_precedence();
                 return self.binary_expression_rest(precedence, expression, start);
             }
-            self.unary_expression_before_power(operator, start);
+            self.report_invalid_exponentiation_left_operand(operator, (start, self.prev_end()));
         }
         expression
     }
 
-    /// The end of `parseUnaryExpressionOrHigher`, at a `**` after an expression that starts with `operator`.
+    /// `reportInvalidExponentiationLeftOperand`, for the expression at `at`, which starts with `operator`. A `<` is
+    /// that of `<T>a`.
     #[cold]
     #[inline(never)]
-    fn unary_expression_before_power(&mut self, operator: T, start: u32) {
+    fn report_invalid_exponentiation_left_operand(&mut self, operator: T, at: (u32, u32)) {
         if !self.recovers() {
             return self.reject(Rejection::Reported);
         }
-        let at = (start, self.prev_end());
         let text: &[u8] = match operator {
             T::LessThan => return self.error(17007, at, &[]),
             T::Plus => b"+",
@@ -910,6 +1088,14 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             return self.binary_expression_rest(precedence, base, start);
         }
         base
+    }
+
+    /// `parseUnaryExpressionOrHigher`, where `T::opens_primary_expression`: the functions between it and
+    /// `parsePrimaryExpression` only look at the token, and each would be on the stack once per level of nesting.
+    #[inline(always)]
+    fn operand_from_primary_expression(&mut self, start: u32) -> ExprId {
+        let primary = self.primary_expression();
+        self.rest_of_operand(start, primary)
     }
 
     /// What `parseUnaryExpressionOrHigher` does after `parsePrimaryExpression`.
@@ -938,7 +1124,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         if self.f.has_module_syntax || self.has_plain_top_level_await {
             return false;
         }
-        let is_javascript = self.options.is_javascript;
+        let is_javascript = self.options.language.is_javascript();
         // `None`: the token can follow a name, but then it's scanned differently than after the operator.
         let cannot_follow_name = self.look_ahead(|p| {
             p.next();
@@ -1038,7 +1224,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             T::Delete => UnOp::Delete,
             T::TypeOf => UnOp::Typeof,
             T::Void => UnOp::Void,
-            T::LessThan if !self.options.is_jsx => return self.type_assertion(),
+            T::LessThan if !self.options.language.has_jsx() => return self.type_assertion(),
             T::LessThan if !self.is_ecmascript => return self.jsx_elements(true),
             T::Await if self.is_await_expression() => {
                 if self.has_context(ctx::TOP_LEVEL)
@@ -1050,13 +1236,15 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 let had_plain = self.has_plain_top_level_await;
                 self.note_await();
                 // Outside the await context it's a name, except before a word or a literal.
-                if self.has_context(ctx::TOP_LEVEL) && !self.next_is_word_or_literal_on_same_line()
+                if self.first_parse_is_off()
+                    && self.has_context(ctx::TOP_LEVEL)
+                    && !self.next_is_word_or_literal_on_same_line()
                 {
                     self.has_await_identifier = true;
                     self.has_plain_top_level_await = had_plain;
                 }
                 self.next();
-                let operand = match self.has_context(ctx::AWAIT) || !self.options.dialect.oxc {
+                let operand = match self.has_context(ctx::AWAIT) || !self.options.dialect.is_oxc() {
                     true => self.simple_unary_expression(),
                     false => self.operand_of_await_outside_async(start),
                 };
@@ -1115,7 +1303,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         match self.token() {
             T::PlusPlus | T::MinusMinus => return self.prefix_update(),
             // For acorn a JSX element is a primary expression.
-            T::LessThan if self.options.is_jsx && !self.is_ecmascript => {
+            T::LessThan if self.options.language.has_jsx() && !self.is_ecmascript => {
                 return self.jsx_element_or_fragment();
             }
             _ => {}
@@ -1134,7 +1322,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         };
         self.next();
         // oxc parses a unary expression here, so it accepts `++<T>a`.
-        let operand = match self.options.dialect.oxc {
+        let operand = match self.options.dialect.is_oxc() {
             true => self.simple_unary_expression(),
             false => self.left_hand_side_expression(),
         };
@@ -1165,7 +1353,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
 
     /// `parseDecoratorExpression`
     pub(crate) fn decorator_expression(&mut self) -> ExprId {
-        if self.token() == T::Await && self.has_context(ctx::AWAIT) && !self.options.dialect.oxc {
+        if self.token() == T::Await
+            && self.has_context(ctx::AWAIT)
+            && !self.options.dialect.is_oxc()
+        {
             return self.await_as_decorator();
         }
         // A JSX element can't be a decorator.
@@ -1217,7 +1408,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             self.fail();
             return obj;
         }
-        if self.token() == T::LessThan && self.has_type_arguments_in_expressions {
+        if self.token() == T::LessThan && self.has_type_arguments_in_expressions() {
             match self.type_arguments_of_super(start, obj) {
                 (with_type_arguments, true) => return with_type_arguments,
                 (with_type_arguments, false) => obj = with_type_arguments,
@@ -1229,7 +1420,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     }
 
     /// `parseSuperExpression`, at the `<` after `obj`. Returns `super` with its type arguments, and true if an argument
-    /// list or a member access follows them.
+    /// list or a member access follows them. Before a template, returns the tagged template and true.
     #[cold]
     #[inline(never)]
     fn type_arguments_of_super(&mut self, start: u32, obj: ExprId) -> (ExprId, bool) {
@@ -1239,9 +1430,19 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let Some(type_args) = self.try_type_arguments_in_expression(true) else {
             return (obj, false);
         };
+        // `isTemplateStartOfTaggedTemplate`: the tag is `super.` with a missing name, and both end where `super` ends.
+        // The type arguments are the tagged template's, and only the missing access is reported.
+        let is_template = matches!(self.token(), T::NoSubstitutionTemplate | T::TemplateHead);
+        if is_template && !self.options.dialect.is_typescript_5() {
+            self.error_at_token(1034, &[]);
+            let name = (known::empty, after_super);
+            let kind = self.f.dot((obj, Chain::No), name, after_super);
+            let access = self.add_expr(kind, start, after_super);
+            return (self.tagged_template(start, access, type_args, false), true);
+        }
         self.error(2754, (after_super, self.prev_end()), &[]);
         match self.token() {
-            // `isTemplateStartOfTaggedTemplate`: the type arguments aren't stored in any node.
+            // TypeScript 5 reports the type arguments before a template too, and stores them in no node.
             T::NoSubstitutionTemplate | T::TemplateHead => {
                 let template = self.pos();
                 let mut errors = self.f.diagnostics.split_off(reported);
@@ -1292,34 +1493,48 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             return self.missing_expression(1109);
         }
         self.next();
-        let mut is_deferred = false;
+        let mut phase = ImportPhase::Evaluation;
         if self.token() == T::Dot {
             self.next();
-            match self.name_after_import_and_dot() {
+            phase = match self.name_after_import_and_dot() {
                 b"meta" if self.token() == T::Identifier => {
                     self.next();
                     self.f.rare_syntax |= rare::IMPORT_META;
                     return self.finish_expr(ExprKind::ImportMeta, start);
                 }
-                // For Babel and oxc, `source` is a phase too. It's stored like `defer`, and the source text
-                // distinguishes them.
-                b"defer" if self.peek() == T::OpenParen => {}
-                b"defer" if self.recovers() && self.is_callee(true) => {}
-                b"source" if self.options.dialect.babel || self.options.dialect.oxc => {}
+                b"defer" => ImportPhase::Defer,
+                b"source" if self.has_source_phase() => ImportPhase::Source,
                 _ => return self.unknown_import_meta_property(start),
+            };
+            // The other dialects report an `import.source` that isn't called at the token after it.
+            let is_source_for_others =
+                phase == ImportPhase::Source && self.options.dialect.is_typescript_5();
+            if !is_source_for_others
+                && self.peek() != T::OpenParen
+                && !(self.recovers() && self.is_callee(true))
+            {
+                return self.unknown_import_meta_property(start);
             }
-            // `parseIdentifierName`
-            self.next_after_name();
-            is_deferred = true;
+            self.import_meta_property_name();
             // `IsImportCall` doesn't look at the `?.`.
             if self.recovers() {
                 self.eat(T::QuestionDot);
             }
         }
         match self.token() {
-            T::OpenParen => self.import_call(start, is_deferred).0,
-            _ => self.import_without_arguments(start, is_deferred),
+            T::OpenParen => self.import_call(start, phase).0,
+            _ => self.import_without_arguments(start, phase),
         }
+    }
+
+    /// `parseImportMetaPropertyName`: TypeScript 7.1 reports an escape in `defer` and in `source`.
+    fn import_meta_property_name(&mut self) {
+        if !matches!(self.token(), T::Defer | T::Source) || self.options.dialect.is_typescript_5() {
+            return self.next_after_name();
+        }
+        let (pos, end) = (self.lx.start, self.lx.end);
+        self.next();
+        self.finish_name(pos, end);
     }
 
     /// Returns `meta`, `defer` or `source`, or an empty slice. TypeScript's parser recognizes these names even when
@@ -1346,7 +1561,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             }
             p.eat(T::QuestionDot);
             if matches!(p.token(), T::LessThan | T::LessThanLessThan)
-                && (!p.has_type_arguments_in_expressions
+                && (!p.has_type_arguments_in_expressions()
                     || p.try_type_arguments_in_expression(true).is_none())
             {
                 return false;
@@ -1356,8 +1571,12 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     }
 
     /// At the `(` of an `import(..)` that starts at `start`. Returns the call and its arguments.
-    fn import_call(&mut self, start: u32, is_deferred: bool) -> (ExprId, IdList<ExprId>) {
+    fn import_call(&mut self, start: u32, phase: ImportPhase) -> (ExprId, IdList<ExprId>) {
         self.next();
+        let specifier_kind = match phase {
+            ImportPhase::Source => SpecifierKind::SourceImportCall,
+            _ => SpecifierKind::ImportCall,
+        };
         let saved = self.enter_context(0, ctx::DISALLOW_IN | ctx::DECORATOR);
         let base = self.s.ids.len();
         let parens = self.f.parens.len();
@@ -1372,7 +1591,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             self.s.ids.push(argument.0);
             // `IsStringLiteralLike`: `("m")` is a `ParenthesizedExpression`.
             if self.s.ids.len() == base + 1 && self.f.parens.len() == parens {
-                self.call_specifier(argument, SpecifierKind::ImportCall);
+                self.call_specifier(argument, specifier_kind);
             }
             if !self.eat(T::Comma)
                 && !self.continues_without_comma(ListKind::ArgumentExpressions, element)
@@ -1391,27 +1610,24 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         if self.is_for_oxc() {
             oxc::import_call(&mut self.f, self.lx.src, start, args, close);
         }
-        if is_deferred && !args.is_empty() {
-            let specifier = self.f.id_at(args, 0);
-            self.f.deferred_import_calls.push((specifier, close));
-        }
-        (self.finish_expr(ExprKind::ImportCall { args }, start), args)
+        let call = self.finish_expr(ExprKind::ImportCall { args, phase }, start);
+        (call, args)
     }
 
     /// `parseCallExpressionRest`, after an `import` that isn't followed by `(`. The keyword is stored as a missing
     /// expression.
     #[cold]
     #[inline(never)]
-    fn import_without_arguments(&mut self, start: u32, is_deferred: bool) -> ExprId {
+    fn import_without_arguments(&mut self, start: u32, phase: ImportPhase) -> ExprId {
         if !self.recovers() || self.token() != T::LessThan {
             self.fail();
             return ExprId::NONE;
         }
-        if !is_deferred {
+        if phase == ImportPhase::Evaluation {
             self.import_without_call_like_oxc(start);
         }
         let (less_than, reported) = (self.pos(), self.f.diagnostics.len());
-        let type_args = match self.has_type_arguments_in_expressions {
+        let type_args = match self.has_type_arguments_in_expressions() {
             true => self.try_type_arguments_in_expression(true),
             false => None,
         };
@@ -1425,7 +1641,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 index += 1;
                 index <= reported || it.kind == DiagnosticKind::Parse
             });
-            let (call, args) = self.import_call(start, is_deferred);
+            let (call, args) = self.import_call(start, phase);
             if !args.is_empty() {
                 let specifier = self.f.id_at(args, 0);
                 self.f.import_call_type_args.push((specifier, type_args));
@@ -1478,8 +1694,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             false => self.lx.text().to_vec(),
         };
         let word = &word[..];
-        // `parseIdentifierName`
-        self.next_after_name();
+        self.import_meta_property_name();
         // This looks past type arguments and a `?.` to find the call.
         let is_callee = match self.token() {
             T::OpenParen => true,
@@ -1492,8 +1707,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             }
             _ => false,
         };
-        match (word, is_callee) {
-            (b"defer", false) => {
+        // `IsImportPhaseMetaProperty`
+        let is_phase = word == b"defer" || word == b"source" && self.has_source_phase();
+        match (is_phase, is_callee) {
+            (true, false) => {
                 let after = (at.1, Diagnostic::NO_LENGTH);
                 self.flag_early_error(1005, after, &[b"("]);
             }
@@ -1616,7 +1833,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                     self.before_node_grows();
                     self.next();
                     let end = self.prev_end();
-                    if self.options.is_javascript {
+                    if self.options.language.is_javascript() {
                         self.js_error((start, end), 8013, b"");
                     }
                     if non_null == expression {
@@ -1643,7 +1860,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                         }
                         T::LessThan | T::LessThanLessThan => {
                             // `parseTypeArgumentsInExpression` finds none in JavaScript.
-                            let type_args = match self.has_type_arguments_in_expressions {
+                            let type_args = match self.has_type_arguments_in_expressions() {
                                 true => self.try_type_arguments_in_expression(true),
                                 false => None,
                             };
@@ -1685,7 +1902,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                     expression =
                         self.tagged_template(start, expression, IdList::EMPTY, is_in_chain);
                 }
-                T::LessThan | T::LessThanLessThan if self.has_type_arguments_in_expressions => {
+                T::LessThan | T::LessThanLessThan if self.has_type_arguments_in_expressions() => {
                     let less_than = self.pos();
                     let Some(type_args) = self.try_type_arguments_in_expression(allows_calls)
                     else {
@@ -1919,7 +2136,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         chain: Chain,
     ) -> ExprId {
         // `IsRequireCall`
-        let is_require = self.options.is_javascript
+        let is_require = self.options.language.is_javascript()
             && matches!(
                 self.f.exprs.get(callee.idx()),
                 Some(Expr {
@@ -1935,7 +2152,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 self.call_specifier(argument, SpecifierKind::RequireCall);
             }
         }
-        let type_args = self.f.store_list(type_args);
+        let type_args = match type_args.is_empty() {
+            true => ListAt::EMPTY,
+            false => self.f.store_list(type_args),
+        };
         let call = self.f.add_call(Call {
             callee,
             args,
@@ -2031,7 +2251,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
     }
 
-    /// `parsePrimaryExpression`
+    /// `parsePrimaryExpression`. What nests is kept out of line, so this has no frame while it's parsed.
     #[inline]
     pub(crate) fn primary_expression(&mut self) -> ExprId {
         match self.token() {
@@ -2074,7 +2294,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             T::Super => self.token_expr(ExprKind::Super),
             T::LessThan if self.is_ecmascript => self.jsx_element_or_fragment(),
             // Only reached after `new`.
-            T::Import if self.is_ecmascript || self.options.dialect.oxc => self.import_expression(),
+            T::Import if self.is_ecmascript || self.options.dialect.is_oxc() => {
+                self.import_expression()
+            }
             _ if self.is_identifier() => {
                 if self.token() == T::Await {
                     self.note_await_as_a_name();
@@ -2097,6 +2319,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     }
 
     /// `parseParenthesizedExpression`
+    #[inline(never)]
     fn parenthesized_expression(&mut self) -> ExprId {
         let open = self.pos();
         self.next();
@@ -2137,6 +2360,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     }
 
     /// `parseArrayLiteralExpression`
+    #[inline(never)]
     fn array_literal(&mut self) -> ExprId {
         let start = self.pos();
         self.next();
@@ -2168,6 +2392,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     }
 
     /// `parseTemplateExpression`, and a template without substitutions.
+    #[inline(never)]
     fn template_expression(&mut self) -> ExprId {
         // A `NoSubstitutionTemplateLiteral` is a string.
         if self.token() == T::NoSubstitutionTemplate {
@@ -2193,7 +2418,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     #[inline(never)]
     fn rescan_template_piece(&mut self) {
         // Prettier lets Babel recover from them.
-        if self.options.dialect.babel {
+        if self.options.dialect.is_babel() {
             return;
         }
         // oxc reports one error for the whole piece and continues.
@@ -2205,7 +2430,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             let at = (self.lx.start + 1, self.lx.end.saturating_sub(closer));
             return oxc::bad_escape_in_template(&mut self.f.diagnostics, at);
         }
-        match self.recovers() {
+        match self.recovers() || self.lx.takes_legacy_escapes_in_templates() {
             true => self.lx.rescan_template_without_tag(),
             false => self.report(),
         }
@@ -2266,8 +2491,16 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
         let parts = self.s.ids.get(base..).unwrap_or_default();
         let start = self.f.ids.len() as u32;
-        self.f.ids.extend(parts.iter().skip(1).step_by(2));
-        self.f.ids.extend(parts.iter().step_by(2));
+        if let Some((&head, spans)) = parts.split_first() {
+            let (spans, _) = spans.as_chunks::<2>();
+            for &[expression, _] in spans {
+                self.f.ids.push(expression);
+            }
+            self.f.ids.push(head);
+            for &[_, text] in spans {
+                self.f.ids.push(text);
+            }
+        }
         let count = (parts.len() / 2) as u32;
         self.s.ids.truncate(base);
         self.take_template_parts(parts_base);
@@ -2353,6 +2586,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     }
 
     /// `parseNewExpressionOrNewDotTarget`
+    #[inline(never)]
     fn new_expression(&mut self) -> ExprId {
         if self.is_too_deep() {
             return ExprId::NONE;
@@ -2360,15 +2594,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let start = self.pos();
         self.next();
         if self.eat(T::Dot) {
-            // `checkGrammarMetaProperty`
-            if self.lx.text() != b"target" && !self.lx.has_escape {
-                let at = (self.lx.start, self.lx.end);
-                let args = [self.lx.text(), b"new", b"target"];
-                self.flag_early_error(17012, at, &args);
-            }
-            let (name, _) = self.identifier_name();
-            self.f.rare_syntax |= rare::NEW_TARGET;
-            return self.finish_expr(ExprKind::NewTarget(name), start);
+            return self.new_target(start);
         }
         let callee_start = self.pos();
         let is_import_call = self.token() == T::Import && self.peek() == T::OpenParen;
@@ -2412,6 +2638,20 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             oxc::new_import(&mut self.f.diagnostics, at);
         }
         self.finish_expr(ExprKind::New(call), start)
+    }
+
+    /// `parseNewExpressionOrNewDotTarget`, after the dot of the `new.` at `start`.
+    #[inline(never)]
+    fn new_target(&mut self, start: u32) -> ExprId {
+        // `checkGrammarMetaProperty`
+        if self.lx.text() != b"target" {
+            let at = (self.lx.start, self.lx.end);
+            let args = [self.lx.text(), b"new", b"target"];
+            self.flag_early_error(17012, at, &args);
+        }
+        let (name, _) = self.identifier_name();
+        self.f.rare_syntax |= rare::NEW_TARGET;
+        self.finish_expr(ExprKind::NewTarget(name), start)
     }
 
     /// `parseNewExpressionOrNewDotTarget`, at the `?.` after `new callee`.
@@ -2574,7 +2814,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// True if an `await` in a name at the top level of a module is the operator, as in TypeScript 5 and `bun run`.
     #[inline(always)]
     fn names_are_in_context_of_module(&self) -> bool {
-        self.options.dialect.typescript_5 || self.options.compiles
+        self.options.dialect.is_typescript_5() || self.options.compiles
     }
 
     /// Call after the computed name that starts at `open`, which was parsed outside that context. See
@@ -2609,7 +2849,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             self.next();
             let value = self.assignment_expression();
             let pos = self.first_operand_pos(value);
-            return self.s.props.push(Prop {
+            return self.push_property(Prop {
                 kind: PropKind::Spread,
                 key: PropKey::None,
                 name_kind: NameKind::Identifier,
@@ -2675,6 +2915,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         if kind == PropKind::Init
             && matches!(self.token(), T::Question | T::Exclamation)
             && !self.is_ecmascript
+            && !self.reports_like_oxc()
         {
             postfix_token = self.pos();
             self.next();
@@ -2768,9 +3009,14 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             end: self.prev_end(),
             postfix_token,
         };
-        if self.options.is_javascript && is_function {
+        if self.options.language.is_javascript() && is_function {
             self.check_js_object_method(&prop, modifiers);
         }
+        self.push_property(prop);
+    }
+
+    #[inline(always)]
+    fn push_property(&mut self, prop: Prop) {
         let prop = match self.reads_jsdoc() {
             true => self.property_jsdoc(prop),
             false => prop,

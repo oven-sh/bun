@@ -48,7 +48,7 @@ fn tsgolint_is_array_method_call_with_predicate(node: Expr<'_>) -> bool {
 ///
 /// With an oxlint config it's tsgolint's `IsArrayMethodCallWithPredicate`.
 pub fn is_array_method_call_with_predicate(node: Expr) -> bool {
-    if node.file().language().is_oxlint {
+    if node.file().language().is_oxlint() {
         return tsgolint_is_array_method_call_with_predicate(node);
     }
     ts_utils::is_array_method_call_with_predicate(node, is_array_or_tuple_type_at_location)

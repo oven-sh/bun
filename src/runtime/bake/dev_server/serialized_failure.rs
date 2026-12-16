@@ -4,6 +4,7 @@
 //! on the file or route it came from so the bundler can dismiss/update stale
 //! failures by index instead of resending the whole payload.
 
+use bun_core::bytes_at;
 use bun_io::Write as _;
 
 use super::incremental_graph::{ClientFileIndex, ServerFileIndex};
@@ -114,12 +115,12 @@ impl Packed {
 
 const _: () = assert!(Packed::new(PackedKind::None, 1).bits() == 1);
 
-/// Stored in `dev.bundling_failures` keyed by its `OwnerPacked`.
+/// Stored in `Graphs::bundling_failures` keyed by its `OwnerPacked`.
 ///
 /// PERF: `data` is an owned `Box<[u8]>`, so `Clone` deep-copies between
 /// `bundling_failures` and the `failures_added`/`failures_removed` lists —
 /// profile if this shows up on a hot path.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct SerializedFailure {
     /// Wire-format bytes (length-prefixed; first 4 bytes encode `Owner.Packed`).
     pub(crate) data: Box<[u8]>,
@@ -128,19 +129,8 @@ pub(crate) struct SerializedFailure {
 impl SerializedFailure {
     /// Decodes the leading 4-byte packed owner from `data`.
     pub(crate) fn get_owner(&self) -> Owner {
-        let raw = u32::from_ne_bytes(
-            self.data[0..4]
-                .try_into()
-                .expect("infallible: size matches"),
-        );
+        let raw = u32::from_ne_bytes(bytes_at(&self.data, 0));
         Packed::from_bits(raw).decode()
-    }
-
-    /// Releases `data`. `Box<[u8]>` drop suffices; the signature keeps a
-    /// `_dev` parameter so call sites read uniformly.
-    pub(crate) fn deinit<D>(&self, _dev: &D) {
-        // Drop happens via owner; nothing to do for the borrow form used by
-        // `index_failures` (which iterates `&SerializedFailure`).
     }
 
     /// `SerializedFailure.initFromLog`.
@@ -149,7 +139,7 @@ impl SerializedFailure {
         // for .client and .server, these are meant to be relative file paths
         owner_display_name: &[u8],
         messages: &[bun_ast::Msg],
-    ) -> Result<SerializedFailure, bun_alloc::AllocError> {
+    ) -> SerializedFailure {
         debug_assert!(!messages.is_empty());
 
         // Avoid small re-allocations without requesting so much from the heap
@@ -165,9 +155,9 @@ impl SerializedFailure {
         }
 
         // The buffer is always heap-backed, so just take ownership.
-        Ok(SerializedFailure {
+        SerializedFailure {
             data: payload.into_boxed_slice(),
-        })
+        }
     }
 }
 

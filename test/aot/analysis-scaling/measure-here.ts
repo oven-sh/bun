@@ -34,7 +34,7 @@ export function openInstructionCounter(pid: number) {
   const counter = Number(syscall(SYS_perf_event_open, ptr(attr), pid, -1, -1, 0));
   if (counter < 0) {
     sayOnce(
-      `${notCounted}: perf_event_open fails with errno ${readMemory.i32(__errno_location()!, 0)}, kernel.perf_event_paranoid is ${readFileSync("/proc/sys/kernel/perf_event_paranoid", "utf8").trim()}`,
+      `${notCounted}: perf_event_open() failed with errno ${readMemory.i32(__errno_location()!, 0)}, and kernel.perf_event_paranoid is ${readFileSync("/proc/sys/kernel/perf_event_paranoid", "utf8").trim()}`,
     );
     return undefined;
   }
@@ -50,7 +50,7 @@ export function openInstructionCounter(pid: number) {
   return Object.assign(readAndClose, { readNow });
 }
 
-export const notCounted = "instructions are not counted here";
+export const notCounted = "instruction counts are unavailable on this machine";
 const said = new Set<string>();
 /** Once a process. */
 export function sayOnce(line: string) {
@@ -61,6 +61,7 @@ export function sayOnce(line: string) {
 
 export type Measured = {
   instructions?: number;
+  processorMicroseconds?: number;
   /** On Linux never less than the most that this process has had resident: see `measureCommandWithMemory` of ./measure-check.ts. */
   peakBytes: number;
   stdout: string;
@@ -79,7 +80,12 @@ function fileOf(path: string) {
   const stats = statSync(path, { throwIfNoEntry: false });
   return stats ? `${stats.dev}:${stats.ino}:${stats.mtimeMs}` : path;
 }
-async function runOnceUnmeasured(cwd: string, cmd: string[], timeout: number, env: Record<string, string | undefined>) {
+export async function runOnceUnmeasured(
+  cwd: string,
+  cmd: string[],
+  timeout: number,
+  env: Record<string, string | undefined>,
+) {
   const file = fileOf(cmd[0]);
   if (filesThatHaveRun.has(file)) return;
   filesThatHaveRun.add(file);
@@ -101,9 +107,15 @@ export async function measureHere(
   env: Record<string, string | undefined>,
 ): Promise<Measured> {
   const isDarwin = process.platform === "darwin";
+  // Windows has no shell that waits in front of an exec and no counter to open on one: the command is started as it is, and its instructions stay uncounted.
+  const isWindows = process.platform === "win32";
   if (isDarwin) await runOnceUnmeasured(cwd, command, killAfter, env);
   await using child = Bun.spawn({
-    cmd: isDarwin ? ["/usr/bin/time", "-l", ...command] : ["/bin/sh", "-c", 'read line; exec "$0" "$@"', ...command],
+    cmd: isDarwin
+      ? ["/usr/bin/time", "-l", ...command]
+      : isWindows
+        ? command
+        : ["/bin/sh", "-c", 'read line; exec "$0" "$@"', ...command],
     cwd,
     env,
     stdin: "pipe",
@@ -114,14 +126,17 @@ export async function measureHere(
   });
   // Several commands are measured at once. On Linux the shell becomes the command, so the child is what holds the memory.
   using held = endAtMemoryLimit(child);
-  const readInstructions = isDarwin ? undefined : openInstructionCounter(child.pid);
-  child.stdin.write("\n");
+  const waitsForLine = !isDarwin && !isWindows;
+  const readInstructions = waitsForLine ? openInstructionCounter(child.pid) : undefined;
+  // Any other child can be gone by now.
+  if (waitsForLine) child.stdin.write("\n");
   child.stdin.end();
   const [stdout, stderr, exitCode] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
   return {
     instructions: isDarwin
       ? Number(/(\d+)\s+instructions retired/.exec(stderr)?.[1]) || undefined
       : readInstructions?.(),
+    processorMicroseconds: Number(child.resourceUsage()!.cpuTime.total),
     peakBytes: isDarwin ? Number(/(\d+)\s+maximum resident set size/.exec(stderr)?.[1]) : child.resourceUsage()!.maxRSS,
     stdout,
     stderr,

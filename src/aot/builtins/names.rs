@@ -1,6 +1,10 @@
-use super::table::{self, BuiltinName, Intrinsic, IntrinsicPosition};
+use super::runtime_uses::{
+    ENTRIES_LEADING_TO_HOOK_OF_INSTANCEOF, is_name_of_language_member_with_code,
+};
+use super::table::{self, BuiltinKind, BuiltinName, Intrinsic, IntrinsicPosition};
 use bun_sema::atom::{Atom, Interner};
 use bun_sema::util::FxHashMap;
+use std::sync::OnceLock;
 
 #[cfg(test)]
 mod tests;
@@ -9,11 +13,14 @@ const PRIVATE_PREFIX: &[u8] = b"$";
 const SYMBOL_KEY_PREFIX: &[u8] = b"$$";
 
 pub struct BuiltinNames {
-    by_atom: FxHashMap<Atom, BuiltinName>,
+    /// The names are interned before any other text of the program, so their atoms are low.
+    by_atom: Box<[Option<BuiltinName>]>,
     by_private_atom: FxHashMap<Atom, BuiltinName>,
     by_symbol_key_atom: FxHashMap<Atom, BuiltinName>,
-    /// The texts for which `Symbol.for` answers a symbol under which native code looks for a method to hand functions of the start-up modules to.
-    texts_of_symbols_for_startup_loads: Box<[Atom]>,
+    texts_of_symbols_that_host_looks_for: Box<[Atom]>,
+    names_of_language_members: OnceLock<Box<[Option<BuiltinName>]>>,
+    names_leading_to_hook_of_instanceof: Box<[Atom]>,
+    names_of_methods_that_hand_out_global_object: Box<[Atom]>,
     atoms: Box<[Option<Atom>]>,
 }
 
@@ -36,15 +43,28 @@ fn intern_with_prefix(atoms: &Interner<'_>, prefix: &[u8], name: BuiltinName) ->
     atoms.intern(&[prefix, table::text_of_name(name)].concat())
 }
 
+fn list_by_atom(names: impl Iterator<Item = (Atom, BuiltinName)>) -> Box<[Option<BuiltinName>]> {
+    let mut by_atom = Vec::new();
+    for (atom, name) in names {
+        let index = atom.0 as usize;
+        if by_atom.len() <= index {
+            by_atom.resize(index + 1, None);
+        }
+        by_atom[index] = Some(name);
+    }
+    by_atom.into_boxed_slice()
+}
+
 impl BuiltinNames {
     pub fn new(atoms: &Interner<'_>) -> BuiltinNames {
         let name_atoms: Box<[Option<Atom>]> = all_names()
             .map(|name| intern_text_name(atoms, name))
             .collect();
-        let by_atom = all_names()
-            .zip(name_atoms.iter())
-            .filter_map(|(name, &atom)| Some((atom?, name)))
-            .collect();
+        let by_atom = list_by_atom(
+            all_names()
+                .zip(name_atoms.iter())
+                .filter_map(|(name, &atom)| Some((atom?, name))),
+        );
         let by_private_atom = table::intrinsic_names()
             .map(|name| (intern_with_prefix(atoms, PRIVATE_PREFIX, name), name))
             .collect();
@@ -53,10 +73,24 @@ impl BuiltinNames {
             .map(|name| (intern_with_prefix(atoms, SYMBOL_KEY_PREFIX, name), name))
             .collect();
         BuiltinNames {
+            names_of_language_members: OnceLock::new(),
+            names_leading_to_hook_of_instanceof: ENTRIES_LEADING_TO_HOOK_OF_INSTANCEOF
+                .iter()
+                .filter_map(|&id| name_atoms[table::entry(id).name.0 as usize])
+                .collect(),
+            names_of_methods_that_hand_out_global_object:
+                table::ENTRIES_THAT_HAND_OUT_THE_GLOBAL_OBJECT
+                    .iter()
+                    .filter(|&&id| {
+                        let holder = table::entry(id).holder;
+                        holder.is_some_and(|it| table::entry(it).kind == BuiltinKind::Prototype)
+                    })
+                    .filter_map(|&id| name_atoms[table::entry(id).name.0 as usize])
+                    .collect(),
             by_atom,
             by_private_atom,
             by_symbol_key_atom,
-            texts_of_symbols_for_startup_loads: table::NAMES_OF_METHODS_CALLING_STARTUP_LOADS
+            texts_of_symbols_that_host_looks_for: table::NAMES_OF_METHODS_CALLING_STARTUP_LOADS
                 .iter()
                 .map(|&name| atoms.intern(table::text_of_name(name)))
                 .collect(),
@@ -64,20 +98,44 @@ impl BuiltinNames {
         }
     }
 
+    #[inline]
     pub fn get(&self, atom: Atom) -> Option<BuiltinName> {
-        self.by_atom.get(&atom).copied()
+        *self.by_atom.get(atom.0 as usize)?
     }
 
+    #[inline]
     pub fn get_private(&self, atom: Atom) -> Option<BuiltinName> {
         self.by_private_atom.get(&atom).copied()
     }
 
+    #[inline]
     pub fn get_symbol_key(&self, atom: Atom) -> Option<BuiltinName> {
         self.by_symbol_key_atom.get(&atom).copied()
     }
 
-    pub fn is_text_of_symbol_for_startup_loads(&self, text: Atom) -> bool {
-        self.texts_of_symbols_for_startup_loads.contains(&text)
+    #[inline]
+    pub fn leads_to_hook_of_instanceof(&self, atom: Atom) -> bool {
+        self.names_leading_to_hook_of_instanceof.contains(&atom)
+    }
+
+    #[inline]
+    pub fn find_name_of_language_member(&self, atom: Atom) -> Option<BuiltinName> {
+        let names = self.names_of_language_members.get_or_init(|| {
+            let of_language = all_names()
+                .zip(self.atoms.iter())
+                .filter(|&(name, _)| is_name_of_language_member_with_code(name));
+            list_by_atom(of_language.filter_map(|(name, &atom)| Some((atom?, name))))
+        });
+        *names.get(atom.0 as usize)?
+    }
+
+    pub fn is_text_of_symbol_that_host_looks_for(&self, text: Atom) -> bool {
+        self.texts_of_symbols_that_host_looks_for.contains(&text)
+    }
+
+    pub fn is_name_of_method_that_hands_out_global_object(&self, text: Atom) -> bool {
+        self.names_of_methods_that_hand_out_global_object
+            .contains(&text)
     }
 
     pub fn atom_of(&self, name: BuiltinName) -> Option<Atom> {

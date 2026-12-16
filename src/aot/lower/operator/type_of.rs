@@ -15,7 +15,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let value = match self.file.decisions().decision(target) {
             Decision::GlobalPath(&[name]) => {
                 self.set_position(hir[target].pos);
-                let value = self.emit_free_name_get(name, true);
+                let is_written_as_name = matches!(hir[target].kind, ExprKind::Ident(_));
+                let value = self.emit_free_name_get(name, is_written_as_name);
                 self.expect_resolved_path(target, value)
             }
             Decision::Unknown => {
@@ -32,7 +33,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 }
 
 impl FileLowering<'_, '_, '_, '_> {
-    fn is_always_resolvable(&self, target: ExprId) -> bool {
+    pub(in crate::lower) fn is_always_resolvable(&self, target: ExprId) -> bool {
         match self.builtins.of_pure_expr(target) {
             Some(Resolved::Builtin(path)) => match path.mutability {
                 Mutability::AlwaysLocked => true,

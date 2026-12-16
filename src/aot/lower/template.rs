@@ -1,10 +1,11 @@
 use bun_sema::atom::known;
-use bun_sema::hir::{ExprId, ExprKind, TemplatePart};
+use bun_sema::hir::{CallId, ExprId, ExprKind, TemplatePart};
 use smallvec::SmallVec;
 
-use super::FunctionLowering;
 use super::call::Arguments;
 use super::expression::Tail;
+use super::scope::ScopeSlot;
+use super::{FunctionLowering, module};
 use crate::ir::ValueId;
 use crate::ir::generated::TemplateString;
 
@@ -21,7 +22,6 @@ pub(in crate::lower) fn lower_template_literal(
     for substitution in hir.ids(exprs) {
         strings.extend(lowering.emit_cooked_string(parts.next()));
         let value = lowering.lower_expression(substitution);
-        lowering.set_position_to_last_recorded();
         strings.push(lowering.builder.to_string(value));
     }
     strings.extend(lowering.emit_cooked_string(parts.next()));
@@ -35,24 +35,56 @@ pub(in crate::lower) fn lower_template_literal(
 pub(in crate::lower) fn lower_tagged_template(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     expression: ExprId,
+    tagged: CallId,
     tail: Tail<'_>,
 ) -> ValueId {
     let hir = lowering.file.hir;
-    let ExprKind::TaggedTemplate(tagged) = hir[expression].kind else {
-        unreachable!("lower_tagged_template takes a TaggedTemplate expression");
-    };
     let site = hir[tagged];
-    // JSC records no position for a tag that it keeps in a register.
-    let tag = lowering.file.skip_type_syntax(site.callee);
-    let leaves_no_record = matches!(hir[tag].kind, ExprKind::Ident(_))
-        && lowering.file.find_printed_in_place(tag).is_none()
-        && lowering.is_kept_in_register(lowering.file.bound.binding(tag));
-    let were_suspended = lowering.builder.suspend_records(true);
-    if !leaves_no_record {
-        lowering.builder.suspend_records(were_suspended);
-    }
     let callee = lowering.lower_callee(site.callee, None, None);
-    lowering.builder.suspend_records(were_suspended);
+    let mut arguments: SmallVec<[ValueId; 4]> = SmallVec::with_capacity(site.args.len() + 1);
+    lowering.set_position(hir[hir.template_of(tagged)].pos);
+    let modules = lowering.file.inputs.modules;
+    let object = match modules.has_template_objects_of_each_run(lowering.file.file) {
+        true => get_template_object_of_run(lowering, expression),
+        false => emit_template_object(lowering, expression),
+    };
+    arguments.push(object);
+    for substitution in hir.ids(site.args) {
+        arguments.push(lowering.lower_expression(substitution));
+    }
+    lowering.emit_call_expression(expression, callee, Arguments::Values(arguments), tail)
+}
+
+fn get_template_object_of_run(
+    lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
+    expression: ExprId,
+) -> ValueId {
+    let scope = module::file_scope(lowering.file);
+    let slot = ScopeSlot::TemplateObject(expression);
+    let held = lowering.get_slot(scope, slot);
+    let result = lowering.builder.create_variable(None);
+    let first_use = lowering.create_block();
+    let join = lowering.create_block();
+    let held = lowering.branch_if_undefined(held, first_use);
+    lowering.builder.write_variable(result, held);
+    lowering.jump(join);
+    lowering.continue_in(first_use);
+    let made = emit_template_object(lowering, expression);
+    lowering.set_slot(scope, slot, made);
+    lowering.builder.write_variable(result, made);
+    lowering.jump(join);
+    lowering.continue_in(join);
+    lowering.builder.read_variable(result)
+}
+
+fn emit_template_object(
+    lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
+    expression: ExprId,
+) -> ValueId {
+    let hir = lowering.file.hir;
+    let ExprKind::TaggedTemplate(tagged) = hir[expression].kind else {
+        unreachable!("emit_template_object takes a TaggedTemplate expression");
+    };
     let template = hir.template_of(tagged);
     lowering.set_position(hir[template].pos);
     let parts = hir.template_parts(template);
@@ -66,12 +98,9 @@ pub(in crate::lower) fn lower_tagged_template(
         let raw = lowering.file.intern_atom(part.raw);
         strings.push(TemplateString { cooked, raw });
     }
-    let mut arguments: SmallVec<[ValueId; 4]> = SmallVec::with_capacity(site.args.len() + 1);
-    arguments.push(lowering.builder.new_template_object(&strings));
-    for substitution in hir.ids(site.args) {
-        arguments.push(lowering.lower_expression(substitution));
-    }
-    lowering.emit_call_expression(expression, callee, Arguments::Values(arguments), tail)
+    lowering.builder.emit_at_site(hir[template].pos, |builder| {
+        builder.new_template_object(&strings)
+    })
 }
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {

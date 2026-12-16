@@ -28,7 +28,6 @@ const SUBMODULES: [(&str, &str); 3] = [
 const BARREL: &str =
     "export { a } from './a.js'; export { b } from './b.js'; export { c } from './c.js';";
 
-// The files of the package that are compiled, in the order of the program.
 fn load_with_threads(files: &[(&str, &str)], thread_count: u32) -> Vec<String> {
     let options = AotOptions {
         thread_count: NonZeroU32::new(thread_count),
@@ -96,12 +95,33 @@ fn package_that_may_have_side_effects_is_loaded_whole() {
     let manifests = [
         r#"{ "name": "lib", "version": "1.0.0", "type": "module", "main": "index.js" }"#,
         r#"{ "name": "lib", "version": "1.0.0", "type": "module", "main": "index.js", "sideEffects": true }"#,
-        r#"{ "name": "lib", "version": "1.0.0", "type": "module", "main": "index.js", "sideEffects": ["./x.js"] }"#,
     ];
     for manifest in manifests {
         let manifest = (WITHOUT_SIDE_EFFECTS.0, manifest);
         let loaded = load_package(entry_point, manifest, BARREL);
         assert_eq!(loaded, ALL, "{}", manifest.1);
+    }
+}
+
+#[test]
+fn package_that_lists_files_with_side_effects_loads_those_whole() {
+    let cases: [(&str, &[&str]); 5] = [
+        (r#"["./x.js"]"#, &["b.js", "index.js"]),
+        (r#"["./c.js"]"#, &["b.js", "c.js", "index.js"]),
+        (r#"["./[ac].js"]"#, &ALL),
+        (r#"["./index.js"]"#, &ALL),
+        (r#"["*.js"]"#, &ALL),
+    ];
+    for (listed, expected) in cases {
+        let manifest = format!(
+            r#"{{ "name": "lib", "version": "1.0.0", "type": "module", "main": "index.js", "sideEffects": {listed} }}"#
+        );
+        let loaded = load_package(
+            "import { b } from 'lib'; console.log(b);",
+            (WITHOUT_SIDE_EFFECTS.0, &manifest),
+            BARREL,
+        );
+        assert_eq!(loaded, expected, "{listed}");
     }
 }
 
@@ -168,7 +188,6 @@ fn names_read_from_what_a_call_loads_are_its_names() {
     }
 }
 
-// The three tests that follow hold what `bun build` does with each line.
 #[test]
 fn names_read_through_callbacks_patterns_and_bindings_are_the_names_of_a_call() {
     let entry_points = [

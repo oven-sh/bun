@@ -1,17 +1,23 @@
 use super::inputs::{
-    DefinePath, DefineRoot, DefineValue, FoldInputs, FoldOptions, LinkForm, PathState,
-    StoredByMocks, TrieNode,
+    DefineOfParser, DefinePath, DefineRoot, DefineValue, FoldInputs, FoldOptions, LinkForm,
+    PathInPlace, PathState, StoredByMocks, TrieNode,
 };
 use super::{Constant, slice_in};
-use crate::atom::Atom;
+use crate::atom::{Atom, known};
+use crate::bind::{Bound, Parent};
+use crate::hir::{ExprId, ExprKind, File, MemberKey};
+use crate::module_format::list_this_of_file;
 use crate::session::Arena;
 
 impl<'s> FoldInputs<'s> {
-    #[allow(clippy::large_types_passed_by_value)] // made for this call
+    #[allow(clippy::large_types_passed_by_value)]
     pub fn new(options: FoldOptions<'s>, arena: &'s Arena) -> FoldInputs<'s> {
         let mut trie = TrieBuilder::default();
         for define in options.defines {
             trie.ensure_path(define.path).value = Some(define.value);
+        }
+        for &define in options.of_parser {
+            trie.ensure_path(define.path).of_parser = Some(define);
         }
         for &path in options.user_defined {
             trie.ensure_path(path).is_user_defined = true;
@@ -25,6 +31,7 @@ impl<'s> FoldInputs<'s> {
             .map(|node| TrieNode {
                 edges: slice_in(&node.edges, arena),
                 value: node.value,
+                of_parser: node.of_parser,
                 is_user_defined: node.is_user_defined,
                 ends_dropped_path: node.ends_dropped_path,
             })
@@ -33,24 +40,104 @@ impl<'s> FoldInputs<'s> {
             DefineRoot::Global(name) => filter | root_filter_bit(name),
             DefineRoot::ImportMeta => filter,
         });
+        let names_in_place: Vec<PathInPlace<'s>> = (options.defines.iter())
+            .filter_map(|define| match define.value {
+                DefineValue::GlobalPath(&[first_name, ref rest @ ..]) => Some(PathInPlace {
+                    path: define.path,
+                    first_name,
+                    is_one_name: rest.is_empty(),
+                    is_in_bundle: false,
+                }),
+                _ => None,
+            })
+            .collect();
+        let names_in_place_in_bundle: Vec<PathInPlace<'s>> = (names_in_place.iter())
+            .map(|&it| PathInPlace {
+                is_in_bundle: true,
+                ..it
+            })
+            .collect();
         FoldInputs {
             nodes: slice_in(&nodes, arena),
             roots: slice_in(&trie.roots, arena),
             root_filter,
+            names_in_place: slice_in(&names_in_place_in_bundle, arena),
+            names_in_place_for_bun_run: slice_in(&names_in_place, arena),
+            dropped_labels: options.dropped_labels,
             features: options.features,
+            features_are_unknown: options.features_are_unknown,
             preserves_unused_imports: options.preserves_unused_imports,
             minifies_syntax: options.minifies_syntax,
+            runs_in_place: false,
+            is_read_left_out_where_unused: options.is_read_left_out_where_unused,
             max_string_bytes: options.max_string_bytes,
-            is_called_before_it_runs: false,
+            max_pattern_bytes: options.max_pattern_bytes,
             stored_by_mocks: StoredByMocks::Nothing,
+            finds_only_import_sites: false,
         }
     }
 
-    pub fn for_file_called_before_it_runs(self) -> FoldInputs<'s> {
+    pub fn finding_only_import_sites(self) -> FoldInputs<'s> {
         FoldInputs {
-            is_called_before_it_runs: true,
+            finds_only_import_sites: true,
             ..self
         }
+    }
+
+    pub fn finds_only_import_sites(&self) -> bool {
+        self.finds_only_import_sites
+    }
+
+    pub fn for_program_that_runs_in_place(self) -> FoldInputs<'s> {
+        FoldInputs {
+            runs_in_place: true,
+            names_in_place: self.names_in_place_for_bun_run,
+            ..self
+        }
+    }
+
+    pub fn names_in_place(&self) -> &'s [PathInPlace<'s>] {
+        self.names_in_place
+    }
+
+    pub(crate) fn may_write_defined_paths(&self) -> bool {
+        !self.names_in_place.is_empty() || self.root(DefineRoot::Global(known::this)).is_some()
+    }
+
+    /// Every top-level `this` at the start of a path that is replaced or dropped.
+    pub(crate) fn list_defined_this(&self, hir: &File<'_>, bound: &Bound<'_>) -> Vec<ExprId> {
+        let Some(root) = self.root(DefineRoot::Global(known::this)) else {
+            return Vec::new();
+        };
+        let is_defined = |mut e: ExprId| {
+            let mut state = root;
+            loop {
+                let parent = match bound.parent_of_expr(e) {
+                    Parent::Expr(parent) => parent.some(),
+                    _ => None,
+                };
+                if let Some(cast) = parent.filter(|&it| hir.skip_type_assertions(it) != it) {
+                    e = cast;
+                    continue;
+                }
+                match self.value_of(state) {
+                    Some(DefineValue::GlobalPath(_)) => return Some(true),
+                    Some(_) => return Some(bound.get_assignment_target(hir, e).is_none()),
+                    None => {}
+                }
+                let parent = parent?;
+                if let ExprKind::Call(call) = hir[parent].kind {
+                    return Some(state.is_dropped && hir[call].callee == e);
+                }
+                let (_, MemberKey::Name(name)) = hir.member_key(parent)? else {
+                    return None;
+                };
+                (e, state) = (parent, self.child(state, name, LinkForm::DOT)?);
+            }
+        };
+        let mut found = list_this_of_file(hir);
+        found.retain(|&this| !hir.is_replaced_by_parser(this) && is_defined(this) == Some(true));
+        found
     }
 
     pub fn for_file_stored_by_mocks(self, stored_by_mocks: StoredByMocks<'s>) -> FoldInputs<'s> {
@@ -81,35 +168,41 @@ impl<'s> FoldInputs<'s> {
             ends_with_index: false,
             is_dropped: self.nodes[node as usize].ends_dropped_path,
             has_dynamic_root: false,
+            is_left_by_parser: false,
         })
     }
 
-    // `bun build` replaces and drops what ends in `.name`; `["name"]` may stand in front of it. With --minify-syntax it has `["name"]` as `.name` first.
     pub(super) fn child(&self, state: PathState, name: Atom, form: LinkForm) -> Option<PathState> {
         let parent = state.node;
         let node = parent.and_then(|parent| find_node(self.nodes[parent as usize].edges, name));
         let has_optional_link = state.has_optional_link || form.is_in_optional_chain;
-        let ends_with_index = form.is_index && !self.minifies_syntax;
-        let ends_dropped_path = !has_optional_link
-            && node.is_some_and(|node| self.nodes[node as usize].ends_dropped_path);
-        let is_dropped = !ends_with_index && (state.is_dropped || ends_dropped_path);
+        let ends_with_index = form.is_index && !self.is_held_to_minified_syntax();
+        let ends_dropped_path =
+            node.is_some_and(|node| self.nodes[node as usize].ends_dropped_path);
+        let is_dropped = (state.is_dropped && name != known::bind) || ends_dropped_path;
         (node.is_some() || is_dropped).then_some(PathState {
             node,
             has_optional_link,
             ends_with_index,
             is_dropped,
-            has_dynamic_root: state.has_dynamic_root,
+            ..state
         })
     }
 
     #[inline]
     pub(super) fn value_of(&self, state: PathState) -> Option<DefineValue<'s>> {
-        let value = self.nodes[state.node? as usize].value?;
+        let node = &self.nodes[state.node? as usize];
+        let value = node.value?;
         let is_there_in_every_run = matches!(
             value,
             DefineValue::RuntimeValue(_) | DefineValue::RuntimeConstant(_)
         );
-        if (state.has_optional_link || state.ends_with_index) && !is_there_in_every_run {
+        let is_match = match node.of_parser {
+            Some(_) if state.is_left_by_parser => false,
+            Some(define) if define.matches_every_form => true,
+            _ => !state.has_optional_link && !state.ends_with_index,
+        };
+        if !is_match && !is_there_in_every_run {
             return None;
         }
         match value {
@@ -134,6 +227,19 @@ impl<'s> FoldInputs<'s> {
         self.features.contains(&flag)
     }
 
+    pub(super) fn features_are_unknown(&self) -> bool {
+        self.features_are_unknown
+    }
+
+    pub(super) fn is_held_to_minified_syntax(&self) -> bool {
+        self.minifies_syntax || self.runs_in_place
+    }
+
+    pub(super) fn is_read_left_out_where_unused(&self, path: &[&[u8]]) -> bool {
+        self.is_read_left_out_where_unused
+            .is_some_and(|is_left_out| is_left_out(path))
+    }
+
     #[inline]
     pub(crate) fn preserves_unused_imports(&self) -> bool {
         self.preserves_unused_imports
@@ -144,7 +250,6 @@ impl<'s> FoldInputs<'s> {
         self.max_string_bytes
     }
 
-    /// What a build knows `root.member` to be, where `root` is the global of that name.
     pub(crate) fn constant_of_member(&self, root: Atom, member: Atom) -> Option<Constant> {
         let root = self.root(DefineRoot::Global(root))?;
         match self.value_of(self.child(root, member, LinkForm::DOT)?)? {
@@ -162,6 +267,7 @@ impl<'s> FoldInputs<'s> {
 struct NodeBuilder<'s> {
     edges: Vec<(Atom, u32)>,
     value: Option<DefineValue<'s>>,
+    of_parser: Option<DefineOfParser<'s>>,
     is_user_defined: bool,
     ends_dropped_path: bool,
 }

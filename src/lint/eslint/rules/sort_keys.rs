@@ -2,13 +2,14 @@ use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::tokens::next_token;
 use bun_lint::types::IdMap;
+use bun_lint::utils::sort::SortOrder;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
 /// Require object keys to be sorted.
 pub struct SortKeys {
-    is_descending: bool,
+    direction: SortOrder,
     is_insensitive: bool,
     is_natural: bool,
     min_keys: usize,
@@ -23,11 +24,11 @@ const SORT_KEYS: &Message = &Message::new(
 
 /// Returns the property's static name, or else the name of the identifier in `[name]`, which oxlint skips.
 #[inline]
-fn get_property_name(key: Key<'_>, is_oxlint: bool) -> Option<Cow<'_, [u8]>> {
+fn get_property_name(key: Key<'_>, tool: Tool) -> Option<Cow<'_, [u8]>> {
     match key.kind() {
         KeyKind::Ident(name) => Some(Cow::Borrowed(name.bytes())),
         KeyKind::Computed(e) => ast_utils::get_static_key_name(key)
-            .or_else(|| e.as_ident().filter(|_| !is_oxlint).map(|name| Cow::Borrowed(name.bytes()))),
+            .or_else(|| e.as_ident().filter(|_| tool == Tool::Eslint).map(|name| Cow::Borrowed(name.bytes()))),
         _ => ast_utils::get_static_key_name(key),
     }
 }
@@ -210,7 +211,7 @@ impl SortKeys {
                 && next.is_some_and(|next| has_empty_line(file.slice(prop.span().between(next.span()))));
             let value = prop.value().filter(|it| it.tag() == ExprTag::Object && !it.is_parenthesized());
             found.push(FixableProperty {
-                key: get_property_name(key, true)?,
+                key: get_property_name(key, Tool::Oxlint)?,
                 span,
                 nested: value.and_then(|it| fixes.get(it)?.as_ref()),
                 has_comma: span.end > prop.span().end,
@@ -231,7 +232,7 @@ impl SortKeys {
         // never greater than the next one, which is all the rule checks, so fixed code isn't reported again.
         utils::sort::sort_by(&mut sorted, |a, b| {
             let order = oxlint_compare_keys(&a.key, &b.key, self.is_natural, self.is_insensitive);
-            if self.is_descending { order.reverse() } else { order }
+            if self.direction == SortOrder::Descending { order.reverse() } else { order }
         });
         let is_in_order = sorted.iter().zip(&props).all(|(a, b)| a.span == b.span);
         if is_in_order && props.iter().all(|it| it.nested.is_none()) {
@@ -288,12 +289,12 @@ impl SortKeys {
         fixes.get(root)?.clone()
     }
 
-    fn is_valid_order(&self, a: &[u8], b: &[u8], is_oxlint: bool) -> bool {
-        if is_oxlint {
+    fn is_valid_order(&self, a: &[u8], b: &[u8], tool: Tool) -> bool {
+        if tool == Tool::Oxlint {
             let order = oxlint_compare_keys(a, b, self.is_natural, self.is_insensitive);
-            return order != if self.is_descending { Ordering::Less } else { Ordering::Greater };
+            return order != if self.direction == SortOrder::Descending { Ordering::Less } else { Ordering::Greater };
         }
-        let (a, b) = if self.is_descending { (b, a) } else { (a, b) };
+        let (a, b) = if self.direction == SortOrder::Descending { (b, a) } else { (a, b) };
         let (a, b) = match self.is_insensitive {
             true => (text::to_lower_case(a), text::to_lower_case(b)),
             false => (Cow::Borrowed(a), Cow::Borrowed(b)),
@@ -314,7 +315,7 @@ impl Rule for SortKeys {
     fn new(options: &Options) -> Self {
         let object = options.object(1);
         SortKeys {
-            is_descending: options.str(0) == Some("desc"),
+            direction: if options.str(0) == Some("desc") { SortOrder::Descending } else { SortOrder::Ascending },
             is_insensitive: !object.bool_or("caseSensitive", true),
             is_natural: object.bool_or("natural", false),
             min_keys: object.usize("minKeys").unwrap_or(2),
@@ -334,7 +335,7 @@ impl Rule for SortKeys {
         if props.len() < self.min_keys {
             return;
         }
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let mut is_pattern: Option<bool> = None;
         let mut prev_node: Option<Prop<'a>> = None;
         let mut prev_name: Option<Cow<'a, [u8]>> = None;
@@ -353,7 +354,7 @@ impl Rule for SortKeys {
                     || prev_node.is_some_and(|previous| is_blank_line_between(cx.file(), previous, prop)));
             prev_node = Some(prop);
 
-            let Some(this_name) = get_property_name(key, is_oxlint) else {
+            let Some(this_name) = get_property_name(key, tool) else {
                 prev_blank_line |= starts_group;
                 continue;
             };
@@ -363,13 +364,13 @@ impl Rule for SortKeys {
                 continue;
             }
             if let Some(before) = before
-                && !self.is_valid_order(&before, &this_name, is_oxlint)
+                && !self.is_valid_order(&before, &this_name, tool)
             {
                 if *is_pattern.get_or_insert_with(|| utils::is_assignment_target(object)) {
                     return;
                 }
                 // oxlint reports an object once, without any names, and points at the whole object.
-                if is_oxlint {
+                if tool == Tool::Oxlint {
                     cx.report(object, SORT_KEYS).fix(|fixer| {
                         let (replaced, text) = self.fix_as_oxlint(object, &mut cx.state)?;
                         Some(fixer.replace(replaced, text))
@@ -379,7 +380,7 @@ impl Rule for SortKeys {
                 cx.report(key.inner_span(cx.file()), SORT_KEYS)
                     .data("thisName", this_name)
                     .data("prevName", before)
-                    .data("order", if self.is_descending { "desc" } else { "asc" })
+                    .data("order", if self.direction == SortOrder::Descending { "desc" } else { "asc" })
                     .data("insensitive", if self.is_insensitive { "insensitive " } else { "" })
                     .data("natural", if self.is_natural { "natural " } else { "" });
             }

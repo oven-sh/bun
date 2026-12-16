@@ -43,6 +43,43 @@ test("spyOn", () => {
   expect(spyFixture.iSpy).toHaveBeenCalled();
 });
 
+test("spyOn does not call a native getter on the prototype that has it", () => {
+  using spy = spyOn(Map.prototype, "size", "get").mockReturnValue(7);
+  expect([new Map().size, spy.mock.calls.length]).toEqual([7, 1]);
+});
+
+// fs.ReadStream and https.Server are accessors on their module until the first read, which replaces them with the
+// class. spyOn reads them, so the spy lands on the class.
+test.concurrent.each([
+  ["node:fs", "ReadStream"],
+  ["node:https", "Server"],
+])("spyOn works on the lazy export %s.%s before its first read", async (modulePath, name) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+const { spyOn } = require("bun:test");
+const mod = require(${JSON.stringify(modulePath)});
+const spy = spyOn(mod, ${JSON.stringify(name)});
+const { value } = Object.getOwnPropertyDescriptor(mod, ${JSON.stringify(name)});
+const spied = [value === spy, typeof spy.mock.calls, spy.getMockName()];
+spy.mockRestore();
+console.log(JSON.stringify({ spied, restored: [typeof mod[${JSON.stringify(name)}], mod[${JSON.stringify(name)}].name] }));
+`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr }).toEqual({
+    stdout: JSON.stringify({ spied: [true, "object", name], restored: ["function", name] }),
+    stderr: "",
+  });
+  expect(exitCode).toBe(0);
+});
+
 test("mocking a module that points to a file which does not resolve successfully still works", async () => {
   mock.module("i-never-existed-and-i-never-will", () => {
     return {
@@ -241,7 +278,7 @@ test("a factory promise still pending on return patches an already-imported ES m
   const factory = Promise.withResolvers<object>();
   const patched = mock.module(path, () => factory.promise);
   expect(patched).toBeInstanceOf(Promise);
-  // Nothing is patched while the factory is pending, and nothing blocks waiting for it.
+  // Nothing is patched while the factory is pending.
   expect(ns.a()).toBe("real-a");
 
   factory.resolve({ a: () => "mocked-a" });
@@ -612,12 +649,17 @@ test.concurrent("mock.module() of a module whose import() is still loading its d
 });
 
 // The assertions are inside the fixtures. `pass` makes sure every test in them actually ran.
-async function expectFixturesToPass(files: Record<string, string>, pass: number, args: string[] = []) {
+async function expectFixturesToPass(
+  files: Record<string, string | Buffer>,
+  pass: number,
+  args: string[] = [],
+  env: Record<string, string> = {},
+) {
   using dir = tempDir("mock-module", files);
   await using proc = Bun.spawn({
     cmd: [bunExe(), "test", ...args],
     cwd: String(dir),
-    env: bunEnv,
+    env: { ...bunEnv, ...env },
     stdout: "pipe",
     stderr: "pipe",
     timeout: 60_000,
@@ -686,6 +728,155 @@ const manualMocks = {
 };
 
 describe.concurrent("the original of a mocked module", () => {
+  const logged = {
+    "own.ts": `(globalThis.order ??= []).push("own"); export const value = "own";`,
+    "other.ts": `(globalThis.order ??= []).push("other"); export const other = "other";`,
+    "user.ts": `import { value } from "./own"; export const look = () => value;`,
+  };
+  const testOf = (setup: string, mock: string, order: string[]) => `
+    import { expect, jest, mock, test, vi } from "bun:test";
+    ${setup}
+    test("loads", async () => {
+      ${mock}
+      const { look } = await import("./user");
+      expect([look(), ...globalThis.order]).toEqual(${JSON.stringify(["mock", ...order])});
+    });
+  `;
+  const body = `(globalThis.order ??= []).push("factory"); return { ...(await vi.importActual("./own")), value: "mock" };`;
+
+  test("is evaluated before a factory that requests it by name, however the factory is passed", async () => {
+    const requested = ["own", "factory"];
+    await expectFixturesToPass(
+      {
+        ...logged,
+        "factory.ts": `import { vi } from "bun:test"; export const factory = async () => { ${body} };`,
+        "factory.cjs": `exports.factory = () => { (globalThis.order ??= []).push("factory"); return { ...jest.requireActual("./own"), value: "mock" }; };`,
+        "arrow.test.ts": testOf("", `vi.doMock("./own", async () => { ${body} });`, requested),
+        "type-argument.test.ts": testOf(
+          "",
+          `vi.doMock("./own", async () => { ${body.replace("importActual(", 'importActual<typeof import("./own")>(')} });`,
+          requested,
+        ),
+        "function-expression.test.ts": testOf("", `vi.doMock("./own", async function () { ${body} });`, requested),
+        "variable.test.ts": testOf(
+          `const factory = async () => { ${body} };`,
+          `vi.doMock("./own", factory);`,
+          requested,
+        ),
+        "declaration.test.ts": testOf(
+          `async function factory() { ${body} }`,
+          `vi.doMock("./own", factory);`,
+          requested,
+        ),
+        "method.test.ts": testOf(
+          `const holder = { async factory() { ${body} } };`,
+          `vi.doMock("./own", holder.factory);`,
+          requested,
+        ),
+        "another-file.test.ts": testOf(
+          `import { factory } from "./factory";`,
+          `vi.doMock("./own", factory);`,
+          requested,
+        ),
+        "commonjs.test.ts": testOf(
+          `import { factory } from "./factory.cjs";`,
+          `jest.doMock("./own", factory);`,
+          requested,
+        ),
+        "mock-module.test.ts": testOf("", `mock.module("./own", async () => { ${body} });`, requested),
+        "after-non-ascii.test.ts": testOf(
+          `const text = "grüß dich 😀";`,
+          `vi.doMock("./own", async () => { ${body} });`,
+          requested,
+        ),
+        "nested.test.ts": testOf(
+          "",
+          `vi.doMock("./own", async () => { const load = async () => { ${body} }; return load(); });`,
+          requested,
+        ),
+      },
+      11,
+      ["--isolate"],
+    );
+  });
+
+  test("is not evaluated for a factory that requests another module", async () => {
+    await expectFixturesToPass(
+      {
+        ...logged,
+        "another-module.test.ts": testOf(
+          "",
+          `vi.doMock("./own", async () => { (globalThis.order ??= []).push("factory"); await vi.importActual("./other"); return { value: "mock" }; });`,
+          ["factory", "other"],
+        ),
+      },
+      1,
+    );
+  });
+
+  test("is not evaluated for a request in code that never runs", async () => {
+    const mocked = (statements: string, order = ["factory"]) =>
+      testOf(
+        "",
+        `vi.doMock("./own", async () => { (globalThis.order ??= []).push("factory"); ${statements} });`,
+        order,
+      );
+    await expectFixturesToPass(
+      {
+        ...logged,
+        "after-return.test.ts": mocked(`return { value: "mock" }; await vi.importActual("./own");`),
+        "after-throw.test.ts": mocked(
+          `if (globalThis.never) { throw 1; await vi.importActual("./own"); } return { value: "mock" };`,
+        ),
+        "under-false.test.ts": mocked(`if (false) await vi.importActual("./own"); return { value: "mock" };`),
+        "else-of-true.test.ts": mocked(`if (true) return { value: "mock" }; else await vi.importActual("./own");`),
+        "behind-false-and.test.ts": mocked(`false && (await vi.importActual("./own")); return { value: "mock" };`),
+        "dead-arm.test.ts": mocked(`void (0 ? await vi.importActual("./own") : 1); return { value: "mock" };`),
+        "declared.test.ts": mocked(`declare const made = vi.importActual; return { value: "mock" };`),
+        "sum-names-another-module.test.ts": mocked(`await vi.importActual("./ot" + "her"); return { value: "mock" };`, [
+          "factory",
+          "other",
+        ]),
+        // A function declaration is hoisted.
+        "function-after-return.test.ts": mocked(
+          `return { ...(await load()), value: "mock" }; function load() { return vi.importActual("./own"); }`,
+          ["own", "factory"],
+        ),
+      },
+      9,
+      ["--isolate"],
+    );
+  });
+
+  test("reads a very long sum", async () => {
+    const sum = Array(100_000).fill(`"a"`).join(" + ");
+    const factory = `() => { (globalThis.order ??= []).push("factory"); return vi.importActual("./other" + ${sum}).catch(() => ({ value: "mock" })); }`;
+    const files = { "sum.test.ts": testOf(`const long = ${sum};`, `vi.doMock("./own", ${factory});`, ["factory"]) };
+    await expectFixturesToPass({ ...logged, ...files }, 1);
+  });
+
+  const setup = `mock.module("./own", async () => { ${body} });`;
+  test.each([
+    ["script", `require("./setup.cjs");`],
+    ["wrapper", `require("node:module").wrapper[0] += " "; require("./setup.cjs");`],
+    [
+      "plugin",
+      `Bun.plugin({ name: "setup", setup: ({ onLoad }) => onLoad({ filter: /virtual/ }, () => ({ contents: ${JSON.stringify(setup)}, loader: "ts" })) });
+       await import("./virtual");`,
+    ],
+  ])("is evaluated first in a %s", async (_, start) => {
+    using dir = tempDir("mock-in-script", {
+      ...logged,
+      "globals.ts": `import { mock, vi } from "bun:test"; Object.assign(globalThis, { mock, vi });`,
+      "setup.cjs": setup,
+      "virtual.ts": "",
+      "index.ts": `import "./globals"; ${start} const { look } = await import("./user"); console.log(look(), ...globalThis.order);`,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "index.ts"], env: bunEnv, cwd: String(dir), stderr: "inherit" });
+    expect(await proc.stdout.text()).toBe("mock own factory\n");
+    expect(await proc.exited).toBe(0);
+  });
+
   test("importOriginal and vi.importActual load a module that was never loaded, once", async () => {
     await expectFixturesToPass(
       {
@@ -1346,9 +1537,9 @@ describe.concurrent("a module mocked without a factory", () => {
           const write = (object, value) => { object.added = value; };
 
           test("in a hot loop", () => {
-            for (let i = 0; i < 10_000; i++) remove(namespace);
+            for (let i = 0; i < 1_000; i++) remove(namespace);
             let wrong = 0;
-            for (let i = 0; i < 10_000; i++) {
+            for (let i = 0; i < 1_000; i++) {
               write(namespace, i);
               if (namespace.added !== i) wrong++;
               remove(namespace);
@@ -1359,6 +1550,9 @@ describe.concurrent("a module mocked without a factory", () => {
         `,
       },
       1,
+      [],
+      // With a concurrent JIT, the loops can end before the functions are compiled.
+      { BUN_JSC_useConcurrentJIT: "0", BUN_JSC_thresholdForFTLOptimizeAfterWarmUp: "1000" },
     );
   });
 
@@ -2888,7 +3082,7 @@ describe.concurrent("a mocked module's exports are read from the object the fact
             vi.resetModules();
             expect(readManyTimes((await import("./reader")).readFlag, "real-flag")).toBe(0);
             expect(readManyTimes(mocked.readFlag, "changed")).toBe(0);
-          });
+          }, 50_000);
         `,
       },
       1,
@@ -5715,6 +5909,57 @@ describe.concurrent("a running factory's imports don't wait for its own mock", (
     );
   });
 
+  // The load shares no turn with the factory that runs meanwhile, although the factory's file called import() for it.
+  for (const [name, shared, uses] of [
+    ["a module that waits for a factory which the test ends later", `export const shared = () => "real";`, "./shared"],
+    [
+      "a module that waits for that and imports the mock too",
+      `import { rate } from "./rate"; export const shared = () => rate;`,
+      "./link",
+    ],
+  ]) {
+    test(`while the test loads ${name}`, async () => {
+      const files: Record<string, string> = {
+        "rate.ts": `export const rate = "real";`,
+        "shared.ts": shared,
+        "late.ts": `export const late = "real";`,
+        "uses.ts": `import { shared } from "${uses}"; export { late } from "./late"; export { shared };`,
+        "chain.ts": `import { shared } from "./link"; export { shared };`,
+        "link.ts": `import { shared } from "./shared"; export { shared };`,
+      };
+      const factories = {
+        "a factory that waits": `async () => { await null; return { shared: () => "mock" }; }`,
+        "a factory that takes the original": `async original => ({ ...(await original()) })`,
+        "a factory that imports the original": `async () => ({ ...(await vi.importActual("./link")) })`,
+      };
+      let count = 0;
+      for (const [name, factory] of Object.entries(factories)) {
+        files[`${count++}.test.ts`] = `
+          import { expect, test, vi } from "bun:test";
+          const started = Promise.withResolvers();
+          const late = Promise.withResolvers();
+          vi.mock("./rate", async original => {
+            const chain = import("./chain");
+            started.resolve();
+            await chain;
+            return { rate: "mock" };
+          });
+          vi.mock("./link", ${factory});
+          vi.doMock("./late", async () => (await late.promise, { late: "mock" }));
+          test("${name}", async () => {
+            const rate = import("./rate");
+            await started.promise;
+            const uses = import("./uses");
+            expect((await rate).rate).toBe("mock");
+            late.resolve();
+            expect((await uses).late).toBe("mock");
+          });
+        `;
+      }
+      await expectFixturesToPass(files, count);
+    });
+  }
+
   test("through another mock whose original imports the mocked module", async () => {
     await expectFixturesToPass(
       {
@@ -7239,6 +7484,36 @@ describe.concurrent("a module that is linked, but not evaluated yet, when it is 
   });
 });
 
+// jest.requireActual() requires the original through a module object that nothing else holds.
+test.concurrent("a mock evicts the importers of a required original, also after a garbage collection", async () => {
+  await expectFixturesToPass(
+    {
+      "tax.ts": `export const rate = "original";`,
+      "sale.ts": `import { rate } from "./tax"; export const sold = () => rate;`,
+      "a.test.ts": `
+        import { expect, jest, mock, test } from "bun:test";
+        mock.module("./tax", () => ({ rate: "first" }));
+        test("requires the original of a mocked module", async () => {
+          expect((await import("./sale")).sold()).toBe("first");
+          expect(jest.requireActual("./tax").rate).toBe("original");
+        });
+      `,
+      "b.test.ts": `
+        import { expect, test, vi } from "bun:test";
+        import { sold } from "./sale";
+        test("a later mock is seen by what imports the module", async () => {
+          Bun.gc(true);
+          vi.doMock("./tax", async original => ({ ...(await original()), rate: "second" }));
+          await import("./tax");
+          expect((await import("./sale")).sold()).toBe("second");
+          expect(sold()).toBe("original");
+        });
+      `,
+    },
+    2,
+  );
+});
+
 // In a URL, the "%de" in "50%deposit.ts" escapes the byte 0xDE, which isn't valid UTF-8. Windows decodes it to U+FFFD.
 test.concurrent.skipIf(isWindows)("supports module names with a % that isn't a valid UTF-8 escape", async () => {
   using dir = tempDir("mock-module-percent", {
@@ -7275,4 +7550,158 @@ test.concurrent.skipIf(isWindows)("supports module names with a % that isn't a v
   const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stderr).toContain(" 4 pass\n 0 fail");
   expect(exitCode).toBe(0);
+});
+
+// A mock replaces the exports of a module. The module source of a module is not one of its exports.
+describe.concurrent("source phase imports", () => {
+  // (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+  const addWasm = Buffer.from([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f, 0x03, 0x02,
+    0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20,
+    0x01, 0x6a, 0x0b,
+  ]);
+  const importers = {
+    "add.wasm": addWasm,
+    "source.mjs": `
+      import source m from "./add.wasm";
+      globalThis.sourceRuns = (globalThis.sourceRuns ?? 0) + 1;
+      export { m };
+    `,
+    "through.mjs": `import { m } from "./source.mjs"; export const isModule = m instanceof WebAssembly.Module;`,
+    "path.mjs": `
+      import path from "./add.wasm";
+      globalThis.pathRuns = (globalThis.pathRuns ?? 0) + 1;
+      export const read = () => path;
+    `,
+  };
+
+  test("a mock of a loaded module replaces a module source that it exports", async () => {
+    await expectFixturesToPass(
+      {
+        "add.wasm": addWasm,
+        "lib.mjs": `import source m from "./add.wasm"; export { m }; export const plain = "real";`,
+        "load.mjs": `export const load = () => import.source("./add.wasm");`,
+        "a.test.ts": `
+          import { expect, mock, test } from "bun:test";
+          import * as ns from "./lib.mjs";
+          import { m, plain } from "./lib.mjs";
+
+          test("every reader of the export gets the mocked value", async () => {
+            expect([m instanceof WebAssembly.Module, plain]).toEqual([true, "real"]);
+            mock.module("./lib.mjs", () => ({ m: "mocked source", plain: "mocked" }));
+            const imported = await import("./lib.mjs");
+            const required = require("./lib.mjs");
+            expect({
+              binding: [m, plain],
+              namespace: [ns.m, ns.plain],
+              imported: [imported.m, imported.plain],
+              required: [required.m, required.plain],
+            }).toEqual({
+              binding: ["mocked source", "mocked"],
+              namespace: ["mocked source", "mocked"],
+              imported: ["mocked source", "mocked"],
+              required: ["mocked source", "mocked"],
+            });
+          });
+        `,
+        "b.test.ts": `
+          import { expect, test } from "bun:test";
+          import { m, plain } from "./lib.mjs";
+          import { load } from "./load.mjs";
+
+          test("the mock ends with its test file", async () => {
+            expect([m instanceof WebAssembly.Module, plain]).toEqual([true, "real"]);
+            expect(await load()).toBeInstanceOf(WebAssembly.Module);
+          });
+        `,
+      },
+      2,
+    );
+  });
+
+  test.each(["mock.module", "vi.doMock"])(
+    "%s() of a file in a later test file leaves a module that imports only its source as it is",
+    async mockModule => {
+      await expectFixturesToPass(
+        {
+          ...importers,
+          "a.test.ts": `
+            import { expect, test } from "bun:test";
+            import { m } from "./source.mjs";
+            import { isModule } from "./through.mjs";
+            import { read } from "./path.mjs";
+
+            test("loads the importers", () => {
+              globalThis.firstSource = m;
+              expect([isModule, typeof read(), globalThis.sourceRuns, globalThis.pathRuns]).toEqual([true, "string", 1, 1]);
+            });
+          `,
+          "b.test.ts": `
+            import { expect, mock, test, vi } from "bun:test";
+
+            test("only the importer of the exports is evaluated again", async () => {
+              ${mockModule}("./add.wasm", () => ({ default: "/mocked/path" }));
+              const through = await import("./through.mjs");
+              const source = await import("./source.mjs");
+              const path = await import("./path.mjs");
+              expect({
+                isModule: through.isModule,
+                isSameSource: source.m === globalThis.firstSource,
+                path: path.read(),
+                runs: [globalThis.sourceRuns, globalThis.pathRuns],
+              }).toEqual({ isModule: true, isSameSource: true, path: "/mocked/path", runs: [1, 2] });
+            });
+          `,
+        },
+        2,
+      );
+    },
+  );
+
+  test("a module that found no module source in a mock is loaded again once the mock has ended", async () => {
+    await expectFixturesToPass(
+      {
+        ...importers,
+        "a.test.ts": `
+          import { expect, mock, test } from "bun:test";
+
+          test("a mock has no module source", async () => {
+            mock.module("./add.wasm", () => ({ default: "/mocked/path" }));
+            const error = await import("./through.mjs").then(() => undefined, error => error);
+            expect([error?.code, globalThis.sourceRuns]).toEqual(["ERR_SOURCE_PHASE_NOT_DEFINED", undefined]);
+          });
+        `,
+        "b.test.ts": `
+          import { expect, test } from "bun:test";
+
+          test("the file has one", async () => {
+            expect([(await import("./through.mjs")).isModule, globalThis.sourceRuns]).toEqual([true, 1]);
+          });
+        `,
+      },
+      2,
+    );
+  });
+
+  test("vi.doMock() of a file keeps the loaded module while only an importer of its source has yet to run", async () => {
+    await expectFixturesToPass(
+      {
+        ...importers,
+        "mocks.mjs": `import { vi } from "bun:test"; vi.doMock("./add.wasm", () => ({ default: "/mocked/path" }));`,
+        "linked.test.ts": `
+          import { expect, test } from "bun:test";
+          import { read } from "./path.mjs";
+          import "./mocks.mjs";
+          import { m } from "./source.mjs";
+
+          test("the mock is for the next import", async () => {
+            expect(m).toBeInstanceOf(WebAssembly.Module);
+            expect(read()).toEndWith("add.wasm");
+            expect((await import("./add.wasm")).default).toBe("/mocked/path");
+          });
+        `,
+      },
+      1,
+    );
+  });
 });

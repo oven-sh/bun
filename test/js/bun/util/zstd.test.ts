@@ -9,14 +9,17 @@ import {
   zstdDecompressSync,
 } from "bun";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, libcPathForDlopen, rss } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, libcPathForDlopen, rss, tls } from "harness";
+import { once } from "node:events";
 import { readFileSync } from "node:fs";
+import http2 from "node:http2";
+import type { AddressInfo } from "node:net";
 import zlib from "node:zlib";
 import path from "path";
 
 // A hand-written empty frame: magic, a descriptor without a content size (so it goes through the
-// streaming decoder), the window descriptor (the decoder allocates a window of 2^windowLog bytes before
-// it can produce anything) and one empty raw last block.
+// streaming decoder), the window descriptor (unless all of the frame is there and can go straight to the
+// output or has one block, the decoder allocates a window of 2^windowLog bytes) and one empty raw last block.
 const emptyFrameWithWindowLog = (windowLog: number) =>
   new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x00, (windowLog - 10) << 3, 0x01, 0x00, 0x00]);
 const emptyFrameWith16MiBWindow = emptyFrameWithWindowLog(24);
@@ -91,11 +94,11 @@ describe("Zstandard compression", async () => {
       return rss();
     }
 
-    // Warm up until RSS stabilizes (allocator / ASAN quarantine reach steady state).
+    // Warm up until RSS stabilizes (allocator / ASAN's 256 MiB quarantine reach steady state).
     // A leak of the ~4 KiB output buffer per call never converges: every batch adds 40+ MiB.
     let prev = batch();
     let growthMiB = Infinity;
-    for (let round = 0; round < 5; round++) {
+    for (let round = 0; round < 10; round++) {
       const cur = batch();
       growthMiB = (cur - prev) / 1024 / 1024;
       prev = cur;
@@ -351,7 +354,10 @@ describe.skipIf(!isASAN)("a failed allocation is an error, not a crash", () => {
   const CAP_MIB = 8;
   const outOfMemory = { name: "RangeError", message: "Out of memory" };
 
-  // Like emptyFrameWith16MiBWindow, a stream whose decoder has to allocate a 16 MiB window (larger
+  // With a block of one byte that is not the last one, which is what a stream allocates the window for.
+  const twoBlocksWith16MiBWindow = Buffer.of(...emptyFrameWith16MiBWindow.subarray(0, -3), 8, 0, 0, 97, 1, 0, 0);
+
+  // Like twoBlocksWith16MiBWindow, a stream whose decoder has to allocate a 16 MiB window (larger
   // than the cap) before it can produce anything, so the codec's own allocation fails, not one of ours.
   const brotliWith16MiBWindow = (input: Uint8Array) =>
     zlib.brotliCompressSync(input, {
@@ -360,7 +366,11 @@ describe.skipIf(!isASAN)("a failed allocation is an error, not a crash", () => {
 
   // Runs `script` in a child whose native allocations above the cap fail. `inputs` arrive in the
   // child as Buffers in a `inputs` object; the script prints a JSON object, which is returned.
-  async function runCapped(inputs: Record<string, Uint8Array>, script: string): Promise<unknown> {
+  async function runCapped(
+    inputs: Record<string, Uint8Array>,
+    script: string,
+    stdin?: ReadableStream,
+  ): Promise<unknown> {
     const inputsBase64 = Object.fromEntries(
       Object.entries(inputs).map(([name, bytes]) => [name, Buffer.from(bytes).toString("base64")]),
     );
@@ -381,6 +391,7 @@ describe.skipIf(!isASAN)("a failed allocation is an error, not a crash", () => {
       ],
       env: {
         ...bunEnv,
+        WebKitMallocForceEnabled: "1",
         // detect_leaks=0: LeakSanitizer cannot see through JSC cells to the natives they own.
         ASAN_OPTIONS: [
           bunEnv.ASAN_OPTIONS,
@@ -391,6 +402,7 @@ describe.skipIf(!isASAN)("a failed allocation is an error, not a crash", () => {
           .filter(Boolean)
           .join(":"),
       },
+      stdin,
       stdout: "pipe",
       // ASAN logs a warning for every refused allocation; drained, not asserted on.
       stderr: "pipe",
@@ -411,10 +423,11 @@ describe.skipIf(!isASAN)("a failed allocation is an error, not a crash", () => {
       noHeaderSize: await new Response(
         new Response(Buffer.alloc(12 * MiB)).body!.pipeThrough(new CompressionStream("zstd")),
       ).bytes(),
-      largeWindow: emptyFrameWith16MiBWindow,
+      largeWindow: twoBlocksWith16MiBWindow,
+      largeWindowTruncated: twoBlocksWith16MiBWindow.subarray(0, -1),
     };
     expect(frames.noHeaderSize[4] & 0xe0).toBe(0);
-    expect(zstdDecompressSync(frames.largeWindow)).toHaveLength(0);
+    expect(zstdDecompressSync(frames.largeWindow)).toHaveLength(1);
 
     const results = await runCapped(
       frames,
@@ -440,8 +453,10 @@ describe.skipIf(!isASAN)("a failed allocation is an error, not a crash", () => {
       "decompress headerSizeAboveLimit": outOfMemory,
       "decompressSync noHeaderSize": outOfMemory,
       "decompress noHeaderSize": outOfMemory,
-      "decompressSync largeWindow": outOfMemory,
-      "decompress largeWindow": outOfMemory,
+      "decompressSync largeWindow": 1,
+      "decompress largeWindow": 1,
+      "decompressSync largeWindowTruncated": outOfMemory,
+      "decompress largeWindowTruncated": outOfMemory,
       afterwards: "still works",
       afterwardsAsync: "still works",
     });
@@ -485,8 +500,8 @@ describe.skipIf(!isASAN)("a failed allocation is an error, not a crash", () => {
 
   it.concurrent("fetch() decompressing a response body", async () => {
     // The first four bodies decompress to 12 MiB: the gzip trailer's size cannot be reserved up front
-    // and every streaming decoder (zlib, brotli, zstd) fails while growing its output. The two
-    // large-window bodies fail inside the codec instead.
+    // and every streaming decoder (zlib, brotli, zstd) fails while growing its output. The
+    // large-window bodies fail inside the codec instead, if it needs the window.
     const zeros = Buffer.alloc(12 * MiB);
     const bodies = {
       gzip: gzipSync(zeros),
@@ -495,12 +510,14 @@ describe.skipIf(!isASAN)("a failed allocation is an error, not a crash", () => {
       br: zlib.brotliCompressSync(zeros, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 1 } }),
       zstd: zstdCompressSync(zeros),
       "br-large-window": brotliWith16MiBWindow(zeros),
-      "zstd-large-window": emptyFrameWith16MiBWindow,
+      "zstd-large-window": twoBlocksWith16MiBWindow,
+      "zstd-large-window-truncated": twoBlocksWith16MiBWindow.subarray(0, -1),
       afterwards: gzipSync(Buffer.from("still works")),
     };
     const encodings: Record<string, string> = {
       "br-large-window": "br",
       "zstd-large-window": "zstd",
+      "zstd-large-window-truncated": "zstd",
       afterwards: "gzip",
     };
 
@@ -529,9 +546,175 @@ describe.skipIf(!isASAN)("a failed allocation is an error, not a crash", () => {
       br: fetchOutOfMemory,
       zstd: fetchOutOfMemory,
       "br-large-window": fetchOutOfMemory,
-      "zstd-large-window": fetchOutOfMemory,
+      "zstd-large-window": "a",
+      "zstd-large-window-truncated": fetchOutOfMemory,
       afterwards: "still works",
     });
+  });
+
+  it.concurrent.each(["net", "tls"])("a socket write whose rest cannot be kept (%s)", async transport => {
+    const results = await runCapped(
+      { key: Buffer.from(tls.key), cert: Buffer.from(tls.cert) },
+      /* js */ `
+        import { once } from "node:events";
+        import { connect, createServer } from "node:${transport}";
+        const { promise, resolve } = Promise.withResolvers();
+        const server = createServer({ key: inputs.key, cert: inputs.cert }, socket => {
+          socket.on("error", error => resolve(error.code));
+          socket.write(Buffer.alloc(32 * 1024 * 1024));
+        });
+        await once(server.listen(0, "127.0.0.1"), "listening");
+        const client = connect({ port: server.address().port, host: "127.0.0.1", rejectUnauthorized: false }).on("error", () => {}).pause();
+        results.write = await promise;
+        client.destroy();
+        server.close();
+      `,
+    );
+    expect(results).toEqual({ write: "ENOMEM" });
+  });
+
+  it.concurrent.each(["tcp", "tls"])("a socket end(data) whose rest cannot be kept (%s)", async transport => {
+    const results = await runCapped(
+      { key: Buffer.from(tls.key), cert: Buffer.from(tls.cert) },
+      /* js */ `
+        const isTls = ${transport === "tls"};
+        const closed = Promise.withResolvers();
+        const peerClosed = Promise.withResolvers();
+        const end = socket => {
+          results.end = socket.end(Buffer.alloc(32 * 1024 * 1024));
+          results.countsAll = socket.bytesWritten >= 32 * 1024 * 1024;
+        };
+        using server = Bun.listen({
+          port: 0,
+          hostname: "127.0.0.1",
+          tls: isTls && { key: inputs.key, cert: inputs.cert },
+          socket: { data() {}, [isTls ? "handshake" : "open"]: end, close: (_, error) => closed.resolve(error?.code) },
+        });
+        await Bun.connect({
+          port: server.port,
+          hostname: "127.0.0.1",
+          tls: isTls && { rejectUnauthorized: false },
+          socket: { data() {}, close: (_, error) => peerClosed.resolve(error?.code) },
+        });
+        results.close = await closed.promise;
+        results.peerClose = await peerClosed.promise;
+      `,
+    );
+    expect(results).toEqual({ end: -1, countsAll: false, close: "ENOMEM", peerClose: "ECONNRESET" });
+  });
+
+  it.concurrent.each([
+    ["no body", ""],
+    ["a body that came later", "hello"],
+  ])("a write whose rest cannot be kept, on the socket of an upgrade request with %s", async (_, body) => {
+    const results = await runCapped(
+      {},
+      /* js */ `
+        import { once } from "node:events";
+        import { createServer } from "node:http";
+        import { connect } from "node:net";
+        const { promise, resolve } = Promise.withResolvers();
+        const server = createServer().on("upgrade", (request, socket) => {
+          let code;
+          socket.on("error", error => (code = error.code)).on("close", () => resolve(code));
+          request.resume().on("end", () => setImmediate(() => socket.write(Buffer.alloc(32 * 1024 * 1024))));
+          client.write("${body}");
+        });
+        await once(server.listen(0, "127.0.0.1"), "listening");
+        const client = connect(server.address().port, "127.0.0.1").on("error", () => {}).pause();
+        client.write("POST / HTTP/1.1\\r\\nHost: a\\r\\nConnection: Upgrade\\r\\nUpgrade: a\\r\\nContent-Length: ${body.length}\\r\\n\\r\\n");
+        results.write = await promise;
+        client.destroy();
+        server.close();
+      `,
+    );
+    expect(results).toEqual({ write: "ENOMEM" });
+  });
+
+  it.concurrent("response bodies without a length", async () => {
+    const results = await runCapped(
+      { zstd: zstdCompressSync(Buffer.alloc(11 * MiB)) },
+      /* js */ `
+        import { once } from "node:events";
+        import { createServer } from "node:net";
+        import { Readable } from "node:stream";
+        const pieces = Array(11).fill(Buffer.alloc(1024 * 1024));
+        const server = createServer(socket =>
+          socket.on("error", () => {}).once("data", request => {
+            if (request.includes("/chunked")) {
+              socket.write("HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n" + (11 * 1024 * 1024).toString(16) + "\\r\\n");
+              return Readable.from(pieces).pipe(socket, { end: false });
+            }
+            const isPlain = request.includes("/plain");
+            const status = request.includes("/error") ? "500 Error" : "200 OK";
+            socket.write("HTTP/1.1 " + status + "\\r\\n" + (isPlain ? "" : "Content-Encoding: zstd\\r\\n") + "\\r\\n");
+            if (isPlain) Readable.from(pieces).pipe(socket, { end: false });
+            else socket.end(inputs.zstd);
+          }),
+        );
+        await once(server.listen(0, "127.0.0.1"), "listening");
+        const endpoint = "http://127.0.0.1:" + server.address().port;
+        const s3 = new Bun.S3Client({ accessKeyId: "t", secretAccessKey: "t", endpoint, bucket: "b" });
+        results.plain = await (await fetch(endpoint + "/plain")).bytes().then(bytes => bytes.length, e => e.code);
+        results.zstd = await (await fetch(endpoint + "/zstd")).bytes().then(bytes => bytes.length, e => e.code);
+        results.s3 = await s3.file("zstd").bytes().then(bytes => bytes.length, e => e.code);
+        results.s3Chunked = await s3.file("chunked").bytes().then(bytes => bytes.length, e => e.code);
+        results.s3Error = await s3.file("error").stream().getReader().read().catch(e => e.code);
+        for (const [name, stream] of [
+          ["plainStream", (await fetch(endpoint + "/plain")).body],
+          ["zstdStream", (await fetch(endpoint + "/zstd")).body],
+          ["s3Stream", s3.file("zstd").stream()],
+        ]) {
+          results[name] = await stream.bytes().then(bytes => bytes.length, describeError);
+        }
+        server.close();
+      `,
+    );
+    expect(results).toEqual({
+      plain: "OutOfMemory",
+      zstd: "OutOfMemory",
+      s3: "OutOfMemory",
+      s3Chunked: "OutOfMemory",
+      s3Error: "OutOfMemory",
+      plainStream: outOfMemory,
+      zstdStream: outOfMemory,
+      s3Stream: outOfMemory,
+    });
+  });
+
+  it.concurrent.each([
+    ["identity", () => Buffer.alloc(11 * MiB)],
+    ["gzip", () => zlib.gzipSync(Buffer.alloc(11 * MiB), { level: 0 })],
+  ])("a response body whose stream starts after the allocation failed (%s)", async (encoding, wire) => {
+    const [go, closed] = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const server = http2.createSecureServer({ ...tls, maxSessionMemory: 64 });
+    server.on("stream", async (stream: http2.ServerHttp2Stream, headers) => {
+      stream.on("error", () => {}).respond({ ":status": 200, "content-encoding": encoding });
+      if (headers[":path"] === "/go") return go.resolve();
+      stream.on("close", closed.resolve);
+      await go.promise;
+      stream.write(wire());
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    try {
+      const results = await runCapped(
+        {},
+        /* js */ `
+          import { readFileSync } from "node:fs";
+          const url = "https://127.0.0.1:${(server.address() as AddressInfo).port}";
+          const opts = { protocol: "http2", tls: { rejectUnauthorized: false } };
+          const res = await fetch(url, opts);
+          await fetch(url + "/go", opts);
+          // Blocks until the client has given up, so nothing it reports is looked at before the stream starts.
+          readFileSync(0);
+          results.read = await res.body.pipeTo(new WritableStream()).catch(e => e.code);
+        `,
+        new ReadableStream({ start: controller => void closed.promise.then(() => controller.close()) }),
+      );
+      expect(results).toEqual({ read: "OutOfMemory" });
+    } finally {
+      server.close();
+    }
   });
 
   it.concurrent("DecompressionStream", async () => {
@@ -541,7 +724,7 @@ describe.skipIf(!isASAN)("a failed allocation is an error, not a crash", () => {
     const streams = {
       brotli: zlib.brotliCompressSync(zeros, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 1 } }),
       brotliLargeWindow: brotliWith16MiBWindow(zeros),
-      zstdLargeWindow: emptyFrameWith16MiBWindow,
+      zstdLargeWindow: twoBlocksWith16MiBWindow,
     };
 
     const results = await runCapped(
@@ -567,6 +750,330 @@ describe.skipIf(!isASAN)("a failed allocation is an error, not a crash", () => {
       afterwards: 12 * MiB,
     });
   });
+
+  it.concurrent("zlib.brotliDecompressSync()", async () => {
+    const results = await runCapped(
+      {
+        compressed: zlib.brotliCompressSync(Buffer.alloc(12 * MiB), {
+          params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 2, [zlib.constants.BROTLI_PARAM_LGWIN]: 24 },
+        }),
+        // A window of 24 bits, and the header of 16 MiB that are stored as they are.
+        stored: Buffer.from("cfffffff", "hex"),
+        afterwards: zlib.brotliCompressSync("still works"),
+      },
+      /* js */ `
+        import { brotliDecompressSync } from "node:zlib";
+        for (const [name, bytes] of Object.entries(inputs)) {
+          try {
+            results[name] = brotliDecompressSync(bytes).toString();
+          } catch ({ code, errno }) {
+            results[name] = { code, errno };
+          }
+        }
+      `,
+    );
+    expect(results).toEqual({
+      compressed: { code: "ERR__ERROR_ALLOC_RING_BUFFER_2", errno: -27 },
+      stored: { code: "ERR__ERROR_ALLOC_RING_BUFFER_1", errno: -26 },
+      afterwards: "still works",
+    });
+  });
+});
+
+// From Zen 4 and Sapphire Rapids on, src/jsc/bindings/highway_zstd.cpp takes blocks with 4096 or more. It counts them
+// in batches of 3712 and groups of 128, by their 2 highest bits, and writes 64 codes at a time to each of 4 streams.
+describe("literals compress to the same bytes on every CPU", () => {
+  function generate(length: number, byte: (below: (limit: number) => number) => number) {
+    let state = 1;
+    const below = (limit: number) => {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      return (state >>> 8) % limit;
+    };
+    return Uint8Array.from({ length }, () => byte(below));
+  }
+  const summary = (frames: Uint8Array[]) => Bun.hash.crc32(Buffer.concat(frames)).toString(16);
+
+  const lengths = [
+    ...Array.from({ length: 40 }, (_, i) => 4090 + 7 * i),
+    ...Array.from({ length: 60 }, (_, i) => 7400 + 13 * i),
+    ...[-1, 0, 1, 63, 64, 65, 127, 128].map(more => 3 * 3712 + more),
+    40_000,
+  ];
+  it.each<[string, Parameters<typeof generate>[1], string]>([
+    ["below 64", below => below(1 + below(64)), "9e16bfa8"],
+    ["from 64", below => 64 + below(1 + below(64)), "69fb7288"],
+    ["from 128", below => 128 + below(1 + below(64)), "65b24856"],
+    ["from 192", below => 255 - below(1 + below(64)), "ee68972"],
+    ["below 128", below => below(1 + below(128)), "3153d744"],
+    ["seldom from 64", below => (below(200) ? below(1 + below(64)) : 64 + below(192)), "9be55c96"],
+    ["seldom from 128", below => (below(200) ? 32 + below(1 + below(95)) : 128 + below(128)), "b8dd43ab"],
+    ["long codes", below => below(1 + below(1 + below(256))), "7d0ac514"],
+    ["a code of 1 bit", below => (below(16) < 9 ? 200 : below(256)), "54f03807"],
+    ["nothing to gain, and no room left", below => (below(140) ? below(256) : 200), "404d578e"],
+  ])("%s", (_, byte, expected) => {
+    // Short codes where the streams start and end.
+    const common = byte(() => 0);
+    const bytes = generate(40_000, byte).fill(common, -7);
+    const inputs = lengths.map(length => bytes.slice(-length).fill(common, 0, 4));
+    const frames = inputs.map(input => zstdCompressSync(input, { level: 1 }));
+    expect(frames.findIndex((frame, i) => !zstdDecompressSync(frame).equals(inputs[i]))).toBe(-1);
+    expect(summary(frames)).toBe(expected);
+  });
+
+  it("no room left at a level that is content with little gain", () => {
+    const bytes = generate(4300, below => (below(140) ? below(256) : 200));
+    expect(summary([0, 100, 200].map(less => zstdCompressSync(bytes.subarray(less), { level: 19 })))).toBe("2eedd71b");
+  });
+
+  it("a byte that only the last batch has", () => {
+    const bytes = generate(3 * 3712 + 1, below => below(1 + below(64))).fill(255, -1);
+    expect(summary([3712, 0].map(less => zstdCompressSync(bytes.subarray(less), { level: 1 })))).toBe("a110c272");
+  });
+
+  it("where a block is split, before anything is known about matches", () => {
+    // The statistics change at the third chunk of the second block, by about as much as the splitter asks for.
+    const [block, chunk] = [128 * 1024, 8192];
+    const second = new Uint8Array(block).fill(65);
+    second.fill(66, 3 * chunk, 3 * chunk + 3600);
+    const input = Buffer.concat([new Uint8Array(block).fill(67), second]);
+    const compressed = zlib.zstdCompressSync(input, {
+      pledgedSrcSize: input.length,
+      params: { [zlib.constants.ZSTD_c_compressionLevel]: 3 },
+    });
+    const expected = "28b52ffda0000004004c000008430100fcff3910028500001841424103500100ec9139837dfe6f0f";
+    expect(compressed.toString("hex")).toBe(expected);
+    expect(zlib.zstdDecompressSync(compressed).equals(input)).toBe(true);
+  });
+
+  const shuffled = (length: number, byte: (index: number) => number) => {
+    const urn = Array.from({ length }, (_, i) => byte(i));
+    return generate(length, below => urn.splice(below(urn.length), 1)[0]);
+  };
+
+  it("long codes where the room ends", () => {
+    const drawn = shuffled(4065, i => (i < 56 ? 0 : 1 + ((i % 448) % 239)));
+    // They are among the last 64 of the last stream, for which 107 bytes are left.
+    const rare = Array.from({ length: 32 }, (_, i) => 255 - ((i < 16 ? i : 3 * i) % 16));
+    const input = Buffer.from([...drawn.subarray(0, 3107), ...rare, ...drawn.subarray(3107)]);
+    const [room, out] = [4174, Buffer.alloc(4174 + 64, 0x55)];
+    const stream: any = zlib.createZstdCompress({ params: { [zlib.constants.ZSTD_c_compressionLevel]: 1 } });
+    stream._handle.writeSync(zlib.constants.ZSTD_e_end, input, 0, input.length, out, 0, room);
+    expect([...stream._writeState]).toEqual([room - 10 - input.length, 0]);
+    expect(out.subarray(room)).toEqual(Buffer.alloc(64, 0x55));
+    stream.close();
+  });
+
+  const trained = readFileSync(path.join(__dirname, "../../../../src/zstd/decoder/tests/fixtures/dictionary"));
+
+  it("little room left, and just enough gain", () => {
+    const drawn = shuffled(4032, i => (i < 384 ? i % 4 : 4 + (i % 252)));
+    // The last stream ends with short codes, of which no three in a row come twice.
+    const short = Array.from("0001002003011012013021022023031032033111211312212313213322232333", Number);
+    const frame = zlib.zstdCompressSync(Buffer.from([...drawn.subarray(0, 3072), ...short, ...drawn.subarray(3072)]), {
+      // Its ID makes the header longer.
+      dictionary: trained,
+      // The least that is written to directly.
+      chunkSize: 4174,
+      params: { [zlib.constants.ZSTD_c_compressionLevel]: 19, [zlib.constants.ZSTD_c_minMatch]: 4 },
+    });
+    expect([frame.length, summary([frame])]).toEqual([4089, "d369641b"]);
+  });
+
+  it("with the codes of a dictionary, which can have 12 bits", () => {
+    // 8 codes each of 4 to 9 bits, and 64 of 12 bits.
+    const weights = Array.from({ length: 112 }, (_, symbol) => (symbol < 48 ? 9 - (symbol >> 3) : 1));
+    const tree = [127 + 111, ...Array.from({ length: 56 }, (_, i) => weights[2 * i] * 17)];
+    const dictionary = Buffer.concat([trained.subarray(0, 8), Buffer.from(tree), trained.subarray(9 + trained[8])]);
+
+    const byCode = weights.flatMap((weight, symbol) => Array(1 << (weight - 1)).fill(symbol));
+    const bytes = generate(9000, below => byCode[below(4096)]);
+    const longest = generate(81, below => 48 + below(64));
+    for (let i = 0; i < 9; i++) bytes.set(longest.subarray(9 * i, 9 * i + 9), 100 + 1001 * i);
+    const frames = [4400, 5001, 9000].map(length => zlib.zstdCompressSync(bytes.subarray(0, length), { dictionary }));
+    // Behind the headers of the frame and of the block: there is no other tree, and how many literals there are.
+    const headers = frames.map(frame => frame.readUInt32LE(14));
+    expect(headers.map(header => [header & 3, (header >> 4) & 0x3fff])).toEqual(
+      [4396, 4997, 8944].map(count => [3, count]),
+    );
+    expect(summary(frames)).toBe("dfdb0f99");
+  });
+
+  it("three of them, from where a match of 3 bytes is too far back", () => {
+    const some = generate(4000, below => below(16));
+    const rare = generate(2000, below => 128 + below(128));
+    const frames = [256 * 1024 - 1, 256 * 1024].map(far => {
+      const bytes = new Uint8Array(far + 2000);
+      bytes.set(some.subarray(0, 2000));
+      bytes.set(some.subarray(2000), far);
+      // What is around them differs, so that no longer match has them.
+      for (let at = 50; at < 2000; at += 50) {
+        bytes.set([100, ...rare.subarray(at, at + 3), 101], at);
+        bytes.set([102, ...rare.subarray(at, at + 3), 103], far + at);
+      }
+      return zstdCompressSync(bytes, { level: 18 });
+    });
+    expect([...frames.map(it => it.length), summary(frames)]).toEqual([2414, 2414, "514b4b6"]);
+  });
+
+  it("a whole block", () => {
+    const bytes = generate(128 * 1024, below => below(1 + below(64)));
+    expect(summary([0, 1, 200].map(less => zstdCompressSync(bytes.subarray(less), { level: 1 })))).toBe("3ed66f41");
+  });
+});
+
+it.each([1, 2, 3, 4, 5, 6])("a long write after a short flush keeps track of the recent offsets at level %d", level => {
+  const source = readFileSync(__filename);
+  const out = Buffer.alloc(16384);
+  for (let start = 0; start < 4000; start += 200) {
+    // A frame starts with the offsets 1, 4 and 8.
+    const input = Buffer.concat([
+      source.subarray(start, start + 200),
+      Buffer.from(`${start}<abcdefgh>abcdefg>abcdefg>abcdefg>abcdefg`),
+      source.subarray(start + 200, start + 5000),
+    ]);
+    const stream: any = zlib.createZstdCompress({ params: { [zlib.constants.ZSTD_c_compressionLevel]: level } });
+    stream._handle.writeSync(zlib.constants.ZSTD_e_flush, input, 0, 200, out, 0, out.length);
+    const used = out.length - stream._writeState[0];
+    stream._handle.writeSync(zlib.constants.ZSTD_e_end, input, 200, input.length - 200, out, used, out.length - used);
+    expect(zstdDecompressSync(out.subarray(0, out.length - stream._writeState[0])).equals(input)).toBe(true);
+    stream.close();
+  }
+});
+
+function noise(length: number, seed: number, mask = 255) {
+  const bytes = Buffer.alloc(length);
+  for (let i = 0; i < length; i++) {
+    seed = (Math.imul(seed, 1103515245) + 12345) | 0;
+    bytes[i] = (seed >>> 24) & mask;
+  }
+  return bytes;
+}
+
+it("a frame that starts with a pattern does not depend on the frames before it", () => {
+  const { ZSTD_c_compressionLevel: level, ZSTD_c_windowLog: windowLog } = zlib.constants;
+  // Tables from `zstd --train`, the recent offsets 1, 2 and 3, and 4 bytes of content.
+  const dictionary = Buffer.from(
+    "37a430ecf68aed403c10b8da3407fcffffffffffffffef953e352293e89d926823b4491239a978d5a8b19905fecc8d88667f0142b38f8888f8ffbb89e8ff47690be8892704b3000010140c8a0553f1a4760b0004e0cc90cac68e4a49236996e4300c430819630c21840011181118110000000000a4324894991e261d43c88c800800000000000000" +
+      "010000000200000003000000" +
+      "6564207b",
+    "hex",
+  );
+  const text = readFileSync(import.meta.path);
+  const input = Buffer.concat([Buffer.alloc(1024, "abc"), text]);
+  const others = [text.subarray(20000, 40000), noise(20000, 1, 7), noise(30000, 4, 0x91)];
+  const frames = others.map(other => {
+    zlib.zstdCompressSync(other, { params: { [level]: 9 } });
+    return zlib.zstdCompressSync(input, { dictionary, params: { [level]: 9, [windowLog]: 10 } });
+  });
+  expect(frames.map(frame => Bun.hash(frame))).toEqual(frames.map(() => Bun.hash(frames[0])));
+  expect(zlib.zstdDecompressSync(frames[0], { dictionary }).equals(input)).toBe(true);
+});
+
+it.each([5, 16, 19])("workers take long matches that go back further than their overlap at level %d", level => {
+  const half = noise(1 << 20, 2);
+  const input = Buffer.concat([half, half]);
+  const c = zlib.constants;
+  const frame = zlib.zstdCompressSync(input, {
+    params: {
+      [c.ZSTD_c_compressionLevel]: level,
+      [c.ZSTD_c_enableLongDistanceMatching]: 1,
+      [c.ZSTD_c_nbWorkers]: 2,
+      [c.ZSTD_c_jobSize]: 512 << 10,
+      [c.ZSTD_c_overlapLog]: 1,
+    },
+  });
+  expect(frame.length).toBeLessThan(half.length * 1.05);
+  expect(zlib.zstdDecompressSync(frame).equals(input)).toBe(true);
+});
+
+it.each([3, 5, 9, 13])("matches go as far back as a window of 32 MB allows at level %d", level => {
+  const piece = noise(1 << 16, 3);
+  const input = Buffer.alloc(17 << 20);
+  piece.copy(input);
+  piece.copy(input, input.length - piece.length);
+  const c = zlib.constants;
+  const frame = zlib.zstdCompressSync(input, {
+    params: { [c.ZSTD_c_compressionLevel]: level, [c.ZSTD_c_windowLog]: 25 },
+  });
+  expect(frame.length).toBeLessThan(piece.length * 1.25);
+  expect(zlib.zstdDecompressSync(frame).equals(input)).toBe(true);
+});
+
+it.each([1, 3, 5, 6, 12, 15, 19])("versions of a file match once the first is out of reach at level %d", level => {
+  let version = Buffer.from(noise(30000, 5).toString("base64"));
+  const versions: Buffer[] = [];
+  for (let i = 0; i < 24; i++) {
+    const at = (i * 7919) % 39000;
+    version = Buffer.concat([version.subarray(0, at), noise(40, i), version.subarray(at + 7)]);
+    versions.push(version);
+  }
+  const input = Buffer.concat(versions);
+  const c = zlib.constants;
+  const frame = zlib.zstdCompressSync(input, {
+    params: { [c.ZSTD_c_compressionLevel]: level, [c.ZSTD_c_windowLog]: 17 },
+  });
+  expect(frame.length).toBeLessThan(45000);
+  expect(zlib.zstdDecompressSync(frame).equals(input)).toBe(true);
+});
+
+describe.each([6, 9, 12, 15, 19])("data of another kind in front makes little difference at level %d", level => {
+  const random = noise(1 << 19, 6);
+  const repeated = (width: number, times: number) =>
+    random.subarray(0, 300_000).map((_, i) => random[Math.floor(i / (width * times)) * width + (i % width)]);
+  const stamps = BigUint64Array.from({ length: 37500 }, (_, i) => BigInt(1700000000000 + i * 1000 + (random[i] % 9)));
+  const prefixes = { zeros: Buffer.alloc(9000), bases: noise(9000, 7, 3), text: readFileSync(import.meta.path) };
+  it.each<[string, Uint8Array, number]>([
+    ["runs", repeated(1, 16), 1 / 16],
+    ["pixels of 3 bytes", repeated(3, 3), 1 / 3],
+    ["pixels of 4 bytes", repeated(4, 2), 1 / 2],
+    ["timestamps", new Uint8Array(stamps.buffer), 1 / 4],
+  ])("%s", (_, data, share) => {
+    for (const prefix of Object.values(prefixes)) {
+      const input = Buffer.concat([prefix, data]);
+      const frame = zstdCompressSync(input, { level });
+      expect(frame.length - zstdCompressSync(prefix, { level }).length).toBeLessThan(data.length * share * 1.1 + 8000);
+      expect(zstdDecompressSync(frame).equals(input)).toBe(true);
+    }
+  });
+});
+
+it.each([3, 7, 9, 10])("words whose hashes collide are not a reason to read behind the input, seed %d", state => {
+  const below = (n: number) => ((state = (Math.imul(state, 1664525) + 1013904223) >>> 0) >>> 8) % n;
+  const noise = (n: number) => Buffer.from(Array.from({ length: n }, () => below(256)));
+  const words = Array.from({ length: 64 }, () => noise(20));
+  const text = (n: number) => Buffer.concat(Array.from({ length: n }, () => words[below(64)]));
+  const start = text(600);
+  const [before, first, second] = [noise(10).fill(0, 9), noise(8).fill(0x80, 0, 1), Buffer.alloc(8)];
+  const inverseOfMultiplier = 0xb4cff5731e03d4bn;
+  second.writeBigUInt64LE(BigInt.asUintN(64, first.readBigUInt64LE() + 0x100n * inverseOfMultiplier));
+  const tail = Buffer.concat([second.subarray(1), noise(20 + below(40))]);
+  const long = Array.from({ length: 40 }, (_, at) => [noise(30), start.subarray((at = below(11000)), at + 390)]);
+  const earlier = [start, noise(8), before, first, noise(8), tail, text(300), ...long.flat()];
+  const data = Buffer.concat([...earlier, noise(118), before, second.subarray(0, 1), tail]);
+  // What a buffer can still grow into is not readable.
+  const last = new Uint8Array(new ArrayBuffer(65_536, { maxByteLength: 131_072 })).subarray(-data.length);
+  last.set(data);
+  for (const level of [1, 2, 3, 4]) {
+    expect(data.equals(zstdDecompressSync(zstdCompressSync(last, { level })))).toBe(true);
+  }
+});
+
+it("levels above the highest one are the highest one", () => {
+  const compress = (level: number) =>
+    zlib.zstdCompressSync(readFileSync(__filename), { params: { [zlib.constants.ZSTD_c_compressionLevel]: level } });
+  expect(compress(257).equals(compress(22))).toBe(true);
+});
+
+it("zlib.constants has the numbers that the errors of src/zstd have", () => {
+  const source = readFileSync(path.join(__dirname, "../../../../src/zstd/decoder/error.rs"), "utf8");
+  const errors = Array.from(
+    source.matchAll(/ = (\d+), c"(\w+)"/g),
+    ([, errno, code]) => [code, Number(errno)] as const,
+  );
+  expect(errors.length).toBeGreaterThan(10);
+  expect(errors.map(([code]) => [code, zlib.constants[code]])).toEqual(errors);
 });
 
 describe("sync compression argument handling", () => {
@@ -739,8 +1246,7 @@ describe("sync compression argument handling", () => {
     }
   });
 
-  // libdeflate is one-shot, so Bun retries with a doubling output buffer; the
-  // retry cap must not be tighter than the zlib backend's (ArrayBuffer max).
+  // The output buffer doubles as it fills; its cap must not be tighter than the zlib backend's (ArrayBuffer max).
   // Spawned so the multi-GB buffer is released with the child.
   it("gunzipSync({library:'libdeflate'}) decompresses output larger than 1 GiB", async () => {
     const MiB = 1024 * 1024;
@@ -1052,5 +1558,41 @@ describe.concurrent("Zstandard HTTP compression", () => {
     expect(response.headers.get("Content-Encoding")).toBe("zstd");
     const echoed = await response.text();
     expect(echoed).toBe(testString);
+  });
+});
+
+describe("zstd levels 1 to 5 adapt to the kind of data", () => {
+  let state = 1;
+  const next = () => ((state ^= state << 13), (state ^= state >>> 17), (state ^= state << 5), state >>> 0);
+  const noise = (length: number) =>
+    Buffer.from(Uint32Array.from({ length: (length + 3) >> 2 }, next).buffer, 0, length);
+  const random = noise(300_000);
+  const make = (byte: (i: number) => number) => Buffer.from(Uint8Array.from({ length: 280_000 }, (_, i) => byte(i)));
+  const times = BigUint64Array.from({ length: 35_000 }, (_, i) => BigInt(17e11 + i * 1000 + (random[i] & 7)));
+  const words = make(i => (i % 6 === 5 ? random[i] : random[(random[i - (i % 6)] % 200) * 5 + (i % 6)]));
+
+  const cases: [string, Buffer, number[], number][] = [
+    ["runs of a byte", make(i => random[i >> 4]), [1, 2, 3, 4, 5], 21_000],
+    ["runs of two bytes", make(i => random[((i / 14) | 0) * 2 + (i & 1)]), [1, 2, 3, 4, 5], 44_000],
+    ["short words", words, [3, 4, 5], 135_000],
+    ["timestamps behind noise", Buffer.concat([noise(9000), Buffer.from(times.buffer)]), [3, 4, 5], 84_000],
+  ];
+  it.each(cases)("%s", (_, input, levels, most) => {
+    for (const level of levels) {
+      const compressed = Bun.zstdCompressSync(input, { level });
+      expect(Bun.zstdDecompressSync(compressed).equals(input)).toBe(true);
+      expect(compressed.length).toBeLessThan(most);
+    }
+  });
+
+  it("a stream reaches back a whole window", async () => {
+    const stream = zlib.createZstdCompress({ params: { [zlib.constants.ZSTD_c_compressionLevel]: 1 } });
+    const part = Buffer.concat([random, words.subarray(0, 150_000)]);
+    const output = Array.fromAsync(stream);
+    for (let i = 0; i < 6; i++) stream.write(part);
+    stream.end();
+    const compressed = Buffer.concat(await output);
+    expect(zlib.zstdDecompressSync(compressed).equals(Buffer.concat(Array(6).fill(part)))).toBe(true);
+    expect(compressed.length).toBeLessThan(500_000);
   });
 });

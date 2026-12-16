@@ -1,14 +1,15 @@
 //! The bodies of node_path.bind.ts.
 
 use crate::generated_bindgen::node_path::ParsedPath;
+use crate::jsc::JSString;
 use crate::jsc::bindgen::{self, JsHeap, JsLatin1, JsLocal, JsScope};
 use crate::jsc::rare_data::PathBuf as RarePathBuf;
-use crate::jsc::{JSString, SysErrorJsc as _};
 use crate::node::validators::{validate_object, validate_string};
 use bun_collections::smallvec::SmallVec;
 use bun_core::Utf8Bytes;
+use bun_core::vec::BorrowedBuf;
 use bun_node_path::{
-    CHAR_BACKWARD_SLASH, CHAR_FORWARD_SLASH, PathParsed, RelativePosixLatin1,
+    CHAR_BACKWARD_SLASH, CHAR_FORWARD_SLASH, PathParsed, RelativePosixLatin1, Style,
     basename_posix_latin1, basename_posix_t, basename_windows_t,
     basename_without_suffix_posix_latin1, dirname_posix_latin1, dirname_posix_t, dirname_windows_t,
     extname_posix_latin1, extname_posix_t, extname_windows_t, format_t, is_absolute_posix_t,
@@ -34,17 +35,17 @@ impl PathScratch<'_> {
     const POOL_MAX: usize = 32 * MAX_PATH_BYTES;
 
     #[inline]
-    fn new(heap: &JsHeap<'_>, len: usize) -> Self {
+    fn new(heap: &JsHeap<'_>, len: usize) -> Result<Self, bun_alloc::AllocError> {
         if len > Self::POOL_MAX {
-            return Self::Spill(vec![0; len].into_boxed_slice());
+            return Ok(Self::Spill(
+                bun_core::vec::try_zeroed(len)?.into_boxed_slice(),
+            ));
         }
         // SAFETY: the global object is only asked for its VM.
-        let pool: &mut RarePathBuf = &mut unsafe { heap.global() }
-            .bun_vm()
-            .as_mut()
-            .rare_data()
-            .path_buf;
-        Self::Pooled(&mut pool.get(len)[..len])
+        let vm = unsafe { heap.global() }.bun_vm();
+        // SAFETY: a path function makes one scratch and runs no script while it has it.
+        let pool: &mut RarePathBuf = unsafe { vm.rare_data().path_buf.get_mut() };
+        Ok(Self::Pooled(&mut pool.get(len)[..len]))
     }
 
     #[inline]
@@ -87,65 +88,23 @@ fn ascii_of<'a, const FLAT_ONLY: bool>(
 
 /// `$name` answers `$of_latin1` of the operands' Latin-1 characters, or `$of_utf8` where that is `None`.
 macro_rules! by_form_of_operands {
-    ($name:ident, $of_other:ident, $of_latin1:ident, $of_utf8:ident, <$($generic:ident: $bound:path),*> ($($operand:ident: $type:ty),*) -> $result:ty) => {
+    ($name:ident, $of_other:ident, $of_latin1:ident, $of_utf8:ident, ($($operand:ident: $type:ty),*) -> $result:ty) => {
         #[inline(always)]
-        fn $name<'a, const WINDOWS: bool $(, $generic: $bound)*>(heap: &JsHeap<'a>, $($operand: $type),*) -> bindgen::Result<'a, $result> {
-            match $of_latin1::<WINDOWS, true>(heap, $($operand),*) {
-                Ok(Some(answer)) => Ok(answer.into_answer()),
-                _ => $of_other::<WINDOWS $(, $generic)*>(heap, $($operand),*),
+        fn $name<'a, const STYLE: Style>(heap: &JsHeap<'a>, $($operand: $type),*) -> bindgen::Result<'a, $result> {
+            match $of_latin1::<STYLE, true>(heap, $($operand),*) {
+                Ok(Some(answer)) => Ok(answer),
+                _ => $of_other::<STYLE>(heap, $($operand),*),
             }
         }
 
         #[inline(never)]
-        fn $of_other<'a, const WINDOWS: bool $(, $generic: $bound)*>(heap: &JsHeap<'a>, $($operand: $type),*) -> bindgen::Result<'a, $result> {
-            match $of_latin1::<WINDOWS, false>(heap, $($operand),*)? {
-                Some(answer) => Ok(answer.into_answer()),
-                None => $of_utf8::<WINDOWS $(, $generic)*>(heap, $($operand),*),
+        fn $of_other<'a, const STYLE: Style>(heap: &JsHeap<'a>, $($operand: $type),*) -> bindgen::Result<'a, $result> {
+            match $of_latin1::<STYLE, false>(heap, $($operand),*)? {
+                Some(answer) => Ok(answer),
+                None => $of_utf8::<STYLE>(heap, $($operand),*),
             }
         }
     };
-}
-
-/// What `resolve` and `relative` answer: on Windows also an error, which is not thrown.
-trait Resolved<'a>: Sized {
-    fn from_text(text: Text<'a>) -> Self;
-    fn from_error(heap: &JsHeap<'a>, error: bun_sys::Error) -> Self;
-}
-impl<'a> Resolved<'a> for JsLocal<'a> {
-    #[inline(always)]
-    fn from_text(text: Text<'a>) -> Self {
-        text.as_value()
-    }
-    #[cold]
-    fn from_error(heap: &JsHeap<'a>, error: bun_sys::Error) -> Self {
-        // SAFETY: making the error runs no JavaScript.
-        JsLocal::new(heap, error.to_js(unsafe { heap.global() }))
-    }
-}
-impl<'a> Resolved<'a> for Text<'a> {
-    #[inline(always)]
-    fn from_text(text: Text<'a>) -> Self {
-        text
-    }
-    fn from_error(_: &JsHeap<'a>, _: bun_sys::Error) -> Self {
-        unreachable!("the working directory of path.posix is the one that Bun keeps")
-    }
-}
-
-trait IntoAnswer<T> {
-    fn into_answer(self) -> T;
-}
-impl<'a, R: Resolved<'a>> IntoAnswer<R> for Text<'a> {
-    #[inline(always)]
-    fn into_answer(self) -> R {
-        R::from_text(self)
-    }
-}
-impl<'a> IntoAnswer<ParsedPath<'a>> for ParsedPath<'a> {
-    #[inline(always)]
-    fn into_answer(self) -> Self {
-        self
-    }
 }
 
 // ───────────────────────────── parts of one path ─────────────────────────────
@@ -181,8 +140,8 @@ fn ascii_slice<'a>(heap: &JsHeap<'a>, text: &JsLatin1<'a>, slice: &[u8]) -> Opti
 }
 
 #[inline(always)]
-fn basename_t<'p, const WINDOWS: bool>(path: &'p [u8], suffix: Option<&[u8]>) -> &'p [u8] {
-    if WINDOWS {
+fn basename_t<'p, const STYLE: Style>(path: &'p [u8], suffix: Option<&[u8]>) -> &'p [u8] {
+    if STYLE == Style::Windows {
         basename_windows_t(path, suffix)
     } else {
         basename_posix_t(path, suffix)
@@ -190,7 +149,7 @@ fn basename_t<'p, const WINDOWS: bool>(path: &'p [u8], suffix: Option<&[u8]>) ->
 }
 
 #[inline(always)]
-fn basename_of_latin1<'a, const WINDOWS: bool, const FLAT_ONLY: bool>(
+fn basename_of_latin1<'a, const STYLE: Style, const FLAT_ONLY: bool>(
     heap: &JsHeap<'a>,
     path: Text<'a>,
     suffix: Option<Text<'a>>,
@@ -199,7 +158,7 @@ fn basename_of_latin1<'a, const WINDOWS: bool, const FLAT_ONLY: bool>(
         return Ok(None);
     };
     let Some(suffix) = suffix else {
-        return Ok(if WINDOWS {
+        return Ok(if STYLE == Style::Windows {
             ascii_slice(heap, &text, basename_windows_t(text.characters(), None))
         } else {
             // SAFETY: the range is of these characters.
@@ -211,7 +170,7 @@ fn basename_of_latin1<'a, const WINDOWS: bool, const FLAT_ONLY: bool>(
         return Ok(None);
     };
     let (characters, suffix) = (text.characters(), suffix.characters());
-    if WINDOWS {
+    if STYLE == Style::Windows {
         return Ok(ascii_slice(
             heap,
             &text,
@@ -234,7 +193,7 @@ fn basename_of_latin1<'a, const WINDOWS: bool, const FLAT_ONLY: bool>(
 
 #[cold]
 #[inline(never)]
-fn basename_of_utf8<'a, const WINDOWS: bool>(
+fn basename_of_utf8<'a, const STYLE: Style>(
     heap: &JsHeap<'a>,
     path: Text<'a>,
     suffix: Option<Text<'a>>,
@@ -250,19 +209,19 @@ fn basename_of_utf8<'a, const WINDOWS: bool>(
         .filter(|suffix| !suffix.is_empty() && suffix.length() <= path.length())
         .map(|suffix| suffix.to_utf8());
     let suffix_utf8 = suffix_utf8.as_ref().map(Utf8Bytes::slice);
-    heap.create_utf8_string(basename_t::<WINDOWS>(path_utf8.slice(), suffix_utf8))
+    heap.create_utf8_string(basename_t::<STYLE>(path_utf8.slice(), suffix_utf8))
 }
-by_form_of_operands!(basename, basename_of_other, basename_of_latin1, basename_of_utf8, <>(path: Text<'a>, suffix: Option<Text<'a>>) -> Text<'a>);
+by_form_of_operands!(basename, basename_of_other, basename_of_latin1, basename_of_utf8, (path: Text<'a>, suffix: Option<Text<'a>>) -> Text<'a>);
 
 #[inline(always)]
-fn dirname_of_latin1<'a, const WINDOWS: bool, const FLAT_ONLY: bool>(
+fn dirname_of_latin1<'a, const STYLE: Style, const FLAT_ONLY: bool>(
     heap: &JsHeap<'a>,
     path: Text<'a>,
 ) -> bindgen::Result<'a, Option<Text<'a>>> {
     let Some(text) = latin1_of::<FLAT_ONLY>(heap, path)? else {
         return Ok(None);
     };
-    if WINDOWS {
+    if STYLE == Style::Windows {
         return Ok(ascii_slice(
             heap,
             &text,
@@ -278,26 +237,26 @@ fn dirname_of_latin1<'a, const WINDOWS: bool, const FLAT_ONLY: bool>(
 
 #[cold]
 #[inline(never)]
-fn dirname_of_utf8<'a, const WINDOWS: bool>(heap: &JsHeap<'a>, path: Text<'a>) -> TextResult<'a> {
+fn dirname_of_utf8<'a, const STYLE: Style>(heap: &JsHeap<'a>, path: Text<'a>) -> TextResult<'a> {
     let path = path.view(heap)?;
     let utf8 = path.to_utf8();
-    heap.create_utf8_string(if WINDOWS {
+    heap.create_utf8_string(if STYLE == Style::Windows {
         dirname_windows_t(utf8.slice())
     } else {
         dirname_posix_t(utf8.slice())
     })
 }
-by_form_of_operands!(dirname, dirname_of_other, dirname_of_latin1, dirname_of_utf8, <>(path: Text<'a>) -> Text<'a>);
+by_form_of_operands!(dirname, dirname_of_other, dirname_of_latin1, dirname_of_utf8, (path: Text<'a>) -> Text<'a>);
 
 #[inline(always)]
-fn extname_of_latin1<'a, const WINDOWS: bool, const FLAT_ONLY: bool>(
+fn extname_of_latin1<'a, const STYLE: Style, const FLAT_ONLY: bool>(
     heap: &JsHeap<'a>,
     path: Text<'a>,
 ) -> bindgen::Result<'a, Option<Text<'a>>> {
     let Some(text) = latin1_of::<FLAT_ONLY>(heap, path)? else {
         return Ok(None);
     };
-    Ok(if WINDOWS {
+    Ok(if STYLE == Style::Windows {
         ascii_slice(heap, &text, extname_windows_t(text.characters()))
     } else {
         // SAFETY: the range is of these characters.
@@ -307,23 +266,23 @@ fn extname_of_latin1<'a, const WINDOWS: bool, const FLAT_ONLY: bool>(
 
 #[cold]
 #[inline(never)]
-fn extname_of_utf8<'a, const WINDOWS: bool>(heap: &JsHeap<'a>, path: Text<'a>) -> TextResult<'a> {
+fn extname_of_utf8<'a, const STYLE: Style>(heap: &JsHeap<'a>, path: Text<'a>) -> TextResult<'a> {
     let path = path.view(heap)?;
     let utf8 = path.to_utf8();
-    heap.create_utf8_string(if WINDOWS {
+    heap.create_utf8_string(if STYLE == Style::Windows {
         extname_windows_t(utf8.slice())
     } else {
         extname_posix_t(utf8.slice())
     })
 }
-by_form_of_operands!(extname, extname_of_other, extname_of_latin1, extname_of_utf8, <>(path: Text<'a>) -> Text<'a>);
+by_form_of_operands!(extname, extname_of_other, extname_of_latin1, extname_of_utf8, (path: Text<'a>) -> Text<'a>);
 
 #[inline(always)]
-fn is_absolute<const WINDOWS: bool>(path: Text<'_>) -> bool {
+fn is_absolute<const STYLE: Style>(path: Text<'_>) -> bool {
     let Some(text) = path.flat_latin1() else {
-        return is_absolute_by_first_characters::<WINDOWS>(path);
+        return is_absolute_by_first_characters::<STYLE>(path);
     };
-    if WINDOWS {
+    if STYLE == Style::Windows {
         is_absolute_windows_t(text.characters())
     } else {
         is_absolute_posix_t(text.characters())
@@ -332,10 +291,10 @@ fn is_absolute<const WINDOWS: bool>(path: Text<'_>) -> bool {
 
 #[cold]
 #[inline(never)]
-fn is_absolute_by_first_characters<const WINDOWS: bool>(path: Text<'_>) -> bool {
+fn is_absolute_by_first_characters<const STYLE: Style>(path: Text<'_>) -> bool {
     let mut first = [0u16; 3];
     let count = path.first_characters(&mut first);
-    if WINDOWS {
+    if STYLE == Style::Windows {
         is_absolute_windows_t(&first[..count])
     } else {
         is_absolute_posix_t(&first[..count])
@@ -343,14 +302,14 @@ fn is_absolute_by_first_characters<const WINDOWS: bool>(path: Text<'_>) -> bool 
 }
 
 #[inline(always)]
-fn parse_latin1<'a, const WINDOWS: bool, const FLAT_ONLY: bool>(
+fn parse_latin1<'a, const STYLE: Style, const FLAT_ONLY: bool>(
     heap: &JsHeap<'a>,
     path: Text<'a>,
 ) -> bindgen::Result<'a, Option<ParsedPath<'a>>> {
     let Some(text) = ascii_of::<FLAT_ONLY>(heap, path)? else {
         return Ok(None);
     };
-    if !WINDOWS {
+    if STYLE == Style::Posix {
         let parsed = parse_posix_latin1(text.characters());
         // SAFETY: the ranges are of these characters.
         return Ok(Some(unsafe {
@@ -402,13 +361,13 @@ fn parse_latin1<'a, const WINDOWS: bool, const FLAT_ONLY: bool>(
 
 #[cold]
 #[inline(never)]
-fn parse_utf8<'a, const WINDOWS: bool>(
+fn parse_utf8<'a, const STYLE: Style>(
     heap: &JsHeap<'a>,
     path: Text<'a>,
 ) -> bindgen::Result<'a, ParsedPath<'a>> {
     let path = path.view(heap)?;
     let utf8 = path.to_utf8();
-    let parsed = if WINDOWS {
+    let parsed = if STYLE == Style::Windows {
         parse_windows_t(utf8.slice())
     } else {
         parse_posix_t(utf8.slice())
@@ -421,7 +380,7 @@ fn parse_utf8<'a, const WINDOWS: bool>(
         name: heap.create_utf8_string(parsed.name)?,
     })
 }
-by_form_of_operands!(parse, parse_other, parse_latin1, parse_utf8, <>(path: Text<'a>) -> ParsedPath<'a>);
+by_form_of_operands!(parse, parse_other, parse_latin1, parse_utf8, (path: Text<'a>) -> ParsedPath<'a>);
 
 // ───────────────────────────── paths that are made ─────────────────────────────
 
@@ -494,31 +453,24 @@ const FEW: usize = 8;
 
 type Parts<'p> = [core::mem::MaybeUninit<&'p [u8]>; FEW];
 
-/// SAFETY: All of `parts` are written.
 #[inline(always)]
-unsafe fn written<'s, 'p>(parts: &'s [core::mem::MaybeUninit<&'p [u8]>]) -> &'s [&'p [u8]] {
-    // SAFETY: forwarded.
-    unsafe { &*(core::ptr::from_ref(parts) as *const [&'p [u8]]) }
-}
-
-#[inline(always)]
-fn normalize_latin1<'a, const WINDOWS: bool, const FLAT_ONLY: bool>(
+fn normalize_latin1<'a, const STYLE: Style, const FLAT_ONLY: bool>(
     heap: &JsHeap<'a>,
     path: Text<'a>,
 ) -> bindgen::Result<'a, Option<Text<'a>>> {
     let Some(text) = latin1_of::<FLAT_ONLY>(heap, path)? else {
         return Ok(None);
     };
-    if !WINDOWS && is_tidy_ascii_posix(text.characters()) {
+    if STYLE == Style::Posix && is_tidy_ascii_posix(text.characters()) {
         return Ok(Some(path));
     }
     if !is_ascii(text.characters()) {
         return Ok(None);
     }
-    if !WINDOWS && text.characters().len() <= SHORT {
+    if STYLE == Style::Posix && text.characters().len() <= SHORT {
         return Ok(Some(normalize_short_posix(heap, text.characters())));
     }
-    Ok(normalize_untidy::<WINDOWS>(heap, text))
+    Ok(normalize_untidy::<STYLE>(heap, text))
 }
 
 /// `path` is [`SHORT`] and ASCII.
@@ -528,13 +480,13 @@ fn normalize_short_posix<'a>(heap: &JsHeap<'a>, path: &[u8]) -> Text<'a> {
 }
 
 #[inline(never)]
-fn normalize_untidy<'a, const WINDOWS: bool>(
+fn normalize_untidy<'a, const STYLE: Style>(
     heap: &JsHeap<'a>,
     text: JsLatin1<'a>,
 ) -> Option<Text<'a>> {
     let characters = text.characters();
-    let mut scratch = PathScratch::new(heap, normalize_buf_len(characters));
-    let answer = if WINDOWS {
+    let mut scratch = PathScratch::new(heap, normalize_buf_len(characters)).ok()?;
+    let answer = if STYLE == Style::Windows {
         normalize_windows_t(characters, scratch.slice())
     } else {
         normalize_posix_t(characters, scratch.slice())
@@ -547,24 +499,24 @@ fn normalize_untidy<'a, const WINDOWS: bool>(
 
 #[cold]
 #[inline(never)]
-fn normalize_utf8<'a, const WINDOWS: bool>(heap: &JsHeap<'a>, path: Text<'a>) -> TextResult<'a> {
+fn normalize_utf8<'a, const STYLE: Style>(heap: &JsHeap<'a>, path: Text<'a>) -> TextResult<'a> {
     let path = path.view(heap)?;
     let utf8 = path.to_utf8();
-    let mut scratch = PathScratch::new(heap, normalize_buf_len(utf8.slice()));
-    heap.create_utf8_string(if WINDOWS {
+    let mut scratch = PathScratch::new(heap, normalize_buf_len(utf8.slice()))?;
+    heap.create_utf8_string(if STYLE == Style::Windows {
         normalize_windows_t(utf8.slice(), scratch.slice())
     } else {
         normalize_posix_t(utf8.slice(), scratch.slice())
     })
 }
-by_form_of_operands!(normalize, normalize_other, normalize_latin1, normalize_utf8, <>(path: Text<'a>) -> Text<'a>);
+by_form_of_operands!(normalize, normalize_other, normalize_latin1, normalize_utf8, (path: Text<'a>) -> Text<'a>);
 
 #[inline(always)]
-fn join_latin1<'a, const WINDOWS: bool, const FLAT_ONLY: bool>(
+fn join_latin1<'a, const STYLE: Style, const FLAT_ONLY: bool>(
     heap: &JsHeap<'a>,
     paths: &'a [Text<'a>],
 ) -> bindgen::Result<'a, Option<Text<'a>>> {
-    if WINDOWS {
+    if STYLE == Style::Windows {
         return join_windows_latin1::<FLAT_ONLY>(heap, paths);
     }
     let mut buffer = JoinedBuffer::uninit();
@@ -605,33 +557,31 @@ fn join_windows_latin1<'a, const FLAT_ONLY: bool>(
         return Ok(None);
     }
     let mut parts: Parts<'_> = [const { core::mem::MaybeUninit::uninit() }; FEW];
-    let mut count = 0;
+    let mut parts = BorrowedBuf::from(&mut parts[..]);
     for &path in paths {
         let Some(text) = ascii_of::<FLAT_ONLY>(heap, path)? else {
             return Ok(None);
         };
         if !text.characters().is_empty() {
-            parts[count].write(text.characters());
-            count += 1;
+            parts.unfilled().append(&[text.characters()]);
         }
     }
-    // SAFETY: the first `count` are written.
-    Ok(join_windows_parts(heap, unsafe {
-        written(&parts[..count])
-    }))
+    // With this bound LLVM unrolls the loop over the parts in `join_windows_parts`.
+    assert!(parts.len() <= FEW);
+    Ok(join_windows_parts(heap, parts.filled()))
 }
 
 #[inline(never)]
 fn join_windows_parts<'a>(heap: &JsHeap<'a>, parts: &[&[u8]]) -> Option<Text<'a>> {
-    let buf_len = join_buf_len(true, parts);
-    let mut scratch = PathScratch::new(heap, buf_len * 2);
+    let buf_len = join_buf_len(Style::Windows, parts);
+    let mut scratch = PathScratch::new(heap, buf_len * 2).ok()?;
     let (buf, buf2) = scratch.slice().split_at_mut(buf_len);
     latin1_answer(heap, join_windows_t(parts, buf, buf2))
 }
 
 #[cold]
 #[inline(never)]
-fn join_utf8<'a, const WINDOWS: bool>(heap: &JsHeap<'a>, paths: &'a [Text<'a>]) -> TextResult<'a> {
+fn join_utf8<'a, const STYLE: Style>(heap: &JsHeap<'a>, paths: &'a [Text<'a>]) -> TextResult<'a> {
     let mut views: SmallVec<[crate::jsc::JSStringView<'a>; FEW]> =
         SmallVec::with_capacity(paths.len());
     for path in paths {
@@ -642,30 +592,22 @@ fn join_utf8<'a, const WINDOWS: bool>(heap: &JsHeap<'a>, paths: &'a [Text<'a>]) 
     }
     let owned: SmallVec<[Utf8Bytes<'_>; FEW]> = views.iter().map(|view| view.to_utf8()).collect();
     let parts: SmallVec<[&[u8]; FEW]> = owned.iter().map(Utf8Bytes::slice).collect();
-    let buf_len = join_buf_len(WINDOWS, &parts);
-    let mut scratch = PathScratch::new(heap, buf_len * 2);
+    let buf_len = join_buf_len(STYLE, &parts);
+    let mut scratch = PathScratch::new(heap, buf_len * 2)?;
     let (buf, buf2) = scratch.slice().split_at_mut(buf_len);
-    heap.create_utf8_string(if WINDOWS {
+    heap.create_utf8_string(if STYLE == Style::Windows {
         join_windows_t(&parts, buf, buf2)
     } else {
         join_posix_t(&parts, buf, buf2)
     })
 }
-by_form_of_operands!(join, join_other, join_latin1, join_utf8, <>(paths: &'a [Text<'a>]) -> Text<'a>);
+by_form_of_operands!(join, join_other, join_latin1, join_utf8, (paths: &'a [Text<'a>]) -> Text<'a>);
 
-/// # Safety
-/// `rhs_ptr[..rhs_len]` must be a valid readable slice. Called only from C++.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__Node__Path_joinWTF(
-    lhs: &bun_core::String,
-    rhs_ptr: *const u8,
-    rhs_len: usize,
-) -> bun_core::String {
-    // SAFETY: caller passes a valid slice from C++.
-    let rhs = unsafe { bun_core::ffi::slice(rhs_ptr, rhs_len) };
+// HOST_EXPORT(Bun__Node__Path_joinWTF, c)
+pub(crate) fn join_wtf(lhs: &bun_core::String, rhs: &[u8]) -> bun_core::String {
     let lhs = lhs.to_utf8();
     let paths: [&[u8]; 2] = [lhs.slice(), rhs];
-    let buf_len = join_buf_len::<u8>(cfg!(windows), &paths);
+    let buf_len = join_buf_len::<u8>(Style::HOST, &paths);
     let mut fixed = [0u8; path_size::<u8>() * 2];
     let mut spill = Vec::new();
     // Fall back to the heap when the joined path is too long for the stack buffer.
@@ -684,12 +626,12 @@ unsafe extern "C" fn Bun__Node__Path_joinWTF(
 }
 
 #[inline(always)]
-fn relative_latin1<'a, const WINDOWS: bool, const FLAT_ONLY: bool>(
+fn relative_latin1<'a, const STYLE: Style, const FLAT_ONLY: bool>(
     heap: &JsHeap<'a>,
     from: Text<'a>,
     to: Text<'a>,
 ) -> bindgen::Result<'a, Option<Text<'a>>> {
-    if WINDOWS {
+    if STYLE == Style::Windows {
         return Ok(None);
     }
     let (Some(from), Some(to)) = (
@@ -771,42 +713,36 @@ fn relative_of_absolute_posix<'a>(
         return None;
     }
     let buf_len = relative_buf_len(from, to);
-    let mut scratch = PathScratch::new(heap, buf_len * 3);
+    let mut scratch = PathScratch::new(heap, buf_len * 3).ok()?;
     let (buf, rest) = scratch.slice().split_at_mut(buf_len);
     let (from_buf, tmp_buf) = rest.split_at_mut(buf_len);
-    latin1_answer(
-        heap,
-        relative_posix_t(from, to, buf, from_buf, tmp_buf).ok()?,
-    )
+    latin1_answer(heap, relative_posix_t(from, to, buf, from_buf, tmp_buf))
 }
 
 #[inline(never)]
-fn relative_utf8<'a, const WINDOWS: bool, R: Resolved<'a>>(
+fn relative_utf8<'a, const STYLE: Style>(
     heap: &JsHeap<'a>,
     from: Text<'a>,
     to: Text<'a>,
-) -> bindgen::Result<'a, R> {
+) -> TextResult<'a> {
     let from_view = from.view(heap)?;
     let to_view = to.view(heap)?;
     if from_view.is_empty() && to_view.is_empty() {
-        return Ok(R::from_text(from));
+        return Ok(from);
     }
     let (from, to) = (from_view.to_utf8(), to_view.to_utf8());
     let (from, to) = (from.slice(), to.slice());
     let buf_len = relative_buf_len(from, to);
-    let mut scratch = PathScratch::new(heap, buf_len * 3);
+    let mut scratch = PathScratch::new(heap, buf_len * 3)?;
     let (buf, rest) = scratch.slice().split_at_mut(buf_len);
     let (from_buf, tmp_buf) = rest.split_at_mut(buf_len);
-    match if WINDOWS {
+    heap.create_utf8_string(if STYLE == Style::Windows {
         relative_windows_t(from, to, buf, from_buf, tmp_buf)
     } else {
         relative_posix_t(from, to, buf, from_buf, tmp_buf)
-    } {
-        Ok(answer) => heap.create_utf8_string(answer).map(R::from_text),
-        Err(error) => Ok(R::from_error(heap, error)),
-    }
+    })
 }
-by_form_of_operands!(relative, relative_other, relative_latin1, relative_utf8, <R: Resolved<'a>>(from: Text<'a>, to: Text<'a>) -> R);
+by_form_of_operands!(relative, relative_other, relative_latin1, relative_utf8, (from: Text<'a>, to: Text<'a>) -> Text<'a>);
 
 #[cfg(unix)]
 unsafe extern "C" {
@@ -815,11 +751,11 @@ unsafe extern "C" {
 
 /// `None` unless the paths that count are 8-bit strings and [`SHORT`] together.
 #[inline(always)]
-fn resolve_latin1<'a, const WINDOWS: bool, const FLAT_ONLY: bool>(
+fn resolve_latin1<'a, const STYLE: Style, const FLAT_ONLY: bool>(
     heap: &JsHeap<'a>,
     paths: &'a [JsLocal<'a>],
 ) -> bindgen::Result<'a, Option<Text<'a>>> {
-    if WINDOWS {
+    if STYLE == Style::Windows {
         return Ok(None);
     }
     let mut buffer = JoinedBuffer::uninit();
@@ -879,10 +815,10 @@ fn resolve_untidy_posix<'a>(heap: &JsHeap<'a>, joined: &[u8]) -> Text<'a> {
 }
 
 #[inline(never)]
-fn resolve_utf8<'a, const WINDOWS: bool, R: Resolved<'a>>(
+fn resolve_utf8<'a, const STYLE: Style>(
     heap: &JsHeap<'a>,
     paths: &'a [JsLocal<'a>],
-) -> bindgen::Result<'a, R> {
+) -> TextResult<'a> {
     // SAFETY: it is passed to what throws, after which this returns, and to what reads the cached working directory.
     let global = unsafe { heap.global() };
     // From the last to the first that is absolute.
@@ -896,7 +832,7 @@ fn resolve_utf8<'a, const WINDOWS: bool, R: Resolved<'a>>(
         if view.is_empty() {
             continue;
         }
-        let is_absolute = !WINDOWS && view.char_at(0) == u16::from(CHAR_FORWARD_SLASH);
+        let is_absolute = STYLE == Style::Posix && view.char_at(0) == u16::from(CHAR_FORWARD_SLASH);
         views.push(view);
         if is_absolute {
             break;
@@ -906,7 +842,7 @@ fn resolve_utf8<'a, const WINDOWS: bool, R: Resolved<'a>>(
     let parts: SmallVec<[&[u8]; FEW]> = owned.iter().rev().map(Utf8Bytes::slice).collect();
 
     #[cfg(unix)]
-    if !WINDOWS
+    if STYLE == Style::Posix
         && (parts.is_empty() || (parts.len() == 1 && (parts[0] == b"." || parts[0] == b"./")))
     {
         // `process.cwd()`, which throws when `getcwd` fails (for example, a deleted working directory).
@@ -914,28 +850,25 @@ fn resolve_utf8<'a, const WINDOWS: bool, R: Resolved<'a>>(
         let Some(cwd) = JsLocal::new(heap, cwd).as_string() else {
             unreachable!("process.cwd() is a string");
         };
-        return Ok(R::from_text(cwd));
+        return Ok(cwd);
     }
 
-    let buf_len = resolve_buf_len(WINDOWS, &parts);
-    let mut scratch = PathScratch::new(heap, buf_len * 2);
+    let buf_len = resolve_buf_len(STYLE, &parts);
+    let mut scratch = PathScratch::new(heap, buf_len * 2)?;
     let (buf, buf2) = scratch.slice().split_at_mut(buf_len);
-    match if WINDOWS {
+    heap.create_utf8_string(if STYLE == Style::Windows {
         resolve_windows_t(&parts, buf, buf2)
     } else {
         resolve_posix_t(&parts, buf, buf2)
-    } {
-        Ok(answer) => heap.create_utf8_string(answer).map(R::from_text),
-        Err(error) => Ok(R::from_error(heap, error)),
-    }
+    })
 }
-by_form_of_operands!(resolve, resolve_other, resolve_latin1, resolve_utf8, <R: Resolved<'a>>(paths: &'a [JsLocal<'a>]) -> R);
+by_form_of_operands!(resolve, resolve_other, resolve_latin1, resolve_utf8, (paths: &'a [JsLocal<'a>]) -> Text<'a>);
 
-fn format<'a, const WINDOWS: bool>(
+fn format<'a, const STYLE: Style>(
     cx: &mut JsScope<'a>,
     path_object: JsLocal<'a>,
 ) -> TextResult<'a> {
-    let separator = if WINDOWS {
+    let separator = if STYLE == Style::Windows {
         CHAR_BACKWARD_SLASH
     } else {
         CHAR_FORWARD_SLASH
@@ -985,7 +918,7 @@ fn format_with_separator<'a>(
         }))
         .max(path_size::<u8>());
     let heap = &cx.heap;
-    let mut scratch = PathScratch::new(heap, buf_len);
+    let mut scratch = PathScratch::new(heap, buf_len)?;
     heap.create_utf8_string(format_t(
         &PathParsed {
             root,
@@ -1005,11 +938,11 @@ macro_rules! on_both_platforms {
     ($( $posix:ident, $win32:ident = $body:ident($($parameter:ident: $type:ty),*) -> $result:ty; )*) => {$(
         #[inline(always)]
         pub(crate) fn $posix<'a>($($parameter: $type),*) -> $result {
-            $body::<false>($($parameter),*)
+            $body::<{ Style::Posix }>($($parameter),*)
         }
         #[inline(always)]
         pub(crate) fn $win32<'a>($($parameter: $type),*) -> $result {
-            $body::<true>($($parameter),*)
+            $body::<{ Style::Windows }>($($parameter),*)
         }
     )*};
 }
@@ -1030,7 +963,7 @@ pub(crate) fn relative_posix<'a>(
     from: Text<'a>,
     to: Text<'a>,
 ) -> TextResult<'a> {
-    relative::<false, _>(heap, from, to)
+    relative::<{ Style::Posix }>(heap, from, to)
 }
 
 #[inline(always)]
@@ -1038,21 +971,18 @@ pub(crate) fn relative_win32<'a>(
     heap: &JsHeap<'a>,
     from: Text<'a>,
     to: Text<'a>,
-) -> bindgen::Result<'a, JsLocal<'a>> {
-    relative::<true, _>(heap, from, to)
+) -> TextResult<'a> {
+    relative::<{ Style::Windows }>(heap, from, to)
 }
 
 #[inline(always)]
 pub(crate) fn resolve_posix<'a>(heap: &JsHeap<'a>, paths: &'a [JsLocal<'a>]) -> TextResult<'a> {
-    resolve::<false, _>(heap, paths)
+    resolve::<{ Style::Posix }>(heap, paths)
 }
 
 #[inline(always)]
-pub(crate) fn resolve_win32<'a>(
-    heap: &JsHeap<'a>,
-    paths: &'a [JsLocal<'a>],
-) -> bindgen::Result<'a, JsLocal<'a>> {
-    resolve::<true, _>(heap, paths)
+pub(crate) fn resolve_win32<'a>(heap: &JsHeap<'a>, paths: &'a [JsLocal<'a>]) -> TextResult<'a> {
+    resolve::<{ Style::Windows }>(heap, paths)
 }
 
 #[inline(always)]
@@ -1079,10 +1009,8 @@ pub(crate) fn to_namespaced_path_win32<'a>(
     }
     let utf8 = view.to_utf8();
     let buf_len = to_namespaced_path_buf_len(utf8.slice());
-    let mut scratch = PathScratch::new(heap, buf_len * 2);
+    let mut scratch = PathScratch::new(heap, buf_len * 2)?;
     let (buf, buf2) = scratch.slice().split_at_mut(buf_len);
-    match to_namespaced_path_windows_t(utf8.slice(), buf, buf2) {
-        Ok(answer) => heap.create_utf8_string(answer).map(JsLocal::as_value),
-        Err(error) => Ok(<JsLocal<'a> as Resolved<'a>>::from_error(heap, error)),
-    }
+    let answer = to_namespaced_path_windows_t(utf8.slice(), buf, buf2);
+    heap.create_utf8_string(answer).map(JsLocal::as_value)
 }

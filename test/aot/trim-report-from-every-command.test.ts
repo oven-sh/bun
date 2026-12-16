@@ -45,11 +45,11 @@ describe.skipIf(!!unsupported)("the trim report", () => {
     expect(exitCode).toBe(0);
   });
 
-  test("is in the logs of Bun.build with compile.aotExplain", async () => {
+  test("is in the logs of Bun.build with compile.explain", async () => {
     using dir = tempDir("trim-report", files);
     const built = await Bun.build({
       entrypoints: [join(String(dir), "main.ts")],
-      compile: { outfile: join(String(dir), "program"), aot: true, aotExplain: "trim" },
+      compile: { outfile: join(String(dir), "program"), aot: true, explain: "trim" },
     });
     const lines = built.logs
       .filter(log => log.message.startsWith("trim: "))

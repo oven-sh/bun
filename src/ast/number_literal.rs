@@ -22,6 +22,9 @@ pub fn shortest_literal(buf: &mut [u8; BUFFER_LEN], value: f64) -> Option<&[u8]>
     // The value is digits * 10 ** exponent
     let is_zero = |digit: &&u8| **digit == b'0';
     let (plain, digits, exponent) = match buf.get(..len)? {
+        [b'0', b'.', b'1'..=b'9', ..] | [b'0', b'.', b'0', b'1'..=b'9', ..] => {
+            return buf.get(1..len);
+        }
         [b'0', b'.', fraction @ ..] => {
             let zeros = fraction.iter().take_while(is_zero).count();
             (1..len, 2 + zeros..len, -(fraction.len() as i32))

@@ -1068,6 +1068,7 @@
     "aot/process-env-opens-nothing.test.ts",
     "aot/process-platform-run-and-compile.test.ts",
     "aot/product-package-builtins.test.ts",
+    "aot/program-file.test.ts",
     "aot/program-handover.test.ts",
     "aot/react-compiler-2.test.ts",
     "aot/react-compiler.test.ts",

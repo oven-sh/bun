@@ -15,7 +15,7 @@ use bun_exe_format::identity::{
     read_stamp_of_builtin_modules,
 };
 use bun_options_types::Format;
-use bun_options_types::aot_options::AotOptions;
+use bun_options_types::aot_options::{AotOptions, CompiledOutput};
 use bun_paths::{Path, to_portable};
 use bun_resolver::compiled_program::{
     PathForFileSystemAlone, PathKind, encode_files_for_file_system_alone, folders_up_to,
@@ -23,9 +23,9 @@ use bun_resolver::compiled_program::{
 use bun_sema::util::FxHashSet;
 use bun_standalone_graph::StandaloneModuleGraph::{
     CompileResult, ExecutableRequest, Flags, GraphRequest, target_base_public_path, to_graph_bytes,
-    write_executable,
+    with_graph_slices, write_executable,
 };
-use bun_standalone_graph::executable_request::ExecutableDetails;
+use bun_standalone_graph::program_file::{self, ProgramFileRequest, is_program_file};
 use bun_standalone_graph::{
     CompiledEntryPointInput, CompiledPackageNameInput, CompiledPathAliasInput,
     CompiledProgramInput, with_executable_image,
@@ -38,6 +38,7 @@ use super::{
     configuration, reports, trimming,
 };
 use crate::cli::build_command::{collect_compile_assets, to_embedded_name};
+use crate::cli::run_compiled;
 
 unsafe extern "C" {
     fn Bun__AOT__describeWhereThisThreadStopped(buffer: *mut u8, capacity: usize) -> usize;
@@ -47,6 +48,7 @@ unsafe extern "C" {
 struct ProductInputs<'p> {
     module_prefix: &'p [u8],
     outfile: Option<&'p [u8]>,
+    identity: ExecutableIdentity,
     plan: Option<&'p TrimPlan>,
     /// `BUN_DEBUG_TEST_UNTRIMMED_OUTFILE`, and what that executable leaves out.
     untrimmed: Option<(&'p [u8], Option<&'p TrimPlan>)>,
@@ -133,6 +135,7 @@ pub(crate) fn compile_to_executable(
         let product = ProductInputs {
             module_prefix,
             outfile,
+            identity: target.identity,
             plan: trimming.plan(),
             untrimmed: (untrimmed.as_ref()).map(|(outfile, plan)| (*outfile, plan.as_ref())),
         };
@@ -314,8 +317,7 @@ fn write_product(
     let Some(outfile) = product.outfile else {
         #[cfg(unix)]
         if writes_unnamed_file {
-            use bun_standalone_graph::StandaloneModuleGraph::with_graph_slices;
-            let write = crate::cli::run_compiled::write_program_or_exit;
+            let write = run_compiled::write_program_or_exit;
             let written = with_graph_slices(&graph, write).map_err(CompileFailure::Graph)?;
             outcome.unnamed_file = Some(written);
         }
@@ -344,54 +346,52 @@ fn write_product(
         && product.untrimmed.is_none()
         && !options.obfuscates
         && !options.emits_symbols;
-    if asks_for_this_bun_as_it_is && crate::cli::run_compiled::writes_program_alone() {
-        let bytes = to_graph_bytes(&graph).map_err(CompileFailure::Graph)?;
-        log_part_outside_stages("behind the engine: the payload");
-        let (directory, path) = executable_location(settings.root_dir, outfile);
-        let build_id = bun_exe_format::build_id::compute(&bytes);
-        crate::cli::run_compiled::write_program_alone(directory, path, &bytes, &build_id).map_err(
-            |error| CompileFailure::FileNotWritten {
-                path: path.to_vec(),
-                error,
-            },
-        )?;
-        outcome.executable = Some(ExecutableDetails {
-            size: bytes.len() as u64,
-            build_id: Some(build_id),
-            ..Default::default()
+    let has_launcher = options.output == CompiledOutput::WithRuntime
+        && asks_for_this_bun_as_it_is
+        && run_compiled::writes_program_alone();
+    let mut details = if has_launcher || options.output == CompiledOutput::ProgramFile {
+        let file = ProgramFileRequest {
+            root_dir: settings.root_dir,
+            outfile,
+            identity_of_bun: product.identity.0,
+            launcher: has_launcher.then(run_compiled::launcher_of_program_file),
+        };
+        let written = with_graph_slices(&graph, |slices| {
+            log_part_outside_stages("behind the engine: the payload");
+            program_file::write(file, slices)
         });
-        build.output_files.truncate(1);
-        outcome.output_files = core::mem::take(&mut build.output_files);
-        return Ok(());
-    }
-
-    let mut executable_request = ExecutableRequest {
-        graph,
-        root_dir: settings.root_dir,
-        outfile,
-        env: settings.env,
-        windows: settings.windows,
-        executable_path: settings.executable_path,
-        trim: product.plan,
-    };
-    let written = write_executable(&mut executable_request).map_err(CompileFailure::Graph)?;
-    if let CompileResult::Err(error) = written.result {
-        return Err(CompileFailure::Executable(error));
-    }
-    if let Some((untrimmed_outfile, plan)) = product.untrimmed {
-        executable_request.outfile = untrimmed_outfile;
-        executable_request.trim = plan;
-        let untrimmed = write_executable(&mut executable_request).map_err(CompileFailure::Graph)?;
-        if let CompileResult::Err(error) = untrimmed.result {
+        let written = written.map_err(CompileFailure::Graph)?;
+        Some(written.map_err(CompileFailure::Executable)?)
+    } else {
+        let mut executable_request = ExecutableRequest {
+            graph,
+            root_dir: settings.root_dir,
+            outfile,
+            env: settings.env,
+            windows: settings.windows,
+            executable_path: settings.executable_path,
+            trim: product.plan,
+        };
+        let written = write_executable(&mut executable_request).map_err(CompileFailure::Graph)?;
+        if let CompileResult::Err(error) = written.result {
             return Err(CompileFailure::Executable(error));
         }
-    }
+        if let Some((untrimmed_outfile, plan)) = product.untrimmed {
+            executable_request.outfile = untrimmed_outfile;
+            executable_request.trim = plan;
+            let untrimmed =
+                write_executable(&mut executable_request).map_err(CompileFailure::Graph)?;
+            if let CompileResult::Err(error) = untrimmed.result {
+                return Err(CompileFailure::Executable(error));
+            }
+        }
+        written.details
+    };
     if options.obfuscates {
         let (directory, path) = executable_location(settings.root_dir, outfile);
-        let build_id = written.details.as_ref().and_then(|it| it.build_id.as_ref());
+        let build_id = details.as_ref().and_then(|it| it.build_id.as_ref());
         reports::write_obfuscation_map(build, directory, path, build_id)?;
     }
-    let mut details = written.details;
     // Nobody asked for what every executable leaves out, so the build says nothing about it.
     if !options.trim.is_enabled()
         && let Some(details) = &mut details
@@ -582,13 +582,14 @@ fn build_program(
         other_products: maps.chain(metafiles.filter_map(to_absolute)).collect(),
         ..request.options.clone()
     };
-    // Anything but an executable at that path is a file of the user's, which the program may name.
-    let is_executable = |path: &[u8]| {
+    // Anything else at that path is a file of the user's, which the program may name.
+    let is_earlier_output = |path: &[u8]| {
         let path = ZBox::from_bytes(path);
         with_executable_image(&path, |file| find_file_identity(file).is_ok()).unwrap_or(false)
+            || is_program_file(&path)
     };
     let (outfile, other_file) = match outfile {
-        Some(path) if is_executable(&path) => (Some(path), None),
+        Some(path) if is_earlier_output(&path) => (Some(path), None),
         path => (None, path),
     };
     let replaced_file = other_file.and_then(|path| find_replaced_file(&path));

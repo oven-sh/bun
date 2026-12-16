@@ -228,6 +228,8 @@ pub fn register_lints(sess: &rustc_session::Session, s: &mut rustc_lint::LintSto
     }
 }
 
+use unused_pub::records;
+
 /// The variable that selects baseline write mode.
 pub use baseline_file::WRITE_ENV as BASELINE_WRITE_ENV;
 
@@ -241,7 +243,7 @@ pub fn baseline_path() -> Option<std::path::PathBuf> {
     let (_, path) = baseline::locate(&name)?;
     // A file that is not there would make cargo rebuild the crate on every
     // run. Its first write sets the variable, which reruns the lints anyway.
-    path.is_file().then_some(path)
+    path.exists().then_some(path)
 }
 
 /// Every lint this pack registers, whatever the configuration: a disabled

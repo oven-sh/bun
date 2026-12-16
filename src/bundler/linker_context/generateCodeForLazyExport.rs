@@ -115,6 +115,7 @@ pub(crate) fn generate_code_for_lazy_export(
             let names = visitor.exported_names(css_ast, ref_, css_source_index, log);
             // The metafile lists the exports of an entry point.
             if !is_css_stub
+                && this.options.output_format != crate::options::OutputFormat::InternalBakeDev
                 && !this.graph.files.items_entry_point_kind()[source_index as usize]
                     .is_entry_point()
             {

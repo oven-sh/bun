@@ -156,8 +156,10 @@ pub(crate) fn module_to_fork_in_executable(
             if bun_sys::exists(absolute) {
                 return None;
             }
-            let can_run_script_on_disk =
-                program.is_none() && !is_removed(Feature::Tools) && !cfg!(bun_locked_environment);
+            let can_run_script_on_disk = program_file.is_some()
+                || (program.is_none()
+                    && !is_removed(Feature::Tools)
+                    && !cfg!(bun_locked_environment));
             if can_run_script_on_disk && exists_with_script_extension(absolute) {
                 return None;
             }

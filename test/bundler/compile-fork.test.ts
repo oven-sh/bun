@@ -3,6 +3,7 @@ import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir, testsAtOnce } from
 import { rm } from "node:fs/promises";
 import { availableParallelism } from "os";
 import { join } from "path";
+import { isHardened } from "../aot/hardened";
 import { unsupported } from "../aot/harness/compiler";
 import { canTrim } from "./compile-trim-features";
 
@@ -349,7 +350,13 @@ child.on("exit", code => console.log("exit", code));
   TIMEOUT,
 );
 
-test.concurrent.each([[], ...(unsupported ? [] : [["--aot"]]), ...(canTrim ? [["--trim"]] : [])])(
+test.concurrent.each([
+  [],
+  ...(unsupported ? [] : [["--aot"]]),
+  // A hardened Bun refuses --no-compile-runtime and --aot-program-file.
+  ...(unsupported || isHardened ? [] : [["--no-compile-runtime", "--aot"]]),
+  ...(canTrim ? [["--trim"]] : []),
+])(
   "fork() in an executable prefers a script that it can run to an embedded file whose path ends the same %p",
   async (...flags: string[]) => {
     const kid = (name: string) => `console.log(${JSON.stringify(name)});\nprocess.disconnect();\n`;
@@ -362,7 +369,7 @@ for (const [script, cwd] of [
   ["scripts/build", "ts"],
   ["scripts/build.js", "ts"],
   ["scripts/build", "other"],
-]) await once(fork(script, [], { cwd }), "exit");
+]) console.log("exit", (await once(fork(script, [], { cwd }), "exit"))[0]);
 `,
       "src/scripts/build.js": kid("embedded"),
       "js/scripts/build.js": kid("js"),
@@ -370,7 +377,8 @@ for (const [script, cwd] of [
       "other/scripts/build.json": "{}",
       "other/scripts/build.js/README": "",
     });
-    const executable = join(String(dir), isWindows ? "app.exe" : "app");
+    const isProgramFile = flags.includes("--no-compile-runtime");
+    const executable = join(String(dir), isProgramFile ? "app.aot" : isWindows ? "app.exe" : "app");
     await using build = Bun.spawn({
       cmd: [bunExe(), "build", "--compile", ...flags, "./main.js", "./scripts/build.js", "--outfile", executable],
       cwd: join(String(dir), "src"),
@@ -380,10 +388,16 @@ for (const [script, cwd] of [
     });
     const [built, warned, code] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
     if (code !== 0) throw new Error(built + warned);
-    await using proc = Bun.spawn({ cmd: [executable], cwd: String(dir), env: bunEnv, stdout: "pipe", stderr: "pipe" });
+    const cmd = isProgramFile ? [bunExe(), "--aot-program-file", executable] : [executable];
+    await using proc = Bun.spawn({ cmd, cwd: String(dir), env: bunEnv, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    const started = flags.length > 0 ? Array(5).fill("embedded") : ["js", "js", "ts", "ts", "embedded"];
-    expect({ stdout, stderr, exitCode }).toEqual({ stdout: started.join("\n") + "\n", stderr: "", exitCode: 0 });
+    const started =
+      flags.length > 0 && !isProgramFile ? Array(5).fill("embedded") : ["js", "js", "ts", "ts", "embedded"];
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: started.map(name => `${name}\nexit 0\n`).join(""),
+      stderr: "",
+      exitCode: 0,
+    });
   },
   TIMEOUT,
 );

@@ -5,7 +5,8 @@
     adt_const_params,
     unsized_const_params,
     const_cmp,
-    const_trait_impl
+    const_trait_impl,
+    core_io_borrowed_buf
 )]
 #![allow(incomplete_features)]
 #![warn(unused_must_use)]
@@ -19,6 +20,10 @@ pub mod vec_ext;
 // Re-exported here unchanged so existing `bun_collections::BoundedArray` /
 // `bun_collections::bounded_array::*` paths keep resolving.
 pub use bun_core::bounded_array;
+pub mod id;
+#[doc(hidden)]
+pub use bun_sort as __bun_sort;
+pub use id::{Id, IdSet, IdSlice, IdVec};
 pub mod identity_context;
 pub mod linear_fifo;
 

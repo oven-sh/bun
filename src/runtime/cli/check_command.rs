@@ -67,6 +67,14 @@ struct Options {
     code_generation_flag: Option<&'static [u8]>,
     defines: Vec<&'static [u8]>,
     trim: bool,
+    mode: Mode,
+}
+
+#[derive(Default, PartialEq)]
+enum Mode {
+    #[default]
+    Production,
+    Development,
 }
 
 fn usage_error(args: core::fmt::Arguments<'_>) -> ! {
@@ -114,6 +122,9 @@ const OTHERS: &[clap::Param<clap::Help>] = &[
     ),
     clap::param!(
         "--define <k=v>...  With --aot: substitute k with v while parsing, like <b>bun compile --define<r>"
+    ),
+    clap::param!(
+        "--development      With --aot: check a development build, like <b>bun compile --development<r>"
     ),
     clap::param!("--disallow-code-generation-from-strings <level>?"),
     clap::param!("--trim"),
@@ -194,6 +205,10 @@ fn parse(args: &[&ZStr]) -> Options {
         code_generation_flag: parsed.option(b"--disallow-code-generation-from-strings"),
         defines: parsed.options(b"--define").to_vec(),
         trim: parsed.flag(b"--trim"),
+        mode: match parsed.flag(b"--development") {
+            true => Mode::Development,
+            false => Mode::Production,
+        },
         ..Default::default()
     };
     if !options.aot {
@@ -612,7 +627,19 @@ impl CheckCommand {
 
     fn exec_with(ctx: &mut ContextData, options: &Options) -> ! {
         if options.aot {
-            compile_check::exec(ctx, options)
+            // Nothing else that checks types needs the compiler. With `Throw` the trim table doesn't keep it for `Bun.build({ check: true })`.
+            bun_removable_features::call_removable_or!(
+                AotCompiler,
+                Throw,
+                {
+                    usage_error(format_args!(
+                        "--aot needs the ahead-of-time compiler, which this executable doesn't include"
+                    ))
+                },
+                compile_check::exec,
+                ctx,
+                options
+            )
         }
         bun_threading::thread_pool::exit_without_any_thread();
         short_run::expect_many_threads();
@@ -1021,9 +1048,9 @@ fn pages_of(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
     let mut pages = Vec::new();
     if !bun_core::strings::contains_any(page, b"*{") {
         pages.push(page.to_vec());
-    } else if let Ok(mut walker) =
+    } else {
         // `scanSync`'s defaults: files only.
-        BunGlobWalker::init_with_cwd(
+        let mut walker = BunGlobWalker::init_with_cwd(
             page,
             cwd,
             walk::Options {
@@ -1031,8 +1058,7 @@ fn pages_of(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
                 ..Default::default()
             },
             None,
-        )
-    {
+        );
         let mut matches = walk::Iterator::new(&mut walker);
         if matches!(matches.init(), Ok(Ok(()))) {
             while let Ok(Ok(Some(path))) = matches.next() {

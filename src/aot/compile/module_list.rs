@@ -6,9 +6,7 @@ use crate::link::ProgramModule;
 use crate::load::module_paths::compute_display_path;
 use crate::load::sources::parsed_source;
 use crate::load::{EntryPointKind, ProgramFile, ProjectId, SourceKind, Sources, is_host_path};
-use crate::module_list::{
-    DataType, ImportTarget, ModuleFormat, ModuleImport, ModuleInput, ModuleList,
-};
+use crate::module_list::{ImportTarget, ModuleFormat, ModuleImport, ModuleInput, ModuleList};
 use crate::modules::{Candidates, ModuleGraph, ModuleKind, ModuleRef, SiteAnswer};
 use bun_ast::{ImportKind, Loader, Target};
 use bun_core::strings;
@@ -22,6 +20,7 @@ use std::borrow::Cow;
 pub(super) struct ListedModules {
     list: ModuleList,
     input_of_module: Vec<Option<u32>>,
+    sources_of_texts: Vec<Vec<u8>>,
 }
 
 struct Collector<'a, 's> {
@@ -100,9 +99,14 @@ pub(super) fn collect_module_list(
         exports: main.map_or_else(Vec::new, |file| collector.export_names(file)),
         inlined_strings: Vec::new(),
     };
+    let sources_of_texts = listed_files
+        .iter()
+        .filter_map(|&file| parsed_source(files, file))
+        .flat_map(|source| source.sources_of_texts.iter().cloned());
     ListedModules {
         list,
         input_of_module,
+        sources_of_texts: sources_of_texts.collect(),
     }
 }
 
@@ -183,10 +187,13 @@ fn find_files_of_expected_names(
 }
 
 impl ListedModules {
-    pub(super) fn add_embedded_files(&mut self, paths: &[Vec<u8>], project_root: &[u8]) {
+    pub(super) fn add_embedded_files(&mut self, mut paths: Vec<Vec<u8>>, project_root: &[u8]) {
+        paths.append(&mut self.sources_of_texts);
+        paths.shared_sort();
+        paths.dedup();
         let inputs = &mut self.list.inputs;
         let listed: FxHashSet<Vec<u8>> = inputs.iter().map(|it| it.path.clone()).collect();
-        for path in paths {
+        for path in &paths {
             let name = compute_display_path(project_root, path).into_vec();
             if listed.contains(&name) {
                 continue;
@@ -258,7 +265,7 @@ impl Collector<'_, '_> {
                 }
             }
             Loader::Json => Some(ModuleFormat::Json),
-            Loader::Css => Some(ModuleFormat::Css),
+            Loader::Css | Loader::LocalCss | Loader::GlobalCss => Some(ModuleFormat::Css),
             _ => None,
         }
     }
@@ -373,18 +380,13 @@ impl Collector<'_, '_> {
         };
         let loader = self.sources.loader(target);
         Some(ModuleImport {
-            target: ImportTarget::Input(self.input_of_file[target.idx()]?),
+            target: ImportTarget::Input(self.input_of_file[target.idx()]?, loader),
             kind: match loader {
                 Loader::Html => ImportKind::HtmlManifest,
                 _ => kind,
             },
             original: original.to_vec(),
-            data_type: match loader {
-                Loader::Json => Some(DataType::Json),
-                Loader::Toml => Some(DataType::Toml),
-                Loader::Text => Some(DataType::Text),
-                _ => None,
-            },
+            attributes: Vec::new(),
         })
     }
 }
@@ -394,7 +396,7 @@ fn external_import(kind: ImportKind, path: Vec<u8>, original: &[u8]) -> ModuleIm
         target: ImportTarget::External(path),
         kind,
         original: original.to_vec(),
-        data_type: None,
+        attributes: Vec::new(),
     }
 }
 
@@ -444,6 +446,7 @@ mod tests {
                 inlined_strings: Vec::new(),
             },
             input_of_module: vec![Some(0), Some(1), Some(1), None],
+            sources_of_texts: Vec::new(),
         }
     }
 

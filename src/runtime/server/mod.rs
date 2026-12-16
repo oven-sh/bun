@@ -103,7 +103,7 @@ pub(crate) use request_context::RequestContext as NewRequestContext;
 
 #[path = "AnyRequestContext.rs"]
 pub(crate) mod any_request_context;
-pub(crate) use any_request_context::AnyRequestContext;
+pub(crate) use any_request_context::{AnyRequestContext, AnyRequestContextRef};
 
 /// Run `$body` once for each attached multiplexed app (`h3_app`, then
 /// `$app.http2()`) with `$mux` bound to it, or to its `Router`. A macro rather than
@@ -452,7 +452,7 @@ impl DispatchedRequest<'_> {
     ) -> SavedRequest {
         let ctx = AnyRequestContext::init(&raw const **dispatch);
         // Before `to_async`, which releases the context of a request that is already aborted.
-        let ctx = any_request_context::AnyRequestContextRef::new(ctx);
+        let ctx = AnyRequestContextRef::new(ctx);
         // By saving a request, all information from `req` must be
         // copied since the provided uws.Request will be re-used for
         // future requests (stack allocated).
@@ -2909,7 +2909,7 @@ pub(crate) struct SavedRequest {
     pub(crate) js_request: jsc::Strong,
     /// What `js_request` wraps.
     pub(crate) request: bun_ptr::BackRef<crate::webcore::Request>,
-    pub(crate) ctx: any_request_context::AnyRequestContextRef,
+    pub(crate) ctx: AnyRequestContextRef,
     pub(crate) response: uws::StoredResponse,
 }
 

@@ -14,17 +14,22 @@ use crate::Chunk;
 use crate::Index;
 use crate::analyze_transpiled_module;
 use crate::cheap_prefix_normalizer;
-use crate::chunk::{ChunkOutput, ReferencePathStyle, SourceMapShiftTracking};
+use crate::chunk::{
+    ChunkOutput, ReferencePathStyle, SourceMapShiftTracking, split_compile_results,
+};
 use crate::options;
 use crate::options::Loader;
+use crate::source_map::SidecarLink;
 
 use crate::CompileResult;
 use crate::LinkerContext;
+use crate::linker_context::find_duplicate_css_rules::remove_duplicate_css_rules;
 use crate::linker_context::generate_compile_result_for_css_chunk::{
     generate_compile_result_for_css_chunk, nest_external_imports,
 };
 use crate::linker_context::generate_compile_result_for_html_chunk::generate_compile_result_for_html_chunk;
 use crate::linker_context::generate_compile_result_for_js_chunk::generate_compile_result_for_js_chunk;
+use crate::linker_context::metafile_builder::asset_of;
 use crate::linker_context::output_file_list_builder::OutputFileList as OutputFileListBuilder;
 use crate::linker_context::post_process_css_chunk::post_process_css_chunk;
 use crate::linker_context::post_process_html_chunk::post_process_html_chunk;
@@ -48,8 +53,6 @@ pub(crate) fn generate_compile_results<'a>(
     outputs: &mut [ChunkOutput<'_, 'a>],
 ) -> Vec<CompileResult> {
     c.mangle_local_css();
-
-    debug_assert!(chunks.len() > 0);
 
     {
         // TODO: instead of running a renamer per chunk, run it per file
@@ -104,6 +107,10 @@ pub(crate) fn generate_compile_results<'a>(
         debug!("  DONE {} renamers", chunks.len());
     }
 
+    if c.options.input_source_maps {
+        c.finish_loading_input_source_maps(log);
+    }
+
     if !c.source_maps.line_offsets.is_empty() {
         debug!(" START {} source maps (line offset)", chunks.len());
         let column = c.graph.files.items_line_offset_table_mut();
@@ -125,24 +132,31 @@ pub(crate) fn generate_compile_results<'a>(
     debug!(" START {} compiling part ranges", total_count);
     c.worker_pool().each_iter(
         (&*c, &*chunks, &*outputs),
-        |&(c, chunks, outputs), ((chunk_index, i), result)| {
-            **result = generate_compile_result(c, chunks, outputs, *chunk_index, *i);
+        |&(c, chunks, outputs), (chunk_index, first, results)| {
+            for (i, result) in results.iter_mut().enumerate() {
+                *result = generate_compile_result(c, chunks, outputs, *chunk_index, *first + i);
+            }
         },
         total_count,
-        chunks
-            .iter()
+        split_compile_results(chunks, &mut compile_results)
             .enumerate()
-            .flat_map(|(chunk_index, chunk)| {
-                (0..chunk.content.compile_result_count()).map(move |i| (chunk_index, i))
-            })
-            .zip(&mut compile_results),
+            .flat_map(|(chunk_index, mut rest)| {
+                let (c, chunk, len) = (&*c, &chunks[chunk_index], rest.len());
+                core::iter::from_fn(move || {
+                    let first = len - rest.len();
+                    let mut files = (first..len).map_while(|i| file_of_compile_result(chunk, i));
+                    let count = c.files_in_task(total_count, &mut files);
+                    Some((chunk_index, first, rest.split_off_mut(..count)?))
+                })
+            }),
     );
     debug!("  DONE {} compiling part ranges", total_count);
 
-    if !c.source_maps.quoted_contents.is_empty() {
+    if !c.source_maps.quoted_contents.is_empty() || c.options.input_source_maps {
         debug!(" START {} source maps (quoted contents)", chunks.len());
         let column = c.graph.files.items_quoted_source_contents_mut();
         c.source_maps.quoted_contents.finish(column);
+        c.source_maps.late_quoted_contents.finish(column);
         debug!("  DONE {} source maps (quoted contents)", chunks.len());
     }
 
@@ -154,6 +168,7 @@ pub(crate) fn post_process_css_chunks<'r, 'a: 'r>(
     c: &LinkerContext<'_, 'a>,
     chunks: &[Chunk<'a>],
     outputs: &mut [ChunkOutput<'r, 'a>],
+    compile_results: &'r mut [CompileResult],
 ) {
     // The JavaScript chunk is skipped: the dev server takes the code of each part instead of one file.
     // This is so that when hot-module updates happen, we can:
@@ -165,13 +180,17 @@ pub(crate) fn post_process_css_chunks<'r, 'a: 'r>(
     // When this isn't the initial bundle, concatenation as usual would produce a
     // broken module. It is DevServer's job to create and send HMR patches.
     debug!(" START {} postprocess chunks", outputs.len() - 1);
+    let mut tasks = chunk_tasks(chunks, outputs, compile_results);
+    let js_results = core::mem::take(&mut tasks[0].compile_results);
+    tasks[0].output.compile_results = js_results;
     c.worker_pool().each_ptr(
         (c, chunks),
-        |&(c, chunks), output, i| {
-            let _worker = Worker::get(c.bundle);
-            panic_on_error(post_process_css_chunk(c, chunks, &chunks[1 + i], output));
+        |&(c, chunks), task, i| {
+            let (mut worker, chunk) = (Worker::get(c.bundle), &chunks[1 + i]);
+            let output = task.assign_compile_results(&mut worker, c, chunk);
+            panic_on_error(post_process_css_chunk(c, chunks, chunk, output));
         },
-        &mut outputs[1..],
+        &mut tasks[1..],
     );
     debug!("  DONE {} postprocess chunks", outputs.len() - 1);
 }
@@ -184,7 +203,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
     let _trace = bun_core::perf::trace("Bundler.generateChunksInParallel");
 
     let mut outputs: Vec<_> = chunks.iter().map(|_| ChunkOutput::default()).collect();
-    let compile_results = generate_compile_results(c, log, chunks, &mut outputs);
+    let mut compile_results = generate_compile_results(c, log, chunks, &mut outputs);
 
     // A part that failed to print (e.g. a deeply nested AST) fails the build instead of truncating the output.
     let mut had_print_error = false;
@@ -200,6 +219,12 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
                     b"Maximum call stack size exceeded while generating code for this file"
                         .as_slice(),
                 ),
+                &bun_js_printer::Error::AssignmentToMacroResult(loc) => {
+                    let source = c.get_source(compile_result.source_index());
+                    bun_js_parser::log_assignment_to_macro_result(log, source, loc);
+                    had_print_error = true;
+                    continue;
+                }
                 err => Cow::Owned(
                     format!("Failed to generate code for this file ({})", err.name()).into_bytes(),
                 ),
@@ -230,9 +255,11 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
     drop(reported_sources);
 
     debug!(" START {} postprocess chunks", chunks.len());
-    ChunkOutput::assign_compile_results(&mut outputs, chunks, &compile_results);
-    c.worker_pool()
-        .each_ptr((&*c, &*chunks), generate_chunk, &mut outputs);
+    c.worker_pool().each_ptr(
+        (&*c, &*chunks),
+        generate_chunk,
+        &mut chunk_tasks(chunks, &mut outputs, &mut compile_results),
+    );
     debug!("  DONE {} postprocess chunks", chunks.len());
 
     // TODO: enforceNoCyclicChunkImports()
@@ -293,6 +320,14 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
             *claimed.value_ptr = index as u32;
 
             chunk.final_rel_path = rel_path.into_boxed_slice();
+        }
+
+        // For a script with a `.map` file, `--outfile` is a template.
+        if let [chunk] = chunks
+            && !(chunk.content.is_javascript() && c.options.source_maps.has_external_files())
+            && let Some(path) = c.bundle.transpiler().options.outfile_path()
+        {
+            chunk.final_rel_path = path;
         }
 
         if duplicates_map.count() > 0 {
@@ -419,6 +454,35 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
                 unique_key_to_path.put(ch.unique_key, resolved.into_boxed_slice());
             }
         }
+        // The paths that `point_imports_at_copied_files` gave to imports.
+        let files = &c.parse_graph().input_files;
+        for (index, loader) in files.items_loader().iter().enumerate() {
+            if *loader == Loader::Copy
+                && let Some(copy) = asset_of(c, index as u32)
+            {
+                let key = &files.items_unique_key_for_additional_file()[index];
+                let suffix = files.items_source()[index].path.ignored_suffix();
+                let dest_path = path::Path::from(&copy.dest_path[..]).into_portable();
+                let [prefix, rest] =
+                    cheap_prefix_normalizer(&c.bundle.transpiler().options.public_path, &dest_path);
+                let resolved = [prefix, rest, suffix].concat();
+                unique_key_to_path.put(&[key, suffix].concat(), resolved.into_boxed_slice());
+            }
+        }
+
+        for (index, flags) in (0..).zip(files.items_flags()) {
+            if flags.contains(crate::Graph::InputFileFlags::IS_IMPORTED_AS_SOURCE)
+                && let Some(copy) = asset_of(c, index)
+            {
+                let [prefix, rest] =
+                    cheap_prefix_normalizer(c.options.public_path, &copy.dest_path);
+                let resolved = [prefix, rest, c.bundle.query_of_copy(index)].concat();
+                unique_key_to_path.put(
+                    &c.bundle.placeholder_of_copy(index),
+                    resolved.into_boxed_slice(),
+                );
+            }
+        }
 
         // The printer's module info only covers the code it printed, but every chunk also
         // includes `--banner` and `--footer`.
@@ -512,6 +576,17 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
         }
     }
 
+    let asset_count = c.graph.additional_output_files.len();
+    c.bundle.transpiler().options.validate_legal_comments(log)?;
+    c.graph
+        .additional_output_files
+        .extend(chunks.iter().zip(&outputs).filter_map(|(chunk, output)| {
+            crate::legal_comments::output_file(
+                &chunk.final_rel_path,
+                output.external_legal_comments.clone(),
+            )
+        }));
+
     let mut output_files = OutputFileListBuilder::init(c, chunks);
 
     let root_path: &[u8] = &c.resolver.opts.output_dir;
@@ -520,7 +595,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
     if !c.resolver.opts.compile
         && !c.resolver.opts.supports_multiple_outputs
         && !is_standalone
-        && (c.graph.additional_output_files.len() > 0
+        && (asset_count > usize::from(chunks.is_empty())
             || c.options.generate_bytecode_cache
             || chunks
                 .iter()
@@ -533,6 +608,8 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
         );
         return Err(crate::Error::MultipleOutputFilesWithoutOutputDir);
     }
+
+    check_overwritten_inputs(c, log, chunks)?;
 
     let mut static_route_visitor = StaticRouteVisitor {
         parse_graph: c.parse_graph(),
@@ -562,7 +639,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
             if matches!(chunks[ci].content, crate::chunk::Content::Html) {
                 continue;
             }
-            let sourcemap_option = chunks[ci].content.sourcemap(c.options.source_maps);
+            let sourcemap_option = chunks[ci].content.sourcemap(&c.options);
             let mut ds: usize = 0;
             // Pass `scc` so that `.asset` pieces (e.g. `import logo from "./logo.svg"` with
             // the file loader) are resolved to data: URIs from `url_for_css` instead of
@@ -570,7 +647,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
             // Sibling JS/CSS chunks may still be null at this point; `.chunk` pieces fall
             // back to file paths when their entry in `scc` is null, matching the previous
             // behavior for inter-chunk imports.
-            let code_result = output.code_standalone(
+            let mut code_result = output.code_standalone(
                 None,
                 c.bundle,
                 &c.graph,
@@ -582,95 +659,45 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
                 SourceMapShiftTracking::for_source_map(sourcemap_option),
                 &scc,
             )?;
-            let mut buffer = code_result.buffer;
 
-            match sourcemap_option {
-                tag @ (SourceMapOption::External | SourceMapOption::Linked) => {
-                    let output_source_map = output.source_map.finalize(&code_result.shifts);
+            // The chunk content is inlined into the HTML document,
+            // so the sourceMappingURL resolves relative to the HTML
+            // file rather than a JS file next to the .map. Point at
+            // the .map path relative to the HTML chunk's directory.
+            let rel_path: &[u8] = &chunks[ci].final_rel_path;
+            let entry_point_id = chunks[ci].entry_point.entry_point_id();
+            let html_dir = chunks
+                .iter()
+                .find(|ch| {
+                    matches!(ch.content, crate::chunk::Content::Html)
+                        && ch.entry_point.entry_point_id() == entry_point_id
+                })
+                .map(|ch| bun_paths::dirname_or_root(&ch.final_rel_path))
+                .filter(|dir| c.options.public_path.is_empty() && !matches!(*dir, b"" | b"."));
+            let from_html_dir = match html_dir {
+                Some(dir) => path::Path::relative(dir, rel_path).into_portable(),
+                None => path::Path::from(rel_path),
+            };
+            let link = SidecarLink::from_parts(cheap_prefix_normalizer(
+                c.options.public_path,
+                &from_html_dir,
+            ));
+            standalone_sourcemaps[ci] = output.finish_code(c, &chunks[ci], &mut code_result, &link);
 
-                    if tag == SourceMapOption::Linked {
-                        let mut source_map_final_rel_path: Vec<u8> =
-                            Vec::with_capacity(chunks[ci].final_rel_path.len() + b".map".len());
-                        source_map_final_rel_path.extend_from_slice(&chunks[ci].final_rel_path);
-                        source_map_final_rel_path.extend_from_slice(b".map");
-
-                        // The chunk content is inlined into the HTML document,
-                        // so the sourceMappingURL resolves relative to the HTML
-                        // file rather than a JS file next to the .map. Point at
-                        // the .map path relative to the HTML chunk's directory.
-                        let from_html_dir;
-                        let [a, b]: [&[u8]; 2] = if !c.options.public_path.is_empty() {
-                            cheap_prefix_normalizer(
-                                c.options.public_path,
-                                &source_map_final_rel_path,
-                            )
-                        } else {
-                            let entry_point_id = chunks[ci].entry_point.entry_point_id();
-                            let mut html_dir: &[u8] = chunks
-                                .iter()
-                                .find(|ch| {
-                                    matches!(ch.content, crate::chunk::Content::Html)
-                                        && ch.entry_point.entry_point_id() == entry_point_id
-                                })
-                                .map(|ch| bun_paths::dirname_or_root(&ch.final_rel_path))
-                                .unwrap_or(b"");
-                            if html_dir == b"." {
-                                html_dir = b"";
-                            }
-                            cheap_prefix_normalizer(
-                                b"",
-                                if html_dir.is_empty() {
-                                    &source_map_final_rel_path
-                                } else {
-                                    from_html_dir =
-                                        path::Path::relative(html_dir, &source_map_final_rel_path)
-                                            .into_portable();
-                                    &from_html_dir
-                                },
-                            )
-                        };
-
-                        let source_map_start = b"//# sourceMappingURL=";
-                        let total_len =
-                            buffer.len() + source_map_start.len() + a.len() + b.len() + b"\n".len();
-                        let mut buf: Vec<u8> = Vec::with_capacity(total_len);
-                        buf.extend_from_slice(&buffer);
-                        buf.extend_from_slice(source_map_start);
-                        buf.extend_from_slice(a);
-                        buf.extend_from_slice(b);
-                        buf.push(b'\n');
-                        buffer = buf.into_boxed_slice();
-                    }
-
-                    standalone_sourcemaps[ci] = Some(output_source_map);
-                }
-                SourceMapOption::Inline => {
-                    let output_source_map = output.source_map.finalize(&code_result.shifts);
-                    let encode_len = bun_base64::encode_len(&output_source_map);
-
-                    let source_map_start = b"//# sourceMappingURL=data:application/json;base64,";
-                    let total_len = buffer.len() + source_map_start.len() + encode_len + 1;
-                    let mut buf: Vec<u8> = Vec::with_capacity(total_len);
-
-                    buf.extend_from_slice(&buffer);
-                    buf.extend_from_slice(source_map_start);
-                    bun_base64::encode_append(&mut buf, &output_source_map);
-                    buf.push(b'\n');
-                    buffer = buf.into_boxed_slice();
-                }
-                SourceMapOption::None => {}
-            }
-
-            chunks[ci].final_output_size = buffer.len();
-            scc[ci] = Some(buffer);
+            chunks[ci].final_output_size = code_result.buffer.len();
+            scc[ci] = Some(code_result.buffer);
         }
 
         standalone_chunk_contents = Some(scc);
     }
 
-    // Don't write to disk if compile mode is enabled - we need buffer values for compilation
+    let assets_for_metafile = (c.graph.additional_output_files.iter())
+        .filter(|_| c.options.metafile)
+        .map(options::OutputFile::clone_without_contents)
+        .collect();
+
     let is_compile = c.options.compile_mode.is_executable();
-    if root_path.len() > 0 && !is_compile {
+    if c.writes_to_disk() {
         write_output_files_to_disk(
             c,
             log,
@@ -792,9 +819,7 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
                     chunks,
                     &mut display_size,
                     ReferencePathStyle::for_chunk(chunk, c.resolver.opts.compile),
-                    SourceMapShiftTracking::for_source_map(
-                        chunk.content.sourcemap(c.options.source_maps),
-                    ),
+                    SourceMapShiftTracking::for_source_map(chunk.content.sourcemap(&c.options)),
                 )?
             };
             let chunk: &mut Chunk = &mut chunks[chunk_index_in_chunks_list];
@@ -809,71 +834,23 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
                 chunk.final_rel_path.as_ref()
             });
 
-            match chunk.content.sourcemap(c.options.source_maps) {
-                tag @ (SourceMapOption::External | SourceMapOption::Linked) => {
-                    let output_source_map = output.source_map.finalize(&code_result.shifts);
-                    let mut source_map_final_rel_path: Vec<u8> =
-                        Vec::with_capacity(chunk.final_rel_path.len() + b".map".len());
-                    source_map_final_rel_path.extend_from_slice(&chunk.final_rel_path);
-                    source_map_final_rel_path.extend_from_slice(b".map");
-
-                    if tag == SourceMapOption::Linked {
-                        let [a, b]: [&[u8]; 2] = if public_path.len() > 0 {
-                            cheap_prefix_normalizer(public_path, &source_map_final_rel_path)
-                        } else {
-                            [b"", path::basename(&source_map_final_rel_path)]
-                        };
-
-                        let source_map_start = b"//# sourceMappingURL=";
-                        let total_len = code_result.buffer.len()
-                            + source_map_start.len()
-                            + a.len()
-                            + b.len()
-                            + b"\n".len();
-                        let mut buf: Vec<u8> = Vec::with_capacity(total_len);
-                        buf.extend_from_slice(&code_result.buffer);
-                        buf.extend_from_slice(source_map_start);
-                        buf.extend_from_slice(a);
-                        buf.extend_from_slice(b);
-                        buf.push(b'\n');
-
-                        code_result.buffer = buf.into_boxed_slice();
-                    }
-
-                    sourcemap_output_file =
-                        Some(options::OutputFile::init(options::OutputFileInit {
-                            data: options::OutputFileData::Buffer {
-                                data: output_source_map,
-                            },
-                            hash: None,
-                            loader: Loader::Json,
-                            input_loader: Loader::File,
-                            output_path: source_map_final_rel_path.into_boxed_slice(),
-                            output_kind: options::OutputKind::Sourcemap,
-                            input_path: strings::concat(&[&input_path[..], b".map"]),
-                            side: None,
-                            entry_point_index: None,
-                            is_executable: false,
-                            ..Default::default()
-                        }));
-                }
-                SourceMapOption::Inline => {
-                    let output_source_map = output.source_map.finalize(&code_result.shifts);
-                    let encode_len = bun_base64::encode_len(&output_source_map);
-
-                    let source_map_start = b"//# sourceMappingURL=data:application/json;base64,";
-                    let total_len =
-                        code_result.buffer.len() + source_map_start.len() + encode_len + 1;
-                    let mut buf: Vec<u8> = Vec::with_capacity(total_len);
-
-                    buf.extend_from_slice(&code_result.buffer);
-                    buf.extend_from_slice(source_map_start);
-                    bun_base64::encode_append(&mut buf, &output_source_map);
-                    buf.push(b'\n');
-                    code_result.buffer = buf.into_boxed_slice();
-                    drop(output_source_map);
-                }
-                SourceMapOption::None => {}
+            let link = SidecarLink::new(public_path, &chunk.final_rel_path);
+            if let Some(output_source_map) = output.finish_code(c, chunk, &mut code_result, &link) {
+                sourcemap_output_file = Some(options::OutputFile::init(options::OutputFileInit {
+                    data: options::OutputFileData::Buffer {
+                        data: output_source_map,
+                    },
+                    hash: None,
+                    loader: Loader::Json,
+                    input_loader: Loader::File,
+                    output_path: strings::concat(&[&chunk.final_rel_path, b".map"]),
+                    output_kind: options::OutputKind::Sourcemap,
+                    input_path: strings::concat(&[&input_path[..], b".map"]),
+                    side: None,
+                    entry_point_index: None,
+                    is_executable: false,
+                    ..Default::default()
+                }));
             }
 
             // Compute side early so it can be used for bytecode, module_info, and main chunk output files
@@ -1140,6 +1117,12 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
         if !is_standalone {
             output_files.insert_additional_output_files(&mut c.graph.additional_output_files);
         }
+    }
+
+    c.graph.additional_output_files = assets_for_metafile;
+    drop(outputs);
+    if c.options.metafile {
+        c.compile_results = compile_results;
     }
 
     if c.options.is_library {
@@ -1464,6 +1447,33 @@ pub(crate) fn generate_chunks_in_parallel<'a>(
     Ok(result)
 }
 
+fn check_overwritten_inputs(
+    c: &LinkerContext,
+    log: &bun_ast::Log,
+    chunks: &[Chunk],
+) -> crate::Result<()> {
+    let Some(dir) = c.destination_dir(chunks) else {
+        return Ok(());
+    };
+    let is_inlined = c.options.compile_mode.is_standalone_html();
+    let chunks = &mut (chunks.iter())
+        .filter(|chunk| !is_inlined || matches!(chunk.content, crate::chunk::Content::Html))
+        .map(|chunk| &*chunk.final_rel_path);
+    let sources = c.parse_graph().input_files.items_source();
+    let inputs = &mut c.graph.reachable_files.iter().filter_map(|index| {
+        let path = &sources[index.get() as usize].path;
+        let is_in_memory = (c.bundle.file_map).is_some_and(|files| files.contains(path.text));
+        let is_stub = c.css_source_index(index.get()).is_some();
+        (path.is_file() && !is_in_memory && !is_stub).then_some(crate::overwrite::Input {
+            path: path.text,
+            is_loaded_by_plugin: c.parse_graph().input_files.items_flags()[index.get() as usize]
+                .contains(crate::Graph::InputFileFlags::IS_LOADED_BY_PLUGIN),
+        })
+    });
+    // Assets are left out: one that lands on its own path is written back unchanged.
+    crate::overwrite::check(log, &c.bundle.transpiler().options, dir, chunks, inputs)
+}
+
 /// Debug check: no in-memory output may still contain the per-build `unique_key` placeholder prefix.
 fn debug_assert_no_placeholder_left(c: &LinkerContext, files: &[options::OutputFile]) {
     if !cfg!(debug_assertions) || c.unique_key_prefix.is_empty() {
@@ -1664,21 +1674,57 @@ fn append_internal_module_bytecode(
     }
 }
 
+struct ChunkTask<'o, 'r, 'a> {
+    output: &'o mut ChunkOutput<'r, 'a>,
+    compile_results: &'r mut [CompileResult],
+}
+
+impl<'r, 'a> ChunkTask<'_, 'r, 'a> {
+    /// Makes the last changes to the compile results, which the output only reads.
+    fn assign_compile_results(
+        &mut self,
+        worker: &mut Worker,
+        c: &LinkerContext,
+        chunk: &Chunk,
+    ) -> &mut ChunkOutput<'r, 'a> {
+        let results = core::mem::take(&mut self.compile_results);
+        remove_duplicate_css_rules(worker, c, chunk, results);
+        self.output.compile_results = results;
+        self.output
+    }
+}
+
+fn chunk_tasks<'o, 'r, 'a>(
+    chunks: &[Chunk],
+    outputs: &'o mut [ChunkOutput<'r, 'a>],
+    compile_results: &'r mut [CompileResult],
+) -> Vec<ChunkTask<'o, 'r, 'a>> {
+    (outputs.iter_mut())
+        .zip(split_compile_results(chunks, compile_results))
+        .map(|(output, compile_results)| ChunkTask {
+            output,
+            compile_results,
+        })
+        .collect()
+}
+
 /// Runs on the pool, for each chunk.
 fn generate_chunk<'r, 'a>(
     &(c, chunks): &(&LinkerContext<'r, 'a>, &[Chunk<'a>]),
-    output: &mut ChunkOutput<'r, 'a>,
+    task: &mut ChunkTask<'_, 'r, 'a>,
     chunk_index: usize,
 ) {
-    let worker = Worker::get(c.bundle);
+    let mut worker = Worker::get(c.bundle);
     let chunk = &chunks[chunk_index];
-    panic_on_error(match chunk.content {
+    let output = task.assign_compile_results(&mut worker, c, chunk);
+    let result = match chunk.content {
         crate::chunk::Content::Javascript(_) => {
             post_process_js_chunk(c, &worker, chunks, chunk, chunk_index, output)
         }
         crate::chunk::Content::Css(_) => post_process_css_chunk(c, chunks, chunk, output),
-        crate::chunk::Content::Html => post_process_html_chunk(c, chunks, chunk, output),
-    });
+        crate::chunk::Content::Html => return post_process_html_chunk(c, chunks, chunk, output),
+    };
+    panic_on_error(result);
 }
 
 fn panic_on_error(result: crate::Result<()>) {
@@ -1705,10 +1751,24 @@ fn generate_compile_result<'a>(
             &outputs[chunk_index].renamer,
             js.parts_in_chunk_in_order[i],
         ),
-        crate::chunk::Content::Css(_) => {
-            generate_compile_result_for_css_chunk(&mut worker, c, chunk, i)
+        crate::chunk::Content::Css(css) => {
+            let order = &css.imports_in_chunk_in_order;
+            generate_compile_result_for_css_chunk(&mut worker, c, order, i, None)
         }
         crate::chunk::Content::Html => generate_compile_result_for_html_chunk(c, chunk, chunks),
+    }
+}
+
+fn file_of_compile_result(chunk: &Chunk<'_>, i: usize) -> Option<Index> {
+    match &chunk.content {
+        crate::chunk::Content::Javascript(js) => {
+            Some(js.parts_in_chunk_in_order.get(i)?.source_index)
+        }
+        crate::chunk::Content::Css(css) => match css.imports_in_chunk_in_order.get(i)?.kind {
+            crate::chunk::CssImportOrderKind::SourceIndex(file) => Some(file),
+            _ => None,
+        },
+        crate::chunk::Content::Html => None,
     }
 }
 
@@ -1792,5 +1852,5 @@ fn chunk_load_order(
 }
 
 use crate::EntryPoint;
-use crate::options::SourceMapOption;
+
 use crate::output_file::{BakeExtra, BakeRouteKind};

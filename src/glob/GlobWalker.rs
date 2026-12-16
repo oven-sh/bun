@@ -1172,7 +1172,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         pattern: &[u8],
         options: Options,
         ignore_filter_fn: Option<IgnoreFilterFn>,
-    ) -> Maybe<Self> {
+    ) -> Self {
         // `bun_paths::fs::FileSystem` (singleton holds only the cwd string; the
         // DirEntry cache stays in `bun_resolver`).
         Self::init_with_cwd(
@@ -1211,7 +1211,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         cwd: &[u8],
         options: Options,
         ignore_filter_fn: Option<IgnoreFilterFn>,
-    ) -> Maybe<Self> {
+    ) -> Self {
         log!("initWithCwd(cwd={})", bstr::BStr::new(cwd));
         let mut this = Self {
             cwd: Box::from(cwd),
@@ -1251,7 +1251,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
             this.debug_pattern_components();
         }
 
-        Ok(this)
+        this
     }
 
     pub fn walk(&mut self) -> Result<Maybe<()>, Error> {
@@ -1609,15 +1609,13 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
 
     fn prepare_matched_path(&mut self, entry_name: &[u8], dir_name: &[u8]) -> Option<MatchedPath> {
         let name_matched_path = self.join(dir_name, entry_name);
-        // PERF: two lookups here (contains_key + insert); profile if hot.
-        if self.matched_paths.contains_key(&name_matched_path) {
+        if self.matched_paths.insert(&name_matched_path, ()).is_some() {
             log!(
                 "(dupe) prepared match: {}",
                 bstr::BStr::new(&name_matched_path)
             );
             return None;
         }
-        self.matched_paths.insert(&name_matched_path, ());
         // if SENTINEL { return name[0..name.len()-1 :0]; }
         log!("prepared match: {}", bstr::BStr::new(&name_matched_path));
         Some(name_matched_path)

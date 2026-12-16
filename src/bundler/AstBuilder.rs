@@ -10,7 +10,7 @@ use bun_alloc::Arena as Bump;
 use bun_alloc::AllocError as OOM;
 use bun_ast::{ImportKind, ImportRecord};
 use bun_ast::{Loc, Range, Source};
-use bun_collections::VecExt;
+use bun_collections::{MapEntry, VecExt};
 use bun_core::Output;
 use bun_core::{MutableString, strings};
 
@@ -117,6 +117,8 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             kind,
             range: Range::default(),
             tag: Default::default(),
+            phase: Default::default(),
+            attributes: Default::default(),
             loader: None,
             source_index: Default::default(),
             original_path: b"",
@@ -510,12 +512,14 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             top_level_await_keyword: Range::NONE,
             nested_scope_slot_counts: Default::default(),
             hashbang: b"".into(),
+            trivia: &bun_ast::trivia::Trivia::EMPTY,
             directives: bun_ast::StoreSlice::EMPTY,
             export_default_alias_of_import: Ref::NONE,
             url_for_css: b"",
             tla_check: Default::default(),
             commonjs_named_exports: Default::default(),
             redirect_import_record_index: u32::MAX,
+            const_values: Default::default(),
             ts_enums: Default::default(),
         })
     }
@@ -529,21 +533,17 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
     }
 
     pub(crate) fn record_export(&mut self, _loc: Loc, alias: &[u8], ref_: Ref) {
-        if self.named_exports.get(alias).is_some() {
+        let MapEntry::Vacant(entry) = self.named_exports.entry_ref(alias) else {
             // Duplicate exports are an error
             Output::panic(format_args!(
                 "In generated file, duplicate export \"{}\"",
                 bstr::BStr::new(alias),
             ));
-        } else {
-            self.named_exports.put(
-                alias,
-                NamedExport {
-                    alias_loc: Loc::EMPTY,
-                    ref_,
-                },
-            );
-        }
+        };
+        entry.insert(NamedExport {
+            alias_loc: Loc::EMPTY,
+            ref_,
+        });
     }
 
     pub(crate) fn record_exported_binding(&mut self, binding: Binding) {

@@ -6,6 +6,7 @@ await Bun.write(path, "from a file");
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
+  development: true,
   routes: {
     "/static": new Response("static", { headers: { "x-kind": "static" } }),
     "/users/:id": (request: any) => Response.json({ id: request.params.id, method: request.method }),

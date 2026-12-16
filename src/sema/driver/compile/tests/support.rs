@@ -389,6 +389,7 @@ fn try_load<R>(
         fold: &fold,
         atoms,
         libs: Libs::Directory(&code.working_directory),
+        run: None,
         project_origin: match roots {
             Roots::Written(_) => FileOrigin::NoFile,
             Roots::Runtime(_) => FileOrigin::Runtime,

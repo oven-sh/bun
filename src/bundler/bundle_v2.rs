@@ -19,9 +19,8 @@ pub use bv2_impl::bake_types;
 pub use bv2_impl::dispatch;
 pub(crate) use bv2_impl::write_metafile_output;
 pub use bv2_impl::{
-    CompileResult, CompileResultForSourceMap, CompileResultForSourceMapColumns, ContentHasher,
-    ImportTracker, PartRange, StableRef, WrapKind, generic_path_with_pretty_initialized,
-    target_from_hashbang,
+    CompileResult, ContentHasher, ImportTracker, PartRange, StableRef, WrapKind,
+    generic_path_with_pretty_initialized, target_from_hashbang,
 };
 pub use bv2_impl::{DevServerInput, DevServerOutput, ImportTrackerIterator, ImportTrackerStatus};
 // Flatten the impl-body module into this file's namespace so external callers
@@ -95,6 +94,9 @@ pub struct BundleV2<'a> {
     /// The files that have import records at the onResolve plugins, by source index.
     pub(crate) records_at_plugins: ArrayHashMap<IndexInt, RecordsAtPlugins>,
 
+    /// The entry point patterns at the onResolve plugins: the first place held in `graph.entry_points`, and the matches.
+    globs_at_plugins: Vec<(u32, Vec<Box<[u8]>>)>,
+
     /// Allocations not tracked by a threadlocal heap.
     pub(crate) free_list: Vec<Box<[u8]>>,
 
@@ -160,6 +162,20 @@ impl<'a> TargetTranspilers<'a> {
         }
     }
 
+    /// `for_target`, for a target that has files.
+    pub(crate) fn existing<'t>(
+        &'t self,
+        main: &'t Transpiler<'a>,
+        target: Target,
+    ) -> &'t Transpiler<'a> {
+        match target {
+            Target::Browser if main.options.target.is_server_side() => self.client(),
+            Target::ServerComponentsSsr => self.ssr.as_deref(),
+            _ => None,
+        }
+        .unwrap_or(main)
+    }
+
     /// `BundleV2::transpiler_for_target`, borrowing only these fields.
     fn for_target<'t>(
         &'t mut self,
@@ -183,6 +199,23 @@ bun_core::declare_scope!(scan_counter, visible);
 /// Dedups by module key during a single `on_parse_task_complete` pass.
 pub(crate) type ResolveQueue<'a> = ModuleMap<Box<ParseTask<'a>>>;
 
+/// `with { type: "json" }` on package.json or tsconfig.json, which are jsonc by default, is not a second module.
+/// Neither is `with { type: "js" }` on a .js file, which is jsx by default, nor another language of a script.
+fn is_path_loader(loader: bun_ast::Loader, path_loader: bun_ast::Loader) -> bool {
+    use bun_ast::Loader;
+    loader == path_loader
+        || (matches!(loader, Loader::Json | Loader::Jsonc)
+            && matches!(path_loader, Loader::Json | Loader::Jsonc))
+        || (loader.is_javascript_like() && path_loader.is_javascript_like())
+}
+
+/// Whether an import with this `type` attribute and one without it are the same module.
+pub(crate) fn is_redundant_type(value: &[u8], path_loader: Option<bun_ast::Loader>) -> bool {
+    let own = path_loader.unwrap_or(bun_ast::Loader::File);
+    bun_ast::Loader::from_type_attribute(value)
+        .is_some_and(|it| is_path_loader(own.overridden_by(Some(it)), own))
+}
+
 /// The key loader of a record's module (see `ModuleMap`).
 fn import_record_key_loader(
     import_record: &mut bun_ast::ImportRecord,
@@ -192,17 +225,11 @@ fn import_record_key_loader(
 ) -> Option<bun_ast::Loader> {
     use bun_ast::Loader;
     let loader = import_record.loader.unwrap_or(path_loader);
-    // `with { type: "json" }` on package.json or tsconfig.json, which are jsonc by default, is not a second module.
-    // Neither is `with { type: "js" }` on a .js file, which is jsx by default, nor another language of a script.
-    let is_path_loader = loader == path_loader
-        || (matches!(loader, Loader::Json | Loader::Jsonc)
-            && matches!(path_loader, Loader::Json | Loader::Jsonc))
-        || (loader.is_javascript_like() && path_loader.is_javascript_like());
     // The dev server's incremental graph is keyed by path alone.
     let bare_path_only = for_dev_server
         // The linker finds a server-side HTML import's manifest and browser entry point by bare path.
         || (loader == Loader::Html && target.is_server_side());
-    if bare_path_only || is_path_loader {
+    if bare_path_only || is_path_loader(loader, path_loader) {
         return None;
     }
     import_record
@@ -244,7 +271,7 @@ impl<'a> BundleV2<'a> {
     /// Set once in `init` from `BakeOptions` / completion config; live for the
     /// bundle pass.
     #[inline]
-    pub(crate) fn plugins(&self) -> Option<&JSBundlerPlugin> {
+    pub fn plugins(&self) -> Option<&JSBundlerPlugin> {
         // SAFETY: BACKREF — opaque C++ object owned by the completion task /
         // bake DevServer, outlives the bundle pass.
         self.plugins.map(|p| unsafe { p.as_ref() })
@@ -636,6 +663,7 @@ pub mod bv2_impl {
                         text: b"_bun/bake/server",
                         namespace: b"bun",
                         is_disabled: false,
+                        ignored_suffix_len: 0,
                         is_symlink: true,
                     },
                     index: bun_ast::Index(crate::Index::BAKE_SERVER_DATA.get()),
@@ -649,6 +677,7 @@ pub mod bv2_impl {
                     text: b"_bun/bake/client",
                     namespace: b"bun",
                     is_disabled: false,
+                    ignored_suffix_len: 0,
                     is_symlink: true,
                 },
                 index: bun_ast::Index(crate::Index::BAKE_CLIENT_DATA.get()),
@@ -887,11 +916,8 @@ pub mod bv2_impl {
                         namespace => BunString::clone_utf8(namespace),
                     };
                     let mut path_string = BunString::clone_utf8(path.text);
-                    let default_loader = load.default_loader;
-                    let is_server_side = match &load.owner {
-                        LoadOwner::Bundle(task) => task.known_target.is_server_side(),
-                        LoadOwner::Waiter { .. } => true,
-                    };
+                    let default_loader = load.path_loader.unwrap_or(Loader::Js);
+                    let is_server_side = load.owner.target().is_server_side();
                     JSBundlerPlugin__matchOnLoad(
                         self,
                         &mut namespace_string,
@@ -1016,17 +1042,29 @@ pub mod bv2_impl {
                 }
             }
 
+            /// The keys and values of import attributes, for the plugins' thread.
+            pub type With = Vec<(Vec<u8>, Vec<u8>)>;
+
+            pub(crate) fn with_of(attributes: bun_ast::ImportAttributes) -> With {
+                (attributes.entries.iter())
+                    .map(|entry| (entry.key.to_vec(), entry.value.to_vec()))
+                    .collect()
+            }
+
             /// Snapshot of an import record handed to onResolve plugins.
             pub struct MiniImportRecord<'a> {
                 pub(crate) kind: ImportKind,
                 pub source_file: &'a [u8],
+                pub importer_namespace: &'a [u8],
+                pub importer_suffix: &'a [u8],
                 pub(crate) namespace: &'a [u8],
                 pub(crate) specifier: &'a [u8],
+                pub with: With,
                 pub(crate) importer_source_index: u32,
                 /// For an entry point: the place held for it in `graph.entry_points`, or `u32::MAX`.
                 pub(crate) import_record_index: u32,
                 pub(crate) range: bun_ast::Range,
-                pub(crate) original_target: Target,
+                pub original_target: Target,
                 /// Set for the html file of a dev server route, see `BundleV2::requested_file_loader`.
                 pub(crate) loader: Option<Loader>,
             }
@@ -1036,7 +1074,9 @@ pub mod bv2_impl {
             pub struct ResolveSuccess {
                 pub path: Box<[u8]>,
                 pub namespace: Box<[u8]>,
+                pub suffix: Box<[u8]>,
                 pub external: bool,
+                pub is_side_effect_free: bool,
             }
             /// Mirrors `JSBundler.Resolve.Value` (`union(enum)`).
             #[derive(Default)]
@@ -1069,6 +1109,8 @@ pub mod bv2_impl {
             pub(crate) enum ResolveOwner {
                 Bundle,
                 Waiter(core::ptr::NonNull<crate::aot::plugins::PluginWaiter>),
+                /// One request of a batch, and its place there.
+                Batch(core::ptr::NonNull<crate::aot::plugins::ResolveBatch>, usize),
             }
 
             /// Both `js_task` and `task`
@@ -1078,6 +1120,8 @@ pub mod bv2_impl {
                 pub bv2: *mut BundleV2<'static>,
                 pub import_record: MiniImportRecord<'a>,
                 pub value: ResolveValue,
+                /// The `errors` and `warnings` that the callbacks returned.
+                pub messages: Vec<bun_ast::Msg>,
                 pub(crate) owner: ResolveOwner,
                 /// `jsc.AnyEventLoop.Task` — intrusive node for the Mini-loop queue.
                 pub(crate) task: bun_event_loop::AnyTaskWithExtraContext::AnyTaskWithExtraContext,
@@ -1125,6 +1169,7 @@ pub mod bv2_impl {
                     bv2: std::ptr::from_mut::<BundleV2<'_>>(bv2).cast::<BundleV2<'static>>(),
                     import_record: record,
                     value: ResolveValue::Pending,
+                    messages: Vec::new(),
                     owner: ResolveOwner::Bundle,
                     task: bun_event_loop::AnyTaskWithExtraContext::AnyTaskWithExtraContext::default(),
                 }
@@ -1179,9 +1224,25 @@ pub mod bv2_impl {
                     waiter: core::ptr::NonNull<crate::aot::plugins::PluginWaiter>,
                     path: Box<[u8]>,
                     namespace: Box<[u8]>,
+                    with: With,
                 },
             }
             impl LoadOwner<'_> {
+                pub fn target(&self) -> Target {
+                    match self {
+                        LoadOwner::Bundle(task) => task.known_target,
+                        LoadOwner::Waiter { .. } => Target::Bun,
+                    }
+                }
+
+                /// `None`: not loaded for an import.
+                pub fn with(&self) -> Option<With> {
+                    match self {
+                        LoadOwner::Bundle(task) => task.import_attributes.map(with_of),
+                        LoadOwner::Waiter { with, .. } => Some(with.clone()),
+                    }
+                }
+
                 pub fn path(&self) -> crate::bun_fs::Path<'_> {
                     match self {
                         LoadOwner::Bundle(task) => task.path,
@@ -1195,9 +1256,12 @@ pub mod bv2_impl {
             /// Task driving an onLoad plugin invocation for one source file.
             pub struct Load<'a> {
                 pub bv2: *mut BundleV2<'static>,
-                pub(crate) default_loader: Loader,
+                path_loader: Option<Loader>,
                 pub value: LoadValue,
+                /// As `Resolve::messages`.
+                pub messages: Vec<bun_ast::Msg>,
                 pub owner: LoadOwner<'a>,
+                pub reads_attributes: bool,
                 /// Defer may only be called once.
                 pub called_defer: bool,
                 /// The `Graph::defer_epoch` that a `.defer()` falls in: it cannot end while this load is pending.
@@ -1211,20 +1275,22 @@ pub mod bv2_impl {
             }
             impl<'a> Load<'a> {
                 pub(crate) fn init(bv2: &mut BundleV2<'_>, owner: LoadOwner<'a>) -> Self {
-                    let default_loader = owner
-                        .path()
-                        .loader(&bv2.transpiler.options.loaders)
-                        .unwrap_or(Loader::Js);
+                    let path_loader = owner.path().loader(&bv2.transpiler.options.loaders);
                     Self {
                     bv2: std::ptr::from_mut::<BundleV2<'_>>(bv2).cast::<BundleV2<'static>>(),
-                    default_loader,
+                    path_loader,
                     value: LoadValue::Pending,
+                    messages: Vec::new(),
                     owner,
+                    reads_attributes: false,
                     called_defer: false,
                     defer_epoch: bv2.graph.defer_epoch,
                     task: bun_event_loop::AnyTaskWithExtraContext::AnyTaskWithExtraContext::default(),
                     defer_task: bun_event_loop::AnyTaskWithExtraContext::AnyTaskWithExtraContext::default(),
                 }
+                }
+                pub fn is_redundant_type(&self, value: &[u8]) -> bool {
+                    crate::bundle_v2::is_redundant_type(value, self.path_loader)
                 }
                 /// Hops to the JS thread to call the `onLoad` plugin chain —
                 /// unless the pass is already cancelled: see `Resolve::dispatch`.
@@ -1756,6 +1822,7 @@ pub mod bv2_impl {
                 // instead of "./chunk-abc.js"). Relative paths break when the HTML is
                 // served from a nested route like "/foo/".
                 ct.options.public_path = b"/".to_vec().into_boxed_slice();
+                crate::defines::narrow_compile_defines(&mut ct.options.define);
             }
 
             // `Box` (global mimalloc heap) so `Drop` runs on the
@@ -1808,6 +1875,7 @@ pub mod bv2_impl {
         pub(crate) visited: DynamicBitSet,
         pub(crate) all_import_records: &'a mut [import_record::List<'bump>],
         pub(crate) all_loaders: &'a [Loader],
+        pub(crate) all_css_source_indices: &'a [Option<Index>],
         pub(crate) all_urls_for_css: &'a [&'a [u8]],
         pub(crate) redirects: &'a [u32],
         pub(crate) dynamic_import_entry_points: &'a mut ArrayHashMap<IndexInt, ()>,
@@ -1915,6 +1983,13 @@ pub mod bv2_impl {
                     }
                 }
 
+                if let Some(css) = self.all_css_source_indices[source_index.get() as usize] {
+                    self.stack.push(ReachFrame::Enter {
+                        source_index: css,
+                        was_dynamic_import: false,
+                    });
+                }
+
                 let is_css = self.all_loaders[source_index.get() as usize].is_css();
 
                 let import_record_list_id = source_index;
@@ -1947,6 +2022,7 @@ pub mod bv2_impl {
                                     .as_mut_slice()[ir_idx];
                                 import_record.source_index = other_src_idx;
                                 import_record.path = other_path;
+                                import_record.attributes = Default::default();
                                 other_source = other_src_idx;
                                 if redirect_count == Self::MAX_REDIRECTS {
                                     import_record.path.is_disabled = true;
@@ -1984,7 +2060,8 @@ pub mod bv2_impl {
                             let target_is_bun = self.split_require
                                 && self.all_targets[source_index.get() as usize].is_bun();
                             let mut was_dynamic_import = CHECK_DYNAMIC_IMPORTS
-                                && import_record.kind.can_be_lazy_chunk(target_is_bun);
+                                && import_record.kind.can_be_lazy_chunk(target_is_bun)
+                                && import_record.phase != bun_ast::ImportPhase::Source;
                             // A `require()` splits only when it targets another ES
                             // module; the flag is the linker's and printer's signal.
                             if was_dynamic_import && import_record.kind == ImportKind::Require {
@@ -2070,6 +2147,7 @@ pub mod bv2_impl {
                 redirects: ast.redirect_import_record_index,
                 all_import_records: ast.import_records,
                 all_loaders: self.graph.input_files.items_loader(),
+                all_css_source_indices: self.graph.input_files.items_css_source_index(),
                 all_urls_for_css,
                 dynamic_import_entry_points: &mut self.dynamic_import_entry_points,
                 split_require: self.transpiler.options.split_require,
@@ -2144,6 +2222,10 @@ pub mod bv2_impl {
                 }
             }
 
+            self.point_source_phase_imports_at_copies(&reachable);
+            self.point_imports_at_copied_files(&reachable);
+            self.validate_imports(&reachable)?;
+
             Ok(reachable.into_boxed_slice())
         }
 
@@ -2197,6 +2279,7 @@ pub mod bv2_impl {
             self.graph
                 .entry_points
                 .retain(|entry_point| entry_point.is_valid());
+            self.report_conflicting_attributes();
         }
 
         /// Callers require an entry point, so none after parsing means one was dropped without an error.
@@ -2373,7 +2456,9 @@ pub mod bv2_impl {
                 let path_to_source_index_map = &self.graph.build_graphs[*target];
                 for import_record in import_records.iter_mut() {
                     let source_index = import_record.source_index.get();
-                    if source_index >= max_valid_source_index.get() {
+                    if source_index >= max_valid_source_index.get()
+                        || import_record.phase == bun_ast::ImportPhase::Source
+                    {
                         continue;
                     }
                     // A second entry file of a package replaces the module of the default loader only.
@@ -2396,6 +2481,11 @@ pub mod bv2_impl {
                     }
                 }
             }
+        }
+
+        pub(crate) fn pretty_path_ending(key_loader: Loader, ignored_suffix: &[u8]) -> Vec<u8> {
+            let name = key_loader.type_attribute().as_bytes();
+            [b" with { type: '", name, b"' }", ignored_suffix].concat()
         }
 
         /// Like esbuild: when one pretty path is in the build under two key loaders, the modules with a key loader become `d.json with { type: 'text' }`.
@@ -2443,11 +2533,10 @@ pub mod bv2_impl {
                     )
                     .expect("oom");
                 }
-                let loader_name: &'static str = loader.into();
+                let suffix = source.path.ignored_suffix();
                 let mut pretty: Vec<u8> = source.path.pretty.to_vec();
-                pretty.extend_from_slice(b" with { type: '");
-                pretty.extend_from_slice(loader_name.as_bytes());
-                pretty.extend_from_slice(b"' }");
+                pretty.truncate(pretty.len() - suffix.len());
+                pretty.extend_from_slice(&Self::pretty_path_ending(loader, suffix));
                 source.path.pretty = heap.alloc_slice_copy(&pretty);
             }
         }
@@ -2598,8 +2687,7 @@ pub mod bv2_impl {
                 side_effects,
                 ..Default::default()
             })?;
-            let task_path = self.parse_task_path(result, path, target);
-            let mut task = Box::new(ParseTask::init(result, task_path, source_index, self));
+            let mut task = Box::new(ParseTask::init(result, path, source_index, self));
             task.loader = Some(loader);
             task.is_entry_point = is_entry_point;
             task.known_target = target;
@@ -2688,6 +2776,7 @@ pub mod bv2_impl {
                 thread_lock: bun_core::ThreadLock::init_locked(),
                 late_resolve_queue: ResolveQueue::default(),
                 records_at_plugins: ArrayHashMap::new(),
+                globs_at_plugins: Vec::new(),
                 free_list: Vec::new(),
                 unique_key: 0,
                 dynamic_import_entry_points: ArrayHashMap::new(),
@@ -2720,11 +2809,10 @@ pub mod bv2_impl {
             }
 
             // Bake forbids tree-shaking since every export must always exist in
-            // case a future module starts depending on it. The override is only
-            // set by `Bun.build({ treeShaking })` for tests/debugging.
-            let tree_shaking = this.transpiler.options.tree_shaking_override.unwrap_or(
-                this.transpiler.options.output_format != options::Format::InternalBakeDev,
-            );
+            // case a future module starts depending on it.
+            let tree_shaking = this.transpiler.options.tree_shaking_override
+                != options::TreeShaking::Never
+                && this.transpiler.options.output_format != options::Format::InternalBakeDev;
             this.transpiler.options.tree_shaking = tree_shaking;
             this.transpiler.resolver.opts.tree_shaking = tree_shaking;
 
@@ -2849,13 +2937,54 @@ pub mod bv2_impl {
                     Some(self.graph.entry_points.len()),
                 ) {
                     // The entry point keeps its place in the order of the request until the answer lands.
-                    self.graph.entry_points.push(bun_ast::Index::INVALID);
+                    let slot = self.graph.entry_points.len();
+                    let files = crate::entry_point_globs::expand_one(entry_point, self.file_map);
+                    let end = slot + files.as_ref().map_or(1, Vec::len);
+                    self.graph.entry_points.resize(end, bun_ast::Index::INVALID);
+                    if let Some(files) = files {
+                        self.globs_at_plugins.push((slot as u32, files));
+                    }
                     continue;
                 }
 
                 let _ = self.enqueue_unmatched_entry_point(entry_point)?;
             }
             Ok(())
+        }
+
+        #[optimize(size)]
+        fn enqueue_declined_entry_point(&mut self, entry_point: &[u8], slot: u32) {
+            if let Some(glob) = self.globs_at_plugins.iter().position(|it| it.0 == slot) {
+                let (_, files) = self.globs_at_plugins.swap_remove(glob);
+                for (file, slot) in files.iter().zip(slot..) {
+                    if !self.enqueue_entry_point_on_resolve_plugin_if_needed(
+                        file,
+                        self.transpiler.options.target,
+                        None,
+                        Some(slot as usize),
+                    ) {
+                        self.enqueue_declined_entry_point(file, slot);
+                    }
+                }
+                return;
+            }
+            match self.enqueue_unmatched_entry_point(entry_point) {
+                Ok(EntryPointModule::New) => {
+                    if let Some(source_index) = self.graph.entry_points.pop() {
+                        self.set_entry_point(slot, source_index);
+                    }
+                }
+                Ok(EntryPointModule::Existing(index)) => {
+                    let entry_points = &mut self.graph.entry_points;
+                    match entry_points.iter().position(|it| it.get() == index) {
+                        // It is listed twice. The first place counts, whichever answer came first.
+                        Some(at) => entry_points.swap(at, at.min(slot as usize)),
+                        // An import made the module first. It is an entry point too.
+                        None => self.set_existing_entry_point(slot, index),
+                    }
+                }
+                _ => {}
+            }
         }
 
         /// An entry point that no onResolve plugin resolves.
@@ -2865,13 +2994,15 @@ pub mod bv2_impl {
         ) -> Result<EntryPointModule, Error> {
             // Check FileMap first for in-memory entry points
             if let Some(file_map) = self.file_map {
-                if let Some(file_map_result) =
+                if let Some(mut file_map_result) =
                     file_map.resolve(self.arena(), b"", entry_point, ImportKind::EntryPointBuild)
                 {
                     let target = match file_map_result.path_const() {
                         Some(path) => self.target_of_entry_point(path),
                         None => self.transpiler.options.target,
                     };
+                    (self.transpiler_for_target(target))
+                        .configure_virtual_module(&mut file_map_result);
                     return self.enqueue_entry_point_module(&file_map_result, target);
                 }
             }
@@ -3195,7 +3326,10 @@ pub mod bv2_impl {
         /// Common prelude shared by all enqueue_entry_points_* variants: add the runtime task.
         fn enqueue_entry_points_common(&mut self) -> Result<(), Error> {
             // Add the runtime
-            let rt = ParseTask::get_runtime_source(self.transpiler.options.target);
+            let rt = ParseTask::get_runtime_source(
+                self.transpiler.options.target,
+                self.transpiler.options.output_format,
+            );
             self.graph.input_files.append(crate::Graph::InputFile {
                 source: rt.source,
                 loader: Loader::Js,
@@ -3217,8 +3351,26 @@ pub mod bv2_impl {
 
         pub(crate) fn create_linker_graph(&mut self) -> Result<LinkerGraph<'a>, Error> {
             let _trace = crate::perf::trace("Bundler.cloneAST");
+            Ok(self.linker_graph_of(self.graph.ast.clone()?))
+        }
+
+        /// Saves the copy of `create_linker_graph`, and can leave `graph.ast` empty.
+        fn take_linker_graph(&mut self) -> Result<LinkerGraph<'a>, Error> {
+            // `source_map_comment` and `StaticRouteVisitor` read `graph.ast` during the link.
+            if self.transpiler.options.output.input_sourcemaps || self.framework.is_some() {
+                return self.create_linker_graph();
+            }
+            let ast = core::mem::take(&mut self.graph.ast);
+            Ok(self.linker_graph_of(ast))
+        }
+
+        #[inline(never)]
+        fn linker_graph_of(
+            &self,
+            ast: bun_collections::MultiArrayList<JSAst<'a>>,
+        ) -> LinkerGraph<'a> {
             let mut linker_graph = LinkerGraph::new(self.graph.heap);
-            linker_graph.ast = self.graph.ast.clone()?;
+            linker_graph.ast = ast;
 
             for module_scope in linker_graph.ast.items_module_scope_mut() {
                 if FeatureFlags::HELP_CATCH_MEMORY_ISSUES {
@@ -3231,7 +3383,7 @@ pub mod bv2_impl {
             // Some parts of the AST are owned by worker allocators at this point.
             // Transfer ownership to the graph heap.
             linker_graph.take_ast_ownership();
-            Ok(linker_graph)
+            linker_graph
         }
 
         /// This generates the two asts for 'bun:bake/client' and 'bun:bake/server'. Both are generated
@@ -3519,9 +3671,7 @@ pub mod bv2_impl {
                 jsx,
                 source_index: bun_ast::Index::init(source_index.get()),
                 module_type,
-                emit_decorator_metadata: tsconfig_options.emit_decorator_metadata,
-                experimental_decorators: tsconfig_options.experimental_decorators,
-                use_define_for_class_fields: tsconfig_options.use_define_for_class_fields,
+                ts_config: tsconfig_options.ts_config,
                 package_version: bun_ast::StoreStr::EMPTY,
                 loader: Some(loader),
                 known_target,
@@ -3638,6 +3788,9 @@ pub mod bv2_impl {
                 for record in records {
                     if !record.source_index.is_valid()
                         && record.tag == bun_ast::ImportRecordTag::None
+                        && !record
+                            .flags
+                            .contains(bun_ast::ImportRecordFlags::IMPORTS_BUNDLED_SOURCE)
                     {
                         let path: &[u8] = record.path.text;
                         // Record the package name only: `lodash/debounce` is part of `lodash`.
@@ -3675,6 +3828,8 @@ pub mod bv2_impl {
             >,
         ) -> Result<BuildResult, Error> {
             let entry_points = core::mem::take(&mut transpiler.options.entry_points);
+            // The linker's `destination_dir` reads the first one.
+            transpiler.options.entry_points = entry_points.iter().take(1).cloned().collect();
             let mut this = BundleV2::init(transpiler, None, alloc, event_loop, None, alloc);
             this.unique_key = generate_unique_key();
             this.bun_watcher
@@ -3702,18 +3857,27 @@ pub mod bv2_impl {
             this.type_check()?;
 
             this.scan_for_secondary_paths();
+            this.bundle_source_phase_imports()?;
             this.disambiguate_pretty_paths();
 
             this.process_server_component_manifest_files()?;
+            this.generate_js_stubs_for_css()?;
 
             let reachable_files = this.find_reachable_files()?;
-            *reachable_files_count = reachable_files.len().saturating_sub(1); // - 1 for the runtime
+            let css_source_indices = this.graph.input_files.items_css_source_index();
+            *reachable_files_count = (reachable_files.iter())
+                .filter(|file| !file.is_runtime())
+                .filter(|file| css_source_indices[file.get() as usize].is_none())
+                .count();
 
             let additional_output_files = this.process_files_to_copy(&reachable_files)?;
 
             this.add_server_component_boundaries_as_extra_entry_points();
 
-            let mut linker_graph = this.create_linker_graph()?;
+            let mut linker_graph = match analyze {
+                Some(_) => this.create_linker_graph()?,
+                None => this.take_linker_graph()?,
+            };
             linker_graph.additional_output_files = additional_output_files;
 
             let mut linker = LinkerContext::load(&this, linker_graph, &reachable_files)?;
@@ -3751,6 +3915,9 @@ pub mod bv2_impl {
             } else {
                 None
             };
+
+            drop((chunks, linker));
+            this.graph.drop_css_rules();
 
             // Markdown is generated later by the CLI build command
             Ok(BuildResult {
@@ -3832,9 +3999,11 @@ pub mod bv2_impl {
             }
 
             this.scan_for_secondary_paths();
+            this.bundle_source_phase_imports()?;
             this.disambiguate_pretty_paths();
 
             this.process_server_component_manifest_files()?;
+            this.generate_js_stubs_for_css()?;
 
             let reachable_files = this.find_reachable_files()?;
 
@@ -3905,6 +4074,23 @@ pub mod bv2_impl {
                 // Without an output directory the paths are only returned, so they can have any length.
                 let opens_output_paths =
                     !self.transpiler.resolver.opts.output_dir.is_empty() || is_executable;
+                // With the "copy" loader the file is the entry point itself: it gets no chunk.
+                let mut copied_entry_points = DynamicBitSet::init_empty(loaders.len())?;
+                self.graph.entry_points.retain(|entry_point| {
+                    let index = entry_point.get() as usize;
+                    if loaders[index] == Loader::Copy {
+                        copied_entry_points.set(index);
+                    }
+                    loaders[index] != Loader::Copy
+                });
+                if copied_entry_points.count() > 0 && (is_executable || self.framework.is_some()) {
+                    self.transpiler.log().add_error(
+                        None,
+                        bun_ast::Loc::EMPTY,
+                        b"The entry point of an executable or of a route cannot use the \"copy\" loader",
+                    );
+                    return Err(crate::Error::BuildFailed);
+                }
                 let mut templates: Vec<(usize, options::PathTemplate)> = Vec::new();
 
                 for reachable_source in reachable_files {
@@ -3917,6 +4103,8 @@ pub mod bv2_impl {
                             // Text modules ignore `--asset-naming`: without `[hash]`
                             // two same-named files would share one path.
                             options::PathTemplate::ASSET.into()
+                        } else if copied_entry_points.is_set(index) {
+                            self.transpiler.entry_naming_template()
                         } else {
                             let mut template: options::PathTemplate =
                                 if self.graph.html_imports.len() != 0
@@ -3952,6 +4140,13 @@ pub mod bv2_impl {
                             // In an executable `node:fs` finds `D:/a/b.txt`, and not `./b.txt`.
                             if bun_paths::is_absolute(&relative) && !is_executable {
                                 template.resolve_dir(&self.transpiler.options.root_dir);
+                            } else if self.transpiler.options.preserve_symlinks
+                                && bun_paths::climbs_out(&relative)
+                            {
+                                template.follow_links_in_dir(&self.transpiler.options.root_dir);
+                            }
+                            if pathname.ext.is_empty() && copied_entry_points.is_set(index) {
+                                template.remove_extension();
                             }
                             let mut ext: &[u8] = pathname.ext;
                             if let [b'.', rest @ ..] = ext {
@@ -3996,9 +4191,14 @@ pub mod bv2_impl {
                     let loader = loaders[index];
                     {
                         let content_hash = content_hashes_for_additional_files[index];
+                        let is_imported_as_source = input_files.flags[index]
+                            .contains(crate::Graph::InputFileFlags::IS_IMPORTED_AS_SOURCE);
                         let print = |template: &options::PathTemplate| -> Box<[u8]> {
                             let mut v = Vec::new();
                             template.print(&mut v, !is_executable).expect("oom");
+                            if is_imported_as_source {
+                                crate::source_phase_imports::make_importable(&mut v);
+                            }
                             // Like a chunk's `final_rel_path`: `/`-separated on every platform.
                             bun_paths::to_portable_in_place::<u8>(&mut v);
                             v.into_boxed_slice()
@@ -4012,6 +4212,13 @@ pub mod bv2_impl {
                         {
                             // An executable reads the loader of an embedded file when it runs.
                             if !is_executable || loaders[other] == loader {
+                                // The manifest of a page lists the copies of the modules in its own graph.
+                                if targets[index] == Target::Browser
+                                    && targets[other] != Target::Browser
+                                {
+                                    additional_output_files[output_file as usize].source_index =
+                                        crate::output_file::Index::init(index as u32).to_optional();
+                                }
                                 additional_files[index]
                                     .push(crate::AdditionalFile::OutputFile(output_file));
                                 continue;
@@ -4052,7 +4259,11 @@ pub mod bv2_impl {
                                 output_path,
                                 input_path: source.path.text.to_vec().into_boxed_slice(),
                                 input_loader: Loader::File,
-                                output_kind: crate::options::OutputKind::Asset,
+                                output_kind: if copied_entry_points.is_set(index) {
+                                    crate::options::OutputKind::EntryPoint
+                                } else {
+                                    crate::options::OutputKind::Asset
+                                },
                                 loader,
                                 hash: Some(
                                     template
@@ -4090,11 +4301,16 @@ pub mod bv2_impl {
             }
         }
 
-        pub fn on_load_async(&self, load: Box<jsc_api::JSBundler::Load>) {
+        pub fn on_load_async(&self, mut load: Box<jsc_api::JSBundler::Load>) {
+            if let Some(error) = load.messages.pop_if(|msg| msg.kind == bun_ast::Kind::Err) {
+                load.value = jsc_api::JSBundler::LoadValue::Err(error);
+            }
             if let jsc_api::JSBundler::LoadOwner::Waiter { waiter, .. } = load.owner {
                 // SAFETY: `aot::plugins` frees no waiter before the build shuts down, and that waits
                 // for this call, the one answer of the request.
-                unsafe { waiter.as_ref() }.answer_load(load.value);
+                unsafe { waiter.as_ref() }
+                    .with_messages(load.messages)
+                    .answer_load(load.value);
                 return;
             }
             self.answer_sent();
@@ -4126,10 +4342,23 @@ pub mod bv2_impl {
             }
         }
 
-        pub fn on_resolve_async(&self, resolve: Box<jsc_api::JSBundler::Resolve>) {
+        pub fn on_resolve_async(&self, mut resolve: Box<jsc_api::JSBundler::Resolve>) {
+            if let Some(error) = resolve
+                .messages
+                .pop_if(|msg| msg.kind == bun_ast::Kind::Err)
+            {
+                resolve.value = jsc_api::JSBundler::ResolveValue::Err(error);
+            }
             if let jsc_api::JSBundler::ResolveOwner::Waiter(waiter) = resolve.owner {
                 // SAFETY: as in `on_load_async`.
-                unsafe { waiter.as_ref() }.answer_resolve(resolve.value);
+                unsafe { waiter.as_ref() }
+                    .with_messages(resolve.messages)
+                    .answer_resolve(resolve.value);
+                return;
+            }
+            if let jsc_api::JSBundler::ResolveOwner::Batch(batch, place) = resolve.owner {
+                // SAFETY: `PluginRequests::resolve_all` keeps the batch until each of its requests is answered.
+                unsafe { batch.as_ref() }.answer(place, resolve.value, resolve.messages);
                 return;
             }
             self.answer_sent();
@@ -4182,6 +4411,10 @@ pub mod bv2_impl {
                 unreachable!("`on_load_async` answers a waiter");
             };
             let (source_index, path) = (parse_task.source_index, parse_task.path);
+            if load.reads_attributes {
+                this.graph.input_files.items_flags_mut()[source_index.get() as usize]
+                    .insert(crate::Graph::InputFileFlags::DEPENDS_ON_ATTRIBUTES);
+            }
             this.graph.plugin_requests -= 1;
             this.answer_taken();
             if load.called_defer && load.defer_epoch == this.graph.defer_epoch {
@@ -4200,6 +4433,14 @@ pub mod bv2_impl {
             // `helpCatchMemoryIssues` was a mimalloc TLH probe; bumpalo has no equivalent.
             let _ = FeatureFlags::HELP_CATCH_MEMORY_ISSUES;
             let log = this.transpiler.log();
+
+            let errors = bun_ast::Log::init();
+            for msg in load.messages {
+                match msg.kind {
+                    bun_ast::Kind::Err => errors.add_and_count(msg),
+                    _ => log.add_and_count(msg),
+                }
+            }
 
             // TODO: watcher
 
@@ -4325,32 +4566,20 @@ pub mod bv2_impl {
                     }
                 }
                 jsc_api::JSBundler::LoadValue::Err(msg) => {
+                    errors.add_and_count(msg);
                     if let Some(dev) = this.dev_server {
                         let source =
                             &this.graph.input_files.items_source()[source_index.get() as usize];
-                        // A stack-allocated Log object containing the singular message
-                        let kind = msg.kind;
-                        let mut temp_log = bun_ast::Log {
-                            errors: ((kind == bun_ast::Kind::Err) as u32).into(),
-                            warnings: ((kind == bun_ast::Kind::Warn) as u32).into(),
-                            ..Default::default()
-                        };
-                        *temp_log.msgs.get_mut() = vec![msg];
                         dev.handle_parse_task_failure(
                             crate::Error::Plugin,
                             parse_task.known_target.bake_graph(),
                             source.path.key_for_incremental_graph(),
-                            &raw const temp_log,
+                            &raw const errors,
                             this,
                         )
                         .expect("oom");
                     } else {
-                        let kind = msg.kind;
-                        log.msgs.push(msg);
-                        log.errors
-                            .update(|n| n + (kind == bun_ast::Kind::Err) as u32);
-                        log.warnings
-                            .update(|n| n + (kind == bun_ast::Kind::Warn) as u32);
+                        errors.append_to(log);
                     }
 
                     // An error occurred, prevent spinning the event loop forever
@@ -4408,6 +4637,27 @@ pub mod bv2_impl {
             self.graph.pending_items += u32::try_from(scheduled).expect("int cast");
         }
 
+        fn log_on_resolve_message(
+            &mut self,
+            record: &jsc_api::JSBundler::MiniImportRecord,
+            mut msg: bun_ast::Msg,
+        ) {
+            if msg.data.location.is_none() {
+                let sources = self.graph.input_files.items_source();
+                let importer = sources.get(record.importer_source_index as usize);
+                msg.data.location = bun_ast::Location::init_or_null(importer, record.range);
+            }
+            if msg.kind == bun_ast::Kind::Err {
+                self.log_for_resolution_failures(
+                    record.source_file,
+                    record.original_target.bake_graph(),
+                )
+                .add_and_count(msg);
+            } else {
+                self.transpiler.log().add_and_count(msg);
+            }
+        }
+
         #[inline(never)]
         pub(crate) fn on_resolve(resolve: jsc_api::JSBundler::Resolve<'a>, this: &mut Self) {
             bun_removable_features::removable_definition!(Bundler, Self::on_resolve);
@@ -4436,6 +4686,10 @@ pub mod bv2_impl {
             // `helpCatchMemoryIssues` was a mimalloc TLH probe; bumpalo has no equivalent.
             let _ = FeatureFlags::HELP_CATCH_MEMORY_ISSUES;
 
+            for msg in resolve.messages {
+                this.log_on_resolve_message(&resolve.import_record, msg);
+            }
+
             match resolve.value {
                 jsc_api::JSBundler::ResolveValue::NoMatch => {
                     // If it's a file namespace, we should run it through the resolver like normal.
@@ -4445,27 +4699,10 @@ pub mod bv2_impl {
                         if resolve.import_record.kind == ImportKind::EntryPointBuild {
                             if this.framework.is_none() {
                                 // `Bun.build` and `bun build`: the entry point goes on as if no plugin matched it.
-                                let slot = resolve.import_record.import_record_index;
-                                match this
-                                    .enqueue_unmatched_entry_point(resolve.import_record.specifier)
-                                {
-                                    Ok(EntryPointModule::New) => {
-                                        if let Some(source_index) = this.graph.entry_points.pop() {
-                                            this.set_entry_point(slot, source_index);
-                                        }
-                                    }
-                                    // An import made the module first. It is an entry point too.
-                                    Ok(EntryPointModule::Existing(index))
-                                        if !this
-                                            .graph
-                                            .entry_points
-                                            .iter()
-                                            .any(|entry_point| entry_point.get() == index) =>
-                                    {
-                                        this.set_existing_entry_point(slot, index);
-                                    }
-                                    _ => {}
-                                }
+                                this.enqueue_declined_entry_point(
+                                    resolve.import_record.specifier,
+                                    resolve.import_record.import_record_index,
+                                );
                                 return;
                             }
 
@@ -4549,6 +4786,14 @@ pub mod bv2_impl {
                     } else {
                         path.namespace = &result.namespace;
                     }
+                    // Pages and the modules of the dev server are known by their path alone.
+                    if !result.suffix.is_empty()
+                        && !result.external
+                        && this.dev_server.is_none()
+                        && path.loader(&this.transpiler.options.loaders) != Some(Loader::Html)
+                    {
+                        path.set_ignored_suffix(&result.suffix);
+                    }
                     let path = path_in_arena(&path, this.arena());
                     let target = resolve.import_record.original_target;
                     let is_entry_point = resolve.import_record.kind == ImportKind::EntryPointBuild;
@@ -4575,7 +4820,23 @@ pub mod bv2_impl {
                                     [resolve.import_record.importer_source_index as usize]
                                     .as_mut_slice()
                                     [resolve.import_record.import_record_index as usize];
+                            // Node.js and browsers reject `type: "json"` once "./a.json" is "./a.js" or "./a.json?module".
+                            if !target.is_bun()
+                                && path.text != resolve.import_record.specifier
+                                && let Some(attribute) = import_record.attributes.find(b"type")
+                                && let Some(url) = strings::split(path.text, b"#").next()
+                                && (strings::contains_char(url, b'?')
+                                    || bun_paths::extension(url).strip_prefix(b".")
+                                        != Some(attribute.value))
+                            {
+                                import_record.set_attributes(Default::default());
+                            }
                             import_record.path = path;
+                            if result.is_side_effect_free {
+                                import_record.flags.insert(
+                                    bun_ast::ImportRecordFlags::IS_EXTERNAL_WITHOUT_SIDE_EFFECTS,
+                                );
+                            }
                             import_record
                                 .flags
                                 .remove(bun_ast::ImportRecordFlags::AT_ON_RESOLVE_PLUGINS);
@@ -4583,18 +4844,30 @@ pub mod bv2_impl {
                         return;
                     }
 
-                    // The resolver is not asked about the path of a plugin: no package.json or tsconfig.json settings.
+                    // The resolver is not asked about the path of a plugin: no package.json settings.
                     let mut answer = _resolver::Result {
                         path_pair: _resolver::PathPair {
                             primary: path,
                             secondary: None,
                         },
-                        jsx: this.transpiler_for_target(target).options.jsx.clone(),
+                        primary_side_effects_data: if result.is_side_effect_free {
+                            bun_ast::SideEffects::NoSideEffectsPlugin
+                        } else {
+                            bun_ast::SideEffects::HasSideEffects
+                        },
                         ..Default::default()
                     };
+                    (this.transpiler_for_target(target)).configure_virtual_module(&mut answer);
                     if is_entry_point {
                         this.enqueue_answered_entry_point(&resolve.import_record, &answer);
                     } else {
+                        let record = &mut this.graph.ast.items_import_records_mut()
+                            [importer_source_index as usize]
+                            .as_mut_slice()
+                            [resolve.import_record.import_record_index as usize];
+                        if record.kind == ImportKind::Url && !path.ignored_suffix().is_empty() {
+                            record.path.set_ignored_suffix(path.ignored_suffix());
+                        }
                         let scheduled = this.resolve_records_of_parsed_file(
                             resolve.import_record.importer_source_index,
                             target,
@@ -4608,16 +4881,7 @@ pub mod bv2_impl {
                     }
                 }
                 jsc_api::JSBundler::ResolveValue::Err(err) => {
-                    let log = this.log_for_resolution_failures(
-                        resolve.import_record.source_file,
-                        resolve.import_record.original_target.bake_graph(),
-                    );
-                    let kind = err.kind;
-                    log.msgs.push(err);
-                    log.errors
-                        .update(|n| n + (kind == bun_ast::Kind::Err) as u32);
-                    log.warnings
-                        .update(|n| n + (kind == bun_ast::Kind::Warn) as u32);
+                    this.log_on_resolve_message(&resolve.import_record, err);
                 }
                 jsc_api::JSBundler::ResolveValue::Pending => unreachable!(),
             }
@@ -4688,21 +4952,22 @@ pub mod bv2_impl {
             self.type_check()?;
 
             self.scan_for_secondary_paths();
+            self.bundle_source_phase_imports()?;
             self.disambiguate_pretty_paths();
 
             self.process_server_component_manifest_files()?;
-
-            /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
-
-            let mut linker_graph = self.create_linker_graph()?;
+            self.generate_js_stubs_for_css()?;
 
             /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
 
             let reachable_files = self.find_reachable_files()?;
 
-            linker_graph.additional_output_files = self.process_files_to_copy(&reachable_files)?;
+            let additional_output_files = self.process_files_to_copy(&reachable_files)?;
 
             self.add_server_component_boundaries_as_extra_entry_points();
+
+            let mut linker_graph = self.take_linker_graph()?;
+            linker_graph.additional_output_files = additional_output_files;
 
             let mut linker = LinkerContext::load(self, linker_graph, &reachable_files)?;
             let mut chunks = linker.link(self.transpiler.log())?;
@@ -4729,6 +4994,9 @@ pub mod bv2_impl {
             } else {
                 None
             };
+
+            drop((chunks, linker));
+            self.graph.drop_css_rules();
 
             // Generate markdown if metafile was generated and path specified
             let metafile_markdown: Option<Box<[u8]>> = match &metafile {
@@ -4795,7 +5063,7 @@ pub mod bv2_impl {
                     if let Some(parent) = joined.dirname() {
                         let _ = bun_sys::mkdir_recursive(parent);
                     }
-                    bun_sys::File::write_file(bun_core::Fd::cwd(), &joined, content)
+                    crate::output_file::write(bun_core::Fd::cwd(), &joined, content, false)
                 }
                 Err(_) => Err(bun_sys::Error::from_code(
                     bun_sys::E::ENAMETOOLONG,
@@ -4957,7 +5225,7 @@ pub mod bv2_impl {
                                 if !record.source_index.is_valid() {
                                     continue;
                                 }
-                                if loaders[record.source_index.get() as usize] != Loader::Css {
+                                if !loaders[record.source_index.get() as usize].is_css() {
                                     continue;
                                 }
                                 if ast.parts[record.source_index.get() as usize].len() == 0 {
@@ -5137,8 +5405,7 @@ pub mod bv2_impl {
                 generate_compile_results(&mut linker, log, &mut chunks, &mut outputs);
             let first_html_result = compile_results.len() - html_files.count();
             let (results, html_compile_results) = compile_results.split_at_mut(first_html_result);
-            ChunkOutput::assign_compile_results(&mut outputs, &chunks, results);
-            post_process_css_chunks(&linker, &chunks, &mut outputs);
+            post_process_css_chunks(&linker, &chunks, &mut outputs, results);
             drop(trace);
 
             /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
@@ -5182,7 +5449,7 @@ pub mod bv2_impl {
             &mut self,
             source_index: IndexInt,
             import_record: &mut ImportRecord<'a>,
-            source_file: &'a [u8],
+            importer: &Fs::Path<'a>,
             import_record_index: u32,
             original_target: options::Target,
             plugin_answer: &PluginAnswer,
@@ -5219,9 +5486,12 @@ pub mod bv2_impl {
 
                     self.dispatch_resolve(jsc_api::JSBundler::MiniImportRecord {
                         kind: import_record.kind,
-                        source_file,
+                        source_file: importer.text,
+                        importer_namespace: importer.namespace,
+                        importer_suffix: importer.ignored_suffix(),
                         namespace: import_record.path.namespace,
                         specifier: import_record.path.text,
+                        with: jsc_api::JSBundler::with_of(import_record.attributes),
                         importer_source_index: source_index,
                         import_record_index,
                         range: import_record.range,
@@ -5259,8 +5529,11 @@ pub mod bv2_impl {
                     self.dispatch_resolve(jsc_api::JSBundler::MiniImportRecord {
                         kind: ImportKind::EntryPointBuild,
                         source_file: b"", // No importer for entry points
+                        importer_namespace: b"",
+                        importer_suffix: b"",
                         namespace: b"file",
                         specifier: self.arena().alloc_slice_copy(entry_point),
+                        with: Default::default(),
                         importer_source_index: u32::MAX, // Sentinel value for entry points
                         import_record_index: slot.map_or(u32::MAX, |slot| slot as u32),
                         range: bun_ast::Range::NONE,
@@ -5329,6 +5602,12 @@ pub mod bv2_impl {
                 let decoded: &'static [u8] =
                     unsafe { bun_ptr::detach_lifetime_ref::<[u8]>(self.free_list.last().unwrap()) };
                 parse.contents_or_fd = parse_task::ContentsOrFd::Contents(decoded);
+                if parse
+                    .import_attributes
+                    .is_some_and(|it| matches!(it.loader(), Some(Loader::Text | Loader::Binary)))
+                {
+                    return Some(parse);
+                }
                 parse.loader = Some(match data_url.decode_mime_type().category {
                     bun_http_types::MimeType::Category::Javascript => Loader::Js,
                     bun_http_types::MimeType::Category::Css => Loader::Css,
@@ -5340,22 +5619,7 @@ pub mod bv2_impl {
             Some(parse)
         }
 
-        /// A task reads the primary path, also when `active` (`Result::path`) is the secondary one.
-        fn parse_task_path(
-            &self,
-            result: &_resolver::Result<'_>,
-            active: Fs::Path<'a>,
-            target: options::Target,
-        ) -> Fs::Path<'a> {
-            if result.path_pair.primary.is_disabled {
-                self.path_with_pretty_initialized(&result.path_pair.primary, target)
-                    .expect("oom")
-            } else {
-                active
-            }
-        }
-
-        fn path_with_pretty_initialized(
+        pub(crate) fn path_with_pretty_initialized(
             &self,
             path: &Fs::Path<'_>,
             target: options::Target,
@@ -5654,6 +5918,20 @@ pub mod bv2_impl {
                     continue;
                 }
 
+                // The dev server does not call `validate_imports`, and takes any message in this log for a failure.
+                if for_dev_server
+                    && import_record.phase == bun_ast::ImportPhase::Defer
+                    && crate::scanned_imports::needs_its_phase(import_record)
+                {
+                    crate::scanned_imports::report_explicit_phase_import(
+                        self.log_for_resolution_failures(source.path.text, ctx.target.bake_graph()),
+                        source,
+                        import_record,
+                        options::Format::InternalBakeDev,
+                    );
+                    continue;
+                }
+
                 if let Some(fw) = &self.framework {
                     // In the dev server, the HMR runtime provides `bun:bake/client` and
                     // `bun:bake/server` to every framework. A production build has their data only
@@ -5754,7 +6032,7 @@ pub mod bv2_impl {
                 if self.enqueue_on_resolve_plugin_if_needed(
                     source.index.0,
                     import_record,
-                    source.path.text,
+                    &source.path,
                     i as u32,
                     ctx.target,
                     &ctx.plugin_answer,
@@ -5808,7 +6086,7 @@ pub mod bv2_impl {
                         let path_loader = Fs::Path::init(path_primary.text)
                             .loader(&self.transpiler_for_target(target).options.loaders)
                             .unwrap_or(Loader::File);
-                        let import_record_loader = import_record.loader.unwrap_or(path_loader);
+                        let import_record_loader = path_loader.overridden_by(import_record.loader);
                         import_record.loader = Some(import_record_loader);
                         let key_loader = super::import_record_key_loader(
                             import_record,
@@ -5859,10 +6137,8 @@ pub mod bv2_impl {
                             bstr::BStr::new(&path_primary.text)
                         );
                         file_map_result.path_pair.primary = path_primary;
-                        // Use transpiler JSX options, applying force_node_env like the disk path does
-                        let options = &self.transpiler_for_target(target).options;
-                        let mut jsx = options.jsx.clone();
-                        jsx.development = options.forced_jsx_development();
+                        (self.transpiler_for_target(target))
+                            .configure_virtual_module(&mut file_map_result);
                         let mut resolve_task = Box::new(ParseTask::init(
                             &file_map_result,
                             file_map_result.path_pair.primary,
@@ -5891,8 +6167,8 @@ pub mod bv2_impl {
                                 resolve_task.on_load_decides_html_import = true
                             }
                         }
-                        resolve_task.jsx = jsx;
                         resolve_task.loader = Some(import_record_loader);
+                        resolve_task.import_attributes = Some(import_record.attributes);
                         resolve_task.side_effects = bun_ast::SideEffects::HasSideEffects;
                         entry.insert(resolve_task);
                         continue;
@@ -5904,14 +6180,12 @@ pub mod bv2_impl {
                     // The module that an onResolve callback named stands in for the resolver's answer.
                     let resolved = match &mut ctx.plugin_answer {
                         PluginAnswer::Path(answer) => Ok(core::mem::take(&mut **answer)),
-                        _ => self
-                            .transpiler_for_target(target)
-                            .resolver
-                            .resolve_with_framework(
-                                source_dir,
-                                import_record.path.text,
-                                import_record.kind,
-                            ),
+                        _ => crate::resolve_import::resolve_import(
+                            self.transpiler_for_target(target),
+                            heap,
+                            source_dir,
+                            import_record,
+                        ),
                     };
                     match resolved {
                         Ok(r) => break r,
@@ -5983,7 +6257,25 @@ pub mod bv2_impl {
                                     && !self.transpiler.options.ignore_module_resolution_errors
                                 {
                                     last_error = Some(err.into());
-                                    if is_package_path(import_record.path.text) {
+                                    let notes = (self.transpiler_for_target(target).resolver)
+                                        .explain_esm_failure(
+                                            import_record.path.text,
+                                            import_record.kind,
+                                        );
+                                    if !notes.is_empty() {
+                                        log.add_resolve_error_with_notes(
+                                            Some(source),
+                                            import_record.range,
+                                            format_args!(
+                                                "Could not resolve: \"{}\"",
+                                                bstr::BStr::new(import_record.path.text)
+                                            ),
+                                            import_record.path.text,
+                                            import_record.kind,
+                                            bun_ast::Error::ModuleNotFound,
+                                            notes,
+                                        );
+                                    } else if is_package_path(import_record.path.text) {
                                         if ctx.target == Target::Browser
                                             && options::is_node_builtin(import_record.path.text)
                                         {
@@ -6150,12 +6442,23 @@ pub mod bv2_impl {
                             continue 'outer;
                         }
 
-                        if loader == Loader::Css {
+                        if loader.is_css() {
                             // Do not use cached files for CSS.
                             break 'brk;
                         }
 
                         import_record.source_index = Index::INVALID;
+
+                        if path.namespace == crate::resolve_import::DISABLED_NAMESPACE
+                            && let Ok(path) = self.path_with_pretty_initialized(path, target)
+                            && loader != Loader::Html
+                            && (dev_server
+                                .is_file_cached(path.key_for_incremental_graph(), bake_graph))
+                            .is_some()
+                        {
+                            import_record.path = path;
+                            continue 'outer;
+                        }
 
                         // An onResolve callback can name a module that the watcher never reports: the cache cannot tell when it is stale.
                         if !matches!(ctx.plugin_answer, PluginAnswer::Path(_))
@@ -6208,7 +6511,7 @@ pub mod bv2_impl {
                     .loader(&self.transpiler_for_target(target).options.loaders)
                     .unwrap_or(Loader::File);
                 let import_record_loader = 'brk: {
-                    let resolved_loader = import_record.loader.unwrap_or(path_loader);
+                    let resolved_loader = path_loader.overridden_by(import_record.loader);
                     // When an HTML file references a URL asset (e.g. <link rel="manifest" href="./manifest.json" />),
                     // the file must be copied to the output directory as-is. If the resolved loader would
                     // parse/transform the file (e.g. .json, .toml) rather than copy it, force the .file loader
@@ -6281,7 +6584,7 @@ pub mod bv2_impl {
                 bun_core::scoped_log!(Bundle, "created ParseTask: {}", bstr::BStr::new(&path.text));
                 let mut resolve_task = Box::new(ParseTask::init(
                     &resolve_result,
-                    self.parse_task_path(&resolve_result, import_record.path, target),
+                    import_record.path,
                     bun_ast::Index::INVALID,
                     self,
                 ));
@@ -6298,6 +6601,7 @@ pub mod bv2_impl {
                 resolve_task.jsx.development = jsx_development;
 
                 resolve_task.loader = Some(import_record_loader);
+                resolve_task.import_attributes = Some(import_record.attributes);
                 if let Some(secondary) = &resolve_result.path_pair.secondary {
                     if !secondary.is_disabled
                         && !core::ptr::eq(secondary, path)
@@ -6338,7 +6642,16 @@ pub mod bv2_impl {
             // borrow to the `build_graphs` field so later `self.graph.*` writes don't overlap.
             let self_ptr = Some(bun_ptr::ParentRef::from_ref_mut(self));
             let dev_server_is_none = self.dev_server.is_none();
-            for (key_namespace, key_text, key_loader, mut new_task) in resolve_queue.drain() {
+            let tasks = resolve_queue.drain();
+            let count = tasks.size_hint().0;
+            self.graph.build_graphs[target].reserve(count);
+            bun_core::handle_oom(self.graph.input_files.ensure_unused_capacity(count));
+            // A row is a kilobyte to copy, and costs nothing until it is written.
+            let rows = self.graph.ast.len() + count;
+            if rows > self.graph.ast.capacity() {
+                bun_core::handle_oom(self.graph.ast.set_capacity(3 * rows));
+            }
+            for (key_namespace, key_text, key_loader, mut new_task) in tasks {
                 let loader = new_task.loader.unwrap_or_else(|| {
                     new_task
                         .path
@@ -6487,7 +6800,16 @@ pub mod bv2_impl {
                     }
 
                     if let Some(compare) = get_redirect_id(ctx.redirect_import_record_index) {
-                        if compare == i as u32 {
+                        // `report_conflicting_attributes` has to find every import of such a file.
+                        let depends_on_attributes = |own: IndexInt| {
+                            self.graph.input_files.items_flags()[own as usize]
+                                .contains(crate::Graph::InputFileFlags::DEPENDS_ON_ATTRIBUTES)
+                        };
+                        if compare == i as u32
+                            && !path_to_source_index_map
+                                .get_keyed(&ctx.source_path, ctx.source_key_loader)
+                                .is_some_and(depends_on_attributes)
+                        {
                             path_to_source_index_map.put_keyed(
                                 &ctx.source_path,
                                 ctx.source_key_loader,
@@ -7041,7 +7363,7 @@ pub mod bv2_impl {
                     for star_record_idx in result.ast.export_star_import_records.iter() {
                         if (*star_record_idx as usize) < import_records.len() as usize {
                             let star_ir = &import_records.as_slice()[*star_record_idx as usize];
-                            let resolved_index = if star_ir.source_index.is_valid() {
+                            let star_source_index = if star_ir.source_index.is_valid() {
                                 star_ir.source_index.get()
                             } else if let Some(idx) =
                                 this.graph.build_graphs[result_ast_target].get_path(&star_ir.path)
@@ -7050,7 +7372,7 @@ pub mod bv2_impl {
                             } else {
                                 continue;
                             };
-                            this.graph.input_files.items_flags_mut()[resolved_index as usize] |=
+                            this.graph.input_files.items_flags_mut()[star_source_index as usize] |=
                                 crate::Graph::InputFileFlags::IS_EXPORT_STAR_TARGET;
                         }
                     }
@@ -7077,7 +7399,7 @@ pub mod bv2_impl {
                                 is_client != is_browser
                             }
                         } {
-                        Some(result.ast.named_exports.clone().expect("oom"))
+                        Some(result.ast.named_exports.clone())
                     } else {
                         None
                     };
@@ -7144,7 +7466,6 @@ pub mod bv2_impl {
                             // `Fs::Path` (`bun_resolver::fs::Path`); bridge through
                             // `fs_path_from_logger`/`fs_path_to_logger` until the
                             // three `Path` mirrors unify.
-                            ssr_source.path.pretty = ssr_source.path.text;
                             ssr_source.path = this
                                 .path_with_pretty_initialized(
                                     &ssr_source.path,
@@ -7166,7 +7487,6 @@ pub mod bv2_impl {
                             // Enqueue only one file
                             let mut server_source =
                                 this.graph.input_files.items_source()[result_source_index].clone();
-                            server_source.path.pretty = server_source.path.text;
                             let server_target = this.transpiler.options.target;
                             server_source.path = this
                                 .path_with_pretty_initialized(&server_source.path, server_target)
@@ -7321,9 +7641,8 @@ pub mod bv2_impl {
             module_info: Option<Box<crate::analyze_transpiled_module::ModuleInfo>>,
         },
         Css {
-            result: crate::Result<Box<[u8]>>,
+            result: crate::Result<crate::linker_context::find_duplicate_css_rules::PrintedCss>,
             source_index: IndexInt,
-            source_map: Option<bun_sourcemap::Chunk>,
         },
         Html {
             source_index: IndexInt,
@@ -7348,7 +7667,7 @@ pub mod bv2_impl {
                     bun_js_printer::PrintResult::Err(_) => b"",
                 },
                 CompileResult::Css { result, .. } => match result {
-                    Ok(v) => v,
+                    Ok(css) => &css.code,
                     Err(_) => b"",
                 },
                 CompileResult::Html { code, .. } => code,
@@ -7361,7 +7680,7 @@ pub mod bv2_impl {
                     bun_js_printer::PrintResult::Result(r) => r.code,
                     bun_js_printer::PrintResult::Err(_) => Box::default(),
                 },
-                CompileResult::Css { result, .. } => result.unwrap_or_default(),
+                CompileResult::Css { result, .. } => result.map(|css| css.code).unwrap_or_default(),
                 CompileResult::Html { code, .. } => code,
             }
         }
@@ -7372,7 +7691,7 @@ pub mod bv2_impl {
                     bun_js_printer::PrintResult::Result(r) => r.source_map.as_ref(),
                     bun_js_printer::PrintResult::Err(_) => None,
                 },
-                CompileResult::Css { source_map, .. } => source_map.as_ref(),
+                CompileResult::Css { result, .. } => result.as_ref().ok()?.source_map.as_ref(),
                 CompileResult::Html { .. } => None,
             }
         }
@@ -7382,26 +7701,11 @@ pub mod bv2_impl {
         fn default() -> Self {
             CompileResult::Javascript {
                 source_index: 0,
-                result: bun_js_printer::PrintResult::Result(bun_js_printer::PrintResultSuccess {
-                    code: Box::new([]),
-                    source_map: None,
-                }),
+                result: bun_js_printer::PrintResult::Result(
+                    bun_js_printer::PrintResultSuccess::default(),
+                ),
                 module_info: None,
             }
-        }
-    }
-
-    pub struct CompileResultForSourceMap<'r> {
-        pub source_map_chunk: &'r bun_sourcemap::Chunk,
-        pub generated_offset: bun_sourcemap::LineColumnOffset,
-        pub source_index: u32,
-    }
-
-    bun_collections::multi_array_columns! {
-        pub trait CompileResultForSourceMapColumns ['r] for CompileResultForSourceMap<'r> {
-            source_map_chunk: &'r bun_sourcemap::Chunk,
-            generated_offset: bun_sourcemap::LineColumnOffset,
-            source_index: u32,
         }
     }
 
@@ -7484,6 +7788,7 @@ pub mod bv2_impl {
         path_clone.pretty = if path.is_file() || is_node {
             rel = bun_paths::Path::relative(top_level_dir, path.text).into_portable();
             rel.prepend(ssr_prefix);
+            rel.extend_from_slice(path.ignored_suffix());
             &rel
         } else {
             prefixed.reserve(ssr_prefix.len() + path.namespace.len() + 1 + path.text.len());
@@ -7491,6 +7796,7 @@ pub mod bv2_impl {
             push_escaped_namespace(&mut prefixed, path.namespace);
             prefixed.extend_from_slice(b":");
             prefixed.extend_from_slice(path.text);
+            prefixed.extend_from_slice(path.ignored_suffix());
             &prefixed
         };
         path_clone.dupe_alloc_fix_pretty(bump).map_err(Into::into)
@@ -7512,6 +7818,7 @@ pub mod bv2_impl {
             namespace: bump.alloc_slice_copy(path.namespace),
             is_disabled: path.is_disabled,
             is_symlink: path.is_symlink,
+            ignored_suffix_len: path.ignored_suffix_len,
         }
     }
 
@@ -7548,10 +7855,6 @@ pub mod bv2_impl {
         /// The import was treated as a CommonJS import but the file is known to have no exports
         CjsWithoutExports,
 
-        /// The imported file was disabled by mapping it to false in the "browser"
-        /// field of package.json
-        Disabled,
-
         /// The imported file is external and has unknown exports
         External,
 
@@ -7567,6 +7870,8 @@ pub mod bv2_impl {
         /// `Found` an `export default X` where `X` is an import in that file
         /// (`Ast::export_default_alias_of_import`).
         pub(crate) default_alias_of: bun_ast::Ref,
+        /// `initialized_by` of the export that was found.
+        pub(crate) initialized_by: Option<bun_ast::Dependency>,
     }
 
     impl Default for ImportTrackerIterator<'_> {
@@ -7576,6 +7881,7 @@ pub mod bv2_impl {
                 value: crate::ImportTracker::default(),
                 import_data: &[],
                 default_alias_of: bun_ast::Ref::NONE,
+                initialized_by: None,
             }
         }
     }

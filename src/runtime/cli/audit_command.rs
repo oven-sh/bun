@@ -1,7 +1,7 @@
 use bstr::BStr;
 
 use bun_ast::{ExprData, e as E};
-use bun_collections::{DynamicBitSet, HashMap, StringHashMap, index_sort};
+use bun_collections::{HashMap, IdSet, StringHashMap, index_sort};
 use bun_core::fmt::PushFmt as _;
 use bun_core::fmt::escape_control_chars;
 use bun_core::{Global, Output, pretty, prettyln};
@@ -14,7 +14,8 @@ use bun_install::package_manager_real::command_line_arguments::AuditLevel;
 use bun_install::package_manager_real::install_with_manager;
 use bun_install::resolution::{Kind as ResolutionKind, Tag as ResolutionTag};
 use bun_install::{
-    CommandLineArguments, Dependency, LogLevel, PackageManager, PackageNameHash, Subcommand,
+    CommandLineArguments, Dependency, LogLevel, PackageID, PackageManager, PackageNameHash,
+    Subcommand,
 };
 use bun_parsers::json as bun_json;
 use bun_url::URL;
@@ -288,7 +289,7 @@ fn build_dependency_tree(pm: &mut PackageManager) -> StringHashMap<Vec<Box<[u8]>
     let dependencies = pm.lockfile.buffers.dependencies.as_slice();
     let resolutions = pm.lockfile.buffers.resolutions.as_slice();
 
-    for pkg_idx in 0..pkg_names.len() {
+    for pkg_idx in pkg_names.ids() {
         let package_name = pkg_names[pkg_idx].slice(buf);
 
         if pkg_resolution[pkg_idx].tag != ResolutionTag::Npm {
@@ -299,11 +300,11 @@ fn build_dependency_tree(pm: &mut PackageManager) -> StringHashMap<Vec<Box<[u8]>
         let res_slice = pkg_resolutions[pkg_idx].get(resolutions);
 
         for (_, &resolved_pkg_id) in dep_slice.iter().zip(res_slice.iter()) {
-            if (resolved_pkg_id as usize) >= pkg_names.len() {
+            let Some(resolved_pkg_id) = resolved_pkg_id.within(pkg_names) else {
                 continue;
-            }
+            };
 
-            let resolved_name = pkg_names[resolved_pkg_id as usize].slice(buf);
+            let resolved_name = pkg_names[resolved_pkg_id].slice(buf);
 
             dependency_tree
                 .entry_ref(resolved_name)
@@ -420,7 +421,7 @@ fn collect_packages_for_audit(pm: &mut PackageManager, apply_omit: bool) -> Coll
         && !(features.dev_dependencies
             && features.optional_dependencies
             && features.peer_dependencies);
-    let wanted_packages: Option<DynamicBitSet> = omits_something.then(|| {
+    let wanted_packages: Option<IdSet<PackageID>> = omits_something.then(|| {
         reachable::packages(
             &pm.lockfile,
             pm.lockfile.buffers.resolutions.as_slice(),
@@ -447,8 +448,8 @@ fn collect_packages_for_audit(pm: &mut PackageManager, apply_omit: bool) -> Coll
         HashMap::with_capacity(pkg_names.len());
     let mut ver_scratch: Vec<u8> = Vec::new();
 
-    for (idx, (name, res)) in pkg_names.iter().zip(pkg_resolutions.iter()).enumerate() {
-        if idx as u32 == root_id {
+    for ((idx, name), res) in pkg_names.iter_enumerated().zip(pkg_resolutions.iter()) {
+        if idx == root_id {
             continue;
         }
         let ResolutionKind::Npm(npm) = res.kind() else {
@@ -759,7 +760,7 @@ fn find_dependency_paths(
     let pkg_resolutions = packages.items_resolution();
     let pkg_deps = packages.items_dependencies();
 
-    let dep_slice = pkg_deps[root_id as usize].get(dependencies);
+    let dep_slice = pkg_deps[root_id].get(dependencies);
     let workspaces: Vec<(&[u8], &[Dependency])> = (pkg_resolutions.iter())
         .zip(pkg_deps.iter())
         .zip(pkg_names.iter())
@@ -800,10 +801,9 @@ fn find_dependency_paths(
     }
 
     while let Some(current) = queue.pop_front() {
-        if visited.contains_key(&*current) {
+        if visited.fetch_put(&current, ()).is_some() {
             continue;
         }
-        visited.put(&current, ());
 
         let workspace_name_for_dep: Option<&[u8]> = (workspaces.iter())
             .find(|(_, workspace_deps)| depends_on(workspace_deps, &current))
@@ -817,12 +817,11 @@ fn find_dependency_paths(
 
             // Walks dependent → dependency.
             loop {
-                if seen_in_trace.contains_key(&*trace) {
+                if seen_in_trace.fetch_put(&trace, ()).is_some() {
                     break;
                 }
 
                 path.push(trace.clone());
-                seen_in_trace.put(&trace, ());
 
                 if let Some(parent) = parent_map.get(&*trace) {
                     trace.clone_from(parent);

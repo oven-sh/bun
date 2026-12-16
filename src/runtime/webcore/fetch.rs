@@ -136,14 +136,7 @@ pub(crate) fn s3_credentials_from_env(
 
 #[inline(never)]
 fn s3_credentials_for_fetch(global_this: &JSGlobalObject) -> bun_s3_signing::S3Credentials {
-    s3_credentials_from_env(
-        global_this
-            .bun_vm()
-            .transpiler
-            .get()
-            .env_mut()
-            .get_s3_credentials(),
-    )
+    s3_credentials_from_env(global_this.bun_vm().env_loader().get_s3_credentials())
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -1365,7 +1358,7 @@ fn fetch_impl(
                 Some(Box::new(move |result| {
                     let _ = s3_stream.resolve(result);
                 })),
-            )?;
+            );
             return Ok(promise_value);
         }
         let sign_method = match method.known() {

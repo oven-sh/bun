@@ -50,7 +50,7 @@ fn main() -> ExitCode {
     });
     rustc_driver::catch_with_exit_code(move || {
         let mut args = rustc_driver::args::raw_args(&early_dcx);
-        if args.len() == 2 && args[1] == LIST_ARG {
+        if matches!(&args[..], [_, only] if only == LIST_ARG) {
             print_lints();
             return ExitCode::SUCCESS;
         }

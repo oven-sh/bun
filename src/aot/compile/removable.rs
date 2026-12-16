@@ -651,7 +651,7 @@ impl<'a, 's> Removable<'a, 's> {
         }
         let node = &hir[member];
         let converts_key = self.member_key(member)?;
-        if self.has_decorator(node.modifiers) || node.flags.contains(Flags::ACCESSOR) {
+        if self.has_decorator(node.modifiers) {
             return None;
         }
         let is_removable = match node.kind {

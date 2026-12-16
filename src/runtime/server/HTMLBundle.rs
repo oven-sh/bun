@@ -427,6 +427,7 @@ impl Route {
         // The build is the server's: it continues the script that made the server.
         JSBundleCompletionTask::schedule(
             config,
+            bun_ast::Log::init(),
             server.global_this(),
             server.context_id(),
             owner,

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunExe, isDebug, isWindows, tempDir } from "harness";
+import { bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { cpSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { longLimit, spawn } from "../children";
@@ -728,4 +728,25 @@ test.concurrent("a project is checked again only if the declarations of its refe
   expect(await it.check("-b")).toMatchObject({ output, checked: 1 });
   it.edit({ "lib/a.ts": ["2", `""`] });
   expect((await it.check("-b")).output).toEqual({ ...output, stdout: output.stdout.replace("number", "string") });
+});
+
+test.concurrent("a file with several references and many imports stays unchanged from run to run", async () => {
+  const index = "node_modules/dep/index.d.ts";
+  const files: Files = { "tsconfig.json": config({ skipLibCheck: true }), [index]: "" };
+  for (const name of "abcd") {
+    files[`node_modules/dep/${name}.d.ts`] = `export {};`;
+    files[index] += `/// <reference path="${name}.d.ts" />\n`;
+  }
+  for (let i = 1; i <= 100; i++) {
+    files[`node_modules/dep/m${i}.d.ts`] = `export const v${i}: number;`;
+    files[index] += `export { v${i} } from "./m${i}";\n`;
+    files[`user${i}.ts`] = `import { v${i} } from "dep";\nexport const own${i} = v${i};\n`;
+  }
+  using it = project(files);
+  expect((await it.check()).codes).toEqual([]);
+  // The order of the map of imports differs from run to run.
+  for (let i = 1; i <= (isDebug || isASAN ? 3 : 20); i++) {
+    it.edit({ [`user${i}.ts`]: files[`user${i}.ts`] + "// comment" });
+    expect((await it.check()).checked).toBe(1);
+  }
 });

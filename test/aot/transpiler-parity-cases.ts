@@ -42,8 +42,8 @@ const skipped: Record<string, string> = {
 };
 
 const untypedJsxRuntime = "TS7016: react/jsx-runtime, which an element stands for, has no type declarations";
-const undeclaredIntrinsicElements = "TS7026: nothing declares JSX.IntrinsicElements";
 const fastRefresh = "bundler > a hook call in a method, with React Fast Refresh";
+const preservedJsx = "an executable cannot preserve JSX";
 const classFields = "tsconfig compilerOptions.useDefineForClassFields";
 const fieldOverridesAccessor = "TS2610: a field overrides an accessor of the base class";
 const decorators = "ES Decorators";
@@ -54,6 +54,8 @@ const dynamicImport = "bundler > dynamic_import_dce/";
 const callsThen = "as under `bun run`, `await import()` calls the export `then`, and in a bundle it doesn't";
 const storeThrows = "as under `bun run`, a store to the object of a module throws, and in a bundle it doesn't";
 const deadZone = "as under `bun run`, a read of an export in its dead zone throws, and in a bundle it doesn't";
+const externalBesideBundle = "its external package lies beside the bundle, where an executable doesn't look";
+const missingReExport = "as under `bun run`, a re-export of a name that a JavaScript file lacks is an error";
 const requiredAgain =
   "an ES module is required while a require() runs it: a read in the dead zone throws, where `bun run` gives an empty object";
 
@@ -92,8 +94,10 @@ const expectedFailures: Record<string, Record<string, string>> = {
   "test/bundler/bundler_jsx.test.ts": {
     "bundler > jsx/AutomaticFragmentNamedImportDev": untypedJsxRuntime,
     "bundler > jsx/AutomaticLocalShadowDev": untypedJsxRuntime,
-    "bundler > autoImportTreeShaking > jsx/AutoImportDroppedWhenJsxUnusedBundledCjs": undeclaredIntrinsicElements,
-    "bundler > autoImportTreeShaking > jsx/AutoImportKeptWhenJsxUsedBundledCjs": undeclaredIntrinsicElements,
+    "bundler > preserve > jsx/PreserveTagsKeepTheirMeaning-api/index.tsx": preservedJsx,
+    "bundler > preserve > jsx/PreserveTagsKeepTheirMeaning-api-splitting/index.tsx": preservedJsx,
+    "bundler > preserve > jsx/PreserveTagsKeepTheirMeaning-cli/index.tsx": preservedJsx,
+    "bundler > preserve > jsx/PreserveTagsKeepTheirMeaning-cli-splitting/index.tsx": preservedJsx,
     [`${fastRefresh} > jsx/FastRefreshClassStatementMethods.tsx`]: "TS2339: the class C declares neither c nor v",
     [`${fastRefresh} > jsx/FastRefreshSiblingSignaturesAreDistinct`]:
       "TS2488: `make` does not return a list on every path",
@@ -101,6 +105,9 @@ const expectedFailures: Record<string, Record<string, string>> = {
   "test/bundler/esbuild/ts.test.ts": {
     "bundler > ts/DeclareClassFields": "TS2304: nothing declares c, d, C and D",
     "bundler > ts/ImportEmptyNamespace": "TS2694: the namespace REMOVE does not export `type`",
+    "bundler > ts/ExportMissingES6": missingReExport,
+    "bundler > ts/ExportMissingES6Metadata": missingReExport,
+    "bundler > ts/ExportMissingES6ReExport": missingReExport,
     "bundler > ts/ImportTypeOnlyFile": "TS2307: neither imported file exists",
     "bundler > ts/ImportVsLocalCollisionAllTypes": "TS2305: other.ts exports none of the imported names",
     "bundler > ts/ImportVsLocalCollisionMixed": "TS2305: other.ts exports only `real`",
@@ -109,6 +116,11 @@ const expectedFailures: Record<string, Record<string, string>> = {
     "bundler > ts/EnumTreeShaking/sibling-enum-before.ts": "TS2450: the enum x is used before its declaration",
     "bundler > ts/EnumTreeShaking/namespace-before.ts": "TS2304: nothing declares y",
     "bundler > ts/EnumTreeShaking/namespace-after.ts": "TS2304: nothing declares y",
+    "bundler > ts/EnumJSX/element.tsx": externalBesideBundle,
+    "bundler > ts/EnumJSX/fragment.tsx": externalBesideBundle,
+    "bundler > ts/EnumJSX/nested-element.tsx": externalBesideBundle,
+    "bundler > ts/EnumJSX/nested-fragment.tsx": externalBesideBundle,
+    "bundler > ts/EnumDefine": "TS2304: nothing declares d",
     "bundler > ts/EnumRulesFrom_TypeScript_5_0/not-supported.ts": "TS2304: nothing declares capture",
   },
   "test/bundler/bundler_dynamic_import_dce.test.ts": {
@@ -126,8 +138,7 @@ const expectedFailures: Record<string, Record<string, string>> = {
     [`${dynamicImport}ElideRequireDuringInitCopiesEachForm_esmMinify`]: requiredAgain,
     [`${dynamicImport}RspackContextDynamicImportThis`]:
       "it writes a module into the output folder after the build, and an executable has none",
-    [`${dynamicImport}ExternalReExportDestructureIsSnapshot_esm`]:
-      "its external package lies beside the bundle, where an executable doesn't look",
+    [`${dynamicImport}ExternalReExportDestructureIsSnapshot_esm`]: externalBesideBundle,
   },
 };
 
@@ -140,7 +151,11 @@ const expectedFailuresOfGroups: Record<string, Record<string, string>> = {
 };
 
 // These compare two durations, and here every file runs beside the others. Whether they pass is not judged.
-const judgedByAClock = new Set(["lowering many decorated instance fields into a large constructor body stays linear"]);
+const judgedByAClock = new Set([
+  "lowering many decorated instance fields into a large constructor body stays linear",
+  "lowering many decorated fields next to many variables of the constructor stays linear",
+  "lowering many decorated fields next to many private names stays linear",
+]);
 
 const wrapperSource = String.raw`import { appendFileSync } from "fs";
 const isSource = (arg: string | undefined) => arg !== undefined && /\.[cm]?[jt]sx?$/.test(arg);

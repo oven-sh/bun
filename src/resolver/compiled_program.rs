@@ -124,8 +124,17 @@ impl<T> core::ops::Deref for NamesReadLater<T> {
 pub static FILE_IN_PLACE_OF_EXECUTABLE: OnceLock<FileInPlaceOfExecutable> = OnceLock::new();
 
 pub struct FileInPlaceOfExecutable {
-    pub path: Box<[u8]>,
-    pub can_be_started: bool,
+    pub path: bun_core::ZBox,
+    pub start: ProgramFileStart,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ProgramFileStart {
+    /// `bun --aot-program-file=<path>`
+    ByFlag = 0,
+    /// For Bun's own tests: a shell script at the head of the file passes the flag, so the file starts as an executable does.
+    ByLauncher = 1,
 }
 
 pub struct CompiledProgram {

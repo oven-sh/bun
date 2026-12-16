@@ -296,7 +296,7 @@ impl Build<'_> {
                                 &loaded, &bound, &program, &modules, runs_tests,
                             );
                             let embedded = self.provider.list_files_embedded_implicitly();
-                            listed.add_embedded_files(&embedded, &self.options.load.project_root);
+                            listed.add_embedded_files(embedded, &self.options.load.project_root);
                             listed
                         });
                         steps.end("link stage: list of modules");

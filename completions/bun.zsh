@@ -590,10 +590,12 @@ _bun_build_completion() {
         '*: :->file' \
         '--outfile[Write the output to a specific file (default: stdout)]:outfile' \
         '--outdir[Write the output to a directory (required for splitting)]:outdir' \
-        '--minify[Enable all minification flags]' \
+        '--development[Set NODE_ENV=development]' \
+        '--minify[Minify syntax, whitespace and identifiers]' \
         '--minify-whitespace[Remove unneeded whitespace]' \
         '--minify-syntax[Transform code to use less syntax]' \
         '--minify-identifiers[Shorten variable names]' \
+        '--minify-restructure[Also rewrite branches, loops and calls]' \
         '--sourcemap[Generate sourcemaps]: :->sourcemap' \
         '--target[The intended execution environment for the bundle. "browser", "bun" or "node"]: :->target' \
         '--splitting[Whether to enable code splitting (requires --outdir)]' \
@@ -801,7 +803,8 @@ _bun_compile_completion() {
         '--env[Inline environment variables\: inline, disable or a prefix*]:env' \
         '--asset[Embed a file or directory into the executable]:asset:_files' \
         '--external[Exclude a module from the executable]:external' \
-        '--minify[Enable all minification flags]' \
+        '--development[Set NODE_ENV=development]' \
+        '--minify[Minify syntax, whitespace and identifiers]' \
         '--sourcemap[Build with sourcemaps]:sourcemap' \
         '--tsconfig-override[Use this tsconfig.json]:tsconfig-override:_files' \
         '--compile-exec-argv[Prepend arguments to the executable'"'"'s execArgv]:compile-exec-argv' \
@@ -816,6 +819,7 @@ _bun_compile_completion() {
         '--compile-inspector[Let a debugger attach to the executable]' \
         '--compile-in-place[Keep modules at their paths on disk. The executable only runs on the machine that built it]' \
         '--no-compile-function-source[Don'"'"'t embed function source code. fn.toString() returns \[native code\]]' \
+        '--no-compile-runtime[Write the compiled program without the Bun runtime]' \
         '--no-aot[Bundle the JavaScript into the executable instead of compiling it to machine code]' \
         '--trim[Remove the Bun and Node.js APIs your code never calls from the executable]' \
         '--trim-locales[Keep only these locales, such as en,de-AT. Implies --trim]:trim-locales' \
@@ -851,6 +855,7 @@ _bun_check_completion() {
         '--aot[Also report the errors bun compile would report for these entry points]' \
         '--explain[With --aot\: print a report. guards lists every type guard that can fail at run time]:report' \
         '--define[With --aot\: substitute k with v while parsing, like bun compile --define]:define' \
+        '--development[With --aot\: check a development build, like bun compile --development]' \
         '--help[Print this help menu]' \
         '-h[Print this help menu]' &&
         ret=0

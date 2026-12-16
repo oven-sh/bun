@@ -41,7 +41,7 @@ export function testPrograms(group: string) {
           const executable = join(String(dir), file.replace(/\.tsx?$/, ""));
           await using _ = removedAtTheEnd(executable);
           const built = await run(
-            [bunExe(), "build", "--compile", "--aot", ...moreBuildFlags, file, "--outfile", executable],
+            [bunExe(), "compile", "--development", ...moreBuildFlags, file, "--outfile", executable],
             project,
           );
           expect({ output: built.exitCode === 0 ? "" : built.stdout + built.stderr, exitCode: built.exitCode }).toEqual(

@@ -9,10 +9,12 @@ use bun_jsc::{JSValue, bun_string_jsc};
 use bun_paths::Path;
 use bun_removable_features::{Feature, is_removed};
 use bun_resolver::StandaloneModuleGraph as _;
+use bun_resolver::compiled_program::{FILE_IN_PLACE_OF_EXECUTABLE, ProgramFileStart};
 use bun_resolver::resolver::rewritten_file_extensions;
 use bun_sys::UV_E;
 
-use crate::generated_bindgen::node_util_binding::UVError;
+use crate::cli::run_compiled::PROGRAM_FILE_FLAG;
+use crate::generated_bindgen::node_util_binding::{ForkInExecutable, UVError};
 use crate::node::types::Encoding;
 use bun_dotenv::env_loader as envloader;
 
@@ -94,10 +96,27 @@ fn exists_with_script_extension(path: &[u8]) -> bool {
         || exists_with(stem, rewritten_file_extensions(extension, in_node_modules))
 }
 
-pub(crate) fn module_to_fork_in_executable(path: &[u8], cwd: Option<&[u8]>) -> Option<BunString> {
-    // A script that an executable runs as `bun`: what it starts is `bun` too, whatever environment it passes on.
-    if bun_core::env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false) {
-        return Some(BunString::EMPTY);
+pub(crate) fn module_to_fork_in_executable(
+    path: &[u8],
+    cwd: Option<&[u8]>,
+    has_be_bun: bool,
+) -> Option<ForkInExecutable> {
+    const FILE_AS_BUN: ForkInExecutable = ForkInExecutable {
+        own_module: None,
+        needs_be_bun: true,
+    };
+    let program_file =
+        (FILE_IN_PLACE_OF_EXECUTABLE.get()).filter(|file| file.start == ProgramFileStart::ByFlag);
+    // What an executable runs as `bun` starts `bun` too, whatever environment it passes on.
+    let is_bun = bun_core::env_var::feature_flag::BUN_BE_BUN::get().unwrap_or(false);
+    if program_file.is_none() {
+        // With BUN_BE_BUN=1 an executable is `bun`, which takes the path of a file.
+        if has_be_bun {
+            return None;
+        }
+        if is_bun {
+            return Some(FILE_AS_BUN);
+        }
     }
     let vm = VirtualMachine::get();
     let graph = vm.standalone_module_graph?;
@@ -153,7 +172,17 @@ pub(crate) fn module_to_fork_in_executable(path: &[u8], cwd: Option<&[u8]>) -> O
             bun_jsc::web_worker::find_module_in_executable(vm, &specifier)
         });
     if let Some(module) = module {
-        return Some(BunString::clone_utf8(module));
+        let flag =
+            program_file.map(|file| [PROGRAM_FILE_FLAG, b"=", file.path.as_bytes()].concat());
+        let words = flag.into_iter().chain([[b"--bun-fork=", module].concat()]);
+        return Some(ForkInExecutable {
+            own_module: Some(words.map(|word| BunString::clone_utf8(&word)).collect()),
+            needs_be_bun: is_bun,
+        });
+    }
+    // `process.execPath` is `bun` already.
+    if program_file.is_some() && !is_bun {
+        return None;
     }
     // `__filename` of a bundle is the path that the file had at the build, and the file may still lie there:
     // `fork(__filename)` starts the program again.
@@ -163,7 +192,7 @@ pub(crate) fn module_to_fork_in_executable(path: &[u8], cwd: Option<&[u8]>) -> O
     {
         return None;
     }
-    Some(BunString::EMPTY)
+    Some(FILE_AS_BUN)
 }
 
 /// `extractedSplitNewLines` for ASCII/Latin1 strings.

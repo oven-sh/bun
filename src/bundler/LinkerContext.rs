@@ -1471,8 +1471,10 @@ impl<'a> LinkerContext<'_, 'a> {
         hasher.write(&output.source_map.prefix);
         hasher.write(&output.source_map.mappings);
         hasher.write(&output.source_map.suffix);
-        for &source_index in &output.source_map.omitted_contents {
-            hasher.write(&self.get_source(source_index).contents);
+        for &index in &output.source_map.omitted_contents {
+            hasher.write(&self.get_source(index).contents);
+            let originals = (self.input_source_map(index).into_iter()).flat_map(|it| &it.sources);
+            (originals.flat_map(|it| &it.quoted_contents)).for_each(|it| hasher.write(it));
         }
 
         if !output.external_legal_comments.is_empty() {

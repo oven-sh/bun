@@ -232,6 +232,28 @@ test.concurrent.each(["linked", "inline"] as const)("the hash of a stylesheet co
   expect(names[2]).toBe(names[0]);
 });
 
+test.concurrent("the hash of a stylesheet covers the sourcesContent of its input map", async () => {
+  const names = [];
+  for (const comment of ["one", "two", "one"]) {
+    const sourcesContent = [`a { top: 0 } // ${comment}`];
+    using dir = tempDir("sourcemap", {
+      "a.css": `a { top: 0 }\n/*# sourceMappingURL=a.css.map */`,
+      "a.css.map": JSON.stringify({ version: 3, sources: ["a.scss"], sourcesContent, mappings: "AAAA" }),
+    });
+    const { outputs } = await Bun.build({
+      entrypoints: [join(String(dir), "a.css")],
+      outdir: join(String(dir), "out"),
+      naming: "[hash].[ext]",
+      minify: true,
+      sourcemap: "linked",
+      inputSourcemaps: true,
+    });
+    names.push(basename(outputs[0].path));
+  }
+  expect(names[1]).not.toBe(names[0]);
+  expect(names[2]).toBe(names[0]);
+});
+
 test.concurrent("a minified wrapper maps to the start of its file", async () => {
   using dir = tempDir("sourcemap", {
     "in.js": `use(require("./a.js"), require("./b.js"), require("./c.js"));`,
